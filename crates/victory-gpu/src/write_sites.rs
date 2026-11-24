@@ -891,23 +891,46 @@ fn module_at(address: usize) -> Option<Module> {
 }
 
 // ---------------------------------------------------------------------------
-// The present path.
+// The present path and the worker.
+//
+// The present path only takes the frame's notes and costs, ends or begins
+// a sample, and hands the rest to a thread of its own: grouping, ranking
+// and writing the files took about a second every ten seconds on the
+// present path (runs 17 and 19: one 1.5 s frame per line).
+
+/// What the present path hands the worker for each frame.
+struct Taken {
+    recs: Vec<Rec>,
+    costs: Option<HashMap<usize, [u64; 2]>>,
+    dropped: u64,
+    frame_ms: f64,
+    /// A sample ended at this present: faults, bytes held, microseconds
+    /// protecting and giving back, the sample frame's ms.
+    sample: Option<(u64, u64, u64, f64)>,
+}
+
+struct Present {
+    frame: u64,
+    last_present: std::time::Instant,
+    last_sample: std::time::Instant,
+    tx: std::sync::mpsc::Sender<Taken>,
+    /// Note buffers the worker is done with.
+    spare: std::sync::mpsc::Receiver<Vec<Rec>>,
+}
+
+static PRESENT: Mutex<Option<Present>> = Mutex::new(None);
+/// The runs the worker chose for the next sample ([`unseen_pages`]).
+static NEXT_SAMPLE: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
 struct State {
     frame: u64,
     last_log: std::time::Instant,
-    last_sample: std::time::Instant,
-    last_present: std::time::Instant,
     interval: Agg,
     recent: VecDeque<Agg>,
     total: Agg,
     modules: Modules,
-    /// Spare room for the notes, swapped in at each drain.
-    spare: Vec<Rec>,
     own_us: u64,
 }
-
-static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 /// Intervals of ~10 s kept for the "recent" file and line.
 const RECENT: usize = 6;
@@ -926,119 +949,136 @@ fn out_dir() -> std::path::PathBuf {
 }
 
 /// A frame was presented: takes the notes, ends or begins a sample, and
-/// every ~10 s logs the sites and writes the files.
+/// hands the notes to the worker.
 pub(crate) fn frame() {
     init();
     if !on() {
         return;
     }
-    let started = std::time::Instant::now();
-    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = PRESENT.lock().unwrap_or_else(|e| e.into_inner());
     let now = std::time::Instant::now();
-    let st = guard.get_or_insert_with(|| State {
-        frame: 0,
-        last_log: now,
-        last_sample: now,
-        last_present: now,
-        interval: Agg::default(),
-        recent: VecDeque::new(),
-        total: Agg::default(),
-        modules: Modules::default(),
-        spare: Vec::with_capacity(CAPACITY),
-        own_us: 0,
+    let p = guard.get_or_insert_with(|| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (back, spare) = std::sync::mpsc::channel();
+        let _ = std::thread::Builder::new()
+            .name("write sites".into())
+            .spawn(move || worker(rx, back));
+        Present {
+            frame: 0,
+            last_present: now,
+            last_sample: now,
+            tx,
+            spare,
+        }
     });
-    let frame_ms = now.duration_since(st.last_present).as_secs_f64() * 1e3;
-    st.last_present = now;
-    st.frame += 1;
-    // The notes of the frame just presented.
-    let mut spare = std::mem::take(&mut st.spare);
+    let frame_ms = now.duration_since(p.last_present).as_secs_f64() * 1e3;
+    p.last_present = now;
+    p.frame += 1;
+    let mut spare = p.spare.try_recv().unwrap_or_default();
     spare.clear();
     if spare.capacity() < CAPACITY {
         spare.reserve_exact(CAPACITY);
     }
     let recs = std::mem::replace(&mut *RECS.lock().unwrap_or_else(|e| e.into_inner()), spare);
-    let mut classes: HashMap<usize, (Class, Option<(u64, u64)>)> = HashMap::new();
-    {
-        let frame = st.frame;
-        let State {
-            interval, modules, ..
-        } = st;
-        let mut class_of =
-            |page: usize| *classes.entry(page).or_insert_with(|| classify(page * PAGE));
-        let mut in_title = |a: usize| modules.in_title(a);
-        interval.add(&recs, frame, &mut class_of, &mut in_title);
-    }
-    st.spare = recs;
-    if let Some(c) = COSTS.lock().unwrap_or_else(|e| e.into_inner()).take() {
-        for (p, b) in c {
-            let mine = st.interval.cost.entry(p).or_default();
-            mine[0] += b[0];
-            mine[1] += b[1];
-        }
-    }
-    st.interval.frames += 1;
-    st.interval.dropped += DROPPED.swap(0, Relaxed);
+    let costs = COSTS.lock().unwrap_or_else(|e| e.into_inner()).take();
     // A sample lasts one frame.
-    let mut sampled_this = false;
-    if SAMPLING.load(Relaxed) {
-        let (faults, bytes, us, ms) = end_sample();
-        st.interval.sampled_frames += 1;
-        st.interval.sample_faults += faults;
-        st.interval.sample_bytes += bytes;
-        st.interval.sample_us += us;
-        st.interval.sample_ms += ms;
-        sampled_this = true;
-        tracing::debug!(
-            faults,
-            mb = bytes >> 20,
-            us,
-            ms,
-            "write sites: sample ended"
-        );
-    } else {
-        st.interval.other_ms += frame_ms;
-    }
+    let sample = SAMPLING.load(Relaxed).then(end_sample);
     let every = std::time::Duration::from_secs(env_num("VICTORY_WRITE_SITES_EVERY", 10));
-    if MODE.load(Relaxed) == 2 && !sampled_this && now.duration_since(st.last_sample) >= every {
-        let mut window = st.interval.clone();
-        for a in &st.recent {
-            window.merge(a);
-        }
-        let ranges = unseen_pages(&window);
+    if MODE.load(Relaxed) == 2 && sample.is_none() && now.duration_since(p.last_sample) >= every {
+        let ranges = std::mem::take(&mut *NEXT_SAMPLE.lock().unwrap_or_else(|e| e.into_inner()));
         if !ranges.is_empty() {
-            st.last_sample = now;
-            begin_sample(&ranges, st.frame);
+            p.last_sample = now;
+            begin_sample(&ranges, p.frame);
         }
     }
-    let dump_file = out_dir().join("write-sites.dump");
-    let dump = dump_file.exists();
-    if now.duration_since(st.last_log) >= std::time::Duration::from_secs(10) || dump {
-        st.last_log = now;
-        let interval = std::mem::take(&mut st.interval);
-        st.total.merge(&interval);
-        st.recent.push_back(interval);
-        while st.recent.len() > RECENT {
-            st.recent.pop_front();
+    let _ = p.tx.send(Taken {
+        recs,
+        costs,
+        dropped: DROPPED.swap(0, Relaxed),
+        frame_ms,
+        sample,
+    });
+}
+
+/// Groups the notes, and every ~10 s logs the sites, writes the files and
+/// chooses the next sample.
+fn worker(rx: std::sync::mpsc::Receiver<Taken>, back: std::sync::mpsc::Sender<Vec<Rec>>) {
+    let mut st = State {
+        frame: 0,
+        last_log: std::time::Instant::now(),
+        interval: Agg::default(),
+        recent: VecDeque::new(),
+        total: Agg::default(),
+        modules: Modules::default(),
+        own_us: 0,
+    };
+    while let Ok(t) = rx.recv() {
+        let started = std::time::Instant::now();
+        st.frame += 1;
+        let mut classes: HashMap<usize, (Class, Option<(u64, u64)>)> = HashMap::new();
+        {
+            let frame = st.frame;
+            let State {
+                interval, modules, ..
+            } = &mut st;
+            let mut class_of =
+                |page: usize| *classes.entry(page).or_insert_with(|| classify(page * PAGE));
+            let mut in_title = |a: usize| modules.in_title(a);
+            interval.add(&t.recs, frame, &mut class_of, &mut in_title);
         }
-        let mut recent = Agg::default();
-        for a in &st.recent {
-            recent.merge(a);
+        let _ = back.send(t.recs);
+        if let Some(c) = t.costs {
+            for (p, b) in c {
+                let mine = st.interval.cost.entry(p).or_default();
+                mine[0] += b[0];
+                mine[1] += b[1];
+            }
         }
-        let own_ms = st.own_us as f64 / 1e3 / recent.frames.max(1) as f64;
-        log(&recent, &mut st.modules, own_ms);
-        let dir = out_dir();
-        write_csv(&dir.join("write-sites.csv"), &recent, &mut st.modules);
-        write_csv(
-            &dir.join("write-sites-total.csv"),
-            &st.total,
-            &mut st.modules,
-        );
-        if dump {
-            let _ = std::fs::remove_file(&dump_file);
+        st.interval.frames += 1;
+        st.interval.dropped += t.dropped;
+        match t.sample {
+            Some((faults, bytes, us, ms)) => {
+                st.interval.sampled_frames += 1;
+                st.interval.sample_faults += faults;
+                st.interval.sample_bytes += bytes;
+                st.interval.sample_us += us;
+                st.interval.sample_ms += ms;
+            }
+            None => st.interval.other_ms += t.frame_ms,
         }
-        st.own_us = 0;
+        let dump_file = out_dir().join("write-sites.dump");
+        let dump = dump_file.exists();
+        if st.last_log.elapsed() >= std::time::Duration::from_secs(10) || dump {
+            st.last_log = std::time::Instant::now();
+            let interval = std::mem::take(&mut st.interval);
+            st.total.merge(&interval);
+            st.recent.push_back(interval);
+            while st.recent.len() > RECENT {
+                st.recent.pop_front();
+            }
+            let mut recent = Agg::default();
+            for a in &st.recent {
+                recent.merge(a);
+            }
+            let own_ms = st.own_us as f64 / 1e3 / recent.frames.max(1) as f64;
+            log(&recent, &mut st.modules, own_ms);
+            let dir = out_dir();
+            write_csv(&dir.join("write-sites.csv"), &recent, &mut st.modules);
+            write_csv(
+                &dir.join("write-sites-total.csv"),
+                &st.total,
+                &mut st.modules,
+            );
+            if dump {
+                let _ = std::fs::remove_file(&dump_file);
+            }
+            if MODE.load(Relaxed) == 2 {
+                *NEXT_SAMPLE.lock().unwrap_or_else(|e| e.into_inner()) = unseen_pages(&recent);
+            }
+            st.own_us = 0;
+        }
+        st.own_us += started.elapsed().as_micros() as u64;
     }
-    st.own_us += started.elapsed().as_micros() as u64;
 }
 
 /// The class of the 64 KiB page at `at`, and the host copy holding it.
@@ -1120,7 +1160,7 @@ fn log(agg: &Agg, modules: &mut Modules, own_ms: f64) {
     tracing::info!(
         "write sites (last {} frames, {} sampled): {:.1} guard faults/frame, {:.0} sampled faults per sample \
          ({:.0} MB held, {:.1} ms protecting), {:.1} kernel writes/frame; sample frames {:.0} ms against {:.0} ms \
-         otherwise; our own time {:.2} ms/frame; {} notes dropped; copied {:.1} MB/frame ({:.0}% to a site), \
+         otherwise; the worker thread {:.2} ms/frame; {} notes dropped; copied {:.1} MB/frame ({:.0}% to a site), \
          compared {:.1} MB/frame ({:.0}% to a site); {} sites, the top follow",
         agg.frames,
         agg.sampled_frames,
