@@ -55,8 +55,10 @@ use crate::host::{HostList, host};
 use crate::shadow::Shadow;
 
 /// Copies that can be numbered (the run of heap slots is one longer). A
-/// listed frame of the opening cutscene names about 50 windows.
-const COPIES: u32 = 1023;
+/// listed frame of the opening cutscene names about 50 windows; with the
+/// structure builder running, 1,023 were taken 1.4 s after its first
+/// dispatch (fx-rt run 21), and every page past them read zeros.
+const COPIES: u32 = 4095;
 /// A window of memory outside buffers (`shadow.rs`).
 const CELL: u64 = 4 << 20;
 /// A directory page.
@@ -157,6 +159,13 @@ impl Memory {
             None if self.copies.len() < COPIES as usize => {
                 self.copies.push(shadow.clone());
                 let n = self.copies.len() - 1;
+                if (n + 1).is_power_of_two() && n >= 63 {
+                    tracing::info!(
+                        copies = n + 1,
+                        frame = crate::frame::current(),
+                        "title memory by address: copies numbered"
+                    );
+                }
                 // Every page the copy holds whole, not only the one asked
                 // for: a structure is more than 64 KiB.
                 // shortcut: a page of a title buffer inside this one that
