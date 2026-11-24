@@ -4,6 +4,7 @@
 //! the user's cache directory (outside the repository).
 
 mod census;
+mod dxilq;
 mod inspect;
 mod run;
 mod shader;
@@ -91,6 +92,37 @@ enum Command {
         #[arg(long, value_name = "FILE")]
         only: Option<PathBuf>,
     },
+    /// DXIL quality of a sample: size, module shape and (with
+    /// --time-pipelines) the host driver's pipeline compile time per program.
+    Dxilq {
+        paths: Vec<PathBuf>,
+        /// Containers by the hash run logs name them with (`hash=`), one per
+        /// line; anything after the hash is kept as a note.
+        #[arg(long, value_name = "FILE")]
+        hashes: Option<PathBuf>,
+        /// Containers as `translate --list` names them (`file@0xOFFSET`).
+        #[arg(long, value_name = "FILE")]
+        only: Option<PathBuf>,
+        /// Create a pipeline from each program on the real device, one at a
+        /// time, and time it (salted so the driver's cache cannot answer).
+        #[arg(long)]
+        time_pipelines: bool,
+        /// Timed creations per program.
+        #[arg(long, default_value_t = 1)]
+        repeat: u32,
+        /// Check each program with dxil.dll's validator.
+        #[arg(long)]
+        validate: bool,
+        /// Write each program's container and disassembly here.
+        #[arg(long, value_name = "DIR")]
+        dump: Option<PathBuf>,
+        /// Write the table here instead of to stdout.
+        #[arg(long, value_name = "FILE")]
+        tsv: Option<PathBuf>,
+        /// Worker threads for scanning and translating (default 4).
+        #[arg(long)]
+        jobs: Option<usize>,
+    },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
         exe: PathBuf,
@@ -169,6 +201,41 @@ fn main() -> Result<()> {
                 victory_shader::emit::set_host_max_wave(n);
             }
             translate::run(paths, validate, pipelines, list, jobs, only)
+        }
+        Command::Dxilq {
+            paths,
+            hashes,
+            only,
+            time_pipelines,
+            repeat,
+            validate,
+            dump,
+            tsv,
+            jobs,
+        } => {
+            if let Some(n) = std::env::var("VICTORY_VIEW_LIMIT")
+                .ok()
+                .and_then(|v| v.parse().ok())
+            {
+                victory_shader::emit::set_view_heap_limit(n);
+            }
+            if let Some(n) = std::env::var("VICTORY_HOST_WAVE")
+                .ok()
+                .and_then(|v| v.parse().ok())
+            {
+                victory_shader::emit::set_host_max_wave(n);
+            }
+            dxilq::run(dxilq::Options {
+                paths,
+                hashes,
+                only,
+                time_pipelines,
+                repeat,
+                validate,
+                dump,
+                tsv,
+                jobs,
+            })
         }
         Command::Run {
             exe,

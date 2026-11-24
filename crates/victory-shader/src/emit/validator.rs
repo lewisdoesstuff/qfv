@@ -10,10 +10,10 @@ use std::path::PathBuf;
 
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
-type Hresult = i32;
+pub(super) type Hresult = i32;
 
 #[repr(C)]
-struct Guid(u32, u16, u16, [u8; 8]);
+pub(super) struct Guid(pub u32, pub u16, pub u16, pub [u8; 8]);
 
 const CLSID_DXC_VALIDATOR: Guid = Guid(
     0x8ca3_e215,
@@ -30,18 +30,18 @@ const IID_IDXC_VALIDATOR: Guid = Guid(
 /// `DxcValidatorFlags_InPlaceEdit`: sign the container we pass.
 const IN_PLACE_EDIT: u32 = 1;
 
-type CreateInstance =
+pub(super) type CreateInstance =
     unsafe extern "system" fn(*const Guid, *const Guid, *mut *mut c_void) -> Hresult;
 
 /// COM object: a pointer to a table of method pointers.
-type Object = *mut *const usize;
+pub(super) type Object = *mut *const usize;
 
-unsafe fn method<F: Copy>(obj: Object, slot: usize) -> F {
+pub(super) unsafe fn method<F: Copy>(obj: Object, slot: usize) -> F {
     // SAFETY: the caller names a slot of the object's interface.
     unsafe { std::mem::transmute_copy(&*(*obj).add(slot)) }
 }
 
-unsafe fn release(obj: Object) {
+pub(super) unsafe fn release(obj: Object) {
     if !obj.is_null() {
         // SAFETY: slot 2 of every COM interface is Release.
         unsafe { method::<unsafe extern "system" fn(Object) -> u32>(obj, 2)(obj) };
@@ -51,10 +51,21 @@ unsafe fn release(obj: Object) {
 /// An `IDxcBlob` over our bytes: QueryInterface, AddRef, Release,
 /// GetBufferPointer, GetBufferSize. Lives on the caller's stack.
 #[repr(C)]
-struct Blob {
+pub(super) struct Blob {
     vtable: *const BlobVtable,
     data: *mut u8,
     len: usize,
+}
+
+impl Blob {
+    /// A blob over `data`, which must outlive every use of it.
+    pub(super) fn over(data: &[u8]) -> Self {
+        Blob {
+            vtable: &BLOB_VTABLE,
+            data: data.as_ptr().cast_mut(),
+            len: data.len(),
+        }
+    }
 }
 
 /// IUnknown and IDxcBlob, as raw GUID bytes.
