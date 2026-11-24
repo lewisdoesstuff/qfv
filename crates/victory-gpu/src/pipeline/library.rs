@@ -11,6 +11,9 @@
 //!    known when the title creates them (their shader containers and
 //!    graphics state); the next run hands those to the workers at
 //!    creation, during loading.
+//! 3. Each of those is also recorded whole (its containers and graphics
+//!    state, `warm.rs`), so that `victory warm` can compile them into the
+//!    library with the title not running.
 //!
 //! Library calls overlap: the host documents the library as safe to use
 //! from several threads ("The pipeline library is thread-safe to use, and
@@ -60,6 +63,11 @@ static DIR: OnceLock<PathBuf> = OnceLock::new();
 /// Keeps the pipeline library and the early list in `dir` from now on.
 pub fn use_pipeline_cache(dir: PathBuf) {
     let _ = DIR.set(dir);
+}
+
+/// The folder set with [`use_pipeline_cache`].
+pub(crate) fn dir() -> Option<&'static std::path::Path> {
+    DIR.get().map(PathBuf::as_path)
 }
 
 /// Host pipelines created, loaded from the library, and title pipelines
@@ -264,6 +272,19 @@ static CALLS: Mutex<Vec<(u32, &'static str, String, u64)>> = Mutex::new(Vec::new
 thread_local! {
     /// The pipeline this thread is making (its shaders), for [`CALLS`].
     static LABEL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// How this thread's last [`pipeline`] call got its pipeline
+    /// ([`LOADED_HERE`], [`MADE_HERE`]; 0: none since [`take_outcome`]).
+    static OUTCOME: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// [`take_outcome`]: loaded from the library, or compiled.
+pub(crate) const LOADED_HERE: u8 = 1;
+pub(crate) const MADE_HERE: u8 = 2;
+
+/// How this thread's last pipeline was got since the last call (for
+/// `victory warm`'s report).
+pub(crate) fn take_outcome() -> u8 {
+    OUTCOME.with(|o| o.replace(0))
 }
 
 /// Names the pipeline this thread makes next.
@@ -478,7 +499,7 @@ const LIBRARY_FILE: &str = "host-pipelines.bin";
 const NEXT_FILE: &str = "host-pipelines.next";
 const EARLY_FILE: &str = "early-pipelines.txt";
 /// Title pipelines listed for an early start, at most.
-const EARLY_MAX: usize = 8192;
+pub(crate) const EARLY_MAX: usize = 8192;
 
 fn library() -> Option<&'static Library> {
     static LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
@@ -572,6 +593,7 @@ pub(crate) fn pipeline(
     let wide = HSTRING::from(name);
     let Some(library) = library() else {
         MADE.fetch_add(1, Ordering::Relaxed);
+        OUTCOME.with(|o| o.set(MADE_HERE));
         return create();
     };
     let began = std::time::Instant::now();
@@ -587,6 +609,7 @@ pub(crate) fn pipeline(
     let refused = match loaded {
         Ok(pso) => {
             LOADED.fetch_add(1, Ordering::Relaxed);
+            OUTCOME.with(|o| o.set(LOADED_HERE));
             crate::host::trail(|| {
                 let label = LABEL.with(|l| l.borrow().clone());
                 format!(
@@ -604,6 +627,7 @@ pub(crate) fn pipeline(
         create()?
     };
     MADE.fetch_add(1, Ordering::Relaxed);
+    OUTCOME.with(|o| o.set(MADE_HERE));
     crate::host::trail(|| {
         let label = LABEL.with(|l| l.borrow().clone());
         format!(
@@ -651,7 +675,9 @@ pub(crate) fn save(now: bool) {
         // No store between asking the size and writing; loads go on.
         let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
         let added = library.added.load(Ordering::Relaxed);
-        if !USED_CHANGED.swap(false, Ordering::Relaxed) && added == 0 {
+        // Records for `victory warm` waiting count as a change too.
+        let recorded = super::warm::changed();
+        if !USED_CHANGED.swap(false, Ordering::Relaxed) && added == 0 && !recorded {
             return;
         }
         if added == 0 {
@@ -670,13 +696,9 @@ pub(crate) fn save(now: bool) {
             size
         }
     };
-    let used: Vec<String> = USED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .flatten()
-        .cloned()
-        .collect();
+    // Through `used`: a process that never looked at the list (`victory
+    // warm` before it asks) writes it back as it was, not empty.
+    let used: Vec<String> = used().iter().flatten().cloned().collect();
     let library_written = if bytes > 0 {
         replace_library(dir, &tmp)
     } else {
@@ -701,7 +723,8 @@ pub(crate) fn save(now: bool) {
         });
     }
     let written = library_written
-        .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()));
+        .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()))
+        .and_then(|()| super::warm::save(dir));
     match written {
         Ok(()) => tracing::info!(
             bytes,
@@ -751,13 +774,13 @@ fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Res
 
 /// Writes `bytes` to a temporary file beside `path`, then renames it over
 /// `path`: a reader never sees a part.
-fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(&tmp, path)
 }
 
-/// Title pipeline keys drawn or dispatched with (this run and the last).
+/// Title pipeline keys requested by draws or dispatches (this run and the last).
 static USED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 static USED_CHANGED: AtomicBool = AtomicBool::new(false);
 
@@ -779,12 +802,19 @@ fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
     used
 }
 
-/// Whether the title pipeline with `key` was drawn with in an earlier run.
+/// The keys of the early list (this run's and the last's).
+pub(crate) fn early_keys() -> Vec<String> {
+    let mut keys: Vec<String> = used().iter().flatten().cloned().collect();
+    keys.sort();
+    keys
+}
+
+/// Whether the title pipeline with `key` was requested in this or an earlier run.
 pub(crate) fn wanted_early(key: &str) -> bool {
     used().as_ref().is_some_and(|s| s.contains(key))
 }
 
-/// The title pipeline with `key` was drawn or dispatched with.
+/// A draw or dispatch requested the title pipeline with `key`.
 pub(crate) fn note_used(key: &str) {
     let mut used = used();
     let set = used.get_or_insert_with(HashSet::new);

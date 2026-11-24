@@ -212,6 +212,195 @@ impl GraphicsState {
         )
     }
 
+    /// Everything the state holds, as words (field by field: the structures
+    /// have padding), for the record `victory warm` makes pipelines from
+    /// (`library::record`). [`GraphicsState::decode`] gives back a state
+    /// whose [`describe`](GraphicsState::describe) is the same.
+    pub(crate) fn encode(&self) -> Vec<u32> {
+        let mut w = vec![STATE_VERSION];
+        let b = &self.blend;
+        w.extend([
+            b.AlphaToCoverageEnable.0 as u32,
+            b.IndependentBlendEnable.0 as u32,
+        ]);
+        for t in &b.RenderTarget {
+            w.extend([
+                t.BlendEnable.0 as u32,
+                t.LogicOpEnable.0 as u32,
+                t.SrcBlend.0 as u32,
+                t.DestBlend.0 as u32,
+                t.BlendOp.0 as u32,
+                t.SrcBlendAlpha.0 as u32,
+                t.DestBlendAlpha.0 as u32,
+                t.BlendOpAlpha.0 as u32,
+                t.LogicOp.0 as u32,
+                u32::from(t.RenderTargetWriteMask),
+            ]);
+        }
+        w.push(self.sample_mask);
+        let r = &self.rasterizer;
+        w.extend([
+            r.FillMode.0 as u32,
+            r.CullMode.0 as u32,
+            r.FrontCounterClockwise.0 as u32,
+            r.DepthBias as u32,
+            r.DepthBiasClamp.to_bits(),
+            r.SlopeScaledDepthBias.to_bits(),
+            r.DepthClipEnable.0 as u32,
+            r.MultisampleEnable.0 as u32,
+            r.AntialiasedLineEnable.0 as u32,
+            r.ForcedSampleCount,
+            r.ConservativeRaster.0 as u32,
+        ]);
+        let d = &self.depth;
+        w.extend([
+            d.DepthEnable.0 as u32,
+            d.DepthWriteMask.0 as u32,
+            d.DepthFunc.0 as u32,
+            d.StencilEnable.0 as u32,
+            u32::from(d.StencilReadMask),
+            u32::from(d.StencilWriteMask),
+        ]);
+        for f in [&d.FrontFace, &d.BackFace] {
+            w.extend([
+                f.StencilFailOp.0 as u32,
+                f.StencilDepthFailOp.0 as u32,
+                f.StencilPassOp.0 as u32,
+                f.StencilFunc.0 as u32,
+            ]);
+        }
+        w.push(self.inputs.len() as u32);
+        for (e, name) in self.inputs.iter().zip(&self.names) {
+            let name = name.as_bytes();
+            w.push(name.len() as u32);
+            w.extend(name.chunks(4).map(|c| {
+                let mut word = [0u8; 4];
+                word[..c.len()].copy_from_slice(c);
+                u32::from_le_bytes(word)
+            }));
+            w.extend([
+                e.SemanticIndex,
+                e.Format.0 as u32,
+                e.InputSlot,
+                e.AlignedByteOffset,
+                e.InputSlotClass.0 as u32,
+                e.InstanceDataStepRate,
+            ]);
+        }
+        w.extend([self.strip_cut.0 as u32, self.topology.0 as u32]);
+        w.extend(self.targets.RTFormats.iter().map(|f| f.0 as u32));
+        w.extend([
+            self.targets.NumRenderTargets,
+            self.depth_format.0 as u32,
+            self.samples.Count,
+            self.samples.Quality,
+        ]);
+        w
+    }
+
+    /// The state [`GraphicsState::encode`] wrote; `None` for words of
+    /// another version, too few or too many.
+    pub(crate) fn decode(words: &[u32]) -> Option<GraphicsState> {
+        let mut at = 0usize;
+        let mut next = || {
+            let v = *words.get(at)?;
+            at += 1;
+            Some(v)
+        };
+        if next()? != STATE_VERSION {
+            return None;
+        }
+        let mut g = GraphicsState::default();
+        let bool_ = |v: u32| windows::core::BOOL(v as i32);
+        g.blend.AlphaToCoverageEnable = bool_(next()?);
+        g.blend.IndependentBlendEnable = bool_(next()?);
+        for t in &mut g.blend.RenderTarget {
+            t.BlendEnable = bool_(next()?);
+            t.LogicOpEnable = bool_(next()?);
+            t.SrcBlend = D3D12_BLEND(next()? as i32);
+            t.DestBlend = D3D12_BLEND(next()? as i32);
+            t.BlendOp = D3D12_BLEND_OP(next()? as i32);
+            t.SrcBlendAlpha = D3D12_BLEND(next()? as i32);
+            t.DestBlendAlpha = D3D12_BLEND(next()? as i32);
+            t.BlendOpAlpha = D3D12_BLEND_OP(next()? as i32);
+            t.LogicOp = D3D12_LOGIC_OP(next()? as i32);
+            t.RenderTargetWriteMask = u8::try_from(next()?).ok()?;
+        }
+        g.sample_mask = next()?;
+        let r = &mut g.rasterizer;
+        r.FillMode = D3D12_FILL_MODE(next()? as i32);
+        r.CullMode = D3D12_CULL_MODE(next()? as i32);
+        r.FrontCounterClockwise = bool_(next()?);
+        r.DepthBias = next()? as i32;
+        r.DepthBiasClamp = f32::from_bits(next()?);
+        r.SlopeScaledDepthBias = f32::from_bits(next()?);
+        r.DepthClipEnable = bool_(next()?);
+        r.MultisampleEnable = bool_(next()?);
+        r.AntialiasedLineEnable = bool_(next()?);
+        r.ForcedSampleCount = next()?;
+        r.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE(next()? as i32);
+        let d = &mut g.depth;
+        d.DepthEnable = bool_(next()?);
+        d.DepthWriteMask = D3D12_DEPTH_WRITE_MASK(next()? as i32);
+        d.DepthFunc = D3D12_COMPARISON_FUNC(next()? as i32);
+        d.StencilEnable = bool_(next()?);
+        d.StencilReadMask = u8::try_from(next()?).ok()?;
+        d.StencilWriteMask = u8::try_from(next()?).ok()?;
+        for f in [&mut d.FrontFace, &mut d.BackFace] {
+            f.StencilFailOp = D3D12_STENCIL_OP(next()? as i32);
+            f.StencilDepthFailOp = D3D12_STENCIL_OP(next()? as i32);
+            f.StencilPassOp = D3D12_STENCIL_OP(next()? as i32);
+            f.StencilFunc = D3D12_COMPARISON_FUNC(next()? as i32);
+        }
+        let inputs = next()? as usize;
+        if inputs > 64 {
+            return None;
+        }
+        let mut elements = Vec::with_capacity(inputs);
+        for _ in 0..inputs {
+            let len = next()? as usize;
+            if len > 256 {
+                return None;
+            }
+            let mut name = Vec::with_capacity(len.next_multiple_of(4));
+            for _ in 0..len.div_ceil(4) {
+                name.extend(next()?.to_le_bytes());
+            }
+            name.truncate(len);
+            g.names.push(CString::new(name).ok()?);
+            elements.push(D3D12_INPUT_ELEMENT_DESC {
+                SemanticName: PCSTR::null(),
+                SemanticIndex: next()?,
+                Format: DXGI_FORMAT(next()? as i32),
+                InputSlot: next()?,
+                AlignedByteOffset: next()?,
+                InputSlotClass: D3D12_INPUT_CLASSIFICATION(next()? as i32),
+                InstanceDataStepRate: next()?,
+            });
+        }
+        // The names point into `names`, whose strings stay where they are.
+        g.inputs = elements
+            .into_iter()
+            .zip(&g.names)
+            .map(|(e, name)| D3D12_INPUT_ELEMENT_DESC {
+                SemanticName: PCSTR(name.as_ptr().cast()),
+                ..e
+            })
+            .collect();
+        g.strip_cut = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE(next()? as i32);
+        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE(next()? as i32);
+        for f in &mut g.targets.RTFormats {
+            *f = DXGI_FORMAT(next()? as i32);
+        }
+        g.targets.NumRenderTargets = next()?;
+        g.depth_format = DXGI_FORMAT(next()? as i32);
+        g.samples = DXGI_SAMPLE_DESC {
+            Count: next()?,
+            Quality: next()?,
+        };
+        (at == words.len()).then_some(g)
+    }
+
     /// The vertex buffer slots the input layout reads.
     fn slots(&self) -> u32 {
         self.inputs
@@ -244,6 +433,10 @@ impl GraphicsState {
             .collect()
     }
 }
+
+/// The version of [`GraphicsState::encode`]'s words: a change to them
+/// takes a new one, and records of the old are passed over.
+const STATE_VERSION: u32 = 1;
 
 /// One input element: vertex buffer slot, byte offset, format.
 #[derive(Debug, Clone, Copy)]
@@ -925,6 +1118,68 @@ mod tests {
             pShaderBytecode: bytes.as_ptr().cast(),
             BytecodeLength: bytes.len(),
         }
+    }
+
+    /// A recorded state comes back as the same state: the same description
+    /// (so the same library name and early key), and damage is refused.
+    #[test]
+    fn graphics_states_round_trip_through_their_words() {
+        let mut g = GraphicsState::default();
+        let empty = GraphicsState::decode(&g.encode()).expect("the default state");
+        assert_eq!(empty.describe(), g.describe());
+
+        g.blend.IndependentBlendEnable = true.into();
+        g.blend.RenderTarget[3].BlendEnable = true.into();
+        g.blend.RenderTarget[3].SrcBlend = D3D12_BLEND_SRC_ALPHA;
+        g.blend.RenderTarget[3].RenderTargetWriteMask = 0x7;
+        g.sample_mask = 0xf;
+        g.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+        g.rasterizer.DepthBias = -3;
+        g.rasterizer.SlopeScaledDepthBias = 1.5;
+        g.depth.StencilEnable = true.into();
+        g.depth.StencilReadMask = 0x3c;
+        g.depth.BackFace.StencilPassOp = D3D12_STENCIL_OP_INCR;
+        g.names = vec![
+            CString::new("POSITION").unwrap(),
+            CString::new("TEXCOORD").unwrap(),
+        ];
+        g.inputs = g
+            .names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| D3D12_INPUT_ELEMENT_DESC {
+                SemanticName: PCSTR(name.as_ptr().cast()),
+                SemanticIndex: i as u32,
+                Format: DXGI_FORMAT_R32G32B32_FLOAT,
+                InputSlot: i as u32,
+                AlignedByteOffset: D3D12_APPEND_ALIGNED_ELEMENT,
+                InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+                InstanceDataStepRate: 0,
+            })
+            .collect();
+        g.strip_cut = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF;
+        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE(RECTANGLES);
+        g.targets.NumRenderTargets = 2;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        g.targets.RTFormats[1] = DXGI_FORMAT_R10G10B10A2_UNORM;
+        g.depth_format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+        g.samples.Count = 4;
+
+        let words = g.encode();
+        let back = GraphicsState::decode(&words).expect("decoded");
+        assert_eq!(back.describe(), g.describe());
+        assert_eq!(back.encode(), words);
+        // The names the elements point at are the decoded state's own.
+        // SAFETY: a name of `back`, alive here.
+        let first = unsafe { CStr::from_ptr(back.inputs[1].SemanticName.0.cast()) };
+        assert_eq!(first.to_str().unwrap(), "TEXCOORD");
+        assert_eq!(back.slots(), 0b11);
+
+        assert!(GraphicsState::decode(&words[..words.len() - 1]).is_none());
+        assert!(GraphicsState::decode(&[words.as_slice(), &[0]].concat()).is_none());
+        let mut other = words.clone();
+        other[0] = STATE_VERSION + 1;
+        assert!(GraphicsState::decode(&other).is_none());
     }
 
     /// A mesh pipeline made once is loaded from the library the next time,
