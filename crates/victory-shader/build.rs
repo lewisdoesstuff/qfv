@@ -8,7 +8,9 @@ mod fingerprint;
 use std::path::{Path, PathBuf};
 
 fn main() {
-    let dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"));
+    let dir = PathBuf::from(
+        std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"),
+    );
     let workspace = dir
         .ancestors()
         .find(|d| d.join("Cargo.lock").is_file())
@@ -16,7 +18,8 @@ fn main() {
         .to_path_buf();
     let lock_path = workspace.join("Cargo.lock");
     let lock = std::fs::read_to_string(&lock_path).unwrap_or_default();
-    let parts = fingerprint::inputs(&dir, &workspace, &lock).expect("the translator's sources read");
+    let parts =
+        fingerprint::inputs(&dir, &workspace, &lock).expect("the translator's sources read");
 
     // The compiler and the target decide the code too.
     let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
@@ -50,7 +53,10 @@ fn main() {
             && let Some((krate, _)) = rest.split_once('/')
             && !["src", "build"].contains(&krate)
         {
-            println!("cargo:rerun-if-changed={}", workspace.join("crates").join(krate).display());
+            println!(
+                "cargo:rerun-if-changed={}",
+                workspace.join("crates").join(krate).display()
+            );
         }
     }
 }

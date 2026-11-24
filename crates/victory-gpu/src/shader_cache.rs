@@ -409,11 +409,38 @@ mod tests {
     /// or another setting a new one.
     #[test]
     fn keys_follow_the_translator_and_its_settings() {
-        let a = key(&"a".repeat(64), "loop-limit=1048576 group-sync=2 host-wave=32 view-limit=0");
-        assert_eq!(a, key(&"a".repeat(64), "loop-limit=1048576 group-sync=2 host-wave=32 view-limit=0"));
-        assert_ne!(a, key(&"b".repeat(64), "loop-limit=1048576 group-sync=2 host-wave=32 view-limit=0"));
-        assert_ne!(a, key(&"a".repeat(64), "loop-limit=4096 group-sync=2 host-wave=32 view-limit=0"));
-        assert_ne!(a, key(&"a".repeat(64), "loop-limit=1048576 group-sync=2 host-wave=32 view-limit=999999"));
+        let a = key(
+            &"a".repeat(64),
+            "loop-limit=1048576 group-sync=2 host-wave=32 view-limit=0",
+        );
+        assert_eq!(
+            a,
+            key(
+                &"a".repeat(64),
+                "loop-limit=1048576 group-sync=2 host-wave=32 view-limit=0"
+            )
+        );
+        assert_ne!(
+            a,
+            key(
+                &"b".repeat(64),
+                "loop-limit=1048576 group-sync=2 host-wave=32 view-limit=0"
+            )
+        );
+        assert_ne!(
+            a,
+            key(
+                &"a".repeat(64),
+                "loop-limit=4096 group-sync=2 host-wave=32 view-limit=0"
+            )
+        );
+        assert_ne!(
+            a,
+            key(
+                &"a".repeat(64),
+                "loop-limit=1048576 group-sync=2 host-wave=32 view-limit=999999"
+            )
+        );
         // This build's own key is stable within the process.
         assert_eq!(build(), build());
     }
