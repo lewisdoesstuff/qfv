@@ -88,7 +88,8 @@ enum Command {
         jobs: Option<usize>,
         /// Translate only the containers a file lists, one `file@0xOFFSET`
         /// per line as `--list` prints them (the file is matched by name;
-        /// anything after the first space is ignored).
+        /// anything after the first space is ignored), or `#hash` with the
+        /// 16 hex digits a run's log names a container by.
         #[arg(long, value_name = "FILE")]
         only: Option<PathBuf>,
     },
