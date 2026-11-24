@@ -52,9 +52,17 @@ fn records() -> std::sync::MutexGuard<'static, Option<Records>> {
             .unwrap_or_default();
         let lines = text
             .lines()
-            .filter_map(|l| Some((l.split('\t').next().filter(|k| !k.is_empty())?.to_owned(), l.to_owned())))
+            .filter_map(|l| {
+                Some((
+                    l.split('\t').next().filter(|k| !k.is_empty())?.to_owned(),
+                    l.to_owned(),
+                ))
+            })
             .collect();
-        *records = Some(Records { lines, new: Vec::new() });
+        *records = Some(Records {
+            lines,
+            new: Vec::new(),
+        });
     }
     records
 }
@@ -88,7 +96,9 @@ pub(crate) fn changed() -> bool {
 pub(crate) fn save(dir: &Path) -> std::io::Result<()> {
     let new = {
         let mut records = records();
-        let Some(r) = records.as_mut() else { return Ok(()) };
+        let Some(r) = records.as_mut() else {
+            return Ok(());
+        };
         std::mem::take(&mut r.new)
     };
     if new.is_empty() {
@@ -107,7 +117,9 @@ pub(crate) fn save(dir: &Path) -> std::io::Result<()> {
         lines.push((p.key.clone(), line(p)));
     }
     let mut records = records();
-    let Some(r) = records.as_mut() else { return Ok(()) };
+    let Some(r) = records.as_mut() else {
+        return Ok(());
+    };
     r.lines.extend(lines);
     let mut text = r.lines.values().cloned().collect::<Vec<_>>().join("\n");
     text.push('\n');
@@ -117,7 +129,11 @@ pub(crate) fn save(dir: &Path) -> std::io::Result<()> {
 /// `key<TAB>stage:hash,stage:hash<TAB>state words in hex, or -`.
 fn line(p: &Pending) -> String {
     use std::fmt::Write;
-    let shaders: Vec<String> = p.shaders.iter().map(|s| format!("{}:{}", s.stage, s.hash)).collect();
+    let shaders: Vec<String> = p
+        .shaders
+        .iter()
+        .map(|s| format!("{}:{}", s.stage, s.hash))
+        .collect();
     let state = match &p.graphics {
         Some(g) => g.encode().iter().fold(String::new(), |mut s, w| {
             let _ = write!(s, "{w:08x}");
@@ -130,9 +146,18 @@ fn line(p: &Pending) -> String {
 
 /// The stage names pipelines use (`Shader::stage`).
 fn stage(name: &str) -> Option<&'static str> {
-    ["vertex", "pixel", "domain", "hull", "geometry", "mesh", "amplification", "compute"]
-        .into_iter()
-        .find(|s| *s == name)
+    [
+        "vertex",
+        "pixel",
+        "domain",
+        "hull",
+        "geometry",
+        "mesh",
+        "amplification",
+        "compute",
+    ]
+    .into_iter()
+    .find(|s| *s == name)
 }
 
 /// The early key of a compute pipeline whose one container hashes to
@@ -176,7 +201,10 @@ impl Plan {
         if !self.unrecorded.remove(&key) {
             return false;
         }
-        let p = Arc::new(Pending::new(vec![super::shader("compute", container)], None));
+        let p = Arc::new(Pending::new(
+            vec![super::shader("compute", container)],
+            None,
+        ));
         debug_assert_eq!(p.key, key);
         self.jobs.push(p);
         true
@@ -220,7 +248,10 @@ pub fn plan() -> std::io::Result<Plan> {
         unrecorded: HashSet::new(),
         broken: Vec::new(),
     };
-    let lines: BTreeMap<String, String> = records().as_ref().map(|r| r.lines.clone()).unwrap_or_default();
+    let lines: BTreeMap<String, String> = records()
+        .as_ref()
+        .map(|r| r.lines.clone())
+        .unwrap_or_default();
     let mut containers: HashMap<String, Option<Vec<u8>>> = HashMap::new();
     for key in early {
         let Some(line) = lines.get(&key) else {
@@ -236,7 +267,11 @@ pub fn plan() -> std::io::Result<Plan> {
 }
 
 /// The pipeline a record line describes, its containers read from `dir`.
-fn from_line(dir: &Path, line: &str, containers: &mut HashMap<String, Option<Vec<u8>>>) -> Option<Pending> {
+fn from_line(
+    dir: &Path,
+    line: &str,
+    containers: &mut HashMap<String, Option<Vec<u8>>>,
+) -> Option<Pending> {
     let mut fields = line.split('\t');
     let (_key, stages, state) = (fields.next()?, fields.next()?, fields.next()?);
     let mut shaders = Vec::new();
@@ -300,7 +335,12 @@ pub enum Outcome {
 /// Makes every pipeline of `plan` on `jobs` threads, saving the library
 /// every `save_every` and at the end. `progress` is called about every two
 /// seconds from the calling thread.
-pub fn run(plan: Plan, jobs: usize, save_every: Duration, progress: &dyn Fn(Progress)) -> Vec<Made> {
+pub fn run(
+    plan: Plan,
+    jobs: usize,
+    save_every: Duration,
+    progress: &dyn Fn(Progress),
+) -> Vec<Made> {
     let mut plan = plan;
     plan.order();
     let total = plan.jobs.len();
@@ -408,31 +448,63 @@ mod tests {
     fn records_give_back_their_pipelines() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join(CONTAINERS)).unwrap();
-        let (vs, ps) = (b"vertex container".as_slice(), b"pixel container".as_slice());
+        let (vs, ps) = (
+            b"vertex container".as_slice(),
+            b"pixel container".as_slice(),
+        );
         let mut g = GraphicsState::default();
         g.targets.NumRenderTargets = 1;
         g.topology = windows::Win32::Graphics::Direct3D12::D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-        let shaders = vec![super::super::shader("vertex", vs), super::super::shader("pixel", ps)];
+        let shaders = vec![
+            super::super::shader("vertex", vs),
+            super::super::shader("pixel", ps),
+        ];
         let graphics = Pending::new(shaders.clone(), Some(Box::new(g)));
         let compute = Pending::new(vec![super::super::shader("compute", b"cs")], None);
         for (bytes, s) in [(vs, &shaders[0]), (ps, &shaders[1])] {
-            std::fs::write(dir.path().join(CONTAINERS).join(format!("{}.cdxil", s.hash)), bytes).unwrap();
+            std::fs::write(
+                dir.path()
+                    .join(CONTAINERS)
+                    .join(format!("{}.cdxil", s.hash)),
+                bytes,
+            )
+            .unwrap();
         }
-        std::fs::write(dir.path().join(CONTAINERS).join(format!("{}.cdxil", container_hash(b"cs"))), b"cs").unwrap();
+        std::fs::write(
+            dir.path()
+                .join(CONTAINERS)
+                .join(format!("{}.cdxil", container_hash(b"cs"))),
+            b"cs",
+        )
+        .unwrap();
 
         let mut cache = HashMap::new();
         for p in [&graphics, &compute] {
             let back = from_line(dir.path(), &line(p), &mut cache).expect("read back");
             assert_eq!(back.key, p.key);
             assert_eq!(format!("{:?}", back.shaders), format!("{:?}", p.shaders));
-            assert_eq!(back.graphics.as_ref().map(|g| g.describe()), p.graphics.as_ref().map(|g| g.describe()));
+            assert_eq!(
+                back.graphics.as_ref().map(|g| g.describe()),
+                p.graphics.as_ref().map(|g| g.describe())
+            );
         }
         assert!(line(&compute).ends_with("\t-"));
 
         // A container that is gone or differs: no pipeline.
-        std::fs::write(dir.path().join(CONTAINERS).join(format!("{}.cdxil", shaders[1].hash)), b"other").unwrap();
+        std::fs::write(
+            dir.path()
+                .join(CONTAINERS)
+                .join(format!("{}.cdxil", shaders[1].hash)),
+            b"other",
+        )
+        .unwrap();
         assert!(from_line(dir.path(), &line(&graphics), &mut HashMap::new()).is_none());
-        std::fs::remove_file(dir.path().join(CONTAINERS).join(format!("{}.cdxil", shaders[0].hash))).unwrap();
+        std::fs::remove_file(
+            dir.path()
+                .join(CONTAINERS)
+                .join(format!("{}.cdxil", shaders[0].hash)),
+        )
+        .unwrap();
         assert!(from_line(dir.path(), &line(&graphics), &mut HashMap::new()).is_none());
         // A damaged state: none either.
         let mut damaged = line(&graphics);

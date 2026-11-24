@@ -178,7 +178,8 @@ pub fn parse_lock(lock: &str) -> BTreeMap<String, Vec<Package>> {
             if line.starts_with(']') {
                 in_deps = false;
             } else if let Some(dep) = quoted(line) {
-                p.dependencies.push(dep.split(' ').next().unwrap_or(dep).to_owned());
+                p.dependencies
+                    .push(dep.split(' ').next().unwrap_or(dep).to_owned());
             }
             continue;
         }
@@ -193,7 +194,8 @@ pub fn parse_lock(lock: &str) -> BTreeMap<String, Vec<Package>> {
                     if !in_deps {
                         // `dependencies = ["a", "b"]` on one line.
                         for dep in value.trim_matches(['[', ']']).split(',').filter_map(quoted) {
-                            p.dependencies.push(dep.split(' ').next().unwrap_or(dep).to_owned());
+                            p.dependencies
+                                .push(dep.split(' ').next().unwrap_or(dep).to_owned());
                         }
                     }
                 }
@@ -227,7 +229,9 @@ pub fn normal_dependencies(manifest: &str) -> Vec<String> {
         if !normal || line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let Some((key, value)) = line.split_once('=') else { continue };
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
         let key = key.trim();
         let name = key.split('.').next().unwrap_or(key).trim_matches('"');
         let renamed = value
@@ -329,14 +333,18 @@ blake3.workspace = true
 
     impl Fake {
         fn new(name: &str) -> Fake {
-            let root = std::env::temp_dir().join(format!("victory-fingerprint-{name}-{}", std::process::id()));
+            let root = std::env::temp_dir()
+                .join(format!("victory-fingerprint-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
             let fake = Fake(root);
             fake.write("Cargo.lock", LOCK);
             fake.write("crates/victory-shader/Cargo.toml", MANIFEST);
             fake.write("crates/victory-shader/src/lib.rs", "pub mod emit;\n");
             fake.write("crates/victory-shader/src/emit/lower.rs", "fn lower() {}\n");
-            fake.write("crates/victory-gpu/Cargo.toml", "[package]\nname = \"victory-gpu\"\n");
+            fake.write(
+                "crates/victory-gpu/Cargo.toml",
+                "[package]\nname = \"victory-gpu\"\n",
+            );
             fake.write("crates/victory-gpu/src/lib.rs", "fn draw() {}\n");
             fake
         }
@@ -370,20 +378,35 @@ blake3.workspace = true
         assert_eq!(first.len(), 64);
 
         // Two builds that differ only in the GPU crate share it.
-        fake.edit("crates/victory-gpu/src/lib.rs", "fn draw() {}", "fn draw() { faster() }");
+        fake.edit(
+            "crates/victory-gpu/src/lib.rs",
+            "fn draw() {}",
+            "fn draw() { faster() }",
+        );
         fake.write("crates/victory-gpu/src/memory.rs", "fn copy() {}\n");
         assert_eq!(fake.fingerprint(), first, "a GPU-crate change");
         // So do lock changes outside the translator's dependencies, and of
         // its dev and build dependencies.
         fake.edit("Cargo.lock", "checksum = \"dddd\"", "checksum = \"eeee\"");
         fake.edit("Cargo.lock", "version = \"3.27.0\"", "version = \"3.28.0\"");
-        assert_eq!(fake.fingerprint(), first, "a lock change outside the translator's dependencies");
+        assert_eq!(
+            fake.fingerprint(),
+            first,
+            "a lock change outside the translator's dependencies"
+        );
         // And another checkout's line endings.
-        fake.write("crates/victory-shader/src/emit/lower.rs", "fn lower() {}\r\n");
+        fake.write(
+            "crates/victory-shader/src/emit/lower.rs",
+            "fn lower() {}\r\n",
+        );
         assert_eq!(fake.fingerprint(), first, "CRLF line endings");
 
         // A change to the translator's code does not.
-        fake.edit("crates/victory-shader/src/emit/lower.rs", "fn lower() {}", "fn lower() { wider() }");
+        fake.edit(
+            "crates/victory-shader/src/emit/lower.rs",
+            "fn lower() {}",
+            "fn lower() { wider() }",
+        );
         let changed = fake.fingerprint();
         assert_ne!(changed, first, "a victory-shader change");
         // Nor does a new file, its manifest, or a dependency's version
@@ -391,7 +414,11 @@ blake3.workspace = true
         fake.write("crates/victory-shader/src/emit/new.rs", "\n");
         let added = fake.fingerprint();
         assert_ne!(added, changed, "a new victory-shader file");
-        fake.edit("crates/victory-shader/Cargo.toml", "[features]", "[features]\nmore = []");
+        fake.edit(
+            "crates/victory-shader/Cargo.toml",
+            "[features]",
+            "[features]\nmore = []",
+        );
         let manifest = fake.fingerprint();
         assert_ne!(manifest, added, "the manifest");
         fake.edit("Cargo.lock", "checksum = \"bbbb\"", "checksum = \"ffff\"");
@@ -415,7 +442,10 @@ blake3.workspace = true
                 "unexpected input {l}"
             );
             // Dev and build dependencies stay out.
-            assert!(!l.starts_with("package tempfile ") && !l.starts_with("package blake3 "), "{l}");
+            assert!(
+                !l.starts_with("package tempfile ") && !l.starts_with("package blake3 "),
+                "{l}"
+            );
         }
         assert_eq!(crate::TRANSLATOR_FINGERPRINT.len(), 64);
     }
@@ -427,10 +457,25 @@ blake3.workspace = true
             [target.'cfg(windows)'.dependencies]\nwindows-sys = { workspace = true, features = [\"A\"] }\n\
             windows = { workspace = true, optional = true, features = [\n    \"Win32_Foundation\",\n] }\n\
             renamed = { package = \"real-name\", version = \"1\" }\n";
-        assert_eq!(normal_dependencies(real), ["thiserror", "miniz_oxide", "windows-sys", "windows", "real-name"]);
+        assert_eq!(
+            normal_dependencies(real),
+            [
+                "thiserror",
+                "miniz_oxide",
+                "windows-sys",
+                "windows",
+                "real-name"
+            ]
+        );
         let packages = parse_lock(LOCK);
-        assert_eq!(packages["victory-gpu"][0].dependencies, ["victory-shader", "windows"]);
+        assert_eq!(
+            packages["victory-gpu"][0].dependencies,
+            ["victory-shader", "windows"]
+        );
         let all = closure(&packages, &["thiserror".into()]);
-        assert_eq!(all.into_iter().collect::<Vec<_>>(), ["thiserror", "thiserror-impl"]);
+        assert_eq!(
+            all.into_iter().collect::<Vec<_>>(),
+            ["thiserror", "thiserror-impl"]
+        );
     }
 }

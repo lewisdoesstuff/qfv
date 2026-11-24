@@ -38,7 +38,11 @@ pub fn run(o: Options) -> Result<()> {
                 dir.display()
             );
         }
-        println!("note         a game is running ({}); warming {} only", games.join(", "), dir.display());
+        println!(
+            "note         a game is running ({}); warming {} only",
+            games.join(", "),
+            dir.display()
+        );
     }
     if let Err(e) = open_alone(&dir.join("host-pipelines.bin")) {
         bail!("{e}");
@@ -93,21 +97,26 @@ pub fn run(o: Options) -> Result<()> {
         return Ok(());
     }
 
-    let made = warm::run(plan, jobs, Duration::from_secs(o.save_minutes.max(1) * 60), &|p| {
-        let rate = p.done as f64 / p.elapsed.as_secs_f64().max(0.001);
-        let left = (p.total - p.done) as f64 / rate.max(1e-9);
-        println!(
-            "  {:>5}/{} in {:>6.1} s: {} compiled, {} already in the library, {} not made ({:.1}/s, ~{:.0} s left)",
-            p.done,
-            p.total,
-            p.elapsed.as_secs_f64(),
-            p.made,
-            p.loaded,
-            p.failed,
-            rate,
-            left
-        );
-    });
+    let made = warm::run(
+        plan,
+        jobs,
+        Duration::from_secs(o.save_minutes.max(1) * 60),
+        &|p| {
+            let rate = p.done as f64 / p.elapsed.as_secs_f64().max(0.001);
+            let left = (p.total - p.done) as f64 / rate.max(1e-9);
+            println!(
+                "  {:>5}/{} in {:>6.1} s: {} compiled, {} already in the library, {} not made ({:.1}/s, ~{:.0} s left)",
+                p.done,
+                p.total,
+                p.elapsed.as_secs_f64(),
+                p.made,
+                p.loaded,
+                p.failed,
+                rate,
+                left
+            );
+        },
+    );
     report(&made);
     Ok(())
 }
@@ -144,7 +153,10 @@ fn report(made: &[warm::Made]) {
             );
         }
     }
-    let mut slow: Vec<&warm::Made> = made.iter().filter(|m| m.outcome == Outcome::Compiled).collect();
+    let mut slow: Vec<&warm::Made> = made
+        .iter()
+        .filter(|m| m.outcome == Outcome::Compiled)
+        .collect();
     slow.sort_by_key(|m| std::cmp::Reverse(m.time));
     for m in slow.iter().take(15) {
         println!("  slowest  {:>7.2} s  {}", m.time.as_secs_f64(), m.name);
@@ -165,11 +177,16 @@ fn find_compute(rpf: &Path, plan: &mut warm::Plan, jobs: usize) -> Result<usize>
         for _ in 0..jobs.clamp(1, sources.len().max(1)) {
             s.spawn(|| {
                 while let Some(source) = sources.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let Some(bytes) = source.bytes() else { continue };
+                    let Some(bytes) = source.bytes() else {
+                        continue;
+                    };
                     let bytes = whole_container(&bytes);
                     let key = warm::compute_key(&warm::container_hash(bytes));
                     if wanted.contains(&key) {
-                        found.lock().unwrap_or_else(|e| e.into_inner()).push(bytes.to_vec());
+                        found
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(bytes.to_vec());
                     }
                 }
             });
@@ -206,11 +223,18 @@ fn open_alone(path: &Path) -> Result<()> {
     if !path.exists() {
         return Ok(());
     }
-    match std::fs::OpenOptions::new().read(true).share_mode(0).open(path) {
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(path)
+    {
         Ok(_) => Ok(()),
         // ERROR_SHARING_VIOLATION
         Err(e) if e.raw_os_error() == Some(32) => {
-            bail!("{} is open in another process (a running game has it mapped): stop it first", path.display())
+            bail!(
+                "{} is open in another process (a running game has it mapped): stop it first",
+                path.display()
+            )
         }
         Err(e) => Err(e).with_context(|| format!("opening {}", path.display())),
     }
@@ -221,7 +245,8 @@ fn open_alone(path: &Path) -> Result<()> {
 fn running_games() -> Vec<String> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
     };
     let me = std::process::id();
     let mut out = Vec::new();
@@ -235,10 +260,16 @@ fn running_games() -> Vec<String> {
         entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
         let mut more = Process32FirstW(snap, &mut entry) != 0;
         while more {
-            let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+            let len = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
             let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
             let lower = name.to_ascii_lowercase();
-            if entry.th32ProcessID != me && (lower.ends_with("-diag.exe") || lower.starts_with("victory")) {
+            if entry.th32ProcessID != me
+                && (lower.ends_with("-diag.exe") || lower.starts_with("victory"))
+            {
                 out.push(format!("{name} ({})", entry.th32ProcessID));
             }
             more = Process32NextW(snap, &mut entry) != 0;
