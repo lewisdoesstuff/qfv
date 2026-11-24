@@ -729,6 +729,48 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
     library::use_pipeline_cache(dir);
 }
 
+/// The pipeline library files in `dir` a process may have open (its shards
+/// and the old single file): `victory warm` checks no game has one open.
+#[cfg(windows)]
+pub fn library_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    library::files(dir)
+}
+
+/// What the pipeline library in `dir` holds on disk, a line per file.
+#[cfg(windows)]
+pub fn library_describe(dir: &std::path::Path) -> Vec<String> {
+    library::describe(dir)
+}
+
+/// `false`: pipelines in no library are not compiled (`victory library
+/// split`, which only moves pipelines from the old single file into
+/// shards).
+#[cfg(windows)]
+pub fn library_compile(on: bool) {
+    library::set_compile(on);
+}
+
+/// Host pipelines loaded from the old single library and stored into their
+/// shards since the start.
+#[cfg(windows)]
+pub fn library_promoted() -> u64 {
+    library::PROMOTED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Renames the old single library in `dir` aside (`*.retired`); the paths
+/// it now has.
+#[cfg(windows)]
+pub fn library_retire_legacy(dir: &std::path::Path) -> std::io::Result<Vec<std::path::PathBuf>> {
+    library::retire_legacy(dir)
+}
+
+/// Times a save of the old single library and of each shard in `dir` (a
+/// copy: files are written there and removed).
+#[cfg(windows)]
+pub fn library_bench(dir: &std::path::Path) -> std::io::Result<Vec<String>> {
+    library::bench(dir)
+}
+
 /// Saves the pipeline cache now if anything was added (at the end of a run).
 #[cfg(windows)]
 pub fn save_pipeline_cache() {

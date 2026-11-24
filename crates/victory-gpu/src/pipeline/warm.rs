@@ -330,6 +330,8 @@ pub enum Outcome {
     Compiled,
     Loaded,
     Failed,
+    /// In no library, and not compiled (`victory library split`).
+    Missing,
 }
 
 /// Makes every pipeline of `plan` on `jobs` threads, saving the library
@@ -382,6 +384,7 @@ pub fn run(
                     super::library::take_outcome();
                     let host = HostPipeline::new(&p.shaders, p.graphics.as_deref());
                     let outcome = match (host, super::library::take_outcome()) {
+                        (None, super::library::MISSING_HERE) => Outcome::Missing,
                         (None, _) => Outcome::Failed,
                         (Some(_), super::library::LOADED_HERE) => Outcome::Loaded,
                         (Some(_), _) => Outcome::Compiled,
@@ -389,7 +392,7 @@ pub fn run(
                     counts[match outcome {
                         Outcome::Compiled => 1,
                         Outcome::Loaded => 2,
-                        Outcome::Failed => 3,
+                        Outcome::Failed | Outcome::Missing => 3,
                     }]
                     .fetch_add(1, Ordering::Relaxed);
                     made.lock().unwrap_or_else(|e| e.into_inner()).push(Made {
