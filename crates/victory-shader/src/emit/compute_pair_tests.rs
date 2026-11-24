@@ -84,13 +84,17 @@ fn paired(native: &NativeProgram) -> Result<HostShader, ShaderError> {
     let mut wide = HashSet::new();
     let st = loop {
         let st = structure::structure_wide(&p, &wide).expect("structure");
-        let more: Vec<usize> = lower::lane_branches(&st).into_iter().filter(|b| !wide.contains(b)).collect();
+        let more: Vec<usize> = lower::lane_branches(&st)
+            .into_iter()
+            .filter(|b| !wide.contains(b))
+            .collect();
         if more.is_empty() {
             break st;
         }
         wide.extend(more);
     };
-    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let res =
+        resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
     let io = io::raise(&p, native).expect("io::raise");
     let was = lower::TEST_HOST_WAVE.replace(Some(32));
     let lowered = lower::with_pairs(|| {
@@ -108,7 +112,11 @@ fn paired(native: &NativeProgram) -> Result<HostShader, ShaderError> {
     });
     lower::TEST_HOST_WAVE.set(was);
     let lowered = lowered?;
-    assert_eq!(lowered.wave_size, Some(32), "paired programs ask for 32-lane waves");
+    assert_eq!(
+        lowered.wave_size,
+        Some(32),
+        "paired programs ask for 32-lane waves"
+    );
     let shader = HostShader {
         stage: HwStage::Cs,
         dxil: lowered.dxil,
@@ -139,7 +147,9 @@ fn run(shader: &HostShader, dwords: u32) -> Option<Vec<u32>> {
     let (root, pso) = match host.compute_pipeline(shader) {
         Ok(x) => x,
         Err(e) => {
-            eprintln!("the hardware device does not take this program (waves of 32?): {e}; not run");
+            eprintln!(
+                "the hardware device does not take this program (waves of 32?): {e}; not run"
+            );
             return None;
         }
     };
@@ -182,13 +192,21 @@ fn ballots_lane_numbers_and_lane_reads_are_the_consoles() {
     for (k, v) in [2, 3, 4, 5].into_iter().enumerate() {
         body.extend_from_slice(&store(v, 4 * k as u32));
     }
-    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     for threads in [64, 256, 512] {
         let shader = paired(&native(&body, threads, 0)).expect("lower");
-        let Some(out) = run(&shader, 4 * threads) else { return };
+        let Some(out) = run(&shader, 4 * threads) else {
+            return;
+        };
         for t in 0..threads {
             let got = &out[4 * t as usize..4 * t as usize + 4];
-            assert_eq!(got, [16, 0x1111_1111, t & 63, (t & !63) + 63], "thread {t} of {threads}");
+            assert_eq!(
+                got,
+                [16, 0x1111_1111, t & 63, (t & !63) + 63],
+                "thread {t} of {threads}"
+            );
         }
         eprintln!("ran on the device: {threads} threads, ballots and lane reads exact");
     }
@@ -208,12 +226,20 @@ fn the_first_lane_of_exec_may_be_in_the_upper_half() {
         ROW,
     ];
     body.extend_from_slice(&store(2, 0));
-    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     for threads in [64, 256] {
         let shader = paired(&native(&body, threads, 0)).expect("lower");
-        let Some(out) = run(&shader, 4 * threads) else { return };
+        let Some(out) = run(&shader, 4 * threads) else {
+            return;
+        };
         for t in 0..threads {
-            assert_eq!(out[4 * t as usize], (t & !63) + 40, "thread {t} of {threads}");
+            assert_eq!(
+                out[4 * t as usize],
+                (t & !63) + 40,
+                "thread {t} of {threads}"
+            );
         }
         eprintln!("ran on the device: {threads} threads, first lane of EXEC exact");
     }
@@ -228,7 +254,11 @@ struct Asm {
 
 impl Asm {
     fn new() -> Self {
-        Self { words: Vec::new(), labels: Vec::new(), fixups: Vec::new() }
+        Self {
+            words: Vec::new(),
+            labels: Vec::new(),
+            fixups: Vec::new(),
+        }
     }
     fn label(&mut self) -> usize {
         self.labels.push(None);
@@ -269,7 +299,13 @@ fn scan_program() -> Vec<u32> {
         0x7E0C_0305, // v_mov_b32 v6, v5
     ]);
     // inclusive scan within each 32 lanes
-    for (swizzle, mask) in [(30, 0xAAAA_AAAA), (60, 0xCCCC_CCCC), (120, 0xF0F0_F0F0), (240, 0xFF00_FF00), (480, 0xFFFF_0000)] {
+    for (swizzle, mask) in [
+        (30, 0xAAAA_AAAA),
+        (60, 0xCCCC_CCCC),
+        (120, 0xF0F0_F0F0),
+        (240, 0xFF00_FF00),
+        (480, 0xFFFF_0000),
+    ] {
         a.w(&[
             0xBE80_03FF,
             mask, // s_mov_b32 s0, mask
@@ -344,11 +380,15 @@ fn scan_program() -> Vec<u32> {
 #[test]
 fn a_group_prefix_scan_over_several_console_waves_is_exact() {
     let body = scan_program();
-    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     for threads in [64, 256, 512] {
         let native = native(&body, threads, 32);
         let shader = paired(&native).expect("lower");
-        let Some(out) = run(&shader, 4 * threads) else { return };
+        let Some(out) = run(&shader, 4 * threads) else {
+            return;
+        };
         let mut sum = 0;
         for t in 0..threads {
             sum += 1 + t % 8;
