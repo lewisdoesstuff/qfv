@@ -14,11 +14,14 @@
 //! wholly uncommitted are skipped while they remain so; one query can
 //! confirm a whole region, including ordinary reservations between views.
 //!
-//! shortcut: writes into physical pages through another view (xmem's
-//! `write_physical`, DirectStorage's page destinations) are not seen at
-//! the guarded addresses; they go to the texture pool, whose textures are
-//! hashed, not guarded. A system call writing into a guarded block fails
-//! (none is known to).
+//! A physical page can be shown at several addresses (the title's pool
+//! view and the GPU heap's mapping of it): it is guarded at all of them,
+//! and a write through any counts for all ([`Shown`]); so do the runtime's
+//! writes through views of its own (DirectStorage destinations,
+//! [`title_pages_written`]).
+//!
+//! shortcut: a system call writing into a guarded block fails (none is
+//! known to).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;

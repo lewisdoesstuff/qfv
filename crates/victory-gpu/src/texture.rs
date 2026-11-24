@@ -664,9 +664,12 @@ impl Staging {
         // where two textures change (run 58). It is guarded now, as buffers
         // in view memory are: a write of the title's to it faults once and
         // is noted, a mapping is announced by the runtime. While neither
-        // happened the texture is as it was. What the guard cannot see (a
-        // write to the same pages through another view) is still found by
-        // the hash, which is taken every eighth frame only, by the
+        // happened the texture is as it was. The guard is kept at every
+        // address that shows the texture's pages (`crate::watch::Shown`):
+        // the title writes a heap texture's pages through its pool view,
+        // and with only the heap's address guarded the boot movie's frames
+        // waited for the hash below. What the guard still cannot see is
+        // found by that hash, taken every eighth frame only, by the
         // texture's address, so the textures take turns.
         // `VICTORY_TEXTURE_GUARD=0` hashes at every check, as before.
         static GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
