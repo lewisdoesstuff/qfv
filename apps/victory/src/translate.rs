@@ -189,6 +189,15 @@ pub fn run(
         .filter_map(|p| p.split_once('+'))
         .map(|(v, p)| (v.trim().to_owned(), p.trim().to_owned()))
         .collect();
+    // `VICTORY_TRANSLATE_NAMES=a,b`: only records whose label (offset and
+    // name) holds one of these, to look at a few programs again without the
+    // whole census.
+    let texts: Vec<String> = std::env::var("VICTORY_TRANSLATE_NAMES")
+        .unwrap_or_default()
+        .split(',')
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
     let kept = std::sync::Arc::new(Mutex::new(Vec::new()));
     let threads =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
@@ -218,6 +227,12 @@ pub fn run(
                             }))
                 });
                 found.fetch_add(jobs.len(), Ordering::Relaxed);
+            }
+            if !texts.is_empty() {
+                jobs.retain(|j| {
+                    let label = j.label();
+                    texts.iter().any(|o| label.contains(o.as_str()))
+                });
             }
             // `VICTORY_ONLY_HASHES=<hash>,<hash>...`: only the containers a run's log names by
             // these hashes (`hash=` in "first bind", "shader does not translate", ...)
@@ -448,6 +463,22 @@ fn translate(
         Ok(p) => p,
         Err(e) => return t.fail(e.to_string(), example),
     };
+    // `VICTORY_TRANSLATE_HAS=<text>`: only containers with a program that has
+    // an instruction whose name holds the text (`image_bvh`: the trace
+    // programs), found by decoding alone.
+    if let Ok(op) = std::env::var("VICTORY_TRANSLATE_HAS")
+        && !op.is_empty()
+        && !programs.iter().any(|p| {
+            victory_shader::gfx10::decode(&p.code).is_ok_and(|insts| {
+                insts
+                    .iter()
+                    .any(|i| i.name().is_some_and(|n| n.contains(op.as_str())))
+            })
+        })
+    {
+        t.containers -= 1;
+        return;
+    }
     // `VICTORY_FAIL_DUMP=<dir>`: the first 3 containers of each failure reason, as the title
     // has them (`.cdxil`), to work on a translator gap offline
     let dump = std::env::var_os("VICTORY_FAIL_DUMP");

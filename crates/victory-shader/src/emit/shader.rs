@@ -26,6 +26,11 @@ pub const ROOT_CBV_SPACE: u32 = 1;
 pub const SLOT_STRIDES: u8 = 255;
 /// Dwords of the [`SLOT_STRIDES`] buffer: heap indices are clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
+/// Byte offset in the [`SLOT_STRIDES`] buffer of a second table: two dwords per heap slot,
+/// the 40-bit title address of the buffer view there (0: none or not a buffer). Console code
+/// that picks a buffer descriptor at an index it computes and reads only its address out of
+/// it, as a pointer to walk (the shadow-mask trace programs' structures), takes it from here.
+pub const SLOT_ADDRESSES_AT: u32 = SLOT_STRIDES_COUNT * 4;
 
 /// Title memory by address (`resource::MEMORY`): console code reads and
 /// writes through raw 40-bit addresses it takes from root constants,

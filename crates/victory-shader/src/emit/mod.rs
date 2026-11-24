@@ -81,6 +81,8 @@
 //!   It binds nothing.
 
 mod bitcode;
+#[cfg(all(test, windows))]
+mod compute_pair_tests;
 mod container;
 #[cfg(all(test, windows))]
 mod diff_tests;
@@ -115,9 +117,9 @@ pub use lower::set_host_max_wave;
 pub use rect::rect_list_gs;
 pub use sampler::StaticSampler;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY,
-    SLOT_STRIDES, SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_MEMORY_BASE, USER_VIEW_ADDRESS,
-    USER_VIEW_BIAS, set_view_heap_limit,
+    MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_ADDRESSES_AT, SLOT_FAULTS,
+    SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_MEMORY_BASE,
+    USER_VIEW_ADDRESS, USER_VIEW_BIAS, set_view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -185,6 +187,8 @@ const TRANSLATION_SWITCHES: &[&str] = &[
     "VICTORY_WAVE_LOCAL",
     "VICTORY_WAVE_WIDE",
     "VICTORY_WAVE_DEEP_SKIPS",
+    "VICTORY_WAVE_PAIRS",
+    "VICTORY_SHADER_OPT",
     "VICTORY_MESH_OUTPUT_STRICT",
     "VICTORY_STRICT_JOINS",
     // Also keyed by value through `shader_opt()` in the settings below.
@@ -550,6 +554,18 @@ fn emit_plain(
 ) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
+    let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+    // `VICTORY_WAVE_PAIRS=always`: two console lanes per host thread for every program that
+    // can take it, before anything else (to check the form on programs that translate
+    // otherwise); `=0`: never.
+    let pairs_mode = std::env::var("VICTORY_WAVE_PAIRS").unwrap_or_default();
+    let pairs_on = pairs_mode != "0";
+    if pairs_mode == "always" && pairs_fit(native) {
+        let r = pairs(c, native, p, why);
+        if let Ok((shader, _)) = r {
+            return Ok(shader);
+        }
+    }
     let original = emit_program(c, native, p, st, io, res);
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
@@ -565,7 +581,6 @@ fn emit_plain(
     // on its own)
     let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
     if stuck && native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32 {
-        let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
         let report = |what: &str, r: &Result<(HostShader, Option<u32>), ShaderError>| {
             if why {
                 match r {
@@ -664,6 +679,15 @@ fn emit_plain(
                         }
                     }
                 }
+                // Two console lanes per host thread: exact, no exchange between host waves,
+                // any group of whole console waves (`lower::with_pairs`).
+                if pairs_on && pairs_fit(native) {
+                    let again = pairs(c, native, p, why);
+                    report("two console lanes per host thread", &again);
+                    if done(&again) {
+                        return again.map(|(shader, _)| shader);
+                    }
+                }
                 if strict {
                     break;
                 }
@@ -727,13 +751,40 @@ fn emit_plain(
             }
         }
     }
+    // A console wave64 program stopped on a lane mask or lane read that one host wave per
+    // console wave makes exact.
+    let original = match original {
+        Err(ShaderError::Unsupported { what, offset })
+            if pairs_on && pairs_fit(native) && lower::PAIR_CAUSES.contains(&what) =>
+        {
+            let again = pairs(c, native, p, why);
+            if why {
+                match &again {
+                    Ok(_) => {
+                        eprintln!("WAVE64-RETRY two console lanes per host thread ({what}): ok")
+                    }
+                    Err(e) => {
+                        eprintln!("WAVE64-RETRY two console lanes per host thread ({what}): {e}")
+                    }
+                }
+            }
+            match again {
+                Ok(r) => Ok(r),
+                Err(_) => Err(ShaderError::Unsupported { offset, what }),
+            }
+        }
+        other => other,
+    };
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
     // trace programs): right once the wave takes that skip together ([`widen`]; the
     // lowering has named the skipped blocks).
     let original = match original {
+        // (also a wave32 program's mask with lanes elsewhere: its waves are the host's, so the
+        // wave-wide branches need no barrier)
         Err(ShaderError::Unsupported { what, .. })
             if native.stage == HwStage::Cs
-                && what == lower::LANE_MASK
+                && (what == lower::LANE_MASK
+                    || what == lower::MASK_ELSEWHERE && !native.wave64)
                 && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") =>
         {
             let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some());
@@ -759,6 +810,48 @@ fn emit_plain(
     let io = io::raise(&p, native)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
     emit_program(c, native, &p, &st, &io, &res).map(|(shader, _)| shader)
+}
+
+/// Whether `native` can run two console lanes per host thread ([`lower::with_pairs`]): a
+/// console wave64 compute program in groups of whole console waves, on a host whose waves are
+/// 32 lanes.
+fn pairs_fit(native: &NativeProgram) -> bool {
+    native.stage == HwStage::Cs
+        && native.wave64
+        && lower::host_max_wave() == 32
+        && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() % 64 == 0)
+}
+
+/// `p` lowered two console lanes per host thread ([`lower::with_pairs`]), every per-lane
+/// branch taken wave-wide as the console takes it (repeated until no per-lane branch is
+/// left: a wave-wide branch can leave what follows it per-lane again).
+fn pairs(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    why: bool,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    let mut wide = std::collections::HashSet::new();
+    let st = loop {
+        let st = structure::structure_wide(p, &wide)?;
+        let more: Vec<usize> = lower::lane_branches(&st)
+            .into_iter()
+            .filter(|b| !wide.contains(b))
+            .collect();
+        if more.is_empty() {
+            break st;
+        }
+        wide.extend(more);
+    };
+    if why {
+        eprintln!("WAVE64-PAIRS {} branches taken wave-wide", wide.len());
+    }
+    let io = io::raise(p, native)?;
+    let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
+    lower::take_needs();
+    let r = lower::with_pairs(|| emit_program(c, native, p, &st, &io, &res));
+    lower::take_needs();
+    r
 }
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
