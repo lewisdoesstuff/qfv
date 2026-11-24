@@ -6,6 +6,8 @@
 mod census;
 mod dxilq;
 mod inspect;
+#[cfg(windows)]
+mod library;
 mod run;
 mod shader;
 mod translate;
@@ -191,8 +193,63 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
+    /// The host pipeline library on disk: its files, moving the old
+    /// single file into shards, and timing saves.
+    Library {
+        #[command(subcommand)]
+        what: LibraryCommand,
+    },
     /// Show the resolved configuration and check it.
     Config,
+}
+
+#[derive(Subcommand)]
+enum LibraryCommand {
+    /// List the library's files (shards by generation, the old single
+    /// file) and their sizes.
+    Info {
+        /// Another pipeline folder than the configured one.
+        #[arg(long, value_name = "DIR")]
+        out: Option<PathBuf>,
+    },
+    /// Move every recorded pipeline from the old single library file
+    /// (host-pipelines.bin) into the shards, compiling nothing: as `victory
+    /// warm`, which also moves what it finds there, without the compiling.
+    /// Refuses while a game is running, unless --out names another folder.
+    Split {
+        /// Another pipeline folder than the configured one.
+        #[arg(long, value_name = "DIR")]
+        out: Option<PathBuf>,
+        /// The shader archive to look in for compute pipelines with no
+        /// record (default: shaders.rpf in the game folder).
+        #[arg(long, value_name = "FILE")]
+        rpf: Option<PathBuf>,
+        /// Do not look in the shader archive.
+        #[arg(long)]
+        no_rpf: bool,
+        /// Threads (default: every logical core).
+        #[arg(long)]
+        jobs: Option<usize>,
+        /// As `victory warm --force`.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Rename the old single library file to *.retired, so that runs of
+    /// this build no longer read it (after `split`). Pipelines it holds
+    /// with no record are then compiled again when a run needs them, and
+    /// builds from before the shards start without it. Refuses while a game
+    /// is running or any process has the file open.
+    Retire {
+        /// Another pipeline folder than the configured one.
+        #[arg(long, value_name = "DIR")]
+        out: Option<PathBuf>,
+    },
+    /// Time a save of the old single file and of each shard, in a copy of
+    /// the pipeline folder (--out, required: files are written there).
+    Bench {
+        #[arg(long, value_name = "DIR")]
+        out: PathBuf,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -329,9 +386,14 @@ fn main() -> Result<()> {
             dry_run,
             save_minutes,
             force,
+            promote_only: false,
         }),
         #[cfg(not(windows))]
         Command::Warm { .. } => anyhow::bail!("victory warm needs Windows (host D3D12)"),
+        #[cfg(windows)]
+        Command::Library { what } => library::run(what),
+        #[cfg(not(windows))]
+        Command::Library { .. } => anyhow::bail!("victory library needs Windows (host D3D12)"),
         Command::Config => show_config(),
     }
 }

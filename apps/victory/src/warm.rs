@@ -21,6 +21,9 @@ pub struct Options {
     pub save_minutes: u64,
     /// Skip the running-game refusal (the caller checked).
     pub force: bool,
+    /// Only move pipelines from the old single library file into shards;
+    /// compile nothing (`victory library split`).
+    pub promote_only: bool,
 }
 
 pub fn run(o: Options) -> Result<()> {
@@ -29,13 +32,13 @@ pub fn run(o: Options) -> Result<()> {
     let dir = o.out.clone().unwrap_or_else(|| configured.clone());
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
 
-    // A running game has the library mapped and saves its own over ours.
+    // A running game has the library's files mapped and saves its own
+    // shards beside ours.
     let games = running_games();
     if !games.is_empty() {
         if same_dir(&dir, &configured) && !o.force {
             bail!(
-                "a game seems to be running ({}): it has the pipeline library in {} mapped and saves its own \
-                 over it. Stop it first, or warm another folder with --out",
+                "a game seems to be running ({}): it has the pipeline library in {} mapped and saves its own                  shards beside ours. Stop it first, or warm another folder with --out",
                 games.join(", "),
                 dir.display()
             );
@@ -46,8 +49,9 @@ pub fn run(o: Options) -> Result<()> {
             dir.display()
         );
     }
-    if let Err(e) = open_alone(&dir.join("host-pipelines.bin")) {
-        bail!("{e}");
+    // Whatever the names say: a library file another process has open.
+    for file in victory_gpu::pipeline::library_files(&dir) {
+        open_alone(&file)?;
     }
 
     victory_gpu::shader_cache::use_shader_cache(cfg.cache_subdir("shaders")?);
@@ -98,6 +102,8 @@ pub fn run(o: Options) -> Result<()> {
     if o.dry_run || compute + graphics == 0 {
         return Ok(());
     }
+    victory_gpu::pipeline::library_compile(!o.promote_only);
+    let before = victory_gpu::pipeline::library_describe(&dir);
 
     let made = warm::run(
         plan,
@@ -120,6 +126,18 @@ pub fn run(o: Options) -> Result<()> {
         },
     );
     report(&made);
+    println!(
+        "old library  {} pipelines moved from the old single file into shards",
+        victory_gpu::pipeline::library_promoted()
+    );
+    println!("library before:");
+    for line in before {
+        println!("  {line}");
+    }
+    println!("library now:");
+    for line in victory_gpu::pipeline::library_describe(&dir) {
+        println!("  {line}");
+    }
     Ok(())
 }
 
@@ -133,6 +151,7 @@ fn report(made: &[warm::Made]) {
         (Outcome::Compiled, "compiled"),
         (Outcome::Loaded, "already in the library"),
         (Outcome::Failed, "not made (see the log)"),
+        (Outcome::Missing, "in no library (not compiled)"),
     ] {
         for compute in [true, false] {
             let mut times: Vec<f64> = made
@@ -211,7 +230,7 @@ fn whole_container(bytes: &[u8]) -> &[u8] {
     &bytes[..size.clamp(1, bytes.len())]
 }
 
-fn same_dir(a: &Path, b: &Path) -> bool {
+pub fn same_dir(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
         _ => a == b,
@@ -220,7 +239,7 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 
 /// Opens `path` with no sharing, to tell whether another process has it
 /// open (a game with the library mapped). Fine if it does not exist.
-fn open_alone(path: &Path) -> Result<()> {
+pub fn open_alone(path: &Path) -> Result<()> {
     use std::os::windows::fs::OpenOptionsExt;
     if !path.exists() {
         return Ok(());
@@ -244,7 +263,7 @@ fn open_alone(path: &Path) -> Result<()> {
 
 /// Processes that look like a running game: `*-diag.exe` builds and
 /// `victory*.exe`, other than this one.
-fn running_games() -> Vec<String> {
+pub fn running_games() -> Vec<String> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,

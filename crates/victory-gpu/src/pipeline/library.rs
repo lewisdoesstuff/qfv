@@ -26,37 +26,55 @@
 //! still being loaded 46 s into the opening cutscene.
 //! `VICTORY_LIBRARY_LOCK=1`: one call at a time, as before.
 //!
-//! The library's file is mapped, not read into memory ([`Blob`]): the host
-//! keeps pointing into the bytes it was made from for as long as it lives,
-//! and read into a buffer they were 1,352 MB of the process's own memory
-//! for the whole run (run 60), all of it in physical memory. Mapped, the
-//! pages are the file's: only those the host reads are in memory, and the
-//! system can drop them without writing them anywhere. A save writes the
-//! new library through a mapping of the new file in the same way (a buffer
-//! of the library's size was made, filled and written out at each save).
+//! The library is split into 16 shards by the first digit of the name,
+//! each its own host library and file ([`disk`]): the host serialises a
+//! library only whole, and the single library had grown to 688 MB, all of it
+//! written again by every save (at most every 20 s while pipelines were
+//! added, and by `victory warm`). A save now serialises and writes only the
+//! shards that gained pipelines, each to a new file (its next generation).
+//!
+//! The single library of earlier builds (`host-pipelines.bin`) is still
+//! read: a pipeline not in its shard is looked for there and, when found,
+//! stored into the shard (promoted), so the next save writes it into the
+//! shard's file. `victory warm`, and `victory library split` (which only
+//! promotes and compiles nothing), move every recorded pipeline over at
+//! once. The old file is never written. `VICTORY_LIBRARY_LEGACY=0`: the old
+//! file is not read.
+//!
+//! Library files are mapped, not read into memory ([`disk::Blob`]): the
+//! host keeps pointing into the bytes it was made from for as long as it
+//! lives, and read into a buffer they were 1,352 MB of the process's own
+//! memory for the whole run (run 60), all of it in physical memory. Mapped,
+//! the pages are the file's: only those the host reads are in memory, and
+//! the system can drop them without writing them anywhere. A save writes a
+//! shard through a mapping of its new file in the same way.
 //! `VICTORY_LIBRARY_MAP=0`: read and written through buffers, as before.
 //!
-//! The mapped file's handle stays open for as long as the mapping lives
-//! ([`holds`]). A save renames the new library over the file this run has
-//! mapped, and with the handle closed Windows then gives up the old file's
-//! contents: every page of the mapping that is not in memory at that
-//! moment, or leaves memory later (the trim below, or Windows taking pages
-//! back), reads as zeros from then on. The host's library reads such pages
-//! as stored pipelines; the driver, handed a pipeline of zeros, removes the
-//! device with DXGI_ERROR_DRIVER_INTERNAL_ERROR (runs 72, 73 and 82, each
-//! within 5 ms of the first library call after a save and a trim; and the
-//! library run 77 saved from such pages was refused by run 78). Measured
-//! with a 64 MB file written past the system's cache, mapped and replaced:
-//! 16,352 of 16,384 pages read zeros with the handle closed, none with it
-//! open (the test below). `VICTORY_LIBRARY_HANDLE=0`: closed, as before.
+//! A mapped file's handle stays open for as long as the mapping, and lets
+//! others read the file but not delete or rename it. The fork renamed each
+//! save over the file the run had mapped; with the handle closed, Windows
+//! then gave up the old file's contents, and every page of the mapping not
+//! in memory at that moment read as zeros from then on. The host's library
+//! read such pages as stored pipelines; the driver, handed a pipeline of
+//! zeros, removed the device with DXGI_ERROR_DRIVER_INTERNAL_ERROR (runs
+//! 72, 73 and 82, each within 5 ms of the first library call after a save
+//! and a trim; and the library run 77 saved from such pages was refused by
+//! run 78). Shard saves never replace or delete a file someone has open
+//! ([`disk`]), and the sharing makes Windows refuse anyone else who tries.
+
+mod disk;
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
+use std::sync::{Mutex, MutexGuard, OnceLock, TryLockError};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{HSTRING, Interface, PCWSTR};
+
+pub(crate) use disk::write_atomically;
+use disk::{Blob, Written};
 
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 
@@ -66,204 +84,75 @@ pub fn use_pipeline_cache(dir: PathBuf) {
 }
 
 /// The folder set with [`use_pipeline_cache`].
-pub(crate) fn dir() -> Option<&'static std::path::Path> {
+pub(crate) fn dir() -> Option<&'static Path> {
     DIR.get().map(PathBuf::as_path)
 }
 
-/// Host pipelines created, loaded from the library, and title pipelines
-/// started at creation, since the start.
+/// Host pipelines created, loaded from the library (from a shard or the old
+/// single file), loaded from the old file and stored into their shard, and
+/// title pipelines started at creation, since the start.
 pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static PROMOTED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static EARLY: AtomicU64 = AtomicU64::new(0);
-/// For the memory lines: the bytes of the library's file, kept in memory
-/// while the library lives, and the bytes the last save wrote (a buffer of
-/// that size is made, filled and written every time pipelines were added,
-/// at most every 20 s).
+/// For the memory lines: the bytes of the library files mapped (or held)
+/// while their libraries live, and the bytes the last save wrote.
 pub(crate) static BLOB: AtomicU64 = AtomicU64::new(0);
 pub(crate) static SAVED: AtomicU64 = AtomicU64::new(0);
 
-/// Whether the library's file is mapped ([`Blob`]) and saved through a
+/// Whether library files are mapped ([`Blob`]) and saved through a
 /// mapping. On by default; `VICTORY_LIBRARY_MAP=0` uses buffers, as before.
 fn mapped() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_MAP").is_none_or(|v| v != "0"))
 }
 
-/// Whether the mapped library file's handle is kept open while it is
-/// mapped (see the module's notes: without it a save in the same run turns
-/// the mapping's pages into zeros as they leave memory). On by default;
-/// `VICTORY_LIBRARY_HANDLE=0` closes it after mapping, as before.
-fn holds() -> bool {
+/// Whether a pipeline not in its shard is looked for in the old single
+/// library. On by default; `VICTORY_LIBRARY_LEGACY=0` turns it off.
+fn legacy_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_HANDLE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_LEGACY").is_none_or(|v| v != "0"))
 }
 
-/// A whole file mapped into memory: read-only (the library's file) or
-/// writable (the file a save fills). Unmapped when dropped.
-struct Mapped {
-    at: windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS,
-    len: usize,
-    /// The file, for a mapping made by [`Mapped::open`] ([`holds`]): open
-    /// until after the view is unmapped, so that the file a rename took
-    /// the name from keeps its contents for the view.
-    _file: Option<std::fs::File>,
+/// Whether a pipeline in no library is compiled. Off for `victory library
+/// split`, which only moves pipelines from the old file into shards.
+static COMPILE: AtomicBool = AtomicBool::new(true);
+
+/// `false`: a pipeline in no library is not compiled, and its
+/// [`take_outcome`] is [`MISSING_HERE`].
+pub(crate) fn set_compile(on: bool) {
+    COMPILE.store(on, Ordering::Relaxed);
 }
 
-impl Mapped {
-    /// Maps `file` (`len` bytes, not zero) for reading, or for reading and
-    /// writing.
-    fn map(file: &std::fs::File, len: usize, write: bool) -> Option<Mapped> {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Foundation::CloseHandle;
-        use windows_sys::Win32::System::Memory::{
-            CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MapViewOfFile, PAGE_READONLY,
-            PAGE_READWRITE,
-        };
-        if len == 0 {
-            return None;
-        }
-        // SAFETY: a file we hold open; the view keeps the file's pages
-        // after the mapping object and the file are closed.
-        let at = unsafe {
-            let mapping = CreateFileMappingW(
-                file.as_raw_handle(),
-                std::ptr::null(),
-                if write { PAGE_READWRITE } else { PAGE_READONLY },
-                0,
-                0,
-                std::ptr::null(),
-            );
-            if mapping.is_null() {
-                return None;
-            }
-            let at = MapViewOfFile(
-                mapping,
-                if write { FILE_MAP_WRITE } else { FILE_MAP_READ },
-                0,
-                0,
-                0,
-            );
-            CloseHandle(mapping);
-            at
-        };
-        (!at.Value.is_null()).then_some(Mapped {
-            at,
-            len,
-            _file: None,
-        })
-    }
-
-    /// The file at `path`, mapped for reading; `None` if it is not there,
-    /// is empty or cannot be mapped.
-    fn open(path: &std::path::Path) -> Option<Mapped> {
-        Mapped::open_holding(path, holds())
-    }
-
-    /// As [`Mapped::open`]; `hold` says whether the file stays open with
-    /// the mapping.
-    fn open_holding(path: &std::path::Path, hold: bool) -> Option<Mapped> {
-        // Opened as the standard library opens a file to read: others may
-        // read, write, rename and delete it meanwhile, so a save still
-        // renames the new library over this one.
-        let file = std::fs::File::open(path).ok()?;
-        let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
-        let mut mapped = Mapped::map(&file, len, false)?;
-        if hold {
-            mapped._file = Some(file);
-        }
-        Some(mapped)
-    }
-
-    /// A new file of `len` bytes at `path` (replacing what is there),
-    /// mapped for writing.
-    fn create(path: &std::path::Path, len: usize) -> Option<Mapped> {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(path)
-            .ok()?;
-        file.set_len(len as u64).ok()?;
-        Mapped::map(&file, len, true)
-    }
-
-    fn bytes(&self) -> &[u8] {
-        // SAFETY: the view holds `len` readable bytes until dropped.
-        unsafe { std::slice::from_raw_parts(self.at.Value.cast(), self.len) }
-    }
-
-    /// Only for a view made by [`Mapped::create`].
-    fn bytes_mut(&mut self) -> &mut [u8] {
-        // SAFETY: a writable view of `len` bytes, ours alone.
-        unsafe { std::slice::from_raw_parts_mut(self.at.Value.cast(), self.len) }
-    }
-}
-
-impl Drop for Mapped {
-    fn drop(&mut self) {
-        // SAFETY: our view.
-        unsafe { windows_sys::Win32::System::Memory::UnmapViewOfFile(self.at) };
-    }
-}
-
-/// The bytes a library is made from: the host reads them for as long as
-/// the library lives, so they are kept beside it.
-enum Blob {
-    /// No file (an empty library).
-    None,
-    /// The file read into memory (`VICTORY_LIBRARY_MAP=0`, tests, or a file
-    /// that could not be mapped).
-    Held(Vec<u8>),
-    /// The file itself, mapped.
-    Mapped(Mapped),
-}
-
-impl Blob {
-    /// The library file in `dir`: a library a save left beside it
-    /// ([`NEXT_FILE`]) takes its place first.
-    fn of(dir: &std::path::Path) -> Blob {
-        let path = dir.join(LIBRARY_FILE);
-        let next = dir.join(NEXT_FILE);
-        if next.exists() && std::fs::rename(&next, &path).is_err() {
-            tracing::warn!(
-                "the host pipeline library saved last could not take the old one's place"
-            );
-        }
-        if mapped()
-            && let Some(file) = Mapped::open(&path)
-        {
-            return Blob::Mapped(file);
-        }
-        match std::fs::read(&path) {
-            Ok(bytes) if !bytes.is_empty() => Blob::Held(bytes),
-            _ => Blob::None,
-        }
-    }
-
-    fn bytes(&self) -> &[u8] {
-        match self {
-            Blob::None => &[],
-            Blob::Held(bytes) => bytes,
-            Blob::Mapped(file) => file.bytes(),
-        }
-    }
-}
-
-/// The mapped library file's view (address, bytes; 0: not mapped), when a
-/// pipeline was last loaded from the library (`crate::host::now_ms`), and
-/// whether the view's pages were let go since ([`trim`]).
-static VIEW: [std::sync::atomic::AtomicUsize; 2] =
-    [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
+/// The mapped library files' views (address, bytes, which file), for
+/// [`trim`] and [`removal_note`]; when a pipeline was last loaded from a
+/// library (`crate::host::now_ms`), and whether the views' pages were let
+/// go since.
+static VIEWS: Mutex<Vec<(usize, usize, String)>> = Mutex::new(Vec::new());
 static LOADED_AT: AtomicU64 = AtomicU64::new(0);
 static TRIMMED: AtomicBool = AtomicBool::new(false);
-/// The bytes of the view let go so far, for the memory line.
+/// The bytes of the views let go so far, for the memory line.
 pub(crate) static TRIMMED_BYTES: AtomicU64 = AtomicU64::new(0);
-/// When the view's pages were last let go (`crate::host::now_ms`), and how
-/// often and when a save of this run last renamed a new library over the
-/// mapped file: for [`removal_note`].
+/// When the views' pages were last let go (`crate::host::now_ms`), and how
+/// many shard saves this run made and when the last was: for
+/// [`removal_note`].
 static TRIMMED_AT: AtomicU64 = AtomicU64::new(0);
-static REPLACED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static SAVES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Notes a library's blob: its bytes for the memory line, and its view
+/// when mapped.
+fn note_blob(blob: &Blob, what: String) {
+    BLOB.fetch_add(blob.bytes().len() as u64, Ordering::Relaxed);
+    if let Blob::Mapped(file) = blob {
+        VIEWS.lock().unwrap_or_else(|e| e.into_inner()).push((
+            file.at.Value as usize,
+            file.len,
+            what,
+        ));
+        LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
+        TRIMMED.store(false, Ordering::Relaxed);
+    }
+}
 
 /// The library calls running now: thread, what (load, make, store,
 /// serialise), the pipeline, and since when (`crate::host::now_us`).
@@ -273,13 +162,16 @@ thread_local! {
     /// The pipeline this thread is making (its shaders), for [`CALLS`].
     static LABEL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     /// How this thread's last [`pipeline`] call got its pipeline
-    /// ([`LOADED_HERE`], [`MADE_HERE`]; 0: none since [`take_outcome`]).
+    /// ([`LOADED_HERE`], [`MADE_HERE`], [`MISSING_HERE`]; 0: none since
+    /// [`take_outcome`]).
     static OUTCOME: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
-/// [`take_outcome`]: loaded from the library, or compiled.
+/// [`take_outcome`]: loaded from the library, compiled, or in no library
+/// and not compiled ([`set_compile`]).
 pub(crate) const LOADED_HERE: u8 = 1;
 pub(crate) const MADE_HERE: u8 = 2;
+pub(crate) const MISSING_HERE: u8 = 3;
 
 /// How this thread's last pipeline was got since the last call (for
 /// `victory warm`'s report).
@@ -317,12 +209,11 @@ impl Drop for Call {
 }
 
 /// For the report when the host device is removed: the library calls
-/// running at that moment, whether this run replaced the mapped file and
-/// let its pages go, and how many pages of the mapping read as zeros now.
-/// A library holds no page of zeros (the 259 MB one of run 83 has no run of
-/// 2,048 zero bytes): each such page is one whose contents were lost (see
-/// the module's notes), and a pipeline stored there is what the driver was
-/// handed.
+/// running at that moment, this run's saves and trims, and how many pages
+/// of the mapped files read as zeros now. A library holds no page of zeros
+/// (the 259 MB one of run 83 has no run of 2,048 zero bytes): each such page
+/// is one whose contents were lost, and a pipeline stored there is what the
+/// driver was handed.
 pub(crate) fn removal_note() -> String {
     use std::fmt::Write;
     let now = crate::host::now_us();
@@ -341,55 +232,52 @@ pub(crate) fn removal_note() -> String {
             );
         }
     }
-    let (at, len) = (
-        VIEW[0].load(Ordering::Relaxed),
-        VIEW[1].load(Ordering::Relaxed),
-    );
-    if at == 0 {
-        text.push_str("; its file is not mapped");
+    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if views.is_empty() {
+        text.push_str("; no file is mapped");
         return text;
     }
     let ago = |ms: u64| crate::host::now_ms().saturating_sub(ms) as f64 / 1000.0;
+    let bytes: usize = views.iter().map(|v| v.1).sum();
     let _ = write!(
         text,
-        "; its file is mapped ({len} bytes), the handle {}",
-        if holds() {
-            "kept open"
-        } else {
-            "closed (VICTORY_LIBRARY_HANDLE=0)"
-        }
+        "; {} files mapped ({bytes} bytes), never replaced while mapped",
+        views.len()
     );
-    match REPLACED[0].load(Ordering::Relaxed) {
-        0 => text.push_str("; this run has not replaced the file"),
+    match SAVES[0].load(Ordering::Relaxed) {
+        0 => text.push_str("; this run saved no shard"),
         n => {
             let _ = write!(
                 text,
-                "; this run replaced the file under the mapping {n} times, last {:.1} s ago",
-                ago(REPLACED[1].load(Ordering::Relaxed))
+                "; this run saved {n} shard files, the last {:.1} s ago",
+                ago(SAVES[1].load(Ordering::Relaxed))
             );
         }
     }
     if TRIMMED_BYTES.load(Ordering::Relaxed) > 0 {
         let _ = write!(
             text,
-            "; its pages were last let go {:.1} s ago",
+            "; their pages were last let go {:.1} s ago",
             ago(TRIMMED_AT.load(Ordering::Relaxed))
         );
     }
-    // Within two seconds: pages not in memory come from the disk.
-    let started = std::time::Instant::now();
-    // SAFETY: the view lives as long as the library, which is never dropped.
-    let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, len) };
+    // Within two seconds in all: pages not in memory come from the disk.
+    let started = Instant::now();
     let (mut zero, mut looked, mut first) = (0u64, 0u64, None);
-    for (n, page) in bytes.chunks(4096).enumerate() {
-        if n % 4096 == 0 && started.elapsed() > std::time::Duration::from_secs(2) {
-            break;
-        }
-        looked += 1;
-        if page.iter().all(|&b| b == 0) {
-            zero += 1;
-            if first.is_none() {
-                first = Some(n);
+    'views: for (at, len, what) in &views {
+        // SAFETY: the views live as long as their libraries, which are
+        // never dropped.
+        let bytes = unsafe { std::slice::from_raw_parts(*at as *const u8, *len) };
+        for (n, page) in bytes.chunks(4096).enumerate() {
+            if n % 4096 == 0 && started.elapsed() > Duration::from_secs(2) {
+                break 'views;
+            }
+            looked += 1;
+            if page.iter().all(|&b| b == 0) {
+                zero += 1;
+                if first.is_none() {
+                    first = Some((n, what.clone()));
+                }
             }
         }
     }
@@ -397,20 +285,20 @@ pub(crate) fn removal_note() -> String {
         text,
         "; {zero} of the {looked} pages looked at read as zeros now"
     );
-    if let Some(first) = first {
+    if let Some((page, what)) = first {
         let _ = write!(
             text,
-            " (the first is page {first}): the library's contents were lost there"
+            " (the first is page {page} of {what}): the library's contents were lost there"
         );
     }
     text
 }
 
-/// Lets the mapped library file's pages go from the process's memory once
+/// Lets the mapped library files' pages go from the process's memory once
 /// no pipeline has been loaded for ten seconds. The host reads nearly the
 /// whole file while the early pipelines load (run 65: all 1,490 MB of it
 /// were in the process's memory a minute in, and 1,300 MB still at the
-/// end, on a PC with 2 GB free); after that it reads the file again only
+/// end, on a PC with 2 GB free); after that it reads the files again only
 /// when a new pipeline loads. Pages let go stay in Windows' file cache
 /// while nothing else wants the memory, and come back on the next read.
 /// Called once a second by the sweep; does its work on a thread of its own
@@ -419,28 +307,35 @@ pub(crate) fn removal_note() -> String {
 pub(crate) fn trim() {
     const QUIET_MS: u64 = 10_000;
     static ON: OnceLock<bool> = OnceLock::new();
-    let (at, len) = (
-        VIEW[0].load(Ordering::Relaxed),
-        VIEW[1].load(Ordering::Relaxed),
-    );
-    if at == 0
-        || TRIMMED.load(Ordering::Relaxed)
+    if TRIMMED.load(Ordering::Relaxed)
         || crate::host::now_ms() < LOADED_AT.load(Ordering::Relaxed) + QUIET_MS
         || !*ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_TRIM").is_none_or(|v| v != "0"))
-        || TRIMMED.swap(true, Ordering::Relaxed)
     {
         return;
     }
+    let views: Vec<(usize, usize)> = VIEWS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|v| (v.0, v.1))
+        .collect();
+    if views.is_empty() || TRIMMED.swap(true, Ordering::Relaxed) {
+        return;
+    }
     let work = move || {
-        // SAFETY: the view lives as long as the library, which is never
-        // dropped. Unlocking pages that are not locked fails, as expected,
-        // and takes them out of the working set: the documented way to let
-        // pages of a mapped file go.
-        unsafe { windows_sys::Win32::System::Memory::VirtualUnlock(at as *const _, len) };
+        let mut len = 0;
+        for (at, bytes) in views {
+            // SAFETY: the views live as long as their libraries, which are
+            // never dropped. Unlocking pages that are not locked fails, as
+            // expected, and takes them out of the working set: the
+            // documented way to let pages of a mapped file go.
+            unsafe { windows_sys::Win32::System::Memory::VirtualUnlock(at as *const _, bytes) };
+            len += bytes;
+        }
         TRIMMED_BYTES.fetch_add(len as u64, Ordering::Relaxed);
         TRIMMED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
         crate::host::trail(|| {
-            format!("pipeline library: the mapped file's pages let go from memory ({len} bytes)")
+            format!("pipeline library: the mapped files' pages let go from memory ({len} bytes)")
         });
     };
     if std::thread::Builder::new()
@@ -456,19 +351,16 @@ struct Library {
     library: ID3D12PipelineLibrary1,
     /// The blob the library was made from: it must outlive the library.
     _blob: Blob,
-    /// Pipelines stored since the last save.
-    added: AtomicU64,
-    /// Stores share it and a save takes it alone: the size the library
-    /// asks for must still be its size when it is written out.
-    saving: RwLock<()>,
 }
 
 // SAFETY: D3D12 objects are free-threaded, and the library synchronises
 // its own calls (see the module's notes); what it does not, two loads of
 // one name, is serialised by `same_name`.
 unsafe impl Send for Library {}
-// SAFETY: as above; the other fields are an atomic and a lock.
+// SAFETY: as above; the blob is read only.
 unsafe impl Sync for Library {}
+
+type Shard = disk::Shard<Library>;
 
 /// Held by a load of the pipeline named `name`: loads of the same name
 /// wait for each other (the host's one exception to the library's thread
@@ -492,80 +384,162 @@ fn one_call() -> Option<MutexGuard<'static, ()>> {
         .then(|| CALLING.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
-const LIBRARY_FILE: &str = "host-pipelines.bin";
-/// A saved library that could not replace [`LIBRARY_FILE`] while this run
-/// had it mapped (a system that refuses to replace a mapped file): the next
-/// start renames it over the library first ([`Blob::of`]).
-const NEXT_FILE: &str = "host-pipelines.next";
 const EARLY_FILE: &str = "early-pipelines.txt";
 /// Title pipelines listed for an early start, at most.
 pub(crate) const EARLY_MAX: usize = 8192;
 
-fn library() -> Option<&'static Library> {
-    static LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
-    LIBRARY
+fn device() -> Option<&'static ID3D12Device1> {
+    static DEVICE: OnceLock<Option<ID3D12Device1>> = OnceLock::new();
+    DEVICE
+        .get_or_init(|| crate::host::host()?.device.cast().ok())
+        .as_ref()
+}
+
+static SHARDS: [OnceLock<Option<Shard>>; disk::SHARDS] = [const { OnceLock::new() }; disk::SHARDS];
+
+/// Shard `index`, opened from its newest generation the host accepts at
+/// its first use. `None`: no host device, or its file cannot be read (its
+/// pipelines are then compiled and not kept, rather than saved over it).
+fn shard(index: usize) -> Option<&'static Shard> {
+    SHARDS[index]
         .get_or_init(|| {
-            let device = crate::host::host()?.device.cast::<ID3D12Device1>().ok()?;
-            let blob = DIR.get().map_or(Blob::None, |d| Blob::of(d));
-            let library = open(&device, blob);
-            if library.is_none() {
-                tracing::warn!("no host pipeline library: pipelines are not kept");
+            let device = device()?;
+            let Some(dir) = DIR.get() else {
+                return open_shard(device, index, Vec::new());
+            };
+            match open_in(device, dir, index) {
+                Ok(shard) => shard,
+                Err(e) => {
+                    tracing::warn!(error = %e, shard = index, "host pipeline library shard not read: its pipelines are not kept");
+                    None
+                }
             }
-            library
         })
         .as_ref()
 }
 
-/// The library in `blob`, or an empty one if the host rejects the blob (an
-/// adapter or driver change, damage).
-fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
-    let make = |bytes: &[u8]| -> windows::core::Result<ID3D12PipelineLibrary1> {
-        // SAFETY: the bytes outlive the library (kept beside it).
-        unsafe {
-            device
-                .CreatePipelineLibrary::<ID3D12PipelineLibrary>(bytes)?
-                .cast()
+/// Shard `index` from `dir`; the generations before the one opened are
+/// deleted, except those another process still has open (a process
+/// cannot delete what it has mapped itself, so the generation a run
+/// opened goes at the next start).
+fn open_in(device: &ID3D12Device1, dir: &Path, index: usize) -> std::io::Result<Option<Shard>> {
+    let shard = open_shard(device, index, disk::newest(dir, index, mapped())?);
+    if let Some(shard) = &shard {
+        let pruned = disk::prune(dir, index, shard.generation.load(Ordering::Relaxed));
+        if pruned != disk::Pruned::default() {
+            tracing::debug!(
+                shard = index,
+                removed = pruned.removed,
+                held = pruned.held,
+                "old host pipeline library shard generations pruned"
+            );
         }
-    };
-    if !blob.bytes().is_empty() {
-        match make(blob.bytes()) {
+    }
+    Ok(shard)
+}
+
+/// Shard `index` from the first of `generations` (newest first) the host
+/// accepts, or an empty one.
+fn open_shard(
+    device: &ID3D12Device1,
+    index: usize,
+    generations: Vec<(u64, Blob)>,
+) -> Option<Shard> {
+    let newest = generations.first().map_or(0, |g| g.0);
+    for (generation, blob) in generations {
+        let started = Instant::now();
+        match make(device, blob.bytes()) {
             Ok(library) => {
-                let bytes = blob.bytes().len();
-                BLOB.store(bytes as u64, Ordering::Relaxed);
                 tracing::info!(
-                    bytes,
+                    shard = index,
+                    generation,
+                    bytes = blob.bytes().len(),
                     mapped = matches!(blob, Blob::Mapped(_)),
-                    "host pipeline library loaded"
+                    ms = started.elapsed().as_secs_f64() * 1e3,
+                    "host pipeline library shard loaded"
                 );
-                if let Blob::Mapped(file) = &blob {
-                    VIEW[1].store(file.len, Ordering::Relaxed);
-                    VIEW[0].store(file.at.Value as usize, Ordering::Relaxed);
-                    LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
-                }
+                note_blob(&blob, disk::generation_file(index, generation));
+                return Some(disk::Shard::new(
+                    Library {
+                        library,
+                        _blob: blob,
+                    },
+                    generation,
+                ));
+            }
+            Err(e) => tracing::info!(
+                error = %e,
+                shard = index,
+                generation,
+                "host pipeline library shard rejected"
+            ),
+        }
+    }
+    let library = make(device, &[]).ok()?;
+    Some(disk::Shard::new(
+        Library {
+            library,
+            _blob: Blob::None,
+        },
+        newest,
+    ))
+}
+
+/// The host library made from `bytes`, which must outlive it.
+fn make(device: &ID3D12Device1, bytes: &[u8]) -> windows::core::Result<ID3D12PipelineLibrary1> {
+    // SAFETY: the bytes outlive the library (kept beside it).
+    unsafe {
+        device
+            .CreatePipelineLibrary::<ID3D12PipelineLibrary>(bytes)?
+            .cast()
+    }
+}
+
+/// The old single library, opened at the first pipeline not in its shard;
+/// `None` when there is none, the host rejects it, or it is turned off.
+fn legacy() -> Option<&'static Library> {
+    static LEGACY: OnceLock<Option<Library>> = OnceLock::new();
+    if !legacy_on() {
+        return None;
+    }
+    LEGACY
+        .get_or_init(|| {
+            let (device, dir) = (device()?, DIR.get()?);
+            open_legacy(device, dir)
+        })
+        .as_ref()
+}
+
+fn open_legacy(device: &ID3D12Device1, dir: &Path) -> Option<Library> {
+    for file in [disk::LEGACY_NEXT, disk::LEGACY_FILE] {
+        let path = dir.join(file);
+        let blob = match Blob::open(&path, mapped()) {
+            Ok(Some(blob)) => blob,
+            Ok(None) => continue,
+            Err(e) => {
+                tracing::warn!(error = %e, file, "old host pipeline library not read");
+                continue;
+            }
+        };
+        let started = Instant::now();
+        match make(device, blob.bytes()) {
+            Ok(library) => {
+                tracing::info!(
+                    file,
+                    bytes = blob.bytes().len(),
+                    ms = started.elapsed().as_secs_f64() * 1e3,
+                    "old host pipeline library opened: pipelines found there move into their shards"
+                );
+                note_blob(&blob, file.to_owned());
                 return Some(Library {
                     library,
                     _blob: blob,
-                    added: AtomicU64::new(0),
-                    saving: RwLock::new(()),
                 });
             }
-            Err(e) => {
-                tracing::info!(error = %e, "host pipeline library rejected; starting an empty one")
-            }
+            Err(e) => tracing::info!(error = %e, file, "old host pipeline library rejected"),
         }
-    } else {
-        tracing::info!("no host pipeline library yet; starting an empty one");
     }
-    // The rejected bytes are let go (a mapped file is unmapped) before the
-    // empty library is made: nothing reads them any more.
-    drop(blob);
-    let library = make(&[]).ok()?;
-    Some(Library {
-        library,
-        _blob: Blob::None,
-        added: AtomicU64::new(0),
-        saving: RwLock::new(()),
-    })
+    None
 }
 
 /// A pipeline's name in the library: the hash of what its host
@@ -583,75 +557,140 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
     h.finalize().to_hex()[..32].to_owned()
 }
 
-/// The pipeline named `name`: loaded from the library by `load` if it is
-/// there with the same description, else made by `create` and stored.
+/// The pipeline named `name`: loaded from its shard by `load` if it is
+/// there with the same description, else from the old single library (and
+/// stored into the shard), else made by `create` and stored.
 pub(crate) fn pipeline(
     name: &str,
-    load: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
+    load: impl Fn(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
+    create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
+) -> windows::core::Result<ID3D12PipelineState> {
+    get(
+        shard(disk::shard_of(name)),
+        legacy,
+        COMPILE.load(Ordering::Relaxed),
+        name,
+        load,
+        create,
+    )
+}
+
+/// [`pipeline`], with its shard, the old library and whether to compile
+/// given.
+fn get<'a>(
+    shard: Option<&Shard>,
+    legacy: impl FnOnce() -> Option<&'a Library>,
+    compile: bool,
+    name: &str,
+    load: impl Fn(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     let wide = HSTRING::from(name);
-    let Some(library) = library() else {
-        MADE.fetch_add(1, Ordering::Relaxed);
-        OUTCOME.with(|o| o.set(MADE_HERE));
-        return create();
-    };
-    let began = std::time::Instant::now();
-    let loaded = {
+    let wide = PCWSTR(wide.as_ptr());
+    let began = Instant::now();
+    let mut refused = None;
+    let promoted = {
         let _all = one_call();
         let _one = same_name(name);
-        let _call = call("load", name);
-        load(&library.library, PCWSTR(wide.as_ptr()))
+        if let Some(shard) = shard {
+            let loaded = {
+                let _call = call("load", name);
+                load(&shard.value.library, wide)
+            };
+            // The load read the library's file (see `trim`).
+            LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
+            TRIMMED.store(false, Ordering::Relaxed);
+            match loaded {
+                Ok(pso) => {
+                    LOADED.fetch_add(1, Ordering::Relaxed);
+                    OUTCOME.with(|o| o.set(LOADED_HERE));
+                    crate::host::trail(|| {
+                        let label = LABEL.with(|l| l.borrow().clone());
+                        format!(
+                            "pipeline library: loaded {label} in {:.1} ms",
+                            began.elapsed().as_secs_f64() * 1e3
+                        )
+                    });
+                    return Ok(pso);
+                }
+                Err(e) => refused = Some(e),
+            }
+        }
+        legacy().and_then(|old| {
+            let _call = call("load from the old library", name);
+            let loaded = load(&old.library, wide).ok();
+            LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
+            TRIMMED.store(false, Ordering::Relaxed);
+            loaded
+        })
     };
-    // The load read the library's file (see `trim`).
-    LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
-    TRIMMED.store(false, Ordering::Relaxed);
-    let refused = match loaded {
-        Ok(pso) => {
+    let pso = match promoted {
+        Some(pso) => {
             LOADED.fetch_add(1, Ordering::Relaxed);
+            PROMOTED.fetch_add(1, Ordering::Relaxed);
             OUTCOME.with(|o| o.set(LOADED_HERE));
             crate::host::trail(|| {
                 let label = LABEL.with(|l| l.borrow().clone());
                 format!(
-                    "pipeline library: loaded {label} in {:.1} ms",
+                    "pipeline library: loaded {label} from the old library in {:.1} ms",
                     began.elapsed().as_secs_f64() * 1e3
                 )
             });
-            return Ok(pso);
+            pso
         }
-        Err(e) => e,
+        None if !compile => {
+            OUTCOME.with(|o| o.set(MISSING_HERE));
+            return Err(refused.unwrap_or_else(|| {
+                windows::core::Error::new(
+                    windows::core::HRESULT(0x8000_4005_u32 as i32),
+                    "in no pipeline library, and not compiled",
+                )
+            }));
+        }
+        None => {
+            // Compiled outside any lock: compiles take up to seconds.
+            let pso = {
+                let _call = call("make", name);
+                create()?
+            };
+            MADE.fetch_add(1, Ordering::Relaxed);
+            OUTCOME.with(|o| o.set(MADE_HERE));
+            crate::host::trail(|| {
+                let label = LABEL.with(|l| l.borrow().clone());
+                let why = refused
+                    .as_ref()
+                    .map_or_else(|| "no shard".to_owned(), ToString::to_string);
+                format!(
+                    "pipeline library: made {label} in {:.1} ms (the library did not load it: {why})",
+                    began.elapsed().as_secs_f64() * 1e3
+                )
+            });
+            pso
+        }
     };
-    // Compiled outside any lock: compiles take up to seconds.
-    let pso = {
-        let _call = call("make", name);
-        create()?
-    };
-    MADE.fetch_add(1, Ordering::Relaxed);
-    OUTCOME.with(|o| o.set(MADE_HERE));
-    crate::host::trail(|| {
-        let label = LABEL.with(|l| l.borrow().clone());
-        format!(
-            "pipeline library: made {label} in {:.1} ms (the library did not load it: {refused})",
-            began.elapsed().as_secs_f64() * 1e3
-        )
-    });
-    let _all = one_call();
-    let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
-    let _call = call("store", name);
-    // SAFETY: a live pipeline; a name already stored (a description that
-    // differs) is refused, which leaves the library as it was.
-    if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
-        library.added.fetch_add(1, Ordering::Relaxed);
+    if let Some(shard) = shard {
+        let _all = one_call();
+        let _stores = shard.saving.read().unwrap_or_else(|e| e.into_inner());
+        let _call = call("store", name);
+        // SAFETY: a live pipeline; a name already stored (a description
+        // that differs, or another thread's store) is refused, which leaves
+        // the library as it was.
+        if unsafe { shard.value.library.StorePipeline(wide, &pso) }.is_ok() {
+            shard.note_store();
+        }
     }
     Ok(pso)
 }
 
-/// Writes the library and the early list if pipelines were added since the
-/// last save and `SAVE_EVERY` has passed (or `now`).
+/// Writes the shards that gained pipelines, the early list and the
+/// records for `victory warm`, if `SAVE_EVERY` has passed since the last
+/// save (or `now`). One save at a time: a save asked for while one runs is
+/// skipped, unless `now` (which waits for it).
 pub(crate) fn save(now: bool) {
-    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
-    let (Some(dir), Some(library)) = (DIR.get(), library()) else {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    static SAVING: Mutex<()> = Mutex::new(());
+    const SAVE_EVERY: Duration = Duration::from_secs(20);
+    let Some(dir) = DIR.get() else {
         return;
     };
     {
@@ -659,125 +698,253 @@ pub(crate) fn save(now: bool) {
         if !now && last.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
             return;
         }
-        *last = Some(std::time::Instant::now());
+        *last = Some(Instant::now());
     }
+    let _saving = if now {
+        SAVING.lock().unwrap_or_else(|e| e.into_inner())
+    } else {
+        match SAVING.try_lock() {
+            Ok(g) => g,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => return,
+        }
+    };
     if let Err(e) = std::fs::create_dir_all(dir) {
         tracing::warn!(error = %e, "host pipeline library not saved");
         return;
     }
-    let tmp = dir.join(LIBRARY_FILE).with_extension("tmp");
-    // The bytes of the library written to `tmp`; 0 when no pipeline was
-    // added: the library on disk is then what it was, and only the early
-    // list is written (a title pipeline first drawn with wrote all 1,352 MB
-    // of the library again: run 60's second save).
-    let bytes = {
-        let _all = one_call();
-        // No store between asking the size and writing; loads go on.
-        let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
-        let added = library.added.load(Ordering::Relaxed);
-        // Records for `victory warm` waiting count as a change too.
-        let recorded = super::warm::changed();
-        if !USED_CHANGED.swap(false, Ordering::Relaxed) && added == 0 && !recorded {
-            return;
-        }
-        if added == 0 {
-            0
-        } else {
-            // SAFETY: a plain query.
-            let size = unsafe { library.library.GetSerializedSize() };
-            let _call = call("serialise", "the whole library");
-            if let Err(e) = serialise(&library.library, &tmp, size) {
-                tracing::warn!(error = %e, "host pipeline library not serialised");
-                let _ = std::fs::remove_file(&tmp);
-                return;
-            }
-            library.added.store(0, Ordering::Relaxed);
-            SAVED.store(size as u64, Ordering::Relaxed);
-            size
-        }
-    };
-    // Through `used`: a process that never looked at the list (`victory
-    // warm` before it asks) writes it back as it was, not empty.
-    let used: Vec<String> = used().iter().flatten().cloned().collect();
-    let library_written = if bytes > 0 {
-        replace_library(dir, &tmp)
-    } else {
-        Ok(())
-    };
-    if bytes > 0 && library_written.is_ok() {
-        // In place unless the system refused and the new one waits beside it.
-        let in_place = !dir.join(NEXT_FILE).exists();
-        if in_place && VIEW[0].load(Ordering::Relaxed) != 0 {
-            REPLACED[1].store(crate::host::now_ms(), Ordering::Relaxed);
-            REPLACED[0].fetch_add(1, Ordering::Relaxed);
-        }
+    let totals = save_shards(dir);
+    if totals.shards > 0 || totals.failed > 0 {
+        SAVED.store(totals.bytes as u64, Ordering::Relaxed);
+        tracing::info!(
+            shards = totals.shards,
+            failed = totals.failed,
+            bytes = totals.bytes,
+            ms = totals.time.as_secs_f64() * 1e3,
+            serialise_ms = totals.serialise.as_secs_f64() * 1e3,
+            write_ms = totals.write.as_secs_f64() * 1e3,
+            old_files_kept_open_elsewhere = totals.held,
+            made = MADE.load(Ordering::Relaxed),
+            loaded = LOADED.load(Ordering::Relaxed),
+            promoted = PROMOTED.load(Ordering::Relaxed),
+            started_early = EARLY.load(Ordering::Relaxed),
+            "host pipeline library saved"
+        );
         crate::host::trail(|| {
             format!(
-                "pipeline library: saved {bytes} bytes, {}",
-                if in_place {
-                    "renamed over the library's file"
-                } else {
-                    "left beside the library's file for the next start"
-                }
+                "pipeline library: saved {} shards, {} bytes, in {:.1} ms",
+                totals.shards,
+                totals.bytes,
+                totals.time.as_secs_f64() * 1e3
             )
         });
     }
-    let written = library_written
-        .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()))
-        .and_then(|()| super::warm::save(dir));
-    match written {
-        Ok(()) => tracing::info!(
-            bytes,
-            early = used.len(),
-            made = MADE.load(Ordering::Relaxed),
-            loaded = LOADED.load(Ordering::Relaxed),
-            started_early = EARLY.load(Ordering::Relaxed),
-            "host pipeline library saved"
-        ),
-        Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),
+    // Apart from the library: a failed shard does not hold the list back.
+    if USED_CHANGED.swap(false, Ordering::Relaxed) {
+        // Through `used`: a process that never looked at the list (`victory
+        // warm` before it asks) writes it back as it was, not empty.
+        let used: Vec<String> = used().iter().flatten().cloned().collect();
+        match write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()) {
+            Ok(()) => tracing::info!(early = used.len(), "early pipeline list saved"),
+            Err(e) => {
+                USED_CHANGED.store(true, Ordering::Relaxed);
+                tracing::warn!(error = %e, "early pipeline list not saved");
+            }
+        }
+    }
+    if super::warm::changed()
+        && let Err(e) = super::warm::save(dir)
+    {
+        tracing::warn!(error = %e, "pipeline records not saved");
     }
 }
 
-/// Writes the library's `size` serialised bytes to the file `tmp`: through
-/// a mapping of that file, so that the bytes are the file's pages and not
-/// 1.3 GB more of the process's own memory for the seconds a save takes;
-/// through a buffer where the file cannot be mapped (and with
-/// `VICTORY_LIBRARY_MAP=0`).
-fn serialise(
-    library: &ID3D12PipelineLibrary1,
-    tmp: &std::path::Path,
-    size: usize,
-) -> std::io::Result<()> {
+/// What a save wrote, and where its time went.
+#[derive(Default)]
+struct Totals {
+    shards: usize,
+    failed: usize,
+    bytes: usize,
+    held: usize,
+    time: Duration,
+    serialise: Duration,
+    write: Duration,
+}
+
+/// Saves every opened shard that gained pipelines into `dir`.
+fn save_shards(dir: &Path) -> Totals {
+    let started = Instant::now();
+    let mut totals = Totals::default();
+    for (index, cell) in SHARDS.iter().enumerate() {
+        let Some(Some(shard)) = cell.get() else {
+            continue;
+        };
+        let saved = {
+            let _all = one_call();
+            let _call = call("serialise", &format!("shard {index:x}"));
+            disk::save_dirty(shard, dir, index, |library, tmp| {
+                serialise(&library.library, tmp)
+            })
+        };
+        match saved {
+            Ok(None) => {}
+            Ok(Some(s)) => {
+                totals.shards += 1;
+                totals.bytes += s.bytes;
+                totals.serialise += s.serialise;
+                totals.write += s.write;
+                totals.held += s.pruned.held;
+                SAVES[1].store(crate::host::now_ms(), Ordering::Relaxed);
+                SAVES[0].fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(
+                    shard = index,
+                    generation = s.generation,
+                    bytes = s.bytes,
+                    serialise_ms = s.serialise.as_secs_f64() * 1e3,
+                    write_ms = s.write.as_secs_f64() * 1e3,
+                    removed = s.pruned.removed,
+                    held = s.pruned.held,
+                    "host pipeline library shard saved"
+                );
+            }
+            Err(e) => {
+                totals.failed += 1;
+                tracing::warn!(error = %e, shard = index, "host pipeline library shard not saved; kept for the next save");
+            }
+        }
+    }
+    totals.time = started.elapsed();
+    totals
+}
+
+/// Writes the library into the new file `tmp`: through a mapping of that
+/// file, so that the bytes are the file's pages and not more of the
+/// process's own memory for the time a save takes; through a buffer where
+/// the file cannot be mapped (and with `VICTORY_LIBRARY_MAP=0`).
+fn serialise(library: &ID3D12PipelineLibrary1, tmp: &Path) -> std::io::Result<Written> {
     let failed = |e: windows::core::Error| std::io::Error::other(e.to_string());
-    if mapped()
-        && let Some(mut file) = Mapped::create(tmp, size)
-    {
+    // SAFETY: a plain query.
+    let size = unsafe { library.GetSerializedSize() };
+    if mapped() && size > 0 {
+        let mut file = disk::Mapped::create(tmp, size)?;
         // SAFETY: a buffer of the size the library asks for.
-        return unsafe { library.Serialize(file.bytes_mut()) }.map_err(failed);
+        unsafe { library.Serialize(file.bytes_mut()) }.map_err(failed)?;
+        return Ok(Written::Mapped(file));
     }
     let mut bytes = vec![0u8; size];
     // SAFETY: a buffer of the size the library asks for.
     unsafe { library.Serialize(&mut bytes) }.map_err(failed)?;
-    std::fs::write(tmp, &bytes)
+    Ok(Written::Buffer(bytes))
 }
 
-/// Renames the written library `tmp` over the library's file in `dir`. This
-/// run may have that file mapped: Windows 11 replaces a mapped file, and
-/// the mapping goes on reading the old one for as long as a handle on it
-/// is open ([`holds`]; with none, only the pages in memory at that moment
-/// stay: the rest read as zeros). Where a system refuses, the new library
-/// is left beside it as [`NEXT_FILE`] for the next start.
-fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Result<()> {
-    std::fs::rename(tmp, dir.join(LIBRARY_FILE))
-        .or_else(|_| std::fs::rename(tmp, dir.join(NEXT_FILE)))
+/// The library files in `dir` a process may have open (for `victory
+/// warm`'s check that no game is running).
+pub(crate) fn files(dir: &Path) -> Vec<PathBuf> {
+    disk::files(dir)
 }
 
-/// Writes `bytes` to a temporary file beside `path`, then renames it over
-/// `path`: a reader never sees a part.
-pub(crate) fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)
+/// What the library in `dir` holds on disk, a line per file.
+pub(crate) fn describe(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut total = 0;
+    for path in disk::files(dir) {
+        let bytes = std::fs::metadata(&path).map_or(0, |m| m.len());
+        total += bytes;
+        out.push(format!(
+            "{:>10.1} MB  {}",
+            bytes as f64 / 1e6,
+            path.file_name().unwrap_or_default().to_string_lossy()
+        ));
+    }
+    out.push(format!("{:>10.1} MB  in all", total as f64 / 1e6));
+    out
+}
+
+/// Renames the old single library in `dir` to `*.retired`, so that runs no
+/// longer read it. Refused while anyone has it open (it is opened without
+/// sharing deletes).
+pub(crate) fn retire_legacy(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    for file in [disk::LEGACY_NEXT, disk::LEGACY_FILE] {
+        let path = dir.join(file);
+        if path.exists() {
+            let to = dir.join(format!("{file}.retired"));
+            std::fs::rename(&path, &to)?;
+            out.push(to);
+        }
+    }
+    Ok(out)
+}
+
+/// Times a save of the whole old single library (as the builds before
+/// shards saved at every save) and of each shard, in `dir`: opening each
+/// library, serialising it into a new file and flushing that to the disk.
+/// The files written are removed. Lines for the report.
+pub(crate) fn bench(dir: &Path) -> std::io::Result<Vec<String>> {
+    let device = device().ok_or_else(|| std::io::Error::other("no host device"))?;
+    let mut out = Vec::new();
+    let mut time = |what: String, blob: Blob| -> std::io::Result<Option<Duration>> {
+        let started = Instant::now();
+        let Ok(library) = make(device, blob.bytes()) else {
+            out.push(format!("{what}: rejected by the host"));
+            return Ok(None);
+        };
+        let opened = started.elapsed();
+        let tmp = disk::temp_path(dir, 0);
+        let begun = Instant::now();
+        let written = serialise(&library, &tmp)?;
+        let serialised = begun.elapsed();
+        let bytes = match written {
+            Written::Mapped(file) => {
+                // SAFETY: our view.
+                unsafe { windows_sys::Win32::System::Memory::FlushViewOfFile(file.at.Value, 0) };
+                file.len
+            }
+            Written::Buffer(bytes) => {
+                std::fs::write(&tmp, &bytes)?;
+                bytes.len()
+            }
+        };
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&tmp)?
+            .sync_all()?;
+        let save = begun.elapsed();
+        let _ = std::fs::remove_file(&tmp);
+        out.push(format!(
+            "{what}: {:.1} MB, opened in {:.0} ms; save {:.0} ms (serialise {:.0} ms, write {:.0} ms)",
+            bytes as f64 / 1e6,
+            opened.as_secs_f64() * 1e3,
+            save.as_secs_f64() * 1e3,
+            serialised.as_secs_f64() * 1e3,
+            (save - serialised).as_secs_f64() * 1e3
+        ));
+        Ok(Some(save))
+    };
+    for file in [disk::LEGACY_NEXT, disk::LEGACY_FILE] {
+        if let Some(blob) = Blob::open(&dir.join(file), mapped())? {
+            time(format!("old single library {file}"), blob)?;
+        }
+    }
+    let mut saves = Vec::new();
+    for index in 0..disk::SHARDS {
+        if let Some((generation, blob)) = disk::newest(dir, index, mapped())?.into_iter().next()
+            && let Some(save) = time(format!("shard {index:x} generation {generation}"), blob)?
+        {
+            saves.push(save);
+        }
+    }
+    if !saves.is_empty() {
+        saves.sort();
+        out.push(format!(
+            "shards: {} saved one at a time, median {:.0} ms, max {:.0} ms, all {:.0} ms",
+            saves.len(),
+            saves[saves.len() / 2].as_secs_f64() * 1e3,
+            saves[saves.len() - 1].as_secs_f64() * 1e3,
+            saves.iter().sum::<Duration>().as_secs_f64() * 1e3
+        ));
+    }
+    Ok(out)
 }
 
 /// Title pipeline keys requested by draws or dispatches (this run and the last).
@@ -837,125 +1004,252 @@ mod tests {
         assert_ne!(a, name("mesh", b"root", &[b"vs", b"ps"], "state"));
         // Parts do not run into each other.
         assert_ne!(a, name("graphics", b"root", &[b"vsp", b"s"], "state"));
+        // Names spread over every shard.
+        let mut seen = [0usize; disk::SHARDS];
+        for i in 0..4096u32 {
+            seen[disk::shard_of(&name("compute", b"", &[&i.to_le_bytes()], ""))] += 1;
+        }
+        assert!(seen.iter().all(|&n| n > 150), "{seen:?}");
     }
 
     #[test]
     fn a_rejected_blob_gives_an_empty_library() {
-        let Some(device) = crate::host::host().and_then(|h| h.device.cast::<ID3D12Device1>().ok())
-        else {
+        let Some(device) = device() else {
             return; // no host GPU here
         };
-        let library = open(&device, Blob::Held(b"not a pipeline library".repeat(16)))
-            .expect("an empty library");
+        let shard = open_shard(
+            device,
+            3,
+            vec![(7, Blob::Held(b"not a pipeline library".repeat(16)))],
+        )
+        .expect("an empty library");
         // SAFETY: a plain query on a live library.
-        assert!(unsafe { library.library.GetSerializedSize() } > 0);
-        assert!(matches!(library._blob, Blob::None));
+        assert!(unsafe { shard.value.library.GetSerializedSize() } > 0);
+        assert!(matches!(shard.value._blob, Blob::None));
+        // Saves go after the rejected generation.
+        assert_eq!(shard.generation.load(Ordering::Relaxed), 7);
     }
 
-    /// A mapped file reads as the file's bytes, a file written through a
-    /// mapping holds what was written, and the library's file can be
-    /// replaced while it is mapped (or the new one waits as the next).
-    #[test]
-    fn the_library_file_is_mapped_and_replaced() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(LIBRARY_FILE);
-        assert!(matches!(Blob::of(dir.path()), Blob::None), "no file yet");
-        std::fs::write(&path, b"").unwrap();
-        assert!(matches!(Blob::of(dir.path()), Blob::None), "an empty file");
-        let old: Vec<u8> = (0..200_000u32).map(|i| i as u8).collect();
-        std::fs::write(&path, &old).unwrap();
-        let blob = Blob::of(dir.path());
-        assert!(matches!(blob, Blob::Mapped(_)) || !mapped());
-        assert_eq!(blob.bytes(), &old[..]);
-        // A save while the old file is mapped.
-        let tmp = path.with_extension("tmp");
-        let new: Vec<u8> = (0..300_000u32).map(|i| (i * 7) as u8).collect();
-        {
-            let mut file = Mapped::create(&tmp, new.len()).expect("a new file, mapped");
-            file.bytes_mut().copy_from_slice(&new);
-        }
-        assert_eq!(std::fs::read(&tmp).unwrap(), new);
-        replace_library(dir.path(), &tmp).unwrap();
-        assert!(!tmp.exists());
-        // The mapping still reads the old library.
-        assert_eq!(blob.bytes(), &old[..]);
-        drop(blob);
-        // The next start reads the new one, wherever the save left it.
-        assert_eq!(Blob::of(dir.path()).bytes(), &new[..]);
-        assert!(!dir.path().join(NEXT_FILE).exists());
+    /// A compute pipeline of its own (the `n`th: different code, different
+    /// name): its description's parts and its name. The description points
+    /// into the returned parts.
+    struct Test {
+        _code: windows::Win32::Graphics::Direct3D::ID3DBlob,
+        root: ID3D12RootSignature,
+        bytes: Vec<u8>,
+        name: String,
     }
 
-    /// The bytes at `at` of the pattern the test below writes.
-    fn pattern(at: usize, out: &mut [u8]) {
-        for (i, word) in out.chunks_exact_mut(4).enumerate() {
-            let v = ((at / 4 + i) as u32)
-                .wrapping_mul(2_654_435_761)
-                .wrapping_add(1);
-            word.copy_from_slice(&v.to_le_bytes());
-        }
-    }
-
-    /// A file of `len` bytes (whole MiB) of [`pattern`], written past the
-    /// system's cache: none of its pages is in memory afterwards. False
-    /// where the folder's file system does not take such writes.
-    fn write_uncached(path: &std::path::Path, len: usize) -> bool {
-        use std::io::Write;
-        use std::os::windows::fs::OpenOptionsExt;
-        // FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH
-        const UNCACHED: u32 = 0x2000_0000 | 0x8000_0000;
-        const CHUNK: usize = 1 << 20;
-        let Ok(mut file) = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .custom_flags(UNCACHED)
-            .open(path)
-        else {
-            return false;
-        };
-        // Such writes want a buffer on a sector boundary.
-        let mut store = vec![0u8; CHUNK + 4096];
-        let start = store.as_ptr().align_offset(4096);
-        for at in (0..len).step_by(CHUNK) {
-            let chunk = &mut store[start..start + CHUNK];
-            pattern(at, chunk);
-            if file.write_all(chunk).is_err() {
-                return false;
+    impl Test {
+        fn new(device: &ID3D12Device1, n: u32) -> Test {
+            use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+            let source = format!(
+                "[RootSignature(\"RootFlags(0)\")] [numthreads({}, 1, 1)] void main() {{}}",
+                n + 1
+            );
+            let mut code = None;
+            // SAFETY: the source and the out pointer live through the call.
+            unsafe {
+                D3DCompile(
+                    source.as_ptr().cast(),
+                    source.len(),
+                    windows::core::s!("library-test"),
+                    None,
+                    None,
+                    windows::core::s!("main"),
+                    windows::core::s!("cs_5_1"),
+                    0,
+                    0,
+                    &mut code,
+                    None,
+                )
+                .expect("the test shader compiles");
+            }
+            let code: windows::Win32::Graphics::Direct3D::ID3DBlob = code.unwrap();
+            // SAFETY: the blob's own bytes.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    code.GetBufferPointer().cast::<u8>(),
+                    code.GetBufferSize(),
+                )
+            }
+            .to_vec();
+            // SAFETY: a root signature the shader carries.
+            let root: ID3D12RootSignature =
+                unsafe { device.CreateRootSignature(0, &bytes) }.expect("the test root signature");
+            let name = name("compute test", b"", &[&bytes], "");
+            Test {
+                _code: code,
+                root,
+                bytes,
+                name,
             }
         }
-        true
+
+        fn desc(&self) -> D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                // SAFETY: a borrowed pointer the description never releases.
+                pRootSignature: unsafe { std::mem::transmute_copy(&self.root) },
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: self.bytes.as_ptr().cast(),
+                    BytecodeLength: self.bytes.len(),
+                },
+                ..Default::default()
+            }
+        }
+
+        /// The pipeline through [`get`]; `compiled` says whether `create`
+        /// was called.
+        fn get(
+            &self,
+            device: &ID3D12Device1,
+            shard: Option<&Shard>,
+            legacy: Option<&Library>,
+        ) -> (windows::core::Result<ID3D12PipelineState>, bool) {
+            let desc = self.desc();
+            let compiled = std::cell::Cell::new(false);
+            let made = get(
+                shard,
+                || legacy,
+                true,
+                &self.name,
+                // SAFETY: the description points at live data.
+                |library, name| unsafe { library.LoadComputePipeline(name, &desc) },
+                || {
+                    compiled.set(true);
+                    // SAFETY: as above.
+                    unsafe { device.CreateComputePipelineState(&desc) }
+                },
+            );
+            (made, compiled.get())
+        }
     }
 
-    /// The device loss of runs 72, 73 and 82: the library's file is
-    /// replaced while it is mapped, and pages of the mapping that were not
-    /// in memory then are read afterwards (in the runs: pages the trim let
-    /// go and Windows gave to something else). With the file's handle kept
-    /// open they still read as the old file. (With it closed, as before,
-    /// all but the first few read as zeros on the PC this was found on.)
+    fn save_one(shard: &Shard, dir: &Path, index: usize) -> Option<disk::Saved> {
+        disk::save_dirty(shard, dir, index, |l, tmp| serialise(&l.library, tmp)).unwrap()
+    }
+
+    fn reopen(device: &ID3D12Device1, dir: &Path, index: usize) -> Shard {
+        open_in(device, dir, index).unwrap().unwrap()
+    }
+
+    /// Compiled and stored into a shard, saved to its file, and loaded from
+    /// that file by the next "run" without compiling.
     #[test]
-    fn a_replaced_library_file_still_reads_from_the_disk() {
-        const LEN: usize = 8 << 20;
+    fn a_pipeline_round_trips_through_a_shard_file() {
+        let Some(device) = device() else {
+            return; // no host GPU here
+        };
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(LIBRARY_FILE);
-        if !write_uncached(&path, LEN) {
-            return; // no uncached writes here: nothing to show
+        let test = Test::new(device, 0);
+        let index = disk::shard_of(&test.name);
+        let shard = open_shard(device, index, Vec::new()).unwrap();
+        let (made, compiled) = test.get(device, Some(&shard), None);
+        assert!(made.is_ok() && compiled);
+        assert_eq!(shard.added.load(Ordering::Relaxed), 1);
+        let saved = save_one(&shard, dir.path(), index).expect("a dirty shard is saved");
+        assert_eq!(saved.generation, 1);
+        assert!(save_one(&shard, dir.path(), index).is_none(), "clean now");
+        // A second pipeline in the same shard library: the next generation.
+        let other = Test::new(device, 1);
+        let (made, _) = other.get(device, Some(&shard), None);
+        assert!(made.is_ok());
+        assert_eq!(save_one(&shard, dir.path(), index).unwrap().generation, 2);
+        let next = reopen(device, dir.path(), index);
+        assert!(matches!(next.value._blob, Blob::Mapped(_)));
+        for t in [&test, &other] {
+            let (made, compiled) = t.get(device, Some(&next), None);
+            assert!(made.is_ok() && !compiled, "loaded from the saved shard");
         }
-        let mapped = Mapped::open_holding(&path, true).expect("the file, mapped");
-        // A save: the new library, renamed over the mapped one.
-        let tmp = path.with_extension("tmp");
+        assert_eq!(next.added.load(Ordering::Relaxed), 0);
+        // The first generation went with the save; the second is mapped.
+        assert_eq!(disk::generations(dir.path())[index], [2]);
+        // A third pipeline: generation 3 is saved, and generation 2, mapped
+        // by `next`, stays until the next start opens generation 3.
+        let third = Test::new(device, 4);
+        assert!(third.get(device, Some(&next), None).0.is_ok());
+        assert_eq!(save_one(&next, dir.path(), index).unwrap().pruned.held, 1);
+        assert_eq!(disk::generations(dir.path())[index], [3, 2]);
+        drop(next);
+        let last = reopen(device, dir.path(), index);
+        assert_eq!(disk::generations(dir.path())[index], [3]);
+        for t in [&test, &other, &third] {
+            let (made, compiled) = t.get(device, Some(&last), None);
+            assert!(made.is_ok() && !compiled);
+        }
+        assert_eq!(last.added.load(Ordering::Relaxed), 0);
+    }
+
+    /// A pipeline in the old single library only: loaded from it without
+    /// compiling and stored into its shard, which the next save writes;
+    /// from then on the shard alone has it.
+    #[test]
+    fn a_pipeline_in_the_old_library_moves_into_its_shard() {
+        let Some(device) = device() else {
+            return; // no host GPU here
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let test = Test::new(device, 2);
+        let index = disk::shard_of(&test.name);
+        // The old library, written as the builds before shards did.
         {
-            let mut file = Mapped::create(&tmp, LEN).expect("a new file, mapped");
-            file.bytes_mut().fill(0xEE);
+            let old = open_shard(device, index, Vec::new()).unwrap();
+            let (made, compiled) = test.get(device, Some(&old), None);
+            assert!(made.is_ok() && compiled);
+            let tmp = dir.path().join("old.tmp");
+            let bytes = match serialise(&old.value.library, &tmp).unwrap() {
+                Written::Mapped(file) => file.bytes().to_vec(),
+                Written::Buffer(bytes) => bytes,
+            };
+            std::fs::remove_file(&tmp).ok();
+            std::fs::write(dir.path().join(disk::LEGACY_FILE), bytes).unwrap();
         }
-        replace_library(dir.path(), &tmp).unwrap();
-        // Every page of the old mapping, read for the first time now.
-        let mut expected = vec![0u8; 4096];
-        for (page, bytes) in mapped.bytes().chunks(4096).enumerate() {
-            pattern(page * 4096, &mut expected);
-            assert!(
-                bytes == &expected[..],
-                "page {page} of the replaced library no longer reads as the old file"
-            );
-        }
+        let legacy = open_legacy(device, dir.path()).expect("the old library");
+        assert!(matches!(legacy._blob, Blob::Mapped(_)));
+        let shard = open_shard(device, index, Vec::new()).unwrap();
+        let promoted = PROMOTED.load(Ordering::Relaxed);
+        let (made, compiled) = test.get(device, Some(&shard), Some(&legacy));
+        assert!(made.is_ok() && !compiled, "loaded from the old library");
+        assert!(PROMOTED.load(Ordering::Relaxed) > promoted);
+        assert_eq!(
+            shard.added.load(Ordering::Relaxed),
+            1,
+            "stored into the shard"
+        );
+        save_one(&shard, dir.path(), index).unwrap();
+        // The next run: the shard has it, with no old library at all.
+        let next = reopen(device, dir.path(), index);
+        let (made, compiled) = test.get(device, Some(&next), None);
+        assert!(made.is_ok() && !compiled);
+        assert_eq!(next.added.load(Ordering::Relaxed), 0);
+        // The old file is as it was.
+        assert!(dir.path().join(disk::LEGACY_FILE).exists());
+    }
+
+    /// With compiling off (`victory library split`), a pipeline in no
+    /// library is not made.
+    #[test]
+    fn split_compiles_nothing() {
+        let Some(device) = device() else {
+            return; // no host GPU here
+        };
+        let test = Test::new(device, 3);
+        let shard = open_shard(device, 0, Vec::new()).unwrap();
+        let desc = test.desc();
+        take_outcome();
+        let made = get(
+            Some(&shard),
+            || None,
+            false,
+            &test.name,
+            // SAFETY: the description points at live data.
+            |library, name| unsafe { library.LoadComputePipeline(name, &desc) },
+            || -> windows::core::Result<ID3D12PipelineState> {
+                panic!("compiled with compiling off")
+            },
+        );
+        assert!(made.is_err());
+        assert_eq!(take_outcome(), MISSING_HERE);
+        assert_eq!(shard.added.load(Ordering::Relaxed), 0);
     }
 }
