@@ -188,6 +188,7 @@ const TRANSLATION_SWITCHES: &[&str] = &[
     "VICTORY_STRICT_JOINS",
     "VICTORY_DXCOMPILER",
     "VICTORY_WATERFALL_VALUES",
+    "VICTORY_MUL_LEGACY",
 ];
 
 /// What, besides the translator itself ([`crate::TRANSLATOR_FINGERPRINT`]),

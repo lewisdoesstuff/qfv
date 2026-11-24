@@ -3507,9 +3507,18 @@ impl<'a> Lower<'a> {
     }
 
     /// `0 × anything = 0`, as in D3D9.
+    ///
+    /// `VICTORY_MUL_LEGACY=ieee` (an experiment for measuring, not exact): a
+    /// plain IEEE product, which differs for 0 × inf, 0 × NaN and the sign
+    /// of a zero product.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
+        static IEEE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let c = self.cur;
         let m = self.s.m.bin(c, Bin::Mul, a, b);
+        if *IEEE.get_or_init(|| std::env::var_os("VICTORY_MUL_LEGACY").is_some_and(|v| v == "ieee"))
+        {
+            return m;
+        }
         let zero = self.s.m.f32(0);
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
