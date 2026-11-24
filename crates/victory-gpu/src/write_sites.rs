@@ -387,14 +387,33 @@ fn open_sampled(from: usize, to: usize) -> usize {
         if a >= e {
             continue;
         }
+        // Units not yet opened, joined into spans: one protection change
+        // per span, not per unit (our copy-back writes megabytes into the
+        // sampled pages; a change per 4 KiB unit made sample frames
+        // ~300 ms slower in run 23).
+        let mut span: Option<(usize, usize)> = None;
+        let flush = |span: &mut Option<(usize, usize)>, opened: &mut usize| {
+            if let Some((sa, se)) = span.take()
+                && protect(sa, se - sa, old)
+            {
+                *opened += se - sa;
+            }
+        };
         let mut u = (a & !(unit - 1)).max(start);
         while u < e {
             let next = ((u & !(unit - 1)) + unit).min(end);
-            if s.opened.insert(u) && protect(u, next - u, old) {
-                opened += next - u;
+            if s.opened.insert(u) {
+                match &mut span {
+                    Some((_, se)) if *se == u => *se = next,
+                    _ => {
+                        flush(&mut span, &mut opened);
+                        span = Some((u, next));
+                    }
+                }
             }
             u = next;
         }
+        flush(&mut span, &mut opened);
     }
     opened
 }
