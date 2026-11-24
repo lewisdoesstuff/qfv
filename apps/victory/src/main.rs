@@ -84,6 +84,11 @@ enum Command {
         /// Worker threads (default: every logical core).
         #[arg(long)]
         jobs: Option<usize>,
+        /// Translate only the containers a file lists, one `file@0xOFFSET`
+        /// per line as `--list` prints them (the file is matched by name;
+        /// anything after the first space is ignored).
+        #[arg(long, value_name = "FILE")]
+        only: Option<PathBuf>,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -152,6 +157,7 @@ fn main() -> Result<()> {
             pipelines,
             list,
             jobs,
+            only,
         } => {
             // `VICTORY_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
             if let Some(n) = std::env::var("VICTORY_VIEW_LIMIT").ok().and_then(|v| v.parse().ok()) {
@@ -161,7 +167,7 @@ fn main() -> Result<()> {
             if let Some(n) = std::env::var("VICTORY_HOST_WAVE").ok().and_then(|v| v.parse().ok()) {
                 victory_shader::emit::set_host_max_wave(n);
             }
-            translate::run(paths, validate, pipelines, list, jobs)
+            translate::run(paths, validate, pipelines, list, jobs, only)
         }
         Command::Run {
             exe,
