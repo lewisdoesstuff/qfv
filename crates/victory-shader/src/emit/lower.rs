@@ -1365,9 +1365,9 @@ impl<'a> Lower<'a> {
             s.threads = Some([group / 2, 1, 1]);
             s.lds_dwords = cs.lds_bytes() / 4;
             console_lanes = true;
-            // console threads go to host waves 64 at a time (`wave_base`)
-            halves = Some(s.lds_dwords);
-            s.lds_dwords += 1;
+            // console threads go to host waves 64 at a time (`wave_base`; no LDS counter: the
+            // host group is one-dimensional, its waves runs of 32 flat ids)
+            halves = Some(u32::MAX);
             s.wave_size = Some(32);
         } else if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
@@ -3847,6 +3847,20 @@ impl<'a> Lower<'a> {
         if let Some(v) = self.wave_base {
             return Some(v);
         }
+        if self.paired {
+            // Paired, the host group is one-dimensional (`[n / 2, 1, 1]`): a host wave is a run
+            // of 32 flat ids from a multiple of 32 (as for the mesh form, AnyPS5's
+            // `WorkgroupLocalSize`), and runs console wave (first / 32). No LDS, no barrier.
+            let (e, i32t) = (self.s.entry, self.s.t.i32);
+            let flat = self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+            let first = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[flat]);
+            let (not31, one) = (self.s.m.i32(!31), self.s.m.i32(1));
+            let wave = self.s.m.bin(e, Bin::And, first, not31);
+            let base = self.s.m.bin(e, Bin::Shl, wave, one);
+            self.s.flags |= flags::WAVE_OPS;
+            self.wave_base = Some(base);
+            return Some(base);
+        }
         let (e, i32t) = (self.s.entry, self.s.t.i32);
         let lds = self.s.lds();
         let k = self.s.m.i32(slot);
@@ -3856,8 +3870,7 @@ impl<'a> Lower<'a> {
         self.group_sync(e);
         let lane = self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
         let first = self.s.m.cmp(e, pred::EQ, lane, zero);
-        // (paired: each host wave runs a whole console wave)
-        let k32 = self.s.m.i32(if self.paired { 64 } else { 32 });
+        let k32 = self.s.m.i32(32);
         let add = self.s.m.select(e, first, k32, zero);
         let ptr = self.s.m.element(e, lds, k);
         let old = self.s.m.atomic(e, Rmw::Add, ptr, add);
