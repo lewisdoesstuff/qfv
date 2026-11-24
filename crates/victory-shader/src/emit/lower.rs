@@ -2895,6 +2895,41 @@ impl<'a> Lower<'a> {
         Some((lo, hi))
     }
 
+    /// The title address of the buffer view descriptor load `site` reads, low and high
+    /// dword, from the host's table by heap slot ([`super::shader::SLOT_ADDRESSES_AT`]): for
+    /// a view in a table or the heap at an index the code computes, read in the current
+    /// block. None for a load [`Self::heap_index`] cannot place.
+    fn slot_address(&mut self, site: Site) -> Option<(V, V)> {
+        let a = self.scalar.get(&site).copied()?;
+        let rp = *self.x.native.layout.get(a.param)?;
+        if !matches!(rp.root, RootType::Table | RootType::ResourceHeap) {
+            return None;
+        }
+        let slot = self.heap_index(site, 0, false).ok()?;
+        let c = self.cur;
+        let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
+        let i32t = self.s.t.i32;
+        let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last]);
+        let three = self.s.m.i32(3);
+        let byte = self.s.m.bin(c, Bin::Shl, slot, three);
+        let at = self.s.m.i32(super::shader::SLOT_ADDRESSES_AT);
+        let byte = self.s.m.bin(c, Bin::Add, byte, at);
+        let h = self.s.root_srv_handle(super::shader::SLOT_STRIDES);
+        let iu = self.s.m.undef(self.s.t.i32);
+        let mask = self.s.m.i8(3);
+        let align = self.s.m.i32(4);
+        let r = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, byte, iu, mask, align],
+        );
+        let (lo, hi) = (self.s.m.extract(c, r, 0), self.s.m.extract(c, r, 1));
+        Some((self.as_int(lo), self.as_int(hi)))
+    }
+
     /// `lo`, `hi` plus the instruction's byte offset `off`, with the carry.
     fn address_plus(&mut self, lo: V, hi: V, off: i32) -> (V, V) {
         if off == 0 {
@@ -3243,10 +3278,26 @@ impl<'a> Lower<'a> {
         // say) is the ballot of the lanes that are there: all of them, where two exchanging
         // host waves know every lane runs that block.
         let made = self.def_block.get(&lo).copied();
+        // A console wave32 compute program whose waves are the host's: every lane of the wave
+        // is in a block no per-lane branch separates from the entry (wave-wide ones do not),
+        // so its ballot there holds the lanes elsewhere too.
+        let own_waves = self.exchange.is_none()
+            && !self.paired
+            && !self.x.native.wave64
+            && self.console_lanes
+            && self.mask_data == MaskData::Console
+            && self.s.threads.is_some();
+        let own_whole = own_waves
+            && made.is_none_or(|b| {
+                all_lane_blocks(self.x.st).is_some_and(|all| all.get(b).copied().unwrap_or(false))
+            });
         // (paired: every lane runs every block, both halves' bits are at hand)
-        let whole = self.paired || self.exchange.is_some() && !self.local && made.is_none_or(|b| self.all_lanes(b));
+        let whole = self.paired
+            || own_whole
+            || self.exchange.is_some() && !self.local && made.is_none_or(|b| self.all_lanes(b));
         if !self.x.st.active.contains(&lo) && !whole {
-            if self.exchange.is_some() && !self.local {
+            if self.exchange.is_some() && !self.local || own_waves {
+                // (named for `emit`'s retry, which takes the branches around it wave-wide)
                 need(made.unwrap_or(0));
             }
             return Err(MASK_ELSEWHERE);
@@ -5953,6 +6004,26 @@ impl<'a> Lower<'a> {
             // from the host, the other dwords have no value.
             if count <= 4
                 && let Some((lo, hi)) = self.view_address(site)
+            {
+                for k in 0..count {
+                    let reg = Reg::S(code + k as u8);
+                    match k {
+                        0 => self.write(inst, reg, lo, None),
+                        1 => self.write(inst, reg, hi, None),
+                        _ => {
+                            if let Some(v) = inst.write(reg) {
+                                self.vals.insert(v, Val::Missing(OTHER));
+                                self.stale.insert(v);
+                            }
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            // The same for a view picked at an index the code computes (a table offset
+            // plus a run-time term): its address from the host's table by heap slot.
+            if count <= 4
+                && let Some((lo, hi)) = self.slot_address(site)
             {
                 for k in 0..count {
                     let reg = Reg::S(code + k as u8);
