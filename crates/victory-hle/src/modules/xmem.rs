@@ -342,9 +342,15 @@ pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
 
 const PAGE: usize = 64 << 10;
 
-/// A section, and our own view of all of it once one was needed
-/// ([`write_alias`]; 0: none yet).
-struct Section(HANDLE, std::sync::OnceLock<usize>);
+/// A section, our own view of all of it once one was needed
+/// ([`write_alias`]; 0: none yet), and the pages committed in that view
+/// (they stay committed while the view lives; used under the
+/// physical-page lock).
+struct Section(
+    HANDLE,
+    std::sync::OnceLock<usize>,
+    Mutex<std::collections::HashSet<usize>>,
+);
 
 // SAFETY: a section handle may be used from any thread.
 unsafe impl Send for Section {}
@@ -409,9 +415,17 @@ fn write_alias(at: usize, data: &[u8]) -> bool {
         let to = alias + slice.index * PAGE + (address - base);
         // The title's view shows these pages, so they are committed in the
         // section; committing them in our view as well takes nothing more.
+        // Once per page: a system call per write was most of its cost.
         let (first, last) = (to & !(PAGE - 1), (to + n).next_multiple_of(PAGE));
-        if !commit(first, last - first) {
-            return false;
+        {
+            let mut committed = slice.section.2.lock().unwrap_or_else(|e| e.into_inner());
+            let pages = (first - alias) / PAGE..(last - alias) / PAGE;
+            if !pages.clone().all(|p| committed.contains(&p)) {
+                if !commit(first, last - first) {
+                    return false;
+                }
+                committed.extend(pages);
+            }
         }
         // SAFETY: `n` committed read-write bytes of our view, the same
         // physical pages the title sees at `address`.
@@ -496,7 +510,11 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // For the GPU side's in-place census: only a committed section can be
     // opened as a host heap.
     victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
-    let section = Arc::new(Section(handle, std::sync::OnceLock::new()));
+    let section = Arc::new(Section(
+        handle,
+        std::sync::OnceLock::new(),
+        Mutex::default(),
+    ));
     let mut physical = physical();
     let first = physical.next_page;
     physical.next_page += n * FRAMES;
