@@ -475,6 +475,19 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     Some(written)
 }
 
+/// For diagnostics: whether `at`'s block is guarded (read-only by our
+/// hand), clean (not written since a copy took it), and noted absent.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn guard_state(at: usize) -> (bool, bool, bool) {
+    let g = guards();
+    let block = at / BLOCK;
+    (
+        g.protected.contains(&block),
+        g.clean.contains(&block),
+        g.absent.contains(&block),
+    )
+}
+
 /// Whether `[start, end)` is view memory. The title's views lie in
 /// placeholders, mapped and unmapped block by block as it streams, so a
 /// range can begin in a block that is not mapped right now: the first
