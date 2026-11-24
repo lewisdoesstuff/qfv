@@ -27,6 +27,10 @@ pub(super) mod intersect;
 
 type Why = &'static str;
 
+/// Why a `v_interp_p1*` result has no value of its own: only its second
+/// half reads it (see [`Lower::interp`]).
+const FIRST_HALF: Why = "the first half of an interpolation";
+
 /// How an interpolation evaluates an input channel.
 #[derive(Debug, Clone, Copy)]
 enum Eval {
@@ -5093,10 +5097,7 @@ impl<'a> Lower<'a> {
                 let x = if base == name {
                     x
                 } else {
-                    let old = match inst.read(Reg::V(reg)) {
-                        Some(v) => self.i32_of(v)?,
-                        None => self.s.m.i32(0),
-                    };
+                    let old = self.kept(inst, reg)?;
                     let half = self.s.m.i32(0xFFFF);
                     let x = self.s.m.bin(c, Bin::And, x, half);
                     let (x, keep) = if name.ends_with("_hi") {
@@ -7846,10 +7847,7 @@ impl<'a> Lower<'a> {
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("a mixed-precision result");
                 };
-                let old = match inst.read(Reg::V(reg)) {
-                    Some(o) => self.i32_of(o)?,
-                    None => self.s.m.i32(0),
-                };
+                let old = self.kept(inst, reg)?;
                 let h = self
                     .s
                     .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[r]);
@@ -9403,7 +9401,7 @@ impl<'a> Lower<'a> {
 
     fn interp(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
         let Some(&interp) = self.interps.get(&site) else {
-            return Err("the first half of an interpolation");
+            return Err(FIRST_HALF);
         };
         let name = inst.name();
         let (dst, src) = match &inst.fields {
@@ -9678,6 +9676,18 @@ impl<'a> Lower<'a> {
             self.s.m.cast(entry, Cast::Bitcast, v, self.s.t.f32)
         } else {
             v
+        }
+    }
+
+    /// The value of VGPR `reg` before a write of one of its 16-bit halves,
+    /// which keeps the other half. A first half of an interpolation has no
+    /// value here, but the compiler reuses its register for 16-bit values
+    /// only once it is dead (its second half has read it), so the half it
+    /// keeps is never read: 0 stands for it.
+    fn kept(&mut self, inst: &Inst, reg: u8) -> Result<V, Why> {
+        match inst.read(Reg::V(reg)).map(|o| self.i32_of(o)) {
+            None | Some(Err(FIRST_HALF)) => Ok(self.s.m.i32(0)),
+            Some(r) => r,
         }
     }
 
