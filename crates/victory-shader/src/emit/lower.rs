@@ -5528,7 +5528,11 @@ impl<'a> Lower<'a> {
                 .find_map(|(s, _)| use_of(*s))
         };
         let use_at = use_of(site).or_else(twin);
-        let Some((at, first)) = use_at else {
+        // The instruction that uses the descriptor tells the view's kind; for one nothing
+        // uses, its used-resource entry or its size does (`at` none).
+        let (at, first) = if let Some((at, first)) = use_at {
+            (Some(at), first)
+        } else {
             // A descriptor kept per lane in VGPRs (`Resources::lane_copied`): the code only
             // copies its dwords and compares them, lane against first lane, and every load
             // that reaches those lanes reads one address. Each dword stands in as its place
@@ -5555,6 +5559,25 @@ impl<'a> Lower<'a> {
                 self.stale.extend(inst.writes.iter().map(|w| w.1));
                 return Err("a sampler's descriptor read as data");
             }
+            // A buffer nothing reads through, whose record count the code checks
+            // (`GetDimensions`; the title's ShallowWaterSim
+            // CS_MinTimestepReduce returns early on an empty one, ceb5eb68cd99cb07): its
+            // used-resource entry says it is a buffer view. An image descriptor (8 dwords)
+            // nothing samples, whose width and height the code reads (`GetDimensions` of a
+            // texture picked from the heap: PS_PuddleDetect, 7d0f14ce44746d7e): its sizes,
+            // as for an image that is sampled.
+            // shortcut: such an image is taken to be 2D (no instruction tells its
+            // dimension); the type field says 2D and the depth reads 1.
+            let entry = self.used_kind(&Source::Loaded { load: site, first: 0 });
+            let buffer = entry.is_some_and(|u| {
+                matches!(u.kind, ResourceType::Srv | ResourceType::Uav) && u.dwords == 4
+            });
+            let image = entry.is_none_or(|u| {
+                matches!(u.kind, ResourceType::Srv | ResourceType::Uav) && u.dwords == 8
+            });
+            if count <= 4 && buffer || count == 8 && image {
+                (None, 0)
+            } else
             // A buffer view the code only takes the address of, to walk
             // the memory behind it (a ray-tracing structure): the address
             // from the host, the other dwords have no value.
@@ -5575,11 +5598,23 @@ impl<'a> Lower<'a> {
                     }
                 }
                 return Ok(());
+            } else {
+                return Err("a descriptor read only as data");
             }
-            return Err("a descriptor read only as data");
         };
         let src = Source::Loaded { load: site, first };
         let used = self.used_kind(&src);
+        let Some(at) = at else {
+            let uav = used.is_some_and(|u| u.kind == ResourceType::Uav);
+            let u = if uav { 0x1000 } else { 0 };
+            let (props, image) = if count == 8 {
+                ((2 | u, 0x409), Some(2))
+            } else {
+                ((11 | u, 0), None)
+            };
+            let what = ((props, image, uav), true);
+            return self.descriptor_fields(inst, site, (code, count, first), (&src, used), what);
+        };
         let ui: &Inst = &self.x.p.blocks[at.0].insts[at.1];
         let un = ui.name();
         let uav = un.contains("store")
@@ -5628,7 +5663,25 @@ impl<'a> Lower<'a> {
             }
             _ => return Err("a scalar memory read as data"),
         };
-        let h = self.handle(site, &src, false, props)?;
+        let what = ((props, image, uav), false);
+        self.descriptor_fields(inst, site, (code, count, first), (&src, used), what)
+    }
+
+    /// [`Lower::descriptor_data`]'s fields of the descriptor loaded at `site` into
+    /// `code..code + count` (its first dword at `first` of them), from the host view's
+    /// dimensions through a handle of `props`: an image's sizes (`image`: its kind) or a
+    /// buffer's record count, and the buffer's address where the code computes with it
+    /// (or, with `unused`, wherever the host can tell it).
+    fn descriptor_fields(
+        &mut self,
+        inst: &Inst,
+        site: Site,
+        (code, count, first): (u8, u32, u8),
+        (src, used): (&Source, Option<&UsedResource>),
+        ((props, image, uav), unused): (((u32, u32), Option<u32>, bool), bool),
+    ) -> Result<(), Why> {
+        const OTHER: Why = "a descriptor's address or format read as data";
+        let h = self.handle(site, src, false, props)?;
         let c = self.cur;
         let i32t = self.s.t.i32;
         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
@@ -5696,7 +5749,7 @@ impl<'a> Lower<'a> {
                         .is_some_and(|v| self.computed_with(v, 6))
                 });
                 if first == 0
-                    && computed
+                    && (computed || unused)
                     && let Some((lo, hi)) = self.view_address(site)
                 {
                     words.extend([(0, lo), (1, hi)]);

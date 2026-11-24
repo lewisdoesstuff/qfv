@@ -522,3 +522,75 @@ fn permlane16_and_x16_read_the_selected_lane_of_a_row() {
     }
 }
 
+/// Descriptors nothing reads through whose size fields the code reads as numbers (the console
+/// compiler's `GetDimensions`): a buffer's record count (the title's ShallowWaterSim
+/// CS_MinTimestepReduce, ceb5eb68cd99cb07, returns early on an empty one) and an image's
+/// width and height (PS_PuddleDetect, 7d0f14ce44746d7e, scales by a heap texture's size). Both
+/// come from the host view's dimensions.
+#[test]
+fn size_fields_of_descriptors_nothing_reads_through_come_from_the_host_view() {
+    let store = |v: u32, at: u32| [0x38 << 26 | 0x1C << 18 | at, 0x80 << 24 | 2 << 16 | v << 8];
+    let mut words = vec![
+        0x3D << 26 | 0x02 << 18 | 12 << 6 | 2,
+        125 << 25 | 0x20, // s_load_dwordx4 s[12:15], s[4:5], 0x20 (table slot 1)
+        0x3D << 26 | 0x03 << 18 | 16 << 6 | 2,
+        125 << 25 | 0x40, // s_load_dwordx8 s[16:23], s[4:5], 0x40 (table slot 2)
+        0xBF8C_C07F,      // s_waitcnt lgkmcnt(0)
+        0x7E02_020E,      // v_mov_b32 v1, s14
+    ];
+    words.extend(store(1, 0));
+    words.push(0x7E02_0212); // v_mov_b32 v1, s18
+    words.extend(store(1, 4));
+    words.push(0x7E02_0211); // v_mov_b32 v1, s17
+    words.extend(store(1, 8));
+    let mut native = native_of(&words, false, 1);
+    let entry = |kind, offset, register, dwords, stride| UsedResource {
+        kind,
+        root: RootType::Table,
+        table_offset_dwords: offset,
+        lower_bound: register,
+        stride,
+        dwords,
+        user_data: 4,
+        slot: 1,
+    };
+    native.used.push(entry(ResourceType::Srv, 8, 1, 4, 16));
+    native.used.push(entry(ResourceType::Srv, 16, 2, 8, 4));
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let shader = lowered(&native, &p, &HashSet::new()).expect("lower");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no SM 6.6 hardware device; not run");
+        return;
+    };
+    let (root, pso) = host
+        .compute_pipeline(&shader)
+        .unwrap_or_else(|e| panic!("compute_pipeline failed: {e}"));
+    let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+    let records = [0u32; 20];
+    let texels = [[0.0f32; 4]; 8];
+    let out = host
+        .dispatch(
+            &root,
+            &pso,
+            &Dispatch {
+                roots: vec![(0, Root::Constants(ud))],
+                views: &[
+                    View::RawUav(4),
+                    View::Buffer { data: &records, stride: super::host::Stride::Raw },
+                    View::Texture(4, 2, &texels),
+                ],
+                samplers: &[],
+                groups: [1, 1, 1],
+            },
+        )
+        .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
+    // 80 bytes of 16-byte records; width 4 and height 2, less one, in the GFX10 fields
+    assert_eq!(out[0][0], 5, "record count");
+    assert_eq!(out[0][1], 1 << 14, "image dword 2: (width - 1) >> 2, (height - 1) << 14");
+    assert_eq!(out[0][2], 3 << 30, "image dword 1: (width - 1) << 30");
+}
