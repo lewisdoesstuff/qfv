@@ -2364,6 +2364,12 @@ impl State {
             return false;
         }
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
+            // Counted with the indirect drops; named here so the frame
+            // report says which they are.
+            #[cfg(feature = "diagnostics")]
+            crate::pipeline::note_why(
+                "indirect: a stage of the ray-tracing structure builder, which is off".to_owned(),
+            );
             return false;
         }
         const DRAW: u32 = 0;

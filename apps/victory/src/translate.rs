@@ -226,6 +226,18 @@ pub fn run(
                     texts.iter().any(|o| label.contains(o.as_str()))
                 });
             }
+            // `VICTORY_ONLY_HASHES=<hash>,<hash>...`: only the containers a run's log names by
+            // these hashes (`hash=` in "first bind", "shader does not translate", ...)
+            if let Ok(hashes) = std::env::var("VICTORY_ONLY_HASHES") {
+                let hashes: HashSet<String> = hashes
+                    .split(',')
+                    .map(|h| h.trim().to_ascii_lowercase())
+                    .collect();
+                jobs.retain(|s| {
+                    s.bytes()
+                        .is_some_and(|b| hashes.contains(&blake3::hash(&b).to_hex()[..16]))
+                });
+            }
             let next = AtomicUsize::new(0);
             std::thread::scope(|s| {
                 for _ in 0..threads.min(jobs.len()) {

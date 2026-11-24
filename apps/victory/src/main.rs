@@ -86,16 +86,16 @@ enum Command {
         /// Worker threads (default: every logical core).
         #[arg(long)]
         jobs: Option<usize>,
+        /// Translate for a host whose waves are MIN-MAX lanes (32-32 for
+        /// NVIDIA): as `VICTORY_HOST_WAVE=MAX`, for the census tools.
+        #[arg(long, value_name = "MIN-MAX")]
+        host_lanes: Option<String>,
         /// Translate only the containers a file lists, one `file@0xOFFSET`
         /// per line as `--list` prints them (the file is matched by name;
         /// anything after the first space is ignored), or `#hash` with the
         /// 16 hex digits a run's log names a container by.
         #[arg(long, value_name = "FILE")]
         only: Option<PathBuf>,
-        /// Translate as for a host whose waves are MIN-MAX lanes (e.g.
-        /// `32-32`; the maximum is what the translation uses).
-        #[arg(long, value_name = "MIN-MAX", value_parser = parse_lanes)]
-        host_lanes: Option<(u32, u32)>,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -175,12 +175,6 @@ enum Console {
     SeriesS,
 }
 
-fn parse_lanes(s: &str) -> Result<(u32, u32), String> {
-    let (a, b) = s.split_once('-').ok_or("MIN-MAX, e.g. 32-32")?;
-    let n = |x: &str| x.parse::<u32>().map_err(|e| e.to_string());
-    Ok((n(a)?, n(b)?))
-}
-
 fn main() -> Result<()> {
     victory_core::logging::init("info");
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
@@ -215,8 +209,12 @@ fn main() -> Result<()> {
             host_lanes,
             only,
         } => {
-            // `--host-lanes MIN-MAX` (as `VICTORY_HOST_WAVE=MAX`): translate as for that host
-            if let Some((_, max)) = host_lanes {
+            // `--host-lanes MIN-MAX`: the most lanes a host wave has
+            if let Some(max) = host_lanes
+                .as_deref()
+                .and_then(|l| l.rsplit('-').next())
+                .and_then(|m| m.parse().ok())
+            {
                 victory_shader::emit::set_host_max_wave(max);
             }
             // `VICTORY_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped

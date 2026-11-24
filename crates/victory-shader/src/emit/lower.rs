@@ -1471,6 +1471,7 @@ impl<'a> Lower<'a> {
                     || n.contains("permute")
                     || n.starts_with("v_mbcnt")
                     || matches!(n, "v_readlane_b32" | "v_writelane_b32")
+                    || n.starts_with("v_permlane")
                     || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
                     || reads_mask_as_data(x.st, i)
             }) || lane_constant_masks(x.st)
@@ -3043,6 +3044,15 @@ impl<'a> Lower<'a> {
         let lo = self.host_word(RootType::Other(USER_VIEW_ADDRESS), rp.slot, dword);
         let hi = self.host_word(RootType::Other(USER_VIEW_ADDRESS + 1), rp.slot, dword);
         Some((lo, hi))
+    }
+
+    /// [`Self::view_address`], else [`Self::slot_address`] (a view picked at an index the
+    /// code computes).
+    fn any_view_address(&mut self, site: Site) -> Option<(V, V)> {
+        if let Some(x) = self.view_address(site) {
+            return Some(x);
+        }
+        self.slot_address(site)
     }
 
     /// The title address of the buffer view descriptor load `site` reads, low and high
@@ -6250,7 +6260,11 @@ impl<'a> Lower<'a> {
                 .find_map(|(s, _)| use_of(*s))
         };
         let use_at = use_of(site).or_else(twin);
-        let Some((at, first)) = use_at else {
+        // The instruction that uses the descriptor tells the view's kind; for one nothing
+        // uses, its used-resource entry or its size does (`at` none).
+        let (at, first) = if let Some((at, first)) = use_at {
+            (Some(at), first)
+        } else {
             // A descriptor kept per lane in VGPRs (`Resources::lane_copied`): the code only
             // copies its dwords and compares them, lane against first lane, and every load
             // that reaches those lanes reads one address. Each dword stands in as its place
@@ -6278,11 +6292,33 @@ impl<'a> Lower<'a> {
                 self.stale.extend(inst.writes.iter().map(|w| w.1));
                 return Err("a sampler's descriptor read as data");
             }
+            // A buffer nothing reads through, whose record count the code checks
+            // (`GetDimensions`; the title's ShallowWaterSim
+            // CS_MinTimestepReduce returns early on an empty one, ceb5eb68cd99cb07): its
+            // used-resource entry says it is a buffer view. An image descriptor (8 dwords)
+            // nothing samples, whose width and height the code reads (`GetDimensions` of a
+            // texture picked from the heap: PS_PuddleDetect, 7d0f14ce44746d7e): its sizes,
+            // as for an image that is sampled.
+            // shortcut: such an image is taken to be 2D (no instruction tells its
+            // dimension); the type field says 2D and the depth reads 1.
+            let entry = self.used_kind(&Source::Loaded {
+                load: site,
+                first: 0,
+            });
+            let buffer = entry.is_some_and(|u| {
+                matches!(u.kind, ResourceType::Srv | ResourceType::Uav) && u.dwords == 4
+            });
+            let image = entry.is_none_or(|u| {
+                matches!(u.kind, ResourceType::Srv | ResourceType::Uav) && u.dwords == 8
+            });
+            if count <= 4 && buffer || count == 8 && image {
+                (None, 0)
+            } else
             // A buffer view the code only takes the address of, to walk
             // the memory behind it (a ray-tracing structure): the address
             // from the host, the other dwords have no value.
             if count <= 4
-                && let Some((lo, hi)) = self.view_address(site)
+                && let Some((lo, hi)) = self.any_view_address(site)
             {
                 for k in 0..count {
                     let reg = Reg::S(code + k as u8);
@@ -6298,31 +6334,23 @@ impl<'a> Lower<'a> {
                     }
                 }
                 return Ok(());
+            } else {
+                return Err("a descriptor read only as data");
             }
-            // The same for a view picked at an index the code computes (a table offset
-            // plus a run-time term): its address from the host's table by heap slot.
-            if count <= 4
-                && let Some((lo, hi)) = self.slot_address(site)
-            {
-                for k in 0..count {
-                    let reg = Reg::S(code + k as u8);
-                    match k {
-                        0 => self.write(inst, reg, lo, None),
-                        1 => self.write(inst, reg, hi, None),
-                        _ => {
-                            if let Some(v) = inst.write(reg) {
-                                self.vals.insert(v, Val::Missing(OTHER));
-                                self.stale.insert(v);
-                            }
-                        }
-                    }
-                }
-                return Ok(());
-            }
-            return Err("a descriptor read only as data");
         };
         let src = Source::Loaded { load: site, first };
         let used = self.used_kind(&src);
+        let Some(at) = at else {
+            let uav = used.is_some_and(|u| u.kind == ResourceType::Uav);
+            let u = if uav { 0x1000 } else { 0 };
+            let (props, image) = if count == 8 {
+                ((2 | u, 0x409), Some(2))
+            } else {
+                ((11 | u, 0), None)
+            };
+            let what = ((props, image, uav), true);
+            return self.descriptor_fields(inst, site, (code, count, first), (&src, used), what);
+        };
         let ui: &Inst = &self.x.p.blocks[at.0].insts[at.1];
         let un = ui.name();
         let uav = un.contains("store")
@@ -6371,7 +6399,25 @@ impl<'a> Lower<'a> {
             }
             _ => return Err("a scalar memory read as data"),
         };
-        let h = self.handle(site, &src, false, props)?;
+        let what = ((props, image, uav), false);
+        self.descriptor_fields(inst, site, (code, count, first), (&src, used), what)
+    }
+
+    /// [`Lower::descriptor_data`]'s fields of the descriptor loaded at `site` into
+    /// `code..code + count` (its first dword at `first` of them), from the host view's
+    /// dimensions through a handle of `props`: an image's sizes (`image`: its kind) or a
+    /// buffer's record count, and the buffer's address where the code computes with it
+    /// (or, with `unused`, wherever the host can tell it).
+    fn descriptor_fields(
+        &mut self,
+        inst: &Inst,
+        site: Site,
+        (code, count, first): (u8, u32, u8),
+        (src, used): (&Source, Option<&UsedResource>),
+        ((props, image, uav), unused): (((u32, u32), Option<u32>, bool), bool),
+    ) -> Result<(), Why> {
+        const OTHER: Why = "a descriptor's address or format read as data";
+        let h = self.handle(site, src, false, props)?;
         let c = self.cur;
         let i32t = self.s.t.i32;
         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
@@ -6439,8 +6485,8 @@ impl<'a> Lower<'a> {
                         .is_some_and(|v| self.computed_with(v, 6))
                 });
                 if first == 0
-                    && computed
-                    && let Some((lo, hi)) = self.view_address(site)
+                    && (computed || unused)
+                    && let Some((lo, hi)) = self.any_view_address(site)
                 {
                     words.extend([(0, lo), (1, hi)]);
                 }
@@ -7936,6 +7982,35 @@ impl<'a> Lower<'a> {
                         .or_insert(Val::Missing("a lane mask read as data"));
                 }
                 Ok(())
+            }
+            "v_permlane16_b32" | "v_permlanex16_b32" => {
+                // Lane l reads lane sel[l % 16] of its own 16-lane row (x16: of the other row
+                // of its 32-lane half); 4 bits a lane, lanes 0-7 from src1, 8-15 from src2.
+                // The rows stay inside a 32-lane half, which a 32-lane host wave holds whole,
+                // also when it is one half of a console wave of 64 (`halves`, `exchange`).
+                // shortcut: the FI and bound_ctrl bits are not read: an inactive source
+                // lane gives what the host's lane read gives.
+                self.cross_lane(false)?;
+                let (a, s1, s2) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
+                let lane = self.lane_index();
+                let k = |l: &mut Self, n: u32| l.s.m.i32(n);
+                let (k15, not15, k7) = (k(self, 15), k(self, !15), k(self, 7));
+                let (k8, k2) = (k(self, 8), k(self, 2));
+                let pos = self.s.m.bin(c, Bin::And, lane, k15);
+                let mut row = self.s.m.bin(c, Bin::And, lane, not15);
+                if name == "v_permlanex16_b32" {
+                    let k16 = k(self, 16);
+                    row = self.s.m.bin(c, Bin::Xor, row, k16);
+                }
+                let low = self.s.m.cmp(c, pred::IULT, pos, k8);
+                let word = self.s.m.select(c, low, s1, s2);
+                let nib = self.s.m.bin(c, Bin::And, pos, k7);
+                let sh = self.s.m.bin(c, Bin::Shl, nib, k2);
+                let sel = self.s.m.bin(c, Bin::LShr, word, sh);
+                let sel = self.s.m.bin(c, Bin::And, sel, k15);
+                let src = self.s.m.bin(c, Bin::Or, row, sel);
+                let r = self.read_lane(a, src);
+                int(self, r)
             }
             "v_readlane_b32" => {
                 let (a, lane) = (s(self, 0)?, s(self, 1)?);
