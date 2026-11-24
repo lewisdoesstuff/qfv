@@ -8,6 +8,8 @@ mod inspect;
 mod run;
 mod shader;
 mod translate;
+#[cfg(windows)]
+mod warm;
 
 use std::path::PathBuf;
 
@@ -90,7 +92,8 @@ enum Command {
         host_lanes: Option<String>,
         /// Translate only the containers a file lists, one `file@0xOFFSET`
         /// per line as `--list` prints them (the file is matched by name;
-        /// anything after the first space is ignored).
+        /// anything after the first space is ignored), or `#hash` with the
+        /// 16 hex digits a run's log names a container by.
         #[arg(long, value_name = "FILE")]
         only: Option<PathBuf>,
     },
@@ -113,6 +116,42 @@ enum Command {
         /// line; a title that relaunches itself passes some).
         #[arg(last = true)]
         title_args: Vec<String>,
+    },
+    /// Compile the host pipelines the last runs used into the pipeline
+    /// library, with the game not running: the next run loads them
+    /// instead of compiling them in the world. Reads the early list and
+    /// the records runs of this build write beside it (compute pipelines
+    /// without a record are looked for in the game's shader archive), and
+    /// skips pipelines already in the library. Refuses while a game is
+    /// running, unless --out names another folder.
+    Warm {
+        /// Fill this pipeline folder instead of the configured one (it
+        /// needs an early list and records of its own).
+        #[arg(long, value_name = "DIR")]
+        out: Option<PathBuf>,
+        /// The shader archive to look in for compute pipelines with no
+        /// record (default: shaders.rpf in the game folder).
+        #[arg(long, value_name = "FILE")]
+        rpf: Option<PathBuf>,
+        /// Do not look in the shader archive.
+        #[arg(long)]
+        no_rpf: bool,
+        /// Threads compiling (default: every logical core).
+        #[arg(long)]
+        jobs: Option<usize>,
+        /// Make at most this many pipelines (compute first).
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Make only compute pipelines.
+        #[arg(long)]
+        compute_only: bool,
+        /// Show what would be made, and stop.
+        #[arg(long)]
+        dry_run: bool,
+        /// Save the library this often while compiling, in minutes (and
+        /// at the end).
+        #[arg(long, default_value_t = 5)]
+        save_minutes: u64,
     },
     /// Show the resolved configuration and check it.
     Config,
@@ -196,6 +235,28 @@ fn main() -> Result<()> {
             console,
             title_args: _,
         } => run::run(&exe, unimplemented, strict, execute, console),
+        #[cfg(windows)]
+        Command::Warm {
+            out,
+            rpf,
+            no_rpf,
+            jobs,
+            limit,
+            compute_only,
+            dry_run,
+            save_minutes,
+        } => warm::run(warm::Options {
+            out,
+            rpf,
+            no_rpf,
+            jobs,
+            limit,
+            compute_only,
+            dry_run,
+            save_minutes,
+        }),
+        #[cfg(not(windows))]
+        Command::Warm { .. } => anyhow::bail!("victory warm needs Windows (host D3D12)"),
         Command::Config => show_config(),
     }
 }
