@@ -1,7 +1,8 @@
 //! Presented frames written to PNG files, to see what reaches the screen:
 //! with `VICTORY_CAPTURE=<folder>`, every frame whose number is a power of
 //! two (the frames the log reports) is saved as `frame-<n>.png`, at half
-//! size. Only in builds with diagnostics.
+//! size. Only in builds with diagnostics. Creating `capture-now` in that
+//! folder captures the next frame too (see [`poll_trigger`]).
 
 use std::path::PathBuf;
 
@@ -27,7 +28,8 @@ pub(crate) fn listed(n: u64) -> bool {
                 .filter_map(|f| f.trim().parse().ok())
                 .collect()
         })
-        .contains(&n);
+        .contains(&n)
+        || TRIGGERED.load(std::sync::atomic::Ordering::Relaxed) == n;
     // `VICTORY_CAPTURE_WORLD`: also the 2nd and the 6th frame after the first
     // one that ran 500 draws or more (a title's first 3D frames: their
     // numbers depend on how long the menus were shown), and the 30th and
@@ -48,6 +50,23 @@ pub(crate) fn listed(n: u64) -> bool {
     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
     let after = n.wrapping_sub(first);
     named || first != u64::MAX && ([2, 6, 30, 80].contains(&after) || also.contains(&after))
+}
+
+/// The frame a `capture-now` file asked for (0: none).
+static TRIGGERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// At the present of frame `frame`: a file named `capture-now` in the
+/// capture folder (which it removes) lists the next frame, as if it were in
+/// `VICTORY_CAPTURE_FRAMES`, to capture a scene whose frame number is not
+/// known in advance.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn poll_trigger(frame: u64) {
+    let Some(folder) = folder() else { return };
+    let trigger = folder.join("capture-now");
+    if trigger.exists() && std::fs::remove_file(&trigger).is_ok() {
+        TRIGGERED.store(frame + 1, std::sync::atomic::Ordering::Relaxed);
+        tracing::info!(frame = frame + 1, "capture-now: capturing the next frame");
+    }
 }
 
 /// With a capture folder, for the frames [`listed`]: `what` is added to

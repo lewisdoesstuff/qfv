@@ -534,3 +534,175 @@ fn scc_of_a_mask_operation_joined_with_a_scalar_test_needs_the_skip_wave_wide() 
         "ran on the hardware device: the inner test's SCC for every lane once some lane is inside"
     );
 }
+
+/// `v_permlane16_b32` and `v_permlanex16_b32` with per-lane selects from two SGPRs: lane l
+/// reads lane `sel[l % 16]` of its own 16-lane row (x16: of the other row of its 32-lane
+/// half). As a console wave32 program, and as a wave64 one, which a host of 32-lane waves
+/// runs as two waves of one half each. the title's
+/// CS_WaterTransmittanceOpticalDepthProcessing (a929109552ce1e84) sums rows this way.
+#[test]
+fn permlane16_and_x16_read_the_selected_lane_of_a_row() {
+    const SEL: [u32; 2] = [0x3C2D_1E0F, 0x8BAD_F00D];
+    let words = [
+        0x4A0E_00FF,
+        1000, // v_add_nc_u32 v7, 1000, v0
+        0xBE8C_03FF,
+        SEL[0], // s_mov_b32 s12, SEL[0]
+        0xBE8D_03FF,
+        SEL[1], // s_mov_b32 s13, SEL[1]
+        0x35 << 26 | 0x378 << 16 | 8,
+        263 | 12 << 9 | 13 << 18, // v_permlanex16_b32 v8, v7, s12, s13
+        0x35 << 26 | 0x377 << 16 | 10,
+        263 | 12 << 9 | 13 << 18, // v_permlane16_b32 v10, v7, s12, s13
+        0x3412_0082,              // v_lshlrev_b32 v9, 2, v0
+        0x38 << 26 | 0x1C << 18 | 1 << 12,
+        0x80 << 24 | 2 << 16 | 8 << 8 | 9, // buffer_store_dword v8, v9, s[8:11], 0 offen
+        0x38 << 26 | 0x1C << 18 | 1 << 12 | 256,
+        0x80 << 24 | 2 << 16 | 10 << 8 | 9, // ... v10, ... offen offset:256
+    ];
+    let sel = |pos: u32| {
+        (if pos < 8 {
+            SEL[0] >> (4 * pos)
+        } else {
+            SEL[1] >> (4 * (pos - 8))
+        }) & 15
+    };
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for wave64 in [false, true] {
+        let threads = if wave64 { 64 } else { 32 };
+        let native = native_of(&words, wave64, threads);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let shader = lowered(&native, &p, &HashSet::new()).expect("lower");
+        if let Ok(mut v) =
+            validator::Validator::load(validator::Validator::default_path().as_deref())
+        {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+        let Ok(host) = Host::new(false) else {
+            eprintln!("no SM 6.6 hardware device; not run");
+            return;
+        };
+        let (root, pso) = match host.compute_pipeline(&shader) {
+            Ok(x) => x,
+            Err(e) => {
+                eprintln!(
+                    "the hardware device does not take this program (waves of 32?): {e}; not run"
+                );
+                return;
+            }
+        };
+        let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(ud))],
+                    views: &[View::RawUav(128)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
+        for l in 0..threads {
+            let row = l & !15;
+            let x16 = 1000 + ((row ^ 16) | sel(l & 15));
+            let own = 1000 + (row | sel(l & 15));
+            assert_eq!(
+                out[0][l as usize], x16,
+                "wave64 {wave64}: v_permlanex16_b32, lane {l}"
+            );
+            assert_eq!(
+                out[0][64 + l as usize],
+                own,
+                "wave64 {wave64}: v_permlane16_b32, lane {l}"
+            );
+        }
+        eprintln!("ran on the hardware device, wave64 {wave64}: every lane read its selected lane");
+    }
+}
+
+/// Descriptors nothing reads through whose size fields the code reads as numbers (the console
+/// compiler's `GetDimensions`): a buffer's record count (the title's ShallowWaterSim
+/// CS_MinTimestepReduce, ceb5eb68cd99cb07, returns early on an empty one) and an image's
+/// width and height (PS_PuddleDetect, 7d0f14ce44746d7e, scales by a heap texture's size). Both
+/// come from the host view's dimensions.
+#[test]
+fn size_fields_of_descriptors_nothing_reads_through_come_from_the_host_view() {
+    let store = |v: u32, at: u32| [0x38 << 26 | 0x1C << 18 | at, 0x80 << 24 | 2 << 16 | v << 8];
+    let mut words = vec![
+        0x3D << 26 | 0x02 << 18 | 12 << 6 | 2,
+        125 << 25 | 0x20, // s_load_dwordx4 s[12:15], s[4:5], 0x20 (table slot 1)
+        0x3D << 26 | 0x03 << 18 | 16 << 6 | 2,
+        125 << 25 | 0x40, // s_load_dwordx8 s[16:23], s[4:5], 0x40 (table slot 2)
+        0xBF8C_C07F,      // s_waitcnt lgkmcnt(0)
+        0x7E02_020E,      // v_mov_b32 v1, s14
+    ];
+    words.extend(store(1, 0));
+    words.push(0x7E02_0212); // v_mov_b32 v1, s18
+    words.extend(store(1, 4));
+    words.push(0x7E02_0211); // v_mov_b32 v1, s17
+    words.extend(store(1, 8));
+    let mut native = native_of(&words, false, 1);
+    let entry = |kind, offset, register, dwords, stride| UsedResource {
+        kind,
+        root: RootType::Table,
+        table_offset_dwords: offset,
+        lower_bound: register,
+        stride,
+        dwords,
+        user_data: 4,
+        slot: 1,
+    };
+    native.used.push(entry(ResourceType::Srv, 8, 1, 4, 16));
+    native.used.push(entry(ResourceType::Srv, 16, 2, 8, 4));
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let shader = lowered(&native, &p, &HashSet::new()).expect("lower");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no SM 6.6 hardware device; not run");
+        return;
+    };
+    let (root, pso) = host
+        .compute_pipeline(&shader)
+        .unwrap_or_else(|e| panic!("compute_pipeline failed: {e}"));
+    let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+    let records = [0u32; 20];
+    let texels = [[0.0f32; 4]; 8];
+    let out = host
+        .dispatch(
+            &root,
+            &pso,
+            &Dispatch {
+                roots: vec![(0, Root::Constants(ud))],
+                views: &[
+                    View::RawUav(4),
+                    View::Buffer {
+                        data: &records,
+                        stride: super::host::Stride::Raw,
+                    },
+                    View::Texture(4, 2, &texels),
+                ],
+                samplers: &[],
+                groups: [1, 1, 1],
+            },
+        )
+        .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
+    // 80 bytes of 16-byte records; width 4 and height 2, less one, in the GFX10 fields
+    assert_eq!(out[0][0], 5, "record count");
+    assert_eq!(
+        out[0][1],
+        1 << 14,
+        "image dword 2: (width - 1) >> 2, (height - 1) << 14"
+    );
+    assert_eq!(out[0][2], 3 << 30, "image dword 1: (width - 1) << 30");
+}

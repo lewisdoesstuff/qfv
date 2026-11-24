@@ -86,6 +86,10 @@ enum Command {
         /// Worker threads (default: every logical core).
         #[arg(long)]
         jobs: Option<usize>,
+        /// Translate for a host whose waves are MIN-MAX lanes (32-32 for
+        /// NVIDIA): as `VICTORY_HOST_WAVE=MAX`, for the census tools.
+        #[arg(long, value_name = "MIN-MAX")]
+        host_lanes: Option<String>,
         /// Translate only the containers a file lists, one `file@0xOFFSET`
         /// per line as `--list` prints them (the file is matched by name;
         /// anything after the first space is ignored), or `#hash` with the
@@ -202,8 +206,17 @@ fn main() -> Result<()> {
             pipelines,
             list,
             jobs,
+            host_lanes,
             only,
         } => {
+            // `--host-lanes MIN-MAX`: the most lanes a host wave has
+            if let Some(max) = host_lanes
+                .as_deref()
+                .and_then(|l| l.rsplit('-').next())
+                .and_then(|m| m.parse().ok())
+            {
+                victory_shader::emit::set_host_max_wave(max);
+            }
             // `VICTORY_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
             if let Some(n) = std::env::var("VICTORY_VIEW_LIMIT")
                 .ok()
