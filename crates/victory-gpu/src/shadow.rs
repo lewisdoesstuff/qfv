@@ -2188,6 +2188,8 @@ impl Shadow {
     fn compared(&self, from: usize, to: usize) {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::BackCompared, (to - from) as u64);
+        #[cfg(feature = "diagnostics")]
+        crate::write_sites::compared(self.start as usize + from, self.start as usize + to);
         let (bytes, ranges) = if self.window { (2, 5) } else { (3, 6) };
         BACK_CLASS[bytes].fetch_add((to - from) as u64, Ordering::Relaxed);
         BACK_CLASS[ranges].fetch_add(1, Ordering::Relaxed);
@@ -2707,6 +2709,8 @@ impl Shadow {
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
         crate::host::copy_mapped(at, from as *const u8, to - from, false);
+        #[cfg(feature = "diagnostics")]
+        crate::write_sites::copied(from, to);
         // After the bytes are in: a snapshot taken meanwhile is not current.
         self.changed(from - start, to - start);
         self.card_changed(from - start, to - start);
@@ -2957,6 +2961,20 @@ pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
         .take(64)
         .find(|(_, e)| e.end > address)
         .map(|(k, e)| (k.0, e.end - k.0))
+}
+
+/// The window outside buffers holding `address`, as (start, length), if
+/// one has a copy (diagnostics: where a write landed).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn window_at(address: u64) -> Option<(u64, u64)> {
+    LOOSE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .range(..=(address, u64::MAX))
+        .rev()
+        .take(64)
+        .find(|(key, _)| key.0 + key.1 > address)
+        .map(|(key, _)| *key)
 }
 
 /// Title memory `[at, at + len)` is about to show something else or be
