@@ -158,8 +158,11 @@ pub fn run(
     pipelines: bool,
     list: bool,
     jobs: Option<usize>,
+    only: Option<PathBuf>,
 ) -> Result<()> {
     let paths = crate::default_paths(paths)?;
+    let only = only.map(|f| read_only(&f)).transpose()?;
+    let found = AtomicUsize::new(0);
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;
@@ -194,7 +197,12 @@ pub fn run(
             let Ok(data) = std::fs::read(entry.path()) else {
                 continue;
             };
-            let jobs = sources(&data);
+            let mut jobs = sources(&data);
+            if let Some(only) = &only {
+                let file = entry.file_name().to_string_lossy();
+                jobs.retain(|s| only.contains(&only_key(&format!("{file}{}", s.label()))));
+                found.fetch_add(jobs.len(), Ordering::Relaxed);
+            }
             let next = AtomicUsize::new(0);
             std::thread::scope(|s| {
                 for _ in 0..threads.min(jobs.len()) {
@@ -226,6 +234,13 @@ pub fn run(
         "containers   {} ({} duplicates skipped)",
         t.containers, t.duplicates
     );
+    if let Some(only) = &only {
+        println!(
+            "only         {} of {} listed containers found",
+            found.into_inner(),
+            only.len()
+        );
+    }
     println!(
         "programs     {} translated of {} ({} IR instructions)",
         t.translated, t.programs, t.instructions
@@ -299,6 +314,25 @@ pub fn run(
         println!("  {n:>7}  {reason}  (e.g. {example})");
     }
     Ok(())
+}
+
+/// The containers `--only` names, by [`only_key`].
+fn read_only(file: &Path) -> Result<HashSet<String>> {
+    let text = std::fs::read_to_string(file)
+        .map_err(|e| anyhow::anyhow!("--only {}: {e}", file.display()))?;
+    Ok(text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(only_key)
+        .collect())
+}
+
+/// `name@0xOFFSET` from `[dir/]name@0xOFFSET[ anything]`: the file is
+/// matched by name, so the list need not spell the path the same way.
+fn only_key(line: &str) -> String {
+    let first = line.split(' ').next().unwrap_or("");
+    first.rsplit(['/', '\\']).next().unwrap_or(first).to_owned()
 }
 
 fn translate(
