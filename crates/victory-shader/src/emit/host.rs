@@ -125,6 +125,21 @@ impl Host {
         }
     }
 
+    /// Turns the driver's own shader cache off for this process
+    /// (`ID3D12Device9::ShaderCacheControl`; Windows allows it only in
+    /// developer mode).
+    pub fn driver_cache_off(&self) -> Result<(), String> {
+        let d: ID3D12Device9 = self.device.cast().map_err(err)?;
+        // SAFETY: a plain call on a live device.
+        unsafe {
+            d.ShaderCacheControl(
+                D3D12_SHADER_CACHE_KIND_FLAG_IMPLICIT_DRIVER_MANAGED,
+                D3D12_SHADER_CACHE_CONTROL_FLAG_DISABLE,
+            )
+        }
+        .map_err(err)
+    }
+
     /// The root signature translated shaders expect: user data per stage
     /// at `b0`, immediate samplers per stage at `s<n>`, heaps directly
     /// indexed.

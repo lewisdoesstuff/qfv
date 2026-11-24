@@ -84,6 +84,8 @@ mod bitcode;
 mod container;
 #[cfg(all(test, windows))]
 mod diff_tests;
+#[cfg(windows)]
+pub mod dxc;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
 #[cfg(all(test, windows))]
@@ -187,6 +189,9 @@ const TRANSLATION_SWITCHES: &[&str] = &[
     "VICTORY_STRICT_JOINS",
     // Also keyed by value through `shader_opt()` in the settings below.
     "VICTORY_SHADER_OPT",
+    "VICTORY_DXCOMPILER",
+    "VICTORY_WATERFALL_VALUES",
+    "VICTORY_MUL_LEGACY",
 ];
 
 /// What, besides the translator itself ([`crate::TRANSLATOR_FINGERPRINT`]),
@@ -207,12 +212,13 @@ pub fn translation_settings() -> String {
             .collect()
     });
     format!(
-        "loop-limit={} group-sync={} host-wave={} view-limit={} shader-opt={:#x}{switches}",
+        "loop-limit={} group-sync={} host-wave={} view-limit={} shader-opt={} opt={}{switches}",
         loop_limit(),
         group_sync(),
         lower::host_max_wave(),
         shader::view_heap_limit(),
-        shader_opt()
+        shader_opt(),
+        opt_key()
     )
 }
 
@@ -345,8 +351,196 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     emit(&c, &native, &p, &st, &io, &res)
 }
 
-/// Emits a program whose earlier stages already ran.
+/// The optimiser's passes (`dxopt` options), when there are any.
+///
+/// The translator writes one module per program straight from the console
+/// code: every register a value, every access its own handle, its own
+/// bounds and its own constant-buffer row. LLVM's passes (DXC's, in
+/// `dxcompiler.dll`) fold that before the driver sees it; the driver's
+/// compile time follows the module's size. `VICTORY_DXIL_OPT`:
+/// - unset or `1`: [`DEFAULT_PASSES`] for compute, mesh and vertex
+///   programs. Pixel programs keep their module: the passes may move an
+///   implicit-derivative sample into a branch (instcombine sinks single
+///   uses), and their modules are small.
+/// - `all`: the same for pixel programs too.
+/// - `0`: no passes, the module as written.
+/// - `-pass -pass ...`: these passes instead, for every stage but pixel.
+///
+/// A module the passes fail on, or whose result `dxil.dll`'s validator
+/// refuses, stays as written; so does every module when `dxcompiler.dll`
+/// or `dxil.dll` is missing ([`Dxc::default_path`]). Part of the
+/// translation: a shader cache must key on [`opt_key`].
+#[cfg(windows)]
+fn opt_passes() -> Option<&'static (Vec<String>, bool)> {
+    static PASSES: std::sync::OnceLock<Option<(Vec<String>, bool)>> = std::sync::OnceLock::new();
+    PASSES
+        .get_or_init(|| {
+            let v = std::env::var("VICTORY_DXIL_OPT").ok();
+            let list = |s: &str| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+            match v.as_deref().map(str::trim) {
+                Some("0") => None,
+                Some("all") => Some((list(DEFAULT_PASSES), true)),
+                Some(custom) if custom.starts_with('-') => Some((list(custom), false)),
+                _ => Some((list(DEFAULT_PASSES), false)),
+            }
+        })
+        .as_ref()
+}
+
+#[cfg(not(windows))]
+fn opt_passes() -> Option<&'static (Vec<String>, bool)> {
+    None
+}
+
+/// The passes [`optimized`] runs by default. No pass here duplicates or
+/// moves calls with effects (every wave operation is declared so) into
+/// other control flow: no jump threading, no loop unswitching.
+pub const DEFAULT_PASSES: &str = "-simplifycfg -early-cse -instcombine -gvn -licm -sccp -instcombine -simplifycfg -adce -globaldce";
+
+/// What the optimiser setting adds to a translation's identity: the passes,
+/// whether pixel programs take them, and the `dxcompiler.dll` that runs them
+/// (its size: another DXC may optimise differently); or `off`.
+pub fn opt_key() -> String {
+    match opt_passes() {
+        Some((p, all)) => {
+            #[cfg(windows)]
+            let dll = dxc::Dxc::default_path()
+                .and_then(|p| std::fs::metadata(p).ok())
+                .map_or(0, |m| m.len());
+            #[cfg(not(windows))]
+            let dll = 0;
+            format!("[{}] pixel={all} dxc={dll}", p.join(" "))
+        }
+        None => "off".into(),
+    }
+}
+
+/// Modules the optimiser made smaller, and those it left as written after
+/// a failure (pass or validation).
+pub static OPT_COUNTS: [std::sync::atomic::AtomicU64; 2] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+/// `shader` after [`opt_passes`], validated and signed; as it was when
+/// there are none, when its stage keeps its module, or on any failure.
+#[cfg(windows)]
+fn optimized(mut shader: HostShader) -> HostShader {
+    use std::cell::RefCell;
+    let Some((passes, all)) = opt_passes() else {
+        return shader;
+    };
+    if shader.stage == HwStage::Ps && !all {
+        return shader;
+    }
+    thread_local! {
+        static TOOLS: RefCell<Option<Option<(dxc::Dxc, validator::Validator)>>> = const { RefCell::new(None) };
+    }
+    TOOLS.with(|t| {
+        let mut t = t.borrow_mut();
+        let tools = t.get_or_insert_with(|| {
+            let dxc = dxc::Dxc::load(dxc::Dxc::default_path().as_deref()).ok()?;
+            let v =
+                validator::Validator::load(validator::Validator::default_path().as_deref()).ok()?;
+            Some((dxc, v))
+        });
+        let Some((dxc, v)) = tools.as_mut() else {
+            return;
+        };
+        let passes: Vec<&str> = passes.iter().map(String::as_str).collect();
+        let done = dxc
+            .optimize(&shader.dxil, &passes)
+            .ok()
+            .and_then(|code| with_bitcode(&shader.dxil, &code))
+            .and_then(|mut c| v.validate(&mut c).ok().map(|()| c));
+        match done {
+            Some(c) => {
+                shader.dxil = c;
+                OPT_COUNTS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            None => {
+                OPT_COUNTS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    });
+    shader
+}
+
+#[cfg(not(windows))]
+fn optimized(shader: HostShader) -> HostShader {
+    shader
+}
+
+thread_local! {
+    static SALT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Makes this thread's translations carry `salt` in their module (an
+/// `llvm.ident` string; `None`: nothing). Only for timing pipeline
+/// compiles: a driver's shader cache keys on the module, and salted bytes
+/// are new to it.
+pub fn set_salt(salt: Option<u32>) {
+    SALT.with(|s| s.set(salt));
+}
+
+fn salt() -> Option<u32> {
+    SALT.with(std::cell::Cell::get)
+}
+
+/// `container` (one of ours) with the parts rebuilt by `f` (fourcc and
+/// data in, data out) and hashed again.
+fn rebuild(container: &[u8], mut f: impl FnMut(&[u8; 4], &[u8]) -> Vec<u8>) -> Option<Vec<u8>> {
+    let c = Container::parse(container).ok()?;
+    let data: Vec<([u8; 4], Vec<u8>)> = c
+        .parts
+        .iter()
+        .map(|p| (p.fourcc.0, f(&p.fourcc.0, p.data)))
+        .collect();
+    let parts: Vec<(&[u8; 4], &[u8])> = data.iter().map(|(k, d)| (k, &d[..])).collect();
+    Some(container::build(&parts))
+}
+
+/// The LLVM bitcode of a translated container's `DXIL` part.
+pub fn bitcode(container: &[u8]) -> Option<Vec<u8>> {
+    let c = Container::parse(container).ok()?;
+    let d = c.part(FourCC::DXIL)?.data;
+    let offset = u32::from_le_bytes(d.get(16..20)?.try_into().ok()?) as usize;
+    let size = u32::from_le_bytes(d.get(20..24)?.try_into().ok()?) as usize;
+    d.get(8 + offset..8 + offset + size).map(<[u8]>::to_vec)
+}
+
+/// A translated container with `code` (LLVM bitcode) in place of its
+/// module, hashed again (not signed: a validator signs it).
+pub fn with_bitcode(container: &[u8], code: &[u8]) -> Option<Vec<u8>> {
+    rebuild(container, |k, d| {
+        if k != b"DXIL" || d.len() < 24 {
+            return d.to_vec();
+        }
+        let mut out = Vec::with_capacity(24 + code.len());
+        out.extend(&d[0..4]);
+        out.extend((((24 + code.len()) / 4) as u32).to_le_bytes());
+        out.extend(&d[8..20]);
+        out.extend((code.len() as u32).to_le_bytes());
+        out.extend(code);
+        out
+    })
+}
+
+/// Emits a program whose earlier stages already ran; with
+/// [`optimized`] passes, the module after them.
 pub fn emit(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
+    emit_plain(c, native, p, st, io, res).map(optimized)
+}
+
+/// [`emit`] without the optimiser.
+fn emit_plain(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
@@ -862,10 +1056,16 @@ mod tests {
     #[test]
     fn every_translation_switch_is_in_the_cache_key() {
         // Values listed by `translation_settings` itself.
-        const BY_VALUE: &[&str] = &["VICTORY_SHADER_LOOP_LIMIT", "VICTORY_GROUP_SYNC"];
+        const BY_VALUE: &[&str] = &[
+            "VICTORY_SHADER_LOOP_LIMIT",
+            "VICTORY_GROUP_SYNC",
+            "VICTORY_DXIL_OPT",
+            "VICTORY_SHADER_OPT",
+        ];
         // Logging, host checks, test inputs, and the build's own fingerprint.
         const NEUTRAL: &[&str] = &[
             "VICTORY_WAVE_WHY",
+            "VICTORY_SHADER_CENSUS",
             "VICTORY_WARP",
             "VICTORY_D3D12_DEBUG",
             "VICTORY_DXIL",
