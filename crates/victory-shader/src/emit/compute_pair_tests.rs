@@ -138,10 +138,9 @@ fn paired(native: &NativeProgram) -> Result<HostShader, ShaderError> {
 /// Runs `shader` as one group and returns its UAV of `dwords`, or none without a hardware
 /// device of 32-lane waves.
 fn run(shader: &HostShader, dwords: u32) -> Option<Vec<u32>> {
-    // `VICTORY_PAIR_TESTS_WARP=1`: on the software device (no risk to a game on the card)
-    let warp = std::env::var_os("VICTORY_PAIR_TESTS_WARP").is_some_and(|v| v == "1");
-    let Ok(host) = Host::new(warp) else {
-        eprintln!("no SM 6.6 device (warp {warp}); not run");
+    // (WARP refuses `WaveSize(32)`: hardware only)
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no SM 6.6 hardware device; not run");
         return None;
     };
     let (root, pso) = match host.compute_pipeline(shader) {
