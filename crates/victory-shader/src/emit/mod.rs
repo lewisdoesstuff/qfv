@@ -1842,6 +1842,11 @@ mod barycentric_tests {
     /// Translates a pixel program with the input VGPRs `input_addr`
     /// enables and one float4 TEXCOORD0 attribute (attr 0, row 0).
     fn pixel(words: &[u32], input_addr: u32) -> Result<HostShader, ShaderError> {
+        pixel_inputs(words, input_addr, false)
+    }
+
+    /// As [`pixel`], with TEXCOORD0 16-bit (`fp16`) or 32-bit.
+    fn pixel_inputs(words: &[u32], input_addr: u32, fp16: bool) -> Result<HostShader, ShaderError> {
         let native = NativeProgram {
             stage: HwStage::Ps,
             wave64: false,
@@ -1855,7 +1860,7 @@ mod barycentric_tests {
                     mask: 0b1111,
                     attr: 0,
                     flat: false,
-                    fp16: false,
+                    fp16,
                     pack2: false,
                     row2: 0,
                 }],
@@ -1867,7 +1872,9 @@ mod barycentric_tests {
         };
         let mut target = element("SV_Target", 16, 0);
         target.usage = 15;
-        let isg1 = container::signature(&[element("TEXCOORD", 0, 0)], true);
+        let mut texcoord = element("TEXCOORD", 0, 0);
+        texcoord.half = fp16;
+        let isg1 = container::signature(&[texcoord], true);
         let osg1 = container::signature(&[target], false);
         let bytes = crate::dxbc::build(&[(FourCC::ISG1, &isg1), (FourCC::OSG1, &osg1)]);
         let c = Container::parse(&bytes).unwrap();
@@ -2051,6 +2058,43 @@ mod barycentric_tests {
         assert_eq!(inputs.iter().filter(|e| e.kind == 28).count(), 1);
         assert_eq!(texcoord_mode(&shader), 1);
         validate(&shader);
+    }
+
+    /// A 16-bit interpolation's first half (`v_interp_p1ll_f16`) leaves its
+    /// f32 result in a register the second half does not write; the compiler
+    /// then reuses that register for an f16 (`v_fma_mixlo_f16`), keeping the
+    /// dead high half. PS_DeferredTextured and the vehicle-livery deferred
+    /// programs do this: the kept half must not stop the program.
+    #[test]
+    fn half_write_over_a_first_half_of_an_interpolation() {
+        let [e0, e1] = exp_mrt0(2);
+        let words = [
+            0xD742_0008,
+            0x0002_0000, // v_interp_p1ll_f16 v8, v0, attr0.x
+            0xD75A_0009,
+            0x0422_0200, // v_interp_p2_f16 v9, v1, attr0.x, v8
+            0xCC21_0008,
+            0x0A01_E509, // v_fma_mixlo_f16 v8, sel_lo(v9), 1.0, 0
+            0x7E04_1708, // v_cvt_f32_f16 v2, v8
+            e0,
+            e1,
+            S_ENDPGM,
+        ];
+        let shader = pixel_inputs(&words, PERSP_CENTER, true).unwrap();
+        validate(&shader);
+        // The first half's own value is still unknown: read whole, it stops
+        // the program.
+        let [e0, e1] = exp_mrt0(8);
+        let words = [
+            0xD742_0008,
+            0x0002_0000, // v_interp_p1ll_f16 v8, v0, attr0.x
+            0xD75A_0009,
+            0x0422_0200, // v_interp_p2_f16 v9, v1, attr0.x, v8
+            e0,
+            e1,
+            S_ENDPGM,
+        ];
+        assert!(pixel_inputs(&words, PERSP_CENTER, true).is_err());
     }
 
     /// P10 of an attribute the program interpolates is P1 - P0.
