@@ -9,14 +9,16 @@
 //!   which notes the faulting instruction and the address written here.
 //! - **Samples** (`VICTORY_WRITE_SITES=sample`, which also does the
 //!   above): write watching gives no instruction, so once every
-//!   `VICTORY_WRITE_SITES_EVERY` seconds (10) the write-watched ranges whose
-//!   copies cost most since the last sample are made read-only for one
-//!   frame (present to present). The first write to each unit
-//!   (`VICTORY_WRITE_SITES_UNIT_KB`, 4) faults, is noted, and gets its
-//!   protection back; the rest is given back at the next present. Write
-//!   watching still sees every write (the write runs after the fault). At
-//!   most `VICTORY_WRITE_SITES_RANGES` ranges (8) and
-//!   `VICTORY_WRITE_SITES_MB` MB (512) are taken.
+//!   `VICTORY_WRITE_SITES_EVERY` seconds (10) the private 64 KiB pages
+//!   copied in the last ~60 s that no title code was seen writing (no
+//!   writer, or only our own kernel writes), most bytes first, are made
+//!   read-only for one frame (present to present). The first write to
+//!   each unit (`VICTORY_WRITE_SITES_UNIT_KB`, 4) faults, is noted, and
+//!   gets its protection back; the rest is given back at the next present.
+//!   Write watching still sees every write (the write runs after the
+//!   fault). At most `VICTORY_WRITE_SITES_MB` MB (512) are taken.
+//!   (Run 17 sampled the costliest whole host copies instead: their pages
+//!   were written by our copy-back only, and no title write was seen.)
 //!
 //! Kernel writes (file reads, the title's buffer copies we do at
 //! submission, our copy-back) are announced through `watch::writing`; there
@@ -417,10 +419,18 @@ pub(crate) fn remapped(at: usize, len: usize) {
     }
 }
 
-/// Makes the write-watched parts of `ranges` read-only.
+/// Makes the private (write-watched) parts of `ranges` read-only.
+///
+/// No question to Windows before: a query walks the page tables to the
+/// end of the pages that share the first one's state, a millisecond in the
+/// title's big blocks. The runs are noted first (a write that faults finds
+/// its run; the lock is held throughout, so it waits until each run is
+/// settled), then protected, then checked: a run that was not read-write
+/// private memory gets its protection back and is dropped. After the
+/// change a query stops at the run's end, so it is cheap.
 fn begin_sample(ranges: &[(usize, usize)], frame: u64) {
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_PRIVATE, PAGE_READONLY, PAGE_READWRITE,
+        MEM_COMMIT, MEM_PRIVATE, PAGE_READONLY, PAGE_READWRITE, VirtualProtect,
     };
     crate::watch::install();
     let started = std::time::Instant::now();
@@ -429,47 +439,47 @@ fn begin_sample(ranges: &[(usize, usize)], frame: u64) {
     s.opened.clear();
     s.faults = 0;
     s.bytes = 0;
-    // The runs first, then the flag, then the protection: a write that
-    // faults finds its run.
-    let mut wanted = Vec::new();
-    for &(start, end) in ranges {
-        let mut at = start & !0xfff;
-        let end = end.next_multiple_of(0x1000);
-        while at < end {
-            let Some(info) = query(at) else { break };
-            let region_end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
-            let to = region_end.min(end);
-            if info.State == MEM_COMMIT
-                && info.Type == MEM_PRIVATE
-                && info.Protect == PAGE_READWRITE
-            {
-                wanted.push((at, to, info.AllocationBase as usize));
-            }
-            if region_end <= at {
-                break;
-            }
-            at = to;
-        }
-    }
-    for &(a, e, base) in &wanted {
+    let wanted: Vec<(usize, usize)> = ranges
+        .iter()
+        .map(|&(a, e)| (a & !0xfff, e.next_multiple_of(0x1000)))
+        .filter(|&(a, e)| a < e && crate::inplace::cover(a, e - a) == crate::inplace::Cover::None)
+        .collect();
+    for &(a, e) in &wanted {
         s.runs.insert(
             a,
             Run {
                 end: e,
                 old: PAGE_READWRITE,
-                base,
+                base: 0,
             },
         );
     }
     SAMPLING.store(true, Relaxed);
     let mut bytes = 0;
-    for (a, e, _) in wanted {
-        if protect(a, e - a, PAGE_READONLY) {
-            bytes += e - a;
-        } else {
-            // In place, or changed since the query: left alone.
+    for (a, e) in wanted {
+        let mut old = 0;
+        // SAFETY: title memory; only its protection changes.
+        let done = unsafe { VirtualProtect(a as *const _, e - a, PAGE_READONLY, &mut old) } != 0;
+        if !done {
+            // In place, uncommitted or freed: left alone.
             s.runs.remove(&a);
+            continue;
         }
+        let info = query(a).filter(|i| {
+            old == PAGE_READWRITE
+                && i.State == MEM_COMMIT
+                && i.Type == MEM_PRIVATE
+                && (i.BaseAddress as usize).saturating_add(i.RegionSize) >= e
+        });
+        let Some(info) = info else {
+            protect(a, e - a, old);
+            s.runs.remove(&a);
+            continue;
+        };
+        if let Some(run) = s.runs.get_mut(&a) {
+            run.base = info.AllocationBase as usize;
+        }
+        bytes += e - a;
     }
     s.bytes = bytes as u64;
     s.protect_us = started.elapsed().as_micros() as u64;
@@ -517,12 +527,7 @@ fn end_sample() -> (u64, u64, u64, f64) {
 /// Bytes per 64 KiB page since the last drain: copied into host copies
 /// (preparing), compared after submissions (copying back).
 static COSTS: Mutex<Option<HashMap<usize, [u64; 2]>>> = Mutex::new(None);
-/// The same per host copy (start, length), for choosing what to sample:
-/// copied and compared bytes since the last sample, and whether the copy
-/// is a window outside buffers.
-static RANGE_COSTS: Mutex<Option<HashMap<(usize, usize), u64>>> = Mutex::new(None);
-
-fn cost(from: usize, to: usize, which: usize, copy: (usize, usize)) {
+fn cost(from: usize, to: usize, which: usize) {
     if !on() || from >= to {
         return;
     }
@@ -534,57 +539,52 @@ fn cost(from: usize, to: usize, which: usize, copy: (usize, usize)) {
             c.entry(page).or_default()[which] += bytes as u64;
         }
     }
-    let mut r = RANGE_COSTS.lock().unwrap_or_else(|e| e.into_inner());
-    *r.get_or_insert_with(HashMap::new).entry(copy).or_default() += (to - from) as u64;
 }
 
-/// Title memory `[from, to)` was copied into the host copy of `copy`
-/// (start, length).
-pub(crate) fn copied(from: usize, to: usize, copy: (usize, usize)) {
-    cost(from, to, 0, copy);
+/// Title memory `[from, to)` was copied into its host copy.
+pub(crate) fn copied(from: usize, to: usize) {
+    cost(from, to, 0);
 }
 
 /// Title memory `[from, to)` was compared after a submission (its copy's
 /// bytes against the snapshot).
-pub(crate) fn compared(from: usize, to: usize, copy: (usize, usize)) {
-    cost(from, to, 1, copy);
+pub(crate) fn compared(from: usize, to: usize) {
+    cost(from, to, 1);
 }
 
-/// The write-watched host copies that cost most since the last sample,
-/// joined, up to the limits.
-fn hottest() -> Vec<(usize, usize)> {
-    use windows_sys::Win32::System::Memory::MEM_PRIVATE;
-    let costs = RANGE_COSTS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-        .unwrap_or_default();
-    let mut costs: Vec<((usize, usize), u64)> = costs.into_iter().collect();
-    costs.sort_by_key(|&(_, b)| std::cmp::Reverse(b));
-    let (most_ranges, most_bytes) = (
-        env_num("VICTORY_WRITE_SITES_RANGES", 8) as usize,
-        env_num("VICTORY_WRITE_SITES_MB", 512) << 20,
-    );
-    let mut taken: Vec<(usize, usize)> = Vec::new();
-    let mut bytes = 0u64;
-    for ((start, len), _) in costs {
-        if taken.len() >= most_ranges {
-            break;
+/// What to sample: the 64 KiB pages copied in `agg` that no title code
+/// was seen writing (no writer, or only kernel writes: ours), outside the
+/// runtime's views (guarded already), most bytes first, up to
+/// `VICTORY_WRITE_SITES_MB` (512); joined into runs.
+fn unseen_pages(agg: &Agg) -> Vec<(usize, usize)> {
+    let seen = |page: &usize| {
+        agg.writers.get(page).is_some_and(|w| {
+            w.keys().any(|site| {
+                agg.sites
+                    .get(site)
+                    .is_some_and(|st| st.sources & !(1 << KERNEL) != 0)
+            })
+        })
+    };
+    let mut pages: Vec<(usize, u64)> = agg
+        .cost
+        .iter()
+        .filter(|(p, c)| c[0] > 0 && !seen(p))
+        .map(|(p, c)| (*p, c[0]))
+        .filter(|&(p, _)| crate::inplace::cover(p * PAGE, PAGE) == crate::inplace::Cover::None)
+        .collect();
+    pages.sort_by_key(|&(p, b)| (std::cmp::Reverse(b), p));
+    let most = (env_num("VICTORY_WRITE_SITES_MB", 512) << 20) as usize / PAGE;
+    let mut taken: Vec<usize> = pages.into_iter().take(most).map(|(p, _)| p).collect();
+    taken.sort_unstable();
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for p in taken {
+        match runs.last_mut() {
+            Some(r) if r.1 == p * PAGE => r.1 += PAGE,
+            _ => runs.push((p * PAGE, (p + 1) * PAGE)),
         }
-        if bytes + len as u64 > most_bytes {
-            continue;
-        }
-        // Write-watched memory only: views are guarded already.
-        if !query(start).is_some_and(|i| i.Type == MEM_PRIVATE) {
-            continue;
-        }
-        if taken.iter().any(|&(a, e)| a < start + len && start < e) {
-            continue;
-        }
-        taken.push((start, start + len));
-        bytes += len as u64;
     }
-    taken
+    runs
 }
 
 // ---------------------------------------------------------------------------
@@ -595,14 +595,14 @@ fn hottest() -> Vec<(usize, usize)> {
 struct Class {
     /// 0 a title buffer's copy, 1 a window outside buffers, 2 neither.
     kind: u8,
-    /// 0 view, 1 write-watched, 2 other.
+    /// 0 view, 1 private (write-watched or not), 2 other.
     memory: u8,
 }
 
 impl Class {
     fn name(self) -> String {
         let kind = ["buffer", "window", "untracked"][usize::from(self.kind.min(2))];
-        let memory = ["view", "watched", "other"][usize::from(self.memory.min(2))];
+        let memory = ["view", "private", "other"][usize::from(self.memory.min(2))];
         format!("{kind}/{memory}")
     }
 }
@@ -1000,7 +1000,11 @@ pub(crate) fn frame() {
     }
     let every = std::time::Duration::from_secs(env_num("VICTORY_WRITE_SITES_EVERY", 10));
     if MODE.load(Relaxed) == 2 && !sampled_this && now.duration_since(st.last_sample) >= every {
-        let ranges = hottest();
+        let mut window = st.interval.clone();
+        for a in &st.recent {
+            window.merge(a);
+        }
+        let ranges = unseen_pages(&window);
         if !ranges.is_empty() {
             st.last_sample = now;
             begin_sample(&ranges, st.frame);
@@ -1038,12 +1042,14 @@ pub(crate) fn frame() {
 }
 
 /// The class of the 64 KiB page at `at`, and the host copy holding it.
+///
+/// Views are known from the runtime's table, without asking Windows (a
+/// query costs a millisecond in the title's big blocks).
 fn classify(at: usize) -> (Class, Option<(u64, u64)>) {
-    use windows_sys::Win32::System::Memory::{MEM_MAPPED, MEM_PRIVATE};
-    let memory = match query(at).map(|i| i.Type) {
-        Some(MEM_MAPPED) => 0,
-        Some(MEM_PRIVATE) => 1,
-        _ => 2,
+    let memory = if crate::inplace::cover(at, 1) == crate::inplace::Cover::None {
+        1
+    } else {
+        0
     };
     if let Some(range) = crate::shadow::extent(at as u64) {
         return (Class { kind: 0, memory }, Some(range));
@@ -1069,6 +1075,28 @@ fn ranked(agg: &Agg) -> (Vec<(Site, [f64; 2])>, [f64; 2], [f64; 2]) {
             .then_with(|| agg.sites[&b.0].faults.cmp(&agg.sites[&a.0].faults))
     });
     (sites, all, none)
+}
+
+/// Bytes copied and compared per frame on pages no writer was seen on,
+/// by where they lie, most first.
+fn unseen(agg: &Agg) -> Vec<((Class, Option<(u64, u64)>), [f64; 2])> {
+    let frames = agg.frames.max(1) as f64;
+    let mut by: HashMap<(Class, Option<(u64, u64)>), [f64; 2]> = HashMap::new();
+    for (page, c) in &agg.cost {
+        if agg.writers.get(page).is_some_and(|w| !w.is_empty()) {
+            continue;
+        }
+        let e = by.entry(classify(page * PAGE)).or_default();
+        e[0] += c[0] as f64 / frames;
+        e[1] += c[1] as f64 / frames;
+    }
+    let mut by: Vec<_> = by.into_iter().collect();
+    by.sort_by(|a, b| (b.1[0] + b.1[1]).total_cmp(&(a.1[0] + a.1[1])));
+    by
+}
+
+fn range_text(range: Option<(u64, u64)>) -> String {
+    range.map_or_else(|| "-".into(), |(s, l)| format!("{s:#x}+{l:#x}"))
 }
 
 fn sources(bits: u8) -> String {
@@ -1130,12 +1158,30 @@ fn log(agg: &Agg, modules: &mut Modules, own_ms: f64) {
             site.class.name(),
         );
     }
+    let text: Vec<String> = unseen(agg)
+        .iter()
+        .take(8)
+        .map(|((class, range), c)| {
+            format!(
+                "{} {}: {:.2}+{:.2} MB",
+                class.name(),
+                range_text(*range),
+                c[0] / 1e6,
+                c[1] / 1e6
+            )
+        })
+        .collect();
+    tracing::info!(
+        "  no writer seen (copied+compared per frame), largest first: {}",
+        text.join("; ")
+    );
 }
 
 fn write_csv(path: &std::path::Path, agg: &Agg, modules: &mut Modules) {
     use std::fmt::Write;
     let frames = agg.frames.max(1) as f64;
     let (sites, all, _) = ranked(agg);
+    let share = |c: f64, a: f64| if a > 0.0 { 100.0 * c / a } else { 0.0 };
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -1158,7 +1204,6 @@ fn write_csv(path: &std::path::Path, agg: &Agg, modules: &mut Modules) {
             .take(3)
             .map(|((s, l), b)| format!("{s:#x}+{l:#x}:{:.1}MB", **b as f64 / 1048576.0))
             .collect();
-        let share = |c: f64, a: f64| if a > 0.0 { 100.0 * c / a } else { 0.0 };
         let _ = writeln!(
             out,
             "{},{},{},{},{},{},{:.2},{:.2},{},{},{},{:.3},{:.3},{:.2},{:.2},{},{},{},{},{:.2},{:.2}",
@@ -1179,6 +1224,22 @@ fn write_csv(path: &std::path::Path, agg: &Agg, modules: &mut Modules) {
             share(cost[1], all[1]),
             chain.join(" < "),
             ranges.join(" "),
+            agg.frames,
+            agg.sampled_frames,
+            all[0] / 1e6,
+            all[1] / 1e6,
+        );
+    }
+    for ((class, range), c) in unseen(agg) {
+        let _ = writeln!(
+            out,
+            "-,(no writer seen),-,{},-,0,0,0,0,0,0,{:.3},{:.3},{:.2},{:.2},-,{},{},{},{:.2},{:.2}",
+            class.name(),
+            c[0] / 1e6,
+            c[1] / 1e6,
+            share(c[0], all[0]),
+            share(c[1], all[1]),
+            range_text(range),
             agg.frames,
             agg.sampled_frames,
             all[0] / 1e6,

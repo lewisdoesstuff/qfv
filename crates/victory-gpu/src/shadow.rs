@@ -1971,10 +1971,7 @@ impl Shadow {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::BackCompared, (to - from) as u64);
         #[cfg(feature = "diagnostics")]
-        {
-            let start = self.start as usize;
-            crate::write_sites::compared(start + from, start + to, (start, self.len as usize));
-        }
+        crate::write_sites::compared(self.start as usize + from, self.start as usize + to);
         let (bytes, ranges) = if self.window { (2, 5) } else { (3, 6) };
         BACK_CLASS[bytes].fetch_add((to - from) as u64, Ordering::Relaxed);
         BACK_CLASS[ranges].fetch_add(1, Ordering::Relaxed);
@@ -2460,7 +2457,7 @@ impl Shadow {
         let at = unsafe { self.data.add(from - start) };
         crate::host::copy_mapped(at, from as *const u8, to - from, false);
         #[cfg(feature = "diagnostics")]
-        crate::write_sites::copied(from, to, (start, end - start));
+        crate::write_sites::copied(from, to);
         // After the bytes are in: a snapshot taken meanwhile is not current.
         self.changed(from - start, to - start);
         self.card_changed(from - start, to - start);
