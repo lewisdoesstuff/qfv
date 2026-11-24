@@ -1375,7 +1375,7 @@ mod tests {
         );
         let mut m = Modules::default();
         let own = m
-            .find(write_twice as usize)
+            .find(write_twice as fn(usize) as usize)
             .map(|m| (m.start, m.end))
             .unwrap();
         assert!(
