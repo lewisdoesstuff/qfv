@@ -467,10 +467,14 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
 }
 
 /// A view of our own on consecutive slices of one section, committed and
-/// writable, unmapped when dropped.
+/// writable, unmapped when dropped. The GPU side is told then that the
+/// slices were written: the title's views of them change with no write
+/// through them (`victory_gpu::title_pages_written`).
 struct View {
     at: MEMORY_MAPPED_VIEW_ADDRESS,
     len: usize,
+    section: usize,
+    offset: u64,
 }
 
 impl View {
@@ -491,7 +495,12 @@ impl View {
         if at.Value.is_null() {
             return None;
         }
-        let view = View { at, len };
+        let view = View {
+            at,
+            len,
+            section: slice.section.0 as usize,
+            offset,
+        };
         commit(at.Value as usize, len).then_some(view)
     }
 
@@ -508,6 +517,7 @@ impl Drop for View {
         use windows_sys::Win32::System::Memory::UnmapViewOfFile;
         // SAFETY: our view.
         unsafe { UnmapViewOfFile(self.at) };
+        victory_gpu::title_pages_written(self.section, self.offset, self.len);
     }
 }
 

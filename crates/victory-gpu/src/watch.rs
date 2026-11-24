@@ -403,6 +403,214 @@ fn guards() -> std::sync::MutexGuard<'static, Guards> {
     GUARDS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// What the runtime's views show, for the guards: a physical page can be
+/// shown at several addresses (the title maps its pages into a pool view
+/// for the CPU, then has the GPU map the same pages into its tiled heap,
+/// `CopyPageMappingsBatchX`), and a write through one address changes what
+/// all of them show.
+///
+/// The guards protected only the address a copy asked about. A texture in
+/// the GPU's heap was guarded there while the title wrote its pages through
+/// the pool view, which faults into nothing: the texture counted as
+/// unwritten, and only the hash every eighth frame (`crate::texture`) took
+/// the new contents. The boot movie's frames (planes written by the CPU
+/// decoder each frame) showed up to eight frames late, plane by plane on
+/// different frames. So a block is guarded at every address that shows it,
+/// and a write through any of them counts for all of them.
+/// `VICTORY_GUARD_ALIASES=0` guards the asked address only, as before.
+struct Shown {
+    /// Views by address: bytes, the section, the offset in it.
+    views: BTreeMap<usize, (usize, usize, u64)>,
+    /// Section block (section, offset / BLOCK) → the blocks that show it.
+    blocks: std::collections::HashMap<(usize, u64), Vec<usize>>,
+    /// Section blocks shown at more than one address: none, and there is
+    /// nothing to look up.
+    shared: usize,
+}
+
+static SHOWN: std::sync::LazyLock<Mutex<Shown>> = std::sync::LazyLock::new(|| {
+    Mutex::new(Shown {
+        views: BTreeMap::new(),
+        blocks: std::collections::HashMap::new(),
+        shared: 0,
+    })
+});
+
+fn shown() -> std::sync::MutexGuard<'static, Shown> {
+    SHOWN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn aliases_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GUARD_ALIASES").is_none_or(|v| v != "0"))
+}
+
+impl Shown {
+    /// The section block `block` shows, if a view of the runtime's holds it.
+    fn section_block(&self, block: usize) -> Option<(usize, u64)> {
+        let at = block * BLOCK;
+        let (&base, &(_, section, offset)) = self
+            .views
+            .range(..=at)
+            .next_back()
+            .filter(|(base, view)| *base + view.0 > at)?;
+        Some((section, (offset + (at - base) as u64) / BLOCK as u64))
+    }
+
+    /// The other blocks that show what `block` shows.
+    fn aliases(&self, block: usize) -> impl Iterator<Item = usize> + '_ {
+        (self.shared > 0)
+            .then(|| self.section_block(block))
+            .flatten()
+            .and_then(|key| self.blocks.get(&key))
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(move |&b| b != block)
+    }
+
+    fn add(&mut self, at: usize, len: usize, section: usize, offset: u64) {
+        self.views.insert(at, (len, section, offset));
+        for k in 0..len.div_ceil(BLOCK) {
+            let key = (section, offset / BLOCK as u64 + k as u64);
+            let blocks = self.blocks.entry(key).or_default();
+            blocks.push(at / BLOCK + k);
+            if blocks.len() == 2 {
+                self.shared += 1;
+            }
+        }
+    }
+
+    /// Forgets the views that touch `[at, at + len)`.
+    fn forget(&mut self, at: usize, len: usize) {
+        let end = at.saturating_add(len);
+        let first = self
+            .views
+            .range(..=at)
+            .next_back()
+            .filter(|(base, view)| *base + view.0 > at)
+            .map(|(base, _)| *base);
+        let gone: Vec<usize> = first
+            .into_iter()
+            .chain(self.views.range(at.saturating_add(1)..end).map(|(b, _)| *b))
+            .collect();
+        for base in gone {
+            let Some((len, section, offset)) = self.views.remove(&base) else {
+                continue;
+            };
+            for k in 0..len.div_ceil(BLOCK) {
+                let key = (section, offset / BLOCK as u64 + k as u64);
+                let Some(blocks) = self.blocks.get_mut(&key) else {
+                    continue;
+                };
+                let before = blocks.len();
+                blocks.retain(|&b| b != base / BLOCK + k);
+                if before >= 2 && blocks.len() < 2 {
+                    self.shared -= 1;
+                }
+                if blocks.is_empty() {
+                    self.blocks.remove(&key);
+                }
+            }
+        }
+    }
+}
+
+/// The runtime mapped `[at, at + len)` as a view of `section` from `offset`
+/// on (after [`title_memory_remapped`] of the range). Where the view shows
+/// pages that are guarded at another address, it is guarded too: a write
+/// through it is one to them.
+pub(crate) fn view_mapped(at: usize, len: usize, section: usize, offset: u64) {
+    if !aliases_on() {
+        return;
+    }
+    let pairs: Vec<(usize, usize)> = {
+        let mut s = shown();
+        s.add(at, len, section, offset);
+        if s.shared == 0 {
+            return;
+        }
+        (0..len.div_ceil(BLOCK))
+            .flat_map(|k| {
+                let own = at / BLOCK + k;
+                s.aliases(own)
+                    .map(move |other| (own, other))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    };
+    if pairs.is_empty() {
+        return;
+    }
+    let mut g = guards();
+    for (own, other) in pairs {
+        if g.protected.contains(&other) && !g.protected.contains(&own) {
+            protect_one(&mut g, own);
+        }
+    }
+}
+
+/// The runtime wrote bytes `[offset, offset + len)` of `section` through a
+/// view of its own (DirectStorage destinations): no guard faulted, so the
+/// addresses that show those pages count as written.
+pub fn title_pages_written(section: usize, offset: u64, len: usize) {
+    if len == 0 || !aliases_on() {
+        return;
+    }
+    let shown_at: Vec<usize> = {
+        let s = shown();
+        let first = offset / BLOCK as u64;
+        let last = (offset + len as u64).div_ceil(BLOCK as u64);
+        (first..last)
+            .filter_map(|k| s.blocks.get(&(section, k)))
+            .flatten()
+            .copied()
+            .collect()
+    };
+    if shown_at.is_empty() {
+        return;
+    }
+    let mut g = guards();
+    for block in shown_at {
+        g.clean.remove(&block);
+    }
+}
+
+/// Guards one block of view memory (read-only, clean); false if it cannot
+/// be (not mapped now).
+fn protect_one(g: &mut Guards, block: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
+    let mut old = 0;
+    // SAFETY: title view memory; only its protection changes.
+    let done =
+        unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READONLY, &mut old) != 0 };
+    if done {
+        g.protected.insert(block);
+        g.clean.insert(block);
+    }
+    done
+}
+
+/// Guards the blocks that show what `written` show (blocks just taken
+/// again, all of them guarded): a write through any address is seen.
+fn guard_aliases(g: &mut Guards, written: &[usize]) {
+    if written.is_empty() || !aliases_on() {
+        return;
+    }
+    let others: Vec<usize> = {
+        let s = shown();
+        if s.shared == 0 {
+            return;
+        }
+        written.iter().flat_map(|&b| s.aliases(b)).collect()
+    };
+    for other in others {
+        if !g.protected.contains(&other) {
+            protect_one(g, other);
+        }
+    }
+}
+
 /// For view memory: the pages of `[start, end)`'s blocks written since
 /// they were last guarded (all of a block's pages), guarding them again
 /// before the caller copies them. `None` if the memory is not a view.
@@ -441,6 +649,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     }
     let mut next_clean = 0;
     let mut uncommitted_until = first;
+    let mut taken = Vec::new();
     for block in first..=last {
         while next_clean < clean.len() && clean[next_clean] < block {
             next_clean += 1;
@@ -460,6 +669,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         }
         if open {
             written.extend(block * BLOCK / PAGE..(block + 1) * BLOCK / PAGE);
+            taken.push(block);
             if g.protected.contains(&block) {
                 // Written through the runtime, still read-only.
                 g.clean.insert(block);
@@ -472,6 +682,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             protect(&mut g, from, block);
         }
     }
+    guard_aliases(&mut g, &taken);
     Some(written)
 }
 
@@ -599,6 +810,16 @@ fn open(g: &mut Guards, start: usize, end: usize) -> bool {
         // SAFETY: a block we made read-only.
         unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) };
     }
+    // What the blocks show is written wherever else it is shown too (they
+    // stay guarded there: the next copy of those addresses takes them).
+    if !blocks.is_empty() && aliases_on() {
+        let s = shown();
+        for &block in &blocks {
+            for other in s.aliases(block) {
+                g.clean.remove(&other);
+            }
+        }
+    }
     !blocks.is_empty()
 }
 
@@ -673,6 +894,9 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     crate::inplace::views_gone(at, len);
     // And nothing stays in place over it.
     crate::inplace::title_memory_freeing(at, len);
+    if aliases_on() {
+        shown().forget(at, len);
+    }
     let mut g = guards();
     let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
     let absent: Vec<usize> = g.absent.range(range.clone()).copied().collect();
@@ -991,6 +1215,97 @@ mod tests {
             windows_sys::Win32::Foundation::CloseHandle(section);
         }
         title_memory_remapped(p, 3 * BLOCK);
+    }
+
+    /// Physical pages shown at two addresses (the title's pool view and the
+    /// GPU heap's mapping of the same pages): a copy guards the heap's
+    /// address, the title writes through the pool's. Each such write is
+    /// reported at the copy's next asking, also through a pool view mapped
+    /// after the guarding, and so is a write through a view of the
+    /// runtime's own (DirectStorage destinations). The boot movie's planes
+    /// were written that way and their host copies kept old frames.
+    #[test]
+    fn a_write_through_another_view_of_the_pages_is_seen() {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
+            UnmapViewOfFile,
+        };
+        const SIZE: usize = 2 * BLOCK;
+        // SAFETY: a new committed pagefile section of two blocks.
+        let section = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                SIZE as u32,
+                std::ptr::null(),
+            )
+        };
+        assert!(!section.is_null());
+        // Views of the whole section, told to the guards as the runtime does.
+        let map = || {
+            // SAFETY: our section; the view is unmapped below.
+            let view = unsafe { MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, SIZE) };
+            let at = view.Value as usize;
+            assert_ne!(at, 0);
+            title_memory_remapped(at, SIZE);
+            crate::inplace::title_memory_view(at, SIZE, section as usize, 0);
+            at
+        };
+        let unmap = |at: usize| {
+            title_memory_remapped(at, SIZE);
+            // SAFETY: a view mapped above.
+            unsafe {
+                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: at as *mut _,
+                })
+            };
+        };
+        let pages = |at: usize, block: usize| -> Vec<usize> {
+            ((at + block * BLOCK) / PAGE..(at + (block + 1) * BLOCK) / PAGE).collect()
+        };
+        let heap = map();
+        let pool = map();
+        let all: Vec<usize> = (0..2).flat_map(|b| pages(heap, b)).collect();
+        assert_eq!(guard(heap, heap + SIZE), Some(all));
+        assert_eq!(guard(heap, heap + SIZE), Some(Vec::new()));
+        // SAFETY: inside the pool view (guarded, so this faults once into
+        // the handler, which gives write access back).
+        unsafe { ((pool + BLOCK + 8) as *mut u8).write_volatile(1) };
+        assert_eq!(guard(heap, heap + SIZE), Some(pages(heap, 1)));
+        assert_eq!(guard(heap, heap + SIZE), Some(Vec::new()));
+        // SAFETY: as above; the pool's block is guarded again.
+        unsafe { ((pool + BLOCK + 16) as *mut u8).write_volatile(2) };
+        assert_eq!(guard(heap, heap + SIZE), Some(pages(heap, 1)));
+        // SAFETY: the heap's address shows the pool's write.
+        assert_eq!(
+            unsafe { ((heap + BLOCK + 16) as *const u8).read_volatile() },
+            2
+        );
+
+        // The pool view is mapped again elsewhere while the heap is
+        // guarded: the new view is guarded at once.
+        unmap(pool);
+        let pool = map();
+        // SAFETY: inside the new pool view.
+        unsafe { ((pool + 8) as *mut u8).write_volatile(3) };
+        assert_eq!(guard(heap, heap + SIZE), Some(pages(heap, 0)));
+        assert_eq!(guard(heap, heap + SIZE), Some(Vec::new()));
+
+        // Written through a view no title address is (the runtime's).
+        title_pages_written(section as usize, BLOCK as u64 + 4, 4);
+        assert_eq!(guard(heap, heap + SIZE), Some(pages(heap, 1)));
+
+        // Forgotten with the views: nothing is left to look up.
+        unmap(pool);
+        unmap(heap);
+        let s = shown();
+        assert!(!s.blocks.keys().any(|&(at, _)| at == section as usize));
+        drop(s);
+        // SAFETY: our handle; the views are gone.
+        unsafe { CloseHandle(section) };
     }
 
     /// Blocks of a placeholder between views are reported once, then not
