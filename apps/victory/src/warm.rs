@@ -19,6 +19,8 @@ pub struct Options {
     pub compute_only: bool,
     pub dry_run: bool,
     pub save_minutes: u64,
+    /// Skip the running-game refusal (the caller checked).
+    pub force: bool,
 }
 
 pub fn run(o: Options) -> Result<()> {
@@ -30,7 +32,7 @@ pub fn run(o: Options) -> Result<()> {
     // A running game has the library mapped and saves its own over ours.
     let games = running_games();
     if !games.is_empty() {
-        if same_dir(&dir, &configured) {
+        if same_dir(&dir, &configured) && !o.force {
             bail!(
                 "a game seems to be running ({}): it has the pipeline library in {} mapped and saves its own \
                  over it. Stop it first, or warm another folder with --out",

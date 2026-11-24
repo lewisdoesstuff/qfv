@@ -148,6 +148,12 @@ enum Command {
         /// at the end).
         #[arg(long, default_value_t = 5)]
         save_minutes: u64,
+        /// Warm the configured library even though a process named like a
+        /// game is running: for when the caller has checked that none of
+        /// them is a game (e.g. a `victory translate`, which never opens the
+        /// library).
+        #[arg(long)]
+        force: bool,
     },
     /// Show the resolved configuration and check it.
     Config,
@@ -232,6 +238,7 @@ fn main() -> Result<()> {
             compute_only,
             dry_run,
             save_minutes,
+            force,
         } => warm::run(warm::Options {
             out,
             rpf,
@@ -241,6 +248,7 @@ fn main() -> Result<()> {
             compute_only,
             dry_run,
             save_minutes,
+            force,
         }),
         #[cfg(not(windows))]
         Command::Warm { .. } => anyhow::bail!("victory warm needs Windows (host D3D12)"),
