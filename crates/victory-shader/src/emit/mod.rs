@@ -167,6 +167,43 @@ pub fn group_sync() -> u8 {
     })
 }
 
+/// The `VICTORY_*` switches, read while translating, that change what is
+/// emitted (beyond the loop limit and [`group_sync`], whose values
+/// [`translation_settings`] lists itself).
+const TRANSLATION_SWITCHES: &[&str] = &[
+    "VICTORY_F16_NEAREST",
+    "VICTORY_WAVE_OWN_BITS",
+    "VICTORY_WAVE_LOCAL",
+    "VICTORY_WAVE_WIDE",
+    "VICTORY_WAVE_DEEP_SKIPS",
+    "VICTORY_MESH_OUTPUT_STRICT",
+    "VICTORY_STRICT_JOINS",
+];
+
+/// What, besides the translator itself ([`crate::TRANSLATOR_FINGERPRINT`]),
+/// decides what [`translate`] emits in this process, as text: the loop
+/// limit, the group barrier mode, the host's widest wave and view-heap cap
+/// (set by the GPU side once it knows the host), and the switches of
+/// [`TRANSLATION_SWITCHES`] that are set. A cache of translations keys on
+/// it with the fingerprint. Cheap enough to ask per translation: the two
+/// host values can be set after the first one.
+pub fn translation_settings() -> String {
+    static SWITCHES: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let switches = SWITCHES.get_or_init(|| {
+        TRANSLATION_SWITCHES
+            .iter()
+            .filter_map(|name| std::env::var_os(name).map(|v| format!(" {name}={}", v.to_string_lossy())))
+            .collect()
+    });
+    format!(
+        "loop-limit={} group-sync={} host-wave={} view-limit={}{switches}",
+        loop_limit(),
+        group_sync(),
+        lower::host_max_wave(),
+        shader::view_heap_limit()
+    )
+}
+
 /// `VICTORY_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
 /// unreadable or 0. Pure, for testing.
 fn parse_loop_limit(value: Option<&str>) -> u32 {
@@ -731,6 +768,64 @@ mod tests {
         for bad in ["", "0", "-5", "lots", "0x", "4294967296"] {
             assert_eq!(parse_loop_limit(Some(bad)), LOOP_LIMIT, "{bad:?}");
         }
+    }
+
+    /// Every `VICTORY_*` switch the translator's code reads is either part
+    /// of the shader cache's key ([`translation_settings`]) or known to
+    /// leave the emitted code alone: a new switch must be put in one list.
+    #[test]
+    fn every_translation_switch_is_in_the_cache_key() {
+        // Values listed by `translation_settings` itself.
+        const BY_VALUE: &[&str] = &["VICTORY_SHADER_LOOP_LIMIT", "VICTORY_GROUP_SYNC"];
+        // Logging, host checks, test inputs, and the build's own fingerprint.
+        const NEUTRAL: &[&str] = &[
+            "VICTORY_WAVE_WHY",
+            "VICTORY_WARP",
+            "VICTORY_D3D12_DEBUG",
+            "VICTORY_DXIL",
+            "VICTORY_TRANSLATOR_FINGERPRINT",
+            "VICTORY_CONSOLE_DXC",
+            "VICTORY_PC_DXC",
+            "VICTORY_DIFF_ONLY",
+            "VICTORY_EMIT_DUMP",
+            "VICTORY_REF_VS",
+            "VICTORY_REF_PS",
+        ];
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                if e.path().is_dir() {
+                    walk(&e.path(), out);
+                } else if e.path().extension().is_some_and(|x| x == "rs") {
+                    out.push(e.path());
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+        let mut found = 0;
+        for file in files {
+            let text = std::fs::read_to_string(&file).unwrap();
+            for (at, _) in text.match_indices("\"VICTORY_") {
+                let name: String = text[at + 1..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '_')
+                    .collect();
+                if name == "VICTORY_" {
+                    continue; // this test's own search
+                }
+                found += 1;
+                assert!(
+                    TRANSLATION_SWITCHES.contains(&name.as_str())
+                        || BY_VALUE.contains(&name.as_str())
+                        || NEUTRAL.contains(&name.as_str()),
+                    "{name} (read in {}) is in neither TRANSLATION_SWITCHES nor the neutral list",
+                    file.display()
+                );
+            }
+        }
+        assert!(found > TRANSLATION_SWITCHES.len());
+        let settings = translation_settings();
+        assert!(settings.starts_with("loop-limit="), "{settings}");
     }
     use super::container::SigElement;
     use super::shader::Shader;
