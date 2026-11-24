@@ -179,6 +179,38 @@ impl GraphicsState {
         }
     }
 
+    /// The blend description the host takes. The console's colour blocks
+    /// bypass blending on an integer target (its values are written as
+    /// they come), but D3D12 refuses a pipeline that enables blending on
+    /// one (E_INVALIDARG), so blending is off there. The vehicle windshield
+    /// wiper mask (mesh f5e50eb2108c425b + pixel ce3f0432a08f1d35) blends
+    /// with MAX into an R8_UINT target 2.
+    pub(crate) fn host_blend(&self) -> D3D12_BLEND_DESC {
+        let mut b = self.blend;
+        let n = (self.targets.NumRenderTargets as usize).min(8);
+        let integer = |i: usize| integer_format(self.targets.RTFormats[i]);
+        let on = |b: &D3D12_BLEND_DESC, i: usize| {
+            let t = if b.IndependentBlendEnable.as_bool() {
+                i
+            } else {
+                0
+            };
+            b.RenderTarget[t].BlendEnable.as_bool()
+        };
+        if !(0..n).any(|i| integer(i) && on(&b, i)) {
+            return b;
+        }
+        if !b.IndependentBlendEnable.as_bool() {
+            // Target 0's blending stands for every target: each its own.
+            b.RenderTarget = [b.RenderTarget[0]; 8];
+            b.IndependentBlendEnable = true.into();
+        }
+        for i in (0..n).filter(|&i| integer(i)) {
+            b.RenderTarget[i].BlendEnable = false.into();
+        }
+        b
+    }
+
     /// Everything the state holds, as text: part of a pipeline's name in
     /// the library and of the key a title pipeline is started early by.
     pub(crate) fn describe(&self) -> String {
@@ -811,7 +843,7 @@ impl HostPipeline {
                         BytecodeLength: gs.len(),
                     }
                 }),
-            BlendState: g.blend,
+            BlendState: g.host_blend(),
             SampleMask: g.sample_mask,
             RasterizerState: g.rasterizer,
             DepthStencilState: g.depth,
@@ -976,7 +1008,7 @@ fn mesh_pipeline(
         ),
         ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
         ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
-        blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, g.blend),
+        blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, g.host_blend()),
         mask: Sub(
             D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK,
             g.sample_mask,
@@ -1066,6 +1098,34 @@ fn root_signature(
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
         Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
     }
+}
+
+/// Whether a target format holds integers (`_UINT` or `_SINT`), which the
+/// host cannot blend.
+fn integer_format(f: DXGI_FORMAT) -> bool {
+    matches!(
+        f.0,
+        3 | 4
+            | 7
+            | 8
+            | 12
+            | 14
+            | 17
+            | 18
+            | 25
+            | 30
+            | 32
+            | 36
+            | 38
+            | 42
+            | 43
+            | 50
+            | 52
+            | 57
+            | 59
+            | 62
+            | 64
+    )
 }
 
 #[cfg(test)]
@@ -1180,6 +1240,76 @@ mod tests {
         let mut other = words.clone();
         other[0] = STATE_VERSION + 1;
         assert!(GraphicsState::decode(&other).is_none());
+    }
+
+    /// Blending stays on float and unorm targets and goes off on integer
+    /// ones; with one blend for every target, each target gets its own.
+    #[test]
+    fn integer_targets_are_not_blended() {
+        let mut g = GraphicsState::default();
+        g.targets.NumRenderTargets = 3;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R32_FLOAT;
+        g.targets.RTFormats[1] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        g.targets.RTFormats[2] = DXGI_FORMAT_R8_UINT;
+        g.blend.RenderTarget[0].BlendEnable = true.into();
+        g.blend.RenderTarget[0].BlendOp = D3D12_BLEND_OP_MAX;
+        let b = g.host_blend();
+        assert!(b.IndependentBlendEnable.as_bool());
+        let on: Vec<bool> = (0..3)
+            .map(|i| b.RenderTarget[i].BlendEnable.as_bool())
+            .collect();
+        assert_eq!(on, [true, true, false]);
+        assert_eq!(b.RenderTarget[1].BlendOp, D3D12_BLEND_OP_MAX);
+
+        g.blend.IndependentBlendEnable = true.into();
+        g.blend.RenderTarget[2] = g.blend.RenderTarget[0];
+        let b = g.host_blend();
+        assert!(b.RenderTarget[0].BlendEnable.as_bool());
+        assert!(!b.RenderTarget[1].BlendEnable.as_bool());
+        assert!(!b.RenderTarget[2].BlendEnable.as_bool());
+
+        // Nothing to change: the description as the title gave it.
+        g.targets.RTFormats[2] = DXGI_FORMAT_R8_UNORM;
+        assert_eq!(g.host_blend(), g.blend);
+    }
+
+    /// A mesh pipeline whose integer target the title blends (the
+    /// windshield wiper mask's R8_UINT target with MAX) is made.
+    #[test]
+    fn a_mesh_pipeline_blending_an_integer_target_is_made() {
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        if !host.mesh_shaders() {
+            eprintln!("no host mesh shader support; skipped");
+            return;
+        }
+        let Some(dxc) = dxc() else {
+            eprintln!("no PC dxc.exe; skipped");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let ms = compile(&dxc, dir.path(), MS, "ms_6_5");
+        let ps = compile(
+            &dxc,
+            dir.path(),
+            "uint main() : SV_Target { return 1; }",
+            "ps_6_5",
+        );
+        let (root, root_blob) = root_signature(&host.device, &[], &[], false).unwrap();
+        let mut g = GraphicsState::default();
+        g.depth.DepthEnable = false.into();
+        g.targets.NumRenderTargets = 1;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R8_UINT;
+        g.blend.RenderTarget[0].BlendEnable = true.into();
+        g.blend.RenderTarget[0].BlendOp = D3D12_BLEND_OP_MAX;
+        let name = super::super::library::name(
+            "mesh integer blend test",
+            &root_blob,
+            &[&ms, &ps],
+            &g.describe(),
+        );
+        mesh_pipeline(&host.device, &root, code(&ms), code(&ps), &g, &name).expect("made");
     }
 
     /// A mesh pipeline made once is loaded from the library the next time,
