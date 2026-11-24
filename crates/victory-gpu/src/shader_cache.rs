@@ -1,7 +1,8 @@
 //! Translated shaders kept on disk (decision 0003): under the configured
-//! cache folder, keyed by the container's content and by the VIctory build
-//! that translated it (the BLAKE3 of our executable), so a rebuilt
-//! translator never serves an old translation. Entries go through
+//! cache folder, keyed by the container's content and by the translator
+//! that translated it ([`build`]: its fingerprint and the settings it ran
+//! with), so a rebuilt translator never serves an old translation and a
+//! rebuild of anything else serves the same ones. Entries go through
 //! `victory-pipeline`'s content-addressed cache, which writes them
 //! atomically; an entry that does not read back is translated again.
 //!
@@ -26,6 +27,10 @@ static MISSES: AtomicU64 = AtomicU64::new(0);
 pub fn use_shader_cache(dir: PathBuf) {
     match Cache::open(dir) {
         Ok(cache) => {
+            tracing::info!(
+                fingerprint = victory_shader::TRANSLATOR_FINGERPRINT,
+                "shader cache: translations keyed by the translator's fingerprint"
+            );
             let _ = CACHE.set(cache);
         }
         Err(e) => tracing::warn!(error = %e, "no shader cache"),
@@ -37,55 +42,48 @@ pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
-/// What identifies this build: the BLAKE3 of our executable file and of
-/// the translation settings it runs with (the loop limit, which a
-/// diagnostics build can change at run time).
-fn build() -> &'static [u8; 32] {
-    static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
-    BUILD.get_or_init(|| {
-        let exe = std::env::current_exe().and_then(std::fs::read);
-        let limit = victory_shader::emit::loop_limit();
-        if limit != victory_shader::emit::DEFAULT_LOOP_LIMIT {
+/// What a translation is keyed by besides its container: the translator's
+/// fingerprint (`victory_shader::TRANSLATOR_FINGERPRINT`: its sources, the
+/// locked versions of its dependencies, the compiler and the target, made
+/// when it is built), this file's encoding of entries ([`MAGIC`], the
+/// converter's version), and the settings this process translates with
+/// (`victory_shader::emit::translation_settings`: the loop limit, the group
+/// barrier mode, the host's wave width and view-heap cap, the translation
+/// switches). A rebuild that leaves the translator alone (GPU, memory or
+/// front-end code) keeps it, so it reuses every translation: the same DXIL,
+/// so the same pipeline-library names. Before, it was the BLAKE3 of our
+/// executable, which every rebuild changed.
+///
+/// Asked per translation (two of the settings can be set after the first).
+fn build() -> [u8; 32] {
+    key(
+        victory_shader::TRANSLATOR_FINGERPRINT,
+        &victory_shader::emit::translation_settings(),
+    )
+}
+
+fn key(fingerprint: &str, settings: &str) -> [u8; 32] {
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| {
+        if victory_shader::emit::loop_limit() != victory_shader::emit::DEFAULT_LOOP_LIMIT {
             tracing::warn!(
-                limit,
+                limit = victory_shader::emit::loop_limit(),
                 "VICTORY_SHADER_LOOP_LIMIT: translated loops stop sooner"
             );
         }
-        match exe {
-            Ok(mut bytes) => {
-                bytes.extend_from_slice(&limit.to_le_bytes());
-                // Which group barriers wait is part of the translation too.
-                bytes.push(victory_shader::emit::group_sync());
-                // So are the switches that pick the form of a wave64 program:
-                // without them here a run with `VICTORY_WAVE_WIDE=0` was
-                // served the translations an earlier run of the same
-                // executable had cached with the switch unset.
-                for name in [
-                    "VICTORY_WAVE_WIDE",
-                    "VICTORY_WAVE_DEEP_SKIPS",
-                    "VICTORY_WAVE_OWN_BITS",
-                    "VICTORY_WAVE_PAIRS",
-                    "VICTORY_F16_NEAREST",
-                ] {
-                    bytes.extend_from_slice(name.as_bytes());
-                    bytes.push(b'=');
-                    if let Some(value) = std::env::var_os(name) {
-                        bytes.extend_from_slice(value.as_encoded_bytes());
-                    }
-                    bytes.push(0);
-                }
-                *blake3::hash(&bytes).as_bytes()
-            }
-            Err(e) => {
-                // Without it no entry can be trusted: a fresh key per run.
-                tracing::warn!(error = %e, "cannot read our executable; shader cache unused");
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default();
-                *blake3::hash(&now.as_nanos().to_le_bytes()).as_bytes()
-            }
-        }
-    })
+        tracing::info!(settings, "shader cache: translation settings");
+    });
+    let mut h = blake3::Hasher::new();
+    for part in [
+        fingerprint.as_bytes(),
+        MAGIC,
+        &CONVERTER_VERSION.to_le_bytes(),
+        settings.as_bytes(),
+    ] {
+        h.update(&(part.len() as u64).to_le_bytes());
+        h.update(part);
+    }
+    *h.finalize().as_bytes()
 }
 
 /// The translation of a console shader container, from the cache when
@@ -93,7 +91,7 @@ fn build() -> &'static [u8; 32] {
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
     match CACHE.get() {
-        Some(cache) => cached(cache, build(), container, translate),
+        Some(cache) => cached(cache, &build(), container, translate),
         None => translate(container),
     }
 }
@@ -110,8 +108,8 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
         "shader.dxil"
     }
     fn version(&self) -> u32 {
-        // The build fingerprint in the input does the versioning.
-        1
+        // The key in the input does the versioning.
+        CONVERTER_VERSION
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
@@ -153,6 +151,9 @@ fn cached(
 }
 
 const MAGIC: &[u8; 4] = b"VSH1";
+/// The converter's version: part of every key, so a change to how entries
+/// are made can retire the old ones.
+const CONVERTER_VERSION: u32 = 1;
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -401,6 +402,47 @@ mod tests {
             }
         }
         files
+    }
+
+    /// The key is the translator's: the same fingerprint and settings give
+    /// the same key (whatever else the build changed), a new fingerprint
+    /// or another setting a new one.
+    #[test]
+    fn keys_follow_the_translator_and_its_settings() {
+        let a = key(
+            &"a".repeat(64),
+            "loop-limit=1048576 group-sync=2 host-wave=32 view-limit=0",
+        );
+        assert_eq!(
+            a,
+            key(
+                &"a".repeat(64),
+                "loop-limit=1048576 group-sync=2 host-wave=32 view-limit=0"
+            )
+        );
+        assert_ne!(
+            a,
+            key(
+                &"b".repeat(64),
+                "loop-limit=1048576 group-sync=2 host-wave=32 view-limit=0"
+            )
+        );
+        assert_ne!(
+            a,
+            key(
+                &"a".repeat(64),
+                "loop-limit=4096 group-sync=2 host-wave=32 view-limit=0"
+            )
+        );
+        assert_ne!(
+            a,
+            key(
+                &"a".repeat(64),
+                "loop-limit=1048576 group-sync=2 host-wave=32 view-limit=999999"
+            )
+        );
+        // This build's own key is stable within the process.
+        assert_eq!(build(), build());
     }
 
     #[test]

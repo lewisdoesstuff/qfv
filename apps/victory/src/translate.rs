@@ -209,7 +209,15 @@ pub fn run(
             let mut jobs = sources(&data);
             if let Some(only) = &only {
                 let file = entry.file_name().to_string_lossy();
-                jobs.retain(|s| only.contains(&only_key(&format!("{file}{}", s.label()))));
+                // `#hash` lines: the hash a run's log names a container by.
+                let by_hash = only.iter().any(|k| k.starts_with('#'));
+                jobs.retain(|s| {
+                    only.contains(&only_key(&format!("{file}{}", s.label())))
+                        || (by_hash
+                            && s.bytes().is_some_and(|b| {
+                                only.contains(&format!("#{}", &blake3::hash(&b).to_hex()[..16]))
+                            }))
+                });
                 found.fetch_add(jobs.len(), Ordering::Relaxed);
             }
             if !texts.is_empty() {
@@ -338,13 +346,22 @@ fn read_only(file: &Path) -> Result<HashSet<String>> {
     Ok(text
         .lines()
         .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter(|l| !l.is_empty() && (!l.starts_with('#') || is_hash(l)))
         .map(only_key)
         .collect())
 }
 
+/// A `#hash` line: `#` and the 16 hex digits of a container's hash (other
+/// lines starting with `#` are comments).
+fn is_hash(line: &str) -> bool {
+    let first = line.split(' ').next().unwrap_or("");
+    first.len() == 17 && first.starts_with('#') && first[1..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// `name@0xOFFSET` from `[dir/]name@0xOFFSET[ anything]`: the file is
 /// matched by name, so the list need not spell the path the same way.
+/// A `#hash` line (16 hex digits, as `hash=` in a run's log) stays as is
+/// and matches the container with that hash.
 fn only_key(line: &str) -> String {
     let first = line.split(' ').next().unwrap_or("");
     first.rsplit(['/', '\\']).next().unwrap_or(first).to_owned()

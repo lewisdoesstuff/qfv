@@ -24,6 +24,18 @@ pub use native::{
     HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource, native_programs,
 };
 
+/// The translator's fingerprint: 64 hex digits of a hash of this crate's
+/// sources, the locked versions of its dependencies, the compiler and the
+/// target (`build/fingerprint.rs`). Equal in two builds whose translator is
+/// the same, whatever else differs: the shader cache keys translations by
+/// it (with [`emit::translation_settings`], what is chosen at run time).
+pub const TRANSLATOR_FINGERPRINT: &str = env!("VICTORY_TRANSLATOR_FINGERPRINT");
+
+#[cfg(test)]
+#[path = "../build/fingerprint.rs"]
+#[allow(dead_code)]
+mod fingerprint;
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ShaderError {
     #[error("not a DXBC container")]
