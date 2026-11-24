@@ -404,19 +404,38 @@ fn shard(index: usize) -> Option<&'static Shard> {
     SHARDS[index]
         .get_or_init(|| {
             let device = device()?;
-            let generations = match DIR.get() {
-                Some(dir) => match disk::newest(dir, index, mapped()) {
-                    Ok(g) => g,
-                    Err(e) => {
-                        tracing::warn!(error = %e, shard = index, "host pipeline library shard not read: its pipelines are not kept");
-                        return None;
-                    }
-                },
-                None => Vec::new(),
+            let Some(dir) = DIR.get() else {
+                return open_shard(device, index, Vec::new());
             };
-            open_shard(device, index, generations)
+            match open_in(device, dir, index) {
+                Ok(shard) => shard,
+                Err(e) => {
+                    tracing::warn!(error = %e, shard = index, "host pipeline library shard not read: its pipelines are not kept");
+                    None
+                }
+            }
         })
         .as_ref()
+}
+
+/// Shard `index` from `dir`; the generations before the one opened are
+/// deleted, except those another process still has open (a process
+/// cannot delete what it has mapped itself, so the generation a run
+/// opened goes at the next start).
+fn open_in(device: &ID3D12Device1, dir: &Path, index: usize) -> std::io::Result<Option<Shard>> {
+    let shard = open_shard(device, index, disk::newest(dir, index, mapped())?);
+    if let Some(shard) = &shard {
+        let pruned = disk::prune(dir, index, shard.generation.load(Ordering::Relaxed));
+        if pruned != disk::Pruned::default() {
+            tracing::debug!(
+                shard = index,
+                removed = pruned.removed,
+                held = pruned.held,
+                "old host pipeline library shard generations pruned"
+            );
+        }
+    }
+    Ok(shard)
 }
 
 /// Shard `index` from the first of `generations` (newest first) the host
@@ -1111,7 +1130,7 @@ mod tests {
     }
 
     fn reopen(device: &ID3D12Device1, dir: &Path, index: usize) -> Shard {
-        open_shard(device, index, disk::newest(dir, index, true).unwrap()).unwrap()
+        open_in(device, dir, index).unwrap().unwrap()
     }
 
     /// Compiled and stored into a shard, saved to its file, and loaded from
@@ -1145,6 +1164,20 @@ mod tests {
         assert_eq!(next.added.load(Ordering::Relaxed), 0);
         // The first generation went with the save; the second is mapped.
         assert_eq!(disk::generations(dir.path())[index], [2]);
+        // A third pipeline: generation 3 is saved, and generation 2, mapped
+        // by `next`, stays until the next start opens generation 3.
+        let third = Test::new(device, 4);
+        assert!(third.get(device, Some(&next), None).0.is_ok());
+        assert_eq!(save_one(&next, dir.path(), index).unwrap().pruned.held, 1);
+        assert_eq!(disk::generations(dir.path())[index], [3, 2]);
+        drop(next);
+        let last = reopen(device, dir.path(), index);
+        assert_eq!(disk::generations(dir.path())[index], [3]);
+        for t in [&test, &other, &third] {
+            let (made, compiled) = t.get(device, Some(&last), None);
+            assert!(made.is_ok() && !compiled);
+        }
+        assert_eq!(last.added.load(Ordering::Relaxed), 0);
     }
 
     /// A pipeline in the old single library only: loaded from it without
