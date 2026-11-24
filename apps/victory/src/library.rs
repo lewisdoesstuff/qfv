@@ -24,32 +24,40 @@ pub fn run(what: LibraryCommand) -> Result<()> {
             rpf,
             no_rpf,
             jobs,
-            retire,
             force,
-        } => {
-            let dir = out.clone().unwrap_or_else(|| configured.clone());
-            warm::run(warm::Options {
-                out,
-                rpf,
-                no_rpf,
-                jobs,
-                limit: None,
-                compute_only: false,
-                dry_run: false,
-                save_minutes: 5,
-                force,
-                promote_only: true,
-            })?;
-            if retire {
-                // Checked again: the old file must be open nowhere.
-                if !warm::running_games().is_empty() && warm::same_dir(&dir, &configured) {
-                    bail!("a game seems to be running: the old library file is left in place");
-                }
-                let moved = victory_gpu::pipeline::library_retire_legacy(&dir)
-                    .context("retiring the old library file (is a game using it?)")?;
-                for path in moved {
-                    println!("retired      {}", path.display());
-                }
+        } => warm::run(warm::Options {
+            out,
+            rpf,
+            no_rpf,
+            jobs,
+            limit: None,
+            compute_only: false,
+            dry_run: false,
+            save_minutes: 5,
+            force,
+            promote_only: true,
+        }),
+        LibraryCommand::Retire { out } => {
+            let dir = out.unwrap_or_else(|| configured.clone());
+            let games = warm::running_games();
+            if !games.is_empty() && warm::same_dir(&dir, &configured) {
+                bail!(
+                    "a game seems to be running ({}): the old library file is left in place",
+                    games.join(", ")
+                );
+            }
+            // A process of this build has it open without sharing deletes,
+            // and an older build maps it: either way, not while open.
+            for file in victory_gpu::pipeline::library_files(&dir) {
+                warm::open_alone(&file)?;
+            }
+            let moved = victory_gpu::pipeline::library_retire_legacy(&dir)
+                .context("renaming the old library file")?;
+            if moved.is_empty() {
+                println!("no old library file in {}", dir.display());
+            }
+            for path in moved {
+                println!("retired      {}", path.display());
             }
             Ok(())
         }

@@ -230,14 +230,19 @@ enum LibraryCommand {
         /// Threads (default: every logical core).
         #[arg(long)]
         jobs: Option<usize>,
-        /// Afterwards, rename the old file to *.retired so that runs no
-        /// longer read it. Pipelines it holds with no record are then
-        /// compiled again when a run needs them.
-        #[arg(long)]
-        retire: bool,
         /// As `victory warm --force`.
         #[arg(long)]
         force: bool,
+    },
+    /// Rename the old single library file to *.retired, so that runs of
+    /// this build no longer read it (after `split`). Pipelines it holds
+    /// with no record are then compiled again when a run needs them, and
+    /// builds from before the shards start without it. Refuses while a game
+    /// is running or any process has the file open.
+    Retire {
+        /// Another pipeline folder than the configured one.
+        #[arg(long, value_name = "DIR")]
+        out: Option<PathBuf>,
     },
     /// Time a save of the old single file and of each shard, in a copy of
     /// the pipeline folder (--out, required: files are written there).
