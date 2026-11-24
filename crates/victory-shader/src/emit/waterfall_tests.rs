@@ -16,6 +16,12 @@ use crate::{io, ir, resource, structure};
 /// s0 (textures, or with `buffers` structured buffers of dwords, at entries
 /// 0 and 1, a raw UAV at entry 2) and the table of samplers at s1.
 fn build(words: &[u32], buffers: bool) -> HostShader {
+    build_with(words, buffers, 1)
+}
+
+/// [`build`] of a program whose access takes `handles` per-lane
+/// descriptors (an image and its sampler: 2).
+fn build_with(words: &[u32], buffers: bool, handles: u32) -> HostShader {
     let table = |user_data: u8| RootParam {
         root: RootType::Table,
         table_offset_dwords: 0,
@@ -71,8 +77,8 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
         mesh_stride: 0,
     })
     .expect("lower");
-    // One access with each lane's own heap index, no wave operation.
-    assert_eq!(lowered.nonuniform_handles, 1);
+    // One access with each lane's own heap indices, no wave operation.
+    assert_eq!(lowered.nonuniform_handles, handles);
     assert!(!lowered.wave_ops);
     let shader = HostShader {
         stage: HwStage::Cs,
@@ -98,7 +104,8 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
 /// hardware GPU and on WARP (each skipped without a device) and returns,
 /// per one that ran, the UAV's 32 dwords.
 fn run(shader: &HostShader, views: &[View]) -> Vec<(&'static str, Vec<u32>)> {
-    let samplers = [D3D12_SAMPLER_DESC {
+    // Two alike: programs whose lanes pick their own sampler take entry 0 or 1.
+    let point = D3D12_SAMPLER_DESC {
         Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
         AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
         AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
@@ -106,7 +113,8 @@ fn run(shader: &HostShader, views: &[View]) -> Vec<(&'static str, Vec<u32>)> {
         MaxAnisotropy: 1,
         MaxLOD: f32::MAX,
         ..Default::default()
-    }];
+    };
+    let samplers = [point, point];
     let mut out = Vec::new();
     // One GPU test at a time, with the VALU tests: in parallel on the
     // hardware adapter and WARP the test process sometimes died of an
@@ -230,6 +238,20 @@ fn lanes_sample_the_entry_their_offset_names_in_the_console_waterfall() {
     assert!(!results.is_empty());
     for (label, red) in results {
         // Even lanes hold entry 0's offset, odd lanes entry 1's.
+        let want: Vec<f32> = (0..32).map(|l| [1.0, 2.0][l & 1]).collect();
+        assert_eq!(red, want, "{label}");
+    }
+}
+
+#[test]
+fn lanes_sample_with_their_own_image_and_sampler_in_the_consoles_nested_waterfalls() {
+    use crate::resource::tests::WATERFALL_NESTED_WAVE32;
+    let shader = build_with(WATERFALL_NESTED_WAVE32, false, 2);
+    let results = sampled(&shader);
+    assert!(!results.is_empty());
+    for (label, red) in results {
+        // Even lanes hold image entry 0's offset, odd lanes entry 1's (the
+        // two samplers are alike).
         let want: Vec<f32> = (0..32).map(|l| [1.0, 2.0][l & 1]).collect();
         assert_eq!(red, want, "{label}");
     }
