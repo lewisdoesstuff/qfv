@@ -26,13 +26,13 @@ use super::host::{GraphicsState, HostPipeline};
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
-    shaders: Vec<Arc<Shader>>,
+    pub(crate) shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Box<GraphicsState>>,
     queue_state: AtomicU8,
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw has used it yet.
-    key: String,
+    pub(crate) key: String,
     used: AtomicBool,
 }
 
@@ -120,6 +120,8 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     // pipeline waits on the frame's budget for nothing.
     if !p.used.swap(true, Ordering::Relaxed) {
         super::library::note_used(&p.key);
+        // What `victory warm` makes it from.
+        super::warm::note(p);
     }
     made
 }
