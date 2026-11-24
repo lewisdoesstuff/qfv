@@ -956,6 +956,7 @@ mod tests {
         // Logging, host checks, test inputs, and the build's own fingerprint.
         const NEUTRAL: &[&str] = &[
             "VICTORY_WAVE_WHY",
+            "VICTORY_SHADER_CENSUS",
             "VICTORY_WARP",
             "VICTORY_D3D12_DEBUG",
             "VICTORY_DXIL",
