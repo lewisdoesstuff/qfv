@@ -4276,6 +4276,11 @@ impl<'a> Lower<'a> {
             return self.compute_id("threadIdInGroup.i32", 95, c);
         }
         let [x, y, _] = self.s.threads.expect("compute");
+        // (paired: the host group is halved; the thread is the console's)
+        let [x, y] = match self.x.native.io {
+            StageIo::Cs(cs) if self.paired => [cs.threads[0], cs.threads[1]],
+            _ => [x, y],
+        };
         let e = self.s.entry;
         let i32t = self.s.t.i32;
         if self.halves.is_some() {

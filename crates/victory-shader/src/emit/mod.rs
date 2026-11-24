@@ -81,6 +81,8 @@
 //!   It binds nothing.
 
 mod bitcode;
+#[cfg(all(test, windows))]
+mod compute_pair_tests;
 mod container;
 #[cfg(all(test, windows))]
 mod diff_tests;
