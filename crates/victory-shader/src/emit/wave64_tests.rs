@@ -806,3 +806,80 @@ fn size_fields_of_descriptors_nothing_reads_through_come_from_the_host_view() {
     );
     assert_eq!(out[0][2], 3 << 30, "image dword 1: (width - 1) << 30");
 }
+
+/// A sampler the code sets inside a branch that skips its region when no lane is left (the
+/// title's `alphaResolve:CS_AlphTransmissionPrefilterMip`, 2da4beb386509b77: an immediate
+/// sampler built behind `s_cbranch_execz`, read after the join, where only lanes that ran the
+/// region are left): traced as that sampler also where the program's per-lane branches are
+/// taken wave-wide (two console lanes per host thread, `structure_wide`), where reaching a
+/// block no longer narrows the lanes and EXEC at the access must. Before, that form failed
+/// ("a descriptor neither loaded nor built"), the program kept 64-lane waves, and the host
+/// refused its pipeline.
+#[test]
+fn a_sampler_set_in_a_skipped_region_is_traced_with_branches_taken_wave_wide() {
+    let words = [
+        0x3D << 26 | 0x03 << 18 | 12 << 6 | 2,
+        125 << 25 | 0x20, // s_load_dwordx8 s[12:19], s[4:5], 0x20 (table slot 1: the texture)
+        0xBF8C_C07F,      // s_waitcnt lgkmcnt(0)
+        0x7E04_02F0,      // v_mov_b32 v2, 0.5
+        0x7E06_02F0,      // v_mov_b32 v3, 0.5
+        0x340A_0082,      // v_lshlrev_b32 v5, 2, v0
+        0x7D88_00A8,      // v_cmp_gt_u32 vcc, 40, v0
+        0xBE94_246A,      // s_and_saveexec_b64 s[20:21], vcc
+        0xBF88_000E,      // s_cbranch_execz the end
+        0xD4C2_0000,
+        0x0002_0080, // v_cmp_eq_u32 s[0:1], 0, v0 (a lane mask in s[0:3] until the region)
+        0xBE96_2414, // s_and_saveexec_b64 s[22:23], s[20:21]
+        0xBF88_0004, // s_cbranch_execz past the sampler
+        0xB000_0092, // s_movk_i32 s0, 0x92
+        0xBE81_0380, // s_mov_b32 s1, 0
+        0xBE82_0380, // s_mov_b32 s2, 0
+        0xBE83_0380, // s_mov_b32 s3, 0
+        0xBEFE_0416, // s_mov_b64 exec, s[22:23]
+        0xF09C_0108,
+        0x0003_0102, // image_sample_lz v1, v[2:3], s[12:19], s[0:3]
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0xE070_1000,
+        0x8002_0105, // buffer_store_dword v1, v5, s[8:11], 0 offen
+    ];
+    let mut native = native(&words);
+    native.used.push(UsedResource {
+        kind: ResourceType::Srv,
+        root: RootType::Table,
+        table_offset_dwords: 8,
+        lower_bound: 1,
+        stride: 0,
+        dwords: 8,
+        user_data: 4,
+        slot: 1,
+    });
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let sampler = |st: &structure::Structured| {
+        let res = resource::track(&p, &native.layout, native.stage, Some(st))?;
+        Ok::<_, ShaderError>(
+            res.descriptors
+                .into_iter()
+                .find(|d| d.role == resource::Role::Sampler)
+                .map(|d| d.source),
+        )
+    };
+    let constant = |s: &Option<resource::Source>| matches!(s, Some(resource::Source::Constant(w)) if w.first() == Some(&0x92));
+    let plain = sampler(&structure::structure(&p).expect("structure")).expect("plain form");
+    assert!(constant(&plain), "{plain:?}");
+    // Every per-lane branch taken wave-wide, as two console lanes per host thread take them.
+    let mut wide = HashSet::new();
+    let st = loop {
+        let st = structure::structure_wide(&p, &wide).expect("structure_wide");
+        let more: Vec<usize> = lower::lane_branches(&st)
+            .into_iter()
+            .filter(|b| !wide.contains(b))
+            .collect();
+        if more.is_empty() {
+            break st;
+        }
+        wide.extend(more);
+    };
+    assert!(wide.len() >= 2, "{wide:?}");
+    let paired = sampler(&st).expect("branches taken wave-wide");
+    assert!(constant(&paired), "{paired:?}");
+}
