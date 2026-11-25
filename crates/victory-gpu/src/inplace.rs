@@ -418,7 +418,10 @@ pub(crate) fn views_gone(at: usize, len: usize) {
 }
 
 /// Whether what shaders wrote goes back into title view memory through a
-/// view of our own (`VICTORY_BACK_OWN_VIEW=1`; off by default).
+/// view of our own (`VICTORY_BACK_OWN_VIEW`: on by default since base27,
+/// `=0` off; runs 176/177: copy-back 106 -> 85 ms a frame with it and
+/// `VICTORY_JOIN_PARTS`). In this tree a page's other addresses come from
+/// the guards' index of views (`crate::watch::views_of_page`).
 ///
 /// The copy-back writes title memory at the title's address, so it opens
 /// the guard on the 64 KiB block first (and on every other view of the
@@ -440,11 +443,9 @@ pub(crate) fn views_gone(at: usize, len: usize) {
 pub(crate) fn back_own() -> bool {
     /// 0 off, 1 on, 2 in turn.
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    match *MODE.get_or_init(|| match std::env::var("VICTORY_BACK_OWN_VIEW").as_deref() {
-        Ok("1") => 1,
-        Ok("alt") => 2,
-        _ => 0,
-    }) {
+    match *MODE
+        .get_or_init(|| back_own_mode(std::env::var("VICTORY_BACK_OWN_VIEW").ok().as_deref()))
+    {
         0 => false,
         1 => true,
         _ => {
@@ -465,6 +466,29 @@ pub(crate) fn back_own() -> bool {
             }
             on
         }
+    }
+}
+
+/// [`back_own`]'s mode for the value of `VICTORY_BACK_OWN_VIEW`: 0 off
+/// (`0`), 2 in turn (`alt`), else 1 (on, also when unset).
+fn back_own_mode(value: Option<&str>) -> u8 {
+    match value {
+        Some("0") => 0,
+        Some("alt") => 2,
+        _ => 1,
+    }
+}
+
+#[cfg(test)]
+mod back_own_mode_tests {
+    /// The copy-back goes through views of our own unless
+    /// `VICTORY_BACK_OWN_VIEW=0`.
+    #[test]
+    fn copy_back_through_own_views_unless_told_not_to() {
+        assert_eq!(super::back_own_mode(None), 1);
+        assert_eq!(super::back_own_mode(Some("1")), 1);
+        assert_eq!(super::back_own_mode(Some("0")), 0);
+        assert_eq!(super::back_own_mode(Some("alt")), 2);
     }
 }
 
