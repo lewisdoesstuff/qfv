@@ -809,6 +809,9 @@ struct Thread {
     /// The thread's stack (low, high).
     stack: (usize, usize),
     cycles: u64,
+    /// Cycles run since the last report (`QueryThreadCycleTime`: exact,
+    /// where `GetThreadTimes` moves in clock ticks of 15.6 ms).
+    ran: u64,
     /// Processor time at the last report (user, kernel), microseconds.
     times: (u64, u64),
     /// Since the last report: processor time (user, kernel), and samples by
@@ -828,6 +831,9 @@ struct Tally {
     /// The title's functions with the title running or calling down
     /// (self: the first title frame), and the samples by leaf class.
     title_self: HashMap<u64, [u32; CLASSES]>,
+    /// The function running when it is not ours (system, driver, runtime,
+    /// title), by whose behalf: what the title's "system" time is.
+    leaf: HashMap<(u64, u8), u32>,
     /// Samples by the tag of the thread (span or list call line), by
     /// thread kind: the submitting thread, recording threads, others.
     tags: HashMap<u16, u32>,
@@ -979,6 +985,7 @@ fn refresh_threads(threads: &mut Vec<Thread>, me: u32) {
             name: thread_name(handle),
             stack: stack_of(handle),
             cycles: 0,
+            ran: 0,
             times: times_of(handle),
             spent: (0, 0),
             samples: [[0; CLASSES]; CLASSES],
@@ -1004,8 +1011,13 @@ fn sample(
         if unsafe { QueryThreadCycleTime(t.handle, &mut cycles) } == 0 {
             continue;
         }
-        let ran = cycles.saturating_sub(t.cycles);
+        let ran = if t.cycles == 0 {
+            0
+        } else {
+            cycles.saturating_sub(t.cycles)
+        };
         t.cycles = cycles;
+        t.ran += ran;
         // A thread that ran less than about 20 microseconds since the last
         // look counts as idle.
         if ran < 80_000 {
@@ -1064,6 +1076,12 @@ fn sample(
             }
         }
         t.samples[leaf][owner] += 1;
+        if leaf != OURS {
+            *tally
+                .leaf
+                .entry((frames[0].function.max(frames[0].pc), owner as u8))
+                .or_insert(0) += 1;
+        }
         if let Some(f) = first_ours
             && owner == OURS
         {
@@ -1218,6 +1236,8 @@ fn sampler() {
     let mut traced = Instant::now();
     let mut process = process_times();
     let mut own = times_of_current();
+    // SAFETY: reads the time-stamp counter.
+    let mut tsc = unsafe { core::arch::x86_64::_rdtsc() };
     loop {
         let next = Instant::now() + tick;
         if listed.elapsed() >= std::time::Duration::from_secs(1) {
@@ -1242,6 +1262,11 @@ fn sampler() {
                 );
                 t.times = now;
             }
+            // Thread cycles count at the time-stamp counter's rate.
+            // SAFETY: reads the time-stamp counter.
+            let now_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+            let per_us = (now_tsc - tsc) as f64 / wall.as_micros().max(1) as f64;
+            tsc = now_tsc;
             report(
                 &mut threads,
                 &mut modules,
@@ -1250,9 +1275,11 @@ fn sampler() {
                 wall,
                 spent,
                 sampler_us,
+                per_us,
             );
             for t in threads.iter_mut() {
                 t.samples = [[0; CLASSES]; CLASSES];
+                t.ran = 0;
             }
             // Threads gone: let them go.
             threads.retain(|t| {
@@ -1299,6 +1326,7 @@ fn report(
     wall: std::time::Duration,
     spent: (u64, u64),
     sampler_us: u64,
+    cycles_per_us: f64,
 ) {
     let frames = FRAMES.swap(0, Relaxed).max(1) as f64;
     let ms_frame = wall.as_secs_f64() * 1e3 / frames;
@@ -1356,10 +1384,11 @@ fn report(
     );
     // 2. Threads: processor time, and of it by whose code (samples).
     let mut by_class = [[0f64; CLASSES]; CLASSES];
-    threads.sort_by_key(|t| std::cmp::Reverse(t.spent.0 + t.spent.1));
+    threads.sort_by_key(|t| std::cmp::Reverse(t.ran));
+    let us_of = |cycles: u64| cycles as f64 / cycles_per_us.max(1.0);
     let mut lines = Vec::new();
     for t in threads.iter() {
-        let cpu = (t.spent.0 + t.spent.1) as f64;
+        let cpu = us_of(t.ran);
         let n: u32 = t.samples.iter().flatten().sum();
         if n > 0 {
             for (leaf, row) in t.samples.iter().enumerate() {
@@ -1392,7 +1421,7 @@ fn report(
                     .join(" ")
             };
             lines.push(format!(
-                "thread {} \"{}\" {:.1} ms ({:.1} user + {:.1} kernel), {n} samples, for: {}; running: {}",
+                "thread {} \"{}\" {:.1} ms by cycles (clock ticks: {:.1} user + {:.1} kernel), {n} samples, for: {}; running: {}",
                 t.id,
                 t.name,
                 cpu / 1e3 / frames,
@@ -1403,7 +1432,7 @@ fn report(
             ));
         }
     }
-    let busy: f64 = threads.iter().map(|t| (t.spent.0 + t.spent.1) as f64).sum();
+    let busy: f64 = threads.iter().map(|t| us_of(t.ran)).sum();
     let owner_ms: Vec<String> = (0..CLASSES)
         .map(|o| {
             let ms: f64 = (0..CLASSES).map(|l| by_class[l][o]).sum::<f64>() / 1e3 / frames;
@@ -1483,6 +1512,18 @@ fn report(
             ms_of(f64::from(n)),
             modules.name(f as usize),
             under.join(", ")
+        );
+    }
+    let mut leaf: Vec<((u64, u8), u32)> = tally.leaf.into_iter().collect();
+    leaf.sort_by_key(|l| std::cmp::Reverse(l.1));
+    for ((f, owner), n) in leaf.into_iter().take(40) {
+        let class = modules.class(f as usize);
+        tracing::info!(
+            "frame budget, running not ours: {:.2} ms a frame ({n} samples) {} {} for {}",
+            ms_of(f64::from(n)),
+            CLASS_NAMES[class],
+            symbols.name(f, modules),
+            CLASS_NAMES[usize::from(owner)]
         );
     }
     let mut tags: Vec<(u16, u32)> = tally.tags.into_iter().collect();
