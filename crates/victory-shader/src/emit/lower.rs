@@ -31,6 +31,9 @@ mod geometry;
 /// View addresses for descriptors read as data.
 mod views;
 
+/// Wide UAV stores as dword stores (`VICTORY_SPLIT_WIDE_STORES`).
+pub(super) mod split;
+
 /// Samplers picked from immediate ones by control flow, a child module too.
 #[path = "sampler_choice.rs"]
 mod sampler_choice;
@@ -3281,7 +3284,7 @@ impl<'a> Lower<'a> {
         let (lo, hi) = self.address_plus(lo, hi, i32::from(*offset));
         let guard = self.guard(b, i)?;
         let c = self.cur;
-        let (i32t, res, void) = (self.s.t.i32, self.s.t.res_ret, self.s.t.void);
+        let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
         let iu = self.s.m.undef(i32t);
         let align = self.s.m.i32(4);
         let name = inst.name();
@@ -3319,20 +3322,14 @@ impl<'a> Lower<'a> {
             let d = data.as_ref().ok_or("global store data")?;
             let vals = self.vgprs(inst, d, n)?;
             let (h, byte) = self.memory(lo, hi, guard);
-            let mut args = vec![h, byte, iu];
-            args.extend(&vals);
-            args.resize(3 + 4, iu);
-            args.push(self.s.m.i8((1u8 << n) - 1));
-            args.push(align);
+            // (the view is the page's: lanes on one page share it)
+            let mut same = Vec::new();
+            if n > 1 && split::split_wide_stores() == split::Split::Wave {
+                let k16 = self.s.m.i32(16);
+                same = vec![self.s.m.bin(self.cur, Bin::LShr, lo, k16), hi];
+            }
             let at = self.begin_guarded(guard);
-            self.s.op(
-                self.cur,
-                "rawBufferStore.i32",
-                Attr::NoUnwind,
-                void,
-                140,
-                &args,
-            );
+            self.raw_store(h, [byte, iu], &vals, false, &same, true);
             self.end_guarded(at, &[]);
             return Ok(());
         }
@@ -11189,51 +11186,54 @@ impl<'a> Lower<'a> {
                 }
                 vals = wide;
             }
-            let mut args = Vec::new();
-            let (op, name) = if typed {
-                // shortcut: typed stores are taken to write all four channels
-                // of a float format.
-                if count != 4 || *offen || *offset != 0 {
-                    return Err("a typed buffer store of some channels or at an offset");
-                }
-                args.push(self.handle(site, src, false, (10 | u, 0x409))?);
-                args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
-                for x in vals {
-                    args.push(self.as_float(x));
-                }
-                (69, "bufferStore.f32")
-            } else {
-                match index {
+            if !typed {
+                let (h, at, structured) = match index {
                     // A raw buffer (stride 1) written by index: the index is the byte.
                     Some(index) if used.is_some_and(|u| u.stride == 1) => {
                         let byte = self.s.m.bin(c, Bin::Add, index, off);
-                        args.push(self.handle(site, src, false, (11 | u, 0))?);
-                        args.extend([byte, iu]);
+                        (
+                            self.handle(site, src, false, (11 | u, 0))?,
+                            [byte, iu],
+                            false,
+                        )
                     }
                     Some(index) => {
                         let stride = used.map_or(0, |u| u.stride);
                         if stride < 4 || !stride.is_multiple_of(4) {
                             return Err("a structured buffer of unknown stride");
                         }
-                        args.push(self.handle(site, src, false, (12 | u, stride))?);
-                        args.extend([index, off]);
+                        let h = self.handle(site, src, false, (12 | u, stride))?;
+                        (h, [index, off], true)
                     }
-                    None => {
-                        args.push(self.handle(site, src, false, (11 | u, 0))?);
-                        args.extend([off, iu]);
-                    }
-                }
-                args.extend(&vals);
-                args.resize(3 + 4, iu);
-                (140, "rawBufferStore.i32")
-            };
-            args.push(self.s.m.i8(if typed { 0xF } else { (1u8 << count) - 1 }));
-            if !typed {
-                args.push(self.s.m.i32(4));
+                    None => (
+                        self.handle(site, src, false, (11 | u, 0))?,
+                        [off, iu],
+                        false,
+                    ),
+                };
+                // A waterfall loop's handle is each lane's own.
+                let regroup = !matches!(src, Source::Loaded { load, .. }
+                    if self.x.res.waterfall.loads.contains(load));
+                let guarded = self.begin_guarded(guard);
+                self.raw_store(h, at, &vals, structured, &[], regroup);
+                self.end_guarded(guarded, &[]);
+                return Ok(());
             }
+            // shortcut: typed stores are taken to write all four channels
+            // of a float format.
+            if count != 4 || *offen || *offset != 0 {
+                return Err("a typed buffer store of some channels or at an offset");
+            }
+            let mut args = vec![self.handle(site, src, false, (10 | u, 0x409))?];
+            args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
+            for x in vals {
+                args.push(self.as_float(x));
+            }
+            args.push(self.s.m.i8(0xF));
             let at = self.begin_guarded(guard);
             let void = self.s.t.void;
-            self.s.op(self.cur, name, Attr::NoUnwind, void, op, &args);
+            self.s
+                .op(self.cur, "bufferStore.f32", Attr::NoUnwind, void, 69, &args);
             self.end_guarded(at, &[]);
             return Ok(());
         }

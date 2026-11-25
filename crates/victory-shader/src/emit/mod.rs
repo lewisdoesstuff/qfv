@@ -117,6 +117,8 @@ mod own_bits;
 mod rect;
 mod sampler;
 mod shader;
+#[cfg(all(test, windows))]
+mod split_tests;
 mod threading;
 #[cfg(windows)]
 pub mod validator;
@@ -219,6 +221,8 @@ const TRANSLATION_SWITCHES: &[&str] = &[
     // From the fork's a803c87 merge (other forks' branches).
     "VICTORY_FIRST_HALF",
     "VICTORY_FIRSTLANE_OWN",
+    // Wide UAV stores as dword stores (`lower/split.rs`).
+    "VICTORY_SPLIT_WIDE_STORES",
 ];
 
 /// What, besides the translator itself ([`crate::TRANSLATOR_FINGERPRINT`]),
