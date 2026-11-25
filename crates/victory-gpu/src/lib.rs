@@ -100,6 +100,8 @@ pub mod shader_cache;
 #[cfg(windows)]
 mod shadow;
 pub mod signature;
+#[cfg(windows)]
+mod spread;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod stale_diag;
 #[cfg(windows)]
