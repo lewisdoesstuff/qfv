@@ -3742,6 +3742,8 @@ impl Host {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    #[cfg(feature = "diagnostics")]
+                    let timed = crate::card_time::begin(list, crate::card_time::Kind::Sends);
                     for (shadow, ranges) in &dirty {
                         let Some((staging, before, size)) = shadow.card_sides() else {
                             continue;
@@ -3809,6 +3811,8 @@ impl Host {
                             list.Dispatch(run.pieces.div_ceil(64), 1, 1);
                         }
                     }
+                    #[cfg(feature = "diagnostics")]
+                    crate::card_time::end(list, timed);
                     list.Close()?;
                     budget!(CardExecute);
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -3880,6 +3884,8 @@ impl Host {
                 (|| -> windows::core::Result<ID3D12CommandList> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    #[cfg(feature = "diagnostics")]
+                    let timed = crate::card_time::begin(list, crate::card_time::Kind::Compare);
                     // What the submission's shaders wrote, first.
                     list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -3971,6 +3977,8 @@ impl Host {
                         plan.inflight = every;
                         plan.inflight_landed = inflight.landed;
                     }
+                    #[cfg(feature = "diagnostics")]
+                    crate::card_time::end(list, timed);
                     list.Close()?;
                     list.cast()
                 })()
@@ -6084,6 +6092,8 @@ impl HostList {
         let recorded = unsafe {
             allocator.Reset().and_then(|()| {
                 list.Reset(allocator, None)?;
+                #[cfg(feature = "diagnostics")]
+                let timed = crate::card_time::begin(list, crate::card_time::Kind::Prelude);
                 if !to_copy.is_empty() {
                     list.ResourceBarrier(&to_copy);
                 }
@@ -6093,6 +6103,8 @@ impl HostList {
                 if !barriers.is_empty() {
                     list.ResourceBarrier(&barriers);
                 }
+                #[cfg(feature = "diagnostics")]
+                crate::card_time::end(list, timed);
                 list.Close()
             })
         };
@@ -7112,6 +7124,8 @@ impl Meter {
         late_line(frames);
         #[cfg(feature = "diagnostics")]
         crate::stale_diag::line(frames);
+        #[cfg(feature = "diagnostics")]
+        crate::card_time::line(frames);
         card_clock_line(frames, ms);
         crate::shadow::back_line(frames);
         {

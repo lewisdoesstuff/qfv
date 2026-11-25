@@ -32,6 +32,8 @@ mod bytes;
 mod capture;
 #[cfg(all(windows, test))]
 mod card_compare_tests;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod card_time;
 pub mod console;
 #[cfg(windows)]
 mod copy_queue;
