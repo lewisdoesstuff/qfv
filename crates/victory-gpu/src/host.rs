@@ -6109,7 +6109,7 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
             crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
             // SAFETY: this path is only used with a writable host destination.
             unsafe { to.write_bytes(0, n) };
-        } else if !read(at, to, n) {
+        } else if !read_kernel(at, to, n) {
             // A mapping may change between query and read.
             read_pieces(at, to, n);
         }
@@ -6122,10 +6122,10 @@ fn read_pieces(src: *const u8, dst: *mut u8, len: usize) {
     // that fails), zeros for what cannot be read.
     for_pieces(src as usize, len, 64 << 10, |at, n| {
         let to = dst.wrapping_add(at - src as usize);
-        if !read(at as *const u8, to, n) {
+        if !read_kernel(at as *const u8, to, n) {
             for_pieces(at, n, 4 << 10, |at, n| {
                 let to = dst.wrapping_add(at - src as usize);
-                if !read(at as *const u8, to, n) {
+                if !read_kernel(at as *const u8, to, n) {
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
                     // SAFETY: inside the destination, which is mapped.
@@ -6145,15 +6145,27 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
 /// Copies `len` bytes from `src` to `dst` unless a source page is not
 /// readable.
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    // In user mode (`crate::safe_copy`) up to its size: a page that faults
+    // comes back as a failure, and the caller's fallback reads around what
+    // is missing through the kernel, as after a failed kernel copy. The
+    // kernel is not asked for the same bytes again first: for a big read
+    // into a hole that copied everything before the hole twice (runs 86
+    // and 87: the texture uploads by index).
+    if crate::safe_copy::on() && len <= crate::safe_copy::most() {
+        // SAFETY: the destination is mapped writable memory of `len`
+        // bytes; a fault in either range is caught.
+        return unsafe { crate::safe_copy::copy(dst, src, len) };
+    }
+    read_kernel(src, dst, len)
+}
+
+/// [`read`] through the kernel alone: for the reads around a copy that
+/// failed (`read_sparse`, `read_pieces`), whose pieces are likely to fault
+/// again. A fault costs an exception dispatch, several microseconds; run 86
+/// took 6,126 a frame in such retries, for 312 copies that failed.
+fn read_kernel(src: *const u8, dst: *mut u8, len: usize) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    // In user mode first (`crate::safe_copy`): a page that faults comes
-    // back as a failure, and the kernel's copy below then decides, as
-    // before.
-    // SAFETY: as below; a fault in either range is caught.
-    if crate::safe_copy::on() && unsafe { crate::safe_copy::copy(dst, src, len) } {
-        return true;
-    }
     let mut done = 0;
     // SAFETY: the destination is mapped writable memory of `len` bytes; the
     // kernel checks the source.

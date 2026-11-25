@@ -125,6 +125,23 @@ pub(crate) fn on() -> bool {
     })
 }
 
+/// The longest copy made in user mode (`VICTORY_USER_COPY_MAX_KB`, 256 by
+/// default); longer ones go through the kernel. The saving is per call
+/// (0.84 against 0.015 µs at the title copies' 480 bytes, 6.3 against 2.2 at
+/// 64 KiB), while the long reads (textures by index, partly mapped) are
+/// the ones that meet unmapped pages, and a fault costs an exception
+/// dispatch.
+pub(crate) fn most() -> usize {
+    static MOST: OnceLock<usize> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_USER_COPY_MAX_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(256)
+            << 10
+    })
+}
+
 /// Copies `len` bytes from `src` to `dst` in user mode; false if a page of
 /// either faulted (then a prefix of `dst` may have been written, as with
 /// the kernel's copy). Faults other than access faults are not ours.

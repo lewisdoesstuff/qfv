@@ -383,3 +383,31 @@ fn safe_copy_bench() {
         println!("{len} bytes: user mode {user:.3} µs/call, ReadProcessMemory {kernel:.3} µs/call");
     }
 }
+
+/// Above the user-mode size (`most`) the kernel copies, and a hole reads as
+/// zeros there too; below it, a read into a hole fails at once (the
+/// caller's fallback reads around it), without the kernel asked again.
+#[test]
+fn long_reads_and_reads_into_holes_take_the_kernel_s_way() {
+    assert!(on());
+    let pages = 3 * most() / K4;
+    let r = Region::new(pages, pages, 0);
+    let hole = r.at + most();
+    // SAFETY: a page of our reservation.
+    unsafe { VirtualFree(hole as *mut _, K4, MEM_DECOMMIT) };
+    let mut dst = vec![0xeeu8; pages * K4];
+    crate::host::copy_mapped(dst.as_mut_ptr(), r.at as *const u8, pages * K4, false);
+    assert_eq!(dst[17], pattern(17));
+    assert!(dst[most()..most() + K4].iter().all(|&b| b == 0));
+    assert_eq!(dst[most() + K4 + 5], pattern(most() + K4 + 5));
+    assert_eq!(dst[pages * K4 - 1], pattern(pages * K4 - 1));
+    let mut small = vec![0u8; 2 * K4];
+    assert!(!crate::host::read_into(
+        (hole - K4) as *const u8,
+        &mut small
+    ));
+    assert!(crate::host::read_into(
+        (hole - 2 * K4) as *const u8,
+        &mut small
+    ));
+}
