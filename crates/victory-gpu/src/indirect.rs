@@ -105,6 +105,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint dst_at = kind == 3 ? id.x * PARTS * 16u : id.x * stride;
     uint cost = 0;
     uint asked = 0;
+    // Dispatches: the x a record asked for, and whether it looks written.
+    uint want_x = 0;
+    bool looks_written = false;
     uint2 draw_counts = uint2(0, 0);
     uint3 groups = uint3(0, 0, 0);
     if (gi == 0) {
@@ -115,8 +118,6 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         note_widest = 0;
         note_wide = 0;
     }
-    // The zeroing above is seen by every thread before any notes below.
-    GroupMemoryBarrierWithGroupSync();
     if (active && kind <= 1) {
         // Draws: vertex or index count, then instances.
         uint2 want = src_args.Load2(src_at);
@@ -144,22 +145,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         draw_counts = uint2(count, instances);
     } else if (active && (kind == 2 || kind == 3)) {
         uint3 want = src_args.Load3(src_at);
-        // The largest x a compute record asked for, and whether it asked
-        // for more groups in x than one dispatch runs (cut to 65,535 below
-        // unless split, kind 3). For the budget's words, not the garbage of
-        // a slot nothing wrote; the program's notes (`indirect_split`, to
-        // name it) take every record.
-        uint was;
-        if (want.x <= (1u << 24) && want.y <= 64u && want.z <= 64u) {
-            InterlockedMax(widest_x, want.x, was);
-            if (want.x > MOST) {
-                InterlockedAdd(wide_records, 1u, was);
-            }
-        }
-        InterlockedMax(note_widest, want.x, was);
-        if (want.x > MOST) {
-            InterlockedAdd(note_wide, 1u, was);
-        }
+        want_x = want.x;
+        looks_written = want.x <= (1u << 24) && want.y <= 64u && want.z <= 64u;
         uint widest = kind == 3 ? PARTS * MOST : MOST;
         uint3 g = min(want, uint3(widest, MOST, MOST));
         // x * y fits 32 bits once x is at most GROUPS / y.
@@ -183,6 +170,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         groups = g;
     }
     costs[gi] = cost;
+    GroupMemoryBarrierWithGroupSync();
     if (active && kind > 3) {
         // Diagnostics, in the budget buffer's next words (below): the
         // largest group count a mesh record asked for, and the groups
@@ -191,7 +179,24 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         InterlockedMax(largest_asked, asked, was);
         InterlockedAdd(all_asked, min(asked, 1u << 24), was);
     }
-    GroupMemoryBarrierWithGroupSync();
+    if (active && (kind == 2 || kind == 3)) {
+        // The largest x a compute record asked for, and whether it asked
+        // for more groups in x than one dispatch runs (cut to 65,535
+        // unless split, kind 3). For the budget's words, not the garbage of
+        // a slot nothing wrote; the program's notes (`indirect_split`, to
+        // name it) take every record.
+        uint was;
+        if (looks_written) {
+            InterlockedMax(widest_x, want_x, was);
+            if (want_x > MOST) {
+                InterlockedAdd(wide_records, 1u, was);
+            }
+        }
+        InterlockedMax(note_widest, want_x, was);
+        if (want_x > MOST) {
+            InterlockedAdd(note_wide, 1u, was);
+        }
+    }
     // The group's own records: none for a group past a count buffer's
     // count (an execution may ask for thousands and count a few), which
     // touches the budget not at all, as its threads did not before.
@@ -228,27 +233,27 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             }
             fits[k] = fit;
         }
-        if (kind > 3) {
-            uint was;
-            budget.InterlockedMax(4, largest_asked, was);
-            budget.InterlockedAdd(8, all_asked, was);
-        } else if (kind >= 2) {
-            // The dispatch words after the mesh ones, and the program's
-            // notes.
-            uint was;
-            budget.InterlockedMax(12, widest_x, was);
-            if (wide_records > 0) {
-                budget.InterlockedAdd(16, wide_records, was);
-            }
-            if (note != 0xffffffffu) {
-                notes.InterlockedMax(note * 8u, note_widest, was);
-                if (note_wide > 0) {
-                    notes.InterlockedAdd(note * 8u + 4u, note_wide, was);
-                }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (gi == 0 && kind > 3 && n > 0) {
+        uint was;
+        budget.InterlockedMax(4, largest_asked, was);
+        budget.InterlockedAdd(8, all_asked, was);
+    }
+    if (gi == 0 && (kind == 2 || kind == 3) && n > 0) {
+        // The dispatch words after the mesh ones, and the program's notes.
+        uint was;
+        budget.InterlockedMax(12, widest_x, was);
+        if (wide_records > 0) {
+            budget.InterlockedAdd(16, wide_records, was);
+        }
+        if (note != 0xffffffffu) {
+            notes.InterlockedMax(note * 8u, note_widest, was);
+            if (note_wide > 0) {
+                notes.InterlockedAdd(note * 8u + 4u, note_wide, was);
             }
         }
     }
-    GroupMemoryBarrierWithGroupSync();
     if (!active) {
         if (kind == 3 && id.x < records) {
             for (uint k = 0; k < PARTS; k++) {
@@ -1882,11 +1887,24 @@ void main(uint3 group : SV_GroupID) {
         assert_eq!(after_src, initial_src, "src_args must remain untouched");
 
         let mut kept = 0usize;
+        let mut kept_first = 0usize;
         let mut zeroed = 0usize;
         for i in 0..RECORDS as usize {
             let rec = &out_words[i * 6..(i + 1) * 6];
             if rec[0] == (1 << 22) && rec[1] == 16 {
-                assert!(i == 1 || i == 2, "the first two real draws fit the budget");
+                // Each group of 64 charges the budget once and groups run in
+                // no set order: the first two real draws of whichever group
+                // charged first fit (1 and 2, record 0 being no draw; or 64
+                // and 65).
+                assert!(
+                    matches!(i, 1 | 2 | 64 | 65),
+                    "the first two real draws of a group fit the budget (kept {i})"
+                );
+                assert!(
+                    kept == 0 || i == kept_first + 1,
+                    "both kept draws are from the same group (kept {kept_first} and {i})"
+                );
+                kept_first = i;
                 kept += 1;
             } else {
                 assert_eq!((rec[0], rec[1]), (0, 0), "excess draw must be zeroed");
