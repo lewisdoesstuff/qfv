@@ -24,6 +24,8 @@ macro_rules! budget {
     };
 }
 
+#[cfg(windows)]
+mod ambient;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod budget;
 #[cfg(windows)]

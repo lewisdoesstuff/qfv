@@ -2213,6 +2213,50 @@ impl State {
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        self.ambient(list, p);
+    }
+
+    /// After a dispatch of `p`: the stand-in indirect light
+    /// (`VICTORY_AMBIENT`), if `p` is the program that resolves it. The
+    /// pass sets its own pipeline, root signature and heaps, so the next
+    /// draw or dispatch sets the title's again.
+    fn ambient(&mut self, list: &HostList, p: &HostPipeline) {
+        if crate::ambient::mode().is_none() {
+            return;
+        }
+        let Some(stage) = p.stages.first().filter(|s| s.shader.resolves_light()) else {
+            return;
+        };
+        let (slot, offset) = crate::ambient::LIGHT;
+        let light = stage
+            .translated()
+            .used
+            .iter()
+            .find(|u| {
+                u.kind == ResourceType::Uav
+                    && u.root == RootType::Table
+                    && (u.slot, u.table_offset_dwords) == (slot, offset)
+            })
+            .and_then(|u| match self.roots_ref(true).get(usize::from(u.slot)) {
+                Some(Root::Table(table)) => {
+                    crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
+                }
+                _ => None,
+            });
+        let Some(View::Unordered(light, ..)) = light else {
+            once!(
+                program = %stage.shader.hash,
+                "no ambient light: the resolve's tables are not as expected"
+            );
+            return;
+        };
+        #[cfg(feature = "diagnostics")]
+        once!(program = %stage.shader.hash, "ambient light after this resolve");
+        if crate::ambient::apply(list, light as This) {
+            self.host_pipeline = 0;
+            self.host_roots = [0; 2];
+            self.host_heaps = [0; 2];
+        }
     }
 
     /// What a draw or dispatch runs, for the device-removed report
@@ -3360,6 +3404,7 @@ impl State {
         crate::indirect::done(list, &bounded);
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            self.ambient(list, p);
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
