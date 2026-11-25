@@ -101,6 +101,7 @@ fn a_sampler_chosen_by_control_flow_samples_through_each() {
         outputs: Vec::new(),
         prims: Vec::new(),
         mesh_stride: 0,
+        geometry: None,
     })
     .expect("lower");
     // Each choice is a static sampler of its own (D3D12 takes no range of
