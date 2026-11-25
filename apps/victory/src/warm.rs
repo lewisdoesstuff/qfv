@@ -103,6 +103,15 @@ pub fn run(o: Options) -> Result<()> {
         return Ok(());
     }
     victory_gpu::pipeline::library_compile(!o.promote_only);
+    // A pipeline the library's index knows to be there is not loaded: a
+    // new build's first loads cost the driver ~60 ms of CPU each (30-100 s
+    // for a warm-up that compiled nothing), and the run loads them itself.
+    // `VICTORY_WARM_LOAD_ALL=1`: every pipeline is loaded, as before.
+    let load_all = std::env::var_os("VICTORY_WARM_LOAD_ALL").is_some_and(|v| v == "1");
+    victory_gpu::pipeline::library_skip_known(!load_all);
+    if load_all {
+        println!("index        not used (VICTORY_WARM_LOAD_ALL=1): every pipeline is loaded");
+    }
     let before = victory_gpu::pipeline::library_describe(&dir);
 
     let made = warm::run(
@@ -113,12 +122,14 @@ pub fn run(o: Options) -> Result<()> {
             let rate = p.done as f64 / p.elapsed.as_secs_f64().max(0.001);
             let left = (p.total - p.done) as f64 / rate.max(1e-9);
             println!(
-                "  {:>5}/{} in {:>6.1} s: {} compiled, {} already in the library, {} not made ({:.1}/s, ~{:.0} s left)",
+                "  {:>5}/{} in {:>6.1} s: {} compiled, {} already in the library ({} loaded, {} known from its index), {} not made ({:.1}/s, ~{:.0} s left)",
                 p.done,
                 p.total,
                 p.elapsed.as_secs_f64(),
                 p.made,
+                p.loaded + p.known,
                 p.loaded,
+                p.known,
                 p.failed,
                 rate,
                 left
@@ -152,6 +163,10 @@ fn report(made: &[warm::Made]) {
         (Outcome::Loaded, "already in the library"),
         (Outcome::Failed, "not made (see the log)"),
         (Outcome::Missing, "in no library (not compiled)"),
+        (
+            Outcome::Known,
+            "known to be in the library (its index), not loaded",
+        ),
     ] {
         for compute in [true, false] {
             let mut times: Vec<f64> = made

@@ -4351,6 +4351,36 @@ fn hand_back(back: &[Declared]) {
 }
 
 impl Host {
+    /// The adapter and its driver's user-mode version, as one line
+    /// (`10de:2c05:53101458:a1 umd 32.0.15.9186`): a pipeline library
+    /// saved on one is refused by another, so what is known about the
+    /// library's contents holds only for this line. `None` when the
+    /// adapter cannot be asked.
+    pub(crate) fn driver_id(&self) -> Option<String> {
+        let adapter = self.adapter.as_ref()?;
+        // SAFETY: plain adapter queries.
+        let (desc, umd) = unsafe {
+            (
+                adapter.GetDesc1().ok()?,
+                adapter
+                    .CheckInterfaceSupport(&<IDXGIDevice as windows::core::Interface>::IID)
+                    .ok()?,
+            )
+        };
+        let umd = umd as u64;
+        Some(format!(
+            "{:x}:{:x}:{:x}:{:x} umd {}.{}.{}.{}",
+            desc.VendorId,
+            desc.DeviceId,
+            desc.SubSysId,
+            desc.Revision,
+            umd >> 48,
+            (umd >> 32) & 0xffff,
+            (umd >> 16) & 0xffff,
+            umd & 0xffff
+        ))
+    }
+
     /// Whether the host runs mesh shaders at shader model 6.6 (translated
     /// mesh shaders need both); logged once.
     pub(crate) fn mesh_shaders(&self) -> bool {

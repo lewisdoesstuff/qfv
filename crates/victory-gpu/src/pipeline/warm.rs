@@ -16,7 +16,9 @@
 //! ([`plan`]), makes each listed host pipeline with the runtime's own code
 //! ([`HostPipeline::new`]: the same root signatures, state and library
 //! names) on every core, and saves the library the next run loads.
-//! Pipelines already in the library are loaded, not compiled ([`run`]).
+//! Pipelines already in the library are loaded, not compiled ([`run`]); with
+//! `library_skip_known` (`victory warm`'s default), those the library's
+//! index knows to be there are not even loaded (`library::names`).
 //!
 //! An early key with no record (a run of a build before this one): its
 //! compute pipelines can still be found, since a compute key is a hash of
@@ -310,6 +312,9 @@ pub struct Progress {
     pub made: usize,
     pub loaded: usize,
     pub failed: usize,
+    /// Known to be in the library by its index, and so not loaded
+    /// (`library_skip_known`).
+    pub known: usize,
     pub elapsed: Duration,
 }
 
@@ -332,6 +337,8 @@ pub enum Outcome {
     Failed,
     /// In no library, and not compiled (`victory library split`).
     Missing,
+    /// Known to be in the library (its index), and not loaded.
+    Known,
 }
 
 /// Makes every pipeline of `plan` on `jobs` threads, saving the library
@@ -347,7 +354,7 @@ pub fn run(
     plan.order();
     let total = plan.jobs.len();
     let next = AtomicUsize::new(0);
-    let counts = [const { AtomicUsize::new(0) }; 4];
+    let counts = [const { AtomicUsize::new(0) }; 5];
     let made = Mutex::new(Vec::with_capacity(total));
     let started = Instant::now();
     let snapshot = || Progress {
@@ -356,6 +363,7 @@ pub fn run(
         made: counts[1].load(Ordering::Relaxed),
         loaded: counts[2].load(Ordering::Relaxed),
         failed: counts[3].load(Ordering::Relaxed),
+        known: counts[4].load(Ordering::Relaxed),
         elapsed: started.elapsed(),
     };
     // Workers still running: a worker that panicked ends the wait too
@@ -385,6 +393,7 @@ pub fn run(
                     let host = HostPipeline::new(&p.shaders, p.graphics.as_deref());
                     let outcome = match (host, super::library::take_outcome()) {
                         (None, super::library::MISSING_HERE) => Outcome::Missing,
+                        (None, super::library::KNOWN_HERE) => Outcome::Known,
                         (None, _) => Outcome::Failed,
                         (Some(_), super::library::LOADED_HERE) => Outcome::Loaded,
                         (Some(_), _) => Outcome::Compiled,
@@ -393,6 +402,7 @@ pub fn run(
                         Outcome::Compiled => 1,
                         Outcome::Loaded => 2,
                         Outcome::Failed | Outcome::Missing => 3,
+                        Outcome::Known => 4,
                     }]
                     .fetch_add(1, Ordering::Relaxed);
                     made.lock().unwrap_or_else(|e| e.into_inner()).push(Made {
