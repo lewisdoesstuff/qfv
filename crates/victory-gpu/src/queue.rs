@@ -960,6 +960,7 @@ extern "system" fn present(
             crate::capture::dump_targets(frame);
         }
         crate::capture::poll_trigger(frame);
+        crate::reload::poll(frame);
     }
     #[cfg(windows)]
     if planes > 0

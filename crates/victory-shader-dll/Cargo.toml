@@ -1,0 +1,26 @@
+[package]
+name = "victory-shader-dll"
+description = "The shader translator as a DLL, for diagnostics builds that reload it at run time."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "victory_shader_dll"
+# The DLL; the rlib only so this crate's tests can link it.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# With `diagnostics`, as a diagnostics build of `victory` has it: the loop limit
+# (`VICTORY_SHADER_LOOP_LIMIT`, 256 in every queued run) is read only then. The
+# feature leaves the translator's fingerprint alone.
+victory-shader = { workspace = true, features = ["diagnostics"] }
+victory-shader-abi.workspace = true
+
+[dev-dependencies]
+zlib-rs.workspace = true
+
+[lints]
+workspace = true

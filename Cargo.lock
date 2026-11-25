@@ -689,6 +689,7 @@ dependencies = [
  "victory-formats",
  "victory-pipeline",
  "victory-shader",
+ "victory-shader-abi",
  "windows",
  "windows-sys",
  "zlib-rs",
@@ -752,6 +753,24 @@ dependencies = [
  "thiserror",
  "windows",
  "windows-sys",
+ "zlib-rs",
+]
+
+[[package]]
+name = "victory-shader-abi"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "victory-shader",
+ "windows-sys",
+]
+
+[[package]]
+name = "victory-shader-dll"
+version = "0.1.0"
+dependencies = [
+ "victory-shader",
+ "victory-shader-abi",
  "zlib-rs",
 ]
 
