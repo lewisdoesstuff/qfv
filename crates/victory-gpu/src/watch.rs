@@ -394,12 +394,22 @@ struct Guards {
     /// Blocks already copied as zeros. While they remain wholly uncommitted,
     /// the copy can skip hundreds of MB of failing kernel reads per world frame.
     absent: BTreeSet<usize>,
+    /// Block ranges a write through the kernel is under way in
+    /// ([`writing`]): not guarded again until it is done, or it fails.
+    busy: Vec<(usize, usize)>,
+}
+
+impl Guards {
+    fn busy(&self, block: usize) -> bool {
+        self.busy.iter().any(|&(a, b)| a <= block && block < b)
+    }
 }
 
 static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     protected: BTreeSet::new(),
     clean: BTreeSet::new(),
     absent: BTreeSet::new(),
+    busy: Vec::new(),
 });
 
 fn guards() -> std::sync::MutexGuard<'static, Guards> {
@@ -583,6 +593,9 @@ pub fn title_pages_written(section: usize, offset: u64, len: usize) {
 /// be (not mapped now).
 fn protect_one(g: &mut Guards, block: usize) -> bool {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
+    if g.busy(block) {
+        return false;
+    }
     let mut old = 0;
     // SAFETY: title view memory; only its protection changes.
     let done =
@@ -768,11 +781,17 @@ fn protect(g: &mut Guards, from: usize, to: usize) {
         g.protected.extend(from..to);
         g.clean.extend(from..to);
     };
-    if set(from, to) {
+    // Blocks the kernel is writing ([`writing`]) stay open (and not clean:
+    // they are taken again at the next asking).
+    let busy = g.busy.iter().any(|&(a, b)| a < to && from < b);
+    if !busy && set(from, to) {
         note(g, from, to);
         return;
     }
     for block in from..to {
+        if g.busy(block) {
+            continue;
+        }
         if set(block, block + 1) {
             note(g, block, block + 1);
         } else if block < uncommitted_end(block) {
@@ -830,11 +849,66 @@ fn open(g: &mut Guards, start: usize, end: usize) -> bool {
 /// kernel (which does not fault into our handler): opens its guarded blocks.
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
-pub fn writing(at: usize, len: usize) {
+///
+/// Until what it returns is dropped (after the write), the blocks are not
+/// guarded again, here or at another address that shows them: a copy that
+/// asks meanwhile would make the kernel's write fail (run 41: a
+/// DirectStorage read into the title's pool view failed with
+/// `ERROR_INVALID_USER_BUFFER` once a copy of the GPU heap's address of
+/// the same pages guarded it again, and the title stopped on an assertion).
+/// When it is dropped they count as written, there and at those addresses.
+pub fn writing(at: usize, len: usize) -> Writing {
     // The length is the title's (`fread`'s size times count, saturated).
-    open(&mut guards(), at, at.saturating_add(len));
+    let end = at.saturating_add(len);
+    let blocks = (at / BLOCK, end.div_ceil(BLOCK));
+    {
+        let mut g = guards();
+        if len > 0 {
+            g.busy.push(blocks);
+        }
+        open(&mut g, at, end);
+    }
     // A placed texture there changes with no descriptor written.
     crate::descriptor::host::remapped(at, len);
+    Writing {
+        blocks: (len > 0).then_some(blocks),
+    }
+}
+
+/// A write through the kernel under way ([`writing`]).
+#[must_use = "the write is under way until this is dropped"]
+pub struct Writing {
+    blocks: Option<(usize, usize)>,
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        let Some((first, last)) = self.blocks else {
+            return;
+        };
+        // What shows the written blocks elsewhere (a long range, as a
+        // saturated `fread` length makes, is not looked through).
+        const MOST: usize = (1 << 30) / BLOCK;
+        let others: Vec<usize> = if aliases_on() && last - first <= MOST {
+            let s = shown();
+            if s.shared > 0 {
+                (first..last).flat_map(|b| s.aliases(b)).collect()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        let mut g = guards();
+        if let Some(i) = g.busy.iter().position(|&r| r == (first, last)) {
+            g.busy.swap_remove(i);
+        }
+        // Taken by a copy while the write went on: taken again.
+        let taken: Vec<usize> = g.clean.range(first..last).copied().collect();
+        for block in taken.into_iter().chain(others) {
+            g.clean.remove(&block);
+        }
+    }
 }
 
 /// Held shared by a read of title memory in place, and alone by the runtime
@@ -1046,7 +1120,7 @@ mod tests {
             !read(&mut file),
             "the kernel does not fault into our handler"
         );
-        writing(view + 100, 13);
+        let _writing = writing(view + 100, 13);
         assert!(read(&mut file));
         // SAFETY: the bytes just read.
         let landed = unsafe { std::slice::from_raw_parts((view + 100) as *const u8, 13) };
@@ -1301,6 +1375,19 @@ mod tests {
         title_pages_written(section as usize, BLOCK as u64 + 4, 4);
         assert_eq!(guard(heap, heap + SIZE), Some(pages(heap, 1)));
 
+        // A kernel write into the pool view under way (a file read): a copy
+        // of the heap's address that asks meanwhile does not guard the
+        // pool's block again (the kernel's write would fail), and the
+        // block counts as written once the write is done.
+        let kernel = writing(pool + 8, 4);
+        assert!(writable(pool + 8));
+        assert_eq!(guard(heap, heap + SIZE), Some(pages(heap, 0)));
+        assert!(writable(pool + 8), "guarded again under the kernel's write");
+        drop(kernel);
+        assert_eq!(guard(heap, heap + SIZE), Some(pages(heap, 0)));
+        assert!(!writable(pool + 8), "guarded again once the write is done");
+        assert_eq!(guard(heap, heap + SIZE), Some(Vec::new()));
+
         // Forgotten with the views: nothing is left to look up.
         unmap(pool);
         unmap(heap);
@@ -1401,7 +1488,7 @@ mod tests {
     #[test]
     fn ranges_past_the_address_space_end_do_not_overflow() {
         let top = usize::MAX - 16;
-        writing(top, PAGE);
+        drop(writing(top, PAGE));
         title_memory_remapped(top, usize::MAX);
     }
 }
