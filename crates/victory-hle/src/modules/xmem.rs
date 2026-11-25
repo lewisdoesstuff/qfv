@@ -368,7 +368,46 @@ impl Section {
         });
         (at != 0).then_some(at)
     }
+
+    /// Commits bytes `[to, to + n)` of our view of the section (at
+    /// `alias`), whole pages, each once while the view lives: a system call
+    /// per write was most of the cost of a write through it.
+    fn commit_in_alias(&self, alias: usize, to: usize, n: usize) -> bool {
+        let (first, last) = (to & !(PAGE - 1), (to + n).next_multiple_of(PAGE));
+        let mut committed = self.2.lock().unwrap_or_else(|e| e.into_inner());
+        let pages = (first - alias) / PAGE..(last - alias) / PAGE;
+        if !pages.clone().all(|p| committed.contains(&p)) {
+            if !commit(first, last - first) {
+                return false;
+            }
+            committed.extend(pages);
+        }
+        true
+    }
 }
+
+/// Whether DirectStorage writes physical pages through the section's one
+/// long-lived view of ours ([`Section::alias`], which the GPU side's
+/// copy-back writes through too) instead of a view mapped and unmapped for
+/// each request (`VICTORY_DSTORAGE_SECTION_VIEW=1`; off by default until
+/// measured). A view per request costs a map, a commit, a soft fault on
+/// each 4 KiB page written and an unmap that flushes every core's TLB, each
+/// under the process's address-space lock, which the GPU side's guards
+/// (`VirtualProtect`) and the title's mapping calls take too.
+fn section_views() -> bool {
+    match SECTION_VIEWS.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = std::env::var("VICTORY_DSTORAGE_SECTION_VIEW").is_ok_and(|v| v.trim() == "1");
+            SECTION_VIEWS.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+/// [`section_views`]: 0 not read yet, 1 off, 2 on (tests set it).
+static SECTION_VIEWS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 impl Drop for Section {
     fn drop(&mut self) {
@@ -377,8 +416,8 @@ impl Drop for Section {
         {
             use windows_sys::Win32::System::Memory::UnmapViewOfFile;
             // SAFETY: our own view of the section, used by nothing now (it
-            // is used only under the physical-page lock, through a slice
-            // that holds the section).
+            // is used under the physical-page lock, through a slice that
+            // holds the section, or through a `View` that holds it).
             unsafe {
                 UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
                     Value: at as *mut c_void,
@@ -399,6 +438,7 @@ impl Drop for Section {
 /// Under the physical-page lock, so no view changes meanwhile.
 fn write_alias(at: usize, data: &[u8]) -> bool {
     let physical = physical();
+    let _held = Held(std::time::Instant::now(), data.len());
     let mut done = 0;
     while done < data.len() {
         let address = at + done;
@@ -415,17 +455,8 @@ fn write_alias(at: usize, data: &[u8]) -> bool {
         let to = alias + slice.index * PAGE + (address - base);
         // The title's view shows these pages, so they are committed in the
         // section; committing them in our view as well takes nothing more.
-        // Once per page: a system call per write was most of its cost.
-        let (first, last) = (to & !(PAGE - 1), (to + n).next_multiple_of(PAGE));
-        {
-            let mut committed = slice.section.2.lock().unwrap_or_else(|e| e.into_inner());
-            let pages = (first - alias) / PAGE..(last - alias) / PAGE;
-            if !pages.clone().all(|p| committed.contains(&p)) {
-                if !commit(first, last - first) {
-                    return false;
-                }
-                committed.extend(pages);
-            }
+        if !slice.section.commit_in_alias(alias, to, n) {
+            return false;
         }
         // SAFETY: `n` committed read-write bytes of our view, the same
         // physical pages the title sees at `address`.
@@ -433,6 +464,20 @@ fn write_alias(at: usize, data: &[u8]) -> bool {
         done += n;
     }
     true
+}
+
+/// Counts the page table's hold by [`write_alias`] when dropped (the debug
+/// summary of DirectStorage, whose workers wait for the same lock).
+struct Held(std::time::Instant, usize);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        super::dstorage::prof::add(
+            super::dstorage::prof::Phase::AliasHold,
+            self.0.elapsed(),
+            self.1,
+        );
+    }
 }
 
 /// Where a page lives, or what a view starts with: a section and a page
@@ -472,8 +517,142 @@ static PHYSICAL: LazyLock<Mutex<Physical>> = LazyLock::new(|| {
     })
 });
 
+/// A change of what title memory shows: the page table and the GPU side's
+/// remapping lock, held until dropped. Counted for the DirectStorage
+/// summary: the wait for each (`map_lock_wait`, `remap_wait`).
+///
+/// With `VICTORY_MAP_BATCH=1` (off by default until measured) the GPU
+/// side's notices of the change (`title_memory_remapped`,
+/// `title_memory_view`) are kept and given once the page table is let go,
+/// with the remapping lock still held (no read of title memory in place
+/// begins before they are all given), and the remapping lock is taken
+/// first, so that a change waiting for another's notices does not hold
+/// the page table meanwhile. The page table is what every DirectStorage
+/// worker writing physical pages waits for (runs 151 and 159-161).
+/// Without it the notices are given at once, under both locks, as before.
+struct Changing {
+    physical: Option<MutexGuard<'static, Physical>>,
+    remapping: Option<victory_gpu::Remapping>,
+}
+
+impl Changing {
+    fn new() -> Changing {
+        use super::dstorage::prof::{Phase, timed};
+        if map_batch() {
+            let remapping = timed(Phase::RemapWait, 0, victory_gpu::title_memory_remapping);
+            let physical = timed(Phase::MapLockWait, 0, physical);
+            NOTICES.with_borrow_mut(|n| *n = Some(Vec::new()));
+            Changing {
+                physical: Some(physical),
+                remapping: Some(remapping),
+            }
+        } else {
+            let physical = timed(Phase::MapLockWait, 0, physical);
+            let remapping = timed(Phase::RemapWait, 0, victory_gpu::title_memory_remapping);
+            Changing {
+                physical: Some(physical),
+                remapping: Some(remapping),
+            }
+        }
+    }
+}
+
+impl std::ops::Deref for Changing {
+    type Target = Physical;
+    fn deref(&self) -> &Physical {
+        self.physical.as_ref().expect("held until dropped")
+    }
+}
+
+impl std::ops::DerefMut for Changing {
+    fn deref_mut(&mut self) -> &mut Physical {
+        self.physical.as_mut().expect("held until dropped")
+    }
+}
+
+impl Drop for Changing {
+    fn drop(&mut self) {
+        // The page table first, then the notices kept meanwhile, then the
+        // remapping lock.
+        drop(self.physical.take());
+        if let Some(notices) = NOTICES.with_borrow_mut(Option::take) {
+            use super::dstorage::prof::{Phase, timed};
+            timed(Phase::MapNotify, 0, || {
+                for notice in notices {
+                    notice.give();
+                }
+            });
+        }
+        drop(self.remapping.take());
+    }
+}
+
+/// A notice to the GPU side of a change of mapping.
+enum Notice {
+    Remapped(usize, usize),
+    View(usize, usize, usize, u64),
+}
+
+impl Notice {
+    fn give(self) {
+        match self {
+            Notice::Remapped(at, len) => victory_gpu::title_memory_remapped(at, len),
+            Notice::View(at, len, section, offset) => {
+                victory_gpu::title_memory_view(at, len, section, offset)
+            }
+        }
+    }
+
+    /// Kept for [`Changing`]'s drop with `VICTORY_MAP_BATCH=1`, else given
+    /// now.
+    fn send(self) {
+        let notice = NOTICES.with_borrow_mut(|kept| match kept {
+            Some(kept) => {
+                kept.push(self);
+                None
+            }
+            None => Some(self),
+        });
+        if let Some(notice) = notice {
+            use super::dstorage::prof::{Phase, timed};
+            timed(Phase::MapNotify, 0, || notice.give());
+        }
+    }
+}
+
+thread_local! {
+    /// This thread's change's notices, kept until its page table is let go
+    /// (`VICTORY_MAP_BATCH=1`).
+    static NOTICES: std::cell::RefCell<Option<Vec<Notice>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn map_batch() -> bool {
+    match MAP_BATCH.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = std::env::var("VICTORY_MAP_BATCH").is_ok_and(|v| v.trim() == "1");
+            MAP_BATCH.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+/// `VICTORY_MAP_BATCH`: 0 not read yet, 1 off, 2 on (tests set it).
+static MAP_BATCH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
 fn physical() -> MutexGuard<'static, Physical> {
-    PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
+    match PHYSICAL.try_lock() {
+        Ok(physical) => physical,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            // A DirectStorage worker's wait, for its debug summary.
+            let since = std::time::Instant::now();
+            let physical = PHYSICAL.lock().unwrap_or_else(|e| e.into_inner());
+            super::dstorage::prof::lock_wait(super::dstorage::prof::Phase::PhysicalLock, since);
+            physical
+        }
+    }
 }
 
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
@@ -571,15 +750,44 @@ struct View {
     len: usize,
     section: usize,
     offset: u64,
+    /// A part of the section's long-lived view of ours, held alive by
+    /// this ([`section_views`]): not unmapped when dropped.
+    shared: Option<Arc<Section>>,
 }
 
 impl View {
-    /// Maps `n` slices from `slice` on.
+    /// `n` slices from `slice` on: a part of the section's view of ours
+    /// with [`section_views`], else a view mapped for them.
     fn map(slice: &Slice, n: usize) -> Option<View> {
+        use super::dstorage::prof::{Phase, timed};
+        if section_views()
+            && let Some(alias) = timed(Phase::PageMap, 0, || slice.section.alias())
+        {
+            let (offset, len) = ((slice.index * PAGE) as u64, n * PAGE);
+            let at = alias + offset as usize;
+            let committed = timed(Phase::PageCommit, len, || {
+                slice.section.commit_in_alias(alias, at, len)
+            });
+            return committed.then(|| View {
+                at: MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: at as *mut c_void,
+                },
+                len,
+                section: slice.section.0 as usize,
+                offset,
+                shared: Some(slice.section.clone()),
+            });
+        }
+        Self::map_own(slice, n)
+    }
+
+    /// Maps a view of `n` slices from `slice` on, ours alone.
+    fn map_own(slice: &Slice, n: usize) -> Option<View> {
+        use super::dstorage::prof::{Phase, timed};
         use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
         let (offset, len) = ((slice.index * PAGE) as u64, n * PAGE);
         // SAFETY: slices of a section we own; the view is ours until dropped.
-        let at = unsafe {
+        let at = timed(Phase::PageMap, len, || unsafe {
             MapViewOfFile(
                 slice.section.0,
                 FILE_MAP_WRITE,
@@ -587,7 +795,7 @@ impl View {
                 offset as u32,
                 len,
             )
-        };
+        });
         if at.Value.is_null() {
             return None;
         }
@@ -596,24 +804,37 @@ impl View {
             len,
             section: slice.section.0 as usize,
             offset,
+            shared: None,
         };
-        commit(at.Value as usize, len).then_some(view)
+        timed(Phase::PageCommit, len, || commit(at.Value as usize, len)).then_some(view)
     }
 
-    fn bytes(&mut self) -> &mut [u8] {
-        // SAFETY: the view holds `len` committed read-write bytes, ours
-        // alone while `self` lives (other views of the slices only alias
-        // them, as the console's do).
-        unsafe { std::slice::from_raw_parts_mut(self.at.Value.cast(), self.len) }
+    /// Bytes `[from, from + n)` of the view (only those: a section's view
+    /// is shared by every request writing to the section, each to bytes of
+    /// its own).
+    fn bytes(&mut self, from: usize, n: usize) -> &mut [u8] {
+        assert!(from <= self.len && n <= self.len - from);
+        // SAFETY: the view holds `len` committed read-write bytes, these
+        // ours alone while `self` lives (other views of the slices only
+        // alias them, as the console's do, and a request writes only its
+        // own destination).
+        unsafe { std::slice::from_raw_parts_mut(self.at.Value.cast::<u8>().add(from), n) }
     }
 }
 
 impl Drop for View {
     fn drop(&mut self) {
+        use super::dstorage::prof::{Phase, timed};
         use windows_sys::Win32::System::Memory::UnmapViewOfFile;
-        // SAFETY: our view.
-        unsafe { UnmapViewOfFile(self.at) };
-        victory_gpu::title_pages_written(self.section, self.offset, self.len);
+        if self.shared.is_none() {
+            // SAFETY: our view.
+            timed(Phase::PageUnmap, self.len, || unsafe {
+                UnmapViewOfFile(self.at)
+            });
+        }
+        timed(Phase::PageViewNotify, self.len, || {
+            victory_gpu::title_pages_written(self.section, self.offset, self.len)
+        });
     }
 }
 
@@ -654,7 +875,8 @@ pub(crate) fn pages_known(pages: &[usize], offset: usize, len: usize) -> bool {
 /// costs a map, a commit and an unmap (which flushes every core's TLB).
 /// False if a page is unknown or the host fails.
 pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> bool {
-    let Some(runs) = runs(pages, offset, data.len()) else {
+    use super::dstorage::prof::{Phase, timed};
+    let Some(runs) = timed(Phase::PageTable, 0, || runs(pages, offset, data.len())) else {
         return false;
     };
     let (mut within, mut done) = (offset % PAGE, 0);
@@ -663,7 +885,9 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
             return false;
         };
         let k = (n * PAGE - within).min(data.len() - done);
-        view.bytes()[within..within + k].copy_from_slice(&data[done..done + k]);
+        timed(Phase::Copy, k, || {
+            view.bytes(within, k).copy_from_slice(&data[done..done + k])
+        });
         (within, done) = (0, done + k);
     }
     true
@@ -681,7 +905,7 @@ pub(crate) struct PageWindow {
 impl PageWindow {
     pub(crate) fn bytes(&mut self) -> &mut [u8] {
         let (within, len) = (self.within, self.len);
-        &mut self.view.bytes()[within..within + len]
+        self.view.bytes(within, len)
     }
 }
 
@@ -691,7 +915,8 @@ impl PageWindow {
 /// unknown, or a host failure), which `write_physical` then handles or
 /// reports.
 pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<PageWindow> {
-    let runs = runs(pages, offset, len)?;
+    use super::dstorage::prof::{Phase, timed};
+    let runs = timed(Phase::PageTable, 0, || runs(pages, offset, len))?;
     let [(slice, n)] = runs.as_slice() else {
         return None;
     };
@@ -765,14 +990,39 @@ pub extern "system" fn XMemMapPhysicalPages(
     n: usize,
     pages: *const usize,
 ) -> *mut c_void {
-    let base = address as usize;
-    let mut physical = physical();
+    use super::dstorage::prof::{Phase, timed};
+    // A count whose bytes overflow, or run past the address space, maps
+    // nothing (after upstream PR #2552).
+    let Some(bytes) = n
+        .checked_mul(PAGE)
+        .filter(|&b| (address as usize).checked_add(b).is_some())
+    else {
+        tracing::warn!(n, "XMemMapPhysicalPages: a range past the address space");
+        return std::ptr::null_mut();
+    };
+    timed(Phase::MapPhysCall, bytes, || {
+        map_physical_pages(address, n, pages)
+    })
+}
+
+/// [`XMemMapPhysicalPages`], uncounted (its scatter form counts itself).
+fn map_physical_pages(address: *mut c_void, n: usize, pages: *const usize) -> *mut c_void {
     // Until the pages are mapped again: `unmap` takes whole views away and
     // maps what stays of them again, and a mapped view is a reservation
     // until it is committed. A read of title memory in place must not fall
     // into that gap (`victory_gpu::title_memory_remapping`).
-    let _changing = victory_gpu::title_memory_remapping();
-    unmap(&mut physical, base, n * PAGE);
+    map_pages_in(&mut Changing::new(), address, n, pages)
+}
+
+/// [`map_physical_pages`] within a change already under way.
+fn map_pages_in(
+    physical: &mut Physical,
+    address: *mut c_void,
+    n: usize,
+    pages: *const usize,
+) -> *mut c_void {
+    let base = address as usize;
+    unmap(physical, base, n * PAGE);
     if pages.is_null() {
         return address;
     }
@@ -794,7 +1044,7 @@ pub extern "system" fn XMemMapPhysicalPages(
                 })
             })
             .count();
-        if !map(&mut physical, base + i * PAGE, run * PAGE, first) {
+        if !map(physical, base + i * PAGE, run * PAGE, first) {
             return std::ptr::null_mut();
         }
         i += run;
@@ -812,6 +1062,16 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     if addresses.is_null() {
         return 0;
     }
+    use super::dstorage::prof::{Phase, timed};
+    timed(Phase::ScatterCall, n * PAGE, || {
+        map_scatter(addresses, n, pages)
+    })
+}
+
+/// [`XMemMapPhysicalPagesScatter`], uncounted.
+fn map_scatter(addresses: *const *mut c_void, n: usize, pages: *const usize) -> BOOL {
+    // With `VICTORY_MAP_BATCH=1` one change for all the pages, not one each.
+    let mut batch = map_batch().then(Changing::new);
     for i in 0..n {
         // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
         let (address, page) = unsafe {
@@ -824,7 +1084,11 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
                 },
             )
         };
-        if XMemMapPhysicalPages(address, 1, page).is_null() {
+        let mapped = match batch.as_mut() {
+            Some(change) => map_pages_in(change, address, 1, page),
+            None => map_physical_pages(address, 1, page),
+        };
+        if mapped.is_null() {
             return 0;
         }
     }
@@ -837,10 +1101,17 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 /// the title maps pages into a pool view, then has the GPU map them into its tiled
 /// heap. Page by page; false if a source page is not mapped physical memory.
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
+    use super::dstorage::prof::{Phase, timed};
+    timed(Phase::AliasCall, len as usize, || {
+        map_alias_now(to, from, len)
+    })
+}
+
+/// [`map_alias`], uncounted.
+fn map_alias_now(to: u64, from: u64, len: u64) -> bool {
     let (to, from, len) = (to as usize, from as usize, len as usize);
-    let mut physical = physical();
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
-    let _changing = victory_gpu::title_memory_remapping();
+    let mut physical = Changing::new();
     unmap(&mut physical, to, len);
     for k in (0..len).step_by(PAGE) {
         if from == 0 {
@@ -869,6 +1140,8 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
 /// Maps `slice` and the slices after it over `[base, base + len)`, which
 /// must lie in one placeholder.
 fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
+    use super::dstorage::prof::Phase;
+    let kernel = std::time::Instant::now();
     // SAFETY: splits the placeholder around the range (failing harmlessly
     // when the range is the whole placeholder), then maps the section
     // there; both act only on placeholders.
@@ -904,15 +1177,17 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
         unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) };
         return false;
     }
+    super::dstorage::prof::add(Phase::MapKernel, kernel.elapsed(), len);
     // New contents, read-write: the GPU side's copies no longer guard it.
-    victory_gpu::title_memory_remapped(base, len);
+    Notice::Remapped(base, len).send();
     // What the range shows now, for the GPU side's in-place census.
-    victory_gpu::title_memory_view(
+    Notice::View(
         base,
         len,
         slice.section.0 as usize,
         (slice.index * PAGE) as u64,
-    );
+    )
+    .send();
     for k in 0..len.div_ceil(PAGE) {
         physical
             .shown
@@ -1007,9 +1282,10 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
                 }
             }
         }
-        victory_gpu::title_memory_remapped(at, size);
+        use super::dstorage::prof::{Phase, timed};
+        Notice::Remapped(at, size).send();
         // SAFETY: a view we mapped; it becomes a placeholder again.
-        unsafe {
+        timed(Phase::MapKernel, size, || unsafe {
             UnmapViewOfFile2(
                 GetCurrentProcess(),
                 MEMORY_MAPPED_VIEW_ADDRESS {
@@ -1017,14 +1293,19 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
                 },
                 MEM_PRESERVE_PLACEHOLDER,
             )
-        };
-        if at < base {
-            map(physical, at, base - at, slice.clone());
-        }
-        if at + size > end {
-            let index = slice.index + (end - at) / PAGE;
-            map(physical, end, at + size - end, Slice { index, ..slice });
-        }
+        });
+        // What stays of the view is mapped again (its kernel and notice
+        // time count in those phases too).
+        let kept = (base.saturating_sub(at)) + (at + size).saturating_sub(end);
+        timed(Phase::MapResplit, kept, || {
+            if at < base {
+                map(physical, at, base - at, slice.clone());
+            }
+            if at + size > end {
+                let index = slice.index + (end - at) / PAGE;
+                map(physical, end, at + size - end, Slice { index, ..slice });
+            }
+        });
     }
 }
 
@@ -1488,7 +1769,10 @@ mod tests {
     /// The bytes of one page, through a view of our own.
     fn page_bytes(page: usize) -> Vec<u8> {
         let slice = physical().pages.get(&page).cloned().expect("known page");
-        View::map(&slice, 1).expect("mapped").bytes().to_vec()
+        View::map_own(&slice, 1)
+            .expect("mapped")
+            .bytes(0, PAGE)
+            .to_vec()
     }
 
     #[test]
@@ -1613,5 +1897,114 @@ mod tests {
         assert!(page_window(&[a[0], b[0]], 0, PAGE).is_some());
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    #[test]
+    fn a_map_past_the_address_space_maps_nothing() {
+        let page = [0x10usize];
+        assert!(XMemMapPhysicalPages(usize::MAX as *mut c_void, 1, page.as_ptr()).is_null());
+        assert!(XMemMapPhysicalPages(PAGE as *mut c_void, usize::MAX / 2, page.as_ptr()).is_null());
+    }
+
+    #[test]
+    fn a_batched_scatter_maps_and_unmaps_as_page_by_page() {
+        // Either way gives the same mappings (other tests may run meanwhile
+        // with it on; that is fine for them too).
+        MAP_BATCH.store(2, Ordering::Relaxed);
+        let pages = allocate(3);
+        let at = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            4 * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        ) as usize;
+        assert_ne!(at, 0);
+        // Out of order, and one address left alone.
+        let addresses = [at + 3 * PAGE, at, at + PAGE].map(|a| a as *mut c_void);
+        assert_eq!(
+            XMemMapPhysicalPagesScatter(addresses.as_ptr(), 3, pages.as_ptr()),
+            1
+        );
+        for (k, &a) in addresses.iter().enumerate() {
+            // SAFETY: mapped just now.
+            unsafe { a.cast::<u8>().write(k as u8 + 1) };
+            assert_eq!(page_bytes(pages[k])[0], k as u8 + 1);
+        }
+        assert_eq!(
+            query((at + 2 * PAGE) as *mut c_void).host.State,
+            MEM_RESERVE
+        );
+        assert!(NOTICES.with_borrow(Option::is_none), "all given");
+        // The page table is free again, and a lookup works meanwhile.
+        assert!(pages_known(&pages, 0, 3 * PAGE));
+        // Page 0 cleared, as the title clears (page number 0).
+        let cleared = [0usize, pages[1], pages[2]];
+        assert_eq!(
+            XMemMapPhysicalPagesScatter(addresses.as_ptr(), 3, cleared.as_ptr()),
+            1
+        );
+        assert_eq!(query(addresses[0]).host.State, MEM_RESERVE);
+        assert_eq!(query(addresses[1]).host.State, MEM_COMMIT);
+        assert_eq!(
+            XMemMapPhysicalPagesScatter(addresses.as_ptr(), 3, std::ptr::null()),
+            1
+        );
+        for a in addresses {
+            assert_eq!(query(a).host.State, MEM_RESERVE);
+        }
+        assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
+        MAP_BATCH.store(0, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn section_views_write_what_own_views_do() {
+        // Either way gives the same bytes (other tests may run meanwhile
+        // with it on; that is fine for them too).
+        SECTION_VIEWS.store(2, Ordering::Relaxed);
+        let (a, b) = (allocate(3), allocate(1));
+        // A window, twice on the same page (small textures share pages):
+        // each writes its own bytes only.
+        for (offset, byte) in [(PAGE + 3, 0x5a), (PAGE / 2, 0x33)] {
+            let mut window = page_window(&a, offset, PAGE / 4).expect("one run");
+            assert!(window.view.shared.is_some());
+            window.bytes().fill(byte);
+        }
+        let (first, second) = (page_bytes(a[0]), page_bytes(a[1]));
+        assert!(first[..PAGE / 2].iter().all(|&b| b == 0));
+        assert!(
+            first[PAGE / 2..PAGE / 2 + PAGE / 4]
+                .iter()
+                .all(|&b| b == 0x33)
+        );
+        assert!(first[PAGE / 2 + PAGE / 4..].iter().all(|&b| b == 0));
+        assert!(second[..3].iter().all(|&b| b == 0));
+        assert!(second[3..3 + PAGE / 4].iter().all(|&b| b == 0x5a));
+        assert!(second[3 + PAGE / 4..].iter().all(|&b| b == 0));
+        // Across runs and sections, as `write_physical` with views of its own.
+        let pages = [a[2], b[0]];
+        let data: Vec<u8> = (0..PAGE + 64).map(|i| (i * 7 % 251) as u8).collect();
+        assert!(write_physical(&pages, PAGE - 32, &data[..PAGE]));
+        let seen: Vec<u8> = pages.iter().flat_map(|&p| page_bytes(p)).collect();
+        assert!(seen[..PAGE - 32].iter().all(|&b| b == 0));
+        assert_eq!(seen[PAGE - 32..2 * PAGE - 32], data[..PAGE]);
+        // A title view of the pages sees the bytes too.
+        let at = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            2 * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        );
+        assert!(!at.is_null());
+        assert_eq!(XMemMapPhysicalPages(at, 2, a.as_ptr()), at);
+        // SAFETY: just mapped, two pages.
+        let shown = unsafe { std::slice::from_raw_parts(at.cast::<u8>(), 2 * PAGE) };
+        assert_eq!(shown[PAGE / 2], 0x33);
+        assert_eq!(shown[PAGE + 3], 0x5a);
+        assert_eq!(XMemMapPhysicalPages(at, 2, std::ptr::null()), at);
+        assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
+        assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+        SECTION_VIEWS.store(0, Ordering::Relaxed);
     }
 }

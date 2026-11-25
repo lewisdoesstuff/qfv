@@ -269,9 +269,41 @@ pub extern "system" fn CreateFileW(
         share,
         security,
         disposition,
-        flags,
+        flags & !dropped_flags(access, flags),
         template,
     )
+}
+
+/// The flags the host's open does not get. With `VICTORY_FILE_CACHE=1` (off
+/// by default until measured; after upstream PR #2427): an open with
+/// `GENERIC_READ` and no other access, not overlapped, loses
+/// `FILE_FLAG_NO_BUFFERING`. On the host the flag keeps every read out of
+/// the system file cache, with no read-ahead, so a title that opens its
+/// packs with it reads the same bytes from the drive on every launch. A
+/// buffered handle returns the same bytes for the same aligned reads (and
+/// takes unaligned ones too). An overlapped open keeps the flag: the host's
+/// `ReadFileScatter` takes only a handle with both. The first few such
+/// opens are logged either way.
+fn dropped_flags(access: u32, flags: u32) -> u32 {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    use windows_sys::Win32::Foundation::GENERIC_READ;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED};
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static SEEN: AtomicU32 = AtomicU32::new(0);
+    if flags & FILE_FLAG_NO_BUFFERING == 0 {
+        return 0;
+    }
+    let on = *ON.get_or_init(|| std::env::var("VICTORY_FILE_CACHE").is_ok_and(|v| v.trim() == "1"));
+    let drop = on && access == GENERIC_READ && flags & FILE_FLAG_OVERLAPPED == 0;
+    if SEEN.fetch_add(1, Relaxed) < 8 {
+        tracing::info!(
+            access = format_args!("{access:#x}"),
+            flags = format_args!("{flags:#x}"),
+            cached = drop,
+            "files: an unbuffered open (VICTORY_FILE_CACHE=1 lets read-only ones use the file cache)"
+        );
+    }
+    if drop { FILE_FLAG_NO_BUFFERING } else { 0 }
 }
 
 pub extern "system" fn CreateFileA(
