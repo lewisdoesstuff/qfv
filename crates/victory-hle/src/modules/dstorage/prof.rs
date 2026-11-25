@@ -47,9 +47,15 @@ pub(crate) enum Phase {
     PhysicalLock,
     GuardsLock,
     ShownLock,
+    /// Outside the workers, any thread: waits for the GPU side's remapping lock
+    /// in a change of mapping (`xmem::physical_for_remapping`), and the page
+    /// table held by a write through our view (`xmem::write_alias`, the
+    /// copy-back).
+    RemapWait,
+    AliasHold,
 }
 
-pub(crate) const PHASES: usize = 20;
+pub(crate) const PHASES: usize = 22;
 
 const NAMES: [&str; PHASES] = [
     "read",
@@ -72,6 +78,8 @@ const NAMES: [&str; PHASES] = [
     "lock_physical",
     "lock_guards",
     "lock_shown",
+    "remap_wait",
+    "alias_hold",
 ];
 
 /// Lock waits lie inside other phases.
@@ -240,7 +248,7 @@ mod tests {
 
     #[test]
     fn names_match_phases() {
-        assert_eq!(PHASES, Phase::ShownLock as usize + 1);
+        assert_eq!(PHASES, Phase::AliasHold as usize + 1);
         assert_eq!(NAMES[Phase::RetrySleep as usize], "retry_sleep");
         assert_eq!(NAMES[Phase::PageNotify as usize], "page_notify");
         assert_eq!(NAMES[Phase::PhysicalLock as usize], "lock_physical");

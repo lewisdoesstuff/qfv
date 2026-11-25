@@ -17,20 +17,21 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
-use std::os::windows::io::FromRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use victory_formats::bcpack::{self, Tables};
+use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put};
 use crate::{HleModule, hle_export};
 
+mod io;
 pub(crate) mod prof;
 use prof::{Dest, Phase};
 
@@ -131,7 +132,9 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         FILE_SHARE_READ,
         std::ptr::null(),
         OPEN_EXISTING,
-        0,
+        // Overlapped with `VICTORY_DSTORAGE_IO=1`: the workers' reads of one
+        // file run at once (`io`).
+        if io::on() { FILE_FLAG_OVERLAPPED } else { 0 },
         std::ptr::null_mut(),
     );
     // SAFETY: the title passes a NUL-terminated path.
@@ -148,7 +151,13 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file });
+    let file = Instance::create(
+        Object::new("dstorage file", &FILE_VTABLE),
+        File {
+            file,
+            overlapped: io::on(),
+        },
+    );
     WALLS_FILES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -266,6 +275,9 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     file: std::fs::File,
+    /// Opened with `FILE_FLAG_OVERLAPPED` (`io`): read with `io::read_at`
+    /// only, never through `std` (which cannot wait for such a read).
+    overlapped: bool,
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -364,6 +376,8 @@ struct Lanes {
     /// BCPack bytes written and time spent on them.
     bcpack: (u64, std::time::Duration),
     since: Option<std::time::Instant>,
+    /// Workers started.
+    workers: usize,
 }
 
 /// A queue's requests in the scheduler.
@@ -421,6 +435,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     refused: 0,
                     bcpack: Default::default(),
                     since: None,
+                    workers: 0,
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -444,6 +459,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             })
             .count();
         tracing::info!(workers = started, "dstorage: workers");
+        scheduler.lock().workers = started;
     });
     Some(scheduler)
 }
@@ -451,6 +467,23 @@ fn scheduler() -> Option<&'static Scheduler> {
 impl Scheduler {
     fn lock(&self) -> MutexGuard<'_, Lanes> {
         self.lanes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Moves queue `id`'s enqueued commands to the workers and wakes them,
+    /// after the lanes' lock is let go. With `VICTORY_DSTORAGE_IO=1` one
+    /// worker a read (after upstream PR #2427): a worker looks for a read
+    /// under the lock before it waits, a worker that finishes starts the
+    /// next itself, and a start refused for staging sets `starved`, which
+    /// wakes them all at the next finish. Otherwise all of them, as before.
+    fn submit_and_wake(&self, mut lanes: MutexGuard<'_, Lanes>, id: u64) {
+        let reads = lanes.submit(id);
+        let workers = lanes.workers;
+        drop(lanes);
+        if !io::on() || reads >= workers {
+            self.work.notify_all();
+        } else {
+            (0..reads).for_each(|_| self.work.notify_one());
+        }
     }
 }
 
@@ -596,7 +629,11 @@ impl Lanes {
         let lane = self.lanes.get_mut(&id)?;
         let &(seq, request) = lane.reads.front()?;
         let staging = staging_bytes(&request);
-        if self.staged > 0 && self.staged + staging > self.staging {
+        // A read that holds no staging needs no room (with
+        // `VICTORY_DSTORAGE_IO=1`; after upstream PR #2427): before, one
+        // running request larger than the buffer held raw reads back.
+        let needs_room = staging > 0 || !io::on();
+        if needs_room && self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
             self.refused += 1;
             return None;
@@ -628,10 +665,11 @@ impl Lanes {
         }
     }
 
-    /// Moves a queue's enqueued commands to the workers.
-    fn submit(&mut self, id: u64) {
+    /// Moves a queue's enqueued commands to the workers; returns how many
+    /// of them are reads.
+    fn submit(&mut self, id: u64) -> usize {
         let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
-            return;
+            return 0;
         };
         // A class that had nothing waiting starts from now, not from the
         // credit it left behind.
@@ -643,20 +681,25 @@ impl Lanes {
             self.clock[class] = self.clock[class].max(self.now);
         }
         let Some(lane) = self.lanes.get_mut(&id) else {
-            return;
+            return 0;
         };
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
+        let mut reads = 0;
         for command in std::mem::take(&mut lane.unsubmitted) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
-                Command::Read(request) => lane.reads.push_back((seq, request)),
+                Command::Read(request) => {
+                    lane.reads.push_back((seq, request));
+                    reads += 1;
+                }
                 Command::Status(status) => lane.statuses.push_back((seq, status)),
             }
         }
         lane.flush();
+        reads
     }
 }
 
@@ -849,8 +892,7 @@ fn queue(this: QueueRef, command: Command) {
     };
     lane.unsubmitted.push(command);
     if lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
-        lanes.submit(id);
-        scheduler.work.notify_all();
+        scheduler.submit_and_wake(lanes, id);
     }
 }
 
@@ -860,11 +902,10 @@ extern "system" fn submit(this: QueueRef) {
     let Some(scheduler) = scheduler() else {
         return;
     };
-    let mut lanes = scheduler.lock();
+    let lanes = scheduler.lock();
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
     tracing::debug!(commands = pending, "dstorage: submit");
-    lanes.submit(id);
-    scheduler.work.notify_all();
+    scheduler.submit_and_wake(lanes, id);
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -877,6 +918,11 @@ extern "system" fn close(this: QueueRef) {
 
 /// Reads, inflates and/or unpacks, and writes one request.
 fn execute(request: &Request) -> Result<(), HRESULT> {
+    io::with_buffers(|buffers| execute_in(request, buffers))
+}
+
+/// [`execute`], in `buffers` (kept by the worker, or new).
+fn execute_in(request: &Request, buffers: &mut io::Buffers) -> Result<(), HRESULT> {
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
@@ -918,9 +964,9 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             if !bounce {
                 return read_into(request, out).map(|()| size);
             }
-            let mut data = vec![0; size];
-            read_into(request, &mut data)?;
-            prof::timed(Phase::Copy, size, || out.copy_from_slice(&data));
+            let data = io::reused_prefix(&mut buffers.source, size);
+            read_into(request, data)?;
+            prof::timed(Phase::Copy, size, || out.copy_from_slice(data));
             Ok(size)
         })
         .map_err(|hr| fail(hr, "copying"));
@@ -930,13 +976,16 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     } else {
         None
     };
-    let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
+    let source =
+        read_source(request, &mut buffers.source).map_err(|hr| fail(hr, "reading the source"))?;
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
-        packed.truncate(n);
-        Cow::Owned(packed)
+        let packed = io::reused_prefix(
+            &mut buffers.intermediate,
+            request.intermediate_size as usize,
+        );
+        let n = inflate(source, packed).map_err(|hr| fail(hr, "zlib"))?;
+        &packed[..n]
     } else {
         source
     };
@@ -944,12 +993,12 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         Some(tables) => {
             let n = out.len();
             prof::timed(prof::decode_phase(true), n, || {
-                bcpack::decode(bc, &source, out, tables)
+                bcpack::decode(bc, source, out, tables)
             })
             .map(|()| n)
             .map_err(|e| fail(INVALID_DATA, &e.to_string()))
         }
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+        None => inflate(source, out).map_err(|hr| fail(hr, "zlib")),
     })?;
     tracing::trace!(
         options = format_args!("{options:#x}"),
@@ -1054,17 +1103,16 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 }
 
 /// A compressed request's source: borrowed from memory, or read from the
-/// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+/// file into `buffer`.
+fn read_source<'a>(request: &Request, buffer: &'a mut Vec<u8>) -> Result<&'a [u8], HRESULT> {
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
-        let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        return Ok(unsafe { std::slice::from_raw_parts(request.source.cast(), size) });
     }
-    let mut bytes = vec![0; size];
-    read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+    let bytes = io::reused_prefix(buffer, size);
+    read_into(request, bytes)?;
+    Ok(bytes)
 }
 
 /// Nanoseconds workers spent reading files, for the debug summary.
@@ -1082,19 +1130,25 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         return Ok(());
     }
     // SAFETY: a file object we created; the title keeps it open.
-    let file = &unsafe { &*request.source.cast::<Instance<File>>() }
-        .state
-        .file;
+    let file = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
     let started = std::time::Instant::now();
     let mut done = 0;
     let result = loop {
         if done == out.len() {
             break Ok(());
         }
-        match file.seek_read(&mut out[done..], request.offset + done as u64) {
+        let at = request.offset + done as u64;
+        let read = if file.overlapped {
+            io::read_at(file.file.as_raw_handle(), at, &mut out[done..])
+        } else {
+            file.file
+                .seek_read(&mut out[done..], at)
+                .map_err(|error| from_win32(&error))
+        };
+        match read {
             Ok(0) => break Err(END_OF_FILE),
             Ok(n) => done += n,
-            Err(error) => break Err(from_win32(&error)),
+            Err(hr) => break Err(hr),
         }
     };
     READING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -1526,6 +1580,7 @@ mod tests {
             refused: 0,
             bcpack: Default::default(),
             since: None,
+            workers: 4,
         }
     }
 
@@ -1547,7 +1602,9 @@ mod tests {
                 read(&mut l, id, 0, 4096);
             }
         }
-        (0..3).for_each(|id| l.submit(id));
+        (0..3).for_each(|id| {
+            l.submit(id);
+        });
         let mut started = [0u32; 3];
         for _ in 0..330 {
             let job = l.start().unwrap();
