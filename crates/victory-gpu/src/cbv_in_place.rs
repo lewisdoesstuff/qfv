@@ -1,0 +1,178 @@
+//! Constant buffers that descriptor tables name, read by the card in place
+//! from their buffer's host copy (`VICTORY_TABLE_CBV_IN_PLACE`: `card`, the
+//! default, for copies in the card's own memory; `all` for every copy; `0`
+//! fills them as before).
+//!
+//! Before: every table holding a constant buffer was made afresh for the
+//! draw, the constant data copied into the list's upload memory when the
+//! list was submitted ("a fill"). A fill reads title memory on the CPU, so
+//! with flights in the air that may write it, it had to wait for them to
+//! land: the title has an unordered view over the whole of its 174 MB
+//! buffer, whose per-draw constants lie in the same buffer, so the first
+//! such fill of a frame waited, 56-95 ms of the submitting thread standing
+//! still (runs 134/135: 480-byte fills of that buffer's copy, ~70 % of the
+//! "title memory read" waits). The fork's fills read ahead and are checked
+//! afterwards; one real mismatch turned the waiting back on (run 138).
+//!
+//! In place, the card reads the constants when the draw runs, in the
+//! queue's order: the title's bytes go up to the copy ahead of the lists
+//! (the refresh, `card_before`, the merge under flights), and every earlier
+//! flight's shader writes are there already. That is what the console
+//! does, and nothing waits. Aligned root constant buffers were read this
+//! way already (`draw::root_view`). Where it cannot be done (the address
+//! not 256-byte aligned in the copy, the view past the copy's end, no copy,
+//! or a copy in the PC's memory under `card`) the fill stays.
+//!
+//! The copy cannot move or go while the draw may read it: its GPU address
+//! is fixed for its life, the list's refresh step holds it until the list
+//! has run, and the slot keeps its buffer (`HostHeap::constant_in`), so the
+//! sweep of idle copies passes it by.
+
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+
+use crate::host::HostList;
+
+/// 0: off; 1: copies in the card's memory; 2: every copy.
+pub(crate) fn mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("VICTORY_TABLE_CBV_IN_PLACE").as_deref() {
+            Ok("0") => 0,
+            Ok("all") => 2,
+            _ => 1,
+        },
+    )
+}
+
+/// Since the last report: placed in place; filled because there is no
+/// copy, the copy is in the PC's memory (`card`), the address is not
+/// aligned, the view runs past the copy.
+static COUNT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// If the card can read `[address, address + size)` in place: refreshes it
+/// for `list` and returns the GPU address and the buffer that holds it.
+pub(crate) fn place(list: &HostList, address: u64, size: u32) -> Option<(u64, ID3D12Resource)> {
+    let mode = mode();
+    if mode == 0 {
+        return None;
+    }
+    let Some(shadow) = crate::shadow::find(address, u64::from(size).max(1)) else {
+        COUNT[1].fetch_add(1, Relaxed);
+        return None;
+    };
+    if mode == 1 && !shadow.carded() {
+        COUNT[2].fetch_add(1, Relaxed);
+        return None;
+    }
+    let gpu = shadow.gpu(address);
+    if !gpu.is_multiple_of(256) {
+        COUNT[3].fetch_add(1, Relaxed);
+        return None;
+    }
+    // The view is 256-byte multiples long: all of it must lie in the copy.
+    if shadow.left(address) < u64::from(size).next_multiple_of(256).max(256) {
+        COUNT[4].fetch_add(1, Relaxed);
+        return None;
+    }
+    shadow.refresh(list, address, u64::from(size));
+    COUNT[0].fetch_add(1, Relaxed);
+    #[cfg(feature = "diagnostics")]
+    order::placed(list, address as usize, size as usize);
+    Some((gpu, shadow.buffer.clone()))
+}
+
+/// A table made earlier in the list is used again: its constant buffers
+/// that are read in place are refreshed again (once per submission unless
+/// a copy step came between).
+pub(crate) fn again(list: &HostList, address: u64, size: u32) {
+    if mode() == 0 {
+        return;
+    }
+    if let Some(shadow) = crate::shadow::find(address, u64::from(size).max(1))
+        && (mode() == 2 || shadow.carded())
+        && shadow.gpu(address).is_multiple_of(256)
+        && shadow.left(address) >= u64::from(size).next_multiple_of(256).max(256)
+    {
+        shadow.refresh(list, address, u64::from(size));
+    }
+}
+
+/// The report's line.
+pub(crate) fn line(frames: f64) {
+    let [placed, none, pc, unaligned, short] =
+        [0, 1, 2, 3, 4].map(|i| COUNT[i].swap(0, Relaxed) as f64 / frames);
+    if placed + none + pc + unaligned + short == 0.0 {
+        return;
+    }
+    #[cfg(feature = "diagnostics")]
+    let later = order::LATER_COPIES.load(Relaxed);
+    #[cfg(not(feature = "diagnostics"))]
+    let later = 0;
+    tracing::info!(
+        "table constant buffers per frame (VICTORY_TABLE_CBV_IN_PLACE: {}): {placed:.0} read in place; filled: {none:.0} with no copy, \
+         {pc:.0} in a copy in the PC's memory, {unaligned:.0} not 256-byte aligned in the copy, {short:.0} past the copy's end; \
+         title copies after a draw that read their bytes in place, since the start: {later}",
+        ["off", "card", "all"][mode() as usize],
+    );
+}
+
+/// Diagnostics: a title buffer copy later in the same list into constants
+/// a draw reads in place. Such a draw sees the copy's bytes (the card reads
+/// when it runs), where a fill took the bytes from before it; the console
+/// runs the copy in order, so the draw should not. Counted, to say whether
+/// it ever happens (aligned root constant buffers have read in place all
+/// along, with the same question).
+#[cfg(feature = "diagnostics")]
+mod order {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    /// Per list: (from, to, steps recorded before the draw).
+    static PLACED: Mutex<Option<HashMap<usize, Vec<(usize, usize, usize)>>>> = Mutex::new(None);
+    pub(super) static LATER_COPIES: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+
+    pub(super) fn placed(list: &crate::host::HostList, from: usize, len: usize) {
+        let at = list.steps_so_far();
+        let key = std::ptr::from_ref(list) as usize;
+        let mut p = PLACED.lock().unwrap_or_else(|e| e.into_inner());
+        let v = p.get_or_insert_with(HashMap::new).entry(key).or_default();
+        if v.len() < 4096 {
+            v.push((from, from + len, at));
+        }
+    }
+
+    pub(super) fn check(list: &crate::host::HostList, steps: &[crate::host::Step]) {
+        let key = std::ptr::from_ref(list) as usize;
+        let Some(placed) = PLACED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .and_then(|p| p.remove(&key))
+        else {
+            return;
+        };
+        for (i, step) in steps.iter().enumerate() {
+            if let &crate::host::Step::Copy(dst, _, len) = step
+                && placed
+                    .iter()
+                    .any(|&(a, b, at)| at <= i && dst < b && a < dst + len)
+            {
+                let n = LATER_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n < 20 {
+                    tracing::warn!(
+                        "a title buffer copy into {dst:#x}+{len:#x} comes after a draw of the same list that reads constants there in place (VICTORY_TABLE_CBV_IN_PLACE): the draw sees the copy's bytes"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Diagnostics: see [`order`]; at submission, before the steps run.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn check_order(list: &HostList, steps: &[crate::host::Step]) {
+    order::check(list, steps);
+}

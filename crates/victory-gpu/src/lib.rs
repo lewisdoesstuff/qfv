@@ -38,6 +38,8 @@ mod card_scatter;
 mod card_scatter_tests;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod card_time;
+#[cfg(windows)]
+mod cbv_in_place;
 pub mod console;
 #[cfg(windows)]
 mod copy_queue;
@@ -71,6 +73,8 @@ pub mod query;
 pub mod queue;
 #[cfg(windows)]
 mod queue2;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod read_diag;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod reload;
 pub mod resource;
