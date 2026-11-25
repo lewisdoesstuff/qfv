@@ -954,6 +954,19 @@ fn emit_program(
             _ => 0,
         };
     }
+    // The console's own modes where its `PSV0` declares them: its compiler
+    // packed only elements of one mode into a row (a nointerpolation float
+    // next to an integer, a linear float next to a centroid one), and the
+    // validator holds the host's rows to the same rule.
+    if let Some(modes) = c.part(FourCC::PSV0).and_then(|p| console_modes(p.data)) {
+        let list = if pixel { &modes[0] } else { &modes[1] };
+        let interpolated = if pixel { &mut inputs } else { &mut outputs };
+        for e in interpolated {
+            if let Some(mode) = console_mode(list, e) {
+                e.interp = mode;
+            }
+        }
+    }
     // With a conservative depth output (SV_DepthLessEqual, GreaterEqual) DXIL
     // wants the position centroid (or per sample), as DXC declares it then.
     if pixel && outputs.iter().any(|e| matches!(e.kind, 18 | 19)) {
@@ -1021,6 +1034,84 @@ fn emit_program(
         root_indexed_views: res.root_indexed_views.clone(),
     };
     Ok((shader, wave_size))
+}
+
+/// One element's interpolation mode as the console's `PSV0` declares it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConsoleMode {
+    /// PSV semantic kind (the DXIL one: 0 arbitrary, 3 position...).
+    kind: u8,
+    name: String,
+    index: u32,
+    mode: u8,
+}
+
+/// The interpolation modes the console's `PSV0` (runtime info version 1 on)
+/// declares for its inputs, outputs and per-primitive outputs, one entry
+/// per semantic index (an element of several rows gives each its own).
+fn console_modes(psv: &[u8]) -> Option<[Vec<ConsoleMode>; 3]> {
+    use crate::dxbc::u32_at;
+    let size = u32_at(psv, 0).ok()? as usize;
+    let info = psv.get(4..4 + size)?;
+    if size < 36 {
+        return None;
+    }
+    let counts = [info[28], info[29], info[30]];
+    let mut at = 4 + size;
+    let resources = u32_at(psv, at).ok()? as usize;
+    at += 4;
+    if resources > 0 {
+        at += 4 + resources * u32_at(psv, at).ok()? as usize;
+    }
+    let len = u32_at(psv, at).ok()? as usize;
+    let strings = psv.get(at + 4..at + 4 + len)?;
+    at += 4 + len;
+    let len = u32_at(psv, at).ok()? as usize;
+    let indices = (0..len)
+        .map(|k| u32_at(psv, at + 4 + 4 * k).ok())
+        .collect::<Option<Vec<u32>>>()?;
+    at += 4 + 4 * len;
+    let mut out: [Vec<ConsoleMode>; 3] = Default::default();
+    if counts.iter().all(|&n| n == 0) {
+        return Some(out);
+    }
+    let stride = u32_at(psv, at).ok()? as usize;
+    at += 4;
+    if stride < 14 {
+        return None;
+    }
+    for (list, &count) in out.iter_mut().zip(&counts) {
+        for _ in 0..count {
+            let e = psv.get(at..at + stride)?;
+            at += stride;
+            let name_at = u32_at(e, 0).ok()? as usize;
+            let index_at = u32_at(e, 4).ok()? as usize;
+            let (rows, kind, mode) = (e[8], e[11], e[13]);
+            let name = strings.get(name_at..)?.split(|&b| b == 0).next()?;
+            for r in 0..usize::from(rows) {
+                list.push(ConsoleMode {
+                    kind,
+                    name: String::from_utf8_lossy(name).into_owned(),
+                    index: *indices.get(index_at + r)?,
+                    mode,
+                });
+            }
+        }
+    }
+    Some(out)
+}
+
+/// The console's mode for `e`, if it declares one: arbitrary semantics by
+/// name and index, system values by kind and index.
+fn console_mode(list: &[ConsoleMode], e: &container::SigElement) -> Option<u8> {
+    list.iter()
+        .find(|m| {
+            m.index == e.index
+                && m.kind == e.kind
+                && (m.kind != 0 || m.name.eq_ignore_ascii_case(&e.name))
+        })
+        .map(|m| m.mode)
+        .filter(|&m| m != 0)
 }
 
 /// The rows of an `ISG1`/`OSG1` part.
@@ -2210,5 +2301,166 @@ mod barycentric_tests {
         let [e0, e1] = exp_mrt0(4);
         let words = [0xC812_0000, e0, e1, S_ENDPGM];
         assert!(pixel(&words, PERSP_CENTER).is_err());
+    }
+}
+
+#[cfg(test)]
+mod signature_tests {
+    use super::container::{self, Psv, SigElement};
+    use super::*;
+    use crate::native::{StageIo, Usage, VsOutput};
+
+    fn element(name: &str, index: u32, kind: u8, comp: u8, row: u32, col: u8) -> SigElement {
+        SigElement {
+            name: name.into(),
+            index,
+            kind,
+            comp,
+            interp: 0,
+            row: Some(row),
+            col,
+            cols: if kind == 3 { 4 } else { 1 },
+            usage: 0,
+            half: false,
+        }
+    }
+
+    /// The console's vertex outputs: a nointerpolation float in column 1 of
+    /// row 0 (element 0) and an integer in column 0 (element 1), as the
+    /// title packs them; the position in row 1.
+    fn outputs() -> Vec<SigElement> {
+        let mut flat = element("TEXCOORD", 2, 0, 9, 0, 1);
+        flat.interp = 1;
+        let mut int = element("TEXCOORD", 14, 0, 5, 0, 0);
+        int.interp = 1;
+        let mut pos = element("SV_Position", 0, 3, 9, 1, 0);
+        pos.interp = 4;
+        vec![flat, int, pos]
+    }
+
+    /// The console's `PSV0` for a vertex program with `outputs`.
+    fn psv(outputs: &[SigElement]) -> Vec<u8> {
+        container::psv(&Psv {
+            stage: 1,
+            flag: true,
+            inputs: &[],
+            outputs,
+            prims: &[],
+            mesh: None,
+            geometry: None,
+            bindings: &[],
+            threads: [0; 3],
+            wave_size: None,
+        })
+    }
+
+    /// Translates a vertex program exporting v1 to row 0 (x, y) and v4 to
+    /// the position, with the console's `OSG1` of [`outputs`] and, with
+    /// `modes`, its `PSV0`.
+    fn vertex(modes: bool) -> HostShader {
+        let words: &[u32] = &[
+            0xF800_08CF,
+            0x0404_0404, // exp pos0 v4, v4, v4, v4 done
+            0xF800_0203,
+            0x0101_0101, // exp param0 v1, v1, off, off
+            0xBF81_0000, // s_endpgm
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Vs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Vs {
+                inputs: vec![],
+                outputs: vec![VsOutput {
+                    usage: Usage::Generic,
+                    row: 0,
+                    param: 0,
+                    fp16: false,
+                    pack2: false,
+                }],
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let mut els = outputs();
+        let osg1 = container::signature(&els, false);
+        let psv0 = psv(&els);
+        let mut parts = vec![(FourCC::OSG1, &osg1[..])];
+        if modes {
+            parts.push((FourCC::PSV0, &psv0[..]));
+        }
+        let bytes = crate::dxbc::build(&parts);
+        let c = Container::parse(&bytes).unwrap();
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, None).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let st = structure::structure(&p).unwrap();
+        els.clear();
+        emit(&c, &native, &p, &st, &io, &res).unwrap()
+    }
+
+    /// The modes the console's `PSV0` declares are read back per element.
+    #[test]
+    fn console_modes_come_from_psv0() {
+        let els = outputs();
+        let modes = console_modes(&psv(&els)).unwrap();
+        assert!(modes[0].is_empty() && modes[2].is_empty());
+        for e in &els {
+            assert_eq!(console_mode(&modes[1], e), Some(e.interp), "{}", e.name);
+        }
+        let mut other = els[0].clone();
+        other.index = 3;
+        assert_eq!(console_mode(&modes[1], &other), None);
+    }
+
+    /// A float the console declares nointerpolation, packed into a row
+    /// with an integer, keeps the console's mode: as linear (the default
+    /// for floats) the validator refused the row.
+    #[test]
+    fn a_vertex_output_takes_the_consoles_mode() {
+        let shader = vertex(true);
+        let c = Container::parse(&shader.dxil).unwrap();
+        let modes = console_modes(c.part(FourCC::PSV0).unwrap().data).unwrap();
+        let flat = &outputs()[0];
+        assert_eq!(console_mode(&modes[1], flat), Some(1));
+        #[cfg(windows)]
+        if let Ok(mut v) =
+            validator::Validator::load(validator::Validator::default_path().as_deref())
+        {
+            v.validate(&mut shader.dxil.clone()).unwrap();
+            // Without the console's modes the row mixes two.
+            let e = v.validate(&mut vertex(false).dxil.clone()).unwrap_err();
+            assert!(e.contains("interpolation mode"), "{e}");
+        }
+    }
+
+    /// Elements sharing a register follow in element order in `OSG1`
+    /// (by their names' offsets, as the validator sorts them), not by
+    /// column.
+    #[test]
+    fn rows_sharing_a_register_follow_element_order() {
+        let part = container::signature(&outputs(), false);
+        let rows = signature(&part).unwrap();
+        let names: Vec<(u32, u8)> = rows.iter().map(|e| (e.index, e.col)).collect();
+        assert_eq!(names, vec![(2, 1), (14, 0), (0, 0)]);
+    }
+
+    /// An unread element takes the mode of the read ones packed into its
+    /// row; one in a row whose read elements disagree, or that no element
+    /// reads, keeps its own.
+    #[test]
+    fn unread_elements_take_their_rows_mode() {
+        let mut weighed = element("TEXCOORD", 1, 0, 9, 2, 0);
+        weighed.cols = 3;
+        weighed.interp = 1;
+        weighed.usage = 0b111;
+        let mut unread = element("TEXCOORD", 4, 0, 9, 2, 3);
+        unread.interp = 2;
+        let mut alone = element("TEXCOORD", 5, 0, 9, 3, 0);
+        alone.interp = 2;
+        let mut els = vec![weighed, unread, alone];
+        container::settle_row_modes(&mut els);
+        assert_eq!(els.iter().map(|e| e.interp).collect::<Vec<_>>(), [1, 1, 2]);
     }
 }
