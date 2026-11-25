@@ -81,6 +81,15 @@ pub(crate) enum K {
     CardWorkLock,
     CardExecute,
     RelayOrderHeld,
+    // Inside `submit` (`local/subspan`): `late_blocked`'s parts, and what
+    // had no span of its own.
+    LateReads,
+    FillAhead,
+    LateMerge,
+    SyncHeaps,
+    Preparing,
+    AskOnceSpans,
+    AfterExecute,
     Kinds,
 }
 
@@ -127,6 +136,13 @@ const NAMES: [&str; KINDS] = [
     "card_before: waiting for the card work lock",
     "card_before: ExecuteCommandLists of the sends",
     "relay: queue order held for a main-queue fetch",
+    "late_blocked: the steps that read what flights write (blocked_by)",
+    "late_blocked: fills read ahead noted (fill_ahead::read_many)",
+    "late_blocked: title bytes merged under flights (stale_under_flights)",
+    "submit: descriptor heaps synced (sync_heaps)",
+    "submit: ranges shaders write counted (shadow::preparing)",
+    "submit: ranges for the one asking gathered",
+    "submit: after ExecuteCommandLists (flight noted, declared writes, copystat)",
 ];
 
 /// Whether the measurement is on (`VICTORY_FRAME_BUDGET`, not `0`).

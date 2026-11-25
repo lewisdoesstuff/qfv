@@ -106,11 +106,15 @@ struct Card {
     /// Offsets of the copy whose bytes changed on the CPU's side and have
     /// not gone to the card's side yet.
     dirty: Mutex<Vec<(usize, usize)>>,
+    /// Whether `dirty` is in order and apart (runs came in order since it
+    /// was last taken): the relay's merge then searches it
+    /// (`crate::sent_notes::dirty_touching`).
+    dirty_sorted: std::sync::atomic::AtomicBool,
     /// With [`relay`]: the offsets that went from `dirty` to the card's
     /// side, each with the number of the send that took it
     /// ([`card_dirty`]), kept until a fetch sent after it has been merged.
     /// Locked inside `dirty`'s lock.
-    sent: Mutex<Vec<(usize, usize, u64)>>,
+    sent: Mutex<crate::sent_notes::SentNotes>,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
 }
@@ -431,16 +435,26 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
             .map(|c| {
                 let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
                 let ranges = std::mem::take(&mut *dirty);
+                let sorted = c.dirty_sorted.swap(true, Ordering::Relaxed);
                 if relay() {
                     let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
-                    sent.retain(|s| s.2 > fetched);
-                    sent.extend(ranges.iter().map(|&(a, b)| (a, b, sent_as)));
+                    sent.prune(fetched);
+                    sent.push(&ranges, sent_as);
                 }
-                ranges
+                (ranges, sorted)
             })
             .unwrap_or_default();
+        let (ranges, sorted) = ranges;
         if !ranges.is_empty() {
-            out.push((shadow, joined(ranges)));
+            // In order and apart already: nothing to sort or join.
+            out.push((
+                shadow,
+                if sorted && crate::sent_notes::on() {
+                    ranges
+                } else {
+                    joined(ranges)
+                },
+            ));
         }
         true
     });
@@ -3768,7 +3782,16 @@ impl Shadow {
         let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
         match dirty.last_mut() {
             Some(last) if from <= last.1 && to >= last.0 => {
-                *last = (last.0.min(from), last.1.max(to))
+                *last = (last.0.min(from), last.1.max(to));
+                // Merged into the last run: in order still unless it now
+                // reaches back over an earlier one.
+                if dirty.len() > 1 && dirty[dirty.len() - 2].1 >= dirty[dirty.len() - 1].0 {
+                    card.dirty_sorted.store(false, Ordering::Relaxed);
+                }
+            }
+            Some(last) if to < last.0 => {
+                card.dirty_sorted.store(false, Ordering::Relaxed);
+                dirty.push((from, to));
             }
             _ => dirty.push((from, to)),
         }
@@ -4000,8 +4023,16 @@ impl Shadow {
         let (gpu, held) = (&gpu[first..=last], &mut held[first..=last]);
         let skip: Vec<(usize, usize)> = {
             let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+            let sorted = card.dirty_sorted.load(Ordering::Relaxed);
             let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
-            left_to_title(&dirty, &sent, fetched_after, at, at + n)
+            // Only the runs and notes near the stretch (`crate::sent_notes`).
+            left_to_title(
+                &crate::sent_notes::dirty_touching(&dirty, sorted, at, at + n),
+                &sent.touching(at, at + n),
+                fetched_after,
+                at,
+                at + n,
+            )
         };
         title.clear();
         title.resize(n, 0);
@@ -4266,6 +4297,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     staging: buffer,
                     before: Mutex::default(),
                     dirty: Mutex::default(),
+                    dirty_sorted: std::sync::atomic::AtomicBool::new(true),
                     sent: Mutex::default(),
                     size,
                 };
@@ -4497,6 +4529,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 staging: buffer,
                 before: Mutex::default(),
                 dirty: Mutex::default(),
+                dirty_sorted: std::sync::atomic::AtomicBool::new(true),
                 sent: Mutex::default(),
                 size: len,
             };
@@ -4822,13 +4855,14 @@ mod card_merge_tests {
                 staging: staging.clone(),
                 before: Mutex::new(None),
                 dirty: Mutex::default(),
-                sent: Mutex::new(vec![(title_byte, title_byte + 1, 7)]),
+                dirty_sorted: std::sync::atomic::AtomicBool::new(true),
+                sent: Mutex::new(vec![(title_byte, title_byte + 1, 7)].into()),
                 // 0: no card bytes counted (`Drop` takes them off again).
                 size: 0,
             });
             // As `card_dirty` with the mark set by the old-way fetch.
             if let Some(card) = &shadow.card {
-                card.sent.lock().unwrap().retain(|s| s.2 > mark);
+                card.sent.lock().unwrap().prune(mark);
             }
             // Flight 6's slot: the card's bytes behind its lists, before send 7.
             let mut slot = content.clone();

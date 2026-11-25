@@ -2579,6 +2579,7 @@ fn flying() -> bool {
 /// runs steps of ours that may read or write it anywhere; what the
 /// flights' shaders write is not there yet.
 fn late_blocked(runs: &[&HostList]) -> Option<usize> {
+    budget!(LateReads);
     let written = {
         let line = line();
         if line.written.is_empty() {
@@ -2596,6 +2597,9 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
     if written.is_empty() {
         return None;
     }
+    // Fills read ahead are noted together when this returns, under one
+    // lock (`fill_ahead::Batch`).
+    let mut ahead = fill_ahead::Batch::new(count);
     for list in runs {
         for step in &list.deferred().copies {
             match step {
@@ -2609,9 +2613,7 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                         // frame) and neither side had other bytes after
                         // one. A copy INTO such a range still waits.
                         if !touches(written, dst, dst + len) && fill_ahead::ahead(src, len) {
-                            if count {
-                                fill_ahead::read(src, len);
-                            }
+                            ahead.read(src, len);
                             continue;
                         }
                         if count {
@@ -2641,9 +2643,7 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                         // Not waited for, and checked when the flights land
                         // (`fill_ahead`).
                         if fill_ahead::ahead(src, len) {
-                            if count {
-                                fill_ahead::read(src, len);
-                            }
+                            ahead.read(src, len);
                             continue;
                         }
                         if count {
@@ -2779,40 +2779,100 @@ mod fill_ahead {
         len == 0 || !(src / PIECE..=(src + len - 1) / PIECE).any(|p| w.contains(&p))
     }
 
+    /// Fills read ahead in one look at the steps (`blocked_by`), noted
+    /// together when it is dropped, whichever way that look ends: one lock
+    /// and one pass instead of one per fill (`VICTORY_FILL_BATCH=0` notes
+    /// each at once, as before).
+    pub(super) struct Batch {
+        count: bool,
+        fills: Vec<(usize, usize)>,
+    }
+
+    fn batch_on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_FILL_BATCH").is_none_or(|v| v != "0"))
+    }
+
+    impl Batch {
+        pub(super) fn new(count: bool) -> Batch {
+            Batch {
+                count,
+                fills: Vec::new(),
+            }
+        }
+
+        pub(super) fn read(&mut self, src: usize, len: usize) {
+            if !self.count {
+                return;
+            }
+            if batch_on() {
+                self.fills.push((src, len));
+            } else {
+                read_many(&[(src, len)]);
+            }
+        }
+    }
+
+    impl Drop for Batch {
+        fn drop(&mut self) {
+            if !self.fills.is_empty() {
+                read_many(&self.fills);
+            }
+        }
+    }
+
     /// A fill reads `len` bytes at `src` ahead of flights that may write
     /// them.
+    #[cfg(test)]
     pub(super) fn read(src: usize, len: usize) {
-        if len == 0 {
+        read_many(&[(src, len)]);
+    }
+
+    /// Fills, each reading `len` bytes at `src` ahead of flights that may
+    /// write them.
+    fn read_many(fills: &[(usize, usize)]) {
+        if fills.iter().all(|f| f.1 == 0) {
             return;
         }
-        COUNT[0].fetch_add(1, Relaxed);
+        budget!(FillAhead);
         let frame = crate::frame::current();
-        // Diagnostics: what the fill read, to tell at a mismatch whether
-        // the landing changed it or put back what was there before.
+        let started = super::STARTED.load(Relaxed);
+        // Diagnostics: what each fill read, to tell at a mismatch whether
+        // the landing changed it or put back what was there before (read
+        // before the lock: the landing takes it).
         #[cfg(feature = "diagnostics")]
-        let bytes: Option<std::sync::Arc<[u8]>> = (len <= 4096)
-            .then(|| {
-                let mut b = vec![0u8; len];
-                super::read_into(src as *const u8, &mut b).then(|| b.into())
+        let bytes: Vec<Option<std::sync::Arc<[u8]>>> = fills
+            .iter()
+            .map(|&(src, len)| {
+                (len <= 4096)
+                    .then(|| {
+                        let mut b = vec![0u8; len];
+                        super::read_into(src as *const u8, &mut b).then(|| b.into())
+                    })
+                    .flatten()
             })
-            .flatten();
-        #[cfg(not(feature = "diagnostics"))]
-        let bytes: Option<std::sync::Arc<[u8]>> = None;
+            .collect();
         let mut read = READ.lock().unwrap_or_else(|e| e.into_inner());
         let map = read.get_or_insert_with(HashMap::new);
-        for piece in src / PIECE..=(src + len - 1) / PIECE {
-            let p = map.entry(piece).or_default();
-            if p.pruned != frame {
-                p.pruned = frame;
-                p.fills.retain(|f| f.2 + KEEP >= frame);
+        #[allow(unused_variables)]
+        for (i, &(src, len)) in fills.iter().enumerate() {
+            if len == 0 {
+                continue;
             }
-            p.fills.push((
-                src,
-                src + len,
-                frame,
-                super::STARTED.load(Relaxed),
-                bytes.clone(),
-            ));
+            COUNT[0].fetch_add(1, Relaxed);
+            #[cfg(feature = "diagnostics")]
+            let bytes = &bytes[i];
+            #[cfg(not(feature = "diagnostics"))]
+            let bytes: &Option<std::sync::Arc<[u8]>> = &None;
+            for piece in src / PIECE..=(src + len - 1) / PIECE {
+                let p = map.entry(piece).or_default();
+                if p.pruned != frame {
+                    p.pruned = frame;
+                    p.fills.retain(|f| f.2 + KEEP >= frame);
+                }
+                p.fills
+                    .push((src, src + len, frame, started, bytes.clone()));
+            }
         }
     }
 
@@ -3284,6 +3344,7 @@ mod merge_runs_tests {
 /// refresh leaves ranges shaders are writing alone (`Shadow::update`), so
 /// the title's bytes there would reach the card a submission late.
 fn stale_under_flights(runs: &[&HostList]) -> bool {
+    budget!(LateMerge);
     use std::sync::Arc;
     // Per copy, the span of what is refreshed (a flush brings that much
     // up to date at most).
@@ -6185,7 +6246,10 @@ impl Host {
         }
         // Descriptors the title copied into placed heaps directly, before
         // command lists that index those slots are submitted.
-        crate::descriptor::sync_heaps();
+        {
+            budget!(SyncHeaps);
+            crate::descriptor::sync_heaps();
+        }
         let behind = late && flying();
         // Before this submission counts as started: what the sweep lets go
         // of is named by no list, and nothing runs now (behind flights the
@@ -6208,7 +6272,10 @@ impl Host {
         crate::descriptor::make_waiting();
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
         // The ranges shaders write are counted for it (with the relay).
-        crate::shadow::preparing(this_submission);
+        {
+            budget!(Preparing);
+            crate::shadow::preparing(this_submission);
+        }
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         let lock = (started - called).as_micros() as u64;
@@ -6225,6 +6292,8 @@ impl Host {
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
+            #[cfg(feature = "diagnostics")]
+            let gathering = crate::budget::span(crate::budget::K::AskOnceSpans);
             let mut spans: std::collections::HashMap<usize, (usize, usize)> =
                 std::collections::HashMap::new();
             for list in runs {
@@ -6240,6 +6309,8 @@ impl Host {
                 }
             }
             let ranges: Vec<(usize, usize)> = spans.into_values().collect();
+            #[cfg(feature = "diagnostics")]
+            drop(gathering);
             {
                 budget!(AskOnce);
                 crate::watch::ask_once(&ranges);
@@ -6335,6 +6406,8 @@ impl Host {
                     "a submission sent ahead could not be followed by a signal ({e})"
                 ));
             }
+            // (To the return.)
+            budget!(AfterExecute);
             let back = declared_writes(runs);
             let writes = runs
                 .iter()
