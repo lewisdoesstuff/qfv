@@ -17,13 +17,16 @@ use crate::gfx10::{Dpp, Fields, NULL, Operand};
 use crate::io::{Barycentric, Export, Input, Interp, Io, Target};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value};
 use crate::native::{HwStage, NativeProgram, ResourceType, RootType, StageIo, Usage, UsedResource};
-use crate::resource::{Address, CODE, MEMORY, Resources, Role, Site, Source};
+use crate::resource::{Address, CODE, GS_TABLE, MEMORY, Resources, Role, Site, Source};
 use crate::structure::{Atom, Bool, LaneExit, Structured};
 
 /// The ray-tracing node test (`image_bvh_intersect_ray`), a child module so
 /// it shares the emitter's state.
 #[path = "intersect.rs"]
 pub(super) mod intersect;
+
+/// Merged geometry stages (upstream PR #1924).
+mod geometry;
 
 type Why = &'static str;
 
@@ -82,6 +85,8 @@ pub(crate) struct Parts<'a> {
     pub prims: Vec<SigElement>,
     /// Mesh: what the group id arrives multiplied by.
     pub mesh_stride: u32,
+    /// Geometry: what the shader declares (its primitives and limits).
+    pub geometry: Option<super::shader::Geometry>,
 }
 
 enum Stop {
@@ -91,9 +96,10 @@ enum Stop {
 }
 
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
+    let plan = geometry::at_emit(parts)?;
     let mut bad = HashMap::new();
     loop {
-        match Lower::new(parts, &bad).run() {
+        match Lower::new(parts, &bad, plan.as_ref()).run() {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
@@ -210,6 +216,8 @@ struct Lower<'a> {
     scalar: HashMap<Site, Address>,
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
+    /// Merged geometry stages: ring accesses and stream messages.
+    geo: geometry::Geo<'a>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
@@ -1356,7 +1364,8 @@ fn input_packs(io: &StageIo, inputs: &[SigElement]) -> Vec<(u8, Option<u8>)> {
 /// output entry names, taken in row order.
 fn half_outputs(io: &StageIo, outputs: &[SigElement]) -> HashMap<u8, (bool, Option<u8>)> {
     let entries = match io {
-        StageIo::Vs { outputs, .. } => outputs,
+        StageIo::Vs { outputs, .. } | StageIo::Es { outputs, .. } => outputs,
+        StageIo::Gs(gs) => &gs.outputs,
         StageIo::Ms(ms) => &ms.outputs,
         _ => return HashMap::new(),
     };
@@ -1421,7 +1430,11 @@ fn unsupported(offset: usize, what: Why) -> Stop {
 }
 
 impl<'a> Lower<'a> {
-    fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>) -> Self {
+    fn new(
+        x: &'a Parts<'a>,
+        bad: &'a HashMap<Value, Why>,
+        plan: Option<&'a geometry::GsOutputs>,
+    ) -> Self {
         let p = x.p;
         let mut phi_at = HashMap::new();
         for (b, block) in p.blocks.iter().enumerate() {
@@ -1432,6 +1445,7 @@ impl<'a> Lower<'a> {
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
+        s.geometry = x.geometry;
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
         let writes_uavs = insts().any(|i| {
             matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
@@ -1655,6 +1669,11 @@ impl<'a> Lower<'a> {
             _ => HashSet::new(),
         };
         let mut no_barrier = HashSet::new();
+        if x.native.stage == HwStage::Es {
+            // The barrier between the export and geometry halves of the
+            // console's wave: the host's stages are apart already.
+            no_barrier.extend(0..p.blocks.len());
+        }
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
@@ -1746,6 +1765,7 @@ impl<'a> Lower<'a> {
                 }
                 m
             },
+            geo: geometry::Geo::new(x, plan),
             handles: HashMap::new(),
             strides: HashMap::new(),
             edges: HashMap::new(),
@@ -1781,7 +1801,7 @@ impl<'a> Lower<'a> {
             half_outputs: half_outputs(&x.native.io, &x.outputs),
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
-                HwStage::Ps | HwStage::Vs => MaskData::Host,
+                HwStage::Ps | HwStage::Vs | HwStage::Es | HwStage::Gs => MaskData::Host,
                 _ => MaskData::None,
             },
             mask_ok: false,
@@ -2729,7 +2749,15 @@ impl<'a> Lower<'a> {
                 };
             }
             Input::Barycentric { kind, index } => return self.barycentric(kind, index),
+            // Geometry: the id of the primitive it runs for, and which of
+            // its runs for that primitive this is.
+            Input::PrimitiveId | Input::GsInstanceId if self.s.geometry.is_some() => {
+                return self
+                    .gs_system_value(input == Input::PrimitiveId)
+                    .expect("a geometry program");
+            }
             Input::PrimitiveId => return Val::Missing("the primitive id"),
+            Input::GsInstanceId => return Val::Missing("a geometry instance id outside one"),
             // The console code tests it against 0 (`v_cmp_ne_u32`), as the
             // host's value can be.
             Input::FrontFace => (13, 0),
@@ -2829,6 +2857,13 @@ impl<'a> Lower<'a> {
 
     /// An input element's channel as declared (16-bit ones as 32-bit floats).
     fn load_any_input(&mut self, id: usize, col: u8) -> Val {
+        let vertex = self.s.m.undef(self.s.t.i32);
+        self.load_element(self.s.entry, id, col, vertex)
+    }
+
+    /// [`Lower::load_any_input`] in block `entry`, at `vertex` of the input
+    /// primitive (undefined outside geometry shaders).
+    fn load_element(&mut self, entry: usize, id: usize, col: u8, vertex: V) -> Val {
         let e = &mut self.s.inputs[id];
         e.usage |= 1 << col;
         let (int, bit) = (e.comp != 9, e.comp == 1);
@@ -2846,12 +2881,11 @@ impl<'a> Lower<'a> {
         } else {
             ".f32"
         };
-        let entry = self.s.entry;
         let args = [
             self.s.m.i32(id as u32),
             self.s.m.i32(0),
             self.s.m.i8(col),
-            self.s.m.undef(self.s.t.i32),
+            vertex,
         ];
         let v = self.s.op(
             entry,
@@ -4070,6 +4104,9 @@ impl<'a> Lower<'a> {
                     .copied()
                     .unwrap_or("a lane mask from a carry")
             }),
+            Atom::Uniform(v) | Atom::Opaque(v) if self.geo.wave_mask.contains(&v) => {
+                Ok(self.s.m.bool(true))
+            }
             Atom::Uniform(v) => match self.get(v)? {
                 Val::Bit(x) => Ok(x),
                 Val::I32(x) => {
@@ -4526,7 +4563,13 @@ impl<'a> Lower<'a> {
     fn guard(&mut self, b: usize, i: usize) -> Result<Option<V>, Why> {
         match self.x.st.guards[b][i] {
             None => Ok(None),
-            Some(g) => Ok(Some(self.boolean(g, self.cur)?)),
+            Some(g) => {
+                let v = self.boolean(g, self.cur)?;
+                // Merged geometry stages: under the prologue's mask alone,
+                // every host invocation runs it.
+                let all = !self.geo.wave_mask.is_empty() && v == self.s.m.bool(true);
+                Ok((!all).then_some(v))
+            }
         }
     }
 
@@ -5012,6 +5055,12 @@ impl<'a> Lower<'a> {
             Some(Operand::Vector { reg, .. }) => Some(*reg),
             _ => None,
         };
+        // Merged geometry stages keep vertices in LDS: a geometry program
+        // reads its input primitive's there, and an export or geometry
+        // program writes its outputs there (I/O raising names both).
+        if let Some(r) = self.gs_lds(inst, (b, i), dst_reg, guard) {
+            return r;
+        }
         if name == "ds_swizzle_b32" {
             // Bit 15 set: each lane of a quad picks a lane of it; else lanes
             // of each group of 32 combine their index with and/or/xor masks.
@@ -5440,6 +5489,7 @@ impl<'a> Lower<'a> {
             || name.contains("store")
             || name.contains("atomic")
             || name == "s_barrier"
+            || self.geo.ops.contains_key(&(b, i))
             || matches!(inst.fields, Fields::Ds { .. })
                 && !(name.starts_with("ds_read")
                     || name.starts_with("ds_swizzle")
@@ -5483,6 +5533,7 @@ impl<'a> Lower<'a> {
                     .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
                 Ok(())
             }
+            Fields::Sopp { .. } if self.geo.ops.contains_key(&(b, i)) => self.gs_op(b, i),
             Fields::Sopp { .. } => Ok(()),
             Fields::Smem { .. } => self.smem(inst, (b, i)),
             Fields::Valu(_) if name.starts_with("v_interp_") => self.interp(inst, (b, i)),
@@ -6131,6 +6182,11 @@ impl<'a> Lower<'a> {
         }
         if self.scalar.get(&site).is_some_and(|a| a.param == MEMORY) {
             return self.memory_smem(inst);
+        }
+        // The console's vertex ring offsets: the accesses they address are
+        // raised to inputs and outputs, so nothing with an effect reads them.
+        if self.scalar.get(&site).is_some_and(|a| a.param == GS_TABLE) {
+            return Err("the geometry stage's own table");
         }
         let Some(rest) = name.strip_prefix("s_buffer_load_dword") else {
             return self.descriptor_data(inst, site);
@@ -11724,6 +11780,9 @@ impl<'a> Lower<'a> {
                 }
                 Term::Ret
             }
+            // An export program ends by jumping to the geometry half of its
+            // wave (`s_setpc_b64`): the host's next stage.
+            LaneExit::Indirect if self.x.native.stage == HwStage::Es => Term::Ret,
             LaneExit::Indirect => return Err(unsupported(offset, "an indirect jump")),
         };
         let _ = Exit::End;
