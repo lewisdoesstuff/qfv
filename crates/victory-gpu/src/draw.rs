@@ -3339,8 +3339,12 @@ impl State {
         if hoisted.is_some() {
             self.window = None;
         }
+        // Batched hoisted clamps (`VICTORY_HOIST_BATCH`) store the draw's
+        // count, up to its last record that runs anything, in the same
+        // buffer: read instead of the title's, an empty draw is skipped.
+        let own_count = hoisted.as_ref().and_then(|(_, _, word)| *word);
         let (bounded, at) = match (hoisted, hit) {
-            (Some(hoisted), _) => hoisted,
+            (Some((hoisted, at, _)), _) => (hoisted, at),
             (None, Some((scratch, at, step))) => {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::IndirectWindowHits, 1);
@@ -3494,14 +3498,19 @@ impl State {
                     None,
                     0,
                 ),
-                None => list.list.ExecuteIndirect(
-                    &signature,
-                    max,
-                    &bounded,
-                    at,
-                    counter.as_ref().map(|(s, _)| &s.buffer),
-                    counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
-                ),
+                None => match own_count {
+                    Some(word) => list
+                        .list
+                        .ExecuteIndirect(&signature, max, &bounded, at, &bounded, word),
+                    None => list.list.ExecuteIndirect(
+                        &signature,
+                        max,
+                        &bounded,
+                        at,
+                        counter.as_ref().map(|(s, _)| &s.buffer),
+                        counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
+                    ),
+                },
             }
         };
         if kind == MESH {

@@ -1671,7 +1671,7 @@ unsafe impl Send for CardWork {}
 static CARD_WORK: Mutex<Option<CardWork>> = Mutex::new(None);
 
 /// The compare of a declared range of a copy in the card's memory with
-/// its bytes from before, one thread per piece (written as 64 KiB here and
+/// its bytes from before, one group of 64 threads per piece (written as 64 KiB here and
 /// compiled with `crate::shadow::card_piece`'s size; cut at multiples of
 /// it of title memory, as `Shadow::card_piece` cuts them): `differs`
 /// gets a dword per piece, 1 where a byte differs. The offsets are widened
@@ -1692,24 +1692,43 @@ ByteAddressBuffer now : register(t0);
 // last sent up (or hashed whole, the first time).
 RWByteAddressBuffer hashes : register(u0);
 RWByteAddressBuffer differs : register(u1);
+// Each thread hashes every 64th 16-byte step of the piece (the group's
+// loads are 1 KiB in a row); the first folds the 64 hashes in order. It
+// was one thread per piece walking it alone, 4,096 dependent steps a 64 KiB
+// piece: a pass took the time of one piece however few it had (gpu-passes:
+// ~500 hash passes a frame, 15 ms of the card).
+groupshared uint4 parts[64];
+static const uint4 SEED = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu);
+static const uint4 MIX = uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
-    if (id.x >= pieces) return;
-    uint piece = first + id.x;
+void main(uint3 group : SV_GroupID, uint gi : SV_GroupIndex) {
+    // Pieces past 65,535 are in the groups' second dimension.
+    uint index = group.x + group.y * 65535u;
+    if (index >= pieces) return;
+    uint piece = first + index;
     uint lo = piece * 65536u;
     lo = lo > skew ? lo - skew : 0u;
     uint hi = min((piece + 1u) * 65536u - skew, size);
     lo = lo & ~15u;
     hi = (hi + 15u) & ~15u;
-    uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu);
+    uint4 h = SEED ^ gi;
     [loop]
-    for (uint at = lo; at < hi; at += 16u) {
-        h = (h ^ now.Load4(at)) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+    for (uint at = lo + gi * 16u; at < hi; at += 1024u) {
+        h = (h ^ now.Load4(at)) * MIX;
+        h = h.yzwx ^ (h >> 15);
+    }
+    parts[gi] = h;
+    GroupMemoryBarrierWithGroupSync();
+    if (gi != 0u) return;
+    h = SEED;
+    [loop]
+    for (uint k = 0u; k < 64u; k++) {
+        h = (h ^ parts[k]) * MIX;
         h = h.yzwx ^ (h >> 15);
     }
     if (compare != 0u) {
-        differs.Store(out_at + id.x * 4u, any(h != hashes.Load4(piece * 16u)) ? 1u : 0u);
+        differs.Store(out_at + index * 4u, any(h != hashes.Load4(piece * 16u)) ? 1u : 0u);
         // With the copy-back on its own thread: the next compare of the
         // piece finds what is written from here on.
         if (compare == 2u) hashes.Store4(piece * 16u, h);
@@ -1718,6 +1737,12 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
 }
 "#;
+
+/// The groups of a [`CARD_COMPARE`] pass over `pieces` pieces: one a
+/// piece, in rows of 65,535.
+pub(crate) fn card_compare_groups(pieces: u32) -> (u32, u32, u32) {
+    (pieces.clamp(1, 65_535), pieces.div_ceil(65_535).max(1), 1)
+}
 
 /// Whether the pieces a flight's compare flags come down to the PC inside
 /// the flight itself (`VICTORY_CARD_FETCH_INFLIGHT=1`; off by default, and
@@ -4821,7 +4846,8 @@ impl Host {
                         for run in runs {
                             let constants = [run.first, run.skew, size as u32, run.pieces, 0, 0];
                             list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
-                            list.Dispatch(run.pieces.div_ceil(64), 1, 1);
+                            let (x, y, z) = card_compare_groups(run.pieces);
+                            list.Dispatch(x, y, z);
                         }
                     }
                     #[cfg(feature = "diagnostics")]
@@ -4936,7 +4962,8 @@ impl Host {
                             r.shadow.buffer.GetGPUVirtualAddress(),
                         );
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                        list.Dispatch(r.span.pieces.div_ceil(64), 1, 1);
+                        let (x, y, z) = card_compare_groups(r.span.pieces);
+                        list.Dispatch(x, y, z);
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                     }
                     // The fetch inside the flight (`inflight_fetch`): behind
