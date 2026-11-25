@@ -171,10 +171,16 @@ fn card_limits() -> (u64, u64) {
         // the shader writes of the smaller buffers are then found by the
         // card's hashes too, and with that the first room's walls were
         // drawn in every run.
-        (
-            mb("VICTORY_CARD_BUFFERS_MIN_MB", 1).max(1 << 20),
-            mb("VICTORY_CARD_BUFFERS_MB", 1024),
-        )
+        // `VICTORY_CARD_BUFFERS_MIN_KB` (64 KiB at least) goes below the
+        // megabyte, for the small buffers shaders write: a copy in the PC's
+        // memory takes a store with holes in its lines at ~0.1 GB/s
+        // (`CS_ResetTiles`' 0.5 MB, 2 ms on the card; split/REPORT.md).
+        let least = std::env::var("VICTORY_CARD_BUFFERS_MIN_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|kb| (kb << 10).max(1 << 16))
+            .unwrap_or_else(|| mb("VICTORY_CARD_BUFFERS_MIN_MB", 1).max(1 << 20));
+        (least, mb("VICTORY_CARD_BUFFERS_MB", 1024))
     })
 }
 
