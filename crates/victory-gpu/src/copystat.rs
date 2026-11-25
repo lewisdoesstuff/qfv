@@ -127,6 +127,12 @@ pub(crate) enum C {
     WaitsForGroups,
     WaitsForBuffers,
     IndirectBounded,
+    /// Indirect draws whose clamp went to the list's clamp prelude
+    /// (`crate::indirect_hoist`).
+    IndirectHoisted,
+    /// Host lists cut before an indirect draw so that its clamp is hoisted
+    /// (`VICTORY_HOIST_CLAMPS=2`).
+    IndirectHoistCuts,
     /// Bytes of our copy-back written through the runtime's other mapping
     /// of view memory with the guards shut (`watch::write_back`), and those
     /// where a write to the blocks came in between.
@@ -156,8 +162,20 @@ pub(crate) enum C {
     /// `watch::writes` askings not made because the range's first block is
     /// already known to be guarded view memory (no kernel call).
     WatchKnownView,
+    /// The title's queries (`list.rs`): begun, by type (occlusion and
+    /// binary occlusion, others), and results resolved, by type (occlusion
+    /// and binary occlusion, timestamps, others); none runs on the card.
+    QueryBeginOcclusion,
+    QueryBeginOther,
+    QueryResolvedOcclusion,
+    QueryResolvedTimestamp,
+    QueryResolvedOther,
+    /// Indirect draws whose records an earlier clamp of a window had
+    /// bounded already (`VICTORY_INDIRECT_WINDOW`): no pass of ours.
+    IndirectWindowHits,
 }
 const COUNTERS: usize = 104;
+const _: () = assert!((C::IndirectWindowHits as usize) < COUNTERS);
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
 pub(crate) fn add(c: C, n: u64) {
@@ -212,14 +230,69 @@ static COMMANDS_BY_WORK: Mutex<Option<HashMap<String, (u64, u64, u64)>>> = Mutex
 /// kind and size first, then the pipeline in brackets, then what it binds.
 pub(crate) fn command_took(op: &str, ms: f64) {
     let us = (ms * 1e3) as u64;
+    let key = command_key(op);
+    {
+        let mut spread = COMMAND_SPREAD.lock().unwrap_or_else(|e| e.into_inner());
+        let word = key.split(' ').next().unwrap_or("").to_owned();
+        let at = SPREAD_US
+            .iter()
+            .position(|&top| us < top)
+            .unwrap_or(SPREAD_US.len());
+        let e = spread
+            .get_or_insert_with(HashMap::new)
+            .entry(word)
+            .or_insert([(0, 0); SPREAD_US.len() + 1]);
+        e[at].0 += 1;
+        e[at].1 += us;
+    }
+    if timing_samples() {
+        let mut samples = COMMAND_SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
+        samples
+            .get_or_insert_with(HashMap::new)
+            .entry(key.clone())
+            .or_insert_with(|| (op.to_owned(), false));
+    }
     let mut by = COMMANDS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner());
     let e = by
         .get_or_insert_with(HashMap::new)
-        .entry(command_key(op))
+        .entry(key)
         .or_insert((0, 0, 0));
     e.0 += 1;
     e.1 += us;
     e.2 = e.2.max(us);
+}
+
+/// The upper bounds (microseconds) of the buckets the timing run sorts
+/// commands into by their time on the card, for each command's first word:
+/// how much of the card's time goes to commands of next to nothing.
+const SPREAD_US: [u64; 8] = [3, 6, 10, 20, 50, 100, 1_000, 5_000];
+
+/// [`SPREAD_US`]'s buckets since the last line, per first word: commands
+/// and microseconds.
+type Spread = [(u64, u64); SPREAD_US.len() + 1];
+static COMMAND_SPREAD: Mutex<Option<HashMap<String, Spread>>> = Mutex::new(None);
+
+/// Per kind of command, the first note seen (with what it binds), and
+/// whether it was logged (`VICTORY_GPU_TIMING_SAMPLES=1`).
+static COMMAND_SAMPLES: Mutex<Option<HashMap<String, (String, bool)>>> = Mutex::new(None);
+
+/// Whether the timing run logs, once, one whole note of each of the kinds
+/// of command it lists (`VICTORY_GPU_TIMING_SAMPLES=1`).
+pub(crate) fn timing_samples() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GPU_TIMING_SAMPLES").is_some_and(|v| v == "1"))
+}
+
+/// The kinds of command the timing run lists by name in each line
+/// (`VICTORY_GPU_TIMING_TOP`; 40).
+fn timing_top() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_GPU_TIMING_TOP")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(40)
+    })
 }
 
 /// What a command's note is summed under: its pipeline (`[compute ...]`,
@@ -1089,6 +1162,9 @@ pub(crate) fn recorded(started: std::time::Instant) {
     let ns = started.elapsed().as_nanos() as u64;
     add(C::RecordCalls, 1);
     add(C::RecordNs, ns);
+    crate::framelog::add(crate::framelog::T::RecordCalls, 1);
+    crate::framelog::add(crate::framelog::T::RecordNs, ns);
+    crate::framelog::here(crate::framelog::H::RecordNs, ns);
     if !RECORDED_SINCE.load(Relaxed) && !RECORDED_SINCE.swap(true, Relaxed) {
         let began = now_us().saturating_sub(ns / 1000);
         add(
@@ -1105,6 +1181,12 @@ pub(crate) fn recorded(started: std::time::Instant) {
         return;
     }
     UNSENT.with(|u| u.set((0, 0)));
+    if crate::framelog::on() {
+        crate::framelog::add(crate::framelog::T::RecordLooks, 1);
+        if crate::framelog::on_slow_core() {
+            crate::framelog::add(crate::framelog::T::RecordSlow, 1);
+        }
+    }
     let id = thread_id();
     let mut all = RECORDERS.lock().unwrap_or_else(|e| e.into_inner());
     match all.iter_mut().find(|r| r.0 == id) {
@@ -1258,6 +1340,12 @@ pub(crate) fn log(frames: f64) {
         c[C::GpuWritesLeftOut as usize],
         mb(c[C::GpuWritesLeftOutBytes as usize]),
     );
+    {
+        use crate::descriptor::host::DYNAMIC_HELD;
+        let held = DYNAMIC_HELD[0].swap(0, std::sync::atomic::Ordering::Relaxed);
+        let size = DYNAMIC_HELD[1].load(std::sync::atomic::Ordering::Relaxed);
+        tracing::info!("dynamic view slots: at most {held} of {size} held since the last line");
+    }
     let [together, written, mapped] =
         [0, 1, 2].map(|n| crate::watch::ALIASES[n].load(std::sync::atomic::Ordering::Relaxed));
     tracing::info!(
@@ -1391,28 +1479,81 @@ pub(crate) fn log(frames: f64) {
             text.join(", ")
         );
     }
-    for (what, (n, us, longest)) in by.into_iter().take(40) {
+    // By time per command: commands of next to nothing are the card's
+    // fixed cost per command (ours around it, and its own).
+    let spread = COMMAND_SPREAD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    let mut spread: Vec<_> = spread.into_iter().flatten().collect();
+    spread.sort_by_key(|(_, s)| std::cmp::Reverse(s.iter().map(|b| b.1).sum::<u64>()));
+    for (word, buckets) in spread {
+        let text: Vec<String> = buckets
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.0 > 0)
+            .map(|(i, b)| {
+                let top = SPREAD_US
+                    .get(i)
+                    .map_or("more".to_owned(), |t| format!("<{t}"));
+                format!(
+                    "{top} us: {:.0} in {:.2} ms",
+                    b.0 as f64 / frames,
+                    b.1 as f64 / 1e3 / frames
+                )
+            })
+            .collect();
+        tracing::info!(
+            "  the card's time by command (timing run), spread of {word}: {}",
+            text.join(", ")
+        );
+    }
+    let top = timing_top();
+    let mut samples = COMMAND_SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
+    for (what, (n, us, longest)) in by.into_iter().take(top) {
         tracing::info!(
             "  the card's time by command (timing run): {:.2} ms a frame in {:.1} commands a frame, the longest {:.2} ms: {what}",
             us as f64 / 1e3 / frames,
             n as f64 / frames,
             longest as f64 / 1e3
         );
+        if let Some((text, logged)) = samples.as_mut().and_then(|s| s.get_mut(&what))
+            && !*logged
+        {
+            *logged = true;
+            tracing::info!("  timing sample of {what}: {text}");
+        }
     }
+    drop(samples);
     tracing::info!(
         "  write-watch askings per frame that failed in the kernel: {:.0}; not made because the range \
-         is known guarded view memory: {:.0} (VICTORY_VIEW_ASK=1 asks the kernel anyway)",
+         is known guarded view memory: {:.0} (VICTORY_VIEW_ASK=1 asks the kernel anyway); such ranges left \
+         out of the submissions' askings ahead: {:.0}",
         c[C::WatchFailed as usize],
         c[C::WatchKnownView as usize],
+        crate::watch::AHEAD_VIEWS.swap(0, Relaxed) as f64 / frames,
     );
     tracing::info!(
         "  waits for every earlier shader write, per frame: {:.0} for the title's barrier groups, {:.0} \
          for its barriers on buffers; {:.0} indirect commands bounded (a dispatch of ours between two \
-         such waits each); barrier experiment {}",
+         such waits each); {:.0} indirect draws clamped in their list's clamp prelude (VICTORY_HOIST_CLAMPS), {:.0} host lists cut for it; barrier experiment {}",
         c[C::WaitsForGroups as usize],
         c[C::WaitsForBuffers as usize],
         c[C::IndirectBounded as usize],
+        c[C::IndirectHoisted as usize],
+        c[C::IndirectHoistCuts as usize],
         barrier_test()
+    );
+    tracing::info!(
+        "  indirect draws and queries per frame: {:.0} indirect draws read records a window's clamp \
+         bounded (no pass of ours); the title's queries: {:.0} occlusion and {:.0} other begun; results \
+         resolved: {:.0} occlusion (answered as visible), {:.0} timestamps, {:.0} other",
+        c[C::IndirectWindowHits as usize],
+        c[C::QueryBeginOcclusion as usize],
+        c[C::QueryBeginOther as usize],
+        c[C::QueryResolvedOcclusion as usize],
+        c[C::QueryResolvedTimestamp as usize],
+        c[C::QueryResolvedOther as usize],
     );
     tracing::info!(
         "  our copy-back per frame: {:.1} MB written through the other mapping with the guards shut, {:.2} MB          where a write came in between; {:.1} MB of its pages compared at refresh instead of copied, {:.2} MB          of them differed and were copied",
