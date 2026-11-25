@@ -6254,6 +6254,17 @@ impl Meter {
         tracing::info!(
             "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame"
         );
+        {
+            let (widest, over) = crate::indirect_split::report();
+            tracing::info!(
+                "indirect compute dispatches: the widest group count in x asked for {widest} (one dispatch: at most 65535; split {}), {over} records over that so far",
+                if crate::indirect_split::on() {
+                    "on"
+                } else {
+                    "off"
+                }
+            );
+        }
         late_line(frames);
         card_clock_line(frames, ms);
         crate::shadow::back_line(frames);

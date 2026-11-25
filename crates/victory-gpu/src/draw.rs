@@ -3095,6 +3095,12 @@ impl State {
             why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
             return false;
         }
+        // A dispatch whose program takes its first group from the host runs
+        // in parts, so groups past 65,535 in x run too (`indirect_split`).
+        let split = (kind == DISPATCH)
+            .then(|| crate::indirect_split::first_group(p))
+            .flatten()
+            .and_then(|at| crate::indirect_split::signature(&p.root, at));
         // A window of records clamped in one pass (`windows`): for single
         // records without a count buffer, drawn by shaders that store to no
         // buffer. Anything else ends the window: it uses the scratch buffer
@@ -3164,7 +3170,20 @@ impl State {
                 let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
                 // More than the record asked for: a window clamped ahead,
                 // whose unfilled slots must not spend the list's budget.
-                let bounded = if windowed && records > 1 {
+                let bounded = if kind == DISPATCH {
+                    let note = p
+                        .stages
+                        .first()
+                        .and_then(|s| crate::indirect_split::note(&s.shader.hash));
+                    crate::indirect::bound_dispatch(
+                        list,
+                        (&args.buffer, offset),
+                        count_arg,
+                        (step, records),
+                        split.is_some(),
+                        note,
+                    )
+                } else if windowed && records > 1 {
                     crate::indirect::bound_ahead(
                         list,
                         (&args.buffer, offset),
@@ -3221,14 +3240,26 @@ impl State {
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
-            list.list.ExecuteIndirect(
-                &signature,
-                max,
-                &bounded,
-                at,
-                counter.as_ref().map(|(s, _)| &s.buffer),
-                counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
-            )
+            match &split {
+                // The parts, without the count buffer: the clamp left the
+                // records past the count empty.
+                Some(parts) => list.list.ExecuteIndirect(
+                    parts,
+                    max.saturating_mul(crate::indirect_split::PARTS),
+                    &bounded,
+                    at,
+                    None,
+                    0,
+                ),
+                None => list.list.ExecuteIndirect(
+                    &signature,
+                    max,
+                    &bounded,
+                    at,
+                    counter.as_ref().map(|(s, _)| &s.buffer),
+                    counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
+                ),
+            }
         };
         if kind == MESH {
             self.mesh_scissor(list, false);

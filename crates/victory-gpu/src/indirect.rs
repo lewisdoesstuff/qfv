@@ -28,7 +28,7 @@ use windows::core::s;
 use crate::host::{HostList, host, transition};
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
+#define RS "RootConstants(num32BitConstants=7, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), UAV(u2)"
 cbuffer Record : register(b0) {
     uint kind;
     uint stride;
@@ -39,6 +39,9 @@ cbuffer Record : register(b0) {
     // run is left empty and costs nothing.
     uint has_count;
     uint count_offset;
+    // Dispatches: the program's slot in the notes (`indirect_split`), or
+    // ~0 for none.
+    uint note;
 };
 ByteAddressBuffer src_args : register(t0);
 ByteAddressBuffer count_buf : register(t1);
@@ -46,9 +49,16 @@ RWByteAddressBuffer dst_args : register(u0);
 // The list's work so far (vertex instances, threads): past the budget,
 // records run empty.
 RWByteAddressBuffer budget : register(u1);
+// Per program (`note`): the widest x asked for, and the records that asked
+// for more than one dispatch runs.
+RWByteAddressBuffer notes : register(u2);
 static const uint BUDGET = 1u << 27;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
+// Kind 3, a dispatch split in parts (`indirect_split`): each record becomes
+// PARTS records of (first group in x, groups in x, y, z), 16 bytes apart.
+static const uint PARTS = 4u;
+static const uint MOST = 65535u;
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
@@ -57,9 +67,18 @@ void main(uint3 id : SV_DispatchThreadID) {
     if ((has_count & 1u) != 0) {
         eff_count = min(eff_count, count_buf.Load(count_offset));
     }
-    if (id.x >= eff_count) return;
+    // Split records go out without the count buffer: those past the count
+    // run empty.
+    uint dst_at = kind == 3 ? id.x * PARTS * 16u : id.x * stride;
+    if (id.x >= eff_count) {
+        if (kind == 3 && id.x < records) {
+            for (uint k = 0; k < PARTS; k++) {
+                dst_args.Store4(dst_at + k * 16u, uint4(k * MOST, 0, 0, 0));
+            }
+        }
+        return;
+    }
     uint src_at = args_offset + id.x * stride;
-    uint dst_at = id.x * stride;
     uint cost;
     uint2 draw_counts = uint2(0, 0);
     uint3 groups = uint3(0, 0, 0);
@@ -73,10 +92,19 @@ void main(uint3 id : SV_DispatchThreadID) {
         uint instances = min(asked.y, (1u << 26) / max(count, 1u));
         cost = count * instances;
         draw_counts = uint2(count, instances);
-    } else if (kind == 2) {
-        uint3 g = min(src_args.Load3(src_at), uint3(65535u, 65535u, 65535u));
-        // x * y fits 32 bits; the whole count may not.
-        if (g.z != 0 && g.x * g.y > GROUPS / g.z) {
+    } else if (kind == 2 || kind == 3) {
+        uint3 asked = src_args.Load3(src_at);
+        if (note != 0xffffffffu) {
+            uint was;
+            notes.InterlockedMax(note * 8u, asked.x, was);
+            if (asked.x > MOST) {
+                notes.InterlockedAdd(note * 8u + 4u, 1u, was);
+            }
+        }
+        uint widest = kind == 3 ? PARTS * MOST : MOST;
+        uint3 g = min(asked, uint3(widest, MOST, MOST));
+        // x * y fits 32 bits once x is at most GROUPS / y.
+        if (g.y != 0 && g.z != 0 && (g.x > GROUPS / g.y || g.x * g.y > GROUPS / g.z)) {
             g = uint3(0, 0, 0);
         }
         cost = g.x * g.y * g.z * 64u;
@@ -124,6 +152,14 @@ void main(uint3 id : SV_DispatchThreadID) {
     } else {
         if (over) {
             groups = uint3(0, 0, 0);
+        }
+        if (kind == 3) {
+            for (uint k = 0; k < PARTS; k++) {
+                uint first = k * MOST;
+                uint x = groups.x > first ? min(MOST, groups.x - first) : 0u;
+                dst_args.Store4(dst_at + k * 16u, uint4(first, x, groups.y, groups.z));
+            }
+            return;
         }
         dst_args.Store3(dst_at, groups);
         for (uint off = 12; off < stride; off += 4) {
@@ -216,8 +252,19 @@ fn min_stride(kind: u32) -> Option<u32> {
     match kind {
         0 => Some(16),
         1 => Some(20),
-        2 | 10 => Some(12),
+        2 | 3 | 10 => Some(12),
         _ => None,
+    }
+}
+
+/// Bytes of clamped records in the scratch buffer: the source's stride, or
+/// for a split dispatch (kind 3) [`crate::indirect_split::PARTS`] records
+/// of 16 bytes per source record.
+fn scratch_bytes(kind: u32, stride: u32, records: u32) -> u64 {
+    if kind == 3 {
+        u64::from(records) * u64::from(crate::indirect_split::PARTS) * 16
+    } else {
+        u64::from(stride) * u64::from(records)
     }
 }
 
@@ -255,6 +302,28 @@ pub(crate) fn bound(
     record_clamp(c, &list.list, &dst, budget, src, count, spec).then_some(dst)
 }
 
+/// [`bound`] for dispatches (`stride`, `records`): `split`, each record as
+/// [`crate::indirect_split::PARTS`] records of (first group in x, x, y, z)
+/// for a command signature that sets the program's first group, and run
+/// without the count buffer (records past the count run empty); `note`, the
+/// address of the notes and the program's slot in them
+/// ([`crate::indirect_split`]).
+pub(crate) fn bound_dispatch(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    (stride, records): (u32, u32),
+    split: bool,
+    note: Option<(u64, u32)>,
+) -> Option<ID3D12Resource> {
+    let kind = if split { 3 } else { 2 };
+    validate_layout((kind, stride, records), src.1, count.map(|(_, off)| off))?;
+    let bytes = scratch_bytes(kind, stride, records);
+    let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
+    let spec = (kind, stride, records);
+    record_clamp_as(c, &list.list, &dst, budget, src, count, spec, false, note).then_some(dst)
+}
+
 /// [`bound`] for a window of records clamped ahead of the draws that will
 /// read them (`crate::draw`'s windows; no count buffer). The records past
 /// the ones the title filled are whatever the buffer holds, and each
@@ -272,7 +341,7 @@ pub(crate) fn bound_ahead(
 ) -> Option<ID3D12Resource> {
     let bytes = validate_layout(spec, src.1, None)?;
     let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
-    record_clamp_as(c, &list.list, &dst, budget, src, None, spec, true).then_some(dst)
+    record_clamp_as(c, &list.list, &dst, budget, src, None, spec, true, None).then_some(dst)
 }
 
 fn record_clamp(
@@ -284,11 +353,11 @@ fn record_clamp(
     count: Option<(&ID3D12Resource, u64)>,
     spec: (u32, u32, u32),
 ) -> bool {
-    record_clamp_as(c, l, dst, budget, src, count, spec, false)
+    record_clamp_as(c, l, dst, budget, src, count, spec, false, None)
 }
 
 /// [`record_clamp`]; `ahead`: the records are a window clamped ahead of
-/// their draws ([`bound_ahead`]).
+/// their draws ([`bound_ahead`]); `note`: as [`bound_dispatch`]'s.
 #[allow(clippy::too_many_arguments)]
 fn record_clamp_as(
     c: &Clamp,
@@ -299,6 +368,7 @@ fn record_clamp_as(
     count: Option<(&ID3D12Resource, u64)>,
     (kind, stride, records): (u32, u32, u32),
     ahead: bool,
+    note: Option<(u64, u32)>,
 ) -> bool {
     let Some(bytes) = validate_layout(
         (kind, stride, records),
@@ -350,7 +420,10 @@ fn record_clamp_as(
         args_offset,
         has_count | (u32::from(ahead) << 1),
         count_offset,
+        note.map_or(u32::MAX, |n| n.1),
     ];
+    // Without notes the slot is ~0 and nothing is written there.
+    let notes = note.map_or(budget, |n| n.0);
     // SAFETY: an open list; our root signature and pipeline; live source,
     // count, scratch destination, and budget buffers. `src` and `count` stay
     // in `COMMON` / `GENERIC_READ` via implicit buffer promotion while `dst`
@@ -386,11 +459,12 @@ fn record_clamp_as(
         if records > 0 {
             l.SetComputeRootSignature(&c.root);
             l.SetPipelineState(&c.pso);
-            l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+            l.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
             l.SetComputeRootShaderResourceView(1, src_gpu);
             l.SetComputeRootShaderResourceView(2, count_gpu);
             l.SetComputeRootUnorderedAccessView(3, dst_gpu);
             l.SetComputeRootUnorderedAccessView(4, budget);
+            l.SetComputeRootUnorderedAccessView(5, notes);
             l.Dispatch(records.div_ceil(64), 1, 1);
         }
         l.ResourceBarrier(&second[skip..]);
@@ -729,6 +803,182 @@ void main() {
         assert_eq!(run(&mut warp, 2), [0, 0, 0]);
     }
 
+    const SPLIT_WORKER_CS: &str = r#"
+#define RS "RootConstants(num32BitConstants=1, b0), UAV(u0)"
+cbuffer Part : register(b0) { uint first; };
+// A bit per group id x, then the groups that ran.
+RWByteAddressBuffer marks : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main(uint3 group : SV_GroupID) {
+    uint id = first + group.x;
+    uint prev;
+    marks.InterlockedOr((id / 32u) * 4u, 1u << (id % 32u), prev);
+    marks.InterlockedAdd(65536u, 1u, prev);
+}
+"#;
+
+    /// Clamps `records` split dispatch records (12 bytes each, `count` of
+    /// them active when given) with notes at slot 2, and returns the
+    /// scratch words and the notes.
+    fn split_records(
+        warp: &mut WarpHarness,
+        records: &[[u32; 3]],
+        count: Option<u32>,
+    ) -> (Vec<u32>, [u32; 2]) {
+        let n = records.len() as u32;
+        let src: Vec<u8> = records
+            .iter()
+            .flatten()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let (src_buf, src_ptr, _) = warp.shared_buffer(src.len() as u64);
+        let (count_buf, count_ptr, _) = warp.shared_buffer(4);
+        let (_budget, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+        let (_notes, notes_ptr, notes_gpu) = warp.shared_buffer(64);
+        let bytes = scratch_bytes(3, 12, n);
+        let (readback, readback_ptr, _) = warp.shared_buffer(bytes);
+        let dst = warp.default_uav(bytes);
+        // SAFETY: mapped buffers of these sizes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr(), src_ptr, src.len());
+            (count_ptr as *mut u32).write_volatile(count.unwrap_or(0));
+            std::ptr::write_bytes(budget_ptr, 0, 256);
+            std::ptr::write_bytes(notes_ptr, 0, 64);
+            std::ptr::write_bytes(readback_ptr, 0xEE, bytes as usize);
+        }
+        assert!(record_clamp_as(
+            &warp.clamp,
+            &warp.list,
+            &dst,
+            budget_gpu,
+            (&src_buf, 0),
+            count.map(|_| (&count_buf, 0)),
+            (3, 12, n),
+            false,
+            Some((notes_gpu, 2)),
+        ));
+        done_on(&warp.list, &dst);
+        // SAFETY: an open list; the scratch buffer is copied for the check.
+        unsafe {
+            warp.list.ResourceBarrier(&[transition(
+                &dst,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            warp.list.CopyBufferRegion(&readback, 0, &dst, 0, bytes);
+        }
+        warp.submit_and_wait();
+        // SAFETY: the work is done; mapped buffers.
+        unsafe {
+            let words = std::slice::from_raw_parts(
+                readback_ptr.cast::<u32>().cast_const(),
+                bytes as usize / 4,
+            )
+            .to_vec();
+            let notes = notes_ptr.cast::<u32>().add(4);
+            (words, [notes.read_volatile(), notes.add(1).read_volatile()])
+        }
+    }
+
+    /// A dispatch record becomes four parts of (first group, x, y, z): for
+    /// 0, 65,535, 65,536 and 200,000 groups in x as `parts` says, y and z
+    /// kept; the notes keep the widest x and count the records over 65,535;
+    /// records past the count come out empty.
+    #[test]
+    fn warp_split_records_expand_into_parts() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        let asked = [[0, 1, 1], [65_535, 2, 1], [65_536, 1, 3], [200_000, 1, 1]];
+        let (words, notes) = split_records(&mut warp, &asked, None);
+        for (i, [x, y, z]) in asked.into_iter().enumerate() {
+            for (k, (first, part)) in crate::indirect_split::parts(x).into_iter().enumerate() {
+                let at = (i * 4 + k) * 4;
+                assert_eq!(
+                    words[at..at + 4],
+                    [first, part, y, z],
+                    "record {i} ({x} groups), part {k}"
+                );
+            }
+        }
+        assert_eq!(
+            notes,
+            [200_000, 2],
+            "the widest x, and the records over 65,535"
+        );
+        // A count of 2: records 2 and 3 run empty.
+        let (words, _) = split_records(&mut warp, &asked, Some(2));
+        for part in 8..16 {
+            assert_eq!(words[part * 4 + 1], 0, "part {part} past the count");
+        }
+        assert_eq!(words[16..20], [0, 65_535, 2, 1], "record 1 still runs");
+    }
+
+    /// 200,000 groups in x run under the split command signature: every
+    /// group id once, none past them.
+    #[test]
+    fn warp_split_dispatch_runs_every_group_once() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        const X: u32 = 200_000;
+        let worker = compile_cs(&warp.device, SPLIT_WORKER_CS).expect("split worker compiles");
+        let signature = crate::indirect_split::make_signature(&warp.device, &worker.root, (0, 0))
+            .expect("split command signature");
+        let (src_buf, src_ptr, _) = warp.shared_buffer(12);
+        let (_budget, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+        let (_marks, marks_ptr, marks_gpu) = warp.shared_buffer(65536 + 4);
+        let bytes = scratch_bytes(3, 12, 1);
+        let dst = warp.default_uav(bytes);
+        // SAFETY: mapped buffers of these sizes.
+        unsafe {
+            let words = [X, 1, 1];
+            std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), src_ptr, 12);
+            std::ptr::write_bytes(budget_ptr, 0, 256);
+            std::ptr::write_bytes(marks_ptr, 0, 65536 + 4);
+        }
+        assert!(record_clamp_as(
+            &warp.clamp,
+            &warp.list,
+            &dst,
+            budget_gpu,
+            (&src_buf, 0),
+            None,
+            (3, 12, 1),
+            false,
+            None,
+        ));
+        // SAFETY: an open list; the worker's root signature and pipeline.
+        unsafe {
+            warp.list.SetComputeRootSignature(&worker.root);
+            warp.list.SetPipelineState(&worker.pso);
+            warp.list.SetComputeRoot32BitConstant(0, 0, 0);
+            warp.list.SetComputeRootUnorderedAccessView(1, marks_gpu);
+            warp.list
+                .ExecuteIndirect(&signature, crate::indirect_split::PARTS, &dst, 0, None, 0);
+        }
+        done_on(&warp.list, &dst);
+        warp.submit_and_wait();
+        // SAFETY: the work is done; the mapping holds the marks.
+        let (marks, ran) = unsafe {
+            let words = marks_ptr.cast::<u32>().cast_const();
+            (
+                std::slice::from_raw_parts(words, 16384).to_vec(),
+                words.add(16384).read_volatile(),
+            )
+        };
+        assert_eq!(ran, X, "groups that ran");
+        let set: u32 = marks.iter().map(|w| w.count_ones()).sum();
+        assert_eq!(set, X, "distinct group ids");
+        let full = (X / 32) as usize;
+        assert!(
+            marks[..full].iter().all(|&w| w == u32::MAX),
+            "every id below"
+        );
+        assert_eq!(marks[full], (1u32 << (X % 32)) - 1, "none past the last");
+    }
+
     /// The clamp compiles with the system's compiler and the host takes it.
     #[test]
     fn argument_clamp_builds() {
@@ -749,8 +999,11 @@ void main() {
         assert_eq!(validate_layout((1, 16, 1), 0, None), None);
         assert_eq!(validate_layout((2, 8, 1), 0, None), None);
         assert_eq!(validate_layout((10, 8, 1), 0, None), None);
+        // A split dispatch reads dispatch records.
+        assert_eq!(validate_layout((3, 16, 1), 0, None), Some(16));
+        assert_eq!(scratch_bytes(3, 16, 2), 128);
         // Unknown kind.
-        assert_eq!(validate_layout((3, 16, 1), 0, None), None);
+        assert_eq!(validate_layout((4, 16, 1), 0, None), None);
         // Unaligned stride, source offset, or count offset.
         assert_eq!(validate_layout((0, 18, 1), 0, None), None);
         assert_eq!(validate_layout((0, 16, 1), 2, None), None);
@@ -1013,6 +1266,7 @@ void main() {
                 None,
                 (KIND_MESH, STRIDE, RECORDS),
                 ahead,
+                None,
             ));
             done_on(&warp.list, &dst_buf);
             // SAFETY: an open list; the scratch buffer is copied for the check.
