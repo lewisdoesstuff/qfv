@@ -8459,6 +8459,16 @@ impl HostList {
                     {
                         add(C::Refreshes, 1);
                         add(C::RefreshBytes, *len as u64);
+                        // A later step reads where a held copy writes: it
+                        // sees the bytes from before the copy, where the
+                        // console's would see the copy's.
+                        if batch
+                            .held
+                            .iter()
+                            .any(|h| h.3 && h.0 < *address + *len && *address < h.0 + h.2)
+                        {
+                            add(C::HeldReadLater, 1);
+                        }
                     }
                     batch.add(shadow, *address, *len);
                     continue;
@@ -11144,11 +11154,152 @@ void main() {
 }
 "#;
 
+    /// The case the hold leaves (pinned, with what the console would see):
+    /// a dispatch, a title copy of what it wrote, and a second dispatch in
+    /// the same submission that reads the copy. On the console the second
+    /// reads the copy's bytes (V + 5, so it writes V + 6). Here the copy
+    /// lands after the copy-back, but the second dispatch's refresh was
+    /// taken at submission, before it: with the hold it reads what was
+    /// there before the copy, without it the copy of the first's old bytes.
+    /// Only a submission cut after the copy would give the console's.
+    #[test]
+    fn a_dispatch_behind_a_held_copy_reads_what_was_there_before() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+        let Some(host) = host() else {
+            return;
+        };
+        // SAFETY: a plain query.
+        let software = host
+            .adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .is_some_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0);
+        if !software {
+            eprintln!("copy_order: skipped, the host device is not the software adapter");
+            return;
+        }
+        const PIECE: usize = 64 << 10;
+        const LEN: usize = 16 * PIECE;
+        // SAFETY: a plain allocation of our own.
+        let title = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                LEN,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as *mut u8;
+        assert!(!title.is_null());
+        let at = |o: usize| title as usize + o;
+        // SAFETY: inside the allocation.
+        let dword = |o: usize| unsafe { title.add(o).cast::<u32>() };
+        let (from, to, mid, out) = (PIECE + 64, 4 * PIECE + 128, 8 * PIECE + 32, 12 * PIECE + 16);
+        const V: u32 = 0x0100_0007;
+        const OLD_TO: u32 = 0x5A5A_5A5A;
+        const OLD_MID: u32 = 0x3C3C_3C3C;
+        // SAFETY: inside the allocation.
+        unsafe {
+            dword(from).write_volatile(V);
+            dword(to).write_volatile(OLD_TO);
+            dword(mid).write_volatile(OLD_MID);
+        }
+        crate::shadow::register(0xC0_0C0D, title as u64, LEN as u64);
+        let shadow = crate::shadow::find(title as u64, LEN as u64).expect("a host copy");
+        let code = compile(ADD, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+            .expect("the test's shader");
+        // SAFETY: the shader's own root signature; plain creation.
+        let (root, pso): (ID3D12RootSignature, ID3D12PipelineState) = unsafe {
+            let root: ID3D12RootSignature = host
+                .device
+                .CreateRootSignature(0, &code)
+                .expect("a root signature");
+            let pso = host
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.as_ptr().cast(),
+                        BytecodeLength: code.len(),
+                    },
+                    ..Default::default()
+                })
+                .expect("a pipeline");
+            (root, pso)
+        };
+        let list = host.new_list().expect("a host list");
+        let dispatch = |to: usize, from: usize, add: u32| {
+            // SAFETY: an open list; the copy's buffer, with unordered
+            // access; the shader's own root signature.
+            unsafe {
+                list.list.SetComputeRootSignature(&root);
+                list.list.SetPipelineState(&pso);
+                let constants = [to as u32, from as u32, add];
+                list.list
+                    .SetComputeRoot32BitConstants(0, 3, constants.as_ptr().cast(), 0);
+                list.list
+                    .SetComputeRootUnorderedAccessView(1, shadow.buffer.GetGPUVirtualAddress());
+                list.list.Dispatch(1, 1, 1);
+            }
+        };
+        shadow.refresh(&list, title as u64, LEN as u64);
+        shadow.gpu_writes(&list, at(4 * PIECE) as u64, PIECE as u64);
+        dispatch(to, from, 5);
+        list.defer_copy(at(mid) as *mut u8, at(to) as *const u8, 4);
+        // The second dispatch reads `mid` and writes `out`.
+        shadow.refresh(&list, at(8 * PIECE) as u64, PIECE as u64);
+        shadow.gpu_writes(&list, at(12 * PIECE) as u64, PIECE as u64);
+        dispatch(out, mid, 1);
+        list.close();
+        if late() {
+            host.execute_own(&list);
+        } else {
+            host.execute(&[&list]);
+        }
+        settle_now(WHY_SYNC);
+        // SAFETY: inside the allocation.
+        let got = |o: usize| unsafe { dword(o).read_volatile() };
+        let hold = copy_hold();
+        eprintln!(
+            "copy_order: hold {hold}: mid {:#x}, out {:#x} (the console's: mid {:#x}, out {:#x})",
+            got(mid),
+            got(out),
+            V + 5,
+            V + 6
+        );
+        if hold == 0 {
+            assert_eq!(
+                got(mid),
+                OLD_TO,
+                "the copy took the first dispatch's old bytes"
+            );
+            assert_eq!(got(out), OLD_TO + 1);
+        } else {
+            assert_eq!(got(mid), V + 5, "the held copy took what the shader wrote");
+            assert_eq!(
+                got(out),
+                OLD_MID + 1,
+                "the second dispatch read mid from before the copy"
+            );
+        }
+        drop(list);
+        crate::shadow::unregister(0xC0_0C0D, title as u64);
+        drop(shadow);
+        // SAFETY: ours, released once.
+        unsafe { VirtualFree(title.cast(), 0, MEM_RELEASE) };
+    }
+
     /// What a submission holds: copies and fills touching what its shaders
     /// write so far, and copies behind a held one that touch it (their
     /// order kept); nothing before the first write, nothing apart.
     #[test]
     fn copies_touching_shader_writes_are_held_in_order() {
+        if copy_hold() != 2 {
+            eprintln!("copy_order: the hold rule is that of VICTORY_COPY_HOLD=2; skipped");
+            return;
+        }
         let mut batch = Batch::default();
         // Before any shader write: done at once.
         assert!(!batch.hold(0x9000, 0x1000, 16, true));
@@ -11183,6 +11334,10 @@ void main() {
     /// shaders write is done at once.
     #[test]
     fn a_copy_past_a_gpu_write_sees_what_it_wrote() {
+        if copy_hold() == 0 {
+            eprintln!("copy_order: nothing held with VICTORY_COPY_HOLD=0; skipped");
+            return;
+        }
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };
