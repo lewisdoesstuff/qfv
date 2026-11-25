@@ -53,9 +53,23 @@ pub(crate) enum Phase {
     /// copy-back).
     RemapWait,
     AliasHold,
+    /// The title's mapping calls and the GPU's page-mapping copies, whole
+    /// (bytes: pages mapped or unmapped), any thread; inside them the wait
+    /// for the page table, the kernel's mapping work (`VirtualFree`,
+    /// `MapViewOfFile3`, commit, `UnmapViewOfFile2`), the GPU side's
+    /// notices (`title_memory_remapped`, `title_memory_view`), and what
+    /// stays of a view an unmap cut, mapped again (its kernel and notice
+    /// time also in those two).
+    MapPhysCall,
+    ScatterCall,
+    AliasCall,
+    MapLockWait,
+    MapKernel,
+    MapNotify,
+    MapResplit,
 }
 
-pub(crate) const PHASES: usize = 22;
+pub(crate) const PHASES: usize = 29;
 
 const NAMES: [&str; PHASES] = [
     "read",
@@ -80,6 +94,13 @@ const NAMES: [&str; PHASES] = [
     "lock_shown",
     "remap_wait",
     "alias_hold",
+    "map_call",
+    "scatter_call",
+    "alias_call",
+    "map_lock_wait",
+    "map_kernel",
+    "map_notify",
+    "map_resplit",
 ];
 
 /// Lock waits lie inside other phases.
@@ -89,6 +110,29 @@ const FIRST_LOCK: usize = Phase::PhysicalLock as usize;
 static NS: [AtomicU64; PHASES] = [const { AtomicU64::new(0) }; PHASES];
 static CALLS: [AtomicU64; PHASES] = [const { AtomicU64::new(0) }; PHASES];
 static BYTES: [AtomicU64; PHASES] = [const { AtomicU64::new(0) }; PHASES];
+
+/// Requests the title enqueued (`enqueue_request`), since the last summary.
+pub(crate) static ENQUEUED: AtomicU64 = AtomicU64::new(0);
+
+/// Frames presented at the last summary.
+static LAST_FRAME: AtomicU64 = AtomicU64::new(0);
+
+/// The title's pace against the frame's: frames presented since the last
+/// summary, and per frame the requests it enqueued, the requests done and
+/// their megabytes. Flat per frame while the frame rate varies: the title
+/// asks for data at its frame's pace, and only a faster frame moves more.
+pub(crate) fn per_frame(done: u64, bytes: u64) -> String {
+    let now = victory_gpu::queue::frames_presented();
+    let frames = now.saturating_sub(LAST_FRAME.swap(now, Relaxed));
+    let enqueued = ENQUEUED.swap(0, Relaxed);
+    let f = frames.max(1) as f64;
+    format!(
+        " frames={frames} enqueued={enqueued} per_frame: enqueued={:.0} done={:.0} mb={:.2}",
+        enqueued as f64 / f,
+        done as f64 / f,
+        bytes as f64 / 1e6 / f
+    )
+}
 
 /// Requests by destination: a title address, one page window, pages
 /// through a buffer; and their bytes.
@@ -217,7 +261,10 @@ pub(crate) fn summary(elapsed: Duration, busy: Duration) -> String {
             ns as f64 / 1e3 / calls as f64,
             calls
         );
-        if bytes != 0 && ns != 0 {
+        if i >= Phase::MapPhysCall as usize {
+            // Mapping work: 64 KiB pages a call.
+            let _ = write!(out, "/{:.1}p", bytes as f64 / 65536.0 / calls as f64);
+        } else if bytes != 0 && ns != 0 {
             let _ = write!(out, "/{:.0}MB/s", bytes as f64 / 1e6 / (ns as f64 / 1e9));
         }
     }
@@ -248,7 +295,7 @@ mod tests {
 
     #[test]
     fn names_match_phases() {
-        assert_eq!(PHASES, Phase::AliasHold as usize + 1);
+        assert_eq!(PHASES, Phase::MapResplit as usize + 1);
         assert_eq!(NAMES[Phase::RetrySleep as usize], "retry_sleep");
         assert_eq!(NAMES[Phase::PageNotify as usize], "page_notify");
         assert_eq!(NAMES[Phase::PhysicalLock as usize], "lock_physical");

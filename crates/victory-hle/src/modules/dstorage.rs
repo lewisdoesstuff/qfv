@@ -609,7 +609,11 @@ impl Lanes {
                 elapsed.as_secs_f64()
             );
             // Where the busy time went (`prof`): workers in each phase.
-            tracing::debug!("dstorage: phases{}", prof::summary(elapsed, *busy));
+            tracing::debug!(
+                "dstorage: phases{}{}",
+                prof::summary(elapsed, *busy),
+                prof::per_frame(*requests, *bytes)
+            );
             self.done = Default::default();
             self.bcpack = Default::default();
             self.since = None;
@@ -848,6 +852,7 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     let Some(&request) = (unsafe { request.as_ref() }) else {
         return;
     };
+    prof::ENQUEUED.fetch_add(1, Ordering::Relaxed);
     queue(this, Command::Read(request));
 }
 

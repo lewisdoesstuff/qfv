@@ -518,36 +518,15 @@ static PHYSICAL: LazyLock<Mutex<Physical>> = LazyLock::new(|| {
 });
 
 /// The page table and the GPU side's remapping lock, for a change of what
-/// title memory shows. With `VICTORY_REMAP_FIRST=1` the remapping lock is
-/// taken first: it waits for every read of title memory in place to end
-/// (texture refreshes), and taken second it held the page table meanwhile,
-/// and with it every DirectStorage worker writing physical pages (run 151:
-/// up to 9.7 of 12 workers waiting for the page table, 20-87 ms a wait).
-/// Nothing that holds the page table asks for the remapping lock, so
-/// either order is free of deadlock.
+/// title memory shows (in that order, as always). Counted for the
+/// DirectStorage summary: the wait for each (`map_lock_wait`,
+/// `remap_wait`).
 fn physical_for_remapping() -> (MutexGuard<'static, Physical>, victory_gpu::Remapping) {
-    let first = match REMAP_FIRST.load(Ordering::Relaxed) {
-        1 => false,
-        2 => true,
-        _ => {
-            let on = std::env::var("VICTORY_REMAP_FIRST").is_ok_and(|v| v.trim() == "1");
-            REMAP_FIRST.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-            on
-        }
-    };
     use super::dstorage::prof::{Phase, timed};
-    if first {
-        let changing = timed(Phase::RemapWait, 0, victory_gpu::title_memory_remapping);
-        (physical(), changing)
-    } else {
-        let physical = physical();
-        let changing = timed(Phase::RemapWait, 0, victory_gpu::title_memory_remapping);
-        (physical, changing)
-    }
+    let physical = timed(Phase::MapLockWait, 0, physical);
+    let changing = timed(Phase::RemapWait, 0, victory_gpu::title_memory_remapping);
+    (physical, changing)
 }
-
-/// `VICTORY_REMAP_FIRST`: 0 not read yet, 1 off, 2 on (tests set it).
-static REMAP_FIRST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 fn physical() -> MutexGuard<'static, Physical> {
     match PHYSICAL.try_lock() {
@@ -898,6 +877,14 @@ pub extern "system" fn XMemMapPhysicalPages(
     n: usize,
     pages: *const usize,
 ) -> *mut c_void {
+    use super::dstorage::prof::{Phase, timed};
+    timed(Phase::MapPhysCall, n * PAGE, || {
+        map_physical_pages(address, n, pages)
+    })
+}
+
+/// [`XMemMapPhysicalPages`], uncounted (its scatter form counts itself).
+fn map_physical_pages(address: *mut c_void, n: usize, pages: *const usize) -> *mut c_void {
     let base = address as usize;
     // Until the pages are mapped again: `unmap` takes whole views away and
     // maps what stays of them again, and a mapped view is a reservation
@@ -944,6 +931,14 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     if addresses.is_null() {
         return 0;
     }
+    use super::dstorage::prof::{Phase, timed};
+    timed(Phase::ScatterCall, n * PAGE, || {
+        map_scatter(addresses, n, pages)
+    })
+}
+
+/// [`XMemMapPhysicalPagesScatter`], uncounted.
+fn map_scatter(addresses: *const *mut c_void, n: usize, pages: *const usize) -> BOOL {
     for i in 0..n {
         // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
         let (address, page) = unsafe {
@@ -956,7 +951,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
                 },
             )
         };
-        if XMemMapPhysicalPages(address, 1, page).is_null() {
+        if map_physical_pages(address, 1, page).is_null() {
             return 0;
         }
     }
@@ -969,6 +964,14 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 /// the title maps pages into a pool view, then has the GPU map them into its tiled
 /// heap. Page by page; false if a source page is not mapped physical memory.
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
+    use super::dstorage::prof::{Phase, timed};
+    timed(Phase::AliasCall, len as usize, || {
+        map_alias_now(to, from, len)
+    })
+}
+
+/// [`map_alias`], uncounted.
+fn map_alias_now(to: u64, from: u64, len: u64) -> bool {
     let (to, from, len) = (to as usize, from as usize, len as usize);
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
     let (mut physical, _changing) = physical_for_remapping();
@@ -1000,6 +1003,8 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
 /// Maps `slice` and the slices after it over `[base, base + len)`, which
 /// must lie in one placeholder.
 fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
+    use super::dstorage::prof::{Phase, timed};
+    let kernel = std::time::Instant::now();
     // SAFETY: splits the placeholder around the range (failing harmlessly
     // when the range is the whole placeholder), then maps the section
     // there; both act only on placeholders.
@@ -1035,15 +1040,18 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
         unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) };
         return false;
     }
-    // New contents, read-write: the GPU side's copies no longer guard it.
-    victory_gpu::title_memory_remapped(base, len);
-    // What the range shows now, for the GPU side's in-place census.
-    victory_gpu::title_memory_view(
-        base,
-        len,
-        slice.section.0 as usize,
-        (slice.index * PAGE) as u64,
-    );
+    super::dstorage::prof::add(Phase::MapKernel, kernel.elapsed(), len);
+    timed(Phase::MapNotify, len, || {
+        // New contents, read-write: the GPU side's copies no longer guard it.
+        victory_gpu::title_memory_remapped(base, len);
+        // What the range shows now, for the GPU side's in-place census.
+        victory_gpu::title_memory_view(
+            base,
+            len,
+            slice.section.0 as usize,
+            (slice.index * PAGE) as u64,
+        );
+    });
     for k in 0..len.div_ceil(PAGE) {
         physical
             .shown
@@ -1138,9 +1146,12 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
                 }
             }
         }
-        victory_gpu::title_memory_remapped(at, size);
+        use super::dstorage::prof::{Phase, timed};
+        timed(Phase::MapNotify, size, || {
+            victory_gpu::title_memory_remapped(at, size)
+        });
         // SAFETY: a view we mapped; it becomes a placeholder again.
-        unsafe {
+        timed(Phase::MapKernel, size, || unsafe {
             UnmapViewOfFile2(
                 GetCurrentProcess(),
                 MEMORY_MAPPED_VIEW_ADDRESS {
@@ -1148,14 +1159,19 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
                 },
                 MEM_PRESERVE_PLACEHOLDER,
             )
-        };
-        if at < base {
-            map(physical, at, base - at, slice.clone());
-        }
-        if at + size > end {
-            let index = slice.index + (end - at) / PAGE;
-            map(physical, end, at + size - end, Slice { index, ..slice });
-        }
+        });
+        // What stays of the view is mapped again (its kernel and notice
+        // time count in those phases too).
+        let kept = (base.saturating_sub(at)) + (at + size).saturating_sub(end);
+        timed(Phase::MapResplit, kept, || {
+            if at < base {
+                map(physical, at, base - at, slice.clone());
+            }
+            if at + size > end {
+                let index = slice.index + (end - at) / PAGE;
+                map(physical, end, at + size - end, Slice { index, ..slice });
+            }
+        });
     }
 }
 
@@ -1747,43 +1763,6 @@ mod tests {
         assert!(page_window(&[a[0], b[0]], 0, PAGE).is_some());
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
-    }
-
-    #[test]
-    fn a_remapping_that_waits_for_readers_leaves_the_page_table_free() {
-        REMAP_FIRST.store(2, Ordering::Relaxed);
-        let pages = allocate(2);
-        let at = XMemVirtualAlloc(
-            std::ptr::null_mut(),
-            2 * PAGE,
-            MEM_RESERVE | PAGES_64K,
-            0,
-            PAGE_READWRITE,
-        ) as usize;
-        assert_ne!(at, 0);
-        // A read of title memory in place is under way (a texture refresh).
-        let reading = victory_gpu::title_memory_reading();
-        let (mapped, page_list) = (std::sync::mpsc::channel(), pages.clone());
-        let title = std::thread::spawn(move || {
-            let r = XMemMapPhysicalPages(at as *mut c_void, 2, page_list.as_ptr());
-            mapped.0.send(r as usize).unwrap();
-        });
-        // The title's mapping call waits for the read ...
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        assert!(mapped.1.try_recv().is_err(), "waits for the reader");
-        // ... and DirectStorage still gets at the page table meanwhile.
-        let (tx, rx) = std::sync::mpsc::channel();
-        let lookup = pages.clone();
-        std::thread::spawn(move || tx.send(pages_known(&lookup, 0, 2 * PAGE)).unwrap());
-        let known = rx.recv_timeout(std::time::Duration::from_secs(5));
-        drop(reading);
-        assert_eq!(known, Ok(true), "the page table was free");
-        assert_eq!(mapped.1.recv().unwrap(), at);
-        title.join().unwrap();
-        let at = at as *mut c_void;
-        assert_eq!(XMemMapPhysicalPages(at, 2, std::ptr::null()), at);
-        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
-        REMAP_FIRST.store(0, Ordering::Relaxed);
     }
 
     #[test]
