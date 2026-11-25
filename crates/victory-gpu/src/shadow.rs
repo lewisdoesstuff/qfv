@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
+use crate::bytes::{changed_runs, first_difference, last_difference};
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
@@ -621,15 +622,8 @@ impl Flights {
 /// read, could undo that write. (The merge of a waited-for submission
 /// stores every byte of a differing stretch back into the copy.)
 fn merge_piece(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
-    let mut differs = 0u8;
-    for ((n, h), t) in now.iter().zip(held.iter_mut()).zip(title.iter_mut()) {
-        let wrote = if *n != *h { 0xffu8 } else { 0 };
-        let merged = (*t & !wrote) | (*n & wrote);
-        differs |= merged ^ *t;
-        *t = merged;
-        *h = (*h & !wrote) | (*n & wrote);
-    }
-    differs != 0
+    // `held` takes `now` where they differ, and elsewhere holds it already.
+    crate::bytes::merge_take_new(title, now, held)
 }
 
 /// `[from, to)` without the ranges of `skip`, in order.
@@ -931,48 +925,6 @@ fn give_back(v: Vec<u8>) {
 }
 
 const NOT_WATCHED: u8 = 2;
-
-/// Where `a` and `b` (of one length) first differ, compared eight bytes at
-/// a time.
-fn first_difference(a: &[u8], b: &[u8]) -> Option<usize> {
-    let whole = a.len().min(b.len()) / 8 * 8;
-    let from = a[..whole]
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .zip(b[..whole].chunks_exact(8))
-        .position(|(x, y)| x != y)
-        .map_or(whole, |word| word * 8);
-    a[from..]
-        .iter()
-        .zip(&b[from..])
-        .position(|(x, y)| x != y)
-        .map(|i| from + i)
-}
-
-/// Where `a` and `b` (of one length) last differ.
-fn last_difference(a: &[u8], b: &[u8]) -> Option<usize> {
-    let whole = a.len().min(b.len()) / 8 * 8;
-    if let Some(i) = a[whole..]
-        .iter()
-        .zip(&b[whole..])
-        .rposition(|(x, y)| x != y)
-    {
-        return Some(whole + i);
-    }
-    let word = a[..whole]
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .zip(b[..whole].chunks_exact(8))
-        .rposition(|(x, y)| x != y)?
-        * 8;
-    a[word..word + 8]
-        .iter()
-        .zip(&b[word..word + 8])
-        .rposition(|(x, y)| x != y)
-        .map(|i| word + i)
-}
 
 #[cfg(test)]
 mod difference_tests {
@@ -1493,30 +1445,6 @@ fn diff_into(title: &[u8], copy: &mut [u8]) -> Vec<(usize, usize)> {
     let runs = changed_runs(title, copy);
     for &(o, n) in &runs {
         copy[o..o + n].copy_from_slice(&title[o..o + n]);
-    }
-    runs
-}
-
-fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
-    let n = now.len().min(was.len());
-    let mut runs = Vec::new();
-    let mut i = 0;
-    while i < n {
-        // Equal bytes, eight at a time while they last.
-        while i + 8 <= n && now[i..i + 8] == was[i..i + 8] {
-            i += 8;
-        }
-        while i < n && now[i] == was[i] {
-            i += 1;
-        }
-        if i >= n {
-            break;
-        }
-        let first = i;
-        while i < n && now[i] != was[i] {
-            i += 1;
-        }
-        runs.push((first, i - first));
     }
     runs
 }
@@ -2225,19 +2153,12 @@ impl Shadow {
                 }
                 // Title memory with the GPU's bytes put in; the copy takes
                 // the title's bytes in turn.
-                // Without a branch, so the loop runs many bytes at a time:
-                // the GPU's byte where the copy's byte is not what it was
-                // before the submission, else the title's. (With the two
-                // searches above this was 44 ms a frame for 970 pieces.)
-                let mut differs = 0u8;
-                for ((t, h), o) in title.iter_mut().zip(host.iter_mut()).zip(old) {
-                    let gpu = if *h != *o { 0xffu8 } else { 0 };
-                    let merged = (*t & !gpu) | (*h & gpu);
-                    differs |= merged ^ *t;
-                    *t = merged;
-                    *h = merged;
-                }
-                if differs != 0 {
+                // The GPU's byte where the copy's byte is not what it was
+                // before the submission, else the title's (`crate::bytes`:
+                // 32 bytes at a time). (With the two searches above, as a
+                // byte loop with branches, this was 44 ms a frame for 970
+                // pieces.)
+                if crate::bytes::merge_keep_new(title, host, old) {
                     self.write_back(at, title, true);
                     written += n;
                 }
@@ -2842,15 +2763,28 @@ impl Shadow {
         }
         let mut title = pooled(to - from);
         title.resize(to - from, 0);
+        #[cfg(feature = "diagnostics")]
+        let reading = std::time::Instant::now();
         if !crate::host::read_into(from as *const u8, &mut title) {
             give_back(title);
             return self.copy(from, to);
         }
+        #[cfg(feature = "diagnostics")]
+        let comparing = {
+            use crate::copystat::{C, add};
+            add(C::DiffReadNs, reading.elapsed().as_nanos() as u64);
+            std::time::Instant::now()
+        };
         // SAFETY: inside the mapping; the refresh is the only writer here
         // (the range is outside what shaders of pending submissions write).
         let host =
             unsafe { std::slice::from_raw_parts_mut(self.data.add(from - start), to - from) };
         let runs = diff_into(&title, host);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(
+            crate::copystat::C::DiffCompareNs,
+            comparing.elapsed().as_nanos() as u64,
+        );
         give_back(title);
         let mut bytes = 0;
         for (o, n) in runs {
@@ -2972,34 +2906,55 @@ impl Shadow {
     /// sends it up before the next submission. `title` is scratch memory.
     /// Returns the bytes written to title memory.
     pub(crate) fn card_merge(&self, at: usize, gpu: &[u8], title: &mut Vec<u8>) -> usize {
+        #[cfg(feature = "diagnostics")]
+        let merging = std::time::Instant::now();
+        let written = self.card_merge_timed(at, gpu, title);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(
+            crate::copystat::C::CardMergeNs,
+            merging.elapsed().as_nanos() as u64,
+        );
+        written
+    }
+
+    /// [`Shadow::card_merge`], without its timing.
+    fn card_merge_timed(&self, at: usize, gpu: &[u8], title: &mut Vec<u8>) -> usize {
         let start = self.start as usize;
         if self.card.is_none() || at + gpu.len() > self.len as usize {
             return 0;
         }
+        #[cfg(feature = "diagnostics")]
+        let mut kernel = std::time::Instant::now();
         // SAFETY: inside the mapping (checked above); only the submitting
         // thread writes it.
         let old = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), gpu.len()) };
-        let Some(first) = first_difference(gpu, old) else {
+        let found = first_difference(gpu, old).map(|first| (first, last_difference(gpu, old)));
+        #[cfg(feature = "diagnostics")]
+        let mut kernel_ns = kernel.elapsed().as_nanos() as u64;
+        let Some((first, last)) = found else {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::CardKernelNs, kernel_ns);
             return 0;
         };
-        let last = last_difference(gpu, old).unwrap_or(first);
+        let last = last.unwrap_or(first);
         let (at, n) = (at + first, last + 1 - first);
         let (gpu, old) = (&gpu[first..=last], &mut old[first..=last]);
         title.clear();
         title.resize(n, 0);
         let mut written = 0;
         if crate::host::read_into((start + at) as *const u8, title) {
+            #[cfg(feature = "diagnostics")]
+            {
+                kernel = std::time::Instant::now();
+            }
             // As in `copy_back`: the card's byte where it is not what it
             // was before the submission, else the title's.
-            let mut differs = 0u8;
-            for ((t, g), o) in title.iter_mut().zip(gpu).zip(old.iter_mut()) {
-                let wrote = if *g != *o { 0xffu8 } else { 0 };
-                let merged = (*t & !wrote) | (*g & wrote);
-                differs |= merged ^ *t;
-                *t = merged;
-                *o = merged;
+            let changed = crate::bytes::merge_keep_old(title, gpu, old);
+            #[cfg(feature = "diagnostics")]
+            {
+                kernel_ns += kernel.elapsed().as_nanos() as u64;
             }
-            if differs != 0 {
+            if changed {
                 self.write_back(at, title, true);
                 written = n;
             }
@@ -3008,6 +2963,8 @@ impl Shadow {
             // card wrote, as before.
             old.copy_from_slice(gpu);
         }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::CardKernelNs, kernel_ns);
         // The card's side and its "before" take the result.
         self.card_changed(at, at + n);
         written
