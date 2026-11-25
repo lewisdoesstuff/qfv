@@ -1,0 +1,269 @@
+//! Where DirectStorage workers spend their time, by phase, for the debug
+//! summary (`victory_hle::modules::dstorage=debug`): what a busy worker
+//! that moves few bytes is doing. A few clock reads per request, always on.
+//!
+//! Phases are exclusive slices of a worker's time on a request (they add up
+//! to its busy time, less what is left as "other"), except the lock waits,
+//! which lie inside other phases and are reported as "of which".
+
+use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Phase {
+    /// A file read (`seek_read`), or a memory source copied.
+    Read,
+    /// zlib inflate into a buffer of ours, a title address, page window.
+    InflateBuffer,
+    InflatePlain,
+    InflatePages,
+    /// BCPack decode, as above.
+    BcpackBuffer,
+    BcpackPlain,
+    BcpackPages,
+    /// A copy of a buffer into the destination (a raw read read beside, or
+    /// a buffer into physical pages).
+    Copy,
+    /// `kernel_will_write` (opens the guarded blocks).
+    PlainOpen,
+    /// `title_memory_written` and the kernel write's end (`Writing` drop).
+    PlainDone,
+    /// Looking up the pages (`xmem::runs`, the page-table lock).
+    PageTable,
+    /// `MapViewOfFile` of our own view, `VirtualAlloc(MEM_COMMIT)` on it,
+    /// `UnmapViewOfFile`.
+    PageMap,
+    PageCommit,
+    PageUnmap,
+    /// `title_pages_written` (the view's drop).
+    PageViewNotify,
+    /// `pages_written` (where the pages show; `title_memory_written` there).
+    PageNotify,
+    /// Sleeping between tries of a physical-page write.
+    RetrySleep,
+    /// Lock waits, inside the phases above: the page-table lock (xmem), the
+    /// GPU side's guards and shown-views locks.
+    PhysicalLock,
+    GuardsLock,
+    ShownLock,
+}
+
+pub(crate) const PHASES: usize = 20;
+
+const NAMES: [&str; PHASES] = [
+    "read",
+    "inflate_buf",
+    "inflate_plain",
+    "inflate_pages",
+    "bcpack_buf",
+    "bcpack_plain",
+    "bcpack_pages",
+    "copy",
+    "plain_open",
+    "plain_done",
+    "page_table",
+    "page_map",
+    "page_commit",
+    "page_unmap",
+    "page_view_notify",
+    "page_notify",
+    "retry_sleep",
+    "lock_physical",
+    "lock_guards",
+    "lock_shown",
+];
+
+/// Lock waits lie inside other phases.
+const FIRST_LOCK: usize = Phase::PhysicalLock as usize;
+
+/// Since the last summary: nanoseconds, calls and bytes by phase.
+static NS: [AtomicU64; PHASES] = [const { AtomicU64::new(0) }; PHASES];
+static CALLS: [AtomicU64; PHASES] = [const { AtomicU64::new(0) }; PHASES];
+static BYTES: [AtomicU64; PHASES] = [const { AtomicU64::new(0) }; PHASES];
+
+/// Requests by destination: a title address, one page window, pages
+/// through a buffer; and their bytes.
+pub(crate) static KINDS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// Worker CPU time on requests: user and kernel (`GetThreadTimes`, counted
+/// by the scheduler's tick, so right on average over many requests).
+static CPU: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Where a decode writes, for its phase: 0 a buffer, 1 a title address,
+/// 2 a page window.
+#[derive(Clone, Copy)]
+pub(crate) enum Dest {
+    Buffer = 0,
+    Plain = 1,
+    Pages = 2,
+}
+
+thread_local! {
+    static WORKER: Cell<bool> = const { Cell::new(false) };
+    static DEST: Cell<u8> = const { Cell::new(0) };
+}
+
+/// Marks this thread a DirectStorage worker (lock waits count only there).
+pub(crate) fn worker() {
+    WORKER.with(|w| w.set(true));
+}
+
+pub(crate) fn on_worker() -> bool {
+    WORKER.with(Cell::get)
+}
+
+pub(crate) fn add(phase: Phase, time: Duration, bytes: usize) {
+    let i = phase as usize;
+    NS[i].fetch_add(time.as_nanos() as u64, Relaxed);
+    CALLS[i].fetch_add(1, Relaxed);
+    BYTES[i].fetch_add(bytes as u64, Relaxed);
+}
+
+/// Runs `f` as `phase`.
+pub(crate) fn timed<R>(phase: Phase, bytes: usize, f: impl FnOnce() -> R) -> R {
+    let started = Instant::now();
+    let r = f();
+    add(phase, started.elapsed(), bytes);
+    r
+}
+
+/// Runs `f` with decodes counted against `dest`.
+pub(crate) fn writing_to<R>(dest: Dest, f: impl FnOnce() -> R) -> R {
+    let before = DEST.with(|d| d.replace(dest as u8));
+    let r = f();
+    DEST.with(|d| d.set(before));
+    r
+}
+
+/// The inflate or BCPack phase for where this thread writes now.
+pub(crate) fn decode_phase(bcpack: bool) -> Phase {
+    const INFLATE: [Phase; 3] = [
+        Phase::InflateBuffer,
+        Phase::InflatePlain,
+        Phase::InflatePages,
+    ];
+    const BCPACK: [Phase; 3] = [Phase::BcpackBuffer, Phase::BcpackPlain, Phase::BcpackPages];
+    let d = DEST.with(Cell::get).min(2) as usize;
+    if bcpack { BCPACK[d] } else { INFLATE[d] }
+}
+
+/// A lock wait on a worker: `waited` since `since`, if it was a wait.
+pub(crate) fn lock_wait(phase: Phase, since: Instant) {
+    if on_worker() {
+        add(phase, since.elapsed(), 0);
+    }
+}
+
+/// This thread's CPU time so far, user and kernel, in nanoseconds.
+pub(crate) fn thread_cpu() -> [u64; 2] {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+    let mut t = [FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    }; 4];
+    let [created, exited, kernel, user] = &mut t;
+    // SAFETY: the current thread's pseudo handle and four FILETIMEs.
+    unsafe { GetThreadTimes(GetCurrentThread(), created, exited, kernel, user) };
+    let ns =
+        |f: &FILETIME| ((u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime)) * 100;
+    [ns(user), ns(kernel)]
+}
+
+pub(crate) fn add_cpu(before: [u64; 2], after: [u64; 2]) {
+    CPU[0].fetch_add(after[0].saturating_sub(before[0]), Relaxed);
+    CPU[1].fetch_add(after[1].saturating_sub(before[1]), Relaxed);
+}
+
+/// Counts a request by its destination (0 an address, 1 a page window, 2
+/// pages through a buffer).
+pub(crate) fn kind(k: usize, bytes: usize) {
+    KINDS[k].fetch_add(1, Relaxed);
+    KINDS[3 + k].fetch_add(bytes as u64, Relaxed);
+}
+
+/// The summary since the last one, over `elapsed` of wall time with
+/// `busy` of worker time on requests: each phase in workers (time over
+/// elapsed), average microseconds a call, calls, and for decodes MB/s a
+/// worker; "other" is busy time in no phase. Resets the counts.
+pub(crate) fn summary(elapsed: Duration, busy: Duration) -> String {
+    use std::fmt::Write;
+    let secs = elapsed.as_secs_f64().max(1e-9);
+    let mut out = String::new();
+    let mut inside = 0u64;
+    for i in 0..PHASES {
+        let ns = NS[i].swap(0, Relaxed);
+        let calls = CALLS[i].swap(0, Relaxed);
+        let bytes = BYTES[i].swap(0, Relaxed);
+        if i < FIRST_LOCK {
+            inside += ns;
+        }
+        if calls == 0 {
+            continue;
+        }
+        let _ = write!(
+            out,
+            " {}={:.2}w/{:.0}us/{}",
+            NAMES[i],
+            ns as f64 / 1e9 / secs,
+            ns as f64 / 1e3 / calls as f64,
+            calls
+        );
+        if bytes != 0 && ns != 0 {
+            let _ = write!(out, "/{:.0}MB/s", bytes as f64 / 1e6 / (ns as f64 / 1e9));
+        }
+    }
+    let other = busy.as_nanos() as f64 - inside as f64;
+    let _ = write!(out, " other={:.2}w", other / 1e9 / secs);
+    let cpu: Vec<f64> = CPU
+        .iter()
+        .map(|c| c.swap(0, Relaxed) as f64 / 1e9 / secs)
+        .collect();
+    let _ = write!(out, " cpu_user={:.2}w cpu_kernel={:.2}w", cpu[0], cpu[1]);
+    let kinds: Vec<u64> = KINDS.iter().map(|k| k.swap(0, Relaxed)).collect();
+    let _ = write!(
+        out,
+        " to_plain={}/{}MB to_window={}/{}MB to_scatter={}/{}MB",
+        kinds[0],
+        kinds[3] / 1_000_000,
+        kinds[1],
+        kinds[4] / 1_000_000,
+        kinds[2],
+        kinds[5] / 1_000_000
+    );
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_match_phases() {
+        assert_eq!(PHASES, Phase::ShownLock as usize + 1);
+        assert_eq!(NAMES[Phase::RetrySleep as usize], "retry_sleep");
+        assert_eq!(NAMES[Phase::PageNotify as usize], "page_notify");
+        assert_eq!(NAMES[Phase::PhysicalLock as usize], "lock_physical");
+    }
+
+    #[test]
+    fn decodes_count_against_their_destination() {
+        assert_eq!(decode_phase(false), Phase::InflateBuffer);
+        writing_to(Dest::Pages, || {
+            assert_eq!(decode_phase(false), Phase::InflatePages);
+            writing_to(Dest::Buffer, || {
+                assert_eq!(decode_phase(true), Phase::BcpackBuffer)
+            });
+            assert_eq!(decode_phase(true), Phase::BcpackPages);
+        });
+        assert_eq!(decode_phase(true), Phase::BcpackBuffer);
+    }
+
+    #[test]
+    fn the_summary_names_timed_phases() {
+        timed(Phase::PageCommit, 0, || std::thread::yield_now());
+        let line = summary(Duration::from_secs(5), Duration::from_secs(1));
+        assert!(line.contains(" page_commit="), "{line}");
+        assert!(line.contains(" other="), "{line}");
+    }
+}

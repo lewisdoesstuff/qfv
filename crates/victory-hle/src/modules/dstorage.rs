@@ -31,6 +31,9 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put};
 use crate::{HleModule, hle_export};
 
+pub(crate) mod prof;
+use prof::{Dest, Phase};
+
 /// The factory interface the title asks for.
 const FACTORY: Guid = Guid::new(
     0x6295_9d11,
@@ -499,6 +502,7 @@ fn walls_request(request: &Request, result: &Result<(), HRESULT>, started: std::
 
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    prof::worker();
     let mut lanes = scheduler.lock();
     loop {
         let Some(job) = lanes.start() else {
@@ -510,7 +514,21 @@ fn work(scheduler: &'static Scheduler) {
         };
         drop(lanes);
         let started = std::time::Instant::now();
+        let cpu = prof::thread_cpu();
+        let waits = victory_gpu::lock_waits();
         let result = execute(&job.request);
+        let waited = victory_gpu::lock_waits();
+        prof::add(
+            Phase::GuardsLock,
+            std::time::Duration::from_nanos(waited[0] - waits[0]),
+            0,
+        );
+        prof::add(
+            Phase::ShownLock,
+            std::time::Duration::from_nanos(waited[1] - waits[1]),
+            0,
+        );
+        prof::add_cpu(cpu, prof::thread_cpu());
         walls_request(&job.request, &result, started);
         lanes = scheduler.lock();
         lanes.finish(&job, result);
@@ -551,6 +569,8 @@ impl Lanes {
                 "dstorage: last {:.1} s",
                 elapsed.as_secs_f64()
             );
+            // Where the busy time went (`prof`): workers in each phase.
+            tracing::debug!("dstorage: phases{}", prof::summary(elapsed, *busy));
             self.done = Default::default();
             self.bcpack = Default::default();
             self.since = None;
@@ -894,7 +914,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             }
             let mut data = vec![0; size];
             read_into(request, &mut data)?;
-            out.copy_from_slice(&data);
+            prof::timed(Phase::Copy, size, || out.copy_from_slice(&data));
             Ok(size)
         })
         .map_err(|hr| fail(hr, "copying"));
@@ -915,9 +935,14 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         source
     };
     into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
-            .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+        Some(tables) => {
+            let n = out.len();
+            prof::timed(prof::decode_phase(true), n, || {
+                bcpack::decode(bc, &source, out, tables)
+            })
+            .map(|()| n)
+            .map_err(|e| fail(INVALID_DATA, &e.to_string()))
+        }
         None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
     })?;
     tracing::trace!(
@@ -937,7 +962,9 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
     }
-    INFLATE.with_borrow_mut(|state| {
+    let (phase, bytes) = (prof::decode_phase(false), out.len());
+    let started = std::time::Instant::now();
+    let result = INFLATE.with_borrow_mut(|state| {
         state.reset(true);
         // `Inflate::decompress` cannot distinguish a valid empty stream from
         // an insufficient buffer when `avail_out == 0`, so use a 1-byte scratch
@@ -973,7 +1000,9 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
                 Err(INVALID_DATA)
             }
         }
-    })
+    });
+    prof::add(phase, started.elapsed(), bytes);
+    result
 }
 
 /// The BCPack format's constant tables, parsed once for the process. If
@@ -1039,8 +1068,10 @@ static READING: AtomicU64 = AtomicU64::new(0);
 fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `out.len()` bytes until completion.
-        out.copy_from_slice(unsafe {
-            std::slice::from_raw_parts(request.source.cast(), out.len())
+        prof::timed(Phase::Read, out.len(), || {
+            out.copy_from_slice(unsafe {
+                std::slice::from_raw_parts(request.source.cast(), out.len())
+            })
         });
         return Ok(());
     }
@@ -1061,6 +1092,7 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         }
     };
     READING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    prof::add(Phase::Read, started.elapsed(), out.len());
     result
 }
 
@@ -1079,17 +1111,23 @@ fn into_destination(
         // there changes. `fill` writes from user mode (a file read is read
         // beside first, see `execute`), so a block guarded again meanwhile
         // faults into the guard instead of failing the write.
-        let _writing = victory_gpu::kernel_will_write(request.destination as usize, len);
+        prof::kind(0, len);
+        let writing = prof::timed(Phase::PlainOpen, 0, || {
+            victory_gpu::kernel_will_write(request.destination as usize, len)
+        });
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-        let filled = fill(out).map(drop);
+        let filled = prof::writing_to(Dest::Plain, || fill(out)).map(drop);
         // Said again now that the bytes are there (upstream's c75fdba holds
         // the blocks open over the read and marks them once more at its
         // end): a copy or a texture pass that took the memory while the
         // read was under way took what was there before. Counted; acted on
         // only with `VICTORY_PAGE_WRITES=all`.
-        victory_gpu::title_memory_written(request.destination as usize, len, false);
+        prof::timed(Phase::PlainDone, 0, || {
+            victory_gpu::title_memory_written(request.destination as usize, len, false);
+            drop(writing);
+        });
         return filled;
     }
     let offset = (request.page_offset & 0xffff) as usize;
@@ -1104,18 +1142,22 @@ fn into_destination(
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
     if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
-        let filled = fill(window.bytes()).map(drop);
+        prof::kind(1, len);
+        let filled = prof::writing_to(Dest::Pages, || fill(window.bytes())).map(drop);
         drop(window);
         // The title maps pages where the card reads them and has them
         // filled afterwards: the GPU side's copies of those addresses
         // learn of the bytes only from this (upstream c75fdba, fork PR
         // #571). After a decode that failed part way too: what it wrote
         // is there.
-        super::xmem::pages_written(pages, offset, len);
+        prof::timed(Phase::PageNotify, 0, || {
+            super::xmem::pages_written(pages, offset, len)
+        });
         return filled;
     }
+    prof::kind(2, len);
     let mut data = vec![0; len];
-    let n = fill(&mut data)?;
+    let n = prof::writing_to(Dest::Buffer, || fill(&mut data))?;
     // A page the title has just made, or a view the host refuses for a
     // moment, comes right a little later: the write is tried again before
     // the request fails (`VICTORY_DSTORAGE_RETRIES`, 12 tries, about 0.9 s
@@ -1135,9 +1177,11 @@ fn into_destination(
     let mut written = super::xmem::write_physical(pages, offset, &data[..n]);
     let mut tries = 0u32;
     while !written && tries < retries {
-        std::thread::sleep(std::time::Duration::from_millis(
-            (2u64 << tries.min(6)).min(128),
-        ));
+        prof::timed(Phase::RetrySleep, 0, || {
+            std::thread::sleep(std::time::Duration::from_millis(
+                (2u64 << tries.min(6)).min(128),
+            ))
+        });
         tries += 1;
         written = super::xmem::write_physical(pages, offset, &data[..n]);
     }
@@ -1154,7 +1198,9 @@ fn into_destination(
             );
         }
         // As above, after the write that succeeded.
-        super::xmem::pages_written(pages, offset, n);
+        prof::timed(Phase::PageNotify, 0, || {
+            super::xmem::pages_written(pages, offset, n)
+        });
         Ok(())
     } else {
         let given_up = RETRIED[1].fetch_add(1, Ordering::Relaxed) + 1;

@@ -701,7 +701,7 @@ struct Guarded {
 
 #[cfg_attr(feature = "diagnostics", track_caller)]
 fn guards() -> std::sync::MutexGuard<'static, Guards> {
-    let g = GUARDS.lock().unwrap_or_else(|e| e.into_inner());
+    let g = locked(&GUARDS, 0);
     #[cfg(feature = "diagnostics")]
     held::took(&held::GUARDS);
     g
@@ -756,10 +756,42 @@ static SHOWN: std::sync::LazyLock<Mutex<Shown>> = std::sync::LazyLock::new(|| {
 
 #[cfg_attr(feature = "diagnostics", track_caller)]
 fn shown() -> std::sync::MutexGuard<'static, Shown> {
-    let s = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let s = locked(&*SHOWN, 1);
     #[cfg(feature = "diagnostics")]
     held::took(&held::SHOWN);
     s
+}
+
+thread_local! {
+    /// This thread's time waiting for the guards' and the shown views'
+    /// locks, in nanoseconds ([`lock_waits`]).
+    static WAITED: std::cell::Cell<[u64; 2]> = const { std::cell::Cell::new([0; 2]) };
+}
+
+/// Takes `lock`, counting a wait for it against `which` of [`WAITED`].
+fn locked<T>(lock: &'static Mutex<T>, which: usize) -> std::sync::MutexGuard<'static, T> {
+    match lock.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let since = std::time::Instant::now();
+            let g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let waited = since.elapsed().as_nanos() as u64;
+            WAITED.with(|w| {
+                let mut t = w.get();
+                t[which] += waited;
+                w.set(t);
+            });
+            g
+        }
+    }
+}
+
+/// Nanoseconds this thread has waited for the guards' lock and for the
+/// shown views' lock since it started (DirectStorage's debug summary
+/// subtracts two of these around a request).
+pub fn lock_waits() -> [u64; 2] {
+    WAITED.with(std::cell::Cell::get)
 }
 
 fn aliases_on() -> bool {

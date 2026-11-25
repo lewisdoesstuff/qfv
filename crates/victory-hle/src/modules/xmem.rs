@@ -473,7 +473,17 @@ static PHYSICAL: LazyLock<Mutex<Physical>> = LazyLock::new(|| {
 });
 
 fn physical() -> MutexGuard<'static, Physical> {
-    PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
+    match PHYSICAL.try_lock() {
+        Ok(physical) => physical,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            // A DirectStorage worker's wait, for its debug summary.
+            let since = std::time::Instant::now();
+            let physical = PHYSICAL.lock().unwrap_or_else(|e| e.into_inner());
+            super::dstorage::prof::lock_wait(super::dstorage::prof::Phase::PhysicalLock, since);
+            physical
+        }
+    }
 }
 
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
@@ -576,10 +586,11 @@ struct View {
 impl View {
     /// Maps `n` slices from `slice` on.
     fn map(slice: &Slice, n: usize) -> Option<View> {
+        use super::dstorage::prof::{Phase, timed};
         use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
         let (offset, len) = ((slice.index * PAGE) as u64, n * PAGE);
         // SAFETY: slices of a section we own; the view is ours until dropped.
-        let at = unsafe {
+        let at = timed(Phase::PageMap, len, || unsafe {
             MapViewOfFile(
                 slice.section.0,
                 FILE_MAP_WRITE,
@@ -587,7 +598,7 @@ impl View {
                 offset as u32,
                 len,
             )
-        };
+        });
         if at.Value.is_null() {
             return None;
         }
@@ -597,7 +608,7 @@ impl View {
             section: slice.section.0 as usize,
             offset,
         };
-        commit(at.Value as usize, len).then_some(view)
+        timed(Phase::PageCommit, len, || commit(at.Value as usize, len)).then_some(view)
     }
 
     fn bytes(&mut self) -> &mut [u8] {
@@ -610,10 +621,15 @@ impl View {
 
 impl Drop for View {
     fn drop(&mut self) {
+        use super::dstorage::prof::{Phase, timed};
         use windows_sys::Win32::System::Memory::UnmapViewOfFile;
         // SAFETY: our view.
-        unsafe { UnmapViewOfFile(self.at) };
-        victory_gpu::title_pages_written(self.section, self.offset, self.len);
+        timed(Phase::PageUnmap, self.len, || unsafe {
+            UnmapViewOfFile(self.at)
+        });
+        timed(Phase::PageViewNotify, self.len, || {
+            victory_gpu::title_pages_written(self.section, self.offset, self.len)
+        });
     }
 }
 
@@ -654,7 +670,8 @@ pub(crate) fn pages_known(pages: &[usize], offset: usize, len: usize) -> bool {
 /// costs a map, a commit and an unmap (which flushes every core's TLB).
 /// False if a page is unknown or the host fails.
 pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> bool {
-    let Some(runs) = runs(pages, offset, data.len()) else {
+    use super::dstorage::prof::{Phase, timed};
+    let Some(runs) = timed(Phase::PageTable, 0, || runs(pages, offset, data.len())) else {
         return false;
     };
     let (mut within, mut done) = (offset % PAGE, 0);
@@ -663,7 +680,9 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
             return false;
         };
         let k = (n * PAGE - within).min(data.len() - done);
-        view.bytes()[within..within + k].copy_from_slice(&data[done..done + k]);
+        timed(Phase::Copy, k, || {
+            view.bytes()[within..within + k].copy_from_slice(&data[done..done + k])
+        });
         (within, done) = (0, done + k);
     }
     true
@@ -691,7 +710,8 @@ impl PageWindow {
 /// unknown, or a host failure), which `write_physical` then handles or
 /// reports.
 pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<PageWindow> {
-    let runs = runs(pages, offset, len)?;
+    use super::dstorage::prof::{Phase, timed};
+    let runs = timed(Phase::PageTable, 0, || runs(pages, offset, len))?;
     let [(slice, n)] = runs.as_slice() else {
         return None;
     };
