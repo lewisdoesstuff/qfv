@@ -73,7 +73,7 @@ enum Held {
 static PRESENTS_HELD: AtomicU64 = AtomicU64::new(0);
 
 /// Whether a present goes behind the queue's line and returns at once
-/// (`VICTORY_ASYNC_PRESENT=1`; needs [`behind`] and presents that do not
+/// (`VICTORY_ASYNC_PRESENT`, on by default since base29, `0` off; needs [`behind`] and presents that do not
 /// settle the flights, `crate::host::late_free_present`).
 ///
 /// Why: with [`behind`] our thread prepares and sends the submissions, but
@@ -107,11 +107,8 @@ fn present_behind() -> bool {
     /// 0 off, 1 on, 2 in turn.
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     let mode = *MODE.get_or_init(|| {
-        let asked = match std::env::var("VICTORY_ASYNC_PRESENT").as_deref() {
-            Ok("1") => 1,
-            Ok("alt") => 2,
-            _ => 0,
-        };
+        // On by default since base29 (run 215); `0` off.
+        let asked = crate::switches::mode_unless_0(std::env::var("VICTORY_ASYNC_PRESENT").ok().as_deref());
         let mode = if asked != 0 && behind() && crate::host::late_free_present() { asked } else { 0 };
         if mode != 0 {
             tracing::info!("presents go behind the queue's line and return at once (VICTORY_ASYNC_PRESENT=1; alt: in turn)");
@@ -472,8 +469,8 @@ pub(crate) fn release_held(all: bool) {
 
 /// Whether a submission is only put in its queue's line by the thread
 /// that submits it, and prepared and sent by a thread of ours
-/// (`VICTORY_ASYNC_SUBMIT=1`; needs flights and lists cut at their waits,
-/// both defaults).
+/// (`VICTORY_ASYNC_SUBMIT`, on by default since base29, `0` off; needs
+/// flights and lists cut at their waits, both defaults).
 ///
 /// Why: the profile of run 213 (292 ms a frame) has the title's render
 /// thread inside `queue::execute` for 202 ms of every frame: 155 ms in
@@ -500,7 +497,10 @@ pub(crate) fn release_held(all: bool) {
 pub(crate) fn behind() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_ASYNC_SUBMIT").is_some_and(|v| v == "1") && crate::host::late() && cuts();
+        // On by default since base29 (run 215); `0` off.
+        let on = crate::switches::on_unless_0(std::env::var_os("VICTORY_ASYNC_SUBMIT").as_deref())
+            && crate::host::late()
+            && cuts();
         if on {
             tracing::info!("submissions are prepared and sent by a thread of ours, not by the thread that submits (VICTORY_ASYNC_SUBMIT=1)");
             let _ = std::thread::Builder::new().name("victory-submit".into()).spawn(worker);

@@ -118,6 +118,7 @@ pub mod signature;
 mod spread;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod stale_diag;
+mod switches;
 #[cfg(windows)]
 mod texture;
 #[cfg(windows)]

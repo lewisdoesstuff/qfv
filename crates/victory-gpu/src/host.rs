@@ -1961,7 +1961,7 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
 
 /// Whether the pieces hashed again after ranges were sent up to a copy in
 /// the card's memory are hashed in runs of pieces that touch, each piece
-/// once (`VICTORY_CARD_REHASH_RUNS=1`; off by default), and not in a pass
+/// once (`VICTORY_CARD_REHASH_RUNS`; on by default since base29, `0` off), and not in a pass
 /// per range sent up.
 ///
 /// These passes are ours, they run on the card before every submission's
@@ -1980,13 +1980,9 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
 fn rehash_runs() -> bool {
     /// 0 off, 1 on, 2 in turn.
     static MODE: OnceLock<u8> = OnceLock::new();
-    match *MODE.get_or_init(
-        || match std::env::var("VICTORY_CARD_REHASH_RUNS").as_deref() {
-            Ok("1") => 1,
-            Ok("alt") => 2,
-            _ => 0,
-        },
-    ) {
+    match *MODE.get_or_init(|| {
+        crate::switches::mode_unless_0(std::env::var("VICTORY_CARD_REHASH_RUNS").ok().as_deref())
+    }) {
         0 => false,
         1 => true,
         _ => {
