@@ -75,6 +75,7 @@ fn build_with(words: &[u32], buffers: bool, handles: u32) -> HostShader {
         outputs: Vec::new(),
         prims: Vec::new(),
         mesh_stride: 0,
+        geometry: None,
     })
     .expect("lower");
     // One access with each lane's own heap indices, no wave operation.

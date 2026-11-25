@@ -30,12 +30,29 @@
 //! bit 31 culls); `param` entries with bit 7 are per-primitive outputs. One
 //! lane sends the output counts (`s_sendmsg` GS_ALLOC_REQ, m0 = vertices |
 //! primitives << 12).
+//!
+//! Merged geometry stages run a vertex shader (the export program, stage
+//! ES) and the geometry shader it feeds (stage GS) as the two halves of one
+//! wave, the vertices between them in LDS. The export program gets the
+//! vertex id in v5, the primitive id in v7 and the instance id in v8, and
+//! writes its outputs to its vertex's slot of the vertex ring (`ds_write*`
+//! at the lane's slot: dword 4 * row + channel). The geometry program gets
+//! its primitive's vertices as ring offsets in dwords, two 16-bit ones per
+//! register (v0: vertices 0 and 1, v1: 2 and 3, v4: 4 and 5), the primitive
+//! id in v2 and its instance in v3; it reads the vertices' outputs there
+//! (`ds_read*`), writes each vertex it makes to the output ring
+//! (`ds_write*`) and emits it or cuts the strip with `s_sendmsg` (GS, then
+//! GS_DONE). The ring accesses are raised to inputs and outputs by row and
+//! channel ([`geometry`]).
 
 use crate::ShaderError;
 use crate::gfx10::{Fields, Operand};
 use crate::ir::{Exit, Inst, Program, Reg, Value, operand_reads};
 use crate::native::{HwStage, NativeProgram, PsInput, StageIo, Usage};
 use crate::resource::Site;
+
+mod geometry;
+pub use geometry::{GsInput, GsOp, LdsOutput};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Input {
@@ -70,6 +87,8 @@ pub enum Input {
     MeshGroup,
     /// Mesh: s3, the wave's index in the group in bits 24-27.
     MergedWaveInfo,
+    /// Geometry: v3, the GS invocation / instance id (`SV_GSInstanceID`).
+    GsInstanceId,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,6 +209,14 @@ pub struct Io {
     /// Compute: how many SGPRs the hardware initializes
     /// ([`ComputeIo::initialized_sgprs`](crate::native::ComputeIo::initialized_sgprs)).
     pub initialized_sgprs: Option<u8>,
+    /// Geometry shader per-vertex input reads from the ES->GS ring
+    /// (`ds_read*`), each entry `(dst_vgpr_offset, GsInput)`.
+    pub gs_reads: Vec<(Site, Vec<(u8, GsInput)>)>,
+    /// ES or GS vertex outputs written to the ES->GS or GSVS ring
+    /// (`ds_write*`).
+    pub lds_outputs: Vec<(Site, Vec<LdsOutput>)>,
+    /// Geometry shader stream operations (`s_sendmsg`).
+    pub gs_ops: Vec<(Site, GsOp)>,
 }
 
 /// Raises the I/O of `p`, built from `native`'s patched code. Fails for
@@ -301,6 +328,38 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                 (Reg::S(3), Input::MergedWaveInfo),
             ];
             (loaded, &[][..], &ms.outputs[..])
+        }
+        (
+            StageIo::Es {
+                inputs, outputs, ..
+            },
+            HwStage::Es,
+        ) => {
+            // Merged ES+GS: v0..v4 carry the GS half's inputs; the export
+            // program's system VGPRs start at v5 (vertex id), v7 (primitive
+            // id), v8 (instance id).
+            let mut loaded = vec![
+                (Reg::V(5), Input::VertexId),
+                (Reg::V(7), Input::PrimitiveId),
+                (Reg::V(8), Input::InstanceId),
+            ];
+            for i in inputs {
+                for channel in (0..4).filter(|c| i.mask >> c & 1 != 0) {
+                    let input = Input::Attribute {
+                        row: i.row,
+                        channel,
+                    };
+                    loaded.push((Reg::V(i.vgpr + channel), input));
+                }
+            }
+            (loaded, &[][..], &outputs[..])
+        }
+        (StageIo::Gs(gs), HwStage::Gs) => {
+            let loaded = vec![
+                (Reg::V(2), Input::PrimitiveId),
+                (Reg::V(3), Input::GsInstanceId),
+            ];
+            (loaded, &[][..], &gs.outputs[..])
         }
         _ => return Err(unsupported(0, "I/O of this stage")),
     };
@@ -459,6 +518,15 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                 _ => {}
             }
         }
+    }
+    match (&native.io, native.stage) {
+        (StageIo::Es { vertex_dwords, .. }, HwStage::Es) => {
+            geometry::raise_es_gs_lds(p, *vertex_dwords, *vertex_dwords, false, &mut io)?;
+        }
+        (StageIo::Gs(gs), HwStage::Gs) => {
+            geometry::raise_es_gs_lds(p, gs.ring_dwords, gs.vertex_dwords, true, &mut io)?;
+        }
+        _ => {}
     }
     Ok(io)
 }

@@ -108,6 +108,7 @@ fn paired(native: &NativeProgram) -> Result<HostShader, ShaderError> {
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh_stride: 0,
+            geometry: None,
         })
     });
     lower::TEST_HOST_WAVE.set(was);
