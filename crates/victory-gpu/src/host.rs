@@ -1554,6 +1554,9 @@ struct CardWork {
     /// The fetch inside flights ([`inflight_fetch`]), if it is on and was
     /// made.
     inflight: Option<CardInflight>,
+    /// Many short runs of a copy sent up as one pass
+    /// (`crate::card_scatter`), if it is on and was made.
+    scatter: Option<crate::card_scatter::Scatter>,
 }
 
 /// What the fetch inside flights needs ([`inflight_fetch`], [`CARD_FETCH`]).
@@ -1803,9 +1806,10 @@ fn rehash_runs() -> bool {
 
 /// Since the last frame-rate line, of our own passes over copies in the
 /// card's memory: hash passes after ranges were sent up, the pieces they
-/// hashed, and compare passes after the lists.
-static CARD_PASSES: [std::sync::atomic::AtomicU64; 3] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// hashed, and compare passes after the lists; copies whose runs went up
+/// as a scatter pass (`crate::card_scatter`), and the pass's pieces.
+static CARD_PASSES: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// Whether what shaders wrote to copies in the card's memory is merged
 /// into title memory on several threads (`VICTORY_WIDE_MERGE=1`; off by
@@ -2534,7 +2538,11 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
         // settle is still due where that could not be done. At most this
         // many changed runs go up to copies in the card's memory, each a
         // copy of its own there.
-        let mut runs_left = 512;
+        let mut runs_left = if crate::card_scatter::on() {
+            crate::card_scatter::MOST_RUNS
+        } else {
+            512
+        };
         return spans.iter().any(|(shadow, from, to)| {
             shadow.merge_under_writes(*from, *to - *from, &mut runs_left)
         });
@@ -3565,6 +3573,17 @@ impl Host {
                 } else {
                     None
                 },
+                scatter: if crate::card_scatter::on() {
+                    match crate::card_scatter::Scatter::make(&self.device) {
+                        Ok(scatter) => Some(scatter),
+                        Err(e) => {
+                            tracing::warn!(error = %e, "the card's scatter pass could not be made: runs go up one by one");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                },
             })
         }
     }
@@ -3744,18 +3763,49 @@ impl Host {
                     list.Reset(allocator, None)?;
                     #[cfg(feature = "diagnostics")]
                     let timed = crate::card_time::begin(list, crate::card_time::Kind::Sends);
+                    // A copy's many short runs: one pass (`card_scatter`).
+                    let mut scattered: Vec<*const crate::shadow::Shadow> = Vec::new();
+                    if let Some(scatter) = work.scatter.as_mut() {
+                        let mut copies = Vec::new();
+                        let mut whose = Vec::new();
+                        for (shadow, ranges) in &dirty {
+                            if ranges.len() >= crate::card_scatter::LEAST
+                                && let Some((staging, _, _)) = shadow.card_sides()
+                            {
+                                copies.push((
+                                    &shadow.buffer,
+                                    staging,
+                                    crate::card_scatter::pieces(ranges),
+                                ));
+                                whose.push(Arc::as_ptr(shadow));
+                            }
+                        }
+                        if !copies.is_empty()
+                            && scatter.record(list, &copies, |size| self.upload_buffer(size))
+                        {
+                            CARD_PASSES[3].fetch_add(whose.len() as u64, Ordering::Relaxed);
+                            CARD_PASSES[4].fetch_add(
+                                copies.iter().map(|c| c.2.len() as u64).sum::<u64>(),
+                                Ordering::Relaxed,
+                            );
+                            scattered = whose;
+                        }
+                    }
                     for (shadow, ranges) in &dirty {
                         let Some((staging, before, size)) = shadow.card_sides() else {
                             continue;
                         };
+                        let scattered = scattered.contains(&Arc::as_ptr(shadow));
                         for &(a, b) in ranges {
-                            list.CopyBufferRegion(
-                                &shadow.buffer,
-                                a as u64,
-                                staging,
-                                a as u64,
-                                (b - a) as u64,
-                            );
+                            if !scattered {
+                                list.CopyBufferRegion(
+                                    &shadow.buffer,
+                                    a as u64,
+                                    staging,
+                                    a as u64,
+                                    (b - a) as u64,
+                                );
+                            }
                             crate::shadow::CARD_STATS[0]
                                 .fetch_add((b - a) as u64, Ordering::Relaxed);
                         }
@@ -3770,7 +3820,8 @@ impl Host {
                         // hashed again, all of them the first time; the
                         // compare after the lists hashes the declared
                         // pieces and flags those whose hash is another.
-                        if !ranges.is_empty() {
+                        // (The scatter pass left it there already.)
+                        if !ranges.is_empty() && !scattered {
                             list.ResourceBarrier(&[transition(
                                 &shadow.buffer,
                                 D3D12_RESOURCE_STATE_COPY_DEST,
@@ -3794,8 +3845,9 @@ impl Host {
                             } else {
                                 ranges.iter().map(|&(a, b)| shadow.card_run(a, b)).collect()
                             };
-                        // The same pieces in fewer passes (`rehash_runs`).
-                        let runs = if rehash_runs() {
+                        // The same pieces in fewer passes (`rehash_runs`;
+                        // always after a scatter pass: its runs are many).
+                        let runs = if rehash_runs() || scattered {
                             crate::shadow::joined_piece_runs(runs)
                         } else {
                             runs
@@ -7129,8 +7181,13 @@ impl Meter {
         card_clock_line(frames, ms);
         crate::shadow::back_line(frames);
         {
-            let [passes, pieces, compares] =
-                [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            let [passes, pieces, compares, scattered, scatter_pieces] =
+                [0, 1, 2, 3, 4].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            if scattered > 0.0 {
+                tracing::info!(
+                    "the card's scatter pass per frame (VICTORY_CARD_SCATTER): {scattered:.1} copies' runs sent up as one pass each, {scatter_pieces:.0} pieces"
+                );
+            }
             if passes + compares > 0.0 {
                 tracing::info!(
                     "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \

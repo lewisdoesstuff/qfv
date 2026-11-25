@@ -12,8 +12,8 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 use windows::core::Interface;
 
-struct Gpu {
-    device: ID3D12Device,
+pub(crate) struct Gpu {
+    pub(crate) device: ID3D12Device,
     queue: ID3D12CommandQueue,
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
@@ -23,7 +23,7 @@ struct Gpu {
 }
 
 impl Gpu {
-    fn new() -> Option<Gpu> {
+    pub(crate) fn new() -> Option<Gpu> {
         // SAFETY: objects of our own.
         unsafe {
             let mut device: Option<ID3D12Device> = None;
@@ -56,7 +56,15 @@ impl Gpu {
         }
     }
 
-    fn buffer(&self, kind: D3D12_HEAP_TYPE, size: u64) -> ID3D12Resource {
+    pub(crate) fn buffer(&self, kind: D3D12_HEAP_TYPE, size: u64) -> ID3D12Resource {
+        Self::buffer_on(&self.device, kind, size)
+    }
+
+    pub(crate) fn buffer_on(
+        device: &ID3D12Device,
+        kind: D3D12_HEAP_TYPE,
+        size: u64,
+    ) -> ID3D12Resource {
         let (state, flags) = match kind {
             D3D12_HEAP_TYPE_UPLOAD => (D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE),
             D3D12_HEAP_TYPE_READBACK => (D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_NONE),
@@ -68,7 +76,7 @@ impl Gpu {
         let mut made: Option<ID3D12Resource> = None;
         // SAFETY: plain object creation.
         unsafe {
-            self.device
+            device
                 .CreateCommittedResource(
                     &D3D12_HEAP_PROPERTIES {
                         Type: kind,
@@ -99,7 +107,7 @@ impl Gpu {
     }
 
     /// Records with `record`, runs, waits.
-    fn run(&mut self, record: impl FnOnce(&ID3D12GraphicsCommandList)) {
+    pub(crate) fn run(&mut self, record: impl FnOnce(&ID3D12GraphicsCommandList)) {
         // SAFETY: our list, allocator, queue, fence; the last run was waited for.
         unsafe {
             self.allocator.Reset().unwrap();

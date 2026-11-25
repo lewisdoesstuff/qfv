@@ -32,6 +32,10 @@ mod bytes;
 mod capture;
 #[cfg(all(windows, test))]
 mod card_compare_tests;
+#[cfg(windows)]
+mod card_scatter;
+#[cfg(all(windows, test))]
+mod card_scatter_tests;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod card_time;
 pub mod console;
