@@ -14,6 +14,10 @@
 //! 3. Each of those is also recorded whole (its containers and graphics
 //!    state, `warm.rs`), so that `victory warm` can compile them into the
 //!    library with the title not running.
+//! 4. The names known to be in the shard files are kept beside them
+//!    ([`names`], `library-names.txt`), so that `victory warm` skips a
+//!    pipeline the library holds instead of loading it: a new build's first
+//!    load of each costs the driver ~60 ms of CPU (30-100 s a warm-up).
 //!
 //! Library calls overlap: the host documents the library as safe to use
 //! from several threads ("The pipeline library is thread-safe to use, and
@@ -63,6 +67,7 @@
 //! ([`disk`]), and the sharing makes Windows refuse anyone else who tries.
 
 mod disk;
+mod names;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -124,6 +129,34 @@ pub(crate) fn set_compile(on: bool) {
     COMPILE.store(on, Ordering::Relaxed);
 }
 
+/// Whether a pipeline the index ([`names`]) knows to be in its shard is
+/// not loaded at all: for `victory warm`, which only needs the library to
+/// hold it. Its [`take_outcome`] is then [`KNOWN_HERE`]. Off unless set.
+static SKIP_KNOWN: AtomicBool = AtomicBool::new(false);
+/// Pipelines not loaded since the start, being known to be in the library.
+pub(crate) static KNOWN: AtomicU64 = AtomicU64::new(0);
+
+/// `true`: [`pipeline`] gives a pipeline the index knows to be in the
+/// library no pipeline, and loads nothing (`victory warm`).
+pub(crate) fn set_skip_known(on: bool) {
+    SKIP_KNOWN.store(on, Ordering::Relaxed);
+}
+
+/// Whether this thread's last [`pipeline`] call skipped a pipeline known to
+/// be in the library ([`set_skip_known`]): not a refusal.
+pub(crate) fn skipped() -> bool {
+    OUTCOME.with(std::cell::Cell::get) == KNOWN_HERE
+}
+
+/// Names stored into each shard since its last save: in memory only, so
+/// not in the index ([`names`]) until a save writes them.
+static STORED: [Mutex<Option<HashSet<String>>>; disk::SHARDS] =
+    [const { Mutex::new(None) }; disk::SHARDS];
+
+fn stored(index: usize) -> MutexGuard<'static, Option<HashSet<String>>> {
+    STORED[index].lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The mapped library files' views (address, bytes, which file), for
 /// [`trim`] and [`removal_note`]; when a pipeline was last loaded from a
 /// library (`crate::host::now_ms`), and whether the views' pages were let
@@ -172,6 +205,8 @@ thread_local! {
 pub(crate) const LOADED_HERE: u8 = 1;
 pub(crate) const MADE_HERE: u8 = 2;
 pub(crate) const MISSING_HERE: u8 = 3;
+/// Known to be in the library and not loaded ([`set_skip_known`]).
+pub(crate) const KNOWN_HERE: u8 = 4;
 
 /// How this thread's last pipeline was got since the last call (for
 /// `victory warm`'s report).
@@ -459,6 +494,10 @@ fn open_shard(
                     "host pipeline library shard loaded"
                 );
                 note_blob(&blob, disk::generation_file(index, generation));
+                if generation != newest {
+                    // The newer generations' pipelines are not in this one.
+                    names::reset(index);
+                }
                 return Some(disk::Shard::new(
                     Library {
                         library,
@@ -476,6 +515,9 @@ fn open_shard(
         }
     }
     let library = make(device, &[]).ok()?;
+    // From nothing (no file, or none the host accepts): none of the
+    // shard's names are in what it holds.
+    names::reset(index);
     Some(disk::Shard::new(
         Library {
             library,
@@ -585,6 +627,14 @@ fn get<'a>(
     load: impl Fn(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    if SKIP_KNOWN.load(Ordering::Relaxed) && shard.is_some() && names::contains(name) {
+        KNOWN.fetch_add(1, Ordering::Relaxed);
+        OUTCOME.with(|o| o.set(KNOWN_HERE));
+        return Err(windows::core::Error::new(
+            windows::core::HRESULT(0x8000_4004_u32 as i32),
+            "known to be in the pipeline library; not loaded",
+        ));
+    }
     let wide = HSTRING::from(name);
     let wide = PCWSTR(wide.as_ptr());
     let began = Instant::now();
@@ -604,6 +654,13 @@ fn get<'a>(
                 Ok(pso) => {
                     LOADED.fetch_add(1, Ordering::Relaxed);
                     OUTCOME.with(|o| o.set(LOADED_HERE));
+                    // In the shard's file, unless this run stored it.
+                    if !stored(disk::shard_of(name))
+                        .as_ref()
+                        .is_some_and(|s| s.contains(name))
+                    {
+                        names::add(name);
+                    }
                     crate::host::trail(|| {
                         let label = LABEL.with(|l| l.borrow().clone());
                         format!(
@@ -677,6 +734,9 @@ fn get<'a>(
         // the library as it was.
         if unsafe { shard.value.library.StorePipeline(wide, &pso) }.is_ok() {
             shard.note_store();
+            stored(disk::shard_of(name))
+                .get_or_insert_with(HashSet::new)
+                .insert(name.to_owned());
         }
     }
     Ok(pso)
@@ -714,6 +774,7 @@ pub(crate) fn save(now: bool) {
         return;
     }
     let totals = save_shards(dir);
+    names::flush();
     if totals.shards > 0 || totals.failed > 0 {
         SAVED.store(totals.bytes as u64, Ordering::Relaxed);
         tracing::info!(
@@ -779,13 +840,24 @@ fn save_shards(dir: &Path) -> Totals {
         let Some(Some(shard)) = cell.get() else {
             continue;
         };
+        // The names stored before the serialisation (it runs with stores
+        // held off): in the file once the save is on the disk.
+        let mut written = HashSet::new();
         let saved = {
             let _all = one_call();
             let _call = call("serialise", &format!("shard {index:x}"));
             disk::save_dirty(shard, dir, index, |library, tmp| {
+                written = stored(index).take().unwrap_or_default();
                 serialise(&library.library, tmp)
             })
         };
+        if matches!(saved, Ok(Some(_))) {
+            names::add_all(&written.into_iter().collect::<Vec<_>>());
+        } else if !written.is_empty() {
+            stored(index)
+                .get_or_insert_with(HashSet::new)
+                .extend(written);
+        }
         match saved {
             Ok(None) => {}
             Ok(Some(s)) => {

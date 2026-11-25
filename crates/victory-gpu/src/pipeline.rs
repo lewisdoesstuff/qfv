@@ -892,6 +892,14 @@ pub fn library_compile(on: bool) {
     library::set_compile(on);
 }
 
+/// `true`: a pipeline the library's index knows to be in its shard is not
+/// loaded (`victory warm`: a new build's first loads cost the driver ~60 ms
+/// of CPU each, and the run loads them anyway). See `library::names`.
+#[cfg(windows)]
+pub fn library_skip_known(on: bool) {
+    library::set_skip_known(on);
+}
+
 /// Host pipelines loaded from the old single library and stored into their
 /// shards since the start.
 #[cfg(windows)]

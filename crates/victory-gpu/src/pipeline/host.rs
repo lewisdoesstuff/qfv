@@ -822,6 +822,7 @@ impl HostPipeline {
             );
             let pso = match made {
                 Ok(pso) => pso,
+                Err(_) if super::library::skipped() => return None,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline refused");
                     host.log_messages();
@@ -883,6 +884,7 @@ impl HostPipeline {
                 &name,
             ) {
                 Ok(pso) => pso,
+                Err(_) if super::library::skipped() => return None,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline refused");
                     host.log_messages();
@@ -993,7 +995,7 @@ impl HostPipeline {
             )
         };
         let mut made = make(&desc, &name(rect_gs.as_ref()));
-        if made.is_err() && rect_gs.is_some() {
+        if made.is_err() && rect_gs.is_some() && !super::library::skipped() {
             // The host refused the geometry stage: once more without it.
             tracing::warn!(
                 ?shaders,
@@ -1006,6 +1008,7 @@ impl HostPipeline {
         }
         let pso = match made {
             Ok(pso) => pso,
+            Err(_) if super::library::skipped() => return None,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host pipeline refused");
                 host.log_messages();
