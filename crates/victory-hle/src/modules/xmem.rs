@@ -991,7 +991,16 @@ pub extern "system" fn XMemMapPhysicalPages(
     pages: *const usize,
 ) -> *mut c_void {
     use super::dstorage::prof::{Phase, timed};
-    timed(Phase::MapPhysCall, n * PAGE, || {
+    // A count whose bytes overflow, or run past the address space, maps
+    // nothing (after upstream PR #2552).
+    let Some(bytes) = n
+        .checked_mul(PAGE)
+        .filter(|&b| (address as usize).checked_add(b).is_some())
+    else {
+        tracing::warn!(n, "XMemMapPhysicalPages: a range past the address space");
+        return std::ptr::null_mut();
+    };
+    timed(Phase::MapPhysCall, bytes, || {
         map_physical_pages(address, n, pages)
     })
 }
@@ -1888,6 +1897,13 @@ mod tests {
         assert!(page_window(&[a[0], b[0]], 0, PAGE).is_some());
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    #[test]
+    fn a_map_past_the_address_space_maps_nothing() {
+        let page = [0x10usize];
+        assert!(XMemMapPhysicalPages(usize::MAX as *mut c_void, 1, page.as_ptr()).is_null());
+        assert!(XMemMapPhysicalPages(PAGE as *mut c_void, usize::MAX / 2, page.as_ptr()).is_null());
     }
 
     #[test]

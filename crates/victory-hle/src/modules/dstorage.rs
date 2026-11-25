@@ -1142,7 +1142,11 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         if done == out.len() {
             break Ok(());
         }
-        let at = request.offset + done as u64;
+        // An offset past the end of the address space is past the file's
+        // end (after upstream PR #2553).
+        let Some(at) = request.offset.checked_add(done as u64) else {
+            break Err(END_OF_FILE);
+        };
         let read = if file.overlapped {
             io::read_at(file.file.as_raw_handle(), at, &mut out[done..])
         } else {
