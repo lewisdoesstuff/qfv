@@ -56,6 +56,8 @@ pub mod query;
 pub mod queue;
 #[cfg(windows)]
 mod queue2;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod renderdoc;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]
@@ -64,6 +66,8 @@ mod sampler;
 pub mod shader_cache;
 #[cfg(windows)]
 mod shadow;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod shot;
 pub mod signature;
 #[cfg(windows)]
 mod spread;
