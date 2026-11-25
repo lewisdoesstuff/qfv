@@ -76,6 +76,11 @@ pub(crate) enum K {
     // Anywhere.
     TexRefresh,
     WideJob,
+    // `card_before` and the relay's main-queue fetch, apart.
+    CardOrderLock,
+    CardWorkLock,
+    CardExecute,
+    RelayOrderHeld,
     Kinds,
 }
 
@@ -118,6 +123,10 @@ const NAMES: [&str; KINDS] = [
     "record: list reset",
     "texture refresh (detiling)",
     "wide job (helper threads)",
+    "card_before: waiting for the queue order lock",
+    "card_before: waiting for the card work lock",
+    "card_before: ExecuteCommandLists of the sends",
+    "relay: queue order held for a main-queue fetch",
 ];
 
 /// Whether the measurement is on (`VICTORY_FRAME_BUDGET`, not `0`).

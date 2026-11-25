@@ -1560,8 +1560,9 @@ unsafe impl Send for CardWork {}
 static CARD_WORK: Mutex<Option<CardWork>> = Mutex::new(None);
 
 /// The compare of a declared range of a copy in the card's memory with
-/// its bytes from before, one thread per 64 KiB piece (cut at multiples of
-/// 64 KiB of title memory, as `Shadow::card_piece` cuts them): `differs`
+/// its bytes from before, one thread per piece (written as 64 KiB here and
+/// compiled with `crate::shadow::card_piece`'s size; cut at multiples of
+/// it of title memory, as `Shadow::card_piece` cuts them): `differs`
 /// gets a dword per piece, 1 where a byte differs. The offsets are widened
 /// to 16 bytes; buffers are multiples of 64 KiB, and a piece flagged for a
 /// byte just outside the range costs a fetch that finds nothing.
@@ -1924,6 +1925,12 @@ static QUEUE_ORDER: Mutex<u64> = Mutex::new(0);
 static RELAY_STATS: [std::sync::atomic::AtomicU64; 5] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
+/// Since the last frame-rate line: waits of other threads for the relay
+/// ([`relay_wait`]), and the host lists still in the air, summed, when
+/// each ended (0: it waited for everything, the card stood idle after).
+static RELAY_WAIT_LEFT: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// Of the line's things in order (a flight: the value signalled on the
 /// host's fence behind it; a write or a signal behind a flight: `None`):
 /// how many, from the front, can be landed when the card has reached
@@ -2038,6 +2045,9 @@ struct Sent {
     back: Vec<Declared>,
     /// Its bottom-of-pipe writes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
+    /// With [`relay`]: the sends of title bytes to card copies so far
+    /// ([`QUEUE_ORDER`]); all of them are on the queue ahead of its lists.
+    queue_order: u64,
 }
 
 /// A submission on the card that has not been waited for ([`late`]): its
@@ -2051,6 +2061,9 @@ struct Flight {
     order: Vec<usize>,
     card: Option<CardPlan>,
     back: Vec<Declared>,
+    /// [`Sent::queue_order`]: once the card has run the flight, it had
+    /// received every send up to this one.
+    queue_order: u64,
 }
 
 /// One thing in the line of what waits for the card, in order.
@@ -2458,6 +2471,8 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     while !done(&line) {
         line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
     }
+    RELAY_WAIT_LEFT[0].fetch_add(1, Ordering::Relaxed);
+    RELAY_WAIT_LEFT[1].fetch_add(line.lists as u64, Ordering::Relaxed);
     drop(line);
     stood(waiting);
     working(was_working);
@@ -2466,6 +2481,39 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
 }
+
+/// Whether the relay's merge of fetched card pieces runs on the kept
+/// threads (`crate::shadow::wide_run`) when it is big
+/// (`VICTORY_RELAY_WIDE_MERGE`, on; `=0` on the relay's thread alone, as
+/// before). A landing's merge was ~50 ms a frame on one thread, and a
+/// submission that reads what the landing's flights wrote waits for it.
+fn relay_wide_merge() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RELAY_WIDE_MERGE").is_none_or(|v| v != "0"))
+}
+
+/// The relay's merge of fetched pieces (copy, offsets, where in the
+/// fetched bytes at `data`), counting what went into title memory.
+fn relay_merge_part(
+    pieces: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64)],
+    data: usize,
+    after: u64,
+    written: &std::sync::atomic::AtomicUsize,
+) {
+    let mut title = Vec::new();
+    for (shadow, lo, hi, at) in pieces {
+        // SAFETY: the mapping of the fetched bytes; the copy into it has
+        // run, and nothing writes it before this landing is done.
+        let gpu =
+            unsafe { std::slice::from_raw_parts((data + *at as usize) as *const u8, hi - lo) };
+        let merged = shadow.card_merge_relay(*lo, gpu, after, &mut title);
+        shadow.walls_merged(gpu.len(), merged);
+        written.fetch_add(merged, Ordering::Relaxed);
+    }
+}
+
+/// The fetched bytes from which [`relay_wide_merge`] spreads the merge.
+const WIDE_MERGE_LEAST: u64 = 2 << 20;
 
 /// What the thread that lands flights fetches card copies' pieces with
 /// ([`relay`]): a list, a fence and an event of its own (the host's are
@@ -2478,6 +2526,8 @@ struct RelayFetch {
     sent: u64,
     /// Buffer, mapping, bytes.
     buffer: Option<(ID3D12Resource, usize, u64)>,
+    /// `crate::copy_queue`: the fetch runs there, beside the main queue.
+    copy: Option<crate::copy_queue::CopyQueue>,
 }
 
 /// The thread that lands flights ([`relay`]): as soon as the card has run
@@ -2672,6 +2722,18 @@ fn late_line(frames: f64) {
             r[2] / 1000.0,
             r[3] / 1000.0,
             r[4] / 1000.0,
+        );
+        let [waits, left] = [0, 1].map(|i| RELAY_WAIT_LEFT[i].swap(0, Ordering::Relaxed));
+        tracing::info!(
+            "  waits for the relay per frame: {:.1}, ending with {:.1} host lists still in the air on average; \
+             fetches on {}",
+            waits as f64 / frames,
+            left as f64 / waits.max(1) as f64,
+            if crate::copy_queue::on() {
+                "a copy queue of their own (VICTORY_RELAY_COPY_QUEUE)"
+            } else {
+                "the main queue (VICTORY_RELAY_COPY_QUEUE=0)"
+            },
         );
     }
     if late_exact() {
@@ -3155,12 +3217,15 @@ impl Host {
         use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
         use windows::Win32::Graphics::Direct3D::ID3DBlob;
         let mut code: Option<ID3DBlob> = None;
+        // The pieces are `crate::shadow::card_piece` bytes.
+        let piece = crate::shadow::card_piece();
+        let source = CARD_COMPARE.replace("65536u", &format!("{piece}u"));
         // SAFETY: the source and names live through the call; the out
         // pointer is ours.
         unsafe {
             D3DCompile(
-                CARD_COMPARE.as_ptr().cast(),
-                CARD_COMPARE.len(),
+                source.as_ptr().cast(),
+                source.len(),
                 windows::core::s!("card compare"),
                 None,
                 None,
@@ -3174,11 +3239,12 @@ impl Host {
         }
         let code = code.ok_or_else(windows::core::Error::empty)?;
         let list = || self.make_prelude().ok_or_else(windows::core::Error::empty);
-        // A megabyte of results: 262,144 pieces, 16 GB of declared ranges
-        // in one submission.
-        const RESULTS: u64 = 1 << 20;
+        // A dword of results per piece: 262,144 pieces a megabyte, 16 GB
+        // of declared ranges in one submission at 64 KiB pieces; as many
+        // bytes of ranges at smaller pieces.
+        let results: u64 = (1 << 20) * (65536 / piece as u64).max(1);
         let (differs, data) = self
-            .shared_buffer(RESULTS)
+            .shared_buffer(results)
             .ok_or_else(windows::core::Error::empty)?;
         name(&differs, || "card compare results".into());
         // SAFETY: the blob's own bytes; the root signature is inside the
@@ -3205,7 +3271,7 @@ impl Host {
                 fetch: list()?,
                 root,
                 pso,
-                differs: (differs, data as usize, RESULTS),
+                differs: (differs, data as usize, results),
                 fetched: None,
                 taken: 0,
                 out: 0,
@@ -3250,7 +3316,10 @@ impl Host {
         }
         // With the relay: the order of the queue is held from here until
         // what is taken is on the queue, and the taking is numbered.
-        let mut order = relay().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut order = {
+            budget!(CardOrderLock);
+            relay().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()))
+        };
         let sent_as = match order.as_mut() {
             Some(order) => {
                 **order += 1;
@@ -3262,7 +3331,10 @@ impl Host {
         if declared.is_empty() && dirty.is_empty() {
             return None;
         }
-        let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut work = {
+            budget!(CardWorkLock);
+            CARD_WORK.lock().unwrap_or_else(|e| e.into_inner())
+        };
         let work = work.as_mut()?;
         // A copy whose shader writes are declared for the first time gets
         // its bytes from before, whole.
@@ -3364,6 +3436,7 @@ impl Host {
                         }
                     }
                     list.Close()?;
+                    budget!(CardExecute);
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })()
@@ -3531,6 +3604,9 @@ impl Host {
                 event,
                 sent: 0,
                 buffer: None,
+                copy: crate::copy_queue::on()
+                    .then(|| crate::copy_queue::CopyQueue::new(&self.device))
+                    .flatten(),
             })
         }
     }
@@ -3545,7 +3621,12 @@ impl Host {
     /// whatever was sent meanwhile, so it may bring a later flight's
     /// bytes, which that flight's landing then finds merged already; and
     /// nothing is sent back up.
-    fn relay_card_back(&self, plans: &[&CardPlan], fetch: &mut Option<RelayFetch>) {
+    ///
+    /// `landed`: the sends of title bytes the card had received once the
+    /// flights being landed had run ([`Flight::queue_order`]). On the copy
+    /// queue (`crate::copy_queue`) the fetch runs beside later work, so
+    /// that is all it may count on.
+    fn relay_card_back(&self, plans: &[&CardPlan], fetch: &mut Option<RelayFetch>, landed: u64) {
         let differs = {
             let work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
             work.as_ref()
@@ -3594,9 +3675,17 @@ impl Host {
                 }
             }
         }
+        let copy_queue = fetch.as_ref().is_some_and(|f| f.copy.is_some())
+            || (fetch.is_none() && crate::copy_queue::on());
         if pieces.is_empty() {
-            // Nothing to fetch: every send so far is older than the next fetch.
-            crate::shadow::relay_fetched(*QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
+            // Nothing to fetch: every send so far is older than the next
+            // fetch on the main queue; on the copy queue, those the card
+            // had when these flights had run.
+            crate::shadow::relay_fetched(if copy_queue {
+                landed
+            } else {
+                *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner())
+            });
             return;
         }
         if fetch.is_none() {
@@ -3622,6 +3711,28 @@ impl Host {
         let ((allocator, list), fence, event, sent) =
             (f.list.clone(), f.fence.clone(), f.event, f.sent);
         let waiting = std::time::Instant::now();
+        if let Some(copy) = f.copy.as_ref() {
+            // SAFETY: live buffers (the copies are held by the plans); this
+            // thread's queue, fence and event.
+            let ran = unsafe {
+                copy.run(
+                    &buffer,
+                    pieces.iter().map(|(shadow, lo, hi, at)| {
+                        (*at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64)
+                    }),
+                    &fence,
+                    sent,
+                    event,
+                )
+            };
+            if let Err(e) = ran {
+                fail(format_args!(
+                    "what shaders wrote to the card's memory could not be fetched on the copy queue ({e}, VICTORY_RELAY=1)"
+                ));
+            }
+            self.relay_fetched_merge(&pieces, data, waiting, total, landed);
+            return;
+        }
         // SAFETY: the list's last run was waited for by this thread; live
         // buffers (the copies are held by the plans); the fence and the
         // event are this thread's.
@@ -3643,8 +3754,12 @@ impl Host {
                 // In the order of the queue: the sends of title bytes so
                 // far are ahead of this fetch, every later one behind it.
                 let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+                #[cfg(feature = "diagnostics")]
+                let held = crate::budget::span(crate::budget::K::RelayOrderHeld);
                 self.queue.ExecuteCommandLists(&lists);
                 let after = *order;
+                #[cfg(feature = "diagnostics")]
+                drop(held);
                 drop(order);
                 self.card_sent();
                 self.queue.Signal(&fence, sent)?;
@@ -3659,6 +3774,20 @@ impl Host {
                 "what shaders wrote to the card's memory could not be fetched ({e}, VICTORY_RELAY=1)"
             )),
         };
+        self.relay_fetched_merge(&pieces, data, waiting, total, after);
+    }
+
+    /// The end of [`Host::relay_card_back`]: the fetch into `data` has run
+    /// (since `waiting`, `total` bytes); what shaders wrote goes into
+    /// title memory, leaving out what sends after send `after` put there.
+    fn relay_fetched_merge(
+        &self,
+        pieces: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64)],
+        data: usize,
+        waiting: std::time::Instant,
+        total: u64,
+        after: u64,
+    ) {
         let us = waiting.elapsed().as_micros() as u64;
         RELAY_STATS[3].fetch_add(us, Ordering::Relaxed);
         {
@@ -3668,17 +3797,33 @@ impl Host {
             CARD_STATS[5].fetch_add(1, Ordering::Relaxed);
             CARD_STATS[6].fetch_add(us, Ordering::Relaxed);
         }
-        let mut title = Vec::new();
-        let mut written = 0;
-        for (shadow, lo, hi, at) in &pieces {
-            // SAFETY: the mapping of the fetched bytes, `total` of them;
-            // the copy into it has run.
-            let gpu =
-                unsafe { std::slice::from_raw_parts((data + *at as usize) as *const u8, hi - lo) };
-            let merged = shadow.card_merge_relay(*lo, gpu, after, &mut title);
-            shadow.walls_merged(gpu.len(), merged);
-            written += merged;
+        let written = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        if relay_wide_merge() && total >= WIDE_MERGE_LEAST && pieces.len() >= 8 {
+            // On the kept threads, in parts of about equal bytes: pieces of
+            // one copy merge one at a time (under its CPU side's lock),
+            // those of different copies side by side.
+            let per = total.div_ceil(6);
+            let mut jobs: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
+            let mut begin = 0;
+            while begin < pieces.len() {
+                let mut end = begin;
+                let mut bytes = 0u64;
+                while end < pieces.len() && (bytes < per || end == begin) {
+                    bytes += (pieces[end].2 - pieces[end].1) as u64;
+                    end += 1;
+                }
+                let part = pieces[begin..end].to_vec();
+                let written = written.clone();
+                jobs.push(Box::new(move || {
+                    relay_merge_part(&part, data, after, &written);
+                }));
+                begin = end;
+            }
+            crate::shadow::wide_run(jobs);
+        } else {
+            relay_merge_part(pieces, data, after, &written);
         }
+        let written = written.load(Ordering::Relaxed);
         COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
         // Sends up to `after` are of no use to any later merge.
         crate::shadow::relay_fetched(after);
@@ -3719,7 +3864,8 @@ impl Host {
                 }
                 let plans: Vec<&CardPlan> =
                     flights.iter().filter_map(|f| f.card.as_ref()).collect();
-                self.relay_card_back(&plans, fetch);
+                let landed = flights.iter().map(|f| f.queue_order).max().unwrap_or(0);
+                self.relay_card_back(&plans, fetch, landed);
                 let mut back: Vec<Declared> = Vec::new();
                 for flight in &flights {
                     for (shadow, ranges) in &flight.back {
@@ -4032,6 +4178,7 @@ impl Host {
                 order,
                 card: sent.card,
                 back: sent.back,
+                queue_order: sent.queue_order,
             }));
             items.extend(
                 sent.writes
@@ -4093,6 +4240,7 @@ impl Host {
                 order: Vec::new(),
                 card: sent.card,
                 back: sent.back,
+                queue_order: sent.queue_order,
             }));
             items.extend(
                 sent.writes
@@ -4437,6 +4585,12 @@ impl Host {
             settled += settling.elapsed();
         }
         let card = self.card_before(runs, flown);
+        // The sends so far go to the queue ahead of these lists.
+        let queue_order = if relay() {
+            *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner())
+        } else {
+            0
+        };
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
@@ -4478,6 +4632,7 @@ impl Host {
                 card,
                 back,
                 writes,
+                queue_order,
             };
             working(was_working);
             return Some((submitted, sent));
@@ -5968,7 +6123,7 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
             crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
             // SAFETY: this path is only used with a writable host destination.
             unsafe { to.write_bytes(0, n) };
-        } else if !read(at, to, n) {
+        } else if !read_kernel(at, to, n) {
             // A mapping may change between query and read.
             read_pieces(at, to, n);
         }
@@ -5981,10 +6136,10 @@ fn read_pieces(src: *const u8, dst: *mut u8, len: usize) {
     // that fails), zeros for what cannot be read.
     for_pieces(src as usize, len, 64 << 10, |at, n| {
         let to = dst.wrapping_add(at - src as usize);
-        if !read(at as *const u8, to, n) {
+        if !read_kernel(at as *const u8, to, n) {
             for_pieces(at, n, 4 << 10, |at, n| {
                 let to = dst.wrapping_add(at - src as usize);
-                if !read(at as *const u8, to, n) {
+                if !read_kernel(at as *const u8, to, n) {
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
                     // SAFETY: inside the destination, which is mapped.
@@ -6004,6 +6159,25 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
 /// Copies `len` bytes from `src` to `dst` unless a source page is not
 /// readable.
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    // In user mode (`crate::safe_copy`) up to its size: a page that faults
+    // comes back as a failure, and the caller's fallback reads around what
+    // is missing through the kernel, as after a failed kernel copy. The
+    // kernel is not asked for the same bytes again first: for a big read
+    // into a hole that copied everything before the hole twice (runs 86
+    // and 87: the texture uploads by index).
+    if crate::safe_copy::on() && len <= crate::safe_copy::most() {
+        // SAFETY: the destination is mapped writable memory of `len`
+        // bytes; a fault in either range is caught.
+        return unsafe { crate::safe_copy::copy(dst, src, len) };
+    }
+    read_kernel(src, dst, len)
+}
+
+/// [`read`] through the kernel alone: for the reads around a copy that
+/// failed (`read_sparse`, `read_pieces`), whose pieces are likely to fault
+/// again. A fault costs an exception dispatch, several microseconds; run 86
+/// took 6,126 a frame in such retries, for 312 copies that failed.
+fn read_kernel(src: *const u8, dst: *mut u8, len: usize) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut done = 0;

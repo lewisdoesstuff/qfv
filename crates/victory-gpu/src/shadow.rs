@@ -44,6 +44,11 @@ pub(crate) struct Shadow {
     merged: Mutex<std::collections::BTreeSet<usize>>,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
+    /// Ranges brought up to date lately, and what the journal and guards
+    /// said then (`VICTORY_REFRESH_FAST`): a refresh inside one finds it
+    /// current without asking or walking its pages while nothing there
+    /// changed since ([`Shadow::current`]).
+    memo: Mutex<Vec<crate::watch::Memo>>,
     /// Ranges shaders of a submission not yet copied back may be writing:
     /// title memory there is older than the copy.
     pending: Mutex<Vec<(usize, usize)>>,
@@ -255,10 +260,30 @@ pub(crate) fn card_stats() -> [u64; 10] {
 }
 
 /// The bytes of the hashes kept on the card for a copy of `size` bytes: 16
-/// for each 64 KiB piece (a copy that does not start on a piece boundary
-/// has one piece more).
+/// for each piece ([`card_piece`]; a copy that does not start on a piece
+/// boundary has one piece more).
 pub(crate) fn card_hash_bytes(size: u64) -> u64 {
-    (size / PIECE as u64 + 2) * 16
+    (size / card_piece() as u64 + 2) * 16
+}
+
+/// The piece the compare of a copy in the card's memory hashes, flags and
+/// has fetched (`VICTORY_CARD_PIECE_KB`: 4, 8, 16, 32 or 64; 16 by default,
+/// 64 as before). A shader that writes a few bytes of a piece costs the
+/// whole piece's fetch: at 64 KiB the copy-back fetched ~98 MB a frame
+/// for ~40 MB that had changed. Finer pieces cost 16 bytes of hash each on
+/// the card and a dword of results each per compare; a hash pass also
+/// takes the time of one piece, which is shorter.
+pub(crate) fn card_piece() -> usize {
+    static PIECE_BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PIECE_BYTES.get_or_init(|| {
+        match std::env::var("VICTORY_CARD_PIECE_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+        {
+            Some(kb @ (4 | 8 | 16 | 32 | 64)) => kb << 10,
+            _ => 16 << 10,
+        }
+    })
 }
 
 /// A buffer of `size` bytes in the card's memory for a title buffer's
@@ -456,9 +481,10 @@ pub(crate) fn joined_piece_runs(mut runs: Vec<CardSpan>) -> Vec<CardSpan> {
 }
 
 /// A declared range of a copy in the card's memory, as the compare on the
-/// card takes it: its offsets in the copy, its first 64 KiB piece (pieces
-/// are cut at multiples of 64 KiB of title memory; piece 0 holds offset
-/// 0), how many pieces hold it, and where the copy starts in piece 0.
+/// card takes it: its offsets in the copy, its first piece ([`card_piece`]
+/// bytes; pieces are cut at multiples of that of title memory; piece 0
+/// holds offset 0), how many pieces hold it, and where the copy starts in
+/// piece 0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CardSpan {
     pub(crate) from: u32,
@@ -471,13 +497,18 @@ pub(crate) struct CardSpan {
 /// [`CardSpan`] for offsets `[from, to)` (`from < to`) of a copy of title
 /// memory from `start` on.
 fn card_span_of(start: usize, from: usize, to: usize) -> CardSpan {
-    let pieces = pieces_of(start, from, to);
+    card_span_in(start, from, to, card_piece())
+}
+
+/// [`card_span_of`] with pieces of `unit` bytes.
+fn card_span_in(start: usize, from: usize, to: usize, unit: usize) -> CardSpan {
+    let pieces = pieces_in(start, from, to, unit);
     CardSpan {
         from: from as u32,
         to: to as u32,
         first: pieces.start as u32,
         pieces: pieces.len() as u32,
-        skew: (start % PIECE) as u32,
+        skew: (start % unit) as u32,
     }
 }
 
@@ -485,13 +516,18 @@ fn card_span_of(start: usize, from: usize, to: usize) -> CardSpan {
 /// `len` bytes of title memory from `start` on: what is fetched and merged
 /// of a piece the compare found differing.
 fn card_piece_of(start: usize, len: usize, span: &CardSpan, i: u32) -> (usize, usize) {
-    let (lo, hi) = piece_at(start, len, (span.first + i) as usize);
+    card_piece_in(start, len, span, i, card_piece())
+}
+
+/// [`card_piece_of`] with pieces of `unit` bytes.
+fn card_piece_in(start: usize, len: usize, span: &CardSpan, i: u32, unit: usize) -> (usize, usize) {
+    let (lo, hi) = piece_in(start, len, (span.first + i) as usize, unit);
     (lo.max(span.from as usize), hi.min(span.to as usize))
 }
 
 #[cfg(test)]
 mod card_tests {
-    use super::{CardSpan, PIECE, card_piece_of, card_span_of, joined, joined_piece_runs};
+    use super::{CardSpan, PIECE, card_piece_in, card_span_in, joined, joined_piece_runs};
 
     /// Joined runs hold every piece of the runs given, once, and no other.
     #[test]
@@ -538,11 +574,11 @@ mod card_tests {
 
     /// The offsets the compare's shader takes for a piece (`CARD_COMPARE`
     /// in host.rs), before it widens them to 16 bytes.
-    fn shader_piece(span: &CardSpan, i: u32) -> (u32, u32) {
+    fn shader_piece(span: &CardSpan, i: u32, unit: u32) -> (u32, u32) {
         let piece = span.first + i;
-        let lo = piece * 65536;
+        let lo = piece * unit;
         let lo = if lo > span.skew { lo - span.skew } else { 0 };
-        let hi = (piece + 1) * 65536 - span.skew;
+        let hi = (piece + 1) * unit - span.skew;
         (lo.max(span.from), hi.min(span.to))
     }
 
@@ -550,6 +586,12 @@ mod card_tests {
     /// arithmetic names the same bytes as ours.
     #[test]
     fn the_shader_and_the_merge_cut_the_same_pieces() {
+        for unit in [4096usize, 16 << 10, PIECE] {
+            cut_the_same_pieces(unit);
+        }
+    }
+
+    fn cut_the_same_pieces(unit: usize) {
         for start in [
             0usize,
             4096,
@@ -567,14 +609,16 @@ mod card_tests {
                 (2 * PIECE, len),
                 (12345, 4 * PIECE + 7),
             ] {
-                let span = card_span_of(start, from, to);
+                let span = card_span_in(start, from, to, unit);
                 let mut at = from;
                 for i in 0..span.pieces {
-                    let (lo, hi) = card_piece_of(start, len, &span, i);
+                    let (lo, hi) = card_piece_in(start, len, &span, i, unit);
                     assert_eq!(lo, at, "{start:#x} {from} {to} piece {i}");
-                    assert!(hi > lo && hi - lo <= PIECE);
+                    assert!(hi > lo && hi - lo <= unit);
+                    // Pieces end at multiples of the unit of title memory.
+                    assert!(hi == to || (start + hi) % unit == 0);
                     assert_eq!(
-                        shader_piece(&span, i),
+                        shader_piece(&span, i, unit as u32),
                         (lo as u32, hi as u32),
                         "{start:#x} {from} {to} piece {i}"
                     );
@@ -1177,6 +1221,10 @@ fn give_back(v: Vec<u8>) {
 }
 
 const NOT_WATCHED: u8 = 2;
+
+/// Memos a copy keeps ([`Shadow::remember`]): most copies are refreshed
+/// through one or two ranges; the big windows through a few.
+const MEMOS: usize = 4;
 
 #[cfg(test)]
 mod difference_tests {
@@ -2100,16 +2148,26 @@ fn kept_most() -> u64 {
 /// hold offsets `[from, to)` of a copy of memory from `start` on
 /// (`from < to`); piece 0 holds offset 0.
 fn pieces_of(start: usize, from: usize, to: usize) -> std::ops::Range<usize> {
-    let first = start / PIECE;
-    (start + from) / PIECE - first..(start + to - 1) / PIECE - first + 1
+    pieces_in(start, from, to, PIECE)
+}
+
+/// [`pieces_of`] with pieces of `unit` bytes.
+fn pieces_in(start: usize, from: usize, to: usize, unit: usize) -> std::ops::Range<usize> {
+    let first = start / unit;
+    (start + from) / unit - first..(start + to - 1) / unit - first + 1
 }
 
 /// The offsets that piece `piece` holds of a copy of `len` bytes of memory
 /// from `start` on.
 fn piece_at(start: usize, len: usize, piece: usize) -> (usize, usize) {
-    let first = start / PIECE;
-    let lo = ((first + piece) * PIECE).saturating_sub(start);
-    let hi = ((first + piece + 1) * PIECE - start).min(len);
+    piece_in(start, len, piece, PIECE)
+}
+
+/// [`piece_at`] with pieces of `unit` bytes.
+fn piece_in(start: usize, len: usize, piece: usize, unit: usize) -> (usize, usize) {
+    let first = start / unit;
+    let lo = ((first + piece) * unit).saturating_sub(start);
+    let hi = ((first + piece + 1) * unit - start).min(len);
     (lo, hi)
 }
 
@@ -2438,6 +2496,7 @@ impl Shadow {
             copied: Mutex::new(vec![0; pages as usize]),
             merged: Mutex::default(),
             watched: AtomicU8::new(0),
+            memo: Mutex::default(),
             pending: Mutex::default(),
             flights: Mutex::default(),
             before: Mutex::default(),
@@ -3167,9 +3226,25 @@ impl Shadow {
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
-            if let Some((now, written)) = crate::watch::writes(from, to, true) {
+            if crate::watch::fast() && self.current(from, to) {
+                #[cfg(feature = "diagnostics")]
+                {
+                    use crate::copystat::{C, add};
+                    add(C::MemoHits, 1);
+                    add(C::MemoBytes, (to - from) as u64);
+                    add(C::Checked, (to - from) as u64);
+                    add(C::Unchanged, (to - from) as u64);
+                }
+                return 0;
+            }
+            if let Some((now, written, memo)) = crate::watch::writes_memo(from, to, true) {
                 self.watched.store(1, Ordering::Relaxed);
                 let copied = self.copy_stale(from, to, now, &written);
+                // Every stale page of the range is taken (in the range):
+                // the bytes are current as of the asking.
+                if let Some(memo) = memo.filter(|_| crate::watch::fast()) {
+                    self.remember(memo);
+                }
                 self.refresh_check(from, to);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -3189,6 +3264,41 @@ impl Shadow {
         #[cfg(feature = "diagnostics")]
         crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
         to - from
+    }
+
+    /// Whether `[from, to)` is current by a memo of a refresh around it
+    /// ([`crate::watch::Memo::holds`]). A memo that no longer holds there
+    /// is dropped: the refresh that follows makes a new one.
+    fn current(&self, from: usize, to: usize) -> bool {
+        let found = {
+            let memos = self.memo.lock().unwrap_or_else(|e| e.into_inner());
+            memos
+                .iter()
+                .rposition(|m| m.from <= from && to <= m.to)
+                .map(|i| (i, memos[i]))
+        };
+        let Some((i, memo)) = found else {
+            return false;
+        };
+        if memo.holds(from, to) {
+            return true;
+        }
+        let mut memos = self.memo.lock().unwrap_or_else(|e| e.into_inner());
+        if memos.get(i) == Some(&memo) {
+            memos.remove(i);
+        }
+        false
+    }
+
+    /// Keeps `memo` (at most [`MEMOS`], the oldest let go first), in place
+    /// of memos inside it.
+    fn remember(&self, memo: crate::watch::Memo) {
+        let mut memos = self.memo.lock().unwrap_or_else(|e| e.into_inner());
+        memos.retain(|m| !(memo.from <= m.from && m.to <= memo.to));
+        if memos.len() >= MEMOS {
+            memos.remove(0);
+        }
+        memos.push(memo);
     }
 
     /// Diagnostic (`VICTORY_REFRESH_CHECK=1`; off by default): after a
@@ -3380,13 +3490,20 @@ impl Shadow {
         );
         give_back(title);
         let mut bytes = 0;
-        for (o, n) in runs {
-            let at = from - start + o;
-            self.changed(at, at + n);
-            self.card_changed(at, at + n);
+        for &(o, n) in &runs {
             #[cfg(feature = "diagnostics")]
             crate::write_sites::copied(from + o, from + o + n);
             bytes += n;
+        }
+        // Scattered bytes differ as thousands of short runs (runs 82 and
+        // 86: 400,000-500,000 sends a frame to copies in the card's memory,
+        // each a copy and a hash pass): runs close together go up as one.
+        // The bytes between them are equal here, and no shader writes this
+        // range (the refresh leaves those alone).
+        for (o, n) in join_runs(&runs, send_gap()) {
+            let at = from - start + o;
+            self.changed(at, at + n);
+            self.card_changed(at, at + n);
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -3662,16 +3779,7 @@ impl Shadow {
         let skip: Vec<(usize, usize)> = {
             let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
             let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
-            dirty
-                .iter()
-                .copied()
-                .chain(
-                    sent.iter()
-                        .filter(|s| s.2 > fetched_after)
-                        .map(|s| (s.0, s.1)),
-                )
-                .filter(|&(a, b)| a < at + n && b > at)
-                .collect()
+            left_to_title(&dirty, &sent, fetched_after, at, at + n)
         };
         title.clear();
         title.resize(n, 0);
@@ -3700,6 +3808,63 @@ impl Shadow {
         n
     }
 }
+
+/// For the relay's merge of a fetch (`Shadow::card_merge_relay`): the
+/// ranges of `[from, to)` (offsets in a copy in the card's memory) whose
+/// bytes stay the title's, whatever the fetch brought: those of the CPU's
+/// side not sent up yet (`dirty`), and those sent up (`sent`: range, send
+/// number) after send `fetched_after`, which the card may not have had
+/// when the fetch read it. A fetch on the main queue counts every send put
+/// on the queue ahead of it; one on the relay's copy queue only those ahead
+/// of the flights it lands (`crate::copy_queue`).
+pub(crate) fn left_to_title(
+    dirty: &[(usize, usize)],
+    sent: &[(usize, usize, u64)],
+    fetched_after: u64,
+    from: usize,
+    to: usize,
+) -> Vec<(usize, usize)> {
+    dirty
+        .iter()
+        .copied()
+        .chain(
+            sent.iter()
+                .filter(|s| s.2 > fetched_after)
+                .map(|s| (s.0, s.1)),
+        )
+        .filter(|&(a, b)| a < to && b > from)
+        .collect()
+}
+
+/// Runs `(offset, length)` in order, joined where fewer than `gap` bytes lie
+/// between them; every byte of a run is in exactly one joined run, and no
+/// joined run reaches past the first or last run.
+pub(crate) fn join_runs(runs: &[(usize, usize)], gap: usize) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(runs.len().min(64));
+    for &(o, n) in runs {
+        match out.last_mut() {
+            Some((a, m)) if o < *a + *m + gap => *m = (o + n).max(*a + *m) - *a,
+            _ => out.push((o, n)),
+        }
+    }
+    out
+}
+
+/// The gap below which the changed runs a refresh's compare finds go up to
+/// a copy in the card's memory as one (`VICTORY_CARD_SEND_GAP`, bytes; 4096
+/// by default; 0 sends each run, as before).
+fn send_gap() -> usize {
+    static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *GAP.get_or_init(|| {
+        std::env::var("VICTORY_CARD_SEND_GAP")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(4096)
+    })
+}
+
+#[cfg(test)]
+mod relay_order_tests;
 
 struct Entry {
     end: u64,

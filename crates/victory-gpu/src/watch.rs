@@ -70,6 +70,10 @@ struct Journal {
     /// other ahead asking is made, and `ahead` stays, until
     /// [`ask_once_end`].
     kept: bool,
+    /// Per [`BUCKET`] pages: the highest asking in `written` there, so that
+    /// "was anything of this range written after asking N" ([`Memo`]) looks
+    /// at a few numbers and not at every page.
+    bucket: BTreeMap<usize, u64>,
 }
 
 static JOURNAL: Mutex<Journal> = Mutex::new(Journal {
@@ -79,7 +83,18 @@ static JOURNAL: Mutex<Journal> = Mutex::new(Journal {
     ahead: Vec::new(),
     ahead_asked: 0,
     kept: false,
+    bucket: BTreeMap::new(),
 });
+
+/// Pages (and guarded blocks) per bucket of the change maxima: 4 MiB.
+const BUCKET: usize = 64;
+
+/// Notes page `page` written at asking `now`.
+fn note(j: &mut Journal, page: usize, now: u64) {
+    j.written.insert(page, now);
+    let b = j.bucket.entry(page / BUCKET).or_insert(0);
+    *b = (*b).max(now);
+}
 
 /// Ranges of one submission closer than this are asked about together:
 /// walking the pages between them costs less than another kernel call (a
@@ -96,9 +111,10 @@ const AHEAD_MAX: usize = (1 << 30) / PAGE;
 /// 456 ms, in run 14). Ranges that are not write-watched, or lie alone, are
 /// left to `writes`.
 pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
+    // View memory we guard is not write-watched: the asking would fail.
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
-        .filter(|r| r.0 < r.1)
+        .filter(|r| r.0 < r.1 && !(fast() && known_view(r.0)))
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
         .collect();
     if pieces.len() < 2 {
@@ -216,7 +232,10 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
             continue;
         }
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        if !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) && ask_kernel(j, first, last) {
+        if !j.ahead.iter().any(|&(a, b)| a <= first && last <= b)
+            && !(fast() && known_view(start))
+            && ask_kernel(j, first, last)
+        {
             j.ahead.push((first, last));
         }
     }
@@ -250,7 +269,7 @@ pub(crate) fn wrote(at: usize, len: usize) {
     // (fxceless/victory-fork#410).
     j.ahead_asked = now;
     for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
-        j.written.insert(page, now);
+        note(&mut j, page, now);
     }
 }
 
@@ -307,7 +326,7 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
     let now = j.ahead_asked;
     for k in 0..count {
         let page = j.found[k] / PAGE;
-        j.written.insert(page, now);
+        note(j, page, now);
     }
     true
 }
@@ -340,6 +359,18 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
+    writes_memo(start, end, guarded).map(|(now, written, _)| (now, written))
+}
+
+/// [`writes`], and what a copy that takes every page of `[start, end)` the
+/// answer says is stale may remember of it ([`Memo`]): `None` where the
+/// answer cannot vouch for later (view memory not all guarded, blocks noted
+/// unmapped).
+pub(crate) fn writes_memo(
+    start: usize,
+    end: usize,
+    guarded: bool,
+) -> Option<(u64, Vec<(usize, u64)>, Option<Memo>)> {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
@@ -347,31 +378,46 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     let j = &mut *j;
     // Asked ahead with the submission's other ranges: the journal has it.
     if j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+        let memo = Memo {
+            from: start,
+            to: end,
+            now: j.asked,
+            guards: None,
+        };
         return Some((
             j.ahead_asked,
             j.written
                 .range(first..last)
                 .map(|(&p, &w)| (p, w))
                 .collect(),
+            Some(memo),
         ));
     }
+    // View memory we guard already: the kernel would refuse the asking (it
+    // is not write-watched), so it is not asked.
+    let known_view = guarded && fast() && known_view(start);
     let mut count = (last - first) * PAGE / KERNEL_PAGE;
     j.found.resize(count.max(j.found.len()), 0);
     let mut granularity = 0;
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
-    // SAFETY: the answer buffer holds `count` entries.
-    let failed = unsafe {
-        GetWriteWatch(
-            WRITE_WATCH_FLAG_RESET,
-            (first * PAGE) as *const _,
-            (last - first) * PAGE,
-            j.found.as_mut_ptr().cast(),
-            &mut count,
-            &mut granularity,
-        )
-    } != 0;
-    let guarded = if failed {
+    let failed = known_view
+        // SAFETY: the answer buffer holds `count` entries.
+        || unsafe {
+            GetWriteWatch(
+                WRITE_WATCH_FLAG_RESET,
+                (first * PAGE) as *const _,
+                (last - first) * PAGE,
+                j.found.as_mut_ptr().cast(),
+                &mut count,
+                &mut granularity,
+            )
+        } != 0;
+    #[cfg(feature = "diagnostics")]
+    if known_view {
+        crate::copystat::add(crate::copystat::C::ViewAsksSkipped, 1);
+    }
+    let (guarded, seq) = if failed {
         count = 0;
         if !guarded {
             return None;
@@ -384,9 +430,10 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
             crate::copystat::C::GuardUs,
             guarding.elapsed().as_micros() as u64,
         );
-        written?
+        let g = written?;
+        (g.written, g.whole.then_some(g.seq))
     } else {
-        Vec::new()
+        (Vec::new(), None)
     };
     #[cfg(feature = "diagnostics")]
     {
@@ -399,14 +446,23 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     let now = j.asked;
     let pages = j.found[..count].iter().map(|&at| at / PAGE).chain(guarded);
     for page in pages.collect::<Vec<_>>() {
-        j.written.insert(page, now);
+        note(j, page, now);
     }
+    // A view that is not all guarded now (blocks unmapped, or refused the
+    // guard) is looked at again at every refresh, as before.
+    let memo = (!failed || seq.is_some()).then_some(Memo {
+        from: start,
+        to: end,
+        now,
+        guards: seq,
+    });
     Some((
         now,
         j.written
             .range(first..last)
             .map(|(&p, &w)| (p, w))
             .collect(),
+        memo,
     ))
 }
 
@@ -444,6 +500,87 @@ impl Tracked {
     }
 }
 
+/// Whether refreshes skip what cannot have changed (`VICTORY_REFRESH_FAST`,
+/// on; `=0` as before): a copy remembers ranges it brought up to date
+/// ([`Memo`]) and takes them again only when the journal or the guards say
+/// something there changed since; and view memory we guard is not asked of
+/// the kernel's write watch, which refuses it.
+pub(crate) fn fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_FAST").is_none_or(|v| v != "0"))
+}
+
+/// Whether the block at `start` is one we guard, or noted unmapped: view
+/// memory (as [`guard`] decides without asking Windows).
+fn known_view(start: usize) -> bool {
+    let g = guards();
+    let block = start / BLOCK;
+    g.protected.contains(&block) || g.absent.contains(&block)
+}
+
+/// What a copy knows of a range it brought up to date ([`writes_memo`]):
+/// every byte of `[from, to)` was current at asking `now`, and (for view
+/// memory) every block of it guarded and clean at guard change `guards`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Memo {
+    pub(crate) from: usize,
+    pub(crate) to: usize,
+    now: u64,
+    /// `None`: write-watched memory, which needs the submission's asking to
+    /// stand over the range to be answered from the journal.
+    guards: Option<u64>,
+}
+
+impl Memo {
+    /// Whether `[from, to)` (inside the memo's range) is still current: no
+    /// page of it noted written after the memo's asking, no block of it
+    /// opened or remapped since, and for write-watched memory the
+    /// submission's asking standing over it (else the kernel must be asked,
+    /// as [`writes`] would).
+    pub(crate) fn holds(&self, from: usize, to: usize) -> bool {
+        if from < self.from || to > self.to || from >= to {
+            return false;
+        }
+        let (first, last) = (from / PAGE, to.div_ceil(PAGE));
+        {
+            let j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+            if self.guards.is_none() && !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+                return false;
+            }
+            if changed_after(&j.bucket, &j.written, first, last, self.now) {
+                return false;
+            }
+        }
+        if let Some(seq) = self.guards {
+            let g = guards();
+            let (first, last) = (from / BLOCK, to.div_ceil(BLOCK));
+            if changed_after(&g.bucket, &g.changed_at, first, last, seq) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Whether any unit of `[first, last)` has a number above `after` in `at`
+/// (unit -> number), looked up through `bucket` (unit / [`BUCKET`] -> the
+/// highest number there).
+fn changed_after(
+    bucket: &BTreeMap<usize, u64>,
+    at: &BTreeMap<usize, u64>,
+    first: usize,
+    last: usize,
+    after: u64,
+) -> bool {
+    bucket
+        .range(first / BUCKET..=(last - 1) / BUCKET)
+        .filter(|&(_, &most)| most > after)
+        .any(|(&b, _)| {
+            at.range((b * BUCKET).max(first)..((b + 1) * BUCKET).min(last))
+                .any(|(_, &n)| n > after)
+        })
+}
+
 /// Guarded blocks of view memory.
 const BLOCK: usize = PAGE;
 
@@ -455,6 +592,13 @@ struct Guards {
     /// Blocks already copied as zeros. While they remain wholly uncommitted,
     /// the copy can skip hundreds of MB of failing kernel reads per world frame.
     absent: BTreeSet<usize>,
+    /// Counts changes that leave a block not clean (a write opened it, the
+    /// runtime remapped it): [`Memo`]s of view memory are against it.
+    seq: u64,
+    /// Block -> the change ([`Guards::seq`]) that last left it not clean.
+    changed_at: BTreeMap<usize, u64>,
+    /// Per [`BUCKET`] blocks: the highest of `changed_at` there.
+    bucket: BTreeMap<usize, u64>,
     /// Block ranges a write through the kernel is under way in
     /// ([`writing`]): not guarded again until it is done, or it fails.
     busy: Vec<(usize, usize, std::time::Instant)>,
@@ -470,8 +614,30 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     protected: BTreeSet::new(),
     clean: BTreeSet::new(),
     absent: BTreeSet::new(),
+    seq: 0,
+    changed_at: BTreeMap::new(),
+    bucket: BTreeMap::new(),
     busy: Vec::new(),
 });
+
+/// Block `block` is no longer clean (opened, or remapped): a change.
+fn unclean(g: &mut Guards, block: usize) {
+    g.seq += 1;
+    let seq = g.seq;
+    g.changed_at.insert(block, seq);
+    let b = g.bucket.entry(block / BUCKET).or_insert(0);
+    *b = (*b).max(seq);
+}
+
+/// What [`guard`] found of a range of view memory.
+struct Guarded {
+    /// The pages of blocks written since they were last guarded.
+    written: Vec<usize>,
+    /// The guards' change count when it looked ([`Guards::seq`]).
+    seq: u64,
+    /// Whether every block of the range is guarded and clean now.
+    whole: bool,
+}
 
 #[cfg_attr(feature = "diagnostics", track_caller)]
 fn guards() -> std::sync::MutexGuard<'static, Guards> {
@@ -722,6 +888,7 @@ pub fn title_pages_written(section: usize, offset: u64, len: usize) {
         let clean: Vec<usize> = g.clean.range(b..b + count).copied().collect();
         for block in clean {
             g.clean.remove(&block);
+            unclean(&mut g, block);
         }
     }
 }
@@ -783,7 +950,7 @@ fn guard_aliases(g: &mut Guards, written: &[usize]) {
 /// For view memory: the pages of `[start, end)`'s blocks written since
 /// they were last guarded (all of a block's pages), guarding them again
 /// before the caller copies them. `None` if the memory is not a view.
-fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
+fn guard(start: usize, end: usize) -> Option<Guarded> {
     // A range whose first block the guards hold already (read-only by our
     // hand, or noted absent) is a view: no question to Windows. The
     // question walks the page tables to the end of the pages that share the
@@ -814,7 +981,11 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     let clean: Vec<usize> = g.clean.range(first..last).copied().collect();
     if clean.len() == last - first {
         // Nothing written, mapped or new since the range was last taken.
-        return Some(written);
+        return Some(Guarded {
+            written,
+            seq: g.seq,
+            whole: true,
+        });
     }
     let mut next_clean = 0;
     let mut uncommitted_until = first;
@@ -852,7 +1023,12 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         }
     }
     guard_aliases(&mut g, &taken);
-    Some(written)
+    let whole = g.clean.range(first..last).count() == last - first;
+    Some(Guarded {
+        written,
+        seq: g.seq,
+        whole,
+    })
 }
 
 /// For diagnostics: whether `at`'s block is guarded (read-only by our
@@ -1089,6 +1265,7 @@ fn open(g: &mut Guards, start: usize, end: usize) -> usize {
     for &block in &blocks {
         g.protected.remove(&block);
         g.clean.remove(&block);
+        unclean(g, block);
         let mut old = 0;
         // SAFETY: a block we made read-only.
         unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) };
@@ -1103,6 +1280,7 @@ fn open(g: &mut Guards, start: usize, end: usize) -> usize {
                     #[cfg(feature = "diagnostics")]
                     ALIASES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
+                unclean(g, other);
             }
         }
     }
@@ -1169,6 +1347,7 @@ impl Drop for Writing {
         let taken: Vec<usize> = g.clean.range(first..last).copied().collect();
         for block in taken.into_iter().chain(others) {
             g.clean.remove(&block);
+            unclean(&mut g, block);
         }
     }
 }
@@ -1262,6 +1441,7 @@ pub(crate) fn write_back(at: usize, data: &[u8]) -> WriteBack {
                 for other in s.aliases(block) {
                     if !blocks.contains(&other) {
                         g.clean.remove(&other);
+                        unclean(&mut g, other);
                     }
                 }
             }
@@ -1274,7 +1454,7 @@ pub(crate) fn write_back(at: usize, data: &[u8]) -> WriteBack {
             .map(|p| (p, j.written.get(&p).copied().unwrap_or(0)))
             .collect();
         for page in pages {
-            j.written.insert(page, now);
+            note(&mut j, page, now);
         }
         drop(g);
         #[cfg(feature = "diagnostics")]
@@ -1457,59 +1637,70 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     let absent: Vec<usize> = g.absent.range(range.clone()).copied().collect();
     for block in absent {
         g.absent.remove(&block);
+        unclean(&mut g, block);
     }
     let blocks: Vec<usize> = g.protected.range(range).copied().collect();
     for block in blocks {
         g.protected.remove(&block);
         g.clean.remove(&block);
+        unclean(&mut g, block);
     }
 }
 
-/// Registers the handler that takes writes to guarded blocks, once, ahead
-/// of the crash reporter's.
-pub(crate) fn install() {
+/// The handler that takes writes to guarded blocks: opens the block and
+/// notes it written. Also called by `crate::safe_copy`'s handler for a
+/// write fault in our own copy routine.
+///
+/// # Safety
+/// `info` is the exception being dispatched.
+pub(crate) unsafe extern "system" fn on_write(
+    info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
+) -> i32 {
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
     use windows_sys::Win32::System::Diagnostics::Debug::{
-        AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
-        EXCEPTION_POINTERS,
+        EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
     };
-    unsafe extern "system" fn on_write(info: *mut EXCEPTION_POINTERS) -> i32 {
-        // SAFETY: the system passes the exception being dispatched.
-        let r = unsafe { &*(*info).ExceptionRecord };
-        const WRITE: usize = 1;
-        if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS
-            || r.NumberParameters < 2
-            || r.ExceptionInformation[0] != WRITE
-        {
-            return EXCEPTION_CONTINUE_SEARCH;
-        }
-        let at = r.ExceptionInformation[1];
-        // A write-site sample's read-only page (diagnostics).
-        #[cfg(feature = "diagnostics")]
-        // SAFETY: the exception being dispatched.
-        if unsafe { crate::write_sites::sampled_fault(info, at) } {
-            return EXCEPTION_CONTINUE_EXECUTION;
-        }
-        // Held across both checks: another thread may have opened the block
-        // since this one faulted, and a copy may have guarded it again since
-        // (then it is ours again, not read-only for some other reason).
-        let mut g = guards();
-        if open(&mut g, at, at + 1) != 0 {
-            drop(g);
-            #[cfg(feature = "diagnostics")]
-            {
-                crate::copystat::add(crate::copystat::C::GuardFaults, 1);
-                // SAFETY: the exception being dispatched.
-                unsafe { crate::write_sites::guard_fault(info, at, BLOCK) };
-            }
-            return EXCEPTION_CONTINUE_EXECUTION;
-        }
-        if writable(at) {
-            EXCEPTION_CONTINUE_EXECUTION
-        } else {
-            EXCEPTION_CONTINUE_SEARCH
-        }
+    // SAFETY: the system passes the exception being dispatched.
+    let r = unsafe { &*(*info).ExceptionRecord };
+    const WRITE: usize = 1;
+    if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS
+        || r.NumberParameters < 2
+        || r.ExceptionInformation[0] != WRITE
+    {
+        return EXCEPTION_CONTINUE_SEARCH;
     }
+    let at = r.ExceptionInformation[1];
+    // A write-site sample's read-only page (diagnostics).
+    #[cfg(feature = "diagnostics")]
+    // SAFETY: the exception being dispatched.
+    if unsafe { crate::write_sites::sampled_fault(info, at) } {
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    // Held across both checks: another thread may have opened the block
+    // since this one faulted, and a copy may have guarded it again since
+    // (then it is ours again, not read-only for some other reason).
+    let mut g = guards();
+    if open(&mut g, at, at + 1) != 0 {
+        drop(g);
+        #[cfg(feature = "diagnostics")]
+        {
+            crate::copystat::add(crate::copystat::C::GuardFaults, 1);
+            // SAFETY: the exception being dispatched.
+            unsafe { crate::write_sites::guard_fault(info, at, BLOCK) };
+        }
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if writable(at) {
+        EXCEPTION_CONTINUE_EXECUTION
+    } else {
+        EXCEPTION_CONTINUE_SEARCH
+    }
+}
+
+/// Registers the handler that takes writes to guarded blocks ([`on_write`]),
+/// once, ahead of the crash reporter's.
+pub(crate) fn install() {
+    use windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler;
     static ONCE: std::sync::Once = std::sync::Once::new();
     #[cfg(feature = "diagnostics")]
     crate::write_sites::init();
@@ -1532,8 +1723,16 @@ fn writable(at: usize) -> bool {
 }
 
 #[cfg(test)]
+mod memo_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`super::guard`]'s pages, as these tests look at them.
+    fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
+        super::guard(start, end).map(|g| g.written)
+    }
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };

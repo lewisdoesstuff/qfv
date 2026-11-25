@@ -30,7 +30,11 @@ mod budget;
 mod bytes;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
+#[cfg(all(windows, test))]
+mod card_compare_tests;
 pub mod console;
+#[cfg(windows)]
+mod copy_queue;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 pub mod descriptor;
@@ -57,6 +61,8 @@ pub mod query;
 pub mod queue;
 pub mod resource;
 pub mod root;
+#[cfg(windows)]
+mod safe_copy;
 #[cfg(windows)]
 mod sampler;
 #[cfg(windows)]
