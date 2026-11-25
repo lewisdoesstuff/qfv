@@ -780,6 +780,33 @@ fn unwind(
             context.Rip = unsafe { (rsp as *const u64).read() };
             context.Rsp += 8;
         } else {
+            // A function with a frame register is unwound from that
+            // register: one that does not point into the stack (a frame
+            // mid-prologue, or one the walk got wrong) would be read
+            // through, and was (run 58: a read of all ones killed the
+            // game). The walk stops there instead.
+            // SAFETY: `entry` belongs to `image`; its unwind information is
+            // in the image (4 header bytes; byte 3 is the frame register
+            // and its offset).
+            let frame_register = unsafe {
+                *((image + u64::from((*entry).Anonymous.UnwindData)) as *const u8).add(3)
+            } & 0x0f;
+            if frame_register != 0 {
+                let value = match frame_register {
+                    3 => context.Rbx,
+                    5 => context.Rbp,
+                    6 => context.Rsi,
+                    7 => context.Rdi,
+                    12 => context.R12,
+                    13 => context.R13,
+                    14 => context.R14,
+                    15 => context.R15,
+                    _ => 0,
+                } as usize;
+                if value < low || value >= high {
+                    break;
+                }
+            }
             let (mut data, mut frame) = (std::ptr::null_mut(), 0);
             // SAFETY: `entry` belongs to `image`; the context is our copy.
             unsafe {
