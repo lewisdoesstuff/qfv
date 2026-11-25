@@ -619,6 +619,44 @@ struct Guards {
     /// Block ranges a write through the kernel is under way in
     /// ([`writing`]): not guarded again until it is done, or it fails.
     busy: Vec<(usize, usize, std::time::Instant)>,
+    /// Diagnostics: block -> what last left it not clean ([`opened`]).
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    why: BTreeMap<usize, u8>,
+}
+
+/// Diagnostics: what left a guarded block not clean (`crate::stale_diag`).
+/// The `ALIAS` bit: at another address showing the same pages.
+pub(crate) mod opened {
+    pub(crate) const FAULT: u8 = 1;
+    pub(crate) const KERNEL: u8 = 2;
+    pub(crate) const OURS: u8 = 3;
+    pub(crate) const SECTION: u8 = 4;
+    pub(crate) const KERNEL_DONE: u8 = 5;
+    pub(crate) const WRITE_BACK: u8 = 6;
+    pub(crate) const REMAP_ABSENT: u8 = 7;
+    pub(crate) const REMAP: u8 = 8;
+    pub(crate) const ALIAS: u8 = 0x10;
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn name(why: u8) -> String {
+        let base = match why & 0xf {
+            0 => "never-clean",
+            FAULT => "title-fault",
+            KERNEL => "kernel-write",
+            OURS => "ours",
+            SECTION => "section-write",
+            KERNEL_DONE => "kernel-write-done",
+            WRITE_BACK => "write-back",
+            REMAP_ABSENT => "remap-absent",
+            REMAP => "remap",
+            _ => "?",
+        };
+        if why & ALIAS != 0 {
+            format!("alias:{base}")
+        } else {
+            base.to_string()
+        }
+    }
 }
 
 impl Guards {
@@ -635,10 +673,15 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     changed_at: BTreeMap::new(),
     bucket: BTreeMap::new(),
     busy: Vec::new(),
+    why: BTreeMap::new(),
 });
 
 /// Block `block` is no longer clean (opened, or remapped): a change.
-fn unclean(g: &mut Guards, block: usize) {
+fn unclean(g: &mut Guards, block: usize, why: u8) {
+    #[cfg(feature = "diagnostics")]
+    g.why.insert(block, why);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = why;
     g.seq += 1;
     let seq = g.seq;
     g.changed_at.insert(block, seq);
@@ -905,7 +948,7 @@ pub fn title_pages_written(section: usize, offset: u64, len: usize) {
         let clean: Vec<usize> = g.clean.range(b..b + count).copied().collect();
         for block in clean {
             g.clean.remove(&block);
-            unclean(&mut g, block);
+            unclean(&mut g, block, opened::SECTION | opened::ALIAS);
         }
     }
 }
@@ -1046,6 +1089,27 @@ fn guard(start: usize, end: usize) -> Option<Guarded> {
         seq: g.seq,
         whole,
     })
+}
+
+/// For diagnostics (`crate::stale_diag`): of `block`, what last left it not
+/// clean ([`opened`]), whether it is guarded, clean, absent, in a kernel
+/// write under way, and the blocks that show the same pages elsewhere.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn block_story(block: usize) -> (u8, bool, bool, bool, bool, Vec<usize>) {
+    let aliases = if aliases_on() {
+        shown().aliases(block)
+    } else {
+        Vec::new()
+    };
+    let g = guards();
+    (
+        g.why.get(&block).copied().unwrap_or(0),
+        g.protected.contains(&block),
+        g.clean.contains(&block),
+        g.absent.contains(&block),
+        g.busy(block),
+        aliases,
+    )
 }
 
 /// For diagnostics: whether `at`'s block is guarded (read-only by our
@@ -1272,7 +1336,7 @@ fn uncommitted_end(block: usize) -> usize {
 
 /// Gives write access back to the guarded blocks of `[start, end)` and
 /// notes them written; how many were guarded.
-fn open(g: &mut Guards, start: usize, end: usize) -> usize {
+fn open(g: &mut Guards, start: usize, end: usize, why: u8) -> usize {
     use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
     let blocks: Vec<usize> = g
         .protected
@@ -1282,7 +1346,7 @@ fn open(g: &mut Guards, start: usize, end: usize) -> usize {
     for &block in &blocks {
         g.protected.remove(&block);
         g.clean.remove(&block);
-        unclean(g, block);
+        unclean(g, block, why);
         let mut old = 0;
         // SAFETY: a block we made read-only.
         unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) };
@@ -1297,7 +1361,7 @@ fn open(g: &mut Guards, start: usize, end: usize) -> usize {
                     #[cfg(feature = "diagnostics")]
                     ALIASES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
-                unclean(g, other);
+                unclean(g, other, why | opened::ALIAS);
             }
         }
     }
@@ -1325,7 +1389,7 @@ pub fn writing(at: usize, len: usize) -> Writing {
         if len > 0 {
             g.busy.push((blocks.0, blocks.1, std::time::Instant::now()));
         }
-        open(&mut g, at, end)
+        open(&mut g, at, end, opened::KERNEL)
     };
     #[cfg(feature = "diagnostics")]
     crate::write_sites::kernel_writing(at, len, _opened * BLOCK);
@@ -1362,9 +1426,11 @@ impl Drop for Writing {
         }
         // Taken by a copy while the write went on: taken again.
         let taken: Vec<usize> = g.clean.range(first..last).copied().collect();
-        for block in taken.into_iter().chain(others) {
+        let own = taken.len();
+        for (i, block) in taken.into_iter().chain(others).enumerate() {
             g.clean.remove(&block);
-            unclean(&mut g, block);
+            let alias = if i < own { 0 } else { opened::ALIAS };
+            unclean(&mut g, block, opened::KERNEL_DONE | alias);
         }
     }
 }
@@ -1458,7 +1524,7 @@ pub(crate) fn write_back(at: usize, data: &[u8]) -> WriteBack {
                 for other in s.aliases(block) {
                     if !blocks.contains(&other) {
                         g.clean.remove(&other);
-                        unclean(&mut g, other);
+                        unclean(&mut g, other, opened::WRITE_BACK | opened::ALIAS);
                     }
                 }
             }
@@ -1577,7 +1643,7 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
             WRITTEN[2].fetch_add(guarded, Relaxed);
         }
         if mode & 1 != 0 && guarded != 0 {
-            open(&mut g, at, end);
+            open(&mut g, at, end, opened::OURS);
         }
     }
     // A placed texture there changed with no descriptor written.
@@ -1654,13 +1720,13 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     let absent: Vec<usize> = g.absent.range(range.clone()).copied().collect();
     for block in absent {
         g.absent.remove(&block);
-        unclean(&mut g, block);
+        unclean(&mut g, block, opened::REMAP_ABSENT);
     }
     let blocks: Vec<usize> = g.protected.range(range).copied().collect();
     for block in blocks {
         g.protected.remove(&block);
         g.clean.remove(&block);
-        unclean(&mut g, block);
+        unclean(&mut g, block, opened::REMAP);
     }
 }
 
@@ -1697,7 +1763,7 @@ pub(crate) unsafe extern "system" fn on_write(
     // since this one faulted, and a copy may have guarded it again since
     // (then it is ours again, not read-only for some other reason).
     let mut g = guards();
-    if open(&mut g, at, at + 1) != 0 {
+    if open(&mut g, at, at + 1, opened::FAULT) != 0 {
         drop(g);
         #[cfg(feature = "diagnostics")]
         {
