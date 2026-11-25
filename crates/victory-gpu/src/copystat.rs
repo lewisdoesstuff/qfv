@@ -1258,6 +1258,12 @@ pub(crate) fn log(frames: f64) {
         c[C::GpuWritesLeftOut as usize],
         mb(c[C::GpuWritesLeftOutBytes as usize]),
     );
+    {
+        use crate::descriptor::host::DYNAMIC_HELD;
+        let held = DYNAMIC_HELD[0].swap(0, std::sync::atomic::Ordering::Relaxed);
+        let size = DYNAMIC_HELD[1].load(std::sync::atomic::Ordering::Relaxed);
+        tracing::info!("dynamic view slots: at most {held} of {size} held since the last line");
+    }
     let [together, written, mapped] =
         [0, 1, 2].map(|n| crate::watch::ALIASES[n].load(std::sync::atomic::Ordering::Relaxed));
     tracing::info!(

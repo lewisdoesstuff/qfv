@@ -58,6 +58,8 @@ mod indirect;
 mod indirect_split;
 #[cfg(windows)]
 mod inplace;
+#[cfg(windows)]
+mod large_tables;
 pub mod list;
 #[cfg(windows)]
 mod memory;

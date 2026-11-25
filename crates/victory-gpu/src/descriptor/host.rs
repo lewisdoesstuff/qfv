@@ -19,8 +19,8 @@ pub(crate) struct HostHeap {
     step: u32,
     /// Slots mirroring the title's; view heaps have `dynamic` more.
     count: u32,
-    /// Dynamic slots past `count`: [`DYNAMIC`] in view heaps, none in
-    /// sampler heaps. (Upstream falls back to 2^16 on a capped host heap;
+    /// Dynamic slots past `count`: [`dynamic_reserve`] in view heaps (at
+    /// least [`DYNAMIC`]), none in sampler heaps. (Upstream falls back to 2^16 on a capped host heap;
     /// ours keeps 2^18 there: 2^16 and 2^17 both ran out in this title.)
     dynamic: u32,
     sampler: bool,
@@ -956,6 +956,60 @@ pub(crate) fn probe_view_limit() {
 /// table past them is made afresh in these slots like any other.
 pub(crate) const DYNAMIC: u32 = 1 << 18;
 
+/// The most dynamic slots a view heap takes on a host whose heaps are not
+/// capped (Belobug 2aad398: on AMD a world frame of some 7,000 draws held
+/// over 400,000 of 2^19, and tables that no longer fit were dropped).
+const DYNAMIC_MOST: u32 = 1 << 20;
+
+/// The dynamic slots of a view heap of `count` title slots whose null slot
+/// is `null` (0: no cap). On a host that takes [`UNCAPPED_VIEWS`] the heap
+/// has that many slots whatever is used, so the room after the title's
+/// slots, up to [`DYNAMIC_MOST`], costs nothing but bookkeeping; on a
+/// capped host (NVIDIA: 1,000,000) more would come out of the title's
+/// slots, which keep [`DYNAMIC`]. `VICTORY_DYNAMIC_SLOTS=<n>` asks for `n`
+/// (2^16 to 2^22) on any host, at the title's slots' cost if need be.
+fn dynamic_reserve(count: u32, null: u32) -> u32 {
+    static SET: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let set = *SET.get_or_init(|| {
+        std::env::var("VICTORY_DYNAMIC_SLOTS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map(|n| n.clamp(1 << 16, 1 << 22))
+    });
+    if let Some(n) = set {
+        // A capped heap keeps half its slots for the title's at least.
+        return if null == 0 { n } else { n.min(null / 2) };
+    }
+    if null + 1 >= UNCAPPED_VIEWS {
+        null.saturating_sub(count).clamp(DYNAMIC, DYNAMIC_MOST)
+    } else {
+        DYNAMIC
+    }
+}
+
+/// `VICTORY_DYNAMIC_WALKS=<n>`: after `n` searches for free dynamic slots
+/// that walked them all and failed in a frame, later ones in that frame are
+/// refused without a walk (Belobug 788ea46: once slots ran out, releases
+/// allowed a walk again each time, and a heavy place took 7 to 11 seconds a
+/// frame). 0 or unset: no such limit ([`HostHeap::too_long`] and
+/// [`HostHeap::free`] already spare most walks). It refuses tables that
+/// might have fit after a release, so it is off until a run needs it.
+fn failed_walks_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_DYNAMIC_WALKS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0)
+    })
+}
+
+/// Diagnostics: the most dynamic view slots held at once since the last
+/// report, and how many a view heap has.
+#[cfg(feature = "diagnostics")]
+pub(crate) static DYNAMIC_HELD: [std::sync::atomic::AtomicU32; 2] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; 2];
+
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;
@@ -976,7 +1030,6 @@ impl HostHeap {
                     })
             }
         };
-        let extra = if sampler { 0 } else { DYNAMIC };
         // A view heap ends at the null slot shaders clamp view indices to
         // (`probe_view_limit`), whatever the title's own count: the title's
         // slots, then the dynamic ones, then null up to and with that slot.
@@ -988,6 +1041,18 @@ impl HostHeap {
         } else {
             victory_shader::emit::view_heap_limit()
         };
+        let extra = if sampler {
+            0
+        } else {
+            dynamic_reserve(count, null)
+        };
+        #[cfg(feature = "diagnostics")]
+        if !sampler {
+            DYNAMIC_HELD[1].store(extra, std::sync::atomic::Ordering::Relaxed);
+        }
+        if !sampler && extra != DYNAMIC {
+            tracing::info!(extra, count, "dynamic descriptor slots");
+        }
         let (heap, count, size) = if null == 0 {
             match make(count + extra) {
                 Ok(heap) => (heap, count, count + extra),
@@ -1057,8 +1122,8 @@ impl HostHeap {
             made: Mutex::new(vec![0; count as usize]),
             copied: Mutex::new(Vec::new()),
             kept: Mutex::new(vec![None; (count + extra) as usize]),
-            next: Mutex::new((0, vec![false; DYNAMIC as usize])),
-            free: std::sync::atomic::AtomicU32::new(DYNAMIC),
+            next: Mutex::new((0, vec![false; extra as usize])),
+            free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
             buffers: Mutex::default(),
@@ -1170,15 +1235,26 @@ impl HostHeap {
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let (next, taken) = &mut *guard;
+        // A frame's failed walks past `VICTORY_DYNAMIC_WALKS` are not made.
+        static FAILED: [std::sync::atomic::AtomicU64; 2] =
+            [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+        let walks = failed_walks_most();
+        if walks != 0 {
+            let frame = crate::frame::current();
+            if FAILED[0].swap(frame, std::sync::atomic::Ordering::Relaxed) != frame {
+                FAILED[1].store(0, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
-            && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
+            && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed)
+            && (walks == 0 || FAILED[1].load(std::sync::atomic::Ordering::Relaxed) < walks);
         let n = n as usize;
         // Search from `next` on, then from the start.
         let starts = (*next as usize..self.dynamic as usize).chain(0..*next as usize);
         let mut run = 0;
         let mut found = None;
         let mut last = usize::MAX;
-        for at in starts.take(if enough { DYNAMIC as usize } else { 0 }) {
+        for at in starts.take(if enough { self.dynamic as usize } else { 0 }) {
             // A run cannot wrap past the end.
             if at != last.wrapping_add(1) {
                 run = 0;
@@ -1194,6 +1270,7 @@ impl HostHeap {
             if enough {
                 self.too_long
                     .fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
+                FAILED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| {
@@ -1213,9 +1290,16 @@ impl HostHeap {
             started.elapsed().as_nanos() as u64,
         );
         taken[first..first + n].fill(true);
-        self.free
+        let before = self
+            .free
             .fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
-        *next = ((first + n) % DYNAMIC as usize) as u32;
+        #[cfg(feature = "diagnostics")]
+        DYNAMIC_HELD[0].fetch_max(
+            self.dynamic - (before - n as u32),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let _ = before;
+        *next = ((first + n) % self.dynamic as usize) as u32;
         Some(self.count + first as u32)
     }
 
@@ -1223,6 +1307,11 @@ impl HostHeap {
     /// when the host caps its size.
     pub(crate) fn count(&self) -> u32 {
         self.count
+    }
+
+    /// The dynamic slots this heap has (none in sampler heaps).
+    pub(crate) fn dynamic_slots(&self) -> u32 {
+        self.dynamic
     }
 
     /// The GPU address of the table of element strides by title slot (view
@@ -3899,6 +3988,22 @@ mod tests {
         // Long after the last table, a write is due at once.
         heap.queue_texture(2, true, false, frame + 3 + TABLED_FRAMES);
         assert_eq!(slots(frame + 3 + TABLED_FRAMES), [2]);
+    }
+
+    /// An uncapped heap gives the dynamic slots the room after the title's
+    /// (2^18 to 2^20); a capped one keeps 2^18 (`VICTORY_DYNAMIC_SLOTS`
+    /// unset).
+    #[test]
+    fn dynamic_slots_take_the_room_an_uncapped_heap_has() {
+        if std::env::var_os("VICTORY_DYNAMIC_SLOTS").is_some() {
+            return;
+        }
+        let null = UNCAPPED_VIEWS - 1;
+        assert_eq!(dynamic_reserve(1_245_184, null), null - 1_245_184);
+        assert_eq!(dynamic_reserve(4, null), DYNAMIC_MOST);
+        assert_eq!(dynamic_reserve(2_000_000, null), DYNAMIC);
+        assert_eq!(dynamic_reserve(4, PORTABLE_VIEWS - 1), DYNAMIC);
+        assert_eq!(dynamic_reserve(4, 0), DYNAMIC);
     }
 
     #[test]

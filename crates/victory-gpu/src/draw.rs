@@ -235,6 +235,10 @@ pub(crate) struct State {
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), u32>,
+    /// Of them, large ones by table (`VICTORY_LARGE_TABLES=1`): the records
+    /// each was made from and its first dynamic slot. A shader that reads
+    /// fewer of the same records takes the same slots.
+    large_tables: std::collections::HashMap<u64, Vec<(Vec<[u32; 3]>, u32)>>,
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -279,6 +283,7 @@ impl State {
             crate::descriptor::release_dynamic(heap, first, n);
         }
         self.fresh_tables.clear();
+        self.large_tables.clear();
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
         self.tables_gone = true;
@@ -2750,24 +2755,44 @@ impl State {
                 .unwrap_or(0)
                 + 1;
             let last = table.checked_add(u64::from(n - 1) * 32);
-            if n > crate::descriptor::host::DYNAMIC
-                || last.and_then(|handle| heap.index(handle)).is_none()
-            {
+            if n > host.dynamic_slots() || last.and_then(|handle| heap.index(handle)).is_none() {
                 once!(slot, n, "fresh descriptor table exceeds the available span");
                 continue;
             }
+            // A large table is made to the longest length shaders read it to,
+            // and serves shorter reads of the same records
+            // (`crate::large_tables`, off by default).
+            let read = n;
+            let large = n >= crate::large_tables::LARGE && crate::large_tables::on();
+            let n = if large {
+                crate::large_tables::longest(table, n, |most| {
+                    most <= host.dynamic_slots()
+                        && heap.index(table + u64::from(most - 1) * 32).is_some()
+                })
+            } else {
+                n
+            };
+            // SAFETY: descriptor slots in title memory (the last one is in
+            // the heap, checked above or by `longest`).
+            let records: Vec<[u32; 3]> = (0..n)
+                .map(|k| unsafe {
+                    ((table + u64::from(k) * 32) as *const [u32; 3]).read_unaligned()
+                })
+                .collect();
             // The table and what its entries hold (record words).
             let key = {
                 use std::hash::{Hash, Hasher};
                 let mut h = std::collections::hash_map::DefaultHasher::new();
-                for k in 0..n {
-                    let at = table + u64::from(k) * 32;
-                    // SAFETY: a descriptor slot in title memory.
-                    unsafe { (at as *const [u32; 3]).read_unaligned() }.hash(&mut h);
+                for record in &records {
+                    record.hash(&mut h);
                 }
                 (table, n, h.finish())
             };
-            if let Some(&first) = self.fresh_tables.get(&key) {
+            let hit = self.fresh_tables.get(&key).copied().or_else(|| {
+                let made = self.large_tables.get(&table).filter(|_| large)?;
+                crate::large_tables::shared(made, &records[..read as usize])
+            });
+            if let Some(first) = hit {
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
                     if let Some(view) = crate::descriptor::view(handle) {
@@ -2795,6 +2820,12 @@ impl State {
                 continue;
             };
             self.fresh_tables.insert(key, first);
+            if large {
+                self.large_tables
+                    .entry(table)
+                    .or_default()
+                    .push((records, first));
+            }
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, first, n));
             // The title's own slots of this table: what the draw reads of
