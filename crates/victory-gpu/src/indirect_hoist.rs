@@ -48,7 +48,9 @@ const CHUNK: u64 = 256 << 10;
 /// (`VICTORY_HOIST_CLAMPS=1`).
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HOIST_CLAMPS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_HOIST_CLAMPS").is_some_and(|v| v == "1" || v == "2")
+    })
 }
 
 /// A host list's clamp prelude: its allocator and list (made at its first
@@ -83,6 +85,14 @@ pub(crate) fn written(list: &HostList) {
     if on() {
         lock(list).written = true;
     }
+}
+
+/// Whether a host list whose shaders wrote title memory is cut before its
+/// next indirect draw, so that the draws after it are hoisted too
+/// (`VICTORY_HOIST_CLAMPS=2`; `crate::list`).
+pub(crate) fn cuts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HOIST_CLAMPS").is_some_and(|v| v == "2"))
 }
 
 /// Whether an indirect draw recorded now in `list` has its clamp hoisted
