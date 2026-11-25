@@ -19,8 +19,6 @@
 //!
 //! The plain split (`dwords`) is kept for measuring; it changes nothing that was measured.
 
-use std::cell::Cell;
-
 use super::{Attr, Bin, Lower, Term, V, flags, pred};
 use crate::native::StageIo;
 
@@ -41,7 +39,8 @@ const DEFAULT: Split = Split::Wide;
 #[cfg(test)]
 thread_local! {
     /// Tests: this form whatever the switch says.
-    pub(in crate::emit) static TEST_SPLIT: Cell<Option<Split>> = const { Cell::new(None) };
+    pub(in crate::emit) static TEST_SPLIT: std::cell::Cell<Option<Split>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// `VICTORY_SPLIT_WIDE_STORES`: `0` wide stores, `dwords` one store per dword, `1` or `wave`
