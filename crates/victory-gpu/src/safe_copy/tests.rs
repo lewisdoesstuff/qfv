@@ -226,7 +226,7 @@ fn the_kernel_copy_sets_write_watch_bits_too() {
     };
     written(true);
     assert!(written(false).is_empty());
-    let src = vec![9u8; 64];
+    let src = [9u8; 64];
     let mut done = 0;
     // SAFETY: our own memory, both ways.
     unsafe {

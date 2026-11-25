@@ -146,8 +146,14 @@ pub(crate) enum C {
     DiffCompareNs,
     CardMergeNs,
     CardKernelNs,
+    /// Refreshes a copy's memo answered (`watch::Memo`): ranges and bytes
+    /// found current with no asking and no page walked; and askings of the
+    /// kernel left out for view memory we guard.
+    MemoHits,
+    MemoBytes,
+    ViewAsksSkipped,
 }
-const COUNTERS: usize = 88;
+const COUNTERS: usize = 104;
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
 pub(crate) fn add(c: C, n: u64) {
@@ -1397,6 +1403,12 @@ pub(crate) fn log(frames: f64) {
         c[C::DiffChecked as usize] / 1e6,
         c[C::CardMergeNs as usize] / 1e6,
         c[C::CardKernelNs as usize] / 1e6,
+    );
+    tracing::info!(
+        "  refreshes per frame found current by a copy's memo (VICTORY_REFRESH_FAST): {:.0} ranges, {:.1} MB;          {:.0} write-watch askings left out for guarded view memory",
+        c[C::MemoHits as usize],
+        c[C::MemoBytes as usize] / 1e6,
+        c[C::ViewAsksSkipped as usize],
     );
     // What is compared after submissions, largest first, and how much of
     // it shaders had written.

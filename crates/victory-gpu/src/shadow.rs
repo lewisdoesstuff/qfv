@@ -44,6 +44,11 @@ pub(crate) struct Shadow {
     merged: Mutex<std::collections::BTreeSet<usize>>,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
+    /// Ranges brought up to date lately, and what the journal and guards
+    /// said then (`VICTORY_REFRESH_FAST`): a refresh inside one finds it
+    /// current without asking or walking its pages while nothing there
+    /// changed since ([`Shadow::current`]).
+    memo: Mutex<Vec<crate::watch::Memo>>,
     /// Ranges shaders of a submission not yet copied back may be writing:
     /// title memory there is older than the copy.
     pending: Mutex<Vec<(usize, usize)>>,
@@ -934,6 +939,10 @@ fn give_back(v: Vec<u8>) {
 }
 
 const NOT_WATCHED: u8 = 2;
+
+/// Memos a copy keeps ([`Shadow::remember`]): most copies are refreshed
+/// through one or two ranges; the big windows through a few.
+const MEMOS: usize = 4;
 
 #[cfg(test)]
 mod difference_tests {
@@ -1912,6 +1921,7 @@ impl Shadow {
             copied: Mutex::new(vec![0; pages as usize]),
             merged: Mutex::default(),
             watched: AtomicU8::new(0),
+            memo: Mutex::default(),
             pending: Mutex::default(),
             flights: Mutex::default(),
             before: Mutex::default(),
@@ -2649,9 +2659,25 @@ impl Shadow {
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
-            if let Some((now, written)) = crate::watch::writes(from, to, true) {
+            if crate::watch::fast() && self.current(from, to) {
+                #[cfg(feature = "diagnostics")]
+                {
+                    use crate::copystat::{C, add};
+                    add(C::MemoHits, 1);
+                    add(C::MemoBytes, (to - from) as u64);
+                    add(C::Checked, (to - from) as u64);
+                    add(C::Unchanged, (to - from) as u64);
+                }
+                return 0;
+            }
+            if let Some((now, written, memo)) = crate::watch::writes_memo(from, to, true) {
                 self.watched.store(1, Ordering::Relaxed);
                 let copied = self.copy_stale(from, to, now, &written);
+                // Every stale page of the range is taken (in the range):
+                // the bytes are current as of the asking.
+                if let Some(memo) = memo.filter(|_| crate::watch::fast()) {
+                    self.remember(memo);
+                }
                 self.refresh_check(from, to);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -2671,6 +2697,41 @@ impl Shadow {
         #[cfg(feature = "diagnostics")]
         crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
         to - from
+    }
+
+    /// Whether `[from, to)` is current by a memo of a refresh around it
+    /// ([`crate::watch::Memo::holds`]). A memo that no longer holds there
+    /// is dropped: the refresh that follows makes a new one.
+    fn current(&self, from: usize, to: usize) -> bool {
+        let found = {
+            let memos = self.memo.lock().unwrap_or_else(|e| e.into_inner());
+            memos
+                .iter()
+                .rposition(|m| m.from <= from && to <= m.to)
+                .map(|i| (i, memos[i]))
+        };
+        let Some((i, memo)) = found else {
+            return false;
+        };
+        if memo.holds(from, to) {
+            return true;
+        }
+        let mut memos = self.memo.lock().unwrap_or_else(|e| e.into_inner());
+        if memos.get(i) == Some(&memo) {
+            memos.remove(i);
+        }
+        false
+    }
+
+    /// Keeps `memo` (at most [`MEMOS`], the oldest let go first), in place
+    /// of memos inside it.
+    fn remember(&self, memo: crate::watch::Memo) {
+        let mut memos = self.memo.lock().unwrap_or_else(|e| e.into_inner());
+        memos.retain(|m| !(memo.from <= m.from && m.to <= memo.to));
+        if memos.len() >= MEMOS {
+            memos.remove(0);
+        }
+        memos.push(memo);
     }
 
     /// Diagnostic (`VICTORY_REFRESH_CHECK=1`; off by default): after a
