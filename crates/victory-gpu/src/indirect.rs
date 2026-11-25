@@ -42,7 +42,8 @@ const SOURCE: &str = r#"
 // batches): a group per row of a table, eight words a row (kind, stride,
 // records, args_offset, has_count, count_offset, the records' offset in
 // the destination, the row's first record). All rows of a dispatch read
-// the same source and count buffers. Bit 2 of has_count: after the
+// the same source and count buffers. Bit 3 of has_count (bit 2 is kept
+// clear for other uses of the word): after the
 // records (at their end, rounded up to 16 bytes), the row's one group
 // stores how many records run, up to the last that is not empty: the
 // execution's count, so an empty draw is skipped.
@@ -290,7 +291,7 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV_G
     GroupMemoryBarrierWithGroupSync();
 #ifdef BATCH
     // The execution's count: up to its last record that runs anything.
-    if ((has_count & 4u) != 0 && active && fits[gi] != 0) {
+    if ((has_count & 8u) != 0 && active && fits[gi] != 0) {
         bool runs = kind <= 1
             ? (draw_counts.x > 0 && draw_counts.y > 0)
             : (groups.x > 0 && groups.y > 0 && groups.z > 0);
@@ -300,7 +301,7 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV_G
         }
     }
     GroupMemoryBarrierWithGroupSync();
-    if (gi == 0 && (has_count & 4u) != 0) {
+    if (gi == 0 && (has_count & 8u) != 0) {
         dst_args.Store((dst_offset + records * stride + 15u) & ~15u, last_nonempty);
     }
 #endif
@@ -794,6 +795,12 @@ pub(crate) fn batch_ready() -> bool {
     batch_clamp().is_some()
 }
 
+/// The bit of a batched row's `has_count` word that has the clamp store
+/// the execution's count (`BATCH`: `has_count & 8u`). Bits 0 and 1 are the
+/// clamp's own (a count buffer, a window); bit 2 is left clear (the fork's
+/// `VICTORY_INDIRECT_GATHER` gives it another meaning).
+const BATCH_COUNT_BIT: u32 = 3;
+
 /// One execution's records in a batched clamp: its rows (a group of 64
 /// records each, eight words as the `BATCH` shader reads them) and the
 /// source and count addresses every row of its dispatch shares. `dst_offset`:
@@ -815,7 +822,7 @@ pub(crate) fn batch_rows(
     // a buffer of ours); 0 here stands for an aligned one.
     let (c, src_gpu, count_gpu) =
         clamp_constants(0, 0, src, count, (kind, stride, records), false, None)?;
-    let flags = c[4] | (u32::from(word) << 2);
+    let flags = c[4] | (u32::from(word) << BATCH_COUNT_BIT);
     let rows = (0..records.div_ceil(64))
         .map(|g| [c[0], c[1], c[2], c[3], flags, c[5], dst_offset, g * 64])
         .collect();
@@ -2091,6 +2098,9 @@ void main(uint3 group : SV_GroupID) {
             rows.extend(r.into_iter().map(|r| ((src_gpu, count_gpu, dst_gpu), r)));
         }
         assert_eq!(rows.len(), 7, "the execution of 100 records takes two rows");
+        // The count is asked for with bit 3; bit 2 stays clear.
+        assert!(rows.iter().all(|(_, r)| r[4] & 4 == 0));
+        assert_eq!(rows.iter().filter(|(_, r)| r[4] & 8 != 0).count(), 5);
         // The destination full of garbage first, so stored counts of 0 show.
         // SAFETY: open list; the buffers are ours, common between submissions.
         unsafe {
