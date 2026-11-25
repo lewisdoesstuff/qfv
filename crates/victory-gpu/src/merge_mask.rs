@@ -1,5 +1,6 @@
 //! Pages merged under flights as one masked send each, not thousands of
-//! runs (`VICTORY_MERGE_MASK=1`; off until measured).
+//! runs (on by default since run 185; `VICTORY_MERGE_MASK=0` turns it
+//! off).
 //!
 //! A merge under flights (`Shadow::merge_under_writes`) puts only the bytes
 //! the title changed into a copy in the card's memory: the card's other
@@ -10,7 +11,11 @@
 //! looks through and a span hashed again: about 27 ms a frame of
 //! `stale_under_flights` and part of `card_before`.
 //!
-//! With the switch, a page whose compare finds more than [`LEAST_RUNS`]
+//! Run 185 against 183 (base27, BACK_OWN_VIEW on): `card_before` 59.3 ->
+//! 22.8 ms, `stale_under_flights` 28.8 -> 14.7, 1,064,198 ranges sent up a
+//! frame -> 668.
+//!
+//! A page whose compare finds more than [`LEAST_RUNS`]
 //! runs goes as one [`Masked`]: the page's offset and length in the copy
 //! and a bit per byte that changed. The copy's CPU side takes the page
 //! whole (its other bytes are equal to the title's already). On the card a
@@ -29,11 +34,19 @@ pub(crate) const LEAST_RUNS: usize = 64;
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_MERGE_MASK").is_some_and(|v| v == "1")
-            // Asked for, not whether the lane came up: read before the
-            // host may be, and off either way is safe.
-            && crate::queue2::bits() & 2 == 0
+        switch(
+            std::env::var_os("VICTORY_MERGE_MASK").as_deref(),
+            crate::queue2::bits(),
+        )
     })
+}
+
+/// [`on`] from `VICTORY_MERGE_MASK` (`value`) and `VICTORY_QUEUE2`'s bits:
+/// on unless the switch is `0`, and off with the copy queue's uploads (bit
+/// 2) asked for. Asked for, not whether the lane came up: read before the
+/// host may be, and off either way is safe.
+fn switch(value: Option<&std::ffi::OsStr>, queue2: u32) -> bool {
+    value.is_none_or(|v| v != "0") && queue2 & 2 == 0
 }
 
 /// Bytes `[at, at + len)` of a copy (offsets in it), the ones whose bit is
@@ -185,6 +198,22 @@ mod tests {
             }
         }
         out
+    }
+
+    /// On by default and with `1`, off with `0`, and off whatever the
+    /// switch with the copy queue's uploads.
+    #[test]
+    fn the_switch_is_on_unless_0_or_uploads() {
+        use std::ffi::OsStr;
+        assert!(switch(None, 0));
+        assert!(switch(Some(OsStr::new("1")), 0));
+        assert!(!switch(Some(OsStr::new("0")), 0));
+        // Fetches only (bit 1): on.
+        assert!(switch(None, 1));
+        for value in [None, Some(OsStr::new("1")), Some(OsStr::new("0"))] {
+            assert!(!switch(value, 2), "{value:?} with uploads");
+            assert!(!switch(value, 3), "{value:?} with uploads");
+        }
     }
 
     #[test]
