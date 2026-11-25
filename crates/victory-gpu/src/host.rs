@@ -8730,16 +8730,17 @@ struct Batch {
 }
 
 /// Which title buffer copies [`Batch::hold`] holds (`VICTORY_COPY_HOLD`):
-/// 0 none (as before f2149cd), 1 title copies but no fills, 2 both (as
-/// f2149cd; the default of this build). A fill's destination is upload
-/// memory the submission's own lists read: held past their run, they read
-/// what it held before (run 217's corruption is the suspect).
+/// 0 none (as before f2149cd), 1 title copies but no fills (the default),
+/// 2 both (as f2149cd). A fill's destination is upload memory the
+/// submission's own lists read: held past their run, they read what it
+/// held before. Run 217 (2) was corrupted about every 500 ms; 220 (0) and
+/// 221 (1) were clean.
 fn copy_hold() -> u8 {
     static MODE: OnceLock<u8> = OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("VICTORY_COPY_HOLD").as_deref() {
         Ok("0") => 0,
-        Ok("1") => 1,
-        _ => 2,
+        Ok("2") => 2,
+        _ => 1,
     })
 }
 
@@ -11291,15 +11292,20 @@ void main() {
         unsafe { VirtualFree(title.cast(), 0, MEM_RELEASE) };
     }
 
-    /// What a submission holds: copies and fills touching what its shaders
+    /// What a submission holds: title copies touching what its shaders
     /// write so far, and copies behind a held one that touch it (their
-    /// order kept); nothing before the first write, nothing apart.
+    /// order kept); nothing before the first write, nothing apart. Fills
+    /// only with `VICTORY_COPY_HOLD=2` (their upload memory is read by the
+    /// submission itself: run 217).
     #[test]
     fn copies_touching_shader_writes_are_held_in_order() {
-        if copy_hold() != 2 {
-            eprintln!("copy_order: the hold rule is that of VICTORY_COPY_HOLD=2; skipped");
-            return;
-        }
+        let fills = match copy_hold() {
+            0 => {
+                eprintln!("copy_order: nothing held with VICTORY_COPY_HOLD=0; skipped");
+                return;
+            }
+            mode => mode == 2,
+        };
         let mut batch = Batch::default();
         // Before any shader write: done at once.
         assert!(!batch.hold(0x9000, 0x1000, 16, true));
@@ -11309,23 +11315,19 @@ void main() {
         // Reads a write; writes over one; a fill reading one.
         assert!(batch.hold(0x9000, 0x1170, 16, true));
         assert!(batch.hold(0x10f0, 0x5000, 4, true));
-        assert!(batch.hold(0xA000, 0x1000, 8, false));
+        assert_eq!(batch.hold(0xA000, 0x1000, 8, false), fills);
         // Apart: at once. A fill's destination is not title memory.
         assert!(!batch.hold(0x6000, 0x5100, 4, true));
         assert!(!batch.hold(0x1000, 0x7000, 4, false));
         // Behind a held copy: reads its destination, writes its source.
         assert!(batch.hold(0xB000, 0x9008, 4, true));
         assert!(batch.hold(0x5000, 0x6000, 4, true));
-        assert_eq!(
-            batch.held,
-            [
-                (0x9000, 0x1170, 16, true),
-                (0x10f0, 0x5000, 4, true),
-                (0xA000, 0x1000, 8, false),
-                (0xB000, 0x9008, 4, true),
-                (0x5000, 0x6000, 4, true),
-            ]
-        );
+        let mut held = vec![(0x9000, 0x1170, 16, true), (0x10f0, 0x5000, 4, true)];
+        if fills {
+            held.push((0xA000, 0x1000, 8, false));
+        }
+        held.extend([(0xB000, 0x9008, 4, true), (0x5000, 0x6000, 4, true)]);
+        assert_eq!(batch.held, held);
     }
 
     /// A copy recorded after a dispatch reads what the dispatch wrote, and
