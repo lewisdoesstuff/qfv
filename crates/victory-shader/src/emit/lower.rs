@@ -4784,7 +4784,8 @@ impl<'a> Lower<'a> {
                 let t = self.s.m.bin(c, Bin::Or, t, or);
                 self.s.m.bin(c, Bin::Xor, t, xor)
             };
-            let r = if mesh_quad {
+            // A pixel's quad through quad reads, helper lanes included (`quad_helpers.rs`).
+            let r = if mesh_quad || quad && self.s.pixel && super::quad_helpers::on() {
                 self.quad_pick(x, src)
             } else {
                 self.read_lane(x, src)
@@ -7154,7 +7155,8 @@ impl<'a> Lower<'a> {
                 (src, inside, masks, bound_ctrl)
             }
         };
-        let mut r = if mesh_quad {
+        // A pixel's quad through quad reads, helper lanes included (`quad_helpers.rs`).
+        let mut r = if mesh_quad || quad && self.s.pixel && super::quad_helpers::on() {
             self.quad_pick(x, src)
         } else {
             self.read_lane(x, src)
