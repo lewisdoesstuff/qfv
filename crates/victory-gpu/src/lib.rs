@@ -39,6 +39,8 @@ mod card_scatter_tests;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod card_time;
 #[cfg(windows)]
+mod cardmeter;
+#[cfg(windows)]
 mod cbv_in_place;
 pub mod console;
 #[cfg(windows)]
@@ -49,9 +51,13 @@ pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
 mod draw;
+#[cfg(windows)]
+mod drvwatch;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
+#[cfg(windows)]
+pub mod framelog;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
@@ -65,6 +71,8 @@ pub mod list;
 mod memory;
 pub mod object;
 pub mod pipeline;
+#[cfg(windows)]
+mod plaincopy;
 #[cfg(windows)]
 mod primitive;
 #[cfg(all(windows, feature = "diagnostics"))]
