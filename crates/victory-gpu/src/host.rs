@@ -6779,6 +6779,12 @@ impl HostList {
     #[cfg(feature = "diagnostics")]
     fn slowest(&self, frequency: u64, n: usize) -> Vec<(f64, String)> {
         let notes = self.notes.lock().unwrap_or_else(|e| e.into_inner());
+        // Whole notes for the timing run's samples (what a command binds).
+        let text = if crate::copystat::timing_samples() {
+            8000
+        } else {
+            300
+        };
         let (Some((_, back)), count) = (self.stamps(), notes.len().min(STAMPS as usize - 1)) else {
             return Vec::new();
         };
@@ -6801,7 +6807,7 @@ impl HostList {
                 let ticks = stamps[i + 1].saturating_sub(stamps[i]);
                 (
                     ticks as f64 * 1e3 / frequency.max(1) as f64,
-                    notes[i].0.chars().take(300).collect(),
+                    notes[i].0.chars().take(text).collect(),
                 )
             })
             .collect();

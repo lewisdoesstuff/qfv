@@ -2659,6 +2659,23 @@ impl Shadow {
         self.id
     }
 
+    /// Where shaders see the copy, and its size (diagnostics: the timing
+    /// run's notes): the card's memory, or the PC's (a window outside
+    /// buffers, a title buffer's copy, the title's own memory in place).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn placement(&self) -> String {
+        let at = if self.place.is_some() {
+            "pc in place"
+        } else if self.card.is_some() {
+            "card"
+        } else if self.window {
+            "pc window"
+        } else {
+            "pc buffer"
+        };
+        format!("{at} {} KiB", self.len >> 10)
+    }
+
     /// Offset of a title address from the buffer's start.
     pub(crate) fn offset(&self, address: u64) -> u64 {
         address - self.start + self.place.as_ref().map_or(0, |place| place.1)
