@@ -1276,8 +1276,11 @@ fn sampler() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(500)
-        .clamp(10, 5000);
-    let tick = std::time::Duration::from_micros(1_000_000 / hz);
+        .min(5000);
+    // `VICTORY_FRAME_BUDGET_HZ=0`: no sampling (it suspends threads and
+    // walks their stacks); the spans, the card and the timeline stay.
+    let sampling = hz > 0;
+    let tick = std::time::Duration::from_micros(1_000_000 / hz.max(10));
     let me = thread_id();
     let mut threads: Vec<Thread> = Vec::new();
     let mut modules = Modules::default();
