@@ -185,6 +185,7 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 /// host copies of textures the title fills).
 /// `VICTORY_SWEEP=0` keeps everything, as before.
 fn sweep() {
+    budget!(Sweep);
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
     crate::inplace::tick();
     static ON: OnceLock<bool> = OnceLock::new();
@@ -1312,7 +1313,9 @@ fn record_twin_copy(
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        cfg!(feature = "diagnostics") && std::env::var_os("VICTORY_D3D12_DRED").is_some()
+        // `0` is off too (diagnostics): run-game.sh sets it for every run.
+        cfg!(feature = "diagnostics")
+            && std::env::var_os("VICTORY_D3D12_DRED").is_some_and(|v| v != "0")
     })
 }
 
@@ -2437,6 +2440,7 @@ fn late_threads() {
 /// as waiting for the card. The caller may hold the submission lock: the
 /// thread that lands flights never takes it.
 fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
+    budget!(RelayWait);
     let mut line = line();
     if done(&line) {
         return;
@@ -2775,6 +2779,7 @@ fn continues(last: (usize, usize, usize), next: (usize, usize, usize)) -> bool {
 /// The ranges the shaders of `runs` may write, per host copy, as declared.
 /// One list's lock at a time: a submission may name a list twice.
 fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
+    budget!(Declared);
     let mut back: Vec<Declared> = Vec::new();
     for list in runs {
         for step in &list.deferred().copies {
@@ -3180,6 +3185,7 @@ impl Host {
     /// then stores the hashes it makes (see [`flagged_pieces`] and
     /// `relay`).
     fn card_before(&self, runs: &[&HostList], flown: bool) -> Option<CardPlan> {
+        budget!(CardBefore);
         use std::sync::Arc;
         if !crate::shadow::cards() {
             return None;
@@ -4015,6 +4021,8 @@ impl Host {
     /// it ran and was waited for after all.
     fn execute_own(&self, list: &HostList) -> u64 {
         late_threads();
+        #[cfg(feature = "diagnostics")]
+        crate::budget::next_is_own();
         let Some((submitted, sent)) = self.submit(&[list], true) else {
             return 0;
         };
@@ -4113,7 +4121,10 @@ impl Host {
                     match self.fence.SetEventOnCompletion(*submitted, self.event) {
                         Ok(()) => {
                             working(false);
-                            WaitForSingleObject(self.event, INFINITE);
+                            {
+                                budget!(SettleWait);
+                                WaitForSingleObject(self.event, INFINITE);
+                            }
                             stood(waiting);
                             working(true);
                         }
@@ -4149,6 +4160,7 @@ impl Host {
                 }
                 submitting(3, flights);
                 let copying = std::time::Instant::now();
+                budget!(SettleBack);
                 let mut seen = std::collections::HashSet::new();
                 let mut back: Vec<Declared> = Vec::new();
                 for item in &items {
@@ -4178,6 +4190,7 @@ impl Host {
                 COPY_BACK[0].fetch_add(copying.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
             // In the order given: what tells the title the card is done.
+            budget!(SettleLand);
             let mut last = 0;
             let mut landed = Vec::new();
             for item in items {
@@ -4230,17 +4243,28 @@ impl Host {
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::submission_begins();
+        budget!(Submit);
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
-        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let mut submitted = {
+            budget!(SubmitLock);
+            self.submitted.lock().unwrap_or_else(|e| e.into_inner())
+        };
         let was_working = working(true);
         submitting(1, runs.len());
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
+        #[cfg(feature = "diagnostics")]
+        let blocked = {
+            let _budget = crate::budget::span(crate::budget::K::LateBlocked);
+            if late { late_blocked(runs) } else { None }
+        };
+        #[cfg(not(feature = "diagnostics"))]
+        let blocked = if late { late_blocked(runs) } else { None };
         if !late {
             self.settle(&mut submitted, WHY_SYNC);
-        } else if let Some(why) = late_blocked(runs) {
+        } else if let Some(why) = blocked {
             if relay_exact() && why == WHY_READ {
                 // Only until the flights that may write what is read have
                 // landed: their copy-back's end, not the card's other work.
@@ -4303,31 +4327,46 @@ impl Host {
                 }
             }
             let ranges: Vec<(usize, usize)> = spans.into_values().collect();
-            crate::watch::ask_once(&ranges);
+            {
+                budget!(AskOnce);
+                crate::watch::ask_once(&ranges);
+            }
             // Behind flights: the title wrote memory that a flight's shaders
             // may write too, and this submission refreshes it. The flights
             // are settled, and the asking made again: the copy-back wrote
             // title memory, which other copies of it must see.
-            if behind && stale_under_flights(runs) {
+            if behind && {
+                budget!(LateBlocked);
+                stale_under_flights(runs)
+            } {
                 let settling = std::time::Instant::now();
                 self.settle(&mut submitted, WHY_STALE);
                 settled += settling.elapsed();
                 crate::watch::ask_once(&ranges);
             }
-        } else if behind && stale_under_flights(runs) {
+        } else if behind && {
+            budget!(LateBlocked);
+            stale_under_flights(runs)
+        } {
             let settling = std::time::Instant::now();
             self.settle(&mut submitted, WHY_STALE);
             settled += settling.elapsed();
         }
         for list in runs {
-            list.run_deferred(&mut batch);
+            {
+                budget!(Deferred);
+                list.run_deferred(&mut batch);
+            }
             firsts.push(lists.len());
             if let Some(prelude) = list.prelude() {
                 lists.push(Some(prelude));
             }
             lists.push(list.list.cast().ok());
         }
-        batch.flush();
+        {
+            budget!(Deferred);
+            batch.flush();
+        }
         crate::watch::ask_once_end();
         // The snapshots of the ranges shaders may write, if they were left
         // for now (`crate::shadow::wide_back`): the refreshes are done, the
@@ -4335,6 +4374,7 @@ impl Host {
         {
             #[cfg(feature = "diagnostics")]
             let snapshots = std::time::Instant::now();
+            budget!(Snapshots);
             crate::shadow::take_snapshots();
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(
@@ -4358,11 +4398,18 @@ impl Host {
         let prepared = std::time::Instant::now();
         if late {
             *submitted += 1;
+            #[cfg(feature = "diagnostics")]
+            let executing = crate::budget::span(crate::budget::K::Execute);
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 self.queue.ExecuteCommandLists(&lists);
                 self.queue.Signal(&self.fence, *submitted)
             };
+            #[cfg(feature = "diagnostics")]
+            {
+                drop(executing);
+                crate::budget::card_sent(&self.fence, *submitted, crate::budget::late_kind());
+            }
             self.card_sent();
             if let Err(e) = signalled {
                 fail(format_args!(
@@ -4409,15 +4456,23 @@ impl Host {
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
+                #[cfg(feature = "diagnostics")]
+                let executing = crate::budget::span(crate::budget::K::Execute);
                 self.queue.ExecuteCommandLists(group);
                 self.card_sent();
                 let waited = self
                     .queue
                     .Signal(&self.fence, *submitted)
                     .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
+                #[cfg(feature = "diagnostics")]
+                {
+                    drop(executing);
+                    crate::budget::card_sent(&self.fence, *submitted, crate::budget::G::Sync);
+                }
                 match waited {
                     Ok(()) => {
                         working(false);
+                        budget!(SettleWait);
                         WaitForSingleObject(self.event, INFINITE);
                         stood(started);
                         working(true);
@@ -4829,6 +4884,7 @@ impl HostList {
     }
 
     pub(crate) fn close(&self) {
+        budget!(ListClose);
         self.twins_to_depth();
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
@@ -4852,6 +4908,7 @@ impl HostList {
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
+        budget!(ListReset);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         self._alive.used();
@@ -5227,6 +5284,7 @@ impl HostList {
 
     #[cfg(feature = "diagnostics")]
     fn note(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>) {
+        budget!(Note);
         if !dred_on() {
             crate::capture::op(std::ptr::from_ref(self) as usize, what);
             return;
@@ -5534,6 +5592,7 @@ impl HostList {
             let started = std::time::Instant::now();
             let copied = match step {
                 &Step::Copy(dst, src, len) => {
+                    budget!(StepCopy);
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::Copies, 1);
@@ -5546,6 +5605,7 @@ impl HostList {
                     len
                 }
                 &Step::Fill(dst, src, len) => {
+                    budget!(StepCopy);
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::Copies, 1);
@@ -5564,6 +5624,7 @@ impl HostList {
                     continue;
                 }
                 Step::Run(work) | Step::Host(work) => {
+                    budget!(StepRun);
                     if matches!(step, Step::Run(_)) {
                         batch.title_written();
                     }
@@ -5586,6 +5647,7 @@ impl HostList {
                     // the next flush of all (flushing all of them at every
                     // range a dispatch writes made thousands of write-watch
                     // askings a frame).
+                    budget!(StepGpuWrite);
                     batch.flush_one(shadow);
                     #[cfg(feature = "diagnostics")]
                     let snapshot = std::time::Instant::now();
@@ -5598,6 +5660,7 @@ impl HostList {
                     continue;
                 }
                 Step::Texture(staging) => {
+                    budget!(StepTexture);
                     if batch.texture_due(staging) {
                         staging.refresh();
                     }
@@ -5683,6 +5746,7 @@ impl Batch {
 
     /// Brings `[from, to)` of a copy up to date, timed.
     fn update(shadow: &crate::shadow::Shadow, from: usize, to: usize) {
+        budget!(Refresh);
         let started = std::time::Instant::now();
         let copied = shadow.update(from, to - from);
         let us = started.elapsed().as_micros() as u64;
@@ -5719,7 +5783,10 @@ impl Batch {
                 .filter(|r| !r.0.unwatched())
                 .map(|r| (r.1, r.2))
                 .collect();
-            crate::watch::ask_ahead(&ranges);
+            {
+                budget!(AskAhead);
+                crate::watch::ask_ahead(&ranges);
+            }
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         if wide_refresh() && self.refreshes.len() >= 4 {
@@ -6120,6 +6187,8 @@ impl Meter {
         crate::copystat::presented();
         #[cfg(feature = "diagnostics")]
         crate::write_sites::frame();
+        #[cfg(feature = "diagnostics")]
+        crate::budget::presented();
         self.frames += 1;
         #[cfg(feature = "diagnostics")]
         {
@@ -6347,6 +6416,7 @@ impl Host {
     /// as frame `frame` (saved if captures are on). `None` if nothing was
     /// shown; else, in diagnostics builds, whether the frame was black.
     pub(crate) fn present(&self, texture: &ID3D12Resource, state: u32, frame: u64) -> Option<bool> {
+        budget!(Present);
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let Some(format) = swap_format(desc.Format) else {

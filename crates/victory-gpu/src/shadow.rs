@@ -1080,7 +1080,10 @@ fn wide(jobs: Vec<Job>) {
         for job in jobs {
             let left = left.clone();
             queue.push_back(Box::new(move || {
-                job();
+                {
+                    budget!(WideJob);
+                    job();
+                }
                 let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
                 *n -= 1;
                 if *n == 0 {
@@ -1891,6 +1894,7 @@ impl Shadow {
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        budget!(RecordRefresh);
         let len = len.min(self.start + self.len - address);
         list.defer_refresh(self, address as usize, len as usize);
     }
