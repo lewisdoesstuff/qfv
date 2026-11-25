@@ -90,6 +90,10 @@ pub(crate) enum K {
     Preparing,
     AskOnceSpans,
     AfterExecute,
+    // Inside `stale_under_flights`'s merge (`Shadow::merge_under_writes`).
+    MergeAsk,
+    MergeCompare,
+    MergeNote,
     Kinds,
 }
 
@@ -143,6 +147,9 @@ const NAMES: [&str; KINDS] = [
     "submit: ranges shaders write counted (shadow::preparing)",
     "submit: ranges for the one asking gathered",
     "submit: after ExecuteCommandLists (flight noted, declared writes, copystat)",
+    "merge under flights: what the title wrote (watch::writes)",
+    "merge under flights: title memory read and compared",
+    "merge under flights: changed runs noted for the card",
 ];
 
 /// Whether the measurement is on (`VICTORY_FRAME_BUDGET`, not `0`).

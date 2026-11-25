@@ -2019,6 +2019,14 @@ fn joined_over(runs: Vec<(usize, usize)>, gap: usize) -> Vec<(usize, usize)> {
 /// between two bytes the title changed in the same frame), the store is
 /// overwritten with the old value, and no compare finds it. Exact (0) is
 /// the default for that reason.
+/// Whether a page's changed runs are noted under one lock
+/// ([`Shadow::card_changed_runs`]; `VICTORY_MERGE_BATCH=0`: one lock a run,
+/// as before).
+fn merge_batch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MERGE_BATCH").is_none_or(|v| v != "0"))
+}
+
 fn merge_gap() -> usize {
     static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *GAP.get_or_init(|| {
@@ -3363,7 +3371,11 @@ impl Shadow {
             // of view memory, which is guarded and not write-watched, and
             // those were all of run 99's cases: the flights were settled
             // 4-5 times a frame for "0 pages looked at".
-            let Some((now, written)) = crate::watch::writes(a, e, true) else {
+            let asked = {
+                budget!(MergeAsk);
+                crate::watch::writes(a, e, true)
+            };
+            let Some((now, written)) = asked else {
                 #[cfg(feature = "diagnostics")]
                 self.stale_settle(crate::stale_diag::NO_ANSWER, (a, e), &[], 0);
                 return true;
@@ -3390,6 +3402,8 @@ impl Shadow {
                 // such a merge and compared after it would take the card's
                 // bytes for the title's.
                 let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
+                #[cfg(feature = "diagnostics")]
+                let compare = crate::budget::span(crate::budget::K::MergeCompare);
                 // A page that is not there is left as it is, and looked at
                 // again next time.
                 if !crate::host::read_into(lo as *const u8, title) {
@@ -3404,18 +3418,29 @@ impl Shadow {
                     // which only the submitting thread writes.
                     let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
                     let runs = joined_over(changed_runs(title, held), merge_gap());
+                    #[cfg(feature = "diagnostics")]
+                    drop(compare);
                     if runs.len() > *runs_left {
                         #[cfg(feature = "diagnostics")]
                         self.stale_settle(crate::stale_diag::RUNS_OUT, (a, e), &all, runs.len());
                         return true;
                     }
                     *runs_left -= runs.len();
-                    for (r, m) in runs {
+                    budget!(MergeNote);
+                    let mut bytes = 0;
+                    for &(r, m) in &runs {
                         held[r..r + m].copy_from_slice(&title[r..r + m]);
-                        self.card_changed(at + r, at + r + m);
-                        MERGED[1].fetch_add(1, Ordering::Relaxed);
-                        MERGED[2].fetch_add(m as u64, Ordering::Relaxed);
+                        bytes += m;
                     }
+                    if merge_batch() {
+                        self.card_changed_runs(at, &runs);
+                    } else {
+                        for &(r, m) in &runs {
+                            self.card_changed(at + r, at + r + m);
+                        }
+                    }
+                    MERGED[1].fetch_add(runs.len() as u64, Ordering::Relaxed);
+                    MERGED[2].fetch_add(bytes as u64, Ordering::Relaxed);
                 } else {
                     let Some(snapshot) = before.as_mut() else {
                         #[cfg(feature = "diagnostics")]
@@ -3842,6 +3867,25 @@ impl Shadow {
             return;
         }
         let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        Self::note_dirty(card, &mut dirty, from, to);
+    }
+
+    /// [`Shadow::card_changed`] of the runs `(offset, bytes)` from `at`, under
+    /// one lock: a page merged under flights has thousands (run 162: 211
+    /// pages, 293,711 runs a frame).
+    fn card_changed_runs(&self, at: usize, runs: &[(usize, usize)]) {
+        let Some(card) = &self.card else {
+            return;
+        };
+        let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        for &(r, m) in runs {
+            if m > 0 {
+                Self::note_dirty(card, &mut dirty, at + r, at + r + m);
+            }
+        }
+    }
+
+    fn note_dirty(card: &Card, dirty: &mut Vec<(usize, usize)>, from: usize, to: usize) {
         match dirty.last_mut() {
             Some(last) if from <= last.1 && to >= last.0 => {
                 *last = (last.0.min(from), last.1.max(to));
