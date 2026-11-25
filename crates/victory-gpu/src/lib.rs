@@ -16,6 +16,8 @@
 //! `present` (swap chain).
 
 #[cfg(all(windows, feature = "diagnostics"))]
+mod backreads;
+#[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(windows)]
 mod cardmeter;
@@ -71,6 +73,8 @@ mod shot;
 pub mod signature;
 #[cfg(windows)]
 mod spread;
+#[cfg(windows)]
+mod texback;
 #[cfg(windows)]
 mod texture;
 #[cfg(windows)]
