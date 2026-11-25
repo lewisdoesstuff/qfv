@@ -60,3 +60,27 @@ fn the_card_s_older_bytes_under_a_later_send_are_not_taken() {
     }
     assert!(title2[40..50].iter().all(|&b| b == 1));
 }
+
+/// Changed runs go up to the card joined where they lie close: every
+/// changed byte is sent, nothing past the first and last run, and with no
+/// gap each run alone.
+#[test]
+fn close_runs_go_up_as_one() {
+    use super::join_runs;
+    let runs = [(0, 4), (10, 2), (5000, 1), (5003, 8), (9200, 4)];
+    assert_eq!(join_runs(&runs, 4096), [(0, 12), (5000, 11), (9200, 4)]);
+    assert_eq!(join_runs(&runs, 0), runs);
+    assert_eq!(join_runs(&runs, 1 << 20), [(0, 9204)]);
+    assert!(join_runs(&[], 4096).is_empty());
+    // Touching runs join even with no gap allowed beyond them.
+    assert_eq!(join_runs(&[(0, 4), (4, 4)], 1), [(0, 8)]);
+    for gap in [0, 1, 7, 4096] {
+        let joined = join_runs(&runs, gap);
+        for &(o, n) in &runs {
+            assert!(joined.iter().any(|&(a, m)| a <= o && o + n <= a + m));
+        }
+        assert_eq!(joined[0].0, 0);
+        let last = joined.last().unwrap();
+        assert_eq!(last.0 + last.1, 9204);
+    }
+}

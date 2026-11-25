@@ -2974,13 +2974,20 @@ impl Shadow {
         );
         give_back(title);
         let mut bytes = 0;
-        for (o, n) in runs {
-            let at = from - start + o;
-            self.changed(at, at + n);
-            self.card_changed(at, at + n);
+        for &(o, n) in &runs {
             #[cfg(feature = "diagnostics")]
             crate::write_sites::copied(from + o, from + o + n);
             bytes += n;
+        }
+        // Scattered bytes differ as thousands of short runs (runs 82 and
+        // 86: 400,000-500,000 sends a frame to copies in the card's memory,
+        // each a copy and a hash pass): runs close together go up as one.
+        // The bytes between them are equal here, and no shader writes this
+        // range (the refresh leaves those alone).
+        for (o, n) in join_runs(&runs, send_gap()) {
+            let at = from - start + o;
+            self.changed(at, at + n);
+            self.card_changed(at, at + n);
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -3291,6 +3298,33 @@ pub(crate) fn left_to_title(
         )
         .filter(|&(a, b)| a < to && b > from)
         .collect()
+}
+
+/// Runs `(offset, length)` in order, joined where fewer than `gap` bytes lie
+/// between them; every byte of a run is in exactly one joined run, and no
+/// joined run reaches past the first or last run.
+pub(crate) fn join_runs(runs: &[(usize, usize)], gap: usize) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(runs.len().min(64));
+    for &(o, n) in runs {
+        match out.last_mut() {
+            Some((a, m)) if o < *a + *m + gap => *m = (o + n).max(*a + *m) - *a,
+            _ => out.push((o, n)),
+        }
+    }
+    out
+}
+
+/// The gap below which the changed runs a refresh's compare finds go up to
+/// a copy in the card's memory as one (`VICTORY_CARD_SEND_GAP`, bytes; 4096
+/// by default; 0 sends each run, as before).
+fn send_gap() -> usize {
+    static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *GAP.get_or_init(|| {
+        std::env::var("VICTORY_CARD_SEND_GAP")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(4096)
+    })
 }
 
 #[cfg(test)]
