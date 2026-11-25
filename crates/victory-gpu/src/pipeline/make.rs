@@ -22,13 +22,14 @@ use std::time::{Duration, Instant};
 
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
+use super::slot::Slot;
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     pub(crate) shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Box<GraphicsState>>,
     queue_state: AtomicU8,
-    made: OnceLock<Option<HostPipeline>>,
+    made: Slot<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     pub(crate) key: String,
@@ -59,15 +60,19 @@ impl Pending {
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
-            made: OnceLock::new(),
+            made: Slot::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
         }
     }
 
     fn make(&self) {
-        self.made
-            .get_or_init(|| HostPipeline::new(&self.shaders, self.graphics.as_deref()));
+        self.made.get_or_init(|| {
+            let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
+            #[cfg(feature = "diagnostics")]
+            crate::reload::note_pipeline(made.is_some());
+            made
+        });
         let (lock, done) = &DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
@@ -94,6 +99,114 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
                 failed.join(" + ")
             })
         }
+    }
+}
+
+/// Every pipeline created (diagnostics), for [`invalidate`]; the dead are
+/// dropped as the list grows.
+#[cfg(feature = "diagnostics")]
+static ALL: Mutex<(Vec<std::sync::Weak<Pending>>, usize)> = Mutex::new((Vec::new(), 0));
+
+/// Lists a new pipeline for [`invalidate`] (diagnostics).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn register(p: &Arc<Pending>) {
+    let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
+    let (list, live) = &mut *all;
+    // Pruned when it doubles since the last count: amortised constant.
+    if list.len() >= 2 * (*live).max(1024) {
+        list.retain(|p| p.strong_count() > 0);
+        *live = list.len();
+    }
+    list.push(Arc::downgrade(p));
+}
+
+/// Forgets every live pipeline's host pipeline (diagnostics, after the
+/// translator is reloaded): each is made again on its next use (and one an
+/// earlier run drew with is started at once, as at creation). Host
+/// pipelines already handed out stay valid (leaked). How many were made or
+/// refused.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn invalidate() -> usize {
+    let live = live();
+    // Under the queue's lock, so no worker takes a pipeline between its
+    // queue entry going and its reset.
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let again = Requeue::run(&mut queue, &live, workers());
+    let _ = WAITING.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |w| {
+        Some(w.saturating_sub(again.dropped) + again.queued)
+    });
+    if again.queued > 0 {
+        PEAK.fetch_max(WAITING.load(Ordering::Relaxed), Ordering::Relaxed);
+        AVAILABLE.notify_all();
+    }
+    again.forgotten
+}
+
+/// The pipelines still alive among those [`register`]ed; the dead leave the
+/// list.
+#[cfg(feature = "diagnostics")]
+fn live() -> Vec<Arc<Pending>> {
+    let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
+    let (list, count) = &mut *all;
+    list.retain(|p| p.strong_count() > 0);
+    *count = list.len();
+    list.iter().filter_map(std::sync::Weak::upgrade).collect()
+}
+
+/// What [`invalidate`] did to the queue and the pipelines.
+#[cfg(feature = "diagnostics")]
+#[derive(Debug, PartialEq, Eq)]
+struct Requeue {
+    /// Host pipelines (or refusals) forgotten.
+    forgotten: usize,
+    /// Pipelines that were queued and no longer are: each was counted in
+    /// [`WAITING`] once, and only a worker's make takes that back off.
+    dropped: u64,
+    /// Pipelines queued again (counted in [`WAITING`] again).
+    queued: u64,
+}
+
+#[cfg(feature = "diagnostics")]
+impl Requeue {
+    /// Empties `queue`, resets every pipeline of `live`, and queues the
+    /// ones drawn with so far again (with `workers` to make them), as an
+    /// earlier run's are at creation, so the scene comes back sooner.
+    fn run(queue: &mut Queue, live: &[Arc<Pending>], workers: bool) -> Requeue {
+        let (early, requested) = (
+            std::mem::take(&mut queue.early),
+            std::mem::take(&mut queue.requested),
+        );
+        let mut dropped: Vec<*const Pending> = early
+            .into_iter()
+            .chain(requested)
+            .filter(|p| matches!(p.queue_state.load(Ordering::Relaxed), EARLY | REQUESTED))
+            .map(|p| Arc::as_ptr(&p))
+            .collect();
+        dropped.sort_unstable();
+        dropped.dedup();
+        let forgotten = live.iter().filter(|p| p.reset()).count();
+        let queued = live
+            .iter()
+            .filter(|p| workers && p.used.load(Ordering::Relaxed) && !p.shaders.is_empty())
+            .filter(|p| queue.push(p, EARLY) == Some(true))
+            .count();
+        Requeue {
+            forgotten,
+            dropped: dropped.len() as u64,
+            queued: queued as u64,
+        }
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+impl Pending {
+    /// Empties the host pipeline and lets the next use queue it again;
+    /// whether there was one (or a refusal). One still queued or being made
+    /// fills the old cell; its next use queues it again.
+    fn reset(&self) -> bool {
+        let had = self.made.reset();
+        self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+        had
     }
 }
 
@@ -413,5 +526,77 @@ mod tests {
         assert_eq!(queue.push(&promoted, REQUESTED), None);
         assert!(Arc::ptr_eq(&queue.pop().unwrap(), &earlier));
         assert!(queue.pop().is_none());
+    }
+
+    /// A shader of the given stage with fake container bytes (never
+    /// translated here).
+    #[cfg(feature = "diagnostics")]
+    fn shaders(bytes: &[u8]) -> Vec<Arc<Shader>> {
+        vec![super::super::shader("compute", bytes)]
+    }
+
+    /// After a reload: queued pipelines leave the queue (and the count of
+    /// waiting ones) once, every pipeline's host pipeline is forgotten, and
+    /// the ones drawn with are queued again; a released one is no longer
+    /// listed.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn invalidation_requeues_drawn_pipelines_and_keeps_the_count() {
+        let drawn = Arc::new(Pending::new(shaders(b"reload test: drawn"), None));
+        let queued = Arc::new(Pending::new(shaders(b"reload test: queued"), None));
+        let idle = Arc::new(Pending::new(shaders(b"reload test: idle"), None));
+        drawn.used.store(true, Ordering::Relaxed);
+        // Made before the reload (here: refused).
+        drawn.made.get_or_init(|| None);
+        idle.made.get_or_init(|| None);
+        let old = drawn.made.get().unwrap() as *const Option<HostPipeline>;
+
+        let mut queue = Queue::new();
+        // Queued at creation, then promoted by a draw: two entries, one count.
+        assert_eq!(queue.push(&queued, EARLY), Some(true));
+        assert_eq!(queue.push(&queued, REQUESTED), Some(false));
+        // An entry a worker already claimed counts no more.
+        let claimed = Arc::new(Pending::new(Vec::new(), None));
+        queue.push(&claimed, EARLY);
+        claimed.queue_state.store(MAKING, Ordering::Relaxed);
+
+        let live = [drawn.clone(), queued.clone(), idle.clone()];
+        let again = Requeue::run(&mut queue, &live, true);
+        assert_eq!(
+            again,
+            Requeue {
+                forgotten: 2,
+                dropped: 1,
+                queued: 1
+            }
+        );
+        assert!(drawn.made.get().is_none() && idle.made.get().is_none());
+        // The old answer is still readable where it was.
+        // SAFETY: a reset leaks the old cell.
+        assert!(unsafe { &*old }.is_none());
+        assert_eq!(queued.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        assert_eq!(idle.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &drawn));
+        assert!(queue.pop().is_none());
+
+        // Without workers nothing is queued again.
+        drawn.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+        let again = Requeue::run(&mut Queue::new(), &live, false);
+        assert_eq!(again.queued, 0);
+    }
+
+    /// Released pipelines leave the list [`invalidate`] walks.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn released_pipelines_are_not_listed() {
+        let gone = Arc::new(Pending::new(Vec::new(), None));
+        register(&gone);
+        let kept = Arc::new(Pending::new(Vec::new(), None));
+        register(&kept);
+        let weak = Arc::downgrade(&gone);
+        drop(gone);
+        let live = live();
+        assert!(live.iter().any(|p| Arc::ptr_eq(p, &kept)));
+        assert!(!ALL.lock().unwrap().0.iter().any(|w| w.ptr_eq(&weak)));
     }
 }

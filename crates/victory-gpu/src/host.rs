@@ -625,6 +625,12 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
 
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
+/// The host's widest wave as given to the translator
+/// (`victory_shader::emit::set_host_max_wave`; 0 until the device is made),
+/// for a translator DLL, which keeps its own copy (`crate::reload`).
+pub(crate) static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
 pub(crate) fn host() -> Option<&'static Host> {
     static HOST: OnceLock<Option<Host>> = OnceLock::new();
     HOST.get_or_init(|| match create() {
@@ -731,6 +737,7 @@ fn create() -> windows::core::Result<Host> {
                 "host wave lanes"
             );
             victory_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
+            HOST_MAX_WAVE.store(o1.WaveLaneCountMax, std::sync::atomic::Ordering::Relaxed);
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())

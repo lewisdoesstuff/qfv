@@ -61,8 +61,11 @@ pub(crate) struct Shader {
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
     container: Vec<u8>,
+    /// Shared with the host pipelines made from it, which keep the one
+    /// they were made with (a diagnostics build can translate again,
+    /// `crate::reload`).
     #[cfg(windows)]
-    translated: OnceLock<Option<Translated>>,
+    translated: slot::Slot<Option<Arc<Translated>>>,
     /// Whether its code walks the ray-tracing structures, once looked at
     /// ([`Shader::walks`]).
     #[cfg(windows)]
@@ -121,7 +124,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 hash: full.to_hex()[..16].to_owned(),
                 container: bytes.to_vec(),
                 #[cfg(windows)]
-                translated: OnceLock::new(),
+                translated: slot::Slot::new(),
                 #[cfg(windows)]
                 walks: OnceLock::new(),
                 #[cfg(windows)]
@@ -154,11 +157,13 @@ impl Shader {
     }
 
     /// The translation, made on first use; a shader that does not
-    /// translate is logged once.
-    pub(crate) fn translated(&self) -> Option<&Translated> {
+    /// translate is logged once (per translator, in diagnostics builds).
+    pub(crate) fn translated(&self) -> Option<&Arc<Translated>> {
         self.translated
             .get_or_init(|| {
                 let done = translate(&self.container);
+                #[cfg(feature = "diagnostics")]
+                crate::reload::note_translation(done.is_ok());
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
                 if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
@@ -192,10 +197,27 @@ impl Shader {
                         "shader does not translate; its pipelines' draws are dropped"
                     ),
                 }
-                done.ok()
+                done.ok().map(Arc::new)
             })
             .as_ref()
     }
+}
+
+/// Diagnostics, after the translator is reloaded: forgets every shader's
+/// translation and every host pipeline, to be made again on next use
+/// (draws being recorded keep the old ones). How many translations
+/// (failed ones too) and host pipelines (or refusals) were forgotten.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn invalidate() -> (usize, usize) {
+    let shaders: Vec<Arc<Shader>> = SHADERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .flat_map(|m| m.values().cloned())
+        .collect();
+    let translations = shaders.iter().filter(|s| s.translated.reset()).count();
+    host::forget_refusals();
+    (translations, make::invalidate())
 }
 
 #[cfg(windows)]
@@ -622,6 +644,8 @@ fn hand_out(
     tracing::trace!(?shaders, "pipeline state");
     #[cfg(windows)]
     let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
+    #[cfg(all(windows, feature = "diagnostics"))]
+    make::register(&host);
     #[cfg(windows)]
     make::early(&host);
     #[cfg(windows)]
@@ -821,6 +845,8 @@ pub(crate) fn frame_log_counts() -> (u64, u64) {
 }
 #[cfg(windows)]
 mod make;
+#[cfg(windows)]
+mod slot;
 #[cfg(windows)]
 pub mod warm;
 

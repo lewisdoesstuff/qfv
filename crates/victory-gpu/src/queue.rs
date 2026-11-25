@@ -1459,6 +1459,7 @@ fn present_now(this: This, planes: u32, plane_parameters: *const Plane) -> HRESU
             crate::capture::dump_targets(frame);
         }
         crate::capture::poll_trigger(frame);
+        crate::reload::poll(frame);
     }
     #[cfg(windows)]
     if !sent_behind

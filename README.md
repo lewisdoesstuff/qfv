@@ -448,8 +448,35 @@ cargo build --profile diag -p victory --features diagnostics   # target\diag\vic
 | `VICTORY_GPU_TIMING=1` | with the above, each list of a submission run and timed on its own; slow lists logged with their slowest commands |
 | `VICTORY_D3D12_WARP=1` | host device on the software adapter (slow; cannot reset the driver) |
 | `VICTORY_SHADER_LOOP_LIMIT=<n>` | translated shader loops stop after `n` iterations per lane instead of 2^20 (own shader cache entries); if a lower `n` makes world frames much faster, loops hitting the limit are what makes them slow |
+| `VICTORY_SHADER_DLL=<path>` | shaders translated by that build of `victory-shader-dll` instead of the built-in translator (cache entries keyed by the DLL's translator fingerprint and settings) |
+| `reload-shaders` (a file) | created in the `VICTORY_CAPTURE` folder (without one, the DLL's folder) while `VICTORY_SHADER_DLL` is set: at the next present the DLL is loaded again and every translation and host pipeline made again on next use |
 | `VICTORY_AUDIO_CAPTURE=<file.wav>` | records what the title plays (our process only) |
 | `VICTORY_XMA_DUMP=<dir>` | saves the first 32 XMA voices' context and input |
+
+Working on the shader translator without leaving a scene: run the
+diagnostics build with the translator as a DLL, then rebuild the DLL and ask
+the running process to reload it.
+
+```powershell
+cargo build --profile diag -p victory-shader-dll   # target\diag\victory_shader_dll.dll
+$env:VICTORY_SHADER_DLL = "$PWD\target\diag\victory_shader_dll.dll"
+$env:VICTORY_CACHE_DIR = "D:\scratch\cache"      # not the shared cache: a changed translator's entries go here
+$env:VICTORY_CAPTURE = "D:\captures"
+target\diag\victory.exe run <game dir>\<the title's exe> --execute
+# edit crates\victory-shader, then:
+cargo build --profile diag -p victory-shader-dll
+New-Item D:\captures\reload-shaders              # Git Bash: touch /d/captures/reload-shaders
+```
+
+The log has one line per reload (`translator DLL reloaded`, with the DLL's
+hash and fingerprint and how many translations and host pipelines were
+forgotten), the usual `shader translated` / `shader does not translate`
+lines as shaders are used again, and a summary once those settle. Host
+pipelines whose translated code did not change load from the pipeline
+library; changed ones compile. Old translations, pipelines and DLLs stay in
+memory until the process ends. A DLL built from another revision of the
+interface (`victory-shader-abi`'s `ABI_VERSION`) is refused; the one in use
+stays.
 
 Every build appends crashes and host GPU failures to `crashes.log` in the
 title's data folder.

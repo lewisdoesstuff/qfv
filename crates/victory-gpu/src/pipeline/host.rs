@@ -521,6 +521,9 @@ pub(crate) fn bounded_root_srvs() -> bool {
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
+    /// The shader's translation this pipeline was made with (a diagnostics
+    /// build can translate it again meanwhile, `crate::reload`).
+    translated: Arc<Translated>,
     /// The root parameter of its user data, and its size in dwords.
     pub(crate) user_data: Option<(u32, u32)>,
     /// Root parameters of its root views: (title root parameter, ours).
@@ -533,9 +536,7 @@ pub(crate) struct Stage {
 
 impl Stage {
     pub(crate) fn translated(&self) -> &Translated {
-        self.shader
-            .translated()
-            .expect("host pipelines are made from translated shaders")
+        &self.translated
     }
 }
 
@@ -564,15 +565,24 @@ pub(crate) struct HostPipeline {
     pub(crate) state: String,
 }
 
+/// Reasons [`refuse`] has logged.
+static REFUSALS: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
+
 /// Logs a pipeline that gets no host pipeline, once per reason.
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
-    static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seen = REFUSALS.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.contains(&reason) {
         seen.push(reason);
         tracing::warn!(?shaders, "no host pipeline: {reason} (logged once)");
     }
     None
+}
+
+/// Lets [`refuse`] log each reason once more (diagnostics, after the
+/// translator is reloaded).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn forget_refusals() {
+    REFUSALS.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 impl HostPipeline {
@@ -632,9 +642,16 @@ impl HostPipeline {
                 shaders,
             );
         }
-        for (s, _) in &stages {
-            s.translated()?;
-        }
+        // Each translation read once: all of the pipeline is made from the
+        // same one, even if a diagnostics build translates again meanwhile.
+        let translations = stages
+            .iter()
+            .map(|(s, _)| s.translated().cloned())
+            .collect::<Option<Vec<Arc<Translated>>>>()?;
+        // The translation of the stage named `stage`, if there is one.
+        let translation = |stage: &str| {
+            (stages.iter().position(|(s, _)| s.stage == stage)).map(|i| &translations[i])
+        };
         let host = host()?;
 
         // The root signature the translated shaders' bindings define.
@@ -644,10 +661,11 @@ impl HostPipeline {
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
         let mut samplers = Vec::new();
         let mut bound = Vec::new();
-        for &(shader, visibility) in &stages {
-            let t = &shader.translated()?.host;
+        for (&(shader, visibility), translated) in stages.iter().zip(&translations) {
+            let t = &translated.host;
             let mut stage = Stage {
                 shader: shader.clone(),
+                translated: translated.clone(),
                 user_data: None,
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
@@ -775,19 +793,17 @@ impl HostPipeline {
         // Stage 0 is the first; the pixel (1) and geometry (2) stages by
         // name (either may be missing).
         let code = |i: usize| {
-            let stage = match i {
-                0 => stages.first(),
-                1 => stages.iter().find(|(s, _)| s.stage == "pixel"),
-                _ => stages.iter().find(|(s, _)| s.stage == "geometry"),
+            let t = match i {
+                0 => translations.first(),
+                1 => translation("pixel"),
+                _ => translation("geometry"),
             };
-            stage
-                .and_then(|(s, _)| s.translated())
-                .map_or(D3D12_SHADER_BYTECODE::default(), |t| {
-                    D3D12_SHADER_BYTECODE {
-                        pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                        BytecodeLength: t.host.dxil.len(),
-                    }
-                })
+            t.map_or(D3D12_SHADER_BYTECODE::default(), |t| {
+                D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
+                    BytecodeLength: t.host.dxil.len(),
+                }
+            })
         };
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -895,9 +911,8 @@ impl HostPipeline {
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
-            let ps =
-                (stages.iter().find(|(s, _)| s.stage == "pixel")).and_then(|(s, _)| s.translated());
-            let vs = &stages[0].0.translated()?.host.dxil;
+            let ps = translation("pixel");
+            let vs = &translations[0].host.dxil;
             match victory_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),

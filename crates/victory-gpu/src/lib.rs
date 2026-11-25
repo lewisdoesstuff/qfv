@@ -89,6 +89,8 @@ pub mod queue;
 mod queue2;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod read_diag;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod reload;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]

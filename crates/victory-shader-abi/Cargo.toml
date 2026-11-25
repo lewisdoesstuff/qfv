@@ -1,0 +1,20 @@
+[package]
+name = "victory-shader-abi"
+description = "The translator DLL's C interface, its loader, and the bytes a translated shader travels and is cached as."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+victory-shader.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_LibraryLoader"] }
+
+[dev-dependencies]
+blake3.workspace = true
+
+[lints]
+workspace = true
