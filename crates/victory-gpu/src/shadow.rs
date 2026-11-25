@@ -154,7 +154,8 @@ pub(crate) fn cards() -> bool {
 /// The smallest title buffer whose copy goes to the card's memory, and the
 /// most bytes of such copies (their "before" twins not counted: a copy
 /// shaders write takes its size twice), both in bytes:
-/// `VICTORY_CARD_BUFFERS_MIN_MB` (16) and `VICTORY_CARD_BUFFERS_MB` (512).
+/// `VICTORY_CARD_BUFFERS_MIN_KB` (64; or `VICTORY_CARD_BUFFERS_MIN_MB`, as
+/// before) and `VICTORY_CARD_BUFFERS_MB` (1536).
 /// Run 69's gameplay has ten title buffers of 16 MiB or more, 494 MB, and
 /// 1,650 MB of the card's budget free.
 fn card_limits() -> (u64, u64) {
@@ -171,10 +172,29 @@ fn card_limits() -> (u64, u64) {
         // the shader writes of the smaller buffers are then found by the
         // card's hashes too, and with that the first room's walls were
         // drawn in every run.
-        (
-            mb("VICTORY_CARD_BUFFERS_MIN_MB", 1).max(1 << 20),
-            mb("VICTORY_CARD_BUFFERS_MB", 1024),
-        )
+        // From 64 KiB up and 1,536 MB in all by default since gpu-passes
+        // (they were 1 MiB and 1,024 MB): compute passes bind small buffers
+        // (tile lists, counters, allocation tables) whose copies in the PC's
+        // memory made every load cross the bus and every store with holes
+        // run at ~0.1 GB/s; on the card the title's dispatches went from
+        // 43 to 12 ms a frame (run 137), for ~3,700 more copies and ~256 MB.
+        // `VICTORY_CARD_BUFFERS_MIN_KB` sets the line in KiB (64 KiB at
+        // least; 1024 gives the old line); `VICTORY_CARD_BUFFERS_MIN_MB`, if
+        // set and `_KB` is not, in MiB as before.
+        let kb = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+        };
+        let least = match (
+            kb("VICTORY_CARD_BUFFERS_MIN_KB"),
+            kb("VICTORY_CARD_BUFFERS_MIN_MB"),
+        ) {
+            (Some(kb), _) => (kb << 10).max(1 << 16),
+            (None, Some(mb)) => (mb << 20).max(1 << 20),
+            (None, None) => 64 << 10,
+        };
+        (least, mb("VICTORY_CARD_BUFFERS_MB", 1536))
     })
 }
 
@@ -2639,6 +2659,23 @@ impl Shadow {
         self.id
     }
 
+    /// Where shaders see the copy, and its size (diagnostics: the timing
+    /// run's notes): the card's memory, or the PC's (a window outside
+    /// buffers, a title buffer's copy, the title's own memory in place).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn placement(&self) -> String {
+        let at = if self.place.is_some() {
+            "pc in place"
+        } else if self.card.is_some() {
+            "card"
+        } else if self.window {
+            "pc window"
+        } else {
+            "pc buffer"
+        };
+        format!("{at} {} KiB", self.len >> 10)
+    }
+
     /// Offset of a title address from the buffer's start.
     pub(crate) fn offset(&self, address: u64) -> u64 {
         address - self.start + self.place.as_ref().map_or(0, |place| place.1)
@@ -2719,6 +2756,8 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        // (in place too: a clamp hoisted before the list would not see it)
+        crate::indirect_hoist::written(list);
         // In place the shaders write title memory itself: no snapshot, no
         // compare, nothing to copy back, and no wait on its account.
         // shortcut: another host copy of the same bytes (a title buffer
@@ -3045,6 +3084,9 @@ impl Shadow {
             return 0;
         }
         crate::host::shaders_write(start + at, &title[..]);
+        if self.put_back_own(start + at, &title[..]) {
+            return n;
+        }
         merge_race(
             as_read.as_deref(),
             (self.start, self.len),
@@ -3054,6 +3096,101 @@ impl Shadow {
         );
         self.write_back(at, title, false);
         n
+    }
+
+    /// With `crate::inplace::back_own` (`VICTORY_BACK_OWN_VIEW=1`): stores
+    /// what a merge made of title memory `[at, at + bytes.len())` (inside
+    /// one 64 KiB page, as every merged stretch is) through a view of our
+    /// own, tells the journal, and notes the page current for this copy if
+    /// it was current before: the copy holds the same bytes (the merge put
+    /// them into both), so the next refresh need not take the page again.
+    /// The guards are not touched: a title write to the page still faults
+    /// and is reported at a later asking, which every copy then takes,
+    /// this one too. False with nothing done if the switch is off or the
+    /// memory cannot be written that way (the caller writes as before).
+    fn put_back_own(&self, at: usize, bytes: &[u8]) -> bool {
+        /// Since the start: stretches and bytes stored this way, pages
+        /// noted current for their copy, stretches written the old way;
+        /// and with `VICTORY_BACK_OWN_CHECK=1`: stores the title's own
+        /// address did not show afterwards, pages noted current whose
+        /// CPU side in the copy differs from title memory, and those of
+        /// them whose guard was clean (a hole in the rule: a title write
+        /// on its way leaves the guard open).
+        static OWN_WRITES: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+        static CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let check = *CHECK
+            .get_or_init(|| std::env::var_os("VICTORY_BACK_OWN_CHECK").is_some_and(|v| v == "1"));
+        if !crate::inplace::back_own() {
+            return false;
+        }
+        let Some(shown) = crate::inplace::write_own(at, bytes) else {
+            OWN_WRITES[3].fetch_add(1, Ordering::Relaxed);
+            return false;
+        };
+        if check {
+            // The title's own address must show what went in through ours.
+            let mut back = vec![0u8; bytes.len()];
+            if crate::host::read_into(at as *const u8, &mut back) && back != bytes {
+                OWN_WRITES[4].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let page = at / PAGE;
+        let others: Vec<usize> = shown
+            .iter()
+            .map(|&a| a / PAGE)
+            .filter(|&p| p != page)
+            .collect();
+        let (before, now) = crate::watch::wrote_own(page, &others);
+        // A placed texture there changed with no descriptor written (what
+        // `crate::watch::writing` tells the texture table on the old way).
+        crate::descriptor::host::remapped(at, bytes.len());
+        let base = self.start as usize / PAGE;
+        {
+            let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(taken) = page.checked_sub(base).and_then(|i| copied.get_mut(i))
+                && *taken != 0
+                && *taken >= before
+            {
+                *taken = (*taken).max(now);
+                OWN_WRITES[2].fetch_add(1, Ordering::Relaxed);
+                // A copy in the card's memory only: its CPU side is never
+                // written by the card, so it must equal title memory now.
+                if check && self.card.is_some() {
+                    let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+                    let (lo, hi) = ((page * PAGE).max(start), ((page + 1) * PAGE).min(end));
+                    if lo < hi {
+                        let mut title = vec![0u8; hi - lo];
+                        // SAFETY: inside the copy's mapping; read only.
+                        let held = unsafe {
+                            std::slice::from_raw_parts(
+                                self.data.add(lo - start).cast_const(),
+                                hi - lo,
+                            )
+                        };
+                        if crate::host::read_into(lo as *const u8, &mut title) && title != held {
+                            OWN_WRITES[5].fetch_add(1, Ordering::Relaxed);
+                            if crate::watch::clean(page) {
+                                OWN_WRITES[6].fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        OWN_WRITES[1].fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        let n = OWN_WRITES[0].fetch_add(1, Ordering::Relaxed) + 1;
+        if n % 16384 == 0 {
+            tracing::info!(
+                "what shaders wrote, stored through views of our own (VICTORY_BACK_OWN_VIEW=1), since the start: {n} stretches {} MB, {} pages noted current for the copy that wrote them (not copied in again), {} stretches written the old way; with VICTORY_BACK_OWN_CHECK=1: {} stores the title's address did not show, {} pages noted current whose CPU side differs from title memory, {} of those with the guard clean",
+                OWN_WRITES[1].load(Ordering::Relaxed) >> 20,
+                OWN_WRITES[2].load(Ordering::Relaxed),
+                OWN_WRITES[3].load(Ordering::Relaxed),
+                OWN_WRITES[4].load(Ordering::Relaxed),
+                OWN_WRITES[5].load(Ordering::Relaxed),
+                OWN_WRITES[6].load(Ordering::Relaxed)
+            );
+        }
+        true
     }
 
     /// The 64 KiB pieces (cut at multiples of 64 KiB of title memory) of
@@ -3746,6 +3883,12 @@ impl Shadow {
 
     /// Whether shaders read and write this copy in the card's own memory
     /// ([`cards`]).
+    /// Diagnostics: the copy's title memory (start, bytes).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn extent(&self) -> (usize, usize) {
+        (self.start as usize, self.len as usize)
+    }
+
     pub(crate) fn carded(&self) -> bool {
         self.card.is_some()
     }
@@ -4014,6 +4157,9 @@ impl Shadow {
             return 0;
         }
         crate::host::shaders_write(start + at, &title[..]);
+        if self.put_back_own(start + at, &title[..]) {
+            return n;
+        }
         merge_race(
             as_read.as_deref(),
             (self.start, self.len),

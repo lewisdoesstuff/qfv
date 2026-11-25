@@ -6,18 +6,23 @@
 //! `victory-pipeline`'s content-addressed cache, which writes them
 //! atomically; an entry that does not read back is translated again.
 //!
-//! The entry is our own encoding of [`HostShader`]: a field added to it
-//! must be added to `encode` and `decode` too (entries of older builds
-//! are ignored anyway).
+//! The entry is our own encoding of [`HostShader`]
+//! ([`victory_shader_abi::codec`]).
+//!
+//! Diagnostics: with `VICTORY_SHADER_DLL`, the translator is that DLL
+//! (`crate::reload`), and the key is made from the DLL's fingerprint and
+//! settings. A DLL built from the same translator sources as this build
+//! shares its entries; one built from changed sources has its own, written
+//! into the same cache folder (so work on the translator with a scratch
+//! `VICTORY_CACHE_DIR`).
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use victory_pipeline::{Cache, Converter};
-use victory_shader::emit::{HostShader, StaticSampler, UserData};
-use victory_shader::resource::RootIndexedView;
-use victory_shader::{HwStage, RootType};
+use victory_shader::emit::HostShader;
+use victory_shader_abi::codec::{MAGIC, decode, encode};
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
@@ -89,6 +94,23 @@ fn key(fingerprint: &str, settings: &str) -> [u8; 32] {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+    #[cfg(feature = "diagnostics")]
+    if let Some(dll) = crate::reload::translator() {
+        let host = crate::reload::host_values();
+        let translate = |c: &[u8]| dll.library.translate(c, host);
+        return match CACHE.get() {
+            Some(cache) => {
+                let settings = dll.library.settings(host)?;
+                cached(
+                    cache,
+                    &key(dll.library.fingerprint(), &settings),
+                    container,
+                    translate,
+                )
+            }
+            None => translate(container),
+        };
+    }
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
     match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate),
@@ -164,184 +186,15 @@ fn cached(
     (converter.translate)(container)
 }
 
-const MAGIC: &[u8; 4] = b"VSH1";
 /// The converter's version: part of every key, so a change to how entries
 /// are made can retire the old ones.
 const CONVERTER_VERSION: u32 = 1;
-const STAGES: [HwStage; 8] = [
-    HwStage::Ls,
-    HwStage::Hs,
-    HwStage::Es,
-    HwStage::Gs,
-    HwStage::Vs,
-    HwStage::Ps,
-    HwStage::Ms,
-    HwStage::Cs,
-];
-
-fn root_code(r: RootType) -> u32 {
-    match r {
-        RootType::Constants => 0,
-        RootType::Descriptor => 1,
-        RootType::Table => 2,
-        RootType::ImmediateSampler => 3,
-        RootType::ResourceHeap => 4,
-        RootType::SamplerHeap => 5,
-        RootType::Other(x) => 6 + x,
-    }
-}
-
-fn root_type(code: u32) -> RootType {
-    match code {
-        0 => RootType::Constants,
-        1 => RootType::Descriptor,
-        2 => RootType::Table,
-        3 => RootType::ImmediateSampler,
-        4 => RootType::ResourceHeap,
-        5 => RootType::SamplerHeap,
-        x => RootType::Other(x - 6),
-    }
-}
-
-/// Little-endian words and length-prefixed lists.
-fn encode(s: &HostShader) -> Vec<u8> {
-    let mut out = MAGIC.to_vec();
-    let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
-    let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u32;
-    word(&mut out, stage);
-    word(&mut out, s.dxil.len() as u32);
-    out.extend(&s.dxil);
-    word(&mut out, s.user_data.len() as u32);
-    for u in &s.user_data {
-        for v in [u.index, u32::from(u.slot), root_code(u.root), u.dword] {
-            word(&mut out, v);
-        }
-    }
-    word(&mut out, s.samplers.len() as u32);
-    for sampler in &s.samplers {
-        for &v in sampler {
-            word(&mut out, v);
-        }
-    }
-    word(&mut out, s.static_samplers.len() as u32);
-    for t in &s.static_samplers {
-        let [u, v, w] = t.address;
-        let words = [
-            t.filter,
-            u,
-            v,
-            w,
-            t.mip_lod_bias.to_bits(),
-            t.max_anisotropy,
-            t.comparison,
-            t.border,
-            t.min_lod.to_bits(),
-            t.max_lod.to_bits(),
-        ];
-        for v in words {
-            word(&mut out, v);
-        }
-    }
-    for slots in [&s.root_cbvs, &s.root_srvs, &s.root_uavs] {
-        word(&mut out, slots.len() as u32);
-        out.extend(slots);
-    }
-    word(&mut out, s.root_indexed_views.len() as u32);
-    for view in &s.root_indexed_views {
-        for value in [
-            u32::from(view.table_slot),
-            u32::from(view.constant_slot),
-            view.constant_dword,
-            view.byte_offset,
-            u32::from(view.shift),
-        ] {
-            word(&mut out, value);
-        }
-    }
-    out
-}
-
-fn decode(bytes: &[u8]) -> Option<HostShader> {
-    struct Reader<'a>(&'a [u8]);
-    impl<'a> Reader<'a> {
-        fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-            let (head, rest) = self.0.split_at_checked(n)?;
-            self.0 = rest;
-            Some(head)
-        }
-        fn word(&mut self) -> Option<u32> {
-            Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
-        }
-        fn list(&mut self) -> Option<Vec<u8>> {
-            let n = self.word()? as usize;
-            Some(self.take(n)?.to_vec())
-        }
-    }
-    let mut r = Reader(bytes);
-    if r.take(4)? != MAGIC {
-        return None;
-    }
-    let stage = *STAGES.get(r.word()? as usize)?;
-    let dxil = r.list()?;
-    let n = r.word()? as usize;
-    let mut user_data = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        user_data.push(UserData {
-            index: r.word()?,
-            slot: u8::try_from(r.word()?).ok()?,
-            root: root_type(r.word()?),
-            dword: r.word()?,
-        });
-    }
-    let n = r.word()? as usize;
-    let mut samplers = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        samplers.push([r.word()?, r.word()?, r.word()?, r.word()?]);
-    }
-    let n = r.word()? as usize;
-    let mut static_samplers = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        static_samplers.push(StaticSampler {
-            filter: r.word()?,
-            address: [r.word()?, r.word()?, r.word()?],
-            mip_lod_bias: f32::from_bits(r.word()?),
-            max_anisotropy: r.word()?,
-            comparison: r.word()?,
-            border: r.word()?,
-            min_lod: f32::from_bits(r.word()?),
-            max_lod: f32::from_bits(r.word()?),
-        });
-    }
-    let root_cbvs = r.list()?;
-    let root_srvs = r.list()?;
-    let root_uavs = r.list()?;
-    let n = r.word()? as usize;
-    let mut root_indexed_views = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        root_indexed_views.push(RootIndexedView {
-            table_slot: u8::try_from(r.word()?).ok()?,
-            constant_slot: u8::try_from(r.word()?).ok()?,
-            constant_dword: r.word()?,
-            byte_offset: r.word()?,
-            shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
-        });
-    }
-    r.0.is_empty().then_some(HostShader {
-        stage,
-        dxil,
-        user_data,
-        samplers,
-        static_samplers,
-        root_cbvs,
-        root_srvs,
-        root_uavs,
-        root_indexed_views,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use victory_shader::emit::{StaticSampler, UserData};
+    use victory_shader::resource::RootIndexedView;
+    use victory_shader::{HwStage, RootType};
 
     fn shader() -> HostShader {
         HostShader {
@@ -459,12 +312,17 @@ mod tests {
         assert_eq!(build(), build());
     }
 
+    /// A translator DLL's key (`crate::reload`) is made the same way from
+    /// its own fingerprint and settings: one built from this build's
+    /// translator sources reads this build's entries, one built from
+    /// changed sources never does (its translations are new).
     #[test]
-    fn entries_round_trip_and_reject_damage() {
-        let bytes = encode(&shader());
-        assert_eq!(decode(&bytes), Some(shader()));
-        assert_eq!(decode(&bytes[..bytes.len() - 1]), None);
-        assert_eq!(decode(&[bytes.as_slice(), &[0]].concat()), None);
-        assert_eq!(decode(b"VSH0"), None);
+    fn a_dll_of_the_same_translator_shares_entries_and_a_changed_one_does_not() {
+        let settings = victory_shader::emit::translation_settings();
+        assert_eq!(
+            key(victory_shader::TRANSLATOR_FINGERPRINT, &settings),
+            build()
+        );
+        assert_ne!(key(&"f".repeat(64), &settings), build());
     }
 }

@@ -36,6 +36,12 @@ pub(super) mod split;
 
 /// Title memory by address (`global_*`, `s_load_*` through `resource::MEMORY`).
 mod memory;
+/// The program's own mesh output counts (`VICTORY_MESH_COUNTS`).
+mod mesh_counts;
+
+/// Scalar buffer loads from raw views four dwords at a time
+/// (`VICTORY_WIDE_SCALAR_LOADS`).
+mod wide_loads;
 
 /// Samplers picked from immediate ones by control flow, a child module too.
 #[path = "sampler_choice.rs"]
@@ -2773,6 +2779,9 @@ impl<'a> Lower<'a> {
             self.in_other(|l| l.fill_phis())?;
         }
         self.fill_phis()?;
+        self.mesh_counts();
+        // (the root views the clean-up leaves are those declared)
+        self.s.clean_up();
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -4536,8 +4545,10 @@ impl<'a> Lower<'a> {
             self.s.m.i32(mesh.max_vertices),
             self.s.m.i32(mesh.max_primitives),
         );
-        self.s
+        let call = self
+            .s
             .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        let (mut culls, mut guarded) = (Vec::new(), false);
         let flat = self.mesh_thread();
         let z = self.s.m.i32(0);
         // Every primitive of the declared count starts culled, also those
@@ -4555,16 +4566,21 @@ impl<'a> Lower<'a> {
             };
             let guard = ((pass + 1) * threads > mesh.max_primitives)
                 .then(|| self.s.m.cmp(self.cur, pred::IULT, index, p));
+            guarded |= guard.is_some();
             let at = self.begin_guarded(guard);
-            self.s.op(
+            culls.push(self.s.op(
                 self.cur,
                 "emitIndices",
                 Attr::NoUnwind,
                 void,
                 169,
                 &[index, z, z, z],
-            );
+            ));
             self.end_guarded(at, &[]);
+        }
+        // (the program's own counts may take its place: `mesh_counts.rs`)
+        if !guarded {
+            self.s.mesh_prologue = Some((call, culls));
         }
         Ok(())
     }
@@ -4784,7 +4800,8 @@ impl<'a> Lower<'a> {
                 let t = self.s.m.bin(c, Bin::Or, t, or);
                 self.s.m.bin(c, Bin::Xor, t, xor)
             };
-            let r = if mesh_quad {
+            // A pixel's quad through quad reads, helper lanes included (`quad_helpers.rs`).
+            let r = if mesh_quad || quad && self.s.pixel && super::quad_helpers::on() {
                 self.quad_pick(x, src)
             } else {
                 self.read_lane(x, src)
@@ -5224,6 +5241,11 @@ impl<'a> Lower<'a> {
                 Ok(())
             }
             Fields::Sopp { .. } if self.geo.ops.contains_key(&(b, i)) => self.gs_op(b, i),
+            Fields::Sopp { imm }
+                if name == "s_sendmsg" && imm & 0xF == GS_ALLOC_REQ && self.s.mesh.is_some() =>
+            {
+                self.mesh_alloc(inst)
+            }
             Fields::Sopp { .. } => Ok(()),
             Fields::Smem { .. } => self.smem(inst, (b, i)),
             Fields::Valu(_) if name.starts_with("v_interp_") => self.interp(inst, (b, i)),
@@ -5900,13 +5922,20 @@ impl<'a> Lower<'a> {
         let kind = self.used_kind(src);
         let c = self.cur;
         let (base, extra) = self.built_offset(src)?;
-        let offset = &((*offset as u32).wrapping_add(base) as i32);
+        // The two low bits of the immediate offset and of `soffset` are
+        // dropped each on its own before they are added (RDNA ISA, scalar
+        // memory operations): `offset:3` with `soffset` 3 reads dword 0, not
+        // 1. The descriptor's base and computed terms are not the
+        // instruction's and stay as they are. (From upstream PR #2438.)
+        let offset = &(((*offset as u32) & !3).wrapping_add(base) as i32);
         let mut addr = self.s.m.i32(*offset as u32);
         if let Some(x) = extra {
             addr = self.s.m.bin(c, Bin::Add, addr, x);
         }
         if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
             let so = self.operand(inst, soffset)?;
+            let low = self.s.m.i32(!3);
+            let so = self.s.m.bin(c, Bin::And, so, low);
             addr = self.s.m.bin(c, Bin::Add, addr, so);
         }
         if matches!(src, Source::Built { address, .. } if address.param == CODE) {
@@ -5941,25 +5970,11 @@ impl<'a> Lower<'a> {
             let is_buffer = self.s.m.cmp(self.cur, pred::NE, stride, zero);
             let at = self.begin_guarded(Some(is_buffer));
             let h = self.handle(site, src, false, (11, 0))?;
-            let mut raw = Vec::new();
-            for k in 0..count {
-                let b = self.cur;
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(b, Bin::Add, addr, off);
-                let mask = self.s.m.i8(1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-                let r = self.s.op(
-                    b,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, a, u, mask, al],
-                );
-                let x = self.s.m.extract(b, r, 0);
-                let x = self.as_int(x);
-                raw.push((x, zero));
-            }
+            let raw: Vec<(V, V)> = self
+                .raw_dwords(self.cur, h, addr, count)
+                .into_iter()
+                .map(|x| (x, zero))
+                .collect();
             let raw = self.end_guarded(at, &raw);
             let other = self.s.m.cmp(self.cur, pred::EQ, stride, zero);
             let at = self.begin_guarded(Some(other));
@@ -5980,21 +5995,7 @@ impl<'a> Lower<'a> {
         }
         if matches!(kind, Some(u) if u.kind == ResourceType::Srv) {
             let h = self.handle(site, src, false, (11, 0))?;
-            for k in 0..count {
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(c, Bin::Add, addr, off);
-                let mask = self.s.m.i8(1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-                let r = self.s.op(
-                    c,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, a, u, mask, al],
-                );
-                let x = self.s.m.extract(c, r, 0);
-                let x = self.as_int(x);
+            for (k, x) in self.raw_dwords(c, h, addr, count).into_iter().enumerate() {
                 self.write(inst, Reg::S(code + k as u8), x, None);
             }
             return Ok(());
@@ -7154,7 +7155,8 @@ impl<'a> Lower<'a> {
                 (src, inside, masks, bound_ctrl)
             }
         };
-        let mut r = if mesh_quad {
+        // A pixel's quad through quad reads, helper lanes included (`quad_helpers.rs`).
+        let mut r = if mesh_quad || quad && self.s.pixel && super::quad_helpers::on() {
             self.quad_pick(x, src)
         } else {
             self.read_lane(x, src)

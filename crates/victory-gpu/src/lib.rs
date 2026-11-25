@@ -24,6 +24,8 @@ macro_rules! budget {
     };
 }
 
+#[cfg(windows)]
+mod ambient;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod budget;
 #[cfg(windows)]
@@ -38,6 +40,10 @@ mod card_scatter;
 mod card_scatter_tests;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod card_time;
+#[cfg(windows)]
+mod cardmeter;
+#[cfg(windows)]
+mod cbv_in_place;
 pub mod console;
 #[cfg(windows)]
 mod copy_queue;
@@ -47,22 +53,32 @@ pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
 mod draw;
+#[cfg(windows)]
+mod drvwatch;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
+#[cfg(windows)]
+pub mod framelog;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
+mod indirect_hoist;
+#[cfg(windows)]
 mod indirect_split;
 #[cfg(windows)]
 mod inplace;
+#[cfg(windows)]
+mod large_tables;
 pub mod list;
 #[cfg(windows)]
 mod memory;
 pub mod object;
 pub mod pipeline;
+#[cfg(windows)]
+mod plaincopy;
 #[cfg(windows)]
 mod primitive;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -71,6 +87,10 @@ pub mod query;
 pub mod queue;
 #[cfg(windows)]
 mod queue2;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod read_diag;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod reload;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]
@@ -82,6 +102,8 @@ pub mod shader_cache;
 #[cfg(windows)]
 mod shadow;
 pub mod signature;
+#[cfg(windows)]
+mod spread;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod stale_diag;
 #[cfg(windows)]

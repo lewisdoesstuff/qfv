@@ -37,7 +37,32 @@ use windows::core::s;
 use crate::host::{HostList, host, transition};
 
 const SOURCE: &str = r#"
+#ifdef BATCH
+// Many executions' records in one dispatch (`crate::indirect_hoist`'s
+// batches): a group per row of a table, eight words a row (kind, stride,
+// records, args_offset, has_count, count_offset, the records' offset in
+// the destination, the row's first record). All rows of a dispatch read
+// the same source and count buffers. Bit 2 of has_count: after the
+// records (at their end, rounded up to 16 bytes), the row's one group
+// stores how many records run, up to the last that is not empty: the
+// execution's count, so an empty draw is skipped.
+#define RS "RootConstants(num32BitConstants=1, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), UAV(u2), SRV(t2)"
+cbuffer Batch : register(b0) {
+    uint first_row;
+};
+ByteAddressBuffer rows : register(t2);
+static uint kind;
+static uint stride;
+static uint records;
+static uint args_offset;
+static uint has_count;
+static uint count_offset;
+static uint note;
+static uint dst_offset;
+groupshared uint last_nonempty;
+#else
 #define RS "RootConstants(num32BitConstants=7, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), UAV(u2)"
+static const uint dst_offset = 0;
 cbuffer Record : register(b0) {
     uint kind;
     uint stride;
@@ -52,6 +77,7 @@ cbuffer Record : register(b0) {
     // ~0 for none.
     uint note;
 };
+#endif
 ByteAddressBuffer src_args : register(t0);
 ByteAddressBuffer count_buf : register(t1);
 RWByteAddressBuffer dst_args : register(u0);
@@ -91,7 +117,23 @@ groupshared uint note_widest;
 groupshared uint note_wide;
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
-void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
+#ifdef BATCH
+    uint row_at = (first_row + gid.x) * 32u;
+    uint4 r0 = rows.Load4(row_at);
+    uint4 r1 = rows.Load4(row_at + 16u);
+    kind = r0.x;
+    stride = r0.y;
+    records = r0.z;
+    args_offset = r0.w;
+    has_count = r1.x;
+    count_offset = r1.y;
+    dst_offset = r1.z;
+    note = 0xffffffffu;
+    uint idx = r1.w + gi;
+#else
+    uint idx = id.x;
+#endif
     uint eff_count = records;
     bool ahead = (has_count & 2u) != 0;
     if ((has_count & 1u) != 0) {
@@ -100,9 +142,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     // Threads past the records take part in the group's charge (cost 0)
     // and store nothing; split records (kind 3) go out without the count
     // buffer, so those past the count are stored empty (below).
-    bool active = id.x < eff_count;
-    uint src_at = args_offset + id.x * stride;
-    uint dst_at = kind == 3 ? id.x * PARTS * 16u : id.x * stride;
+    bool active = idx < eff_count;
+    uint src_at = args_offset + idx * stride;
+    uint dst_at = dst_offset + (kind == 3 ? idx * PARTS * 16u : idx * stride);
     uint cost = 0;
     uint asked = 0;
     // Dispatches: the x a record asked for, and whether it looks written.
@@ -117,6 +159,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         wide_records = 0;
         note_widest = 0;
         note_wide = 0;
+#ifdef BATCH
+        last_nonempty = 0;
+#endif
     }
     if (active && kind <= 1) {
         // Draws: vertex or index count, then instances.
@@ -200,7 +245,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     // The group's own records: none for a group past a count buffer's
     // count (an execution may ask for thousands and count a few), which
     // touches the budget not at all, as its threads did not before.
-    uint first = id.x - gi;
+    uint first = idx - gi;
     uint n = eff_count > first ? min(64u, eff_count - first) : 0u;
     if (gi == 0 && n > 0) {
         // What the records charge, from `before` on, in lane order: a
@@ -235,6 +280,22 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
     }
     GroupMemoryBarrierWithGroupSync();
+#ifdef BATCH
+    // The execution's count: up to its last record that runs anything.
+    if ((has_count & 4u) != 0 && active && fits[gi] != 0) {
+        bool runs = kind <= 1
+            ? (draw_counts.x > 0 && draw_counts.y > 0)
+            : (groups.x > 0 && groups.y > 0 && groups.z > 0);
+        if (runs) {
+            uint was;
+            InterlockedMax(last_nonempty, idx + 1u, was);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (gi == 0 && (has_count & 4u) != 0) {
+        dst_args.Store((dst_offset + records * stride + 15u) & ~15u, last_nonempty);
+    }
+#endif
     if (gi == 0 && kind > 3 && n > 0) {
         uint was;
         budget.InterlockedMax(4, largest_asked, was);
@@ -255,7 +316,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
     }
     if (!active) {
-        if (kind == 3 && id.x < records) {
+        if (kind == 3 && idx < records) {
             for (uint k = 0; k < PARTS; k++) {
                 dst_args.Store4(dst_at + k * 16u, uint4(k * MOST, 0, 0, 0));
             }
@@ -525,58 +586,19 @@ fn record_clamp_as(
     ahead: bool,
     note: Option<(u64, u32)>,
 ) -> bool {
-    let Some(bytes) = validate_layout(
+    // SAFETY: a live D3D12 buffer resource.
+    let dst_gpu = unsafe { dst.GetGPUVirtualAddress() };
+    let Some((constants, src_gpu, count_gpu)) = clamp_constants(
+        dst_gpu,
+        budget,
+        (src, src_offset),
+        count,
         (kind, stride, records),
-        src_offset,
-        count.map(|(_, off)| off),
+        ahead,
+        note,
     ) else {
         return false;
     };
-    // SAFETY: live D3D12 buffer resources.
-    let (src_base, dst_gpu) = unsafe { (src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress()) };
-    if !src_base.is_multiple_of(4) || !dst_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
-        return false;
-    }
-    let (src_gpu, args_offset) = match src_offset
-        .checked_add(bytes)
-        .filter(|&end| end <= u64::from(u32::MAX))
-    {
-        Some(_) => (src_base, src_offset as u32),
-        None => {
-            let Some(rebased) = src_base.checked_add(src_offset) else {
-                return false;
-            };
-            (rebased, 0)
-        }
-    };
-    let (count_gpu, has_count, count_offset) = match count {
-        Some((buf, off)) => {
-            // SAFETY: a live D3D12 buffer resource.
-            let base = unsafe { buf.GetGPUVirtualAddress() };
-            if !base.is_multiple_of(4) {
-                return false;
-            }
-            match off.checked_add(4).filter(|&end| end <= u64::from(u32::MAX)) {
-                Some(_) => (base, 1u32, off as u32),
-                None => {
-                    let Some(rebased) = base.checked_add(off) else {
-                        return false;
-                    };
-                    (rebased, 1u32, 0u32)
-                }
-            }
-        }
-        None => (src_gpu, 0u32, 0u32),
-    };
-    let constants = [
-        kind,
-        stride,
-        records,
-        args_offset,
-        has_count | (u32::from(ahead) << 1),
-        count_offset,
-        note.map_or(u32::MAX, |n| n.1),
-    ];
     // Without notes the slot is ~0 and nothing is written there.
     let notes = note.map_or(budget, |n| n.0);
     // SAFETY: an open list; our root signature and pipeline; live source,
@@ -623,6 +645,246 @@ fn record_clamp_as(
         l.ResourceBarrier(&second[skip..]);
     }
     true
+}
+
+/// The clamp's root constants and the source and count addresses it reads
+/// for records of `kind`, `stride` bytes apart, into `dst_gpu`; `None` if
+/// the layout or an address does not fit the clamp.
+#[allow(clippy::too_many_arguments)]
+fn clamp_constants(
+    dst_gpu: u64,
+    budget: u64,
+    (src, src_offset): (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    (kind, stride, records): (u32, u32, u32),
+    ahead: bool,
+    note: Option<(u64, u32)>,
+) -> Option<([u32; 7], u64, u64)> {
+    let Some(bytes) = validate_layout(
+        (kind, stride, records),
+        src_offset,
+        count.map(|(_, off)| off),
+    ) else {
+        return None;
+    };
+    // SAFETY: a live D3D12 buffer resource.
+    let src_base = unsafe { src.GetGPUVirtualAddress() };
+    if !src_base.is_multiple_of(4) || !dst_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
+        return None;
+    }
+    let (src_gpu, args_offset) = match src_offset
+        .checked_add(bytes)
+        .filter(|&end| end <= u64::from(u32::MAX))
+    {
+        Some(_) => (src_base, src_offset as u32),
+        None => {
+            let Some(rebased) = src_base.checked_add(src_offset) else {
+                return None;
+            };
+            (rebased, 0)
+        }
+    };
+    let (count_gpu, has_count, count_offset) = match count {
+        Some((buf, off)) => {
+            // SAFETY: a live D3D12 buffer resource.
+            let base = unsafe { buf.GetGPUVirtualAddress() };
+            if !base.is_multiple_of(4) {
+                return None;
+            }
+            match off.checked_add(4).filter(|&end| end <= u64::from(u32::MAX)) {
+                Some(_) => (base, 1u32, off as u32),
+                None => {
+                    let Some(rebased) = base.checked_add(off) else {
+                        return None;
+                    };
+                    (rebased, 1u32, 0u32)
+                }
+            }
+        }
+        None => (src_gpu, 0u32, 0u32),
+    };
+    let constants = [
+        kind,
+        stride,
+        records,
+        args_offset,
+        has_count | (u32::from(ahead) << 1),
+        count_offset,
+        note.map_or(u32::MAX, |n| n.1),
+    ];
+    Some((constants, src_gpu, count_gpu))
+}
+
+/// Records the clamp of up to `records` records into `dst_gpu` (a slot of
+/// a buffer the caller keeps writable), with no barrier: for clamps
+/// gathered in a list of their own before the list that draws
+/// (`crate::indirect_hoist`), each into its own slot. Replaces `l`'s compute
+/// root signature and pipeline. False, with nothing recorded, if the layout
+/// or the addresses do not fit the clamp.
+pub(crate) fn record_clamp_into(
+    l: &ID3D12GraphicsCommandList,
+    dst_gpu: u64,
+    budget: u64,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    spec: (u32, u32, u32),
+) -> bool {
+    let Some(c) = clamp() else {
+        return false;
+    };
+    let Some((constants, src_gpu, count_gpu)) =
+        clamp_constants(dst_gpu, budget, src, count, spec, false, None)
+    else {
+        return false;
+    };
+    if spec.2 == 0 {
+        return true;
+    }
+    // SAFETY: an open list; our root signature and pipeline; live source,
+    // count, destination and budget buffers (the notes slot is the budget's:
+    // no note is written for draws).
+    unsafe {
+        l.SetComputeRootSignature(&c.root);
+        l.SetPipelineState(&c.pso);
+        l.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
+        l.SetComputeRootShaderResourceView(1, src_gpu);
+        l.SetComputeRootShaderResourceView(2, count_gpu);
+        l.SetComputeRootUnorderedAccessView(3, dst_gpu);
+        l.SetComputeRootUnorderedAccessView(4, budget);
+        l.SetComputeRootUnorderedAccessView(5, budget);
+        l.Dispatch(spec.2.div_ceil(64), 1, 1);
+    }
+    true
+}
+
+/// The clamp built for batches (`BATCH`: a table row a group, one source
+/// and count buffer a dispatch), made once.
+fn batch_clamp() -> Option<&'static Clamp> {
+    static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
+    CLAMP
+        .get_or_init(|| {
+            let device = &host()?.device;
+            match make_from(
+                device,
+                &format!(
+                    "#define BATCH 1
+{SOURCE}"
+                ),
+            ) {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    tracing::warn!(error = %e, "no batched argument clamp: clamps one by one");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+/// Whether the batched clamp is available (made on first use).
+pub(crate) fn batch_ready() -> bool {
+    batch_clamp().is_some()
+}
+
+/// One execution's records in a batched clamp: its rows (a group of 64
+/// records each, eight words as the `BATCH` shader reads them) and the
+/// source and count addresses every row of its dispatch shares. `dst_offset`:
+/// where its records go in the destination; `word`: the clamp stores the
+/// execution's count after its records (one row at most: 64 records or
+/// fewer), at [`count_word_at`]. `None` if the layout or an address does
+/// not fit the clamp.
+pub(crate) fn batch_rows(
+    dst_offset: u32,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    (kind, stride, records): (u32, u32, u32),
+    word: bool,
+) -> Option<(Vec<[u32; 8]>, u64, u64)> {
+    if !dst_offset.is_multiple_of(16) || (word && records > 64) || (kind > 1 && kind != 10) {
+        return None;
+    }
+    // The destination's own address is checked by the caller (a slot of
+    // a buffer of ours); 0 here stands for an aligned one.
+    let (c, src_gpu, count_gpu) =
+        clamp_constants(0, 0, src, count, (kind, stride, records), false, None)?;
+    let flags = c[4] | (u32::from(word) << 2);
+    let rows = (0..records.div_ceil(64))
+        .map(|g| [c[0], c[1], c[2], c[3], flags, c[5], dst_offset, g * 64])
+        .collect();
+    Some((rows, src_gpu, count_gpu))
+}
+
+/// Where a batched clamp with `word` set stores the count of the
+/// execution whose `records` records of `stride` bytes start at
+/// `dst_offset` (as the `BATCH` shader computes it).
+pub(crate) fn count_word_at(dst_offset: u32, stride: u32, records: u32) -> u64 {
+    (u64::from(dst_offset) + u64::from(stride) * u64::from(records)).next_multiple_of(16)
+}
+
+/// A row of a batched clamp with what its dispatch shares: the source
+/// and count addresses and the destination buffer's address (`BATCH`).
+pub(crate) type BatchRow = ((u64, u64, u64), [u32; 8]);
+
+/// Records the batched clamp of `rows`: sorted by what they share (each
+/// execution's rows stay in order), written to the table at `table` (GPU
+/// address, mapped memory of at least 32 bytes a row, kept until the list
+/// has run), and one dispatch for each run of rows that share source,
+/// count and destination, the pipeline bound once, charging `budget`, with
+/// no barrier. The number of dispatches; `None`, with nothing recorded,
+/// if there is no batched clamp.
+pub(crate) fn record_batches(
+    l: &ID3D12GraphicsCommandList,
+    rows: &mut [BatchRow],
+    table: (u64, *mut u8),
+    budget: u64,
+) -> Option<u32> {
+    record_batches_with(batch_clamp()?, l, rows, table, budget)
+}
+
+fn record_batches_with(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
+    rows: &mut [BatchRow],
+    (table_gpu, table): (u64, *mut u8),
+    budget: u64,
+) -> Option<u32> {
+    if rows.is_empty() {
+        return Some(0);
+    }
+    rows.sort_by_key(|(key, _)| *key);
+    let words: Vec<u32> = rows.iter().flat_map(|(_, r)| r.iter().copied()).collect();
+    // SAFETY: the caller's mapped memory holds 32 bytes a row; the rows
+    // are plain words.
+    unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), table.cast::<u32>(), words.len()) };
+    let mut first = 0;
+    let mut dispatches = 0;
+    // SAFETY: an open list; our root signature and pipeline; live table,
+    // source, count, destination and budget buffers (the notes slot is the
+    // budget's: no note is written for draws).
+    unsafe {
+        l.SetComputeRootSignature(&c.root);
+        l.SetPipelineState(&c.pso);
+        l.SetComputeRootUnorderedAccessView(4, budget);
+        l.SetComputeRootUnorderedAccessView(5, budget);
+        l.SetComputeRootShaderResourceView(6, table_gpu);
+        while first < rows.len() {
+            let key = rows[first].0;
+            // A group per row, at most 65,535 a dispatch.
+            let run = rows[first..]
+                .iter()
+                .take(65_535)
+                .take_while(|(k, _)| *k == key)
+                .count();
+            l.SetComputeRoot32BitConstant(0, first as u32, 0);
+            l.SetComputeRootShaderResourceView(1, key.0);
+            l.SetComputeRootShaderResourceView(2, key.1);
+            l.SetComputeRootUnorderedAccessView(3, key.2);
+            l.Dispatch(run as u32, 1, 1);
+            first += run;
+            dispatches += 1;
+        }
+    }
+    Some(dispatches)
 }
 
 /// Whether every draw served from a window is checked against a fresh
@@ -1134,7 +1396,8 @@ void main() {
                 warp.list.SetComputeRootShaderResourceView(1, now_gpu);
                 warp.list.SetComputeRootUnorderedAccessView(2, hashes_gpu);
                 warp.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
-                warp.list.Dispatch(PIECES.div_ceil(64), 1, 1);
+                let (x, y, z) = crate::host::card_compare_groups(PIECES);
+                warp.list.Dispatch(x, y, z);
             }
             warp.submit_and_wait();
             // SAFETY: as above.
@@ -1387,7 +1650,8 @@ void main(uint3 group : SV_GroupID) {
                 warp.list.SetComputeRootShaderResourceView(1, now_gpu);
                 warp.list.SetComputeRootUnorderedAccessView(2, hashes_gpu);
                 warp.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
-                warp.list.Dispatch(1, 1, 1);
+                let (x, y, z) = crate::host::card_compare_groups(pieces);
+                warp.list.Dispatch(x, y, z);
                 if mode == 2 {
                     warp.list.ResourceBarrier(&[uav_barrier()]);
                     warp.list.SetComputeRootSignature(&fetch.root);
@@ -1478,6 +1742,152 @@ void main(uint3 group : SV_GroupID) {
         assert_eq!(validate_layout((0, 16, 1), 0, Some(6)), None);
         // Total byte size exceeding 32-bit ByteAddressBuffer indexing.
         assert_eq!(validate_layout((1, 20, u32::MAX), 0, None), None);
+    }
+
+    /// Batched clamps (`crate::indirect_hoist`, `VICTORY_HOIST_BATCH`):
+    /// executions from two source buffers and a count buffer, recorded
+    /// interleaved, each clamped into its own place in one destination by
+    /// one dispatch per source and count buffer. Each execution of 64
+    /// records or fewer has its count stored after its records: up to its
+    /// last record that runs anything (0 for an empty one), within the
+    /// title's count; one of 100 records (two rows) has none and is
+    /// clamped whole.
+    #[test]
+    fn warp_batches_clamp_each_execution_and_store_its_count() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        let batch = make_from(&warp.device, &format!("#define BATCH 1\n{SOURCE}"))
+            .expect("batched clamp must compile on WARP");
+        const FILL: u32 = 0xA5A5_A5A5;
+        let (a, a_ptr, _) = warp.shared_buffer(4096);
+        let (b, b_ptr, _) = warp.shared_buffer(4096);
+        let (c, c_ptr, _) = warp.shared_buffer(256);
+        let (_budget, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+        let (_table, table_ptr, table_gpu) = warp.shared_buffer(4096);
+        let (filler, filler_ptr, _) = warp.shared_buffer(4096);
+        let (readback, readback_ptr, _) = warp.shared_buffer(4096);
+        let dst = warp.default_uav(4096);
+        let put = |ptr: *mut u8, at: usize, words: &[u32]| {
+            for (k, w) in words.iter().enumerate() {
+                // SAFETY: mapped buffers of 4,096 or 256 bytes; callers stay inside.
+                unsafe { (ptr.add(at + k * 4) as *mut u32).write_volatile(*w) };
+            }
+        };
+        // SAFETY: mapped buffers of the sizes made above.
+        unsafe {
+            std::ptr::write_bytes(a_ptr, 0, 4096);
+            std::ptr::write_bytes(b_ptr, 0, 4096);
+            std::ptr::write_bytes(budget_ptr, 0, 256);
+            std::ptr::write_bytes(filler_ptr, 0xA5, 4096);
+            std::ptr::write_bytes(readback_ptr, 0, 4096);
+        }
+        // Draws in A (kind 0, 16 bytes a record), mesh records in B (kind
+        // 10, 12 bytes), a count of 1 in C.
+        put(a_ptr, 0, &[3, 1, 0, 0, 0, 5, 0, 0, 4, 2, 0, 0]);
+        put(a_ptr, 256, &[5, 1, 7, 9, 0, 0, 0, 0]);
+        for r in 0..100 {
+            let words = if r == 70 { [2, 3, 0, 0] } else { [1, 1, 0, 0] };
+            put(a_ptr, 1024 + r * 16, &words);
+        }
+        put(b_ptr, 0, &[0, 1, 1]);
+        put(b_ptr, 256, &[7, 1, 1, 9, 1, 1]);
+        put(b_ptr, 512, &[100_000, 3, 1]);
+        put(c_ptr, 0, &[1]);
+        // (source, offset, count, kind, stride, records, destination offset,
+        // count word): offsets as `crate::indirect_hoist` gives them.
+        type Exec<'a> = (
+            &'a ID3D12Resource,
+            u64,
+            Option<(&'a ID3D12Resource, u64)>,
+            u32,
+            u32,
+            u32,
+            u32,
+            bool,
+        );
+        let execs: [Exec; 6] = [
+            (&a, 0, None, 0, 16, 3, 0, true),
+            (&b, 0, None, 10, 12, 1, 64, true),
+            (&a, 256, None, 0, 16, 2, 96, true),
+            (&b, 256, Some((&c, 0)), 10, 12, 2, 144, true),
+            (&a, 1024, None, 0, 16, 100, 192, false),
+            (&b, 512, None, 10, 12, 1, 1792, true),
+        ];
+        // SAFETY: a live buffer.
+        let dst_gpu = unsafe { dst.GetGPUVirtualAddress() };
+        let mut rows = Vec::new();
+        for (src, off, count, kind, stride, records, at, word) in execs {
+            let (r, src_gpu, count_gpu) =
+                batch_rows(at, (src, off), count, (kind, stride, records), word)
+                    .expect("rows of a valid execution");
+            rows.extend(r.into_iter().map(|r| ((src_gpu, count_gpu, dst_gpu), r)));
+        }
+        assert_eq!(rows.len(), 7, "the execution of 100 records takes two rows");
+        // The destination full of garbage first, so stored counts of 0 show.
+        // SAFETY: open list; the buffers are ours, common between submissions.
+        unsafe {
+            warp.list.CopyBufferRegion(&dst, 0, &filler, 0, 4096);
+        }
+        warp.submit_and_wait();
+        // SAFETY: as above.
+        unsafe {
+            warp.list.ResourceBarrier(&[transition(
+                &dst,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+        }
+        let dispatches = record_batches_with(
+            &batch,
+            &warp.list,
+            &mut rows,
+            (table_gpu, table_ptr),
+            budget_gpu,
+        )
+        .expect("recorded");
+        assert_eq!(dispatches, 3, "one dispatch per source and count buffer");
+        // SAFETY: as above.
+        unsafe {
+            warp.list.ResourceBarrier(&[transition(
+                &dst,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            warp.list.CopyBufferRegion(&readback, 0, &dst, 0, 4096);
+            warp.list.ResourceBarrier(&[transition(
+                &dst,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_COMMON,
+            )]);
+        }
+        warp.submit_and_wait();
+        // SAFETY: the readback buffer, written by the finished copy.
+        let word = |at: usize| unsafe { (readback_ptr.add(at) as *const u32).read_volatile() };
+        let words = |at: usize, n: usize| (0..n).map(|k| word(at + k * 4)).collect::<Vec<_>>();
+        // Draws: the second record empty, the third the last that runs.
+        assert_eq!(words(0, 12), [3, 1, 0, 0, 0, 5, 0, 0, 4, 2, 0, 0]);
+        assert_eq!(word(48), 3);
+        // An empty mesh record: a count of 0, the draw skipped.
+        assert_eq!(words(64, 3), [0, 1, 1]);
+        assert_eq!(word(80), 0);
+        // Payload words kept; the empty last record not counted.
+        assert_eq!(words(96, 8), [5, 1, 7, 9, 0, 0, 0, 0]);
+        assert_eq!(word(128), 1);
+        // The title's count of 1: the second record is not clamped or
+        // counted (its slot keeps what was there).
+        assert_eq!(words(144, 3), [7, 1, 1]);
+        assert_eq!(words(156, 3), [FILL; 3]);
+        assert_eq!(word(176), 1);
+        // 100 records in two rows, no count stored after them.
+        for r in 0..100 {
+            let want = if r == 70 { [2, 3, 0, 0] } else { [1, 1, 0, 0] };
+            assert_eq!(words(192 + r * 16, 4), want, "record {r}");
+        }
+        // A mesh record past the most groups: 65,535 of one row.
+        assert_eq!(words(1792, 3), [65_535, 1, 1]);
+        assert_eq!(word(1808), 1);
+        assert_eq!(word(1812), FILL, "nothing past the count");
     }
 
     /// WARP D3D12 execution test proving:

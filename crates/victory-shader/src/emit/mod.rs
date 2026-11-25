@@ -116,8 +116,16 @@ mod intersect_tests;
 #[cfg(all(test, windows))]
 mod lod_tests;
 mod lower;
+#[cfg(all(test, windows))]
+mod mesh_count_tests;
 mod own_bits;
+mod quad_helpers;
+#[cfg(all(test, windows))]
+mod quad_tests;
 mod rect;
+mod review;
+#[cfg(all(test, windows))]
+mod review_tests;
 mod sampler;
 mod shader;
 #[cfg(all(test, windows))]
@@ -227,6 +235,13 @@ const TRANSLATION_SWITCHES: &[&str] = &[
     // Wide UAV stores as dword stores (`lower/split.rs`).
     "VICTORY_SPLIT_WIDE_STORES",
     "VICTORY_INDIRECT_SPLIT",
+    // Quad reads in pixel shaders (`quad_helpers.rs`).
+    "VICTORY_QUAD_HELPERS",
+    // The translator-review items (`review.rs`).
+    "VICTORY_GUARD_FAULTS",
+    "VICTORY_PRUNE_ROOTS",
+    "VICTORY_WIDE_SCALAR_LOADS",
+    "VICTORY_MESH_COUNTS",
 ];
 
 /// What, besides the translator itself ([`crate::TRANSLATOR_FINGERPRINT`]),
