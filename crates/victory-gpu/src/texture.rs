@@ -714,7 +714,7 @@ impl Staging {
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
-                let hash = crate::bytes::content_hash(read);
+                let hash = self::hash(read);
                 if last.hash == Some(hash) {
                     return false;
                 }
@@ -734,7 +734,7 @@ impl Staging {
         }
         if through_copy() {
             return with_title(self.memory, size, |tiled| {
-                let hash = crate::bytes::content_hash(tiled);
+                let hash = self::hash(tiled);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
                 if last.hash == Some(hash) {
@@ -750,7 +750,7 @@ impl Staging {
         // SAFETY: committed memory of the texture's layout size, and it
         // stays committed while `_mapped` is held.
         let tiled = unsafe { std::slice::from_raw_parts(self.memory, size) };
-        let hash = crate::bytes::content_hash(tiled);
+        let hash = self::hash(tiled);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
         if last.hash == Some(hash) {
@@ -775,7 +775,7 @@ impl Staging {
             if !crate::host::read_into(self.memory, read) {
                 return false;
             }
-            let hash = crate::bytes::content_hash(read);
+            let hash = self::hash(read);
             if last.hash != Some(hash) {
                 last.hash = Some(hash);
                 self.detile(read);
@@ -821,6 +821,19 @@ impl Staging {
             }
         }
     }
+}
+
+/// [`crate::bytes::content_hash`], timed in diagnostics builds.
+fn hash(bytes: &[u8]) -> u128 {
+    #[cfg(feature = "diagnostics")]
+    let started = std::time::Instant::now();
+    let hash = crate::bytes::content_hash(bytes);
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(
+        crate::copystat::C::TexHashNs,
+        started.elapsed().as_nanos() as u64,
+    );
+    hash
 }
 
 /// Lets go of a title texture's staging buffer (lists that recorded an

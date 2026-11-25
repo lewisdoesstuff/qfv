@@ -2760,15 +2760,28 @@ impl Shadow {
         }
         let mut title = pooled(to - from);
         title.resize(to - from, 0);
+        #[cfg(feature = "diagnostics")]
+        let reading = std::time::Instant::now();
         if !crate::host::read_into(from as *const u8, &mut title) {
             give_back(title);
             return self.copy(from, to);
         }
+        #[cfg(feature = "diagnostics")]
+        let comparing = {
+            use crate::copystat::{C, add};
+            add(C::DiffReadNs, reading.elapsed().as_nanos() as u64);
+            std::time::Instant::now()
+        };
         // SAFETY: inside the mapping; the refresh is the only writer here
         // (the range is outside what shaders of pending submissions write).
         let host =
             unsafe { std::slice::from_raw_parts_mut(self.data.add(from - start), to - from) };
         let runs = diff_into(&title, host);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(
+            crate::copystat::C::DiffCompareNs,
+            comparing.elapsed().as_nanos() as u64,
+        );
         give_back(title);
         let mut bytes = 0;
         for (o, n) in runs {
@@ -2890,26 +2903,55 @@ impl Shadow {
     /// sends it up before the next submission. `title` is scratch memory.
     /// Returns the bytes written to title memory.
     pub(crate) fn card_merge(&self, at: usize, gpu: &[u8], title: &mut Vec<u8>) -> usize {
+        #[cfg(feature = "diagnostics")]
+        let merging = std::time::Instant::now();
+        let written = self.card_merge_timed(at, gpu, title);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(
+            crate::copystat::C::CardMergeNs,
+            merging.elapsed().as_nanos() as u64,
+        );
+        written
+    }
+
+    /// [`Shadow::card_merge`], without its timing.
+    fn card_merge_timed(&self, at: usize, gpu: &[u8], title: &mut Vec<u8>) -> usize {
         let start = self.start as usize;
         if self.card.is_none() || at + gpu.len() > self.len as usize {
             return 0;
         }
+        #[cfg(feature = "diagnostics")]
+        let mut kernel = std::time::Instant::now();
         // SAFETY: inside the mapping (checked above); only the submitting
         // thread writes it.
         let old = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), gpu.len()) };
-        let Some(first) = first_difference(gpu, old) else {
+        let found = first_difference(gpu, old).map(|first| (first, last_difference(gpu, old)));
+        #[cfg(feature = "diagnostics")]
+        let mut kernel_ns = kernel.elapsed().as_nanos() as u64;
+        let Some((first, last)) = found else {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::CardKernelNs, kernel_ns);
             return 0;
         };
-        let last = last_difference(gpu, old).unwrap_or(first);
+        let last = last.unwrap_or(first);
         let (at, n) = (at + first, last + 1 - first);
         let (gpu, old) = (&gpu[first..=last], &mut old[first..=last]);
         title.clear();
         title.resize(n, 0);
         let mut written = 0;
         if crate::host::read_into((start + at) as *const u8, title) {
+            #[cfg(feature = "diagnostics")]
+            {
+                kernel = std::time::Instant::now();
+            }
             // As in `copy_back`: the card's byte where it is not what it
             // was before the submission, else the title's.
-            if crate::bytes::merge_keep_old(title, gpu, old) {
+            let changed = crate::bytes::merge_keep_old(title, gpu, old);
+            #[cfg(feature = "diagnostics")]
+            {
+                kernel_ns += kernel.elapsed().as_nanos() as u64;
+            }
+            if changed {
                 self.write_back(at, title, true);
                 written = n;
             }
@@ -2918,6 +2960,8 @@ impl Shadow {
             // card wrote, as before.
             old.copy_from_slice(gpu);
         }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::CardKernelNs, kernel_ns);
         // The card's side and its "before" take the result.
         self.card_changed(at, at + n);
         written
