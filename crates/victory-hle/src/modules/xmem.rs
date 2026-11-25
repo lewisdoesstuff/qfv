@@ -668,8 +668,11 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     1
 }
 
-/// Pages a section holds at most (`VICTORY_SECTION_SPLIT_MB=n`: n MiB;
-/// unset or 0: one section for each allocation, as before). The kernel's
+/// Pages a section holds at most (`VICTORY_SECTION_SPLIT_MB=n`: n MiB,
+/// 64 by default since runs 212/213; `=0`: one section for each
+/// allocation, as before). Runs 212/213 (same exe, off/on): world 173 ->
+/// 96 s, DS idle 134 -> 87 s after it, settled 3.2 -> 2.1 min, 171 -> 160
+/// ms a frame; a view mapped in the world 65-1,900 us -> 3-18 us. The kernel's
 /// large-page rebuild (`MiRebuildLargePages`, a System worker thread)
 /// moves pages of ours, and to move a page of a section it walks every
 /// view of that section (`MiTrimSection`) holding the section's view lock,
@@ -683,10 +686,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
 fn section_split_pages() -> Option<usize> {
     let pages = match SECTION_SPLIT.load(Ordering::Relaxed) {
         usize::MAX => {
-            let mb = std::env::var("VICTORY_SECTION_SPLIT_MB")
-                .ok()
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .unwrap_or(0);
+            let mb = split_mb(std::env::var("VICTORY_SECTION_SPLIT_MB").ok().as_deref());
             let pages = (mb << 20) / PAGE;
             SECTION_SPLIT.store(pages, Ordering::Relaxed);
             pages
@@ -694,6 +694,12 @@ fn section_split_pages() -> Option<usize> {
         pages => pages,
     };
     (pages > 0).then_some(pages)
+}
+
+/// MiB a section holds at most for a value of `VICTORY_SECTION_SPLIT_MB`
+/// (unset or not a number: 64; 0: no split).
+fn split_mb(value: Option<&str>) -> usize {
+    value.and_then(|v| v.trim().parse().ok()).unwrap_or(64)
 }
 
 /// [`section_split_pages`]: `usize::MAX` not read yet, 0 off (tests set it).
@@ -1989,6 +1995,14 @@ mod tests {
         }
         assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
         MAP_CUTS.store(0, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn section_split_is_64_mb_unless_told() {
+        assert_eq!(split_mb(None), 64);
+        assert_eq!(split_mb(Some("x")), 64);
+        assert_eq!(split_mb(Some(" 128 ")), 128);
+        assert_eq!(split_mb(Some("0")), 0);
     }
 
     #[test]
