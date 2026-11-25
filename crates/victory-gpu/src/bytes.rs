@@ -117,6 +117,11 @@ pub(crate) fn content_hash(bytes: &[u8]) -> u128 {
 /// from `old` (what the copy held before the submission) the byte is the
 /// card's, else title memory's. `title` takes the result, and so does
 /// `new`. Whether `title` changed. The three are of one length.
+///
+/// Unused since the fork's 8dd30ab merge: the copy-back's main path now
+/// keeps the title's byte where the title and the card both changed it
+/// (`shadow::back_piece`, PalmVIDev e0b70476), which this merge does not.
+#[allow(dead_code)]
 pub(crate) fn merge_keep_new(title: &mut [u8], new: &mut [u8], old: &[u8]) -> bool {
     let n = title.len();
     assert!(new.len() == n && old.len() == n);

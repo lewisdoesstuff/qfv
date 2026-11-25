@@ -99,6 +99,13 @@ enum Command {
         /// 16 hex digits a run's log names a container by.
         #[arg(long, value_name = "FILE")]
         only: Option<PathBuf>,
+        /// Warm the run's shader cache: a file of shader hashes (the 16
+        /// hex digits a run's log names a shader by, anywhere in a line);
+        /// the containers with those hashes are translated into the
+        /// cache and nothing else is done. Set `VICTORY_HOST_WAVE` and
+        /// `VICTORY_VIEW_LIMIT` to what the run's log says of the host.
+        #[arg(long)]
+        warm: Option<PathBuf>,
     },
     /// DXIL quality of a sample: size, module shape and (with
     /// --time-pipelines) the host driver's pipeline compile time per program.
@@ -298,6 +305,7 @@ fn main() -> Result<()> {
             jobs,
             host_lanes,
             only,
+            warm,
         } => {
             // `--host-lanes MIN-MAX`: the most lanes a host wave has
             if let Some(max) = host_lanes
@@ -320,6 +328,9 @@ fn main() -> Result<()> {
                 .and_then(|v| v.parse().ok())
             {
                 victory_shader::emit::set_host_max_wave(n);
+            }
+            if let Some(file) = warm {
+                return translate::warm(paths, &file, jobs);
             }
             translate::run(paths, validate, pipelines, list, jobs, only)
         }
