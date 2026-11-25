@@ -28,6 +28,8 @@ use crate::watch::PAGE;
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     pub(crate) buffer: ID3D12Resource,
+    /// `buffer`'s description, kept (`crate::desc_cache`).
+    pub(crate) desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
     data: *mut u8,
     gpu: u64,
     /// Where the title buffer starts and how long it is.
@@ -106,11 +108,18 @@ struct Card {
     /// Offsets of the copy whose bytes changed on the CPU's side and have
     /// not gone to the card's side yet.
     dirty: Mutex<Vec<(usize, usize)>>,
+    /// Whether `dirty` is in order and apart (runs came in order since it
+    /// was last taken): the relay's merge then searches it
+    /// (`crate::sent_notes::dirty_touching`).
+    dirty_sorted: std::sync::atomic::AtomicBool,
     /// With [`relay`]: the offsets that went from `dirty` to the card's
     /// side, each with the number of the send that took it
     /// ([`card_dirty`]), kept until a fetch sent after it has been merged.
     /// Locked inside `dirty`'s lock.
-    sent: Mutex<Vec<(usize, usize, u64)>>,
+    sent: Mutex<crate::sent_notes::SentNotes>,
+    /// Masked pages of the CPU side not sent yet (`crate::merge_mask`).
+    /// Locked inside `dirty`'s lock, before `sent`'s.
+    masked: Mutex<Vec<crate::merge_mask::Masked>>,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
 }
@@ -426,6 +435,14 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
     buffer
 }
 
+/// A copy in the card's memory, the ranges of its CPU side to send up, and
+/// its masked pages ([`card_dirty`]).
+pub(crate) type CardSend = (
+    Arc<Shadow>,
+    Vec<(usize, usize)>,
+    Vec<crate::merge_mask::Masked>,
+);
+
 /// The copies in the card's memory whose CPU side changed since they were
 /// last asked: each with the changed offsets, in order and joined where
 /// they touch. The ranges are taken: the caller copies them to the card's
@@ -437,7 +454,7 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
 /// that send knows the card did not hold these bytes yet
 /// ([`Shadow::card_merge_relay`]). Notes of sends that every fetch still to
 /// be merged came after are dropped.
-pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
+pub(crate) fn card_dirty(sent_as: u64) -> Vec<CardSend> {
     let mut out = Vec::new();
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
     let fetched = RELAY_FETCHED.load(Ordering::Acquire);
@@ -451,16 +468,22 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
             .map(|c| {
                 let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
                 let ranges = std::mem::take(&mut *dirty);
+                let masked =
+                    std::mem::take(&mut *c.masked.lock().unwrap_or_else(|e| e.into_inner()));
+                let sorted = c.dirty_sorted.swap(true, Ordering::Relaxed);
                 if relay() {
                     let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
-                    sent.retain(|s| s.2 > fetched);
-                    sent.extend(ranges.iter().map(|&(a, b)| (a, b, sent_as)));
+                    sent.prune(fetched);
+                    sent.push(&ranges, sent_as);
+                    sent.push_masked(&masked, sent_as);
                 }
-                ranges
+                (ranges, masked, sorted)
             })
             .unwrap_or_default();
-        if !ranges.is_empty() {
-            out.push((shadow, joined(ranges)));
+        let (ranges, masked, sorted) = ranges;
+        if !ranges.is_empty() || !masked.is_empty() {
+            // In order and apart already: nothing to sort or join.
+            out.push((shadow, if sorted { ranges } else { joined(ranges) }, masked));
         }
         true
     });
@@ -468,7 +491,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
 }
 
 /// Ranges in order, those that overlap or touch as one.
-fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+pub(crate) fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     ranges.sort_unstable();
     let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
     for (from, to) in ranges {
@@ -1175,6 +1198,122 @@ mod relay_tests {
         let (title1, held1) = (title.clone(), held.clone());
         assert!(!merge_piece(&now, &mut held, &mut title));
         assert_eq!((title, held), (title1, held1));
+    }
+
+    /// The relay's skip with masked pages (`crate::merge_mask`), against a
+    /// byte model: a fetched byte is left to the title exactly when it is
+    /// in a run not sent yet, a run sent after the fetch, a masked byte of
+    /// a page not sent yet, or a masked byte of a page sent after the
+    /// fetch. A masked page's unmasked bytes, and every byte of a page sent
+    /// at or before the fetch, are the card's.
+    #[test]
+    fn masked_bytes_and_only_they_are_left_to_the_title() {
+        use crate::merge_mask::{Masked, diff_mask};
+        use std::sync::Arc;
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as usize
+        };
+        const N: usize = 3 * 4096 + 77;
+        for _ in 0..200 {
+            let mut skip_model = vec![false; N];
+            let mark = |skip: &mut Vec<bool>, a: usize, b: usize| {
+                for x in &mut skip[a..b] {
+                    *x = true;
+                }
+            };
+            let fetched_after = 5u64;
+            // Runs not sent, and sent notes either side of the fetch.
+            let mut dirty = Vec::new();
+            let mut sent = Vec::new();
+            for _ in 0..next() % 6 {
+                let a = next() % N;
+                let b = (a + 1 + next() % 40).min(N);
+                dirty.push((a, b));
+                mark(&mut skip_model, a, b);
+            }
+            for _ in 0..next() % 6 {
+                let a = next() % N;
+                let b = (a + 1 + next() % 40).min(N);
+                let n = 3 + (next() % 5) as u64;
+                sent.push((a, b, n));
+                if n > fetched_after {
+                    mark(&mut skip_model, a, b);
+                }
+            }
+            // Masked pages at unaligned offsets, unsent or sent either side.
+            let mut unsent = Vec::new();
+            let mut notes = crate::sent_notes::SentNotes::default();
+            for _ in 0..1 + next() % 4 {
+                let at = next() % (N - 64);
+                let len = 1 + next() % (N - at).min(4096);
+                let old: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+                let mut new = old.clone();
+                for (i, b) in new.iter_mut().enumerate() {
+                    if (next() + i) % 3 == 0 {
+                        *b ^= 1 + (next() % 255) as u8;
+                    }
+                }
+                let (bits, _) = diff_mask(&new, &old);
+                let m = Masked {
+                    at,
+                    len,
+                    bits: Arc::new(bits),
+                };
+                let to_title = match next() % 3 {
+                    0 => {
+                        unsent.push(m);
+                        true
+                    }
+                    1 => {
+                        notes.push_masked(&[m], fetched_after + 1);
+                        true
+                    }
+                    _ => {
+                        notes.push_masked(&[m], fetched_after);
+                        false
+                    }
+                };
+                if to_title {
+                    for i in 0..len {
+                        if new[i] != old[i] {
+                            skip_model[at + i] = true;
+                        }
+                    }
+                }
+            }
+            // A stretch inside the copy, as a fetch's piece.
+            let from = next() % N;
+            let to = from + 1 + next() % (N - from);
+            let mut skip = super::left_to_title(&dirty, &sent, fetched_after, from, to);
+            super::masked_left_to_title(
+                &mut skip,
+                unsent.iter().filter(|m| m.touches(from, to)).cloned(),
+                notes.masked_touching(fetched_after, from, to),
+                from,
+                to,
+            );
+            let mut merged = vec![false; N];
+            for (a, b) in outside(from, to, skip) {
+                assert!(
+                    from <= a && a < b && b <= to,
+                    "{a}..{b} outside {from}..{to}"
+                );
+                for x in &mut merged[a..b] {
+                    *x = true;
+                }
+            }
+            for i in 0..N {
+                let want = (from..to).contains(&i) && !skip_model[i];
+                assert_eq!(merged[i], want, "byte {i} of {from}..{to}");
+            }
+            // Pruned past the fetch, no masked notes are left to skip.
+            notes.prune(fetched_after + 1);
+            assert!(notes.masked_touching(0, 0, N).is_empty());
+        }
     }
 
     #[test]
@@ -1983,6 +2122,16 @@ fn back_piece(
 /// compared, changed runs put in, and their bytes.
 static MERGED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+/// Since the last frame-rate line: pages of copies in the card's memory
+/// merged under flights as one masked send, and as runs
+/// (`crate::merge_mask`).
+static MASKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`MASKED`], taken.
+pub(crate) fn masked_stats() -> [u64; 2] {
+    [0, 1].map(|i| MASKED[i].swap(0, Ordering::Relaxed))
+}
+
 /// [`MERGED`], taken.
 pub(crate) fn merged_stats() -> [u64; 3] {
     [0, 1, 2].map(|i| MERGED[i].swap(0, Ordering::Relaxed))
@@ -2023,6 +2172,14 @@ fn joined_over(runs: Vec<(usize, usize)>, gap: usize) -> Vec<(usize, usize)> {
 /// between two bytes the title changed in the same frame), the store is
 /// overwritten with the old value, and no compare finds it. Exact (0) is
 /// the default for that reason.
+/// Whether a page's changed runs are noted under one lock
+/// ([`Shadow::card_changed_runs`]; `VICTORY_MERGE_BATCH=0`: one lock a run,
+/// as before).
+fn merge_batch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MERGE_BATCH").is_none_or(|v| v != "0"))
+}
+
 fn merge_gap() -> usize {
     static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *GAP.get_or_init(|| {
@@ -2031,6 +2188,86 @@ fn merge_gap() -> usize {
             .and_then(|v| v.trim().parse::<usize>().ok())
             .map_or(0, |n| n.min(64))
     })
+}
+
+/// Whether a refresh of a copy in the card's memory stores and sends on
+/// only the bytes that differ from the copy's CPU side
+/// (`VICTORY_COPY_CHANGED=1`; `alt`: twenty seconds with, twenty without,
+/// in turn, each change said in the log). Off by default.
+///
+/// Why: the write watch and the guards say which pages the title wrote
+/// to, 4 KiB or 64 KiB at a time, not which bytes changed. A refresh
+/// copied every such page into the copy's CPU side and noted all of it
+/// for the card: about 78 MB a frame crossed to the card and their 64 KiB
+/// pieces were hashed again there (the layer's "sync" lists, 13 to 20 ms
+/// of the card a frame), for pages of which the title had changed a few
+/// bytes, or had written the same bytes again. The CPU side holds what
+/// the card's side holds outside the ranges shaders are writing (which a
+/// refresh leaves alone), so bytes that are equal there need not go.
+fn copy_changed() -> bool {
+    /// 0 off, 1 on, 2 in turn.
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    match *MODE.get_or_init(|| match std::env::var("VICTORY_COPY_CHANGED").as_deref() {
+        Ok("1") => 1,
+        Ok("alt") => 2,
+        _ => 0,
+    }) {
+        0 => false,
+        1 => true,
+        _ => {
+            static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            let on = (EPOCH
+                .get_or_init(std::time::Instant::now)
+                .elapsed()
+                .as_secs()
+                / 20)
+                % 2
+                == 1;
+            static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+            if LAST.swap(u8::from(on), Ordering::Relaxed) != u8::from(on) {
+                tracing::info!(
+                    "copies in the card's memory are refreshed by what differs from now (VICTORY_COPY_CHANGED=alt): {}",
+                    if on { "ON" } else { "off, as usual" }
+                );
+            }
+            on
+        }
+    }
+}
+
+/// Since the start, with [`copy_changed`]: bytes of title memory read,
+/// bytes that went on, their stretches, and the refreshes.
+static COPY_CHANGED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The chunk a refresh by what differs compares at a time
+/// ([`changed_chunks`]): whole chunks go on, so that the compare is the
+/// machine's compare of two blocks and a refresh makes a few stretches,
+/// not forty (run 254: found byte by byte, the stretches cost the
+/// submitting thread more than the card gained). A chunk holds at most
+/// this many equal bytes beside a changed one: four times the gap the
+/// merges under flights join by, which is why this form is not used for
+/// ranges a flight's shaders are writing (they never come here: a refresh
+/// leaves them alone, and `Shadow::copy_stale` is given whole pages).
+const COPY_CHANGED_CHUNK: usize = 256;
+
+/// The stretches of `now` that differ from `was` (of one length), in
+/// whole chunks of `chunk` bytes (the last one shorter), as (offset,
+/// bytes) in order, chunks side by side made one stretch.
+fn changed_chunks(now: &[u8], was: &[u8], chunk: usize) -> Vec<(usize, usize)> {
+    let n = now.len().min(was.len());
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    let mut at = 0;
+    while at < n {
+        let len = chunk.min(n - at);
+        if now[at..at + len] != was[at..at + len] {
+            match out.last_mut() {
+                Some(last) if last.0 + last.1 == at => last.1 += len,
+                _ => out.push((at, len)),
+            }
+        }
+        at += len;
+    }
+    out
 }
 
 /// The runs of bytes where `now` differs from `was` (of one length), as
@@ -2056,12 +2293,45 @@ fn diff_into(title: &[u8], copy: &mut [u8]) -> Vec<(usize, usize)> {
 
 #[cfg(test)]
 mod merge_tests {
-    use super::{PIECE, back_piece, changed_runs};
+    use super::{PIECE, back_piece, changed_chunks, changed_runs};
 
-    /// A piece put back takes the GPU's bytes where the copy changed and
-    /// the title's everywhere else, reads and writes title memory only from
-    /// the first change to the last, and its scratch holds that stretch and
-    /// no more: not the 64 KiB per range it once was.
+    #[test]
+    fn changed_chunks_hold_every_changed_byte() {
+        let was: Vec<u8> = (0..2000u32).map(|i| (i * 31 + 7) as u8).collect();
+        for changes in [
+            vec![],
+            vec![0usize],
+            vec![1999],
+            vec![255, 256],
+            vec![5, 300, 301, 1024, 1990],
+        ] {
+            let mut now = was.clone();
+            for &at in &changes {
+                now[at] ^= 0x5A;
+            }
+            for chunk in [1usize, 64, 256, 4096] {
+                let stretches = changed_chunks(&now, &was, chunk);
+                let mut put = was.clone();
+                for &(at, n) in &stretches {
+                    assert!(at % chunk == 0 && n > 0 && at + n <= now.len());
+                    put[at..at + n].copy_from_slice(&now[at..at + n]);
+                }
+                assert_eq!(put, now, "{changes:?} chunk {chunk}");
+                // No stretch without a changed byte in each of its chunks, and none touching the next.
+                assert!(stretches.windows(2).all(|w| w[0].0 + w[0].1 < w[1].0));
+                let chunks: usize = stretches.iter().map(|s| s.1.div_ceil(chunk)).sum();
+                let mut changed: Vec<usize> = changes.iter().map(|c| c / chunk).collect();
+                changed.dedup();
+                assert_eq!(chunks, changed.len(), "{changes:?} chunk {chunk}");
+            }
+        }
+        assert_eq!(
+            changed_chunks(&[1, 2, 3], &[1, 2, 4], 256),
+            [(0, 3)],
+            "a last chunk shorter than the others"
+        );
+    }
+
     #[test]
     fn a_piece_put_back_reads_only_its_stretch() {
         let old: Vec<u8> = (0..PIECE).map(|i| (i * 7 + i / 251) as u8).collect();
@@ -2713,6 +2983,8 @@ impl Shadow {
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(len, Ordering::Relaxed);
         Shadow {
+            // SAFETY: a live buffer.
+            desc: unsafe { buffer.GetDesc() },
             buffer,
             data,
             gpu,
@@ -3424,7 +3696,11 @@ impl Shadow {
             // of view memory, which is guarded and not write-watched, and
             // those were all of run 99's cases: the flights were settled
             // 4-5 times a frame for "0 pages looked at".
-            let Some((now, written)) = crate::watch::writes(a, e, true) else {
+            let asked = {
+                budget!(MergeAsk);
+                crate::watch::writes(a, e, true)
+            };
+            let Some((now, written)) = asked else {
                 #[cfg(feature = "diagnostics")]
                 self.stale_settle(crate::stale_diag::NO_ANSWER, (a, e), &[], 0);
                 return true;
@@ -3451,6 +3727,8 @@ impl Shadow {
                 // such a merge and compared after it would take the card's
                 // bytes for the title's.
                 let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
+                #[cfg(feature = "diagnostics")]
+                let compare = crate::budget::span(crate::budget::K::MergeCompare);
                 // A page that is not there is left as it is, and looked at
                 // again next time.
                 if !crate::host::read_into(lo as *const u8, title) {
@@ -3458,25 +3736,77 @@ impl Shadow {
                 }
                 MERGED[0].fetch_add(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
-                crate::stale_diag::merged(page);
+                let opener = crate::stale_diag::merged(page);
                 let at = lo - start;
                 if self.card.is_some() {
                     // SAFETY: inside the mapping of the copy's CPU side,
                     // which only the submitting thread writes.
                     let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
-                    let runs = joined_over(changed_runs(title, held), merge_gap());
+                    // With masked pages: one compare into a mask, and a
+                    // page of many runs goes as that mask.
+                    let runs = if crate::merge_mask::on() {
+                        let (bits, count) = crate::merge_mask::diff_mask(title, held);
+                        if count > crate::merge_mask::LEAST_RUNS && merge_gap() == 0 {
+                            #[cfg(feature = "diagnostics")]
+                            drop(compare);
+                            let page_mask = crate::merge_mask::Masked {
+                                at,
+                                len: n,
+                                bits: Arc::new(bits),
+                            };
+                            let bytes = page_mask.count();
+                            {
+                                budget!(MergeNote);
+                                // Its other bytes are the title's already.
+                                held.copy_from_slice(title);
+                                self.card_masked(page_mask);
+                            }
+                            *runs_left = runs_left.saturating_sub(1);
+                            MERGED[1].fetch_add(count as u64, Ordering::Relaxed);
+                            MERGED[2].fetch_add(bytes as u64, Ordering::Relaxed);
+                            MASKED[0].fetch_add(1, Ordering::Relaxed);
+                            #[cfg(feature = "diagnostics")]
+                            crate::stale_diag::merged_runs(opener, count, true);
+                            drop(before);
+                            if (page * PAGE).max(start) >= a && ((page + 1) * PAGE).min(end) <= e {
+                                let mut copied =
+                                    self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(at) = copied.get_mut(page - base) {
+                                    *at = now;
+                                }
+                            }
+                            continue;
+                        }
+                        joined_over(crate::merge_mask::runs_in(&bits, 0, n), merge_gap())
+                    } else {
+                        joined_over(changed_runs(title, held), merge_gap())
+                    };
+                    #[cfg(feature = "diagnostics")]
+                    drop(compare);
+                    MASKED[1].fetch_add(1, Ordering::Relaxed);
+                    #[cfg(feature = "diagnostics")]
+                    crate::stale_diag::merged_runs(opener, runs.len(), false);
                     if runs.len() > *runs_left {
                         #[cfg(feature = "diagnostics")]
                         self.stale_settle(crate::stale_diag::RUNS_OUT, (a, e), &all, runs.len());
                         return true;
                     }
                     *runs_left -= runs.len();
-                    for (r, m) in runs {
+                    budget!(MergeNote);
+                    let mut bytes = 0;
+                    for &(r, m) in &runs {
                         held[r..r + m].copy_from_slice(&title[r..r + m]);
-                        self.card_changed(at + r, at + r + m);
-                        MERGED[1].fetch_add(1, Ordering::Relaxed);
-                        MERGED[2].fetch_add(m as u64, Ordering::Relaxed);
+                        bytes += m;
                     }
+                    if merge_batch() {
+                        self.card_changed_runs(at, &runs);
+                    } else {
+                        for &(r, m) in &runs {
+                            self.card_changed(at + r, at + r + m);
+                        }
+                    }
+                    MERGED[1].fetch_add(runs.len() as u64, Ordering::Relaxed);
+                    MERGED[2].fetch_add(bytes as u64, Ordering::Relaxed);
                 } else {
                     let Some(snapshot) = before.as_mut() else {
                         #[cfg(feature = "diagnostics")]
@@ -3870,6 +4200,9 @@ impl Shadow {
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
+        if self.card.is_some() && from < to && copy_changed() && self.copy_changed(from, to) {
+            return to - from;
+        }
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
         crate::host::copy_mapped(at, from as *const u8, to - from, false);
@@ -3879,6 +4212,54 @@ impl Shadow {
         self.changed(from - start, to - start);
         self.card_changed(from - start, to - start);
         to - from
+    }
+
+    /// [`Shadow::copy`] for a copy in the card's memory, with
+    /// [`copy_changed`]: title memory `[from, to)` (inside the buffer) is
+    /// read beside the copy's CPU side and only the stretches that differ
+    /// are stored there and noted for the card. False with nothing done if
+    /// title memory could not be read whole (the caller copies as before).
+    fn copy_changed(&self, from: usize, to: usize) -> bool {
+        thread_local! {
+            static NOW: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let (start, n) = (self.start as usize, to - from);
+        NOW.with(|now| {
+            let mut now = now.borrow_mut();
+            if now.len() < n {
+                now.resize(n, 0);
+            }
+            if !crate::host::read_into(from as *const u8, &mut now[..n]) {
+                return false;
+            }
+            // SAFETY: inside the copy's mapping (`from` and `to` are within
+            // the buffer); nothing else writes the CPU side of these bytes
+            // while a refresh has them (a refresh is one thread's).
+            let held = unsafe { std::slice::from_raw_parts(self.data.add(from - start).cast_const(), n) };
+            let stretches = changed_chunks(&now[..n], held, COPY_CHANGED_CHUNK);
+            let mut sent = 0;
+            for &(at, len) in &stretches {
+                // SAFETY: as above; the stretch lies inside both.
+                unsafe { std::ptr::copy_nonoverlapping(now.as_ptr().add(at), self.data.add(from - start + at), len) };
+                // After the bytes are in: a snapshot taken meanwhile is not current.
+                self.changed(from - start + at, from - start + at + len);
+                self.card_changed(from - start + at, from - start + at + len);
+                sent += len;
+            }
+            COPY_CHANGED[0].fetch_add(n as u64, Ordering::Relaxed);
+            COPY_CHANGED[1].fetch_add(sent as u64, Ordering::Relaxed);
+            COPY_CHANGED[2].fetch_add(stretches.len() as u64, Ordering::Relaxed);
+            let calls = COPY_CHANGED[3].fetch_add(1, Ordering::Relaxed) + 1;
+            if calls % 65536 == 0 {
+                tracing::info!(
+                    "copies in the card's memory, refreshed by what differs (VICTORY_COPY_CHANGED=1), since the start: {calls} refreshes read {} MB of title memory the title had written to; {} MB of it differed from the copy and went on to the card, in {} stretches",
+                    COPY_CHANGED[0].load(Ordering::Relaxed) >> 20,
+                    COPY_CHANGED[1].load(Ordering::Relaxed) >> 20,
+                    COPY_CHANGED[2].load(Ordering::Relaxed)
+                );
+            }
+            true
+        })
     }
 
     /// Whether shaders read and write this copy in the card's own memory
@@ -3903,9 +4284,55 @@ impl Shadow {
             return;
         }
         let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        Self::note_dirty(card, &mut dirty, from, to);
+    }
+
+    /// [`Shadow::card_changed`] of the runs `(offset, bytes)` from `at`, under
+    /// one lock: a page merged under flights has thousands (run 162: 211
+    /// pages, 293,711 runs a frame).
+    fn card_changed_runs(&self, at: usize, runs: &[(usize, usize)]) {
+        let Some(card) = &self.card else {
+            return;
+        };
+        let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        for &(r, m) in runs {
+            if m > 0 {
+                Self::note_dirty(card, &mut dirty, at + r, at + r + m);
+            }
+        }
+    }
+
+    /// A masked page of the CPU side changed (`crate::merge_mask`): it goes
+    /// to the card's side before the next submission, its masked bytes
+    /// only. A page masked again before it went is one mask.
+    fn card_masked(&self, page: crate::merge_mask::Masked) {
+        let Some(card) = &self.card else {
+            return;
+        };
+        let _dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        let mut masked = card.masked.lock().unwrap_or_else(|e| e.into_inner());
+        match masked
+            .iter_mut()
+            .find(|m| m.at == page.at && m.len == page.len)
+        {
+            Some(m) => m.or(&page),
+            None => masked.push(page),
+        }
+    }
+
+    fn note_dirty(card: &Card, dirty: &mut Vec<(usize, usize)>, from: usize, to: usize) {
         match dirty.last_mut() {
             Some(last) if from <= last.1 && to >= last.0 => {
-                *last = (last.0.min(from), last.1.max(to))
+                *last = (last.0.min(from), last.1.max(to));
+                // Merged into the last run: in order still unless it now
+                // reaches back over an earlier one.
+                if dirty.len() > 1 && dirty[dirty.len() - 2].1 >= dirty[dirty.len() - 1].0 {
+                    card.dirty_sorted.store(false, Ordering::Relaxed);
+                }
+            }
+            Some(last) if to < last.0 => {
+                card.dirty_sorted.store(false, Ordering::Relaxed);
+                dirty.push((from, to));
             }
             _ => dirty.push((from, to)),
         }
@@ -4137,8 +4564,27 @@ impl Shadow {
         let (gpu, held) = (&gpu[first..=last], &mut held[first..=last]);
         let skip: Vec<(usize, usize)> = {
             let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+            let sorted = card.dirty_sorted.load(Ordering::Relaxed);
+            let masked = card.masked.lock().unwrap_or_else(|e| e.into_inner());
             let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
-            left_to_title(&dirty, &sent, fetched_after, at, at + n)
+            // Only the runs and notes near the stretch (`crate::sent_notes`).
+            let mut skip = left_to_title(
+                &crate::sent_notes::dirty_touching(&dirty, sorted, at, at + n),
+                &sent.touching(at, at + n),
+                fetched_after,
+                at,
+                at + n,
+            );
+            // Masked pages: exactly their masked bytes, not sent yet or
+            // sent after the fetch (`crate::merge_mask`).
+            masked_left_to_title(
+                &mut skip,
+                masked.iter().filter(|m| m.touches(at, at + n)).cloned(),
+                sent.masked_touching(fetched_after, at, at + n),
+                at,
+                at + n,
+            );
+            skip
         };
         title.clear();
         title.resize(n, 0);
@@ -4197,6 +4643,23 @@ pub(crate) fn left_to_title(
         )
         .filter(|&(a, b)| a < to && b > from)
         .collect()
+}
+
+/// [`left_to_title`] for masked pages (`crate::merge_mask`): the masked
+/// bytes of `[from, to)` of the pages not sent yet (`unsent`) and of those
+/// sent after the fetch (`sent_after`), added to `skip`. Only the masked
+/// bytes: the bytes beside them in the page are the card's, shaders' if
+/// they changed.
+pub(crate) fn masked_left_to_title(
+    skip: &mut Vec<(usize, usize)>,
+    unsent: impl Iterator<Item = crate::merge_mask::Masked>,
+    sent_after: Vec<crate::merge_mask::Masked>,
+    from: usize,
+    to: usize,
+) {
+    for m in unsent.chain(sent_after) {
+        skip.extend(m.set_ranges(from, to));
+    }
 }
 
 /// Runs `(offset, length)` in order, joined where fewer than `gap` bytes lie
@@ -4406,7 +4869,9 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     staging: buffer,
                     before: Mutex::default(),
                     dirty: Mutex::default(),
+                    dirty_sorted: std::sync::atomic::AtomicBool::new(true),
                     sent: Mutex::default(),
+                    masked: Mutex::default(),
                     size,
                 };
                 (on_card, Some(card))
@@ -4637,7 +5102,9 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 staging: buffer,
                 before: Mutex::default(),
                 dirty: Mutex::default(),
+                dirty_sorted: std::sync::atomic::AtomicBool::new(true),
                 sent: Mutex::default(),
+                masked: Mutex::default(),
                 size: len,
             };
             (on_card, Some(card))
@@ -4962,13 +5429,15 @@ mod card_merge_tests {
                 staging: staging.clone(),
                 before: Mutex::new(None),
                 dirty: Mutex::default(),
-                sent: Mutex::new(vec![(title_byte, title_byte + 1, 7)]),
+                dirty_sorted: std::sync::atomic::AtomicBool::new(true),
+                sent: Mutex::new(vec![(title_byte, title_byte + 1, 7)].into()),
+                masked: Mutex::default(),
                 // 0: no card bytes counted (`Drop` takes them off again).
                 size: 0,
             });
             // As `card_dirty` with the mark set by the old-way fetch.
             if let Some(card) = &shadow.card {
-                card.sent.lock().unwrap().retain(|s| s.2 > mark);
+                card.sent.lock().unwrap().prune(mark);
             }
             // Flight 6's slot: the card's bytes behind its lists, before send 7.
             let mut slot = content.clone();
@@ -4993,6 +5462,96 @@ mod card_merge_tests {
         // older card byte is taken for a shader's write.
         let before = land(7);
         assert_eq!(before[title_byte], content[title_byte]);
+    }
+
+    /// Masked pages through the relay's merge (`crate::merge_mask`), on a
+    /// real copy in the card's memory: a fetch lands while one masked page
+    /// is not sent yet and another went up after the fetch; a third went
+    /// up before it. Flight 6's shaders wrote bytes interleaved with the
+    /// masked ones, in the same dwords. The masked bytes of the first two
+    /// stay the title's; every shader byte lands; the third page's bytes
+    /// are the card's (equal to the CPU side, so nothing moves).
+    #[test]
+    fn masked_title_bytes_survive_beside_shader_bytes_in_their_dwords() {
+        use crate::merge_mask::{Masked, diff_mask};
+        let (Some(buffer), Some(staging)) = (warp_buffer(), warp_buffer()) else {
+            return;
+        };
+        const LEN: usize = 64 << 10;
+        let content: Vec<u8> = (0..LEN).map(|i| (i * 7 + 3) as u8).collect();
+        let mut title = content.clone();
+        let mut side = content.clone();
+        // Bytes 1 and 2 of each dword in [at, at + len): the title's; bytes
+        // 0 and 3: flight 6's shaders'.
+        let page = |at: usize, len: usize, title: &mut Vec<u8>, side: &mut Vec<u8>| {
+            let old = side[at..at + len].to_vec();
+            for i in at..at + len {
+                if matches!(i % 4, 1 | 2) {
+                    title[i] ^= 0x5a;
+                    side[i] = title[i];
+                }
+            }
+            let (bits, _) = diff_mask(&side[at..at + len], &old);
+            Masked {
+                at,
+                len,
+                bits: std::sync::Arc::new(bits),
+            }
+        };
+        let unsent = page(1001, 3000, &mut title, &mut side);
+        let after = page(9003, 2001, &mut title, &mut side);
+        let before = page(20_000, 1000, &mut title, &mut side);
+        let mut shadow = Shadow::new(
+            buffer.clone(),
+            side.as_mut_ptr(),
+            0,
+            title.as_ptr() as u64,
+            LEN as u64,
+        );
+        let sent = {
+            let mut notes = crate::sent_notes::SentNotes::default();
+            notes.push_masked(&[before.clone()], 6);
+            notes.push_masked(&[after.clone()], 7);
+            notes
+        };
+        shadow.card = Some(Card {
+            staging: staging.clone(),
+            before: Mutex::new(None),
+            dirty: Mutex::default(),
+            dirty_sorted: std::sync::atomic::AtomicBool::new(true),
+            sent: Mutex::new(sent),
+            masked: Mutex::new(vec![unsent.clone()]),
+            size: 0,
+        });
+        // Flight 6's slot: the card had send 6 (the third page), not send
+        // 7 nor the unsent page; its shaders wrote bytes 0 and 3 of the
+        // dwords of all three pages.
+        let mut slot = content.clone();
+        slot[20_000..21_000].copy_from_slice(&side[20_000..21_000]);
+        let shader = |i: usize| matches!(i % 4, 0 | 3);
+        let in_pages = |i: usize| {
+            [&unsent, &after, &before]
+                .iter()
+                .any(|m| (m.at..m.at + m.len).contains(&i))
+        };
+        for i in 0..LEN {
+            if in_pages(i) && shader(i) {
+                slot[i] ^= 0xc3;
+            }
+        }
+        let written = shadow.card_merge_relay(0, &slot, 6, &mut Vec::new());
+        assert!(written > 0);
+        drop(shadow);
+        for i in 0..LEN {
+            let want = if in_pages(i) && shader(i) {
+                content[i] ^ 0xc3
+            } else if in_pages(i) {
+                content[i] ^ 0x5a
+            } else {
+                content[i]
+            };
+            assert_eq!(title[i], want, "byte {i}");
+        }
     }
 }
 

@@ -74,8 +74,38 @@ pub(crate) fn on() -> bool {
 /// Copies made in place, their bytes, the copies that met a page that was
 /// not there (and went to the kernel's copy), and the copies not tried in
 /// place because their source faulted lately ([`RECENT`]) or they were
-/// under [`LEAST`] bytes, since the last line.
-static COUNT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// under [`LEAST`] bytes, and of the copies made, those above
+/// `crate::safe_copy::most` (made by its routine, [`in_place`]), since the
+/// last line.
+static COUNT: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// Whether copies above `crate::safe_copy::most` use its routine rather
+/// than `rep movsb` (`VICTORY_COPY_PLAIN_SPLIT=0` uses `rep movsb` for all,
+/// as the fork does).
+fn split() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::safe_copy::on()
+            && std::env::var_os("VICTORY_COPY_PLAIN_SPLIT").is_none_or(|v| v != "0")
+    })
+}
+
+/// The copy in place, by size: `rep movsb` up to `crate::safe_copy::most`
+/// (256 KiB), level with or ahead of `safe_copy`'s routine there; above it
+/// that routine, which takes a quarter to a third less time from 1 MiB on
+/// (`safe_copy::tests::rep_movsb_crossover_bench`: 4 MiB 239 against 339
+/// µs, cold). Both are faster than the kernel's copy at every size, and
+/// both end a copy that meets a missing page with false.
+fn in_place(to: *mut u8, from: *const u8, len: usize, split: bool) -> bool {
+    if split && len > crate::safe_copy::most() {
+        COUNT[5].fetch_add(1, Relaxed);
+        // SAFETY: `to` is host memory of ours, `len` bytes; a fault in
+        // either range ends the copy with false (`crate::safe_copy`).
+        unsafe { crate::safe_copy::copy(to, from, len) }
+    } else {
+        guarded(to, from, len)
+    }
+}
 
 /// The fewest bytes copied in place. A read of a byte or a word is how the
 /// layer ASKS whether a page is there (a texture's first page, a record):
@@ -210,7 +240,7 @@ pub(crate) fn copy(to: *mut u8, from: *const u8, len: usize) -> bool {
         COUNT[3].fetch_add(1, Relaxed);
         return false;
     }
-    let whole = guarded(to, from, len);
+    let whole = in_place(to, from, len, split());
     if whole {
         COUNT[0].fetch_add(1, Relaxed);
         COUNT[1].fetch_add(len as u64, Relaxed);
@@ -226,13 +256,15 @@ pub(crate) fn line(frames: f64) {
     if !on() {
         return;
     }
-    let [copies, bytes, gone, lately, small] =
-        [0, 1, 2, 3, 4].map(|i| COUNT[i].swap(0, Relaxed) as f64 / frames);
+    let [copies, bytes, gone, lately, small, big] =
+        [0, 1, 2, 3, 4, 5].map(|i| COUNT[i].swap(0, Relaxed) as f64 / frames);
     tracing::info!(
-        "copies of title memory made in place per frame (VICTORY_COPY_PLAIN=1): {copies:.0}, {:.1} MB; {gone:.1} met a page \
+        "copies of title memory made in place per frame (VICTORY_COPY_PLAIN=1): {copies:.0}, {:.1} MB ({big:.0} over {} KiB \
+         by safe_copy's routine, VICTORY_COPY_PLAIN_SPLIT); {gone:.1} met a page \
          that was not there and went through the kernel's copy; left to the kernel's copy untried: {lately:.0} whose source \
          faulted in the last two seconds, {small:.0} of under {LEAST} bytes",
-        bytes / 1e6
+        bytes / 1e6,
+        crate::safe_copy::most() >> 10,
     );
 }
 
@@ -298,6 +330,44 @@ mod tests {
         // And the registers the caller owns came back: this still works.
         assert!(guarded(to.as_mut_ptr(), base, PAGE));
         assert!(to[..PAGE].iter().all(|&b| b == 0xAB));
+        // SAFETY: the test's reservation.
+        unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) };
+    }
+
+    /// Above `safe_copy::most` the copy is `safe_copy`'s: whole where the
+    /// memory is there, false at a hole with the bytes before it copied,
+    /// as `rep movsb` does.
+    #[test]
+    fn a_copy_above_safe_copy_s_size_is_made_by_its_routine() {
+        assert!(crate::safe_copy::on());
+        let len = crate::safe_copy::most() + 3 * PAGE;
+        let pages = len / PAGE + 1;
+        // SAFETY: memory of the test's own.
+        let base =
+            unsafe { VirtualAlloc(std::ptr::null(), pages * PAGE, MEM_RESERVE, PAGE_NOACCESS) }
+                as *mut u8;
+        assert!(!base.is_null());
+        // SAFETY: all but the last page of that reservation.
+        assert!(!unsafe { VirtualAlloc(base.cast(), len, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        // SAFETY: committed and writable.
+        let src = unsafe { std::slice::from_raw_parts_mut(base, len) };
+        for (i, b) in src.iter_mut().enumerate() {
+            *b = (i * 13 + 5) as u8;
+        }
+        let mut to = vec![0u8; len];
+        let before = COUNT[5].load(Relaxed);
+        assert!(in_place(to.as_mut_ptr(), base, len, true));
+        assert_eq!(&to[..], &src[..]);
+        assert!(COUNT[5].load(Relaxed) > before, "by safe_copy's routine");
+        // Into the hole after it: false, the bytes before the hole copied.
+        to.fill(0);
+        let from = base.wrapping_add(PAGE);
+        assert!(!in_place(to.as_mut_ptr(), from, len, true));
+        assert_eq!(to[len - 2 * PAGE], src[len - PAGE]);
+        // Without the split, `rep movsb` does the same.
+        to.fill(0);
+        assert!(!in_place(to.as_mut_ptr(), from, len, false));
+        assert_eq!(to[len - 2 * PAGE], src[len - PAGE]);
         // SAFETY: the test's reservation.
         unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) };
     }

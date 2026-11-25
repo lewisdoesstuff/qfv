@@ -221,8 +221,10 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         match map.get(&(placed as usize)) {
             Some(through) => through.clone(),
             None => {
-                // SAFETY: live textures.
-                let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
+                let (of_from, of_to) = (
+                    crate::desc_cache::resource_desc!(&from),
+                    crate::desc_cache::resource_desc!(&to),
+                );
                 // Levels times layers (a volume's slices are one part).
                 let count = |d: &D3D12_RESOURCE_DESC| {
                     let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
@@ -307,8 +309,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // shows as a change of state.
     let before = list
         .transition(source, COPY_SOURCE)
-        .map(|(texture, before)| {
-            let state = crate::host::legal_state(texture, COPY_SOURCE);
+        .map(|(texture, before, state)| {
             let barrier = crate::host::transition(
                 texture,
                 D3D12_RESOURCE_STATES(before as i32),
@@ -690,10 +691,13 @@ pub(crate) fn forget(resource: usize) {
 
 /// Whether `resource`'s host copy takes its contents from title memory:
 /// a texture the host GPU does not render to or write.
-pub(crate) fn title_written(texture: &ID3D12Resource) -> bool {
+/// `stored`: the description its record keeps, if the caller has it.
+pub(crate) fn title_written(
+    texture: &ID3D12Resource,
+    stored: Option<&windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC>,
+) -> bool {
     const TARGET_DEPTH_UNORDERED: i32 = 0x7;
-    // SAFETY: a live resource.
-    unsafe { texture.GetDesc() }.Flags.0 & TARGET_DEPTH_UNORDERED == 0
+    crate::desc_cache::resource_desc!(&texture, stored).Flags.0 & TARGET_DEPTH_UNORDERED == 0
 }
 
 /// Records, once per list, the copy of `resource`'s staging buffer into
@@ -764,7 +768,12 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
         {
             let f = footprint.Footprint;
             // SAFETY: live resources.
-            let (gpu, d) = unsafe { (staging.buffer.GetGPUVirtualAddress(), texture.GetDesc()) };
+            let (gpu, d) = unsafe {
+                (
+                    staging.buffer.GetGPUVirtualAddress(),
+                    crate::desc_cache::resource_desc!(&texture),
+                )
+            };
             let len = u64::from(f.RowPitch) * u64::from(staging.rows[i]) * u64::from(f.Depth);
             list.note_read(
                 || {
@@ -912,8 +921,7 @@ pub(crate) fn card_writes(
     {
         const COPY_DEST: u32 = 0x400;
         crate::list::ensure_state(list, resource, COPY_DEST);
-        // SAFETY: a live resource.
-        let d = unsafe { texture.GetDesc() };
+        let d = crate::desc_cache::resource_desc!(&texture);
         for level in
             (0..u32::from(d.MipLevels).min(32)).filter(|&level| fresh & (1u32 << level) != 0)
         {
@@ -1879,8 +1887,7 @@ fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
         return None;
     }
     let host = host()?;
-    // SAFETY: a live resource.
-    let d = unsafe { texture.GetDesc() };
+    let d = crate::desc_cache::resource_desc!(&texture);
     let count = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
         u32::from(d.MipLevels)
     } else {

@@ -36,6 +36,11 @@ const MOST_LINES: u64 = 600;
 /// (`crate::watch::opened`, low nibble; +16 with the alias bit).
 static MERGED_BY: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
 
+/// Of the pages merged under flights into copies in the card's memory, by
+/// opener: pages, their changed runs, and pages sent masked
+/// (`crate::merge_mask`).
+static RUNS_BY: [[AtomicU64; 3]; 32] = [const { [const { AtomicU64::new(0) }; 3] }; 32];
+
 /// What one page's block looks like now, for a line.
 fn story(page: usize) -> String {
     // A page of the copies is a guard block (both 64 KiB).
@@ -114,10 +119,21 @@ pub(crate) fn settle(
     );
 }
 
-/// A page merged under flights without a settle.
-pub(crate) fn merged(page: usize) {
+/// A page merged under flights without a settle; its opener.
+pub(crate) fn merged(page: usize) -> usize {
     let (w, ..) = crate::watch::block_story(page);
-    MERGED_BY[(w & 0x1f) as usize].fetch_add(1, Relaxed);
+    let w = (w & 0x1f) as usize;
+    MERGED_BY[w].fetch_add(1, Relaxed);
+    w
+}
+
+/// A page of a copy in the card's memory merged under flights: its
+/// opener ([`merged`]), its changed runs, and whether it went masked.
+pub(crate) fn merged_runs(opener: usize, runs: usize, masked: bool) {
+    let c = &RUNS_BY[opener];
+    c[0].fetch_add(1, Relaxed);
+    c[1].fetch_add(runs as u64, Relaxed);
+    c[2].fetch_add(u64::from(masked), Relaxed);
 }
 
 /// The report's line: merged pages by opener since the last one.
@@ -127,11 +143,22 @@ pub(crate) fn line(frames: f64) {
         .enumerate()
         .filter_map(|(w, c)| {
             let n = c.swap(0, Relaxed);
+            let [cards, runs, masked] = RUNS_BY[w].each_ref().map(|c| c.swap(0, Relaxed));
             (n > 0).then(|| {
                 format!(
-                    "{} {:.1}",
+                    "{} {:.1}{}",
                     crate::watch::opened::name(w as u8),
-                    n as f64 / frames
+                    n as f64 / frames,
+                    if cards > 0 {
+                        format!(
+                            " (card {:.1}, {:.0} runs a page, masked {:.1})",
+                            cards as f64 / frames,
+                            runs as f64 / cards as f64,
+                            masked as f64 / frames
+                        )
+                    } else {
+                        String::new()
+                    }
                 )
             })
         })

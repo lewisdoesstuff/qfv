@@ -49,6 +49,8 @@ pub mod console;
 mod copy_queue;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
+#[cfg(windows)]
+mod desc_cache;
 pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
@@ -57,6 +59,8 @@ mod draw;
 mod drvwatch;
 pub mod dxgi;
 pub mod fence;
+#[cfg(windows)]
+mod fpsbox;
 pub mod frame;
 #[cfg(windows)]
 pub mod framelog;
@@ -75,6 +79,8 @@ mod large_tables;
 pub mod list;
 #[cfg(windows)]
 mod memory;
+#[cfg(windows)]
+mod merge_mask;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]
@@ -97,6 +103,8 @@ pub mod root;
 mod safe_copy;
 #[cfg(windows)]
 mod sampler;
+#[cfg(windows)]
+mod sent_notes;
 #[cfg(windows)]
 pub mod shader_cache;
 #[cfg(windows)]

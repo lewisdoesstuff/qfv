@@ -384,6 +384,88 @@ fn safe_copy_bench() {
     }
 }
 
+/// Where `rep movsb` (the fork's `VICTORY_COPY_PLAIN`) stops beating this
+/// routine and the kernel's copy: per size, from a source in cache (the
+/// same bytes each time) and from a cold one (consecutive pieces of 256 MiB)
+/// (`cargo test --release -p victory-gpu -- --ignored --nocapture
+/// rep_movsb_crossover_bench`).
+///
+/// On this machine (2026-11-25), cold µs per call, rep movsb / this
+/// routine / the kernel: 480 B 0.04/0.03/0.65; 4 KiB 0.20/0.24/1.7; 64 KiB
+/// 3.8/3.8/7.5; 256 KiB 15/20/26; 1 MiB 74/62/99; 4 MiB 339/239/432. So
+/// `rep movsb` is level with this routine up to 256 KiB, slower above it,
+/// and faster than the kernel everywhere (the 35 µs at 64 KiB in the
+/// module's notes does not come back).
+#[test]
+#[ignore]
+fn rep_movsb_crossover_bench() {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    assert!(on());
+    fn rep_movsb(to: *mut u8, from: *const u8, len: usize) {
+        // SAFETY: the caller's vectors, `len` bytes each.
+        unsafe {
+            core::arch::asm!(
+                "rep movsb",
+                inout("rcx") len => _,
+                inout("rsi") from => _,
+                inout("rdi") to => _,
+                options(nostack, preserves_flags)
+            );
+        }
+    }
+    fn kernel(to: *mut u8, from: *const u8, len: usize) {
+        let mut done = 0;
+        // SAFETY: the caller's vectors.
+        unsafe { ReadProcessMemory(GetCurrentProcess(), from.cast(), to.cast(), len, &mut done) };
+    }
+    fn user(to: *mut u8, from: *const u8, len: usize) {
+        // SAFETY: the caller's vectors.
+        assert!(unsafe { copy(to, from, len) });
+    }
+    const COLD: usize = 256 << 20;
+    let big: Vec<u8> = (0..COLD).map(|i| i as u8).collect();
+    let ways: [(&str, fn(*mut u8, *const u8, usize)); 3] = [
+        ("rep movsb", rep_movsb),
+        ("safe_copy", user),
+        ("kernel", kernel),
+    ];
+    for len in [
+        480usize,
+        4 << 10,
+        16 << 10,
+        64 << 10,
+        256 << 10,
+        1 << 20,
+        4 << 20,
+    ] {
+        let mut dst = vec![0u8; len];
+        let n = ((64 << 20) / len).clamp(64, 100_000);
+        let mut line = format!("{len:>8} bytes:");
+        for (name, way) in ways {
+            // Warm.
+            way(dst.as_mut_ptr(), big.as_ptr(), len);
+            let started = std::time::Instant::now();
+            for _ in 0..n {
+                way(dst.as_mut_ptr(), big.as_ptr(), len);
+            }
+            let hot = started.elapsed().as_secs_f64() * 1e6 / n as f64;
+            let started = std::time::Instant::now();
+            let mut at = 0;
+            for _ in 0..n {
+                if at + len > COLD {
+                    at = 0;
+                }
+                way(dst.as_mut_ptr(), big[at..].as_ptr(), len);
+                at += len;
+            }
+            let cold = started.elapsed().as_secs_f64() * 1e6 / n as f64;
+            line += &format!("  {name} {hot:.3}/{cold:.3} µs");
+        }
+        println!("{line}  (hot/cold)");
+    }
+}
+
 /// Above the user-mode size (`most`) the kernel copies, and a hole reads as
 /// zeros there too; below it, a read into a hole fails at once (the
 /// caller's fallback reads around it), without the kernel asked again.

@@ -547,9 +547,11 @@ thread_local! {
 }
 
 /// Whether parts that follow one another in the queues' lines go to the
-/// host as one submission (`VICTORY_JOIN_PARTS=1`; `alt`: twenty seconds
-/// with, twenty without, in turn, each change said in the log). Off by
-/// default. Needs [`behind`].
+/// host as one submission (`VICTORY_JOIN_PARTS`: on by default since
+/// base27, `=0` off; `alt`: twenty seconds with, twenty without, in turn,
+/// each change said in the log). Needs [`behind`]. Runs 176/177 (base26):
+/// with it and `VICTORY_BACK_OWN_VIEW` 190 -> 179 ms a frame, preparing
+/// 152 -> 128 ms.
 ///
 /// Why: the title's lists wait for memory values (19 to 20 waits a frame
 /// in the first rooms, each met by the bottom-of-pipe write of the part
@@ -583,11 +585,7 @@ fn join_parts() -> bool {
     /// 0 off, 1 on, 2 in turn.
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     let mode = *MODE.get_or_init(|| {
-        let mode = match std::env::var("VICTORY_JOIN_PARTS").as_deref() {
-            Ok("1") => 1,
-            Ok("alt") => 2,
-            _ => 0,
-        };
+        let mode = join_mode(std::env::var("VICTORY_JOIN_PARTS").ok().as_deref());
         if mode != 0 {
             tracing::info!(
                 "parts that follow one another in the queues' lines go to the host as one submission, at most {} parts or {} lists (VICTORY_JOIN_PARTS=1; alt: in turn)",
@@ -618,6 +616,29 @@ fn join_parts() -> bool {
             }
             on
         }
+    }
+}
+
+/// [`join_parts`]'s mode for the value of `VICTORY_JOIN_PARTS`: 0 off
+/// (`0`), 2 in turn (`alt`), else 1 (on, also when unset).
+#[cfg(windows)]
+fn join_mode(value: Option<&str>) -> u8 {
+    match value {
+        Some("0") => 0,
+        Some("alt") => 2,
+        _ => 1,
+    }
+}
+
+#[cfg(all(windows, test))]
+mod join_mode_tests {
+    /// Joined parts are on unless `VICTORY_JOIN_PARTS=0`.
+    #[test]
+    fn parts_are_joined_unless_told_not_to() {
+        assert_eq!(super::join_mode(None), 1);
+        assert_eq!(super::join_mode(Some("1")), 1);
+        assert_eq!(super::join_mode(Some("0")), 0);
+        assert_eq!(super::join_mode(Some("alt")), 2);
     }
 }
 

@@ -264,6 +264,45 @@ fn jump_windows() -> bool {
     }
 }
 
+/// Whether a single record that misses its window is gathered: given a
+/// slot that the list's prelude fills in one pass with the list's other
+/// such records, in place of a pass of ours in front of its draw
+/// (`crate::indirect::gather`; `VICTORY_INDIRECT_GATHER=1`; `alt`: twenty
+/// seconds with, twenty without, in turn, each change said in the log).
+/// Off by default. Needs [`windows`].
+fn gathers() -> bool {
+    /// 0 off, 1 on, 2 in turn.
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    match *MODE.get_or_init(
+        || match std::env::var("VICTORY_INDIRECT_GATHER").as_deref() {
+            Ok("1") => 1,
+            Ok("alt") => 2,
+            _ => 0,
+        },
+    ) {
+        0 => false,
+        1 => true,
+        _ => {
+            static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            let on = (EPOCH
+                .get_or_init(std::time::Instant::now)
+                .elapsed()
+                .as_secs()
+                / 20)
+                % 2
+                == 1;
+            static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+            if LAST.swap(u8::from(on), std::sync::atomic::Ordering::Relaxed) != u8::from(on) {
+                tracing::info!(
+                    "single indirect records are gathered for their list's prelude from now (VICTORY_INDIRECT_GATHER=alt): {}",
+                    if on { "ON" } else { "off, as usual" }
+                );
+            }
+            on
+        }
+    }
+}
+
 /// The records of a window opened at a remembered step ([`jump_windows`]):
 /// what the record after a lone one opens.
 const WINDOW_JUMP: u32 = 16;
@@ -295,10 +334,13 @@ fn jump_window(
 /// ended); its record does not continue the window's walk; it is past the
 /// window's end (the next window: as meant). And the records those passes
 /// clamped in all; the passes that opened a window at a remembered step
-/// ([`jump_windows`]), and those of them no draw read from.
+/// ([`jump_windows`]), and those of them no draw read from; the commands
+/// that read a gathered record ([`gathers`]: no pass of ours either), and
+/// those that asked for one and got none (the list no longer gathers, or
+/// its set is full).
 #[cfg(feature = "diagnostics")]
-pub(crate) static WINDOW_WHY: [std::sync::atomic::AtomicU64; 12] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 12];
+pub(crate) static WINDOW_WHY: [std::sync::atomic::AtomicU64; 14] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 14];
 
 /// The line of [`WINDOW_WHY`], per frame over `frames` frames.
 #[cfg(feature = "diagnostics")]
@@ -307,10 +349,15 @@ pub(crate) fn window_line(frames: f64) {
         .iter()
         .map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames.max(1.0))
         .collect();
+    let g: Vec<f64> = crate::indirect::GATHER_NONE
+        .iter()
+        .map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames.max(1.0))
+        .collect();
     tracing::info!(
         "indirect commands per frame by their clamp: {:.0} read from a window (no pass of ours); a pass of ours for {:.0}: {:.0} dispatches, {:.0} of more than one record, {:.0} with a count \
          buffer, {:.0} whose shaders can store to buffers, {:.0} first on their list, {:.0} with no window on their argument buffer, {:.0} off the window's walk, {:.0} past the window's end; \
-         {:.0} records clamped by those passes; {:.0} of the passes opened a window at a remembered step (VICTORY_WINDOW_JUMP=1), {:.0} of those windows were read by no draw",
+         {:.0} records clamped by those passes; {:.0} of the passes opened a window at a remembered step (VICTORY_WINDOW_JUMP=1), {:.0} of those windows were read by no draw; \
+         {:.0} read a record gathered for their list's prelude (VICTORY_INDIRECT_GATHER=1), {:.0} asked for one and got none          (no fit for the clamp {:.0}, the list had stopped gathering {:.0}, too many buffers {:.0}, the set full {:.0}, no buffer {:.0})",
         n[0],
         n[1..9].iter().sum::<f64>(),
         n[1],
@@ -324,6 +371,13 @@ pub(crate) fn window_line(frames: f64) {
         n[9],
         n[10],
         n[11],
+        n[12],
+        n[13],
+        g[0],
+        g[1],
+        g[2],
+        g[3],
+        g[4],
     );
 }
 
@@ -1377,8 +1431,7 @@ impl State {
         });
         let find = |a: u64| {
             let s = crate::shadow::find(a, 1)?;
-            // SAFETY: a live buffer.
-            let flags = unsafe { s.buffer.GetDesc() }.Flags;
+            let flags = crate::desc_cache::resource_desc!(&s.buffer, Some(&s.desc)).Flags;
             if flags.0 & UNORDERED == 0 {
                 once!("a root UAV of a buffer whose host copy shaders cannot write");
                 return None;
@@ -2181,8 +2234,8 @@ impl State {
                     continue;
                 }
             };
-            let title_fills =
-                crate::resource::host_resource(resource).is_some_and(crate::texture::title_written);
+            let title_fills = crate::resource::host_described(resource)
+                .is_some_and(|(t, stored)| crate::texture::title_written(t, Some(stored)));
             if !title_fills {
                 // a render target, a depth or unordered access texture: the host's own
                 host.texture_slot_done(index, write, None);
@@ -2305,10 +2358,21 @@ impl State {
         });
     }
 
+    /// Whether the shaders of the pipeline bound now can store to buffers
+    /// (or the pipeline is not known): a draw with them may write the
+    /// arguments of draws after it, which ends a list's gathering
+    /// (`crate::indirect::gather`). The same test keeps such a draw out of
+    /// a window ([`windows`]).
+    fn may_store(&self) -> bool {
+        crate::pipeline::host_pipeline(self.pipeline as This)
+            .is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores))
+    }
+
     /// Runs a dispatch on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32) {
         // It may write the arguments a window holds clamped.
         self.window = None;
+        list.gather_close();
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -2428,8 +2492,7 @@ impl State {
         if !compute {
             let described = |t: usize| {
                 crate::resource::host_made(t as This).map(|r| {
-                    // SAFETY: a live resource.
-                    let d = unsafe { r.GetDesc() };
+                    let d = crate::desc_cache::resource_desc!(&r);
                     format!("{t:#x} {}x{} f{}", d.Width, d.Height, d.Format.0)
                 })
             };
@@ -2734,6 +2797,9 @@ impl State {
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
         self.window = None;
+        if self.may_store() {
+            list.gather_close();
+        }
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let ran = mesh_test() != 1
@@ -3115,8 +3181,7 @@ impl State {
             .iter()
             .filter_map(|&t| crate::resource::host_made(t as This))
             .map(|t| {
-                // SAFETY: a live resource.
-                let d = unsafe { t.GetDesc() };
+                let d = crate::desc_cache::resource_desc!(&t);
                 format!("{}x{} f{}", d.Width, d.Height, d.Format.0)
             })
             .collect();
@@ -3175,6 +3240,9 @@ impl State {
         first_instance: u32,
     ) {
         self.window = None;
+        if self.may_store() {
+            list.gather_close();
+        }
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
         let ready = self.prepare(list, false);
@@ -3280,6 +3348,9 @@ impl State {
         first_instance: u32,
     ) {
         self.window = None;
+        if self.may_store() {
+            list.gather_close();
+        }
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
         // Indexed rectangles are drawn by the rectangle geometry stage
@@ -3438,6 +3509,11 @@ impl State {
         if !windowed || first_on_list {
             self.window = None;
         }
+        if !windowed {
+            // A dispatch, or shaders that store to buffers: arguments may
+            // be written from here on.
+            list.gather_close();
+        }
         // Diagnostics: why this command gets a pass of ours, if it does.
         #[cfg(feature = "diagnostics")]
         let why_not = if !windows() {
@@ -3495,9 +3571,23 @@ impl State {
         // count, up to its last record that runs anything, in the same
         // buffer: read instead of the title's, an empty draw is skipped.
         let own_count = hoisted.as_ref().and_then(|(_, _, word)| *word);
-        let (bounded, at) = match (hoisted, hit) {
-            (Some((hoisted, at, _)), _) => (hoisted, at),
-            (None, Some((scratch, at, step))) => {
+        // A record that misses its window and was not hoisted: a slot the
+        // list's prelude fills, if the list still gathers ([`gathers`],
+        // off by default). The hoisted clamps go first: gather never takes
+        // a draw the hoist took.
+        let gathered = if hoisted.is_none() && hit.is_none() && windowed && gathers() {
+            let slot =
+                crate::indirect::gather(list, (&args.buffer, args.id()), offset, (kind, stride));
+            #[cfg(feature = "diagnostics")]
+            WINDOW_WHY[if slot.is_some() { 12 } else { 13 }]
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            slot
+        } else {
+            None
+        };
+        let (bounded, at) = match (hoisted, hit, gathered) {
+            (Some((hoisted, at, _)), _, _) => (hoisted, at),
+            (None, Some((scratch, at, step)), _) => {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::IndirectWindowHits, 1);
                 // Diagnostics of windows: the record clamped again and
@@ -3524,7 +3614,27 @@ impl State {
                 }
                 (scratch, at)
             }
-            (None, None) => {
+            (None, None, Some((scratch, at))) => {
+                // The record's bytes are up to date when the list is
+                // submitted, as for a record clamped in the list.
+                args.refresh(list, arguments, len);
+                // Diagnostics of windows, for gathered records too: the
+                // record clamped again here and compared.
+                if crate::indirect::window_check()
+                    && crate::indirect::check_hit(
+                        list,
+                        (&args.buffer, offset),
+                        (kind, stride),
+                        &scratch,
+                        at,
+                    )
+                {
+                    self.host_pipeline = 0;
+                    self.host_roots[1] = 0;
+                }
+                (scratch, at)
+            }
+            (None, None, None) => {
                 // A window opened at the remembered step that no draw read
                 // from: the title does not walk here by that step.
                 if self.window_jumped && !self.window_read {
@@ -3819,8 +3929,7 @@ fn depth_state(texture: &ID3D12Resource, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_
         return DEPTH_WRITE;
     };
     let format = if desc.Format.0 == 0 {
-        // SAFETY: a live texture; a view without a format has its own.
-        unsafe { texture.GetDesc() }.Format.0
+        crate::desc_cache::resource_desc!(&texture).Format.0
     } else {
         desc.Format.0
     };
@@ -3865,8 +3974,8 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             let aliased = crate::resource::alias_of(*resource as This)
                 .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
             if !aliased
-                && let Some(t) = crate::resource::host_resource(*resource as This)
-                && crate::texture::title_written(t)
+                && let Some((t, stored)) = crate::resource::host_described(*resource as This)
+                && crate::texture::title_written(t, Some(stored))
             {
                 crate::texture::upload(list, *resource as This, t);
             }
@@ -3883,9 +3992,8 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             };
             crate::list::ensure_state(list, *resource as This, state);
             #[cfg(feature = "diagnostics")]
-            if let Some(t) = crate::resource::host_resource(*resource as This) {
-                // SAFETY: a live resource.
-                let d = unsafe { t.GetDesc() };
+            if let Some((t, stored)) = crate::resource::host_described(*resource as This) {
+                let d = crate::desc_cache::resource_desc!(&t, Some(stored));
                 if d.Flags.0 & 7 == 0 {
                     tracing::debug!(
                         resource = format_args!("{resource:#x}"),
@@ -4030,8 +4138,7 @@ fn view_state(view: Option<&View>) -> String {
 fn describe(view: Option<&View>) -> String {
     let texture = |r: This| {
         crate::resource::host_made(r).map(|t| {
-            // SAFETY: a live resource.
-            let d = unsafe { t.GetDesc() };
+            let d = crate::desc_cache::resource_desc!(&t);
             format!(
                 "{}x{} f{} flags {:#x} of {r:?}",
                 d.Width, d.Height, d.Format.0, d.Flags.0
