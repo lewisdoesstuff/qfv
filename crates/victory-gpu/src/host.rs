@@ -2617,7 +2617,21 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                         if count {
                             LATE_STATS[15].fetch_add(1, Ordering::Relaxed);
                             #[cfg(feature = "diagnostics")]
-                            fill_check::blocked_copy(written, dst, src, len);
+                            {
+                                crate::read_diag::blocked(
+                                    "a title buffer copy (source)",
+                                    src,
+                                    len,
+                                    written,
+                                );
+                                crate::read_diag::blocked(
+                                    "a title buffer copy (destination)",
+                                    dst,
+                                    len,
+                                    written,
+                                );
+                                fill_check::blocked_copy(written, dst, src, len);
+                            }
                         }
                         return Some(WHY_READ);
                     }
@@ -2635,7 +2649,15 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                         if count {
                             LATE_STATS[16].fetch_add(1, Ordering::Relaxed);
                             #[cfg(feature = "diagnostics")]
-                            fill_check::blocked(written, src, len);
+                            {
+                                crate::read_diag::blocked(
+                                    "a fill of upload memory",
+                                    src,
+                                    len,
+                                    written,
+                                );
+                                fill_check::blocked(written, src, len);
+                            }
                         }
                         return Some(WHY_READ);
                     }
@@ -2645,6 +2667,8 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                     if touches(written, at, at + len) {
                         if count {
                             LATE_STATS[17].fetch_add(1, Ordering::Relaxed);
+                            #[cfg(feature = "diagnostics")]
+                            crate::read_diag::blocked("a texture", at, len, written);
                         }
                         return Some(WHY_READ);
                     }
