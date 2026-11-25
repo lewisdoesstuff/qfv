@@ -368,7 +368,46 @@ impl Section {
         });
         (at != 0).then_some(at)
     }
+
+    /// Commits bytes `[to, to + n)` of our view of the section (at
+    /// `alias`), whole pages, each once while the view lives: a system call
+    /// per write was most of the cost of a write through it.
+    fn commit_in_alias(&self, alias: usize, to: usize, n: usize) -> bool {
+        let (first, last) = (to & !(PAGE - 1), (to + n).next_multiple_of(PAGE));
+        let mut committed = self.2.lock().unwrap_or_else(|e| e.into_inner());
+        let pages = (first - alias) / PAGE..(last - alias) / PAGE;
+        if !pages.clone().all(|p| committed.contains(&p)) {
+            if !commit(first, last - first) {
+                return false;
+            }
+            committed.extend(pages);
+        }
+        true
+    }
 }
+
+/// Whether DirectStorage writes physical pages through the section's one
+/// long-lived view of ours ([`Section::alias`], which the GPU side's
+/// copy-back writes through too) instead of a view mapped and unmapped for
+/// each request (`VICTORY_DSTORAGE_SECTION_VIEW=1`; off by default until
+/// measured). A view per request costs a map, a commit, a soft fault on
+/// each 4 KiB page written and an unmap that flushes every core's TLB, each
+/// under the process's address-space lock, which the GPU side's guards
+/// (`VirtualProtect`) and the title's mapping calls take too.
+fn section_views() -> bool {
+    match SECTION_VIEWS.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = std::env::var("VICTORY_DSTORAGE_SECTION_VIEW").is_ok_and(|v| v.trim() == "1");
+            SECTION_VIEWS.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+/// [`section_views`]: 0 not read yet, 1 off, 2 on (tests set it).
+static SECTION_VIEWS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 impl Drop for Section {
     fn drop(&mut self) {
@@ -377,8 +416,8 @@ impl Drop for Section {
         {
             use windows_sys::Win32::System::Memory::UnmapViewOfFile;
             // SAFETY: our own view of the section, used by nothing now (it
-            // is used only under the physical-page lock, through a slice
-            // that holds the section).
+            // is used under the physical-page lock, through a slice that
+            // holds the section, or through a `View` that holds it).
             unsafe {
                 UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
                     Value: at as *mut c_void,
@@ -415,17 +454,8 @@ fn write_alias(at: usize, data: &[u8]) -> bool {
         let to = alias + slice.index * PAGE + (address - base);
         // The title's view shows these pages, so they are committed in the
         // section; committing them in our view as well takes nothing more.
-        // Once per page: a system call per write was most of its cost.
-        let (first, last) = (to & !(PAGE - 1), (to + n).next_multiple_of(PAGE));
-        {
-            let mut committed = slice.section.2.lock().unwrap_or_else(|e| e.into_inner());
-            let pages = (first - alias) / PAGE..(last - alias) / PAGE;
-            if !pages.clone().all(|p| committed.contains(&p)) {
-                if !commit(first, last - first) {
-                    return false;
-                }
-                committed.extend(pages);
-            }
+        if !slice.section.commit_in_alias(alias, to, n) {
+            return false;
         }
         // SAFETY: `n` committed read-write bytes of our view, the same
         // physical pages the title sees at `address`.
@@ -581,11 +611,39 @@ struct View {
     len: usize,
     section: usize,
     offset: u64,
+    /// A part of the section's long-lived view of ours, held alive by
+    /// this ([`section_views`]): not unmapped when dropped.
+    shared: Option<Arc<Section>>,
 }
 
 impl View {
-    /// Maps `n` slices from `slice` on.
+    /// `n` slices from `slice` on: a part of the section's view of ours
+    /// with [`section_views`], else a view mapped for them.
     fn map(slice: &Slice, n: usize) -> Option<View> {
+        use super::dstorage::prof::{Phase, timed};
+        if section_views()
+            && let Some(alias) = timed(Phase::PageMap, 0, || slice.section.alias())
+        {
+            let (offset, len) = ((slice.index * PAGE) as u64, n * PAGE);
+            let at = alias + offset as usize;
+            let committed = timed(Phase::PageCommit, len, || {
+                slice.section.commit_in_alias(alias, at, len)
+            });
+            return committed.then(|| View {
+                at: MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: at as *mut c_void,
+                },
+                len,
+                section: slice.section.0 as usize,
+                offset,
+                shared: Some(slice.section.clone()),
+            });
+        }
+        Self::map_own(slice, n)
+    }
+
+    /// Maps a view of `n` slices from `slice` on, ours alone.
+    fn map_own(slice: &Slice, n: usize) -> Option<View> {
         use super::dstorage::prof::{Phase, timed};
         use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
         let (offset, len) = ((slice.index * PAGE) as u64, n * PAGE);
@@ -607,15 +665,21 @@ impl View {
             len,
             section: slice.section.0 as usize,
             offset,
+            shared: None,
         };
         timed(Phase::PageCommit, len, || commit(at.Value as usize, len)).then_some(view)
     }
 
-    fn bytes(&mut self) -> &mut [u8] {
-        // SAFETY: the view holds `len` committed read-write bytes, ours
-        // alone while `self` lives (other views of the slices only alias
-        // them, as the console's do).
-        unsafe { std::slice::from_raw_parts_mut(self.at.Value.cast(), self.len) }
+    /// Bytes `[from, from + n)` of the view (only those: a section's view
+    /// is shared by every request writing to the section, each to bytes of
+    /// its own).
+    fn bytes(&mut self, from: usize, n: usize) -> &mut [u8] {
+        assert!(from <= self.len && n <= self.len - from);
+        // SAFETY: the view holds `len` committed read-write bytes, these
+        // ours alone while `self` lives (other views of the slices only
+        // alias them, as the console's do, and a request writes only its
+        // own destination).
+        unsafe { std::slice::from_raw_parts_mut(self.at.Value.cast::<u8>().add(from), n) }
     }
 }
 
@@ -623,10 +687,12 @@ impl Drop for View {
     fn drop(&mut self) {
         use super::dstorage::prof::{Phase, timed};
         use windows_sys::Win32::System::Memory::UnmapViewOfFile;
-        // SAFETY: our view.
-        timed(Phase::PageUnmap, self.len, || unsafe {
-            UnmapViewOfFile(self.at)
-        });
+        if self.shared.is_none() {
+            // SAFETY: our view.
+            timed(Phase::PageUnmap, self.len, || unsafe {
+                UnmapViewOfFile(self.at)
+            });
+        }
         timed(Phase::PageViewNotify, self.len, || {
             victory_gpu::title_pages_written(self.section, self.offset, self.len)
         });
@@ -681,7 +747,7 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
         };
         let k = (n * PAGE - within).min(data.len() - done);
         timed(Phase::Copy, k, || {
-            view.bytes()[within..within + k].copy_from_slice(&data[done..done + k])
+            view.bytes(within, k).copy_from_slice(&data[done..done + k])
         });
         (within, done) = (0, done + k);
     }
@@ -700,7 +766,7 @@ pub(crate) struct PageWindow {
 impl PageWindow {
     pub(crate) fn bytes(&mut self) -> &mut [u8] {
         let (within, len) = (self.within, self.len);
-        &mut self.view.bytes()[within..within + len]
+        self.view.bytes(within, len)
     }
 }
 
@@ -1508,7 +1574,10 @@ mod tests {
     /// The bytes of one page, through a view of our own.
     fn page_bytes(page: usize) -> Vec<u8> {
         let slice = physical().pages.get(&page).cloned().expect("known page");
-        View::map(&slice, 1).expect("mapped").bytes().to_vec()
+        View::map_own(&slice, 1)
+            .expect("mapped")
+            .bytes(0, PAGE)
+            .to_vec()
     }
 
     #[test]
@@ -1633,5 +1702,56 @@ mod tests {
         assert!(page_window(&[a[0], b[0]], 0, PAGE).is_some());
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    #[test]
+    fn section_views_write_what_own_views_do() {
+        // Either way gives the same bytes (other tests may run meanwhile
+        // with it on; that is fine for them too).
+        SECTION_VIEWS.store(2, Ordering::Relaxed);
+        let (a, b) = (allocate(3), allocate(1));
+        // A window, twice on the same page (small textures share pages):
+        // each writes its own bytes only.
+        for (offset, byte) in [(PAGE + 3, 0x5a), (PAGE / 2, 0x33)] {
+            let mut window = page_window(&a, offset, PAGE / 4).expect("one run");
+            assert!(window.view.shared.is_some());
+            window.bytes().fill(byte);
+        }
+        let (first, second) = (page_bytes(a[0]), page_bytes(a[1]));
+        assert!(first[..PAGE / 2].iter().all(|&b| b == 0));
+        assert!(
+            first[PAGE / 2..PAGE / 2 + PAGE / 4]
+                .iter()
+                .all(|&b| b == 0x33)
+        );
+        assert!(first[PAGE / 2 + PAGE / 4..].iter().all(|&b| b == 0));
+        assert!(second[..3].iter().all(|&b| b == 0));
+        assert!(second[3..3 + PAGE / 4].iter().all(|&b| b == 0x5a));
+        assert!(second[3 + PAGE / 4..].iter().all(|&b| b == 0));
+        // Across runs and sections, as `write_physical` with views of its own.
+        let pages = [a[2], b[0]];
+        let data: Vec<u8> = (0..PAGE + 64).map(|i| (i * 7 % 251) as u8).collect();
+        assert!(write_physical(&pages, PAGE - 32, &data[..PAGE]));
+        let seen: Vec<u8> = pages.iter().flat_map(|&p| page_bytes(p)).collect();
+        assert!(seen[..PAGE - 32].iter().all(|&b| b == 0));
+        assert_eq!(seen[PAGE - 32..2 * PAGE - 32], data[..PAGE]);
+        // A title view of the pages sees the bytes too.
+        let at = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            2 * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        );
+        assert!(!at.is_null());
+        assert_eq!(XMemMapPhysicalPages(at, 2, a.as_ptr()), at);
+        // SAFETY: just mapped, two pages.
+        let shown = unsafe { std::slice::from_raw_parts(at.cast::<u8>(), 2 * PAGE) };
+        assert_eq!(shown[PAGE / 2], 0x33);
+        assert_eq!(shown[PAGE + 3], 0x5a);
+        assert_eq!(XMemMapPhysicalPages(at, 2, std::ptr::null()), at);
+        assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
+        assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+        SECTION_VIEWS.store(0, Ordering::Relaxed);
     }
 }
