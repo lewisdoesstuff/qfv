@@ -1431,8 +1431,7 @@ impl State {
         });
         let find = |a: u64| {
             let s = crate::shadow::find(a, 1)?;
-            // SAFETY: a live buffer.
-            let flags = unsafe { s.buffer.GetDesc() }.Flags;
+            let flags = crate::desc_cache::resource_desc!(&s.buffer, Some(&s.desc)).Flags;
             if flags.0 & UNORDERED == 0 {
                 once!("a root UAV of a buffer whose host copy shaders cannot write");
                 return None;
@@ -2493,8 +2492,7 @@ impl State {
         if !compute {
             let described = |t: usize| {
                 crate::resource::host_made(t as This).map(|r| {
-                    // SAFETY: a live resource.
-                    let d = unsafe { r.GetDesc() };
+                    let d = crate::desc_cache::resource_desc!(&r);
                     format!("{t:#x} {}x{} f{}", d.Width, d.Height, d.Format.0)
                 })
             };
@@ -3183,8 +3181,7 @@ impl State {
             .iter()
             .filter_map(|&t| crate::resource::host_made(t as This))
             .map(|t| {
-                // SAFETY: a live resource.
-                let d = unsafe { t.GetDesc() };
+                let d = crate::desc_cache::resource_desc!(&t);
                 format!("{}x{} f{}", d.Width, d.Height, d.Format.0)
             })
             .collect();
@@ -3932,8 +3929,7 @@ fn depth_state(texture: &ID3D12Resource, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_
         return DEPTH_WRITE;
     };
     let format = if desc.Format.0 == 0 {
-        // SAFETY: a live texture; a view without a format has its own.
-        unsafe { texture.GetDesc() }.Format.0
+        crate::desc_cache::resource_desc!(&texture).Format.0
     } else {
         desc.Format.0
     };
@@ -3997,8 +3993,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             crate::list::ensure_state(list, *resource as This, state);
             #[cfg(feature = "diagnostics")]
             if let Some(t) = crate::resource::host_resource(*resource as This) {
-                // SAFETY: a live resource.
-                let d = unsafe { t.GetDesc() };
+                let d = crate::desc_cache::resource_desc!(&t);
                 if d.Flags.0 & 7 == 0 {
                     tracing::debug!(
                         resource = format_args!("{resource:#x}"),
@@ -4143,8 +4138,7 @@ fn view_state(view: Option<&View>) -> String {
 fn describe(view: Option<&View>) -> String {
     let texture = |r: This| {
         crate::resource::host_made(r).map(|t| {
-            // SAFETY: a live resource.
-            let d = unsafe { t.GetDesc() };
+            let d = crate::desc_cache::resource_desc!(&t);
             format!(
                 "{}x{} f{} flags {:#x} of {r:?}",
                 d.Width, d.Height, d.Format.0, d.Flags.0

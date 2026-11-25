@@ -1321,12 +1321,22 @@ unsafe fn epilogue_fits(
     end: usize,
 ) -> bool {
     let rip = context.Rip as *const u8;
-    // Past the function's end reads as a breakpoint: nothing of an epilogue.
+    // The unwinder reads on past the function entry's end: a function cut
+    // in parts has its last `ret` in the next part (RPCRT4's
+    // `NdrpValidateCorrelatedValue`: the entry ends at the `ret` itself, and
+    // a stop in the middle of its `pop r12` reads as `pop rsp; pop rdi; pop
+    // rbx; ret`). So the bytes are read as far as `Rip`'s own page, which is
+    // there as `Rip`'s code is; one needed past both the entry and that page
+    // is not known, and the frame is refused.
+    let page = 4096 - (context.Rip as usize & 4095);
+    let unknown = std::cell::Cell::new(false);
     let byte = |i: usize| {
-        if i < code {
-            // SAFETY: inside the `code` bytes the caller says are readable.
+        if i < code || i < page {
+            // SAFETY: inside the `code` bytes the caller says are readable,
+            // or in the page of `Rip`'s own code.
             unsafe { rip.add(i).read() }
         } else {
+            unknown.set(true);
             0xcc
         }
     };
@@ -1373,6 +1383,9 @@ unsafe fn epilogue_fits(
         || byte(at) == 0xf3 && byte(at + 1) == 0xc3
         || byte(at) == 0xff && byte(at + 1) == 0x25
         || byte(at) & 0xf0 == 0x40 && byte(at + 1) == 0xff && byte(at + 2) & 0x38 == 0x20;
+    if unknown.get() {
+        return false;
+    }
     !leaves || (!pops_rsp && pops < 64 && rsp >= start && rsp + 8 * (pops + 1) <= end)
 }
 

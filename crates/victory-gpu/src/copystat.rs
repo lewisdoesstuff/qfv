@@ -1348,11 +1348,12 @@ pub(crate) fn log(frames: f64) {
         let size = DYNAMIC_HELD[1].load(std::sync::atomic::Ordering::Relaxed);
         tracing::info!("dynamic view slots: at most {held} of {size} held since the last line");
     }
-    let [together, written, mapped] =
-        [0, 1, 2].map(|n| crate::watch::ALIASES[n].load(std::sync::atomic::Ordering::Relaxed));
+    let [together, written, mapped, unguarded] =
+        [0, 1, 2, 3].map(|n| crate::watch::ALIASES[n].load(std::sync::atomic::Ordering::Relaxed));
     tracing::info!(
         "guards over several views of a page, since the start: {together} blocks guarded with their other views, \
-         {written} blocks made not clean by a write through another view, {mapped} views guarded as they were mapped"
+         {written} blocks made not clean by a write through another view, {mapped} views guarded as they were mapped, \
+         {unguarded} times another view could not be guarded (its pages left not clean)"
     );
     // Where the wall clock of a frame goes: the phases of a frame, the
     // processor time of the whole process, and what each submitting and

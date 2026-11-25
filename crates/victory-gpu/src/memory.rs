@@ -149,8 +149,7 @@ impl Memory {
         else {
             return;
         };
-        // SAFETY: a live buffer.
-        let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
+        let flags = crate::desc_cache::resource_desc!(&shadow.buffer, Some(&shadow.desc)).Flags;
         if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
             return;
         }

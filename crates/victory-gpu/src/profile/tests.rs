@@ -1003,3 +1003,40 @@ fn what_looking_costs() {
         thread.join().unwrap();
     }
 }
+
+/// A stop in the middle of `pop r12` at a function part's last bytes reads
+/// as `pop rsp; pop rdi; pop rbx`, and the `ret` after them lies past the
+/// part's end, where the unwinder still reads it (RPCRT4's
+/// `NdrpValidateCorrelatedValue`, met by the test above): the frame is
+/// refused. Bytes needed past both the part and `Rip`'s page refuse it too.
+#[test]
+fn an_epilogue_whose_return_lies_past_the_function_part_is_seen() {
+    #[repr(C, align(4096))]
+    struct Page([u8; 4096]);
+    let mut code = Box::new(Page([0xcc; 4096]));
+    code.0[100..104].copy_from_slice(&[0x5c, 0x5f, 0x5b, 0xc3]);
+    let stack = vec![0u8; 256];
+    let (start, end) = (stack.as_ptr() as usize, stack.as_ptr() as usize + 256);
+    // SAFETY: a zeroed CONTEXT is a valid value.
+    let mut context: CONTEXT = unsafe { std::mem::zeroed() };
+    context.Rsp = (start + 64) as u64;
+    context.Rip = code.0.as_ptr() as u64 + 100;
+    // SAFETY: the page is ours and readable.
+    assert!(
+        !unsafe { epilogue_fits(&context, 3, 0, start, end) },
+        "pop rsp, then the return past the part"
+    );
+    // Plain pops and a return: they fit.
+    code.0[100..104].copy_from_slice(&[0x5f, 0x5b, 0x5d, 0xc3]);
+    // SAFETY: as above.
+    assert!(unsafe { epilogue_fits(&context, 3, 0, start, end) });
+    // At the page's end, past the part: not known, refused.
+    code.0[4093..4096].copy_from_slice(&[0x5f, 0x5b, 0x5d]);
+    context.Rip = code.0.as_ptr() as u64 + 4093;
+    // SAFETY: as above; nothing past the page is read.
+    assert!(!unsafe { epilogue_fits(&context, 3, 0, start, end) });
+    // Inside the part, the same bytes are read as before.
+    code.0[4093..4096].copy_from_slice(&[0x48, 0x89, 0xc8]);
+    // SAFETY: as above.
+    assert!(unsafe { epilogue_fits(&context, 3, 0, start, end) });
+}

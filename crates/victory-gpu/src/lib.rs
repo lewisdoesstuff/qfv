@@ -49,6 +49,8 @@ pub mod console;
 mod copy_queue;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
+#[cfg(windows)]
+mod desc_cache;
 pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
@@ -99,6 +101,8 @@ pub mod root;
 mod safe_copy;
 #[cfg(windows)]
 mod sampler;
+#[cfg(windows)]
+mod sent_notes;
 #[cfg(windows)]
 pub mod shader_cache;
 #[cfg(windows)]

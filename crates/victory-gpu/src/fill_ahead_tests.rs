@@ -44,3 +44,31 @@ fn a_landing_that_puts_the_same_bytes_back_changes_nothing() {
     wrote(fill, &[1u8; 64]);
     assert!(ahead(fill, 64));
 }
+
+/// Fills noted together when the batch goes (`blocked_by` ending either
+/// way) are checked as when noted one by one.
+#[test]
+fn fills_noted_in_a_batch_are_checked_at_landing() {
+    if global() || !on() {
+        return;
+    }
+    let (_mem, at) = pieces();
+    let fill = at + PIECE + 0x400;
+    {
+        let mut batch = Batch::new(true);
+        batch.read(at + PIECE + 0x40, 32);
+        batch.read(fill, 128);
+        // Not counted: not noted.
+        Batch::new(false).read(at + 3 * PIECE - 64, 16);
+    }
+    wrote(fill, &[3u8; 128]);
+    assert!(
+        !ahead(fill, 128),
+        "a batched fill the landing changed waits"
+    );
+    // (Piece 0 may wait from another test: the waiting set is global.)
+    assert!(
+        ahead(at + 2 * PIECE + 16, 16),
+        "the next piece still reads ahead"
+    );
+}
