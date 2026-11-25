@@ -396,12 +396,12 @@ struct Guards {
     absent: BTreeSet<usize>,
     /// Block ranges a write through the kernel is under way in
     /// ([`writing`]): not guarded again until it is done, or it fails.
-    busy: Vec<(usize, usize)>,
+    busy: Vec<(usize, usize, std::time::Instant)>,
 }
 
 impl Guards {
     fn busy(&self, block: usize) -> bool {
-        self.busy.iter().any(|&(a, b)| a <= block && block < b)
+        self.busy.iter().any(|&(a, b, _)| a <= block && block < b)
     }
 }
 
@@ -412,8 +412,12 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     busy: Vec::new(),
 });
 
+#[cfg_attr(feature = "diagnostics", track_caller)]
 fn guards() -> std::sync::MutexGuard<'static, Guards> {
-    GUARDS.lock().unwrap_or_else(|e| e.into_inner())
+    let g = GUARDS.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(feature = "diagnostics")]
+    held::took(&held::GUARDS);
+    g
 }
 
 /// What the runtime's views show, for the guards: a physical page can be
@@ -449,8 +453,12 @@ static SHOWN: std::sync::LazyLock<Mutex<Shown>> = std::sync::LazyLock::new(|| {
     })
 });
 
+#[cfg_attr(feature = "diagnostics", track_caller)]
 fn shown() -> std::sync::MutexGuard<'static, Shown> {
-    SHOWN.lock().unwrap_or_else(|e| e.into_inner())
+    let s = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(feature = "diagnostics")]
+    held::took(&held::SHOWN);
+    s
 }
 
 fn aliases_on() -> bool {
@@ -715,6 +723,102 @@ pub(crate) fn guard_state(at: usize) -> (bool, bool, bool) {
     )
 }
 
+/// Diagnostics: who last took the guards' and the views' locks, and a
+/// thread that says (every two seconds) which of this module's locks stays
+/// taken across two looks, and which kernel writes ([`writing`]) have been
+/// under way for five seconds or more.
+#[cfg(feature = "diagnostics")]
+mod held {
+    use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering::Relaxed};
+
+    pub(super) struct Taker {
+        at: AtomicPtr<std::panic::Location<'static>>,
+        thread: AtomicU32,
+    }
+
+    pub(super) static GUARDS: Taker = Taker {
+        at: AtomicPtr::new(std::ptr::null_mut()),
+        thread: AtomicU32::new(0),
+    };
+    pub(super) static SHOWN: Taker = Taker {
+        at: AtomicPtr::new(std::ptr::null_mut()),
+        thread: AtomicU32::new(0),
+    };
+
+    #[track_caller]
+    pub(super) fn took(t: &Taker) {
+        let at = std::panic::Location::caller();
+        t.at.store(std::ptr::from_ref(at).cast_mut(), Relaxed);
+        // SAFETY: a plain query.
+        t.thread.store(
+            unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() },
+            Relaxed,
+        );
+        start();
+    }
+
+    fn who(t: &Taker) -> String {
+        let at = t.at.load(Relaxed);
+        // SAFETY: only ever a `&'static Location`.
+        let at = unsafe { at.as_ref() }.map_or("-".to_string(), |l| l.to_string());
+        format!("last taken at {at} by thread {}", t.thread.load(Relaxed))
+    }
+
+    static LINES: AtomicU64 = AtomicU64::new(0);
+
+    fn start() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let _ = std::thread::Builder::new()
+                .name("guard watchdog".into())
+                .spawn(watch);
+        });
+    }
+
+    fn watch() {
+        let mut held = [0u32; 4];
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let taken = [
+                super::GUARDS.try_lock().is_err(),
+                super::SHOWN.try_lock().is_err(),
+                super::JOURNAL.try_lock().is_err(),
+                super::MAPPING.try_read().is_err(),
+            ];
+            for (i, name) in ["guards", "shown views", "journal", "mapping"]
+                .iter()
+                .enumerate()
+            {
+                held[i] = if taken[i] { held[i] + 1 } else { 0 };
+                if held[i] >= 2 && LINES.fetch_add(1, Relaxed) < 300 {
+                    let who = match i {
+                        0 => who(&GUARDS),
+                        1 => who(&SHOWN),
+                        _ => String::new(),
+                    };
+                    tracing::warn!(
+                        looks = held[i],
+                        "guard watchdog: the {name} lock stays taken; {who}"
+                    );
+                }
+            }
+            if let Ok(g) = super::GUARDS.try_lock() {
+                for &(a, b, since) in &g.busy {
+                    let age = since.elapsed().as_secs();
+                    if age >= 5 && LINES.fetch_add(1, Relaxed) < 300 {
+                        tracing::warn!(
+                            "guard watchdog: a kernel write to blocks {:#x}..{:#x} ({} blocks) under way for {age} s",
+                            a * super::BLOCK,
+                            b.saturating_mul(super::BLOCK),
+                            b - a
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Whether `[start, end)` is view memory. The title's views lie in
 /// placeholders, mapped and unmapped block by block as it streams, so a
 /// range can begin in a block that is not mapped right now: the first
@@ -783,7 +887,7 @@ fn protect(g: &mut Guards, from: usize, to: usize) {
     };
     // Blocks the kernel is writing ([`writing`]) stay open (and not clean:
     // they are taken again at the next asking).
-    let busy = g.busy.iter().any(|&(a, b)| a < to && from < b);
+    let busy = g.busy.iter().any(|&(a, b, _)| a < to && from < b);
     if !busy && set(from, to) {
         note(g, from, to);
         return;
@@ -864,7 +968,7 @@ pub fn writing(at: usize, len: usize) -> Writing {
     {
         let mut g = guards();
         if len > 0 {
-            g.busy.push(blocks);
+            g.busy.push((blocks.0, blocks.1, std::time::Instant::now()));
         }
         open(&mut g, at, end);
     }
@@ -900,7 +1004,7 @@ impl Drop for Writing {
             Vec::new()
         };
         let mut g = guards();
-        if let Some(i) = g.busy.iter().position(|&r| r == (first, last)) {
+        if let Some(i) = g.busy.iter().position(|&(a, b, _)| (a, b) == (first, last)) {
             g.busy.swap_remove(i);
         }
         // Taken by a copy while the write went on: taken again.
