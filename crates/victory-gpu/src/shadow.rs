@@ -3228,6 +3228,8 @@ impl Shadow {
             return false;
         }
         if self.watched.load(Ordering::Relaxed) == NOT_WATCHED {
+            #[cfg(feature = "diagnostics")]
+            self.stale_settle(crate::stale_diag::NOT_WATCHED, busy[0], &[], 0);
             return true;
         }
         let base = start / PAGE;
@@ -3240,12 +3242,16 @@ impl Shadow {
             // those were all of run 99's cases: the flights were settled
             // 4-5 times a frame for "0 pages looked at".
             let Some((now, written)) = crate::watch::writes(a, e, true) else {
+                #[cfg(feature = "diagnostics")]
+                self.stale_settle(crate::stale_diag::NO_ANSWER, (a, e), &[], 0);
                 return true;
             };
             let stale: Vec<usize> = {
                 let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
                 stale_pages_in(base, &copied, a, e, &written)
             };
+            #[cfg(feature = "diagnostics")]
+            let all = stale.clone();
             for page in stale {
                 let (lo, hi) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(e));
                 if lo >= hi {
@@ -3268,6 +3274,8 @@ impl Shadow {
                     continue;
                 }
                 MERGED[0].fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                crate::stale_diag::merged(page);
                 let at = lo - start;
                 if self.card.is_some() {
                     // SAFETY: inside the mapping of the copy's CPU side,
@@ -3275,6 +3283,8 @@ impl Shadow {
                     let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
                     let runs = changed_runs(title, held);
                     if runs.len() > *runs_left {
+                        #[cfg(feature = "diagnostics")]
+                        self.stale_settle(crate::stale_diag::RUNS_OUT, (a, e), &all, runs.len());
                         return true;
                     }
                     *runs_left -= runs.len();
@@ -3286,6 +3296,8 @@ impl Shadow {
                     }
                 } else {
                     let Some(snapshot) = before.as_mut() else {
+                        #[cfg(feature = "diagnostics")]
+                        self.stale_settle(crate::stale_diag::NO_SNAPSHOT, (a, e), &all, 0);
                         return true;
                     };
                     // SAFETY: the snapshot's allocation holds the copy's
@@ -3322,6 +3334,20 @@ impl Shadow {
             }
         }
         false
+    }
+
+    /// Diagnostics: [`Shadow::merge_under_writes`] gives up on `busy`.
+    #[cfg(feature = "diagnostics")]
+    fn stale_settle(&self, why: usize, busy: (usize, usize), pages: &[usize], runs: usize) {
+        crate::stale_diag::settle(
+            why,
+            (self.start as usize, self.len as usize),
+            self.card.is_some(),
+            self.watched.load(Ordering::Relaxed),
+            busy,
+            pages,
+            runs,
+        );
     }
 
     /// At submission: copies what changed of `[address, address + len)`

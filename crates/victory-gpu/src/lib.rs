@@ -32,6 +32,12 @@ mod bytes;
 mod capture;
 #[cfg(all(windows, test))]
 mod card_compare_tests;
+#[cfg(windows)]
+mod card_scatter;
+#[cfg(all(windows, test))]
+mod card_scatter_tests;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod card_time;
 pub mod console;
 #[cfg(windows)]
 mod copy_queue;
@@ -72,6 +78,8 @@ pub mod shader_cache;
 #[cfg(windows)]
 mod shadow;
 pub mod signature;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod stale_diag;
 #[cfg(windows)]
 mod texture;
 #[cfg(windows)]
