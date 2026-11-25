@@ -23,6 +23,18 @@ use windows::Win32::Graphics::Direct3D12::*;
 use crate::host::{HostList, host};
 use crate::object::This;
 
+/// `$e`, its time added to the S6 survey's `$what` in diagnostics builds
+/// (`crate::texture_survey`).
+macro_rules! survey {
+    ($what:ident, $e:expr) => {{
+        #[cfg(feature = "diagnostics")]
+        let out = crate::texture_survey::timed(crate::texture_survey::Spent::$what, || $e);
+        #[cfg(not(feature = "diagnostics"))]
+        let out = $e;
+        out
+    }};
+}
+
 macro_rules! once {
     ($($arg:tt)*) => {{
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -145,6 +157,9 @@ struct Last {
     asked: u64,
     /// The frame a partly mapped texture was last read in.
     partial: Option<u64>,
+    /// The remap generation at which all of the memory was last found
+    /// there (`crate::texture_present`); `None`: not known.
+    present: Option<u64>,
 }
 
 // SAFETY: the staging mapping is written only at submission, under
@@ -1084,7 +1099,10 @@ impl Staging {
             // Read through the copy, which stands unmapped pages: memory of
             // big pools is too slow to ask page by page.
             with_read(size, |read| {
-                crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                survey!(
+                    Read,
+                    crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false)
+                );
                 self.detile(read);
             });
             #[cfg(feature = "diagnostics")]
@@ -1105,10 +1123,14 @@ impl Staging {
         // texture's address, so the textures take turns.
         // `VICTORY_TEXTURE_GUARD=0` hashes at every check, as before.
         static GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        // Whether the memory is guarded view memory, whose mapping changes
+        // only through the runtime, which says so.
+        let mut view = false;
         if *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
             && let Some((now, written)) =
                 waited(1, || crate::watch::writes(start, start + size, true))
         {
+            view = true;
             const HASH_EVERY: u64 = 8;
             let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
             last.asked = now;
@@ -1138,7 +1160,20 @@ impl Staging {
         } else {
             waited(2, crate::watch::title_memory_reading)
         };
-        if !committed(self.memory, size) {
+        // Whether all of it is there: asked, or (view memory, with
+        // `VICTORY_TEXTURE_PRESENT_CACHE=1`) as found before if no remap
+        // touched it since.
+        let there = survey!(
+            Committed,
+            crate::texture_present::present(
+                start,
+                size,
+                &mut last.present,
+                view && crate::texture_present::on(),
+                || committed(self.memory, size),
+            )
+        );
+        if !there {
             // Partly mapped: a streamed texture with only some mips' pages
             // there, the usual state while it streams in. Read through the
             // copy, which stands unmapped pages (zeros), and upload what
@@ -1156,7 +1191,10 @@ impl Staging {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
-                crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                survey!(
+                    Read,
+                    crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false)
+                );
                 let hash = self::hash(read);
                 if last.hash == Some(hash) {
                     return false;
@@ -1264,6 +1302,10 @@ impl Staging {
                 "a sampled texture's memory is all zero (not streamed yet, or a failed BCPack read)"
             );
         }
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        let _survey = Survey(self, started);
         for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
             let (mip, slice) = (i as u32 % self.mips, i as u32 / self.mips);
             let f = footprint.Footprint;
@@ -1286,6 +1328,20 @@ impl Staging {
                 return;
             }
         }
+    }
+}
+
+/// Diagnostics: on drop, a detile's time and layout go to the S6 survey
+/// (`crate::texture_survey`), whichever way the detile loop ended.
+#[cfg(feature = "diagnostics")]
+struct Survey<'a>(&'a Staging, std::time::Instant);
+
+#[cfg(feature = "diagnostics")]
+impl Drop for Survey<'_> {
+    fn drop(&mut self) {
+        let nanos = self.1.elapsed().as_nanos() as u64;
+        crate::texture_survey::detiled(&self.0.layout, self.0.footprints.len() as u64, nanos);
+        crate::texture_survey::add_detile(nanos);
     }
 }
 
@@ -1927,6 +1983,48 @@ mod title_memory_tests {
                 assert!(bytes[0x5_0000..HEAD].iter().all(|&b| b == 0x5a));
                 assert!(bytes[HEAD..].iter().all(|&b| b == 0));
             });
+            assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
+        }
+    }
+
+    /// `VICTORY_TEXTURE_PRESENT_CACHE`'s answer over real memory: memory
+    /// found all there is not asked about again; a remap notice over it
+    /// (`crate::watch::title_memory_remapped`, as the runtime sends while
+    /// it unmaps) makes the next check ask, which then finds the page gone.
+    #[test]
+    fn a_remembered_presence_is_asked_again_after_the_runtime_remaps() {
+        use crate::texture_present::present;
+        use windows_sys::Win32::System::Memory::*;
+        const SIZE: usize = 0x30_0000;
+        // SAFETY: a private reservation of our own, committed whole, then
+        // one page decommitted; nothing reads it in place.
+        unsafe {
+            let base = VirtualAlloc(
+                std::ptr::null(),
+                SIZE,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+            .cast::<u8>();
+            assert!(!base.is_null());
+            let at = base as usize;
+            let asked = std::cell::Cell::new(0);
+            let ask = || {
+                asked.set(asked.get() + 1);
+                super::committed(base, SIZE)
+            };
+            let mut known = None;
+            assert!(present(at, SIZE, &mut known, true, ask));
+            assert!(present(at, SIZE, &mut known, true, ask));
+            assert_eq!(asked.get(), 1, "remembered");
+            // The runtime takes a page away, and says so.
+            assert_ne!(
+                VirtualFree(base.add(0x18_0000).cast(), 0x1_0000, MEM_DECOMMIT),
+                0
+            );
+            crate::watch::title_memory_remapped(at + 0x18_0000, 0x1_0000);
+            assert!(!present(at, SIZE, &mut known, true, ask), "asked again");
+            assert_eq!((asked.get(), known), (2, None));
             assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
         }
     }

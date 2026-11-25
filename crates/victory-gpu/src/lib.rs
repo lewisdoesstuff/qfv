@@ -87,6 +87,10 @@ mod stale_diag;
 #[cfg(windows)]
 mod texture;
 #[cfg(windows)]
+mod texture_present;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod texture_survey;
+#[cfg(windows)]
 mod tiles;
 #[cfg(windows)]
 mod watch;
