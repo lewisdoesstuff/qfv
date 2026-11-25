@@ -316,7 +316,7 @@ mod tests {
 
     #[test]
     fn the_summary_names_timed_phases() {
-        timed(Phase::PageCommit, 0, || std::thread::yield_now());
+        timed(Phase::PageCommit, 0, std::thread::yield_now);
         let line = summary(Duration::from_secs(5), Duration::from_secs(1));
         assert!(line.contains(" page_commit="), "{line}");
         assert!(line.contains(" other="), "{line}");
