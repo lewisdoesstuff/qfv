@@ -68,18 +68,16 @@ pub(crate) enum Phase {
     MapNotify,
     MapResplit,
     /// Inside `map_kernel`: each system call (`VirtualFree`,
-    /// `MapViewOfFile3`, `VirtualAlloc` commit, `UnmapViewOfFile2`), commits
-    /// left out (`VICTORY_MAP_CUTS=1`, no time), and a scatter call's groups
-    /// of consecutive entries (no time; pages a group).
+    /// `MapViewOfFile3`, `VirtualAlloc` commit, `UnmapViewOfFile2`), and
+    /// commits left out (`VICTORY_MAP_CUTS=1`, no time).
     MapVirtualFree,
     MapView,
     MapCommit,
     MapUnmapView,
     MapCommitSkipped,
-    ScatterGroup,
 }
 
-pub(crate) const PHASES: usize = 35;
+pub(crate) const PHASES: usize = 34;
 
 const NAMES: [&str; PHASES] = [
     "read",
@@ -116,7 +114,6 @@ const NAMES: [&str; PHASES] = [
     "map_commit",
     "map_unmap",
     "commit_skipped",
-    "scatter_group",
 ];
 
 /// Lock waits lie inside other phases.
@@ -316,7 +313,7 @@ mod tests {
 
     #[test]
     fn names_match_phases() {
-        assert_eq!(PHASES, Phase::ScatterGroup as usize + 1);
+        assert_eq!(PHASES, Phase::MapCommitSkipped as usize + 1);
         assert_eq!(NAMES[Phase::RetrySleep as usize], "retry_sleep");
         assert_eq!(NAMES[Phase::PageNotify as usize], "page_notify");
         assert_eq!(NAMES[Phase::PhysicalLock as usize], "lock_physical");

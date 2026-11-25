@@ -557,9 +557,7 @@ impl std::ops::DerefMut for Changing {
 /// Fewer system calls a change of mapping (`VICTORY_MAP_CUTS=1`; off by
 /// default until measured): a view of section pages already committed is
 /// not committed again (the commit of a section made with `SEC_RESERVE`
-/// is the section's, seen through every view of it), and a scatter call's
-/// entries at consecutive addresses go as one change, mapped as one view
-/// where their pages follow one another in one section. Run 173: in the
+/// is the section's, seen through every view of it). Run 173: in the
 /// world each one-page call took 0.2-5 ms in the kernel, one title thread
 /// busy with nothing else for minutes, and one scatter call of 1,300
 /// pages took 7 s.
@@ -1019,28 +1017,15 @@ fn map_scatter(addresses: *const *mut c_void, n: usize, pages: *const usize) -> 
             },
         )
     };
-    let mut i = 0;
-    while i < n {
+    // One page an entry: entries at consecutive addresses are not one view,
+    // since each address may be a placeholder of its own (pages unmapped one
+    // by one leave one each, and a view cannot span two: run 179 stopped at
+    // the first such scatter call).
+    for i in 0..n {
         let (address, page) = entry(i);
-        // With `VICTORY_MAP_CUTS=1`, the entries after it at the next
-        // addresses that map (or clear) as it does: one change.
-        let mut k = 1;
-        if map_cuts() {
-            while i + k < n {
-                let (next, next_page) = entry(i + k);
-                if next != address.wrapping_add(k * PAGE) || next_page.is_null() != page.is_null() {
-                    break;
-                }
-                k += 1;
-            }
-            use super::dstorage::prof::{Phase, add};
-            add(Phase::ScatterGroup, std::time::Duration::ZERO, k * PAGE);
-        }
-        // The page numbers of consecutive entries lie one after another.
-        if map_physical_pages(address as *mut c_void, k, page).is_null() {
+        if map_physical_pages(address as *mut c_void, 1, page).is_null() {
             return 0;
         }
-        i += k;
     }
     1
 }
@@ -1909,8 +1894,19 @@ mod tests {
         }
         assert_eq!(page_bytes(pages[1])[0], 9);
         assert_eq!(XMemMapPhysicalPages(a(4), 2, std::ptr::null()), a(4));
-        // A scatter: two runs of consecutive addresses (one with pages that
-        // follow one another, one with pages out of order) and a clear.
+        // Pages unmapped one by one leave a placeholder each; a scatter call
+        // over consecutive addresses there still maps (run 179 stopped at
+        // the first such call when they went as one view).
+        for k in 0..3 {
+            assert_eq!(XMemMapPhysicalPages(a(k), 1, &pages[k]), a(k));
+        }
+        for k in 0..3 {
+            assert_eq!(XMemMapPhysicalPages(a(k), 1, std::ptr::null()), a(k));
+        }
+        // One view over them fails (what the title would see as a failed
+        // mapping): the reason scatter entries go one page at a time.
+        assert!(XMemMapPhysicalPages(a(0), 3, pages.as_ptr()).is_null());
+        assert_eq!(XMemMapPhysicalPages(a(0), 3, std::ptr::null()), a(0));
         let addresses = [a(0), a(1), a(2), a(4), a(5)];
         let list = [pages[0], pages[1], pages[3], pages[2], pages[2]];
         assert_eq!(
@@ -1934,7 +1930,6 @@ mod tests {
             assert_eq!(shown, Some((slice.index, Arc::as_ptr(&slice.section))));
         }
         assert_eq!(query(a(3)).host.State, MEM_RESERVE);
-        // Clear the middle three: one change; the others stay.
         let clear = [0usize, 0, 0];
         assert_eq!(
             XMemMapPhysicalPagesScatter(addresses[1..4].as_ptr(), 3, clear.as_ptr()),
