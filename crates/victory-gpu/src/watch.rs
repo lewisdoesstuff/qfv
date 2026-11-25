@@ -438,18 +438,26 @@ fn guards() -> std::sync::MutexGuard<'static, Guards> {
 struct Shown {
     /// Views by address: bytes, the section, the offset in it.
     views: BTreeMap<usize, (usize, usize, u64)>,
-    /// Section block (section, offset / BLOCK) → the blocks that show it.
-    blocks: std::collections::HashMap<(usize, u64), Vec<usize>>,
-    /// Section blocks shown at more than one address: none, and there is
-    /// nothing to look up.
-    shared: usize,
+    /// Views of up to `SMALL` blocks (the GPU heap's mappings are one page
+    /// each), by section block (section, offset / BLOCK): the blocks that
+    /// show it.
+    small: BTreeMap<(usize, u64), Vec<usize>>,
+    /// Larger views (the pool's), by section: first section block, blocks,
+    /// first address block. Few, and kept whole: indexing them block by
+    /// block cost a pass over every page of a pool view at each remapping,
+    /// under the runtime's remapping lock (run 65: texture refreshes waited
+    /// 24 ms a frame for it, against 2.5).
+    big: std::collections::HashMap<usize, Vec<(u64, usize, usize)>>,
 }
+
+/// Views of up to this many blocks are indexed block by block.
+const SMALL: usize = 16;
 
 static SHOWN: std::sync::LazyLock<Mutex<Shown>> = std::sync::LazyLock::new(|| {
     Mutex::new(Shown {
         views: BTreeMap::new(),
-        blocks: std::collections::HashMap::new(),
-        shared: 0,
+        small: BTreeMap::new(),
+        big: std::collections::HashMap::new(),
     })
 });
 
@@ -478,27 +486,79 @@ impl Shown {
         Some((section, (offset + (at - base) as u64) / BLOCK as u64))
     }
 
+    /// Every address that shows section blocks `[first, last)` of
+    /// `section`, as runs: (first address block, first section block,
+    /// blocks).
+    fn runs(&self, section: usize, first: u64, last: u64) -> Vec<(usize, u64, usize)> {
+        let mut runs: Vec<(usize, u64, usize)> = self
+            .small
+            .range((section, first)..(section, last))
+            .flat_map(|(&(_, k), blocks)| blocks.iter().map(move |&b| (b, k, 1)))
+            .collect();
+        for &(o, n, b) in self.big.get(&section).into_iter().flatten() {
+            let (lo, hi) = (o.max(first), (o + n as u64).min(last));
+            if lo < hi {
+                runs.push((b + (lo - o) as usize, lo, (hi - lo) as usize));
+            }
+        }
+        runs
+    }
+
     /// The other blocks that show what `block` shows.
-    fn aliases(&self, block: usize) -> impl Iterator<Item = usize> + '_ {
-        (self.shared > 0)
-            .then(|| self.section_block(block))
-            .flatten()
-            .and_then(|key| self.blocks.get(&key))
+    fn aliases(&self, block: usize) -> Vec<usize> {
+        let Some((section, k)) = self.section_block(block) else {
+            return Vec::new();
+        };
+        self.runs(section, k, k + 1)
             .into_iter()
-            .flatten()
-            .copied()
-            .filter(move |&b| b != block)
+            .map(|(b, _, _)| b)
+            .filter(|&b| b != block)
+            .collect()
+    }
+
+    /// The blocks outside `[first, last)` that show what its blocks show.
+    fn aliases_of_range(&self, first: usize, last: usize) -> Vec<usize> {
+        let (start, end) = (first * BLOCK, last.saturating_mul(BLOCK));
+        let head = self
+            .views
+            .range(..=start)
+            .next_back()
+            .filter(|(base, view)| *base + view.0 > start)
+            .map(|(&b, &v)| (b, v));
+        let rest = self
+            .views
+            .range(start.saturating_add(1)..end)
+            .map(|(&b, &v)| (b, v));
+        let mut out = Vec::new();
+        for (base, (len, section, offset)) in head.into_iter().chain(rest) {
+            let (lo, hi) = (base.max(start), (base + len).min(end));
+            if lo >= hi {
+                continue;
+            }
+            let k0 = (offset + (lo - base) as u64) / BLOCK as u64;
+            let k1 = (offset + (hi - base) as u64).div_ceil(BLOCK as u64);
+            for (b, _, n) in self.runs(section, k0, k1) {
+                out.extend((b..b + n).filter(|x| !(first..last).contains(x)));
+            }
+        }
+        out
     }
 
     fn add(&mut self, at: usize, len: usize, section: usize, offset: u64) {
         self.views.insert(at, (len, section, offset));
-        for k in 0..len.div_ceil(BLOCK) {
-            let key = (section, offset / BLOCK as u64 + k as u64);
-            let blocks = self.blocks.entry(key).or_default();
-            blocks.push(at / BLOCK + k);
-            if blocks.len() == 2 {
-                self.shared += 1;
+        let (n, first) = (len.div_ceil(BLOCK), offset / BLOCK as u64);
+        if n <= SMALL {
+            for k in 0..n {
+                self.small
+                    .entry((section, first + k as u64))
+                    .or_default()
+                    .push(at / BLOCK + k);
             }
+        } else {
+            self.big
+                .entry(section)
+                .or_default()
+                .push((first, n, at / BLOCK));
         }
     }
 
@@ -519,18 +579,21 @@ impl Shown {
             let Some((len, section, offset)) = self.views.remove(&base) else {
                 continue;
             };
-            for k in 0..len.div_ceil(BLOCK) {
-                let key = (section, offset / BLOCK as u64 + k as u64);
-                let Some(blocks) = self.blocks.get_mut(&key) else {
-                    continue;
-                };
-                let before = blocks.len();
-                blocks.retain(|&b| b != base / BLOCK + k);
-                if before >= 2 && blocks.len() < 2 {
-                    self.shared -= 1;
+            let (n, first) = (len.div_ceil(BLOCK), offset / BLOCK as u64);
+            if n <= SMALL {
+                for k in 0..n {
+                    let key = (section, first + k as u64);
+                    if let Some(blocks) = self.small.get_mut(&key) {
+                        blocks.retain(|&b| b != base / BLOCK + k);
+                        if blocks.is_empty() {
+                            self.small.remove(&key);
+                        }
+                    }
                 }
-                if blocks.is_empty() {
-                    self.blocks.remove(&key);
+            } else if let Some(views) = self.big.get_mut(&section) {
+                views.retain(|&(_, _, b)| b != base / BLOCK);
+                if views.is_empty() {
+                    self.big.remove(&section);
                 }
             }
         }
@@ -545,28 +608,27 @@ pub(crate) fn view_mapped(at: usize, len: usize, section: usize, offset: u64) {
     if !aliases_on() {
         return;
     }
-    let pairs: Vec<(usize, usize)> = {
+    let (own, n, first) = (at / BLOCK, len.div_ceil(BLOCK), offset / BLOCK as u64);
+    let others: Vec<(usize, u64, usize)> = {
         let mut s = shown();
         s.add(at, len, section, offset);
-        if s.shared == 0 {
-            return;
-        }
-        (0..len.div_ceil(BLOCK))
-            .flat_map(|k| {
-                let own = at / BLOCK + k;
-                s.aliases(own)
-                    .map(move |other| (own, other))
-                    .collect::<Vec<_>>()
-            })
+        s.runs(section, first, first + n as u64)
+            .into_iter()
+            .filter(|&(b, _, _)| !(own..own + n).contains(&b))
             .collect()
     };
-    if pairs.is_empty() {
+    if others.is_empty() {
         return;
     }
     let mut g = guards();
-    for (own, other) in pairs {
-        if g.protected.contains(&other) && !g.protected.contains(&own) {
-            protect_one(&mut g, own);
+    for (b, k, count) in others {
+        // The other address's guarded blocks: guarded here too.
+        let guarded: Vec<usize> = g.protected.range(b..b + count).copied().collect();
+        for other in guarded {
+            let mine = own + (k - first) as usize + (other - b);
+            if !g.protected.contains(&mine) {
+                protect_one(&mut g, mine);
+            }
         }
     }
 }
@@ -578,22 +640,20 @@ pub fn title_pages_written(section: usize, offset: u64, len: usize) {
     if len == 0 || !aliases_on() {
         return;
     }
-    let shown_at: Vec<usize> = {
+    let runs = {
         let s = shown();
         let first = offset / BLOCK as u64;
-        let last = (offset + len as u64).div_ceil(BLOCK as u64);
-        (first..last)
-            .filter_map(|k| s.blocks.get(&(section, k)))
-            .flatten()
-            .copied()
-            .collect()
+        s.runs(section, first, (offset + len as u64).div_ceil(BLOCK as u64))
     };
-    if shown_at.is_empty() {
+    if runs.is_empty() {
         return;
     }
     let mut g = guards();
-    for block in shown_at {
-        g.clean.remove(&block);
+    for (b, _, count) in runs {
+        let clean: Vec<usize> = g.clean.range(b..b + count).copied().collect();
+        for block in clean {
+            g.clean.remove(&block);
+        }
     }
 }
 
@@ -623,10 +683,22 @@ fn guard_aliases(g: &mut Guards, written: &[usize]) {
     }
     let others: Vec<usize> = {
         let s = shown();
-        if s.shared == 0 {
+        if s.views.is_empty() {
             return;
         }
-        written.iter().flat_map(|&b| s.aliases(b)).collect()
+        // By runs of consecutive blocks (`written` is in order): a first
+        // asking takes thousands of blocks at once.
+        let mut others = Vec::new();
+        let mut i = 0;
+        while i < written.len() {
+            let mut j = i + 1;
+            while j < written.len() && written[j] == written[j - 1] + 1 {
+                j += 1;
+            }
+            others.extend(s.aliases_of_range(written[i], written[j - 1] + 1));
+            i = j;
+        }
+        others
     };
     for other in others {
         if !g.protected.contains(&other) {
@@ -1002,11 +1074,7 @@ impl Drop for Writing {
         const MOST: usize = (1 << 30) / BLOCK;
         let others: Vec<usize> = if aliases_on() && last - first <= MOST {
             let s = shown();
-            if s.shared > 0 {
-                (first..last).flat_map(|b| s.aliases(b)).collect()
-            } else {
-                Vec::new()
-            }
+            s.aliases_of_range(first, last)
         } else {
             Vec::new()
         };
@@ -1566,7 +1634,10 @@ mod tests {
             CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
             UnmapViewOfFile,
         };
-        const SIZE: usize = 2 * BLOCK;
+        // More blocks than `SMALL`: the pool's view is indexed whole, the
+        // heap's views (one block each, as the GPU maps them) by block.
+        const BLOCKS: usize = SMALL + 4;
+        const SIZE: usize = BLOCKS * BLOCK;
         // SAFETY: a new committed pagefile section of two blocks.
         let section = unsafe {
             CreateFileMappingW(
@@ -1579,14 +1650,22 @@ mod tests {
             )
         };
         assert!(!section.is_null());
-        // Views of the whole section, told to the guards as the runtime does.
-        let map = || {
+        // Views of the whole section, told to the guards as the runtime does:
+        // whole (the pool's) or block by block (the heap's).
+        let map = |by_block: bool| {
             // SAFETY: our section; the view is unmapped below.
             let view = unsafe { MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, SIZE) };
             let at = view.Value as usize;
             assert_ne!(at, 0);
             title_memory_remapped(at, SIZE);
-            crate::inplace::title_memory_view(at, SIZE, section as usize, 0);
+            if by_block {
+                for k in 0..BLOCKS {
+                    let (a, o) = (at + k * BLOCK, (k * BLOCK) as u64);
+                    crate::inplace::title_memory_view(a, BLOCK, section as usize, o);
+                }
+            } else {
+                crate::inplace::title_memory_view(at, SIZE, section as usize, 0);
+            }
             at
         };
         let unmap = |at: usize| {
@@ -1601,9 +1680,9 @@ mod tests {
         let pages = |at: usize, block: usize| -> Vec<usize> {
             ((at + block * BLOCK) / PAGE..(at + (block + 1) * BLOCK) / PAGE).collect()
         };
-        let heap = map();
-        let pool = map();
-        let all: Vec<usize> = (0..2).flat_map(|b| pages(heap, b)).collect();
+        let heap = map(true);
+        let pool = map(false);
+        let all: Vec<usize> = (0..BLOCKS).flat_map(|b| pages(heap, b)).collect();
         assert_eq!(guard(heap, heap + SIZE), Some(all));
         assert_eq!(guard(heap, heap + SIZE), Some(Vec::new()));
         // SAFETY: inside the pool view (guarded, so this faults once into
@@ -1623,7 +1702,7 @@ mod tests {
         // The pool view is mapped again elsewhere while the heap is
         // guarded: the new view is guarded at once.
         unmap(pool);
-        let pool = map();
+        let pool = map(false);
         // SAFETY: inside the new pool view.
         unsafe { ((pool + 8) as *mut u8).write_volatile(3) };
         assert_eq!(guard(heap, heap + SIZE), Some(pages(heap, 0)));
@@ -1650,7 +1729,8 @@ mod tests {
         unmap(pool);
         unmap(heap);
         let s = shown();
-        assert!(!s.blocks.keys().any(|&(at, _)| at == section as usize));
+        assert!(!s.small.keys().any(|&(at, _)| at == section as usize));
+        assert!(!s.big.contains_key(&(section as usize)));
         drop(s);
         // SAFETY: our handle; the views are gone.
         unsafe { CloseHandle(section) };
