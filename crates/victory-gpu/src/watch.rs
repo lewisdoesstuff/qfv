@@ -635,6 +635,8 @@ pub(crate) mod opened {
     pub(crate) const WRITE_BACK: u8 = 6;
     pub(crate) const REMAP_ABSENT: u8 = 7;
     pub(crate) const REMAP: u8 = 8;
+    /// Another address of its pages could not be guarded (`protect_alias`).
+    pub(crate) const UNGUARDED: u8 = 9;
     pub(crate) const ALIAS: u8 = 0x10;
 
     #[cfg(feature = "diagnostics")]
@@ -649,6 +651,7 @@ pub(crate) mod opened {
             WRITE_BACK => "write-back",
             REMAP_ABSENT => "remap-absent",
             REMAP => "remap",
+            UNGUARDED => "unguarded",
             _ => "?",
         };
         if why & ALIAS != 0 {
@@ -812,6 +815,15 @@ impl Shown {
 
     /// The blocks outside `[first, last)` that show what its blocks show.
     fn aliases_of_range(&self, first: usize, last: usize) -> Vec<usize> {
+        self.aliases_of_range_from(first, last)
+            .into_iter()
+            .map(|(other, _)| other)
+            .collect()
+    }
+
+    /// [`Shown::aliases_of_range`], each with the block of `[first, last)`
+    /// whose pages it shows.
+    fn aliases_of_range_from(&self, first: usize, last: usize) -> Vec<(usize, usize)> {
         let (start, end) = (first * BLOCK, last.saturating_mul(BLOCK));
         let head = self
             .views
@@ -831,8 +843,15 @@ impl Shown {
             }
             let k0 = (offset + (lo - base) as u64) / BLOCK as u64;
             let k1 = (offset + (hi - base) as u64).div_ceil(BLOCK as u64);
-            for (b, _, n) in self.runs(section, k0, k1) {
-                out.extend((b..b + n).filter(|x| !(first..last).contains(x)));
+            // Views start at whole blocks of the address space and of the
+            // section, so section block `k` is shown here at this block.
+            let here = |k: u64| base / BLOCK + (k - offset / BLOCK as u64) as usize;
+            for (b, k, n) in self.runs(section, k0, k1) {
+                out.extend(
+                    (0..n)
+                        .map(|i| (b + i, here(k + i as u64)))
+                        .filter(|(x, _)| !(first..last).contains(x)),
+                );
             }
         }
         out
@@ -920,9 +939,13 @@ pub(crate) fn view_mapped(at: usize, len: usize, section: usize, offset: u64) {
         let guarded: Vec<usize> = g.protected.range(b..b + count).copied().collect();
         for other in guarded {
             let mine = own + (k - first) as usize + (other - b);
-            if protect_alias(&mut g, mine) {
-                #[cfg(feature = "diagnostics")]
-                ALIASES[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            match protect_alias(&mut g, mine) {
+                AliasGuard::Guarded => {
+                    #[cfg(feature = "diagnostics")]
+                    ALIASES[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                AliasGuard::Failed => unguarded_alias(&mut g, other),
+                AliasGuard::Already | AliasGuard::Busy => {}
             }
         }
     }
@@ -959,10 +982,19 @@ pub fn title_pages_written(section: usize, offset: u64, len: usize) {
 /// 8dd30ab): a copy of this address may not have taken the pages since
 /// they were last written here, and noted clean it would not be told so.
 /// Its next check reports it written once, then notes it clean.
-fn protect_alias(g: &mut Guards, block: usize) -> bool {
+fn protect_alias(g: &mut Guards, block: usize) -> AliasGuard {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
-    if g.protected.contains(&block) || g.busy(block) {
-        return false;
+    if g.protected.contains(&block) {
+        return AliasGuard::Already;
+    }
+    // The end of the write under way there takes every address of its
+    // pages again (`Writing`'s drop).
+    if g.busy(block) {
+        return AliasGuard::Busy;
+    }
+    #[cfg(test)]
+    if REFUSE.with(|r| r.borrow().contains(&block)) {
+        return AliasGuard::Failed;
     }
     let mut old = 0;
     // SAFETY: title view memory; only its protection changes.
@@ -970,17 +1002,50 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
         unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READONLY, &mut old) != 0 };
     if done {
         g.protected.insert(block);
+        AliasGuard::Guarded
+    } else {
+        AliasGuard::Failed
     }
-    done
+}
+
+/// What [`protect_alias`] did.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AliasGuard {
+    Guarded,
+    Already,
+    Busy,
+    /// Windows would not make it read-only: a write through it is not seen.
+    Failed,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: blocks whose protection [`protect_alias`] is made to fail.
+    static REFUSE: std::cell::RefCell<std::collections::HashSet<usize>> =
+        std::cell::RefCell::default();
+}
+
+/// Block `block`, held clean, shows pages that another address shows
+/// unguarded ([`AliasGuard::Failed`]): a write there is not seen, so it is
+/// not clean. It is taken again at each check until every address can be
+/// guarded (upstream #2455's case).
+fn unguarded_alias(g: &mut Guards, block: usize) {
+    #[cfg(feature = "diagnostics")]
+    ALIASES[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if g.clean.remove(&block) {
+        unclean(g, block, opened::UNGUARDED | opened::ALIAS);
+    }
 }
 
 /// Guards the blocks that show what `written` show (blocks just taken
-/// again, all of them guarded): a write through any address is seen.
+/// again, all of them guarded): a write through any address is seen. A
+/// block of `written` with an address that cannot be guarded is left not
+/// clean ([`unguarded_alias`]).
 fn guard_aliases(g: &mut Guards, written: &[usize]) {
     if written.is_empty() || !aliases_on() {
         return;
     }
-    let others: Vec<usize> = {
+    let others: Vec<(usize, usize)> = {
         let s = shown();
         if s.views.is_empty() {
             return;
@@ -994,15 +1059,19 @@ fn guard_aliases(g: &mut Guards, written: &[usize]) {
             while j < written.len() && written[j] == written[j - 1] + 1 {
                 j += 1;
             }
-            others.extend(s.aliases_of_range(written[i], written[j - 1] + 1));
+            others.extend(s.aliases_of_range_from(written[i], written[j - 1] + 1));
             i = j;
         }
         others
     };
-    for other in others {
-        if protect_alias(g, other) {
-            #[cfg(feature = "diagnostics")]
-            ALIASES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    for (other, source) in others {
+        match protect_alias(g, other) {
+            AliasGuard::Guarded => {
+                #[cfg(feature = "diagnostics")]
+                ALIASES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            AliasGuard::Failed => unguarded_alias(g, source),
+            AliasGuard::Already | AliasGuard::Busy => {}
         }
     }
 }
@@ -1273,10 +1342,12 @@ fn is_view(start: usize, end: usize) -> bool {
 
 /// Diagnostics: blocks guarded because another address of their pages is
 /// guarded, blocks made not clean by a write through another address of
-/// their pages, and views guarded as they were mapped; since the start.
+/// their pages, views guarded as they were mapped, and blocks left not
+/// clean because another address of their pages could not be guarded;
+/// since the start.
 #[cfg(feature = "diagnostics")]
-pub(crate) static ALIASES: [std::sync::atomic::AtomicU64; 3] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+pub(crate) static ALIASES: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// Makes blocks `[from, to)` read-only and notes them guarded and clean;
 /// block by block if they span views, leaving out any that fail, and
@@ -2377,6 +2448,73 @@ mod tests {
         // SAFETY: the new view, read-write once the handler has opened it.
         unsafe { ((other + BLOCK + 8) as *mut u8).write(1) };
         assert_eq!(guard(guarded, guarded + SIZE), Some(vec![pages(1)]));
+        assert_eq!(guard(guarded, guarded + SIZE), Some(Vec::new()));
+        drop_views(section, &[guarded, other], SIZE);
+    }
+
+    /// Another view of the pages cannot be made read-only (upstream
+    /// #2455's case, `VirtualProtect` failing there; not a write under
+    /// way, which `Writing`'s drop covers): a write through it would not be
+    /// seen, so the checked view is not noted clean, and its pages are
+    /// reported again at each check until the other view can be guarded.
+    #[test]
+    fn a_view_that_cannot_be_guarded_leaves_its_pages_not_clean() {
+        const SIZE: usize = 2 * BLOCK;
+        let (section, guarded, other) = two_views(SIZE);
+        let pages = |block: usize| (guarded + block * BLOCK) / PAGE;
+        REFUSE.with(|r| r.borrow_mut().insert((other + BLOCK) / BLOCK));
+        assert_eq!(
+            guard(guarded, guarded + SIZE),
+            Some(vec![pages(0), pages(1)])
+        );
+        assert!(writable(other + BLOCK + 8), "the other view stays open");
+        // A write through it faults nowhere; the check still takes the block.
+        // SAFETY: the second view, read-write.
+        unsafe { ((other + BLOCK + 8) as *mut u8).write(1) };
+        assert_eq!(
+            guard(guarded, guarded + SIZE),
+            Some(vec![pages(1)]),
+            "block 1 is not noted clean while another view of it is open"
+        );
+        // The other view can be guarded now: block 1 is taken once more and
+        // then clean.
+        REFUSE.with(|r| r.borrow_mut().clear());
+        assert_eq!(guard(guarded, guarded + SIZE), Some(vec![pages(1)]));
+        assert!(!writable(other + BLOCK + 8), "guarded now");
+        assert_eq!(guard(guarded, guarded + SIZE), Some(Vec::new()));
+        drop_views(section, &[guarded, other], SIZE);
+    }
+
+    /// The same when the other view is mapped anew and cannot be guarded
+    /// as it is mapped.
+    #[test]
+    fn a_view_mapped_that_cannot_be_guarded_leaves_its_pages_not_clean() {
+        const SIZE: usize = 2 * BLOCK;
+        let (section, guarded, other) = two_views(SIZE);
+        let pages = |block: usize| (guarded + block * BLOCK) / PAGE;
+        assert_eq!(
+            guard(guarded, guarded + SIZE),
+            Some(vec![pages(0), pages(1)])
+        );
+        assert_eq!(guard(guarded, guarded + SIZE), Some(Vec::new()));
+        title_memory_remapped(other, SIZE);
+        // Mapped anew: read-write, as a fresh view is.
+        {
+            use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+            let mut old = 0;
+            // SAFETY: the test's own view.
+            assert!(
+                unsafe { VirtualProtect(other as *const _, SIZE, PAGE_READWRITE, &mut old) } != 0
+            );
+        }
+        REFUSE.with(|r| r.borrow_mut().insert(other / BLOCK));
+        crate::inplace::title_memory_view(other, SIZE, section, 0);
+        assert!(writable(other + 8), "block 0 of the new view stays open");
+        assert!(!writable(other + BLOCK + 8), "block 1 is guarded");
+        // Block 0 is reported (and, refused again, not noted clean).
+        assert_eq!(guard(guarded, guarded + SIZE), Some(vec![pages(0)]));
+        REFUSE.with(|r| r.borrow_mut().clear());
+        assert_eq!(guard(guarded, guarded + SIZE), Some(vec![pages(0)]));
         assert_eq!(guard(guarded, guarded + SIZE), Some(Vec::new()));
         drop_views(section, &[guarded, other], SIZE);
     }
