@@ -208,6 +208,15 @@ pub(crate) struct Shader {
     lds: Option<V>,
     main: V,
     pub entry: usize,
+    /// [`Shader::clean_up`] has run.
+    cleaned: bool,
+    /// Mesh: the entry's `SetMeshOutputCounts` of the declared maxima and
+    /// the culls after it, while they may still give way to the program's
+    /// own counts (`lower/mesh_counts.rs`).
+    pub mesh_prologue: Option<(V, Vec<V>)>,
+    /// Mesh: each allocation request lowered (`s_sendmsg` GS_ALLOC_REQ):
+    /// m0's value, its block and the place in that block's body.
+    pub mesh_allocs: Vec<(V, usize, usize)>,
 }
 
 impl Shader {
@@ -259,6 +268,9 @@ impl Shader {
             wave_size: None,
             lds_dwords: 0,
             lds: None,
+            cleaned: false,
+            mesh_prologue: None,
+            mesh_allocs: Vec::new(),
             main,
             entry,
         }
@@ -499,6 +511,52 @@ impl Shader {
         self.annotate(block, h, props.0, props.1)
     }
 
+    /// The clean-up, before anything is declared about the code: a
+    /// feature whose last use it removed must not be declared (the
+    /// validator compares the flags with what the code uses). With
+    /// `VICTORY_PRUNE_ROOTS` (`review.rs`) neither is a root view whose
+    /// every use it removed (the table of view strides, `t255`, whose
+    /// loads fold away in most mesh programs), so the host binds nothing
+    /// for it. [`Shader::finish`] runs it if nothing has; run first, the
+    /// root view lists are final after it.
+    pub fn clean_up(&mut self) {
+        if std::mem::replace(&mut self.cleaned, true) {
+            return;
+        }
+        let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        if passes == 0 {
+            return;
+        }
+        self.m.optimise(passes);
+        let used = self.m.usage();
+        for (flag, used) in [
+            (flags::WAVE_OPS, used.wave_ops),
+            (flags::INT64, used.int64),
+            (flags::TYPED_UAV_LOADS, used.typed_uav_loads),
+            (flags::RESOURCE_HEAP, used.heap_views),
+            (flags::SAMPLER_HEAP, used.heap_samplers),
+            (flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64, used.atomic64),
+        ] {
+            if !used {
+                self.flags &= !flag;
+            }
+        }
+        // (dropped only with the dead-code pass: a handle left unread is
+        // still made from its binding)
+        if passes & super::bitcode::opt::DEAD != 0
+            && super::review::on(super::review::Item::PruneRoots)
+        {
+            let m = &self.m;
+            self.root_cbvs.retain(|&(_, h)| m.placed(h));
+            self.root_srvs.retain(|&(_, h)| m.placed(h));
+            self.root_uavs.retain(|&(_, h)| m.placed(h));
+            // (the root views are the only raw buffers declared)
+            if self.root_srvs.is_empty() && self.root_uavs.is_empty() {
+                self.flags &= !flags::RAW_BUFFERS;
+            }
+        }
+    }
+
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
         if self.pixel {
@@ -506,26 +564,7 @@ impl Shader {
         }
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
-        // The clean-up, before anything is declared about the code: a
-        // feature whose last use it removed must not be declared (the
-        // validator compares the flags with what the code uses).
-        let passes = super::shader_opt() & super::bitcode::opt::MODULE;
-        if passes != 0 {
-            self.m.optimise(passes);
-            let used = self.m.usage();
-            for (flag, used) in [
-                (flags::WAVE_OPS, used.wave_ops),
-                (flags::INT64, used.int64),
-                (flags::TYPED_UAV_LOADS, used.typed_uav_loads),
-                (flags::RESOURCE_HEAP, used.heap_views),
-                (flags::SAMPLER_HEAP, used.heap_samplers),
-                (flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64, used.atomic64),
-            ] {
-                if !used {
-                    self.flags &= !flag;
-                }
-            }
-        }
+        self.clean_up();
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {
