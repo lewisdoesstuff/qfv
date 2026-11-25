@@ -3309,7 +3309,10 @@ impl Host {
         }
         // With the relay: the order of the queue is held from here until
         // what is taken is on the queue, and the taking is numbered.
-        let mut order = relay().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut order = {
+            budget!(CardOrderLock);
+            relay().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()))
+        };
         let sent_as = match order.as_mut() {
             Some(order) => {
                 **order += 1;
@@ -3321,7 +3324,10 @@ impl Host {
         if declared.is_empty() && dirty.is_empty() {
             return None;
         }
-        let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut work = {
+            budget!(CardWorkLock);
+            CARD_WORK.lock().unwrap_or_else(|e| e.into_inner())
+        };
         let work = work.as_mut()?;
         // A copy whose shader writes are declared for the first time gets
         // its bytes from before, whole.
@@ -3423,6 +3429,7 @@ impl Host {
                         }
                     }
                     list.Close()?;
+                    budget!(CardExecute);
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })()
@@ -3740,8 +3747,12 @@ impl Host {
                 // In the order of the queue: the sends of title bytes so
                 // far are ahead of this fetch, every later one behind it.
                 let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+                #[cfg(feature = "diagnostics")]
+                let held = crate::budget::span(crate::budget::K::RelayOrderHeld);
                 self.queue.ExecuteCommandLists(&lists);
                 let after = *order;
+                #[cfg(feature = "diagnostics")]
+                drop(held);
                 drop(order);
                 self.card_sent();
                 self.queue.Signal(&fence, sent)?;
