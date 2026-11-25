@@ -2804,7 +2804,7 @@ impl Shadow {
         let outcome = if holds {
             crate::watch::write_back(start + at, bytes)
         } else {
-            crate::watch::writing(start + at, bytes.len());
+            let _writing = crate::watch::writing(start + at, bytes.len());
             crate::host::write_mapped((start + at) as *mut u8, bytes.as_ptr(), bytes.len());
             crate::watch::WriteBack::Plain
         };

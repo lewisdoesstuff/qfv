@@ -56,6 +56,9 @@ pub(crate) struct Staging {
     uploaded: std::sync::atomic::AtomicBool,
     /// When a list last recorded a use of it (`crate::host::moment`).
     used: std::sync::atomic::AtomicU64,
+    /// What was last detiled, for `VICTORY_VIDEO_STALE_DIAG` ([`stale`]).
+    #[cfg(feature = "diagnostics")]
+    seen: Mutex<stale::Seen>,
 }
 
 /// What a texture's staging buffer holds: the hash of the memory detiled
@@ -723,6 +726,8 @@ impl Staging {
         if let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, false))
         {
             if last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked) {
+                #[cfg(feature = "diagnostics")]
+                self.kept("watched");
                 return 0;
             }
             last.asked = now;
@@ -741,9 +746,12 @@ impl Staging {
         // where two textures change (run 58). It is guarded now, as buffers
         // in view memory are: a write of the title's to it faults once and
         // is noted, a mapping is announced by the runtime. While neither
-        // happened the texture is as it was. What the guard cannot see (a
-        // write to the same pages through another view) is still found by
-        // the hash, which is taken every eighth frame only, by the
+        // happened the texture is as it was. The guard is kept at every
+        // address that shows the texture's pages (`crate::watch::Shown`):
+        // the title writes a heap texture's pages through its pool view,
+        // and with only the heap's address guarded the boot movie's frames
+        // waited for the hash below. What the guard still cannot see is
+        // found by that hash, taken every eighth frame only, by the
         // texture's address, so the textures take turns.
         // `VICTORY_TEXTURE_GUARD=0` hashes at every check, as before.
         static GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -758,6 +766,8 @@ impl Staging {
                 .wrapping_add((start >> 16) as u64)
                 .is_multiple_of(HASH_EVERY);
             if unwritten && !turn {
+                #[cfg(feature = "diagnostics")]
+                self.kept("guarded");
                 return 0;
             }
         }
@@ -788,6 +798,8 @@ impl Staging {
             // arrive): a mip that streams in shows up to 30 frames late.
             let frame = crate::frame::current();
             if last.partial.is_some_and(|at| frame < at + 30) {
+                #[cfg(feature = "diagnostics")]
+                self.kept("partial");
                 return 0;
             }
             last.partial = Some(frame);
@@ -869,6 +881,8 @@ impl Staging {
         } else {
             UNLOCKED[1].fetch_add(1, Relaxed);
             last.asked = 0;
+            #[cfg(feature = "diagnostics")]
+            self.kept("unlocked");
             0
         }
     }
@@ -876,6 +890,8 @@ impl Staging {
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        self.saw(tiled);
         #[cfg(feature = "diagnostics")]
         if crate::bytes::all_zero(tiled) {
             tracing::debug!(
@@ -901,6 +917,260 @@ impl Staging {
                 return;
             }
         }
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+impl Staging {
+    /// `VICTORY_VIDEO_STALE_DIAG`: `tiled` (the texture's memory) was
+    /// detiled into the staging buffer.
+    fn saw(&self, tiled: &[u8]) {
+        if !stale::on() {
+            return;
+        }
+        let hash = blake3::hash(tiled);
+        let frame = crate::frame::current();
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((since, path)) = seen.since.take() {
+            stale::caught_up(self, frame.saturating_sub(since), path);
+        }
+        seen.hash = Some(hash);
+        seen.frame = frame;
+        seen.detiled += 1;
+        if seen.detiled == 30 {
+            drop(seen);
+            stale::often(self);
+        }
+    }
+
+    /// `VICTORY_VIDEO_STALE_DIAG`: a refresh left the staging buffer as it
+    /// was, by `path`'s reckoning (nothing written). Hashes the memory and
+    /// says whether it still holds what was last detiled.
+    fn kept(&self, path: &'static str) {
+        if !stale::on() {
+            return;
+        }
+        let size = self.layout.size as usize;
+        let now = with_title(self.memory, size, blake3::hash);
+        let frame = crate::frame::current();
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(hash) = seen.hash else {
+            return;
+        };
+        let differs = now != hash;
+        stale::checked(path, differs);
+        if !differs {
+            // Back to what was detiled (or never left it).
+            seen.since = None;
+            return;
+        }
+        if seen.since.is_none() {
+            seen.since = Some((frame, path));
+            let behind = frame.saturating_sub(seen.frame);
+            let detiled = seen.detiled;
+            drop(seen);
+            stale::found(self, path, behind, detiled);
+        }
+    }
+}
+
+/// `VICTORY_VIDEO_STALE_DIAG=1` (diagnostics builds; until the first frame of
+/// 500 draws, and up to frame `VICTORY_VIDEO_STALE_DIAG_UNTIL` if set):
+/// whether what a title texture's
+/// staging buffer holds is what its title memory holds. At every refresh
+/// that leaves the staging buffer as it was (the write watch, the guards,
+/// or the partly-mapped wait said nothing changed), the memory is hashed
+/// and compared with the hash of the bytes last detiled. A difference is a
+/// write the refresh did not see: the host copy shows older contents until
+/// a later refresh catches up. Logs each stale stretch as it starts (with
+/// what the memory is: its mapping, its guard state, other addresses that
+/// show the same physical pages) and as it ends, and a summary line.
+/// Costs a hash of every sampled texture at every refresh: for the
+/// pre-world part of a run.
+#[cfg(feature = "diagnostics")]
+mod stale {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    /// A texture's last detiling and stale stretch.
+    #[derive(Default)]
+    pub(super) struct Seen {
+        /// The hash of the bytes last detiled, the frame, and detilings so
+        /// far.
+        pub(super) hash: Option<blake3::Hash>,
+        pub(super) frame: u64,
+        pub(super) detiled: u64,
+        /// Since when (frame) the memory differs from what was detiled,
+        /// and the path that first kept it.
+        pub(super) since: Option<(u64, &'static str)>,
+    }
+
+    const PATHS: [&str; 4] = ["watched", "guarded", "partial", "unlocked"];
+
+    /// Per path: refreshes that kept the staging buffer, and of them
+    /// those whose memory differed. Then stretches ended, their frames, the
+    /// longest, and stretches begun.
+    static CHECKS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+    static STRETCHES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    static LINES: AtomicU64 = AtomicU64::new(0);
+    const MOST_LINES: u64 = 600;
+
+    pub(super) fn on() -> bool {
+        static ON: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        ON.get_or_init(|| {
+            std::env::var_os("VICTORY_VIDEO_STALE_DIAG").filter(|v| v == "1")?;
+            Some(
+                std::env::var("VICTORY_VIDEO_STALE_DIAG_UNTIL")
+                    .ok()
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(u64::MAX),
+            )
+        })
+        .is_some_and(|until| crate::frame::current() <= until && !crate::capture::world_begun())
+    }
+
+    fn path_index(path: &str) -> usize {
+        PATHS.iter().position(|p| *p == path).unwrap_or(0)
+    }
+
+    pub(super) fn checked(path: &'static str, differs: bool) {
+        let i = path_index(path);
+        CHECKS[i].fetch_add(1, Relaxed);
+        if differs {
+            CHECKS[4 + i].fetch_add(1, Relaxed);
+        }
+        say();
+    }
+
+    fn line() -> bool {
+        LINES.fetch_add(1, Relaxed) < MOST_LINES
+    }
+
+    /// What `memory` is: the mapping, the guard state of its first block,
+    /// and other addresses showing the same physical page.
+    fn what(memory: usize) -> String {
+        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        let n = unsafe { VirtualQuery(memory as *const _, &mut info, size_of_val(&info)) };
+        let mapping = if n == 0 {
+            "not queried".to_string()
+        } else {
+            format!(
+                "type {:#x} state {:#x} protect {:#x}",
+                info.Type, info.State, info.Protect
+            )
+        };
+        let (protected, clean, absent) = crate::watch::guard_state(memory);
+        let aliases = match crate::inplace::aliases(memory) {
+            None => "no view of the runtime's".to_string(),
+            Some((section, offset, others)) => {
+                let others: Vec<String> = others
+                    .iter()
+                    .take(6)
+                    .map(|&at| {
+                        let (p, c, _) = crate::watch::guard_state(at);
+                        // SAFETY: as above.
+                        let mut i: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+                        // SAFETY: as above.
+                        unsafe { VirtualQuery(at as *const _, &mut i, size_of_val(&i)) };
+                        format!("{at:#x} (protect {:#x}, guarded {p}, clean {c})", i.Protect)
+                    })
+                    .collect();
+                format!(
+                    "section {section:#x} offset {offset:#x}; {} other addresses show that page: [{}]",
+                    others.len(),
+                    others.join(", ")
+                )
+            }
+        };
+        format!("{mapping}; guarded {protected}, clean {clean}, absent {absent}; {aliases}")
+    }
+
+    fn texture(s: &super::Staging) -> String {
+        let f = s
+            .footprints
+            .first()
+            .map(|f| f.Footprint)
+            .unwrap_or_default();
+        format!(
+            "{:#x}+{:#x} ({}x{} f{} {} subresources)",
+            s.memory as usize,
+            s.layout.size,
+            f.Width,
+            f.Height,
+            f.Format.0,
+            s.footprints.len()
+        )
+    }
+
+    pub(super) fn found(s: &super::Staging, path: &'static str, behind: u64, detiled: u64) {
+        STRETCHES[3].fetch_add(1, Relaxed);
+        if line() {
+            tracing::warn!(
+                frame = crate::frame::current(),
+                path,
+                "stale texture {}: title memory changed but the refresh ({path}) saw no write; staging holds what was detiled {behind} frames ago ({detiled} detilings so far); memory: {}",
+                texture(s),
+                what(s.memory as usize)
+            );
+        }
+    }
+
+    /// A texture was detiled for the 30th time (a movie's frames, a
+    /// texture the title draws into on the CPU).
+    pub(super) fn often(s: &super::Staging) {
+        if line() {
+            tracing::info!(
+                frame = crate::frame::current(),
+                "texture {} detiled 30 times so far; memory: {}",
+                texture(s),
+                what(s.memory as usize)
+            );
+        }
+    }
+
+    pub(super) fn caught_up(s: &super::Staging, frames: u64, path: &'static str) {
+        STRETCHES[0].fetch_add(1, Relaxed);
+        STRETCHES[1].fetch_add(frames, Relaxed);
+        STRETCHES[2].fetch_max(frames, Relaxed);
+        if line() {
+            tracing::info!(
+                frame = crate::frame::current(),
+                "stale texture {} caught up after {frames} frames (first kept by {path})",
+                texture(s)
+            );
+        }
+    }
+
+    /// The summary, every 150 frames.
+    fn say() {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let frame = crate::frame::current();
+        let last = LAST.load(Relaxed);
+        if frame < last + 150
+            || LAST
+                .compare_exchange(last, frame, Relaxed, Relaxed)
+                .is_err()
+        {
+            return;
+        }
+        let c: Vec<u64> = CHECKS.iter().map(|c| c.load(Relaxed)).collect();
+        let s: Vec<u64> = STRETCHES.iter().map(|c| c.load(Relaxed)).collect();
+        let by_path: Vec<String> = PATHS
+            .iter()
+            .enumerate()
+            .map(|(i, p)| format!("{p} {} of {}", c[4 + i], c[i]))
+            .collect();
+        tracing::info!(
+            frame,
+            "stale textures since the start: refreshes that kept the staging buffer while title memory differed, by path: {}; stale stretches begun {}, ended {} lasting {} frames in all, the longest {}",
+            by_path.join(", "),
+            s[3],
+            s[0],
+            s[1],
+            s[2]
+        );
     }
 }
 
@@ -1228,6 +1498,8 @@ fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
         dirty: std::sync::atomic::AtomicBool::new(true),
         uploaded: std::sync::atomic::AtomicBool::new(false),
         used: std::sync::atomic::AtomicU64::new(crate::host::moment()),
+        #[cfg(feature = "diagnostics")]
+        seen: Mutex::default(),
     });
     map.insert(resource as usize, s.clone());
     Some(s)

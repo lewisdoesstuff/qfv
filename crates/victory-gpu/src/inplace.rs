@@ -345,6 +345,30 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 /// `offset` on. Call after [`crate::title_memory_remapped`] of the range.
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     views().views.insert(at, (len, section, offset));
+    // The guards learn which addresses show the same pages.
+    crate::watch::view_mapped(at, len, section, offset);
+}
+
+/// For diagnostics: the section and offset `at` shows, and the other
+/// addresses that show the same byte of it (a scan of every view).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn aliases(at: usize) -> Option<(usize, u64, Vec<usize>)> {
+    let v = views();
+    let (&base, &(_, section, offset)) = v
+        .views
+        .range(..=at)
+        .next_back()
+        .filter(|(base, view)| *base + view.0 > at)?;
+    let byte = offset + (at - base) as u64;
+    let others = v
+        .views
+        .iter()
+        .filter(|&(&b, &(len, s, o))| {
+            b != base && s == section && o <= byte && byte < o + len as u64
+        })
+        .map(|(&b, &(_, _, o))| b + (byte - o) as usize)
+        .collect();
+    Some((section, byte, others))
 }
 
 /// What `[at, at + len)` showed is gone ([`crate::title_memory_remapped`]):
