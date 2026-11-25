@@ -749,6 +749,7 @@ fn unwind(
     context: &windows_sys::Win32::System::Diagnostics::Debug::CONTEXT,
     low: usize,
     high: usize,
+    known: &[(usize, usize, usize)],
     frames: &mut Vec<Frame>,
 ) {
     use windows_sys::Win32::System::Diagnostics::Debug::{
@@ -756,7 +757,25 @@ fn unwind(
     };
     let mut aligned = Aligned(*context);
     let context = &mut aligned.0;
+    // The walk is kept short: every frame unwound is a read of a suspended
+    // thread's stack that nothing guards (runs 58 and 63 died in it). It
+    // stops at the first title frame (whose behalf the sample is), and
+    // after our own frames end; `known` holds module ranges and classes
+    // (looked up before the thread was suspended: no loader lock here).
+    let class_of = |pc: u64| {
+        known
+            .iter()
+            .find(|m| m.0 <= pc as usize && (pc as usize) < m.1)
+            .map(|m| m.2)
+    };
+    let (mut seen_ours, mut stop) = (false, false);
     while frames.len() < DEPTH {
+        match class_of(context.Rip) {
+            Some(TITLE) => stop = true,
+            Some(OURS) => seen_ours = true,
+            _ if seen_ours => break,
+            _ => {}
+        }
         let mut image = 0;
         // SAFETY: looks up the function table entry covering `Rip`, if any.
         let entry =
@@ -771,8 +790,13 @@ fn unwind(
             pc: context.Rip,
             function,
         });
+        if stop {
+            break;
+        }
         let rsp = context.Rsp as usize;
-        if rsp < low || rsp + 8 > high {
+        // Room above: an unwind reads saved registers and the return
+        // address above `Rsp`, and a wrong frame near the top read past it.
+        if rsp < low || rsp + 4096 > high {
             break;
         }
         if entry.is_null() {
@@ -1057,6 +1081,11 @@ fn sample(
         let mut context = Aligned(unsafe { std::mem::zeroed() });
         context.0.ContextFlags = CONTEXT_FULL_AMD64;
         frames.clear();
+        let known: Vec<(usize, usize, usize)> = modules
+            .known
+            .iter()
+            .map(|m| (m.start, m.end, m.class))
+            .collect();
         let held = Instant::now();
         // SAFETY: suspends, reads and resumes a thread that is not this
         // one; nothing in between allocates (`frames` has its capacity) or
@@ -1066,7 +1095,7 @@ fn sample(
                 continue;
             }
             if GetThreadContext(t.handle, &mut context.0) != 0 {
-                unwind(&context.0, t.stack.0, t.stack.1, frames);
+                unwind(&context.0, t.stack.0, t.stack.1, &known, frames);
             }
             ResumeThread(t.handle);
         }
