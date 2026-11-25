@@ -1967,7 +1967,7 @@ struct CardPlan {
 }
 
 /// One piece of submission-time work, in recorded order.
-enum Step {
+pub(crate) enum Step {
     /// A copy into title memory (destination, source, bytes): the title's
     /// buffer copies, which later refreshes must see.
     Copy(usize, usize, usize),
@@ -2697,7 +2697,7 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                         // buffer of its own, four a frame, 43 to 60 ms a
                         // frame) and neither side had other bytes after
                         // one. A copy INTO such a range still waits.
-                        if !touches(written, dst, dst + len) && fill_ahead::on() {
+                        if !touches(written, dst, dst + len) && fill_ahead::ahead(src, len) {
                             if count {
                                 fill_ahead::read(src, len);
                             }
@@ -2706,7 +2706,21 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                         if count {
                             LATE_STATS[15].fetch_add(1, Ordering::Relaxed);
                             #[cfg(feature = "diagnostics")]
-                            fill_check::blocked_copy(written, dst, src, len);
+                            {
+                                crate::read_diag::blocked(
+                                    "a title buffer copy (source)",
+                                    src,
+                                    len,
+                                    written,
+                                );
+                                crate::read_diag::blocked(
+                                    "a title buffer copy (destination)",
+                                    dst,
+                                    len,
+                                    written,
+                                );
+                                fill_check::blocked_copy(written, dst, src, len);
+                            }
                         }
                         return Some(WHY_READ);
                     }
@@ -2715,7 +2729,7 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                     if touches(written, src, src + len) {
                         // Not waited for, and checked when the flights land
                         // (`fill_ahead`).
-                        if fill_ahead::on() {
+                        if fill_ahead::ahead(src, len) {
                             if count {
                                 fill_ahead::read(src, len);
                             }
@@ -2724,7 +2738,15 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                         if count {
                             LATE_STATS[16].fetch_add(1, Ordering::Relaxed);
                             #[cfg(feature = "diagnostics")]
-                            fill_check::blocked(written, src, len);
+                            {
+                                crate::read_diag::blocked(
+                                    "a fill of upload memory",
+                                    src,
+                                    len,
+                                    written,
+                                );
+                                fill_check::blocked(written, src, len);
+                            }
                         }
                         return Some(WHY_READ);
                     }
@@ -2734,6 +2756,8 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                     if touches(written, at, at + len) {
                         if count {
                             LATE_STATS[17].fetch_add(1, Ordering::Relaxed);
+                            #[cfg(feature = "diagnostics")]
+                            crate::read_diag::blocked("a texture", at, len, written);
                         }
                         return Some(WHY_READ);
                     }
@@ -2780,8 +2804,18 @@ mod fill_ahead {
     /// every present that waits).
     const KEEP: u64 = 16;
 
-    /// A flight changed bytes a fill had read ahead of it: fills wait.
+    /// A flight changed bytes a fill had read ahead of it: fills wait
+    /// (all of them with `VICTORY_FILL_WAIT_GLOBAL=1`, as the fork did).
     static WAIT: AtomicBool = AtomicBool::new(false);
+    /// Else only fills of the 64 KiB pieces where that happened wait: one
+    /// stale draw (that submission's) per such piece, not the waiting of
+    /// every fill for the rest of the session.
+    static WAITING: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+
+    fn global() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_FILL_WAIT_GLOBAL").is_some_and(|v| v == "1"))
+    }
     /// Since the last frame line: fills that read ahead; landings' writes
     /// that touched one's piece. Since the start: fills that read bytes a
     /// flight then changed.
@@ -2793,8 +2827,9 @@ mod fill_ahead {
         pruned: u64,
         /// From, to, frame, and the number of the last submission started
         /// when it read: the flights in the air then have that number or
-        /// a lower one, and only their writes can be ones it missed.
-        fills: Vec<(usize, usize, u64, u64)>,
+        /// a lower one, and only their writes can be ones it missed; and
+        /// (diagnostics, up to 4 KiB) the bytes title memory held then.
+        fills: Vec<(usize, usize, u64, u64, Option<std::sync::Arc<[u8]>>)>,
     }
 
     /// The lowest submission number among the flights the landing thread
@@ -2810,10 +2845,27 @@ mod fill_ahead {
 
     static READ: Mutex<Option<HashMap<usize, Piece>>> = Mutex::new(None);
 
+    #[cfg(test)]
+    #[path = "../../fill_ahead_tests.rs"]
+    mod tests;
+
     pub(super) fn on() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| std::env::var_os("VICTORY_FILL_WAIT").is_none_or(|v| v != "1"))
             && !WAIT.load(Relaxed)
+    }
+
+    /// Whether a read of `[src, src + len)` goes ahead of the flights
+    /// (else it waits for them).
+    pub(super) fn ahead(src: usize, len: usize) -> bool {
+        if !on() {
+            return false;
+        }
+        let waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(w) = waiting.as_ref() else {
+            return true;
+        };
+        len == 0 || !(src / PIECE..=(src + len - 1) / PIECE).any(|p| w.contains(&p))
     }
 
     /// A fill reads `len` bytes at `src` ahead of flights that may write
@@ -2824,6 +2876,17 @@ mod fill_ahead {
         }
         COUNT[0].fetch_add(1, Relaxed);
         let frame = crate::frame::current();
+        // Diagnostics: what the fill read, to tell at a mismatch whether
+        // the landing changed it or put back what was there before.
+        #[cfg(feature = "diagnostics")]
+        let bytes: Option<std::sync::Arc<[u8]>> = (len <= 4096)
+            .then(|| {
+                let mut b = vec![0u8; len];
+                super::read_into(src as *const u8, &mut b).then(|| b.into())
+            })
+            .flatten();
+        #[cfg(not(feature = "diagnostics"))]
+        let bytes: Option<std::sync::Arc<[u8]>> = None;
         let mut read = READ.lock().unwrap_or_else(|e| e.into_inner());
         let map = read.get_or_insert_with(HashMap::new);
         for piece in src / PIECE..=(src + len - 1) / PIECE {
@@ -2832,30 +2895,35 @@ mod fill_ahead {
                 p.pruned = frame;
                 p.fills.retain(|f| f.2 + KEEP >= frame);
             }
-            p.fills
-                .push((src, src + len, frame, super::STARTED.load(Relaxed)));
+            p.fills.push((
+                src,
+                src + len,
+                frame,
+                super::STARTED.load(Relaxed),
+                bytes.clone(),
+            ));
         }
     }
 
     /// A landing is about to put `new` into title memory at `at`: bytes
     /// shaders wrote, merged into the title's.
     pub(crate) fn wrote(at: usize, new: &[u8]) {
-        if new.is_empty() || WAIT.load(Relaxed) {
+        if new.is_empty() || WAIT.load(Relaxed) || !on() {
             return;
         }
         let frame = crate::frame::current();
         let landing = LANDING.load(Relaxed);
-        let hits: Vec<(usize, usize, u64)> = {
+        #[allow(clippy::type_complexity)]
+        let hits: Vec<(usize, usize, u64, u64, Option<std::sync::Arc<[u8]>>)> = {
             let read = READ.lock().unwrap_or_else(|e| e.into_inner());
             let Some(map) = read.as_ref() else { return };
             let end = at + new.len();
             (at / PIECE..=(end - 1) / PIECE)
                 .filter_map(|piece| map.get(&piece))
-                .flat_map(|p| p.fills.iter().copied())
+                .flat_map(|p| p.fills.iter().cloned())
                 .filter(|f| {
                     f.0 < end && f.1 > at && f.2 + KEEP >= frame && (landing == 0 || landing <= f.3)
                 })
-                .map(|f| (f.0, f.1, f.2))
                 .collect()
         };
         if hits.is_empty() {
@@ -2863,7 +2931,7 @@ mod fill_ahead {
         }
         COUNT[1].fetch_add(1, Relaxed);
         let mut now = Vec::new();
-        for (from, to, read_in) in hits {
+        for (from, to, read_in, started, was) in hits {
             let (a, b) = (from.max(at), to.min(at + new.len()));
             now.clear();
             now.resize(b - a, 0);
@@ -2878,6 +2946,36 @@ mod fill_ahead {
                 .zip(&new[a - at..b - at])
                 .position(|(x, y)| x != y)
                 .unwrap_or(0);
+            #[cfg(feature = "diagnostics")]
+            say_why(
+                from,
+                to,
+                a + first,
+                &was,
+                &now,
+                &new[a - at..b - at],
+                a,
+                read_in,
+                started,
+                landing,
+            );
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = (started, was);
+            if !global() {
+                // Only this fill's pieces wait from now on.
+                let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+                let w = waiting.get_or_insert_with(std::collections::HashSet::new);
+                let fresh = (from / PIECE..=(to - 1) / PIECE).fold(false, |f, p| w.insert(p) | f);
+                if fresh {
+                    tracing::warn!(
+                        "a fill of upload memory read {} bytes at {from:#x} in frame {read_in} ahead of a flight whose shaders                          changed them (first at {:#x}, landed in frame {frame}): the lists of that submission drew with the bytes                          from before. Fills of its 64 KiB wait for flights from here on ({n} such fills; {} pieces wait)",
+                        to - from,
+                        a + first,
+                        w.len()
+                    );
+                }
+                continue;
+            }
             if !WAIT.swap(true, Relaxed) {
                 tracing::warn!(
                     "a fill of upload memory read {} bytes at {from:#x} in frame {read_in} ahead of a flight whose shaders changed \
@@ -2889,6 +2987,71 @@ mod fill_ahead {
             }
             return;
         }
+    }
+
+    /// Diagnostics: what a mismatch was. At its first differing byte, what
+    /// the fill read (`was`), title memory now (`now`), and what the landing
+    /// puts there (`new`; `now` and `new` start at `a`):
+    /// - `new` == what the fill read, `now` other: the title wrote the bytes
+    ///   after the fill and the landing puts the old ones back: not a missed
+    ///   shader write (a false positive), and the landing's merge took the
+    ///   card's stale bytes for the shaders';
+    /// - `now` == what the fill read, `new` other: shaders changed bytes the
+    ///   fill read ahead of them: a real dependency;
+    /// - all three differ: both wrote them.
+    #[cfg(feature = "diagnostics")]
+    #[allow(clippy::too_many_arguments)]
+    fn say_why(
+        from: usize,
+        to: usize,
+        first: usize,
+        was: &Option<std::sync::Arc<[u8]>>,
+        now: &[u8],
+        new: &[u8],
+        a: usize,
+        read_in: u64,
+        started: u64,
+        landing: u64,
+    ) {
+        static LINES: AtomicU64 = AtomicU64::new(0);
+        if LINES.fetch_add(1, Relaxed) >= 40 {
+            return;
+        }
+        let window = |bytes: &[u8], at: usize| -> String {
+            let lo = at.saturating_sub(4);
+            let hi = (at + 12).min(bytes.len());
+            bytes
+                .get(lo..hi)
+                .map(|b| {
+                    b.iter()
+                        .map(|x| format!("{x:02x}"))
+                        .collect::<Vec<_>>()
+                        .join("")
+                })
+                .unwrap_or_default()
+        };
+        let (n, w) = (first - a, first - from);
+        let kind = match was.as_deref() {
+            None => "the fill's bytes not kept (over 4 KiB or unmapped)",
+            Some(was) => {
+                let (r, x, y) = (was.get(w), now.get(n), new.get(n));
+                if y == r && x != r {
+                    "FALSE POSITIVE: the title wrote them after the fill; the landing puts the fill's (old) bytes back"
+                } else if x == r && y != r {
+                    "REAL: shaders changed bytes the fill read ahead of them"
+                } else {
+                    "BOTH: the title and shaders changed them"
+                }
+            }
+        };
+        tracing::info!(
+            "fill mismatch: {kind}; fill {from:#x}+{:#x} read in frame {read_in} after submission {started}, landing from \
+             submission {landing}; at {first:#x}: fill read {}, title now {}, landing puts {}",
+            to - from,
+            was.as_deref().map(|b| window(b, w)).unwrap_or_default(),
+            window(now, n),
+            window(new, n),
+        );
     }
 
     /// With the frame line.
@@ -2916,9 +3079,13 @@ mod fill_ahead {
             looked as f64 / frames,
             COUNT[2].load(Relaxed),
             if WAIT.load(Relaxed) {
-                " (fills wait again)"
+                " (fills wait again)".to_string()
             } else {
-                ""
+                let w = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+                match w.as_ref().map_or(0, |w| w.len()) {
+                    0 => String::new(),
+                    n => format!(" ({n} pieces of 64 KiB wait again)"),
+                }
             }
         );
     }
@@ -3624,6 +3791,7 @@ fn late_line(frames: f64) {
     #[cfg(feature = "diagnostics")]
     fill_check::line();
     fill_ahead::line(frames);
+    crate::cbv_in_place::line(frames);
     let s: Vec<f64> = LATE_STATS
         .iter()
         .map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames)
@@ -7295,6 +7463,12 @@ impl HostList {
         }
     }
 
+    /// Diagnostics: the steps recorded so far.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn steps_so_far(&self) -> usize {
+        self.deferred().copies.len()
+    }
+
     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
         self.deferred.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -7666,6 +7840,8 @@ impl HostList {
     fn run_deferred(&self, batch: &mut Batch) {
         #[cfg(feature = "diagnostics")]
         use crate::copystat::{C, add};
+        #[cfg(feature = "diagnostics")]
+        crate::cbv_in_place::check_order(self, &self.deferred().copies);
         for step in &self.deferred().copies {
             let started = std::time::Instant::now();
             let copied = match step {

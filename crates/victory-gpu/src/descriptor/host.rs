@@ -1970,6 +1970,24 @@ impl HostHeap {
         };
     }
 
+    /// As [`HostHeap::constant_at`], for a view of `buffer` (a host copy
+    /// read in place, `crate::cbv_in_place`): the slot keeps the buffer, so
+    /// the copy is not let go while a draw may read it through the slot.
+    pub(crate) fn constant_in(&self, index: u32, gpu: u64, size: u32, buffer: ID3D12Resource) {
+        self.keep(index, Some(buffer));
+        let Some(host) = host() else { return };
+        let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+            BufferLocation: gpu,
+            SizeInBytes: size.next_multiple_of(256).max(256),
+        };
+        // SAFETY: a slot of our heap; the view lies in the buffer
+        // (`cbv_in_place::place`), which the slot keeps.
+        unsafe {
+            host.device
+                .CreateConstantBufferView(Some(&desc), self.cpu(index))
+        };
+    }
+
     fn cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: self.cpu + index as usize * self.step as usize,

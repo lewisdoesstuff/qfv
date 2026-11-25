@@ -2784,6 +2784,15 @@ impl State {
                 (table, n, h.finish())
             };
             if let Some(&first) = self.fresh_tables.get(&key) {
+                // Constant buffers read in place: refreshed for this draw
+                // too (a copy step may have come between).
+                for k in 0..n {
+                    if let Some(View::Constant(address, size)) =
+                        crate::descriptor::view(table + u64::from(k) * 32)
+                    {
+                        crate::cbv_in_place::again(list, address, size);
+                    }
+                }
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
                     if let Some(view) = crate::descriptor::view(handle) {
@@ -2823,6 +2832,13 @@ impl State {
                 let used = entries.iter().find(|u| u.table_offset_dwords / 8 == k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
+                        // Read where it is, in the queue's order
+                        // (`crate::cbv_in_place`); else filled.
+                        if let Some((gpu, buffer)) = crate::cbv_in_place::place(list, address, size)
+                        {
+                            host.constant_in(index, gpu, size, buffer);
+                            continue;
+                        }
                         let Some((gpu, to)) = list.scratch(u64::from(size)) else {
                             host.make_null(index);
                             continue;
