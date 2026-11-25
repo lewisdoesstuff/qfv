@@ -110,6 +110,8 @@ mod geometry_tests;
 pub mod host;
 #[cfg(all(test, windows))]
 mod intersect_tests;
+#[cfg(all(test, windows))]
+mod lod_tests;
 mod lower;
 mod own_bits;
 mod rect;

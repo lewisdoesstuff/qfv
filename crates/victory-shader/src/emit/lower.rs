@@ -10410,7 +10410,14 @@ impl<'a> Lower<'a> {
                 }
             }
             if op == 81 {
-                // The clamped then the unclamped level of detail.
+                // The clamped then the unclamped level of detail. An array's slice is no
+                // coordinate here: `calculateLOD` wants it undef (a 1D array's second
+                // coordinate, a 2D array's third). From uiliannn/VItoriaBr 18df163.
+                let (x1, x2) = match kind {
+                    6 => (fu, fu),
+                    7 => (cs[1], fu),
+                    _ => (cs[1], cs[2]),
+                };
                 let Operand::Vector { reg, .. } = *data else {
                     return Err("an image result");
                 };
@@ -10423,7 +10430,7 @@ impl<'a> Lower<'a> {
                         Attr::ReadOnly,
                         f32t,
                         81,
-                        &[h, sh, cs[0], cs[1], cs[2], clamped],
+                        &[h, sh, cs[0], x1, x2, clamped],
                     );
                     let x = self.as_int(lod);
                     self.write(inst, Reg::V(reg + k as u8), x, guard);
