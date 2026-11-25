@@ -208,10 +208,30 @@ pub(crate) fn card_stats() -> [u64; 10] {
 }
 
 /// The bytes of the hashes kept on the card for a copy of `size` bytes: 16
-/// for each 64 KiB piece (a copy that does not start on a piece boundary
-/// has one piece more).
+/// for each piece ([`card_piece`]; a copy that does not start on a piece
+/// boundary has one piece more).
 pub(crate) fn card_hash_bytes(size: u64) -> u64 {
-    (size / PIECE as u64 + 2) * 16
+    (size / card_piece() as u64 + 2) * 16
+}
+
+/// The piece the compare of a copy in the card's memory hashes, flags and
+/// has fetched (`VICTORY_CARD_PIECE_KB`: 4, 8, 16, 32 or 64; 16 by default,
+/// 64 as before). A shader that writes a few bytes of a piece costs the
+/// whole piece's fetch: at 64 KiB the copy-back fetched ~98 MB a frame
+/// for ~40 MB that had changed. Finer pieces cost 16 bytes of hash each on
+/// the card and a dword of results each per compare; a hash pass also
+/// takes the time of one piece, which is shorter.
+pub(crate) fn card_piece() -> usize {
+    static PIECE_BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PIECE_BYTES.get_or_init(|| {
+        match std::env::var("VICTORY_CARD_PIECE_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+        {
+            Some(kb @ (4 | 8 | 16 | 32 | 64)) => kb << 10,
+            _ => 16 << 10,
+        }
+    })
 }
 
 /// A buffer of `size` bytes in the card's memory for a title buffer's
@@ -386,9 +406,10 @@ pub(crate) fn joined_piece_runs(mut runs: Vec<CardSpan>) -> Vec<CardSpan> {
 }
 
 /// A declared range of a copy in the card's memory, as the compare on the
-/// card takes it: its offsets in the copy, its first 64 KiB piece (pieces
-/// are cut at multiples of 64 KiB of title memory; piece 0 holds offset
-/// 0), how many pieces hold it, and where the copy starts in piece 0.
+/// card takes it: its offsets in the copy, its first piece ([`card_piece`]
+/// bytes; pieces are cut at multiples of that of title memory; piece 0
+/// holds offset 0), how many pieces hold it, and where the copy starts in
+/// piece 0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CardSpan {
     pub(crate) from: u32,
@@ -401,13 +422,18 @@ pub(crate) struct CardSpan {
 /// [`CardSpan`] for offsets `[from, to)` (`from < to`) of a copy of title
 /// memory from `start` on.
 fn card_span_of(start: usize, from: usize, to: usize) -> CardSpan {
-    let pieces = pieces_of(start, from, to);
+    card_span_in(start, from, to, card_piece())
+}
+
+/// [`card_span_of`] with pieces of `unit` bytes.
+fn card_span_in(start: usize, from: usize, to: usize, unit: usize) -> CardSpan {
+    let pieces = pieces_in(start, from, to, unit);
     CardSpan {
         from: from as u32,
         to: to as u32,
         first: pieces.start as u32,
         pieces: pieces.len() as u32,
-        skew: (start % PIECE) as u32,
+        skew: (start % unit) as u32,
     }
 }
 
@@ -415,13 +441,18 @@ fn card_span_of(start: usize, from: usize, to: usize) -> CardSpan {
 /// `len` bytes of title memory from `start` on: what is fetched and merged
 /// of a piece the compare found differing.
 fn card_piece_of(start: usize, len: usize, span: &CardSpan, i: u32) -> (usize, usize) {
-    let (lo, hi) = piece_at(start, len, (span.first + i) as usize);
+    card_piece_in(start, len, span, i, card_piece())
+}
+
+/// [`card_piece_of`] with pieces of `unit` bytes.
+fn card_piece_in(start: usize, len: usize, span: &CardSpan, i: u32, unit: usize) -> (usize, usize) {
+    let (lo, hi) = piece_in(start, len, (span.first + i) as usize, unit);
     (lo.max(span.from as usize), hi.min(span.to as usize))
 }
 
 #[cfg(test)]
 mod card_tests {
-    use super::{CardSpan, PIECE, card_piece_of, card_span_of, joined, joined_piece_runs};
+    use super::{CardSpan, PIECE, card_piece_in, card_span_in, joined, joined_piece_runs};
 
     /// Joined runs hold every piece of the runs given, once, and no other.
     #[test]
@@ -468,11 +499,11 @@ mod card_tests {
 
     /// The offsets the compare's shader takes for a piece (`CARD_COMPARE`
     /// in host.rs), before it widens them to 16 bytes.
-    fn shader_piece(span: &CardSpan, i: u32) -> (u32, u32) {
+    fn shader_piece(span: &CardSpan, i: u32, unit: u32) -> (u32, u32) {
         let piece = span.first + i;
-        let lo = piece * 65536;
+        let lo = piece * unit;
         let lo = if lo > span.skew { lo - span.skew } else { 0 };
-        let hi = (piece + 1) * 65536 - span.skew;
+        let hi = (piece + 1) * unit - span.skew;
         (lo.max(span.from), hi.min(span.to))
     }
 
@@ -480,6 +511,12 @@ mod card_tests {
     /// arithmetic names the same bytes as ours.
     #[test]
     fn the_shader_and_the_merge_cut_the_same_pieces() {
+        for unit in [4096usize, 16 << 10, PIECE] {
+            cut_the_same_pieces(unit);
+        }
+    }
+
+    fn cut_the_same_pieces(unit: usize) {
         for start in [
             0usize,
             4096,
@@ -497,14 +534,16 @@ mod card_tests {
                 (2 * PIECE, len),
                 (12345, 4 * PIECE + 7),
             ] {
-                let span = card_span_of(start, from, to);
+                let span = card_span_in(start, from, to, unit);
                 let mut at = from;
                 for i in 0..span.pieces {
-                    let (lo, hi) = card_piece_of(start, len, &span, i);
+                    let (lo, hi) = card_piece_in(start, len, &span, i, unit);
                     assert_eq!(lo, at, "{start:#x} {from} {to} piece {i}");
-                    assert!(hi > lo && hi - lo <= PIECE);
+                    assert!(hi > lo && hi - lo <= unit);
+                    // Pieces end at multiples of the unit of title memory.
+                    assert!(hi == to || (start + hi) % unit == 0);
                     assert_eq!(
-                        shader_piece(&span, i),
+                        shader_piece(&span, i, unit as u32),
                         (lo as u32, hi as u32),
                         "{start:#x} {from} {to} piece {i}"
                     );
@@ -1640,16 +1679,26 @@ fn kept_most() -> u64 {
 /// hold offsets `[from, to)` of a copy of memory from `start` on
 /// (`from < to`); piece 0 holds offset 0.
 fn pieces_of(start: usize, from: usize, to: usize) -> std::ops::Range<usize> {
-    let first = start / PIECE;
-    (start + from) / PIECE - first..(start + to - 1) / PIECE - first + 1
+    pieces_in(start, from, to, PIECE)
+}
+
+/// [`pieces_of`] with pieces of `unit` bytes.
+fn pieces_in(start: usize, from: usize, to: usize, unit: usize) -> std::ops::Range<usize> {
+    let first = start / unit;
+    (start + from) / unit - first..(start + to - 1) / unit - first + 1
 }
 
 /// The offsets that piece `piece` holds of a copy of `len` bytes of memory
 /// from `start` on.
 fn piece_at(start: usize, len: usize, piece: usize) -> (usize, usize) {
-    let first = start / PIECE;
-    let lo = ((first + piece) * PIECE).saturating_sub(start);
-    let hi = ((first + piece + 1) * PIECE - start).min(len);
+    piece_in(start, len, piece, PIECE)
+}
+
+/// [`piece_at`] with pieces of `unit` bytes.
+fn piece_in(start: usize, len: usize, piece: usize, unit: usize) -> (usize, usize) {
+    let first = start / unit;
+    let lo = ((first + piece) * unit).saturating_sub(start);
+    let hi = ((first + piece + 1) * unit - start).min(len);
     (lo, hi)
 }
 

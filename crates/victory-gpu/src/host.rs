@@ -1554,8 +1554,9 @@ unsafe impl Send for CardWork {}
 static CARD_WORK: Mutex<Option<CardWork>> = Mutex::new(None);
 
 /// The compare of a declared range of a copy in the card's memory with
-/// its bytes from before, one thread per 64 KiB piece (cut at multiples of
-/// 64 KiB of title memory, as `Shadow::card_piece` cuts them): `differs`
+/// its bytes from before, one thread per piece (written as 64 KiB here and
+/// compiled with `crate::shadow::card_piece`'s size; cut at multiples of
+/// it of title memory, as `Shadow::card_piece` cuts them): `differs`
 /// gets a dword per piece, 1 where a byte differs. The offsets are widened
 /// to 16 bytes; buffers are multiples of 64 KiB, and a piece flagged for a
 /// byte just outside the range costs a fetch that finds nothing.
@@ -2475,6 +2476,39 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
 }
 
+/// Whether the relay's merge of fetched card pieces runs on the kept
+/// threads (`crate::shadow::wide_run`) when it is big
+/// (`VICTORY_RELAY_WIDE_MERGE`, on; `=0` on the relay's thread alone, as
+/// before). A landing's merge was ~50 ms a frame on one thread, and a
+/// submission that reads what the landing's flights wrote waits for it.
+fn relay_wide_merge() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RELAY_WIDE_MERGE").is_none_or(|v| v != "0"))
+}
+
+/// The relay's merge of fetched pieces (copy, offsets, where in the
+/// fetched bytes at `data`), counting what went into title memory.
+fn relay_merge_part(
+    pieces: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64)],
+    data: usize,
+    after: u64,
+    written: &std::sync::atomic::AtomicUsize,
+) {
+    let mut title = Vec::new();
+    for (shadow, lo, hi, at) in pieces {
+        // SAFETY: the mapping of the fetched bytes; the copy into it has
+        // run, and nothing writes it before this landing is done.
+        let gpu =
+            unsafe { std::slice::from_raw_parts((data + *at as usize) as *const u8, hi - lo) };
+        let merged = shadow.card_merge_relay(*lo, gpu, after, &mut title);
+        shadow.walls_merged(gpu.len(), merged);
+        written.fetch_add(merged, Ordering::Relaxed);
+    }
+}
+
+/// The fetched bytes from which [`relay_wide_merge`] spreads the merge.
+const WIDE_MERGE_LEAST: u64 = 2 << 20;
+
 /// What the thread that lands flights fetches card copies' pieces with
 /// ([`relay`]): a list, a fence and an event of its own (the host's are
 /// behind the submission lock), and the memory the pieces come down to.
@@ -3176,12 +3210,15 @@ impl Host {
         use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
         use windows::Win32::Graphics::Direct3D::ID3DBlob;
         let mut code: Option<ID3DBlob> = None;
+        // The pieces are `crate::shadow::card_piece` bytes.
+        let piece = crate::shadow::card_piece();
+        let source = CARD_COMPARE.replace("65536u", &format!("{piece}u"));
         // SAFETY: the source and names live through the call; the out
         // pointer is ours.
         unsafe {
             D3DCompile(
-                CARD_COMPARE.as_ptr().cast(),
-                CARD_COMPARE.len(),
+                source.as_ptr().cast(),
+                source.len(),
                 windows::core::s!("card compare"),
                 None,
                 None,
@@ -3195,11 +3232,12 @@ impl Host {
         }
         let code = code.ok_or_else(windows::core::Error::empty)?;
         let list = || self.make_prelude().ok_or_else(windows::core::Error::empty);
-        // A megabyte of results: 262,144 pieces, 16 GB of declared ranges
-        // in one submission.
-        const RESULTS: u64 = 1 << 20;
+        // A dword of results per piece: 262,144 pieces a megabyte, 16 GB
+        // of declared ranges in one submission at 64 KiB pieces; as many
+        // bytes of ranges at smaller pieces.
+        let results: u64 = (1 << 20) * (65536 / piece as u64).max(1);
         let (differs, data) = self
-            .shared_buffer(RESULTS)
+            .shared_buffer(results)
             .ok_or_else(windows::core::Error::empty)?;
         name(&differs, || "card compare results".into());
         // SAFETY: the blob's own bytes; the root signature is inside the
@@ -3226,7 +3264,7 @@ impl Host {
                 fetch: list()?,
                 root,
                 pso,
-                differs: (differs, data as usize, RESULTS),
+                differs: (differs, data as usize, results),
                 fetched: None,
                 taken: 0,
                 out: 0,
@@ -3741,17 +3779,33 @@ impl Host {
             CARD_STATS[5].fetch_add(1, Ordering::Relaxed);
             CARD_STATS[6].fetch_add(us, Ordering::Relaxed);
         }
-        let mut title = Vec::new();
-        let mut written = 0;
-        for (shadow, lo, hi, at) in pieces {
-            // SAFETY: the mapping of the fetched bytes, `total` of them;
-            // the copy into it has run.
-            let gpu =
-                unsafe { std::slice::from_raw_parts((data + *at as usize) as *const u8, hi - lo) };
-            let merged = shadow.card_merge_relay(*lo, gpu, after, &mut title);
-            shadow.walls_merged(gpu.len(), merged);
-            written += merged;
+        let written = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        if relay_wide_merge() && total >= WIDE_MERGE_LEAST && pieces.len() >= 8 {
+            // On the kept threads, in parts of about equal bytes: pieces of
+            // one copy merge one at a time (under its CPU side's lock),
+            // those of different copies side by side.
+            let per = total.div_ceil(6);
+            let mut jobs: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
+            let mut begin = 0;
+            while begin < pieces.len() {
+                let mut end = begin;
+                let mut bytes = 0u64;
+                while end < pieces.len() && (bytes < per || end == begin) {
+                    bytes += (pieces[end].2 - pieces[end].1) as u64;
+                    end += 1;
+                }
+                let part = pieces[begin..end].to_vec();
+                let written = written.clone();
+                jobs.push(Box::new(move || {
+                    relay_merge_part(&part, data, after, &written);
+                }));
+                begin = end;
+            }
+            crate::shadow::wide_run(jobs);
+        } else {
+            relay_merge_part(pieces, data, after, &written);
         }
+        let written = written.load(Ordering::Relaxed);
         COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
         // Sends up to `after` are of no use to any later merge.
         crate::shadow::relay_fetched(after);
