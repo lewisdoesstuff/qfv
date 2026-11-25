@@ -449,14 +449,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
         let (ranges, sorted) = ranges;
         if !ranges.is_empty() {
             // In order and apart already: nothing to sort or join.
-            out.push((
-                shadow,
-                if sorted && crate::sent_notes::on() {
-                    ranges
-                } else {
-                    joined(ranges)
-                },
-            ));
+            out.push((shadow, if sorted { ranges } else { joined(ranges) }));
         }
         true
     });

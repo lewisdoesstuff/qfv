@@ -1,8 +1,7 @@
 //! The notes of title bytes sent up to a copy in the card's memory, kept
 //! until every fetch still to be merged came after them (`Card::sent`,
 //! `crate::shadow::card_dirty`, `Shadow::card_merge_relay`), indexed by the
-//! copy's 64 KiB pages (`VICTORY_SENT_INDEX`, on by default; `=0` keeps
-//! them as one list, as before).
+//! copy's 64 KiB pages.
 //!
 //! Why: since base17 the guards see streamed pages written at their other
 //! addresses, and a merge under flights sends each changed run of such a
@@ -18,46 +17,18 @@ use std::collections::{HashMap, VecDeque};
 
 use crate::watch::PAGE;
 
-pub(crate) fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SENT_INDEX").is_none_or(|v| v != "0"))
-}
-
 /// Notes (from, to, send number) of one copy (offsets in the copy).
+#[derive(Default)]
 pub(crate) struct SentNotes {
-    /// Indexed by page ([`on`] when made).
-    indexed: bool,
-    /// Per page (or, with the index off, all under one key): the notes that
-    /// touch it, in the order they were sent.
+    /// Per page: the notes that touch it, in the order they were sent.
     pages: HashMap<usize, Vec<(usize, usize, u64)>>,
     /// Send numbers in order, with the pages their notes went to.
     order: VecDeque<(u64, Vec<usize>)>,
 }
 
-/// The key of the one list with the index off.
-const ALL: usize = usize::MAX;
-
-impl Default for SentNotes {
-    fn default() -> SentNotes {
-        SentNotes::with_index(on())
-    }
-}
-
 impl SentNotes {
-    pub(crate) fn with_index(indexed: bool) -> SentNotes {
-        SentNotes {
-            indexed,
-            pages: HashMap::new(),
-            order: VecDeque::new(),
-        }
-    }
-
-    fn keys(&self, from: usize, to: usize) -> std::ops::RangeInclusive<usize> {
-        if self.indexed {
-            from / PAGE..=(to.max(from + 1) - 1) / PAGE
-        } else {
-            ALL..=ALL
-        }
+    fn keys(from: usize, to: usize) -> std::ops::RangeInclusive<usize> {
+        from / PAGE..=(to.max(from + 1) - 1) / PAGE
     }
 
     /// Notes `ranges`, sent as send `sent_as` (higher than any before).
@@ -67,7 +38,7 @@ impl SentNotes {
         }
         let mut touched = Vec::new();
         for &(a, b) in ranges {
-            for key in self.keys(a, b) {
+            for key in Self::keys(a, b) {
                 let v = self.pages.entry(key).or_default();
                 v.push((a, b, sent_as));
                 if touched.last() != Some(&key) && !touched.contains(&key) {
@@ -100,22 +71,24 @@ impl SentNotes {
     /// The notes that touch `[from, to)`, each once (the caller filters by
     /// send number).
     ///
-    /// Only those: with the index off this looks through every note, as
-    /// the merge did before, and a copy of them all for every piece the
-    /// relay merged was a fresh allocation of megabytes each time (runs
-    /// 163 and 165, `VICTORY_SENT_INDEX=0`: 300,000-1,300,000 page faults a
-    /// frame, the relay 449 ms late).
+    /// Only those: this runs for every piece the relay merges, and a copy
+    /// of more (all of a copy's notes, as the unindexed form of this made,
+    /// `VICTORY_SENT_INDEX=0`, retired) was a fresh allocation of megabytes
+    /// each time: runs 163 and 165, 300,000-1,300,000 page faults a frame,
+    /// the relay 449 ms late.
     pub(crate) fn touching(&self, from: usize, to: usize) -> Vec<(usize, usize, u64)> {
         let mut out: Vec<(usize, usize, u64)> = Vec::new();
-        let keys = self.keys(from, to);
+        let keys = Self::keys(from, to);
         let first = *keys.start();
         for key in keys {
             if let Some(v) = self.pages.get(&key) {
                 // A note over several pages is in each: taken at the first
                 // of them that this asks about.
-                out.extend(v.iter().copied().filter(|s| {
-                    s.0 < to && s.1 > from && (key == first || key == ALL || s.0 / PAGE == key)
-                }));
+                out.extend(
+                    v.iter()
+                        .copied()
+                        .filter(|s| s.0 < to && s.1 > from && (key == first || s.0 / PAGE == key)),
+                );
             }
         }
         out
@@ -141,7 +114,7 @@ pub(crate) fn dirty_touching(
     from: usize,
     to: usize,
 ) -> Vec<(usize, usize)> {
-    if sorted && on() {
+    if sorted {
         let at = dirty.partition_point(|r| r.1 <= from);
         dirty[at..]
             .iter()
@@ -180,14 +153,8 @@ mod tests {
     /// notes, including notes over several pages and queries over several.
     #[test]
     fn the_index_answers_as_the_flat_list() {
-        for indexed in [true, false] {
-            answers_as_the_flat_list(indexed);
-        }
-    }
-
-    fn answers_as_the_flat_list(indexed: bool) {
         let mut notes = Vec::new();
-        let mut s = SentNotes::with_index(indexed);
+        let mut s = SentNotes::default();
         let mut seed = 0x1234_5678u32;
         let mut next = || {
             seed ^= seed << 13;
