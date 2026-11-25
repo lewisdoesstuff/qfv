@@ -1205,7 +1205,8 @@ void main() {
                 warp.list.SetComputeRootShaderResourceView(1, now_gpu);
                 warp.list.SetComputeRootUnorderedAccessView(2, hashes_gpu);
                 warp.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
-                warp.list.Dispatch(PIECES.div_ceil(64), 1, 1);
+                let (x, y, z) = crate::host::card_compare_groups(PIECES);
+                warp.list.Dispatch(x, y, z);
             }
             warp.submit_and_wait();
             // SAFETY: as above.
@@ -1458,7 +1459,8 @@ void main(uint3 group : SV_GroupID) {
                 warp.list.SetComputeRootShaderResourceView(1, now_gpu);
                 warp.list.SetComputeRootUnorderedAccessView(2, hashes_gpu);
                 warp.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
-                warp.list.Dispatch(1, 1, 1);
+                let (x, y, z) = crate::host::card_compare_groups(pieces);
+                warp.list.Dispatch(x, y, z);
                 if mode == 2 {
                     warp.list.ResourceBarrier(&[uav_barrier()]);
                     warp.list.SetComputeRootSignature(&fetch.root);

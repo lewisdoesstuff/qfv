@@ -204,7 +204,8 @@ fn flags(gpu: &mut Gpu, piece: usize, skew: usize, changes: &[usize]) -> Vec<u32
             list.SetComputeRootShaderResourceView(1, now.GetGPUVirtualAddress());
             list.SetComputeRootUnorderedAccessView(2, hashes.GetGPUVirtualAddress());
             list.SetComputeRootUnorderedAccessView(3, differs.GetGPUVirtualAddress());
-            list.Dispatch((pieces as u32).div_ceil(64), 1, 1);
+            let (x, y, z) = crate::host::card_compare_groups(pieces as u32);
+            list.Dispatch(x, y, z);
         }
     };
     gpu.run(up);
