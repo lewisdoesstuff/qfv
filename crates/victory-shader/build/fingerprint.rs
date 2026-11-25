@@ -435,7 +435,7 @@ blake3.workspace = true
         assert!(labels.contains(&"file src/lib.rs"));
         assert!(labels.contains(&"file src/emit/lower.rs"));
         assert!(labels.contains(&"file build/fingerprint.rs"));
-        assert!(labels.iter().any(|l| l.starts_with("package miniz_oxide ")));
+        assert!(labels.iter().any(|l| l.starts_with("package zlib-rs ")));
         for l in &labels {
             assert!(
                 (l.starts_with("file ") && !l.contains("victory-gpu")) || l.starts_with("package "),

@@ -198,6 +198,9 @@ const TRANSLATION_SWITCHES: &[&str] = &[
     "VICTORY_DXCOMPILER",
     "VICTORY_WATERFALL_VALUES",
     "VICTORY_MUL_LEGACY",
+    // From the fork's a803c87 merge (other forks' branches).
+    "VICTORY_FIRST_HALF",
+    "VICTORY_FIRSTLANE_OWN",
 ];
 
 /// What, besides the translator itself ([`crate::TRANSLATOR_FINGERPRINT`]),
@@ -1250,6 +1253,8 @@ mod tests {
         ];
         // Logging, host checks, test inputs, and the build's own fingerprint.
         const NEUTRAL: &[&str] = &[
+            // A diagnostic print of why a descriptor read stops translation.
+            "VICTORY_DESC_WHY",
             "VICTORY_WAVE_WHY",
             "VICTORY_SHADER_CENSUS",
             "VICTORY_WARP",
@@ -2268,8 +2273,9 @@ mod barycentric_tests {
         ];
         let shader = pixel_inputs(&words, PERSP_CENTER, true).unwrap();
         validate(&shader);
-        // The first half's own value is still unknown: read whole, it stops
-        // the program.
+        // A first half read whole: since the fork's a803c87 merge
+        // (`VICTORY_FIRST_HALF`, on unless `=0`) it is read as data, and the
+        // program translates.
         let [e0, e1] = exp_mrt0(8);
         let words = [
             0xD742_0008,
@@ -2280,7 +2286,11 @@ mod barycentric_tests {
             e1,
             S_ENDPGM,
         ];
-        assert!(pixel_inputs(&words, PERSP_CENTER, true).is_err());
+        if std::env::var_os("VICTORY_FIRST_HALF").is_none_or(|v| v != "0") {
+            validate(&pixel_inputs(&words, PERSP_CENTER, true).unwrap());
+        } else {
+            assert!(pixel_inputs(&words, PERSP_CENTER, true).is_err());
+        }
     }
 
     /// P10 of an attribute the program interpolates is P1 - P0.
