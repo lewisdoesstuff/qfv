@@ -57,6 +57,8 @@ mod draw;
 mod drvwatch;
 pub mod dxgi;
 pub mod fence;
+#[cfg(windows)]
+mod fpsbox;
 pub mod frame;
 #[cfg(windows)]
 pub mod framelog;
