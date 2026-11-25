@@ -82,6 +82,8 @@
 
 mod bitcode;
 #[cfg(all(test, windows))]
+mod choice_tests;
+#[cfg(all(test, windows))]
 mod compute_pair_tests;
 mod container;
 #[cfg(all(test, windows))]

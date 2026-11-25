@@ -25,6 +25,11 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 #[path = "intersect.rs"]
 pub(super) mod intersect;
 
+/// Samplers picked from immediate ones by control flow, a child module too.
+#[path = "sampler_choice.rs"]
+mod sampler_choice;
+use sampler_choice::constant_samplers;
+
 type Why = &'static str;
 
 /// Why a `v_interp_p1*` result has no value of its own: only its second
@@ -206,6 +211,10 @@ struct Lower<'a> {
     user_data: Option<V>,
     user_reads: BTreeMap<u32, UserData>,
     samplers: Vec<[u32; 4]>,
+    /// Samplers the code picks from immediate ones by control flow, by the
+    /// handle [`Lower::handle`] gives for them (the first choice's): the
+    /// register the join picks, and each choice's register and handle.
+    sampler_choices: HashMap<V, (V, Vec<(u32, V)>)>,
     descriptors: HashMap<(Site, bool), &'a Source>,
     scalar: HashMap<Site, Address>,
     exports: HashMap<Site, &'a Export>,
@@ -1720,6 +1729,7 @@ impl<'a> Lower<'a> {
             user_data: None,
             user_reads: BTreeMap::new(),
             samplers: Vec::new(),
+            sampler_choices: HashMap::new(),
             descriptors: x
                 .res
                 .descriptors
@@ -6885,7 +6895,11 @@ impl<'a> Lower<'a> {
             }
             Source::Phi { block, args } => {
                 let _ = site;
-                let phi = self.descriptor_phi(*block, args, sampler, 8)?;
+                let mut words = Vec::new();
+                if sampler && constant_samplers(args, 8, &mut words) {
+                    return self.sampler_choice(*block, args, words, props);
+                }
+                let phi = self.descriptor_phi(*block, args, sampler, 8, None)?;
                 Ok(self.s.heap_handle(self.cur, phi, sampler, false, props))
             }
             Source::Select { scc, args } => {
@@ -6920,13 +6934,15 @@ impl<'a> Lower<'a> {
     /// heap index at its end and the join picks one with a phi; a
     /// predecessor whose descriptor is itself chosen by control flow (a
     /// phi of an earlier join, which dominates it) gives that join's phi,
-    /// at most `depth` joins deep.
+    /// at most `depth` joins deep. With `consts` (immediate samplers and
+    /// their registers), an immediate sampler's arm gives its register.
     fn descriptor_phi(
         &mut self,
         block: usize,
         args: &[Source],
         sampler: bool,
         depth: u32,
+        consts: Option<(&[[u32; 4]], &[u32])>,
     ) -> Result<V, Why> {
         const WHY: Why = "a descriptor chosen by control flow";
         let p = self.x.p;
@@ -6947,7 +6963,14 @@ impl<'a> Lower<'a> {
                 Source::Phi {
                     block: inner,
                     args: inner_args,
-                } if depth > 0 => self.descriptor_phi(*inner, inner_args, sampler, depth - 1)?,
+                } if depth > 0 => {
+                    self.descriptor_phi(*inner, inner_args, sampler, depth - 1, consts)?
+                }
+                Source::Constant(w) => {
+                    let (words, registers) = consts.ok_or(WHY)?;
+                    let k = words.iter().position(|c| w.starts_with(c)).ok_or(WHY)?;
+                    self.s.m.i32(registers[k])
+                }
                 _ => return Err(WHY),
             };
             incoming.push((index, at));
@@ -10111,7 +10134,7 @@ impl<'a> Lower<'a> {
             } else {
                 fu
             };
-            match op {
+            let r = match op {
                 // Outside a pixel shader there are no screen derivatives:
                 // the validator refuses `sample` there ("features
                 // incompatible with the shader stage": 730 compute programs,
@@ -10387,7 +10410,15 @@ impl<'a> Lower<'a> {
                         )
                     }
                 }
+            };
+            // A sampler picked by control flow: the sample through each choice,
+            // and the picked one's result.
+            if let Some((index, cs)) = self.sampler_choices.get(&sh).cloned()
+                && gathered.is_none()
+            {
+                gathered = Some(self.picked_sample(c, index, &cs, r));
             }
+            r
         } else {
             let mut cs = vec![iu; 3];
             for (k, slot) in cs.iter_mut().enumerate().take(coords) {

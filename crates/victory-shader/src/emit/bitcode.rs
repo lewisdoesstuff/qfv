@@ -444,6 +444,25 @@ impl Module {
         };
         self.push(block, ret, Op::Call(i, args))
     }
+    /// Call `call` (a call instruction) again in `block`, with operand
+    /// `old` replaced by `new`.
+    pub fn call_again(&mut self, block: usize, call: V, old: V, new: V) -> V {
+        let V::Inst(i) = call else {
+            panic!("call_again of a non-instruction")
+        };
+        let Inst {
+            ty,
+            op: Op::Call(f, args),
+        } = self.insts[i as usize].clone()
+        else {
+            panic!("call_again of a non-call")
+        };
+        let args = args
+            .into_iter()
+            .map(|a| if a == old { new } else { a })
+            .collect();
+        self.push(block, ty, Op::Call(f, args))
+    }
     /// A phi at the top of `block`; incoming values come with [`Module::set_phi`].
     pub fn phi(&mut self, block: usize, ty: Ty) -> V {
         let i = self.insts.len() as u32;
