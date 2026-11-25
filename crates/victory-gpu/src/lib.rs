@@ -30,7 +30,11 @@ mod budget;
 mod bytes;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
+#[cfg(all(windows, test))]
+mod card_compare_tests;
 pub mod console;
+#[cfg(windows)]
+mod copy_queue;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 pub mod descriptor;
@@ -60,6 +64,8 @@ pub mod queue;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]
+mod safe_copy;
+#[cfg(windows)]
 mod sampler;
 #[cfg(windows)]
 pub mod shader_cache;
@@ -68,6 +74,8 @@ mod shadow;
 pub mod signature;
 #[cfg(windows)]
 mod texture;
+#[cfg(windows)]
+mod tiles;
 #[cfg(windows)]
 mod watch;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -80,5 +88,6 @@ pub use inplace::{title_memory_freeing, title_memory_section, title_memory_view}
 #[cfg(windows)]
 pub use watch::{
     Writing as KernelWrite, set_title_alias_writer, title_memory_reading, title_memory_remapped,
-    title_memory_remapping, title_pages_written, writing as kernel_will_write,
+    title_memory_remapping, title_memory_written, title_pages_written,
+    writing as kernel_will_write,
 };
