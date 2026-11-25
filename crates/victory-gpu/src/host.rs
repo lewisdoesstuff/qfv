@@ -8052,20 +8052,91 @@ fn refresh_once() -> bool {
 /// lists of a world submission sample the same textures, and a texture in
 /// physical-page memory is hashed whole each time it is checked. Checked
 /// once, it is checked again only after a step that writes title memory.
+/// Whether a submission's refreshes of one copy are kept as disjoint
+/// ranges rather than the span over them (`VICTORY_REFRESH_DISJOINT=1`;
+/// off by default). After upstream VIctory #2428 ("a submission refreshes a
+/// copy's ranges disjoint, not their span"), with the search kept sorted.
+///
+/// The span of a copy's refreshes in a submission is copied whole: every
+/// page the title wrote between two parts the lists ask for is copied too.
+/// Since the table constant buffers are read in place
+/// (`crate::cbv_in_place`), a submission asks for small parts all over the
+/// 174 MB heap's copy, and the span is nearly all of it. Here ranges that
+/// overlap or lie within [`COALESCE`] of each other are joined and the
+/// rest are brought up to date apart. With [`refresh_once`], what counts
+/// as up to date is the ranges copied, exactly (a part asked for inside a
+/// gap between them is copied), and a title buffer copy of ours takes
+/// exactly its bytes out of them.
+fn refresh_disjoint() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_DISJOINT").is_some_and(|v| v == "1"))
+}
+
+/// Refreshes of one copy at most this far apart are joined: one copy of a
+/// page's gap is cheaper than a second walk of the guards.
+const COALESCE: usize = crate::watch::PAGE;
+
+/// Adds `[from, to)` to `ranges` (sorted and apart by more than `gap`):
+/// what it overlaps or lies within `gap` of is joined with it, and the
+/// ranges it bridges with each other.
+fn push_range(ranges: &mut Vec<(usize, usize)>, gap: usize, from: usize, to: usize) {
+    if from >= to {
+        return;
+    }
+    // The first range that does not end more than `gap` before `from`.
+    let i = ranges.partition_point(|r| r.1.saturating_add(gap) < from);
+    let mut j = i;
+    let (mut a, mut b) = (from, to);
+    while j < ranges.len() && ranges[j].0 <= to.saturating_add(gap) {
+        (a, b) = (a.min(ranges[j].0), b.max(ranges[j].1));
+        j += 1;
+    }
+    ranges.splice(i..j, [(a, b)]);
+}
+
+/// Whether `[from, to)` lies inside one of `ranges` (sorted and apart).
+fn covered(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
+    let i = ranges.partition_point(|r| r.1 < to);
+    ranges.get(i).is_some_and(|r| r.0 <= from)
+}
+
+/// Takes `[at, end)` out of `ranges` (sorted and apart).
+fn cut_range(ranges: &mut Vec<(usize, usize)>, at: usize, end: usize) {
+    let i = ranges.partition_point(|r| r.1 <= at);
+    let mut j = i;
+    let mut kept = Vec::new();
+    while j < ranges.len() && ranges[j].0 < end {
+        let (a, b) = ranges[j];
+        if a < at {
+            kept.push((a, at));
+        }
+        if end < b {
+            kept.push((end, b));
+        }
+        j += 1;
+    }
+    ranges.splice(i..j, kept);
+}
+
+/// By copy (its address; the copy is held, so that the address names no
+/// other): its ranges, sorted and apart.
+type Ranges =
+    std::collections::HashMap<usize, (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)>;
+
 #[derive(Default)]
 struct Batch {
-    refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    /// Per copy, the ranges to bring up to date: one (their span), or with
+    /// [`refresh_disjoint`] several, sorted and apart.
+    refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)>,
     /// Where each copy (by address) is in `refreshes`: the list that makes
     /// the heap's buffers ready adds some 4,100 copies, and searching them
     /// for every refresh of a submission was tens of millions of
     /// comparisons a frame.
     index: std::collections::HashMap<usize, usize>,
-    /// With [`refresh_once`], by copy (its address; the copy is held, so
-    /// that the address names no other): the range of title addresses
+    /// With [`refresh_once`]: the ranges of title addresses of each copy
     /// brought up to date in this submission that no step of ours has
-    /// written since.
-    current:
-        std::collections::HashMap<usize, (std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    /// written since (one, or with [`refresh_disjoint`] the ranges copied).
+    current: Ranges,
     /// Staging buffers (by address) refreshed since the last title write.
     textures: std::collections::HashSet<usize>,
 }
@@ -8076,9 +8147,10 @@ impl Batch {
         let key = std::sync::Arc::as_ptr(shadow) as usize;
         // Brought up to date in this submission already ([`refresh_once`];
         // nothing is in `current` without the switch).
-        if let Some(&(_, from, to)) = self.current.get(&key)
-            && from <= address
-            && end <= to
+        if self
+            .current
+            .get(&key)
+            .is_some_and(|(_, ranges)| covered(ranges, address, end))
         {
             #[cfg(feature = "diagnostics")]
             {
@@ -8089,12 +8161,17 @@ impl Batch {
         }
         match self.index.get(&key) {
             Some(&at) => {
-                let r = &mut self.refreshes[at];
-                (r.1, r.2) = (r.1.min(address), r.2.max(end));
+                let ranges = &mut self.refreshes[at].1;
+                if refresh_disjoint() {
+                    push_range(ranges, COALESCE, address, end);
+                } else {
+                    let r = &mut ranges[0];
+                    (r.0, r.1) = (r.0.min(address), r.1.max(end));
+                }
             }
             None => {
                 self.index.insert(key, self.refreshes.len());
-                self.refreshes.push((shadow.clone(), address, end));
+                self.refreshes.push((shadow.clone(), vec![(address, end)]));
             }
         }
     }
@@ -8108,24 +8185,24 @@ impl Batch {
         else {
             return;
         };
-        let (shadow, from, to) = self.refreshes.swap_remove(at);
+        let (shadow, ranges) = self.refreshes.swap_remove(at);
         // The last entry took its place.
         if let Some(moved) = self.refreshes.get(at) {
             self.index
                 .insert(std::sync::Arc::as_ptr(&moved.0) as usize, at);
         }
-        Self::update(&shadow, from, to);
-        Self::brought(&mut self.current, &shadow, from, to);
+        for (from, to) in ranges {
+            Self::update(&shadow, from, to);
+            Self::brought(&mut self.current, &shadow, from, to);
+        }
     }
 
     /// With [`refresh_once`]: `[from, to)` of `shadow`'s copy was brought
-    /// up to date. Kept: its union with what was up to date if they touch,
+    /// up to date. Kept: with [`refresh_disjoint`], every range copied;
+    /// else one range, its union with what was up to date if they touch,
     /// else the larger of the two.
     fn brought(
-        current: &mut std::collections::HashMap<
-            usize,
-            (std::sync::Arc<crate::shadow::Shadow>, usize, usize),
-        >,
+        current: &mut Ranges,
         shadow: &std::sync::Arc<crate::shadow::Shadow>,
         from: usize,
         to: usize,
@@ -8133,13 +8210,19 @@ impl Batch {
         if !refresh_once() || from >= to {
             return;
         }
-        let entry = current
+        let (_, ranges) = current
             .entry(std::sync::Arc::as_ptr(shadow) as usize)
-            .or_insert_with(|| (shadow.clone(), from, to));
-        if from <= entry.2 && entry.1 <= to {
-            (entry.1, entry.2) = (entry.1.min(from), entry.2.max(to));
-        } else if to - from > entry.2 - entry.1 {
-            (entry.1, entry.2) = (from, to);
+            .or_insert_with(|| (shadow.clone(), Vec::new()));
+        if refresh_disjoint() {
+            // No gap: nothing between two copied ranges counts as copied.
+            push_range(ranges, 0, from, to);
+            return;
+        }
+        match ranges.first_mut() {
+            None => ranges.push((from, to)),
+            Some(r) if from <= r.1 && r.0 <= to => (r.0, r.1) = (r.0.min(from), r.1.max(to)),
+            Some(r) if to - from > r.1 - r.0 => (r.0, r.1) = (from, to),
+            Some(_) => {}
         }
     }
 
@@ -8173,24 +8256,33 @@ impl Batch {
 
     /// [`Batch::title_written`] for a write of ours whose place is known
     /// (a title buffer copy into `[at, at + len)`): of a copy up to date
-    /// in this submission that holds some of those bytes, the larger part
-    /// beside them stays so.
+    /// in this submission that holds some of those bytes, the rest stays
+    /// so (with [`refresh_disjoint`], exactly; else the larger part beside
+    /// them).
     fn title_wrote(&mut self, at: usize, len: usize) {
         self.flush();
         self.textures.clear();
         let end = at + len;
-        self.current.retain(|_, entry| {
-            let (from, to) = (entry.1, entry.2);
+        let disjoint = refresh_disjoint();
+        self.current.retain(|_, (_, ranges)| {
+            if disjoint {
+                cut_range(ranges, at, end);
+                return !ranges.is_empty();
+            }
+            let Some(&(from, to)) = ranges.first() else {
+                return false;
+            };
             if end <= from || to <= at {
                 return true;
             }
             let (left, right) = (at.saturating_sub(from), to.saturating_sub(end));
-            if left >= right {
-                entry.2 = from + left;
+            let kept = if left >= right {
+                (from, from + left)
             } else {
-                entry.1 = end;
-            }
-            entry.1 < entry.2
+                (end, to)
+            };
+            ranges[0] = kept;
+            kept.0 < kept.1
         });
     }
 
@@ -8205,7 +8297,7 @@ impl Batch {
                 .refreshes
                 .iter()
                 .filter(|r| !r.0.unwatched())
-                .map(|r| (r.1, r.2))
+                .flat_map(|r| r.1.iter().copied())
                 .collect();
             {
                 budget!(AskAhead);
@@ -8220,14 +8312,20 @@ impl Batch {
             let started = std::time::Instant::now();
             let before = PREPARING[0].load(Ordering::Relaxed);
             // Noted now: nothing reads the notes before the jobs are done.
-            for (shadow, from, to) in &self.refreshes {
-                Self::brought(&mut self.current, shadow, *from, *to);
+            for (shadow, ranges) in &self.refreshes {
+                for &(from, to) in ranges {
+                    Self::brought(&mut self.current, shadow, from, to);
+                }
             }
             let jobs: Vec<Box<dyn FnOnce() + Send>> = self
                 .refreshes
                 .drain(..)
-                .map(|(shadow, from, to)| {
-                    Box::new(move || Self::update(&shadow, from, to)) as Box<dyn FnOnce() + Send>
+                .map(|(shadow, ranges)| {
+                    Box::new(move || {
+                        for (from, to) in ranges {
+                            Self::update(&shadow, from, to);
+                        }
+                    }) as Box<dyn FnOnce() + Send>
                 })
                 .collect();
             crate::shadow::wide_run(jobs);
@@ -8236,9 +8334,11 @@ impl Batch {
             PREPARING[0].fetch_sub(over, Ordering::Relaxed);
             crate::framelog::sub(crate::framelog::T::CopyUs, over);
         } else {
-            for (shadow, from, to) in self.refreshes.drain(..) {
-                Self::update(&shadow, from, to);
-                Self::brought(&mut self.current, &shadow, from, to);
+            for (shadow, ranges) in self.refreshes.drain(..) {
+                for (from, to) in ranges {
+                    Self::update(&shadow, from, to);
+                    Self::brought(&mut self.current, &shadow, from, to);
+                }
             }
         }
         if ahead {
@@ -9614,8 +9714,103 @@ mod spare {
 #[cfg(test)]
 mod batch {
     // Batch::texture_due lives here; `mod tests` is already taken at the top of this file
-    use super::Batch;
+    use super::{Batch, COALESCE, covered, cut_range, push_range};
     use std::sync::Arc;
+
+    /// The ranges' bytes, one by one (the model).
+    fn bytes(ranges: &[(usize, usize)]) -> std::collections::BTreeSet<usize> {
+        ranges.iter().flat_map(|&(a, b)| a..b).collect()
+    }
+
+    /// Distant ranges of a copy stay apart; within a page's gap they join,
+    /// and a range that bridges several joins them all (after upstream
+    /// #2428's test, with the 64 KiB page).
+    #[test]
+    fn ranges_of_a_copy_stay_disjoint() {
+        const P: usize = crate::watch::PAGE;
+        let mut rs = vec![];
+        push_range(&mut rs, COALESCE, 0x10_0000, 0x10_1000);
+        push_range(&mut rs, COALESCE, 0x400_0000, 0x400_1000);
+        assert_eq!(rs, [(0x10_0000, 0x10_1000), (0x400_0000, 0x400_1000)]);
+        assert!(covered(&rs, 0x10_0000, 0x10_1000));
+        assert!(!covered(&rs, 0x10_0000, 0x20_0000));
+        // A page's gap joins ...
+        push_range(&mut rs, COALESCE, 0x10_1000 + P, 0x10_2000 + P);
+        assert_eq!(rs, [(0x10_0000, 0x10_2000 + P), (0x400_0000, 0x400_1000)]);
+        // ... a page and a byte more does not.
+        push_range(
+            &mut rs,
+            COALESCE,
+            0x10_2000 + 2 * P + 1,
+            0x10_2900 + 2 * P + 1,
+        );
+        assert_eq!(rs.len(), 3);
+        // One range over all of them joins them.
+        push_range(&mut rs, COALESCE, 0x10_3000 + P, 0x500_0000);
+        assert_eq!(rs, [(0x10_0000, 0x500_0000)]);
+        assert!(covered(&rs, 0x20_0000, 0x4f0_0000));
+    }
+
+    /// Against a byte-set model, over random sequences: with no gap, the
+    /// ranges hold exactly the bytes pushed and not cut, sorted and apart;
+    /// `covered` answers as the model. With a gap, every pushed byte is
+    /// held and the ranges stay sorted and more than the gap apart.
+    #[test]
+    fn ranges_match_a_model() {
+        let mut seed = 0x9e37_79b9u32;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as usize
+        };
+        for gap in [0, 64] {
+            for _ in 0..200 {
+                let (mut rs, mut model) = (Vec::new(), std::collections::BTreeSet::new());
+                for _ in 0..40 {
+                    let a = next() % 4096;
+                    let b = a + 1 + next() % 200;
+                    if gap == 0 && next() % 4 == 0 {
+                        cut_range(&mut rs, a, b);
+                        for x in a..b {
+                            model.remove(&x);
+                        }
+                    } else {
+                        push_range(&mut rs, gap, a, b);
+                        model.extend(a..b);
+                    }
+                    assert!(rs.windows(2).all(|w| w[0].1 + gap < w[1].0), "{rs:?}");
+                    assert!(rs.iter().all(|r| r.0 < r.1));
+                    let held = bytes(&rs);
+                    if gap == 0 {
+                        assert_eq!(held, model);
+                    } else {
+                        assert!(model.is_subset(&held));
+                    }
+                    let (a, b) = (next() % 4096, 0);
+                    let b = a + 1 + b + next() % 300;
+                    assert_eq!(
+                        covered(&rs, a, b),
+                        (a..b).all(|x| held.contains(&x))
+                            && rs.iter().any(|r| r.0 <= a && b <= r.1)
+                    );
+                }
+            }
+        }
+    }
+
+    /// A title buffer copy of ours takes exactly its bytes out of the
+    /// ranges copied: the parts beside it stay up to date.
+    #[test]
+    fn a_cut_keeps_both_sides() {
+        let mut rs = vec![(0, 100), (200, 300)];
+        cut_range(&mut rs, 50, 250);
+        assert_eq!(rs, [(0, 50), (250, 300)]);
+        cut_range(&mut rs, 0, 50);
+        assert_eq!(rs, [(250, 300)]);
+        cut_range(&mut rs, 260, 270);
+        assert_eq!(rs, [(250, 260), (270, 300)]);
+    }
 
     #[test]
     fn a_texture_is_checked_once_per_submission() {
