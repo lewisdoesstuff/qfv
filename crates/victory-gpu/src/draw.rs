@@ -587,6 +587,23 @@ pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
 /// picked by index that runs inside it (`heap_textures`), and the buffer
 /// slots the pass over buffer views looked at; since the last frame line.
 pub(crate) static HEAP_PASS_PARTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Of the passes over the heap's buffer views: those of the first phase in
+/// 16 (without [`spread_sweep`], the ones that look at every slot) and
+/// their microseconds, the others and theirs, and the frame mod 16 of the
+/// last of the first (diagnostics: a frame 90-150 ms longer every 16th,
+/// at frame % 16 == 8, in runs 207 and 215).
+#[cfg(feature = "diagnostics")]
+pub(crate) static HEAP_SWEEPS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Whether the pass over the heap's buffer views looks at every slot a
+/// sixteenth at a time, one sixteenth a pass (`VICTORY_HEAP_SPREAD=1`; off
+/// by default), and not at all of them every 16th pass: some 120,000 to
+/// 150,000 slots, each mirrored and its host copy found, in one frame.
+fn spread_sweep() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SPREAD").is_some_and(|v| v == "1"))
+}
 /// Textures brought up to date for shaders that pick them by index
 /// ([`State::heap_textures`]), the bytes of their memory, and the slots
 /// still waiting.
@@ -1662,7 +1679,22 @@ impl State {
             .entry(std::ptr::from_ref(host) as usize)
             .or_insert_with(|| (0, Ranges::new()));
         let changed = host.buffer_changes();
-        let slots = if *passes % 16 == 0 {
+        let phase = *passes % 16;
+        let slots = if spread_sweep() {
+            // Each pass, the sixteenth of the slots whose number is `phase`
+            // mod 16, with those written: every slot is still looked at
+            // every 16 passes, and no pass looks at all of them.
+            ranges.retain(|&i, _| u64::from(i) % 16 != phase);
+            let mut slots = changed;
+            slots.extend(
+                host.buffer_slots()
+                    .into_iter()
+                    .filter(|&i| u64::from(i) % 16 == phase),
+            );
+            slots.sort_unstable();
+            slots.dedup();
+            slots
+        } else if phase == 0 {
             ranges.clear();
             host.buffer_slots()
         } else {
@@ -1772,6 +1804,15 @@ impl State {
         );
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
         HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        {
+            let k = if phase == 0 { 0 } else { 2 };
+            HEAP_SWEEPS[k].fetch_add(1, Ordering::Relaxed);
+            HEAP_SWEEPS[k + 1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            if phase == 0 {
+                HEAP_SWEEPS[4].store(frame % 16, Ordering::Relaxed);
+            }
+        }
         static LOGGED: AtomicU64 = AtomicU64::new(0);
         // The first pass and every growth of the set by half.
         let seen = LOGGED.load(Ordering::Relaxed);
