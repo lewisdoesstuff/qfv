@@ -1918,6 +1918,12 @@ static QUEUE_ORDER: Mutex<u64> = Mutex::new(0);
 static RELAY_STATS: [std::sync::atomic::AtomicU64; 5] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
+/// Since the last frame-rate line: waits of other threads for the relay
+/// ([`relay_wait`]), and the host lists still in the air, summed, when
+/// each ended (0: it waited for everything, the card stood idle after).
+static RELAY_WAIT_LEFT: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// Of the line's things in order (a flight: the value signalled on the
 /// host's fence behind it; a write or a signal behind a flight: `None`):
 /// how many, from the front, can be landed when the card has reached
@@ -2032,6 +2038,9 @@ struct Sent {
     back: Vec<Declared>,
     /// Its bottom-of-pipe writes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
+    /// With [`relay`]: the sends of title bytes to card copies so far
+    /// ([`QUEUE_ORDER`]); all of them are on the queue ahead of its lists.
+    queue_order: u64,
 }
 
 /// A submission on the card that has not been waited for ([`late`]): its
@@ -2045,6 +2054,9 @@ struct Flight {
     order: Vec<usize>,
     card: Option<CardPlan>,
     back: Vec<Declared>,
+    /// [`Sent::queue_order`]: once the card has run the flight, it had
+    /// received every send up to this one.
+    queue_order: u64,
 }
 
 /// One thing in the line of what waits for the card, in order.
@@ -2452,6 +2464,8 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     while !done(&line) {
         line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
     }
+    RELAY_WAIT_LEFT[0].fetch_add(1, Ordering::Relaxed);
+    RELAY_WAIT_LEFT[1].fetch_add(line.lists as u64, Ordering::Relaxed);
     drop(line);
     stood(waiting);
     working(was_working);
@@ -2472,6 +2486,8 @@ struct RelayFetch {
     sent: u64,
     /// Buffer, mapping, bytes.
     buffer: Option<(ID3D12Resource, usize, u64)>,
+    /// `crate::copy_queue`: the fetch runs there, beside the main queue.
+    copy: Option<crate::copy_queue::CopyQueue>,
 }
 
 /// The thread that lands flights ([`relay`]): as soon as the card has run
@@ -2666,6 +2682,18 @@ fn late_line(frames: f64) {
             r[2] / 1000.0,
             r[3] / 1000.0,
             r[4] / 1000.0,
+        );
+        let [waits, left] = [0, 1].map(|i| RELAY_WAIT_LEFT[i].swap(0, Ordering::Relaxed));
+        tracing::info!(
+            "  waits for the relay per frame: {:.1}, ending with {:.1} host lists still in the air on average; \
+             fetches on {}",
+            waits as f64 / frames,
+            left as f64 / waits.max(1) as f64,
+            if crate::copy_queue::on() {
+                "a copy queue of their own (VICTORY_RELAY_COPY_QUEUE)"
+            } else {
+                "the main queue (VICTORY_RELAY_COPY_QUEUE=0)"
+            },
         );
     }
     if late_exact() {
@@ -3524,6 +3552,9 @@ impl Host {
                 event,
                 sent: 0,
                 buffer: None,
+                copy: crate::copy_queue::on()
+                    .then(|| crate::copy_queue::CopyQueue::new(&self.device))
+                    .flatten(),
             })
         }
     }
@@ -3538,7 +3569,12 @@ impl Host {
     /// whatever was sent meanwhile, so it may bring a later flight's
     /// bytes, which that flight's landing then finds merged already; and
     /// nothing is sent back up.
-    fn relay_card_back(&self, plans: &[&CardPlan], fetch: &mut Option<RelayFetch>) {
+    ///
+    /// `landed`: the sends of title bytes the card had received once the
+    /// flights being landed had run ([`Flight::queue_order`]). On the copy
+    /// queue (`crate::copy_queue`) the fetch runs beside later work, so
+    /// that is all it may count on.
+    fn relay_card_back(&self, plans: &[&CardPlan], fetch: &mut Option<RelayFetch>, landed: u64) {
         let differs = {
             let work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
             work.as_ref()
@@ -3587,9 +3623,17 @@ impl Host {
                 }
             }
         }
+        let copy_queue = fetch.as_ref().is_some_and(|f| f.copy.is_some())
+            || (fetch.is_none() && crate::copy_queue::on());
         if pieces.is_empty() {
-            // Nothing to fetch: every send so far is older than the next fetch.
-            crate::shadow::relay_fetched(*QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
+            // Nothing to fetch: every send so far is older than the next
+            // fetch on the main queue; on the copy queue, those the card
+            // had when these flights had run.
+            crate::shadow::relay_fetched(if copy_queue {
+                landed
+            } else {
+                *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner())
+            });
             return;
         }
         if fetch.is_none() {
@@ -3615,6 +3659,28 @@ impl Host {
         let ((allocator, list), fence, event, sent) =
             (f.list.clone(), f.fence.clone(), f.event, f.sent);
         let waiting = std::time::Instant::now();
+        if let Some(copy) = f.copy.as_ref() {
+            // SAFETY: live buffers (the copies are held by the plans); this
+            // thread's queue, fence and event.
+            let ran = unsafe {
+                copy.run(
+                    &buffer,
+                    pieces.iter().map(|(shadow, lo, hi, at)| {
+                        (*at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64)
+                    }),
+                    &fence,
+                    sent,
+                    event,
+                )
+            };
+            if let Err(e) = ran {
+                fail(format_args!(
+                    "what shaders wrote to the card's memory could not be fetched on the copy queue ({e}, VICTORY_RELAY=1)"
+                ));
+            }
+            self.relay_fetched_merge(&pieces, data, waiting, total, landed);
+            return;
+        }
         // SAFETY: the list's last run was waited for by this thread; live
         // buffers (the copies are held by the plans); the fence and the
         // event are this thread's.
@@ -3652,6 +3718,20 @@ impl Host {
                 "what shaders wrote to the card's memory could not be fetched ({e}, VICTORY_RELAY=1)"
             )),
         };
+        self.relay_fetched_merge(&pieces, data, waiting, total, after);
+    }
+
+    /// The end of [`Host::relay_card_back`]: the fetch into `data` has run
+    /// (since `waiting`, `total` bytes); what shaders wrote goes into
+    /// title memory, leaving out what sends after send `after` put there.
+    fn relay_fetched_merge(
+        &self,
+        pieces: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64)],
+        data: usize,
+        waiting: std::time::Instant,
+        total: u64,
+        after: u64,
+    ) {
         let us = waiting.elapsed().as_micros() as u64;
         RELAY_STATS[3].fetch_add(us, Ordering::Relaxed);
         {
@@ -3663,7 +3743,7 @@ impl Host {
         }
         let mut title = Vec::new();
         let mut written = 0;
-        for (shadow, lo, hi, at) in &pieces {
+        for (shadow, lo, hi, at) in pieces {
             // SAFETY: the mapping of the fetched bytes, `total` of them;
             // the copy into it has run.
             let gpu =
@@ -3712,7 +3792,8 @@ impl Host {
                 }
                 let plans: Vec<&CardPlan> =
                     flights.iter().filter_map(|f| f.card.as_ref()).collect();
-                self.relay_card_back(&plans, fetch);
+                let landed = flights.iter().map(|f| f.queue_order).max().unwrap_or(0);
+                self.relay_card_back(&plans, fetch, landed);
                 let mut back: Vec<Declared> = Vec::new();
                 for flight in &flights {
                     for (shadow, ranges) in &flight.back {
@@ -4025,6 +4106,7 @@ impl Host {
                 order,
                 card: sent.card,
                 back: sent.back,
+                queue_order: sent.queue_order,
             }));
             items.extend(
                 sent.writes
@@ -4086,6 +4168,7 @@ impl Host {
                 order: Vec::new(),
                 card: sent.card,
                 back: sent.back,
+                queue_order: sent.queue_order,
             }));
             items.extend(
                 sent.writes
@@ -4427,6 +4510,12 @@ impl Host {
             settled += settling.elapsed();
         }
         let card = self.card_before(runs, flown);
+        // The sends so far go to the queue ahead of these lists.
+        let queue_order = if relay() {
+            *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner())
+        } else {
+            0
+        };
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
@@ -4468,6 +4557,7 @@ impl Host {
                 card,
                 back,
                 writes,
+                queue_order,
             };
             working(was_working);
             return Some((submitted, sent));

@@ -3197,16 +3197,7 @@ impl Shadow {
         let skip: Vec<(usize, usize)> = {
             let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
             let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
-            dirty
-                .iter()
-                .copied()
-                .chain(
-                    sent.iter()
-                        .filter(|s| s.2 > fetched_after)
-                        .map(|s| (s.0, s.1)),
-                )
-                .filter(|&(a, b)| a < at + n && b > at)
-                .collect()
+            left_to_title(&dirty, &sent, fetched_after, at, at + n)
         };
         title.clear();
         title.resize(n, 0);
@@ -3225,6 +3216,36 @@ impl Shadow {
         n
     }
 }
+
+/// For the relay's merge of a fetch (`Shadow::card_merge_relay`): the
+/// ranges of `[from, to)` (offsets in a copy in the card's memory) whose
+/// bytes stay the title's, whatever the fetch brought: those of the CPU's
+/// side not sent up yet (`dirty`), and those sent up (`sent`: range, send
+/// number) after send `fetched_after`, which the card may not have had
+/// when the fetch read it. A fetch on the main queue counts every send put
+/// on the queue ahead of it; one on the relay's copy queue only those ahead
+/// of the flights it lands (`crate::copy_queue`).
+pub(crate) fn left_to_title(
+    dirty: &[(usize, usize)],
+    sent: &[(usize, usize, u64)],
+    fetched_after: u64,
+    from: usize,
+    to: usize,
+) -> Vec<(usize, usize)> {
+    dirty
+        .iter()
+        .copied()
+        .chain(
+            sent.iter()
+                .filter(|s| s.2 > fetched_after)
+                .map(|s| (s.0, s.1)),
+        )
+        .filter(|&(a, b)| a < to && b > from)
+        .collect()
+}
+
+#[cfg(test)]
+mod relay_order_tests;
 
 struct Entry {
     end: u64,
