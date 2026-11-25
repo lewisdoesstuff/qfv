@@ -431,9 +431,10 @@ pub(crate) struct State {
     /// Graphics, compute.
     host_roots: [usize; 2],
     host_heaps: [usize; 2],
-    /// Tables made afresh in this list: (table, slot count, contents) → first
-    /// dynamic slot.
-    fresh_tables: std::collections::HashMap<(u64, u32, u64), u32>,
+    /// Tables made afresh in this list: (table, slot count, hash of the
+    /// contents) → first dynamic slot, and with
+    /// `crate::once_per_list::table_hash` the records, compared on a hit.
+    fresh_tables: std::collections::HashMap<(u64, u32, u128), (u32, Vec<[u32; 3]>)>,
     /// Of them, large ones by table (`VICTORY_LARGE_TABLES=1`): the records
     /// each was made from and its first dynamic slot. A shader that reads
     /// fewer of the same records takes the same slots.
@@ -694,9 +695,7 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
         shadow.refresh(list, address, len);
         return Some(gpu);
     }
-    let (gpu, to) = list.scratch(len)?;
-    list.defer_fill(to, address as *const u8, len as usize);
-    Some(gpu)
+    list.fill_scratch(address as *const u8, len)
 }
 
 macro_rules! once {
@@ -1225,10 +1224,9 @@ impl State {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
-            list.used_pipeline(&p.name);
-            // The title may release the pipeline before it submits the list.
-            list.keep(&p.pso);
-            list.keep(&p.root);
+            // The title may release the pipeline before it submits the list:
+            // the list keeps it and its root signature.
+            list.bind_pipeline(&p.name, &p.pso, &p.root);
         }
         for stage in &p.stages {
             let t = stage.translated();
@@ -2921,6 +2919,8 @@ impl State {
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(&view) {
                 host.texture_slot_tabled(index, true);
+            } else {
+                host.buffer_slot_tabled(index);
             }
         }
     }
@@ -3047,18 +3047,32 @@ impl State {
                 })
                 .collect();
             // The table and what its entries hold (record words).
-            let key = {
+            // XXH3 and then the words compared (Belobug b41f3f3f), or as before
+            // a SipHash alone.
+            let quick = crate::once_per_list::table_hash();
+            let key = if quick {
+                // SAFETY: `[u32; 3]` has no padding.
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(records.as_ptr().cast::<u8>(), records.len() * 12)
+                };
+                (table, n, crate::bytes::content_hash(bytes))
+            } else {
                 use std::hash::{Hash, Hasher};
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 for record in &records {
                     record.hash(&mut h);
                 }
-                (table, n, h.finish())
+                (table, n, u128::from(h.finish()))
             };
-            let hit = self.fresh_tables.get(&key).copied().or_else(|| {
-                let made = self.large_tables.get(&table).filter(|_| large)?;
-                crate::large_tables::shared(made, &records[..read as usize])
-            });
+            let hit = self
+                .fresh_tables
+                .get(&key)
+                .filter(|(_, was)| !quick || *was == records)
+                .map(|&(first, _)| first)
+                .or_else(|| {
+                    let made = self.large_tables.get(&table).filter(|_| large)?;
+                    crate::large_tables::shared(made, &records[..read as usize])
+                });
             if let Some(first) = hit {
                 // Constant buffers read in place: refreshed for this draw
                 // too (a copy step may have come between).
@@ -3095,12 +3109,18 @@ impl State {
                 made.push((slot, u32::MAX));
                 continue;
             };
-            self.fresh_tables.insert(key, first);
             if large {
+                self.fresh_tables.insert(
+                    key,
+                    (first, if quick { records.clone() } else { Vec::new() }),
+                );
                 self.large_tables
                     .entry(table)
                     .or_default()
                     .push((records, first));
+            } else {
+                self.fresh_tables
+                    .insert(key, (first, if quick { records } else { Vec::new() }));
             }
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, first, n));
@@ -3116,16 +3136,19 @@ impl State {
                     Some(View::Constant(address, size)) => {
                         // Read where it is, in the queue's order
                         // (`crate::cbv_in_place`); else filled.
+                        if let Some(title) = title_first {
+                            host.buffer_slot_tabled(title + k);
+                        }
                         if let Some((gpu, buffer)) = crate::cbv_in_place::place(list, address, size)
                         {
                             host.constant_in(index, gpu, size, buffer);
                             continue;
                         }
-                        let Some((gpu, to)) = list.scratch(u64::from(size)) else {
+                        let Some(gpu) = list.fill_scratch(address as *const u8, u64::from(size))
+                        else {
                             host.make_null(index);
                             continue;
                         };
-                        list.defer_fill(to, address as *const u8, size as usize);
                         host.constant_at(index, gpu, size);
                     }
                     Some(view) => {
@@ -3144,12 +3167,14 @@ impl State {
                         // (its texture is up to date now), and made in
                         // place as the texture pass would have made it,
                         // for a shader that picks it by index all the same.
-                        if let Some(title) = title_first
-                            && crate::descriptor::host::is_texture_view(&view)
-                        {
-                            host.texture_slot_tabled(title + k, kind.is_some());
-                            if kind.is_some() {
-                                host.mirror(title + k, table + u64::from(k) * 32, true);
+                        if let Some(title) = title_first {
+                            if crate::descriptor::host::is_texture_view(&view) {
+                                host.texture_slot_tabled(title + k, kind.is_some());
+                                if kind.is_some() {
+                                    host.mirror(title + k, table + u64::from(k) * 32, true);
+                                }
+                            } else {
+                                host.buffer_slot_tabled(title + k);
                             }
                         }
                     }

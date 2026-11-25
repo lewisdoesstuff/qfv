@@ -737,6 +737,7 @@ pub(crate) fn record_clamp_into(
     src: (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     spec: (u32, u32, u32),
+    bound: &mut bool,
 ) -> bool {
     let Some(c) = clamp() else {
         return false;
@@ -752,15 +753,22 @@ pub(crate) fn record_clamp_into(
     // SAFETY: an open list; our root signature and pipeline; live source,
     // count, destination and budget buffers (the notes slot is the budget's:
     // no note is written for draws).
+    // `bound`: the clamps before this one in `l` bound the signature,
+    // pipeline and budget already (`crate::once_per_list::clamp_bind`; only
+    // clamps record compute state in a clamp prelude, all with the same
+    // three).
     unsafe {
-        l.SetComputeRootSignature(&c.root);
-        l.SetPipelineState(&c.pso);
+        if !*bound {
+            l.SetComputeRootSignature(&c.root);
+            l.SetPipelineState(&c.pso);
+            l.SetComputeRootUnorderedAccessView(4, budget);
+            l.SetComputeRootUnorderedAccessView(5, budget);
+            *bound = crate::once_per_list::clamp_bind();
+        }
         l.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
         l.SetComputeRootShaderResourceView(1, src_gpu);
         l.SetComputeRootShaderResourceView(2, count_gpu);
         l.SetComputeRootUnorderedAccessView(3, dst_gpu);
-        l.SetComputeRootUnorderedAccessView(4, budget);
-        l.SetComputeRootUnorderedAccessView(5, budget);
         l.Dispatch(spec.2.div_ceil(64), 1, 1);
     }
     true

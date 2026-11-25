@@ -2096,6 +2096,17 @@ struct Deferred {
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: std::collections::HashSet<(usize, usize, usize)>,
+    /// Buffer ranges declared written by shaders since the last title
+    /// copy (host copy, address, bytes): declaring them again changes
+    /// nothing (`crate::once_per_list::gpu_write`).
+    gpu_written: std::collections::HashSet<(usize, usize, usize)>,
+    /// Upload memory filled from title memory since the last title copy
+    /// (source, bytes) → its host GPU address, which a second fill would
+    /// find holding the same bytes (`crate::once_per_list::fill`).
+    filled: std::collections::HashMap<(usize, usize), u64>,
+    /// Host pipelines (by address) the list keeps already
+    /// (`crate::once_per_list::pipeline`).
+    bound: std::collections::HashSet<usize>,
     /// Textures whose contents the list brings up to date.
     textures: std::collections::HashSet<usize>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
@@ -4192,16 +4203,22 @@ fn continues(last: (usize, usize, usize), next: (usize, usize, usize)) -> bool {
 fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
     budget!(Declared);
     let mut back: Vec<Declared> = Vec::new();
+    // Unique ranges found with a set, not a scan (Belobug dd799aad).
+    let mut seen = std::collections::HashSet::new();
+    let once = crate::once_per_list::gpu_write();
     for list in runs {
         for step in &list.deferred().copies {
             if let Step::GpuWrite(shadow, address, len) = step {
                 let range = (*address, *address + *len);
+                if once && !seen.insert((std::sync::Arc::as_ptr(shadow) as usize, range)) {
+                    continue;
+                }
                 match back
                     .iter_mut()
                     .find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow))
                 {
                     Some((_, ranges)) => {
-                        if !ranges.contains(&range) {
+                        if once || !ranges.contains(&range) {
                             ranges.push(range);
                         }
                     }
@@ -4793,15 +4810,20 @@ impl Host {
         }
         // The ranges this submission's shaders may write, per copy.
         let mut declared: Vec<(Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let once = crate::once_per_list::gpu_write();
         for list in runs {
             for step in &list.deferred().copies {
                 if let Step::GpuWrite(shadow, address, len) = step
                     && shadow.carded()
                 {
                     let range = (*address, *address + *len);
+                    if once && !seen.insert((Arc::as_ptr(shadow) as usize, range)) {
+                        continue;
+                    }
                     match declared.iter_mut().find(|(s, _)| Arc::ptr_eq(s, shadow)) {
                         Some((_, ranges)) => {
-                            if !ranges.contains(&range) {
+                            if once || !ranges.contains(&range) {
                                 ranges.push(range);
                             }
                         }
@@ -8021,6 +8043,37 @@ impl HostList {
         }
     }
 
+    /// A pipeline the list binds: noted ([`HostList::used_pipeline`]), and
+    /// it and its root signature kept until the reset, the first time only
+    /// with `crate::once_per_list::pipeline` (the list keeps the first, so
+    /// its address names the same pipeline from then on).
+    pub(crate) fn bind_pipeline(
+        &self,
+        name: &str,
+        pso: &ID3D12PipelineState,
+        root: &ID3D12RootSignature,
+    ) {
+        if crate::once_per_list::pipeline() {
+            let mut deferred = self.deferred();
+            if !deferred.bound.insert(pso.as_raw() as usize) {
+                drop(deferred);
+                // The card's clock still notes each switch.
+                if crate::cardmeter::pipelines() {
+                    self.used_pipeline(name);
+                }
+                return;
+            }
+            deferred.kept.push(pso.clone().into());
+            deferred.kept.push(root.clone().into());
+            drop(deferred);
+            self.used_pipeline(name);
+            return;
+        }
+        self.used_pipeline(name);
+        self.keep(pso);
+        self.keep(root);
+    }
+
     /// Diagnostics: the steps recorded so far.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn steps_so_far(&self) -> usize {
@@ -8051,6 +8104,8 @@ impl HostList {
             .copies
             .push(Step::Copy(dst as usize, src as usize, len));
         deferred.refreshed.clear();
+        deferred.gpu_written.clear();
+        deferred.filled.clear();
     }
 
     /// Copies `len` bytes of title memory at `src` into the list's upload
@@ -8059,6 +8114,29 @@ impl HostList {
         self.deferred()
             .copies
             .push(Step::Fill(dst as usize, src as usize, len));
+    }
+
+    /// The host GPU address of `len` bytes of the list's upload memory that
+    /// hold the title memory at `src` as of the list's submission: one fill
+    /// for every ask until a step writes title memory
+    /// (`crate::once_per_list::fill`).
+    pub(crate) fn fill_scratch(&self, src: *const u8, len: u64) -> Option<u64> {
+        let once = crate::once_per_list::fill();
+        let key = (src as usize, len as usize);
+        if once && let Some(&gpu) = self.deferred().filled.get(&key) {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::FillsOnce, 1);
+            return Some(gpu);
+        }
+        let (gpu, to) = self.scratch(len)?;
+        let mut deferred = self.deferred();
+        deferred
+            .copies
+            .push(Step::Fill(to as usize, src as usize, len as usize));
+        if once {
+            deferred.filled.insert(key, gpu);
+        }
+        Some(gpu)
     }
 
     /// Brings `[address, address + len)` of a buffer's host copy up to date
@@ -8088,7 +8166,17 @@ impl HostList {
         len: usize,
     ) {
         crate::indirect_hoist::written(self);
-        self.deferred()
+        let mut deferred = self.deferred();
+        if crate::once_per_list::gpu_write()
+            && !deferred
+                .gpu_written
+                .insert((std::sync::Arc::as_ptr(shadow) as usize, address, len))
+        {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::GpuWritesOnce, 1);
+            return;
+        }
+        deferred
             .copies
             .push(Step::GpuWrite(shadow.clone(), address, len));
     }
@@ -8394,8 +8482,11 @@ impl HostList {
     /// Runs `work` when the list is submitted, in order with its copies.
     /// `work` may write title memory (refreshes after it copy again).
     pub(crate) fn defer(&self, work: impl Fn() + Send + 'static) {
-        self.deferred().copies.push(Step::Run(Box::new(work)));
-        self.deferred().refreshed.clear();
+        let mut deferred = self.deferred();
+        deferred.copies.push(Step::Run(Box::new(work)));
+        deferred.refreshed.clear();
+        deferred.gpu_written.clear();
+        deferred.filled.clear();
     }
 
     /// As [`HostList::defer`], for work that writes only host memory.
