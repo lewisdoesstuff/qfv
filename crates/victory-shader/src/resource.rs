@@ -239,7 +239,7 @@ pub fn track(
             let mut first_lane = Vec::new();
             let mut offset = Vec::new();
             let mut descriptor = |op: &Operand, role| -> Result<(), ShaderError> {
-                let source = t.descriptor(inst, op, b).map_err(fail)?;
+                let source = t.descriptor(inst, op, site).map_err(fail)?;
                 // A descriptor the code keeps per lane ([`Tracer::lane_copies`])
                 // is the same in every lane: its loop is lowered as it stands
                 // and needs no proof.
@@ -1151,8 +1151,9 @@ impl<'a> Tracer<'a> {
         self.address(lo, hi, extra)
     }
 
-    /// The source of the descriptor operand `op` of `inst`, in block `at`.
-    fn descriptor(&self, inst: &Inst, op: &Operand, at: usize) -> Result<Source, &'static str> {
+    /// The source of the descriptor operand `op` of `inst`, the `i`th of
+    /// block `at`.
+    fn descriptor(&self, inst: &Inst, op: &Operand, (at, i): Site) -> Result<Source, &'static str> {
         let Operand::Scalar { code, dwords } = *op else {
             return Err("a descriptor not in SGPRs");
         };
@@ -1160,8 +1161,13 @@ impl<'a> Tracer<'a> {
             .map(|k| inst.read(Reg::S(code + k)).map(|v| self.origin(v)))
             .collect::<Option<Vec<_>>>()
             .ok_or("a descriptor not in SGPRs")?;
-        // Only the lanes that reach the access read the descriptor.
+        // Only the lanes that run the access read the descriptor: those that
+        // reach it, in its EXEC. (Where branches are taken wave-wide,
+        // `structure_wide`, reaching a block says little: EXEC says who runs.)
         let mut known = Vec::from_iter(self.lanes.map(|l| (l.reach[at], true)));
+        if let Some(Some(guard)) = self.lanes.and_then(|l| l.guards.get(at)?.get(i).copied()) {
+            known.push((guard, true));
+        }
         self.classify(&words, &mut Vec::new(), &mut known)
     }
 
@@ -1261,14 +1267,8 @@ impl<'a> Tracer<'a> {
         for (j, &q) in preds.iter().enumerate() {
             let n = known.len();
             known.push((lanes.reach[q], true));
-            if let LaneExit::Branch {
-                when,
-                taken,
-                not_taken,
-            } = lanes.exits[q]
-                && taken != not_taken
-            {
-                known.push((when, taken == block));
+            if let Some(fact) = edge_fact(lanes, q, block) {
+                known.push(fact);
             }
             let possible = self.meet(lanes, known);
             known.truncate(n);
@@ -1903,14 +1903,8 @@ impl<'a> Tracer<'a> {
         for (j, &q) in preds.iter().enumerate() {
             let n = known.len();
             known.push((lanes.reach[q], true));
-            if let LaneExit::Branch {
-                when,
-                taken,
-                not_taken,
-            } = lanes.exits[q]
-                && taken != not_taken
-            {
-                known.push((when, taken == block));
+            if let Some(fact) = edge_fact(lanes, q, block) {
+                known.push(fact);
             }
             let arg = if self.meet(lanes, known) {
                 let edge: Vec<Term> = words
@@ -2736,6 +2730,40 @@ pub(crate) fn inline(code: u8) -> Option<u32> {
         248 => Some(0x3E22_F983),
         _ => None,
     }
+}
+
+/// What a lane that came into `to` from `q` says about the condition of the
+/// branch closing `q`, if anything. A lane's own branch goes its own way. A
+/// branch the whole wave takes together ([`structure_wide`]) goes one way
+/// when some lane's `when` holds (`wave_any`, or, the other way round, when
+/// every lane's does): a lane whose own bit would send the wave that way
+/// cannot have come the other, but one that came the forced way says nothing.
+///
+/// [`structure_wide`]: crate::structure::structure_wide
+fn edge_fact(lanes: &Structured, q: usize, to: usize) -> Option<(Bool, bool)> {
+    let LaneExit::Branch {
+        when,
+        taken,
+        not_taken,
+    } = lanes.exits[q]
+    else {
+        return None;
+    };
+    if taken == not_taken {
+        return None;
+    }
+    let came_taken = taken == to;
+    if lanes.wide.contains(&q) {
+        // taken when some lane's `when` holds: a lane that came by the other
+        // edge has it clear; taken when every lane's holds: a lane that came
+        // by `taken` has it set.
+        match lanes.wave_any.get(q).copied().flatten() {
+            Some(true) if !came_taken => {}
+            Some(false) if came_taken => {}
+            _ => return None,
+        }
+    }
+    Some((when, came_taken))
 }
 
 #[cfg(test)]
