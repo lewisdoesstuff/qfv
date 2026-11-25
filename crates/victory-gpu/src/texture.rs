@@ -23,6 +23,18 @@ use windows::Win32::Graphics::Direct3D12::*;
 use crate::host::{HostList, host};
 use crate::object::This;
 
+/// `$e`, its time added to the S6 survey's `$what` in diagnostics builds
+/// (`crate::texture_survey`).
+macro_rules! survey {
+    ($what:ident, $e:expr) => {{
+        #[cfg(feature = "diagnostics")]
+        let out = crate::texture_survey::timed(crate::texture_survey::Spent::$what, || $e);
+        #[cfg(not(feature = "diagnostics"))]
+        let out = $e;
+        out
+    }};
+}
+
 macro_rules! once {
     ($($arg:tt)*) => {{
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -1010,7 +1022,10 @@ impl Staging {
             // Read through the copy, which stands unmapped pages: memory of
             // big pools is too slow to ask page by page.
             with_read(size, |read| {
-                crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                survey!(
+                    Read,
+                    crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false)
+                );
                 self.detile(read);
             });
             #[cfg(feature = "diagnostics")]
@@ -1064,7 +1079,7 @@ impl Staging {
         } else {
             waited(2, crate::watch::title_memory_reading)
         };
-        if !committed(self.memory, size) {
+        if !survey!(Committed, committed(self.memory, size)) {
             // Partly mapped: a streamed texture with only some mips' pages
             // there, the usual state while it streams in. Read through the
             // copy, which stands unmapped pages (zeros), and upload what
@@ -1082,7 +1097,10 @@ impl Staging {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
-                crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                survey!(
+                    Read,
+                    crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false)
+                );
                 let hash = self::hash(read);
                 if last.hash == Some(hash) {
                     return false;
@@ -1190,6 +1208,10 @@ impl Staging {
                 "a sampled texture's memory is all zero (not streamed yet, or a failed BCPack read)"
             );
         }
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        let _survey = Survey(self, started);
         for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
             let (mip, slice) = (i as u32 % self.mips, i as u32 / self.mips);
             let f = footprint.Footprint;
@@ -1212,6 +1234,20 @@ impl Staging {
                 return;
             }
         }
+    }
+}
+
+/// Diagnostics: on drop, a detile's time and layout go to the S6 survey
+/// (`crate::texture_survey`), whichever way the detile loop ended.
+#[cfg(feature = "diagnostics")]
+struct Survey<'a>(&'a Staging, std::time::Instant);
+
+#[cfg(feature = "diagnostics")]
+impl Drop for Survey<'_> {
+    fn drop(&mut self) {
+        let nanos = self.1.elapsed().as_nanos() as u64;
+        crate::texture_survey::detiled(&self.0.layout, self.0.footprints.len() as u64, nanos);
+        crate::texture_survey::add_detile(nanos);
     }
 }
 

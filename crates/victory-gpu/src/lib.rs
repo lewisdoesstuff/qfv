@@ -74,6 +74,8 @@ mod shadow;
 pub mod signature;
 #[cfg(windows)]
 mod texture;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod texture_survey;
 #[cfg(windows)]
 mod tiles;
 #[cfg(windows)]

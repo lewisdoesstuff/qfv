@@ -1126,6 +1126,114 @@ mod tests {
         assert_eq!(l.mips[0].offset, 8192 + 16384);
     }
 
+    /// The CPU detiler's speed against a plain copy of the same bytes
+    /// (stage S6's question: what moving the detile to the card saves when
+    /// the tiled bytes must still be copied up). Ignored by default; run
+    /// with `cargo test --release -p victory-formats -- --ignored
+    /// detile_throughput --nocapture`.
+    #[test]
+    #[ignore]
+    fn detile_throughput() {
+        let cases = [
+            (
+                "BC7 2048x2048 64KB_D",
+                2048,
+                2048,
+                12,
+                16,
+                4,
+                Swizzle::SW_64KB_D,
+            ),
+            (
+                "BC1 2048x2048 64KB_D",
+                2048,
+                2048,
+                12,
+                8,
+                4,
+                Swizzle::SW_64KB_D,
+            ),
+            (
+                "RGBA8 1024x1024 64KB_D",
+                1024,
+                1024,
+                11,
+                4,
+                1,
+                Swizzle::SW_64KB_D,
+            ),
+            (
+                "RGBA8 1024x1024 4KB_S",
+                1024,
+                1024,
+                11,
+                4,
+                1,
+                Swizzle::SW_4KB_S,
+            ),
+            (
+                "R8 1024x1024 64KB_S",
+                1024,
+                1024,
+                11,
+                1,
+                1,
+                Swizzle::SW_64KB_S,
+            ),
+            ("BC7 256x256 4KB_D", 256, 256, 9, 16, 4, Swizzle::SW_4KB_D),
+        ];
+        for (name, w, h, mips, bpe, block, swizzle) in cases {
+            let l = Layout::new(&Desc {
+                block,
+                ..desc(w, h, mips, bpe, swizzle)
+            })
+            .unwrap();
+            let tiled: Vec<u8> = (0..l.size).map(|i| (i * 31 / 7) as u8).collect();
+            let parts: Vec<(usize, usize, usize)> = l
+                .mips
+                .iter()
+                .map(|m| {
+                    let pitch = (m.width as usize * bpe as usize).next_multiple_of(256);
+                    (pitch, m.height as usize, pitch * m.height as usize)
+                })
+                .collect();
+            let total: usize = parts.iter().map(|p| p.2.next_multiple_of(512)).sum();
+            let mut linear = vec![0u8; total];
+            let mut copy = vec![0u8; l.size as usize];
+            let rounds = (256 << 20) / l.size.max(1) as usize + 1;
+            let started = std::time::Instant::now();
+            for _ in 0..rounds {
+                let mut at = 0;
+                for (mip, &(pitch, rows, len)) in parts.iter().enumerate() {
+                    l.detile(
+                        &tiled,
+                        mip as u32,
+                        0,
+                        &mut linear[at..at + len],
+                        pitch,
+                        pitch * rows,
+                    )
+                    .unwrap();
+                    at += len.next_multiple_of(512);
+                }
+            }
+            let detile = started.elapsed().as_secs_f64();
+            let started = std::time::Instant::now();
+            for _ in 0..rounds {
+                copy.copy_from_slice(std::hint::black_box(&tiled));
+            }
+            let memcpy = started.elapsed().as_secs_f64();
+            let gb = (l.size as f64 * rounds as f64) / 1e9;
+            eprintln!(
+                "{name}: {} KiB, detile {:.1} GB/s, memcpy {:.1} GB/s",
+                l.size >> 10,
+                gb / detile,
+                gb / memcpy
+            );
+            std::hint::black_box(&linear);
+        }
+    }
+
     #[test]
     fn depth_stencil_is_two_planes() {
         let t = Texture::new(&TextureDesc {
