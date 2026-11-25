@@ -56,7 +56,7 @@ pub(crate) struct Staging {
     uploaded: std::sync::atomic::AtomicBool,
     /// When a list last recorded a use of it (`crate::host::moment`).
     used: std::sync::atomic::AtomicU64,
-    /// What was last detiled, for `VICTORY_STALE_TEXTURES` ([`stale`]).
+    /// What was last detiled, for `VICTORY_VIDEO_STALE_DIAG` ([`stale`]).
     #[cfg(feature = "diagnostics")]
     seen: Mutex<stale::Seen>,
 }
@@ -844,7 +844,7 @@ impl Staging {
 
 #[cfg(feature = "diagnostics")]
 impl Staging {
-    /// `VICTORY_STALE_TEXTURES`: `tiled` (the texture's memory) was
+    /// `VICTORY_VIDEO_STALE_DIAG`: `tiled` (the texture's memory) was
     /// detiled into the staging buffer.
     fn saw(&self, tiled: &[u8]) {
         if !stale::on() {
@@ -865,7 +865,7 @@ impl Staging {
         }
     }
 
-    /// `VICTORY_STALE_TEXTURES`: a refresh left the staging buffer as it
+    /// `VICTORY_VIDEO_STALE_DIAG`: a refresh left the staging buffer as it
     /// was, by `path`'s reckoning (nothing written). Hashes the memory and
     /// says whether it still holds what was last detiled.
     fn kept(&self, path: &'static str) {
@@ -896,8 +896,8 @@ impl Staging {
     }
 }
 
-/// `VICTORY_STALE_TEXTURES=1` (diagnostics builds; until the first frame of
-/// 500 draws, and up to frame `VICTORY_STALE_TEXTURES_UNTIL` if set):
+/// `VICTORY_VIDEO_STALE_DIAG=1` (diagnostics builds; until the first frame of
+/// 500 draws, and up to frame `VICTORY_VIDEO_STALE_DIAG_UNTIL` if set):
 /// whether what a title texture's
 /// staging buffer holds is what its title memory holds. At every refresh
 /// that leaves the staging buffer as it was (the write watch, the guards,
@@ -939,9 +939,9 @@ mod stale {
     pub(super) fn on() -> bool {
         static ON: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
         ON.get_or_init(|| {
-            std::env::var_os("VICTORY_STALE_TEXTURES").filter(|v| v == "1")?;
+            std::env::var_os("VICTORY_VIDEO_STALE_DIAG").filter(|v| v == "1")?;
             Some(
-                std::env::var("VICTORY_STALE_TEXTURES_UNTIL")
+                std::env::var("VICTORY_VIDEO_STALE_DIAG_UNTIL")
                     .ok()
                     .and_then(|v| v.trim().parse().ok())
                     .unwrap_or(u64::MAX),
