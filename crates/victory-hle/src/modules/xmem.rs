@@ -389,8 +389,8 @@ impl Section {
 /// Whether DirectStorage writes physical pages through the section's one
 /// long-lived view of ours ([`Section::alias`], which the GPU side's
 /// copy-back writes through too) instead of a view mapped and unmapped for
-/// each request (`VICTORY_DSTORAGE_SECTION_VIEW=1`; off by default until
-/// measured). A view per request costs a map, a commit, a soft fault on
+/// each request (on by default since runs 161 and 173;
+/// `VICTORY_DSTORAGE_SECTION_VIEW=0`: a view each, as before). A view per request costs a map, a commit, a soft fault on
 /// each 4 KiB page written and an unmap that flushes every core's TLB, each
 /// under the process's address-space lock, which the GPU side's guards
 /// (`VirtualProtect`) and the title's mapping calls take too.
@@ -399,7 +399,8 @@ fn section_views() -> bool {
         1 => false,
         2 => true,
         _ => {
-            let on = std::env::var("VICTORY_DSTORAGE_SECTION_VIEW").is_ok_and(|v| v.trim() == "1");
+            let on =
+                std::env::var("VICTORY_DSTORAGE_SECTION_VIEW").map_or(true, |v| v.trim() != "0");
             SECTION_VIEWS.store(if on { 2 } else { 1 }, Ordering::Relaxed);
             on
         }

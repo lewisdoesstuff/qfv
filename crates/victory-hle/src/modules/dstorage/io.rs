@@ -1,5 +1,7 @@
 //! DirectStorage file reads that run in parallel, and the buffers a worker
-//! keeps (`VICTORY_DSTORAGE_IO=1`; off by default until measured).
+//! keeps (on by default; `VICTORY_DSTORAGE_IO=0`: off, as before). With it and
+//! the two other switches of runs 161 and 173 the world was reached after
+//! 113 and 111 s, against 195 and 127 s without (runs 159, 151).
 //!
 //! After upstream PR #2427 (Marvisak/VIctory, "cut cold launch to the first
 //! screen from 49 s to 21 s", by imjustprism; GPL-3.0 like this tree),
@@ -26,10 +28,10 @@ use super::{E_OUTOFMEMORY, HRESULT, from_win32};
 
 /// Whether files open overlapped, submits wake one worker a read, workers
 /// keep their buffers and a read that holds no staging is never refused
-/// for staging (`VICTORY_DSTORAGE_IO=1`).
+/// for staging (unless `VICTORY_DSTORAGE_IO=0`).
 pub(super) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_DSTORAGE_IO").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| std::env::var("VICTORY_DSTORAGE_IO").map_or(true, |v| v.trim() != "0"))
 }
 
 /// Largest buffer a worker keeps for its next request; a larger one is

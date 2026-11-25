@@ -132,7 +132,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         FILE_SHARE_READ,
         std::ptr::null(),
         OPEN_EXISTING,
-        // Overlapped with `VICTORY_DSTORAGE_IO=1`: the workers' reads of one
+        // Overlapped (unless `VICTORY_DSTORAGE_IO=0`): the workers' reads of one
         // file run at once (`io`).
         if io::on() { FILE_FLAG_OVERLAPPED } else { 0 },
         std::ptr::null_mut(),
@@ -470,7 +470,7 @@ impl Scheduler {
     }
 
     /// Moves queue `id`'s enqueued commands to the workers and wakes them,
-    /// after the lanes' lock is let go. With `VICTORY_DSTORAGE_IO=1` one
+    /// after the lanes' lock is let go. Unless `VICTORY_DSTORAGE_IO=0`, one
     /// worker a read (after upstream PR #2427): a worker looks for a read
     /// under the lock before it waits, a worker that finishes starts the
     /// next itself, and a start refused for staging sets `starved`, which
@@ -652,7 +652,7 @@ impl Lanes {
         let &(seq, request) = lane.reads.front()?;
         let staging = staging_bytes(&request);
         // A read that holds no staging needs no room (with
-        // `VICTORY_DSTORAGE_IO=1`; after upstream PR #2427): before, one
+        // unless `VICTORY_DSTORAGE_IO=0`; after upstream PR #2427): before, one
         // running request larger than the buffer held raw reads back.
         let needs_room = staging > 0 || !io::on();
         if needs_room && self.staged > 0 && self.staged + staging > self.staging {
