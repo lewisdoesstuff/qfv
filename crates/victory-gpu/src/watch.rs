@@ -393,16 +393,17 @@ pub(crate) fn writes_memo(
             Some(memo),
         ));
     }
-    // View memory we guard already: the kernel would refuse the asking (it
-    // is not write-watched), so it is not asked.
-    let known_view = guarded && fast() && known_view(start);
     let mut count = (last - first) * PAGE / KERNEL_PAGE;
     j.found.resize(count.max(j.found.len()), 0);
     let mut granularity = 0;
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
+    // View memory the guards already hold cannot be write-watched: the
+    // kernel asking would only fail. Copies of it are flushed many times a
+    // frame, each time paying that failed call before the guards answer.
+    let known_view = guarded && fast() && known_view(first * PAGE);
+    // SAFETY: the answer buffer holds `count` entries.
     let failed = known_view
-        // SAFETY: the answer buffer holds `count` entries.
         || unsafe {
             GetWriteWatch(
                 WRITE_WATCH_FLAG_RESET,
@@ -414,9 +415,14 @@ pub(crate) fn writes_memo(
             )
         } != 0;
     #[cfg(feature = "diagnostics")]
-    if known_view {
-        crate::copystat::add(crate::copystat::C::ViewAsksSkipped, 1);
-    }
+    crate::copystat::add(
+        if known_view {
+            crate::copystat::C::WatchKnownView
+        } else {
+            crate::copystat::C::WatchFailed
+        },
+        failed as u64,
+    );
     let (guarded, seq) = if failed {
         count = 0;
         if !guarded {
@@ -510,14 +516,6 @@ pub(crate) fn fast() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_FAST").is_none_or(|v| v != "0"))
 }
 
-/// Whether the block at `start` is one we guard, or noted unmapped: view
-/// memory (as [`guard`] decides without asking Windows).
-fn known_view(start: usize) -> bool {
-    let g = guards();
-    let block = start / BLOCK;
-    g.protected.contains(&block) || g.absent.contains(&block)
-}
-
 /// What a copy knows of a range it brought up to date ([`writes_memo`]):
 /// every byte of `[from, to)` was current at asking `now`, and (for view
 /// memory) every block of it guarded and clean at guard change `guards`.
@@ -583,6 +581,25 @@ fn changed_after(
 
 /// Guarded blocks of view memory.
 const BLOCK: usize = PAGE;
+
+/// Whether the block holding `start` is view memory the guards already
+/// hold (read-only by our hand, or noted absent): asking the kernel's write
+/// watch about it can only fail. `VICTORY_VIEW_ASK=1` (or
+/// `VICTORY_GUARD_ASK=1`) asks the kernel anyway, as before.
+fn known_view(start: usize) -> bool {
+    static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let ask = *ASK.get_or_init(|| {
+        ["VICTORY_VIEW_ASK", "VICTORY_GUARD_ASK"]
+            .iter()
+            .any(|n| std::env::var_os(n).is_some_and(|v| v == "1"))
+    });
+    if ask {
+        return false;
+    }
+    let g = guards();
+    let first = start / BLOCK;
+    g.protected.contains(&first) || g.absent.contains(&first)
+}
 
 struct Guards {
     /// Blocks we made read-only.
