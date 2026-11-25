@@ -8719,6 +8719,20 @@ struct Batch {
     held: Vec<Held>,
 }
 
+/// Which title buffer copies [`Batch::hold`] holds (`VICTORY_COPY_HOLD`):
+/// 0 none (as before f2149cd), 1 title copies but no fills, 2 both (as
+/// f2149cd; the default of this build). A fill's destination is upload
+/// memory the submission's own lists read: held past their run, they read
+/// what it held before (run 217's corruption is the suspect).
+fn copy_hold() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_COPY_HOLD").as_deref() {
+        Ok("0") => 0,
+        Ok("1") => 1,
+        _ => 2,
+    })
+}
+
 /// A title buffer copy or fill held past its submission's run (upstream
 /// #2810): destination, source, bytes, whether the destination is title
 /// memory.
@@ -8860,6 +8874,11 @@ impl Batch {
     /// destination (a refresh for a dispatch behind it) still sees the old
     /// bytes, as it saw the old bytes of the shaders' writes before.
     fn hold(&mut self, dst: usize, src: usize, len: usize, title_dst: bool) -> bool {
+        match copy_hold() {
+            0 => return false,
+            1 if !title_dst => return false,
+            _ => {}
+        }
         let writes = &self.gpu_writes;
         if !touches(writes, src, src + len) && !(title_dst && touches(writes, dst, dst + len)) {
             return false;
@@ -8869,6 +8888,9 @@ impl Batch {
         {
             crate::copystat::add(crate::copystat::C::HeldCopies, 1);
             crate::copystat::add(crate::copystat::C::HeldBytes, len as u64);
+            if !title_dst {
+                crate::copystat::add(crate::copystat::C::HeldFills, 1);
+            }
         }
         if title_dst {
             push_range(&mut self.gpu_writes, 0, dst, dst + len);

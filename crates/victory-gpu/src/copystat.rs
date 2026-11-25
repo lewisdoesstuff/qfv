@@ -180,9 +180,11 @@ pub(crate) enum C {
     /// (upstream #2810, `Batch::hold`).
     HeldCopies,
     HeldBytes,
+    /// Of `HeldCopies`, the fills of upload memory.
+    HeldFills,
 }
 const COUNTERS: usize = 106;
-const _: () = assert!((C::HeldBytes as usize) < COUNTERS);
+const _: () = assert!((C::HeldFills as usize) < COUNTERS);
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
 pub(crate) fn add(c: C, n: u64) {
@@ -1322,9 +1324,10 @@ pub(crate) fn log(frames: f64) {
     );
     if c[C::HeldCopies as usize] > 0.0 {
         tracing::info!(
-            "  title copies held behind their submission's shaders (upstream #2810): {:.1} a frame,              {:.2} MB",
+            "  title copies held behind their submission's shaders (upstream #2810): {:.1} a frame,              {:.2} MB, {:.1} of them fills of upload memory (VICTORY_COPY_HOLD)",
             c[C::HeldCopies as usize],
             mb(c[C::HeldBytes as usize]),
+            c[C::HeldFills as usize],
         );
     }
     tracing::info!(
