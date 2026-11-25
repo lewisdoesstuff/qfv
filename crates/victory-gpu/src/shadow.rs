@@ -3746,6 +3746,12 @@ impl Shadow {
 
     /// Whether shaders read and write this copy in the card's own memory
     /// ([`cards`]).
+    /// Diagnostics: the copy's title memory (start, bytes).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn extent(&self) -> (usize, usize) {
+        (self.start as usize, self.len as usize)
+    }
+
     pub(crate) fn carded(&self) -> bool {
         self.card.is_some()
     }
