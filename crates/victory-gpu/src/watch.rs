@@ -797,51 +797,60 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     }
 }
 
-/// Registers the handler that takes writes to guarded blocks, once, ahead
-/// of the crash reporter's.
-pub(crate) fn install() {
+/// The handler that takes writes to guarded blocks: opens the block and
+/// notes it written. Also called by `crate::safe_copy`'s handler for a
+/// write fault in our own copy routine.
+///
+/// # Safety
+/// `info` is the exception being dispatched.
+pub(crate) unsafe extern "system" fn on_write(
+    info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
+) -> i32 {
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
     use windows_sys::Win32::System::Diagnostics::Debug::{
-        AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
-        EXCEPTION_POINTERS,
+        EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
     };
-    unsafe extern "system" fn on_write(info: *mut EXCEPTION_POINTERS) -> i32 {
-        // SAFETY: the system passes the exception being dispatched.
-        let r = unsafe { &*(*info).ExceptionRecord };
-        const WRITE: usize = 1;
-        if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS
-            || r.NumberParameters < 2
-            || r.ExceptionInformation[0] != WRITE
-        {
-            return EXCEPTION_CONTINUE_SEARCH;
-        }
-        let at = r.ExceptionInformation[1];
-        // A write-site sample's read-only page (diagnostics).
-        #[cfg(feature = "diagnostics")]
-        // SAFETY: the exception being dispatched.
-        if unsafe { crate::write_sites::sampled_fault(info, at) } {
-            return EXCEPTION_CONTINUE_EXECUTION;
-        }
-        // Held across both checks: another thread may have opened the block
-        // since this one faulted, and a copy may have guarded it again since
-        // (then it is ours again, not read-only for some other reason).
-        let mut g = guards();
-        if open(&mut g, at, at + 1) != 0 {
-            drop(g);
-            #[cfg(feature = "diagnostics")]
-            {
-                crate::copystat::add(crate::copystat::C::GuardFaults, 1);
-                // SAFETY: the exception being dispatched.
-                unsafe { crate::write_sites::guard_fault(info, at, BLOCK) };
-            }
-            return EXCEPTION_CONTINUE_EXECUTION;
-        }
-        if writable(at) {
-            EXCEPTION_CONTINUE_EXECUTION
-        } else {
-            EXCEPTION_CONTINUE_SEARCH
-        }
+    // SAFETY: the system passes the exception being dispatched.
+    let r = unsafe { &*(*info).ExceptionRecord };
+    const WRITE: usize = 1;
+    if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS
+        || r.NumberParameters < 2
+        || r.ExceptionInformation[0] != WRITE
+    {
+        return EXCEPTION_CONTINUE_SEARCH;
     }
+    let at = r.ExceptionInformation[1];
+    // A write-site sample's read-only page (diagnostics).
+    #[cfg(feature = "diagnostics")]
+    // SAFETY: the exception being dispatched.
+    if unsafe { crate::write_sites::sampled_fault(info, at) } {
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    // Held across both checks: another thread may have opened the block
+    // since this one faulted, and a copy may have guarded it again since
+    // (then it is ours again, not read-only for some other reason).
+    let mut g = guards();
+    if open(&mut g, at, at + 1) != 0 {
+        drop(g);
+        #[cfg(feature = "diagnostics")]
+        {
+            crate::copystat::add(crate::copystat::C::GuardFaults, 1);
+            // SAFETY: the exception being dispatched.
+            unsafe { crate::write_sites::guard_fault(info, at, BLOCK) };
+        }
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if writable(at) {
+        EXCEPTION_CONTINUE_EXECUTION
+    } else {
+        EXCEPTION_CONTINUE_SEARCH
+    }
+}
+
+/// Registers the handler that takes writes to guarded blocks ([`on_write`]),
+/// once, ahead of the crash reporter's.
+pub(crate) fn install() {
+    use windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler;
     static ONCE: std::sync::Once = std::sync::Once::new();
     #[cfg(feature = "diagnostics")]
     crate::write_sites::init();

@@ -5992,6 +5992,13 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // In user mode first (`crate::safe_copy`): a page that faults comes
+    // back as a failure, and the kernel's copy below then decides, as
+    // before.
+    // SAFETY: as below; a fault in either range is caught.
+    if crate::safe_copy::on() && unsafe { crate::safe_copy::copy(dst, src, len) } {
+        return true;
+    }
     let mut done = 0;
     // SAFETY: the destination is mapped writable memory of `len` bytes; the
     // kernel checks the source.
