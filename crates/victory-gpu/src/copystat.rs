@@ -127,8 +127,18 @@ pub(crate) enum C {
     WaitsForGroups,
     WaitsForBuffers,
     IndirectBounded,
+    /// Bytes of our copy-back written through the runtime's other mapping
+    /// of view memory with the guards shut (`watch::write_back`), and those
+    /// where a write to the blocks came in between.
+    WriteBackClean,
+    WriteBackRaced,
+    /// Pages of our copy-back found stale at a refresh: bytes compared
+    /// with title memory instead of copied whole, and of them the bytes
+    /// that differed and were copied (`Shadow::copy_diff`).
+    DiffChecked,
+    DiffCopied,
 }
-const COUNTERS: usize = 80;
+const COUNTERS: usize = 88;
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
 pub(crate) fn add(c: C, n: u64) {
@@ -1346,6 +1356,13 @@ pub(crate) fn log(frames: f64) {
         c[C::WaitsForBuffers as usize],
         c[C::IndirectBounded as usize],
         barrier_test()
+    );
+    tracing::info!(
+        "  our copy-back per frame: {:.1} MB written through the other mapping with the guards shut, {:.2} MB          where a write came in between; {:.1} MB of its pages compared at refresh instead of copied, {:.2} MB          of them differed and were copied",
+        c[C::WriteBackClean as usize] / 1e6,
+        c[C::WriteBackRaced as usize] / 1e6,
+        c[C::DiffChecked as usize] / 1e6,
+        c[C::DiffCopied as usize] / 1e6,
     );
     // What is compared after submissions, largest first, and how much of
     // it shaders had written.
