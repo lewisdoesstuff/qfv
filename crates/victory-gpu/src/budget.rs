@@ -1303,7 +1303,9 @@ fn sampler() {
             refresh_threads(&mut threads, me);
             listed = Instant::now();
         }
-        sample(&mut threads, &mut modules, &mut tally, &mut frames);
+        if sampling {
+            sample(&mut threads, &mut modules, &mut tally, &mut frames);
+        }
         if reported.elapsed() >= std::time::Duration::from_secs(5) {
             let wall = reported.elapsed();
             reported = Instant::now();
