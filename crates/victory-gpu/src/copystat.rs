@@ -175,9 +175,14 @@ pub(crate) enum C {
     /// Indirect draws whose records an earlier clamp of a window had
     /// bounded already (`VICTORY_INDIRECT_WINDOW`): no pass of ours.
     IndirectWindowHits,
+    /// Title buffer copies and fills held past their submission's run, and
+    /// their bytes: recorded behind its shaders' writes and touching them
+    /// (upstream #2810, `Batch::hold`).
+    HeldCopies,
+    HeldBytes,
 }
-const COUNTERS: usize = 104;
-const _: () = assert!((C::IndirectWindowHits as usize) < COUNTERS);
+const COUNTERS: usize = 106;
+const _: () = assert!((C::HeldBytes as usize) < COUNTERS);
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
 pub(crate) fn add(c: C, n: u64) {
@@ -1315,6 +1320,13 @@ pub(crate) fn log(frames: f64) {
         mb(c[C::TexHashed as usize]),
         mb(c[C::TexChanged as usize]),
     );
+    if c[C::HeldCopies as usize] > 0.0 {
+        tracing::info!(
+            "  title copies held behind their submission's shaders (upstream #2810): {:.1} a frame,              {:.2} MB",
+            c[C::HeldCopies as usize],
+            mb(c[C::HeldBytes as usize]),
+        );
+    }
     tracing::info!(
         "recording per frame ({frames:.0} frames): {:.0} list calls {:.1} ms (all recording \
          threads); {:.1} ms waiting for pipelines; dynamic slots: {:.0} tables asked, {:.0} \

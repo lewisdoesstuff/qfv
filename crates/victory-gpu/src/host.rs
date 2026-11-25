@@ -2620,6 +2620,8 @@ struct Sent {
     back: Vec<Declared>,
     /// Its bottom-of-pipe writes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
+    /// Its copies held past its run ([`Batch::hold`]).
+    held: Vec<Held>,
     /// With [`relay`]: the sends of title bytes to card copies so far
     /// ([`QUEUE_ORDER`]); all of them are on the queue ahead of its lists.
     queue_order: u64,
@@ -2646,6 +2648,9 @@ enum Late {
     Run(Flight),
     /// A bottom-of-pipe write of the flight before it: address, what, bytes.
     Write(usize, crate::queue::Written, usize),
+    /// A title buffer copy or fill of the flight before it, held past its
+    /// run ([`Batch::hold`]): it runs after the copy-back.
+    Copy(Held),
     /// A fence (its address) signalled behind the flights before it.
     Signal(usize, u64),
 }
@@ -5962,6 +5967,7 @@ impl Host {
                     }
                     landed.push((flight.lists, flight.order));
                 }
+                Late::Copy(held) => run_held(&[held]),
                 Late::Write(at, what, bytes) => what.write(at as *mut u8, bytes),
                 Late::Signal(fence, value) => {
                     crate::fence::set(fence as crate::object::This, value)
@@ -5994,9 +6000,13 @@ impl Host {
             *lists = 0;
             let mut ranges = Vec::new();
             for item in items.iter() {
-                if let Late::Run(flight) = item {
-                    *lists += flight.order.len().max(1);
-                    ranges.extend(flight.back.iter().flat_map(|(_, r)| r.iter().copied()));
+                match item {
+                    Late::Run(flight) => {
+                        *lists += flight.order.len().max(1);
+                        ranges.extend(flight.back.iter().flat_map(|(_, r)| r.iter().copied()));
+                    }
+                    Late::Copy(held) => ranges.extend(held_places(std::slice::from_ref(held))),
+                    _ => {}
                 }
             }
             join_ranges(written, ranges);
@@ -6251,7 +6261,8 @@ impl Host {
                 written,
                 sent.back
                     .iter()
-                    .flat_map(|(_, ranges)| ranges.iter().copied()),
+                    .flat_map(|(_, ranges)| ranges.iter().copied())
+                    .chain(held_places(&sent.held)),
             );
             *flying += order.len();
             *target = *submitted;
@@ -6264,6 +6275,7 @@ impl Host {
                 back: sent.back,
                 queue_order: sent.queue_order,
             }));
+            items.extend(sent.held.into_iter().map(Late::Copy));
             items.extend(
                 sent.writes
                     .into_iter()
@@ -6313,7 +6325,8 @@ impl Host {
                 written,
                 sent.back
                     .iter()
-                    .flat_map(|(_, ranges)| ranges.iter().copied()),
+                    .flat_map(|(_, ranges)| ranges.iter().copied())
+                    .chain(held_places(&sent.held)),
             );
             *flying += 1;
             *target = *submitted;
@@ -6326,6 +6339,7 @@ impl Host {
                 back: sent.back,
                 queue_order: sent.queue_order,
             }));
+            items.extend(sent.held.into_iter().map(Late::Copy));
             items.extend(
                 sent.writes
                     .into_iter()
@@ -6479,6 +6493,7 @@ impl Host {
                         }
                         landed.push((flight.lists, flight.order));
                     }
+                    Late::Copy(held) => run_held(&[held]),
                     Late::Write(at, what, bytes) => what.write(at as *mut u8, bytes),
                     Late::Signal(fence, value) => {
                         crate::fence::set(fence as crate::object::This, value)
@@ -6733,6 +6748,7 @@ impl Host {
                 card,
                 back,
                 writes,
+                held: std::mem::take(&mut batch.held),
                 queue_order,
             };
             working(was_working);
@@ -6878,6 +6894,8 @@ impl Host {
         if let Some(card) = card {
             self.card_done(card);
         }
+        // Copies behind the shaders: their bytes are in title memory now.
+        run_held(&batch.held);
         #[cfg(feature = "diagnostics")]
         if !back.is_empty() {
             crate::copystat::add(crate::copystat::C::BackSubmissions, 1);
@@ -8410,6 +8428,11 @@ impl HostList {
                         add(C::CopyBytes, len as u64);
                     }
                     batch.title_wrote(dst, len);
+                    // Behind the submission's shaders: after the copy-back
+                    // (upstream #2810).
+                    if batch.hold(dst, src, len, true) {
+                        continue;
+                    }
                     #[cfg(feature = "diagnostics")]
                     fill_check::copy_runs(dst, src, len);
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
@@ -8424,6 +8447,9 @@ impl HostList {
                         add(C::Copies, 1);
                         add(C::CopyBytes, len as u64);
                         fill_check::runs(src, len);
+                    }
+                    if batch.hold(dst, src, len, false) {
+                        continue;
                     }
                     copy_mapped(dst as *mut u8, src as *const u8, len, false);
                     len
@@ -8463,6 +8489,7 @@ impl HostList {
                     // askings a frame).
                     budget!(StepGpuWrite);
                     batch.flush_one(shadow);
+                    batch.gpu_write(*address, *len);
                     #[cfg(feature = "diagnostics")]
                     let snapshot = std::time::Instant::now();
                     shadow.writing(*address, *len);
@@ -8682,6 +8709,40 @@ struct Batch {
     current: Ranges,
     /// Staging buffers (by address) refreshed since the last title write.
     textures: std::collections::HashSet<usize>,
+    /// Title ranges the submission's shaders are declared to write so far
+    /// and the places of the copies held for them, sorted and apart: what
+    /// the shaders write reaches title memory in the copy-back after the
+    /// lists run (upstream #2810).
+    gpu_writes: Vec<(usize, usize)>,
+    /// Title buffer copies and fills held past the lists' run, in recorded
+    /// order ([`Batch::hold`]).
+    held: Vec<Held>,
+}
+
+/// A title buffer copy or fill held past its submission's run (upstream
+/// #2810): destination, source, bytes, whether the destination is title
+/// memory.
+type Held = (usize, usize, usize, bool);
+
+/// Runs copies held past their submission's run ([`Batch::hold`]), in
+/// order: after the copy-back of what its shaders wrote, before its
+/// bottom-of-pipe writes.
+fn run_held(held: &[Held]) {
+    for &(dst, src, len, title_dst) in held {
+        copy_mapped(dst as *mut u8, src as *const u8, len, title_dst);
+        if title_dst {
+            crate::watch::wrote(dst, len);
+        }
+    }
+}
+
+/// The title memory copies held past a flight's run write ([`Batch::hold`]):
+/// a later submission that reads it waits for the flight as for what its
+/// shaders write.
+fn held_places(held: &[Held]) -> impl Iterator<Item = (usize, usize)> + '_ {
+    held.iter()
+        .filter(|h| h.3)
+        .map(|&(dst, _, len, _)| (dst, dst + len))
 }
 
 impl Batch {
@@ -8779,6 +8840,42 @@ impl Batch {
         crate::copystat::range(from, to - from, us, 0);
         preparing(0, us);
         preparing(1, copied as u64);
+    }
+
+    /// Shaders of the submission write `[at, at + len)` (`Step::GpuWrite`),
+    /// in recorded order.
+    fn gpu_write(&mut self, at: usize, len: usize) {
+        push_range(&mut self.gpu_writes, 0, at, at + len);
+    }
+
+    /// A title buffer copy (`title_dst`) or fill from `src` to `dst`,
+    /// recorded behind work of the submission's shaders: held, to run after
+    /// the copy-back, if it reads or writes where those shaders write (its
+    /// bytes are not in title memory until then, and what they write would
+    /// go over the copy's), or where a copy held before it reads or writes
+    /// (the copies keep their order). A fill's destination is upload
+    /// memory, not title memory. Returns whether it was held.
+    ///
+    /// A later step of the same submission that reads a held copy's
+    /// destination (a refresh for a dispatch behind it) still sees the old
+    /// bytes, as it saw the old bytes of the shaders' writes before.
+    fn hold(&mut self, dst: usize, src: usize, len: usize, title_dst: bool) -> bool {
+        let writes = &self.gpu_writes;
+        if !touches(writes, src, src + len) && !(title_dst && touches(writes, dst, dst + len)) {
+            return false;
+        }
+        self.held.push((dst, src, len, title_dst));
+        #[cfg(feature = "diagnostics")]
+        {
+            crate::copystat::add(crate::copystat::C::HeldCopies, 1);
+            crate::copystat::add(crate::copystat::C::HeldBytes, len as u64);
+        }
+        if title_dst {
+            push_range(&mut self.gpu_writes, 0, dst, dst + len);
+        }
+        // A later write of the source waits for this copy too.
+        push_range(&mut self.gpu_writes, 0, src, src + len);
+        true
     }
 
     /// Whether `staging` is still to be refreshed in this submission (and
@@ -11002,5 +11099,183 @@ void main() {
             }
         }
         drop((a, b, trial));
+    }
+}
+
+/// Title buffer copies recorded behind a dispatch in the same submission
+/// (upstream #2810), end to end on the software adapter only
+/// (`VICTORY_D3D12_WARP=1` in a diagnostics build), with the switches under
+/// test in the environment.
+#[cfg(test)]
+mod copy_order {
+    use super::*;
+
+    /// `memory[to] = memory[from] + add`.
+    const ADD: &str = r#"
+#define RS "RootConstants(num32BitConstants=3, b0), UAV(u0)"
+cbuffer What : register(b0) { uint to; uint from; uint add; };
+RWByteAddressBuffer memory : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() {
+    memory.Store(to, memory.Load(from) + add);
+}
+"#;
+
+    /// What a submission holds: copies and fills touching what its shaders
+    /// write so far, and copies behind a held one that touch it (their
+    /// order kept); nothing before the first write, nothing apart.
+    #[test]
+    fn copies_touching_shader_writes_are_held_in_order() {
+        let mut batch = Batch::default();
+        // Before any shader write: done at once.
+        assert!(!batch.hold(0x9000, 0x1000, 16, true));
+        batch.gpu_write(0x1000, 0x100);
+        batch.gpu_write(0x1080, 0x100);
+        assert_eq!(batch.gpu_writes, [(0x1000, 0x1180)]);
+        // Reads a write; writes over one; a fill reading one.
+        assert!(batch.hold(0x9000, 0x1170, 16, true));
+        assert!(batch.hold(0x10f0, 0x5000, 4, true));
+        assert!(batch.hold(0xA000, 0x1000, 8, false));
+        // Apart: at once. A fill's destination is not title memory.
+        assert!(!batch.hold(0x6000, 0x5100, 4, true));
+        assert!(!batch.hold(0x1000, 0x7000, 4, false));
+        // Behind a held copy: reads its destination, writes its source.
+        assert!(batch.hold(0xB000, 0x9008, 4, true));
+        assert!(batch.hold(0x5000, 0x6000, 4, true));
+        assert_eq!(
+            batch.held,
+            [
+                (0x9000, 0x1170, 16, true),
+                (0x10f0, 0x5000, 4, true),
+                (0xA000, 0x1000, 8, false),
+                (0xB000, 0x9008, 4, true),
+                (0x5000, 0x6000, 4, true),
+            ]
+        );
+    }
+
+    /// A copy recorded after a dispatch reads what the dispatch wrote, and
+    /// one over what it wrote lands after it: both run once the shaders'
+    /// writes are back in title memory. A copy touching nothing the
+    /// shaders write is done at once.
+    #[test]
+    fn a_copy_past_a_gpu_write_sees_what_it_wrote() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+        let Some(host) = host() else {
+            return;
+        };
+        // SAFETY: a plain query.
+        let software = host
+            .adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .is_some_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0);
+        if !software {
+            eprintln!(
+                "copy_order: skipped, the host device is not the software adapter (VICTORY_D3D12_WARP=1, diagnostics)"
+            );
+            return;
+        }
+        const PIECE: usize = 64 << 10;
+        const LEN: usize = 16 * PIECE;
+        // SAFETY: a plain allocation of our own.
+        let title = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                LEN,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as *mut u8;
+        assert!(!title.is_null());
+        let at = |o: usize| title as usize + o;
+        // SAFETY: inside the allocation.
+        let dword = |o: usize| unsafe { title.add(o).cast::<u32>() };
+        // The shader reads `from` and writes `to` (in a piece declared as
+        // written); `other` is the title's own.
+        let (from, to, other) = (PIECE + 64, 4 * PIECE + 128, 9 * PIECE + 16);
+        // Where the copies go: `to` read, a plain copy.
+        let (read, plain) = (8 * PIECE + 32, 10 * PIECE + 48);
+        const V: u32 = 0x0100_0007;
+        const W: u32 = 0x0200_0009;
+        const OLD: u32 = 0x5A5A_5A5A;
+        // SAFETY: inside the allocation.
+        unsafe {
+            dword(from).write_volatile(V);
+            dword(to).write_volatile(OLD);
+            dword(other).write_volatile(W);
+        }
+        crate::shadow::register(0xC0_0C0C, title as u64, LEN as u64);
+        let shadow = crate::shadow::find(title as u64, LEN as u64).expect("a host copy");
+        let code = compile(ADD, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+            .expect("the test's shader");
+        // SAFETY: the shader's own root signature; plain creation.
+        let (root, pso): (ID3D12RootSignature, ID3D12PipelineState) = unsafe {
+            let root: ID3D12RootSignature = host
+                .device
+                .CreateRootSignature(0, &code)
+                .expect("a root signature");
+            let pso = host
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.as_ptr().cast(),
+                        BytecodeLength: code.len(),
+                    },
+                    ..Default::default()
+                })
+                .expect("a pipeline");
+            (root, pso)
+        };
+        let list = host.new_list().expect("a host list");
+        shadow.refresh(&list, title as u64, LEN as u64);
+        shadow.gpu_writes(&list, at(4 * PIECE) as u64, PIECE as u64);
+        // SAFETY: an open list; the copy's buffer, with unordered access;
+        // the shader's own root signature.
+        unsafe {
+            list.list.SetComputeRootSignature(&root);
+            list.list.SetPipelineState(&pso);
+            let constants = [to as u32, from as u32, 5];
+            list.list
+                .SetComputeRoot32BitConstants(0, 3, constants.as_ptr().cast(), 0);
+            list.list
+                .SetComputeRootUnorderedAccessView(1, shadow.buffer.GetGPUVirtualAddress());
+            list.list.Dispatch(1, 1, 1);
+        }
+        // In this order: `to` is read, then written over; a copy apart.
+        list.defer_copy(at(read) as *mut u8, at(to) as *const u8, 4);
+        list.defer_copy(at(to) as *mut u8, at(other) as *const u8, 4);
+        list.defer_copy(at(plain) as *mut u8, at(other) as *const u8, 4);
+        list.close();
+        if late() {
+            host.execute_own(&list);
+        } else {
+            host.execute(&[&list]);
+        }
+        settle_now(WHY_SYNC);
+        // SAFETY: inside the allocation.
+        let got = |o: usize| unsafe { dword(o).read_volatile() };
+        eprintln!(
+            "copy_order: late {} relay {}: read {:#x}, to {:#x}, plain {:#x}",
+            late(),
+            relay(),
+            got(read),
+            got(to),
+            got(plain)
+        );
+        assert_eq!(got(read), V + 5, "the copy reads what the shader wrote");
+        assert_eq!(got(to), W, "a copy over the shader's write lands after it");
+        assert_eq!(got(plain), W, "a copy apart from the writes");
+        assert_eq!(got(from), V, "the shader's source");
+        drop(list);
+        crate::shadow::unregister(0xC0_0C0C, title as u64);
+        drop(shadow);
+        // SAFETY: ours, released once.
+        unsafe { VirtualFree(title.cast(), 0, MEM_RELEASE) };
     }
 }
