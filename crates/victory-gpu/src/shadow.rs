@@ -28,6 +28,8 @@ use crate::watch::PAGE;
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     pub(crate) buffer: ID3D12Resource,
+    /// `buffer`'s description, kept (`crate::desc_cache`).
+    pub(crate) desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
     data: *mut u8,
     gpu: u64,
     /// Where the title buffer starts and how long it is.
@@ -2690,6 +2692,8 @@ impl Shadow {
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(len, Ordering::Relaxed);
         Shadow {
+            // SAFETY: a live buffer.
+            desc: unsafe { buffer.GetDesc() },
             buffer,
             data,
             gpu,

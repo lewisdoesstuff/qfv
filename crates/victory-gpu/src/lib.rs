@@ -47,6 +47,8 @@ pub mod console;
 mod copy_queue;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
+#[cfg(windows)]
+mod desc_cache;
 pub mod descriptor;
 pub mod device;
 #[cfg(windows)]

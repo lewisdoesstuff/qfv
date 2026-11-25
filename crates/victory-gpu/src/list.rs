@@ -1004,8 +1004,7 @@ extern "system" fn copy_texture_region(
                     return;
                 }
                 let source = crate::resource::host_resource(src.resource).map(|r| {
-                    // SAFETY: a live resource.
-                    let d = unsafe { r.GetDesc() };
+                    let d = crate::desc_cache::resource_desc!(&r);
                     format!(
                         "{}x{} f{} mips {}",
                         d.Width, d.Height, d.Format.0, d.MipLevels
@@ -1096,7 +1095,8 @@ extern "system" fn copy_texture_region(
         {
             let text = || {
                 // SAFETY: a live texture; the box is the title's or null.
-                let (d, b) = unsafe { (to.GetDesc(), host_box.map(|b| *b)) };
+                let (d, b) =
+                    unsafe { (crate::desc_cache::resource_desc!(&to), host_box.map(|b| *b)) };
                 format!(
                     "copy to {:?} {}x{} f{} sub/kind {} at {x},{y},{z} from {:?} kind {} footprint {:?} box {b:?}",
                     dst.resource,
@@ -1257,7 +1257,10 @@ extern "system" fn resolve(
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
         // SAFETY: an open list and live textures; the region is inside both.
         unsafe {
-            let (a, b) = (to.GetDesc(), from.GetDesc());
+            let (a, b) = (
+                crate::desc_cache::resource_desc!(&to),
+                crate::desc_cache::resource_desc!(&from),
+            );
             let format = if crate::resource::stands_in(dst) {
                 a.Format
             } else {

@@ -1195,8 +1195,10 @@ fn record_plane_pass(
     let (Some(host), Some(pass)) = (host(), plane_pass()) else {
         return;
     };
-    // SAFETY: live resources.
-    let (of, twin) = unsafe { (depth.GetDesc(), plane.GetDesc()) };
+    let (of, twin) = (
+        crate::desc_cache::resource_desc!(&depth),
+        crate::desc_cache::resource_desc!(&plane),
+    );
     // An R16 typeless twin (53) holds steps, read as R16_UINT (57); an R32
     // typeless one floats, read as R32_FLOAT (41). The depth view names
     // the depth-stencil format of the texture's family (44: 45, 19: 20).
@@ -1317,8 +1319,7 @@ fn record_twin_copy(
     // times. In the depth texture the stencil plane's subresources follow
     // the depth plane's; the twin has the one plane.
     let Some(host) = host() else { return };
-    // SAFETY: a live texture.
-    let of = unsafe { depth.GetDesc() };
+    let of = crate::desc_cache::resource_desc!(&depth);
     let planes = u32::from(of.MipLevels) * u32::from(of.DepthOrArraySize);
     let mut rows = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); planes as usize];
     // SAFETY: a plain query writing `planes` footprints.
@@ -3853,6 +3854,7 @@ fn late_line(frames: f64) {
     fill_check::line();
     fill_ahead::line(frames);
     crate::cbv_in_place::line(frames);
+    crate::desc_cache::line(frames);
     let s: Vec<f64> = LATE_STATS
         .iter()
         .map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames)
@@ -9068,8 +9070,7 @@ impl Host {
     }
 
     fn present_now(&self, texture: &ID3D12Resource, state: u32, frame: u64) -> Option<bool> {
-        // SAFETY: a live resource.
-        let desc = unsafe { texture.GetDesc() };
+        let desc = crate::desc_cache::resource_desc!(&texture);
         let Some(format) = swap_format(desc.Format) else {
             tracing::warn!(format = desc.Format.0, "cannot present this format");
             return None;
@@ -9271,8 +9272,10 @@ fn title_window() -> Option<HWND> {
 /// lets the title name states its own resources allow (unordered access on
 /// a depth target, whose host copy cannot have both).
 pub(crate) fn legal_state(texture: &ID3D12Resource, state: u32) -> u32 {
-    // SAFETY: a plain query.
-    legal_for(unsafe { texture.GetDesc() }.Flags.0 as u32, state)
+    legal_for(
+        crate::desc_cache::resource_desc!(&texture).Flags.0 as u32,
+        state,
+    )
 }
 
 /// [`legal_state`] for a texture with resource flags `flags`.

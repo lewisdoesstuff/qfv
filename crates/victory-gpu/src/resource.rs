@@ -306,9 +306,12 @@ pub(crate) fn stands_in(this: This) -> bool {
     }
     let own = pc_format(resource(this).desc.format);
     target_format(own) != own
-        && host_resource(this)
-            // SAFETY: a live resource.
-            .is_some_and(|host| unsafe { host.GetDesc() }.Format.0 as u32 == target_format(own))
+        && host_described(this).is_some_and(|(host, stored)| {
+            crate::desc_cache::resource_desc!(&host, Some(stored))
+                .Format
+                .0 as u32
+                == target_format(own)
+        })
 }
 
 /// Depth textures the title also asks unordered access for (the console
@@ -506,8 +509,7 @@ fn twin_texture(
     // as the plane's mips and slices laid out for a copy (they follow the
     // depth plane's in the texture's subresources).
     let through = if stencil {
-        // SAFETY: a live texture.
-        let of = unsafe { depth.GetDesc() };
+        let of = crate::desc_cache::resource_desc!(&depth);
         let planes = u32::from(of.MipLevels) * u32::from(of.DepthOrArraySize);
         let mut bytes = 0;
         // SAFETY: a plain query; the out pointer is ours.
@@ -620,10 +622,11 @@ pub(crate) const SRGB: [(u32, u32); 3] = [(29, 28), (91, 87), (93, 88)];
 /// the host copy is typed.
 pub(crate) fn view_format(this: This) -> Option<u32> {
     // First: a view of no resource (a typed null view) has none.
-    let host = host_resource(this)?;
+    let (host, stored) = host_described(this)?;
     let own = pc_format(resource(this).desc.format);
-    // SAFETY: a live resource.
-    let format = unsafe { host.GetDesc() }.Format.0 as u32;
+    let format = crate::desc_cache::resource_desc!(&host, Some(stored))
+        .Format
+        .0 as u32;
     // A stand-in target is typed.
     (format != own && format != target_format(own)).then_some(own)
 }
@@ -1125,6 +1128,8 @@ struct Resource {
 #[cfg(windows)]
 pub(crate) struct HostTexture {
     pub(crate) texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    /// `texture`'s description, kept (`crate::desc_cache`).
+    pub(crate) desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
     pub(crate) state: std::sync::atomic::AtomicU32,
     /// The bytes the host gives it.
     bytes: u64,
@@ -2015,17 +2020,16 @@ pub(crate) fn census() -> [u64; 10] {
 pub(crate) static HOST_TEXTURES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// The bytes the host allocates for `texture`.
+/// The bytes the host allocates for a texture described by `desc`.
 #[cfg(windows)]
-fn host_bytes(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> u64 {
+fn host_bytes(desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -> u64 {
     let Some(host) = crate::host::host() else {
         return 0;
     };
-    // SAFETY: plain queries on a live resource and device.
+    // SAFETY: a plain query on the device.
     unsafe {
-        let desc = texture.GetDesc();
         host.device
-            .GetResourceAllocationInfo(0, &[desc])
+            .GetResourceAllocationInfo(0, &[*desc])
             .SizeInBytes
     }
 }
@@ -2037,10 +2041,12 @@ impl HostTexture {
         state: u32,
     ) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
-        let bytes = host_bytes(&texture);
+        let desc = crate::desc_cache::resource_desc!(&texture);
+        let bytes = host_bytes(&desc);
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         HostTexture {
+            desc,
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
             bytes,
@@ -2058,6 +2064,7 @@ impl HostTexture {
     ) -> HostTexture {
         HOST_TEXTURES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         HostTexture {
+            desc: crate::desc_cache::resource_desc!(&texture),
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
             bytes: 0,
@@ -2119,6 +2126,22 @@ pub(crate) fn host_resource<'a>(
     // list and no slot holds and that nothing asked for in seconds (the
     // asking just made is noted under the same lock).
     Some(unsafe { &*std::ptr::from_ref(&host.texture) })
+}
+
+/// [`host_resource`] with the description its record keeps.
+pub(crate) fn host_described<'a>(
+    this: This,
+) -> Option<(
+    &'a windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    &'a windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+)> {
+    if this.is_null() {
+        return None;
+    }
+    let (host, _) = hosted(this, true)?;
+    // SAFETY: as in `host_resource`: the record outlives the use.
+    let host = unsafe { &*std::sync::Arc::as_ptr(&host) };
+    Some((&host.texture, &host.desc))
 }
 
 /// A title texture's host copy, shared, for a list to hold.
