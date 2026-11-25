@@ -24,8 +24,9 @@ pub(crate) fn on() -> bool {
 }
 
 /// Notes (from, to, send number) of one copy (offsets in the copy).
-#[derive(Default)]
 pub(crate) struct SentNotes {
+    /// Indexed by page ([`on`] when made).
+    indexed: bool,
     /// Per page (or, with the index off, all under one key): the notes that
     /// touch it, in the order they were sent.
     pages: HashMap<usize, Vec<(usize, usize, u64)>>,
@@ -36,9 +37,23 @@ pub(crate) struct SentNotes {
 /// The key of the one list with the index off.
 const ALL: usize = usize::MAX;
 
+impl Default for SentNotes {
+    fn default() -> SentNotes {
+        SentNotes::with_index(on())
+    }
+}
+
 impl SentNotes {
-    fn keys(from: usize, to: usize) -> std::ops::RangeInclusive<usize> {
-        if on() {
+    pub(crate) fn with_index(indexed: bool) -> SentNotes {
+        SentNotes {
+            indexed,
+            pages: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn keys(&self, from: usize, to: usize) -> std::ops::RangeInclusive<usize> {
+        if self.indexed {
             from / PAGE..=(to.max(from + 1) - 1) / PAGE
         } else {
             ALL..=ALL
@@ -52,7 +67,7 @@ impl SentNotes {
         }
         let mut touched = Vec::new();
         for &(a, b) in ranges {
-            for key in Self::keys(a, b) {
+            for key in self.keys(a, b) {
                 let v = self.pages.entry(key).or_default();
                 v.push((a, b, sent_as));
                 if touched.last() != Some(&key) && !touched.contains(&key) {
@@ -82,21 +97,25 @@ impl SentNotes {
         }
     }
 
-    /// The notes that may touch `[from, to)` (each once; the caller
-    /// filters by range and send number).
+    /// The notes that touch `[from, to)`, each once (the caller filters by
+    /// send number).
+    ///
+    /// Only those: with the index off this looks through every note, as
+    /// the merge did before, and a copy of them all for every piece the
+    /// relay merged was a fresh allocation of megabytes each time (runs
+    /// 163 and 165, `VICTORY_SENT_INDEX=0`: 300,000-1,300,000 page faults a
+    /// frame, the relay 449 ms late).
     pub(crate) fn touching(&self, from: usize, to: usize) -> Vec<(usize, usize, u64)> {
         let mut out: Vec<(usize, usize, u64)> = Vec::new();
-        let keys = Self::keys(from, to);
+        let keys = self.keys(from, to);
         let first = *keys.start();
         for key in keys {
             if let Some(v) = self.pages.get(&key) {
                 // A note over several pages is in each: taken at the first
                 // of them that this asks about.
-                out.extend(
-                    v.iter()
-                        .copied()
-                        .filter(|s| key == first || key == ALL || s.0 / PAGE == key),
-                );
+                out.extend(v.iter().copied().filter(|s| {
+                    s.0 < to && s.1 > from && (key == first || key == ALL || s.0 / PAGE == key)
+                }));
             }
         }
         out
@@ -161,8 +180,14 @@ mod tests {
     /// notes, including notes over several pages and queries over several.
     #[test]
     fn the_index_answers_as_the_flat_list() {
+        for indexed in [true, false] {
+            answers_as_the_flat_list(indexed);
+        }
+    }
+
+    fn answers_as_the_flat_list(indexed: bool) {
         let mut notes = Vec::new();
-        let mut s = SentNotes::default();
+        let mut s = SentNotes::with_index(indexed);
         let mut seed = 0x1234_5678u32;
         let mut next = || {
             seed ^= seed << 13;
@@ -188,11 +213,12 @@ mod tests {
                 let from = next() % (9 * PAGE);
                 let to = from + 1 + next() % (2 * PAGE);
                 let fetched = send.saturating_sub(next() as u64 % 10);
-                let mut got: Vec<_> = s
-                    .touching(from, to)
-                    .into_iter()
-                    .filter(|n| n.2 > fetched && n.0 < to && n.1 > from)
-                    .collect();
+                let touching = s.touching(from, to);
+                assert!(
+                    touching.iter().all(|n| n.0 < to && n.1 > from),
+                    "only notes in the range"
+                );
+                let mut got: Vec<_> = touching.into_iter().filter(|n| n.2 > fetched).collect();
                 got.sort_unstable();
                 got.dedup();
                 assert_eq!(
