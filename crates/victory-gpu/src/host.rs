@@ -4048,7 +4048,7 @@ fn late_line(frames: f64) {
         tracing::info!(
             "title bytes put in under flights' shader writes per frame (VICTORY_LATE_WAIT=2): {pages:.0} pages looked at, \
              {runs:.0} changed runs, {:.2} MB; pages of card copies sent masked {masked:.1}, as runs {listed:.1} \
-             (VICTORY_MERGE_MASK)",
+             (VICTORY_MERGE_MASK, 0 turns it off)",
             bytes / (1 << 20) as f64
         );
     }
