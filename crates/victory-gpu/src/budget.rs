@@ -1519,6 +1519,64 @@ fn report(
 mod tests {
     use super::*;
 
+    /// The timeline file: spans, a card stretch and presents, as Chrome
+    /// trace events (`analyze_trace.py` reads it).
+    #[test]
+    fn writes_a_trace_of_the_last_seconds() {
+        let dir = std::env::temp_dir().join(format!("victory-budget-{}", std::process::id()));
+        // SAFETY: set before any thread reads it (the first read caches it).
+        unsafe { std::env::set_var("VICTORY_FRAME_BUDGET_DIR", &dir) };
+        assert!(trace_on());
+        let now = now_us() + 10_000;
+        let me = thread_id();
+        for (i, f) in [0u64, 100_000, 200_000].iter().enumerate() {
+            push(Ev {
+                thread: me,
+                kind: PRESENT_KIND,
+                at: now + f,
+                us: 0,
+            });
+            push(Ev {
+                thread: me,
+                kind: K::Submit as u16,
+                at: now + f + 1_000,
+                us: 40_000,
+            });
+            push(Ev {
+                thread: me,
+                kind: K::SettleWait as u16,
+                at: now + f + 20_000,
+                us: 15_000,
+            });
+            push(Ev {
+                thread: CARD_THREAD,
+                kind: CARD_KIND,
+                at: now + f + 30_000,
+                us: 30_000,
+            });
+            push(Ev {
+                thread: 77,
+                kind: BURST_KIND,
+                at: now + f + 5_000,
+                us: 9_000 + i as u32,
+            });
+        }
+        write_trace(&HashMap::from([(me, "submit".to_owned())]));
+        let file = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .next()
+            .unwrap()
+            .path();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            text.contains("\"name\":\"settle: waiting for the card\""),
+            "{text}"
+        );
+        assert!(text.contains("\"ph\":\"i\""));
+        eprintln!("trace: {}", file.display());
+    }
+
     /// The sampler's parts on this test's own threads: a busy thread is
     /// found, suspended, walked to a function of ours and named.
     #[test]
