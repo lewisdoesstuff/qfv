@@ -67,6 +67,8 @@ pub mod signature;
 #[cfg(windows)]
 mod texture;
 #[cfg(windows)]
+mod tiles;
+#[cfg(windows)]
 mod watch;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod write_sites;
@@ -78,5 +80,6 @@ pub use inplace::{title_memory_freeing, title_memory_section, title_memory_view}
 #[cfg(windows)]
 pub use watch::{
     Writing as KernelWrite, set_title_alias_writer, title_memory_reading, title_memory_remapped,
-    title_memory_remapping, title_pages_written, writing as kernel_will_write,
+    title_memory_remapping, title_memory_written, title_pages_written,
+    writing as kernel_will_write,
 };
