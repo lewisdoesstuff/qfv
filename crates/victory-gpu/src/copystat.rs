@@ -1436,6 +1436,7 @@ pub(crate) fn log(frames: f64) {
         c[C::CardMergeNs as usize] / 1e6,
         c[C::CardKernelNs as usize] / 1e6,
     );
+    crate::texture_survey::log(frames);
     tracing::info!(
         "  refreshes per frame found current by a copy's memo (VICTORY_REFRESH_FAST): {:.0} ranges, {:.1} MB;          {:.0} write-watch askings left out for guarded view memory",
         c[C::MemoHits as usize],
