@@ -29,6 +29,21 @@
 //! title list at each run of draws; ours keeps the host list whole and
 //! uses the per-list prelude this tree already has for texture states.
 //!
+//! With `VICTORY_HOIST_BATCH=1` the prelude's clamps are not recorded
+//! one by one (each its root signature, pipeline, constants and views and
+//! a dispatch of one group, some 4,000 a frame, gpu-passes Nsight run 156):
+//! each draw adds its rows to a table, and when the list closes the
+//! prelude clamps them all in one dispatch per source and count buffer,
+//! the pipeline bound once (`crate::indirect`'s `BATCH` clamp). A draw of
+//! 64 records or fewer also has the clamp store its count, up to its last
+//! record that runs anything, after its records, and the draw reads it as
+//! its count buffer: a draw left with nothing to run (37% of the indirect
+//! mesh draws in run 156 asked for 0 groups) is skipped by the command
+//! processor instead of launched empty.
+//! shortcut: the records of a batch charge the budget in table order, by
+//! source buffer, not in the order the draws were recorded; that differs
+//! only for lists past the budget, whose last records run empty.
+//!
 //! The prelude has a budget word of its own (2^27 vertex instances or
 //! groups, as each list's): the clamps in it and those inline each have
 //! theirs. shortcut: the budget's notes on mesh records (largest group
@@ -58,6 +73,16 @@ fn mode() -> u8 {
     })
 }
 
+/// `VICTORY_HOIST_BATCH=1`: hoisted clamps go in batches, and draws read
+/// their counts from the clamp (above). Off by default until measured.
+fn batch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_HOIST_BATCH").is_ok_and(|v| v == "1")
+            && crate::indirect::batch_ready()
+    })
+}
+
 /// Whether draw clamps are hoisted into the clamp prelude
 /// (`VICTORY_HOIST_CLAMPS` 1 or 2, the default).
 pub(crate) fn on() -> bool {
@@ -81,6 +106,10 @@ pub(crate) struct Hoist {
     /// Shader writes to title buffers declared in the host list since its
     /// reset.
     written: bool,
+    /// Batches (`VICTORY_HOIST_BATCH`): the rows of this recording's
+    /// clamps, each with its source, count and argument buffer
+    /// addresses.
+    rows: Vec<crate::indirect::BatchRow>,
 }
 
 /// What a host list keeps for its clamp prelude.
@@ -114,19 +143,24 @@ pub(crate) fn hoists(list: &HostList) -> bool {
 /// The records of an indirect draw clamped in `list`'s clamp prelude, if
 /// that can be done: the switch is on, nothing in `list` has written title
 /// buffers yet, and the records fit a slot. The buffer and the offset the
-/// draw reads its records at, as indirect arguments.
+/// draw reads its records at, as indirect arguments, and in batches the
+/// offset in it of the draw's count, which the draw reads instead of the
+/// title's count buffer.
 pub(crate) fn bound(
     list: &HostList,
     src: (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     (kind, stride, records): (u32, u32, u32),
-) -> Option<(ID3D12Resource, u64)> {
+) -> Option<(ID3D12Resource, u64, Option<u64>)> {
     if !on() || records == 0 {
         return None;
     }
+    let batch = batch();
+    let word = batch && records <= 64;
     let bytes = u64::from(stride)
         .checked_mul(u64::from(records))?
-        .next_multiple_of(16);
+        .next_multiple_of(16)
+        + if word { 16 } else { 0 };
     if bytes > CHUNK {
         return None;
     }
@@ -184,6 +218,7 @@ pub(crate) fn bound(
         h.open = true;
         h.used = 0;
         h.at = 0;
+        h.rows.clear();
     }
     // A slot: in the last buffer taken, or the next one (made if need be),
     // moved to unordered access.
@@ -208,6 +243,19 @@ pub(crate) fn bound(
     }
     let chunk = h.chunks[h.used - 1].clone();
     let at = h.at;
+    if batch {
+        // SAFETY: a live buffer.
+        let dst_gpu = unsafe { chunk.GetGPUVirtualAddress() };
+        let (rows, src_gpu, count_gpu) =
+            crate::indirect::batch_rows(at as u32, src, count, (kind, stride, records), word)?;
+        h.rows
+            .extend(rows.into_iter().map(|r| ((src_gpu, count_gpu, dst_gpu), r)));
+        h.at += bytes;
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::IndirectHoisted, 1);
+        let counted = word.then(|| crate::indirect::count_word_at(at as u32, stride, records));
+        return Some((chunk, at, counted));
+    }
     // SAFETY: live buffers.
     let (dst_gpu, budget) = unsafe {
         (
@@ -223,7 +271,32 @@ pub(crate) fn bound(
     h.at += bytes;
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectHoisted, 1);
-    Some((chunk, at))
+    Some((chunk, at, None))
+}
+
+/// The batches of an open clamp prelude `l`, when its host list closes
+/// (`crate::indirect::record_batches`), the table in upload memory the
+/// host list keeps until its reset. False if the table could not be had or
+/// the clamp not recorded: the draws would read arguments nobody wrote.
+fn record_batches(list: &HostList, h: &mut Hoist, l: &ID3D12GraphicsCommandList) -> bool {
+    if h.rows.is_empty() {
+        return true;
+    }
+    let (Some(table), Some(budget)) = (list.scratch(h.rows.len() as u64 * 32), h.budget.as_ref())
+    else {
+        return false;
+    };
+    // SAFETY: a live buffer.
+    let budget = unsafe { budget.GetGPUVirtualAddress() };
+    let Some(_dispatches) = crate::indirect::record_batches(l, &mut h.rows, table, budget) else {
+        return false;
+    };
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(
+        crate::copystat::C::IndirectHoistBatches,
+        u64::from(_dispatches),
+    );
+    true
 }
 
 /// Before `list` closes: its clamp prelude, if open, makes the arguments
@@ -238,10 +311,16 @@ pub(crate) fn close(list: &HostList) {
         return;
     }
     h.open = false;
-    let used = &h.chunks[..h.used];
-    let Some((_, l)) = h.made.as_ref() else {
+    let Some(l) = h.made.as_ref().map(|(_, l)| l.clone()) else {
         return;
     };
+    if !record_batches(list, &mut h, &l) {
+        crate::host::fail(format_args!(
+            "a host list's batched clamps were not recorded"
+        ));
+    }
+    h.rows.clear();
+    let used = &h.chunks[..h.used];
     let readable: Vec<_> = used
         .iter()
         .map(|c| {
@@ -304,4 +383,5 @@ pub(crate) fn reset(list: &HostList) {
     h.used = 0;
     h.at = 0;
     h.written = false;
+    h.rows.clear();
 }
