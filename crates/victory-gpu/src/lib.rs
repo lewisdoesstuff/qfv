@@ -24,6 +24,8 @@ macro_rules! budget {
     };
 }
 
+#[cfg(windows)]
+mod ambient;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod budget;
 #[cfg(windows)]
@@ -63,9 +65,13 @@ mod host;
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
+mod indirect_hoist;
+#[cfg(windows)]
 mod indirect_split;
 #[cfg(windows)]
 mod inplace;
+#[cfg(windows)]
+mod large_tables;
 pub mod list;
 #[cfg(windows)]
 mod memory;

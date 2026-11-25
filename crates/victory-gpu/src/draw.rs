@@ -242,6 +242,10 @@ pub(crate) struct State {
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), u32>,
+    /// Of them, large ones by table (`VICTORY_LARGE_TABLES=1`): the records
+    /// each was made from and its first dynamic slot. A shader that reads
+    /// fewer of the same records takes the same slots.
+    large_tables: std::collections::HashMap<u64, Vec<(Vec<[u32; 3]>, u32)>>,
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -286,6 +290,7 @@ impl State {
             crate::descriptor::release_dynamic(heap, first, n);
         }
         self.fresh_tables.clear();
+        self.large_tables.clear();
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
         self.tables_gone = true;
@@ -2224,6 +2229,50 @@ impl State {
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        self.ambient(list, p);
+    }
+
+    /// After a dispatch of `p`: the stand-in indirect light
+    /// (`VICTORY_AMBIENT`), if `p` is the program that resolves it. The
+    /// pass sets its own pipeline, root signature and heaps, so the next
+    /// draw or dispatch sets the title's again.
+    fn ambient(&mut self, list: &HostList, p: &HostPipeline) {
+        if crate::ambient::mode().is_none() {
+            return;
+        }
+        let Some(stage) = p.stages.first().filter(|s| s.shader.resolves_light()) else {
+            return;
+        };
+        let (slot, offset) = crate::ambient::LIGHT;
+        let light = stage
+            .translated()
+            .used
+            .iter()
+            .find(|u| {
+                u.kind == ResourceType::Uav
+                    && u.root == RootType::Table
+                    && (u.slot, u.table_offset_dwords) == (slot, offset)
+            })
+            .and_then(|u| match self.roots_ref(true).get(usize::from(u.slot)) {
+                Some(Root::Table(table)) => {
+                    crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
+                }
+                _ => None,
+            });
+        let Some(View::Unordered(light, ..)) = light else {
+            once!(
+                program = %stage.shader.hash,
+                "no ambient light: the resolve's tables are not as expected"
+            );
+            return;
+        };
+        #[cfg(feature = "diagnostics")]
+        once!(program = %stage.shader.hash, "ambient light after this resolve");
+        if crate::ambient::apply(list, light as This) {
+            self.host_pipeline = 0;
+            self.host_roots = [0; 2];
+            self.host_heaps = [0; 2];
+        }
     }
 
     /// What a draw or dispatch runs, for the device-removed report
@@ -2766,24 +2815,44 @@ impl State {
                 .unwrap_or(0)
                 + 1;
             let last = table.checked_add(u64::from(n - 1) * 32);
-            if n > crate::descriptor::host::DYNAMIC
-                || last.and_then(|handle| heap.index(handle)).is_none()
-            {
+            if n > host.dynamic_slots() || last.and_then(|handle| heap.index(handle)).is_none() {
                 once!(slot, n, "fresh descriptor table exceeds the available span");
                 continue;
             }
+            // A large table is made to the longest length shaders read it to,
+            // and serves shorter reads of the same records
+            // (`crate::large_tables`, off by default).
+            let read = n;
+            let large = n >= crate::large_tables::LARGE && crate::large_tables::on();
+            let n = if large {
+                crate::large_tables::longest(table, n, |most| {
+                    most <= host.dynamic_slots()
+                        && heap.index(table + u64::from(most - 1) * 32).is_some()
+                })
+            } else {
+                n
+            };
+            // SAFETY: descriptor slots in title memory (the last one is in
+            // the heap, checked above or by `longest`).
+            let records: Vec<[u32; 3]> = (0..n)
+                .map(|k| unsafe {
+                    ((table + u64::from(k) * 32) as *const [u32; 3]).read_unaligned()
+                })
+                .collect();
             // The table and what its entries hold (record words).
             let key = {
                 use std::hash::{Hash, Hasher};
                 let mut h = std::collections::hash_map::DefaultHasher::new();
-                for k in 0..n {
-                    let at = table + u64::from(k) * 32;
-                    // SAFETY: a descriptor slot in title memory.
-                    unsafe { (at as *const [u32; 3]).read_unaligned() }.hash(&mut h);
+                for record in &records {
+                    record.hash(&mut h);
                 }
                 (table, n, h.finish())
             };
-            if let Some(&first) = self.fresh_tables.get(&key) {
+            let hit = self.fresh_tables.get(&key).copied().or_else(|| {
+                let made = self.large_tables.get(&table).filter(|_| large)?;
+                crate::large_tables::shared(made, &records[..read as usize])
+            });
+            if let Some(first) = hit {
                 // Constant buffers read in place: refreshed for this draw
                 // too (a copy step may have come between).
                 for k in 0..n {
@@ -2820,6 +2889,12 @@ impl State {
                 continue;
             };
             self.fresh_tables.insert(key, first);
+            if large {
+                self.large_tables
+                    .entry(table)
+                    .or_default()
+                    .push((records, first));
+            }
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, first, n));
             // The title's own slots of this table: what the draw reads of
@@ -3231,8 +3306,30 @@ impl State {
                     && (offset - w.base) / u64::from(w.step) < u64::from(w.records)
             })
             .map(|w| (w.scratch.clone(), offset - w.base, w.step));
-        let (bounded, at) = match hit {
-            Some((scratch, at, step)) => {
+        // Clamped in the list's clamp prelude, ahead of the list
+        // (`crate::indirect_hoist`): while no shader of the list has written
+        // title buffers, so the clamp there reads what it would read here.
+        let hoisted = (kind != DISPATCH && crate::indirect_hoist::hoists(list))
+            .then(|| {
+                args.refresh(list, arguments, len);
+                if let Some((s, at)) = &counter {
+                    s.refresh(list, *at, 4);
+                }
+                let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+                crate::indirect_hoist::bound(
+                    list,
+                    (&args.buffer, offset),
+                    count_arg,
+                    (kind, stride, max),
+                )
+            })
+            .flatten();
+        if hoisted.is_some() {
+            self.window = None;
+        }
+        let (bounded, at) = match (hoisted, hit) {
+            (Some(hoisted), _) => hoisted,
+            (None, Some((scratch, at, step))) => {
                 // Diagnostics of windows: the record clamped again and
                 // compared (`crate::indirect::window_check`).
                 if crate::indirect::window_check()
@@ -3249,7 +3346,7 @@ impl State {
                 }
                 (scratch, at)
             }
-            None => {
+            (None, None) => {
                 // A record a short step after the last window's last one
                 // (the same step as that window's, if it had one): the
                 // title walks the buffer, so the ones that step apart
@@ -3388,6 +3485,7 @@ impl State {
         // back (`crate::indirect`).
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            self.ambient(list, p);
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }

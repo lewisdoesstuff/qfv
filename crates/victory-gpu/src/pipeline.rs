@@ -67,6 +67,10 @@ pub(crate) struct Shader {
     /// ([`Shader::walks`]).
     #[cfg(windows)]
     walks: OnceLock<bool>,
+    /// It resolves the probes' indirect light ([`crate::ambient`]); looked
+    /// for on first asking.
+    #[cfg(windows)]
+    resolves_light: OnceLock<bool>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -120,6 +124,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 translated: OnceLock::new(),
                 #[cfg(windows)]
                 walks: OnceLock::new(),
+                #[cfg(windows)]
+                resolves_light: OnceLock::new(),
             })
         })
         .clone()
@@ -137,6 +143,16 @@ pub(crate) struct Translated {
 
 #[cfg(windows)]
 impl Shader {
+    /// Whether its program is the one that resolves the probes' indirect
+    /// light (its name is in the container).
+    pub(crate) fn resolves_light(&self) -> bool {
+        *self.resolves_light.get_or_init(|| {
+            self.container
+                .windows(crate::ambient::PROGRAM.len())
+                .any(|w| w == crate::ambient::PROGRAM)
+        })
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {

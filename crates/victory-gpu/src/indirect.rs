@@ -525,58 +525,19 @@ fn record_clamp_as(
     ahead: bool,
     note: Option<(u64, u32)>,
 ) -> bool {
-    let Some(bytes) = validate_layout(
+    // SAFETY: a live D3D12 buffer resource.
+    let dst_gpu = unsafe { dst.GetGPUVirtualAddress() };
+    let Some((constants, src_gpu, count_gpu)) = clamp_constants(
+        dst_gpu,
+        budget,
+        (src, src_offset),
+        count,
         (kind, stride, records),
-        src_offset,
-        count.map(|(_, off)| off),
+        ahead,
+        note,
     ) else {
         return false;
     };
-    // SAFETY: live D3D12 buffer resources.
-    let (src_base, dst_gpu) = unsafe { (src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress()) };
-    if !src_base.is_multiple_of(4) || !dst_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
-        return false;
-    }
-    let (src_gpu, args_offset) = match src_offset
-        .checked_add(bytes)
-        .filter(|&end| end <= u64::from(u32::MAX))
-    {
-        Some(_) => (src_base, src_offset as u32),
-        None => {
-            let Some(rebased) = src_base.checked_add(src_offset) else {
-                return false;
-            };
-            (rebased, 0)
-        }
-    };
-    let (count_gpu, has_count, count_offset) = match count {
-        Some((buf, off)) => {
-            // SAFETY: a live D3D12 buffer resource.
-            let base = unsafe { buf.GetGPUVirtualAddress() };
-            if !base.is_multiple_of(4) {
-                return false;
-            }
-            match off.checked_add(4).filter(|&end| end <= u64::from(u32::MAX)) {
-                Some(_) => (base, 1u32, off as u32),
-                None => {
-                    let Some(rebased) = base.checked_add(off) else {
-                        return false;
-                    };
-                    (rebased, 1u32, 0u32)
-                }
-            }
-        }
-        None => (src_gpu, 0u32, 0u32),
-    };
-    let constants = [
-        kind,
-        stride,
-        records,
-        args_offset,
-        has_count | (u32::from(ahead) << 1),
-        count_offset,
-        note.map_or(u32::MAX, |n| n.1),
-    ];
     // Without notes the slot is ~0 and nothing is written there.
     let notes = note.map_or(budget, |n| n.0);
     // SAFETY: an open list; our root signature and pipeline; live source,
@@ -621,6 +582,116 @@ fn record_clamp_as(
             l.Dispatch(records.div_ceil(64), 1, 1);
         }
         l.ResourceBarrier(&second[skip..]);
+    }
+    true
+}
+
+/// The clamp's root constants and the source and count addresses it reads
+/// for records of `kind`, `stride` bytes apart, into `dst_gpu`; `None` if
+/// the layout or an address does not fit the clamp.
+#[allow(clippy::too_many_arguments)]
+fn clamp_constants(
+    dst_gpu: u64,
+    budget: u64,
+    (src, src_offset): (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    (kind, stride, records): (u32, u32, u32),
+    ahead: bool,
+    note: Option<(u64, u32)>,
+) -> Option<([u32; 7], u64, u64)> {
+    let Some(bytes) = validate_layout(
+        (kind, stride, records),
+        src_offset,
+        count.map(|(_, off)| off),
+    ) else {
+        return None;
+    };
+    // SAFETY: a live D3D12 buffer resource.
+    let src_base = unsafe { src.GetGPUVirtualAddress() };
+    if !src_base.is_multiple_of(4) || !dst_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
+        return None;
+    }
+    let (src_gpu, args_offset) = match src_offset
+        .checked_add(bytes)
+        .filter(|&end| end <= u64::from(u32::MAX))
+    {
+        Some(_) => (src_base, src_offset as u32),
+        None => {
+            let Some(rebased) = src_base.checked_add(src_offset) else {
+                return None;
+            };
+            (rebased, 0)
+        }
+    };
+    let (count_gpu, has_count, count_offset) = match count {
+        Some((buf, off)) => {
+            // SAFETY: a live D3D12 buffer resource.
+            let base = unsafe { buf.GetGPUVirtualAddress() };
+            if !base.is_multiple_of(4) {
+                return None;
+            }
+            match off.checked_add(4).filter(|&end| end <= u64::from(u32::MAX)) {
+                Some(_) => (base, 1u32, off as u32),
+                None => {
+                    let Some(rebased) = base.checked_add(off) else {
+                        return None;
+                    };
+                    (rebased, 1u32, 0u32)
+                }
+            }
+        }
+        None => (src_gpu, 0u32, 0u32),
+    };
+    let constants = [
+        kind,
+        stride,
+        records,
+        args_offset,
+        has_count | (u32::from(ahead) << 1),
+        count_offset,
+        note.map_or(u32::MAX, |n| n.1),
+    ];
+    Some((constants, src_gpu, count_gpu))
+}
+
+/// Records the clamp of up to `records` records into `dst_gpu` (a slot of
+/// a buffer the caller keeps writable), with no barrier: for clamps
+/// gathered in a list of their own before the list that draws
+/// (`crate::indirect_hoist`), each into its own slot. Replaces `l`'s compute
+/// root signature and pipeline. False, with nothing recorded, if the layout
+/// or the addresses do not fit the clamp.
+pub(crate) fn record_clamp_into(
+    l: &ID3D12GraphicsCommandList,
+    dst_gpu: u64,
+    budget: u64,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    spec: (u32, u32, u32),
+) -> bool {
+    let Some(c) = clamp() else {
+        return false;
+    };
+    let Some((constants, src_gpu, count_gpu)) =
+        clamp_constants(dst_gpu, budget, src, count, spec, false, None)
+    else {
+        return false;
+    };
+    if spec.2 == 0 {
+        return true;
+    }
+    // SAFETY: an open list; our root signature and pipeline; live source,
+    // count, destination and budget buffers (the notes slot is the budget's:
+    // no note is written for draws).
+    unsafe {
+        l.SetComputeRootSignature(&c.root);
+        l.SetPipelineState(&c.pso);
+        l.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
+        l.SetComputeRootShaderResourceView(1, src_gpu);
+        l.SetComputeRootShaderResourceView(2, count_gpu);
+        l.SetComputeRootUnorderedAccessView(3, dst_gpu);
+        l.SetComputeRootUnorderedAccessView(4, budget);
+        l.SetComputeRootUnorderedAccessView(5, budget);
+        l.Dispatch(spec.2.div_ceil(64), 1, 1);
     }
     true
 }

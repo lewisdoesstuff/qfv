@@ -877,6 +877,9 @@ mod tests {
 pub(crate) struct HostList {
     allocator: ID3D12CommandAllocator,
     pub(crate) list: ID3D12GraphicsCommandList,
+    /// The clamps of indirect draws gathered before the list
+    /// (`crate::indirect_hoist`).
+    hoist: crate::indirect_hoist::State,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Upload memory for data the list's draws make (expanded vertices),
@@ -4243,7 +4246,7 @@ impl Host {
     }
 
     /// An allocator and a closed list for a prelude.
-    fn make_prelude(&self) -> Option<Prelude> {
+    pub(crate) fn make_prelude(&self) -> Option<Prelude> {
         // SAFETY: plain object creation.
         let made: windows::core::Result<Prelude> = unsafe {
             (|| {
@@ -4289,6 +4292,7 @@ impl Host {
             Ok(HostList {
                 allocator,
                 list,
+                hoist: Default::default(),
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
@@ -6367,6 +6371,9 @@ impl Host {
                 list.run_deferred(&mut batch);
             }
             firsts.push(lists.len());
+            if let Some(clamps) = crate::indirect_hoist::prelude(list) {
+                lists.push(Some(clamps));
+            }
             if let Some(prelude) = list.prelude() {
                 lists.push(Some(prelude));
             }
@@ -6983,6 +6990,7 @@ impl HostList {
             self.indirect_common(&scratch);
         }
         self.card_budget_out();
+        crate::indirect_hoist::close(self);
         crate::cardmeter::end(
             &self.list,
             crate::cardmeter::Span::from_raw(self.meter.swap(u32::MAX, Ordering::Relaxed)),
@@ -7006,6 +7014,11 @@ impl HostList {
         }
     }
 
+    /// The list's clamp prelude (`crate::indirect_hoist`).
+    pub(crate) fn hoist(&self) -> &crate::indirect_hoist::State {
+        &self.hoist
+    }
+
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
@@ -7014,6 +7027,7 @@ impl HostList {
         let started = std::time::Instant::now();
         self._alive.used();
         *self.deferred() = Deferred::default();
+        crate::indirect_hoist::reset(self);
         self.states
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -7529,6 +7543,7 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
+        crate::indirect_hoist::written(self);
         self.deferred()
             .copies
             .push(Step::GpuWrite(shadow.clone(), address, len));

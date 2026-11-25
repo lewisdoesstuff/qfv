@@ -367,6 +367,47 @@ fn cut(this: This, wait: ValueWait) {
     }
 }
 
+/// Before an indirect draw, with `VICTORY_HOIST_CLAMPS=2`
+/// (`crate::indirect_hoist`): a host list whose shaders have written title
+/// memory can no longer take the clamps of its draws ahead of it, so the
+/// recording is cut here as at a wait ([`cut`]) but with no wait: the host
+/// list so far becomes a part of its own, and the draws from here on go to
+/// a new one, whose clamp prelude takes their clamps. (Belobug's ccab973
+/// cuts the same way at the first draw of a run.)
+#[cfg(windows)]
+fn hoist_cut(this: This) {
+    if this.is_null() || !crate::indirect_hoist::cuts() || !crate::queue::cuts() {
+        return;
+    }
+    // SAFETY: the title passes one of our lists; a list is recorded by one
+    // thread at a time and is not submitted while it records.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    let Some(current) = list.host.as_ref() else {
+        return;
+    };
+    if crate::indirect_hoist::hoists(current) || current.untouched() {
+        return;
+    }
+    let Some(fresh) = fresh_list() else {
+        return;
+    };
+    current.close();
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::IndirectHoistCuts, 1);
+    if let Some(done) = list.host.replace(fresh) {
+        // The waits before it stay before it.
+        let waits = std::mem::take(&mut list.gate);
+        list.earlier.push(Part { waits, host: done });
+    }
+    // What the title set so far, on the new host list.
+    if let Some(host) = list.host.as_ref() {
+        list.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replay(host);
+    }
+}
+
 /// Whether list `this` recorded a wait for a memory value (with waits cut
 /// into lists).
 #[cfg(windows)]
@@ -1820,6 +1861,9 @@ extern "system" fn execute_indirect(
         } else {
             *kind
         };
+        if kind != DISPATCH {
+            hoist_cut(this);
+        }
         with_state(this, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
         });
