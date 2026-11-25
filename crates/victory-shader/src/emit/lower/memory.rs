@@ -4,6 +4,7 @@
 //! unchanged (file size limit).
 
 use super::*;
+use crate::emit::review;
 
 impl Lower<'_> {
     /// `lo`, `hi` plus the instruction's byte offset `off`, with the carry.
@@ -35,6 +36,17 @@ impl Lower<'_> {
     /// (and drops writes) through the null view at the first slot, and its
     /// number is left for the host, for lanes that run (`guard`).
     pub(super) fn memory(&mut self, lo: V, hi: V, guard: Option<V>) -> (V, V) {
+        self.memory_at(lo, hi, guard, false)
+    }
+
+    /// [`Lower::memory`]; with `branch` (and `VICTORY_GUARD_FAULTS`,
+    /// `review.rs`) the fault list is written behind a branch on the page
+    /// having no copy, and the lowering goes on in a new block
+    /// (`self.cur`): the caller emits what follows there. Without it every
+    /// lane that finds its page writes the list's sink dword, the same
+    /// dword for the whole dispatch (111 lookups a thread in
+    /// `36f04a4ed0ad1d9b`).
+    pub(super) fn memory_at(&mut self, lo: V, hi: V, guard: Option<V>, branch: bool) -> (V, V) {
         use crate::emit::shader::{
             MEMORY_FAULTS, MEMORY_PAGES, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE,
         };
@@ -74,30 +86,46 @@ impl Lower<'_> {
         if let Some(g) = guard {
             missing = self.s.m.bin(c, Bin::And, missing, g);
         }
-        let places = k(self, MEMORY_FAULTS - 1);
-        let place = self.s.m.bin(c, Bin::URem, page, places);
-        let one = k(self, 1);
-        let place = self.s.m.bin(c, Bin::Add, place, one);
-        let k2 = k(self, 2);
-        let place = self.s.m.bin(c, Bin::Shl, place, k2);
-        let place = self.s.m.select(c, missing, place, zero);
-        let faults = self.s.root_uav_handle(SLOT_FAULTS);
-        let void = self.s.t.void;
-        let mask = self.s.m.i8(1);
-        self.s.op(
-            c,
-            "rawBufferStore.i32",
-            Attr::NoUnwind,
-            void,
-            140,
-            &[faults, place, iu, page, iu, iu, iu, mask, align],
-        );
         let base = self.host_word(RootType::Other(USER_MEMORY_BASE), 0, 0);
         let slot = self.s.m.bin(c, Bin::Add, base, copy);
         let h = self.s.heap_handle(c, slot, false, true, (11 | 0x1000, 0));
         let k64k = k(self, 0xFFFF);
         let within = self.s.m.bin(c, Bin::And, lo, k64k);
         let byte = self.s.m.bin(c, Bin::Add, start, within);
+        let branch = branch && review::on(review::Item::GuardFaults);
+        let (at, join) = if branch {
+            let (store, join) = (self.s.m.new_block(), self.s.m.new_block());
+            self.s.m.terminate(c, Term::CondBr(missing, store, join));
+            (store, Some(join))
+        } else {
+            (c, None)
+        };
+        let places = k(self, MEMORY_FAULTS - 1);
+        let place = self.s.m.bin(at, Bin::URem, page, places);
+        let one = k(self, 1);
+        let place = self.s.m.bin(at, Bin::Add, place, one);
+        let k2 = k(self, 2);
+        let place = self.s.m.bin(at, Bin::Shl, place, k2);
+        let place = if branch {
+            place
+        } else {
+            self.s.m.select(at, missing, place, zero)
+        };
+        let faults = self.s.root_uav_handle(SLOT_FAULTS);
+        let void = self.s.t.void;
+        let mask = self.s.m.i8(1);
+        self.s.op(
+            at,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            void,
+            140,
+            &[faults, place, iu, page, iu, iu, iu, mask, align],
+        );
+        if let Some(join) = join {
+            self.s.m.terminate(at, Term::Br(join));
+            self.cur = join;
+        }
         (h, byte)
     }
 
@@ -130,7 +158,6 @@ impl Lower<'_> {
         let (lo, hi) = (word(self, 0)?, word(self, 1)?);
         let (lo, hi) = self.address_plus(lo, hi, i32::from(*offset));
         let guard = self.guard(b, i)?;
-        let c = self.cur;
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
         let iu = self.s.m.undef(i32t);
         let align = self.s.m.i32(4);
@@ -147,7 +174,8 @@ impl Lower<'_> {
             let Some(Operand::Vector { reg, .. }) = *dst else {
                 return Err("a global load result");
             };
-            let (h, byte) = self.memory(lo, hi, guard);
+            let (h, byte) = self.memory_at(lo, hi, guard, true);
+            let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
                 c,
@@ -168,7 +196,7 @@ impl Lower<'_> {
             let n = count(rest)?;
             let d = data.as_ref().ok_or("global store data")?;
             let vals = self.vgprs(inst, d, n)?;
-            let (h, byte) = self.memory(lo, hi, guard);
+            let (h, byte) = self.memory_at(lo, hi, guard, true);
             // (the view is the page's: lanes on one page share it)
             let mut same = Vec::new();
             if n > 1 && split::split_wide_stores() == split::Split::Wave {
@@ -195,7 +223,8 @@ impl Lower<'_> {
             Some(x) => self.i32_of(x)?,
             None => self.s.m.i32(0),
         };
-        let (h, byte) = self.memory(lo, hi, guard);
+        let (h, byte) = self.memory_at(lo, hi, guard, true);
+        let c = self.cur;
         // DXIL's atomic operations: add 0, and 1, or 2, xor 3, signed
         // minimum 4 and maximum 5, unsigned 6 and 7, exchange 8.
         let simple = match op {
@@ -331,7 +360,8 @@ impl Lower<'_> {
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
             let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
-            let (h, byte) = self.memory(lo, hi, None);
+            let (h, byte) = self.memory_at(lo, hi, None, true);
+            let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
                 c,
