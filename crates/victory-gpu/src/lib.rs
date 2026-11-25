@@ -15,6 +15,17 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+/// Diagnostics: times a step for the frame budget (`crate::budget`,
+/// `VICTORY_FRAME_BUDGET=1`); the step ends with the enclosing block.
+macro_rules! budget {
+    ($k:ident) => {
+        #[cfg(feature = "diagnostics")]
+        let _budget = crate::budget::span(crate::budget::K::$k);
+    };
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+mod budget;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 pub mod console;

@@ -396,6 +396,7 @@ pub(crate) fn bound(this: This) {
 /// use starts that, see [`make`]).
 #[cfg(windows)]
 pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+    budget!(PipelineLookup);
     if this.is_null() {
         return None;
     }
