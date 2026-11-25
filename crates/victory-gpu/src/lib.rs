@@ -79,6 +79,8 @@ mod large_tables;
 pub mod list;
 #[cfg(windows)]
 mod memory;
+#[cfg(windows)]
+mod merge_mask;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]

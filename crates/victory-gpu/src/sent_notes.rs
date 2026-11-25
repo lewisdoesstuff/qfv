@@ -24,6 +24,8 @@ pub(crate) struct SentNotes {
     pages: HashMap<usize, Vec<(usize, usize, u64)>>,
     /// Send numbers in order, with the pages their notes went to.
     order: VecDeque<(u64, Vec<usize>)>,
+    /// Masked pages sent (`crate::merge_mask`), in send order.
+    masked: VecDeque<(u64, crate::merge_mask::Masked)>,
 }
 
 impl SentNotes {
@@ -49,8 +51,32 @@ impl SentNotes {
         self.order.push_back((sent_as, touched));
     }
 
+    /// Notes masked pages, sent as send `sent_as`.
+    pub(crate) fn push_masked(&mut self, masked: &[crate::merge_mask::Masked], sent_as: u64) {
+        self.masked
+            .extend(masked.iter().map(|m| (sent_as, m.clone())));
+    }
+
+    /// The masked pages sent after send `fetched_after` that touch
+    /// `[from, to)`.
+    pub(crate) fn masked_touching(
+        &self,
+        fetched_after: u64,
+        from: usize,
+        to: usize,
+    ) -> Vec<crate::merge_mask::Masked> {
+        self.masked
+            .iter()
+            .filter(|(n, m)| *n > fetched_after && m.touches(from, to))
+            .map(|(_, m)| m.clone())
+            .collect()
+    }
+
     /// Drops the notes of sends at or before `fetched`.
     pub(crate) fn prune(&mut self, fetched: u64) {
+        while self.masked.front().is_some_and(|m| m.0 <= fetched) {
+            self.masked.pop_front();
+        }
         while self.order.front().is_some_and(|f| f.0 <= fetched) {
             let Some((_, keys)) = self.order.pop_front() else {
                 break;

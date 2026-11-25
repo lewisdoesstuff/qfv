@@ -4044,9 +4044,11 @@ fn late_line(frames: f64) {
     }
     if late_exact() {
         let [pages, runs, bytes] = crate::shadow::merged_stats().map(|n| n as f64 / frames);
+        let [masked, listed] = crate::shadow::masked_stats().map(|n| n as f64 / frames);
         tracing::info!(
             "title bytes put in under flights' shader writes per frame (VICTORY_LATE_WAIT=2): {pages:.0} pages looked at, \
-             {runs:.0} changed runs, {:.2} MB",
+             {runs:.0} changed runs, {:.2} MB; pages of card copies sent masked {masked:.1}, as runs {listed:.1} \
+             (VICTORY_MERGE_MASK)",
             bytes / (1 << 20) as f64
         );
     }
@@ -4785,8 +4787,8 @@ impl Host {
                 Some(before)
             }) {
                 whole.push(shadow.clone());
-                if !dirty.iter().any(|(s, _)| Arc::ptr_eq(s, shadow)) {
-                    dirty.push((shadow.clone(), Vec::new()));
+                if !dirty.iter().any(|(s, ..)| Arc::ptr_eq(s, shadow)) {
+                    dirty.push((shadow.clone(), Vec::new(), Vec::new()));
                 }
             }
         }
@@ -4799,8 +4801,8 @@ impl Host {
         if let Some(second) = crate::queue2::second().filter(|s| s.uploads()) {
             let bytes: u64 = dirty
                 .iter()
-                .filter(|(shadow, _)| shadow.carded())
-                .flat_map(|(_, ranges)| ranges.iter().map(|&(a, b)| (b - a) as u64))
+                .filter(|(shadow, ..)| shadow.carded())
+                .flat_map(|(_, ranges, _)| ranges.iter().map(|&(a, b)| (b - a) as u64))
                 .sum();
             // SAFETY: a plain query.
             let completed = unsafe { self.fence.GetCompletedValue() };
@@ -4815,7 +4817,7 @@ impl Host {
                     (|| -> windows::core::Result<()> {
                         let copy = second.up.list()?;
                         let mut at = 0u64;
-                        for (shadow, ranges) in &dirty {
+                        for (shadow, ranges, _) in &dirty {
                             let Some((staging, _, _)) = shadow.card_sides() else {
                                 continue;
                             };
@@ -4866,14 +4868,17 @@ impl Host {
                     if let Some(scatter) = work.scatter.as_mut() {
                         let mut copies = Vec::new();
                         let mut whose = Vec::new();
-                        for (shadow, ranges) in &dirty {
-                            if ranges.len() >= crate::card_scatter::LEAST
+                        for (shadow, ranges, masked) in &dirty {
+                            // Masked pages (`crate::merge_mask`) go only
+                            // through the pass.
+                            if (ranges.len() >= crate::card_scatter::LEAST || !masked.is_empty())
                                 && let Some((staging, _, _)) = shadow.card_sides()
                             {
                                 copies.push((
                                     &shadow.buffer,
                                     staging,
                                     crate::card_scatter::pieces(ranges),
+                                    &masked[..],
                                 ));
                                 whose.push(Arc::as_ptr(shadow));
                             }
@@ -4891,11 +4896,32 @@ impl Host {
                     }
                     // Where the next range lies in the landing buffer.
                     let mut at = 0u64;
-                    for (shadow, ranges) in &dirty {
+                    for (shadow, ranges, masked) in &dirty {
                         let Some((staging, before, size)) = shadow.card_sides() else {
                             continue;
                         };
                         let scattered = scattered.contains(&Arc::as_ptr(shadow));
+                        // Masked pages not through the pass (no pass, or
+                        // its table not made): their masked bytes as runs.
+                        let unmasked;
+                        let ranges = if !scattered && !masked.is_empty() {
+                            unmasked = crate::shadow::joined(
+                                ranges
+                                    .iter()
+                                    .copied()
+                                    .chain(masked.iter().flat_map(|m| m.set_ranges(0, usize::MAX)))
+                                    .collect(),
+                            );
+                            &unmasked
+                        } else {
+                            ranges
+                        };
+                        if scattered {
+                            crate::shadow::CARD_STATS[0].fetch_add(
+                                masked.iter().map(|m| m.count() as u64).sum::<u64>(),
+                                Ordering::Relaxed,
+                            );
+                        }
                         for &(a, b) in ranges {
                             if !scattered {
                                 match &landed {
@@ -4953,7 +4979,18 @@ impl Host {
                             if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
                                 vec![shadow.card_run(0, usize::MAX)]
                             } else {
-                                ranges.iter().map(|&(a, b)| shadow.card_run(a, b)).collect()
+                                // A masked page sent through the pass: its
+                                // extent.
+                                ranges
+                                    .iter()
+                                    .map(|&(a, b)| shadow.card_run(a, b))
+                                    .chain(
+                                        masked
+                                            .iter()
+                                            .filter(|_| scattered)
+                                            .map(|m| shadow.card_run(m.at, m.at + m.len)),
+                                    )
+                                    .collect()
                             };
                         // The same pieces in fewer passes (`rehash_runs`;
                         // always after a scatter pass: its runs are many).
@@ -4995,7 +5032,7 @@ impl Host {
         let mut plan = CardPlan {
             ranges: Vec::new(),
             check: None,
-            _synced: dirty.into_iter().map(|(shadow, _)| shadow).collect(),
+            _synced: dirty.into_iter().map(|(shadow, ..)| shadow).collect(),
             lists: used,
             sent_as,
             inflight: false,
