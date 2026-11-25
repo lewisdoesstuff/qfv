@@ -2051,8 +2051,8 @@ impl State {
                     continue;
                 }
             };
-            let title_fills =
-                crate::resource::host_resource(resource).is_some_and(crate::texture::title_written);
+            let title_fills = crate::resource::host_described(resource)
+                .is_some_and(|(t, stored)| crate::texture::title_written(t, Some(stored)));
             if !title_fills {
                 // a render target, a depth or unordered access texture: the host's own
                 host.texture_slot_done(index, write, None);
@@ -3622,8 +3622,8 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             let aliased = crate::resource::alias_of(*resource as This)
                 .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
             if !aliased
-                && let Some(t) = crate::resource::host_resource(*resource as This)
-                && crate::texture::title_written(t)
+                && let Some((t, stored)) = crate::resource::host_described(*resource as This)
+                && crate::texture::title_written(t, Some(stored))
             {
                 crate::texture::upload(list, *resource as This, t);
             }
@@ -3640,8 +3640,8 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             };
             crate::list::ensure_state(list, *resource as This, state);
             #[cfg(feature = "diagnostics")]
-            if let Some(t) = crate::resource::host_resource(*resource as This) {
-                let d = crate::desc_cache::resource_desc!(&t);
+            if let Some((t, stored)) = crate::resource::host_described(*resource as This) {
+                let d = crate::desc_cache::resource_desc!(&t, Some(stored));
                 if d.Flags.0 & 7 == 0 {
                     tracing::debug!(
                         resource = format_args!("{resource:#x}"),

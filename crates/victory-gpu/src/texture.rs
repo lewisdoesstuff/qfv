@@ -309,8 +309,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // shows as a change of state.
     let before = list
         .transition(source, COPY_SOURCE)
-        .map(|(texture, before)| {
-            let state = crate::host::legal_state(texture, COPY_SOURCE);
+        .map(|(texture, before, state)| {
             let barrier = crate::host::transition(
                 texture,
                 D3D12_RESOURCE_STATES(before as i32),
@@ -692,9 +691,13 @@ pub(crate) fn forget(resource: usize) {
 
 /// Whether `resource`'s host copy takes its contents from title memory:
 /// a texture the host GPU does not render to or write.
-pub(crate) fn title_written(texture: &ID3D12Resource) -> bool {
+/// `stored`: the description its record keeps, if the caller has it.
+pub(crate) fn title_written(
+    texture: &ID3D12Resource,
+    stored: Option<&windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC>,
+) -> bool {
     const TARGET_DEPTH_UNORDERED: i32 = 0x7;
-    crate::desc_cache::resource_desc!(&texture).Flags.0 & TARGET_DEPTH_UNORDERED == 0
+    crate::desc_cache::resource_desc!(&texture, stored).Flags.0 & TARGET_DEPTH_UNORDERED == 0
 }
 
 /// Records, once per list, the copy of `resource`'s staging buffer into
