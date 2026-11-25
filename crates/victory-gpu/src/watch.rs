@@ -1637,6 +1637,8 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// shows is new and read-write, so it is no longer guarded (nor known
 /// unmapped).
 pub fn title_memory_remapped(at: usize, len: usize) {
+    // Textures there must ask again whether their memory is all there.
+    crate::texture_present::remapped(at, len);
     #[cfg(feature = "diagnostics")]
     crate::write_sites::remapped(at, len);
     // A placed texture there arrives, goes or changes with no descriptor

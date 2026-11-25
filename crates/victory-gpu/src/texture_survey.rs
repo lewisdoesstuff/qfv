@@ -144,11 +144,22 @@ pub(crate) fn log(frames: f64) {
         .take()
         .unwrap_or_default();
     let detiled: u64 = modes.values().map(|d| d.bytes).sum();
+    let present = crate::texture_present::COUNTS
+        .each_ref()
+        .map(|c| c.swap(0, Relaxed) as f64 / frames);
     tracing::info!(
         "  texture refresh per frame (S6 survey; summed over threads): {:.2} ms checking that \
-         pages are there, {:.2} ms reading through the kernel, {:.2} ms detiling {:.1} MB; \
-         detiled by layout: {}",
+         pages are there ({:.0} checks remembered, {:.0} asked; VICTORY_TEXTURE_PRESENT_CACHE \
+         {}), {:.2} ms reading through the kernel, {:.2} ms detiling {:.1} MB; detiled by \
+         layout: {}",
         time[0],
+        present[0],
+        present[1],
+        if crate::texture_present::on() {
+            "on"
+        } else {
+            "off"
+        },
         time[1],
         time[2],
         detiled as f64 / 1e6 / frames,

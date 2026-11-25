@@ -95,6 +95,9 @@ struct Last {
     asked: u64,
     /// The frame a partly mapped texture was last read in.
     partial: Option<u64>,
+    /// The remap generation at which all of the memory was last found
+    /// there (`crate::texture_present`); `None`: not known.
+    present: Option<u64>,
 }
 
 // SAFETY: the staging mapping is written only at submission, under
@@ -1046,10 +1049,14 @@ impl Staging {
         // texture's address, so the textures take turns.
         // `VICTORY_TEXTURE_GUARD=0` hashes at every check, as before.
         static GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        // Whether the memory is guarded view memory, whose mapping changes
+        // only through the runtime, which says so.
+        let mut view = false;
         if *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
             && let Some((now, written)) =
                 waited(1, || crate::watch::writes(start, start + size, true))
         {
+            view = true;
             const HASH_EVERY: u64 = 8;
             let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
             last.asked = now;
@@ -1079,7 +1086,20 @@ impl Staging {
         } else {
             waited(2, crate::watch::title_memory_reading)
         };
-        if !survey!(Committed, committed(self.memory, size)) {
+        // Whether all of it is there: asked, or (view memory, with
+        // `VICTORY_TEXTURE_PRESENT_CACHE=1`) as found before if no remap
+        // touched it since.
+        let there = survey!(
+            Committed,
+            crate::texture_present::present(
+                start,
+                size,
+                &mut last.present,
+                view && crate::texture_present::on(),
+                || committed(self.memory, size),
+            )
+        );
+        if !there {
             // Partly mapped: a streamed texture with only some mips' pages
             // there, the usual state while it streams in. Read through the
             // copy, which stands unmapped pages (zeros), and upload what
@@ -1888,6 +1908,48 @@ mod title_memory_tests {
                 assert!(bytes[0x5_0000..HEAD].iter().all(|&b| b == 0x5a));
                 assert!(bytes[HEAD..].iter().all(|&b| b == 0));
             });
+            assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
+        }
+    }
+
+    /// `VICTORY_TEXTURE_PRESENT_CACHE`'s answer over real memory: memory
+    /// found all there is not asked about again; a remap notice over it
+    /// (`crate::watch::title_memory_remapped`, as the runtime sends while
+    /// it unmaps) makes the next check ask, which then finds the page gone.
+    #[test]
+    fn a_remembered_presence_is_asked_again_after_the_runtime_remaps() {
+        use crate::texture_present::present;
+        use windows_sys::Win32::System::Memory::*;
+        const SIZE: usize = 0x30_0000;
+        // SAFETY: a private reservation of our own, committed whole, then
+        // one page decommitted; nothing reads it in place.
+        unsafe {
+            let base = VirtualAlloc(
+                std::ptr::null(),
+                SIZE,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+            .cast::<u8>();
+            assert!(!base.is_null());
+            let at = base as usize;
+            let asked = std::cell::Cell::new(0);
+            let ask = || {
+                asked.set(asked.get() + 1);
+                super::committed(base, SIZE)
+            };
+            let mut known = None;
+            assert!(present(at, SIZE, &mut known, true, ask));
+            assert!(present(at, SIZE, &mut known, true, ask));
+            assert_eq!(asked.get(), 1, "remembered");
+            // The runtime takes a page away, and says so.
+            assert_ne!(
+                VirtualFree(base.add(0x18_0000).cast(), 0x1_0000, MEM_DECOMMIT),
+                0
+            );
+            crate::watch::title_memory_remapped(at + 0x18_0000, 0x1_0000);
+            assert!(!present(at, SIZE, &mut known, true, ask), "asked again");
+            assert_eq!((asked.get(), known), (2, None));
             assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
         }
     }
