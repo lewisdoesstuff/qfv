@@ -1482,6 +1482,20 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, _flags: u32) {
 /// resolved.
 extern "system" fn query_mark(_: This, _heap: This, _kind: u32, _index: u32) {}
 
+/// `BeginQuery`: as [`query_mark`], counted by type (diagnostics).
+extern "system" fn query_begin(this: This, heap: This, kind: u32, index: u32) {
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(
+        if kind <= 1 {
+            crate::copystat::C::QueryBeginOcclusion
+        } else {
+            crate::copystat::C::QueryBeginOther
+        },
+        1,
+    );
+    query_mark(this, heap, kind, index);
+}
+
 /// `ResolveQueryData(heap, type, first, count, buffer, offset)`: writes
 /// each query's result into the buffer once the list has run. Timestamps
 /// (type 2) are the GPU clock then; occlusion counts (0) say a million
@@ -1515,6 +1529,15 @@ extern "system" fn resolve_queries(
     if offset + u64::from(count) * bytes > size {
         return;
     }
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(
+        match kind {
+            OCCLUSION | BINARY => crate::copystat::C::QueryResolvedOcclusion,
+            TIMESTAMP => crate::copystat::C::QueryResolvedTimestamp,
+            _ => crate::copystat::C::QueryResolvedOther,
+        },
+        u64::from(count),
+    );
     for i in 0..u64::from(count) {
         // Wider results are written as 8-byte pieces.
         for piece in 0..bytes / 8 {
@@ -2272,7 +2295,7 @@ const METHODS: [(usize, *const ()); 52] = [
 ];
 /// The rest of [`METHODS`], kept apart only to stay readable.
 const MORE_METHODS: [(usize, *const ()); 9] = [
-    (28, query_mark as *const ()),             // 0xe0 BeginQuery
+    (28, query_begin as *const ()),            // 0xe0 BeginQuery
     (29, query_mark as *const ()),             // 0xe8 EndQuery
     (30, resolve_queries as *const ()),        // 0xf0
     (78, dispatch_x as *const ()),             // 0x270

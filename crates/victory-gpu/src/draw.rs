@@ -201,6 +201,15 @@ fn windows() -> bool {
         && !crate::drvwatch::tripped()
 }
 
+/// Whether the timing run notes each indirect clamp as a command of its
+/// own, so its time is not counted in the indirect command after it
+/// (`VICTORY_GPU_TIMING_CLAMP=1`, diagnostics builds).
+#[cfg(feature = "diagnostics")]
+fn timing_clamp() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GPU_TIMING_CLAMP").is_some_and(|v| v == "1"))
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -2345,9 +2354,12 @@ impl State {
                 .chain(&stage.root_uavs)
             {
                 if let Some(Root::View(address)) = self.roots_ref(compute).get(usize::from(slot)) {
-                    let host = crate::shadow::find(*address, 1)
-                        .map(|s| (s.gpu(*address), s.left(*address)));
+                    let copy = crate::shadow::find(*address, 1);
+                    let host = copy.as_ref().map(|s| (s.gpu(*address), s.left(*address)));
                     let _ = write!(text, " root{slot}={address:#x} host {host:#x?}");
+                    if let Some(copy) = copy {
+                        let _ = write!(text, " ({})", copy.placement());
+                    }
                 }
             }
         }
@@ -3330,6 +3342,8 @@ impl State {
         let (bounded, at) = match (hoisted, hit) {
             (Some(hoisted), _) => hoisted,
             (None, Some((scratch, at, step))) => {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::IndirectWindowHits, 1);
                 // Diagnostics of windows: the record clamped again and
                 // compared (`crate::indirect::window_check`).
                 if crate::indirect::window_check()
@@ -3380,6 +3394,19 @@ impl State {
                 );
                 if let Some((s, at)) = &counter {
                     s.refresh(list, *at, 4);
+                }
+                // Diagnostics: the clamp's own time in the timing run, as a
+                // command of its own (`VICTORY_GPU_TIMING_CLAMP=1`).
+                #[cfg(feature = "diagnostics")]
+                if timing_clamp() {
+                    let what = if kind == DISPATCH {
+                        "dispatch"
+                    } else if windowed && records > 1 {
+                        "window"
+                    } else {
+                        "one"
+                    };
+                    list.note_op(|| format!("clamp {what} records {records}"));
                 }
                 // Bounded first: the clamp binds a compute pipeline of its
                 // own and copies clamped active records into a scratch
@@ -3774,14 +3801,16 @@ fn describe(view: Option<&View>) -> String {
     };
     match view {
         None => "no view".into(),
-        Some(v @ View::Shader(r, _)) => texture(*r as This)
-            .unwrap_or_else(|| format!("buffer {:?}", crate::descriptor::host::buffer_range(v))),
+        Some(v @ View::Shader(r, _)) => texture(*r as This).unwrap_or_else(|| {
+            let range = crate::descriptor::host::buffer_range(v);
+            format!("buffer {range:?}{}", placed(range))
+        }),
         Some(v @ View::Unordered(r, ..)) => match texture(*r as This) {
             Some(t) => format!("uav texture {t}"),
-            None => format!(
-                "uav resource {r:#x} buffer {:?}",
-                crate::descriptor::host::buffer_range(v)
-            ),
+            None => {
+                let range = crate::descriptor::host::buffer_range(v);
+                format!("uav resource {r:#x} buffer {range:?}{}", placed(range))
+            }
         },
         Some(View::Placed(u, r, d)) => format!(
             "placed uav={u} dim {} {}x{} f{} layout {:#x} at {:#x}",
@@ -3802,6 +3831,15 @@ fn describe(view: Option<&View>) -> String {
         }
         Some(v) => format!("{v:?}").chars().take(60).collect(),
     }
+}
+
+/// Where the copy a buffer view reads lives (diagnostics: the notes of
+/// the timing run), if it has one: the draw that notes it made it ready.
+#[cfg(feature = "diagnostics")]
+fn placed(range: Option<(u64, u64)>) -> String {
+    range
+        .and_then(|(address, len)| crate::shadow::find(address, len.max(1)))
+        .map_or(String::new(), |copy| format!(" ({})", copy.placement()))
 }
 
 /// The console's own primitive topologies.

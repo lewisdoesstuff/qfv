@@ -1,6 +1,6 @@
 //! Clamps of indirect draws gathered in a list of their own that runs just
-//! before the host list that draws (`VICTORY_HOIST_CLAMPS=1`; off by
-//! default).
+//! before the host list that draws (`VICTORY_HOIST_CLAMPS`: 2 by default,
+//! with list cuts; 1 without them; 0 off).
 //!
 //! Every indirect draw has its records clamped by a compute pass of ours
 //! (`crate::indirect`). Recorded in the drawing list, each clamp stands
@@ -44,13 +44,24 @@ use crate::host::{HostList, host, transition};
 /// Bytes of one argument buffer of a list's clamp prelude.
 const CHUNK: u64 = 256 << 10;
 
-/// Whether draw clamps are hoisted into the clamp prelude
-/// (`VICTORY_HOIST_CLAMPS=1`).
-pub(crate) fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_HOIST_CLAMPS").is_some_and(|v| v == "1" || v == "2")
+/// `VICTORY_HOIST_CLAMPS`: 2 (the default since gpu-passes run 149, card
+/// busy 170 -> 72 ms a frame with small buffers on the card) hoists the
+/// draw clamps and cuts a host list whose shaders wrote before its next
+/// indirect draw; 1 hoists only while nothing in the host list wrote; 0
+/// clamps every draw inline, as before.
+fn mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_HOIST_CLAMPS").as_deref() {
+        Ok("0") => 0,
+        Ok("1") => 1,
+        _ => 2,
     })
+}
+
+/// Whether draw clamps are hoisted into the clamp prelude
+/// (`VICTORY_HOIST_CLAMPS` 1 or 2, the default).
+pub(crate) fn on() -> bool {
+    mode() >= 1
 }
 
 /// A host list's clamp prelude: its allocator and list (made at its first
@@ -91,8 +102,7 @@ pub(crate) fn written(list: &HostList) {
 /// next indirect draw, so that the draws after it are hoisted too
 /// (`VICTORY_HOIST_CLAMPS=2`; `crate::list`).
 pub(crate) fn cuts() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HOIST_CLAMPS").is_some_and(|v| v == "2"))
+    mode() == 2
 }
 
 /// Whether an indirect draw recorded now in `list` has its clamp hoisted
