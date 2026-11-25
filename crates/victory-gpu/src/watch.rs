@@ -14,11 +14,14 @@
 //! wholly uncommitted are skipped while they remain so; one query can
 //! confirm a whole region, including ordinary reservations between views.
 //!
-//! shortcut: writes into physical pages through another view (xmem's
-//! `write_physical`, DirectStorage's page destinations) are not seen at
-//! the guarded addresses; they go to the texture pool, whose textures are
-//! hashed, not guarded. A system call writing into a guarded block fails
-//! (none is known to).
+//! A physical page can be shown at several addresses (the title's pool
+//! view and the GPU heap's mapping of it): it is guarded at all of them,
+//! and a write through any counts for all ([`Shown`]); so do the runtime's
+//! writes through views of its own (DirectStorage destinations,
+//! [`title_pages_written`]).
+//!
+//! shortcut: a system call writing into a guarded block fails (none is
+//! known to).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
@@ -535,6 +538,15 @@ struct Guards {
     changed_at: BTreeMap<usize, u64>,
     /// Per [`BUCKET`] blocks: the highest of `changed_at` there.
     bucket: BTreeMap<usize, u64>,
+    /// Block ranges a write through the kernel is under way in
+    /// ([`writing`]): not guarded again until it is done, or it fails.
+    busy: Vec<(usize, usize, std::time::Instant)>,
+}
+
+impl Guards {
+    fn busy(&self, block: usize) -> bool {
+        self.busy.iter().any(|&(a, b, _)| a <= block && block < b)
+    }
 }
 
 static GUARDS: Mutex<Guards> = Mutex::new(Guards {
@@ -544,6 +556,7 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     seq: 0,
     changed_at: BTreeMap::new(),
     bucket: BTreeMap::new(),
+    busy: Vec::new(),
 });
 
 /// Block `block` is no longer clean (opened, or remapped): a change.
@@ -565,8 +578,300 @@ struct Guarded {
     whole: bool,
 }
 
+#[cfg_attr(feature = "diagnostics", track_caller)]
 fn guards() -> std::sync::MutexGuard<'static, Guards> {
-    GUARDS.lock().unwrap_or_else(|e| e.into_inner())
+    let g = GUARDS.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(feature = "diagnostics")]
+    held::took(&held::GUARDS);
+    g
+}
+
+/// What the runtime's views show, for the guards: a physical page can be
+/// shown at several addresses (the title maps its pages into a pool view
+/// for the CPU, then has the GPU map the same pages into its tiled heap,
+/// `CopyPageMappingsBatchX`), and a write through one address changes what
+/// all of them show.
+///
+/// The guards protected only the address a copy asked about. A texture in
+/// the GPU's heap was guarded there while the title wrote its pages through
+/// the pool view, which faults into nothing: the texture counted as
+/// unwritten, and only the hash every eighth frame (`crate::texture`) took
+/// the new contents. The boot movie's frames (planes written by the CPU
+/// decoder each frame) showed up to eight frames late, plane by plane on
+/// different frames. So a block is guarded at every address that shows it,
+/// and a write through any of them counts for all of them.
+/// `VICTORY_GUARD_ALIASES=0` guards the asked address only, as before.
+struct Shown {
+    /// Views by address: bytes, the section, the offset in it.
+    views: BTreeMap<usize, (usize, usize, u64)>,
+    /// Views of up to `SMALL` blocks (the GPU heap's mappings are one page
+    /// each), by section block (section, offset / BLOCK): the blocks that
+    /// show it.
+    small: BTreeMap<(usize, u64), Vec<usize>>,
+    /// Larger views (the pool's), by section: first section block, blocks,
+    /// first address block. Few, and kept whole: indexing them block by
+    /// block cost a pass over every page of a pool view at each remapping,
+    /// under the runtime's remapping lock (run 65: texture refreshes waited
+    /// 24 ms a frame for it, against 2.5).
+    big: std::collections::HashMap<usize, Vec<(u64, usize, usize)>>,
+}
+
+/// Views of up to this many blocks are indexed block by block.
+const SMALL: usize = 16;
+
+static SHOWN: std::sync::LazyLock<Mutex<Shown>> = std::sync::LazyLock::new(|| {
+    Mutex::new(Shown {
+        views: BTreeMap::new(),
+        small: BTreeMap::new(),
+        big: std::collections::HashMap::new(),
+    })
+});
+
+#[cfg_attr(feature = "diagnostics", track_caller)]
+fn shown() -> std::sync::MutexGuard<'static, Shown> {
+    let s = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(feature = "diagnostics")]
+    held::took(&held::SHOWN);
+    s
+}
+
+fn aliases_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GUARD_ALIASES").is_none_or(|v| v != "0"))
+}
+
+impl Shown {
+    /// The section block `block` shows, if a view of the runtime's holds it.
+    fn section_block(&self, block: usize) -> Option<(usize, u64)> {
+        let at = block * BLOCK;
+        let (&base, &(_, section, offset)) = self
+            .views
+            .range(..=at)
+            .next_back()
+            .filter(|(base, view)| *base + view.0 > at)?;
+        Some((section, (offset + (at - base) as u64) / BLOCK as u64))
+    }
+
+    /// Every address that shows section blocks `[first, last)` of
+    /// `section`, as runs: (first address block, first section block,
+    /// blocks).
+    fn runs(&self, section: usize, first: u64, last: u64) -> Vec<(usize, u64, usize)> {
+        let mut runs: Vec<(usize, u64, usize)> = self
+            .small
+            .range((section, first)..(section, last))
+            .flat_map(|(&(_, k), blocks)| blocks.iter().map(move |&b| (b, k, 1)))
+            .collect();
+        for &(o, n, b) in self.big.get(&section).into_iter().flatten() {
+            let (lo, hi) = (o.max(first), (o + n as u64).min(last));
+            if lo < hi {
+                runs.push((b + (lo - o) as usize, lo, (hi - lo) as usize));
+            }
+        }
+        runs
+    }
+
+    /// The other blocks that show what `block` shows.
+    fn aliases(&self, block: usize) -> Vec<usize> {
+        let Some((section, k)) = self.section_block(block) else {
+            return Vec::new();
+        };
+        self.runs(section, k, k + 1)
+            .into_iter()
+            .map(|(b, _, _)| b)
+            .filter(|&b| b != block)
+            .collect()
+    }
+
+    /// The blocks outside `[first, last)` that show what its blocks show.
+    fn aliases_of_range(&self, first: usize, last: usize) -> Vec<usize> {
+        let (start, end) = (first * BLOCK, last.saturating_mul(BLOCK));
+        let head = self
+            .views
+            .range(..=start)
+            .next_back()
+            .filter(|(base, view)| *base + view.0 > start)
+            .map(|(&b, &v)| (b, v));
+        let rest = self
+            .views
+            .range(start.saturating_add(1)..end)
+            .map(|(&b, &v)| (b, v));
+        let mut out = Vec::new();
+        for (base, (len, section, offset)) in head.into_iter().chain(rest) {
+            let (lo, hi) = (base.max(start), (base + len).min(end));
+            if lo >= hi {
+                continue;
+            }
+            let k0 = (offset + (lo - base) as u64) / BLOCK as u64;
+            let k1 = (offset + (hi - base) as u64).div_ceil(BLOCK as u64);
+            for (b, _, n) in self.runs(section, k0, k1) {
+                out.extend((b..b + n).filter(|x| !(first..last).contains(x)));
+            }
+        }
+        out
+    }
+
+    fn add(&mut self, at: usize, len: usize, section: usize, offset: u64) {
+        self.views.insert(at, (len, section, offset));
+        let (n, first) = (len.div_ceil(BLOCK), offset / BLOCK as u64);
+        if n <= SMALL {
+            for k in 0..n {
+                self.small
+                    .entry((section, first + k as u64))
+                    .or_default()
+                    .push(at / BLOCK + k);
+            }
+        } else {
+            self.big
+                .entry(section)
+                .or_default()
+                .push((first, n, at / BLOCK));
+        }
+    }
+
+    /// Forgets the views that touch `[at, at + len)`.
+    fn forget(&mut self, at: usize, len: usize) {
+        let end = at.saturating_add(len);
+        let first = self
+            .views
+            .range(..=at)
+            .next_back()
+            .filter(|(base, view)| *base + view.0 > at)
+            .map(|(base, _)| *base);
+        let gone: Vec<usize> = first
+            .into_iter()
+            .chain(self.views.range(at.saturating_add(1)..end).map(|(b, _)| *b))
+            .collect();
+        for base in gone {
+            let Some((len, section, offset)) = self.views.remove(&base) else {
+                continue;
+            };
+            let (n, first) = (len.div_ceil(BLOCK), offset / BLOCK as u64);
+            if n <= SMALL {
+                for k in 0..n {
+                    let key = (section, first + k as u64);
+                    if let Some(blocks) = self.small.get_mut(&key) {
+                        blocks.retain(|&b| b != base / BLOCK + k);
+                        if blocks.is_empty() {
+                            self.small.remove(&key);
+                        }
+                    }
+                }
+            } else if let Some(views) = self.big.get_mut(&section) {
+                views.retain(|&(_, _, b)| b != base / BLOCK);
+                if views.is_empty() {
+                    self.big.remove(&section);
+                }
+            }
+        }
+    }
+}
+
+/// The runtime mapped `[at, at + len)` as a view of `section` from `offset`
+/// on (after [`title_memory_remapped`] of the range). Where the view shows
+/// pages that are guarded at another address, it is guarded too: a write
+/// through it is one to them.
+pub(crate) fn view_mapped(at: usize, len: usize, section: usize, offset: u64) {
+    if !aliases_on() {
+        return;
+    }
+    let (own, n, first) = (at / BLOCK, len.div_ceil(BLOCK), offset / BLOCK as u64);
+    let others: Vec<(usize, u64, usize)> = {
+        let mut s = shown();
+        s.add(at, len, section, offset);
+        s.runs(section, first, first + n as u64)
+            .into_iter()
+            .filter(|&(b, _, _)| !(own..own + n).contains(&b))
+            .collect()
+    };
+    if others.is_empty() {
+        return;
+    }
+    let mut g = guards();
+    for (b, k, count) in others {
+        // The other address's guarded blocks: guarded here too.
+        let guarded: Vec<usize> = g.protected.range(b..b + count).copied().collect();
+        for other in guarded {
+            let mine = own + (k - first) as usize + (other - b);
+            if !g.protected.contains(&mine) {
+                protect_one(&mut g, mine);
+            }
+        }
+    }
+}
+
+/// The runtime wrote bytes `[offset, offset + len)` of `section` through a
+/// view of its own (DirectStorage destinations): no guard faulted, so the
+/// addresses that show those pages count as written.
+pub fn title_pages_written(section: usize, offset: u64, len: usize) {
+    if len == 0 || !aliases_on() {
+        return;
+    }
+    let runs = {
+        let s = shown();
+        let first = offset / BLOCK as u64;
+        s.runs(section, first, (offset + len as u64).div_ceil(BLOCK as u64))
+    };
+    if runs.is_empty() {
+        return;
+    }
+    let mut g = guards();
+    for (b, _, count) in runs {
+        let clean: Vec<usize> = g.clean.range(b..b + count).copied().collect();
+        for block in clean {
+            g.clean.remove(&block);
+            unclean(&mut g, block);
+        }
+    }
+}
+
+/// Guards one block of view memory (read-only, clean); false if it cannot
+/// be (not mapped now).
+fn protect_one(g: &mut Guards, block: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
+    if g.busy(block) {
+        return false;
+    }
+    let mut old = 0;
+    // SAFETY: title view memory; only its protection changes.
+    let done =
+        unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READONLY, &mut old) != 0 };
+    if done {
+        g.protected.insert(block);
+        g.clean.insert(block);
+    }
+    done
+}
+
+/// Guards the blocks that show what `written` show (blocks just taken
+/// again, all of them guarded): a write through any address is seen.
+fn guard_aliases(g: &mut Guards, written: &[usize]) {
+    if written.is_empty() || !aliases_on() {
+        return;
+    }
+    let others: Vec<usize> = {
+        let s = shown();
+        if s.views.is_empty() {
+            return;
+        }
+        // By runs of consecutive blocks (`written` is in order): a first
+        // asking takes thousands of blocks at once.
+        let mut others = Vec::new();
+        let mut i = 0;
+        while i < written.len() {
+            let mut j = i + 1;
+            while j < written.len() && written[j] == written[j - 1] + 1 {
+                j += 1;
+            }
+            others.extend(s.aliases_of_range(written[i], written[j - 1] + 1));
+            i = j;
+        }
+        others
+    };
+    for other in others {
+        if !g.protected.contains(&other) {
+            protect_one(g, other);
+        }
+    }
 }
 
 /// For view memory: the pages of `[start, end)`'s blocks written since
@@ -611,6 +916,7 @@ fn guard(start: usize, end: usize) -> Option<Guarded> {
     }
     let mut next_clean = 0;
     let mut uncommitted_until = first;
+    let mut taken = Vec::new();
     for block in first..=last {
         while next_clean < clean.len() && clean[next_clean] < block {
             next_clean += 1;
@@ -630,6 +936,7 @@ fn guard(start: usize, end: usize) -> Option<Guarded> {
         }
         if open {
             written.extend(block * BLOCK / PAGE..(block + 1) * BLOCK / PAGE);
+            taken.push(block);
             if g.protected.contains(&block) {
                 // Written through the runtime, still read-only.
                 g.clean.insert(block);
@@ -642,12 +949,127 @@ fn guard(start: usize, end: usize) -> Option<Guarded> {
             protect(&mut g, from, block);
         }
     }
+    guard_aliases(&mut g, &taken);
     let whole = g.clean.range(first..last).count() == last - first;
     Some(Guarded {
         written,
         seq: g.seq,
         whole,
     })
+}
+
+/// For diagnostics: whether `at`'s block is guarded (read-only by our
+/// hand), clean (not written since a copy took it), and noted absent.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn guard_state(at: usize) -> (bool, bool, bool) {
+    let g = guards();
+    let block = at / BLOCK;
+    (
+        g.protected.contains(&block),
+        g.clean.contains(&block),
+        g.absent.contains(&block),
+    )
+}
+
+/// Diagnostics (`VICTORY_GUARD_WATCHDOG=1`): who last took the guards' and the views' locks, and a
+/// thread that says (every two seconds) which of this module's locks stays
+/// taken across two looks, and which kernel writes ([`writing`]) have been
+/// under way for five seconds or more.
+#[cfg(feature = "diagnostics")]
+mod held {
+    use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering::Relaxed};
+
+    pub(super) struct Taker {
+        at: AtomicPtr<std::panic::Location<'static>>,
+        thread: AtomicU32,
+    }
+
+    pub(super) static GUARDS: Taker = Taker {
+        at: AtomicPtr::new(std::ptr::null_mut()),
+        thread: AtomicU32::new(0),
+    };
+    pub(super) static SHOWN: Taker = Taker {
+        at: AtomicPtr::new(std::ptr::null_mut()),
+        thread: AtomicU32::new(0),
+    };
+
+    #[track_caller]
+    pub(super) fn took(t: &Taker) {
+        let at = std::panic::Location::caller();
+        t.at.store(std::ptr::from_ref(at).cast_mut(), Relaxed);
+        // SAFETY: a plain query.
+        t.thread.store(
+            unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() },
+            Relaxed,
+        );
+        start();
+    }
+
+    fn who(t: &Taker) -> String {
+        let at = t.at.load(Relaxed);
+        // SAFETY: only ever a `&'static Location`.
+        let at = unsafe { at.as_ref() }.map_or("-".to_string(), |l| l.to_string());
+        format!("last taken at {at} by thread {}", t.thread.load(Relaxed))
+    }
+
+    static LINES: AtomicU64 = AtomicU64::new(0);
+
+    fn start() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            // Opt-in: the locks are taken thousands of times a frame, so
+            // two looks that find one taken can be chance (run 55).
+            if std::env::var_os("VICTORY_GUARD_WATCHDOG").is_none_or(|v| v != "1") {
+                return;
+            }
+            let _ = std::thread::Builder::new()
+                .name("guard watchdog".into())
+                .spawn(watch);
+        });
+    }
+
+    fn watch() {
+        let mut held = [0u32; 4];
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let taken = [
+                super::GUARDS.try_lock().is_err(),
+                super::SHOWN.try_lock().is_err(),
+                super::JOURNAL.try_lock().is_err(),
+                super::MAPPING.try_read().is_err(),
+            ];
+            for (i, name) in ["guards", "shown views", "journal", "mapping"]
+                .iter()
+                .enumerate()
+            {
+                held[i] = if taken[i] { held[i] + 1 } else { 0 };
+                if held[i] >= 2 && LINES.fetch_add(1, Relaxed) < 300 {
+                    let who = match i {
+                        0 => who(&GUARDS),
+                        1 => who(&SHOWN),
+                        _ => String::new(),
+                    };
+                    tracing::warn!(
+                        looks = held[i],
+                        "guard watchdog: the {name} lock stays taken; {who}"
+                    );
+                }
+            }
+            if let Ok(g) = super::GUARDS.try_lock() {
+                for &(a, b, since) in &g.busy {
+                    let age = since.elapsed().as_secs();
+                    if age >= 5 && LINES.fetch_add(1, Relaxed) < 300 {
+                        tracing::warn!(
+                            "guard watchdog: a kernel write to blocks {:#x}..{:#x} ({} blocks) under way for {age} s",
+                            a * super::BLOCK,
+                            b.saturating_mul(super::BLOCK),
+                            b - a
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Whether `[start, end)` is view memory. The title's views lie in
@@ -716,11 +1138,17 @@ fn protect(g: &mut Guards, from: usize, to: usize) {
         g.protected.extend(from..to);
         g.clean.extend(from..to);
     };
-    if set(from, to) {
+    // Blocks the kernel is writing ([`writing`]) stay open (and not clean:
+    // they are taken again at the next asking).
+    let busy = g.busy.iter().any(|&(a, b, _)| a < to && from < b);
+    if !busy && set(from, to) {
         note(g, from, to);
         return;
     }
     for block in from..to {
+        if g.busy(block) {
+            continue;
+        }
         if set(block, block + 1) {
             note(g, block, block + 1);
         } else if block < uncommitted_end(block) {
@@ -762,6 +1190,17 @@ fn open(g: &mut Guards, start: usize, end: usize) -> usize {
         // SAFETY: a block we made read-only.
         unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) };
     }
+    // What the blocks show is written wherever else it is shown too (they
+    // stay guarded there: the next copy of those addresses takes them).
+    if !blocks.is_empty() && aliases_on() {
+        let s = shown();
+        for &block in &blocks {
+            for other in s.aliases(block) {
+                g.clean.remove(&other);
+                unclean(g, other);
+            }
+        }
+    }
     blocks.len()
 }
 
@@ -769,13 +1208,65 @@ fn open(g: &mut Guards, start: usize, end: usize) -> usize {
 /// kernel (which does not fault into our handler): opens its guarded blocks.
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
-pub fn writing(at: usize, len: usize) {
+///
+/// Until what it returns is dropped (after the write), the blocks are not
+/// guarded again, here or at another address that shows them: a copy that
+/// asks meanwhile would make the kernel's write fail (run 41: a
+/// DirectStorage read into the title's pool view failed with
+/// `ERROR_INVALID_USER_BUFFER` once a copy of the GPU heap's address of
+/// the same pages guarded it again, and the title stopped on an assertion).
+/// When it is dropped they count as written, there and at those addresses.
+pub fn writing(at: usize, len: usize) -> Writing {
     // The length is the title's (`fread`'s size times count, saturated).
-    let _opened = open(&mut guards(), at, at.saturating_add(len));
+    let end = at.saturating_add(len);
+    let blocks = (at / BLOCK, end.div_ceil(BLOCK));
+    let _opened = {
+        let mut g = guards();
+        if len > 0 {
+            g.busy.push((blocks.0, blocks.1, std::time::Instant::now()));
+        }
+        open(&mut g, at, end)
+    };
     #[cfg(feature = "diagnostics")]
     crate::write_sites::kernel_writing(at, len, _opened * BLOCK);
     // A placed texture there changes with no descriptor written.
     crate::descriptor::host::remapped(at, len);
+    Writing {
+        blocks: (len > 0).then_some(blocks),
+    }
+}
+
+/// A write through the kernel under way ([`writing`]).
+#[must_use = "the write is under way until this is dropped"]
+pub struct Writing {
+    blocks: Option<(usize, usize)>,
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        let Some((first, last)) = self.blocks else {
+            return;
+        };
+        // What shows the written blocks elsewhere (a long range, as a
+        // saturated `fread` length makes, is not looked through).
+        const MOST: usize = (1 << 30) / BLOCK;
+        let others: Vec<usize> = if aliases_on() && last - first <= MOST {
+            let s = shown();
+            s.aliases_of_range(first, last)
+        } else {
+            Vec::new()
+        };
+        let mut g = guards();
+        if let Some(i) = g.busy.iter().position(|&(a, b, _)| (a, b) == (first, last)) {
+            g.busy.swap_remove(i);
+        }
+        // Taken by a copy while the write went on: taken again.
+        let taken: Vec<usize> = g.clean.range(first..last).copied().collect();
+        for block in taken.into_iter().chain(others) {
+            g.clean.remove(&block);
+            unclean(&mut g, block);
+        }
+    }
 }
 
 /// The runtime's writer of title memory through another mapping of the
@@ -857,8 +1348,21 @@ pub(crate) fn write_back(at: usize, data: &[u8]) -> WriteBack {
         // `writing` says).
         crate::descriptor::host::remapped(at, len);
         let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
-        let g = guards();
+        let mut g = guards();
         let clean = shut(&g);
+        // Other addresses that show these pages show our bytes too: there
+        // they count as written (the writing copy's own blocks stay clean).
+        if aliases_on() {
+            let s = shown();
+            for block in blocks.clone() {
+                for other in s.aliases(block) {
+                    if !blocks.contains(&other) {
+                        g.clean.remove(&other);
+                        unclean(&mut g, other);
+                    }
+                }
+            }
+        }
         j.asked += 1;
         let now = j.asked;
         let pages = at / PAGE..at.saturating_add(len).div_ceil(PAGE);
@@ -885,7 +1389,7 @@ pub(crate) fn write_back(at: usize, data: &[u8]) -> WriteBack {
             WriteBack::Plain
         };
     }
-    writing(at, len);
+    let _writing = writing(at, len);
     crate::host::write_mapped(at as *mut u8, data.as_ptr(), len);
     WriteBack::Plain
 }
@@ -960,6 +1464,9 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     crate::inplace::views_gone(at, len);
     // And nothing stays in place over it.
     crate::inplace::title_memory_freeing(at, len);
+    if aliases_on() {
+        shown().forget(at, len);
+    }
     let mut g = guards();
     let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
     let absent: Vec<usize> = g.absent.range(range.clone()).copied().collect();
@@ -1138,7 +1645,7 @@ mod tests {
             !read(&mut file),
             "the kernel does not fault into our handler"
         );
-        writing(view + 100, 13);
+        let _writing = writing(view + 100, 13);
         assert!(read(&mut file));
         // SAFETY: the bytes just read.
         let landed = unsafe { std::slice::from_raw_parts((view + 100) as *const u8, 13) };
@@ -1312,6 +1819,122 @@ mod tests {
         title_memory_remapped(p, 3 * BLOCK);
     }
 
+    /// Physical pages shown at two addresses (the title's pool view and the
+    /// GPU heap's mapping of the same pages): a copy guards the heap's
+    /// address, the title writes through the pool's. Each such write is
+    /// reported at the copy's next asking, also through a pool view mapped
+    /// after the guarding, and so is a write through a view of the
+    /// runtime's own (DirectStorage destinations). The boot movie's planes
+    /// were written that way and their host copies kept old frames.
+    #[test]
+    fn a_write_through_another_view_of_the_pages_is_seen() {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
+            UnmapViewOfFile,
+        };
+        // More blocks than `SMALL`: the pool's view is indexed whole, the
+        // heap's views (one block each, as the GPU maps them) by block.
+        const BLOCKS: usize = SMALL + 4;
+        const SIZE: usize = BLOCKS * BLOCK;
+        // SAFETY: a new committed pagefile section of two blocks.
+        let section = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                SIZE as u32,
+                std::ptr::null(),
+            )
+        };
+        assert!(!section.is_null());
+        // Views of the whole section, told to the guards as the runtime does:
+        // whole (the pool's) or block by block (the heap's).
+        let map = |by_block: bool| {
+            // SAFETY: our section; the view is unmapped below.
+            let view = unsafe { MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, SIZE) };
+            let at = view.Value as usize;
+            assert_ne!(at, 0);
+            title_memory_remapped(at, SIZE);
+            if by_block {
+                for k in 0..BLOCKS {
+                    let (a, o) = (at + k * BLOCK, (k * BLOCK) as u64);
+                    crate::inplace::title_memory_view(a, BLOCK, section as usize, o);
+                }
+            } else {
+                crate::inplace::title_memory_view(at, SIZE, section as usize, 0);
+            }
+            at
+        };
+        let unmap = |at: usize| {
+            title_memory_remapped(at, SIZE);
+            // SAFETY: a view mapped above.
+            unsafe {
+                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: at as *mut _,
+                })
+            };
+        };
+        let pages = |at: usize, block: usize| -> Vec<usize> {
+            ((at + block * BLOCK) / PAGE..(at + (block + 1) * BLOCK) / PAGE).collect()
+        };
+        let heap = map(true);
+        let pool = map(false);
+        let all: Vec<usize> = (0..BLOCKS).flat_map(|b| pages(heap, b)).collect();
+        assert_eq!(guard(heap, heap + SIZE), Some(all));
+        assert_eq!(guard(heap, heap + SIZE), Some(Vec::new()));
+        // SAFETY: inside the pool view (guarded, so this faults once into
+        // the handler, which gives write access back).
+        unsafe { ((pool + BLOCK + 8) as *mut u8).write_volatile(1) };
+        assert_eq!(guard(heap, heap + SIZE), Some(pages(heap, 1)));
+        assert_eq!(guard(heap, heap + SIZE), Some(Vec::new()));
+        // SAFETY: as above; the pool's block is guarded again.
+        unsafe { ((pool + BLOCK + 16) as *mut u8).write_volatile(2) };
+        assert_eq!(guard(heap, heap + SIZE), Some(pages(heap, 1)));
+        // SAFETY: the heap's address shows the pool's write.
+        assert_eq!(
+            unsafe { ((heap + BLOCK + 16) as *const u8).read_volatile() },
+            2
+        );
+
+        // The pool view is mapped again elsewhere while the heap is
+        // guarded: the new view is guarded at once.
+        unmap(pool);
+        let pool = map(false);
+        // SAFETY: inside the new pool view.
+        unsafe { ((pool + 8) as *mut u8).write_volatile(3) };
+        assert_eq!(guard(heap, heap + SIZE), Some(pages(heap, 0)));
+        assert_eq!(guard(heap, heap + SIZE), Some(Vec::new()));
+
+        // Written through a view no title address is (the runtime's).
+        title_pages_written(section as usize, BLOCK as u64 + 4, 4);
+        assert_eq!(guard(heap, heap + SIZE), Some(pages(heap, 1)));
+
+        // A kernel write into the pool view under way (a file read): a copy
+        // of the heap's address that asks meanwhile does not guard the
+        // pool's block again (the kernel's write would fail), and the
+        // block counts as written once the write is done.
+        let kernel = writing(pool + 8, 4);
+        assert!(writable(pool + 8));
+        assert_eq!(guard(heap, heap + SIZE), Some(pages(heap, 0)));
+        assert!(writable(pool + 8), "guarded again under the kernel's write");
+        drop(kernel);
+        assert_eq!(guard(heap, heap + SIZE), Some(pages(heap, 0)));
+        assert!(!writable(pool + 8), "guarded again once the write is done");
+        assert_eq!(guard(heap, heap + SIZE), Some(Vec::new()));
+
+        // Forgotten with the views: nothing is left to look up.
+        unmap(pool);
+        unmap(heap);
+        let s = shown();
+        assert!(!s.small.keys().any(|&(at, _)| at == section as usize));
+        assert!(!s.big.contains_key(&(section as usize)));
+        drop(s);
+        // SAFETY: our handle; the views are gone.
+        unsafe { CloseHandle(section) };
+    }
+
     /// Blocks of a placeholder between views are reported once, then not
     /// again (they cannot be guarded) until the runtime maps them.
     #[test]
@@ -1402,7 +2025,7 @@ mod tests {
     #[test]
     fn ranges_past_the_address_space_end_do_not_overflow() {
         let top = usize::MAX - 16;
-        writing(top, PAGE);
+        drop(writing(top, PAGE));
         title_memory_remapped(top, usize::MAX);
     }
 }

@@ -139,6 +139,16 @@ fn world_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_CAPTURE_WORLD").is_some())
 }
 
+/// Whether a frame ran 500 draws or more (the world, as a rule).
+static BIG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a frame ran 500 draws or more: menus, movies and loading
+/// screens are over.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn world_begun() -> bool {
+    BIG.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The first frame that ran 500 draws or more (`VICTORY_CAPTURE_WORLD`).
 static WORLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
@@ -147,6 +157,9 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
     use std::sync::atomic::Ordering::Relaxed;
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let before = LAST.swap(drawn, Relaxed);
+    if drawn.saturating_sub(before) >= 500 {
+        BIG.store(true, Relaxed);
+    }
     if world_on()
         && drawn.saturating_sub(before) >= 500
         && WORLD
@@ -186,7 +199,68 @@ pub(crate) fn wanted(n: u64) -> bool {
     // run, so single frames cannot be compared between runs).
     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
     let in_world = world_on() && first != u64::MAX && n > first && (n - first).is_multiple_of(8);
-    folder().is_some() && (n.is_power_of_two() || listed(n) || before_world || in_world)
+    folder().is_some()
+        && (n.is_power_of_two() || listed(n) || before_world || in_world || in_range(n))
+}
+
+/// Whether frame `n` lies in `VICTORY_CAPTURE_RANGE` (`first-last`, both
+/// saved): a run of consecutive pictures, as of a movie, without the draw
+/// tracing of `VICTORY_CAPTURE_FRAMES`. With `VICTORY_CAPTURE_AFTER` (a
+/// shader hash), the range counts from the frame presented when a pipeline
+/// with that shader was first bound (a movie's start differs from run to
+/// run by a thousand frames).
+#[cfg(feature = "diagnostics")]
+fn in_range(n: u64) -> bool {
+    static RANGE: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
+    let Some((first, last)) = *RANGE.get_or_init(|| {
+        let range = std::env::var("VICTORY_CAPTURE_RANGE").ok()?;
+        let (first, last) = range.split_once('-')?;
+        Some((first.trim().parse().ok()?, last.trim().parse().ok()?))
+    }) else {
+        return false;
+    };
+    let from = if after().is_some() {
+        match ANCHOR.load(std::sync::atomic::Ordering::Relaxed) {
+            u64::MAX => return false,
+            at => at,
+        }
+    } else {
+        0
+    };
+    (from + first..=from + last).contains(&n)
+}
+
+#[cfg(not(feature = "diagnostics"))]
+fn in_range(_: u64) -> bool {
+    false
+}
+
+#[cfg(feature = "diagnostics")]
+fn after() -> Option<&'static str> {
+    static AFTER: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    AFTER
+        .get_or_init(|| std::env::var("VICTORY_CAPTURE_AFTER").ok())
+        .as_deref()
+}
+
+/// The frame `VICTORY_CAPTURE_AFTER`'s shader was first bound in.
+#[cfg(feature = "diagnostics")]
+static ANCHOR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// A pipeline with a shader of `hash` is bound for the first time.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn first_bound(hash: &dyn std::fmt::Display) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if after().is_some_and(|a| a == hash.to_string())
+        && ANCHOR
+            .compare_exchange(u64::MAX, crate::queue::presented(), Relaxed, Relaxed)
+            .is_ok()
+    {
+        tracing::info!(
+            frame = crate::queue::presented(),
+            "VICTORY_CAPTURE_AFTER: the shader is bound; VICTORY_CAPTURE_RANGE counts from here"
+        );
+    }
 }
 
 /// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.
