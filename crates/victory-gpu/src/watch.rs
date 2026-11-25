@@ -926,8 +926,8 @@ fn uncommitted_end(block: usize) -> usize {
 }
 
 /// Gives write access back to the guarded blocks of `[start, end)` and
-/// notes them written; true if any was guarded.
-fn open(g: &mut Guards, start: usize, end: usize) -> bool {
+/// notes them written; how many were guarded.
+fn open(g: &mut Guards, start: usize, end: usize) -> usize {
     use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
     let blocks: Vec<usize> = g
         .protected
@@ -951,7 +951,7 @@ fn open(g: &mut Guards, start: usize, end: usize) -> bool {
             }
         }
     }
-    !blocks.is_empty()
+    blocks.len()
 }
 
 /// Before our own write into title memory `[at, at + len)` through the
@@ -970,13 +970,15 @@ pub fn writing(at: usize, len: usize) -> Writing {
     // The length is the title's (`fread`'s size times count, saturated).
     let end = at.saturating_add(len);
     let blocks = (at / BLOCK, end.div_ceil(BLOCK));
-    {
+    let _opened = {
         let mut g = guards();
         if len > 0 {
             g.busy.push((blocks.0, blocks.1, std::time::Instant::now()));
         }
-        open(&mut g, at, end);
-    }
+        open(&mut g, at, end)
+    };
+    #[cfg(feature = "diagnostics")]
+    crate::write_sites::kernel_writing(at, len, _opened * BLOCK);
     // A placed texture there changes with no descriptor written.
     crate::descriptor::host::remapped(at, len);
     Writing {
@@ -1018,6 +1020,138 @@ impl Drop for Writing {
             g.clean.remove(&block);
         }
     }
+}
+
+/// The runtime's writer of title memory through another mapping of the
+/// same physical pages ([`set_title_alias_writer`]).
+static ALIAS: std::sync::OnceLock<fn(usize, &[u8]) -> bool> = std::sync::OnceLock::new();
+
+/// The runtime can write title memory `[at, at + data.len())` through
+/// another mapping of the physical pages its views show (xmem's sections):
+/// `write` does that, or returns false (memory that is no view, or not all
+/// of it). Such a write opens no guard, so a title write to the same block
+/// still faults ([`write_back`]). It must not call back into this crate
+/// with its own locks held. Set once, by the runtime, at start.
+pub fn set_title_alias_writer(write: fn(usize, &[u8]) -> bool) {
+    let _ = ALIAS.set(write);
+}
+
+/// Whether [`write_back`] writes view memory through the runtime's other
+/// mapping (`VICTORY_WRITE_BACK_ALIAS=0` writes as before: the guards are
+/// opened and the next refresh copies the blocks again).
+fn alias_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WRITE_BACK_ALIAS").is_none_or(|v| v != "0"))
+}
+
+/// What [`write_back`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum WriteBack {
+    /// Written through the runtime's other mapping, the guards of its
+    /// blocks shut before and after and no write to them taken in between:
+    /// no title write reached those blocks meanwhile. The journal notes
+    /// the pages written at asking `.0` (other copies of the memory take
+    /// the bytes at their next refresh); `.1` is, per page, the asking that
+    /// last found it written before (0: never). A copy that holds these
+    /// bytes and had copied each page at or after that asking is current
+    /// at `.0` ([`current_after_write_back`]).
+    Clean(u64, Vec<(usize, u64)>),
+    /// Written as before: the guards were opened (or the memory is
+    /// write-watched), and the next asking finds the pages written.
+    Plain,
+}
+
+/// Our own write of `data` into title memory at `at`: the copy-back of
+/// what shaders wrote, by a host copy that holds the same bytes there.
+///
+/// View memory whose blocks are guarded and clean is written through the
+/// runtime's other mapping ([`set_title_alias_writer`]), so the guards stay
+/// shut. Then, with the journal and the guards locked, the blocks are
+/// looked at again: a title write in between faulted and opened its block
+/// (and a remapping dropped it), so blocks still guarded and clean saw no
+/// other write. Those pages are noted written now, for the other copies of
+/// the memory, and the writing copy may count itself current
+/// ([`WriteBack::Clean`]). Anything else is written as before.
+///
+/// The other mapping is written with no lock of ours held: the runtime
+/// takes its own lock there, and holds it when it tells us of a remapping
+/// (which takes the guards' lock).
+pub(crate) fn write_back(at: usize, data: &[u8]) -> WriteBack {
+    let len = data.len();
+    if len == 0 {
+        return WriteBack::Plain;
+    }
+    let blocks = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
+    let shut = |g: &Guards| {
+        blocks
+            .clone()
+            .all(|b| g.protected.contains(&b) && g.clean.contains(&b))
+    };
+    let alias = ALIAS.get().filter(|_| alias_on());
+    // The guards' lock is let go before the runtime is called.
+    let shut_before = alias.is_some() && {
+        let g = guards();
+        shut(&g)
+    };
+    if let Some(write) = alias
+        && shut_before
+        && write(at, data)
+    {
+        // A placed texture there changes with no descriptor written (as
+        // `writing` says).
+        crate::descriptor::host::remapped(at, len);
+        let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = guards();
+        let clean = shut(&g);
+        // Other addresses that show these pages show our bytes too: there
+        // they count as written (the writing copy's own blocks stay clean).
+        if aliases_on() {
+            let s = shown();
+            for block in blocks.clone() {
+                for other in s.aliases(block) {
+                    if !blocks.contains(&other) {
+                        g.clean.remove(&other);
+                    }
+                }
+            }
+        }
+        j.asked += 1;
+        let now = j.asked;
+        let pages = at / PAGE..at.saturating_add(len).div_ceil(PAGE);
+        let before: Vec<(usize, u64)> = pages
+            .clone()
+            .map(|p| (p, j.written.get(&p).copied().unwrap_or(0)))
+            .collect();
+        for page in pages {
+            j.written.insert(page, now);
+        }
+        drop(g);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(
+            if clean {
+                crate::copystat::C::WriteBackClean
+            } else {
+                crate::copystat::C::WriteBackRaced
+            },
+            len as u64,
+        );
+        return if clean {
+            WriteBack::Clean(now, before)
+        } else {
+            WriteBack::Plain
+        };
+    }
+    let _writing = writing(at, len);
+    crate::host::write_mapped(at as *mut u8, data.as_ptr(), len);
+    WriteBack::Plain
+}
+
+/// After [`WriteBack::Clean`]`(now, before)`: whether a copy whose page was
+/// last copied at asking `copied` (0: never) is current for it at `now`.
+/// It is if it had copied the page since the last write found before
+/// ours; the bytes we wrote it holds already.
+pub(crate) fn current_after_write_back(copied: u64, before: u64) -> bool {
+    copied != 0 && copied >= before
 }
 
 /// Held shared by a read of title memory in place, and alone by the runtime
@@ -1073,6 +1207,8 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// shows is new and read-write, so it is no longer guarded (nor known
 /// unmapped).
 pub fn title_memory_remapped(at: usize, len: usize) {
+    #[cfg(feature = "diagnostics")]
+    crate::write_sites::remapped(at, len);
     // A placed texture there arrives, goes or changes with no descriptor
     // written.
     crate::descriptor::host::remapped(at, len);
@@ -1098,7 +1234,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 
 /// Registers the handler that takes writes to guarded blocks, once, ahead
 /// of the crash reporter's.
-fn install() {
+pub(crate) fn install() {
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
     use windows_sys::Win32::System::Diagnostics::Debug::{
         AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
@@ -1115,13 +1251,24 @@ fn install() {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         let at = r.ExceptionInformation[1];
+        // A write-site sample's read-only page (diagnostics).
+        #[cfg(feature = "diagnostics")]
+        // SAFETY: the exception being dispatched.
+        if unsafe { crate::write_sites::sampled_fault(info, at) } {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         // Held across both checks: another thread may have opened the block
         // since this one faulted, and a copy may have guarded it again since
         // (then it is ours again, not read-only for some other reason).
         let mut g = guards();
-        if open(&mut g, at, at + 1) {
+        if open(&mut g, at, at + 1) != 0 {
+            drop(g);
             #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::GuardFaults, 1);
+            {
+                crate::copystat::add(crate::copystat::C::GuardFaults, 1);
+                // SAFETY: the exception being dispatched.
+                unsafe { crate::write_sites::guard_fault(info, at, BLOCK) };
+            }
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         if writable(at) {
@@ -1131,6 +1278,8 @@ fn install() {
         }
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
+    #[cfg(feature = "diagnostics")]
+    crate::write_sites::init();
     // SAFETY: the handler only touches our guard state and protections.
     ONCE.call_once(|| unsafe {
         AddVectoredExceptionHandler(1, Some(on_write));
@@ -1655,5 +1804,192 @@ mod mapping_tests {
         drop(changing);
         reader.join().unwrap();
         assert!(read.load(Ordering::SeqCst));
+    }
+}
+
+/// Our copy-back written through another mapping (`write_back`): the copy
+/// that wrote stays current, other copies of the memory see the page
+/// written, and a title write to the block, before, between or after, is
+/// never lost.
+#[cfg(test)]
+mod write_back_tests {
+    use super::*;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Memory::{
+        CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
+        PAGE_READWRITE, UnmapViewOfFile,
+    };
+
+    /// Test views: (title address, bytes, our other mapping, whether the
+    /// writer makes a title write to the block just after ours).
+    static VIEWS: Mutex<Vec<(usize, usize, usize, bool)>> = Mutex::new(Vec::new());
+
+    fn alias_writer(at: usize, data: &[u8]) -> bool {
+        let found = VIEWS
+            .lock()
+            .unwrap()
+            .iter()
+            .copied()
+            .find(|v| v.0 <= at && at + data.len() <= v.0 + v.1);
+        let Some((view, _, alias, race)) = found else {
+            return false;
+        };
+        // SAFETY: inside our test mapping of the same section.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                (alias + at - view) as *mut u8,
+                data.len(),
+            );
+        }
+        if race {
+            // The title writes the same block between our write and the
+            // look at the guards: through its own address, so it faults.
+            // SAFETY: inside the title view.
+            unsafe { ((at & !(BLOCK - 1)) as *mut u8).add(8).write_volatile(0x5a) };
+        }
+        true
+    }
+
+    /// A section of two blocks shown twice: at the "title" view, and at our
+    /// other mapping. Unmapped and forgotten on drop.
+    struct Twice {
+        view: usize,
+        alias: usize,
+    }
+
+    impl Twice {
+        fn new(race: bool) -> Twice {
+            set_title_alias_writer(alias_writer);
+            // SAFETY: a fresh pagefile section mapped twice; the views keep
+            // it alive after the handle is closed.
+            let (view, alias) = unsafe {
+                let section = CreateFileMappingW(
+                    -1isize as _,
+                    std::ptr::null(),
+                    PAGE_READWRITE,
+                    0,
+                    (2 * BLOCK) as u32,
+                    std::ptr::null(),
+                );
+                assert!(!section.is_null());
+                let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 2 * BLOCK).Value as usize;
+                let alias = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 2 * BLOCK).Value as usize;
+                CloseHandle(section);
+                (view, alias)
+            };
+            assert!(view != 0 && alias != 0);
+            VIEWS.lock().unwrap().push((view, 2 * BLOCK, alias, race));
+            Twice { view, alias }
+        }
+
+        /// The journal's answer for the whole section, as a refresh asks it:
+        /// (this asking, the asking that last found each page written).
+        fn ask(&self) -> (u64, Vec<(usize, u64)>) {
+            writes(self.view, self.view + 2 * BLOCK, true).expect("view memory")
+        }
+    }
+
+    impl Drop for Twice {
+        fn drop(&mut self) {
+            VIEWS.lock().unwrap().retain(|v| v.0 != self.view);
+            title_memory_remapped(self.view, 2 * BLOCK);
+            // SAFETY: our two views.
+            unsafe {
+                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: self.view as *mut _,
+                });
+                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: self.alias as *mut _,
+                });
+            }
+        }
+    }
+
+    /// Whether a copy that last copied `page` at `copied` is stale after
+    /// the asking `answer`, as `Shadow::copy_stale` decides.
+    fn stale(answer: &(u64, Vec<(usize, u64)>), page: usize, copied: u64) -> bool {
+        let write = answer.1.iter().find(|w| w.0 == page).map_or(0, |w| w.1);
+        copied == 0 || write > copied
+    }
+
+    #[test]
+    fn the_writing_copy_stays_current_and_others_see_the_page_written() {
+        let t = Twice::new(false);
+        let page = t.view / PAGE;
+        // Both copies take the section; its blocks are guarded and clean.
+        let first = t.ask();
+        let (mut a, b) = (first.0, first.0);
+        assert!(!stale(&t.ask(), page, a) && !stale(&t.ask(), page, b));
+        // Copy A copies back what shaders wrote.
+        let WriteBack::Clean(now, before) = write_back(t.view + 100, b"from the GPU") else {
+            panic!("the guards were shut and nothing else wrote");
+        };
+        // SAFETY: the title view.
+        let landed = unsafe { std::slice::from_raw_parts((t.view + 100) as *const u8, 12) };
+        assert_eq!(landed, b"from the GPU");
+        assert_eq!(before.len(), 1);
+        assert!(current_after_write_back(a, before[0].1));
+        a = now;
+        // The guard stayed shut: our write opened nothing.
+        assert!(guards().clean.contains(&(t.view / BLOCK)));
+        let answer = t.ask();
+        assert!(!stale(&answer, page, a), "the writing copy holds the bytes");
+        assert!(
+            stale(&answer, page, b),
+            "another copy of the memory takes them"
+        );
+        // A title write after ours still faults and is found.
+        // SAFETY: the title view.
+        unsafe { ((t.view + 5000) as *mut u8).write_volatile(1) };
+        let answer = t.ask();
+        assert!(
+            stale(&answer, page, a),
+            "a title write after ours is not lost"
+        );
+        // The other block was written by no one.
+        assert!(!stale(&answer, page + 1, first.0));
+    }
+
+    #[test]
+    fn a_title_write_between_ours_and_the_look_is_not_lost() {
+        let t = Twice::new(true);
+        let page = t.view / PAGE;
+        let first = t.ask();
+        let a = first.0;
+        // The writer makes a title write to the block right after ours.
+        assert_eq!(write_back(t.view + 100, b"from the GPU"), WriteBack::Plain);
+        let answer = t.ask();
+        assert!(
+            stale(&answer, page, a),
+            "the writing copy copies the block again"
+        );
+        // SAFETY: the title view: both writes are there.
+        let block = unsafe { std::slice::from_raw_parts(t.view as *const u8, 112) };
+        assert_eq!(block[8], 0x5a);
+        assert_eq!(&block[100..112], b"from the GPU");
+    }
+
+    #[test]
+    fn a_title_write_before_ours_is_not_lost() {
+        let t = Twice::new(false);
+        let page = t.view / PAGE;
+        let first = t.ask();
+        let a = first.0;
+        // The title writes the block first: it is open, so we write as
+        // before (the guards' way), and the refresh copies it.
+        // SAFETY: the title view.
+        unsafe { ((t.view + 8) as *mut u8).write_volatile(0x5a) };
+        assert_eq!(write_back(t.view + 100, b"from the GPU"), WriteBack::Plain);
+        assert!(stale(&t.ask(), page, a));
+    }
+
+    #[test]
+    fn a_copy_that_was_stale_before_stays_stale() {
+        // Copied at asking 5, the page last found written at 7: our bytes
+        // do not make the rest of the page current.
+        assert!(!current_after_write_back(5, 7));
+        assert!(current_after_write_back(7, 7));
+        assert!(!current_after_write_back(0, 0), "never copied");
     }
 }

@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
+use crate::bytes::{changed_runs, first_difference, last_difference};
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
@@ -35,6 +36,12 @@ pub(crate) struct Shadow {
     /// Per page of title memory from `start`'s on: the write-watch asking
     /// after which it was last copied (0: never).
     copied: Mutex<Vec<u64>>,
+    /// Pages of title memory (numbers, not indices) our copy-back wrote
+    /// since this copy last took them, that the next asking may find
+    /// written for that alone: at their next refresh they are compared
+    /// with title memory and only what differs is copied
+    /// ([`Shadow::copy_diff`]). Locked after `copied` when both are.
+    merged: Mutex<std::collections::BTreeSet<usize>>,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -615,15 +622,8 @@ impl Flights {
 /// read, could undo that write. (The merge of a waited-for submission
 /// stores every byte of a differing stretch back into the copy.)
 fn merge_piece(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
-    let mut differs = 0u8;
-    for ((n, h), t) in now.iter().zip(held.iter_mut()).zip(title.iter_mut()) {
-        let wrote = if *n != *h { 0xffu8 } else { 0 };
-        let merged = (*t & !wrote) | (*n & wrote);
-        differs |= merged ^ *t;
-        *t = merged;
-        *h = (*h & !wrote) | (*n & wrote);
-    }
-    differs != 0
+    // `held` takes `now` where they differ, and elsewhere holds it already.
+    crate::bytes::merge_take_new(title, now, held)
 }
 
 /// `[from, to)` without the ranges of `skip`, in order.
@@ -925,48 +925,6 @@ fn give_back(v: Vec<u8>) {
 }
 
 const NOT_WATCHED: u8 = 2;
-
-/// Where `a` and `b` (of one length) first differ, compared eight bytes at
-/// a time.
-fn first_difference(a: &[u8], b: &[u8]) -> Option<usize> {
-    let whole = a.len().min(b.len()) / 8 * 8;
-    let from = a[..whole]
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .zip(b[..whole].chunks_exact(8))
-        .position(|(x, y)| x != y)
-        .map_or(whole, |word| word * 8);
-    a[from..]
-        .iter()
-        .zip(&b[from..])
-        .position(|(x, y)| x != y)
-        .map(|i| from + i)
-}
-
-/// Where `a` and `b` (of one length) last differ.
-fn last_difference(a: &[u8], b: &[u8]) -> Option<usize> {
-    let whole = a.len().min(b.len()) / 8 * 8;
-    if let Some(i) = a[whole..]
-        .iter()
-        .zip(&b[whole..])
-        .rposition(|(x, y)| x != y)
-    {
-        return Some(whole + i);
-    }
-    let word = a[..whole]
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .zip(b[..whole].chunks_exact(8))
-        .rposition(|(x, y)| x != y)?
-        * 8;
-    a[word..word + 8]
-        .iter()
-        .zip(&b[word..word + 8])
-        .rposition(|(x, y)| x != y)
-        .map(|i| word + i)
-}
 
 #[cfg(test)]
 mod difference_tests {
@@ -1473,26 +1431,20 @@ pub(crate) fn merged_stats() -> [u64; 3] {
 /// The runs of bytes where `now` differs from `was` (of one length), as
 /// (offset, bytes) in order: every differing byte is in a run and no equal
 /// byte is.
-fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
-    let n = now.len().min(was.len());
-    let mut runs = Vec::new();
-    let mut i = 0;
-    while i < n {
-        // Equal bytes, eight at a time while they last.
-        while i + 8 <= n && now[i..i + 8] == was[i..i + 8] {
-            i += 8;
-        }
-        while i < n && now[i] == was[i] {
-            i += 1;
-        }
-        if i >= n {
-            break;
-        }
-        let first = i;
-        while i < n && now[i] != was[i] {
-            i += 1;
-        }
-        runs.push((first, i - first));
+/// Whether pages our copy-back wrote are compared at their next refresh
+/// instead of copied whole (`VICTORY_WRITE_BACK_DIFF=0`: copied, as
+/// before).
+fn diff_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WRITE_BACK_DIFF").is_none_or(|v| v != "0"))
+}
+
+/// Puts the bytes of `title` that differ into `copy` (same length);
+/// returns the runs (offset, bytes) it changed.
+fn diff_into(title: &[u8], copy: &mut [u8]) -> Vec<(usize, usize)> {
+    let runs = changed_runs(title, copy);
+    for &(o, n) in &runs {
+        copy[o..o + n].copy_from_slice(&title[o..o + n]);
     }
     runs
 }
@@ -1500,6 +1452,52 @@ fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
 #[cfg(test)]
 mod merge_tests {
     use super::changed_runs;
+
+    /// Write-watched memory (no other mapping): our copy-back is written
+    /// as before and the page is found written at the next refresh, which
+    /// compares it with the copy (`diff_into`). A title write to the page
+    /// between our copy-back and the refresh is taken, and nothing else.
+    #[test]
+    fn a_title_write_after_our_copy_back_is_taken_by_the_compare() {
+        use crate::watch::{PAGE, WriteBack, write_back, writes};
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        // SAFETY: a fresh write-watched page, kept (see the end).
+        let p = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        assert_ne!(p, 0);
+        // The copy took the page (zeros); the kernel's bits are cleared.
+        let _ = writes(p, p + PAGE, false);
+        let mut copy = vec![0u8; PAGE];
+        // Our copy-back: the copy holds the merged bytes, title memory
+        // gets them.
+        copy[100..112].copy_from_slice(b"from the GPU");
+        assert_eq!(write_back(p + 100, &copy[100..112]), WriteBack::Plain);
+        // The title writes the page before the refresh.
+        // SAFETY: our committed page.
+        unsafe { ((p + 5000) as *mut u8).write_volatile(7) };
+        let (_, written) = writes(p, p + PAGE, false).expect("write-watched");
+        assert!(
+            written.iter().any(|w| w.0 == p / PAGE),
+            "the page is found written"
+        );
+        let mut title = vec![0u8; PAGE];
+        assert!(crate::host::read_into(p as *const u8, &mut title));
+        let runs = super::diff_into(&title, &mut copy);
+        assert_eq!(runs, [(5000, 1)], "only the title's byte is copied");
+        assert_eq!(copy, title);
+        // The page stays allocated: the journal keeps its pages for good,
+        // and a later test's fresh allocation at this address would find
+        // it written.
+    }
 
     /// The runs hold exactly the bytes that differ: putting them into the
     /// old bytes gives the new ones, and no run holds an equal byte.
@@ -1745,17 +1743,20 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
-    const IDLE_MS: u64 = 10_000;
     const IDLE_FRAMES: u64 = 4;
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
         let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        if map.is_empty() {
+            return;
+        }
+        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
                 Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), IDLE_MS, IDLE_FRAMES)
+                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
                     && crate::host::references(&s.buffer) == 1
             })
             .map(|(key, _)| *key)
@@ -1895,6 +1896,7 @@ impl Shadow {
             start,
             len,
             copied: Mutex::new(vec![0; pages as usize]),
+            merged: Mutex::default(),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             flights: Mutex::default(),
@@ -2151,21 +2153,13 @@ impl Shadow {
                 }
                 // Title memory with the GPU's bytes put in; the copy takes
                 // the title's bytes in turn.
-                // Without a branch, so the loop runs many bytes at a time:
-                // the GPU's byte where the copy's byte is not what it was
-                // before the submission, else the title's. (With the two
-                // searches above this was 44 ms a frame for 970 pieces.)
-                let mut differs = 0u8;
-                for ((t, h), o) in title.iter_mut().zip(host.iter_mut()).zip(old) {
-                    let gpu = if *h != *o { 0xffu8 } else { 0 };
-                    let merged = (*t & !gpu) | (*h & gpu);
-                    differs |= merged ^ *t;
-                    *t = merged;
-                    *h = merged;
-                }
-                if differs != 0 {
-                    let _writing = crate::watch::writing(start + at, n);
-                    crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
+                // The GPU's byte where the copy's byte is not what it was
+                // before the submission, else the title's (`crate::bytes`:
+                // 32 bytes at a time). (With the two searches above, as a
+                // byte loop with branches, this was 44 ms a frame for 970
+                // pieces.)
+                if crate::bytes::merge_keep_new(title, host, old) {
+                    self.write_back(at, title, true);
                     written += n;
                 }
             }
@@ -2188,6 +2182,8 @@ impl Shadow {
     fn compared(&self, from: usize, to: usize) {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::BackCompared, (to - from) as u64);
+        #[cfg(feature = "diagnostics")]
+        crate::write_sites::compared(self.start as usize + from, self.start as usize + to);
         let (bytes, ranges) = if self.window { (2, 5) } else { (3, 6) };
         BACK_CLASS[bytes].fetch_add((to - from) as u64, Ordering::Relaxed);
         BACK_CLASS[ranges].fetch_add(1, Ordering::Relaxed);
@@ -2262,8 +2258,7 @@ impl Shadow {
         if !merge_piece(now, held, title) {
             return 0;
         }
-        let _writing = crate::watch::writing(start + at, n);
-        crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
+        self.write_back(at, title, false);
         n
     }
 
@@ -2669,8 +2664,9 @@ impl Shadow {
     fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
         let base = self.start as usize / PAGE;
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let mut merged = self.merged.lock().unwrap_or_else(|e| e.into_inner());
         let mut writes = written.iter().peekable();
-        let (mut bytes, mut run) = (0, None);
+        let (mut bytes, mut run): (usize, Option<usize>) = (0, None);
         let last = (to - 1) / PAGE;
         for page in from / PAGE..=last {
             let write = match writes.peek() {
@@ -2682,11 +2678,22 @@ impl Shadow {
             };
             let at = &mut copied[page - base];
             if *at == 0 || write > *at {
+                let had = *at != 0;
                 // A page only partly in the range is copied in part: it
                 // stays stale for the rest.
                 let (start, end) = (self.start as usize, (self.start + self.len) as usize);
                 if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
                     *at = now;
+                }
+                // A page our copy-back wrote (that this copy had taken):
+                // compared, only what differs copied. Exact whatever else
+                // wrote it meanwhile.
+                if had && merged.remove(&page) {
+                    if let Some(first) = run.take() {
+                        bytes += self.copy((first * PAGE).max(from), (page * PAGE).min(to));
+                    }
+                    bytes += self.copy_diff((page * PAGE).max(from), ((page + 1) * PAGE).min(to));
+                    continue;
                 }
                 run.get_or_insert(page);
             } else if let Some(first) = run.take() {
@@ -2700,6 +2707,103 @@ impl Shadow {
         bytes
     }
 
+    /// Our copy-back: puts `bytes` into title memory at offset `at` of the
+    /// copy. `holds`: the copy holds the same bytes there (the default
+    /// copy-back; the relay's does not touch the copy).
+    ///
+    /// The next refresh used to copy every page written so again, whole,
+    /// though this copy held it already: two thirds of the bytes copied a
+    /// frame in the world (write-site runs 17-28, 94 of 140 MB). Now view
+    /// memory whose guards are shut is written through another mapping and
+    /// the copy counts itself current where no other write came in between
+    /// (`watch::write_back`); every other page we write is compared with
+    /// title memory at its next refresh instead of copied
+    /// ([`Shadow::copy_diff`]). `VICTORY_WRITE_BACK_DIFF=0` copies those
+    /// whole, as before.
+    fn write_back(&self, at: usize, bytes: &[u8], holds: bool) {
+        let start = self.start as usize;
+        let base = start / PAGE;
+        let pages = (start + at) / PAGE..(start + at + bytes.len()).div_ceil(PAGE);
+        let outcome = if holds {
+            crate::watch::write_back(start + at, bytes)
+        } else {
+            let _writing = crate::watch::writing(start + at, bytes.len());
+            crate::host::write_mapped((start + at) as *mut u8, bytes.as_ptr(), bytes.len());
+            crate::watch::WriteBack::Plain
+        };
+        let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stale = Vec::new();
+        match outcome {
+            crate::watch::WriteBack::Clean(now, before) => {
+                for (page, was) in before {
+                    match copied.get_mut(page - base) {
+                        Some(c) if crate::watch::current_after_write_back(*c, was) => *c = now,
+                        _ => stale.push(page),
+                    }
+                }
+            }
+            crate::watch::WriteBack::Plain => stale.extend(pages),
+        }
+        if diff_on() {
+            self.merged
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(stale);
+        }
+    }
+
+    /// Brings `[from, to)` (inside one page) up to date by comparing it
+    /// with title memory and copying only what differs; whole, as
+    /// [`Shadow::copy`], if title memory cannot be read there.
+    fn copy_diff(&self, from: usize, to: usize) -> usize {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (from.max(start), to.min(end));
+        if from >= to {
+            return 0;
+        }
+        let mut title = pooled(to - from);
+        title.resize(to - from, 0);
+        #[cfg(feature = "diagnostics")]
+        let reading = std::time::Instant::now();
+        if !crate::host::read_into(from as *const u8, &mut title) {
+            give_back(title);
+            return self.copy(from, to);
+        }
+        #[cfg(feature = "diagnostics")]
+        let comparing = {
+            use crate::copystat::{C, add};
+            add(C::DiffReadNs, reading.elapsed().as_nanos() as u64);
+            std::time::Instant::now()
+        };
+        // SAFETY: inside the mapping; the refresh is the only writer here
+        // (the range is outside what shaders of pending submissions write).
+        let host =
+            unsafe { std::slice::from_raw_parts_mut(self.data.add(from - start), to - from) };
+        let runs = diff_into(&title, host);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(
+            crate::copystat::C::DiffCompareNs,
+            comparing.elapsed().as_nanos() as u64,
+        );
+        give_back(title);
+        let mut bytes = 0;
+        for (o, n) in runs {
+            let at = from - start + o;
+            self.changed(at, at + n);
+            self.card_changed(at, at + n);
+            #[cfg(feature = "diagnostics")]
+            crate::write_sites::copied(from + o, from + o + n);
+            bytes += n;
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            use crate::copystat::{C, add};
+            add(C::DiffChecked, (to - from) as u64);
+            add(C::DiffCopied, bytes as u64);
+        }
+        bytes
+    }
+
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -2707,6 +2811,8 @@ impl Shadow {
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
         crate::host::copy_mapped(at, from as *const u8, to - from, false);
+        #[cfg(feature = "diagnostics")]
+        crate::write_sites::copied(from, to);
         // After the bytes are in: a snapshot taken meanwhile is not current.
         self.changed(from - start, to - start);
         self.card_changed(from - start, to - start);
@@ -2800,36 +2906,56 @@ impl Shadow {
     /// sends it up before the next submission. `title` is scratch memory.
     /// Returns the bytes written to title memory.
     pub(crate) fn card_merge(&self, at: usize, gpu: &[u8], title: &mut Vec<u8>) -> usize {
+        #[cfg(feature = "diagnostics")]
+        let merging = std::time::Instant::now();
+        let written = self.card_merge_timed(at, gpu, title);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(
+            crate::copystat::C::CardMergeNs,
+            merging.elapsed().as_nanos() as u64,
+        );
+        written
+    }
+
+    /// [`Shadow::card_merge`], without its timing.
+    fn card_merge_timed(&self, at: usize, gpu: &[u8], title: &mut Vec<u8>) -> usize {
         let start = self.start as usize;
         if self.card.is_none() || at + gpu.len() > self.len as usize {
             return 0;
         }
+        #[cfg(feature = "diagnostics")]
+        let mut kernel = std::time::Instant::now();
         // SAFETY: inside the mapping (checked above); only the submitting
         // thread writes it.
         let old = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), gpu.len()) };
-        let Some(first) = first_difference(gpu, old) else {
+        let found = first_difference(gpu, old).map(|first| (first, last_difference(gpu, old)));
+        #[cfg(feature = "diagnostics")]
+        let mut kernel_ns = kernel.elapsed().as_nanos() as u64;
+        let Some((first, last)) = found else {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::CardKernelNs, kernel_ns);
             return 0;
         };
-        let last = last_difference(gpu, old).unwrap_or(first);
+        let last = last.unwrap_or(first);
         let (at, n) = (at + first, last + 1 - first);
         let (gpu, old) = (&gpu[first..=last], &mut old[first..=last]);
         title.clear();
         title.resize(n, 0);
         let mut written = 0;
         if crate::host::read_into((start + at) as *const u8, title) {
+            #[cfg(feature = "diagnostics")]
+            {
+                kernel = std::time::Instant::now();
+            }
             // As in `copy_back`: the card's byte where it is not what it
             // was before the submission, else the title's.
-            let mut differs = 0u8;
-            for ((t, g), o) in title.iter_mut().zip(gpu).zip(old.iter_mut()) {
-                let wrote = if *g != *o { 0xffu8 } else { 0 };
-                let merged = (*t & !wrote) | (*g & wrote);
-                differs |= merged ^ *t;
-                *t = merged;
-                *o = merged;
+            let changed = crate::bytes::merge_keep_old(title, gpu, old);
+            #[cfg(feature = "diagnostics")]
+            {
+                kernel_ns += kernel.elapsed().as_nanos() as u64;
             }
-            if differs != 0 {
-                let _writing = crate::watch::writing(start + at, n);
-                crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
+            if changed {
+                self.write_back(at, title, true);
                 written = n;
             }
         } else {
@@ -2837,6 +2963,8 @@ impl Shadow {
             // card wrote, as before.
             old.copy_from_slice(gpu);
         }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::CardKernelNs, kernel_ns);
         // The card's side and its "before" take the result.
         self.card_changed(at, at + n);
         written
@@ -2913,8 +3041,7 @@ impl Shadow {
         if !mapped || !changed {
             return 0;
         }
-        let _writing = crate::watch::writing(start + at, n);
-        crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
+        self.write_back(at, title, false);
         n
     }
 }
@@ -2957,6 +3084,20 @@ pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
         .take(64)
         .find(|(_, e)| e.end > address)
         .map(|(k, e)| (k.0, e.end - k.0))
+}
+
+/// The window outside buffers holding `address`, as (start, length), if
+/// one has a copy (diagnostics: where a write landed).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn window_at(address: u64) -> Option<(u64, u64)> {
+    LOOSE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .range(..=(address, u64::MAX))
+        .rev()
+        .take(64)
+        .find(|(key, _)| key.0 + key.1 > address)
+        .map(|(key, _)| *key)
 }
 
 /// Title memory `[at, at + len)` is about to show something else or be

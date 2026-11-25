@@ -127,8 +127,27 @@ pub(crate) enum C {
     WaitsForGroups,
     WaitsForBuffers,
     IndirectBounded,
+    /// Bytes of our copy-back written through the runtime's other mapping
+    /// of view memory with the guards shut (`watch::write_back`), and those
+    /// where a write to the blocks came in between.
+    WriteBackClean,
+    WriteBackRaced,
+    /// Pages of our copy-back found stale at a refresh: bytes compared
+    /// with title memory instead of copied whole, and of them the bytes
+    /// that differed and were copied (`Shadow::copy_diff`).
+    DiffChecked,
+    DiffCopied,
+    /// Nanoseconds, summed over threads, in the byte kernels
+    /// (`crate::bytes`): hashing texture memory; the compare at refresh's
+    /// read of title memory and its compare; card merges in all, and of
+    /// them finding and merging the bytes.
+    TexHashNs,
+    DiffReadNs,
+    DiffCompareNs,
+    CardMergeNs,
+    CardKernelNs,
 }
-const COUNTERS: usize = 80;
+const COUNTERS: usize = 88;
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
 pub(crate) fn add(c: C, n: u64) {
@@ -1346,6 +1365,28 @@ pub(crate) fn log(frames: f64) {
         c[C::WaitsForBuffers as usize],
         c[C::IndirectBounded as usize],
         barrier_test()
+    );
+    tracing::info!(
+        "  our copy-back per frame: {:.1} MB written through the other mapping with the guards shut, {:.2} MB          where a write came in between; {:.1} MB of its pages compared at refresh instead of copied, {:.2} MB          of them differed and were copied",
+        c[C::WriteBackClean as usize] / 1e6,
+        c[C::WriteBackRaced as usize] / 1e6,
+        c[C::DiffChecked as usize] / 1e6,
+        c[C::DiffCopied as usize] / 1e6,
+    );
+    tracing::info!(
+        "  byte kernels per frame ({}; summed over threads): texture hashes {:.2} ms over {:.1} MB; the compare at          refresh {:.2} ms reading title memory and {:.2} ms comparing {:.1} MB; card merges {:.2} ms, of it {:.2} ms          finding and merging bytes",
+        if crate::bytes::avx2() {
+            "AVX2, XXH3-128"
+        } else {
+            "scalar, blake3 (VICTORY_SIMD=0)"
+        },
+        c[C::TexHashNs as usize] / 1e6,
+        c[C::TexHashed as usize] / 1e6,
+        c[C::DiffReadNs as usize] / 1e6,
+        c[C::DiffCompareNs as usize] / 1e6,
+        c[C::DiffChecked as usize] / 1e6,
+        c[C::CardMergeNs as usize] / 1e6,
+        c[C::CardKernelNs as usize] / 1e6,
     );
     // What is compared after submissions, largest first, and how much of
     // it shaders had written.

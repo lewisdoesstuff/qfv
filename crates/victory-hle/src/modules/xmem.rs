@@ -342,18 +342,97 @@ pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
 
 const PAGE: usize = 64 << 10;
 
-struct Section(HANDLE);
+/// A section, our own view of all of it once one was needed
+/// ([`write_alias`]; 0: none yet), and the pages committed in that view
+/// (they stay committed while the view lives; used under the
+/// physical-page lock).
+struct Section(
+    HANDLE,
+    std::sync::OnceLock<usize>,
+    Mutex<std::collections::HashSet<usize>>,
+);
 
 // SAFETY: a section handle may be used from any thread.
 unsafe impl Send for Section {}
 // SAFETY: as above.
 unsafe impl Sync for Section {}
 
+impl Section {
+    /// Our view of the whole section, made on first use (reserved: the
+    /// pages written through it are committed first, [`write_alias`]).
+    fn alias(&self) -> Option<usize> {
+        let at = *self.1.get_or_init(|| {
+            use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
+            // SAFETY: our section; the view is ours until the section goes.
+            unsafe { MapViewOfFile(self.0, FILE_MAP_WRITE, 0, 0, 0) }.Value as usize
+        });
+        (at != 0).then_some(at)
+    }
+}
+
 impl Drop for Section {
     fn drop(&mut self) {
+        if let Some(&at) = self.1.get()
+            && at != 0
+        {
+            use windows_sys::Win32::System::Memory::UnmapViewOfFile;
+            // SAFETY: our own view of the section, used by nothing now (it
+            // is used only under the physical-page lock, through a slice
+            // that holds the section).
+            unsafe {
+                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: at as *mut c_void,
+                })
+            };
+        }
         // SAFETY: our handle; views keep the section alive on their own.
         unsafe { CloseHandle(self.0) };
     }
+}
+
+/// Writes `data` to title memory at `at` through our own view of the
+/// sections the title's views there show, not through the title's
+/// addresses: what the GPU side guards there stays guarded, and a title
+/// write to it still faults (`victory_gpu::set_title_alias_writer`). False
+/// if a byte of the range lies in no view of ours (what was written before
+/// stays written; the caller writes the whole range again its own way).
+/// Under the physical-page lock, so no view changes meanwhile.
+fn write_alias(at: usize, data: &[u8]) -> bool {
+    let physical = physical();
+    let mut done = 0;
+    while done < data.len() {
+        let address = at + done;
+        let Some((&base, (len, slice))) = physical.views.range(..=address).next_back() else {
+            return false;
+        };
+        if address >= base + len {
+            return false;
+        }
+        let Some(alias) = slice.section.alias() else {
+            return false;
+        };
+        let n = (base + len - address).min(data.len() - done);
+        let to = alias + slice.index * PAGE + (address - base);
+        // The title's view shows these pages, so they are committed in the
+        // section; committing them in our view as well takes nothing more.
+        // Once per page: a system call per write was most of its cost.
+        let (first, last) = (to & !(PAGE - 1), (to + n).next_multiple_of(PAGE));
+        {
+            let mut committed = slice.section.2.lock().unwrap_or_else(|e| e.into_inner());
+            let pages = (first - alias) / PAGE..(last - alias) / PAGE;
+            if !pages.clone().all(|p| committed.contains(&p)) {
+                if !commit(first, last - first) {
+                    return false;
+                }
+                committed.extend(pages);
+            }
+        }
+        // SAFETY: `n` committed read-write bytes of our view, the same
+        // physical pages the title sees at `address`.
+        unsafe { std::ptr::copy_nonoverlapping(data[done..].as_ptr(), to as *mut u8, n) };
+        done += n;
+    }
+    true
 }
 
 /// Where a page lives, or what a view starts with: a section and a page
@@ -431,7 +510,11 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // For the GPU side's in-place census: only a committed section can be
     // opened as a host heap.
     victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
-    let section = Arc::new(Section(handle));
+    let section = Arc::new(Section(
+        handle,
+        std::sync::OnceLock::new(),
+        Mutex::default(),
+    ));
     let mut physical = physical();
     let first = physical.next_page;
     physical.next_page += n * FRAMES;
@@ -544,6 +627,12 @@ fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)
         }
     }
     Some(runs)
+}
+
+/// Whether every page under `[offset, offset + len)` is known (a write that
+/// fails with them known is a host failure).
+pub(crate) fn pages_known(pages: &[usize], offset: usize, len: usize) -> bool {
+    runs(pages, offset, len).is_some()
 }
 
 /// Copies `data` into physical pages, from `offset` bytes into the first,
@@ -941,6 +1030,9 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 }
 
 pub(crate) fn module() -> HleModule {
+    // Our copy-back of what shaders wrote goes in through the sections,
+    // past the GPU side's guards (`victory_gpu::set_title_alias_writer`).
+    victory_gpu::set_title_alias_writer(write_alias);
     HleModule {
         name: "xmem",
         dlls: &["xmem.dll"],
@@ -1079,6 +1171,53 @@ mod tests {
             assert!(report.contains("Windows paging file size"));
         }
         assert!(!fallback.contains("System commit:"));
+    }
+
+    #[test]
+    fn writes_through_our_own_view_pass_the_title_views_protection() {
+        use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
+        let mut pages = [0usize; 2];
+        let mut n = 2;
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+        let a = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            3 * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        );
+        assert!(!a.is_null());
+        // Pages 1 and 0, in that order, at the reservation's first two
+        // pages; the third stays unmapped.
+        let addresses = [a, a.wrapping_byte_add(PAGE)];
+        let swapped = [pages[1], pages[0]];
+        assert_eq!(
+            XMemMapPhysicalPagesScatter(addresses.as_ptr(), 2, swapped.as_ptr()),
+            1
+        );
+        // The GPU side guards the first page: read-only at the title's
+        // address.
+        let mut old = 0;
+        // SAFETY: a mapped view of ours.
+        assert_ne!(
+            unsafe { VirtualProtect(a, PAGE, PAGE_READONLY, &mut old) },
+            0
+        );
+        // A write across both pages lands, through the right slices.
+        let data: Vec<u8> = (0..32u8).collect();
+        let at = a as usize + PAGE - 16;
+        assert!(write_alias(at, &data));
+        // SAFETY: both pages are mapped (the first read-only).
+        let landed = unsafe { std::slice::from_raw_parts(at as *const u8, 32) };
+        assert_eq!(landed, &data[..]);
+        // The title's view is still read-only: nothing opened it.
+        assert_eq!(query(a).host.Protect, PAGE_READONLY);
+        // Not all mapped: false.
+        assert!(!write_alias(a as usize + 2 * PAGE - 4, &[1; 8]));
+        // SAFETY: as above.
+        unsafe { VirtualProtect(a, PAGE, PAGE_READWRITE, &mut old) };
+        assert_eq!(XMemMapPhysicalPages(a, 3, std::ptr::null()), a);
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
     }
 
     #[test]
