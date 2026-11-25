@@ -64,6 +64,29 @@ impl SigElement {
     }
 }
 
+/// Gives an unread arbitrary element the interpolation mode of the read
+/// elements packed into its row, when those agree. One mode per row is
+/// the validator's rule. The console's modes keep it, but a read can
+/// change an element's mode: weighed per vertex it becomes constant.
+/// The unread one's mode is never used.
+pub(crate) fn settle_row_modes(elements: &mut [SigElement]) {
+    for i in 0..elements.len() {
+        let e = &elements[i];
+        let Some(row) = e.row.filter(|_| e.usage == 0 && e.kind == 0) else {
+            continue;
+        };
+        let mut used = elements
+            .iter()
+            .filter(|o| o.row == Some(row) && o.usage != 0)
+            .map(|o| o.interp);
+        if let Some(mode) = used.next()
+            && used.all(|m| m == mode)
+        {
+            elements[i].interp = mode;
+        }
+    }
+}
+
 /// `ISG1`/`OSG1`: 32-byte rows, then the names.
 pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
     let mut out = Vec::new();
@@ -72,7 +95,10 @@ pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
     // Validator 1.6 writes one name per element in element order, repeats
     // included, except that system values share theirs (it keys names by
     // the semantic's string, which is one static string per system value);
-    // the rows sorted by register (unallocated last).
+    // the rows sorted by register (unallocated last), then by name offset:
+    // elements sharing a register follow in element order, whatever their
+    // columns (the validator's `sort_sig`; a later element in an earlier
+    // column made the part differ from the one it expects).
     let mut offsets: Vec<u32> = Vec::new();
     let mut next = 8 + 32 * elements.len() as u32;
     let mut names = Vec::new();
@@ -90,7 +116,10 @@ pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
         }
     }
     let mut order: Vec<usize> = (0..elements.len()).collect();
-    order.sort_by_key(|&i| (elements[i].row.unwrap_or(u32::MAX), elements[i].col));
+    order.sort_by_key(|&i| {
+        let e = &elements[i];
+        (e.row.unwrap_or(u32::MAX), offsets[i], e.col)
+    });
     for i in order {
         let (e, offset) = (&elements[i], offsets[i]);
         let used = e.usage << e.col;
