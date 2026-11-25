@@ -121,7 +121,8 @@ enum Command {
         /// Check each program with dxil.dll's validator.
         #[arg(long)]
         validate: bool,
-        /// Write each program's container and disassembly here.
+        /// Write each program's console container (`.console`), translated
+        /// container (`.dxil`) and disassembly (`.ll`) here.
         #[arg(long, value_name = "DIR")]
         dump: Option<PathBuf>,
         /// Write the table here instead of to stdout.

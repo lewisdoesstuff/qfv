@@ -270,6 +270,10 @@ pub fn run(o: Options) -> Result<()> {
                     .then(|| Validator::load(dll.as_deref()).ok())
                     .flatten();
                 while let Some(p) = picked.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    if let Some(dir) = &o.dump {
+                        let _ = std::fs::create_dir_all(dir);
+                        let _ = std::fs::write(dir.join(format!("{}.console", p.hash)), &p.bytes);
+                    }
                     let start = Instant::now();
                     let shader = emit::translate(&p.bytes);
                     let translate_ms = start.elapsed().as_secs_f64() * 1e3;
@@ -280,10 +284,12 @@ pub fn run(o: Options) -> Result<()> {
                             valid = Some(v.validate(&mut sh.dxil));
                         }
                         let text = dxc.as_mut().map(|d| d.disassemble(&sh.dxil));
+                        if let Some(dir) = &o.dump {
+                            let _ = std::fs::write(dir.join(format!("{}.dxil", p.hash)), &sh.dxil);
+                        }
                         if let (Some(dir), Some(Ok(t))) = (&o.dump, &text) {
                             let _ = std::fs::create_dir_all(dir);
                             let _ = std::fs::write(dir.join(format!("{}.ll", p.hash)), t);
-                            let _ = std::fs::write(dir.join(format!("{}.dxil", p.hash)), &sh.dxil);
                         }
                         let shape = match text {
                             Some(Ok(t)) => shape(&t),
