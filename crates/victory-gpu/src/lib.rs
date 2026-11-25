@@ -59,6 +59,8 @@ mod host;
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
+mod indirect_hoist;
+#[cfg(windows)]
 mod indirect_split;
 #[cfg(windows)]
 mod inplace;

@@ -3282,8 +3282,30 @@ impl State {
                     && (offset - w.base) / u64::from(w.step) < u64::from(w.records)
             })
             .map(|w| (w.scratch.clone(), offset - w.base, w.step));
-        let (bounded, at) = match hit {
-            Some((scratch, at, step)) => {
+        // Clamped in the list's clamp prelude, ahead of the list
+        // (`crate::indirect_hoist`): while no shader of the list has written
+        // title buffers, so the clamp there reads what it would read here.
+        let hoisted = (kind != DISPATCH && crate::indirect_hoist::hoists(list))
+            .then(|| {
+                args.refresh(list, arguments, len);
+                if let Some((s, at)) = &counter {
+                    s.refresh(list, *at, 4);
+                }
+                let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+                crate::indirect_hoist::bound(
+                    list,
+                    (&args.buffer, offset),
+                    count_arg,
+                    (kind, stride, max),
+                )
+            })
+            .flatten();
+        if hoisted.is_some() {
+            self.window = None;
+        }
+        let (bounded, at) = match (hoisted, hit) {
+            (Some(hoisted), _) => hoisted,
+            (None, Some((scratch, at, step))) => {
                 // Diagnostics of windows: the record clamped again and
                 // compared (`crate::indirect::window_check`).
                 if crate::indirect::window_check()
@@ -3300,7 +3322,7 @@ impl State {
                 }
                 (scratch, at)
             }
-            None => {
+            (None, None) => {
                 // A record a short step after the last window's last one
                 // (the same step as that window's, if it had one): the
                 // title walks the buffer, so the ones that step apart
