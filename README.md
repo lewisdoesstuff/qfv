@@ -119,8 +119,9 @@ What did it, on top of the list below:
     frame's length, and for the usual frame and each long one what it was
     made of (the render thread's time in the present call, the submit
     thread's work, copies, copy-back, recording, texture work, faults,
-    disk). A card meter (`VICTORY_CARD_METER`) adds the card's time by
-    kind of list from a timestamp at each list's start and end.
+    disk). A card meter (`VICTORY_CARD_METER=1`; off by default in this
+    tree, as its queries are card work on every list) adds the card's time
+    by kind of list from a timestamp at each list's start and end.
   - What they showed, windows off: a usual frame of 136 ms; the title's
     render thread waits 77 ms of it in the present call for the submit
     thread, which works 118 ms (copies of title memory 41, copy-back 40);

@@ -19,8 +19,12 @@
 //! log's card columns are of the frames of a moment ago: right for the
 //! usual frame, not for placing one long frame.
 //!
-//! On by default in diagnostics builds; `VICTORY_CARD_METER=0` or `1` says
-//! otherwise. Two queries and a resolve a list.
+//! Off by default, in diagnostics builds too: two timestamp queries and a
+//! resolve on every list (the title's host lists, the sync and compare
+//! lists) are card work the reference runs before it did not have.
+//! `VICTORY_CARD_METER=1` turns it on (the frame log, which asks the card
+//! nothing, stays on in diagnostics builds and shows the card columns as 0
+//! without it).
 
 use std::sync::Mutex;
 
@@ -84,10 +88,13 @@ static METER: Mutex<Option<Option<Meter>>> = Mutex::new(None);
 /// Whether lists are timed.
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| match std::env::var_os("VICTORY_CARD_METER") {
-        Some(v) => v != "0",
-        None => cfg!(feature = "diagnostics"),
-    })
+    *ON.get_or_init(|| asked(std::env::var_os("VICTORY_CARD_METER").as_deref()))
+}
+
+/// [`on`] for the value of `VICTORY_CARD_METER`: only `1` (or any value
+/// other than `0`) turns the meter on; unset, it is off in every build.
+fn asked(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v != "0")
 }
 
 fn make() -> Option<Meter> {
@@ -259,6 +266,19 @@ pub(crate) fn collect() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The meter adds card work (queries and a resolve per list): off
+    /// unless asked for, diagnostics builds included.
+    #[test]
+    fn the_meter_is_off_unless_asked_for() {
+        use std::ffi::OsStr;
+        assert!(!asked(None));
+        assert!(!asked(Some(OsStr::new("0"))));
+        assert!(asked(Some(OsStr::new("1"))));
+        if std::env::var_os("VICTORY_CARD_METER").is_none() {
+            assert!(!on());
+        }
+    }
 
     #[test]
     fn a_pairs_length_is_in_microseconds_of_the_queues_clock() {

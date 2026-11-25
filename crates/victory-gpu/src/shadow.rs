@@ -160,7 +160,8 @@ pub(crate) fn cards() -> bool {
 /// The smallest title buffer whose copy goes to the card's memory, and the
 /// most bytes of such copies (their "before" twins not counted: a copy
 /// shaders write takes its size twice), both in bytes:
-/// `VICTORY_CARD_BUFFERS_MIN_MB` (16) and `VICTORY_CARD_BUFFERS_MB` (512).
+/// `VICTORY_CARD_BUFFERS_MIN_KB` (64; or `VICTORY_CARD_BUFFERS_MIN_MB`, as
+/// before) and `VICTORY_CARD_BUFFERS_MB` (1536).
 /// Run 69's gameplay has ten title buffers of 16 MiB or more, 494 MB, and
 /// 1,650 MB of the card's budget free.
 fn card_limits() -> (u64, u64) {
@@ -177,10 +178,29 @@ fn card_limits() -> (u64, u64) {
         // the shader writes of the smaller buffers are then found by the
         // card's hashes too, and with that the first room's walls were
         // drawn in every run.
-        (
-            mb("VICTORY_CARD_BUFFERS_MIN_MB", 1).max(1 << 20),
-            mb("VICTORY_CARD_BUFFERS_MB", 1024),
-        )
+        // From 64 KiB up and 1,536 MB in all by default since gpu-passes
+        // (they were 1 MiB and 1,024 MB): compute passes bind small buffers
+        // (tile lists, counters, allocation tables) whose copies in the PC's
+        // memory made every load cross the bus and every store with holes
+        // run at ~0.1 GB/s; on the card the title's dispatches went from
+        // 43 to 12 ms a frame (run 137), for ~3,700 more copies and ~256 MB.
+        // `VICTORY_CARD_BUFFERS_MIN_KB` sets the line in KiB (64 KiB at
+        // least; 1024 gives the old line); `VICTORY_CARD_BUFFERS_MIN_MB`, if
+        // set and `_KB` is not, in MiB as before.
+        let kb = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+        };
+        let least = match (
+            kb("VICTORY_CARD_BUFFERS_MIN_KB"),
+            kb("VICTORY_CARD_BUFFERS_MIN_MB"),
+        ) {
+            (Some(kb), _) => (kb << 10).max(1 << 16),
+            (None, Some(mb)) => (mb << 20).max(1 << 20),
+            (None, None) => 64 << 10,
+        };
+        (least, mb("VICTORY_CARD_BUFFERS_MB", 1536))
     })
 }
 
@@ -2656,6 +2676,23 @@ impl Shadow {
         self.id
     }
 
+    /// Where shaders see the copy, and its size (diagnostics: the timing
+    /// run's notes): the card's memory, or the PC's (a window outside
+    /// buffers, a title buffer's copy, the title's own memory in place).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn placement(&self) -> String {
+        let at = if self.place.is_some() {
+            "pc in place"
+        } else if self.card.is_some() {
+            "card"
+        } else if self.window {
+            "pc window"
+        } else {
+            "pc buffer"
+        };
+        format!("{at} {} KiB", self.len >> 10)
+    }
+
     /// Offset of a title address from the buffer's start.
     pub(crate) fn offset(&self, address: u64) -> u64 {
         address - self.start + self.place.as_ref().map_or(0, |place| place.1)
@@ -2738,6 +2775,8 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        // (in place too: a clamp hoisted before the list would not see it)
+        crate::indirect_hoist::written(list);
         // In place the shaders write title memory itself: no snapshot, no
         // compare, nothing to copy back, and no wait on its account.
         // shortcut: another host copy of the same bytes (a title buffer
