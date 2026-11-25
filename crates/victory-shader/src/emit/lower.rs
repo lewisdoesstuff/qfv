@@ -5921,13 +5921,20 @@ impl<'a> Lower<'a> {
         let kind = self.used_kind(src);
         let c = self.cur;
         let (base, extra) = self.built_offset(src)?;
-        let offset = &((*offset as u32).wrapping_add(base) as i32);
+        // The two low bits of the immediate offset and of `soffset` are
+        // dropped each on its own before they are added (RDNA ISA, scalar
+        // memory operations): `offset:3` with `soffset` 3 reads dword 0, not
+        // 1. The descriptor's base and computed terms are not the
+        // instruction's and stay as they are. (From upstream PR #2438.)
+        let offset = &(((*offset as u32) & !3).wrapping_add(base) as i32);
         let mut addr = self.s.m.i32(*offset as u32);
         if let Some(x) = extra {
             addr = self.s.m.bin(c, Bin::Add, addr, x);
         }
         if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
             let so = self.operand(inst, soffset)?;
+            let low = self.s.m.i32(!3);
+            let so = self.s.m.bin(c, Bin::And, so, low);
             addr = self.s.m.bin(c, Bin::Add, addr, so);
         }
         if matches!(src, Source::Built { address, .. } if address.param == CODE) {

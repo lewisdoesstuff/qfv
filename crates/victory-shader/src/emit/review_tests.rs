@@ -3,6 +3,8 @@
 //! - `VICTORY_WIDE_SCALAR_LOADS`: `s_buffer_load_dword{,x2,x4,x8,x16}` from a raw view read
 //!   four dwords at a time give the dwords one load each gives, also where the view ends inside
 //!   a load (those past the end read 0, one by one), on WARP and on the hardware adapter.
+//! - The two low bits of an `s_buffer_load`'s immediate offset and of its `soffset` are dropped
+//!   each on its own before they are added (from upstream PR #2438), wide or not.
 
 use super::host::{Dispatch, Host, Root, Stride, View};
 use super::review::{Item, test_set};
@@ -40,6 +42,18 @@ const LOADS: [(u32, u32, u32); 5] = [
 /// One thread: the [`LOADS`] from the raw SRV at table slot 1, each dword stored to the raw UAV
 /// at slot 0 in turn.
 fn program() -> NativeProgram {
+    let mut loads = Vec::new();
+    for (dwords, sdata, offset) in LOADS {
+        loads.extend(s_buffer_load(dwords, sdata, offset));
+    }
+    let stored: Vec<(u32, u32)> = LOADS.iter().map(|&(d, s, _)| (s, d)).collect();
+    program_of(&loads, &stored)
+}
+
+/// One thread: `loads` (from the raw SRV at table slot 1, in s[12:15]; s0 is the first
+/// root constant), then the dwords of each (first SGPR, count) of `stored` stored to the raw
+/// UAV at slot 0 in turn.
+fn program_of(loads: &[u32], stored: &[(u32, u32)]) -> NativeProgram {
     let mut words = vec![
         0xBE85_0380, // s_mov_b32 s5, 0
         0x3D << 26 | 0x02 << 18 | 8 << 6 | 2,
@@ -48,12 +62,10 @@ fn program() -> NativeProgram {
         125 << 25 | 0x20, // s_load_dwordx4 s[12:15], s[4:5], 0x20 (the SRV)
         S_WAITCNT_LGKM,
     ];
-    for (dwords, sdata, offset) in LOADS {
-        words.extend(s_buffer_load(dwords, sdata, offset));
-    }
+    words.extend(loads);
     words.push(S_WAITCNT_LGKM);
     let mut n = 0;
-    for (dwords, sdata, _) in LOADS {
+    for &(sdata, dwords) in stored {
         for k in 0..dwords {
             words.push(0x7E02_0200 | (sdata + k)); // v_mov_b32 v1, s(sdata + k)
             // buffer_store_dword v1, off, s[8:11], 0 offset:4n
@@ -237,4 +249,60 @@ fn wide_and_dword_scalar_loads_read_the_same() {
     }
     assert!(!ran.is_empty(), "no SM 6.6 device");
     eprintln!("wide and dword scalar loads the same: {}", ran.join(", "));
+}
+
+#[test]
+fn scalar_load_offsets_drop_their_low_bits_each_on_its_own() {
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    // s_buffer_load_dword s16, s[12:15], s0 offset:3; s17 at offset:7; s[20:23] at offset:7.
+    let loads = [0xF420_0406, 3, 0xF420_0446, 7, 0xF428_0506, 7];
+    let native = program_of(&loads, &[(16, 1), (17, 1), (20, 4)]);
+    let data: Vec<u32> = (0..8).map(|i| 0x1000 + i).collect();
+    let mut ran = Vec::new();
+    for (label, warp) in [("warp", true), ("hardware", false)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        for on in [false, true] {
+            let shader = lowered(&native, Item::WideScalarLoads, on);
+            let (root, pso) = host
+                .compute_pipeline(&shader)
+                .unwrap_or_else(|e| panic!("compute_pipeline: {e}"));
+            // soffset 3: bytes 0, 4 and 4.. (not 4, 8: 3 + 3, 3 + 7); soffset 7: 4, 8, 8..
+            for (soffset, first) in [(3u32, [0, 1, 1]), (7, [1, 2, 2])] {
+                let mut ud = vec![0u32; shader.user_data_dwords().max(4) as usize];
+                for u in &shader.user_data {
+                    if u.root == RootType::Constants && u.dword == 0 {
+                        ud[u.index as usize] = soffset;
+                    }
+                }
+                let out = host
+                    .dispatch(
+                        &root,
+                        &pso,
+                        &Dispatch {
+                            roots: vec![(0, Root::Constants(ud))],
+                            views: &[
+                                View::RawUav(6),
+                                View::Buffer {
+                                    data: &data,
+                                    stride: Stride::Raw,
+                                },
+                            ],
+                            samplers: &[],
+                            groups: [1, 1, 1],
+                        },
+                    )
+                    .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
+                let mut want = vec![0x1000 + first[0], 0x1000 + first[1]];
+                want.extend((0..4).map(|k| 0x1000 + first[2] + k));
+                assert_eq!(out[0], want, "{label}: soffset {soffset}, wide {on}");
+            }
+        }
+        ran.push(label);
+    }
+    assert!(!ran.is_empty(), "no SM 6.6 device");
 }
