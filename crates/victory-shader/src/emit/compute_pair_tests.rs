@@ -245,6 +245,52 @@ fn the_first_lane_of_exec_may_be_in_the_upper_half() {
     }
 }
 
+/// A lane mask in an SGPR pair whose dwords were written apart: lanes 32-63 take the high
+/// dword as it is where the mask is used (upstream #2780/#2783: lowering looked for the
+/// high dword beside the low one's write, and found none, or one written over since). Read
+/// by `v_cndmask_b32`, and made EXEC by `s_and_saveexec_b64` (a mask the structure pass
+/// holds as an opaque atom). The halves come from the root constants (all 0), so they are
+/// not known when the program is lowered.
+#[test]
+fn a_mask_set_by_halves_tests_its_high_dword_in_lanes_32_to_63() {
+    let apart = [
+        0xBE8C_0300, // s_mov_b32 s12, s0 (0)
+        0xBE8D_0700, // s_not_b32 s13, s0 (-1)
+    ];
+    let over = [
+        0xBE8C_0400, // s_mov_b64 s[12:13], s[0:1] (0)
+        0xBE8D_0700, // s_not_b32 s13, s0 (-1)
+    ];
+    // v_cndmask_b32 v1, 0, -1, s[12:13] (VOP3): -1 where the lane's bit is set.
+    let select = [0xD501_0001, 0x0031_8280];
+    let exec = [
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0xBE8E_240C, // s_and_saveexec_b64 s[14:15], s[12:13]
+        0x7E02_02C1, // v_mov_b32 v1, -1
+        0xBEFE_040E, // s_mov_b64 exec, s[14:15]
+    ];
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for (what, set) in [("written apart", apart), ("high dword written over", over)] {
+        for (by, use_) in [("a select", &select[..]), ("EXEC", &exec[..])] {
+            let mut body = set.to_vec();
+            body.extend_from_slice(use_);
+            body.push(ROW);
+            body.extend_from_slice(&store(1, 0));
+            let shader = paired(&native(&body, 64, 0)).expect("lower");
+            let Some(out) = run(&shader, 4 * 64) else {
+                return;
+            };
+            for t in 0..64u32 {
+                let want = if t >= 32 { u32::MAX } else { 0 };
+                assert_eq!(out[4 * t as usize], want, "{what}, by {by}: lane {t}");
+            }
+            eprintln!("ran on the device: a mask {what}, read by {by}: lanes 32-63 exact");
+        }
+    }
+}
+
 /// A small assembler: words with branch targets patched once the labels are known.
 struct Asm {
     words: Vec<u32>,
