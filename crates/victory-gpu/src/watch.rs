@@ -321,13 +321,61 @@ pub(crate) fn wrote_own(page: usize, others: &[usize]) -> (u64, u64) {
     if j.kept || !j.ahead.is_empty() {
         j.ahead_asked = now;
     }
-    let before = j.written.insert(page, now).unwrap_or(0);
+    // Noted as every other write is ([`note`]): the page's bucket is raised
+    // with it, or a [`Memo`] taken before would skip the bucket and hold
+    // over a page we wrote (the copy of another address, a window, kept
+    // the bytes from before).
+    let before = j.written.get(&page).copied().unwrap_or(0);
+    note(j, page, now);
     for &other in others {
         if other != page {
-            j.written.insert(other, now);
+            note(j, other, now);
         }
     }
     (before, now)
+}
+
+#[cfg(test)]
+mod wrote_own_tests {
+    use super::*;
+
+    /// A memo taken before our own write of a page, and of its other
+    /// address, no longer holds over either; one taken after does.
+    #[test]
+    fn a_memo_from_before_our_own_write_does_not_hold() {
+        use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc};
+        // Two pages no other test uses (reserved here, never released: the
+        // journal keeps its pages).
+        // SAFETY: a plain reservation.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE, PAGE_NOACCESS) }
+            as usize;
+        assert_ne!(at, 0);
+        let (p, q) = (at / PAGE, at / PAGE + 1);
+        let asked = JOURNAL.lock().unwrap_or_else(|e| e.into_inner()).asked;
+        // Only the journal is looked at: the guards' number is past any.
+        let memo = |page: usize, now: u64| Memo {
+            from: page * PAGE,
+            to: (page + 1) * PAGE,
+            now,
+            guards: Some(u64::MAX),
+        };
+        let (old_p, old_q) = (memo(p, asked), memo(q, asked));
+        assert!(old_p.holds(p * PAGE, (p + 1) * PAGE), "nothing written yet");
+        let (before, now) = wrote_own(p, &[q]);
+        // An earlier test's memory at this address may be in the journal
+        // (it keeps its pages): written then, if at all, not since.
+        assert!(before <= asked, "the asking before is the page's last one");
+        assert!(now > asked);
+        assert!(!old_p.holds(p * PAGE, (p + 1) * PAGE), "the written page");
+        assert!(
+            !old_q.holds(q * PAGE, (q + 1) * PAGE),
+            "the page's other address"
+        );
+        assert!(memo(p, now).holds(p * PAGE, (p + 1) * PAGE));
+        assert!(memo(q, now).holds(q * PAGE, (q + 1) * PAGE));
+        // Written again: its asking before is the first one.
+        assert_eq!(wrote_own(p, &[]).0, now);
+    }
 }
 
 /// One kernel asking for `pieces` (page ranges in order); by halves if it
