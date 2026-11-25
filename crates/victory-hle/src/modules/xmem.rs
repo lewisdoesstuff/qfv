@@ -350,6 +350,9 @@ struct Section(
     HANDLE,
     std::sync::OnceLock<usize>,
     Mutex<std::collections::HashSet<usize>>,
+    /// Pages of the section committed by a title view's mapping (`map`),
+    /// with `VICTORY_MAP_CUTS=1`.
+    Mutex<std::collections::HashSet<usize>>,
 );
 
 // SAFETY: a section handle may be used from any thread.
@@ -518,42 +521,22 @@ static PHYSICAL: LazyLock<Mutex<Physical>> = LazyLock::new(|| {
     })
 });
 
-/// A change of what title memory shows: the page table and the GPU side's
-/// remapping lock, held until dropped. Counted for the DirectStorage
+/// A change of what title memory shows: the page table, then the GPU
+/// side's remapping lock, held until dropped. Counted for the DirectStorage
 /// summary: the wait for each (`map_lock_wait`, `remap_wait`).
-///
-/// With `VICTORY_MAP_BATCH=1` (off by default until measured) the GPU
-/// side's notices of the change (`title_memory_remapped`,
-/// `title_memory_view`) are kept and given once the page table is let go,
-/// with the remapping lock still held (no read of title memory in place
-/// begins before they are all given), and the remapping lock is taken
-/// first, so that a change waiting for another's notices does not hold
-/// the page table meanwhile. The page table is what every DirectStorage
-/// worker writing physical pages waits for (runs 151 and 159-161).
-/// Without it the notices are given at once, under both locks, as before.
 struct Changing {
-    physical: Option<MutexGuard<'static, Physical>>,
-    remapping: Option<victory_gpu::Remapping>,
+    physical: MutexGuard<'static, Physical>,
+    _remapping: victory_gpu::Remapping,
 }
 
 impl Changing {
     fn new() -> Changing {
         use super::dstorage::prof::{Phase, timed};
-        if map_batch() {
-            let remapping = timed(Phase::RemapWait, 0, victory_gpu::title_memory_remapping);
-            let physical = timed(Phase::MapLockWait, 0, physical);
-            NOTICES.with_borrow_mut(|n| *n = Some(Vec::new()));
-            Changing {
-                physical: Some(physical),
-                remapping: Some(remapping),
-            }
-        } else {
-            let physical = timed(Phase::MapLockWait, 0, physical);
-            let remapping = timed(Phase::RemapWait, 0, victory_gpu::title_memory_remapping);
-            Changing {
-                physical: Some(physical),
-                remapping: Some(remapping),
-            }
+        let physical = timed(Phase::MapLockWait, 0, physical);
+        let _remapping = timed(Phase::RemapWait, 0, victory_gpu::title_memory_remapping);
+        Changing {
+            physical,
+            _remapping,
         }
     }
 }
@@ -561,86 +544,39 @@ impl Changing {
 impl std::ops::Deref for Changing {
     type Target = Physical;
     fn deref(&self) -> &Physical {
-        self.physical.as_ref().expect("held until dropped")
+        &self.physical
     }
 }
 
 impl std::ops::DerefMut for Changing {
     fn deref_mut(&mut self) -> &mut Physical {
-        self.physical.as_mut().expect("held until dropped")
+        &mut self.physical
     }
 }
 
-impl Drop for Changing {
-    fn drop(&mut self) {
-        // The page table first, then the notices kept meanwhile, then the
-        // remapping lock.
-        drop(self.physical.take());
-        if let Some(notices) = NOTICES.with_borrow_mut(Option::take) {
-            use super::dstorage::prof::{Phase, timed};
-            timed(Phase::MapNotify, 0, || {
-                for notice in notices {
-                    notice.give();
-                }
-            });
-        }
-        drop(self.remapping.take());
-    }
-}
-
-/// A notice to the GPU side of a change of mapping.
-enum Notice {
-    Remapped(usize, usize),
-    View(usize, usize, usize, u64),
-}
-
-impl Notice {
-    fn give(self) {
-        match self {
-            Notice::Remapped(at, len) => victory_gpu::title_memory_remapped(at, len),
-            Notice::View(at, len, section, offset) => {
-                victory_gpu::title_memory_view(at, len, section, offset)
-            }
-        }
-    }
-
-    /// Kept for [`Changing`]'s drop with `VICTORY_MAP_BATCH=1`, else given
-    /// now.
-    fn send(self) {
-        let notice = NOTICES.with_borrow_mut(|kept| match kept {
-            Some(kept) => {
-                kept.push(self);
-                None
-            }
-            None => Some(self),
-        });
-        if let Some(notice) = notice {
-            use super::dstorage::prof::{Phase, timed};
-            timed(Phase::MapNotify, 0, || notice.give());
-        }
-    }
-}
-
-thread_local! {
-    /// This thread's change's notices, kept until its page table is let go
-    /// (`VICTORY_MAP_BATCH=1`).
-    static NOTICES: std::cell::RefCell<Option<Vec<Notice>>> = const { std::cell::RefCell::new(None) };
-}
-
-fn map_batch() -> bool {
-    match MAP_BATCH.load(Ordering::Relaxed) {
+/// Fewer system calls a change of mapping (`VICTORY_MAP_CUTS=1`; off by
+/// default until measured): a view of section pages already committed is
+/// not committed again (the commit of a section made with `SEC_RESERVE`
+/// is the section's, seen through every view of it), and a scatter call's
+/// entries at consecutive addresses go as one change, mapped as one view
+/// where their pages follow one another in one section. Run 173: in the
+/// world each one-page call took 0.2-5 ms in the kernel, one title thread
+/// busy with nothing else for minutes, and one scatter call of 1,300
+/// pages took 7 s.
+fn map_cuts() -> bool {
+    match MAP_CUTS.load(Ordering::Relaxed) {
         1 => false,
         2 => true,
         _ => {
-            let on = std::env::var("VICTORY_MAP_BATCH").is_ok_and(|v| v.trim() == "1");
-            MAP_BATCH.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            let on = std::env::var("VICTORY_MAP_CUTS").is_ok_and(|v| v.trim() == "1");
+            MAP_CUTS.store(if on { 2 } else { 1 }, Ordering::Relaxed);
             on
         }
     }
 }
 
-/// `VICTORY_MAP_BATCH`: 0 not read yet, 1 off, 2 on (tests set it).
-static MAP_BATCH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// `VICTORY_MAP_CUTS`: 0 not read yet, 1 off, 2 on (tests set it).
+static MAP_CUTS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 fn physical() -> MutexGuard<'static, Physical> {
     match PHYSICAL.try_lock() {
@@ -706,6 +642,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let section = Arc::new(Section(
         handle,
         std::sync::OnceLock::new(),
+        Mutex::default(),
         Mutex::default(),
     ));
     let mut physical = physical();
@@ -1071,27 +1008,39 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 
 /// [`XMemMapPhysicalPagesScatter`], uncounted.
 fn map_scatter(addresses: *const *mut c_void, n: usize, pages: *const usize) -> BOOL {
-    // With `VICTORY_MAP_BATCH=1` one change for all the pages, not one each.
-    let mut batch = map_batch().then(Changing::new);
-    for i in 0..n {
-        // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
-        let (address, page) = unsafe {
-            (
-                *addresses.add(i),
-                if pages.is_null() || *pages.add(i) == 0 {
-                    std::ptr::null()
-                } else {
-                    pages.add(i)
-                },
-            )
-        };
-        let mapped = match batch.as_mut() {
-            Some(change) => map_pages_in(change, address, 1, page),
-            None => map_physical_pages(address, 1, page),
-        };
-        if mapped.is_null() {
+    // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
+    let entry = |i: usize| unsafe {
+        (
+            *addresses.add(i) as usize,
+            if pages.is_null() || *pages.add(i) == 0 {
+                std::ptr::null()
+            } else {
+                pages.add(i)
+            },
+        )
+    };
+    let mut i = 0;
+    while i < n {
+        let (address, page) = entry(i);
+        // With `VICTORY_MAP_CUTS=1`, the entries after it at the next
+        // addresses that map (or clear) as it does: one change.
+        let mut k = 1;
+        if map_cuts() {
+            while i + k < n {
+                let (next, next_page) = entry(i + k);
+                if next != address.wrapping_add(k * PAGE) || next_page.is_null() != page.is_null() {
+                    break;
+                }
+                k += 1;
+            }
+            use super::dstorage::prof::{Phase, add};
+            add(Phase::ScatterGroup, std::time::Duration::ZERO, k * PAGE);
+        }
+        // The page numbers of consecutive entries lie one after another.
+        if map_physical_pages(address as *mut c_void, k, page).is_null() {
             return 0;
         }
+        i += k;
     }
     1
 }
@@ -1142,16 +1091,20 @@ fn map_alias_now(to: u64, from: u64, len: u64) -> bool {
 /// must lie in one placeholder.
 fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     use super::dstorage::prof::Phase;
+    use super::dstorage::prof::timed;
     let kernel = std::time::Instant::now();
     // SAFETY: splits the placeholder around the range (failing harmlessly
     // when the range is the whole placeholder), then maps the section
     // there; both act only on placeholders.
-    let view = unsafe {
+    timed(Phase::MapVirtualFree, len, || unsafe {
         VirtualFree(
             base as *mut c_void,
             len,
             MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
-        );
+        )
+    });
+    // SAFETY: as above.
+    let view = timed(Phase::MapView, len, || unsafe {
         MapViewOfFile3(
             slice.section.0,
             GetCurrentProcess(),
@@ -1163,7 +1116,7 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
             std::ptr::null_mut(),
             0,
         )
-    };
+    });
     if view.Value as usize != base {
         tracing::warn!(
             address = format_args!("{base:#x}"),
@@ -1173,22 +1126,36 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
         );
         return false;
     }
-    if !commit(base, len) {
+    // The section's pages this view shows; with `VICTORY_MAP_CUTS=1` not
+    // committed again once a view has committed them.
+    let shown = slice.index..slice.index + len.div_ceil(PAGE);
+    let cut = map_cuts();
+    let committed = cut && {
+        let done = slice.section.3.lock().unwrap_or_else(|e| e.into_inner());
+        shown.clone().all(|p| done.contains(&p))
+    };
+    if committed {
+        super::dstorage::prof::add(Phase::MapCommitSkipped, std::time::Duration::ZERO, len);
+    } else if !timed(Phase::MapCommit, len, || commit(base, len)) {
         // SAFETY: the view just mapped, back to a placeholder.
         unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) };
         return false;
+    } else if cut {
+        let mut done = slice.section.3.lock().unwrap_or_else(|e| e.into_inner());
+        done.extend(shown);
     }
     super::dstorage::prof::add(Phase::MapKernel, kernel.elapsed(), len);
-    // New contents, read-write: the GPU side's copies no longer guard it.
-    Notice::Remapped(base, len).send();
-    // What the range shows now, for the GPU side's in-place census.
-    Notice::View(
-        base,
-        len,
-        slice.section.0 as usize,
-        (slice.index * PAGE) as u64,
-    )
-    .send();
+    timed(Phase::MapNotify, len, || {
+        // New contents, read-write: the GPU side's copies no longer guard it.
+        victory_gpu::title_memory_remapped(base, len);
+        // What the range shows now, for the GPU side's in-place census.
+        victory_gpu::title_memory_view(
+            base,
+            len,
+            slice.section.0 as usize,
+            (slice.index * PAGE) as u64,
+        );
+    });
     for k in 0..len.div_ceil(PAGE) {
         physical
             .shown
@@ -1197,6 +1164,7 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
             .push(base + k * PAGE);
     }
     physical.views.insert(base, (len, slice));
+    super::dstorage::prof::VIEWS.store(physical.views.len(), Ordering::Relaxed);
     true
 }
 
@@ -1274,6 +1242,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         let Some((size, slice)) = physical.views.remove(&at) else {
             continue;
         };
+        super::dstorage::prof::VIEWS.store(physical.views.len(), Ordering::Relaxed);
         for k in 0..size.div_ceil(PAGE) {
             let key = slice.key(k);
             if let Some(addresses) = physical.shown.get_mut(&key) {
@@ -1284,9 +1253,11 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             }
         }
         use super::dstorage::prof::{Phase, timed};
-        Notice::Remapped(at, size).send();
+        timed(Phase::MapNotify, size, || {
+            victory_gpu::title_memory_remapped(at, size)
+        });
         // SAFETY: a view we mapped; it becomes a placeholder again.
-        timed(Phase::MapKernel, size, || unsafe {
+        timed(Phase::MapUnmapView, size, || unsafe {
             UnmapViewOfFile2(
                 GetCurrentProcess(),
                 MEMORY_MAPPED_VIEW_ADDRESS {
@@ -1908,54 +1879,81 @@ mod tests {
     }
 
     #[test]
-    fn a_batched_scatter_maps_and_unmaps_as_page_by_page() {
+    fn cut_calls_map_and_unmap_as_the_full_ones() {
         // Either way gives the same mappings (other tests may run meanwhile
         // with it on; that is fine for them too).
-        MAP_BATCH.store(2, Ordering::Relaxed);
-        let pages = allocate(3);
+        MAP_CUTS.store(2, Ordering::Relaxed);
+        let pages = allocate(4);
         let at = XMemVirtualAlloc(
             std::ptr::null_mut(),
-            4 * PAGE,
+            6 * PAGE,
             MEM_RESERVE | PAGES_64K,
             0,
             PAGE_READWRITE,
         ) as usize;
         assert_ne!(at, 0);
-        // Out of order, and one address left alone.
-        let addresses = [at + 3 * PAGE, at, at + PAGE].map(|a| a as *mut c_void);
-        assert_eq!(
-            XMemMapPhysicalPagesScatter(addresses.as_ptr(), 3, pages.as_ptr()),
-            1
-        );
-        for (k, &a) in addresses.iter().enumerate() {
-            // SAFETY: mapped just now.
-            unsafe { a.cast::<u8>().write(k as u8 + 1) };
-            assert_eq!(page_bytes(pages[k])[0], k as u8 + 1);
+        let a = |k: usize| (at + k * PAGE) as *mut c_void;
+        // Committed once by this view ...
+        assert_eq!(XMemMapPhysicalPages(a(0), 2, pages.as_ptr()), a(0));
+        // SAFETY: mapped just now.
+        unsafe { a(1).cast::<u8>().write(7) };
+        assert_eq!(XMemMapPhysicalPages(a(0), 2, std::ptr::null()), a(0));
+        // ... then shown elsewhere with no commit of its own: still
+        // committed, and writable, with what was written.
+        assert_eq!(XMemMapPhysicalPages(a(4), 2, pages.as_ptr()), a(4));
+        assert_eq!(query(a(5)).host.State, MEM_COMMIT);
+        // SAFETY: mapped just now.
+        unsafe {
+            assert_eq!(a(5).cast::<u8>().read(), 7);
+            a(5).cast::<u8>().write(9);
         }
+        assert_eq!(page_bytes(pages[1])[0], 9);
+        assert_eq!(XMemMapPhysicalPages(a(4), 2, std::ptr::null()), a(4));
+        // A scatter: two runs of consecutive addresses (one with pages that
+        // follow one another, one with pages out of order) and a clear.
+        let addresses = [a(0), a(1), a(2), a(4), a(5)];
+        let list = [pages[0], pages[1], pages[3], pages[2], pages[2]];
         assert_eq!(
-            query((at + 2 * PAGE) as *mut c_void).host.State,
-            MEM_RESERVE
-        );
-        assert!(NOTICES.with_borrow(Option::is_none), "all given");
-        // The page table is free again, and a lookup works meanwhile.
-        assert!(pages_known(&pages, 0, 3 * PAGE));
-        // Page 0 cleared, as the title clears (page number 0).
-        let cleared = [0usize, pages[1], pages[2]];
-        assert_eq!(
-            XMemMapPhysicalPagesScatter(addresses.as_ptr(), 3, cleared.as_ptr()),
+            XMemMapPhysicalPagesScatter(addresses.as_ptr(), 5, list.as_ptr()),
             1
         );
-        assert_eq!(query(addresses[0]).host.State, MEM_RESERVE);
-        assert_eq!(query(addresses[1]).host.State, MEM_COMMIT);
-        assert_eq!(
-            XMemMapPhysicalPagesScatter(addresses.as_ptr(), 3, std::ptr::null()),
-            1
-        );
-        for a in addresses {
-            assert_eq!(query(a).host.State, MEM_RESERVE);
+        for (&address, &page) in addresses.iter().zip(&list) {
+            assert_eq!(query(address).host.State, MEM_COMMIT);
+            let slice = physical().pages.get(&page).cloned().unwrap();
+            let shown =
+                physical()
+                    .views
+                    .range(..=address as usize)
+                    .next_back()
+                    .map(|(base, (_, s))| {
+                        (
+                            s.index + (address as usize - base) / PAGE,
+                            Arc::as_ptr(&s.section),
+                        )
+                    });
+            assert_eq!(shown, Some((slice.index, Arc::as_ptr(&slice.section))));
         }
-        assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
-        MAP_BATCH.store(0, Ordering::Relaxed);
+        assert_eq!(query(a(3)).host.State, MEM_RESERVE);
+        // Clear the middle three: one change; the others stay.
+        let clear = [0usize, 0, 0];
+        assert_eq!(
+            XMemMapPhysicalPagesScatter(addresses[1..4].as_ptr(), 3, clear.as_ptr()),
+            1
+        );
+        assert_eq!(query(a(0)).host.State, MEM_COMMIT);
+        for k in [1, 2, 4] {
+            assert_eq!(query(a(k)).host.State, MEM_RESERVE);
+        }
+        assert_eq!(query(a(5)).host.State, MEM_COMMIT);
+        assert_eq!(
+            XMemMapPhysicalPagesScatter(addresses.as_ptr(), 5, std::ptr::null()),
+            1
+        );
+        for address in addresses {
+            assert_eq!(query(address).host.State, MEM_RESERVE);
+        }
+        assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+        MAP_CUTS.store(0, Ordering::Relaxed);
     }
 
     #[test]

@@ -67,9 +67,19 @@ pub(crate) enum Phase {
     MapKernel,
     MapNotify,
     MapResplit,
+    /// Inside `map_kernel`: each system call (`VirtualFree`,
+    /// `MapViewOfFile3`, `VirtualAlloc` commit, `UnmapViewOfFile2`), commits
+    /// left out (`VICTORY_MAP_CUTS=1`, no time), and a scatter call's groups
+    /// of consecutive entries (no time; pages a group).
+    MapVirtualFree,
+    MapView,
+    MapCommit,
+    MapUnmapView,
+    MapCommitSkipped,
+    ScatterGroup,
 }
 
-pub(crate) const PHASES: usize = 29;
+pub(crate) const PHASES: usize = 35;
 
 const NAMES: [&str; PHASES] = [
     "read",
@@ -101,6 +111,12 @@ const NAMES: [&str; PHASES] = [
     "map_kernel",
     "map_notify",
     "map_resplit",
+    "map_vfree",
+    "map_view",
+    "map_commit",
+    "map_unmap",
+    "commit_skipped",
+    "scatter_group",
 ];
 
 /// Lock waits lie inside other phases.
@@ -127,12 +143,17 @@ pub(crate) fn per_frame(done: u64, bytes: u64) -> String {
     let enqueued = ENQUEUED.swap(0, Relaxed);
     let f = frames.max(1) as f64;
     format!(
-        " frames={frames} enqueued={enqueued} per_frame: enqueued={:.0} done={:.0} mb={:.2}",
+        " frames={frames} enqueued={enqueued} per_frame: enqueued={:.0} done={:.0} mb={:.2} views={}",
         enqueued as f64 / f,
         done as f64 / f,
-        bytes as f64 / 1e6 / f
+        bytes as f64 / 1e6 / f,
+        VIEWS.load(Relaxed)
     )
 }
+
+/// Title views of physical pages mapped now (xmem's view table): each is a
+/// region of the address space the kernel's mapping calls go through.
+pub(crate) static VIEWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Requests by destination: a title address, one page window, pages
 /// through a buffer; and their bytes.
@@ -295,7 +316,7 @@ mod tests {
 
     #[test]
     fn names_match_phases() {
-        assert_eq!(PHASES, Phase::MapResplit as usize + 1);
+        assert_eq!(PHASES, Phase::ScatterGroup as usize + 1);
         assert_eq!(NAMES[Phase::RetrySleep as usize], "retry_sleep");
         assert_eq!(NAMES[Phase::PageNotify as usize], "page_notify");
         assert_eq!(NAMES[Phase::PhysicalLock as usize], "lock_physical");
