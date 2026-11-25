@@ -127,6 +127,9 @@ pub(crate) enum C {
     WaitsForGroups,
     WaitsForBuffers,
     IndirectBounded,
+    /// Indirect draws whose clamp went to the list's clamp prelude
+    /// (`crate::indirect_hoist`).
+    IndirectHoisted,
     /// Bytes of our copy-back written through the runtime's other mapping
     /// of view memory with the guards shut (`watch::write_back`), and those
     /// where a write to the blocks came in between.
@@ -1408,10 +1411,11 @@ pub(crate) fn log(frames: f64) {
     tracing::info!(
         "  waits for every earlier shader write, per frame: {:.0} for the title's barrier groups, {:.0} \
          for its barriers on buffers; {:.0} indirect commands bounded (a dispatch of ours between two \
-         such waits each); barrier experiment {}",
+         such waits each); {:.0} indirect draws clamped in their list's clamp prelude (VICTORY_HOIST_CLAMPS);          barrier experiment {}",
         c[C::WaitsForGroups as usize],
         c[C::WaitsForBuffers as usize],
         c[C::IndirectBounded as usize],
+        c[C::IndirectHoisted as usize],
         barrier_test()
     );
     tracing::info!(
