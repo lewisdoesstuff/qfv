@@ -106,6 +106,9 @@ mod diff_tests;
 pub mod dxc;
 #[cfg(all(test, windows))]
 mod geometry_tests;
+pub mod group_base;
+#[cfg(all(test, windows))]
+mod group_base_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
 #[cfg(all(test, windows))]
@@ -140,8 +143,8 @@ pub use rect::rect_list_gs;
 pub use sampler::StaticSampler;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_ADDRESSES_AT, SLOT_FAULTS,
-    SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_MEMORY_BASE,
-    USER_VIEW_ADDRESS, USER_VIEW_BIAS, set_view_heap_limit, view_heap_limit,
+    SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_GROUP_BASE,
+    USER_MEMORY_BASE, USER_VIEW_ADDRESS, USER_VIEW_BIAS, set_view_heap_limit, view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -223,6 +226,7 @@ const TRANSLATION_SWITCHES: &[&str] = &[
     "VICTORY_FIRSTLANE_OWN",
     // Wide UAV stores as dword stores (`lower/split.rs`).
     "VICTORY_SPLIT_WIDE_STORES",
+    "VICTORY_INDIRECT_SPLIT",
 ];
 
 /// What, besides the translator itself ([`crate::TRANSLATOR_FINGERPRINT`]),

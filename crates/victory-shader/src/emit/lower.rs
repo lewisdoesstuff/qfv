@@ -2870,7 +2870,18 @@ impl<'a> Lower<'a> {
             // host's value can be.
             Input::FrontFace => (13, 0),
             Input::ThreadIdInGroup(c) => return self.thread_id(c),
-            Input::GroupId(c) => return self.compute_id("groupId.i32", 94, c),
+            Input::GroupId(c) => {
+                let id = self.compute_id("groupId.i32", 94, c);
+                // An indirect dispatch wider than the host runs goes out in
+                // parts, each with its first group here (`group_base.rs`).
+                return match id {
+                    Val::I32(g) if c == 0 && self.s.mesh.is_none() && super::group_base::on() => {
+                        let base = self.host_word(RootType::Other(super::USER_GROUP_BASE), 0, 0);
+                        Val::I32(self.s.m.bin(self.s.entry, Bin::Add, g, base))
+                    }
+                    id => id,
+                };
+            }
             Input::GroupInfo => return Val::Missing("the thread-group info SGPR"),
             Input::MeshGroup => {
                 let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else {
