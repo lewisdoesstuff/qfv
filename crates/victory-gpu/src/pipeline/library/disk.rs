@@ -50,6 +50,35 @@ pub(super) fn generation_file(shard: usize, generation: u64) -> String {
     format!("{PREFIX}{shard:x}.g{generation}.bin")
 }
 
+/// The file a refused generation of shard `shard` is kept as
+/// ([`keep_rejected`]); not a generation's name, so never opened or pruned.
+pub(super) fn rejected_file(shard: usize) -> String {
+    format!("{PREFIX}{shard:x}.rejected.bin")
+}
+
+/// Keeps generation `generation` of shard `shard`, which the host refused,
+/// as [`rejected_file`] (replacing an earlier one), so that the empty
+/// shard's first save does not prune it: a refusal may be one device's
+/// alone.
+pub(super) fn keep_rejected(dir: &Path, shard: usize, generation: u64) {
+    let (from, to) = (
+        dir.join(generation_file(shard, generation)),
+        dir.join(rejected_file(shard)),
+    );
+    let _ = std::fs::remove_file(&to);
+    match std::fs::rename(&from, &to) {
+        Ok(()) => tracing::warn!(
+            shard,
+            generation,
+            "every generation of a host pipeline library shard was refused: the newest is kept as {}",
+            rejected_file(shard)
+        ),
+        Err(e) => {
+            tracing::warn!(error = %e, shard, generation, "a refused host pipeline library shard could not be kept aside")
+        }
+    }
+}
+
 /// The shard and generation of a shard file's name.
 fn parse(file: &str) -> Option<(usize, u64)> {
     let rest = file.strip_prefix(PREFIX)?.strip_suffix(".bin")?;
@@ -510,6 +539,22 @@ pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
     }
     result
+}
+
+#[cfg(test)]
+mod rejected_tests {
+    /// A refused generation kept aside is not read as a generation (so it is
+    /// neither opened nor pruned).
+    #[test]
+    fn a_kept_rejected_shard_is_no_generation() {
+        for shard in [0, 7, 15] {
+            assert_eq!(super::parse(&super::rejected_file(shard)), None);
+            assert_eq!(
+                super::parse(&super::generation_file(shard, 12)),
+                Some((shard, 12))
+            );
+        }
+    }
 }
 
 #[cfg(test)]

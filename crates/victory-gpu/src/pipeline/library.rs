@@ -403,9 +403,18 @@ static SHARDS: [OnceLock<Option<Shard>>; disk::SHARDS] = [const { OnceLock::new(
 fn shard(index: usize) -> Option<&'static Shard> {
     SHARDS[index]
         .get_or_init(|| {
+            // With RenderDoc loaded the device is RenderDoc's: the card's
+            // library is not for it, and what it would save is not for
+            // the card. Neither read nor written in such a run (the fork's
+            // run 263 saved an empty library over 366 MB of pipelines).
+            #[cfg(feature = "diagnostics")]
+            if crate::renderdoc::loaded() {
+                tracing::info!(shard = index, "RenderDoc is loaded: this host pipeline library shard is neither read nor saved in this run");
+                return None;
+            }
             let device = device()?;
             let Some(dir) = DIR.get() else {
-                return open_shard(device, index, Vec::new());
+                return open_shard(device, index, Vec::new()).0;
             };
             match open_in(device, dir, index) {
                 Ok(shard) => shard,
@@ -423,7 +432,13 @@ fn shard(index: usize) -> Option<&'static Shard> {
 /// cannot delete what it has mapped itself, so the generation a run
 /// opened goes at the next start).
 fn open_in(device: &ID3D12Device1, dir: &Path, index: usize) -> std::io::Result<Option<Shard>> {
-    let shard = open_shard(device, index, disk::newest(dir, index, mapped())?);
+    let (shard, rejected) = open_shard(device, index, disk::newest(dir, index, mapped())?);
+    // Every generation refused (a driver that changed, or another device):
+    // the newest is kept aside, not pruned by the first save of the empty
+    // shard (the fork's 085ee7c keeps its one library file the same way).
+    if let Some(generation) = rejected {
+        disk::keep_rejected(dir, index, generation);
+    }
     if let Some(shard) = &shard {
         let pruned = disk::prune(dir, index, shard.generation.load(Ordering::Relaxed));
         if pruned != disk::Pruned::default() {
@@ -439,13 +454,16 @@ fn open_in(device: &ID3D12Device1, dir: &Path, index: usize) -> std::io::Result<
 }
 
 /// Shard `index` from the first of `generations` (newest first) the host
-/// accepts, or an empty one.
+/// accepts, or an empty one; with an empty one made because the host
+/// refused every generation, the newest of them (their files are unmapped
+/// by then).
 fn open_shard(
     device: &ID3D12Device1,
     index: usize,
     generations: Vec<(u64, Blob)>,
-) -> Option<Shard> {
+) -> (Option<Shard>, Option<u64>) {
     let newest = generations.first().map_or(0, |g| g.0);
+    let rejected = (!generations.is_empty()).then_some(newest);
     for (generation, blob) in generations {
         let started = Instant::now();
         match make(device, blob.bytes()) {
@@ -459,13 +477,16 @@ fn open_shard(
                     "host pipeline library shard loaded"
                 );
                 note_blob(&blob, disk::generation_file(index, generation));
-                return Some(disk::Shard::new(
-                    Library {
-                        library,
-                        _blob: blob,
-                    },
-                    generation,
-                ));
+                return (
+                    Some(disk::Shard::new(
+                        Library {
+                            library,
+                            _blob: blob,
+                        },
+                        generation,
+                    )),
+                    None,
+                );
             }
             Err(e) => tracing::info!(
                 error = %e,
@@ -475,14 +496,19 @@ fn open_shard(
             ),
         }
     }
-    let library = make(device, &[]).ok()?;
-    Some(disk::Shard::new(
-        Library {
-            library,
-            _blob: Blob::None,
-        },
-        newest,
-    ))
+    let Ok(library) = make(device, &[]) else {
+        return (None, rejected);
+    };
+    (
+        Some(disk::Shard::new(
+            Library {
+                library,
+                _blob: Blob::None,
+            },
+            newest,
+        )),
+        rejected,
+    )
 }
 
 /// The host library made from `bytes`, which must outlive it.
@@ -504,6 +530,11 @@ fn legacy() -> Option<&'static Library> {
     }
     LEGACY
         .get_or_init(|| {
+            // Not with RenderDoc's device (as the shards).
+            #[cfg(feature = "diagnostics")]
+            if crate::renderdoc::loaded() {
+                return None;
+            }
             let (device, dir) = (device()?, DIR.get()?);
             open_legacy(device, dir)
         })
@@ -1017,12 +1048,14 @@ mod tests {
         let Some(device) = device() else {
             return; // no host GPU here
         };
-        let shard = open_shard(
+        let (shard, rejected) = open_shard(
             device,
             3,
             vec![(7, Blob::Held(b"not a pipeline library".repeat(16)))],
-        )
-        .expect("an empty library");
+        );
+        let shard = shard.expect("an empty library");
+        // The refused generation is named, to be kept aside.
+        assert_eq!(rejected, Some(7));
         // SAFETY: a plain query on a live library.
         assert!(unsafe { shard.value.library.GetSerializedSize() } > 0);
         assert!(matches!(shard.value._blob, Blob::None));
@@ -1143,7 +1176,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let test = Test::new(device, 0);
         let index = disk::shard_of(&test.name);
-        let shard = open_shard(device, index, Vec::new()).unwrap();
+        let shard = open_shard(device, index, Vec::new()).0.unwrap();
         let (made, compiled) = test.get(device, Some(&shard), None);
         assert!(made.is_ok() && compiled);
         assert_eq!(shard.added.load(Ordering::Relaxed), 1);
@@ -1193,7 +1226,7 @@ mod tests {
         let index = disk::shard_of(&test.name);
         // The old library, written as the builds before shards did.
         {
-            let old = open_shard(device, index, Vec::new()).unwrap();
+            let old = open_shard(device, index, Vec::new()).0.unwrap();
             let (made, compiled) = test.get(device, Some(&old), None);
             assert!(made.is_ok() && compiled);
             let tmp = dir.path().join("old.tmp");
@@ -1206,7 +1239,7 @@ mod tests {
         }
         let legacy = open_legacy(device, dir.path()).expect("the old library");
         assert!(matches!(legacy._blob, Blob::Mapped(_)));
-        let shard = open_shard(device, index, Vec::new()).unwrap();
+        let shard = open_shard(device, index, Vec::new()).0.unwrap();
         let promoted = PROMOTED.load(Ordering::Relaxed);
         let (made, compiled) = test.get(device, Some(&shard), Some(&legacy));
         assert!(made.is_ok() && !compiled, "loaded from the old library");
@@ -1234,7 +1267,7 @@ mod tests {
             return; // no host GPU here
         };
         let test = Test::new(device, 3);
-        let shard = open_shard(device, 0, Vec::new()).unwrap();
+        let shard = open_shard(device, 0, Vec::new()).0.unwrap();
         let desc = test.desc();
         take_outcome();
         let made = get(

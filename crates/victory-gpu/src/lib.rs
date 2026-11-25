@@ -97,6 +97,8 @@ mod queue2;
 mod read_diag;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod reload;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod renderdoc;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]
@@ -109,6 +111,8 @@ mod sent_notes;
 pub mod shader_cache;
 #[cfg(windows)]
 mod shadow;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod shot;
 pub mod signature;
 #[cfg(windows)]
 mod spread;
