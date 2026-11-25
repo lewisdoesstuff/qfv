@@ -723,7 +723,7 @@ pub(crate) fn guard_state(at: usize) -> (bool, bool, bool) {
     )
 }
 
-/// Diagnostics: who last took the guards' and the views' locks, and a
+/// Diagnostics (`VICTORY_GUARD_WATCHDOG=1`): who last took the guards' and the views' locks, and a
 /// thread that says (every two seconds) which of this module's locks stays
 /// taken across two looks, and which kernel writes ([`writing`]) have been
 /// under way for five seconds or more.
@@ -769,6 +769,11 @@ mod held {
     fn start() {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
+            // Opt-in: the locks are taken thousands of times a frame, so
+            // two looks that find one taken can be chance (run 55).
+            if std::env::var_os("VICTORY_GUARD_WATCHDOG").is_none_or(|v| v != "1") {
+                return;
+            }
             let _ = std::thread::Builder::new()
                 .name("guard watchdog".into())
                 .spawn(watch);
