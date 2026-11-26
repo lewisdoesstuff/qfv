@@ -112,6 +112,8 @@ pub mod queue;
 mod queue2;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod read_diag;
+#[cfg(windows)]
+mod readable_once;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod reload;
 #[cfg(all(windows, feature = "diagnostics"))]
