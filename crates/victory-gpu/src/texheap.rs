@@ -1,6 +1,9 @@
 //! Host copies of small textures the title fills, placed in heaps of the
-//! card's memory that hold many of them (`VICTORY_TEXTURE_HEAPS=1`; off:
-//! each a committed resource, as before).
+//! card's memory that hold many of them (on by default;
+//! `VICTORY_TEXTURE_HEAPS=0`: each a committed resource, as before).
+//!
+//! Runs 405 (off) / 410 (on), mission1, same exe: p90 292 -> 217 ms, share
+//! over 125 ms 29.2 -> 19.6 %, wall 131 -> 99 ms.
 //!
 //! Why (Nsight Systems, run 383, mission1): in the long frames the thread
 //! that records waits in the kernel inside `CreateCommittedResource` for
@@ -25,7 +28,6 @@
 //!   its only one, then for the submissions begun by then
 //!   (`crate::host::retire`). ccs03 waited only for the submissions begun
 //!   when the host copy went, not for lists recorded and not yet submitted.
-//! - Off by default.
 //!
 //! Textures over [`LARGEST`], with a clear value, render targets, depth or
 //! unordered access, or made without memory (`crate::tiles`) are made as
@@ -258,10 +260,10 @@ static PENDING: Mutex<Vec<(ID3D12Resource, Place)>> = Mutex::new(Vec::new());
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_TEXTURE_HEAPS").is_some_and(|v| v == "1");
-        if on {
+        let on = std::env::var_os("VICTORY_TEXTURE_HEAPS").is_none_or(|v| v != "0");
+        if !on {
             tracing::info!(
-                "host copies of small textures the title fills are placed in shared heaps of the card's memory (VICTORY_TEXTURE_HEAPS=1)"
+                "host copies of textures the title fills are each made with memory of their own (VICTORY_TEXTURE_HEAPS=0)"
             );
         }
         on
