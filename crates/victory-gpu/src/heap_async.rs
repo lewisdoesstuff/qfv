@@ -1,6 +1,7 @@
 //! The pass over the view heap's buffer views on a thread of its own
-//! (`VICTORY_HEAP_ASYNC=1`; off: inside the `bind` that needs it, as
-//! before).
+//! (`VICTORY_HEAP_ASYNC`, on by default since base30l after run 317: 96.2
+//! -> 89.0 ms a frame by wall against ref6 305, with HEAP_WIDE and
+//! RECORD_LOCKS; `=0`: inside the `bind` that needs it, as before).
 //!
 //! The pass runs once a frame inside the first `bind` of a shader that
 //! picks buffers from the heap by index (`draw::State::heap_buffers`), on
@@ -19,10 +20,11 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use crate::shadow::Shadow;
 
-/// Whether the pass runs on its own thread (`VICTORY_HEAP_ASYNC=1`).
+/// Whether the pass runs on its own thread (`VICTORY_HEAP_ASYNC`, on;
+/// `=0` off).
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_ASYNC").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_ASYNC").is_none_or(|v| v != "0"))
 }
 
 /// A refresh the pass asks of the list: copy, title address, bytes.

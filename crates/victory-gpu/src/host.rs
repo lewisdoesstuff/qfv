@@ -75,7 +75,7 @@ unsafe impl Sync for Host {}
 /// runs a submission: freeing there is a GPU page fault on the freed
 /// texture (a device hang).
 static RETIRED: Mutex<Vec<(u64, Retired)>> = Mutex::new(Vec::new());
-/// With `VICTORY_RECORD_LOCKS=1`: [`RETIRED`] in parts, by thread (the
+/// With `VICTORY_RECORD_LOCKS` (on): [`RETIRED`] in parts, by thread (the
 /// recording threads retire a slot's old resource at every slot write).
 static RETIRED_PARTS: [Mutex<Vec<(u64, Retired)>>; crate::record_locks::RETIRED_PARTS] =
     [const { Mutex::new(Vec::new()) }; crate::record_locks::RETIRED_PARTS];

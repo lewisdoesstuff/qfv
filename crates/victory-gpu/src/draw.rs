@@ -933,8 +933,8 @@ fn heap_pass(
 }
 
 /// Whether the pass over the heap's buffer views makes the slots it finds
-/// to make on the kept threads too (`VICTORY_HEAP_WIDE=1`; off: one by
-/// one on the thread that binds, as before). The pass runs once a frame
+/// to make on the kept threads too (`VICTORY_HEAP_WIDE`, on by default
+/// since base30l after runs 300/306/317; `=0`: one by one, as before). The pass runs once a frame
 /// inside the first `bind` that needs it, on that recording thread: in
 /// run 289 its loop was 34.5 ms of one thread's frame (13.4 in `mirror`),
 /// the heaviest of the recording jobs. Which slots to make, and the ranges
@@ -943,7 +943,7 @@ fn heap_pass(
 /// slot shows) is spread ([`make_heap_slots`]).
 fn heap_wide() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_WIDE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_WIDE").is_none_or(|v| v != "0"))
 }
 
 /// Whether the pass over the heap's buffer views does its per-slot

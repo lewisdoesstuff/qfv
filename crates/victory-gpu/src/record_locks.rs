@@ -1,5 +1,6 @@
 //! Shorter lock holds on the recording threads' path
-//! (`VICTORY_RECORD_LOCKS=1`; off: as before), beside the buffer-slot sets
+//! (`VICTORY_RECORD_LOCKS`, on by default since base30l after run 317;
+//! `=0` off, as before), beside the buffer-slot sets
 //! in parts and the heap pass's quick hashing (`local/rec30`). From run
 //! 283's profile, where the five busy recording threads each waited
 //! 6.2 ms a frame for our locks:
@@ -15,10 +16,10 @@
 //!   thread, and `bury` sorts each part outside its lock.
 
 /// Whether the recording threads' locks are held shorter
-/// (`VICTORY_RECORD_LOCKS=1`).
+/// (`VICTORY_RECORD_LOCKS`, on; `=0` off).
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RECORD_LOCKS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RECORD_LOCKS").is_none_or(|v| v != "0"))
 }
 
 /// Parts of the list of retired objects with the switch.
