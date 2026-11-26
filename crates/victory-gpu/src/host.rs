@@ -4606,6 +4606,43 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
     back
 }
 
+/// `VICTORY_RESIDENCY_PRIORITY=1` (off by default): our buffers in the
+/// card's memory of 64 KiB and more (copies of title buffers, windows) get
+/// the HIGH residency priority. Under memory pressure the driver then
+/// evicts other things first (the title's textures, NORMAL).
+fn residency_priority() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RESIDENCY_PRIORITY").is_some_and(|v| v == "1"))
+}
+
+/// Gives `buffer` the HIGH residency priority, if [`residency_priority`].
+fn residency_high(device: &ID3D12Device, buffer: Option<&ID3D12Resource>) {
+    use std::sync::atomic::AtomicU64;
+    static SET: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    if !residency_priority() {
+        return;
+    }
+    let (Some(buffer), Ok(device)) = (buffer, device.cast::<ID3D12Device1>()) else {
+        return;
+    };
+    let Ok(pageable) = buffer.cast::<ID3D12Pageable>() else {
+        return;
+    };
+    let objects = [Some(pageable)];
+    let priorities = [D3D12_RESIDENCY_PRIORITY_HIGH];
+    // SAFETY: one live object and its priority.
+    let ok =
+        unsafe { device.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) }.is_ok();
+    let n = SET[usize::from(!ok)].fetch_add(1, Ordering::Relaxed) + 1;
+    if n == 1 || n.is_multiple_of(1024) {
+        tracing::info!(
+            "residency priority HIGH (VICTORY_RESIDENCY_PRIORITY=1): {} of our card buffers so far, {} refused",
+            SET[0].load(Ordering::Relaxed),
+            SET[1].load(Ordering::Relaxed)
+        );
+    }
+}
+
 /// The walls trace (`VICTORY_WALLS_TRACE=1` or `2`; off by default): log
 /// lines that say what the title's CPU was given while it decided whether
 /// the camera is in a room. The values of the small read-backs
@@ -10796,7 +10833,12 @@ impl Host {
             )
         };
         match made {
-            Ok(()) => buffer,
+            Ok(()) => {
+                if size >= 64 << 10 {
+                    residency_high(&self.device, buffer.as_ref());
+                }
+                buffer
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no unordered-access buffer");
                 None
