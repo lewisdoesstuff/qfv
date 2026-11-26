@@ -124,6 +124,91 @@ pub(crate) static SPARE_STATS: [std::sync::atomic::AtomicU64; 2] =
 /// without, in turn, each change said in the log: a buffer made without
 /// is freed as before, and the spare ones wait for the next turn.
 /// `VICTORY_STAGING_POOL_MB`: the most kept spare (256 unless said).
+/// Whether a full pool makes room for a released buffer by letting go of
+/// spare ones of the sizes asked for least lately (on unless
+/// `VICTORY_STAGING_EVICT=0`; off: the released buffer is let go).
+///
+/// Runs 389 (off) and 395 (on), mission1, same exe: the pool sat at its
+/// cap with 52 asks a frame finding none of their size and 49 released
+/// buffers a frame let go as it was full (the spare memory was of sizes
+/// nobody asked for). With it: 33 misses and 34 buffers let go a frame,
+/// p90 295 -> 246 ms, wall 140 -> 119 ms, no hang. Each buffer made or let
+/// go is a wait in the graphics kernel (Nsight Systems, run 383).
+pub(crate) fn evict_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_STAGING_EVICT").is_none_or(|v| v != "0");
+        if !on {
+            tracing::info!("a full pool of spare staging buffers lets the released one go (VICTORY_STAGING_EVICT=0)");
+        }
+        on
+    })
+}
+
+/// The ask count, and the count at the last ask of each size (with
+/// [`evict_on`]).
+static ASKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ASKED: Mutex<std::collections::BTreeMap<u64, u64>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+/// An ask for a pooled buffer of `size` bytes.
+fn asked(size: u64) {
+    if evict_on() {
+        let n = ASKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        ASKED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(size, n);
+    }
+}
+
+/// Of the spare buffers, the ones to let go so that `size` more fits under
+/// `cap`: those of the sizes asked for less lately than `size` (by
+/// `asked`, the ask count at each size's last ask), least lately first.
+/// `None` if letting go of all of those is not room enough (then nothing
+/// is let go).
+fn victims(
+    spare: &(std::collections::BTreeMap<u64, Vec<Spare>>, u64),
+    size: u64,
+    cap: u64,
+    asked: &std::collections::BTreeMap<u64, u64>,
+) -> Option<Vec<(u64, usize)>> {
+    let counts = spare.0.iter().map(|(&s, v)| (s, v.len())).collect();
+    victims_of(&counts, spare.1, size, cap, asked)
+}
+
+/// [`victims`] over the counts of spare buffers by size (`total` bytes).
+fn victims_of(
+    counts: &std::collections::BTreeMap<u64, usize>,
+    total: u64,
+    size: u64,
+    cap: u64,
+    asked: &std::collections::BTreeMap<u64, u64>,
+) -> Option<Vec<(u64, usize)>> {
+    let need = (total + size).saturating_sub(cap);
+    if need == 0 {
+        return Some(Vec::new());
+    }
+    let mine = asked.get(&size).copied().unwrap_or(0);
+    let mut sizes: Vec<(u64, u64)> = counts
+        .iter()
+        .filter(|&(&s, &n)| s != size && n > 0)
+        .map(|(&s, _)| (asked.get(&s).copied().unwrap_or(0), s))
+        .filter(|&(at, _)| at < mine)
+        .collect();
+    sizes.sort_unstable();
+    let (mut freed, mut out) = (0, Vec::new());
+    for (_, s) in sizes {
+        let take = ((need - freed).div_ceil(s) as usize).min(counts[&s]);
+        out.push((s, take));
+        freed += take as u64 * s;
+        if freed >= need {
+            return Some(out);
+        }
+    }
+    None
+}
+
 fn staging_buffer(host: &crate::host::Host, total: u64) -> Option<(ID3D12Resource, *mut u8, u64)> {
     use crate::lod_staging::{Count, add};
     let size = total.max(64 << 10).next_power_of_two();
@@ -145,6 +230,7 @@ fn staging_buffer(host: &crate::host::Host, total: u64) -> Option<(ID3D12Resourc
             .upload_buffer(total)
             .map(|(buffer, data)| (buffer, data, 0));
     }
+    asked(size);
     let spare = {
         let mut all = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         let taken = all.0.get_mut(&size).and_then(Vec::pop);
@@ -601,13 +687,43 @@ impl Drop for Staging {
         // reset, after their submission has run): its buffer is spare.
         if self.pooled != 0 {
             let mut all = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+            // Let go of spare ones of sizes asked for less lately, if that
+            // makes room (released after the pool's lock).
+            let mut gone: Vec<Spare> = Vec::new();
+            if evict_on() && all.1 + self.pooled > spare_most() {
+                let order = victims(
+                    &all,
+                    self.pooled,
+                    spare_most(),
+                    &ASKED.lock().unwrap_or_else(|e| e.into_inner()),
+                );
+                for (size, n) in order.unwrap_or_default() {
+                    let list = all.0.entry(size).or_default();
+                    for _ in 0..n {
+                        if let Some(spare) = list.pop() {
+                            gone.push(spare);
+                        }
+                    }
+                    all.1 -= n as u64 * size;
+                    crate::lod_staging::add(crate::lod_staging::Count::Evicted, n as u64);
+                    crate::lod_staging::add(
+                        crate::lod_staging::Count::EvictedBytes,
+                        n as u64 * size,
+                    );
+                }
+            }
             if all.1 + self.pooled <= spare_most() {
                 all.1 += self.pooled;
                 all.0
                     .entry(self.pooled)
                     .or_default()
                     .push(Spare(self.buffer.clone(), self.data as usize));
+            } else {
+                crate::lod_staging::add(crate::lod_staging::Count::ThrownAway, 1);
+                crate::lod_staging::add(crate::lod_staging::Count::ThrownBytes, self.pooled);
             }
+            drop(all);
+            drop(gone);
         }
     }
 }
@@ -2447,5 +2563,41 @@ mod title_memory_tests {
                 assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod evict_tests {
+    use std::collections::BTreeMap;
+
+    fn choose(
+        pool: &[(u64, usize)],
+        size: u64,
+        cap: u64,
+        asked: &[(u64, u64)],
+    ) -> Option<Vec<(u64, usize)>> {
+        let total = pool.iter().map(|&(s, n)| s * n as u64).sum();
+        let counts: BTreeMap<u64, usize> = pool.iter().copied().collect();
+        super::victims_of(&counts, total, size, cap, &asked.iter().copied().collect())
+    }
+
+    /// A full pool lets go of the sizes asked for less lately than the
+    /// released one, least lately first, and only as many as make room.
+    #[test]
+    fn the_sizes_asked_for_least_lately_go_first() {
+        let mb = 1 << 20;
+        let pool = [(mb, 4), (2 * mb, 2), (4 * mb, 1)];
+        let asked = [(mb, 5), (2 * mb, 1), (4 * mb, 3)];
+        assert_eq!(choose(&pool, mb, 12 * mb, &asked), Some(vec![(2 * mb, 1)]));
+        assert_eq!(
+            choose(&pool, 4 * mb, 12 * mb, &asked),
+            Some(vec![(2 * mb, 2)])
+        );
+        assert_eq!(choose(&pool, 2 * mb, 12 * mb, &asked), None);
+        assert_eq!(choose(&pool, mb, 16 * mb, &asked), Some(vec![]));
+        assert_eq!(
+            choose(&[(mb, 1)], 8 * mb, 4 * mb, &[(mb, 1), (8 * mb, 2)]),
+            None
+        );
     }
 }
