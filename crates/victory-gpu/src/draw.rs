@@ -1219,6 +1219,64 @@ fn heap_recheck() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_RECHECK").is_none_or(|v| v != "0"))
 }
+
+/// `VICTORY_HEAP_RECHECK_KEEP=1` (off by default): textures picked by index
+/// are looked at for changes for as long as their slot holds them, by a
+/// wider fingerprint ([`crate::texture::fingerprint_wide`]).
+///
+/// The state-B picture (the cell's poster black with white patches, black
+/// speckle on the shirt; `picture-stateB.md`): run 308's end frame had 125
+/// textures that its prop and character draws sample whose title memory
+/// had changed since it was last detiled, 400-800 frames before. The
+/// title fills a placed texture's memory, or streams another into its
+/// place, long after it wrote the view, with nothing to tell of it; the
+/// pass looked again only 4, 12, 40, 120 and 400 frames after an upload,
+/// by 16 KiB at the memory's start, middle and end (63 of the 125 changed
+/// elsewhere), and a texture uploaded without all its memory there only
+/// for more of it being mapped (its content never).
+/// - A texture uploaded whole: after those looks, looked at again every
+///   [`KEEP_FRAMES`] frames.
+/// - One uploaded in part: when no more of it is mapped than at its
+///   upload, its mapped part is compared with what it was then (at most
+///   [`KEEP_PER_PASS`] such compares a pass; the rest as before).
+/// - Both by the wide fingerprint.
+pub(crate) fn keep_looking() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_RECHECK_KEEP").is_some_and(|v| v == "1"))
+}
+
+/// [`keep_looking`]: frames between looks once the first ones are done.
+const KEEP_FRAMES: u64 = 240;
+/// [`keep_looking`]: compares of a partly uploaded texture's memory a pass.
+const KEEP_PER_PASS: u32 = 24;
+
+/// [`keep_looking`]'s counts since the last line: looks after the first
+/// ones, of them finding a change; compares of partly uploaded textures,
+/// of them finding a change.
+static KEEP: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// [`keep_looking`]'s line, per frame.
+pub(crate) fn keep_line(frames: f64) {
+    if !keep_looking() {
+        return;
+    }
+    let [late, late_changed, partly, partly_changed] = KEEP
+        .each_ref()
+        .map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+    tracing::info!(
+        "textures picked by index looked at for as long as their slot holds them (VICTORY_HEAP_RECHECK_KEEP=1), per frame: {late:.1} late looks ({late_changed:.2} \
+         found changed and uploaded again); {partly:.1} compares of partly uploaded ones ({partly_changed:.2} changed)"
+    );
+}
+
+/// The fingerprint the pass keeps of a texture's memory.
+fn heap_print(at: u64, len: u64) -> u64 {
+    if keep_looking() {
+        crate::texture::fingerprint_wide(at, len)
+    } else {
+        crate::texture::fingerprint(at, len)
+    }
+}
 /// Times a placed texture's slot was passed over because its memory is not
 /// mapped.
 pub(crate) static HEAP_TEXTURES_AWAY: AtomicU64 = AtomicU64::new(0);
@@ -2572,6 +2630,8 @@ impl State {
             None => (span, per_frame),
         };
         let began = std::time::Instant::now();
+        // `keep_looking`: compares of partly uploaded textures this pass.
+        let mut compares = 0u32;
         for (index, write) in due {
             if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
                 break;
@@ -2596,7 +2656,11 @@ impl State {
             // only a changed texture is uploaded again.
             // `VICTORY_HEAP_RECHECK=0`: uploaded once, as before.
             if let Some((at, len, print, looks, uploaded)) = host.texture_slot_checked(index) {
-                if crate::texture::fingerprint(at, len) == print {
+                let late = usize::from(looks) + 1 >= RECHECK_FRAMES.len();
+                if late {
+                    KEEP[0].fetch_add(1, Ordering::Relaxed);
+                }
+                if heap_print(at, len) == print {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
                     match RECHECK_FRAMES.get(usize::from(looks) + 1) {
                         Some(wait) => host.texture_slot_recheck(
@@ -2608,9 +2672,22 @@ impl State {
                             looks + 1,
                             uploaded,
                         ),
+                        // For as long as the slot holds it.
+                        None if keep_looking() => host.texture_slot_recheck(
+                            index,
+                            write,
+                            frame + KEEP_FRAMES,
+                            (at, len),
+                            print,
+                            looks,
+                            uploaded,
+                        ),
                         None => host.texture_slot_done(index, write, None),
                     }
                     continue;
+                }
+                if late {
+                    KEEP[1].fetch_add(1, Ordering::Relaxed);
                 }
                 let n = HEAP_TEXTURES_RECHECKED[1].fetch_add(1, Ordering::Relaxed);
                 if n < 200 || n.is_multiple_of(1000) {
@@ -2626,11 +2703,13 @@ impl State {
                 }
             }
             let mut partly = None;
+            let mut placed_at = None;
             if let Some(View::Placed(false, resource, desc)) =
                 heap.handle(index).and_then(crate::descriptor::view)
             {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 let len = crate::resource::placed_bytes(&resource).unwrap_or(1);
+                placed_at = Some((address, len));
                 let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
                 if mapped == 0 {
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
@@ -2640,7 +2719,20 @@ impl State {
                     continue;
                 }
                 if mapped < len {
-                    if mapped <= host.texture_slot_mapped(index) {
+                    // `keep_looking`: no more of it mapped, but what is may
+                    // be another texture's by now.
+                    let changed = keep_looking() && compares < KEEP_PER_PASS && {
+                        let print = host.texture_slot_partial(index);
+                        print != 0 && {
+                            compares += 1;
+                            KEEP[2].fetch_add(1, Ordering::Relaxed);
+                            heap_print(address, len) != print
+                        }
+                    };
+                    if changed {
+                        KEEP[3].fetch_add(1, Ordering::Relaxed);
+                    }
+                    if !changed && mapped <= host.texture_slot_mapped(index) {
                         HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
                         host.texture_slot_later(index, write, frame, most);
                         continue;
@@ -2790,7 +2882,7 @@ impl State {
             match memory {
                 // Whole and uploaded: looked at again (see above).
                 Some((at, len)) => {
-                    let print = crate::texture::fingerprint(at, len);
+                    let print = heap_print(at, len);
                     host.texture_slot_recheck(
                         index,
                         write,
@@ -2801,7 +2893,16 @@ impl State {
                         frame,
                     );
                 }
-                None => host.texture_slot_done(index, write, again),
+                None => {
+                    host.texture_slot_done(index, write, again);
+                    // `keep_looking`: what the part uploaded was.
+                    if keep_looking()
+                        && partly.is_some()
+                        && let Some((address, len)) = placed_at
+                    {
+                        host.texture_slot_partial_print(index, write, heap_print(address, len));
+                    }
+                }
             }
         }
     }
@@ -4618,8 +4719,14 @@ fn texture_state(this: This) -> String {
         Some((uploaded, dirty)) => format!("staged=yes uploaded={uploaded} dirty={dirty}"),
         None => "staged=no".into(),
     };
+    // `VICTORY_STAGED_CHECK`: what was uploaded against the memory now.
+    let check = crate::texture::staged_check(this)
+        .into_iter()
+        .chain(crate::texture::detiled_check(at as u64))
+        .map(|c| format!(" {c}"))
+        .collect::<String>();
     format!(
-        "{}x{} f{} levels={} host_copy={} {staged} host_written={} title_fills={} {}",
+        "{}x{} f{} levels={} host_copy={} {staged} host_written={} title_fills={} {}{check}",
         u64::from(words[4]) | u64::from(words[5]) << 32,
         words[6],
         words[8],
