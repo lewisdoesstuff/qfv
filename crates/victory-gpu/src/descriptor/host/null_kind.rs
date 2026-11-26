@@ -98,43 +98,54 @@ pub(crate) fn kind_of(view: &View) -> u16 {
     }
 }
 
+/// Whether `view` is a buffer UAV the host makes typed ([`TYPED`]).
+pub(super) fn typed_uav(view: &View) -> bool {
+    matches!(view, View::Unordered(_, _, desc) if uav_typed(*desc) == TYPED)
+}
+
+/// A null buffer UAV: typed (`R32_UINT`), or raw (`R32_TYPELESS`, the raw
+/// flag), as translated shaders read the raw and structured ones; with
+/// `VICTORY_NULL_KIND=0` typed always, as before.
+pub(super) fn null_buffer_uav(typed: bool, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let Some(host) = host() else { return };
+    let typed = typed || !on();
+    let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: if typed {
+            DXGI_FORMAT_R32_UINT
+        } else {
+            DXGI_FORMAT_R32_TYPELESS
+        },
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_UAV {
+                NumElements: 1,
+                Flags: if typed {
+                    D3D12_BUFFER_UAV_FLAG_NONE
+                } else {
+                    D3D12_BUFFER_UAV_FLAG_RAW
+                },
+                ..Default::default()
+            },
+        },
+    };
+    // SAFETY: a slot of our heap; a null resource is allowed with a desc.
+    unsafe {
+        host.device.CreateUnorderedAccessView(
+            None::<&ID3D12Resource>,
+            None::<&ID3D12Resource>,
+            Some(&desc),
+            at,
+        )
+    };
+}
+
 /// A null of kind `kind` at `at`.
 fn null_of(kind: u16, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
     let dimension = u32::from(kind & 0xff);
     match kind & 0xff00 {
         BUFFER_SRV => null_buffer_view(at),
-        BUFFER_UAV => {
-            let typed = kind & 0xff == TYPED;
-            let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                Format: if typed {
-                    DXGI_FORMAT_R32_UINT
-                } else {
-                    DXGI_FORMAT_R32_TYPELESS
-                },
-                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                    Buffer: D3D12_BUFFER_UAV {
-                        NumElements: 1,
-                        Flags: if typed {
-                            D3D12_BUFFER_UAV_FLAG_NONE
-                        } else {
-                            D3D12_BUFFER_UAV_FLAG_RAW
-                        },
-                        ..Default::default()
-                    },
-                },
-            };
-            // SAFETY: a slot of our heap; a null resource is allowed with a desc.
-            unsafe {
-                host.device.CreateUnorderedAccessView(
-                    None::<&ID3D12Resource>,
-                    None::<&ID3D12Resource>,
-                    Some(&desc),
-                    at,
-                )
-            };
-        }
+        BUFFER_UAV => null_buffer_uav(kind & 0xff == TYPED, at),
         TEXTURE_UAV => {
             let desc = null_uav_desc((dimension != 0).then_some(dimension));
             // SAFETY: as above.
