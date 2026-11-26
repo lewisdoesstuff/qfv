@@ -79,6 +79,26 @@ static RETIRED: Mutex<Vec<(u64, Retired)>> = Mutex::new(Vec::new());
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Submissions started so far (the number of the last one begun).
+pub(crate) fn started() -> u64 {
+    STARTED.load(Ordering::Acquire)
+}
+
+/// Submissions finished (every one up to this number has run).
+pub(crate) fn finished() -> u64 {
+    FINISHED.load(Ordering::Acquire)
+}
+
+/// Sets the counts of submissions started and finished, giving back the
+/// ones they replace (tests).
+#[cfg(test)]
+pub(crate) fn set_submissions(started: u64, finished: u64) -> (u64, u64) {
+    (
+        STARTED.swap(started, Ordering::AcqRel),
+        FINISHED.swap(finished, Ordering::AcqRel),
+    )
+}
+
 /// A retired object, dropped on whatever thread finishes the submission.
 struct Retired(#[allow(dead_code)] Box<dyn std::any::Any>);
 // SAFETY: what is retired is D3D12 objects (free-threaded) and the
@@ -10138,6 +10158,13 @@ impl Meter {
                 tracing::info!(
                     "  the heap's buffer-view passes per frame, the slots looked at in full by view kind \
                      (looked at / made / mirror ms): {kinds}"
+                );
+                let [held, shown] =
+                    [0, 1].map(|i| crate::descriptor::host::NEW_LATER[i].load(Ordering::Relaxed));
+                tracing::info!(
+                    "  slots held until the submissions begun before their texture was made had run \
+                     (VICTORY_SHOW_NEW_LATER={}), since the start: {held} held, {shown} shown when their time came",
+                    u8::from(crate::descriptor::host::show_new_later()),
                 );
             }
         }

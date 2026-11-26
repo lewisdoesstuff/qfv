@@ -1714,6 +1714,8 @@ impl State {
             return Some(gpu);
         }
         let started = std::time::Instant::now();
+        // Slots held until their texture's submissions ran (`VICTORY_SHOW_NEW_LATER`).
+        host.show_ready();
         // Per host heap: the host copy and range each slot's buffer view
         // reads, kept from pass to pass. Only the slots written since the
         // last pass are looked at again (83,000 slots a pass otherwise, 0.1 s

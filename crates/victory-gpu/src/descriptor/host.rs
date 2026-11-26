@@ -14,6 +14,9 @@ use super::{VIEW_TAG, View, view_alive, view_at};
 
 mod slots;
 use crate::host::host;
+#[cfg(test)]
+pub(crate) use slots::FORCE_LATER;
+pub(crate) use slots::{NEW_LATER, show_new_later};
 
 pub(crate) struct HostHeap {
     pub(crate) heap: ID3D12DescriptorHeap,
@@ -43,6 +46,11 @@ pub(crate) struct HostHeap {
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
+    /// `VICTORY_SHOW_NEW_LATER`: slots held on what they showed, until the
+    /// submissions begun before their new texture was made have run: per
+    /// slot, the title record's handle, its key, and the submission count
+    /// to wait for ([`slots`]).
+    flips: Mutex<std::collections::HashMap<u32, (u64, u64, u64)>>,
     /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a table needs, the search is not made. Once the world
     /// had taken them all, every later table of the frame searched every
@@ -1133,6 +1141,7 @@ impl HostHeap {
             kept: Mutex::new(vec![None; (count + extra) as usize]),
             stripes: slots::stripes(),
             next: Mutex::new((0, vec![false; extra as usize])),
+            flips: Mutex::default(),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,

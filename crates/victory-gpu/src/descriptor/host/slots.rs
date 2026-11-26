@@ -23,7 +23,8 @@
 //! they still hold the key they had when found stale.
 
 use super::{
-    HostHeap, KEPT_VIEWS, VIEW_TAG, View, keep_views, make, null_for, same_placed_texture, view_at,
+    HostHeap, KEPT_VIEWS, VIEW_TAG, View, is_texture_view, keep_views, make, null_for,
+    placed_texture, same_placed_texture, view_at,
 };
 use std::sync::{Mutex, MutexGuard};
 
@@ -35,6 +36,59 @@ pub(super) const STRIPES: usize = 4096;
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SLOT_LOCKS").is_none_or(|v| v != "0"))
+}
+
+/// Whether a title slot that would show a texture made while submissions
+/// begun before it may still run shows it only once those have run
+/// (`VICTORY_SHOW_NEW_LATER=1`; off by default; with slot locks only).
+///
+/// `mirror` writes a title slot's host descriptor at once, in the heap the
+/// card reads, and lists sent before read it by index. A texture made a
+/// moment ago has its contents uploaded by a list not sent yet: those lists
+/// would read memory nothing has filled (on NVIDIA, noise; on AMD a page
+/// fault: AvatarManz 4cd2d133 and 91018a5d, every device loss of theirs
+/// with the texture pool, re-made here). Meanwhile the slot shows what it
+/// showed if that was the same texture, else nothing.
+pub(crate) fn show_new_later() -> bool {
+    #[cfg(test)]
+    if FORCE_LATER.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHOW_NEW_LATER").is_some_and(|v| v == "1"))
+}
+
+/// Tests: [`show_new_later`] as if set.
+#[cfg(test)]
+pub(crate) static FORCE_LATER: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Since the start: slots held back, and flipped when their time came.
+pub(crate) static NEW_LATER: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The submission count the texture `view` shows was made at, if one begun
+/// before that has not finished (its host copy made now if it is not yet,
+/// as `make` would).
+fn too_new(view: &View) -> Option<u64> {
+    let shader = match view {
+        View::Placed(false, resource, _) if resource[0] != 1 => placed_texture(view)?,
+        View::Shader(..) => view.clone(),
+        _ => return None,
+    };
+    let View::Shader(resource, _) = shader else {
+        return None;
+    };
+    let at = crate::resource::host_made_at(resource as crate::object::This)?;
+    (crate::host::finished() < at).then_some(at)
+}
+
+/// Whether views `a` and `b` show the same texture (another view of it).
+fn same_texture(a: &View, b: &View) -> bool {
+    match (a, b) {
+        (View::Shader(x, _), View::Shader(y, _)) => x == y,
+        _ => same_placed_texture(a, b),
+    }
 }
 
 /// The locks of a new heap.
@@ -106,7 +160,27 @@ impl HostHeap {
                         super::super::wait_for(texture, handle);
                     }
                     let later = !for_draw && (view.is_buffer() || waiting.is_some());
-                    if later
+                    if !later
+                        && !self.sampler
+                        && show_new_later()
+                        && is_texture_view(&view)
+                        && let Some(after) = too_new(&view)
+                    {
+                        let mut flips = self.flips.lock().unwrap_or_else(|e| e.into_inner());
+                        // Asked again while it waits (each draw that reads it): nothing more.
+                        let first = flips.insert(index, (handle, key, after)).is_none();
+                        drop(flips);
+                        if first {
+                            NEW_LATER[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        let old = view_at(current as u32, (current >> 32) as u32);
+                        if first && !old.is_some_and(|old| same_texture(&old, &view)) {
+                            // Nothing, of the new view's kind, meanwhile.
+                            null_for(&view, self.cpu(index));
+                            self.keep(index, None);
+                            self.set_key(index, 0);
+                        }
+                    } else if later
                         && keep_views()
                         && view_at(current as u32, (current >> 32) as u32)
                             .is_some_and(|old| same_placed_texture(&old, &view))
@@ -129,6 +203,13 @@ impl HostHeap {
                 }
             }
         };
+        if show_new_later() {
+            // Written again since it was held: the hold is for a record gone.
+            let mut flips = self.flips.lock().unwrap_or_else(|e| e.into_inner());
+            if flips.get(&index).is_some_and(|f| f.1 != key) {
+                flips.remove(&index);
+            }
+        }
         for (slot, key) in stale_keys {
             let _slot = self.slot_lock(slot);
             let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
@@ -137,5 +218,37 @@ impl HostHeap {
             }
         }
         shown
+    }
+}
+
+impl HostHeap {
+    /// Shows the slots `VICTORY_SHOW_NEW_LATER` held whose time has come
+    /// (every submission begun before their texture was made has run) and
+    /// whose title record is still the one held.
+    pub(crate) fn show_ready(&self) {
+        let done = crate::host::finished();
+        let ready: Vec<(u32, u64, u64)> = {
+            let mut flips = self.flips.lock().unwrap_or_else(|e| e.into_inner());
+            if flips.is_empty() {
+                return;
+            }
+            let ready: Vec<(u32, u64, u64)> = flips
+                .iter()
+                .filter(|(_, f)| f.2 <= done)
+                .map(|(&i, f)| (i, f.0, f.1))
+                .collect();
+            for (i, ..) in &ready {
+                flips.remove(i);
+            }
+            ready
+        };
+        for (index, handle, key) in ready {
+            // SAFETY: the handle is a descriptor slot in title memory.
+            let [_, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+            if u64::from(generation) << 32 | u64::from(i) == key {
+                self.mirror_locked(index, handle, true);
+                NEW_LATER[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
     }
 }
