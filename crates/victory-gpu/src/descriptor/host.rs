@@ -54,6 +54,8 @@ pub(crate) use slots::{NEW_LATER, show_new_later};
 
 pub(crate) struct HostHeap {
     pub(crate) heap: ID3D12DescriptorHeap,
+    /// Which host heap this is, never reused ([`HostHeap::release`]).
+    pub(crate) id: u64,
     cpu: usize,
     step: u32,
     /// Slots mirroring the title's; view heaps have `dynamic` more.
@@ -1198,8 +1200,10 @@ impl HostHeap {
                 Some((buffer, gpu, data as usize))
             })
             .flatten();
+        static IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let h = HostHeap {
             heap,
+            id: IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             cpu,
             step,
             count,
@@ -2110,10 +2114,16 @@ impl HostHeap {
     }
 
     /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
-    /// returned).
+    /// returned), if `id` says this heap gave them: a list can outlive the
+    /// title heap its slots came from, and a later heap can be made at the
+    /// same address before the list is reset; its slots, which other lists
+    /// hold, must not be freed (fxceless 52ac4ec0, #1324).
     ///
     /// [`dynamic`]: HostHeap::dynamic
-    pub(crate) fn release(&self, first: u32, n: u32) {
+    pub(crate) fn release(&self, id: u64, first: u32, n: u32) {
+        if id != self.id {
+            return;
+        }
         let Some(at) = first.checked_sub(self.count) else {
             return;
         };
@@ -4517,11 +4527,11 @@ mod tests {
         assert_eq!(heap.dynamic(rest), Some(4 + 16));
         // The search starts at 0 again. Slots 0..16 back, then 0..12 taken:
         // it starts at 12, with 12..16 free.
-        heap.release(4, 16);
+        heap.release(heap.id, 4, 16);
         assert_eq!(heap.dynamic(12), Some(4));
         // 10..12 back: the free run 10..16 lies across 12. Six slots fit
         // only there.
-        heap.release(4 + 10, 2);
+        heap.release(heap.id, 4 + 10, 2);
         assert_eq!(heap.dynamic(6), Some(4 + 10));
         // And nothing is found where nothing is.
         assert_eq!(heap.dynamic(1), None);
@@ -4537,7 +4547,11 @@ mod tests {
         assert_eq!((a, b), (4, 4 + heap.dynamic - 100));
         // 40 left at the end: 50 do not fit until something is given back.
         assert_eq!(heap.dynamic(50), None);
-        heap.release(a, 50);
+        // Given back under another heap's id (a heap made later at the
+        // address of the one that gave them): nothing comes free.
+        heap.release(heap.id + 1, a, 50);
+        assert_eq!(heap.dynamic(50), None);
+        heap.release(heap.id, a, 50);
         assert_eq!(heap.dynamic(50), Some(4));
         assert_eq!(heap.dynamic(40), Some(4 + heap.dynamic - 40));
     }
