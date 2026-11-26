@@ -71,6 +71,9 @@ impl Meter {
         late_line(frames);
         #[cfg(feature = "diagnostics")]
         crate::stale_diag::line(frames);
+        crate::descriptor::host::null_kind::line(frames);
+        crate::release_later::line(frames);
+        crate::memory_second::line();
         #[cfg(feature = "diagnostics")]
         crate::card_time::line(frames);
         card_clock_line(frames, ms);
@@ -182,6 +185,35 @@ impl Meter {
                     t[8].load(Ordering::Relaxed),
                     refresh as f64 / 1e3 / frames,
                 );
+                if crate::reuse_count::on() {
+                    tracing::info!(
+                        "  descriptor work that repeats a frame before's (VICTORY_REUSE_COUNT): {}",
+                        crate::reuse_count::line(frames)
+                    );
+                }
+                if crate::hang_marks::on() {
+                    let [n, ns] = crate::hang_marks::COST
+                        .each_ref()
+                        .map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+                    tracing::info!(
+                        "  the card's marks of lists started and finished, per frame (VICTORY_HANG_MARKS): {n:.0} recorded, {:.3} ms recording them",
+                        ns / 1e6
+                    );
+                }
+                if crate::hang_ring::on() {
+                    let [n, ns] = crate::hang_ring::COST
+                        .each_ref()
+                        .map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+                    tracing::info!(
+                        "  host memory made and let go, noted per frame (VICTORY_HANG_RING): {n:.0} entries, {:.3} ms noting them; {:.1} textures made level by level went while a slot still held their resource (their tiles given back: the hazard); VICTORY_TILES_KEEP {}: {:.1} held instead, {:.1} held ones given back, {} held now",
+                        ns / 1e6,
+                        crate::hang_ring::TILED_OUTLIVED.swap(0, Ordering::Relaxed) as f64 / frames,
+                        if crate::tiles::keep_on() { "on" } else { "off" },
+                        crate::tiles::HELD_COUNTS[0].swap(0, Ordering::Relaxed) as f64 / frames,
+                        crate::tiles::HELD_COUNTS[1].swap(0, Ordering::Relaxed) as f64 / frames,
+                        crate::tiles::held_now(),
+                    );
+                }
                 if crate::heap_async::on() {
                     let [waited, us, joined] = crate::heap_async::WAITS
                         .each_ref()

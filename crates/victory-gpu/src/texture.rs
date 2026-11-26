@@ -1009,6 +1009,8 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
         crate::texheap::fill(list, texture, crate::texheap::mark_on());
     }
     let raw = windows::core::Interface::as_raw(texture) as usize;
+    // No level is given tiles meanwhile (`crate::tiles::MAPPING`).
+    let _mapping = crate::tiles::mapping_read(staging.on_demand);
     // The staging buffer lives as long as `staging`, which the deferred
     // refresh below holds until the list is reset.
     for (i, footprint) in staging.footprints.iter().enumerate() {
@@ -1180,6 +1182,9 @@ pub(crate) fn card_writes(
     {
         const COPY_DEST: u32 = 0x400;
         crate::list::ensure_state(list, resource, COPY_DEST);
+        // Fresh levels are a texture with levels on demand's
+        // (`crate::tiles::MAPPING`).
+        let _mapping = crate::tiles::mapping_read(true);
         let d = crate::desc_cache::resource_desc!(&texture);
         for level in
             (0..u32::from(d.MipLevels).min(32)).filter(|&level| fresh & (1u32 << level) != 0)

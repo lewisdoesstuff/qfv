@@ -816,19 +816,35 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     {
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(list, b))
-            .collect();
+        // The host barriers, and room for one more: on the stack for the
+        // few a title passes at a time, no allocation per call (after
+        // upstream #3297).
+        let mut inline = [UAV_BARRIER; 8];
+        let mut spilled = Vec::new();
+        let room: &mut [Barrier] = if barriers.len() < inline.len() {
+            &mut inline
+        } else {
+            spilled.resize(barriers.len() + 1, UAV_BARRIER);
+            &mut spilled
+        };
+        let mut len = 0;
+        for b in barriers {
+            if let Some(h) = host_barrier(list, b) {
+                room[len] = h;
+                len += 1;
+            }
+        }
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
         if barriers.iter().any(|b| {
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
         }) {
-            host.push(UAV_BARRIER);
+            room[len] = UAV_BARRIER;
+            len += 1;
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
+        let host = &room[..len];
         if !host.is_empty() {
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
             const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());

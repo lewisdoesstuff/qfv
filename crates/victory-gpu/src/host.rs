@@ -250,6 +250,7 @@ fn sweep() {
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
+    crate::tiles::let_go_held();
 }
 
 /// Drops `object` once every submission running now has finished: at once
@@ -724,7 +725,11 @@ fn create() -> windows::core::Result<Host> {
                 if mode != Dred::Faults {
                     dred.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
                 }
-                dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                // `crumbs`: no page-fault tracking (the runtime keeps no
+                // account of allocations freed lately).
+                if mode != Dred::Crumbs {
+                    dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                }
                 tracing::info!("device-removed data on: {}", mode.text());
             } else {
                 tracing::warn!(
@@ -1012,6 +1017,9 @@ pub(crate) struct HostList {
     /// With `crate::cardmeter::pipelines`: the pair of the pipeline bound
     /// last, open until the next one is bound or the list closes.
     pipeline_meter: AtomicU32,
+    /// The list's slot and serial among the hang marks
+    /// (`crate::hang_marks`), from its start to its close.
+    pub(crate) mark: std::sync::atomic::AtomicU64,
     /// The records its draws read from slots that its prelude fills
     /// (`crate::indirect::gather`).
     gather: Mutex<Gather>,
@@ -1519,6 +1527,13 @@ pub(crate) enum Dred {
     /// `faults`: the faulting address only (no breadcrumbs, no marker, no
     /// text), to stay on while the title is played.
     Faults,
+    /// `crumbs`: breadcrumbs only, without page-fault tracking and without
+    /// naming host objects (names are what a faulting address is read by).
+    /// Runs 334 and 343 lost the device to shader page faults without
+    /// device-removed data, and none of seven runs with `light` did
+    /// (hangs-2026-11-26.md §7): whether the page-fault half is what hides
+    /// them, and if not, the list and command a fault stops in.
+    Crumbs,
 }
 
 impl Dred {
@@ -1529,6 +1544,7 @@ impl Dred {
             Dred::Full => "full: breadcrumbs, page faults, a marker text per command",
             Dred::Light => "light: breadcrumbs and page faults, no marker texts",
             Dred::Faults => "faults: page faults only, no breadcrumbs",
+            Dred::Crumbs => "crumbs: breadcrumbs only, no page-fault tracking, no object names",
         }
     }
 }
@@ -1546,6 +1562,7 @@ pub(crate) fn dred_mode() -> Dred {
             Some(v) if v == "0" => Dred::Off,
             Some(v) if v == "light" => Dred::Light,
             Some(v) if v == "faults" => Dred::Faults,
+            Some(v) if v == "crumbs" => Dred::Crumbs,
             // Any other value, as before the two above were known.
             Some(_) => Dred::Full,
         }
@@ -1567,6 +1584,13 @@ pub(crate) fn dred_any() -> bool {
     *ON.get_or_init(|| dred_mode() != Dred::Off)
 }
 
+/// Whether host objects are named for the device-removed report: in every
+/// form that tracks page faults (not `crumbs`).
+fn dred_names() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !matches!(dred_mode(), Dred::Off | Dred::Crumbs))
+}
+
 /// Whether objects made while frames are drawn are named too
 /// ([`name_frame`]): always in the full form (as before); in `light` and
 /// `faults` unless `VICTORY_D3D12_DRED_FRAME_NAMES=0`.
@@ -1574,7 +1598,7 @@ fn frame_names() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         dred_on()
-            || (dred_any()
+            || (dred_names()
                 && std::env::var_os("VICTORY_D3D12_DRED_FRAME_NAMES").is_none_or(|v| v != "0"))
     })
 }
@@ -1621,7 +1645,7 @@ fn timing() -> bool {
 /// allocations a page fault hit (only with device-removed data on, in any
 /// of its forms: the names are what a faulting address is read by).
 pub(crate) fn name(object: &impl Interface, text: impl FnOnce() -> String) {
-    if dred_any()
+    if dred_names()
         && let Ok(object) = object.cast::<ID3D12Object>()
     {
         // Counted, so that a log says what naming costs: one text and one
@@ -4354,9 +4378,9 @@ fn late_line(frames: f64) {
         tracing::info!(
             "merge locks per frame ({}): the worker's merge under flights waited {:.2} ms ({:.1} of {:.0} locks), the relay's              merge {:.2} ms ({:.1} of {:.0})",
             if crate::shadow::merge_stripes() {
-                "by page, VICTORY_MERGE_STRIPES=1"
+                "by page, VICTORY_MERGE_STRIPES"
             } else {
-                "one a copy; VICTORY_MERGE_STRIPES=1 locks by page"
+                "one a copy, VICTORY_MERGE_STRIPES=0"
             },
             w[0] / 1000.0,
             w[2],
@@ -4938,6 +4962,7 @@ impl Host {
             if !lazy_prelude() {
                 let _ = prelude.set(self.make_prelude());
             }
+            let mark = crate::hang_marks::begin(&list);
             Ok(HostList {
                 allocator,
                 list,
@@ -4955,6 +4980,7 @@ impl Host {
                 _alive: Counted::new(),
                 meter: AtomicU32::new(u32::MAX),
                 pipeline_meter: AtomicU32::new(u32::MAX),
+                mark: std::sync::atomic::AtomicU64::new(mark),
                 gather: Mutex::default(),
                 #[cfg(feature = "diagnostics")]
                 notes: Mutex::default(),
@@ -7802,6 +7828,11 @@ impl HostList {
                     .ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
         }
+        crate::hang_marks::end(
+            &self.list,
+            self.mark.swap(crate::hang_marks::none(), Ordering::Relaxed),
+            &self.pipelines.lock().unwrap_or_else(|e| e.into_inner()),
+        );
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
             fail(format_args!(
@@ -7822,7 +7853,9 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         self._alive.used();
-        *self.deferred() = Deferred::default();
+        // What the list kept goes, here or on a thread of its own
+        // (`VICTORY_STAGING_RELEASE`).
+        crate::release_later::release(std::mem::take(&mut *self.deferred()));
         crate::indirect_hoist::reset(self);
         self.states
             .lock()
@@ -7873,6 +7906,8 @@ impl HostList {
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
         }
+        self.mark
+            .store(crate::hang_marks::begin(&self.list), Ordering::Relaxed);
         self.meter.store(
             crate::cardmeter::begin(&self.list, crate::cardmeter::Kind::Lists).raw(),
             Ordering::Relaxed,

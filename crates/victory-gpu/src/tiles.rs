@@ -75,6 +75,31 @@ pub(crate) static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 /// (`VICTORY_LEVELS_ON_DEMAND`; on by default since base29, `0` off), and a card that reads
 /// zeros from, and drops writes to, levels without memory (tiled resources
 /// tier 2).
+/// Held for writing while a level is given its tiles (`UpdateTileMappings`)
+/// and for reading while a list records copies into a texture with levels
+/// on demand (`crate::texture::upload`, and the zeros of fresh levels), with
+/// [`mapping_lock`]. After Lumen b4c7769e: two of its runs (RTX 3060) died
+/// in the driver inside `CopyTextureRegion` of an upload as the world began,
+/// when the submitting thread gave the first levels their tiles; Direct3D
+/// lets the two run side by side, the driver seemingly not for one
+/// reserved texture.
+pub(crate) static MAPPING: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// Whether [`MAPPING`] keeps tile mappings and copies into textures with
+/// levels on demand apart (`VICTORY_TILES_MAPPING_LOCK=1`; off by default).
+/// A hang lead (hangs-2026-11-26.md): tiles are mapped and given back
+/// through mission1's streaming burst.
+pub(crate) fn mapping_lock() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TILES_MAPPING_LOCK").is_some_and(|v| v == "1"))
+}
+
+/// The read side of [`MAPPING`] for a copy into a texture with levels on
+/// demand (`on_demand`), with the switch.
+pub(crate) fn mapping_read(on_demand: bool) -> Option<std::sync::RwLockReadGuard<'static, ()>> {
+    (on_demand && mapping_lock()).then(|| MAPPING.read().unwrap_or_else(|e| e.into_inner()))
+}
+
 pub(crate) fn wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -223,6 +248,18 @@ fn give_back(index: usize, runs: &[(u32, u32)]) {
     let Some(Some(h)) = pool.get_mut(index) else {
         return;
     };
+    if crate::hang_ring::on() {
+        for &(from, tiles) in runs {
+            crate::hang_ring::note(
+                false,
+                crate::hang_ring::Kind::Tiles,
+                (index as u64) << 40 | u64::from(from) * TILE,
+                0,
+                u64::from(tiles) * TILE,
+                0,
+            );
+        }
+    }
     h.free.extend_from_slice(runs);
     h.free.sort_unstable();
     let mut joined: Vec<(u32, u32)> = Vec::with_capacity(h.free.len());
@@ -235,6 +272,16 @@ fn give_back(index: usize, runs: &[(u32, u32)]) {
     h.free = joined;
     let all_free = h.free_tiles() == HEAP_TILES;
     if all_free && pool.iter().flatten().count() > 1 {
+        if let Some(h) = &pool[index] {
+            crate::hang_ring::note(
+                false,
+                crate::hang_ring::Kind::TileHeap,
+                (index as u64) << 40,
+                windows::core::Interface::as_raw(&h.heap) as usize,
+                u64::from(HEAP_TILES) * TILE,
+                0,
+            );
+        }
         pool[index] = None;
         STATS[3].fetch_sub(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
         STATS[8].fetch_add(1, Ordering::Relaxed);
@@ -249,6 +296,91 @@ struct Given {
     packed: bool,
     /// The runs taken: the heap's place, first tile, tiles.
     runs: Vec<(usize, u32, u32)>,
+}
+
+/// Whether a host texture's tiles wait for its reserved resource
+/// (`VICTORY_TILES_KEEP`; on in diagnostics builds, `=0` off, `=1` on in
+/// release builds too).
+///
+/// A host slot keeps the resource its view shows, not the host texture.
+/// A title texture let go (`resource.rs` `Resource::drop`, behind
+/// `host::retire`) drops its host texture once the submissions running
+/// then have run, and its tiles went back to the pool at once
+/// (`Tiled::drop`), a pool heap left empty to the card. A slot still
+/// holding the resource then showed tiles another texture is given, or
+/// memory the card no longer has: the page faults of 273, 282, 334 and 343
+/// had the same ESR words, one access path on many warps at once
+/// (hangs-2026-11-26.md §7). With the switch the tiles are held with a
+/// reference to the resource ([`hold`]) until that is the only one (bar
+/// the CPU-side view cache's), looked at once a second ([`let_go_held`]).
+pub(crate) fn keep_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var_os("VICTORY_TILES_KEEP") {
+        Some(v) => v != "0",
+        None => cfg!(feature = "diagnostics"),
+    })
+}
+
+/// References to `texture` other than the CPU-side view cache's (the card
+/// reads none of those), the caller's own among them; `None` if the cache
+/// is busy.
+pub(crate) fn references_held(texture: &ID3D12Resource) -> Option<u32> {
+    let raw = windows::core::Interface::as_raw(texture) as usize;
+    let cached = crate::desc_cache::holds(raw)?;
+    Some(crate::host::references(texture).saturating_sub(cached))
+}
+
+/// Tiles of host textures that went while their reserved resource was
+/// still held elsewhere, with a reference to the resource ([`keep_on`]).
+static HELD: Mutex<Vec<Held>> = Mutex::new(Vec::new());
+
+/// A held texture's resource and tiles.
+struct Held(ID3D12Resource, Tiled);
+
+// SAFETY: a D3D12 resource (free-threaded) and the record of its tiles,
+// touched only under [`HELD`] and dropped once.
+unsafe impl Send for Held {}
+
+/// Since the last frame-rate line: textures whose tiles were held, and
+/// held tiles given back.
+pub(crate) static HELD_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Holds `tiled` (and `texture`) until nothing else holds the resource.
+pub(crate) fn hold(texture: ID3D12Resource, tiled: Tiled) {
+    HELD_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    HELD.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(Held(texture, tiled));
+}
+
+/// Gives back the held tiles whose resource nothing else holds now: the
+/// slots that showed it were written since, and what ran through them has
+/// run (`HostHeap::keep` retires a slot's old resource). Once a second,
+/// with the sweep.
+pub(crate) fn let_go_held() {
+    let gone: Vec<Held> = {
+        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        if held.is_empty() {
+            return;
+        }
+        let all = std::mem::take(&mut *held);
+        let (gone, keep): (Vec<_>, Vec<_>) = all
+            .into_iter()
+            .partition(|Held(texture, _)| references_held(texture).is_some_and(|n| n <= 1));
+        *held = keep;
+        gone
+    };
+    HELD_COUNTS[1].fetch_add(gone.len() as u64, Ordering::Relaxed);
+    // The tiles first (`Tiled::drop`), then the last reference.
+    for Held(texture, tiled) in gone {
+        drop(tiled);
+        drop(texture);
+    }
+}
+
+/// Textures whose tiles are held now.
+pub(crate) fn held_now() -> usize {
+    HELD.lock().unwrap_or_else(|e| e.into_inner()).len()
 }
 
 /// A host texture made without memory, and the tiles its levels have been
@@ -578,6 +710,9 @@ impl Tiled {
             let starts: Vec<u32> = runs.iter().map(|run| run.0).collect();
             let counts: Vec<u32> = runs.iter().map(|run| run.1).collect();
             let began = std::time::Instant::now();
+            // Not while a list records a copy into such a texture ([`MAPPING`]).
+            let _mapping =
+                mapping_lock().then(|| MAPPING.write().unwrap_or_else(|e| e.into_inner()));
             // SAFETY: a live reserved texture and a live heap of ours; one
             // region of `tiles` tiles from the subresource's first tile;
             // `runs.len()` ranges whose counts add up to `tiles`, in three
@@ -598,6 +733,18 @@ impl Tiled {
             }
             STATS[6].fetch_add(1, Ordering::Relaxed);
             STATS[7].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+            if crate::hang_ring::on() {
+                for &(start, count) in &runs {
+                    crate::hang_ring::note(
+                        true,
+                        crate::hang_ring::Kind::Tiles,
+                        (index as u64) << 40 | u64::from(start) * TILE,
+                        windows::core::Interface::as_raw(texture) as usize,
+                        u64::from(count) * TILE,
+                        u64::from(subresource),
+                    );
+                }
+            }
             match level {
                 Some(level) => given.levels[level] = true,
                 None => given.packed = true,

@@ -69,6 +69,10 @@ pub mod frame;
 #[cfg(windows)]
 pub mod framelog;
 #[cfg(windows)]
+mod hang_marks;
+#[cfg(windows)]
+mod hang_ring;
+#[cfg(windows)]
 mod heap_async;
 mod heap_spans;
 #[cfg(windows)]
@@ -98,6 +102,8 @@ pub mod object;
 // S4, lazy copy-back by ownership (inplace/S4.md), behind
 // VICTORY_LAZY_BACK.
 #[cfg(windows)]
+mod memory_second;
+#[cfg(windows)]
 mod once_per_list;
 #[cfg(windows)]
 mod owner;
@@ -118,11 +124,15 @@ mod read_diag;
 mod readable_once;
 #[cfg(windows)]
 mod record_locks;
+#[cfg(windows)]
+mod release_later;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod reload;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod renderdoc;
 pub mod resource;
+#[cfg(windows)]
+mod reuse_count;
 pub mod root;
 #[cfg(windows)]
 mod safe_copy;

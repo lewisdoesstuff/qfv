@@ -12,6 +12,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::{VIEW_TAG, View, view_alive, view_at};
 
+pub(crate) mod null_kind;
 mod slots;
 
 /// Whether a write of a view that is no placed texture leaves `placed`'s
@@ -67,6 +68,9 @@ pub(crate) struct HostHeap {
     sampler: bool,
     /// The record (view index and generation) each slot was last made from.
     made: Mutex<Vec<u64>>,
+    /// Per title slot, the kind of the view it was last made from (a null
+    /// of that kind if the view goes: `null_kind`).
+    kinds: Box<[std::sync::atomic::AtomicU16]>,
     /// Unless `VICTORY_SLOT_LOCKS=0`: the slot locks ([`slots`]) a slot is
     /// made under; `made` is then held only to read or write a key.
     stripes: Box<[Mutex<()>]>,
@@ -1210,6 +1214,7 @@ impl HostHeap {
             dynamic: extra,
             sampler,
             made: Mutex::new(vec![0; count as usize]),
+            kinds: null_kind::kinds(count),
             copied: Mutex::new(Vec::new()),
             kept: (0..KEPT_STRIPES)
                 .map(|s| {
@@ -1824,7 +1829,7 @@ impl HostHeap {
         }
         match view_at(key as u32, (key >> 32) as u32) {
             Some(view) => null_for(&view, self.cpu(index)),
-            None => null_view(self.cpu(index)),
+            None => return self.null_gone(index, null_kind::Path::Unmake),
         }
         self.keep(index, None);
     }
@@ -2484,14 +2489,18 @@ impl HostHeap {
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
         let Some(view) = view else {
             // Not a view of ours (never written, or of a resource the
-            // title released): nothing to read.
+            // title released): nothing to read; a null of the kind the
+            // slot held (`null_kind`).
             if made[index as usize] != 0 {
                 made[index as usize] = 0;
-                self.make_null(index);
+                self.null_gone(index, null_kind::Path::Mirror);
                 let _ = self.note_buffer(index, None, false);
-            } else if for_draw {
-                // Left for later and stale since: out of the sets and the stride table.
-                let _ = self.note_buffer(index, None, false);
+            } else {
+                self.null_left(index);
+                if for_draw {
+                    // Left for later and stale since: out of the sets and the stride table.
+                    let _ = self.note_buffer(index, None, false);
+                }
             }
             return None;
         };
@@ -2544,6 +2553,7 @@ impl HostHeap {
             if kept.is_none() && !self.sampler {
                 null_for(&view, self.cpu(index));
             }
+            self.note_kind(index, &view);
             self.keep(index, kept.flatten());
         }
         Some(view)
@@ -3075,6 +3085,21 @@ fn buffer_srv(
     mut desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<Kept> {
+    let _timed = crate::reuse_count::on().then(|| {
+        // SAFETY: a buffer view's union member.
+        let b = unsafe { desc.Anonymous.Buffer };
+        note_buffer_view(
+            address,
+            len,
+            desc.Format.0,
+            [
+                b.FirstElement,
+                u64::from(b.NumElements) | u64::from(b.StructureByteStride) << 32,
+                u64::from(b.Flags.0 as u32),
+            ],
+            0,
+        )
+    });
     let shadow = crate::shadow::find(address, len)?;
     let offset = shadow.offset(address);
     // Off the elements of that copy: on a copy of its own bytes, from its
@@ -3171,12 +3196,52 @@ fn buffer_srv(
 /// written by shaders (upload memory).
 /// shortcut: what shaders write stays in the host copy; title memory (and
 /// so the CPU, and copies run on the CPU) does not see it.
+/// Notes a host buffer view about to be made (`crate::reuse_count`): by
+/// title address, bytes, format and elements (`kind`: 0 shader resource,
+/// 1 unordered access).
+fn note_buffer_view(
+    address: u64,
+    len: u64,
+    format: i32,
+    elements: [u64; 3],
+    kind: u64,
+) -> crate::reuse_count::Timed {
+    let seen = crate::reuse_count::note(
+        crate::reuse_count::Kind::BufferView,
+        crate::reuse_count::key(&[
+            address,
+            len,
+            format as u64,
+            elements[0],
+            elements[1],
+            elements[2],
+            kind,
+        ]),
+    );
+    crate::reuse_count::Timed::new(crate::reuse_count::Class::BufferView, seen)
+}
+
 fn buffer_uav(
     address: u64,
     len: u64,
     mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<Kept> {
+    let _timed = crate::reuse_count::on().then(|| {
+        // SAFETY: a buffer view's union member.
+        let b = unsafe { desc.Anonymous.Buffer };
+        note_buffer_view(
+            address,
+            len,
+            desc.Format.0,
+            [
+                b.FirstElement,
+                u64::from(b.NumElements) | u64::from(b.StructureByteStride) << 32,
+                b.CounterOffsetInBytes ^ u64::from(b.Flags.0 as u32) << 48,
+            ],
+            1,
+        )
+    });
     let shadow = crate::shadow::find(address, len)?;
     // Off the elements of that copy: on a copy of its own bytes, from its
     // element 0 (`own_bytes`).
@@ -3728,15 +3793,11 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         }
         _ => return null_view(at),
     };
-    let desc = if buffer {
-        D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_UINT,
-            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-            ..Default::default()
-        }
-    } else {
-        null_uav_desc(dimension)
-    };
+    // Raw unless the host view would be typed (`null_kind`).
+    if buffer {
+        return null_kind::null_buffer_uav(null_kind::typed_uav(view), at);
+    }
+    let desc = null_uav_desc(dimension);
     // SAFETY: a slot of our heap; a null resource is allowed with a desc.
     unsafe {
         host.device.CreateUnorderedAccessView(

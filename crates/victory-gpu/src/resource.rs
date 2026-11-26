@@ -1174,6 +1174,11 @@ struct Hosted {
     gone: std::sync::atomic::AtomicBool,
     /// A texture of [`PLACED_TEXTURES`].
     placed: std::sync::atomic::AtomicBool,
+    /// The [`TARGETS_AT`] change count of its memory's bucket when
+    /// [`alias_of`] last found no texture the host writes to show through
+    /// it: while the count is the same, it still finds none, without the
+    /// table's lock (`VICTORY_ALIAS_QUICK=1`; 0: not looked for yet).
+    no_target_seen: std::sync::atomic::AtomicU64,
 }
 
 /// Counts for the memory line: host copies of textures the title fills
@@ -1202,6 +1207,35 @@ fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize
 #[cfg(windows)]
 static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Whether [`alias_of`] knows a texture has no target to show without
+/// [`TARGETS_AT`]' lock (`VICTORY_ALIAS_QUICK`; on by default since run 397,
+/// `=0` off). After
+/// upstream #3274, re-made for our table: every shader view of a placed
+/// texture a draw reads asks, on all the recording threads at once.
+#[cfg(windows)]
+fn alias_quick() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::switches::on_unless_0(std::env::var_os("VICTORY_ALIAS_QUICK").as_deref())
+    })
+}
+
+/// Changes to [`TARGETS_AT`], counted in buckets of memory addresses (made
+/// under its lock): what [`alias_of`] found for a texture holds while its
+/// memory's bucket has not changed since. Starts at 1 (a texture's 0 is
+/// "not looked for").
+#[cfg(windows)]
+static TARGETS_AT_CHANGES: [std::sync::atomic::AtomicU64; 1024] =
+    [const { std::sync::atomic::AtomicU64::new(1) }; 1024];
+
+/// The change count of the bucket of memory `at`.
+#[cfg(windows)]
+fn targets_at_changes(at: u64) -> &'static std::sync::atomic::AtomicU64 {
+    // Title memory is page aligned: the page number, spread over the buckets.
+    let bucket = (at >> 12).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - 10);
+    &TARGETS_AT_CHANGES[bucket as usize]
+}
 
 /// A title texture held alive by a reference of ours, let go on drop
 /// ([`alias_of`]).
@@ -1250,6 +1284,12 @@ impl Drop for Held {
 /// from a freed texture, or from the next one made at its address). One
 /// whose last reference is already gone is not found.
 pub(crate) fn alias_of(this: This) -> Option<Held> {
+    alias_find(this, alias_quick())
+}
+
+/// [`alias_of`]; `quick`: with [`alias_quick`]'s known "none".
+#[cfg(windows)]
+fn alias_find(this: This, quick: bool) -> Option<Held> {
     use std::sync::atomic::Ordering::Relaxed;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if this.is_null()
@@ -1272,9 +1312,25 @@ pub(crate) fn alias_of(this: This) -> Option<Held> {
     if !r.host.placed.load(Relaxed) || !fills(&r.desc) || !one(&r.desc) {
         return None;
     }
+    use std::sync::atomic::Ordering::Acquire;
+    let changes = targets_at_changes(r.data() as u64);
+    if quick && r.host.no_target_seen.load(Relaxed) == changes.load(Acquire) {
+        return None;
+    }
     // Under the table's lock: a texture leaves it before it is freed.
     let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-    let other = *targets.get(&(r.data() as u64))? as This;
+    // None found, or one not to show: so while the bucket does not change
+    // (under the lock, its count is the table's).
+    let none = || {
+        if quick {
+            r.host.no_target_seen.store(changes.load(Relaxed), Relaxed);
+        }
+        None
+    };
+    let Some(&other) = targets.get(&(r.data() as u64)) else {
+        return none();
+    };
+    let other = other as This;
     let o = resource(other);
     const DEPTH: u32 = 0x2;
     let same = one(&o.desc)
@@ -1286,9 +1342,12 @@ pub(crate) fn alias_of(this: This) -> Option<Held> {
         && o.desc.flags & DEPTH == 0
         && target_format(o.desc.format) == o.desc.format
         && element(o.desc.format).is_some_and(|e| e.1 == 1 && Some(e) == element(r.desc.format));
+    if !same {
+        return none();
+    }
     // Pinned under the lock: once it is let go, the title can drop its last
     // reference, and the caller's alias copy still needs the texture.
-    if !same || !crate::object::add_ref_alive(other) {
+    if !crate::object::add_ref_alive(other) {
         return None;
     }
     Some(Held(other))
@@ -2083,6 +2142,14 @@ impl HostTexture {
         let bytes = host_bytes(&desc);
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
+        crate::hang_ring::note(
+            true,
+            crate::hang_ring::Kind::Texture,
+            0,
+            windows::core::Interface::as_raw(&texture) as usize,
+            bytes,
+            0,
+        );
         HostTexture {
             desc,
             texture,
@@ -2121,6 +2188,39 @@ impl Drop for HostTexture {
         crate::texheap::release(&self.texture);
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
         HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
+        // Levels on demand: the tiles go back to the pool with this
+        // (`Tiled::drop`), but a host slot may still hold the reserved
+        // resource (slots keep the resource, not this), which then maps
+        // tiles another texture may be given, or a heap dropped. With
+        // `VICTORY_TILES_KEEP` they wait for the resource (`tiles::hold`).
+        let keep = crate::tiles::keep_on();
+        if self.tiled.is_some() && (keep || crate::hang_ring::on()) {
+            // A busy view cache counts as holding it.
+            let refs = crate::tiles::references_held(&self.texture).unwrap_or(u32::MAX);
+            if refs > 1 && keep {
+                if let Some(tiled) = self.tiled.take() {
+                    crate::tiles::hold(self.texture.clone(), tiled);
+                }
+            } else if refs > 1 {
+                crate::hang_ring::TILED_OUTLIVED.fetch_add(1, Relaxed);
+                crate::hang_ring::note(
+                    false,
+                    crate::hang_ring::Kind::TiledOutlived,
+                    0,
+                    windows::core::Interface::as_raw(&self.texture) as usize,
+                    self.bytes,
+                    u64::from(refs),
+                );
+            }
+        }
+        crate::hang_ring::note(
+            false,
+            crate::hang_ring::Kind::Texture,
+            0,
+            windows::core::Interface::as_raw(&self.texture) as usize,
+            self.bytes,
+            0,
+        );
         if self.filled {
             KINDS[0].fetch_sub(1, Relaxed);
             KINDS[1].fetch_sub(self.bytes, Relaxed);
@@ -2525,6 +2625,7 @@ fn hand_out_resource(
             refused: std::sync::atomic::AtomicBool::new(false),
             gone: std::sync::atomic::AtomicBool::new(false),
             placed: std::sync::atomic::AtomicBool::new(false),
+            no_target_seen: std::sync::atomic::AtomicU64::new(0),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -2534,10 +2635,10 @@ fn hand_out_resource(
         textures().insert(at);
         crate::texback::replaced(resource.data() as usize);
         if !fills(&desc) {
-            TARGETS_AT
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(resource.data() as u64, at);
+            let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+            targets.insert(resource.data() as u64, at);
+            targets_at_changes(resource.data() as u64)
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
         }
         if !lazy() {
             let _ = hosted(at as This, true);
@@ -2565,6 +2666,7 @@ impl Drop for Resource {
                 let at = self.data() as u64;
                 if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
                     targets.remove(&at);
+                    targets_at_changes(at).fetch_add(1, std::sync::atomic::Ordering::Release);
                 }
             }
         }
@@ -3554,6 +3656,66 @@ mod tests {
             let at = row * 256;
             assert_eq!(read[at..at + 16], bytes[at..at + 16], "row {row}");
         }
+    }
+
+    /// With the known "none" (`VICTORY_ALIAS_QUICK`): a view placed where no
+    /// texture the host writes lies finds none, and keeps that, until one
+    /// is made in its memory; then that one; then none again once it goes.
+    #[cfg(windows)]
+    #[test]
+    fn a_placed_view_finds_a_target_made_in_its_memory_later() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let null = std::ptr::null();
+        let h = heap(1 << 20);
+        let place = |desc: &ResourceDesc| {
+            let mut out = null;
+            assert_eq!(
+                create_placed(
+                    null,
+                    h,
+                    0,
+                    desc,
+                    0,
+                    null.cast(),
+                    &RESOURCE_IIDS[0],
+                    &mut out
+                ),
+                S_OK
+            );
+            out
+        };
+        // R9G9B9E5 read through a view placed in an R32_UINT target's memory.
+        let view = place(&texture(4, 4, 67, 1));
+        resource(view).host.placed.store(true, Relaxed);
+        assert_eq!(
+            alias_find(view, true).map(|h| h.get()),
+            None,
+            "alone in its memory"
+        );
+        assert_ne!(resource(view).host.no_target_seen.load(Relaxed), 0, "kept");
+        assert_eq!(alias_find(view, true).map(|h| h.get()), None, "still alone");
+        let target = place(&ResourceDesc {
+            flags: 4,
+            ..texture(4, 4, 42, 1)
+        });
+        assert_eq!(
+            alias_find(view, true).map(|h| h.get()),
+            Some(target),
+            "the target made since"
+        );
+        assert_eq!(
+            alias_find(view, false).map(|h| h.get()),
+            Some(target),
+            "as without"
+        );
+        assert_eq!(slot::<Release>(target, 0x10)(target), 0);
+        assert_eq!(
+            alias_find(view, true).map(|h| h.get()),
+            None,
+            "the target released"
+        );
+        assert_eq!(slot::<Release>(view, 0x10)(view), 0);
+        assert_eq!(slot::<Release>(h, 0x10)(h), 0);
     }
 
     /// The texture a placed view aliases comes held: the title releasing it

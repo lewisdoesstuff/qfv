@@ -402,6 +402,23 @@ pub(crate) fn srv(
     unsafe { device.CreateShaderResourceView(resource, desc.map(std::ptr::from_ref), at) };
 }
 
+/// How many of the cache's views hold `resource` (by its raw pointer):
+/// references to it that no slot the card reads holds. `None` if the cache
+/// is busy (not waited for). For the hang ring (`crate::hang_ring`).
+pub(crate) fn holds(resource: usize) -> Option<u32> {
+    let guard = CACHE.try_lock().ok()?;
+    let Some(Some(cache)) = guard.as_ref() else {
+        return Some(0);
+    };
+    Some(
+        cache
+            .map
+            .values()
+            .filter(|e| windows::core::Interface::as_raw(&e.resource) as usize == resource)
+            .count() as u32,
+    )
+}
+
 /// The report's lines (diagnostics).
 pub(crate) fn line(frames: f64) {
     #[cfg(feature = "diagnostics")]

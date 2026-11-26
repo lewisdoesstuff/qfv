@@ -41,16 +41,42 @@ pub(crate) fn removal_context() -> String {
 /// Says [`removal_context`] in the log, once: called by whoever finds the
 /// host device removed.
 pub(crate) fn log_removal_context() {
-    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !(trail_on() || dred_any()) || SAID.swap(true, Ordering::Relaxed) {
+    // Said once, and whoever comes second waits for it to be said: the
+    // thread that ends the run (`fail`) must not exit while another is
+    // still writing it (run 377: a recording thread found the removal and
+    // took the report, the submitting thread failed and exited 1 ms later,
+    // and nothing of it reached the log). Said also with device-removed
+    // data off when the hang ring or marks are on (the Aftermath runs).
+    static SAID: std::sync::Once = std::sync::Once::new();
+    if !(trail_on() || dred_any() || crate::hang_ring::on() || crate::hang_marks::on()) {
         return;
     }
+    SAID.call_once(say_removal_context);
+}
+
+/// [`log_removal_context`]'s text, said once.
+fn say_removal_context() {
     if trail_on() {
         tracing::error!("when the host device went: {}", removal_context());
     }
     // The memory at this moment: the memory line is up to five seconds
     // old, and a card or a PC out of memory would not be in it.
     tracing::error!("memory when the host device went: {}", removal_memory());
+    // What was made and let go lately (`VICTORY_HANG_RING`): a use after
+    // free names a range let go here.
+    if crate::hang_ring::on() {
+        tracing::error!(
+            "host memory made and let go lately (VICTORY_HANG_RING): {}",
+            crate::hang_ring::report(64)
+        );
+    }
+    // Which lists the card was in (`VICTORY_HANG_MARKS`).
+    if crate::hang_marks::on() {
+        tracing::error!(
+            "the card's marks of the lists it ran (VICTORY_HANG_MARKS): {}",
+            crate::hang_marks::report()
+        );
+    }
     if let Some(host) = host() {
         match host.video_memory_groups() {
             Some(_) => host.log_video_memory("where the removal was found"),
@@ -127,6 +153,9 @@ impl Host {
             let fault = dred.GetPageFaultAllocationOutput1();
             // Said either way: no address, or no answer at all.
             match &fault {
+                Ok(_) if said && dred_mode() == Dred::Crumbs => {
+                    text.push_str("; page fault: not tracked in this form")
+                }
                 Ok(f) if said && f.PageFaultVA == 0 => {
                     text.push_str("; page fault: no fault address reported")
                 }
@@ -264,7 +293,7 @@ impl Host {
                     }
                     // A list that never started; and in `light`, where no
                     // marker says what a command runs, every stopped list.
-                    if (done == 0 || dred_mode() == Dred::Light)
+                    if (done == 0 || matches!(dred_mode(), Dred::Light | Dred::Crumbs))
                         && let Some(r) = run
                     {
                         let pipelines = r.pipelines.lock().unwrap_or_else(|e| e.into_inner());

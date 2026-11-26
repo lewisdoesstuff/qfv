@@ -139,8 +139,9 @@ struct Card {
 }
 
 /// Whether merges into a copy in the card's memory lock only the title
-/// pages they touch (`VICTORY_MERGE_STRIPES=1`; off: the copy's one lock,
-/// as before). Both merges (the submit worker's of title writes under
+/// pages they touch (`VICTORY_MERGE_STRIPES`; on by default since the sw4
+/// pair, `=0` off: the copy's one lock; 406/411: the worker's merge waits
+/// 4.8 -> 0.2 ms a frame, the relay's 62.8 -> 2.6). Both merges (the submit worker's of title writes under
 /// flights, [`Shadow::merge_under_writes`], and the relay's of what the
 /// card wrote, [`Shadow::card_merge_relay`]) work page by page, and need
 /// each other kept out only on the same page: with one lock a copy, the
@@ -148,7 +149,9 @@ struct Card {
 /// threads, which also waited for one another on the big copies.
 pub(crate) fn merge_stripes() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_MERGE_STRIPES").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        crate::switches::on_unless_0(std::env::var_os("VICTORY_MERGE_STRIPES").as_deref())
+    })
 }
 
 /// Merge locks a card copy has with [`merge_stripes`]: the wide merge runs
@@ -3035,6 +3038,8 @@ static LIVE: [std::sync::atomic::AtomicU64; 2] =
 
 impl Drop for Shadow {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        self.note_gone();
         // Lazy copy-back (R7): the pages this copy owns come back while its
         // card buffer is still there.
         if crate::owner::on() {
@@ -3505,6 +3510,54 @@ impl Shadow {
         shadow
     }
 
+    /// Notes the card side's staging buffer made (`crate::hang_ring`).
+    #[cfg(windows)]
+    fn note_staging(&self) {
+        if let Some(card) = &self.card {
+            // SAFETY: a live buffer.
+            let gpu = unsafe { card.staging.GetGPUVirtualAddress() };
+            let bytes = card.size;
+            crate::hang_ring::note(
+                true,
+                crate::hang_ring::Kind::Staging,
+                gpu,
+                windows::core::Interface::as_raw(&card.staging) as usize,
+                bytes,
+                self.start,
+            );
+        }
+    }
+
+    /// Notes the copy's buffers let go (`crate::hang_ring`): the last
+    /// reference is going, so they go once nothing else holds them.
+    #[cfg(windows)]
+    fn note_gone(&self) {
+        if !crate::hang_ring::on() {
+            return;
+        }
+        crate::hang_ring::note(
+            false,
+            crate::hang_ring::Kind::Copy,
+            self.gpu,
+            windows::core::Interface::as_raw(&self.buffer) as usize,
+            self.len,
+            self.start,
+        );
+        if let Some(card) = &self.card {
+            // SAFETY: a live buffer.
+            let gpu = unsafe { card.staging.GetGPUVirtualAddress() };
+            let bytes = card.size;
+            crate::hang_ring::note(
+                false,
+                crate::hang_ring::Kind::Staging,
+                gpu,
+                windows::core::Interface::as_raw(&card.staging) as usize,
+                bytes,
+                self.start,
+            );
+        }
+    }
+
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
@@ -3523,6 +3576,15 @@ impl Shadow {
         let pages = (start + len).div_ceil(PAGE as u64) - start / PAGE as u64;
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(len, Ordering::Relaxed);
+        #[cfg(windows)]
+        crate::hang_ring::note(
+            true,
+            crate::hang_ring::Kind::Copy,
+            gpu,
+            windows::core::Interface::as_raw(&buffer) as usize,
+            len,
+            start,
+        );
         Shadow {
             // SAFETY: a live buffer.
             desc: unsafe { buffer.GetDesc() },
@@ -5445,10 +5507,21 @@ struct Entry {
 }
 
 /// Title buffers by (start address, resource), with their copy once made.
-static BUFFERS: Mutex<BTreeMap<(u64, usize), Entry>> = Mutex::new(BTreeMap::new());
+/// (A lock readers share: `VICTORY_BUFFERS_READ=1`, [`buffers_read`].)
+static BUFFERS: std::sync::RwLock<BTreeMap<(u64, usize), Entry>> =
+    std::sync::RwLock::new(BTreeMap::new());
 
-fn buffers() -> std::sync::MutexGuard<'static, BTreeMap<(u64, usize), Entry>> {
-    BUFFERS.lock().unwrap_or_else(|e| e.into_inner())
+fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entry>> {
+    BUFFERS.write().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether finding a buffer's copy that is made already shares the lock
+/// with other finders (`VICTORY_BUFFERS_READ=1`; off: every finder takes
+/// it alone, as with the mutex before). Run 329 had the recording threads
+/// wait 1.67 ms a frame in all for it (`shadow::buffers`); vspeed f766c5d4.
+fn buffers_read() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BUFFERS_READ").is_some_and(|v| v == "1"))
 }
 
 /// A title buffer exists at `start` (`len` bytes).
@@ -5801,6 +5874,25 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
 
 fn lookup_tables(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
+    // A copy made already is found under the shared lock; one to make (or
+    // none) as before, under the lock alone, looked for again.
+    if buffers_read() {
+        let map = BUFFERS.read().unwrap_or_else(|e| e.into_inner());
+        let found = map
+            .range(..=(address, usize::MAX))
+            .rev()
+            .take(64)
+            .find(|(_, e)| e.end >= end)
+            .map(|(_, e)| e.shadow.clone());
+        match found {
+            Some(Some(shadow)) => return Some(shadow),
+            None => {
+                drop(map);
+                return loose(address, end, len <= 1, any);
+            }
+            Some(None) => {}
+        }
+    }
     let mut map = buffers();
     let key = map
         .range(..=(address, usize::MAX))
@@ -5874,6 +5966,8 @@ fn lookup_tables(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         }
         let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
         shadow.card = card;
+        #[cfg(windows)]
+        shadow.note_staging();
         let shadow = Arc::new(shadow);
         if let Some(card) = &shadow.card {
             card.listed.made(Arc::downgrade(&shadow));
@@ -6121,6 +6215,8 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.card = card;
+    #[cfg(windows)]
+    shadow.note_staging();
     let shadow = Arc::new(shadow);
     if let Some(card) = &shadow.card {
         card.listed.made(Arc::downgrade(&shadow));
