@@ -5384,6 +5384,13 @@ fn tables_changed() {
     TABLES_CHANGED.fetch_add(1, Ordering::SeqCst);
 }
 
+/// The count of [`TABLES_CHANGED`] now: an answer of the tables found under
+/// one count is the tables' answer while the count stays
+/// (`crate::readable_once`).
+pub(crate) fn tables_count() -> u64 {
+    TABLES_CHANGED.load(Ordering::SeqCst)
+}
+
 #[cfg(test)]
 mod registration_tests {
     use super::{TABLES_CHANGED, buffers, register, unregister};

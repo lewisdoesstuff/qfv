@@ -4241,15 +4241,26 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
+    // A buffer view this list made readable already, with nothing since
+    // that would make it do anything again (`crate::readable_once`).
+    let unordered = kind == ResourceType::Uav;
+    let once = (crate::readable_once::on() && crate::readable_once::buffer_view(view))
+        .then(crate::shadow::tables_count);
+    let seen = once.is_some_and(|tables| list.readable_seen(unordered, view, tables));
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
-    if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
+    if !seen && let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
         shadow.refresh(list, address, len);
-        if kind == ResourceType::Uav {
+        // Whether a second time would note nothing: the refresh is noted
+        // once until the list's refreshes are emptied, and so is the
+        // write, with `VICTORY_GPU_WRITE_ONCE`.
+        let mut done = !unordered;
+        if unordered {
             // A shader that cannot store to buffers leaves the range as
             // the title has it: nothing to find afterwards.
             if STORES.get() || !write_skip() {
                 shadow.gpu_writes(list, address, len);
+                done = crate::once_per_list::gpu_write();
             } else {
                 #[cfg(feature = "diagnostics")]
                 {
@@ -4257,6 +4268,9 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
                     crate::copystat::add(crate::copystat::C::GpuWritesLeftOutBytes, len);
                 }
             }
+        }
+        if let Some(tables) = once.filter(|_| done) {
+            list.readable_note(unordered, view, tables);
         }
     }
     match (view, kind) {

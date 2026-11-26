@@ -2289,6 +2289,9 @@ struct Deferred {
     /// copy (host copy, address, bytes): declaring them again changes
     /// nothing (`crate::once_per_list::gpu_write`).
     gpu_written: std::collections::HashSet<(usize, usize, usize)>,
+    /// Buffer views made readable since `refreshed` and `gpu_written` were
+    /// last emptied, and emptied with them (`crate::readable_once`).
+    readable: crate::readable_once::Seen,
     /// Upload memory filled from title memory since the last title copy
     /// (source, bytes) → its host GPU address, which a second fill would
     /// find holding the same bytes (`crate::once_per_list::fill`).
@@ -4246,6 +4249,7 @@ fn late_line(frames: f64) {
     fill_ahead::line(frames);
     crate::cbv_in_place::line(frames);
     bulk_line(frames);
+    crate::readable_once::line(frames);
     crate::desc_cache::line(frames);
     crate::shadow::lookup_line(frames);
     crate::send_list::line(frames);
@@ -8666,6 +8670,7 @@ impl HostList {
             .push(Step::Copy(dst as usize, src as usize, len));
         deferred.refreshed.clear();
         deferred.gpu_written.clear();
+        deferred.readable.forget();
         deferred.filled.clear();
     }
 
@@ -8716,6 +8721,30 @@ impl HostList {
                 .copies
                 .push(Step::Refresh(shadow.clone(), address, len));
         }
+    }
+
+    /// Whether buffer view `view` was made readable in this list
+    /// (`unordered`: as unordered access a shader stores through) since
+    /// its refreshes were last emptied, under copy tables counted `tables`
+    /// (`crate::readable_once`).
+    pub(crate) fn readable_seen(
+        &self,
+        unordered: bool,
+        view: &crate::descriptor::View,
+        tables: u64,
+    ) -> bool {
+        self.deferred().readable.seen(unordered, view, tables)
+    }
+
+    /// Buffer view `view` was made readable in this list, its copy found
+    /// under copy tables counted `tables` (`crate::readable_once`).
+    pub(crate) fn readable_note(
+        &self,
+        unordered: bool,
+        view: &crate::descriptor::View,
+        tables: u64,
+    ) {
+        self.deferred().readable.note(unordered, view, tables);
     }
 
     /// Shaders of the list write `[address, address + len)` of a buffer's
@@ -9057,6 +9086,7 @@ impl HostList {
         deferred.copies.push(Step::Run(Box::new(work)));
         deferred.refreshed.clear();
         deferred.gpu_written.clear();
+        deferred.readable.forget();
         deferred.filled.clear();
     }
 
