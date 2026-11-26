@@ -113,9 +113,14 @@ pub(crate) enum Count {
     /// asked for more lately (`VICTORY_STAGING_EVICT`), and their bytes.
     Evicted,
     EvictedBytes,
+    /// Slab heaps made, staging buffers placed in them, and slab heaps let
+    /// go (`VICTORY_STAGING_SLABS`).
+    SlabHeaps,
+    SlabPlaced,
+    SlabHeapsGone,
 }
 
-static COUNTS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+static COUNTS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 
 pub(crate) fn add(what: Count, n: u64) {
     COUNTS[what as usize].fetch_add(n, Relaxed);
@@ -130,6 +135,7 @@ pub(crate) fn line(frames: f64) {
         "texture staging per frame (VICTORY_LOD_STAGING={}): {:.1} taken spare, {:.1} made as none of the size was spare, \
          {:.1} made as larger than the pool takes ({:.1} MB made in all); {:.1} thrown away as the pool was full ({:.1} MB), \
          {:.1} spare ones of sizes asked for less lately let go for a released one ({:.1} MB; VICTORY_STAGING_EVICT={}); \
+         {:.1} placed in slab heaps, {:.2} slab heaps made, {:.2} let go, slab heaps now {:.0} MB (VICTORY_STAGING_SLABS={}); \
          levels not the title's written with zeros {:.1} MB, left as zeros {:.1} MB",
         u8::from(on()),
         c[0],
@@ -141,6 +147,11 @@ pub(crate) fn line(frames: f64) {
         c[8],
         c[9] / 1e6,
         u8::from(crate::texture::evict_on()),
+        c[11],
+        c[10],
+        c[12],
+        crate::texture::slab_heap_bytes() as f64 / 1e6,
+        u8::from(crate::texture::slabs_on()),
         c[4] / 1e6,
         c[5] / 1e6,
     );

@@ -108,6 +108,251 @@ const SPARE_MOST: (u64, u64) = (256 << 20, 8 << 20);
 pub(crate) static SPARE_STATS: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Whether pooled staging buffers made because none of their size was
+/// spare are placed in upload heaps of one buffer size each
+/// (`VICTORY_STAGING_SLABS=1`; off: each made alone, a committed buffer, as
+/// before).
+///
+/// Why (Nsight Systems, run 383, mission1): in the long frames our threads
+/// wait in the kernel inside D3D12 creation and release. Letting go of
+/// staging buffers kept victory-submit 117 ms of a 305 ms frame in kernel
+/// waits, and victory-late-wait 73 to 160 ms; each committed buffer is an
+/// allocation of the graphics kernel's to make and to free. A buffer placed
+/// in a heap that is already there takes none (from ccs03 50066a81 and
+/// 1a2d1804, `VICTORY_STAGING_SLABS`).
+pub(crate) fn slabs_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_STAGING_SLABS").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                "pooled staging buffers are placed in upload heaps of one size each (VICTORY_STAGING_SLABS=1)"
+            );
+        }
+        on
+    })
+}
+
+/// An upload heap that staging buffers of one size are placed in.
+struct Slab {
+    heap: ID3D12Heap,
+    size: u64,
+    /// Free slots, and whether each was used before (its bytes are then not
+    /// zeros).
+    free: Vec<(u32, bool)>,
+    /// Slots in use.
+    used: u32,
+}
+
+// SAFETY: a D3D12 heap is free-threaded; the rest is plain data.
+unsafe impl Send for Slab {}
+
+/// The bytes of the smallest slab heap, and of the largest.
+const SLAB_LEAST: u64 = 16 << 20;
+const SLAB_MOST: u64 = 64 << 20;
+
+/// The bytes of a slab heap for buffers of `size`: room for sixteen, but
+/// 16 MB at least and 64 MB at most (so two buffers of 32 MiB, the largest
+/// placed).
+fn slab_bytes(size: u64) -> u64 {
+    (size * 16).clamp(SLAB_LEAST, SLAB_MOST)
+}
+
+/// Whether a buffer of `size` bytes is placed in a slab heap.
+fn slab_size(size: u64) -> bool {
+    size.is_power_of_two() && size <= SLAB_MOST / 2
+}
+
+/// The slabs (a slab whose heap was let go is `None`), and the slot of each
+/// buffer placed in them, by the buffer's interface pointer.
+static SLABS: Mutex<(Vec<Option<Slab>>, Option<HashMap<usize, (usize, u32)>>)> =
+    Mutex::new((Vec::new(), None));
+/// Bytes of the slab heaps there now.
+static SLAB_BYTES_NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Bytes of the slab heaps there now.
+pub(crate) fn slab_heap_bytes() -> u64 {
+    SLAB_BYTES_NOW.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A mapped buffer of `size` bytes placed in a slab heap, and whether its
+/// bytes are still all zeros (a slot not used before, of a heap the system
+/// made zeros: no `D3D12_HEAP_FLAG_CREATE_NOT_ZEROED`).
+fn slab_buffer(host: &crate::host::Host, size: u64) -> Option<(ID3D12Resource, *mut u8, bool)> {
+    use crate::lod_staging::{Count, add};
+    if !slabs_on() || !slab_size(size) {
+        return None;
+    }
+    let (index, slot, fresh, heap) = {
+        let mut all = SLABS.lock().unwrap_or_else(|e| e.into_inner());
+        let found = all.0.iter().position(|s| {
+            s.as_ref()
+                .is_some_and(|s| s.size == size && !s.free.is_empty())
+        });
+        let index = match found {
+            Some(index) => index,
+            None => {
+                let bytes = slab_bytes(size);
+                let desc = D3D12_HEAP_DESC {
+                    SizeInBytes: bytes,
+                    Properties: D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_UPLOAD,
+                        ..Default::default()
+                    },
+                    Alignment: 0,
+                    Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+                };
+                let mut made: Option<ID3D12Heap> = None;
+                // SAFETY: plain creation; the out pointer is ours.
+                if let Err(e) = unsafe {
+                    host.device
+                        .CreateHeap::<ID3D12Heap>(&raw const desc, &raw mut made)
+                } {
+                    once!(error = %e, "no upload heap for staging buffers: they are made one by one");
+                    return None;
+                }
+                add(Count::SlabHeaps, 1);
+                SLAB_BYTES_NOW.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+                let slots = (bytes / size) as u32;
+                let slab = Slab {
+                    heap: made?,
+                    size,
+                    free: (0..slots).rev().map(|i| (i, false)).collect(),
+                    used: 0,
+                };
+                match all.0.iter().position(Option::is_none) {
+                    Some(empty) => {
+                        all.0[empty] = Some(slab);
+                        empty
+                    }
+                    None => {
+                        all.0.push(Some(slab));
+                        all.0.len() - 1
+                    }
+                }
+            }
+        };
+        let slab = all.0[index].as_mut()?;
+        let (slot, used_before) = slab.free.pop()?;
+        slab.used += 1;
+        (index, slot, !used_before, slab.heap.clone())
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: size,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let mut buffer: Option<ID3D12Resource> = None;
+    let mut data = std::ptr::null_mut();
+    // SAFETY: a buffer placed at its own slot of the heap, which nothing
+    // else uses (the slot's last buffer was let go after its lists were
+    // reset); mapped for writing only.
+    let made = unsafe {
+        host.device
+            .CreatePlacedResource(
+                &heap,
+                u64::from(slot) * size,
+                &desc,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                None,
+                &mut buffer,
+            )
+            .and_then(|()| {
+                let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                b.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut data))
+            })
+    };
+    let mut all = SLABS.lock().unwrap_or_else(|e| e.into_inner());
+    match (made, buffer) {
+        (Ok(()), Some(buffer)) if !data.is_null() => {
+            all.1.get_or_insert_with(HashMap::new).insert(
+                windows::core::Interface::as_raw(&buffer) as usize,
+                (index, slot),
+            );
+            add(Count::SlabPlaced, 1);
+            Some((buffer, data.cast(), fresh))
+        }
+        (made, _) => {
+            once!(error = ?made.err(), "a staging buffer could not be placed in an upload heap; made alone");
+            if let Some(slab) = all.0[index].as_mut() {
+                slab.free.push((slot, !fresh));
+                slab.used -= 1;
+            }
+            None
+        }
+    }
+}
+
+/// Of the slabs, as (size, slots in use, every slot used before), the ones
+/// to let go: those with no slot in use and every slot used before (a slab
+/// with a slot never used is the next one taken of its size), but one of
+/// each size kept.
+fn slabs_to_let_go(slabs: &[Option<(u64, u32, bool)>]) -> Vec<usize> {
+    let mut kept: Vec<u64> = Vec::new();
+    let mut out = Vec::new();
+    for (i, s) in slabs.iter().enumerate() {
+        if let Some((size, 0, true)) = *s {
+            if kept.contains(&size) {
+                out.push(i);
+            } else {
+                kept.push(size);
+            }
+        }
+    }
+    out
+}
+
+/// `buffer` is let go for good: if it was placed in a slab, its slot is free
+/// again (the buffer itself is released after this returns, by its
+/// holder). Slabs left empty by earlier calls are let go here, after the
+/// lock (their buffers are released by now; each buffer holds its heap
+/// anyway).
+fn slab_release(buffer: &ID3D12Resource) {
+    if !slabs_on() {
+        return;
+    }
+    let mut gone: Vec<Slab> = Vec::new();
+    {
+        let mut all = SLABS.lock().unwrap_or_else(|e| e.into_inner());
+        let all = &mut *all;
+        let shape: Vec<Option<(u64, u32, bool)>> = all
+            .0
+            .iter()
+            .map(|s| {
+                s.as_ref()
+                    .map(|s| (s.size, s.used, s.free.iter().all(|&(_, before)| before)))
+            })
+            .collect();
+        for i in slabs_to_let_go(&shape) {
+            if let Some(slab) = all.0[i].take() {
+                gone.push(slab);
+            }
+        }
+        if let Some((index, slot)) = all
+            .1
+            .as_mut()
+            .and_then(|m| m.remove(&(windows::core::Interface::as_raw(buffer) as usize)))
+            && let Some(Some(slab)) = all.0.get_mut(index)
+        {
+            slab.free.push((slot, true));
+            slab.used -= 1;
+        }
+    }
+    for slab in &gone {
+        crate::lod_staging::add(crate::lod_staging::Count::SlabHeapsGone, 1);
+        SLAB_BYTES_NOW.fetch_sub(slab_bytes(slab.size), std::sync::atomic::Ordering::Relaxed);
+    }
+    drop(gone);
+}
+
 /// A mapped upload buffer of `total` bytes for a texture's staging, all
 /// zeros, and its pool size (0: not pooled).
 ///
@@ -251,6 +496,14 @@ fn staging_buffer(host: &crate::host::Host, total: u64) -> Option<(ID3D12Resourc
     add(Count::MadeNoneSpare, 1);
     add(Count::MadeBytes, size);
     crate::staging_prefill::missed(size);
+    if let Some((buffer, data, fresh)) = slab_buffer(host, size) {
+        if !fresh {
+            // SAFETY: the slot's own mapping, `size` bytes, which nothing
+            // else holds.
+            unsafe { std::ptr::write_bytes(data, 0, total as usize) };
+        }
+        return Some((buffer, data, size));
+    }
     host.upload_buffer(size)
         .map(|(buffer, data)| (buffer, data, size))
 }
@@ -712,7 +965,8 @@ impl Drop for Staging {
                     );
                 }
             }
-            if all.1 + self.pooled <= spare_most() {
+            let kept = all.1 + self.pooled <= spare_most();
+            if kept {
                 all.1 += self.pooled;
                 all.0
                     .entry(self.pooled)
@@ -723,6 +977,13 @@ impl Drop for Staging {
                 crate::lod_staging::add(crate::lod_staging::Count::ThrownBytes, self.pooled);
             }
             drop(all);
+            // Buffers let go for good free their slab slots first.
+            if !kept {
+                slab_release(&self.buffer);
+            }
+            for spare in &gone {
+                slab_release(&spare.0);
+            }
             drop(gone);
         }
     }
@@ -2642,5 +2903,39 @@ mod evict_tests {
             choose(&[(mb, 1)], 8 * mb, 4 * mb, &[(mb, 1), (8 * mb, 2)]),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod slab_tests {
+    /// Heaps hold sixteen buffers, 16 MB at least and 64 MB at most; up to
+    /// 32 MiB is placed.
+    #[test]
+    fn slab_heaps_are_sized_for_sixteen_within_bounds() {
+        let mb = 1u64 << 20;
+        assert_eq!(super::slab_bytes(64 << 10), 16 * mb);
+        assert_eq!(super::slab_bytes(2 * mb), 32 * mb);
+        assert_eq!(super::slab_bytes(8 * mb), 64 * mb);
+        assert_eq!(super::slab_bytes(32 * mb), 64 * mb);
+        assert!(super::slab_size(32 * mb));
+        assert!(!super::slab_size(64 * mb));
+        assert!(!super::slab_size(3 * mb));
+    }
+
+    /// Empty slabs whose slots were all used go, but one of each size stays;
+    /// a slab in use or with a slot never used stays.
+    #[test]
+    fn empty_slabs_go_but_one_of_each_size() {
+        let mb = 1u64 << 20;
+        let shape = [
+            Some((mb, 0, true)),     // kept: the first empty of 1 MiB
+            Some((mb, 2, true)),     // in use
+            None,                    // gone already
+            Some((mb, 0, true)),     // goes
+            Some((mb, 0, false)),    // a slot never used: stays
+            Some((2 * mb, 0, true)), // kept: the first of 2 MiB
+            Some((mb, 0, true)),     // goes
+        ];
+        assert_eq!(super::slabs_to_let_go(&shape), vec![3, 6]);
     }
 }
