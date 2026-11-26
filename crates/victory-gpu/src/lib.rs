@@ -85,6 +85,8 @@ pub mod list;
 mod lod_staging;
 #[cfg(windows)]
 mod memory;
+#[cfg(windows)]
+mod staging_prefill;
 // S4's card side: the owners' card buffers, the fetch, the hooks.
 #[cfg(windows)]
 mod lazy_back;

@@ -164,8 +164,42 @@ fn staging_buffer(host: &crate::host::Host, total: u64) -> Option<(ID3D12Resourc
     SPARE_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     add(Count::MadeNoneSpare, 1);
     add(Count::MadeBytes, size);
+    crate::staging_prefill::missed(size);
     host.upload_buffer(size)
         .map(|(buffer, data)| (buffer, data, size))
+}
+
+/// Spare staging buffers of `size` bytes ([`crate::staging_prefill`]).
+pub(crate) fn spare_count(size: u64) -> usize {
+    SPARE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .0
+        .get(&size)
+        .map_or(0, Vec::len)
+}
+
+/// Whether the pool keeps one more spare buffer of `size` bytes.
+pub(crate) fn spare_room(size: u64) -> bool {
+    staging_pool()
+        && size <= crate::lod_staging::pooled_most(SPARE_MOST.1)
+        && SPARE.lock().unwrap_or_else(|e| e.into_inner()).1 + size <= spare_most()
+}
+
+/// Puts a new upload buffer of `size` bytes (all zeros, mapped at `data`)
+/// among the spare ones; false if the pool has no room for it (it is
+/// released).
+pub(crate) fn spare_put(size: u64, buffer: ID3D12Resource, data: *mut u8) -> bool {
+    let mut all = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    if all.1 + size > spare_most() {
+        return false;
+    }
+    all.1 += size;
+    all.0
+        .entry(size)
+        .or_default()
+        .push(Spare(buffer, data as usize));
+    true
 }
 
 /// Whether staging buffers are taken from and returned to the spare ones

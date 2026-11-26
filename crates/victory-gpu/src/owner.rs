@@ -29,7 +29,9 @@
 //!
 //! Self-contained until S1's drain lands: the card fetch, the fence wait,
 //! the section writer, the arming and the delivery come in as [`Hooks`].
-//! `VICTORY_LAZY_BACK=1` turns it on; off (the default) nothing is claimed.
+//! On by default since base30 (run 281 against 278: copy-back 59 -> 42 ms,
+//! 56.5 -> 32.8 MB a frame); `VICTORY_LAZY_BACK=0` turns it off (nothing is
+//! claimed). Off in tests unless a test forces it.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
@@ -49,14 +51,18 @@ const LEAVES: usize = 1 << 15;
 /// never claimed again.
 pub(crate) const DEMOTE: u32 = 4;
 
-/// Whether lazy copy-back runs (`VICTORY_LAZY_BACK=1`; off by default).
+/// Whether lazy copy-back runs (on unless `VICTORY_LAZY_BACK=0`; off in tests).
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     #[cfg(test)]
     if FORCE.load(Ordering::Relaxed) {
         return true;
     }
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_BACK").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| match std::env::var("VICTORY_LAZY_BACK").as_deref() {
+        Ok("0") => false,
+        Ok(_) => true,
+        Err(_) => !cfg!(test),
+    })
 }
 
 #[cfg(test)]
