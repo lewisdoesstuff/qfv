@@ -14,6 +14,30 @@ use super::{VIEW_TAG, View, view_alive, view_at};
 
 mod slots;
 
+/// Whether a write of a view that is no placed texture leaves `placed`'s
+/// lock alone when the slot is not in its spans (`VICTORY_SPANS_QUICK=1`;
+/// off by default). Run 265's profile: the recording threads waited 13.8 ms
+/// a frame in `note_buffer`, at that lock, which every view's write took
+/// to forget the slot there. The idea is AvatarManz a284ca74's (their run
+/// heapsync-ab3: 13,300 of 13,500 such writes a frame left it alone).
+pub(crate) fn spans_quick() -> bool {
+    #[cfg(test)]
+    if FORCE_QUICK.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SPANS_QUICK").is_some_and(|v| v == "1"))
+}
+
+/// Tests: [`spans_quick`] as if set.
+#[cfg(test)]
+static FORCE_QUICK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Since the last frame line: writes that left `placed`'s lock alone
+/// ([`spans_quick`]), writes that took it.
+pub(crate) static SPANS_QUICK: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// Parts of [`HostHeap`]'s `kept`, each under a lock of its own.
 const KEPT_STRIPES: usize = 256;
 use crate::host::host;
@@ -60,6 +84,12 @@ pub(crate) struct HostHeap {
     /// slot, the title record's handle, its key, and the submission count
     /// to wait for ([`slots`]).
     flips: Mutex<std::collections::HashMap<u32, (u64, u64, u64)>>,
+    /// A bit per slot: whether it may be in `placed`'s spans (set when it
+    /// is noted there, cleared when it is forgotten there; a slot the spans
+    /// drop themselves keeps its bit, which only means the lock is taken).
+    /// With [`spans_quick`], a write of any other view to a slot whose bit
+    /// is clear leaves `placed`'s lock alone.
+    spanned: Box<[std::sync::atomic::AtomicU64]>,
     /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a table needs, the search is not made. Once the world
     /// had taken them all, every later table of the frame searched every
@@ -1159,6 +1189,9 @@ impl HostHeap {
             stripes: slots::stripes(),
             next: Mutex::new((0, vec![false; extra as usize])),
             flips: Mutex::default(),
+            spanned: (0..(count + extra).div_ceil(64))
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
@@ -1935,8 +1968,17 @@ impl HostHeap {
             }
             _ => None,
         };
-        let stale = {
-            use std::sync::atomic::Ordering::Relaxed;
+        // (A slot's bit changes only here, for that slot: under its slot
+        // lock, or `made`'s lock without slot locks.)
+        let word = self.spanned.get(index as usize / 64);
+        let bit = 1u64 << (index % 64);
+        let in_spans = word.is_none_or(|w| w.load(std::sync::atomic::Ordering::Acquire) & bit != 0);
+        let stale = if placed_view.is_none() && !in_spans && spans_quick() {
+            SPANS_QUICK[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Vec::new()
+        } else {
+            use std::sync::atomic::Ordering::{AcqRel, Relaxed};
+            SPANS_QUICK[1].fetch_add(1, Relaxed);
             let mut placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
             let span = placed_view.and_then(|(resource, start, first)| {
                 Some((start, start.saturating_add(placed.bytes(resource)?), first))
@@ -1948,10 +1990,16 @@ impl HostHeap {
                     placed.rule = stale_rule();
                     let stale = placed.note(index, start, end, !seen);
                     placed.shows(index, first);
+                    if let Some(w) = word {
+                        w.fetch_or(bit, AcqRel);
+                    }
                     stale
                 }
                 None => {
                     placed.forget(index);
+                    if let Some(w) = word {
+                        w.fetch_and(!bit, AcqRel);
+                    }
                     Vec::new()
                 }
             }
@@ -3812,6 +3860,46 @@ mod tests {
             &View::Placed(true, resource, desc)
         ));
         assert!(!same_placed_texture(&low, &View::Shader(0, None)));
+    }
+
+    /// `VICTORY_SPANS_QUICK`: a slot noted in the placed spans has its bit
+    /// set; a write of another view takes the lock, forgets it there and
+    /// clears the bit; writes after that leave the lock alone.
+    #[test]
+    fn writes_of_other_views_leave_the_spans_alone_once_the_slot_is_out() {
+        let Some(heap) = HostHeap::new(false, 64) else {
+            return;
+        };
+        let texture = [3, 0, 0, 0, 512, 0, 512, 0x8_0001, 98, 1, 0, 0x105, 0, 0];
+        let mut desc = [0u32; 16];
+        (desc[0], desc[1], desc[4], desc[5], desc[10], desc[11]) = (98, 4, 0, 8, 0x1000_0000, 0xb);
+        let placed = View::Placed(false, texture, desc);
+        let bit = |i: u32| {
+            heap.spanned[i as usize / 64].load(std::sync::atomic::Ordering::Relaxed) >> (i % 64) & 1
+        };
+        use std::sync::atomic::Ordering::Relaxed;
+        FORCE_QUICK.store(true, Relaxed);
+        let _ = heap.note_buffer(9, Some(&placed), false);
+        let noted = bit(9);
+        let before = SPANS_QUICK.each_ref().map(|c| c.load(Relaxed));
+        let constant = View::Constant(0x1_0000_1000, 256);
+        let _ = heap.note_buffer(9, Some(&constant), false);
+        let after_one = SPANS_QUICK.each_ref().map(|c| c.load(Relaxed));
+        let _ = heap.note_buffer(9, Some(&constant), false);
+        let after_two = SPANS_QUICK.each_ref().map(|c| c.load(Relaxed));
+        FORCE_QUICK.store(false, Relaxed);
+        assert_eq!(noted, 1, "noted in the spans");
+        assert_eq!(bit(9), 0, "forgotten there");
+        assert_eq!(
+            (after_one[1] - before[1], after_one[0] - before[0]),
+            (1, 0),
+            "first write takes the lock"
+        );
+        assert_eq!(
+            (after_two[0] - after_one[0], after_two[1] - after_one[1]),
+            (1, 0),
+            "then it is left alone"
+        );
     }
 
     /// A null 3D UAV made on the real device leaves it alive.

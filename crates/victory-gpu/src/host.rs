@@ -119,7 +119,24 @@ pub(crate) fn now_ms() -> u64 {
 /// second since the start. Host copies of title memory, staging buffers and
 /// host textures note when they were last used with it.
 pub(crate) fn moment() -> u64 {
-    (crate::frame::current() << 32) | ((now_ms() / 100) & 0xffff_ffff)
+    (crate::frame::current() << 32) | ((coarse_ms() / 100) & 0xffff_ffff)
+}
+
+/// Milliseconds since the first call, in ticks of the system clock (some
+/// 16 ms): enough for [`moment`]'s tenths. A read of a shared page, not of
+/// the performance counter: `moment` is asked for each host texture and
+/// copy a draw finds, 3.8 ms a frame of the recording threads in `now_ms`
+/// (profile base30f-prof, run 265).
+pub(crate) fn coarse_ms() -> u64 {
+    #[cfg(windows)]
+    {
+        static EPOCH: OnceLock<u64> = OnceLock::new();
+        // SAFETY: no arguments.
+        let now = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+        now.saturating_sub(*EPOCH.get_or_init(|| now))
+    }
+    #[cfg(not(windows))]
+    now_ms()
 }
 
 /// Whether `moment` lies at least `ms` milliseconds and `frames` frames
@@ -10166,6 +10183,15 @@ impl Meter {
                     "  slots held until the submissions begun before their texture was made had run \
                      (VICTORY_SHOW_NEW_LATER={}), since the start: {held} held, {shown} shown when their time came",
                     u8::from(crate::descriptor::host::show_new_later()),
+                );
+                let [quick, locked] = [0, 1].map(|i| {
+                    crate::descriptor::host::SPANS_QUICK[i].swap(0, Ordering::Relaxed) as f64
+                        / frames
+                });
+                tracing::info!(
+                    "  writes of views to title slots per frame: {quick:.0} left the placed spans' lock alone, {locked:.0} took it \
+                     (VICTORY_SPANS_QUICK={})",
+                    u8::from(crate::descriptor::host::spans_quick()),
                 );
             }
         }
