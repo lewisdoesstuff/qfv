@@ -183,6 +183,18 @@ impl Shader {
                     );
                 }
                 match &done {
+                    #[cfg(feature = "diagnostics")]
+                    Ok(t) => tracing::info!(
+                        stage = self.stage,
+                        hash = %self.hash,
+                        user_data = t.host.user_data.len(),
+                        samplers = t.host.samplers.len(),
+                        // The names an Aftermath crash dump gives it (`aftermath_hash.rs`).
+                        digest = %crate::aftermath_hash::digest(&t.host.dxil),
+                        aftermath = %crate::aftermath_hash::aftermath(&t.host.dxil),
+                        "shader translated"
+                    ),
+                    #[cfg(not(feature = "diagnostics"))]
                     Ok(t) => tracing::info!(
                         stage = self.stage,
                         hash = %self.hash,

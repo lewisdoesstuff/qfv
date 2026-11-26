@@ -66,6 +66,8 @@ macro_rules! toggled {
 
 #[cfg(all(windows, feature = "diagnostics"))]
 mod ab;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod aftermath_hash;
 #[cfg(windows)]
 mod ambient;
 #[cfg(all(windows, feature = "diagnostics"))]
