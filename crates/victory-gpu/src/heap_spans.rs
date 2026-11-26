@@ -49,6 +49,10 @@ pub(crate) struct Ranges<C> {
     slots: HashMap<u32, (usize, C, u64, u64)>,
     copies: HashMap<usize, Tally<C>>,
     tally: bool,
+    /// The slots kept, by their number mod 16: the sweep's sixteenth
+    /// ([`Ranges::retain_phase`]) without a walk over all of them (3 % of
+    /// `State::bind` in run 265's profile, on the thread of the pass).
+    phases: [std::collections::HashSet<u32>; 16],
 }
 
 impl<C: Clone> Ranges<C> {
@@ -57,6 +61,7 @@ impl<C: Clone> Ranges<C> {
             slots: HashMap::new(),
             copies: HashMap::new(),
             tally,
+            phases: Default::default(),
         }
     }
 
@@ -84,18 +89,35 @@ impl<C: Clone> Ranges<C> {
     pub(crate) fn insert(&mut self, slot: u32, key: usize, copy: C, from: u64, to: u64) {
         self.remove(slot);
         self.counted(key, &copy, from, to, true);
+        self.phases[slot as usize % 16].insert(slot);
         self.slots.insert(slot, (key, copy, from, to));
     }
 
     pub(crate) fn remove(&mut self, slot: u32) {
         if let Some((key, copy, from, to)) = self.slots.remove(&slot) {
             self.counted(key, &copy, from, to, false);
+            self.phases[slot as usize % 16].remove(&slot);
         }
     }
 
-    /// Keeps the slots `keep` says yes to.
+    /// Keeps the slots `keep` says yes to (tests: what [`Ranges::retain_phase`]
+    /// must match).
+    #[cfg(test)]
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(u32) -> bool) {
         let gone: Vec<u32> = self.slots.keys().copied().filter(|&s| !keep(s)).collect();
+        for slot in gone {
+            self.remove(slot);
+        }
+    }
+
+    /// Of the slots whose number is `phase` mod 16, keeps those `keep`
+    /// says yes to (the others' ranges go).
+    pub(crate) fn retain_phase(&mut self, phase: u64, mut keep: impl FnMut(u32) -> bool) {
+        let gone: Vec<u32> = self.phases[phase as usize % 16]
+            .iter()
+            .copied()
+            .filter(|&s| !keep(s))
+            .collect();
         for slot in gone {
             self.remove(slot);
         }
@@ -104,6 +126,7 @@ impl<C: Clone> Ranges<C> {
     pub(crate) fn clear(&mut self) {
         self.slots.clear();
         self.copies.clear();
+        self.phases = Default::default();
     }
 
     pub(crate) fn contains(&self, slot: u32) -> bool {
@@ -172,9 +195,10 @@ mod tests {
                     built.remove(slot);
                 }
                 8 => {
-                    let m = next(16) as u32;
-                    kept.retain(|s| s % 16 != m);
-                    built.retain(|s| s % 16 != m);
+                    let m = next(16);
+                    let keep = next(3) as u32;
+                    kept.retain_phase(m, |s| s % 3 == keep);
+                    built.retain(|s| u64::from(s) % 16 != m || s % 3 == keep);
                 }
                 _ if step % 997 == 0 => {
                     kept.clear();

@@ -13,6 +13,9 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{VIEW_TAG, View, view_alive, view_at};
 
 mod slots;
+
+/// Parts of [`HostHeap`]'s `kept`, each under a lock of its own.
+const KEPT_STRIPES: usize = 256;
 use crate::host::host;
 #[cfg(test)]
 pub(crate) use slots::FORCE_LATER;
@@ -42,7 +45,12 @@ pub(crate) struct HostHeap {
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
     /// read there is a GPU page fault (the console reads stale memory).
-    kept: Mutex<Vec<Option<ID3D12Resource>>>,
+    ///
+    /// In [`KEPT_STRIPES`] parts, slot `i` in part `i % KEPT_STRIPES` at
+    /// `i / KEPT_STRIPES`: one lock for the heap was 7 % of the recording
+    /// threads' `State::bind` and 9 ms a frame of their waiting (profile
+    /// base30f-prof, run 265).
+    kept: Box<[Mutex<Vec<Option<ID3D12Resource>>>]>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -1138,7 +1146,15 @@ impl HostHeap {
             sampler,
             made: Mutex::new(vec![0; count as usize]),
             copied: Mutex::new(Vec::new()),
-            kept: Mutex::new(vec![None; (count + extra) as usize]),
+            kept: (0..KEPT_STRIPES)
+                .map(|s| {
+                    let n = (count + extra) as usize;
+                    Mutex::new(vec![
+                        None;
+                        n / KEPT_STRIPES + usize::from(s < n % KEPT_STRIPES)
+                    ])
+                })
+                .collect(),
             stripes: slots::stripes(),
             next: Mutex::new((0, vec![false; extra as usize])),
             flips: Mutex::default(),
@@ -1564,12 +1580,7 @@ impl HostHeap {
         let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
         made.get(index as usize)
             .is_some_and(|&made| made != 0 && made == key)
-            && self
-                .kept
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(index as usize)
-                .is_some_and(Option::is_some)
+            && self.kept_in(index, |k| k.is_some()).unwrap_or(false)
     }
 
     /// Levels on demand (`crate::tiles`): makes again the host slots of the
@@ -1856,6 +1867,17 @@ impl HostHeap {
         buffers.iter().copied().collect()
     }
 
+    /// [`HostHeap::buffer_slots`] whose number is `phase` mod 16 (the
+    /// sweep's sixteenth: not all of them copied first).
+    pub(crate) fn buffer_slots_in(&self, phase: u64) -> Vec<u32> {
+        let buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        buffers
+            .iter()
+            .copied()
+            .filter(|&i| u64::from(i) % 16 == phase)
+            .collect()
+    }
+
     /// The title slots whose buffer view was written, or went, since the
     /// last call.
     pub(crate) fn buffer_changes(&self) -> Vec<u32> {
@@ -2021,14 +2043,28 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
-        let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(slot) = kept.get_mut(index as usize) {
-            // A running submission may still read the old resource through
-            // this slot.
-            if let Some(old) = std::mem::replace(slot, resource) {
-                crate::host::retire(old);
-            }
+        let old = self
+            .kept_in(index, |slot| std::mem::replace(slot, resource))
+            .flatten();
+        // A running submission may still read the old resource through
+        // this slot.
+        if let Some(old) = old {
+            crate::host::retire(old);
         }
+    }
+
+    /// `f` on what slot `index` holds, under its part's lock (`None`: past
+    /// the heap).
+    fn kept_in<R>(
+        &self,
+        index: u32,
+        f: impl FnOnce(&mut Option<ID3D12Resource>) -> R,
+    ) -> Option<R> {
+        let i = index as usize;
+        let mut part = self.kept[i % KEPT_STRIPES]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        part.get_mut(i / KEPT_STRIPES).map(f)
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
@@ -2443,9 +2479,8 @@ impl HostHeap {
     /// that is brought up to date for it).
     #[cfg(feature = "diagnostics")]
     pub(crate) fn shows(&self, index: u32, buffer: &ID3D12Resource) -> Option<bool> {
-        let kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
-        let shown = kept.get(index as usize)?.as_ref()?;
-        Some(windows::core::Interface::as_raw(shown) == windows::core::Interface::as_raw(buffer))
+        let shown = self.kept_in(index, |k| k.as_ref().map(windows::core::Interface::as_raw))??;
+        Some(shown == windows::core::Interface::as_raw(buffer))
     }
 
     /// What the queue of textures picked by index knows of title slot

@@ -1741,19 +1741,15 @@ impl State {
             // mod 16, with those written: every slot is still looked at
             // every 16 passes, and no pass looks at all of them.
             let mut slots = changed;
-            slots.extend(
-                host.buffer_slots()
-                    .into_iter()
-                    .filter(|&i| u64::from(i) % 16 == phase),
-            );
+            slots.extend(host.buffer_slots_in(phase));
             slots.sort_unstable();
             slots.dedup();
             // The sixteenth's ranges go, but (`same_records`) those of its
             // slots still there, which the loop below drops or keeps.
             if same_records() {
-                ranges.retain(|i| u64::from(i) % 16 != phase || slots.binary_search(&i).is_ok());
+                ranges.retain_phase(phase, |i| slots.binary_search(&i).is_ok());
             } else {
-                ranges.retain(|i| u64::from(i) % 16 != phase);
+                ranges.retain_phase(phase, |_| false);
             }
             slots
         } else if phase == 0 {
