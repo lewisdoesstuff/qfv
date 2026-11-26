@@ -3025,7 +3025,7 @@ pub fn title_memory_reserved(at: usize, len: usize, protect: u32, kind: u32) {
 }
 
 /// Whether lazy copy-back also takes class C (`VICTORY_LAZY_PRIVATE`): 0
-/// off (the default), 1 on, 2 on with the check ([`lazy_verify`]).
+/// off (`=0`), 1 on (the default), 2 on with the check (`=verify`, [`lazy_verify`]).
 ///
 /// Class C is the title's write-combined private memory of 2 MiB pages
 /// (protection 0x2400 with the console's write-combined bit, type
@@ -3050,9 +3050,10 @@ pub(crate) fn lazy_private_mode() -> u8 {
     }
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("VICTORY_LAZY_PRIVATE").as_deref() {
-        Ok("1") => 1,
-        Ok("verify") => 2,
-        _ => 0,
+        Ok("0") => 0,
+        Ok("verify") | Ok("2") => 2,
+        // On (runs 398, 404); tests turn it on themselves.
+        _ => u8::from(!cfg!(test)),
     })
 }
 
