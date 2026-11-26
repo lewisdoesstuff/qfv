@@ -2453,6 +2453,50 @@ impl HostHeap {
         };
     }
 
+    /// Renderer port 5 (`crate::port_cbv`): makes slot `index` (a dynamic
+    /// one) a raw view of the constant buffer of `size` bytes at GPU address
+    /// `gpu` of `buffer` (on 16 bytes), which translated shaders read as raw
+    /// bytes. `kept`: the slot keeps the buffer (a host copy read in place;
+    /// a list's own upload memory is held by the list). A null raw view if
+    /// the buffer has no bytes there.
+    pub(crate) fn constant_raw(
+        &self,
+        index: u32,
+        buffer: &ID3D12Resource,
+        gpu: u64,
+        size: u32,
+        kept: bool,
+    ) {
+        self.keep(index, kept.then(|| buffer.clone()));
+        let at = self.cpu(index);
+        let Some(host) = host() else { return };
+        let Some((offset, room)) = crate::port_cbv::offset_in(buffer, gpu) else {
+            return null_buffer_view(at);
+        };
+        let bytes = crate::port_cbv::view_bytes(size, room);
+        if bytes == 0 || !offset.is_multiple_of(16) {
+            return null_buffer_view(at);
+        }
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: offset / 4,
+                    NumElements: (bytes / 4) as u32,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                },
+            },
+        };
+        // SAFETY: a slot of our heap; the range lies in the live buffer.
+        unsafe {
+            host.device
+                .CreateShaderResourceView(buffer, Some(&desc), at)
+        };
+    }
+
     fn cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: self.cpu + index as usize * self.step as usize,

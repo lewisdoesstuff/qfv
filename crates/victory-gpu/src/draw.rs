@@ -1390,6 +1390,7 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
         shadow.refresh(list, address, len);
         return Some(gpu);
     }
+    crate::port_cbv::root_filled();
     list.fill_scratch(address as *const u8, len)
 }
 
@@ -3877,7 +3878,25 @@ impl State {
                         }
                         if let Some((gpu, buffer)) = crate::cbv_in_place::place(list, address, size)
                         {
-                            host.constant_in(index, gpu, size, buffer);
+                            if crate::port_cbv::on() {
+                                // Renderer port 5: read as raw bytes.
+                                host.constant_raw(index, &buffer, gpu, size, true);
+                                crate::port_cbv::in_place();
+                            } else {
+                                host.constant_in(index, gpu, size, buffer);
+                            }
+                            continue;
+                        }
+                        if crate::port_cbv::on() {
+                            match list.fill_scratch_raw(address as *const u8, u64::from(size)) {
+                                Some((buffer, offset)) => {
+                                    // SAFETY: a live buffer.
+                                    let gpu = unsafe { buffer.GetGPUVirtualAddress() } + offset;
+                                    host.constant_raw(index, &buffer, gpu, size, false);
+                                    crate::port_cbv::filled();
+                                }
+                                None => host.make_null(index),
+                            }
                             continue;
                         }
                         let Some(gpu) = list.fill_scratch(address as *const u8, u64::from(size))

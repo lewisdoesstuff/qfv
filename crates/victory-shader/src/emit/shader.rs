@@ -171,6 +171,28 @@ pub fn view_heap_limit() -> u32 {
     VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: [`constants_raw`].
+    pub(crate) static CONSTANTS_RAW_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Renderer port 5 (`VICTORY_PORT_CBV=1`; off by default; from upstream 3920dc26, made for
+/// this tree's fresh tables): a constant buffer a descriptor table names is read as raw bytes,
+/// through a raw view the host makes in that table's slot in place of a constant buffer view.
+/// A raw view starts on 16 bytes, a constant buffer view on 256, so the host can give the card
+/// the title's bytes where they lie in its copy instead of filling a copy of them at every
+/// submission. Root constant buffers and those picked from the heap stay constant buffers.
+/// Part of the translation (`TRANSLATION_SWITCHES`).
+pub fn constants_raw() -> bool {
+    #[cfg(test)]
+    if let Some(on) = CONSTANTS_RAW_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_PORT_CBV").is_ok_and(|v| v.trim() == "1"))
+}
+
 pub(crate) struct Shader {
     pub m: Module,
     pub t: Types,

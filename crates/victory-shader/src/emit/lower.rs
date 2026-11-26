@@ -42,6 +42,8 @@ mod mesh_counts;
 /// Scalar buffer loads from raw views four dwords at a time
 /// (`VICTORY_WIDE_SCALAR_LOADS`).
 mod wide_loads;
+// Renderer port 5 (`VICTORY_PORT_CBV=1`): tables' constant buffers read as raw bytes.
+mod raw_cbv;
 
 /// Samplers picked from immediate ones by control flow, a child module too.
 #[path = "sampler_choice.rs"]
@@ -6004,7 +6006,7 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
-        if matches!(kind, Some(u) if u.kind == ResourceType::Srv) {
+        if matches!(kind, Some(u) if u.kind == ResourceType::Srv) || self.table_constants_raw(src) {
             let h = self.handle(site, src, false, (11, 0))?;
             for (k, x) in self.raw_dwords(c, h, addr, count).into_iter().enumerate() {
                 self.write(inst, Reg::S(code + k as u8), x, None);
@@ -10825,7 +10827,9 @@ impl<'a> Lower<'a> {
             // A constant buffer read per lane (a dynamically indexed array).
             // shortcut: the console's CBV descriptor is taken to have a 16-byte
             // stride, as the vector loads of whole rows suggest.
-            let h = self.handle(site, src, false, (13, 0x1_0000))?;
+            let raw = self.table_constants_raw(src);
+            let props = if raw { (11, 0) } else { (13, 0x1_0000) };
+            let h = self.handle(site, src, false, props)?;
             let byte = match index {
                 Some(i) => {
                     let sixteen = self.s.m.i32(16);
@@ -10840,7 +10844,11 @@ impl<'a> Lower<'a> {
             for k in 0..count {
                 let four = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, byte, four);
-                let x = self.cbuffer_dword(h, a);
+                let x = if raw {
+                    self.raw_dwords(c, h, a, 1)[0]
+                } else {
+                    self.cbuffer_dword(h, a)
+                };
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());

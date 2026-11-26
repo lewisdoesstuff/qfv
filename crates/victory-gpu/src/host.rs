@@ -2316,6 +2316,9 @@ struct Deferred {
     /// (source, bytes) → its host GPU address, which a second fill would
     /// find holding the same bytes (`crate::once_per_list::fill`).
     filled: crate::readable_once::Map<(usize, usize), u64>,
+    /// As `filled`, for fills read through a raw view (renderer port 5,
+    /// `crate::port_cbv`): the upload buffer and the offset in it.
+    filled_raw: crate::readable_once::Map<(usize, usize), (ID3D12Resource, u64)>,
     /// Host pipelines (by address) the list keeps already
     /// (`crate::once_per_list::pipeline`).
     bound: crate::readable_once::Set<usize>,
@@ -4363,6 +4366,7 @@ fn late_line(frames: f64) {
     fill_check::line();
     fill_ahead::line(frames);
     crate::cbv_in_place::line(frames);
+    crate::port_cbv::line(frames);
     bulk_line(frames);
     crate::readable_once::line(frames);
     crate::draw::keep_line(frames);
@@ -8832,6 +8836,7 @@ impl HostList {
         deferred.gpu_written.clear();
         deferred.readable.forget();
         deferred.filled.clear();
+        deferred.filled_raw.clear();
     }
 
     /// Copies `len` bytes of title memory at `src` into the list's upload
@@ -8863,6 +8868,33 @@ impl HostList {
             deferred.filled.insert(key, gpu);
         }
         Some(gpu)
+    }
+
+    /// As [`HostList::fill_scratch`], for a fill read through a raw view
+    /// (renderer port 5, `crate::port_cbv`): the upload buffer the bytes go
+    /// to and their offset in it (on 256 bytes).
+    pub(crate) fn fill_scratch_raw(
+        &self,
+        src: *const u8,
+        len: u64,
+    ) -> Option<(ID3D12Resource, u64)> {
+        let once = crate::once_per_list::fill();
+        let key = (src as usize, len as usize);
+        if once && let Some((buffer, offset)) = self.deferred().filled_raw.get(&key) {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::FillsOnce, 1);
+            return Some((buffer.clone(), *offset));
+        }
+        let (buffer, offset, to) =
+            self.scratch_with(len, |buffer, offset, _, to| (buffer.clone(), offset, to))?;
+        let mut deferred = self.deferred();
+        deferred
+            .copies
+            .push(Step::Fill(to as usize, src as usize, len as usize));
+        if once {
+            deferred.filled_raw.insert(key, (buffer.clone(), offset));
+        }
+        Some((buffer, offset))
     }
 
     /// The heap pass `job` runs on its own thread (`crate::heap_async`):
@@ -9025,6 +9057,16 @@ impl HostList {
     /// `len` bytes of upload memory (256-byte aligned) until the list is
     /// reset: the host GPU address and the CPU pointer.
     pub(crate) fn scratch(&self, len: u64) -> Option<(u64, *mut u8)> {
+        self.scratch_with(len, |_, _, gpu, to| (gpu, to))
+    }
+
+    /// As [`HostList::scratch`], handing `f` the upload buffer, the offset
+    /// in it, the GPU address and the mapped address.
+    fn scratch_with<R>(
+        &self,
+        len: u64,
+        f: impl FnOnce(&ID3D12Resource, u64, u64, *mut u8) -> R,
+    ) -> Option<R> {
         let host = host()?;
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let len = len.max(1).next_multiple_of(256);
@@ -9033,8 +9075,9 @@ impl HostList {
             name_frame(&buffer, || format!("list scratch {len:#x}"));
             // SAFETY: a live buffer.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            let r = f(&buffer, 0, gpu, data);
             self.deferred().hold_upload(buffer, len);
-            return Some((gpu, data));
+            return Some(r);
         }
         // The chunk in use while `len` fits in what is left of it, else the
         // next one (a list's first chunk may be a small one).
@@ -9054,7 +9097,12 @@ impl HostList {
         let (data, gpu) = (s.chunks[s.current].0.data, s.chunks[s.current].0.gpu);
         let at = s.used;
         s.used += len;
-        Some((gpu + at, (data + at as usize) as *mut u8))
+        Some(f(
+            &s.chunks[s.current].0._buffer,
+            at,
+            gpu + at,
+            (data + at as usize) as *mut u8,
+        ))
     }
 
     /// The bytes of scratch chunks the list holds now (after a reset:
@@ -9348,6 +9396,7 @@ impl HostList {
         deferred.gpu_written.clear();
         deferred.readable.forget();
         deferred.filled.clear();
+        deferred.filled_raw.clear();
     }
 
     /// As [`HostList::defer`], for work that writes only host memory.

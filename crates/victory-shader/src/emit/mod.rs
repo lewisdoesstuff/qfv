@@ -128,6 +128,8 @@ mod rect;
 mod review;
 #[cfg(all(test, windows))]
 mod review_tests;
+#[cfg(all(test, windows))]
+mod raw_cbv_tests;
 mod sampler;
 mod shader;
 #[cfg(all(test, windows))]
@@ -155,7 +157,8 @@ pub use sampler::StaticSampler;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_ADDRESSES_AT, SLOT_FAULTS,
     SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_GROUP_BASE,
-    USER_MEMORY_BASE, USER_VIEW_ADDRESS, USER_VIEW_BIAS, set_view_heap_limit, view_heap_limit,
+    USER_MEMORY_BASE, USER_VIEW_ADDRESS, USER_VIEW_BIAS, constants_raw, set_view_heap_limit,
+    view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -256,6 +259,8 @@ const TRANSLATION_SWITCHES: &[&str] = &[
     "VICTORY_OPSEL_VOP3",
     // Upstream #3398 (`intersect.rs`): every ray-node test misses.
     "VICTORY_BVH_MISS",
+    // Renderer port 5: tables' constant buffers read as raw bytes (`lower/raw_cbv.rs`).
+    "VICTORY_PORT_CBV",
 ];
 
 /// For a cube sample with gradients: whether its level is log2 of the

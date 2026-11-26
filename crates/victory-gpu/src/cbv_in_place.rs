@@ -67,12 +67,13 @@ pub(crate) fn place(list: &HostList, address: u64, size: u32) -> Option<(u64, ID
         return None;
     }
     let gpu = shadow.gpu(address);
-    if !gpu.is_multiple_of(256) {
+    if !gpu.is_multiple_of(crate::port_cbv::align()) {
         COUNT[3].fetch_add(1, Relaxed);
         return None;
     }
-    // The view is 256-byte multiples long: all of it must lie in the copy.
-    if shadow.left(address) < u64::from(size).next_multiple_of(256).max(256) {
+    // The view is 256-byte multiples long: all of it must lie in the copy
+    // (renderer port 5's raw view ends with the copy: the bytes named must).
+    if shadow.left(address) < needed(size) {
         COUNT[4].fetch_add(1, Relaxed);
         return None;
     }
@@ -81,6 +82,17 @@ pub(crate) fn place(list: &HostList, address: u64, size: u32) -> Option<(u64, ID
     #[cfg(feature = "diagnostics")]
     order::placed(list, address as usize, size as usize);
     Some((gpu, shadow.buffer.clone()))
+}
+
+/// The bytes from a constant buffer of `size` bytes on that its copy must
+/// hold for it to be read in place: a constant buffer view's 256-byte steps,
+/// or (renderer port 5's raw view, which ends with the copy) the bytes named.
+fn needed(size: u32) -> u64 {
+    if crate::port_cbv::on() {
+        u64::from(size).next_multiple_of(4)
+    } else {
+        u64::from(size).next_multiple_of(256).max(256)
+    }
 }
 
 /// A table made earlier in the list is used again: its constant buffers
@@ -92,8 +104,8 @@ pub(crate) fn again(list: &HostList, address: u64, size: u32) {
     }
     if let Some(shadow) = crate::shadow::find(address, u64::from(size).max(1))
         && (mode() == 2 || shadow.carded())
-        && shadow.gpu(address).is_multiple_of(256)
-        && shadow.left(address) >= u64::from(size).next_multiple_of(256).max(256)
+        && shadow.gpu(address).is_multiple_of(crate::port_cbv::align())
+        && shadow.left(address) >= needed(size)
     {
         shadow.refresh(list, address, u64::from(size));
     }
@@ -112,9 +124,10 @@ pub(crate) fn line(frames: f64) {
     let later = 0;
     tracing::info!(
         "table constant buffers per frame (VICTORY_TABLE_CBV_IN_PLACE: {}): {placed:.0} read in place; filled: {none:.0} with no copy, \
-         {pc:.0} in a copy in the PC's memory, {unaligned:.0} not 256-byte aligned in the copy, {short:.0} past the copy's end; \
+         {pc:.0} in a copy in the PC's memory, {unaligned:.0} not {}-byte aligned in the copy, {short:.0} past the copy's end; \
          title copies after a draw that read their bytes in place, since the start: {later}",
         ["off", "card", "all"][mode() as usize],
+        crate::port_cbv::align(),
     );
 }
 
