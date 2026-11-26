@@ -4245,6 +4245,7 @@ fn late_line(frames: f64) {
     fill_check::line();
     fill_ahead::line(frames);
     crate::cbv_in_place::line(frames);
+    bulk_line(frames);
     crate::desc_cache::line(frames);
     crate::shadow::lookup_line(frames);
     crate::lod_staging::line(frames);
@@ -9391,6 +9392,105 @@ struct Batch {
     /// Title buffer copies and fills held past the lists' run, in recorded
     /// order ([`Batch::hold`]).
     held: Vec<Held>,
+    /// With [`a_bulk`]: the big copies (by address) refreshed whole in this
+    /// submission since the last step that wrote their title memory, with
+    /// their spans.
+    bulk: std::collections::HashMap<usize, (usize, usize)>,
+}
+
+/// Whether a copy this big (`VICTORY_A_BULK_MB`, 128) in the card's memory
+/// is refreshed once a submission, whole ([`a_bulk`]).
+fn bulk_copy(shadow: &crate::shadow::Shadow) -> bool {
+    static MB: OnceLock<usize> = OnceLock::new();
+    let most = *MB.get_or_init(|| {
+        std::env::var("VICTORY_A_BULK_MB")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(128)
+    }) << 20;
+    a_bulk() && shadow.span().1 as usize >= most && shadow.carded()
+}
+
+/// `VICTORY_A_BULK=1` (off by default): the title's 174 MB buffer (census
+/// class A: the ring of constants and what the skinning passes write) is
+/// refreshed once a submission, whole, in place of once per view at every
+/// step that flushes refreshes.
+///
+/// A submission's lists name ranges all over its copy: a table constant
+/// buffer or a view per draw, and before every dispatch that writes it
+/// ("refresh this range, shaders write it", [`Batch::flush_one`]). With
+/// refreshes done at every title buffer copy and before every such
+/// dispatch, the copy was brought up to date ~8,300 times a frame (run 227's
+/// census, a third of all refreshes), each over the span of what had been
+/// asked since (nearly all of it, [`refresh_disjoint`]), nearly all of them
+/// finding nothing new. PORT1's run 280, with the buffer in place, took 16 ms
+/// and 40 MB of copies off the frame.
+///
+/// Here the first refresh of such a copy in a submission is one over all of
+/// it: every page the title's CPU wrote since it was last taken goes up, by
+/// the same path as before (`Shadow::update`: merges under flights' shader
+/// writes, masks, copy-back all as they were). Later asks in the same
+/// submission are taken as done, until a step writes title memory there
+/// (a step of title code at submission, or one of our title buffer copies
+/// into it), after which the next ask refreshes it whole again.
+///
+/// What changes: what the title's other threads write into the buffer while
+/// a submission is being prepared is taken by the next submission, not by
+/// a later step of this one, as `crate::watch::once` and
+/// [`refresh_once`] already have it. Pages no list of the submission names
+/// go up too, a submission early.
+pub(crate) fn a_bulk() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_A_BULK").is_some_and(|v| v == "1"))
+}
+
+/// [`a_bulk`]: an ask of the big copy `key` (spanning `span`) in a
+/// submission. The first since it was last written is the whole copy
+/// (returned as address and bytes, and noted); later ones are done already
+/// (`None`).
+fn bulk_ask(
+    bulk: &mut std::collections::HashMap<usize, (usize, usize)>,
+    key: usize,
+    span: (usize, usize),
+) -> Option<(usize, usize)> {
+    if bulk.contains_key(&key) {
+        return None;
+    }
+    bulk.insert(key, span);
+    Some((span.0, span.1 - span.0))
+}
+
+/// [`a_bulk`]: title memory `[at, end)` was written by a step of ours: the
+/// big copies holding any of it are asked whole again. Returns how many.
+fn bulk_written(
+    bulk: &mut std::collections::HashMap<usize, (usize, usize)>,
+    at: usize,
+    end: usize,
+) -> usize {
+    let before = bulk.len();
+    bulk.retain(|_, &mut (from, to)| end <= from || to <= at);
+    before - bulk.len()
+}
+
+/// [`a_bulk`]'s counts since the last line: whole refreshes done, asks
+/// taken as done by one, whole refreshes made again after a title write,
+/// microseconds and bytes of the whole refreshes.
+static BULK: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// [`a_bulk`]'s line, per frame.
+fn bulk_line(frames: f64) {
+    if !a_bulk() {
+        return;
+    }
+    let [done, absorbed, again, us, bytes] =
+        [0, 1, 2, 3, 4].map(|i| BULK[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    tracing::info!(
+        "big copies refreshed once a submission, whole (VICTORY_A_BULK=1), per frame: {done:.1} whole refreshes ({again:.1} of them again after a title \
+         write there), {:.2} ms, {:.2} MB copied; {absorbed:.0} asks of them taken as done",
+        us / 1000.0,
+        bytes / 1e6,
+    );
 }
 
 /// Which title buffer copies [`Batch::hold`] holds (`VICTORY_COPY_HOLD`):
@@ -9436,8 +9536,25 @@ fn held_places(held: &[Held]) -> impl Iterator<Item = (usize, usize)> + '_ {
 
 impl Batch {
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
-        let end = address + len;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
+        // A big copy ([`a_bulk`]): once a submission, whole.
+        let (address, len) = if bulk_copy(shadow) {
+            let (start, len) = shadow.span();
+            match bulk_ask(
+                &mut self.bulk,
+                key,
+                (start as usize, (start + len) as usize),
+            ) {
+                Some(whole) => whole,
+                None => {
+                    BULK[1].fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+            }
+        } else {
+            (address, len)
+        };
+        let end = address + len;
         // Brought up to date in this submission already ([`refresh_once`];
         // nothing is in `current` without the switch).
         if self
@@ -9525,6 +9642,11 @@ impl Batch {
         let started = std::time::Instant::now();
         let copied = shadow.update(from, to - from);
         let us = started.elapsed().as_micros() as u64;
+        if a_bulk() && bulk_copy(shadow) {
+            BULK[0].fetch_add(1, Ordering::Relaxed);
+            BULK[3].fetch_add(us, Ordering::Relaxed);
+            BULK[4].fetch_add(copied as u64, Ordering::Relaxed);
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::range(from, to - from, us, 0);
         preparing(0, us);
@@ -9587,6 +9709,9 @@ impl Batch {
     fn title_written(&mut self) {
         self.flush();
         self.textures.clear();
+        // Big copies: refreshed whole again at their next ask.
+        BULK[2].fetch_add(self.bulk.len() as u64, Ordering::Relaxed);
+        self.bulk.clear();
         // Where it writes is not known: no copy counts as up to date.
         self.current.clear();
     }
@@ -9600,6 +9725,9 @@ impl Batch {
         self.flush();
         self.textures.clear();
         let end = at + len;
+        // A big copy written into: refreshed whole again at its next ask.
+        let again = bulk_written(&mut self.bulk, at, end);
+        BULK[2].fetch_add(again as u64, Ordering::Relaxed);
         let disjoint = refresh_disjoint();
         self.current.retain(|_, (_, ranges)| {
             if disjoint {
@@ -11293,8 +11421,43 @@ mod spare {
 #[cfg(test)]
 mod batch {
     // Batch::texture_due lives here; `mod tests` is already taken at the top of this file
-    use super::{Batch, COALESCE, covered, cut_range, push_range};
+    use super::{Batch, COALESCE, bulk_ask, bulk_written, covered, cut_range, push_range};
     use std::sync::Arc;
+
+    /// A big copy ([`super::a_bulk`]) is asked whole once a submission: the
+    /// first ask is all of it, later ones are done; a title write into it
+    /// (and only into it) makes the next ask whole again.
+    #[test]
+    fn a_big_copy_is_refreshed_whole_once_until_written() {
+        let mut bulk = std::collections::HashMap::new();
+        let (a, b) = (1usize, 2usize);
+        let (span_a, span_b) = ((0x1000_0000, 0x1ae0_0000), (0x4000_0000, 0x4800_0000));
+        assert_eq!(
+            bulk_ask(&mut bulk, a, span_a),
+            Some((0x1000_0000, 0xae0_0000))
+        );
+        assert_eq!(
+            bulk_ask(&mut bulk, a, span_a),
+            None,
+            "done in this submission"
+        );
+        assert_eq!(
+            bulk_ask(&mut bulk, b, span_b),
+            Some((0x4000_0000, 0x800_0000))
+        );
+        // A title copy into neither, then into the first only.
+        assert_eq!(bulk_written(&mut bulk, 0x2000_0000, 0x2000_1000), 0);
+        assert_eq!(bulk_ask(&mut bulk, a, span_a), None);
+        assert_eq!(bulk_written(&mut bulk, 0x1ad0_0000, 0x1ae0_0010), 1);
+        assert_eq!(
+            bulk_ask(&mut bulk, a, span_a),
+            Some((0x1000_0000, 0xae0_0000)),
+            "whole again"
+        );
+        assert_eq!(bulk_ask(&mut bulk, b, span_b), None);
+        // Touching its end only: not written.
+        assert_eq!(bulk_written(&mut bulk, 0x1ae0_0000, 0x1ae0_1000), 0);
+    }
 
     /// The ranges' bytes, one by one (the model).
     fn bytes(ranges: &[(usize, usize)]) -> std::collections::BTreeSet<usize> {
