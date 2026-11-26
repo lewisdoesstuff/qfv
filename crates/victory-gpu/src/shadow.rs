@@ -4856,6 +4856,12 @@ impl Shadow {
         self.card.is_some()
     }
 
+    /// Whether the card can copy into `buffer`: neither title memory in
+    /// place (`crate::inplace`) nor a window in a GPU upload heap.
+    pub(crate) fn card_writable(&self) -> bool {
+        self.place.is_none() && self.uploaded == 0
+    }
+
     /// The CPU side's bytes at offsets `[from, to)` changed: they go to the
     /// card's side before the next submission.
     fn card_changed(&self, from: usize, to: usize) {
