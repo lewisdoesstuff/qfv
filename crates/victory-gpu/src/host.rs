@@ -10687,6 +10687,12 @@ impl Meter {
                     t[8].load(Ordering::Relaxed),
                     refresh as f64 / 1e3 / frames,
                 );
+                if crate::reuse_count::on() {
+                    tracing::info!(
+                        "  descriptor work that repeats a frame before's (VICTORY_REUSE_COUNT): {}",
+                        crate::reuse_count::line(frames)
+                    );
+                }
                 if crate::hang_marks::on() {
                     let [n, ns] = crate::hang_marks::COST
                         .each_ref()

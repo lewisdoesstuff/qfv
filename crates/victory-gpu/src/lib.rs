@@ -127,6 +127,8 @@ mod reload;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod renderdoc;
 pub mod resource;
+#[cfg(windows)]
+mod reuse_count;
 pub mod root;
 #[cfg(windows)]
 mod safe_copy;

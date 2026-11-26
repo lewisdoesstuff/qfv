@@ -3698,6 +3698,22 @@ impl State {
                 }
                 (table, n, u128::from(h.finish()))
             };
+            // How many of these repeat a frame before's (`VICTORY_REUSE_COUNT`).
+            if crate::reuse_count::on() {
+                crate::reuse_count::note(
+                    if compute {
+                        crate::reuse_count::Kind::ComputeTable
+                    } else {
+                        crate::reuse_count::Kind::GraphicsTable
+                    },
+                    crate::reuse_count::key(&[
+                        key.0,
+                        u64::from(key.1),
+                        key.2 as u64,
+                        (key.2 >> 64) as u64,
+                    ]),
+                );
+            }
             let hit = self
                 .fresh_tables
                 .get(&key)

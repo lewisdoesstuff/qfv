@@ -3065,6 +3065,21 @@ fn buffer_srv(
     mut desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<Kept> {
+    if crate::reuse_count::on() {
+        // SAFETY: a buffer view's union member.
+        let b = unsafe { desc.Anonymous.Buffer };
+        note_buffer_view(
+            address,
+            len,
+            desc.Format.0,
+            [
+                b.FirstElement,
+                u64::from(b.NumElements) | u64::from(b.StructureByteStride) << 32,
+                u64::from(b.Flags.0 as u32),
+            ],
+            0,
+        );
+    }
     let shadow = crate::shadow::find(address, len)?;
     let offset = shadow.offset(address);
     // Off the elements of that copy: on a copy of its own bytes, from its
@@ -3161,12 +3176,45 @@ fn buffer_srv(
 /// written by shaders (upload memory).
 /// shortcut: what shaders write stays in the host copy; title memory (and
 /// so the CPU, and copies run on the CPU) does not see it.
+/// Notes a host buffer view about to be made (`crate::reuse_count`): by
+/// title address, bytes, format and elements (`kind`: 0 shader resource,
+/// 1 unordered access).
+fn note_buffer_view(address: u64, len: u64, format: i32, elements: [u64; 3], kind: u64) {
+    crate::reuse_count::note(
+        crate::reuse_count::Kind::BufferView,
+        crate::reuse_count::key(&[
+            address,
+            len,
+            format as u64,
+            elements[0],
+            elements[1],
+            elements[2],
+            kind,
+        ]),
+    );
+}
+
 fn buffer_uav(
     address: u64,
     len: u64,
     mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<Kept> {
+    if crate::reuse_count::on() {
+        // SAFETY: a buffer view's union member.
+        let b = unsafe { desc.Anonymous.Buffer };
+        note_buffer_view(
+            address,
+            len,
+            desc.Format.0,
+            [
+                b.FirstElement,
+                u64::from(b.NumElements) | u64::from(b.StructureByteStride) << 32,
+                b.CounterOffsetInBytes ^ u64::from(b.Flags.0 as u32) << 48,
+            ],
+            1,
+        );
+    }
     let shadow = crate::shadow::find(address, len)?;
     // Off the elements of that copy: on a copy of its own bytes, from its
     // element 0 (`own_bytes`).
