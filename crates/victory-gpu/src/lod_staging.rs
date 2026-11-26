@@ -105,9 +105,17 @@ pub(crate) enum Count {
     /// Bytes of levels written with zeros by detilings, and left alone.
     Zeroed,
     NotZeroed,
+    /// Released staging buffers let go for good as the pool had no room
+    /// for them, and their bytes.
+    ThrownAway,
+    ThrownBytes,
+    /// Spare buffers let go to make room for a released one of a size
+    /// asked for more lately (`VICTORY_STAGING_EVICT`), and their bytes.
+    Evicted,
+    EvictedBytes,
 }
 
-static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static COUNTS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
 pub(crate) fn add(what: Count, n: u64) {
     COUNTS[what as usize].fetch_add(n, Relaxed);
@@ -120,13 +128,19 @@ pub(crate) fn line(frames: f64) {
         .map(|c| c.swap(0, Relaxed) as f64 / frames);
     tracing::info!(
         "texture staging per frame (VICTORY_LOD_STAGING={}): {:.1} taken spare, {:.1} made as none of the size was spare, \
-         {:.1} made as larger than the pool takes ({:.1} MB made in all); levels not the title's written with zeros \
-         {:.1} MB, left as zeros {:.1} MB",
+         {:.1} made as larger than the pool takes ({:.1} MB made in all); {:.1} thrown away as the pool was full ({:.1} MB), \
+         {:.1} spare ones of sizes asked for less lately let go for a released one ({:.1} MB; VICTORY_STAGING_EVICT={}); \
+         levels not the title's written with zeros {:.1} MB, left as zeros {:.1} MB",
         u8::from(on()),
         c[0],
         c[1],
         c[2],
         c[3] / 1e6,
+        c[6],
+        c[7] / 1e6,
+        c[8],
+        c[9] / 1e6,
+        u8::from(crate::texture::evict_on()),
         c[4] / 1e6,
         c[5] / 1e6,
     );
