@@ -79,6 +79,26 @@ static RETIRED: Mutex<Vec<(u64, Retired)>> = Mutex::new(Vec::new());
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Submissions started so far (the number of the last one begun).
+pub(crate) fn started() -> u64 {
+    STARTED.load(Ordering::Acquire)
+}
+
+/// Submissions finished (every one up to this number has run).
+pub(crate) fn finished() -> u64 {
+    FINISHED.load(Ordering::Acquire)
+}
+
+/// Sets the counts of submissions started and finished, giving back the
+/// ones they replace (tests).
+#[cfg(test)]
+pub(crate) fn set_submissions(started: u64, finished: u64) -> (u64, u64) {
+    (
+        STARTED.swap(started, Ordering::AcqRel),
+        FINISHED.swap(finished, Ordering::AcqRel),
+    )
+}
+
 /// A retired object, dropped on whatever thread finishes the submission.
 struct Retired(#[allow(dead_code)] Box<dyn std::any::Any>);
 // SAFETY: what is retired is D3D12 objects (free-threaded) and the
@@ -99,7 +119,24 @@ pub(crate) fn now_ms() -> u64 {
 /// second since the start. Host copies of title memory, staging buffers and
 /// host textures note when they were last used with it.
 pub(crate) fn moment() -> u64 {
-    (crate::frame::current() << 32) | ((now_ms() / 100) & 0xffff_ffff)
+    (crate::frame::current() << 32) | ((coarse_ms() / 100) & 0xffff_ffff)
+}
+
+/// Milliseconds since the first call, in ticks of the system clock (some
+/// 16 ms): enough for [`moment`]'s tenths. A read of a shared page, not of
+/// the performance counter: `moment` is asked for each host texture and
+/// copy a draw finds, 3.8 ms a frame of the recording threads in `now_ms`
+/// (profile base30f-prof, run 265).
+pub(crate) fn coarse_ms() -> u64 {
+    #[cfg(windows)]
+    {
+        static EPOCH: OnceLock<u64> = OnceLock::new();
+        // SAFETY: no arguments.
+        let now = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+        now.saturating_sub(*EPOCH.get_or_init(|| now))
+    }
+    #[cfg(not(windows))]
+    now_ms()
 }
 
 /// Whether `moment` lies at least `ms` milliseconds and `frames` frames
@@ -10112,7 +10149,7 @@ impl Meter {
                 tracing::info!(
                     "  the heap's buffer-view passes per frame, by part: the loop over {:.0} slots {:.1} ms \
                      (mirror {:.1}, buffer_copy {:.1}; {:.0} slots' records unchanged since their last look, {:.0} passed over by VICTORY_HEAP_SAME; of the rest {:.0} swept without a range, \
-                     {:.0} unmade or gone, {:.0} made from another record), spans {:.1} ms ({} copies from {} kept ranges), refreshes {:.1} ms",
+                     {:.0} unmade or gone, {:.0} made from another record; stale ranges found by the check every 64 passes, since the start: {}), spans {:.1} ms ({} copies from {} kept ranges), refreshes {:.1} ms",
                     slots as f64 / frames,
                     looped as f64 / 1e3 / frames,
                     mirror as f64 / 1e3 / frames,
@@ -10122,6 +10159,7 @@ impl Meter {
                     t[10].swap(0, Ordering::Relaxed) as f64 / frames,
                     t[11].swap(0, Ordering::Relaxed) as f64 / frames,
                     t[12].swap(0, Ordering::Relaxed) as f64 / frames,
+                    t[13].load(Ordering::Relaxed),
                     spans as f64 / 1e3 / frames,
                     t[7].load(Ordering::Relaxed),
                     t[8].load(Ordering::Relaxed),
@@ -10151,6 +10189,22 @@ impl Meter {
                 tracing::info!(
                     "  the heap's buffer-view passes per frame, the slots looked at in full by view kind \
                      (looked at / made / mirror ms): {kinds}"
+                );
+                let [held, shown] =
+                    [0, 1].map(|i| crate::descriptor::host::NEW_LATER[i].load(Ordering::Relaxed));
+                tracing::info!(
+                    "  slots held until the submissions begun before their texture was made had run \
+                     (VICTORY_SHOW_NEW_LATER={}), since the start: {held} held, {shown} shown when their time came",
+                    u8::from(crate::descriptor::host::show_new_later()),
+                );
+                let [quick, locked] = [0, 1].map(|i| {
+                    crate::descriptor::host::SPANS_QUICK[i].swap(0, Ordering::Relaxed) as f64
+                        / frames
+                });
+                tracing::info!(
+                    "  writes of views to title slots per frame: {quick:.0} left the placed spans' lock alone, {locked:.0} took it \
+                     (VICTORY_SPANS_QUICK={})",
+                    u8::from(crate::descriptor::host::spans_quick()),
                 );
             }
         }

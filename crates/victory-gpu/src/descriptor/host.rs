@@ -13,7 +13,39 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{VIEW_TAG, View, view_alive, view_at};
 
 mod slots;
+
+/// Whether a write of a view that is no placed texture leaves `placed`'s
+/// lock alone when the slot is not in its spans (on by default since
+/// base30, after run 269: frame about 124 ms against 134-136, list calls per
+/// recording thread 62-77 ms against 67-85; `VICTORY_SPANS_QUICK=0`: not). Run 265's profile: the recording threads waited 13.8 ms
+/// a frame in `note_buffer`, at that lock, which every view's write took
+/// to forget the slot there. The idea is AvatarManz a284ca74's (their run
+/// heapsync-ab3: 13,300 of 13,500 such writes a frame left it alone).
+pub(crate) fn spans_quick() -> bool {
+    #[cfg(test)]
+    if FORCE_QUICK.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SPANS_QUICK").is_none_or(|v| v != "0"))
+}
+
+/// Tests: [`spans_quick`] as if set.
+#[cfg(test)]
+static FORCE_QUICK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Since the last frame line: writes that left `placed`'s lock alone
+/// ([`spans_quick`]), writes that took it.
+pub(crate) static SPANS_QUICK: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Parts of [`HostHeap`]'s `kept`, each under a lock of its own.
+const KEPT_STRIPES: usize = 256;
 use crate::host::host;
+#[cfg(test)]
+pub(crate) use slots::FORCE_LATER;
+#[cfg(feature = "diagnostics")]
+pub(crate) use slots::{NEW_LATER, show_new_later};
 
 pub(crate) struct HostHeap {
     pub(crate) heap: ID3D12DescriptorHeap,
@@ -39,10 +71,26 @@ pub(crate) struct HostHeap {
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
     /// read there is a GPU page fault (the console reads stale memory).
-    kept: Mutex<Vec<Option<ID3D12Resource>>>,
+    ///
+    /// In [`KEPT_STRIPES`] parts, slot `i` in part `i % KEPT_STRIPES` at
+    /// `i / KEPT_STRIPES`: one lock for the heap was 7 % of the recording
+    /// threads' `State::bind` and 9 ms a frame of their waiting (profile
+    /// base30f-prof, run 265).
+    kept: Box<[Mutex<Vec<Option<ID3D12Resource>>>]>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
+    /// `VICTORY_SHOW_NEW_LATER`: slots held on what they showed, until the
+    /// submissions begun before their new texture was made have run: per
+    /// slot, the title record's handle, its key, and the submission count
+    /// to wait for ([`slots`]).
+    flips: Mutex<std::collections::HashMap<u32, (u64, u64, u64)>>,
+    /// A bit per slot: whether it may be in `placed`'s spans (set when it
+    /// is noted there, cleared when it is forgotten there; a slot the spans
+    /// drop themselves keeps its bit, which only means the lock is taken).
+    /// With [`spans_quick`], a write of any other view to a slot whose bit
+    /// is clear leaves `placed`'s lock alone.
+    spanned: Box<[std::sync::atomic::AtomicU64]>,
     /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a table needs, the search is not made. Once the world
     /// had taken them all, every later table of the frame searched every
@@ -1130,9 +1178,21 @@ impl HostHeap {
             sampler,
             made: Mutex::new(vec![0; count as usize]),
             copied: Mutex::new(Vec::new()),
-            kept: Mutex::new(vec![None; (count + extra) as usize]),
+            kept: (0..KEPT_STRIPES)
+                .map(|s| {
+                    let n = (count + extra) as usize;
+                    Mutex::new(vec![
+                        None;
+                        n / KEPT_STRIPES + usize::from(s < n % KEPT_STRIPES)
+                    ])
+                })
+                .collect(),
             stripes: slots::stripes(),
             next: Mutex::new((0, vec![false; extra as usize])),
+            flips: Mutex::default(),
+            spanned: (0..(count + extra).div_ceil(64))
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
@@ -1561,12 +1621,7 @@ impl HostHeap {
         let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
         made.get(index as usize)
             .is_some_and(|&made| made != 0 && made == key)
-            && self
-                .kept
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(index as usize)
-                .is_some_and(Option::is_some)
+            && self.kept_in(index, |k| k.is_some()).unwrap_or(false)
     }
 
     /// Levels on demand (`crate::tiles`): makes again the host slots of the
@@ -1853,6 +1908,17 @@ impl HostHeap {
         buffers.iter().copied().collect()
     }
 
+    /// [`HostHeap::buffer_slots`] whose number is `phase` mod 16 (the
+    /// sweep's sixteenth: not all of them copied first).
+    pub(crate) fn buffer_slots_in(&self, phase: u64) -> Vec<u32> {
+        let buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        buffers
+            .iter()
+            .copied()
+            .filter(|&i| u64::from(i) % 16 == phase)
+            .collect()
+    }
+
     /// The title slots whose buffer view was written, or went, since the
     /// last call.
     pub(crate) fn buffer_changes(&self) -> Vec<u32> {
@@ -1909,8 +1975,17 @@ impl HostHeap {
             }
             _ => None,
         };
-        let stale = {
-            use std::sync::atomic::Ordering::Relaxed;
+        // (A slot's bit changes only here, for that slot: under its slot
+        // lock, or `made`'s lock without slot locks.)
+        let word = self.spanned.get(index as usize / 64);
+        let bit = 1u64 << (index % 64);
+        let in_spans = word.is_none_or(|w| w.load(std::sync::atomic::Ordering::Acquire) & bit != 0);
+        let stale = if placed_view.is_none() && !in_spans && spans_quick() {
+            SPANS_QUICK[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Vec::new()
+        } else {
+            use std::sync::atomic::Ordering::{AcqRel, Relaxed};
+            SPANS_QUICK[1].fetch_add(1, Relaxed);
             let mut placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
             let span = placed_view.and_then(|(resource, start, first)| {
                 Some((start, start.saturating_add(placed.bytes(resource)?), first))
@@ -1922,10 +1997,16 @@ impl HostHeap {
                     placed.rule = stale_rule();
                     let stale = placed.note(index, start, end, !seen);
                     placed.shows(index, first);
+                    if let Some(w) = word {
+                        w.fetch_or(bit, AcqRel);
+                    }
                     stale
                 }
                 None => {
                     placed.forget(index);
+                    if let Some(w) = word {
+                        w.fetch_and(!bit, AcqRel);
+                    }
                     Vec::new()
                 }
             }
@@ -2018,14 +2099,28 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
-        let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(slot) = kept.get_mut(index as usize) {
-            // A running submission may still read the old resource through
-            // this slot.
-            if let Some(old) = std::mem::replace(slot, resource) {
-                crate::host::retire(old);
-            }
+        let old = self
+            .kept_in(index, |slot| std::mem::replace(slot, resource))
+            .flatten();
+        // A running submission may still read the old resource through
+        // this slot.
+        if let Some(old) = old {
+            crate::host::retire(old);
         }
+    }
+
+    /// `f` on what slot `index` holds, under its part's lock (`None`: past
+    /// the heap).
+    fn kept_in<R>(
+        &self,
+        index: u32,
+        f: impl FnOnce(&mut Option<ID3D12Resource>) -> R,
+    ) -> Option<R> {
+        let i = index as usize;
+        let mut part = self.kept[i % KEPT_STRIPES]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        part.get_mut(i / KEPT_STRIPES).map(f)
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
@@ -2440,9 +2535,8 @@ impl HostHeap {
     /// that is brought up to date for it).
     #[cfg(feature = "diagnostics")]
     pub(crate) fn shows(&self, index: u32, buffer: &ID3D12Resource) -> Option<bool> {
-        let kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
-        let shown = kept.get(index as usize)?.as_ref()?;
-        Some(windows::core::Interface::as_raw(shown) == windows::core::Interface::as_raw(buffer))
+        let shown = self.kept_in(index, |k| k.as_ref().map(windows::core::Interface::as_raw))??;
+        Some(shown == windows::core::Interface::as_raw(buffer))
     }
 
     /// What the queue of textures picked by index knows of title slot
@@ -3779,6 +3873,46 @@ mod tests {
             &View::Placed(true, resource, desc)
         ));
         assert!(!same_placed_texture(&low, &View::Shader(0, None)));
+    }
+
+    /// `VICTORY_SPANS_QUICK`: a slot noted in the placed spans has its bit
+    /// set; a write of another view takes the lock, forgets it there and
+    /// clears the bit; writes after that leave the lock alone.
+    #[test]
+    fn writes_of_other_views_leave_the_spans_alone_once_the_slot_is_out() {
+        let Some(heap) = HostHeap::new(false, 64) else {
+            return;
+        };
+        let texture = [3, 0, 0, 0, 512, 0, 512, 0x8_0001, 98, 1, 0, 0x105, 0, 0];
+        let mut desc = [0u32; 16];
+        (desc[0], desc[1], desc[4], desc[5], desc[10], desc[11]) = (98, 4, 0, 8, 0x1000_0000, 0xb);
+        let placed = View::Placed(false, texture, desc);
+        let bit = |i: u32| {
+            heap.spanned[i as usize / 64].load(std::sync::atomic::Ordering::Relaxed) >> (i % 64) & 1
+        };
+        use std::sync::atomic::Ordering::Relaxed;
+        FORCE_QUICK.store(true, Relaxed);
+        let _ = heap.note_buffer(9, Some(&placed), false);
+        let noted = bit(9);
+        let before = SPANS_QUICK.each_ref().map(|c| c.load(Relaxed));
+        let constant = View::Constant(0x1_0000_1000, 256);
+        let _ = heap.note_buffer(9, Some(&constant), false);
+        let after_one = SPANS_QUICK.each_ref().map(|c| c.load(Relaxed));
+        let _ = heap.note_buffer(9, Some(&constant), false);
+        let after_two = SPANS_QUICK.each_ref().map(|c| c.load(Relaxed));
+        FORCE_QUICK.store(false, Relaxed);
+        assert_eq!(noted, 1, "noted in the spans");
+        assert_eq!(bit(9), 0, "forgotten there");
+        assert_eq!(
+            (after_one[1] - before[1], after_one[0] - before[0]),
+            (1, 0),
+            "first write takes the lock"
+        );
+        assert_eq!(
+            (after_two[0] - after_one[0], after_two[1] - after_one[1]),
+            (1, 0),
+            "then it is left alone"
+        );
     }
 
     /// A null 3D UAV made on the real device leaves it alive.

@@ -1437,6 +1437,64 @@ mod tests {
         unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
     }
 
+    /// `VICTORY_SHOW_NEW_LATER`: a slot that comes to show a texture made
+    /// while a submission begun before it runs is held (shows nothing) and
+    /// made once that submission has finished.
+    #[cfg(windows)]
+    #[test]
+    fn a_slot_shows_a_new_texture_once_earlier_submissions_ran() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        if crate::host::host().is_none() {
+            return; // no host GPU here
+        }
+        let memory = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                crate::watch::PAGE,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!memory.is_null());
+        let desc = HeapDesc {
+            kind: VIEWS_KIND,
+            count: 64,
+            flags: SHADER_VISIBLE,
+            nodes: 1,
+        };
+        let placement = Placement {
+            address: memory as u64,
+            size: 64 * 32,
+        };
+        let mut h: This = std::ptr::null();
+        assert_eq!(create(desc, placement, &mut h), S_OK);
+        let at = |i: u64| memory as u64 + 32 * i;
+        // SAFETY: slot `i` of the heap's 64 slots of 32 bytes.
+        let record = |i: u64| Some(unsafe { (at(i) as *const [u32; 3]).read_unaligned() });
+        let host = heap(h).host().expect("a host heap");
+        let texture = crate::resource::test_texture(4, 4);
+        create_srv(std::ptr::null(), texture, std::ptr::null(), at(7));
+        use std::sync::atomic::Ordering::Relaxed;
+        host::FORCE_LATER.store(true, Relaxed);
+        // A submission begun and not finished when the texture's host copy is made.
+        let (started, finished) = crate::host::set_submissions(1_000_001, 1_000_000);
+        host.mirror_locked(7, at(7), true);
+        let held = host.made_as(&[7], &[record(7)]);
+        host.show_ready();
+        let still = host.made_as(&[7], &[record(7)]);
+        crate::host::set_submissions(1_000_001, 1_000_001);
+        host.show_ready();
+        let shown = host.made_as(&[7], &[record(7)]);
+        crate::host::set_submissions(started, finished);
+        host::FORCE_LATER.store(false, Relaxed);
+        assert_eq!((held, still, shown), (vec![false], vec![false], vec![true]));
+        slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+        // SAFETY: this allocation belongs to the test.
+        unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
+    }
+
     #[test]
     fn views_survive_copies() {
         let null = std::ptr::null();
