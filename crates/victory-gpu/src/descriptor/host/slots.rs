@@ -58,6 +58,33 @@ pub(crate) fn show_new_later() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SHOW_NEW_LATER").is_some_and(|v| v == "1"))
 }
 
+/// Whether `mirror` (not for a draw) leaves slot view `view` to the draws
+/// that read it: buffer views, and (unless `VICTORY_PLACED_NOW=1`) views of
+/// textures the title placed in memory itself, which `View::is_buffer`
+/// counts as buffers. A slot left so is null until a draw mirrors it for
+/// itself, and one a shader picks by index that no draw names never is
+/// (run 396: most of MISSING_MARK's "refused" slots, the child's black face).
+/// With the switch, placed texture views are made at once, as other texture
+/// views are; placed buffers and unordered views are left as before.
+fn left_to_draws(view: &View) -> bool {
+    left_to_draws_when(view, placed_now())
+}
+
+/// [`left_to_draws`], with the switch as `now`.
+fn left_to_draws_when(view: &View, now: bool) -> bool {
+    const BUFFER: u32 = 1;
+    match view {
+        View::Placed(false, resource, _) if now => resource[0] == BUFFER,
+        other => other.is_buffer(),
+    }
+}
+
+/// `VICTORY_PLACED_NOW=1` (off by default): see [`left_to_draws`].
+fn placed_now() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_NOW").is_some_and(|v| v == "1"))
+}
+
 /// Tests: [`show_new_later`] as if set.
 #[cfg(test)]
 pub(crate) static FORCE_LATER: std::sync::atomic::AtomicBool =
@@ -163,7 +190,7 @@ impl HostHeap {
                     if let Some(texture) = waiting {
                         super::super::wait_for(texture, handle);
                     }
-                    let later = !for_draw && (view.is_buffer() || waiting.is_some());
+                    let later = !for_draw && (left_to_draws(&view) || waiting.is_some());
                     if !later
                         && !self.sampler
                         && show_new_later()
@@ -256,5 +283,34 @@ impl HostHeap {
                 NEW_LATER[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod placed_now_tests {
+    use super::{View, left_to_draws_when};
+
+    fn placed(unordered: bool, dimension: u32) -> View {
+        let mut resource = [0u32; 14];
+        resource[0] = dimension;
+        View::Placed(unordered, resource, [0; 16])
+    }
+
+    #[test]
+    fn placed_textures_are_left_to_draws_only_without_the_switch() {
+        const BUFFER: u32 = 1;
+        const TEXTURE_2D: u32 = 3;
+        // Off: as before, every placed view waits for a draw.
+        assert!(left_to_draws_when(&placed(false, TEXTURE_2D), false));
+        assert!(left_to_draws_when(&placed(false, BUFFER), false));
+        // On: placed texture shader views are made at once; placed
+        // buffers and unordered views still wait.
+        assert!(!left_to_draws_when(&placed(false, TEXTURE_2D), true));
+        assert!(left_to_draws_when(&placed(false, BUFFER), true));
+        assert!(left_to_draws_when(&placed(true, TEXTURE_2D), true));
+        assert!(!left_to_draws_when(
+            &View::Sampler(Default::default()),
+            true
+        ));
     }
 }
