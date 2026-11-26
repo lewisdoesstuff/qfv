@@ -10494,6 +10494,17 @@ impl Meter {
                     t[8].load(Ordering::Relaxed),
                     refresh as f64 / 1e3 / frames,
                 );
+                let [records, finding, making, keeping, made] = crate::draw::HEAP_PASS_STEPS
+                    .each_ref()
+                    .map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+                tracing::info!(
+                    "  the heap's buffer-view passes per frame, on the binding thread: records and made_as {:.1} ms,                      finding the slots to make {:.1} ms; with VICTORY_HEAP_WIDE making {:.0} slots on the kept threads                      {:.1} ms, keeping their ranges {:.1} ms",
+                    records / 1e3,
+                    finding / 1e3,
+                    made,
+                    making / 1e3,
+                    keeping / 1e3,
+                );
                 let kinds = crate::draw::HEAP_MIRROR_KINDS
                     .iter()
                     .zip([

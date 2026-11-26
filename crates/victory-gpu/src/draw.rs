@@ -769,6 +769,14 @@ pub(crate) static HEAP_SWEEPS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5]
 #[cfg(feature = "diagnostics")]
 pub(crate) static HEAP_PASS_TIMES: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
 
+/// The parts of the passes over the heap's buffer views on the binding
+/// thread (diagnostics), since the last frame line, in microseconds:
+/// reading the slots' records and `made_as`; the loop that finds the slots
+/// to make; with [`heap_wide`] the making on the kept threads, then
+/// keeping the ranges; and the slots made that way.
+#[cfg(feature = "diagnostics")]
+pub(crate) static HEAP_PASS_STEPS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
 /// Of the slots the pass over buffer views looked at in full, by the kind
 /// of their view (constant buffer, shader view of a buffer, of a texture,
 /// unordered, placed, none): looked at, made (their key changed), and
@@ -1952,6 +1960,8 @@ impl State {
         // `same_records`: the slots' records, and whether each host slot is
         // made as its record says (under one lock of the host heap).
         let same = same_records();
+        #[cfg(feature = "diagnostics")]
+        let records_began = std::time::Instant::now();
         let (records, made_as) = if same {
             let records: Vec<Option<[u32; 3]>> = slots
                 .iter()
@@ -2087,8 +2097,17 @@ impl State {
             let key = std::sync::Arc::as_ptr(&shadow) as usize;
             ranges.insert(index, key, shadow, address, address + len);
         }
+        #[cfg(feature = "diagnostics")]
+        let made_began = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        let mut kept_began = made_began;
         if !todo.is_empty() {
             let made = make_heap_slots(host, &todo, diag);
+            #[cfg(feature = "diagnostics")]
+            {
+                kept_began = std::time::Instant::now();
+                HEAP_PASS_STEPS[4].fetch_add(todo.len() as u64, Ordering::Relaxed);
+            }
             // The ranges kept in the slots' order, as without the switch.
             for (&(n, index, _), made) in todo.iter().zip(made) {
                 #[cfg(feature = "diagnostics")]
@@ -2110,6 +2129,15 @@ impl State {
                 let key = std::sync::Arc::as_ptr(&shadow) as usize;
                 ranges.insert(index, key, shadow, address, address + len);
             }
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            let us = |d: std::time::Duration| d.as_micros() as u64;
+            let s = &HEAP_PASS_STEPS;
+            s[0].fetch_add(us(loop_began - records_began), Ordering::Relaxed);
+            s[1].fetch_add(us(made_began - loop_began), Ordering::Relaxed);
+            s[2].fetch_add(us(kept_began - made_began), Ordering::Relaxed);
+            s[3].fetch_add(us(kept_began.elapsed()), Ordering::Relaxed);
         }
         let views = ranges.len() as u32;
         #[cfg(feature = "diagnostics")]
