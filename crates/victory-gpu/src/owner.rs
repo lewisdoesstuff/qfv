@@ -132,9 +132,13 @@ pub(crate) enum Release {
     /// reads of its memory are not seen; nothing owned has been read so.)
     #[allow(dead_code)]
     Shutdown,
+    /// Private memory claimed for a flight that the title wrote after its
+    /// copy last took it (`VICTORY_LAZY_PRIVATE`): given back before the
+    /// flight runs, nothing fetched ([`settle`]).
+    Stale,
 }
 
-const RELEASES: usize = 9;
+const RELEASES: usize = 10;
 
 /// What S4 needs from the rest: given once S1's drain and the card side
 /// are wired; tests give fakes.
@@ -168,7 +172,9 @@ fn hooks() -> Option<Hooks> {
 }
 
 // The owner word: state in the top two bits, the owner slab's slot in the
-// next 22, the submission in the low 40.
+// next 22, the submission in the low 40. Owned 01, being released 11, held
+// 10 (claimed by [`claim_held`], not settled yet: waited for like a page
+// being released).
 const OWNED: u64 = 1 << 62;
 const RELEASING: u64 = 2 << 62;
 const SLOT_SHIFT: u32 = 40;
@@ -367,12 +373,27 @@ pub(crate) struct Claimed {
     /// Runs left to eager copy-back: off, refused arming, owned by another
     /// copy, being released, or demoted.
     pub eager: Vec<(usize, usize)>,
+    /// With [`claim_held`]: the pages newly claimed, held until [`settle`].
+    pub held: Vec<usize>,
 }
 
 /// The pages of `[at, at + len)` (whole pages: the caller declares whole
 /// pages of view memory) are written by `owner.submission`'s shaders into
 /// `owner.copy`'s card copy, which keeps them: nothing comes back.
 pub(crate) fn claim(at: usize, len: usize, owner: Owner) -> Claimed {
+    claim_as(at, len, owner, false)
+}
+
+/// [`claim`], the pages newly claimed held: a release of one (a title
+/// fault, our copy, a kernel call) waits until the claimer [`settle`]s it,
+/// kept or given back. For class C, whose title writes between the copy's
+/// take and the arming are found only after the arming: a fault fetching
+/// the card's bytes before then would overwrite them.
+pub(crate) fn claim_held(at: usize, len: usize, owner: Owner) -> Claimed {
+    claim_as(at, len, owner, true)
+}
+
+fn claim_as(at: usize, len: usize, owner: Owner, hold: bool) -> Claimed {
     let mut done = Claimed::default();
     if len == 0 {
         return done;
@@ -398,6 +419,11 @@ pub(crate) fn claim(at: usize, len: usize, owner: Owner) -> Claimed {
     };
     let slot = slot_of(owner.copy);
     let mine = pack(OWNED, slot, owner.submission);
+    let fresh = if hold {
+        pack(RELEASING, slot, owner.submission)
+    } else {
+        mine
+    };
     // Pages to arm, in runs; reverted to the CPU if arming is refused.
     let mut new: Vec<usize> = Vec::new();
     for page in first..last {
@@ -412,7 +438,7 @@ pub(crate) fn claim(at: usize, len: usize, owner: Owner) -> Claimed {
         };
         let cur = w.load(Ordering::Acquire);
         if cur == 0 {
-            if w.compare_exchange(0, mine, Ordering::AcqRel, Ordering::Acquire)
+            if w.compare_exchange(0, fresh, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
                 new.push(page);
@@ -441,6 +467,9 @@ pub(crate) fn claim(at: usize, len: usize, owner: Owner) -> Claimed {
         let (a, n) = (new[i] * PAGE, (j - i) * PAGE);
         if (h.arm)(a, n) {
             done.pages += j - i;
+            if hold {
+                done.held.extend(new[i]..new[j - 1] + 1);
+            }
             slab(|s| {
                 s.pages
                     .entry(owner.copy)
@@ -450,7 +479,7 @@ pub(crate) fn claim(at: usize, len: usize, owner: Owner) -> Claimed {
         } else {
             for &page in &new[i..j] {
                 if let Some(w) = word(page, false) {
-                    let _ = w.compare_exchange(mine, 0, Ordering::AcqRel, Ordering::Acquire);
+                    let _ = w.compare_exchange(fresh, 0, Ordering::AcqRel, Ordering::Acquire);
                 }
                 eager(&mut done, page);
             }
@@ -494,6 +523,36 @@ pub(crate) struct Released {
 /// guards', the journal's or the remapping lock held.
 pub(crate) fn release(at: usize, len: usize, why: Release) -> Released {
     release_pages(at, len, why, false)
+}
+
+/// Ends the hold [`claim_held`] put on `page`: kept owned, or given back
+/// with nothing fetched ([`Release::Stale`]: title memory there is newer
+/// than what the card copy took). Releases waiting for it go on then. A
+/// page not held is left alone.
+pub(crate) fn settle(page: usize, keep: bool) {
+    let Some(w) = word(page, false) else {
+        return;
+    };
+    let cur = w.load(Ordering::Acquire);
+    if cur & (OWNED | RELEASING) != RELEASING {
+        return;
+    }
+    if keep {
+        w.store(cur ^ RELEASING ^ OWNED, Ordering::Release);
+        return;
+    }
+    let h = hooks().expect("pages held with no hooks");
+    let copy = copy_at(cur >> SLOT_SHIFT & SLOT_MASK);
+    let a = page * PAGE;
+    (h.disarm)(a, PAGE);
+    w.store(0, Ordering::Release);
+    slab(|s| {
+        if let Some(p) = s.pages.get_mut(&copy) {
+            p.remove(&page);
+        }
+    });
+    (h.written)(a, PAGE);
+    COUNTS.releases[Release::Stale as usize].fetch_add(1, Ordering::Relaxed);
 }
 
 /// A kernel call (or DirectStorage) is about to write `[at, at + len)`:
@@ -642,7 +701,15 @@ fn release_pages(at: usize, len: usize, why: Release, whole: bool) -> Released {
             submission: w & SUBMISSION_MASK,
         };
         if !whole {
+            #[cfg(feature = "diagnostics")]
+            let began = std::time::Instant::now();
             (h.wait)(owner.submission);
+            #[cfg(feature = "diagnostics")]
+            if matches!(why, Release::TitleFault) {
+                COUNTS
+                    .title_wait_us
+                    .fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
             let mut buf = vec![0u8; n];
             if (h.fetch)(owner, a, &mut buf) {
                 (h.write)(a, &buf);
@@ -704,6 +771,9 @@ struct Counts {
     refused: AtomicU64,
     demoted: AtomicU64,
     fetch_failed: AtomicU64,
+    /// Microseconds title threads waited for a claiming flight in their
+    /// faults' releases.
+    title_wait_us: AtomicU64,
     releases: [AtomicU64; RELEASES],
     fetched: [AtomicU64; RELEASES],
 }
@@ -716,6 +786,7 @@ static COUNTS: Counts = Counts {
     refused: AtomicU64::new(0),
     demoted: AtomicU64::new(0),
     fetch_failed: AtomicU64::new(0),
+    title_wait_us: AtomicU64::new(0),
     releases: [const { AtomicU64::new(0) }; RELEASES],
     fetched: [const { AtomicU64::new(0) }; RELEASES],
 };
@@ -737,6 +808,7 @@ pub(crate) fn line(frames: f64) {
         "copy let go",
         "new copy",
         "shutdown",
+        "stale private",
     ];
     let releases = NAMES
         .iter()
@@ -752,13 +824,14 @@ pub(crate) fn line(frames: f64) {
         .join(", ");
     let owned = slab(|s| s.pages.values().map(BTreeSet::len).sum::<usize>());
     tracing::info!(
-        "lazy copy-back per frame (VICTORY_LAZY_BACK): {:.1} pages claimed, {:.1} claimed again with nothing fetched ({:.2} MB not copied back), {:.1} left eager ({:.1} refused arming); released: {releases}; {:.2} MB of sends left out for owned pages; {owned} pages owned now ({:.1} MB), {} pages demoted, {} fetches failed since the start",
+        "lazy copy-back per frame (VICTORY_LAZY_BACK): {:.1} pages claimed, {:.1} claimed again with nothing fetched ({:.2} MB not copied back), {:.1} left eager ({:.1} refused arming); released: {releases}; title threads waited {:.2} ms for claiming flights; {:.2} MB of sends left out for owned pages; {owned} pages owned now ({:.1} MB), {} pages demoted, {} fetches failed since the start",
         t(&COUNTS.claimed),
         t(&COUNTS.reclaimed),
         // Every page claimed or claimed again is a page not copied back.
         (COUNTS.claimed_bytes.swap(0, Ordering::Relaxed) as f64 / frames) / 1048576.0,
         t(&COUNTS.eager),
         t(&COUNTS.refused),
+        t(&COUNTS.title_wait_us) / 1000.0,
         (crate::shadow::SENDS_SKIPPED.swap(0, Ordering::Relaxed) as f64 / frames) / 1048576.0,
         (owned * PAGE) as f64 / 1048576.0,
         COUNTS.demoted.load(Ordering::Relaxed),

@@ -191,9 +191,19 @@ pub(crate) enum C {
     FillsOnce,
     GpuWritesOnce,
     TableBuffersLeft,
+    /// Askings' copies of stale pages (`Shadow::copy_stale`): bytes of
+    /// pages taken whole; pages only partly in the range, copied in part and
+    /// left stale (upstream #3289's case), the first since the page was last
+    /// written and its bytes, then again since (bytes); and with
+    /// `VICTORY_REFRESH_WHOLE_PAGES=1`, bytes a refresh was widened by.
+    TakenWholeBytes,
+    TakenPartFirst,
+    TakenPartFirstBytes,
+    TakenPartAgainBytes,
+    WidenedBytes,
 }
-const COUNTERS: usize = 109;
-const _: () = assert!((C::TableBuffersLeft as usize) < COUNTERS);
+const COUNTERS: usize = 114;
+const _: () = assert!((C::WidenedBytes as usize) < COUNTERS);
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
 pub(crate) fn add(c: C, n: u64) {
@@ -1570,6 +1580,14 @@ pub(crate) fn log(frames: f64) {
     crate::owner::line(frames);
     crate::watch::lazy_line(frames);
     crate::watch::fault_waits::line(frames);
+    tracing::info!(
+        "  stale pages an asking copied, per frame: {:.1} MB of pages taken whole; pages only partly in the range (copied in          part, left stale): {:.0} the first time since written, {:.1} MB, and {:.1} MB again since (#3289's case); refreshes          widened to whole pages by {:.1} MB (VICTORY_REFRESH_WHOLE_PAGES)",
+        c[C::TakenWholeBytes as usize] / 1e6,
+        c[C::TakenPartFirst as usize],
+        c[C::TakenPartFirstBytes as usize] / 1e6,
+        c[C::TakenPartAgainBytes as usize] / 1e6,
+        c[C::WidenedBytes as usize] / 1e6,
+    );
     crate::draw::window_line(frames);
     tracing::info!(
         "  waits for every earlier shader write, per frame: {:.0} for the title's barrier groups, {:.0} \

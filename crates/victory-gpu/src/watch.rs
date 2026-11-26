@@ -3005,6 +3005,150 @@ pub fn title_memory_reserved(at: usize, len: usize, protect: u32, kind: u32) {
     if protect & WRITECOMBINE != 0 && kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0 {
         kinds.insert(at, end);
     }
+    drop(kinds);
+    // Class C ([`lazy_private_mode`]): write-combined, 2 MiB pages, no
+    // 64 KiB-page bit.
+    if lazy_private_mode() != 0 {
+        let mut private = LAZY_PRIVATE.write().unwrap_or_else(|e| e.into_inner());
+        let stale: Vec<usize> = private
+            .range(..end)
+            .filter(|(_, e)| **e > at)
+            .map(|(&s, _)| s)
+            .collect();
+        for s in stale {
+            private.remove(&s);
+        }
+        if protect & WRITECOMBINE != 0 && kind & PAGES_64K == 0x2000_0000 {
+            private.insert(at, end);
+        }
+    }
+}
+
+/// Whether lazy copy-back also takes class C (`VICTORY_LAZY_PRIVATE`): 0
+/// off (`=0`), 1 on (the default), 2 on with the check (`=verify`, [`lazy_verify`]).
+///
+/// Class C is the title's write-combined private memory of 2 MiB pages
+/// (protection 0x2400 with the console's write-combined bit, type
+/// 0x20000000 without the 64 KiB-page bit): CPU-written every frame (the
+/// kernel's write watch finds ~14,000 4 KiB pages a frame) and GPU-written,
+/// and most of our copy-back (census run 380: ~6,900 4 KiB pages a frame).
+/// The two sides keep apart: of the 22,632 4 KiB pages the GPU wrote, 1.1 %
+/// were written by the title after (3.9 % of 64 KiB pages;
+/// `inplace/CARD-PLACEMENT.md` §3). So what shaders write there can stay on
+/// the card until the title touches it, as for class D.
+///
+/// Private memory has no other mapping: a release writes the fetched bytes
+/// through the title's own address, opened for the write ([`owner_write`]).
+/// And no guard says whether the title wrote a block since the copy took
+/// it: the claim asks the kernel's write watch after the blocks lost their
+/// access, and gives back (nothing fetched) every page written since the
+/// copy last took it (`Host::claim_lazy`).
+pub(crate) fn lazy_private_mode() -> u8 {
+    #[cfg(test)]
+    if LAZY_PRIVATE_FORCE.load(std::sync::atomic::Ordering::SeqCst) {
+        return 2;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_LAZY_PRIVATE").as_deref() {
+        Ok("0") => 0,
+        Ok("verify") | Ok("2") => 2,
+        // On (runs 398, 404); tests turn it on themselves.
+        _ => u8::from(!cfg!(test)),
+    })
+}
+
+/// Tests: class C taken, with the check.
+#[cfg(test)]
+pub(crate) static LAZY_PRIVATE_FORCE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Class C reservations ([`lazy_private_mode`]), start -> end.
+static LAZY_PRIVATE: std::sync::RwLock<BTreeMap<usize, usize>> =
+    std::sync::RwLock::new(BTreeMap::new());
+
+/// Whether the block at `at` lies in a class C reservation lazy copy-back
+/// may take ([`lazy_private_mode`]).
+pub(crate) fn lazy_private_at(at: usize) -> bool {
+    lazy_private_mode() != 0
+        && LAZY_PRIVATE
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .range(..=at)
+            .next_back()
+            .is_some_and(|(_, &end)| at + BLOCK <= end)
+}
+
+/// With `VICTORY_LAZY_PRIVATE=verify`: one block in sixteen of class C has
+/// a hash of its title bytes taken when it is claimed; when its release
+/// writes the fetched bytes the title bytes are hashed again, and must not
+/// have changed (no write may land on a block without access). Counts:
+/// checked, differed.
+pub(crate) mod lazy_verify {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    static HASHES: Mutex<Option<HashMap<usize, u64>>> = Mutex::new(None);
+    pub(crate) static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+    pub(crate) fn hash(bytes: &[u8]) -> u64 {
+        // FNV-1a over 8 bytes at a time.
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for c in bytes.chunks(8) {
+            let mut w = [0u8; 8];
+            w[..c.len()].copy_from_slice(c);
+            h ^= u64::from_le_bytes(w);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+
+    /// Block `block` is claimed now with these title bytes.
+    pub(crate) fn claimed(block: usize, bytes: &[u8]) {
+        let mut m = HASHES.lock().unwrap_or_else(|e| e.into_inner());
+        m.get_or_insert_with(HashMap::new)
+            .insert(block, hash(bytes));
+        COUNTS[0].fetch_add(1, Relaxed);
+    }
+
+    /// The claim of `block` is given back with nothing fetched.
+    pub(crate) fn forget(block: usize) {
+        if let Some(m) = HASHES.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            m.remove(&block);
+        }
+    }
+
+    /// The release of `block` is about to write it: its title bytes are
+    /// `bytes` now.
+    pub(crate) fn releasing(block: usize, bytes: &[u8]) {
+        let was = HASHES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .and_then(|m| m.remove(&block));
+        if let Some(was) = was {
+            COUNTS[1].fetch_add(1, Relaxed);
+            if was != hash(bytes) {
+                let n = COUNTS[2].fetch_add(1, Relaxed) + 1;
+                if n <= 32 || n.is_power_of_two() {
+                    tracing::error!(
+                        block = format_args!("{:#x}", block * super::BLOCK),
+                        n,
+                        "lazy copy-back of private memory (VICTORY_LAZY_PRIVATE=verify): title bytes changed while the block was \
+                         claimed without access: a write the claim did not see would be lost"
+                    );
+                }
+            }
+        }
+    }
+
+    pub(crate) fn line() {
+        let [claimed, checked, differed] = [0, 1, 2].map(|i| COUNTS[i].load(Relaxed));
+        tracing::info!(
+            "lazy copy-back of private memory, verified since the start: {claimed} blocks hashed at their claim, {checked} \
+             checked at their release, {differed} changed (must be 0)"
+        );
+    }
 }
 
 /// Write-combined placeholder reservations, start -> end
@@ -3039,9 +3183,11 @@ enum Lazy {
     /// Demoted (released by the title or our copies too often): left to
     /// the eager way before a claim is tried.
     Demoted,
+    /// Of the claimable: class C's private memory ([`lazy_private_mode`]).
+    Private,
 }
 
-const LAZY_KINDS: usize = 9;
+const LAZY_KINDS: usize = 10;
 static LAZY_COUNTS: [std::sync::atomic::AtomicU64; LAZY_KINDS] =
     [const { std::sync::atomic::AtomicU64::new(0) }; LAZY_KINDS];
 
@@ -3059,7 +3205,7 @@ pub(crate) fn lazy_line(frames: f64) {
         LAZY_COUNTS[k as usize].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames
     };
     tracing::info!(
-        "lazy copy-back's blocks of write-combined view memory per frame: claimable {:.1} guarded clean, {:.1} never guarded ({:.1} of them shown at more than one address); not: {:.1} a kernel write under way, {:.1} written by the CPU since guarded, {:.1} guarded but not clean, {:.1} shown at more than {LAZY_MANY} addresses, {:.1} arming failed, {:.1} demoted",
+        "lazy copy-back's blocks of write-combined view memory per frame: claimable {:.1} guarded clean, {:.1} never guarded ({:.1} of them shown at more than one address); not: {:.1} a kernel write under way, {:.1} written by the CPU since guarded, {:.1} guarded but not clean, {:.1} shown at more than {LAZY_MANY} addresses, {:.1} arming failed, {:.1} demoted; of the claimable {:.1} class C's private memory (VICTORY_LAZY_PRIVATE)",
         t(Lazy::Guarded),
         t(Lazy::Never),
         t(Lazy::Aliased),
@@ -3069,7 +3215,11 @@ pub(crate) fn lazy_line(frames: f64) {
         t(Lazy::Many),
         t(Lazy::ArmFailed),
         t(Lazy::Demoted),
+        t(Lazy::Private),
     );
+    if lazy_private_mode() == 2 {
+        lazy_verify::line();
+    }
 }
 
 /// Whether `block` and its other addresses `aliases` may be claimed now,
@@ -3118,12 +3268,14 @@ fn lazy_refusal(g: &Guards, block: usize, aliases: &[usize]) -> Option<Lazy> {
 /// moves on).
 pub(crate) fn lazy_candidates(a: usize, b: usize) -> Vec<(usize, usize)> {
     let kinds = LAZY_KIND.read().unwrap_or_else(|e| e.into_inner());
+    let private = |block: usize| lazy_private_at(block * BLOCK);
     let in_kind = |block: usize| {
         let at = block * BLOCK;
         kinds
             .range(..=at)
             .next_back()
             .is_some_and(|(_, &end)| at + BLOCK <= end)
+            || private(block)
     };
     let mut out: Vec<(usize, usize)> = Vec::new();
     let blocks = a / BLOCK..b / BLOCK;
@@ -3137,8 +3289,21 @@ pub(crate) fn lazy_candidates(a: usize, b: usize) -> Vec<(usize, usize)> {
             lazy_count(Lazy::Demoted);
             continue;
         }
+        // Class C: private memory, no guard and no other address. Only a
+        // kernel write under way keeps it from a claim here; whether the
+        // title wrote it since the copy took it is asked after the arming
+        // (`Host::claim_lazy`).
         let ok = crate::owner::owned(block)
-            || in_kind(block) && {
+            || private(block) && {
+                if g.busy(block) {
+                    lazy_count(Lazy::Busy);
+                    false
+                } else {
+                    lazy_count(Lazy::Private);
+                    true
+                }
+            }
+            || !private(block) && in_kind(block) && {
                 let aliases = s.as_ref().map(|s| s.aliases(block)).unwrap_or_default();
                 match lazy_refusal(&g, block, &aliases) {
                     Some(why) => {
@@ -3162,12 +3327,95 @@ pub(crate) fn lazy_candidates(a: usize, b: usize) -> Vec<(usize, usize)> {
             continue;
         }
         let (lo, hi) = (block * BLOCK, (block + 1) * BLOCK);
+        // Runs of one kind (class C's are asked again after the arming).
         match out.last_mut() {
-            Some(last) if last.1 == lo => last.1 = hi,
+            Some(last) if last.1 == lo && private(block) == private(block - 1) => last.1 = hi,
             _ => out.push((lo, hi)),
         }
     }
     out
+}
+
+/// Asks the kernel's write watch now for the pages of `[start, end)` (whole
+/// pages) and notes what it found in the journal under a new asking: the
+/// journal's last write of each page written since tracking began. Unlike
+/// [`writes`] it never answers from an asking ahead: what came after that
+/// asking is wanted. `None` if the memory is not write-watched.
+pub(crate) fn written_now(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+    use windows_sys::Win32::System::Memory::GetWriteWatch;
+    const WRITE_WATCH_FLAG_RESET: u32 = 1;
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    let j = &mut *j;
+    let mut count = (last - first) * PAGE / KERNEL_PAGE;
+    j.found.resize(count.max(j.found.len()), 0);
+    let mut granularity = 0;
+    // SAFETY: the answer buffer holds `count` entries.
+    let failed = unsafe {
+        GetWriteWatch(
+            WRITE_WATCH_FLAG_RESET,
+            (first * PAGE) as *const _,
+            (last - first) * PAGE,
+            j.found.as_mut_ptr().cast(),
+            &mut count,
+            &mut granularity,
+        )
+    } != 0;
+    if failed {
+        return None;
+    }
+    j.asked += 1;
+    let now = j.asked;
+    for k in 0..count {
+        let page = j.found[k] / PAGE;
+        note(j, page, now);
+    }
+    Some((
+        now,
+        j.written
+            .range(first..last)
+            .map(|(&p, &w)| (p, w))
+            .collect(),
+    ))
+}
+
+/// Class C's check after a claim of `[ca, cb)` (whole blocks) has taken
+/// their access ([`lazy_private_mode`]): the kernel's write watch is asked
+/// now, and each page `held` (newly claimed by
+/// [`crate::owner::claim_held`]) is settled: kept if the copy took the
+/// title's last write of it (`took(page, last write)`), else given back
+/// with nothing fetched and returned, to go the eager way. Memory the
+/// kernel does not watch is all given back. Called with no lock held: a
+/// release of a held page (a title fault, a refresh) waits for this.
+///
+/// A never-touched (demand-zero) 4 KiB page that is read and then loses
+/// its access is reported written (ww2.py): such a page is given back.
+/// Class C pages are written every frame, so in the game that is rare.
+pub(crate) fn lazy_private_given_back(
+    ca: usize,
+    cb: usize,
+    held: &[usize],
+    took: impl Fn(usize, u64) -> bool,
+) -> Vec<usize> {
+    if held.is_empty() {
+        return Vec::new();
+    }
+    let written = written_now(ca, cb);
+    let mut back = Vec::new();
+    for &page in held {
+        let current = written.as_ref().is_some_and(|(_, w)| {
+            let last = w
+                .binary_search_by_key(&page, |&(p, _)| p)
+                .map_or(0, |k| w[k].1);
+            took(page, last)
+        });
+        crate::owner::settle(page, current);
+        if !current {
+            lazy_verify::forget(page);
+            back.push(page);
+        }
+    }
+    back
 }
 
 /// Sets `[at, at + len)` to `protect`, as one call.
@@ -3235,6 +3483,15 @@ pub(crate) fn owner_arm(at: usize, len: usize) -> bool {
             crate::owner::add_alias(b, *block);
         }
     }
+    // Noted before any address loses its access: a title touch then
+    // releases the block at once, and its disarming must find what each
+    // address had (else it gave back read-only: a private block of class C
+    // was left read-only with no guard over it, and the title's next write
+    // faulted for ever).
+    LAZY_ARMED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .extend(plan.iter().cloned());
     let mut done: Vec<(usize, bool)> = Vec::new();
     let mut failed = false;
     'arm: for (_, shows) in &plan {
@@ -3250,15 +3507,15 @@ pub(crate) fn owner_arm(at: usize, len: usize) -> bool {
         for (b, guarded) in done {
             let _ = set_protection(b * BLOCK, BLOCK, lazy_restore(guarded));
         }
+        let mut armed = LAZY_ARMED.lock().unwrap_or_else(|e| e.into_inner());
         for (block, _) in &plan {
             crate::owner::remove_aliases_of(*block);
+            armed.remove(block);
         }
         lazy_count(Lazy::ArmFailed);
         return false;
     }
     drop(g);
-    let mut armed = LAZY_ARMED.lock().unwrap_or_else(|e| e.into_inner());
-    armed.extend(plan);
     true
 }
 
@@ -3269,7 +3526,11 @@ pub(crate) fn owner_disarm(at: usize, len: usize) {
     let _g = guards();
     let mut armed = LAZY_ARMED.lock().unwrap_or_else(|e| e.into_inner());
     for block in at / BLOCK..(at + len).div_ceil(BLOCK) {
-        let shows = armed.remove(&block).unwrap_or_else(|| vec![(block, true)]);
+        // (Not armed by `owner_arm`: a guarded view's block goes back
+        // read-only, class C's private memory, never guarded, read-write.)
+        let shows = armed
+            .remove(&block)
+            .unwrap_or_else(|| vec![(block, !lazy_private_at(block * BLOCK))]);
         let _claims = Claims::of(shows.iter().map(|&(b, _)| b));
         for (b, guarded) in shows {
             let _ = set_protection(b * BLOCK, BLOCK, lazy_restore(guarded));
@@ -3299,6 +3560,18 @@ pub(crate) fn owner_write(at: usize, data: &[u8]) {
     let raw = RAW_WRITE.with(std::cell::Cell::get);
     let aliased = !raw && ALIAS.get().is_some_and(|write| write(at, data));
     if !aliased && set_protection(at, len, PAGE_READWRITE) {
+        // `VICTORY_LAZY_PRIVATE=verify`: the title bytes must be as the
+        // claim left them.
+        if lazy_private_mode() == 2 {
+            for block in at / BLOCK..(at + len).div_ceil(BLOCK) {
+                let (a, b) = ((block * BLOCK).max(at), ((block + 1) * BLOCK).min(at + len));
+                if b - a == BLOCK {
+                    // SAFETY: opened just above, ours until the access goes back.
+                    let now = unsafe { std::slice::from_raw_parts(a as *const u8, BLOCK) };
+                    lazy_verify::releasing(block, now);
+                }
+            }
+        }
         // SAFETY: title view memory just opened for this write; no one
         // else writes it while it is owned (every access faults to the
         // release, which waits for this one).
@@ -4862,8 +5135,286 @@ mod write_back_tests {
             )
         }
 
+        /// [`claim_at`] as class C claims: new pages held until settled.
+        fn claim_held_at(at: usize, blocks: usize) -> owner::Claimed {
+            owner::claim_held(
+                at,
+                blocks * BLOCK,
+                Owner {
+                    copy: 0x5a4e,
+                    submission: 9,
+                },
+            )
+        }
+
         fn claim(t: &Twice, blocks: usize) -> owner::Claimed {
             claim_at(t.view, blocks)
+        }
+
+        /// Class C (`VICTORY_LAZY_PRIVATE`): write-watched private memory
+        /// reserved write-combined with 2 MiB pages, its kernel bits
+        /// cleared as a refresh leaves them. Kept allocated: the journal
+        /// keeps its pages, and a later allocation at these addresses
+        /// would find them written.
+        struct Private {
+            at: usize,
+            len: usize,
+        }
+
+        impl Private {
+            fn new(blocks: usize) -> Private {
+                use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, VirtualAlloc};
+                const MEM_WRITE_WATCH: u32 = 0x20_0000;
+                LAZY_PRIVATE_FORCE.store(true, std::sync::atomic::Ordering::SeqCst);
+                let len = blocks * BLOCK;
+                // SAFETY: a fresh allocation of ours.
+                let at = unsafe {
+                    VirtualAlloc(
+                        std::ptr::null(),
+                        len,
+                        MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                        PAGE_READWRITE,
+                    )
+                } as usize;
+                assert!(at != 0 && at % BLOCK == 0);
+                title_memory_reserved(at, len, 0x2404, 0x2000_3000);
+                assert!(written_now(at, at + len).is_some());
+                Private { at, len }
+            }
+
+            /// A refresh: the asking number the copy took everything at.
+            fn refresh(&self) -> u64 {
+                written_now(self.at, self.at + self.len)
+                    .expect("write-watched")
+                    .0
+            }
+        }
+
+        impl Drop for Private {
+            fn drop(&mut self) {
+                owner::release(self.at, self.len, owner::Release::Shutdown);
+                LAZY_PRIVATE_FORCE.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        fn poke(at: usize, v: u8) {
+            // SAFETY: test memory of ours; a fault there is handled.
+            unsafe { (at as *mut u8).write_volatile(v) };
+        }
+
+        fn peek(at: usize) -> u8 {
+            // SAFETY: as `poke`.
+            unsafe { (at as *const u8).read_volatile() }
+        }
+
+        #[test]
+        fn class_c_blocks_are_candidates_and_other_private_memory_is_not() {
+            let _s = hooks();
+            let c = Private::new(2);
+            assert_eq!(
+                lazy_candidates(c.at, c.at + 2 * BLOCK),
+                vec![(c.at, c.at + 2 * BLOCK)]
+            );
+            // Not write-combined: not class C.
+            let other = Private::new(1);
+            title_memory_reserved(other.at, BLOCK, 0x4, 0x2000_3000);
+            assert_eq!(lazy_candidates(other.at, other.at + BLOCK), vec![]);
+        }
+
+        /// A page the title wrote after the copy took it, before the claim
+        /// took its access: given back untouched, nothing fetched; the
+        /// other page stays claimed and is fetched on a touch.
+        #[test]
+        fn a_class_c_page_written_after_the_copy_took_it_is_given_back_untouched() {
+            let _s = hooks();
+            let c = Private::new(2);
+            let took = c.refresh();
+            poke(c.at + BLOCK + 40, 0x11);
+            let claimed = claim_held_at(c.at, 2);
+            assert_eq!(claimed.held, vec![c.at / PAGE, c.at / PAGE + 1]);
+            let back =
+                lazy_private_given_back(c.at, c.at + 2 * BLOCK, &claimed.held, |_, w| w <= took);
+            assert_eq!(back, vec![(c.at + BLOCK) / PAGE]);
+            assert!(!owner::owned((c.at + BLOCK) / PAGE));
+            assert_eq!(protection(c.at + BLOCK), PAGE_READWRITE);
+            let before = fetches();
+            assert_eq!(peek(c.at + BLOCK + 40), 0x11, "the title's byte");
+            assert_eq!(fetches(), before, "nothing fetched");
+            assert_eq!(protection(c.at), PAGE_NOACCESS);
+            assert_eq!(peek(c.at + 5), CARD, "the claimed page, fetched");
+            // Claimed again, kept, then claimed for the next flight: owned
+            // already (its bytes on the card only), not held, never given
+            // back.
+            let took = c.refresh();
+            let first = claim_held_at(c.at, 1);
+            assert_eq!(first.held, vec![c.at / PAGE]);
+            assert!(
+                lazy_private_given_back(c.at, c.at + BLOCK, &first.held, |_, w| w <= took)
+                    .is_empty()
+            );
+            let again = claim_held_at(c.at, 1);
+            assert_eq!((again.reclaimed, again.held.len()), (1, 0));
+            assert!(owner::owned(c.at / PAGE));
+        }
+
+        /// A title write to a claimed class C page faults, the card's bytes
+        /// are fetched, and the write lands on them; with the check, the
+        /// title bytes hashed at the claim are found unchanged.
+        #[test]
+        fn a_title_write_to_a_claimed_class_c_page_lands_on_the_fetched_bytes() {
+            let _s = hooks();
+            let c = Private::new(1);
+            // Every 4 KiB page touched first: a never-touched page that the
+            // hash reads is reported written once its access goes (ww2.py).
+            for k in 0..BLOCK / KERNEL_PAGE {
+                poke(c.at + k * KERNEL_PAGE, 0);
+            }
+            poke(c.at + 3, 0x33);
+            let took = c.refresh();
+            let mut bytes = vec![0u8; BLOCK];
+            assert!(crate::host::read_into(c.at as *const u8, &mut bytes));
+            lazy_verify::claimed(c.at / BLOCK, &bytes);
+            let counts =
+                |i: usize| lazy_verify::COUNTS[i].load(std::sync::atomic::Ordering::SeqCst);
+            let (checked, differed) = (counts(1), counts(2));
+            let claimed = claim_held_at(c.at, 1);
+            assert_eq!(claimed.pages, 1);
+            let seen = std::cell::RefCell::new(Vec::new());
+            let back = lazy_private_given_back(c.at, c.at + BLOCK, &claimed.held, |page, w| {
+                seen.borrow_mut().push((page, w));
+                w <= took
+            });
+            assert!(
+                back.is_empty(),
+                "given back {back:?}: took {took}, the check saw {:?}",
+                seen.borrow()
+            );
+            std::thread::scope(|s| {
+                s.spawn(|| poke(c.at + 100, 0x44));
+            });
+            assert_eq!(peek(c.at + 100), 0x44, "the title's write");
+            assert_eq!(peek(c.at + 101), CARD, "on the fetched bytes");
+            assert_eq!(peek(c.at + 3), CARD);
+            assert_eq!((counts(1), counts(2)), (checked + 1, differed));
+        }
+
+        /// Title threads write class C memory all the time while it is
+        /// taken by refreshes, claimed, checked and touched: every title
+        /// write survives (a write the check missed would be overwritten by
+        /// the card's bytes at its fetch).
+        #[test]
+        fn title_writes_racing_class_c_claims_are_never_lost() {
+            use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::SeqCst};
+            let _s = hooks();
+            const BLOCKS: usize = 8;
+            let c = Private::new(BLOCKS);
+            let (at, len) = (c.at, c.len);
+            // 0 paused, 1 writing; the writer's acknowledged phase; writes done.
+            let phase = AtomicU8::new(0);
+            let seen = AtomicU8::new(0);
+            let done = AtomicU64::new(0);
+            let value = AtomicU8::new(1);
+            let stop = AtomicBool::new(false);
+            let written: Mutex<std::collections::HashMap<usize, u8>> = Mutex::default();
+            // Where each side is, for the watchdog: the main thread's step
+            // (round * 16 + step), the writer's last address and whether it
+            // is inside a write.
+            let step = AtomicU64::new(0);
+            let in_write = AtomicU64::new(0);
+            let finished = AtomicBool::new(false);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    for _ in 0..200 {
+                        if finished.load(SeqCst) {
+                            return;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                    let blocks: Vec<String> = (0..BLOCKS)
+                        .map(|b| {
+                            let a = at + b * BLOCK;
+                            format!("{b}: owned {} prot {:#x}", owner::owned(a / PAGE), protection(a))
+                        })
+                        .collect();
+                    eprintln!(
+                        "watchdog: stuck after 20 s: main at step {:#x} (round {}), writer phase {} seen {} done {} in a write at {:#x}; blocks {}",
+                        step.load(SeqCst),
+                        step.load(SeqCst) / 16,
+                        phase.load(SeqCst),
+                        seen.load(SeqCst),
+                        done.load(SeqCst),
+                        in_write.load(SeqCst),
+                        blocks.join(", ")
+                    );
+                    std::process::exit(3);
+                });
+                s.spawn(|| {
+                    let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+                    while !stop.load(SeqCst) {
+                        let p = phase.load(SeqCst);
+                        seen.store(p, SeqCst);
+                        if p == 0 {
+                            std::thread::yield_now();
+                            continue;
+                        }
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        let a = at + (x as usize % len);
+                        let v = value.load(SeqCst);
+                        in_write.store(a as u64, SeqCst);
+                        poke(a, v);
+                        in_write.store(0, SeqCst);
+                        written.lock().unwrap().insert(a, v);
+                        done.fetch_add(1, SeqCst);
+                    }
+                });
+                let pause = || {
+                    phase.store(0, SeqCst);
+                    while seen.load(SeqCst) != 0 {
+                        std::thread::yield_now();
+                    }
+                };
+                let run_for = |n: u64| {
+                    let until = done.load(SeqCst) + n;
+                    phase.store(1, SeqCst);
+                    while done.load(SeqCst) < until {
+                        std::thread::yield_now();
+                    }
+                };
+                for round in 0..60u8 {
+                    let at_step = |k: u64| step.store(u64::from(round) * 16 + k, SeqCst);
+                    at_step(1);
+                    pause();
+                    at_step(2);
+                    let took = c.refresh();
+                    written.lock().unwrap().clear();
+                    value.store(round % 100 + 1, SeqCst);
+                    // Writes between the copy's take and the arming, then
+                    // during the claim and its check, then on claimed pages.
+                    run_for(u64::from(round % 7) * 3);
+                    at_step(3);
+                    let claimed = claim_held_at(at, BLOCKS);
+                    at_step(4);
+                    lazy_private_given_back(at, at + len, &claimed.held, |_, w| w <= took);
+                    at_step(5);
+                    run_for(50);
+                    at_step(6);
+                    pause();
+                    at_step(7);
+                    for (&a, &v) in written.lock().unwrap().iter() {
+                        assert_eq!(
+                            peek(a),
+                            v,
+                            "round {round}: a title write at {a:#x} was lost"
+                        );
+                    }
+                    at_step(8);
+                    owner::release(at, len, owner::Release::Shutdown);
+                }
+                stop.store(true, SeqCst);
+                finished.store(true, SeqCst);
+            });
         }
 
         #[test]

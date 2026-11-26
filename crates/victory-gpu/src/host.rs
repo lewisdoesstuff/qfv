@@ -4528,18 +4528,62 @@ fn claim_lazy(
             }
             let mut cursor = from;
             for (ca, cb) in candidates {
-                let claimed = crate::owner::claim(
-                    ca,
-                    cb - ca,
-                    crate::owner::Owner {
-                        copy: shadow.id(),
-                        submission,
-                    },
-                );
+                // Class C (`VICTORY_LAZY_PRIVATE`): which pages are owned
+                // already (by an earlier flight), and with `verify` the
+                // hashes of some blocks' title bytes before they lose their
+                // access.
+                let private = crate::watch::lazy_private_at(ca);
+                // The copy's stamps, taken now: the check after the arming
+                // holds pages a refresh of this buffer may wait for.
+                let stamps = if private {
+                    shadow.took_stamps(ca / PAGE, cb / PAGE)
+                } else {
+                    Vec::new()
+                };
+                if private && crate::watch::lazy_private_mode() == 2 {
+                    for block in ca / PAGE..cb / PAGE {
+                        if !crate::owner::owned(block) && block % 16 == 0 {
+                            let mut bytes = vec![0u8; PAGE];
+                            if read((block * PAGE) as *const u8, bytes.as_mut_ptr(), PAGE) {
+                                crate::watch::lazy_verify::claimed(block, &bytes);
+                            }
+                        }
+                    }
+                }
+                let owner = crate::owner::Owner {
+                    copy: shadow.id(),
+                    submission,
+                };
+                let claimed = if private {
+                    crate::owner::claim_held(ca, cb - ca, owner)
+                } else {
+                    crate::owner::claim(ca, cb - ca, owner)
+                };
                 if cursor < ca {
                     kept.push((cursor, ca));
                 }
                 kept.extend(claimed.eager.iter().copied());
+                if private {
+                    // Their access is gone now: a title write from here on
+                    // faults and releases. One that came before is in the
+                    // kernel's write watch: a page newly claimed that the
+                    // title wrote after the copy last took it holds bytes
+                    // the card copy lacks; it is given back before the
+                    // flight runs, nothing fetched, and goes the eager way.
+                    // Until then the pages are held: a fault waits.
+                    let base = ca / PAGE;
+                    for page in
+                        crate::watch::lazy_private_given_back(ca, cb, &claimed.held, |page, w| {
+                            let stamp = stamps[page - base];
+                            stamp != 0 && w <= stamp
+                        })
+                    {
+                        match kept.last_mut() {
+                            Some(last) if last.1 == page * PAGE => last.1 += PAGE,
+                            _ => kept.push((page * PAGE, (page + 1) * PAGE)),
+                        }
+                    }
+                }
                 cursor = cb;
             }
             if cursor < to {
@@ -4584,6 +4628,43 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
         }
     }
     back
+}
+
+/// `VICTORY_RESIDENCY_PRIORITY=1` (off by default): our buffers in the
+/// card's memory of 64 KiB and more (copies of title buffers, windows) get
+/// the HIGH residency priority. Under memory pressure the driver then
+/// evicts other things first (the title's textures, NORMAL).
+fn residency_priority() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RESIDENCY_PRIORITY").is_some_and(|v| v == "1"))
+}
+
+/// Gives `buffer` the HIGH residency priority, if [`residency_priority`].
+fn residency_high(device: &ID3D12Device, buffer: Option<&ID3D12Resource>) {
+    use std::sync::atomic::AtomicU64;
+    static SET: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    if !residency_priority() {
+        return;
+    }
+    let (Some(buffer), Ok(device)) = (buffer, device.cast::<ID3D12Device1>()) else {
+        return;
+    };
+    let Ok(pageable) = buffer.cast::<ID3D12Pageable>() else {
+        return;
+    };
+    let objects = [Some(pageable)];
+    let priorities = [D3D12_RESIDENCY_PRIORITY_HIGH];
+    // SAFETY: one live object and its priority.
+    let ok =
+        unsafe { device.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) }.is_ok();
+    let n = SET[usize::from(!ok)].fetch_add(1, Ordering::Relaxed) + 1;
+    if n == 1 || n.is_multiple_of(1024) {
+        tracing::info!(
+            "residency priority HIGH (VICTORY_RESIDENCY_PRIORITY=1): {} of our card buffers so far, {} refused",
+            SET[0].load(Ordering::Relaxed),
+            SET[1].load(Ordering::Relaxed)
+        );
+    }
 }
 
 /// The walls trace (`VICTORY_WALLS_TRACE=1` or `2`; off by default): log
@@ -10787,7 +10868,12 @@ impl Host {
             )
         };
         match made {
-            Ok(()) => buffer,
+            Ok(()) => {
+                if size >= 64 << 10 {
+                    residency_high(&self.device, buffer.as_ref());
+                }
+                buffer
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no unordered-access buffer");
                 None
