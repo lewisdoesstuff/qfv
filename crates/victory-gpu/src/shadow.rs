@@ -4623,6 +4623,26 @@ impl Shadow {
         }
     }
 
+    /// Whether the copy took page `page` (a 64 KiB page number) at or
+    /// after asking `write`, the journal's last write of it (0: none
+    /// found): the copy holds the title's bytes there.
+    /// The copy's stamps of pages `[first, last)` (64 KiB page numbers):
+    /// the asking it last took each at, 0 for never or outside the buffer.
+    /// Taken before a class C claim: its check runs with no lock of ours
+    /// held, as a refresh may hold this one while it waits for a held page.
+    pub(crate) fn took_stamps(&self, first: usize, last: usize) -> Vec<u64> {
+        let base = self.start as usize / PAGE;
+        let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        (first..last)
+            .map(|page| {
+                page.checked_sub(base)
+                    .and_then(|i| copied.get(i))
+                    .copied()
+                    .unwrap_or(0)
+            })
+            .collect()
+    }
+
     /// Copies the pages of `[from, to)` written after their last copy
     /// (`written`: last writes by page, in page order; `now`: this
     /// asking), whole pages within the buffer.

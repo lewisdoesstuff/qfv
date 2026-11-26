@@ -4504,18 +4504,62 @@ fn claim_lazy(
             }
             let mut cursor = from;
             for (ca, cb) in candidates {
-                let claimed = crate::owner::claim(
-                    ca,
-                    cb - ca,
-                    crate::owner::Owner {
-                        copy: shadow.id(),
-                        submission,
-                    },
-                );
+                // Class C (`VICTORY_LAZY_PRIVATE`): which pages are owned
+                // already (by an earlier flight), and with `verify` the
+                // hashes of some blocks' title bytes before they lose their
+                // access.
+                let private = crate::watch::lazy_private_at(ca);
+                // The copy's stamps, taken now: the check after the arming
+                // holds pages a refresh of this buffer may wait for.
+                let stamps = if private {
+                    shadow.took_stamps(ca / PAGE, cb / PAGE)
+                } else {
+                    Vec::new()
+                };
+                if private && crate::watch::lazy_private_mode() == 2 {
+                    for block in ca / PAGE..cb / PAGE {
+                        if !crate::owner::owned(block) && block % 16 == 0 {
+                            let mut bytes = vec![0u8; PAGE];
+                            if read((block * PAGE) as *const u8, bytes.as_mut_ptr(), PAGE) {
+                                crate::watch::lazy_verify::claimed(block, &bytes);
+                            }
+                        }
+                    }
+                }
+                let owner = crate::owner::Owner {
+                    copy: shadow.id(),
+                    submission,
+                };
+                let claimed = if private {
+                    crate::owner::claim_held(ca, cb - ca, owner)
+                } else {
+                    crate::owner::claim(ca, cb - ca, owner)
+                };
                 if cursor < ca {
                     kept.push((cursor, ca));
                 }
                 kept.extend(claimed.eager.iter().copied());
+                if private {
+                    // Their access is gone now: a title write from here on
+                    // faults and releases. One that came before is in the
+                    // kernel's write watch: a page newly claimed that the
+                    // title wrote after the copy last took it holds bytes
+                    // the card copy lacks; it is given back before the
+                    // flight runs, nothing fetched, and goes the eager way.
+                    // Until then the pages are held: a fault waits.
+                    let base = ca / PAGE;
+                    for page in
+                        crate::watch::lazy_private_given_back(ca, cb, &claimed.held, |page, w| {
+                            let stamp = stamps[page - base];
+                            stamp != 0 && w <= stamp
+                        })
+                    {
+                        match kept.last_mut() {
+                            Some(last) if last.1 == page * PAGE => last.1 += PAGE,
+                            _ => kept.push((page * PAGE, (page + 1) * PAGE)),
+                        }
+                    }
+                }
                 cursor = cb;
             }
             if cursor < to {
