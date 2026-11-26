@@ -54,7 +54,114 @@ const SLACK_MOST: u64 = 256 << 20;
 /// Heaps made, textures placed, heaps let go, bytes of the heaps alive,
 /// slots given back, subresources filled (zeros or the mark), textures
 /// refused for having more than one plane, since the start.
-pub(crate) static STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+pub(crate) static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+// STATS[7]: textures made committed under budget pressure rather than placed
+// in a mostly free heap ([`choose`]).
+
+/// The card's share of its budget in use (percent) past which mostly free
+/// heaps are left to drain (`VICTORY_TEXTURE_HEAPS_DRAIN_PERCENT`, 80
+/// unless said; 101 or more: never).
+///
+/// Why: run 410 (mission1) made 224 heaps (3.5 GB) in its first 75 s and
+/// let none go. The host copies in them fell from 4.1 to 2.2 GB over the
+/// next three minutes, but the card stayed at 12-13 of 14.8 GB: a heap is
+/// let go only when it is empty, and new textures kept landing in every
+/// heap with a free slot, so few ever emptied. Under pressure, a texture
+/// for which only mostly free heaps have room is made committed instead,
+/// and those heaps empty as their textures go.
+fn drain_percent() -> u64 {
+    static P: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *P.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_HEAPS_DRAIN_PERCENT")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(80)
+    })
+}
+
+/// Whether the card is past [`drain_percent`] of its budget, asked at most
+/// every half second.
+fn pressure() -> bool {
+    use std::sync::atomic::AtomicBool;
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    static ON: AtomicBool = AtomicBool::new(false);
+    let now = START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+        + 1;
+    let last = LAST_MS.load(Relaxed);
+    if last != 0 && now < last + 500 {
+        return ON.load(Relaxed);
+    }
+    LAST_MS.store(now, Relaxed);
+    let on = crate::host::host()
+        .and_then(|h| h.video_memory())
+        .is_some_and(|[budget, used, ..]| budget > 0 && used * 100 > budget * drain_percent());
+    ON.store(on, Relaxed);
+    report(now, on);
+    on
+}
+
+/// A line every five seconds while heaps are in use: made, let go, alive
+/// and free MB, textures placed, given back, made committed to drain.
+fn report(now_ms: u64, pressure: bool) {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let last = LAST.load(Relaxed);
+    if now_ms < last + 5_000 || STATS[0].load(Relaxed) == 0 {
+        return;
+    }
+    LAST.store(now_ms, Relaxed);
+    let free = heaps().slack();
+    tracing::info!(
+        made = STATS[0].load(Relaxed),
+        let_go = STATS[2].load(Relaxed),
+        alive_mb = STATS[3].load(Relaxed) >> 20,
+        free_slots_mb = free >> 20,
+        textures = STATS[1].load(Relaxed),
+        given_back = STATS[4].load(Relaxed),
+        drained = STATS[7].load(Relaxed),
+        pressure,
+        drain_percent = drain_percent(),
+        "texture heaps now (VICTORY_TEXTURE_HEAPS)"
+    );
+}
+
+/// What to do for a texture of slot `size`, given the heaps as
+/// (slot size, slots in use, free slots): a slot in heap `i`, a new heap,
+/// or committed (`None` with `drain`, when only mostly free heaps, under a
+/// quarter used, have room).
+#[derive(Debug, PartialEq)]
+enum Choice {
+    Slot(usize),
+    Make,
+    Commit,
+}
+
+fn choose(heaps: &[Option<(u64, u32, u32)>], size: u64, drain: bool) -> Choice {
+    let mostly_free = |used: u32, free: u32| u64::from(used) * 4 < u64::from(used + free);
+    let fits = heaps.iter().enumerate().filter_map(|(i, h)| {
+        h.filter(|&(s, _, free)| s == size && free > 0)
+            .map(|(_, used, free)| (i, used, free))
+    });
+    let mut any = false;
+    let mut best: Option<(usize, u32)> = None;
+    for (i, used, free) in fits {
+        any = true;
+        if drain && mostly_free(used, free) {
+            continue;
+        }
+        if best.is_none_or(|(_, u)| used > u) {
+            best = Some((i, used));
+        }
+    }
+    match best {
+        Some((i, _)) => Choice::Slot(i),
+        None if any => Choice::Commit,
+        None => Choice::Make,
+    }
+}
 
 /// The planes of `format` (0 if the device does not say), asked once a
 /// format.
@@ -189,19 +296,16 @@ impl Heaps {
         gone
     }
 
-    /// A free slot of `size` in the fullest heap of that size that has one.
-    fn take(&mut self, size: u64) -> Option<(usize, u32)> {
-        let index = self
-            .list
+    /// The heaps as [`choose`] takes them.
+    fn shape(&self) -> Vec<Option<(u64, u32, u32)>> {
+        self.list
             .iter()
-            .enumerate()
-            .filter_map(|(i, h)| {
-                h.as_ref()
-                    .filter(|h| h.size == size && !h.free.is_empty())
-                    .map(|h| (i, h.used))
-            })
-            .max_by_key(|&(_, used)| used)?
-            .0;
+            .map(|h| h.as_ref().map(|h| (h.size, h.used, h.free.len() as u32)))
+            .collect()
+    }
+
+    /// A free slot of heap `index`.
+    fn take_at(&mut self, index: usize) -> Option<(usize, u32)> {
         let heap = self.list[index].as_mut()?;
         let slot = heap.free.pop()?;
         heap.used += 1;
@@ -263,13 +367,19 @@ pub(crate) fn place(
     let info = unsafe { device.GetResourceAllocationInfo(0, std::slice::from_ref(desc)) };
     let size = slot_size(info.SizeInBytes, info.Alignment)?;
     let mut gone = Vec::new();
+    // Asked before the heaps' lock (its line takes that lock).
+    let drain = pressure();
     let (index, slot, heap) = {
         let mut all = heaps();
         all.calls += 1;
         gone.extend(all.purge());
-        let (index, slot) = match all.take(size) {
-            Some(found) => found,
-            None => {
+        let (index, slot) = match choose(&all.shape(), size, drain) {
+            Choice::Slot(i) => all.take_at(i)?,
+            Choice::Commit => {
+                STATS[7].fetch_add(1, Relaxed);
+                return None;
+            }
+            Choice::Make => {
                 let slack = all.slack();
                 if slack > SLACK_MOST {
                     return None;
@@ -297,11 +407,17 @@ pub(crate) fn place(
                     used: 0,
                     empty_at: None,
                 };
-                match all.list.iter().position(Option::is_none) {
-                    Some(empty) => all.list[empty] = Some(made),
-                    None => all.list.push(Some(made)),
+                let i = all
+                    .list
+                    .iter()
+                    .position(Option::is_none)
+                    .unwrap_or(all.list.len());
+                if i == all.list.len() {
+                    all.list.push(Some(made));
+                } else {
+                    all.list[i] = Some(made);
                 }
-                all.take(size)?
+                all.take_at(i)?
             }
         };
         let heap = all.list[index].as_ref()?.heap.clone();
@@ -558,6 +674,30 @@ fn bc7_orange() -> [u8; 16] {
 
 #[cfg(test)]
 mod tests {
+    use super::Choice;
+
+    /// The fullest heap with room; under pressure, heaps under a quarter
+    /// used are left to drain (committed if only those have room).
+    #[test]
+    fn mostly_free_heaps_drain_under_pressure() {
+        let k = 64u64 << 10;
+        // 16 slots each: 2 used, 10 used, full, another size.
+        let heaps = [
+            Some((k, 2, 14)),
+            Some((k, 10, 6)),
+            Some((k, 16, 0)),
+            Some((2 * k, 1, 7)),
+            None,
+        ];
+        assert_eq!(super::choose(&heaps, k, false), Choice::Slot(1));
+        assert_eq!(super::choose(&heaps, k, true), Choice::Slot(1));
+        let only_free = [Some((k, 2, 14)), Some((k, 16, 0))];
+        assert_eq!(super::choose(&only_free, k, false), Choice::Slot(0));
+        assert_eq!(super::choose(&only_free, k, true), Choice::Commit);
+        assert_eq!(super::choose(&only_free, 4 * k, true), Choice::Make);
+        assert_eq!(super::choose(&[], k, true), Choice::Make);
+    }
+
     /// Slots are whole 64 KiB grains, for textures of at most 1 MB with an
     /// alignment of at most 64 KiB.
     #[test]
