@@ -28,7 +28,7 @@ pub(crate) struct HostHeap {
     sampler: bool,
     /// The record (view index and generation) each slot was last made from.
     made: Mutex<Vec<u64>>,
-    /// With `VICTORY_SLOT_LOCKS=1`: the slot locks ([`slots`]) a slot is
+    /// Unless `VICTORY_SLOT_LOCKS=0`: the slot locks ([`slots`]) a slot is
     /// made under; `made` is then held only to read or write a key.
     stripes: Box<[Mutex<()>]>,
     /// A fingerprint of the record each slot held when the pass over
