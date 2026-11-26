@@ -110,8 +110,10 @@ pub(crate) static SPARE_STATS: [std::sync::atomic::AtomicU64; 2] =
 
 /// Whether pooled staging buffers made because none of their size was
 /// spare are placed in upload heaps of one buffer size each
-/// (`VICTORY_STAGING_SLABS=1`; off: each made alone, a committed buffer, as
-/// before).
+/// (on unless `VICTORY_STAGING_SLABS=0`: each made alone, a committed
+/// buffer). Runs 420 (off) / 425 (on), mission1 with the texture heaps,
+/// same exe: p90 164 -> 136 ms, share over 125 ms 13.9 -> 11.3 %, wall
+/// 88.6 -> 78.3 ms, no hang.
 ///
 /// Why (Nsight Systems, run 383, mission1): in the long frames our threads
 /// wait in the kernel inside D3D12 creation and release. Letting go of
@@ -123,11 +125,9 @@ pub(crate) static SPARE_STATS: [std::sync::atomic::AtomicU64; 2] =
 pub(crate) fn slabs_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_STAGING_SLABS").is_some_and(|v| v == "1");
-        if on {
-            tracing::info!(
-                "pooled staging buffers are placed in upload heaps of one size each (VICTORY_STAGING_SLABS=1)"
-            );
+        let on = std::env::var_os("VICTORY_STAGING_SLABS").is_none_or(|v| v != "0");
+        if !on {
+            tracing::info!("pooled staging buffers are made one by one (VICTORY_STAGING_SLABS=0)");
         }
         on
     })
