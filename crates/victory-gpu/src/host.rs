@@ -4784,6 +4784,7 @@ impl Host {
     /// behind them, and an idle stretch of the card, if one was under way,
     /// ends here ([`CARD_CLOCK_US`]).
     fn card_sent(&self) {
+        crate::card_awake::sent(&self.device);
         let Some(clock) = self.card_clock() else {
             return;
         };

@@ -34,6 +34,8 @@ mod budget;
 mod bytes;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
+#[cfg(windows)]
+mod card_awake;
 #[cfg(all(windows, test))]
 mod card_compare_tests;
 #[cfg(windows)]
