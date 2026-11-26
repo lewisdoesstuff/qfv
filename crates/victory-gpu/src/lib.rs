@@ -68,6 +68,8 @@ mod fpsbox;
 pub mod frame;
 #[cfg(windows)]
 pub mod framelog;
+#[cfg(windows)]
+mod heap_async;
 mod heap_spans;
 #[cfg(windows)]
 mod host;
@@ -114,6 +116,8 @@ mod queue2;
 mod read_diag;
 #[cfg(windows)]
 mod readable_once;
+#[cfg(windows)]
+mod record_locks;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod reload;
 #[cfg(all(windows, feature = "diagnostics"))]

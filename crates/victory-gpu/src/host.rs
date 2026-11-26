@@ -75,6 +75,10 @@ unsafe impl Sync for Host {}
 /// runs a submission: freeing there is a GPU page fault on the freed
 /// texture (a device hang).
 static RETIRED: Mutex<Vec<(u64, Retired)>> = Mutex::new(Vec::new());
+/// With `VICTORY_RECORD_LOCKS=1`: [`RETIRED`] in parts, by thread (the
+/// recording threads retire a slot's old resource at every slot write).
+static RETIRED_PARTS: [Mutex<Vec<(u64, Retired)>>; crate::record_locks::RETIRED_PARTS] =
+    [const { Mutex::new(Vec::new()) }; crate::record_locks::RETIRED_PARTS];
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -258,6 +262,13 @@ pub(crate) fn retire<T: 'static>(object: T) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+    if crate::record_locks::on() {
+        RETIRED_PARTS[crate::record_locks::part(RETIRED_PARTS.len())]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((started, Retired(Box::new(object))));
+        return;
+    }
     RETIRED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -266,6 +277,22 @@ pub(crate) fn retire<T: 'static>(object: T) {
 
 /// Drops what waited for submissions up to `finished`.
 fn bury(finished: u64) {
+    if crate::record_locks::on() {
+        for part in &RETIRED_PARTS {
+            // Taken whole; sorted outside the lock; what still waits put
+            // back beside what came in meanwhile.
+            let all = std::mem::take(&mut *part.lock().unwrap_or_else(|e| e.into_inner()));
+            if all.is_empty() {
+                continue;
+            }
+            let (done, keep): (Vec<_>, Vec<_>) =
+                all.into_iter().partition(|(at, _)| *at <= finished);
+            if !keep.is_empty() {
+                part.lock().unwrap_or_else(|e| e.into_inner()).extend(keep);
+            }
+            drop(done);
+        }
+    }
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
         if retired.is_empty() {
@@ -2275,6 +2302,10 @@ pub(crate) enum Step {
 struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
+    /// With `VICTORY_HEAP_ASYNC`: the heap pass this list handed to its
+    /// thread, and the place among `copies` its refreshes go
+    /// ([`HostList::defer_heap_pass`]).
+    heap_pass: Option<(usize, std::sync::Arc<crate::heap_async::Job>)>,
     uploads: Vec<ID3D12Resource>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
@@ -4363,6 +4394,23 @@ fn late_line(frames: f64) {
              {runs:.0} changed runs, {:.2} MB; pages of card copies sent masked {masked:.1}, as runs {listed:.1} \
              (VICTORY_MERGE_MASK, 0 turns it off)",
             bytes / (1 << 20) as f64
+        );
+    }
+    let w = crate::shadow::merge_wait_stats().map(|n| n as f64 / frames);
+    if w[4] + w[5] > 0.0 {
+        tracing::info!(
+            "merge locks per frame ({}): the worker's merge under flights waited {:.2} ms ({:.1} of {:.0} locks), the relay's              merge {:.2} ms ({:.1} of {:.0})",
+            if crate::shadow::merge_stripes() {
+                "by page, VICTORY_MERGE_STRIPES=1"
+            } else {
+                "one a copy; VICTORY_MERGE_STRIPES=1 locks by page"
+            },
+            w[0] / 1000.0,
+            w[2],
+            w[4],
+            w[1] / 1000.0,
+            w[3],
+            w[5],
         );
     }
 }
@@ -7814,6 +7862,7 @@ impl HostList {
 
     pub(crate) fn close(&self) {
         budget!(ListClose);
+        self.join_heap_pass();
         self.twins_to_depth();
         self.textures_back();
         let scratch = self
@@ -8715,6 +8764,50 @@ impl HostList {
             deferred.filled.insert(key, gpu);
         }
         Some(gpu)
+    }
+
+    /// The heap pass `job` runs on its own thread (`crate::heap_async`):
+    /// its refreshes go here among the list's steps, where the pass would
+    /// have put them, once it is done ([`HostList::join_heap_pass`]).
+    pub(crate) fn defer_heap_pass(&self, job: std::sync::Arc<crate::heap_async::Job>) {
+        let mut deferred = self.deferred();
+        let at = deferred.copies.len();
+        // (A list asks once: `first_use`. One asked before is joined first.)
+        if let Some((at, job)) = deferred.heap_pass.take() {
+            drop(deferred);
+            self.put_heap_refreshes(at, job.wait());
+            deferred = self.deferred();
+        }
+        let at = at.min(deferred.copies.len());
+        deferred.heap_pass = Some((at, job));
+    }
+
+    /// Waits for the heap pass the list handed off, if any, and puts its
+    /// refreshes in their place among the list's steps (before it closes:
+    /// the submission reads the steps).
+    fn join_heap_pass(&self) {
+        let pass = self.deferred().heap_pass.take();
+        if let Some((at, job)) = pass {
+            self.put_heap_refreshes(at, job.wait());
+        }
+    }
+
+    /// The heap pass's refreshes, as [`crate::shadow::Shadow::refresh`]
+    /// asks them, at step `at`.
+    fn put_heap_refreshes(&self, at: usize, refreshes: Vec<crate::heap_async::Refresh>) {
+        let mut deferred = self.deferred();
+        let mut steps = Vec::with_capacity(refreshes.len());
+        for (shadow, address, len) in refreshes {
+            let len = shadow.refresh_len(address, len);
+            deferred.refreshed.insert((
+                std::sync::Arc::as_ptr(&shadow) as usize,
+                address as usize,
+                len as usize,
+            ));
+            steps.push(Step::Refresh(shadow, address as usize, len as usize));
+        }
+        let at = at.min(deferred.copies.len());
+        deferred.copies.splice(at..at, steps);
     }
 
     /// Brings `[address, address + len)` of a buffer's host copy up to date
@@ -10449,6 +10542,26 @@ impl Meter {
                     t[7].load(Ordering::Relaxed),
                     t[8].load(Ordering::Relaxed),
                     refresh as f64 / 1e3 / frames,
+                );
+                if crate::heap_async::on() {
+                    let [waited, us, joined] = crate::heap_async::WAITS
+                        .each_ref()
+                        .map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+                    tracing::info!(
+                        "  the heap pass on its own thread per frame (VICTORY_HEAP_ASYNC): {joined:.1} joined at a list's                          close, {waited:.1} of them waited for it, {:.1} ms in all",
+                        us / 1e3,
+                    );
+                }
+                let [records, finding, making, keeping, made] = crate::draw::HEAP_PASS_STEPS
+                    .each_ref()
+                    .map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+                tracing::info!(
+                    "  the heap's buffer-view passes per frame, on the binding thread: records and made_as {:.1} ms,                      finding the slots to make {:.1} ms; with VICTORY_HEAP_WIDE making {:.0} slots on the kept threads                      {:.1} ms, keeping their ranges {:.1} ms",
+                    records / 1e3,
+                    finding / 1e3,
+                    made,
+                    making / 1e3,
+                    keeping / 1e3,
                 );
                 let kinds = crate::draw::HEAP_MIRROR_KINDS
                     .iter()

@@ -1531,6 +1531,67 @@ mod tests {
         unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
     }
 
+    /// `VICTORY_HEAP_WIDE`: slots made in pieces on the kept threads come
+    /// back in the order asked, each made from its record, as one by one.
+    #[test]
+    fn heap_slots_made_wide_come_back_in_order_and_made() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const N: u64 = 1024;
+        // SAFETY: a fresh allocation for the heap's slots.
+        let memory = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                crate::watch::PAGE,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!memory.is_null());
+        let desc = HeapDesc {
+            kind: VIEWS_KIND,
+            count: N as u32,
+            flags: SHADER_VISIBLE,
+            nodes: 1,
+        };
+        let placement = Placement {
+            address: memory as u64,
+            size: N * 32,
+        };
+        let mut h: This = std::ptr::null();
+        assert_eq!(create(desc, placement, &mut h), S_OK);
+        let base = memory as u64;
+        let at = move |i: u64| base + 32 * i;
+        // SAFETY: slot `i` of the heap's slots of 32 bytes.
+        let record = move |i: u64| Some(unsafe { (at(i) as *const [u32; 3]).read_unaligned() });
+        if let Some(host) = heap(h).host() {
+            let null = std::ptr::null();
+            for i in 0..N {
+                create_cbv(null, &[0x1000 + 0x100 * i as u32, 1, 256, 0], at(i));
+            }
+            // Every third slot, backwards: not in slot order.
+            let todo: Vec<(usize, u32, u64)> = (0..N)
+                .rev()
+                .filter(|i| i % 3 != 1)
+                .enumerate()
+                .map(|(n, i)| (n, i as u32, at(i)))
+                .collect();
+            let made = crate::draw::make_heap_slots(host, &todo, false);
+            assert_eq!(made.len(), todo.len());
+            assert!(made.iter().all(|m| m.viewed));
+            let slots: Vec<u32> = todo.iter().map(|t| t.1).collect();
+            let records: Vec<_> = slots.iter().map(|&i| record(u64::from(i))).collect();
+            assert!(host.made_as(&slots, &records).iter().all(|&m| m));
+            let others: Vec<u32> = (0..N as u32).filter(|i| i % 3 == 1).collect();
+            let records: Vec<_> = others.iter().map(|&i| record(u64::from(i))).collect();
+            assert!(host.made_as(&others, &records).iter().all(|&m| !m));
+        }
+        slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+        // SAFETY: this allocation belongs to the test.
+        unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
+    }
+
     /// `VICTORY_SHOW_NEW_LATER`: a slot that comes to show a texture made
     /// while a submission begun before it runs is held (shows nothing) and
     /// made once that submission has finished.

@@ -128,6 +128,83 @@ struct Card {
     /// On the list of copies with something to send up
     /// (`crate::send_list`).
     listed: crate::send_list::Listed,
+    /// With [`merge_stripes`]: the merge locks, by title page (its number
+    /// modulo their count), in place of the copy's one lock (`before`'s)
+    /// ([`Shadow::merge_hold`]). Empty without the switch.
+    stripes: Box<[Mutex<()>]>,
+}
+
+/// Whether merges into a copy in the card's memory lock only the title
+/// pages they touch (`VICTORY_MERGE_STRIPES=1`; off: the copy's one lock,
+/// as before). Both merges (the submit worker's of title writes under
+/// flights, [`Shadow::merge_under_writes`], and the relay's of what the
+/// card wrote, [`Shadow::card_merge_relay`]) work page by page, and need
+/// each other kept out only on the same page: with one lock a copy, the
+/// worker waited 8.2 ms a frame (run 283's profile) for the wide merge
+/// threads, which also waited for one another on the big copies.
+pub(crate) fn merge_stripes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MERGE_STRIPES").is_some_and(|v| v == "1"))
+}
+
+/// Merge locks a card copy has with [`merge_stripes`]: the wide merge runs
+/// on a few threads, and neighbouring pages get different locks.
+const STRIPES: usize = 64;
+
+/// A card copy's merge locks ([`Card::stripes`]).
+fn new_stripes() -> Box<[Mutex<()>]> {
+    if merge_stripes() {
+        (0..STRIPES).map(|_| Mutex::new(())).collect()
+    } else {
+        Box::new([])
+    }
+}
+
+/// Since the last frame-rate line: microseconds waited for a merge lock,
+/// and the waits, by the submit worker's merge ([`Shadow::merge_under_writes`])
+/// and by the relay's ([`Shadow::card_merge_relay`]); and locks taken by each.
+static MERGE_WAITS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// Who takes a merge lock ([`MERGE_WAITS`]).
+const BY_WORKER: usize = 0;
+const BY_RELAY: usize = 1;
+
+/// [`MERGE_WAITS`], taken: µs, waits and locks, worker's then relay's.
+pub(crate) fn merge_wait_stats() -> [u64; 6] {
+    std::array::from_fn(|i| MERGE_WAITS[i].swap(0, Ordering::Relaxed))
+}
+
+/// `lock`, counted in [`MERGE_WAITS`] for `who`.
+fn merge_locked<T>(lock: &Mutex<T>, who: usize) -> std::sync::MutexGuard<'_, T> {
+    MERGE_WAITS[4 + who].fetch_add(1, Ordering::Relaxed);
+    match lock.try_lock() {
+        Ok(held) => held,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let waited = std::time::Instant::now();
+            let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            MERGE_WAITS[who].fetch_add(waited.elapsed().as_micros() as u64, Ordering::Relaxed);
+            MERGE_WAITS[2 + who].fetch_add(1, Ordering::Relaxed);
+            held
+        }
+    }
+}
+
+/// What a merge holds ([`Shadow::merge_hold`]): the copy's one lock, with
+/// its snapshot, or the locks of the pages it touches.
+enum MergeHold<'a> {
+    Whole(std::sync::MutexGuard<'a, Option<Vec<u8>>>),
+    Pages(#[allow(dead_code)] Vec<std::sync::MutexGuard<'a, ()>>),
+}
+
+impl MergeHold<'_> {
+    /// The snapshot, if the copy's one lock is held and the copy has one.
+    fn snapshot(&mut self) -> Option<&mut Vec<u8>> {
+        match self {
+            MergeHold::Whole(before) => before.as_mut(),
+            MergeHold::Pages(_) => None,
+        }
+    }
 }
 
 /// Whether the host copies of big title buffers are in the card's own
@@ -3370,8 +3447,14 @@ impl Shadow {
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         budget!(RecordRefresh);
-        let len = len.min(self.start + self.len - address);
+        let len = self.refresh_len(address, len);
         list.defer_refresh(self, address as usize, len as usize);
+    }
+
+    /// The bytes of a refresh of `len` bytes at `address`: no further than
+    /// the copy's end.
+    pub(crate) fn refresh_len(&self, address: u64, len: u64) -> u64 {
+        len.min(self.start + self.len - address)
     }
 
     fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
@@ -4126,7 +4209,7 @@ impl Shadow {
                 && crate::merge_mask::on()
                 && stale.len() >= 2)
                 .then(|| {
-                    let lock = self.before.lock().unwrap_or_else(|e| e.into_inner());
+                    let lock = self.merge_hold(stale.iter().copied(), BY_WORKER);
                     let pages = stale
                         .iter()
                         .map(|&page| (page, (page * PAGE).max(a), ((page + 1) * PAGE).min(e)))
@@ -4159,9 +4242,7 @@ impl Shadow {
                 // such a merge and compared after it would take the card's
                 // bytes for the title's.
                 // (Held already for the batch with `VICTORY_UNDER_WIDE`.)
-                let mut before = wide
-                    .is_none()
-                    .then(|| self.before.lock().unwrap_or_else(|e| e.into_inner()));
+                let mut before = wide.is_none().then(|| self.merge_hold([page], BY_WORKER));
                 #[cfg(feature = "diagnostics")]
                 let compare = crate::budget::span(crate::budget::K::MergeCompare);
                 // A page that is not there is left as it is, and looked at
@@ -4257,7 +4338,7 @@ impl Shadow {
                     MERGED[1].fetch_add(runs.len() as u64, Ordering::Relaxed);
                     MERGED[2].fetch_add(bytes as u64, Ordering::Relaxed);
                 } else {
-                    let Some(snapshot) = before.as_mut().and_then(|b| b.as_mut()) else {
+                    let Some(snapshot) = before.as_mut().and_then(|b| b.snapshot()) else {
                         #[cfg(feature = "diagnostics")]
                         self.stale_settle(crate::stale_diag::NO_SNAPSHOT, (a, e), &all, 0);
                         return true;
@@ -4296,6 +4377,30 @@ impl Shadow {
             }
         }
         false
+    }
+
+    /// The merge lock of title pages `pages` (numbers) for `who`: the
+    /// copy's one lock (`before`'s), or with [`merge_stripes`] on a copy in
+    /// the card's memory the locks of those pages, in order. Two merges
+    /// that touch the same page take the same lock either way.
+    fn merge_hold(&self, pages: impl IntoIterator<Item = usize>, who: usize) -> MergeHold<'_> {
+        if let Some(card) = &self.card
+            && !card.stripes.is_empty()
+        {
+            let mut stripes: Vec<usize> = pages
+                .into_iter()
+                .map(|page| page % card.stripes.len())
+                .collect();
+            stripes.sort_unstable();
+            stripes.dedup();
+            return MergeHold::Pages(
+                stripes
+                    .into_iter()
+                    .map(|i| merge_locked(&card.stripes[i], who))
+                    .collect(),
+            );
+        }
+        MergeHold::Whole(merge_locked(&self.before, who))
     }
 
     /// Diagnostics: [`Shadow::merge_under_writes`] gives up on `busy`.
@@ -5056,7 +5161,10 @@ impl Shadow {
         if at + gpu.len() > self.len as usize {
             return 0;
         }
-        let _side = self.before.lock().unwrap_or_else(|e| e.into_inner());
+        let _side = self.merge_hold(
+            (start + at) / PAGE..(start + at + gpu.len()).div_ceil(PAGE),
+            BY_RELAY,
+        );
         // SAFETY: inside the mapping (checked above). The offsets are in a
         // range declared and not done with, which no refresh writes; what
         // does write it (the title's bytes put in under shader writes)
@@ -5617,6 +5725,7 @@ fn lookup_tables(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     masked: Mutex::default(),
                     size,
                     listed: Default::default(),
+                    stripes: new_stripes(),
                 };
                 (on_card, Some(card))
             }
@@ -5871,6 +5980,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 masked: Mutex::default(),
                 size: len,
                 listed: Default::default(),
+                stripes: new_stripes(),
             };
             (on_card, Some(card))
         }
@@ -6111,7 +6221,7 @@ mod window_tests {
 
 #[cfg(test)]
 mod card_merge_tests {
-    use super::{Card, Shadow};
+    use super::{Card, STRIPES, Shadow, new_stripes};
     use std::sync::Mutex;
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
     use windows::Win32::Graphics::Direct3D12::*;
@@ -6202,6 +6312,7 @@ mod card_merge_tests {
                 // 0: no card bytes counted (`Drop` takes them off again).
                 size: 0,
                 listed: Default::default(),
+                stripes: new_stripes(),
             });
             // As `card_dirty` with the mark set by the old-way fetch.
             if let Some(card) = &shadow.card {
@@ -6291,6 +6402,8 @@ mod card_merge_tests {
             masked: Mutex::new(vec![unsent.clone()]),
             size: 0,
             listed: Default::default(),
+            // The merge by page (`VICTORY_MERGE_STRIPES=1`).
+            stripes: (0..STRIPES).map(|_| Mutex::new(())).collect(),
         });
         // Flight 6's slot: the card had send 6 (the third page), not send
         // 7 nor the unsent page; its shaders wrote bytes 0 and 3 of the

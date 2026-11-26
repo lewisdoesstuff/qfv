@@ -2510,6 +2510,31 @@ impl HostHeap {
     /// The pass over buffer views passes over such slots when their record
     /// is the one it saw at their last look (`VICTORY_HEAP_SAME`).
     pub(crate) fn made_as(&self, slots: &[u32], records: &[Option<[u32; 3]>]) -> Vec<bool> {
+        // `VICTORY_RECORD_LOCKS`: only the keys read under the lock, the
+        // views looked up after it (no slot is made from what this says).
+        if crate::record_locks::on() {
+            let keys: Vec<Option<u64>> = {
+                let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+                slots
+                    .iter()
+                    .map(|&index| made.get(index as usize).copied())
+                    .collect()
+            };
+            return keys
+                .into_iter()
+                .zip(records)
+                .map(|(m, record)| {
+                    let (Some([tag, i, generation]), Some(m)) = (*record, m) else {
+                        return false;
+                    };
+                    if tag == VIEW_TAG {
+                        m == u64::from(generation) << 32 | u64::from(i) && view_alive(i, generation)
+                    } else {
+                        m == 0
+                    }
+                })
+                .collect();
+        }
         let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
         slots
             .iter()
