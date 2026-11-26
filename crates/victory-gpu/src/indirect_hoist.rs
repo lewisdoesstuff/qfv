@@ -284,6 +284,11 @@ pub(crate) struct Hoist {
     /// A run of the prelude was submitted whose notes are not taken yet.
     #[cfg(feature = "diagnostics")]
     pending: bool,
+    /// Diagnostics of dispatch clamps ([`note_dispatch`]): a shader write
+    /// to title memory declared since the reset, and since the last
+    /// indirect dispatch.
+    #[cfg(feature = "diagnostics")]
+    wrote: (bool, bool),
 }
 
 /// What a host list keeps for its clamp prelude.
@@ -296,9 +301,37 @@ fn lock(list: &HostList) -> std::sync::MutexGuard<'_, Hoist> {
 /// The host list declared a shader write to title memory: draws recorded
 /// from here on are clamped inline.
 pub(crate) fn written(list: &HostList) {
+    #[cfg(feature = "diagnostics")]
+    {
+        lock(list).wrote = (true, true);
+    }
     if on() {
         lock(list).written = true;
     }
+}
+
+/// Diagnostics, for hoisting dispatch clamps too (gpu-passes "fewer
+/// drains"): an indirect dispatch recorded in `list` is counted as clamped
+/// where a prelude could take it today (nothing written in the list yet),
+/// as the first after a write (a list cut there would give a prelude its
+/// own), or as following another with no write between (the same prelude
+/// as the one before could take it).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn note_dispatch(list: &HostList) {
+    use crate::copystat::{C, add};
+    let mut h = lock(list);
+    let (any, since) = h.wrote;
+    add(
+        if !any {
+            C::DispatchClampFree
+        } else if since {
+            C::DispatchClampAfterWrite
+        } else {
+            C::DispatchClampFollows
+        },
+        1,
+    );
+    h.wrote.1 = false;
 }
 
 /// Whether a host list whose shaders wrote title memory is cut before its
@@ -615,4 +648,8 @@ pub(crate) fn reset(list: &HostList) {
     h.at = 0;
     h.written = false;
     h.rows.clear();
+    #[cfg(feature = "diagnostics")]
+    {
+        h.wrote = (false, false);
+    }
 }

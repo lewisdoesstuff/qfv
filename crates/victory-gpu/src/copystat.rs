@@ -135,6 +135,12 @@ pub(crate) enum C {
     IndirectHoistCuts,
     /// Batched clamp dispatches in clamp preludes (`VICTORY_HOIST_BATCH`).
     IndirectHoistBatches,
+    /// Indirect dispatches by what a clamp prelude could do for them
+    /// (`indirect_hoist::note_dispatch`): nothing written in the list yet;
+    /// the first after a write; following another with no write between.
+    DispatchClampFree,
+    DispatchClampAfterWrite,
+    DispatchClampFollows,
     /// Bytes of our copy-back written through the runtime's other mapping
     /// of view memory with the guards shut (`watch::write_back`), and those
     /// where a write to the blocks came in between.
@@ -1635,6 +1641,12 @@ pub(crate) fn log(frames: f64) {
         c[C::IndirectHoistCuts as usize],
         c[C::IndirectHoistBatches as usize],
         barrier_test()
+    );
+    tracing::info!(
+        "  indirect dispatches per frame by where a clamp prelude could take them (gpu-passes, dispatch-clamp hoisting):          {:.0} with nothing written in their list yet, {:.0} first after a write (a cut each), {:.0} following another          with no write between",
+        c[C::DispatchClampFree as usize],
+        c[C::DispatchClampAfterWrite as usize],
+        c[C::DispatchClampFollows as usize],
     );
     tracing::info!(
         "  indirect draws and queries per frame: {:.0} indirect draws read records a window's clamp \

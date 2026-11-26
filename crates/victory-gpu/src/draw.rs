@@ -4302,6 +4302,10 @@ impl State {
         // Clamped in the list's clamp prelude, ahead of the list
         // (`crate::indirect_hoist`): while no shader of the list has written
         // title buffers, so the clamp there reads what it would read here.
+        #[cfg(feature = "diagnostics")]
+        if kind == DISPATCH {
+            crate::indirect_hoist::note_dispatch(list);
+        }
         let hoisted = (kind != DISPATCH && crate::indirect_hoist::hoists(list))
             .then(|| {
                 args.refresh(list, arguments, len);
