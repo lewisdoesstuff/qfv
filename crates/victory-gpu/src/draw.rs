@@ -1220,7 +1220,7 @@ fn heap_recheck() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_RECHECK").is_none_or(|v| v != "0"))
 }
 
-/// `VICTORY_HEAP_RECHECK_KEEP` (on by default since base30l; `=0` off): textures picked by index
+/// `VICTORY_HEAP_RECHECK_KEEP=1` (off by default; see [`keep_looking`]): textures picked by index
 /// are looked at for changes for as long as their slot holds them, by a
 /// wider fingerprint ([`crate::texture::fingerprint_wide`]).
 ///
@@ -1240,11 +1240,15 @@ fn heap_recheck() -> bool {
 ///   upload, its mapped part is compared with what it was then (at most
 ///   [`KEEP_PER_PASS`] such compares a pass; the rest as before).
 /// - Both by the wide fingerprint.
-/// On by default since base30l (run 312: stale sampled textures 125 -> 55,
-/// no device loss); `VICTORY_HEAP_RECHECK_KEEP=0` off.
+/// Off by default again (`VICTORY_HEAP_RECHECK_KEEP=1` on): run 312
+/// (stale sampled textures 125 -> 55, no device loss) and ref7 331 also
+/// showed 330-775 copies a frame meeting unmapped pages, from the compares
+/// of partly uploaded textures, and ~200 ms hitches: 100.0 ms a frame by
+/// wall against 89.0 without it (317). On again once those compares read
+/// only the mapped pages.
 pub(crate) fn keep_looking() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_RECHECK_KEEP").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_RECHECK_KEEP").is_some_and(|v| v == "1"))
 }
 
 /// [`keep_looking`]: frames between looks once the first ones are done.
