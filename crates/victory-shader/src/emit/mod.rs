@@ -249,13 +249,19 @@ const TRANSLATION_SWITCHES: &[&str] = &[
     "VICTORY_MESH_COUNTS",
 ];
 
-/// Whether a cube sample with gradients takes log2 of the gradient's length
-/// in texels as its level, with `_cl`'s minimum (on unless
-/// `VICTORY_CUBE_LOD_FIX=0`, which takes 1/ln 2 times that and no minimum,
-/// as before quadlod29).
-pub(crate) fn cube_lod_fix() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CUBE_LOD_FIX").is_none_or(|v| v != "0"))
+/// For a cube sample with gradients: whether its level is log2 of the
+/// gradient's length in texels (else 1/ln 2 times that, as before
+/// quadlod29), and whether it keeps `_cl`'s minimum (else none, as before).
+/// Both unless `VICTORY_CUBE_LOD_FIX` says otherwise: `0` neither, `log2`
+/// the level alone, `clamp` the minimum alone.
+pub(crate) fn cube_lod_fix() -> (bool, bool) {
+    static PARTS: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    *PARTS.get_or_init(|| match std::env::var("VICTORY_CUBE_LOD_FIX").as_deref() {
+        Ok("0") => (false, false),
+        Ok("log2") => (true, false),
+        Ok("clamp") => (false, true),
+        _ => (true, true),
+    })
 }
 
 /// What, besides the translator itself ([`crate::TRANSLATOR_FINGERPRINT`]),

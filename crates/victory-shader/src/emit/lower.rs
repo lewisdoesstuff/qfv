@@ -10349,13 +10349,19 @@ impl<'a> Lower<'a> {
                     // length of 0 gives minus infinity, which the sampler
                     // clamps to its least level. `_cl`: no level below the
                     // shader's minimum, as `sampleGrad`'s clamp operand.
-                    // `VICTORY_CUBE_LOD_FIX=0`: as before (the factor, no
-                    // minimum), to tell a look apart (base30's walls).
+                    // `VICTORY_CUBE_LOD_FIX` takes the two parts apart to
+                    // tell a look apart (base30's walls): `0` neither (the
+                    // factor, no minimum, as before), `log2` the level
+                    // alone, `clamp` the minimum alone.
+                    let (log2, keep_min) = super::cube_lod_fix();
                     let lod = self.unary(23, texels);
-                    let lod = if !super::cube_lod_fix() {
+                    let lod = if log2 {
+                        lod
+                    } else {
                         let per_ln2 = self.s.m.f32(std::f32::consts::LOG2_E.to_bits());
                         self.s.m.bin(c, Bin::Mul, lod, per_ln2)
-                    } else if has_cl {
+                    };
+                    let lod = if has_cl && keep_min {
                         self.binary(35, lod, clamp) // maximum
                     } else {
                         lod
