@@ -45,7 +45,8 @@ const LEAF: usize = 1 << 16;
 /// Leaves: title addresses up to 2^47.
 const LEAVES: usize = 1 << 15;
 
-/// Releases by title fault after which a page is never claimed again.
+/// Releases by title fault or by our own access after which a page is
+/// never claimed again.
 pub(crate) const DEMOTE: u32 = 4;
 
 /// Whether lazy copy-back runs (`VICTORY_LAZY_BACK=1`; off by default).
@@ -669,7 +670,11 @@ fn release_pages(at: usize, len: usize, why: Release, whole: bool) -> Released {
         i = j;
     }
     r.pages = mine.len();
-    if why == Release::TitleFault {
+    // A page the title, or a copy of ours, keeps reading is not a page
+    // nobody reads: after [`DEMOTE`] such releases it stays eager (run 276:
+    // ~140 blocks a frame our refreshes read, released and claimed again
+    // at every submission, each a fence wait and a fetch).
+    if matches!(why, Release::TitleFault | Release::OurCopy) {
         let mut f = FAULTED.lock().unwrap_or_else(|e| e.into_inner());
         let m = f.get_or_insert_with(HashMap::new);
         for &(page, _) in &mine {

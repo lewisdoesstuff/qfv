@@ -130,6 +130,7 @@ impl Rig {
             AddVectoredExceptionHandler(1, Some(veh));
         });
         force_on();
+        forget_demotions();
         let len = pages * PAGE;
         // SAFETY: a pagefile section and two views of it, ours.
         let (handle, title, alias) = unsafe {
@@ -413,6 +414,21 @@ fn a_page_the_title_keeps_touching_is_demoted() {
     }
     assert!(demoted(at / PAGE));
     let c = claim(at, PAGE, owner(54, 30));
+    assert_eq!((c.pages, c.eager), (0, vec![(at, at + PAGE)]));
+}
+
+/// A page our own copies keep reading is demoted too: it would be released
+/// and claimed again at every submission.
+#[test]
+fn a_page_our_copies_keep_reading_is_demoted() {
+    let rig = Rig::new(1);
+    let at = rig.page(0);
+    for k in 0..DEMOTE as u64 {
+        assert_eq!(claim(at, PAGE, owner(57, 40 + k)).pages, 1);
+        before_our_read(at + 8, 16);
+    }
+    assert!(demoted(at / PAGE));
+    let c = claim(at, PAGE, owner(57, 50));
     assert_eq!((c.pages, c.eager), (0, vec![(at, at + PAGE)]));
 }
 
