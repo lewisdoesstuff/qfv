@@ -4534,9 +4534,9 @@ impl State {
                 None => match own_count {
                     Some(word) => list
                         .list
-                        .ExecuteIndirect(&signature, max, &bounded, at, &bounded, word),
+                        .ExecuteIndirect(signature, max, &bounded, at, &bounded, word),
                     None => list.list.ExecuteIndirect(
-                        &signature,
+                        signature,
                         max,
                         &bounded,
                         at,
@@ -4562,15 +4562,36 @@ impl State {
     }
 }
 
+/// Whether each thread keeps the host command signature it used last
+/// (`VICTORY_SIGNATURE_QUICK=1`; off by default): an indirect call of the
+/// same kind and stride then takes no lock (after upstream #3307).
+fn signature_quick() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SIGNATURE_QUICK").is_some_and(|v| v == "1"))
+}
+
+/// A host command signature made, by its kind and stride: kept for the
+/// whole run (as the table of them always was), so borrowed for it.
+type Signature = ((u32, u32), &'static ID3D12CommandSignature);
+
 /// The host command signature for one argument of `kind` with records
 /// `stride` bytes apart (no root arguments, so no root signature), made
-/// once.
-fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
-    static MADE: std::sync::Mutex<Vec<((u32, u32), ID3D12CommandSignature)>> =
-        std::sync::Mutex::new(Vec::new());
+/// once and kept for the run.
+fn host_signature(kind: u32, stride: u32) -> Option<&'static ID3D12CommandSignature> {
+    std::thread_local! {
+        static LAST: std::cell::Cell<Option<Signature>> = const { std::cell::Cell::new(None) };
+    }
+    let quick = signature_quick();
+    if quick && let Some((_, s)) = LAST.get().filter(|(k, _)| *k == (kind, stride)) {
+        return Some(s);
+    }
+    static MADE: std::sync::Mutex<Vec<Signature>> = std::sync::Mutex::new(Vec::new());
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, s)) = made.iter().find(|(k, _)| *k == (kind, stride)) {
-        return Some(s.clone());
+    if let Some(&m) = made.iter().find(|(k, _)| *k == (kind, stride)) {
+        if quick {
+            LAST.set(Some(m));
+        }
+        return Some(m.1);
     }
     let argument = D3D12_INDIRECT_ARGUMENT_DESC {
         Type: D3D12_INDIRECT_ARGUMENT_TYPE(kind as i32),
@@ -4595,9 +4616,12 @@ fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
         once!(error = %e, kind, stride, "host command signature refused");
         return None;
     }
-    let signature = signature?;
-    made.push(((kind, stride), signature.clone()));
-    Some(signature)
+    let m: Signature = ((kind, stride), Box::leak(Box::new(signature?)));
+    made.push(m);
+    if quick {
+        LAST.set(Some(m));
+    }
+    Some(m.1)
 }
 
 /// Gets what a shader reads or writes through a view ready: buffer data
