@@ -599,6 +599,15 @@ pub(crate) static HEAP_PASS_PARTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }
 #[cfg(feature = "diagnostics")]
 pub(crate) static HEAP_SWEEPS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
+/// The parts of the passes over the heap's buffer views (diagnostics),
+/// since the last frame line: microseconds in the loop over the slots, of
+/// it in `mirror` and in `buffer_copy`; in building the spans; in the
+/// refreshes; then slots looked at, of them those whose record (resource
+/// and generation) was the one the slot had at its last look, and the
+/// spans and kept ranges of the last pass.
+#[cfg(feature = "diagnostics")]
+pub(crate) static HEAP_PASS_TIMES: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
 /// Whether the pass over the heap's buffer views looks at every slot a
 /// sixteenth at a time, one sixteenth a pass (on by default since base30,
 /// after run 231: clean, long frames smoother; `VICTORY_HEAP_SPREAD=0` as
@@ -1708,12 +1717,40 @@ impl State {
         let mut alive =
             !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
         HEAP_PASS_PARTS[1].fetch_add(slots.len() as u64, Ordering::Relaxed);
+        // Diagnostics: the parts' times, and the records seen unchanged.
+        #[cfg(feature = "diagnostics")]
+        let loop_began = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        let (mut mirror_ns, mut copy_ns, mut unchanged) = (0u64, 0u64, 0u64);
+        #[cfg(feature = "diagnostics")]
+        static LAST_KEYS: std::sync::Mutex<Option<std::collections::HashMap<u64, u64>>> =
+            std::sync::Mutex::new(None);
+        #[cfg(feature = "diagnostics")]
+        let mut last_keys = LAST_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(feature = "diagnostics")]
+        let last_keys = last_keys.get_or_insert_with(Default::default);
         for (n, &index) in slots.iter().enumerate() {
             ranges.remove(&index);
             let Some(handle) = heap.handle(index) else {
                 continue;
             };
-            let Some(view) = host.mirror(index, handle, true) else {
+            #[cfg(feature = "diagnostics")]
+            {
+                // SAFETY: the handle is a descriptor slot in title memory.
+                let [_, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+                let key = u64::from(generation) << 32 | u64::from(i);
+                if last_keys.insert(handle, key) == Some(key) {
+                    unchanged += 1;
+                }
+            }
+            #[cfg(feature = "diagnostics")]
+            let mirror_began = std::time::Instant::now();
+            let mirrored = host.mirror(index, handle, true);
+            #[cfg(feature = "diagnostics")]
+            {
+                mirror_ns += mirror_began.elapsed().as_nanos() as u64;
+            }
+            let Some(view) = mirrored else {
                 continue;
             };
             // Every 64 views while the device lives (a cheap query).
@@ -1739,7 +1776,14 @@ impl State {
             }
             // The copy the slot shows (`buffer_copy`), not the one the
             // view's range alone would find.
-            let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(&view) else {
+            #[cfg(feature = "diagnostics")]
+            let copy_began = std::time::Instant::now();
+            let copy = crate::descriptor::host::buffer_copy(&view);
+            #[cfg(feature = "diagnostics")]
+            {
+                copy_ns += copy_began.elapsed().as_nanos() as u64;
+            }
+            let Some((shadow, address, len)) = copy else {
                 continue;
             };
             #[cfg(feature = "diagnostics")]
@@ -1749,6 +1793,8 @@ impl State {
             ranges.insert(index, (shadow, address, address + len));
         }
         let views = ranges.len() as u32;
+        #[cfg(feature = "diagnostics")]
+        let spans_began = std::time::Instant::now();
         // Per host copy, the span its picked views cover.
         let mut spans: std::collections::HashMap<
             usize,
@@ -1763,6 +1809,8 @@ impl State {
             span.2 = span.2.max(*to);
         }
         drop(kept);
+        #[cfg(feature = "diagnostics")]
+        let refresh_began = std::time::Instant::now();
         let bytes: u64 = spans.values().map(|s| s.2 - s.1).sum();
         // Memory that is not write-watched is copied whole by every refresh.
         // It was once refreshed only every 120 frames (unmapped pages read
@@ -1796,6 +1844,20 @@ impl State {
                 }
             }
             shadow.refresh(list, *from, to - from);
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            let us = |d: std::time::Duration| d.as_micros() as u64;
+            let t = &HEAP_PASS_TIMES;
+            t[0].fetch_add(us(spans_began - loop_began), Ordering::Relaxed);
+            t[1].fetch_add(mirror_ns / 1000, Ordering::Relaxed);
+            t[2].fetch_add(copy_ns / 1000, Ordering::Relaxed);
+            t[3].fetch_add(us(refresh_began - spans_began), Ordering::Relaxed);
+            t[4].fetch_add(us(refresh_began.elapsed()), Ordering::Relaxed);
+            t[5].fetch_add(slots.len() as u64, Ordering::Relaxed);
+            t[6].fetch_add(unchanged, Ordering::Relaxed);
+            t[7].store(spans.len() as u64, Ordering::Relaxed);
+            t[8].store(u64::from(views), Ordering::Relaxed);
         }
         let textures_began = std::time::Instant::now();
         self.heap_textures(list, heap, host);
