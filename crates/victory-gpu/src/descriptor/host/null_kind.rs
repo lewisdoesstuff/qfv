@@ -24,7 +24,7 @@
 use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_UINT};
 
 use super::super::View;
 use super::{HostHeap, null_buffer_view, null_like, null_uav_desc, null_view};
@@ -44,6 +44,21 @@ const TEXTURE_SRV: u16 = 3 << 8;
 const TEXTURE_UAV: u16 = 4 << 8;
 const CONSTANT: u16 = 5 << 8;
 const KINDS: usize = 6;
+/// A buffer UAV's low byte: 1 if the host view is typed, 0 raw. The host
+/// makes raw and structured views raw (`raw_window`), and translated
+/// shaders read those as raw buffers (run 384: props 0x100B); a typed null
+/// there is a view of the wrong type.
+const TYPED: u16 = 1;
+
+/// Whether a title buffer UAV (D3D12's words: format, dimension, first
+/// element, elements, stride, counter offset, flags) is made typed on the
+/// host: a format, no stride, not raw.
+fn uav_typed(desc: Option<[u32; 10]>) -> u16 {
+    const R32_TYPELESS: u32 = 39;
+    desc.map_or(0, |d| {
+        u16::from(d[0] != 0 && d[0] != R32_TYPELESS && d[5] == 0 && d[8] & 1 == 0)
+    })
+}
 const KIND_NAMES: [&str; KINDS] = [
     "?",
     "buffer-srv",
@@ -62,7 +77,7 @@ pub(crate) fn kind_of(view: &View) -> u16 {
     match view {
         View::Unordered(r, _, desc) => {
             if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) {
-                BUFFER_UAV
+                BUFFER_UAV | uav_typed(*desc)
             } else {
                 TEXTURE_UAV | desc.map_or(0, |d| dim(d[1]))
             }
@@ -90,10 +105,25 @@ fn null_of(kind: u16, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     match kind & 0xff00 {
         BUFFER_SRV => null_buffer_view(at),
         BUFFER_UAV => {
+            let typed = kind & 0xff == TYPED;
             let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                Format: DXGI_FORMAT_R32_UINT,
+                Format: if typed {
+                    DXGI_FORMAT_R32_UINT
+                } else {
+                    DXGI_FORMAT_R32_TYPELESS
+                },
                 ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-                ..Default::default()
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        NumElements: 1,
+                        Flags: if typed {
+                            D3D12_BUFFER_UAV_FLAG_NONE
+                        } else {
+                            D3D12_BUFFER_UAV_FLAG_RAW
+                        },
+                        ..Default::default()
+                    },
+                },
             };
             // SAFETY: a slot of our heap; a null resource is allowed with a desc.
             unsafe {
@@ -273,6 +303,13 @@ mod tests {
         let srv_cube = View::Shader(0, Some([0, 9, 0, 0, 0, 0, 0, 0, 0, 0]));
         assert_eq!(kind_of(&srv_buffer), BUFFER_SRV);
         assert_eq!(kind_of(&uav_buffer), BUFFER_UAV);
+        // Typed (R32_UINT, no stride, not raw) against raw and structured.
+        let typed = View::Unordered(0, 0, Some([42, 1, 0, 0, 16, 0, 0, 0, 0, 0]));
+        let raw = View::Unordered(0, 0, Some([39, 1, 0, 0, 16, 0, 0, 0, 1, 0]));
+        let structured = View::Unordered(0, 0, Some([0, 1, 0, 0, 16, 32, 0, 0, 0, 0]));
+        assert_eq!(kind_of(&typed), BUFFER_UAV | TYPED);
+        assert_eq!(kind_of(&raw), BUFFER_UAV);
+        assert_eq!(kind_of(&structured), BUFFER_UAV);
         assert_eq!(kind_of(&uav_3d), TEXTURE_UAV | 8);
         assert_eq!(kind_of(&srv_cube), TEXTURE_SRV | 9);
         assert_eq!(kind_of(&View::Constant(0x1000, 256)), CONSTANT);
