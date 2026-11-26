@@ -88,6 +88,8 @@ pub(crate) struct Staging {
     /// buffers and goes back to it ([`staging_buffer`]); 0: a buffer of its
     /// own, released when this is dropped.
     pooled: u64,
+    /// The levels a detiling wrote (`crate::lod_staging`, levels on demand).
+    written: crate::lod_staging::Written,
 }
 
 /// A staging buffer nothing holds: the buffer and where it is mapped.
@@ -123,11 +125,22 @@ pub(crate) static SPARE_STATS: [std::sync::atomic::AtomicU64; 2] =
 /// is freed as before, and the spare ones wait for the next turn.
 /// `VICTORY_STAGING_POOL_MB`: the most kept spare (256 unless said).
 fn staging_buffer(host: &crate::host::Host, total: u64) -> Option<(ID3D12Resource, *mut u8, u64)> {
+    use crate::lod_staging::{Count, add};
     let size = total.max(64 << 10).next_power_of_two();
-    if size > SPARE_MOST.1 || !staging_pool() {
+    let too_large = size > crate::lod_staging::pooled_most(SPARE_MOST.1);
+    if too_large || !staging_pool() {
         // (Counted as made: the frame log's "staging N made" is then the
         // buffers of a run without the pool too.)
         SPARE_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        add(
+            if too_large {
+                Count::MadeTooLarge
+            } else {
+                Count::MadeNoneSpare
+            },
+            1,
+        );
+        add(Count::MadeBytes, total);
         return host
             .upload_buffer(total)
             .map(|(buffer, data)| (buffer, data, 0));
@@ -142,12 +155,15 @@ fn staging_buffer(host: &crate::host::Host, total: u64) -> Option<(ID3D12Resourc
     };
     if let Some(Spare(buffer, data)) = spare {
         SPARE_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        add(Count::Reused, 1);
         // SAFETY: the buffer's own mapping, `size` bytes, which nothing
         // else holds.
         unsafe { std::ptr::write_bytes(data as *mut u8, 0, total as usize) };
         return Some((buffer, data as *mut u8, size));
     }
     SPARE_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    add(Count::MadeNoneSpare, 1);
+    add(Count::MadeBytes, size);
     host.upload_buffer(size)
         .map(|(buffer, data)| (buffer, data, size))
 }
@@ -196,7 +212,7 @@ fn spare_most() -> u64 {
         std::env::var("VICTORY_STAGING_POOL_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(SPARE_MOST.0, |mb| mb << 20)
+            .map_or(crate::lod_staging::spare_most(SPARE_MOST.0), |mb| mb << 20)
     })
 }
 
@@ -1380,10 +1396,15 @@ impl Staging {
                 std::slice::from_raw_parts_mut(self.data.add(footprint.Offset as usize), len)
             };
             if mip < 32 && held & (1 << mip) == 0 {
-                // Not the title's: zeros, not what lies in that memory.
-                linear.fill(0);
+                // Not the title's: zeros, not what lies in that memory
+                // (with `VICTORY_LOD_STAGING`, only where a detiling wrote
+                // it: the rest is zeros already).
+                if self.written.zero(mip, len) {
+                    linear.fill(0);
+                }
                 continue;
             }
+            self.written.wrote(mip);
             if let Err(e) =
                 self.layout
                     .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
@@ -1996,6 +2017,7 @@ fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
         judged: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
         waiting: std::sync::atomic::AtomicU64::new(0),
         pooled,
+        written: crate::lod_staging::Written::default(),
     });
     map.insert(resource as usize, s.clone());
     Some(s)

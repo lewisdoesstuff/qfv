@@ -4224,6 +4224,7 @@ fn late_line(frames: f64) {
     crate::cbv_in_place::line(frames);
     crate::desc_cache::line(frames);
     crate::shadow::lookup_line(frames);
+    crate::lod_staging::line(frames);
     let s: Vec<f64> = LATE_STATS
         .iter()
         .map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames)

@@ -82,6 +82,7 @@ mod inplace;
 #[cfg(windows)]
 mod large_tables;
 pub mod list;
+mod lod_staging;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]
