@@ -114,6 +114,8 @@ mod queue2;
 mod read_diag;
 #[cfg(windows)]
 mod readable_once;
+#[cfg(windows)]
+mod record_locks;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod reload;
 #[cfg(all(windows, feature = "diagnostics"))]

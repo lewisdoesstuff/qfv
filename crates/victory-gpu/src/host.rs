@@ -75,6 +75,10 @@ unsafe impl Sync for Host {}
 /// runs a submission: freeing there is a GPU page fault on the freed
 /// texture (a device hang).
 static RETIRED: Mutex<Vec<(u64, Retired)>> = Mutex::new(Vec::new());
+/// With `VICTORY_RECORD_LOCKS=1`: [`RETIRED`] in parts, by thread (the
+/// recording threads retire a slot's old resource at every slot write).
+static RETIRED_PARTS: [Mutex<Vec<(u64, Retired)>>; crate::record_locks::RETIRED_PARTS] =
+    [const { Mutex::new(Vec::new()) }; crate::record_locks::RETIRED_PARTS];
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -258,6 +262,13 @@ pub(crate) fn retire<T: 'static>(object: T) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+    if crate::record_locks::on() {
+        RETIRED_PARTS[crate::record_locks::part(RETIRED_PARTS.len())]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((started, Retired(Box::new(object))));
+        return;
+    }
     RETIRED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -266,6 +277,22 @@ pub(crate) fn retire<T: 'static>(object: T) {
 
 /// Drops what waited for submissions up to `finished`.
 fn bury(finished: u64) {
+    if crate::record_locks::on() {
+        for part in &RETIRED_PARTS {
+            // Taken whole; sorted outside the lock; what still waits put
+            // back beside what came in meanwhile.
+            let all = std::mem::take(&mut *part.lock().unwrap_or_else(|e| e.into_inner()));
+            if all.is_empty() {
+                continue;
+            }
+            let (done, keep): (Vec<_>, Vec<_>) =
+                all.into_iter().partition(|(at, _)| *at <= finished);
+            if !keep.is_empty() {
+                part.lock().unwrap_or_else(|e| e.into_inner()).extend(keep);
+            }
+            drop(done);
+        }
+    }
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
         if retired.is_empty() {
