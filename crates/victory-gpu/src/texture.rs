@@ -993,8 +993,20 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
     // `VICTORY_PLACED_MARK=1` it is filled orange first, so that what the
     // upload does not cover shows (`crate::texheap`).
     let placed_first = crate::texheap::unwritten(texture);
-    if placed_first && crate::texheap::mark_on() {
-        crate::texheap::fill(list, texture, true);
+    // Every subresource: the upload below writes the placed texture whole.
+    // If it ever copied fewer subresources than the texture has (multi-plane
+    // formats are not placed), the rest get zeros (or the mark) first.
+    let short = placed_first
+        && staging.footprints.len() as u32
+            != crate::texheap::subresources(&crate::desc_cache::resource_desc!(&texture));
+    if short {
+        once!(
+            footprints = staging.footprints.len(),
+            "a placed texture's first upload copies fewer subresources than it has: filled first"
+        );
+    }
+    if placed_first && (short || crate::texheap::mark_on()) {
+        crate::texheap::fill(list, texture, crate::texheap::mark_on());
     }
     let raw = windows::core::Interface::as_raw(texture) as usize;
     // The staging buffer lives as long as `staging`, which the deferred

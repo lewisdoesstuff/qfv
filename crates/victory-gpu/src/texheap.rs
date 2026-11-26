@@ -52,9 +52,57 @@ const EMPTY_KEPT: usize = 2;
 const SLACK_MOST: u64 = 256 << 20;
 
 /// Heaps made, textures placed, heaps let go, bytes of the heaps alive,
-/// slots given back, subresources filled (zeros or the mark), since the
-/// start.
-pub(crate) static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// slots given back, subresources filled (zeros or the mark), textures
+/// refused for having more than one plane, since the start.
+pub(crate) static STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// The planes of `format` (0 if the device does not say), asked once a
+/// format.
+fn planes(
+    device: &ID3D12Device,
+    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+) -> u8 {
+    static KNOWN: Mutex<Option<HashMap<i32, u8>>> = Mutex::new(None);
+    if let Some(&n) = KNOWN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(&format.0))
+    {
+        return n;
+    }
+    let mut info = D3D12_FEATURE_DATA_FORMAT_INFO {
+        Format: format,
+        PlaneCount: 0,
+    };
+    // SAFETY: a plain query with a structure of its size.
+    let asked = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_FORMAT_INFO,
+            (&raw mut info).cast(),
+            size_of_val(&info) as u32,
+        )
+    };
+    let n = if asked.is_ok() { info.PlaneCount } else { 0 };
+    KNOWN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .insert(format.0, n);
+    n
+}
+
+/// The subresources of a single-plane texture of description `d`: levels
+/// times layers (levels alone for a 3D texture), as `texture::staging`'s
+/// footprints and [`fill`] count them.
+pub(crate) fn subresources(d: &D3D12_RESOURCE_DESC) -> u32 {
+    let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        1
+    } else {
+        u32::from(d.DepthOrArraySize.max(1))
+    };
+    u32::from(d.MipLevels.max(1)) * layers
+}
 
 /// A heap of slots of one size (whole grains, from [`GRAIN`] to
 /// [`LARGEST`]). One size a heap, and a texture goes into the fullest heap
@@ -203,6 +251,14 @@ pub(crate) fn place(
         return None;
     }
     sweep();
+    // A texture of more than one plane (planar video formats, depth and
+    // stencil) has subresources past its levels and layers, which its upload
+    // does not copy (`texture::staging`'s footprints are levels times
+    // layers): it stays committed.
+    if planes(device, desc.Format) != 1 {
+        STATS[6].fetch_add(1, Relaxed);
+        return None;
+    }
     // SAFETY: a plain query about one description.
     let info = unsafe { device.GetResourceAllocationInfo(0, std::slice::from_ref(desc)) };
     let size = slot_size(info.SizeInBytes, info.Alignment)?;
@@ -230,6 +286,7 @@ pub(crate) fn place(
                         textures = STATS[1].load(Relaxed),
                         given_back = STATS[4].load(Relaxed),
                         filled = STATS[5].load(Relaxed),
+                        refused_planes = STATS[6].load(Relaxed),
                         "texture heaps (VICTORY_TEXTURE_HEAPS)"
                     );
                 }
@@ -398,12 +455,7 @@ pub(crate) fn fill(list: &crate::host::HostList, texture: &ID3D12Resource, mark:
         return;
     };
     let d = crate::desc_cache::resource_desc!(&texture);
-    let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
-        1
-    } else {
-        u32::from(d.DepthOrArraySize.max(1))
-    };
-    let subresources = u32::from(d.MipLevels.max(1)) * layers;
+    let subresources = subresources(&d);
     let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); subresources as usize];
     let mut rows = vec![0u32; subresources as usize];
     let mut total = 0u64;
