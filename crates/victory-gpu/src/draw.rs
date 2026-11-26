@@ -150,8 +150,8 @@ struct Window {
 const WINDOW_MOST: u64 = 64;
 
 /// Whether indirect draws that read record after record of one argument
-/// buffer are clamped a window at a time (`VICTORY_INDIRECT_WINDOW=1`; off
-/// by default).
+/// buffer are clamped a window at a time (`VICTORY_INDIRECT_WINDOW`; on
+/// by default since base30, `0` off).
 ///
 /// The title issues its mesh draws one record per call, each from the next
 /// slot of the same argument buffer: 3,460 a frame in gameplay, and before
@@ -197,7 +197,8 @@ const WINDOW_MOST: u64 = 64;
 /// run with windows was announced that way seconds ahead.
 fn windows() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_WINDOW").is_some_and(|v| v == "1"))
+    // On by default since base30 (`0` off).
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_WINDOW").is_none_or(|v| v != "0"))
         && !crate::drvwatch::tripped()
 }
 
@@ -269,15 +270,16 @@ fn jump_windows() -> bool {
 /// such records, in place of a pass of ours in front of its draw
 /// (`crate::indirect::gather`; `VICTORY_INDIRECT_GATHER=1`; `alt`: twenty
 /// seconds with, twenty without, in turn, each change said in the log).
-/// Off by default. Needs [`windows`].
+/// On by default since base30 (`0` off). Needs [`windows`].
 fn gathers() -> bool {
     /// 0 off, 1 on, 2 in turn.
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     match *MODE.get_or_init(
+        // On by default since base30 (`0` off).
         || match std::env::var("VICTORY_INDIRECT_GATHER").as_deref() {
-            Ok("1") => 1,
+            Ok("0") => 0,
             Ok("alt") => 2,
-            _ => 0,
+            _ => 1,
         },
     ) {
         0 => false,
@@ -3640,7 +3642,7 @@ impl State {
         let own_count = hoisted.as_ref().and_then(|(_, _, word)| *word);
         // A record that misses its window and was not hoisted: a slot the
         // list's prelude fills, if the list still gathers ([`gathers`],
-        // off by default). The hoisted clamps go first: gather never takes
+        // on by default since base30). The hoisted clamps go first: gather never takes
         // a draw the hoist took.
         let gathered = if hoisted.is_none() && hit.is_none() && windowed && gathers() {
             let slot =

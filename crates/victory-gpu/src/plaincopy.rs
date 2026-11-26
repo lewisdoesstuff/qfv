@@ -1,5 +1,5 @@
 //! Copies of title memory made in place, by this process, with a way back
-//! when a page is not there (`VICTORY_COPY_PLAIN=1`; off by default).
+//! when a page is not there (`VICTORY_COPY_PLAIN`; on by default since base30, `0` off).
 //!
 //! Every copy of title memory into a host buffer goes through the kernel
 //! (`ReadProcessMemory` on our own process, `crate::host::copy_mapped`):
@@ -59,7 +59,8 @@ unsafe extern "C" {
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = cfg!(target_arch = "x86_64") && std::env::var_os("VICTORY_COPY_PLAIN").is_some_and(|v| v == "1");
+        let on = cfg!(target_arch = "x86_64") && // On by default since base30 (`0` off).
+            std::env::var_os("VICTORY_COPY_PLAIN").is_none_or(|v| v != "0");
         if on {
             install();
             tracing::info!(

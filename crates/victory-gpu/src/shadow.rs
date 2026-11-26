@@ -448,7 +448,8 @@ fn window_card_most() -> u64 {
         std::env::var("VICTORY_CARD_WINDOWS_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(0)
+            // 2,048 by default since base30 (`0` off).
+            .unwrap_or(2048)
             << 20
     })
 }
@@ -4756,8 +4757,10 @@ impl Shadow {
     pub(crate) fn card_hashed(&self) -> Option<u64> {
         static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let size = self.card.as_ref()?.size;
-        if *WHOLE.get_or_init(|| std::env::var_os("VICTORY_CARD_HASH_LEN").is_none_or(|v| v != "1"))
-        {
+        if *WHOLE.get_or_init(
+            || // The title buffer's own bytes by default since base30 (`0`: whole).
+            std::env::var_os("VICTORY_CARD_HASH_LEN").is_some_and(|v| v == "0"),
+        ) {
             return Some(size);
         }
         Some(self.len.next_multiple_of(16).min(size))

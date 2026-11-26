@@ -1464,9 +1464,10 @@ pub(crate) fn stamp(page: usize) -> u64 {
 fn light_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("VICTORY_LIGHT_REFRESH").as_deref() {
-        Ok("1") => 1,
+        // On by default since base30 (`0` off).
+        Ok("0") => 0,
         Ok("alt") => 2,
-        _ => 0,
+        _ => u8::from(!cfg!(test)),
     })
 }
 
@@ -1478,8 +1479,8 @@ fn light_kept() -> bool {
 }
 
 /// Whether an asking about view memory is answered from the bits of its
-/// blocks where they can answer (`VICTORY_LIGHT_REFRESH=1`; off by
-/// default).
+/// blocks where they can answer (`VICTORY_LIGHT_REFRESH`; on by
+/// default since base30, `0` off; off in this crate's tests).
 ///
 /// A frame asks the guards about view memory 2,000 to 3,700 times, 4.5 to
 /// 9.4 GB of it, to hear for 98-99 % that nothing was written; every such
@@ -1917,15 +1918,16 @@ fn nothing_noted(start: usize, end: usize, base: usize, copied: &[u64]) -> bool 
 fn absent_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("VICTORY_ABSENT_ONCE").as_deref() {
-        Ok("1") => 1,
+        // On by default since base30 (`0` off).
+        Ok("0") => 0,
         Ok("alt") => 2,
-        _ => 0,
+        _ => u8::from(!cfg!(test)),
     })
 }
 
 /// Whether a block of view memory that Windows said is uncommitted is not
-/// asked about again for [`absent_keep_ms`] (`VICTORY_ABSENT_ONCE=1`; off
-/// by default).
+/// asked about again for [`absent_keep_ms`] (`VICTORY_ABSENT_ONCE`; on
+/// by default since base30, `0` off; off in this crate's tests).
 ///
 /// A block noted absent is never "clean", so a range that holds one is
 /// walked block by block at every asking, and every such block is a
@@ -1989,7 +1991,8 @@ fn absent_keep_ms() -> u64 {
             // to 604,000 with them, because a frame is as long as a note lives.
             Ok("told") => u64::MAX,
             Ok(v) => v.parse::<u64>().map_or(100, |n| n.clamp(1, 1000)),
-            Err(_) => 100,
+            // `told` by default since base30 (with the light refresh).
+            Err(_) => u64::MAX,
         },
     )
 }

@@ -4,8 +4,8 @@
 use super::*;
 
 /// Whether a list's fills of under 256 bytes are copied in place
-/// (`VICTORY_FILLS_PLAIN=1`, with `VICTORY_COPY_PLAIN=1`; off by default:
-/// through the kernel's copy, as before). `alt`: twenty seconds with,
+/// (`VICTORY_FILLS_PLAIN`, with `VICTORY_COPY_PLAIN`; on by default since
+/// base30; `0`: through the kernel's copy, as before). `alt`: twenty seconds with,
 /// twenty without, in turn, each change said in the log.
 ///
 /// A fill copies constants the title recorded a draw with into upload
@@ -18,9 +18,10 @@ pub(super) fn fills_plain() -> bool {
     /// 0 off, 1 on, 2 in turn.
     static MODE: OnceLock<u8> = OnceLock::new();
     match *MODE.get_or_init(|| match std::env::var("VICTORY_FILLS_PLAIN").as_deref() {
-        Ok("1") => 1,
+        // On by default since base30 (`0` off).
+        Ok("0") => 0,
         Ok("alt") => 2,
-        _ => 0,
+        _ => 1,
     }) {
         0 => false,
         1 => true,
