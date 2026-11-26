@@ -40,6 +40,17 @@ pub(crate) enum Kind {
     Staging,
     /// A host texture.
     Texture,
+    /// Tiles of a pool heap of levels on demand (`crate::tiles`): mapped to
+    /// a texture's level at its upload, or given back to the pool. The
+    /// address is the heap's place in the pool `<< 40` plus the offset.
+    Tiles,
+    /// A pool heap of levels on demand dropped (all its tiles free).
+    TileHeap,
+    /// A host texture made level by level dropped while its reserved
+    /// resource still has other references (a host slot keeps it): its
+    /// tiles went back to the pool, but the resource still maps them. The
+    /// title field holds the reference count.
+    TiledOutlived,
 }
 
 impl Kind {
@@ -48,6 +59,9 @@ impl Kind {
             Kind::Copy => "host copy",
             Kind::Staging => "staging side",
             Kind::Texture => "host texture",
+            Kind::Tiles => "level tiles",
+            Kind::TileHeap => "level tile heap",
+            Kind::TiledOutlived => "tiled texture outlived by its resource",
         }
     }
 }
@@ -71,6 +85,12 @@ static RING: Mutex<VecDeque<Entry>> = Mutex::new(VecDeque::new());
 /// Since the last frame-rate line: entries noted, and nanoseconds spent
 /// noting them (what the ring costs the threads that make and let go).
 pub(crate) static COST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Since the last frame-rate line: host textures made level by level that
+/// went while their reserved resource still had other references
+/// ([`Kind::TiledOutlived`], references the CPU-side view cache holds not
+/// counted); counted while the ring is on.
+pub(crate) static TILED_OUTLIVED: AtomicU64 = AtomicU64::new(0);
 
 /// Notes that `object` (`bytes` at host GPU address `gpu`, of title memory
 /// at `title`) was made (`made`) or let go.
@@ -120,7 +140,14 @@ pub(crate) fn report(newest: usize) -> String {
         ring.front()
             .map_or(0.0, |e| now.saturating_sub(e.us) as f64 / 1e6)
     );
-    for kind in [Kind::Copy, Kind::Staging, Kind::Texture] {
+    for kind in [
+        Kind::Copy,
+        Kind::Staging,
+        Kind::Texture,
+        Kind::Tiles,
+        Kind::TileHeap,
+        Kind::TiledOutlived,
+    ] {
         for made in [false, true] {
             let (n, bytes) = ring
                 .iter()

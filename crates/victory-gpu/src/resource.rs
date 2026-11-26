@@ -2094,6 +2094,27 @@ impl Drop for HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
         HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
+        // Levels on demand: the tiles go back to the pool with this
+        // (`Tiled::drop`), but a host slot may still hold the reserved
+        // resource (slots keep the resource, not this), which then maps
+        // tiles another texture may be given, or a heap dropped.
+        if self.tiled.is_some() && crate::hang_ring::on() {
+            let raw = windows::core::Interface::as_raw(&self.texture) as usize;
+            // Not the CPU-side view cache's: the card reads none of those.
+            let refs = crate::host::references(&self.texture)
+                .saturating_sub(crate::desc_cache::holds(raw).unwrap_or(0));
+            if refs > 1 {
+                crate::hang_ring::TILED_OUTLIVED.fetch_add(1, Relaxed);
+                crate::hang_ring::note(
+                    false,
+                    crate::hang_ring::Kind::TiledOutlived,
+                    0,
+                    raw,
+                    self.bytes,
+                    u64::from(refs),
+                );
+            }
+        }
         crate::hang_ring::note(
             false,
             crate::hang_ring::Kind::Texture,

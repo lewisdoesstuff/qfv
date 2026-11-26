@@ -10673,8 +10673,9 @@ impl Meter {
                         .each_ref()
                         .map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
                     tracing::info!(
-                        "  host memory made and let go, noted per frame (VICTORY_HANG_RING): {n:.0} entries, {:.3} ms noting them",
-                        ns / 1e6
+                        "  host memory made and let go, noted per frame (VICTORY_HANG_RING): {n:.0} entries, {:.3} ms noting them; {:.1} textures made level by level went while a slot still held their resource",
+                        ns / 1e6,
+                        crate::hang_ring::TILED_OUTLIVED.swap(0, Ordering::Relaxed) as f64 / frames,
                     );
                 }
                 if crate::heap_async::on() {

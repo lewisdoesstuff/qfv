@@ -223,6 +223,18 @@ fn give_back(index: usize, runs: &[(u32, u32)]) {
     let Some(Some(h)) = pool.get_mut(index) else {
         return;
     };
+    if crate::hang_ring::on() {
+        for &(from, tiles) in runs {
+            crate::hang_ring::note(
+                false,
+                crate::hang_ring::Kind::Tiles,
+                (index as u64) << 40 | u64::from(from) * TILE,
+                0,
+                u64::from(tiles) * TILE,
+                0,
+            );
+        }
+    }
     h.free.extend_from_slice(runs);
     h.free.sort_unstable();
     let mut joined: Vec<(u32, u32)> = Vec::with_capacity(h.free.len());
@@ -235,6 +247,16 @@ fn give_back(index: usize, runs: &[(u32, u32)]) {
     h.free = joined;
     let all_free = h.free_tiles() == HEAP_TILES;
     if all_free && pool.iter().flatten().count() > 1 {
+        if let Some(h) = &pool[index] {
+            crate::hang_ring::note(
+                false,
+                crate::hang_ring::Kind::TileHeap,
+                (index as u64) << 40,
+                windows::core::Interface::as_raw(&h.heap) as usize,
+                u64::from(HEAP_TILES) * TILE,
+                0,
+            );
+        }
         pool[index] = None;
         STATS[3].fetch_sub(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
         STATS[8].fetch_add(1, Ordering::Relaxed);
@@ -598,6 +620,18 @@ impl Tiled {
             }
             STATS[6].fetch_add(1, Ordering::Relaxed);
             STATS[7].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+            if crate::hang_ring::on() {
+                for &(start, count) in &runs {
+                    crate::hang_ring::note(
+                        true,
+                        crate::hang_ring::Kind::Tiles,
+                        (index as u64) << 40 | u64::from(start) * TILE,
+                        windows::core::Interface::as_raw(texture) as usize,
+                        u64::from(count) * TILE,
+                        u64::from(subresource),
+                    );
+                }
+            }
             match level {
                 Some(level) => given.levels[level] = true,
                 None => given.packed = true,
