@@ -953,6 +953,12 @@ pub fn library_bench(dir: &std::path::Path) -> std::io::Result<Vec<String>> {
     library::bench(dir)
 }
 
+/// The world was reached: the pipeline cache is saved once, off this thread.
+#[cfg(windows)]
+pub(crate) fn save_at_world() {
+    library::save_at_world();
+}
+
 /// Saves the pipeline cache now if anything was added (at the end of a run).
 #[cfg(windows)]
 pub fn save_pipeline_cache() {

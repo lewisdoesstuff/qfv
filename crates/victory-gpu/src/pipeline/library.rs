@@ -784,6 +784,13 @@ pub(crate) fn save(now: bool) {
     let Some(dir) = DIR.get() else {
         return;
     };
+    // Each save rewrites every dirty shard whole (~145 MB each): during a
+    // load that was GBs every 20 s. Saves now come only when the world is
+    // reached and at exit (`now`); VICTORY_LIBRARY_SAVE_EVERY=1 keeps the
+    // old saves every 20 s while pipelines are made.
+    if !now && !save_every() {
+        return;
+    }
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         if !now && last.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
@@ -808,6 +815,15 @@ pub(crate) fn save(now: bool) {
     names::flush();
     if totals.shards > 0 || totals.failed > 0 {
         SAVED.store(totals.bytes as u64, Ordering::Relaxed);
+        static LAUNCH: AtomicU64 = AtomicU64::new(0);
+        static SAVES: AtomicU64 = AtomicU64::new(0);
+        let launch = LAUNCH.fetch_add(totals.bytes as u64, Ordering::Relaxed) + totals.bytes as u64;
+        let saves = SAVES.fetch_add(1, Ordering::Relaxed) + 1;
+        tracing::info!(
+            saves,
+            bytes_this_launch = launch,
+            "host pipeline library bytes written"
+        );
         tracing::info!(
             shards = totals.shards,
             failed = totals.failed,
@@ -849,6 +865,27 @@ pub(crate) fn save(now: bool) {
     {
         tracing::warn!(error = %e, "pipeline records not saved");
     }
+}
+
+/// `VICTORY_LIBRARY_SAVE_EVERY=1`: the old saves every 20 s while
+/// pipelines are made (off unless set).
+fn save_every() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_LIBRARY_SAVE_EVERY").is_ok_and(|v| v == "1"))
+}
+
+/// The world was reached: the shards that gained pipelines are saved once,
+/// on a thread of their own (not the present's).
+pub(crate) fn save_at_world() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let spawned = std::thread::Builder::new()
+            .name("pipeline-save".into())
+            .spawn(|| save(true));
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "no pipeline save at the world");
+        }
+    });
 }
 
 /// What a save wrote, and where its time went.
