@@ -16,7 +16,8 @@
 //!  * the frame is one of `VICTORY_SHOT_AT` (comma-separated, counted from
 //!    the first frame of 500 draws or more, as `VICTORY_RENDERDOC_AT`).
 //!
-//! Of that frame the shot keeps, in `<folder>\shot-<frame>`:
+//! Of that frame the shot keeps, in `<folder>\shot-<frame>-<hhmmss>` (the
+//! time of day it began, UTC):
 //!  * `events.txt`: every draw, dispatch, copy, submission and drop in the
 //!    order recorded, with the list it was recorded into, the thread, and
 //!    the place of its timestamp (the lines of `capture::op`: shaders,
@@ -195,6 +196,10 @@ struct Carry {
     /// The shot's first frame (its folder's name) and why it was taken.
     first: u64,
     why: String,
+    /// The time of day (UTC, `hhmmss`) the shot began: the rest of its
+    /// folder's name. (Two runs' shots of the same frame number went into
+    /// one folder: runs 270 and 273, `shot-1864`.)
+    began: u32,
     /// Frames taken so far; pictures saved and failed in them.
     parts: u32,
     saved: u32,
@@ -208,6 +213,21 @@ struct Carry {
     places: u32,
     not_taken: u32,
     read_back_mb: u64,
+}
+
+impl Carry {
+    /// `shot-<first frame>-<hhmmss>`.
+    fn folder_name(&self) -> String {
+        format!("shot-{}-{:06}", self.first, self.began)
+    }
+}
+
+/// The time of day now, UTC, as the number `hhmmss`.
+fn hhmmss() -> u32 {
+    let s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() % 86_400) as u32;
+    (s / 3600) * 10_000 + (s / 60 % 60) * 100 + s % 60
 }
 
 struct Shot {
@@ -820,6 +840,7 @@ pub(crate) fn present(frame: u64, drawn: u64) {
                         Carry {
                             first: frame + 1,
                             why,
+                            began: hhmmss(),
                             ..Default::default()
                         },
                         folder,
@@ -879,7 +900,7 @@ pub(crate) fn present(frame: u64, drawn: u64) {
                 });
             if ready && let Some(s) = shot.take() {
                 PHASE.store(SAVING, Relaxed);
-                let to = folder.join(format!("shot-{}", s.carry.first));
+                let to = folder.join(s.carry.folder_name());
                 let spawned = std::thread::Builder::new()
                     .name("victory-shot".into())
                     .spawn(move || {
@@ -911,7 +932,7 @@ fn arm(frame: u64, carry: Carry, folder: &std::path::Path) {
             );
             finish(
                 &carry,
-                &folder.join(format!("shot-{}", carry.first)),
+                &folder.join(carry.folder_name()),
                 "ended early: too little memory free for more pictures",
                 0,
             );
