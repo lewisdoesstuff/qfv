@@ -4262,6 +4262,7 @@ fn late_line(frames: f64) {
     bulk_line(frames);
     crate::readable_once::line(frames);
     crate::draw::keep_line(frames);
+    crate::shadow::quiet_line(frames);
     crate::desc_cache::line(frames);
     crate::shadow::lookup_line(frames);
     crate::send_list::line(frames);

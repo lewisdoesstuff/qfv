@@ -51,6 +51,13 @@ pub(crate) struct Shadow {
     /// current without asking or walking its pages while nothing there
     /// changed since ([`Shadow::current`]).
     memo: Mutex<Vec<crate::watch::Memo>>,
+    /// With [`crate::watch::quiet`]: ranges found to hold nothing new, with
+    /// the marks and `retaken` as they were before they were asked.
+    quiet: Mutex<[Option<Quiet>; QUIETS]>,
+    /// Moved before a note of `copied` goes back to an earlier asking (a
+    /// refresh that was answered before another and notes after it): a
+    /// range kept in `quiet` may hold something new from then on.
+    retaken: AtomicU64,
     /// Ranges shaders of a submission not yet copied back may be writing:
     /// title memory there is older than the copy.
     pending: Mutex<Vec<(usize, usize)>>,
@@ -1850,6 +1857,37 @@ const NOT_WATCHED: u8 = 2;
 /// through one or two ranges; the big windows through a few.
 const MEMOS: usize = 4;
 
+/// Ranges a copy keeps as holding nothing new ([`crate::watch::quiet`]).
+const QUIETS: usize = 4;
+
+/// A range a copy found nothing new in, and the marks before the asking
+/// ([`crate::watch::quiet_mark`], `Shadow::retaken`).
+#[derive(Clone, Copy)]
+struct Quiet {
+    from: usize,
+    to: usize,
+    mark: (u64, u64),
+    retaken: u64,
+}
+
+/// [`crate::watch::quiet`]'s counts since the last line: ranges answered
+/// from a kept one, ranges asked and kept, ranges asked that held something
+/// new (or could not be told), ranges too wide to keep.
+static QUIET_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// [`crate::watch::quiet`]'s line, per frame.
+pub(crate) fn quiet_line(frames: f64) {
+    if !crate::watch::quiet() {
+        return;
+    }
+    let [kept, asked, new, wide] =
+        [0, 1, 2, 3].map(|i| QUIET_COUNTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    tracing::info!(
+        "refreshes of copies asked whether anything is new (VICTORY_QUIET=1), per frame: {kept:.0} answered from a range kept as holding nothing new, \
+         {asked:.0} asked of the journal and kept, {new:.0} asked that held something new or could not be told, {wide:.0} too wide to keep"
+    );
+}
+
 #[cfg(test)]
 mod difference_tests {
     use super::{first_difference, last_difference};
@@ -3597,6 +3635,8 @@ impl Shadow {
             merged: Mutex::default(),
             watched: AtomicU8::new(0),
             memo: Mutex::default(),
+            quiet: Mutex::default(),
+            retaken: AtomicU64::new(0),
             pending: Mutex::default(),
             flights: Mutex::default(),
             before: Mutex::default(),
@@ -4422,6 +4462,7 @@ impl Shadow {
                                 let mut copied =
                                     self.copied.lock().unwrap_or_else(|e| e.into_inner());
                                 if let Some(at) = copied.get_mut(page - base) {
+                                    self.retake(*at, now);
                                     *at = now;
                                 }
                             }
@@ -4491,6 +4532,7 @@ impl Shadow {
                 if (page * PAGE).max(start) >= a && ((page + 1) * PAGE).min(end) <= e {
                     let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(at) = copied.get_mut(page - base) {
+                        self.retake(*at, now);
                         *at = now;
                     }
                 }
@@ -4694,8 +4736,78 @@ impl Shadow {
         if self.watched.load(Ordering::Relaxed) != 1 {
             return false;
         }
-        let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        crate::watch::nothing_new(from, to, self.start as usize / PAGE, &copied)
+        if !crate::watch::quiet() {
+            let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+            return crate::watch::nothing_new(from, to, self.start as usize / PAGE, &copied);
+        }
+        if self.kept_quiet(from, to) {
+            QUIET_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        // The marks before the asking: whatever moves them after it is
+        // found by the next look.
+        let retaken = self.retaken.load(Ordering::SeqCst);
+        let mark = crate::watch::quiet_mark(from, to);
+        let quiet = {
+            let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+            crate::watch::nothing_new(from, to, self.start as usize / PAGE, &copied)
+        };
+        match (quiet, mark) {
+            (true, Some(mark)) => {
+                QUIET_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+                let mut kept = self.quiet.lock().unwrap_or_else(|e| e.into_inner());
+                // In place of one inside it, else in a free place, else in
+                // place of the oldest.
+                let inside = kept
+                    .iter()
+                    .position(|q| q.is_some_and(|q| from <= q.from && q.to <= to));
+                let at = match inside.or_else(|| kept.iter().position(Option::is_none)) {
+                    Some(at) => at,
+                    None => {
+                        kept.rotate_left(1);
+                        QUIETS - 1
+                    }
+                };
+                kept[at] = Some(Quiet {
+                    from,
+                    to,
+                    mark,
+                    retaken,
+                });
+            }
+            (true, None) => {
+                QUIET_COUNTS[3].fetch_add(1, Ordering::Relaxed);
+            }
+            (false, _) => {
+                QUIET_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        quiet
+    }
+
+    /// Whether `[from, to)` lies in a range kept as holding nothing new
+    /// ([`crate::watch::quiet`]) whose marks have not moved since.
+    fn kept_quiet(&self, from: usize, to: usize) -> bool {
+        let retaken = self.retaken.load(Ordering::SeqCst);
+        let around: [Option<Quiet>; QUIETS] = {
+            let kept = self.quiet.lock().unwrap_or_else(|e| e.into_inner());
+            *kept
+        };
+        around.iter().flatten().any(|q| {
+            q.from <= from
+                && to <= q.to
+                && q.retaken == retaken
+                && crate::watch::quiet_mark(q.from, q.to) == Some(q.mark)
+        })
+    }
+
+    /// A note of `copied` is about to go from `note` to `now`: if that
+    /// takes it back, the ranges kept as holding nothing new may not
+    /// ([`crate::watch::quiet`]).
+    fn retake(&self, note: u64, now: u64) {
+        if now < note {
+            self.retaken.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     /// Diagnostic (`VICTORY_REFRESH_CHECK=1`; off by default): after a
@@ -4804,6 +4916,7 @@ impl Shadow {
                 let (start, end) = (self.start as usize, (self.start + self.len) as usize);
                 let whole = (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to;
                 if whole {
+                    self.retake(*at, now);
                     *at = now;
                 }
                 #[cfg(feature = "diagnostics")]
@@ -4877,7 +4990,10 @@ impl Shadow {
             crate::watch::WriteBack::Clean(now, before) => {
                 for (page, was) in before {
                     match copied.get_mut(page - base) {
-                        Some(c) if crate::watch::current_after_write_back(*c, was) => *c = now,
+                        Some(c) if crate::watch::current_after_write_back(*c, was) => {
+                            self.retake(*c, now);
+                            *c = now;
+                        }
                         _ => stale.push(page),
                     }
                 }

@@ -101,6 +101,7 @@ mod states;
 
 /// Notes page `page` written at asking `now`.
 fn note(j: &mut Journal, page: usize, now: u64) {
+    quiet_moved(page);
     j.written.insert(page, now);
     let b = j.bucket.entry(page / BUCKET).or_insert(0);
     *b = (*b).max(now);
@@ -198,6 +199,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     );
     j.asked += 1;
     j.ahead_asked = j.asked;
+    quiet_ahead_moved();
     j.ahead.clear();
     // What was asked for: the pages of the ranges, overlaps once.
     {
@@ -269,6 +271,7 @@ pub(crate) fn slow_asks() -> [u64; 3] {
 pub(crate) fn ask_ahead_done() {
     let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
     if !j.kept {
+        quiet_ahead_moved();
         j.ahead.clear();
     }
 }
@@ -353,6 +356,7 @@ pub(crate) fn ask_once_end() {
     let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
     if j.kept {
         j.kept = false;
+        quiet_ahead_moved();
         j.ahead.clear();
     }
 }
@@ -1061,7 +1065,7 @@ fn unclean(g: &mut Guards, block: usize, why: u8) {
     // The light refresh: not known by its bit from now on ([`PUBLISHED`];
     // nothing to do where no bit was ever set). Before the caller gives
     // write access back.
-    PUBLISHED.clear(block);
+    unpublish(block);
     // A write, not a remap (what a remap shows is new, not written).
     if !matches!(why & !opened::ALIAS, opened::REMAP | opened::REMAP_ABSENT) {
         g.written_open.insert(block);
@@ -1979,10 +1983,10 @@ fn fast_open(at: usize) -> (Fast, u64) {
             let aliases = shown().aliases(block);
             waited += lock_waits()[1] - before;
             for other in aliases {
-                PUBLISHED.clear(other);
+                unpublish(other);
             }
         }
-        PUBLISHED.clear(block);
+        unpublish(block);
         {
             let mut f = FAULTS.lock().unwrap_or_else(|e| e.into_inner());
             f.push(block);
@@ -2144,7 +2148,7 @@ fn placeholder(block: usize) -> bool {
 /// block is not known by its bit any more ([`publish`]).
 fn forget_hole(g: &mut Guards, block: usize) {
     if g.holes.remove(&block) {
-        PUBLISHED.clear(block);
+        unpublish(block);
     }
 }
 
@@ -2219,7 +2223,7 @@ fn look_at_holes(most: usize) {
         if !g.holes.contains(&block) {
             continue;
         }
-        PUBLISHED.clear(block);
+        unpublish(block);
         if filled {
             g.holes.remove(&block);
             g.verified.remove(&block);
@@ -2245,6 +2249,82 @@ fn look_at_holes(most: usize) {
 /// asked, and always without the light refresh ([`light`]).
 pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64]) -> bool {
     light() && nothing_noted(start, end, base, copied)
+}
+
+/// Whether a copy keeps the ranges [`nothing_new`] found nothing new in,
+/// and answers a range inside one of them again with no lock and no walk
+/// while nothing that answer read has changed ([`quiet_mark`];
+/// `VICTORY_QUIET=1`, off by default).
+///
+/// A submission refreshes the same copies over and over: at every title
+/// buffer copy and before every dispatch that writes one (run 283's
+/// profile: ~24,000 refreshes a frame on the submitting thread, most of
+/// them finding nothing new). Each such answer takes the journal's lock
+/// and walks its pages over the range (`nothing_noted`: 3.1 ms a frame).
+///
+/// What changes in the answers: nothing. The answer depends on the
+/// journal's pages in the range, the bits of the range's blocks, the
+/// ranges asked ahead, and the copy's notes of when it took each page. The
+/// first three move a mark ([`quiet_mark`]) before they change in a way
+/// that could turn "nothing new" into "something" (a page noted written, a
+/// bit cleared, the ranges asked ahead let go), and the copy moves its own
+/// before any note of its goes back to an earlier asking (`crate::shadow`).
+/// A range kept with its marks is answered "nothing new" only while both
+/// are as they were; otherwise it is asked as before. An answer read while
+/// a mark moves is the one the asking would have had a moment earlier, as
+/// with the lock.
+pub(crate) fn quiet() -> bool {
+    // (Flippable in the in-run A/B: the marks move whether it is on or not,
+    // so answers kept while on stay true while off.)
+    crate::toggled!("VICTORY_QUIET")
+}
+
+/// The marks of [`quiet`]: one per [`BUCKET`] of pages (hashed: buckets
+/// that share one are only asked of the journal more often), moved before
+/// a page there is noted written or a bit there is cleared.
+const QUIET_SLOTS: usize = 4096;
+static QUIET_MARKS: [std::sync::atomic::AtomicU64; QUIET_SLOTS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; QUIET_SLOTS];
+/// Moved before the ranges asked ahead are let go.
+static QUIET_AHEAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The most buckets a kept range may cover (one mark read for each, at
+/// every answer).
+const QUIET_MOST: usize = 1024;
+
+/// Page `page` is about to be noted written.
+fn quiet_moved(page: usize) {
+    QUIET_MARKS[(page / BUCKET) % QUIET_SLOTS].fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The ranges asked ahead are about to be let go.
+fn quiet_ahead_moved() {
+    QUIET_AHEAD.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Clears `block`'s bit ([`PUBLISHED`]), its mark moved first ([`quiet`]).
+fn unpublish(block: usize) {
+    quiet_moved(block * BLOCK / PAGE);
+    PUBLISHED.clear(block);
+}
+
+/// What [`quiet`] keeps with a range `[start, end)` found to hold nothing
+/// new: the mark of the ranges asked ahead, and the sum of its buckets'
+/// marks (marks only grow: the same sum is the same marks). `None` for a
+/// range too wide to keep.
+pub(crate) fn quiet_mark(start: usize, end: usize) -> Option<(u64, u64)> {
+    use std::sync::atomic::Ordering::SeqCst;
+    if start >= end {
+        return None;
+    }
+    let (first, last) = (start / PAGE / BUCKET, (end.div_ceil(PAGE) - 1) / BUCKET);
+    if last - first >= QUIET_MOST {
+        return None;
+    }
+    let ahead = QUIET_AHEAD.load(SeqCst);
+    let sum = (first..=last).fold(0u64, |sum, b| {
+        sum.wrapping_add(QUIET_MARKS[b % QUIET_SLOTS].load(SeqCst))
+    });
+    Some((ahead, sum))
 }
 
 /// [`nothing_new`], whatever the switch says.
@@ -6072,6 +6152,37 @@ mod light_tests {
             "the journal has the write"
         );
         assert!(nothing_noted(one, one + SIZE, base, &[first, second]));
+        drop_views(section, &[one, two], SIZE);
+    }
+
+    /// The marks a copy keeps with a range it found nothing new in move
+    /// with whatever could make something new there: a write (its bit
+    /// cleared), an asking that notes it, the ranges asked ahead let go.
+    #[test]
+    fn a_quiet_mark_moves_with_what_could_make_something_new() {
+        let _turn = light_turn();
+        const SIZE: usize = 2 * BLOCK;
+        let (section, one, two) = two_views(SIZE);
+        let base = one / PAGE;
+        let (first, _) = writes_as(one, one + SIZE, true, 2).expect("a view");
+        assert!(nothing_noted(one, one + SIZE, base, &[first, first]));
+        let mark = quiet_mark(one, one + SIZE).expect("a narrow range");
+        assert_eq!(quiet_mark(one, one), None, "no range");
+        // SAFETY: the first view, read-write once the handler has opened it.
+        unsafe { ((one + BLOCK + 8) as *mut u8).write_volatile(1) };
+        let written = quiet_mark(one, one + SIZE).expect("a narrow range");
+        assert_ne!(written.1, mark.1, "a bit cleared moves the bucket's mark");
+        assert!(!nothing_noted(one, one + SIZE, base, &[first, first]));
+        let _ = writes_as(one, one + SIZE, true, 2).expect("a view");
+        let noted = quiet_mark(one, one + SIZE).expect("a narrow range");
+        assert_ne!(noted.1, written.1, "a page noted written moves it");
+        JOURNAL.lock().unwrap_or_else(|e| e.into_inner()).kept = true;
+        ask_once_end();
+        assert_ne!(
+            quiet_mark(one, one + SIZE).expect("a narrow range").0,
+            noted.0,
+            "the ranges asked ahead let go"
+        );
         drop_views(section, &[one, two], SIZE);
     }
 
