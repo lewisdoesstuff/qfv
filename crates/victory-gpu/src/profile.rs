@@ -33,6 +33,13 @@
 //! time by module, by function (own and with what it calls), where it
 //! waited and for which of our functions, the hottest lines of ours. Times
 //! are milliseconds per presented frame ([`frame`]).
+//!
+//! `VICTORY_PROFILE_LONG_MS=<ms>` (off): the samples are split by the frame
+//! they fell in, from one present to the next ([`Sampler::boundary`]). Those
+//! of frames that took at least that long go to a second report beside the
+//! first, `<out>-long` (and its `.folded`), whose times are per long frame;
+//! the first then holds the other frames alone. One run gives what the
+//! threads do in long frames and in the others, with the same settings.
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -317,6 +324,9 @@ struct Config {
     /// Microseconds a tick is put off by at most, a different time each
     /// tick ([`Pace::wait`]).
     jitter: u64,
+    /// Frames at least this long (microseconds) go to the long report
+    /// (`VICTORY_PROFILE_LONG_MS`; `None`: no split).
+    long_us: Option<u64>,
 }
 
 fn env_number(name: &str) -> Option<f64> {
@@ -340,6 +350,7 @@ impl Config {
             reuse: true,
             budget: 0.03,
             jitter: 250,
+            long_us: None,
         }
     }
 
@@ -370,6 +381,9 @@ impl Config {
         config.budget = env_number("VICTORY_PROFILE_BUDGET")
             .map_or(config.budget, |v| v.clamp(0.0, 100.0) / 100.0);
         config.jitter = count("VICTORY_PROFILE_JITTER_US", 250, 2000) as u64;
+        config.long_us = env_number("VICTORY_PROFILE_LONG_MS")
+            .filter(|&ms| ms > 0.0)
+            .map(|ms| (ms * 1000.0) as u64);
         if let Ok(list) = std::env::var("VICTORY_PROFILE_THREADS") {
             let named: Vec<&str> = list.split(',').map(str::trim).collect();
             for role in Role::ALL {
@@ -426,6 +440,8 @@ struct Node {
     wall: u64,
     cpu: u64,
     hits: u32,
+    /// The same, of samples in long frames ([`Config::long_us`]).
+    long: (u64, u64, u32),
 }
 
 /// The address of the node that stands for the frames not kept, between
@@ -449,6 +465,7 @@ impl Tree {
                 wall: 0,
                 cpu: 0,
                 hits: 0,
+                long: (0, 0, 0),
             }],
             children: FastMap::default(),
         }
@@ -462,6 +479,7 @@ impl Tree {
                 wall: 0,
                 cpu: 0,
                 hits: 0,
+                long: (0, 0, 0),
             });
             self.nodes.len() as u32 - 1
         })
@@ -551,6 +569,9 @@ struct Thread {
     /// walk has shown how many the kept frames take.
     want: usize,
     tree: Tree,
+    /// With [`Config::long_us`]: the samples of the frame under way (node,
+    /// wall and processor microseconds), counted when it is presented.
+    pending: Vec<(u32, u64, u64)>,
     /// Still running, as of the last [`Sampler::rescan`].
     alive: bool,
     round: u64,
@@ -601,6 +622,13 @@ struct Sampler {
     late: u64,
     wall: u64,
     presented: u64,
+    /// With [`Config::long_us`]: when the frame under way began (on
+    /// `clock`) and the wall time of its ticks so far; the long frames
+    /// presented and their wall time.
+    frame_began: Duration,
+    frame_wall: u64,
+    presented_long: u64,
+    wall_long: u64,
     /// Suspensions: how many, their time together and the longest
     /// (nanoseconds), and how many by length ([`held_class`]).
     held: u64,
@@ -644,6 +672,10 @@ impl Sampler {
             late: 0,
             wall: 0,
             presented: 0,
+            frame_began: clock.elapsed(),
+            frame_wall: 0,
+            presented_long: 0,
+            wall_long: 0,
             held: 0,
             held_ns: 0,
             held_longest: 0,
@@ -674,11 +706,64 @@ impl Sampler {
         self.held_longest as f64 / 1000.0
     }
 
+    /// `presents` frames were presented since the last tick (`now` on
+    /// `clock`): the samples since the last one go to the long frames' counts
+    /// if one frame took [`Config::long_us`] or more, else to the others'.
+    /// (Several presents within a tick are short frames.)
+    fn boundary(&mut self, now: Duration, presents: u64) {
+        let took = now.saturating_sub(self.frame_began).as_micros() as u64;
+        self.frame_began = now;
+        let long = presents == 1 && self.config.long_us.is_some_and(|at| took >= at);
+        let wall = std::mem::take(&mut self.frame_wall);
+        if long {
+            self.presented_long += 1;
+            self.wall_long += wall;
+        } else {
+            self.presented += presents;
+            self.wall += wall;
+        }
+        for thread in &mut self.threads {
+            for (node, wall, cpu) in thread.pending.drain(..) {
+                let node = &mut thread.tree.nodes[node as usize];
+                if long {
+                    node.long.0 += wall;
+                    node.long.1 += cpu;
+                    node.long.2 += 1;
+                } else {
+                    node.wall += wall;
+                    node.cpu += cpu;
+                    node.hits += 1;
+                }
+            }
+        }
+    }
+
+    /// Swaps the long frames' counts with the others' (a report of the
+    /// long frames is written between two swaps).
+    fn swap_long(&mut self) {
+        for thread in &mut self.threads {
+            for node in &mut thread.tree.nodes {
+                let (wall, cpu, hits) = node.long;
+                node.long = (node.wall, node.cpu, node.hits);
+                (node.wall, node.cpu, node.hits) = (wall, cpu, hits);
+            }
+        }
+        std::mem::swap(&mut self.presented, &mut self.presented_long);
+        std::mem::swap(&mut self.wall, &mut self.wall_long);
+    }
+
     /// Time that passed while the sampler did something else (a report) is
     /// nobody's: the next tick counts from now.
     fn resync(&mut self) {
-        self.last = self.clock.elapsed();
-        self.frames_then = self.presents.load(Relaxed);
+        let now = self.clock.elapsed();
+        let frames = self.presents.load(Relaxed);
+        // A frame presented meanwhile still ends the one under way.
+        let new = frames.saturating_sub(self.frames_then);
+        if self.config.long_us.is_some() && new > 0 {
+            self.boundary(now, new);
+        }
+        self.last = now;
+        self.frames_then = frames;
     }
 
     /// One look at every followed thread.
@@ -691,10 +776,19 @@ impl Sampler {
         let weight = passed.min(20 * period);
         self.late += u64::from(passed > 2 * period);
         let frames = self.presents.load(Relaxed);
-        self.presented += frames.saturating_sub(self.frames_then);
+        let new = frames.saturating_sub(self.frames_then);
         self.frames_then = frames;
-        self.wall += weight;
         self.ticks += 1;
+        if self.config.long_us.is_some() {
+            // The ticks before this one fell in the frame just presented.
+            if new > 0 {
+                self.boundary(now, new);
+            }
+            self.frame_wall += weight;
+        } else {
+            self.presented += new;
+            self.wall += weight;
+        }
         for at in 0..self.threads.len() {
             let thread = &mut self.threads[at];
             if !thread.alive {
@@ -774,8 +868,13 @@ impl Sampler {
             }
         };
         let cpu = ((ran as f64 / self.cycles_per_us) as u64).min(weight);
+        let split = self.config.long_us.is_some();
         let thread = &mut self.threads[at];
         thread.last = Some(node);
+        if split {
+            thread.pending.push((node, weight, cpu));
+            return;
+        }
         let node = &mut thread.tree.nodes[node as usize];
         node.wall += weight;
         node.cpu += cpu;
@@ -1005,6 +1104,7 @@ impl Sampler {
             cost: 0.0,
             want: 0,
             tree: Tree::new(),
+            pending: Vec::new(),
             alive: true,
             round: self.round,
             looks: 0,
@@ -2725,8 +2825,20 @@ impl Sampler {
     /// Writes the report and the stacks file, each whole or not at all (a
     /// process ended in the middle leaves the last ones).
     fn write(&mut self) {
+        self.write_to(self.config.out.clone());
+        if self.config.long_us.is_some() {
+            let mut long = self.config.out.clone().into_os_string();
+            long.push("-long");
+            self.swap_long();
+            self.write_to(long.into());
+            self.swap_long();
+        }
+        self.resync();
+    }
+
+    /// [`write`](Self::write)'s work for one report, at `out`.
+    fn write_to(&mut self, out: PathBuf) {
         let report = self.report();
-        let out = self.config.out.clone();
         let put = |file: PathBuf, text: &str| {
             let mut partial = file.clone().into_os_string();
             partial.push(".part");
@@ -2744,7 +2856,6 @@ impl Sampler {
             Ok(()) => {}
             Err(e) => tracing::warn!(error = %e, file = %out.display(), "profile not written"),
         }
-        self.resync();
     }
 }
 

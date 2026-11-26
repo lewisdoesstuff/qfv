@@ -1040,3 +1040,34 @@ fn an_epilogue_whose_return_lies_past_the_function_part_is_seen() {
     // SAFETY: as above.
     assert!(unsafe { epilogue_fits(&context, 3, 0, start, end) });
 }
+
+/// With `VICTORY_PROFILE_LONG_MS`: a frame's ticks go to the long frames'
+/// counts if it took that long, several presents within a tick are short
+/// frames, and a swap shows the long ones.
+#[test]
+fn frames_are_split_by_their_length() {
+    let mut settings = config(1000);
+    settings.long_us = Some(100_000);
+    let mut sampler = Sampler::new(settings);
+    let ms = Duration::from_millis;
+    let began = sampler.frame_began;
+    sampler.frame_wall = 50_000;
+    sampler.boundary(began + ms(50), 1);
+    sampler.frame_wall = 150_000;
+    sampler.boundary(began + ms(200), 1);
+    sampler.frame_wall = 10;
+    sampler.boundary(began + ms(400), 2);
+    assert_eq!(
+        (
+            sampler.presented,
+            sampler.wall,
+            sampler.presented_long,
+            sampler.wall_long
+        ),
+        (3, 50_010, 1, 150_000)
+    );
+    sampler.swap_long();
+    assert_eq!((sampler.presented, sampler.wall), (1, 150_000));
+    sampler.swap_long();
+    assert_eq!((sampler.presented, sampler.wall), (3, 50_010));
+}
