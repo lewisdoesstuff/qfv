@@ -20,7 +20,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 /// word): the default one was most of an insert's or remove's cost, some
 /// 0.1 us each, two of them for each slot the pass looks at.
 #[derive(Default)]
-struct Quick(u64);
+pub(crate) struct Quick(u64);
 
 impl Hasher for Quick {
     fn write(&mut self, bytes: &[u8]) {
@@ -42,7 +42,12 @@ impl Hasher for Quick {
     }
 }
 
-type Map<K, V> = HashMap<K, V, BuildHasherDefault<Quick>>;
+/// A map with [`Quick`] for its hasher (slot numbers, addresses, keys made
+/// of those): the default one is SipHash, some 20 ns a word.
+pub(crate) type Map<K, V> = HashMap<K, V, BuildHasherDefault<Quick>>;
+
+/// A set with [`Quick`] for its hasher.
+pub(crate) type Set<K> = std::collections::HashSet<K, BuildHasherDefault<Quick>>;
 
 /// Whether the spans are kept as ranges come and go (`VICTORY_HEAP_SPANS=0`:
 /// not).

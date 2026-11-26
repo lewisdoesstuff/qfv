@@ -1743,7 +1743,9 @@ impl State {
         // (`VICTORY_HEAP_SPANS`: with each host copy's span kept up to date.)
         type Ranges = crate::heap_spans::Ranges<std::sync::Arc<crate::shadow::Shadow>>;
         // With `same_records`, per slot the record it held at its last look.
-        type Seen = std::collections::HashMap<u32, [u32; 3]>;
+        // (The quick hasher: with SipHash its inserts were 5.4 % of the
+        // recording threads' `bind`, profile s4d-prof, run 283.)
+        type Seen = crate::heap_spans::Map<u32, [u32; 3]>;
         type Kept = (u64, Ranges, Seen);
         static RANGES: std::sync::Mutex<Option<std::collections::HashMap<usize, Kept>>> =
             std::sync::Mutex::new(None);
@@ -1751,7 +1753,7 @@ impl State {
         let (passes, ranges, seen) = kept
             .get_or_insert_with(Default::default)
             .entry(std::ptr::from_ref(host) as usize)
-            .or_insert_with(|| (0, Ranges::new(crate::heap_spans::on()), Seen::new()));
+            .or_insert_with(|| (0, Ranges::new(crate::heap_spans::on()), Seen::default()));
         let changed = host.buffer_changes();
         let phase = *passes % 16;
         let slots = if spread_sweep() {
@@ -1826,7 +1828,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let mut why = [0u64; 3];
         #[cfg(feature = "diagnostics")]
-        static LAST_KEYS: std::sync::Mutex<Option<std::collections::HashMap<u64, u64>>> =
+        // (The quick hasher: with SipHash its inserts were 6 % of the
+        // recording threads' `bind` in diagnostics builds, run 283.)
+        static LAST_KEYS: std::sync::Mutex<Option<crate::heap_spans::Map<u64, u64>>> =
             std::sync::Mutex::new(None);
         #[cfg(feature = "diagnostics")]
         let mut last_keys = LAST_KEYS.lock().unwrap_or_else(|e| e.into_inner());
