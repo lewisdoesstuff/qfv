@@ -2302,6 +2302,10 @@ pub(crate) enum Step {
 struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
+    /// With `VICTORY_HEAP_ASYNC`: the heap pass this list handed to its
+    /// thread, and the place among `copies` its refreshes go
+    /// ([`HostList::defer_heap_pass`]).
+    heap_pass: Option<(usize, std::sync::Arc<crate::heap_async::Job>)>,
     uploads: Vec<ID3D12Resource>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
@@ -7858,6 +7862,7 @@ impl HostList {
 
     pub(crate) fn close(&self) {
         budget!(ListClose);
+        self.join_heap_pass();
         self.twins_to_depth();
         self.textures_back();
         let scratch = self
@@ -8759,6 +8764,50 @@ impl HostList {
             deferred.filled.insert(key, gpu);
         }
         Some(gpu)
+    }
+
+    /// The heap pass `job` runs on its own thread (`crate::heap_async`):
+    /// its refreshes go here among the list's steps, where the pass would
+    /// have put them, once it is done ([`HostList::join_heap_pass`]).
+    pub(crate) fn defer_heap_pass(&self, job: std::sync::Arc<crate::heap_async::Job>) {
+        let mut deferred = self.deferred();
+        let at = deferred.copies.len();
+        // (A list asks once: `first_use`. One asked before is joined first.)
+        if let Some((at, job)) = deferred.heap_pass.take() {
+            drop(deferred);
+            self.put_heap_refreshes(at, job.wait());
+            deferred = self.deferred();
+        }
+        let at = at.min(deferred.copies.len());
+        deferred.heap_pass = Some((at, job));
+    }
+
+    /// Waits for the heap pass the list handed off, if any, and puts its
+    /// refreshes in their place among the list's steps (before it closes:
+    /// the submission reads the steps).
+    fn join_heap_pass(&self) {
+        let pass = self.deferred().heap_pass.take();
+        if let Some((at, job)) = pass {
+            self.put_heap_refreshes(at, job.wait());
+        }
+    }
+
+    /// The heap pass's refreshes, as [`crate::shadow::Shadow::refresh`]
+    /// asks them, at step `at`.
+    fn put_heap_refreshes(&self, at: usize, refreshes: Vec<crate::heap_async::Refresh>) {
+        let mut deferred = self.deferred();
+        let mut steps = Vec::with_capacity(refreshes.len());
+        for (shadow, address, len) in refreshes {
+            let len = shadow.refresh_len(address, len);
+            deferred.refreshed.insert((
+                std::sync::Arc::as_ptr(&shadow) as usize,
+                address as usize,
+                len as usize,
+            ));
+            steps.push(Step::Refresh(shadow, address as usize, len as usize));
+        }
+        let at = at.min(deferred.copies.len());
+        deferred.copies.splice(at..at, steps);
     }
 
     /// Brings `[address, address + len)` of a buffer's host copy up to date
@@ -10494,6 +10543,15 @@ impl Meter {
                     t[8].load(Ordering::Relaxed),
                     refresh as f64 / 1e3 / frames,
                 );
+                if crate::heap_async::on() {
+                    let [waited, us, joined] = crate::heap_async::WAITS
+                        .each_ref()
+                        .map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+                    tracing::info!(
+                        "  the heap pass on its own thread per frame (VICTORY_HEAP_ASYNC): {joined:.1} joined at a list's                          close, {waited:.1} of them waited for it, {:.1} ms in all",
+                        us / 1e3,
+                    );
+                }
                 let [records, finding, making, keeping, made] = crate::draw::HEAP_PASS_STEPS
                     .each_ref()
                     .map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
