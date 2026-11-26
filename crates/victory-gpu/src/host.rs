@@ -10028,6 +10028,24 @@ impl Meter {
             }
         }
         // Passes over the heap's buffer views for shaders that pick them by index.
+        #[cfg(feature = "diagnostics")]
+        {
+            let [full, full_us, other, other_us] =
+                [0, 1, 2, 3].map(|i| crate::draw::HEAP_SWEEPS[i].swap(0, Ordering::Relaxed));
+            if full > 0 {
+                tracing::info!(
+                    "  the heap's buffer-view passes: {full} of the first phase in 16 ({}) at {:.1} ms each, the last at                      frame % 16 == {}; {other} others at {:.1} ms each",
+                    if crate::draw::spread_sweep() {
+                        "a sixteenth of the slots, VICTORY_HEAP_SPREAD"
+                    } else {
+                        "every slot"
+                    },
+                    full_us as f64 / 1e3 / full as f64,
+                    crate::draw::HEAP_SWEEPS[4].load(Ordering::Relaxed),
+                    other_us as f64 / 1e3 / other.max(1) as f64,
+                );
+            }
+        }
         let picked = crate::draw::HEAP_BUFFER_PASSES.swap(0, Ordering::Relaxed) as f64 / frames;
         let picked_ms =
             crate::draw::HEAP_BUFFER_MICROS.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames;
