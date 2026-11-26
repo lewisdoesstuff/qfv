@@ -75,6 +75,31 @@ pub(crate) static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 /// (`VICTORY_LEVELS_ON_DEMAND`; on by default since base29, `0` off), and a card that reads
 /// zeros from, and drops writes to, levels without memory (tiled resources
 /// tier 2).
+/// Held for writing while a level is given its tiles (`UpdateTileMappings`)
+/// and for reading while a list records copies into a texture with levels
+/// on demand (`crate::texture::upload`, and the zeros of fresh levels), with
+/// [`mapping_lock`]. After Lumen b4c7769e: two of its runs (RTX 3060) died
+/// in the driver inside `CopyTextureRegion` of an upload as the world began,
+/// when the submitting thread gave the first levels their tiles; Direct3D
+/// lets the two run side by side, the driver seemingly not for one
+/// reserved texture.
+pub(crate) static MAPPING: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// Whether [`MAPPING`] keeps tile mappings and copies into textures with
+/// levels on demand apart (`VICTORY_TILES_MAPPING_LOCK=1`; off by default).
+/// A hang lead (hangs-2026-11-26.md): tiles are mapped and given back
+/// through mission1's streaming burst.
+pub(crate) fn mapping_lock() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TILES_MAPPING_LOCK").is_some_and(|v| v == "1"))
+}
+
+/// The read side of [`MAPPING`] for a copy into a texture with levels on
+/// demand (`on_demand`), with the switch.
+pub(crate) fn mapping_read(on_demand: bool) -> Option<std::sync::RwLockReadGuard<'static, ()>> {
+    (on_demand && mapping_lock()).then(|| MAPPING.read().unwrap_or_else(|e| e.into_inner()))
+}
+
 pub(crate) fn wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -685,6 +710,9 @@ impl Tiled {
             let starts: Vec<u32> = runs.iter().map(|run| run.0).collect();
             let counts: Vec<u32> = runs.iter().map(|run| run.1).collect();
             let began = std::time::Instant::now();
+            // Not while a list records a copy into such a texture ([`MAPPING`]).
+            let _mapping =
+                mapping_lock().then(|| MAPPING.write().unwrap_or_else(|e| e.into_inner()));
             // SAFETY: a live reserved texture and a live heap of ours; one
             // region of `tiles` tiles from the subresource's first tile;
             // `runs.len()` ranges whose counts add up to `tiles`, in three
