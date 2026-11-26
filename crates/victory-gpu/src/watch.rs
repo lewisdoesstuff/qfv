@@ -2417,16 +2417,11 @@ fn open(g: &mut Guards, start: usize, end: usize, why: u8) -> usize {
         .range(start / BLOCK..end.div_ceil(BLOCK))
         .copied()
         .collect();
-    for &block in &blocks {
-        g.protected.remove(&block);
-        g.clean.remove(&block);
-        unclean(g, block, why);
-        let mut old = 0;
-        // SAFETY: a block we made read-only.
-        unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) };
-    }
     // What the blocks show is written wherever else it is shown too (they
     // stay guarded there: the next copy of those addresses takes them).
+    // Told before any of the blocks is writable: with the light refresh an
+    // asking of another address by its bits takes no lock, and must not
+    // find it clean while a write through these can land.
     if !blocks.is_empty() && aliases_on() {
         let s = shown();
         for &block in &blocks {
@@ -2438,6 +2433,14 @@ fn open(g: &mut Guards, start: usize, end: usize, why: u8) -> usize {
                 unclean(g, other, why | opened::ALIAS);
             }
         }
+    }
+    for &block in &blocks {
+        g.protected.remove(&block);
+        g.clean.remove(&block);
+        unclean(g, block, why);
+        let mut old = 0;
+        // SAFETY: a block we made read-only.
+        unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) };
     }
     blocks.len()
 }
