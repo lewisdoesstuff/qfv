@@ -68,6 +68,7 @@ mod fpsbox;
 pub mod frame;
 #[cfg(windows)]
 pub mod framelog;
+mod heap_spans;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]

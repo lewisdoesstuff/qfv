@@ -1720,8 +1720,8 @@ impl State {
         // at best); all of them every 16 passes, because a view of a
         // released resource goes stale without a write, and a slot written
         // before its memory had a host copy is only made then.
-        type Ranges =
-            std::collections::HashMap<u32, (std::sync::Arc<crate::shadow::Shadow>, u64, u64)>;
+        // (`VICTORY_HEAP_SPANS`: with each host copy's span kept up to date.)
+        type Ranges = crate::heap_spans::Ranges<std::sync::Arc<crate::shadow::Shadow>>;
         // With `same_records`, per slot the record it held at its last look.
         type Seen = std::collections::HashMap<u32, [u32; 3]>;
         type Kept = (u64, Ranges, Seen);
@@ -1731,7 +1731,7 @@ impl State {
         let (passes, ranges, seen) = kept
             .get_or_insert_with(Default::default)
             .entry(std::ptr::from_ref(host) as usize)
-            .or_insert_with(|| (0, Ranges::new(), Seen::new()));
+            .or_insert_with(|| (0, Ranges::new(crate::heap_spans::on()), Seen::new()));
         let changed = host.buffer_changes();
         let phase = *passes % 16;
         let slots = if spread_sweep() {
@@ -1749,10 +1749,9 @@ impl State {
             // The sixteenth's ranges go, but (`same_records`) those of its
             // slots still there, which the loop below drops or keeps.
             if same_records() {
-                ranges
-                    .retain(|&i, _| u64::from(i) % 16 != phase || slots.binary_search(&i).is_ok());
+                ranges.retain(|i| u64::from(i) % 16 != phase || slots.binary_search(&i).is_ok());
             } else {
-                ranges.retain(|&i, _| u64::from(i) % 16 != phase);
+                ranges.retain(|i| u64::from(i) % 16 != phase);
             }
             slots
         } else if phase == 0 {
@@ -1816,7 +1815,7 @@ impl State {
                 let key = u64::from(generation) << 32 | u64::from(i);
                 if last_keys.insert(handle, key) == Some(key) {
                     unchanged += 1;
-                    if same && !(made_as[n] && (!swept(index) || ranges.contains_key(&index))) {
+                    if same && !(made_as[n] && (!swept(index) || ranges.contains(index))) {
                         let made = host.made_key(index);
                         let k = if made_as[n] {
                             0
@@ -1833,7 +1832,7 @@ impl State {
                 match records[n] {
                     Some(record)
                         if made_as[n]
-                            && (!swept(index) || ranges.contains_key(&index))
+                            && (!swept(index) || ranges.contains(index))
                             && seen.insert(index, record) == Some(record) =>
                     {
                         passed_over += 1;
@@ -1847,7 +1846,7 @@ impl State {
                     }
                 }
             }
-            ranges.remove(&index);
+            ranges.remove(index);
             let Some(handle) = heap.handle(index) else {
                 continue;
             };
@@ -1921,24 +1920,14 @@ impl State {
             if host.shows(index, &shadow.buffer) == Some(false) {
                 HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
             }
-            ranges.insert(index, (shadow, address, address + len));
+            let key = std::sync::Arc::as_ptr(&shadow) as usize;
+            ranges.insert(index, key, shadow, address, address + len);
         }
         let views = ranges.len() as u32;
         #[cfg(feature = "diagnostics")]
         let spans_began = std::time::Instant::now();
         // Per host copy, the span its picked views cover.
-        let mut spans: std::collections::HashMap<
-            usize,
-            (std::sync::Arc<crate::shadow::Shadow>, u64, u64),
-        > = std::collections::HashMap::new();
-        for (shadow, from, to) in ranges.values() {
-            let key = std::sync::Arc::as_ptr(shadow) as usize;
-            let span = spans
-                .entry(key)
-                .or_insert_with(|| (shadow.clone(), *from, *to));
-            span.1 = span.1.min(*from);
-            span.2 = span.2.max(*to);
-        }
+        let spans = ranges.spans();
         drop(kept);
         #[cfg(feature = "diagnostics")]
         let refresh_began = std::time::Instant::now();
