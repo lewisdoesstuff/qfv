@@ -122,6 +122,8 @@ mod read_diag;
 mod readable_once;
 #[cfg(windows)]
 mod record_locks;
+#[cfg(windows)]
+mod release_later;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod reload;
 #[cfg(all(windows, feature = "diagnostics"))]

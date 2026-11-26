@@ -7771,7 +7771,9 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         self._alive.used();
-        *self.deferred() = Deferred::default();
+        // What the list kept goes, here or on a thread of its own
+        // (`VICTORY_STAGING_RELEASE`).
+        crate::release_later::release(std::mem::take(&mut *self.deferred()));
         crate::indirect_hoist::reset(self);
         self.states
             .lock()

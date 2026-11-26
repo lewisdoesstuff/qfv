@@ -72,6 +72,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::stale_diag::line(frames);
         crate::descriptor::host::null_kind::line(frames);
+        crate::release_later::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::card_time::line(frames);
         card_clock_line(frames, ms);
