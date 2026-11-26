@@ -347,9 +347,23 @@ impl Lower<'_> {
         let (mut lo, mut hi) = (word(self, 0)?, word(self, 1)?);
         let c = self.cur;
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
+        // With `VICTORY_SMEM_ALIGN` (upstream #3349): the base, the offset
+        // register and the immediate each lose their two low bits before they
+        // are added, as RDNA2's scalar loads do.
+        let aligned = super::dpp_rev::smem_align_on();
+        let not3 = self.s.m.i32(!3);
+        let offset = if aligned { offset & !3 } else { offset };
+        if aligned {
+            lo = self.s.m.bin(c, Bin::And, lo, not3);
+        }
         if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
             // An offset register counts up from the address.
             let so = self.operand(inst, &soffset)?;
+            let so = if aligned {
+                self.s.m.bin(c, Bin::And, so, not3)
+            } else {
+                so
+            };
             let sum = self.s.m.bin(c, Bin::Add, lo, so);
             let carry = self.s.m.cmp(c, pred::IULT, sum, lo);
             let carry = self.s.m.cast(c, Cast::ZExt, carry, i32t);

@@ -46,6 +46,10 @@ mod wide_loads;
 /// Samplers picked from immediate ones by control flow, a child module too.
 #[path = "sampler_choice.rs"]
 mod sampler_choice;
+
+/// Upstream #3325, #3333, #3349, #3351, #3364 (`VICTORY_DPP_REV_SRC1`, `_HALF_STRADDLE`,
+/// `_SMEM_ALIGN`, `_CODE_RECORDS`, `_OPSEL_VOP3`; on unless `=0`).
+mod dpp_rev;
 use sampler_choice::constant_samplers;
 
 type Why = &'static str;
@@ -256,8 +260,9 @@ struct Lower<'a> {
     tail: Vec<Option<usize>>,
     /// The program writes UAVs: barriers fence them too.
     writes_uavs: bool,
-    /// src0 of the current instruction as DPP fetched it.
-    src0: Option<V>,
+    /// The source DPP fetched for the current instruction, and its index
+    /// (`lower/dpp_rev.rs`).
+    src0: Option<(V, usize)>,
     /// Compute code that reads other lanes: thread ids follow the host
     /// lanes, so lane n is console lane n.
     console_lanes: bool,
@@ -1174,7 +1179,7 @@ struct HalfState {
     data_phis: Vec<(V, usize, usize)>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
     strides: HashMap<(usize, Site, u8), V>,
-    src0: Option<V>,
+    src0: Option<(V, usize)>,
     clane: Option<V>,
 }
 
@@ -1215,19 +1220,19 @@ pub(super) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
-/// `VICTORY_F16_NEAREST=1`: the results of 16-bit float operations (`v_add_f16`,
+/// `VICTORY_F16_NEAREST` (on unless `=0`): the results of 16-bit float operations (`v_add_f16`,
 /// `v_mul_f16`, `v_cvt_f16_f32` ...) are rounded to nearest as the console rounds them
 /// ([`Lower::f16_nearest`]) instead of as the host's `f32tof16` does (toward zero on NVIDIA:
 /// the last place of a result that is not exact is then one lower than the console's).
-/// Off by default: it is exact but untried in a game run, and adds instructions to every
-/// such operation. The wave sum of 16-bit floats ([`Lower::half_sum`]) is always exact.
+/// On by default since mission1 runs 431 and 436 (picture agent: no picture change; it adds
+/// instructions to every such operation). The wave sum of 16-bit floats ([`Lower::half_sum`]) is always exact.
 fn f16_nearest_on() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_F16_NEAREST.get() {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_F16_NEAREST").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_F16_NEAREST").is_none_or(|v| v != "0"))
 }
 
 #[cfg(test)]
@@ -2113,13 +2118,24 @@ impl<'a> Lower<'a> {
                     dword(self, at)?
                 }
                 Some((width, signed)) => {
-                    // shortcut: the field is taken not to cross a dword.
+                    // A half at byte 3 takes its high byte from the next
+                    // dword (`VICTORY_HALF_STRADDLE`, `lower/dpp_rev.rs`).
                     let (not3, three) = (self.s.m.i32(!3), self.s.m.i32(3));
                     let at = self.s.m.bin(c, Bin::And, off, not3);
                     let w = dword(self, at)?;
                     let byte = self.s.m.bin(c, Bin::And, off, three);
                     let sh = self.s.m.bin(c, Bin::Shl, byte, three);
-                    let x = self.s.m.bin(c, Bin::LShr, w, sh);
+                    let mut x = self.s.m.bin(c, Bin::LShr, w, sh);
+                    if width == 16 && dpp_rev::straddle_on() {
+                        let is3 = self.s.m.cmp(c, pred::EQ, byte, three);
+                        let [four, eight, zero] = [4, 8, 0].map(|k| self.s.m.i32(k));
+                        let next = self.s.m.bin(c, Bin::Add, at, four);
+                        let next = self.s.m.select(c, is3, next, at);
+                        let hi = dword(self, next)?;
+                        let hi = self.s.m.bin(c, Bin::Shl, hi, eight);
+                        let hi = self.s.m.select(c, is3, hi, zero);
+                        x = self.s.m.bin(c, Bin::Or, x, hi);
+                    }
                     let left = self.s.m.i32(32 - width);
                     let x = self.s.m.bin(c, Bin::Shl, x, left);
                     self.s
@@ -3454,8 +3470,8 @@ impl<'a> Lower<'a> {
                 let x = self.select_bits(x, sel, sext);
                 self.as_float(x)
             }
-            _ if k == 0 && self.src0.is_some() => {
-                let x = self.src0.expect("checked");
+            _ if self.src0.is_some_and(|(_, k1)| k == k1) => {
+                let (x, _) = self.src0.expect("checked");
                 self.as_float(x)
             }
             Operand::Vector { reg, .. } | Operand::Scalar { code: reg, .. }
@@ -3499,7 +3515,7 @@ impl<'a> Lower<'a> {
             return Err("integer operand modifiers");
         }
         match self.src0 {
-            Some(x) if k == 0 => Ok(x),
+            Some((x, k1)) if k == k1 => Ok(x),
             _ => {
                 let x = self.operand(inst, &op)?;
                 Ok(match Self::sdwa_src(inst, k) {
@@ -5897,23 +5913,48 @@ impl<'a> Lower<'a> {
         // memory operations): `offset:3` with `soffset` 3 reads dword 0, not
         // 1. The descriptor's base and computed terms are not the
         // instruction's and stay as they are. (From upstream PR #2438.)
+        let inst_offset = *offset as u32;
         let offset = &(((*offset as u32) & !3).wrapping_add(base) as i32);
         let mut addr = self.s.m.i32(*offset as u32);
         if let Some(x) = extra {
             addr = self.s.m.bin(c, Bin::Add, addr, x);
         }
+        let mut so_al = None;
         if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
             let so = self.operand(inst, soffset)?;
             let low = self.s.m.i32(!3);
             let so = self.s.m.bin(c, Bin::And, so, low);
             addr = self.s.m.bin(c, Bin::Add, addr, so);
+            so_al = Some(so);
         }
         if matches!(src, Source::Built { address, .. } if address.param == CODE) {
-            // A descriptor built around a table in the code.
+            // A descriptor built around a table in the code; with
+            // `VICTORY_CODE_RECORDS` its NUM_RECORDS bounds each dword
+            // (`lower/dpp_rev.rs`).
+            let limit = match src {
+                Source::Built { bits, words, .. } if dpp_rev::code_records_on() => {
+                    Some(u64::from(words[0]) * u64::from((bits >> 16) & 0x3FFF).max(1))
+                }
+                _ => None,
+            };
+            let imm = u64::from(inst_offset & !3);
             for k in 0..count {
                 let off = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, addr, off);
-                let x = self.code_dword(a)?;
+                let mut x = self.code_dword(a)?;
+                if let Some(limit) = limit {
+                    let zero = self.s.m.i32(0);
+                    let end = imm + 4 * u64::from(k) + 4;
+                    x = match so_al {
+                        _ if end > limit => zero,
+                        None => x,
+                        Some(so) => {
+                            let rest = self.s.m.i32((limit - end).min(u64::from(u32::MAX)) as u32);
+                            let out = self.s.m.cmp(c, pred::IUGT, so, rest);
+                            self.s.m.select(c, out, zero, x)
+                        }
+                    };
+                }
                 self.write(inst, Reg::S(code + k as u8), x, None);
             }
             return Ok(());
@@ -7022,12 +7063,13 @@ impl<'a> Lower<'a> {
         }
         let mut guard = self.guard(b, i)?;
         if let Some(d) = v.dpp {
-            let (x, enable) = self.dpp(inst, d)?;
+            let k1 = dpp_rev::source(inst.name());
+            let (x, enable) = self.dpp(inst, d, k1)?;
             guard = match (guard, enable) {
                 (Some(g), Some(e)) => Some(self.s.m.bin(self.cur, Bin::And, g, e)),
                 (g, e) => g.or(e),
             };
-            self.src0 = Some(x);
+            self.src0 = Some((x, k1));
         }
         let r = self.valu_op(inst, guard);
         self.src0 = None;
@@ -7036,11 +7078,11 @@ impl<'a> Lower<'a> {
 
     /// DPP: src0 as read from another lane, and which lanes write their
     /// result (none: all).
-    fn dpp(&mut self, inst: &Inst, dpp: Dpp) -> Result<(V, Option<V>), Why> {
+    fn dpp(&mut self, inst: &Inst, dpp: Dpp, k1: usize) -> Result<(V, Option<V>), Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
-        let Some(&Operand::Vector { reg, .. }) = v.src.first() else {
+        let Some(&Operand::Vector { reg, .. }) = v.src.get(k1) else {
             return Err("a DPP operand");
         };
         let x = self.i32_of(inst.read(Reg::V(reg)).ok_or("a DPP operand")?)?;
@@ -8343,7 +8385,7 @@ impl<'a> Lower<'a> {
             unreachable!()
         };
         let op = *v.src.get(k).ok_or("a missing operand")?;
-        let mut high = v.opsel >> k & 1 != 0;
+        let mut high = dpp_rev::half_opsel(inst, v.opsel) >> k & 1 != 0;
         if let Some(sd) = v.sdwa {
             match sd.src_sel.get(k).copied().unwrap_or(6) {
                 4 => {}
@@ -8353,7 +8395,7 @@ impl<'a> Lower<'a> {
             }
         }
         let x = match self.src0 {
-            Some(x) if k == 0 => x,
+            Some((x, k1)) if k == k1 => x,
             _ => self.f16_operand(inst, &op)?,
         };
         let c = self.cur;
@@ -8397,7 +8439,7 @@ impl<'a> Lower<'a> {
         let Some(Operand::Vector { reg, .. }) = v.dst else {
             return Err("a 16-bit result outside a VGPR");
         };
-        let mut high = v.opsel >> 3 & 1 != 0;
+        let mut high = dpp_rev::half_opsel(inst, v.opsel) >> 3 & 1 != 0;
         // SDWA: the word written, the other one kept (preserve) or zero
         // (pad; a sign extension above the high word adds nothing).
         let mut keep = true;
@@ -8560,7 +8602,7 @@ impl<'a> Lower<'a> {
                     return Err("an accumulator");
                 };
                 let x = self.i32_of(inst.read(Reg::V(reg)).ok_or("an accumulator")?)?;
-                let x = if v.opsel >> 3 & 1 != 0 {
+                let x = if dpp_rev::half_opsel(inst, v.opsel) >> 3 & 1 != 0 {
                     let k16 = self.s.m.i32(16);
                     self.s.m.bin(c, Bin::LShr, x, k16)
                 } else {

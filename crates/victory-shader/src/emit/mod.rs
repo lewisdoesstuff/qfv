@@ -247,6 +247,12 @@ const TRANSLATION_SWITCHES: &[&str] = &[
     "VICTORY_PRUNE_ROOTS",
     "VICTORY_WIDE_SCALAR_LOADS",
     "VICTORY_MESH_COUNTS",
+    // Upstream #3325, #3333, #3349, #3351, #3364 (`lower/dpp_rev.rs`, on unless `=0`).
+    "VICTORY_DPP_REV_SRC1",
+    "VICTORY_HALF_STRADDLE",
+    "VICTORY_SMEM_ALIGN",
+    "VICTORY_CODE_RECORDS",
+    "VICTORY_OPSEL_VOP3",
 ];
 
 /// For a cube sample with gradients: whether its level is log2 of the
