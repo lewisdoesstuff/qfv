@@ -1111,7 +1111,7 @@ const STAMPS: u32 = 4096;
 type Note = (String, Option<(u64, u64)>);
 
 type States =
-    std::collections::HashMap<usize, (u32, u32, std::sync::Arc<crate::resource::HostTexture>)>;
+    crate::readable_once::Map<usize, (u32, u32, std::sync::Arc<crate::resource::HostTexture>)>;
 
 /// What a list does with a depth texture that has a colour twin
 /// ([`crate::resource::Twin`]). Lists are recorded on many threads and run
@@ -2284,25 +2284,25 @@ struct Deferred {
     kept: Vec<windows::core::IUnknown>,
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
-    refreshed: std::collections::HashSet<(usize, usize, usize)>,
+    refreshed: crate::readable_once::Set<(usize, usize, usize)>,
     /// Buffer ranges declared written by shaders since the last title
     /// copy (host copy, address, bytes): declaring them again changes
     /// nothing (`crate::once_per_list::gpu_write`).
-    gpu_written: std::collections::HashSet<(usize, usize, usize)>,
+    gpu_written: crate::readable_once::Set<(usize, usize, usize)>,
     /// Buffer views made readable since `refreshed` and `gpu_written` were
     /// last emptied, and emptied with them (`crate::readable_once`).
     readable: crate::readable_once::Seen,
     /// Upload memory filled from title memory since the last title copy
     /// (source, bytes) → its host GPU address, which a second fill would
     /// find holding the same bytes (`crate::once_per_list::fill`).
-    filled: std::collections::HashMap<(usize, usize), u64>,
+    filled: crate::readable_once::Map<(usize, usize), u64>,
     /// Host pipelines (by address) the list keeps already
     /// (`crate::once_per_list::pipeline`).
-    bound: std::collections::HashSet<usize>,
+    bound: crate::readable_once::Set<usize>,
     /// Textures whose contents the list brings up to date.
-    textures: std::collections::HashSet<usize>,
+    textures: crate::readable_once::Set<usize>,
     /// Last GPU source copied into each aliased host texture in this list.
-    texture_aliases: std::collections::HashMap<usize, usize>,
+    texture_aliases: crate::readable_once::Map<usize, usize>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
@@ -7970,8 +7970,20 @@ impl HostList {
         resource: crate::object::This,
         wanted: u32,
     ) -> Option<(&'static ID3D12Resource, u32, u32)> {
-        let texture = crate::resource::host_resource(resource)?;
-        let copy = crate::resource::host_copy(resource)?;
+        // With `VICTORY_READABLE_QUICK`: one asking, the texture taken from
+        // the copy this list then holds (`states`).
+        let (texture, copy) = if crate::readable_once::quick() {
+            let copy = crate::resource::host_copy(resource)?;
+            // SAFETY: as `host_resource`'s: the copy is held by this list
+            // (`states`, below) for as long as the list names the texture.
+            let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
+            (texture, copy)
+        } else {
+            (
+                crate::resource::host_resource(resource)?,
+                crate::resource::host_copy(resource)?,
+            )
+        };
         let wanted = legal_for(
             crate::desc_cache::resource_desc!(texture, Some(&copy.desc))
                 .Flags

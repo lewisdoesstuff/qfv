@@ -2806,6 +2806,33 @@ pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
 /// description `desc` (as words), made on first use.
 #[cfg(windows)]
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
+    // With `VICTORY_READABLE_QUICK`: the answer this thread had already
+    // (the table's entries are made once and kept for the run).
+    type Seen = std::collections::HashMap<(u64, [u32; 14]), usize, crate::readable_once::Hashing>;
+    thread_local! {
+        static SEEN: std::cell::RefCell<Seen> = std::cell::RefCell::new(Seen::default());
+    }
+    const SEEN_MOST: usize = 1 << 16;
+    if !crate::readable_once::quick() {
+        return texture_at_asked(address, desc);
+    }
+    if let Some(r) = SEEN.with(|seen| seen.borrow().get(&(address, *desc)).copied()) {
+        return Some(r as This);
+    }
+    let found = texture_at_asked(address, desc)?;
+    SEEN.with(|seen| {
+        let mut seen = seen.borrow_mut();
+        if seen.len() >= SEEN_MOST {
+            seen.clear();
+        }
+        seen.insert((address, *desc), found as usize);
+    });
+    Some(found)
+}
+
+/// [`texture_at`], asked of the table.
+#[cfg(windows)]
+fn texture_at_asked(address: u64, desc: &[u32; 14]) -> Option<This> {
     // Words 1 and 13 of the description are the filler of its layout
     // (after the dimension, and at the end): the title leaves there what
     // its stack held, and two views of one texture that differed only in
