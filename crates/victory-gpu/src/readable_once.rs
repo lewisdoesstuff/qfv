@@ -1,6 +1,7 @@
-//! Buffer views a list has already made readable (`VICTORY_READABLE_ONCE=1`;
-//! off by default): the same view bound again in the same list is passed
-//! over while nothing it found could have changed.
+//! Buffer views a list has already made readable (on by default since
+//! base30k; `VICTORY_READABLE_ONCE=0`: each binding does it all again, as
+//! before): the same view bound again in the same list is passed over while
+//! nothing it found could have changed.
 //!
 //! What a buffer view needs before a draw or dispatch reads it
 //! (`crate::draw::readable`): the host copy of the title memory it reads,
@@ -31,10 +32,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::descriptor::View;
 
-/// `VICTORY_READABLE_ONCE=1`.
+/// Unless `VICTORY_READABLE_ONCE=0`.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_READABLE_ONCE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_READABLE_ONCE").is_none_or(|v| v != "0"))
 }
 
 /// A hasher for views (words and pointers): a multiply and a rotate per
@@ -144,7 +145,7 @@ pub(crate) fn line(frames: f64) {
         .each_ref()
         .map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
     tracing::info!(
-        "buffer views made readable once a list (VICTORY_READABLE_ONCE=1), per frame: {passed:.0} passed over as done already in their list, {noted:.0} done and noted; \
+        "buffer views made readable once a list (VICTORY_READABLE_ONCE, on by default), per frame: {passed:.0} passed over as done already in their list, {noted:.0} done and noted; \
          {moved:.1} lists' notes forgotten as the copy tables changed"
     );
 }
