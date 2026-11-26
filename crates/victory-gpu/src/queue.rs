@@ -1216,6 +1216,27 @@ pub(crate) struct Plane {
     count: u32,
     resources: *const This,
 }
+/// Says once for each count of planes a present carries how many there
+/// are and how many resources each lists, with the first plane's first
+/// resource's size: whether the title lays an interface plane over the
+/// game (fxceless PR #1189 found one on a Series S profile; the host shows
+/// plane 0 alone).
+fn planes_seen(planes: u32, plane_parameters: *const Plane) {
+    static SEEN: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.contains(&planes) || seen.len() >= 8 {
+        return;
+    }
+    seen.push(planes);
+    drop(seen);
+    let counts: Vec<u32> = (0..planes as usize)
+        .filter(|_| !plane_parameters.is_null())
+        // SAFETY: the title passes `planes` plane descriptions.
+        .map(|i| unsafe { (*plane_parameters.add(i)).count })
+        .collect();
+    tracing::info!(planes, resources = ?counts, "a present with this many planes (the host shows plane 0)");
+}
+
 /// Submission tagged with the frame it belongs to `(count, lists, frame
 /// token, flags)`; frames are paced elsewhere, so it runs as a plain one.
 extern "system" fn execute_x(this: This, count: u32, lists: *const This, _token: u64, _flags: u32) {
@@ -1421,6 +1442,7 @@ extern "system" fn present(
 fn present_now(this: This, planes: u32, plane_parameters: *const Plane) -> HRESULT {
     #[cfg(windows)]
     let presenting = std::time::Instant::now();
+    planes_seen(planes, plane_parameters);
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::copystat::present_begins();
     #[cfg(all(windows, feature = "diagnostics"))]
