@@ -102,6 +102,8 @@ pub mod object;
 // S4, lazy copy-back by ownership (inplace/S4.md), behind
 // VICTORY_LAZY_BACK.
 #[cfg(windows)]
+mod memory_second;
+#[cfg(windows)]
 mod once_per_list;
 #[cfg(windows)]
 mod owner;
