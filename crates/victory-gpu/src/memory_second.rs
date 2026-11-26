@@ -25,16 +25,21 @@ pub(crate) fn on() -> bool {
 /// The PC's paging counters, sampled once a line through one PDH query:
 /// hard page reads (all of them, pagefile and mapped files alike), pages
 /// written out (the pagefile and dirty mapped pages), faults met from the
-/// file cache, the pagefile's use in percent, and bytes read from disk. Pages
-/// read with few written and the pagefile flat is file I/O (mapped data
-/// files streaming in); pages written and the pagefile filling is memory
-/// pressure.
-const COUNTERS: [&str; 5] = [
+/// file cache, the pagefile's use in percent, bytes read from and written to
+/// disk, disk reads a second, and the disks' queue now. Pages read with few
+/// written and the pagefile flat is file I/O (data files streaming in);
+/// pages written and the pagefile filling is memory pressure. Disk bytes
+/// over disk reads is the size of a read; the queue says how many are in
+/// flight (the user saw GB/s write spikes while loading, reads idle).
+const COUNTERS: [&str; 8] = [
     r"\Memory\Pages Input/sec",
     r"\Memory\Pages Output/sec",
     r"\Memory\Cache Faults/sec",
     r"\Paging File(_Total)\% Usage",
     r"\PhysicalDisk(_Total)\Disk Read Bytes/sec",
+    r"\PhysicalDisk(_Total)\Disk Write Bytes/sec",
+    r"\PhysicalDisk(_Total)\Disk Reads/sec",
+    r"\PhysicalDisk(_Total)\Current Disk Queue Length",
 ];
 
 struct Pdh(PDH_HQUERY, Vec<PDH_HCOUNTER>);
@@ -72,8 +77,8 @@ fn pdh() -> Option<&'static Mutex<Pdh>> {
 
 /// [`COUNTERS`] since the last asking (`None` each for one PDH could not
 /// give).
-fn paging() -> [Option<f64>; 5] {
-    let mut out = [None; 5];
+fn paging() -> [Option<f64>; 8] {
+    let mut out = [None; 8];
     let Some(pdh) = pdh() else { return out };
     let pdh = pdh.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: a live query.
@@ -108,9 +113,9 @@ fn hard_reads() -> Option<f64> {
     paging()[0]
 }
 
-/// The bytes this process read through file reads (not mapped views), from
-/// its start.
-fn read_bytes() -> u64 {
+/// This process's file I/O from its start (not mapped views): bytes read,
+/// bytes written, reads, writes.
+fn io_counts() -> [u64; 4] {
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, GetProcessIoCounters, IO_COUNTERS,
     };
@@ -118,7 +123,12 @@ fn read_bytes() -> u64 {
     unsafe {
         let mut io: IO_COUNTERS = std::mem::zeroed();
         GetProcessIoCounters(GetCurrentProcess(), &mut io);
-        io.ReadTransferCount
+        [
+            io.ReadTransferCount,
+            io.WriteTransferCount,
+            io.ReadOperationCount,
+            io.WriteOperationCount,
+        ]
     }
 }
 
@@ -153,15 +163,41 @@ pub(crate) fn line() {
         faults.saturating_sub(before) as f64 / seconds
     };
     let mb = |n: usize| (n as u64 * p.PageSize as u64) >> 20;
-    static READ: AtomicU64 = AtomicU64::new(0);
-    let read = read_bytes();
-    let read_mb = read.saturating_sub(READ.swap(read, Relaxed)) as f64 / seconds / (1 << 20) as f64;
-    let [input, output, cache, pagefile, disk] = paging();
+    static IO: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    let io = io_counts();
+    let rate: Vec<f64> = (0..4)
+        .map(|k| io[k].saturating_sub(IO[k].swap(io[k], Relaxed)) as f64 / seconds)
+        .collect();
+    let mib = (1 << 20) as f64;
+    let [
+        input,
+        output,
+        cache,
+        pagefile,
+        disk_read,
+        disk_write,
+        disk_reads,
+        queue,
+    ] = paging();
     let n = |v: Option<f64>| v.map_or_else(|| "?".to_owned(), |v| format!("{v:.0}"));
+    let per_read = match (disk_read, disk_reads) {
+        (Some(b), Some(r)) if r >= 1.0 => format!("{:.0}", b / r / 1024.0),
+        _ => "?".to_owned(),
+    };
     tracing::info!(
-        "memory this second (VICTORY_MEMORY_SECOND): the process {} MB private, {} MB in memory, {per_second:.0} page faults a second,          {read_mb:.1} MB a second read through files; the PC {} MB free, {} MB committed of {} MB; hard page reads {} a second, pages          written out {}, cache faults {}, the pagefile {}% used, {} MB a second read from disk",
+        concat!(
+            "memory this second (VICTORY_MEMORY_SECOND): the process {} MB private, {} MB in memory, {:.0} page faults a second, ",
+            "files read {:.1} MB in {:.0} reads and written {:.1} MB in {:.0} writes a second; ",
+            "the PC {} MB free, {} MB committed of {} MB; hard page reads {} a second, pages written out {}, cache faults {}, ",
+            "the pagefile {}% used; disks: {} MB read in {} reads ({} KB each), {} MB written a second, {} in their queues"
+        ),
         c.PagefileUsage as u64 >> 20,
         c.WorkingSetSize as u64 >> 20,
+        per_second,
+        rate[0] / mib,
+        rate[2],
+        rate[1] / mib,
+        rate[3],
         mb(p.PhysicalAvailable),
         mb(p.CommitTotal),
         mb(p.CommitLimit),
@@ -169,7 +205,11 @@ pub(crate) fn line() {
         n(output),
         n(cache),
         pagefile.map_or_else(|| "?".to_owned(), |v| format!("{v:.1}")),
-        n(disk.map(|b| b / (1 << 20) as f64)),
+        n(disk_read.map(|b| b / mib)),
+        n(disk_reads),
+        per_read,
+        n(disk_write.map(|b| b / mib)),
+        queue.map_or_else(|| "?".to_owned(), |v| format!("{v:.0}")),
     );
 }
 
