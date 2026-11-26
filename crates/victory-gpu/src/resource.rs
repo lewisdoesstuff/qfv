@@ -2049,6 +2049,14 @@ impl HostTexture {
         let bytes = host_bytes(&desc);
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
+        crate::hang_ring::note(
+            true,
+            crate::hang_ring::Kind::Texture,
+            0,
+            windows::core::Interface::as_raw(&texture) as usize,
+            bytes,
+            0,
+        );
         HostTexture {
             desc,
             texture,
@@ -2086,6 +2094,14 @@ impl Drop for HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
         HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
+        crate::hang_ring::note(
+            false,
+            crate::hang_ring::Kind::Texture,
+            0,
+            windows::core::Interface::as_raw(&self.texture) as usize,
+            self.bytes,
+            0,
+        );
         if self.filled {
             KINDS[0].fetch_sub(1, Relaxed);
             KINDS[1].fetch_sub(self.bytes, Relaxed);

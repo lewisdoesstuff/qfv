@@ -3006,6 +3006,8 @@ static LIVE: [std::sync::atomic::AtomicU64; 2] =
 
 impl Drop for Shadow {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        self.note_gone();
         // Lazy copy-back (R7): the pages this copy owns come back while its
         // card buffer is still there.
         if crate::owner::on() {
@@ -3443,6 +3445,54 @@ impl Shadow {
         shadow
     }
 
+    /// Notes the card side's staging buffer made (`crate::hang_ring`).
+    #[cfg(windows)]
+    fn note_staging(&self) {
+        if let Some(card) = &self.card {
+            // SAFETY: a live buffer.
+            let gpu = unsafe { card.staging.GetGPUVirtualAddress() };
+            let bytes = card.size;
+            crate::hang_ring::note(
+                true,
+                crate::hang_ring::Kind::Staging,
+                gpu,
+                windows::core::Interface::as_raw(&card.staging) as usize,
+                bytes,
+                self.start,
+            );
+        }
+    }
+
+    /// Notes the copy's buffers let go (`crate::hang_ring`): the last
+    /// reference is going, so they go once nothing else holds them.
+    #[cfg(windows)]
+    fn note_gone(&self) {
+        if !crate::hang_ring::on() {
+            return;
+        }
+        crate::hang_ring::note(
+            false,
+            crate::hang_ring::Kind::Copy,
+            self.gpu,
+            windows::core::Interface::as_raw(&self.buffer) as usize,
+            self.len,
+            self.start,
+        );
+        if let Some(card) = &self.card {
+            // SAFETY: a live buffer.
+            let gpu = unsafe { card.staging.GetGPUVirtualAddress() };
+            let bytes = card.size;
+            crate::hang_ring::note(
+                false,
+                crate::hang_ring::Kind::Staging,
+                gpu,
+                windows::core::Interface::as_raw(&card.staging) as usize,
+                bytes,
+                self.start,
+            );
+        }
+    }
+
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
@@ -3461,6 +3511,15 @@ impl Shadow {
         let pages = (start + len).div_ceil(PAGE as u64) - start / PAGE as u64;
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(len, Ordering::Relaxed);
+        #[cfg(windows)]
+        crate::hang_ring::note(
+            true,
+            crate::hang_ring::Kind::Copy,
+            gpu,
+            windows::core::Interface::as_raw(&buffer) as usize,
+            len,
+            start,
+        );
         Shadow {
             // SAFETY: a live buffer.
             desc: unsafe { buffer.GetDesc() },
@@ -5755,6 +5814,8 @@ fn lookup_tables(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         }
         let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
         shadow.card = card;
+        #[cfg(windows)]
+        shadow.note_staging();
         let shadow = Arc::new(shadow);
         if let Some(card) = &shadow.card {
             card.listed.made(Arc::downgrade(&shadow));
@@ -6002,6 +6063,8 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.card = card;
+    #[cfg(windows)]
+    shadow.note_staging();
     let shadow = Arc::new(shadow);
     if let Some(card) = &shadow.card {
         card.listed.made(Arc::downgrade(&shadow));

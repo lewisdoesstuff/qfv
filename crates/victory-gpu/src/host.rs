@@ -427,6 +427,14 @@ pub(crate) fn log_removal_context() {
     // The memory at this moment: the memory line is up to five seconds
     // old, and a card or a PC out of memory would not be in it.
     tracing::error!("memory when the host device went: {}", removal_memory());
+    // What was made and let go lately (`VICTORY_HANG_RING`): a use after
+    // free names a range let go here.
+    if crate::hang_ring::on() {
+        tracing::error!(
+            "host memory made and let go lately (VICTORY_HANG_RING): {}",
+            crate::hang_ring::report(64)
+        );
+    }
     if let Some(host) = host() {
         match host.video_memory_groups() {
             Some(_) => host.log_video_memory("where the removal was found"),
@@ -791,7 +799,11 @@ fn create() -> windows::core::Result<Host> {
                 if mode != Dred::Faults {
                     dred.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
                 }
-                dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                // `crumbs`: no page-fault tracking (the runtime keeps no
+                // account of allocations freed lately).
+                if mode != Dred::Crumbs {
+                    dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                }
                 tracing::info!("device-removed data on: {}", mode.text());
             } else {
                 tracing::warn!(
@@ -1584,6 +1596,13 @@ pub(crate) enum Dred {
     /// `faults`: the faulting address only (no breadcrumbs, no marker, no
     /// text), to stay on while the title is played.
     Faults,
+    /// `crumbs`: breadcrumbs only, without page-fault tracking and without
+    /// naming host objects (names are what a faulting address is read by).
+    /// Runs 334 and 343 lost the device to shader page faults without
+    /// device-removed data, and none of seven runs with `light` did
+    /// (hangs-2026-11-26.md §7): whether the page-fault half is what hides
+    /// them, and if not, the list and command a fault stops in.
+    Crumbs,
 }
 
 impl Dred {
@@ -1594,6 +1613,7 @@ impl Dred {
             Dred::Full => "full: breadcrumbs, page faults, a marker text per command",
             Dred::Light => "light: breadcrumbs and page faults, no marker texts",
             Dred::Faults => "faults: page faults only, no breadcrumbs",
+            Dred::Crumbs => "crumbs: breadcrumbs only, no page-fault tracking, no object names",
         }
     }
 }
@@ -1611,6 +1631,7 @@ pub(crate) fn dred_mode() -> Dred {
             Some(v) if v == "0" => Dred::Off,
             Some(v) if v == "light" => Dred::Light,
             Some(v) if v == "faults" => Dred::Faults,
+            Some(v) if v == "crumbs" => Dred::Crumbs,
             // Any other value, as before the two above were known.
             Some(_) => Dred::Full,
         }
@@ -1632,6 +1653,13 @@ pub(crate) fn dred_any() -> bool {
     *ON.get_or_init(|| dred_mode() != Dred::Off)
 }
 
+/// Whether host objects are named for the device-removed report: in every
+/// form that tracks page faults (not `crumbs`).
+fn dred_names() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !matches!(dred_mode(), Dred::Off | Dred::Crumbs))
+}
+
 /// Whether objects made while frames are drawn are named too
 /// ([`name_frame`]): always in the full form (as before); in `light` and
 /// `faults` unless `VICTORY_D3D12_DRED_FRAME_NAMES=0`.
@@ -1639,7 +1667,7 @@ fn frame_names() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         dred_on()
-            || (dred_any()
+            || (dred_names()
                 && std::env::var_os("VICTORY_D3D12_DRED_FRAME_NAMES").is_none_or(|v| v != "0"))
     })
 }
@@ -1686,7 +1714,7 @@ fn timing() -> bool {
 /// allocations a page fault hit (only with device-removed data on, in any
 /// of its forms: the names are what a faulting address is read by).
 pub(crate) fn name(object: &impl Interface, text: impl FnOnce() -> String) {
-    if dred_any()
+    if dred_names()
         && let Ok(object) = object.cast::<ID3D12Object>()
     {
         // Counted, so that a log says what naming costs: one text and one
@@ -7535,6 +7563,9 @@ impl Host {
             let fault = dred.GetPageFaultAllocationOutput1();
             // Said either way: no address, or no answer at all.
             match &fault {
+                Ok(_) if said && dred_mode() == Dred::Crumbs => {
+                    text.push_str("; page fault: not tracked in this form")
+                }
                 Ok(f) if said && f.PageFaultVA == 0 => {
                     text.push_str("; page fault: no fault address reported")
                 }
@@ -7672,7 +7703,7 @@ impl Host {
                     }
                     // A list that never started; and in `light`, where no
                     // marker says what a command runs, every stopped list.
-                    if (done == 0 || dred_mode() == Dred::Light)
+                    if (done == 0 || matches!(dred_mode(), Dred::Light | Dred::Crumbs))
                         && let Some(r) = run
                     {
                         let pipelines = r.pipelines.lock().unwrap_or_else(|e| e.into_inner());
@@ -10637,6 +10668,15 @@ impl Meter {
                     t[8].load(Ordering::Relaxed),
                     refresh as f64 / 1e3 / frames,
                 );
+                if crate::hang_ring::on() {
+                    let [n, ns] = crate::hang_ring::COST
+                        .each_ref()
+                        .map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+                    tracing::info!(
+                        "  host memory made and let go, noted per frame (VICTORY_HANG_RING): {n:.0} entries, {:.3} ms noting them",
+                        ns / 1e6
+                    );
+                }
                 if crate::heap_async::on() {
                     let [waited, us, joined] = crate::heap_async::WAITS
                         .each_ref()
