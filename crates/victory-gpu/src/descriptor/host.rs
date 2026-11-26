@@ -15,8 +15,9 @@ use super::{VIEW_TAG, View, view_alive, view_at};
 mod slots;
 
 /// Whether a write of a view that is no placed texture leaves `placed`'s
-/// lock alone when the slot is not in its spans (`VICTORY_SPANS_QUICK=1`;
-/// off by default). Run 265's profile: the recording threads waited 13.8 ms
+/// lock alone when the slot is not in its spans (on by default since
+/// base30, after run 269: frame about 124 ms against 134-136, list calls per
+/// recording thread 62-77 ms against 67-85; `VICTORY_SPANS_QUICK=0`: not). Run 265's profile: the recording threads waited 13.8 ms
 /// a frame in `note_buffer`, at that lock, which every view's write took
 /// to forget the slot there. The idea is AvatarManz a284ca74's (their run
 /// heapsync-ab3: 13,300 of 13,500 such writes a frame left it alone).
@@ -26,7 +27,7 @@ pub(crate) fn spans_quick() -> bool {
         return true;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SPANS_QUICK").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SPANS_QUICK").is_none_or(|v| v != "0"))
 }
 
 /// Tests: [`spans_quick`] as if set.
