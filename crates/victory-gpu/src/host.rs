@@ -9945,7 +9945,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     if !title_dst && len >= 64 << 10 {
         read_sparse(src, dst, len);
     } else {
-        read_pieces(src, dst, len);
+        read_pieces(src, dst, len, title_dst);
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(
@@ -9973,7 +9973,7 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
             .saturating_sub(at as usize)
             .min(remaining);
         if size != size_of_val(&info) || n == 0 {
-            read_pieces(at, to, remaining);
+            read_pieces(at, to, remaining, false);
             break;
         }
         if info.State != MEM_COMMIT || info.Protect == PAGE_NOACCESS {
@@ -9983,15 +9983,19 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
             unsafe { to.write_bytes(0, n) };
         } else if !read_kernel(at, to, n) {
             // A mapping may change between query and read.
-            read_pieces(at, to, n);
+            read_pieces(at, to, n, false);
         }
         offset += n;
     }
 }
 
-fn read_pieces(src: *const u8, dst: *mut u8, len: usize) {
+fn read_pieces(src: *const u8, dst: *mut u8, len: usize, title_dst: bool) {
     // Something is unmapped: page by page (64 KiB, then 4 KiB in a piece
-    // that fails), zeros for what cannot be read.
+    // that fails), zeros for what cannot be read. Into title memory the
+    // zeros go through the kernel too: a destination page the title made
+    // read-only (committed, so `copy_mapped` went on) is then left as it
+    // is instead of faulting here (upstream #3358, re-made).
+    static ZEROS: [u8; 4 << 10] = [0; 4 << 10];
     for_pieces(src as usize, len, 64 << 10, |at, n| {
         let to = dst.wrapping_add(at - src as usize);
         if !read_kernel(at as *const u8, to, n) {
@@ -10000,8 +10004,12 @@ fn read_pieces(src: *const u8, dst: *mut u8, len: usize) {
                 if !read_kernel(at as *const u8, to, n) {
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
-                    // SAFETY: inside the destination, which is mapped.
-                    unsafe { to.write_bytes(0, n) };
+                    if title_dst {
+                        read_kernel(ZEROS.as_ptr(), to, n);
+                    } else {
+                        // SAFETY: inside the destination, memory of ours.
+                        unsafe { to.write_bytes(0, n) };
+                    }
                 }
             });
         }
@@ -11044,6 +11052,47 @@ mod trail {
             !text.contains("thing 4 done"),
             "the oldest entries are dropped"
         );
+    }
+}
+
+#[cfg(test)]
+mod title_copies {
+    use super::copy_mapped;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc,
+        VirtualFree, VirtualProtect,
+    };
+
+    /// A copy into title memory from a source with a page that is not
+    /// there, onto a destination the title made read-only: nothing is
+    /// written and nothing faults (upstream #3358).
+    #[test]
+    fn a_failed_title_copy_leaves_read_only_destinations_alone() {
+        const PAGE: usize = 4 << 10;
+        // SAFETY: fresh allocations of ours, freed at the end.
+        unsafe {
+            // Source: one page there, the next only reserved.
+            let src =
+                VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE, PAGE_READWRITE) as *mut u8;
+            assert!(!src.is_null());
+            assert!(!VirtualAlloc(src.cast(), PAGE, MEM_COMMIT, PAGE_READWRITE).is_null());
+            src.write_bytes(0x5a, PAGE);
+            let dst = VirtualAlloc(
+                std::ptr::null(),
+                2 * PAGE,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            ) as *mut u8;
+            assert!(!dst.is_null());
+            dst.write_bytes(0x11, 2 * PAGE);
+            let mut old = 0;
+            assert!(VirtualProtect(dst.cast(), 2 * PAGE, PAGE_READONLY, &mut old) != 0);
+            copy_mapped(dst, src, 2 * PAGE, true);
+            assert_eq!(*dst, 0x11);
+            assert_eq!(*dst.add(PAGE), 0x11);
+            VirtualFree(src.cast(), 0, MEM_RELEASE);
+            VirtualFree(dst.cast(), 0, MEM_RELEASE);
+        }
     }
 }
 
