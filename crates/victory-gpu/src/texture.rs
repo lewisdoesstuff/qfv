@@ -937,6 +937,13 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
         return;
     }
     let Some(staging) = staging(resource, texture) else {
+        // A placed texture with nothing to upload is not left with what its
+        // slot's last texture left (`crate::texheap`).
+        if crate::texheap::unwritten(texture) {
+            const COPY_DEST: u32 = 0x400;
+            crate::list::ensure_state(list, resource, COPY_DEST);
+            crate::texheap::fill(list, texture, crate::texheap::mark_on());
+        }
         return;
     };
     use std::sync::atomic::Ordering::Relaxed;
@@ -982,6 +989,14 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
     crate::framelog::add(crate::framelog::T::Uploads, 1);
     const COPY_DEST: u32 = 0x400;
     crate::list::ensure_state(list, resource, COPY_DEST);
+    // A placed texture's first upload writes every subresource below; with
+    // `VICTORY_PLACED_MARK=1` it is filled orange first, so that what the
+    // upload does not cover shows (`crate::texheap`).
+    let placed_first = crate::texheap::unwritten(texture);
+    if placed_first && crate::texheap::mark_on() {
+        crate::texheap::fill(list, texture, true);
+    }
+    let raw = windows::core::Interface::as_raw(texture) as usize;
     // The staging buffer lives as long as `staging`, which the deferred
     // refresh below holds until the list is reset.
     for (i, footprint) in staging.footprints.iter().enumerate() {
@@ -1044,6 +1059,9 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
         list.defer_host(move || {
             staging.uploaded.store(true, Relaxed);
             staging.dirty.store(false, Relaxed);
+            if placed_first {
+                crate::texheap::wrote(raw);
+            }
         });
     }
     // Levels on demand (`crate::tiles`): after the check below, in the
@@ -1121,6 +1139,14 @@ pub(crate) fn card_writes(
     texture: &ID3D12Resource,
     level: Option<u32>,
 ) {
+    // A placed texture whose first write is the card's: every subresource
+    // gets zeros first (or the mark), so that what the write does not
+    // cover is not what the slot's last texture left (`crate::texheap`).
+    if crate::texheap::unwritten(texture) {
+        const COPY_DEST: u32 = 0x400;
+        crate::list::ensure_state(list, resource, COPY_DEST);
+        crate::texheap::fill(list, texture, crate::texheap::mark_on());
+    }
     let Some(on_demand) = crate::resource::host_tiled(resource) else {
         return;
     };

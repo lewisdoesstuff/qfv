@@ -147,6 +147,8 @@ mod switches;
 #[cfg(windows)]
 mod texback;
 #[cfg(windows)]
+mod texheap;
+#[cfg(windows)]
 mod texture;
 #[cfg(windows)]
 mod texture_present;

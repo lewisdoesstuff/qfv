@@ -1491,8 +1491,12 @@ pub(crate) fn room() -> bool {
         // (`crate::shadow::card_room_kept`) and for the render targets a
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
+        // Free slots of the texture heaps are room for textures, though the
+        // card counts them as in use (`crate::texheap`).
         Some([budget, used, ..]) => {
-            used + crate::shadow::card_room_kept() + targets_room_kept()
+            used.saturating_sub(crate::texheap::slack())
+                + crate::shadow::card_room_kept()
+                + targets_room_kept()
                 < budget / 100 * room_percent()
         }
         None => filled < WITHOUT_BUDGET,
@@ -2114,6 +2118,7 @@ impl HostTexture {
 impl Drop for HostTexture {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering::Relaxed;
+        crate::texheap::release(&self.texture);
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
         HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
         if self.filled {
@@ -2312,7 +2317,26 @@ fn host_texture_as(
         ..Default::default()
     };
     let mut texture: Option<ID3D12Resource> = None;
-    let made = if reserved {
+    // A texture the title fills (no target, depth or unordered access), with
+    // no clear value: in a shared heap if it fits one (`crate::texheap`).
+    const TARGET_DEPTH_UNORDERED: u32 = 0x7;
+    let placed = (!reserved && clear_value.is_none() && d.flags & TARGET_DEPTH_UNORDERED == 0)
+        .then(|| {
+            crate::texheap::place(
+                &host.device,
+                // SAFETY: `d` is a resource description in the host's layout.
+                unsafe { &*(&raw const d).cast::<D3D12_RESOURCE_DESC>() },
+                D3D12_RESOURCE_STATES(crate::host::legal_for(
+                    d.flags,
+                    crate::host::texture_state(state),
+                ) as i32),
+            )
+        })
+        .flatten();
+    let made = if let Some(placed) = placed {
+        texture = Some(placed);
+        Ok(())
+    } else if reserved {
         // The card's own layout of 64 KiB tiles, which a reserved texture
         // must have.
         d.layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE.0 as u32;
