@@ -1627,20 +1627,43 @@ fn pooled(n: usize) -> Vec<u8> {
     v
 }
 
-/// Returns a snapshot buffer to the pool: at most 8 kept, the largest, and
-/// of those the largest one and the next ones up to `KEPT` bytes in all.
+/// How many snapshot buffers are kept (`VICTORY_SNAPSHOT_POOL`, 8 by
+/// default, as before; after avatarmanz 52e0c03f, whose default is 1024).
+///
+/// With two or three frames in the air eight buffers were the eight
+/// largest, and every other snapshot was memory fresh from the kernel,
+/// given back to it after (11 % of AvatarManz's submitting thread in the
+/// opening, `NtAllocateVirtualMemory`, and the page faults of filling it).
+/// The pool's bytes stay capped at 512 MB whatever the count ([`give_back`]).
+fn snapshots_kept() -> usize {
+    static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_SNAPSHOT_POOL")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(8, |n| n.clamp(1, 4096))
+    })
+}
+
+/// Returns a snapshot buffer to the pool: at most [`snapshots_kept`] kept,
+/// the largest, and of those the largest one and the next ones up to `KEPT`
+/// bytes in all. What goes is given back to the kernel without the lock.
 fn give_back(v: Vec<u8>) {
     const KEPT: usize = 512 << 20;
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     pool.push(v);
     pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
-    pool.truncate(8);
-    let (mut seen, mut total) = (0, 0usize);
-    pool.retain(|v| {
-        seen += 1;
+    let (mut kept, mut total) = (0, 0usize);
+    for v in pool.iter().take(snapshots_kept()) {
         total = total.saturating_add(v.capacity());
-        seen == 1 || total <= KEPT
-    });
+        if kept > 0 && total > KEPT {
+            break;
+        }
+        kept += 1;
+    }
+    let gone = pool.split_off(kept);
+    drop(pool);
+    drop(gone);
 }
 
 const NOT_WATCHED: u8 = 2;
@@ -3885,7 +3908,7 @@ impl Shadow {
             return true;
         }
         let base = start / PAGE;
-        let mut title = vec![0u8; PAGE];
+        let mut title_buf = vec![0u8; PAGE];
         for (a, e) in busy {
             // As the refresh itself asks (`update_free`): the journal if
             // the submission's asking covered the range, else the kernel,
@@ -3908,13 +3931,38 @@ impl Shadow {
             };
             #[cfg(feature = "diagnostics")]
             let all = stale.clone();
+            // `VICTORY_UNDER_WIDE`: a card copy's pages read and compared
+            // on the helper threads first, under the reference's lock held
+            // for all of them (`crate::under_wide`).
+            let mut wide = (crate::under_wide::on()
+                && self.card.is_some()
+                && crate::merge_mask::on()
+                && stale.len() >= 2)
+                .then(|| {
+                    let lock = self.before.lock().unwrap_or_else(|e| e.into_inner());
+                    let pages = stale
+                        .iter()
+                        .map(|&page| (page, (page * PAGE).max(a), ((page + 1) * PAGE).min(e)))
+                        .filter(|&(_, lo, hi)| lo < hi)
+                        .map(|(page, lo, hi)| crate::under_wide::Page {
+                            page,
+                            title: lo,
+                            len: hi - lo,
+                            // SAFETY: inside the mapping of the copy's CPU side.
+                            held: unsafe { self.data.add(lo - start) } as usize,
+                        })
+                        .collect();
+                    (lock, crate::under_wide::compare(pages))
+                });
             for page in stale {
                 let (lo, hi) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(e));
                 if lo >= hi {
                     continue;
                 }
                 let n = hi - lo;
-                let title = &mut title[..n];
+                let compared = wide
+                    .as_mut()
+                    .map(|(_, pages)| pages.remove(&page).flatten());
                 // The lock of the copy's reference (the snapshot, or the
                 // CPU's side of a copy in the card's memory), from before
                 // title memory is read until the title's bytes are in: with
@@ -3923,14 +3971,25 @@ impl Shadow {
                 // reference under the same lock, and a page read before
                 // such a merge and compared after it would take the card's
                 // bytes for the title's.
-                let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
+                // (Held already for the batch with `VICTORY_UNDER_WIDE`.)
+                let mut before = wide
+                    .is_none()
+                    .then(|| self.before.lock().unwrap_or_else(|e| e.into_inner()));
                 #[cfg(feature = "diagnostics")]
                 let compare = crate::budget::span(crate::budget::K::MergeCompare);
                 // A page that is not there is left as it is, and looked at
                 // again next time.
-                if !crate::host::read_into(lo as *const u8, title) {
-                    continue;
-                }
+                let (title, mask): (&[u8], _) = match compared {
+                    Some(Some((ref t, ref bits, count))) => (&t[..n], Some((bits.clone(), count))),
+                    Some(None) => continue,
+                    None => {
+                        let title = &mut title_buf[..n];
+                        if !crate::host::read_into(lo as *const u8, title) {
+                            continue;
+                        }
+                        (title, None)
+                    }
+                };
                 MERGED[0].fetch_add(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
                 let opener = crate::stale_diag::merged(page);
@@ -3942,7 +4001,13 @@ impl Shadow {
                     // With masked pages: one compare into a mask, and a
                     // page of many runs goes as that mask.
                     let runs = if crate::merge_mask::on() {
-                        let (bits, count) = crate::merge_mask::diff_mask(title, held);
+                        let (bits, count) = match mask {
+                            Some(mask) => mask,
+                            None if crate::under_wide::on() => {
+                                crate::under_wide::diff_mask(title, held)
+                            }
+                            None => crate::merge_mask::diff_mask(title, held),
+                        };
                         if count > crate::merge_mask::LEAST_RUNS && merge_gap() == 0 {
                             #[cfg(feature = "diagnostics")]
                             drop(compare);
@@ -4005,7 +4070,7 @@ impl Shadow {
                     MERGED[1].fetch_add(runs.len() as u64, Ordering::Relaxed);
                     MERGED[2].fetch_add(bytes as u64, Ordering::Relaxed);
                 } else {
-                    let Some(snapshot) = before.as_mut() else {
+                    let Some(snapshot) = before.as_mut().and_then(|b| b.as_mut()) else {
                         #[cfg(feature = "diagnostics")]
                         self.stale_settle(crate::stale_diag::NO_SNAPSHOT, (a, e), &all, 0);
                         return true;

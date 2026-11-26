@@ -134,6 +134,8 @@ mod texture_survey;
 #[cfg(windows)]
 mod tiles;
 #[cfg(windows)]
+mod under_wide;
+#[cfg(windows)]
 mod watch;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod write_sites;
