@@ -925,6 +925,18 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
     }
 }
 
+/// Whether [`view_at`] would find a view (its resource alive), without
+/// making it.
+pub(crate) fn view_alive(i: u32, generation: u32) -> bool {
+    match generation >> KIND_SHIFT {
+        0 => views_read()
+            .list
+            .get(i as usize)
+            .is_some_and(|(_, current)| *current == generation),
+        _ => view_at(i, generation).is_some(),
+    }
+}
+
 /// The view recorded at `handle`, if one is (and its resource is alive).
 pub(crate) fn view(handle: u64) -> Option<View> {
     if handle == 0 {
@@ -1300,6 +1312,56 @@ mod tests {
             assert!(!host.made(5));
             sync_heaps();
             assert!(host.made(5));
+        }
+        slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+        // SAFETY: this allocation belongs to the test.
+        unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
+    }
+
+    /// `made_as` (the pass over buffer views passing over slots that hold
+    /// the record they held): a slot made from its record is, one written
+    /// since is not until it is made again, an empty slot not made is.
+    #[cfg(windows)]
+    #[test]
+    fn slots_are_made_as_their_records_say_until_written_again() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        let memory = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                crate::watch::PAGE,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!memory.is_null());
+        let desc = HeapDesc {
+            kind: VIEWS_KIND,
+            count: 64,
+            flags: SHADER_VISIBLE,
+            nodes: 1,
+        };
+        let placement = Placement {
+            address: memory as u64,
+            size: 64 * 32,
+        };
+        let mut h: This = std::ptr::null();
+        assert_eq!(create(desc, placement, &mut h), S_OK);
+        let at = |i: u64| memory as u64 + 32 * i;
+        // SAFETY: slot `i` of the heap's 64 slots of 32 bytes.
+        let record = |i: u64| Some(unsafe { (at(i) as *const [u32; 3]).read_unaligned() });
+        if let Some(host) = heap(h).host() {
+            let null = std::ptr::null();
+            create_cbv(null, &[0x1000, 1, 256, 0], at(5));
+            assert_eq!(host.made_as(&[5], &[record(5)]), [false]);
+            host.mirror(5, at(5), true);
+            assert_eq!(host.made_as(&[5, 6], &[record(5), record(6)]), [true, true]);
+            create_cbv(null, &[0x2000, 1, 256, 0], at(5));
+            assert_eq!(host.made_as(&[5], &[record(5)]), [false]);
+            host.mirror(5, at(5), true);
+            assert_eq!(host.made_as(&[5], &[record(5)]), [true]);
+            assert_eq!(host.made_as(&[5, 64], &[None, record(5)]), [false, false]);
         }
         slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
         // SAFETY: this allocation belongs to the test.

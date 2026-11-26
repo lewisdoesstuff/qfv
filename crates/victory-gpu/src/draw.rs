@@ -599,6 +599,46 @@ pub(crate) static HEAP_PASS_PARTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }
 #[cfg(feature = "diagnostics")]
 pub(crate) static HEAP_SWEEPS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
+/// The parts of the passes over the heap's buffer views (diagnostics),
+/// since the last frame line: microseconds in the loop over the slots, of
+/// it in `mirror` and in `buffer_copy`; in building the spans; in the
+/// refreshes; then slots looked at, of them those whose record (resource
+/// and generation) was the one the slot had at its last look, and the
+/// spans and kept ranges of the last pass; then slots passed over as
+/// unchanged ([`same_records`]), and of the slots holding the record of
+/// their last look that were not: those of the sweep without a range,
+/// those whose host slot is not made (or whose view's resource went),
+/// those whose host slot is made from another record.
+#[cfg(feature = "diagnostics")]
+pub(crate) static HEAP_PASS_TIMES: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+
+/// Whether the pass over the heap's buffer views passes over a written
+/// slot whose record (tag, view and generation) is the one it found there
+/// at its last look, and whose host slot is still made as that record says
+/// (`VICTORY_HEAP_SAME=1`; off by default). `mirror` would do nothing for
+/// it and `buffer_copy` find the copy it found then, so the slot keeps its
+/// range. In run 238 the loop over the slots was 53-80 ms of the pass's
+/// 60-90 (`mirror` 24-38, `buffer_copy` 14-23), and some 55% of the
+/// 17,000-25,000 slots it looked at a frame held the record they held at
+/// their last look (the title writes its records again unchanged). The
+/// slots of the sweep (every 16 passes each) are looked at in full as
+/// before: a view of a released resource, or one whose memory has a host
+/// copy only now, is found there, as for slots not written at all.
+///
+/// Of the sweep's slots too (run 245: 4,700-7,500 a frame of the slots
+/// holding their record were the sweep's, about a third of the loop), each
+/// one that holds the record of its last look, is made from it, whose
+/// view's resource is alive (`made_as`) and that has a range: what the
+/// sweep looks for is a view whose resource went (`made_as` says no) or a
+/// slot that had no copy (it has no range). Its copy stays: a slot's copy
+/// is never let go while the slot holds it, and the host slot shows the
+/// copy it was made on, which the kept range is; `buffer_copy` asked again
+/// might name another one.
+fn same_records() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SAME").is_some_and(|v| v == "1"))
+}
+
 /// Whether the pass over the heap's buffer views looks at every slot a
 /// sixteenth at a time, one sixteenth a pass (on by default since base30,
 /// after run 231: clean, long frames smoother; `VICTORY_HEAP_SPREAD=0` as
@@ -1672,20 +1712,22 @@ impl State {
         // before its memory had a host copy is only made then.
         type Ranges =
             std::collections::HashMap<u32, (std::sync::Arc<crate::shadow::Shadow>, u64, u64)>;
-        static RANGES: std::sync::Mutex<Option<std::collections::HashMap<usize, (u64, Ranges)>>> =
+        // With `same_records`, per slot the record it held at its last look.
+        type Seen = std::collections::HashMap<u32, [u32; 3]>;
+        type Kept = (u64, Ranges, Seen);
+        static RANGES: std::sync::Mutex<Option<std::collections::HashMap<usize, Kept>>> =
             std::sync::Mutex::new(None);
         let mut kept = RANGES.lock().unwrap_or_else(|e| e.into_inner());
-        let (passes, ranges) = kept
+        let (passes, ranges, seen) = kept
             .get_or_insert_with(Default::default)
             .entry(std::ptr::from_ref(host) as usize)
-            .or_insert_with(|| (0, Ranges::new()));
+            .or_insert_with(|| (0, Ranges::new(), Seen::new()));
         let changed = host.buffer_changes();
         let phase = *passes % 16;
         let slots = if spread_sweep() {
             // Each pass, the sixteenth of the slots whose number is `phase`
             // mod 16, with those written: every slot is still looked at
             // every 16 passes, and no pass looks at all of them.
-            ranges.retain(|&i, _| u64::from(i) % 16 != phase);
             let mut slots = changed;
             slots.extend(
                 host.buffer_slots()
@@ -1694,6 +1736,14 @@ impl State {
             );
             slots.sort_unstable();
             slots.dedup();
+            // The sixteenth's ranges go, but (`same_records`) those of its
+            // slots still there, which the loop below drops or keeps.
+            if same_records() {
+                ranges
+                    .retain(|&i, _| u64::from(i) % 16 != phase || slots.binary_search(&i).is_ok());
+            } else {
+                ranges.retain(|&i, _| u64::from(i) % 16 != phase);
+            }
             slots
         } else if phase == 0 {
             ranges.clear();
@@ -1701,19 +1751,104 @@ impl State {
         } else {
             changed
         };
+        // The slots of this pass's sweep, looked at in full whatever they hold.
+        let swept = |i: u32| {
+            if spread_sweep() {
+                u64::from(i) % 16 == phase
+            } else {
+                phase == 0
+            }
+        };
         *passes += 1;
+        // `same_records`: the slots' records, and whether each host slot is
+        // made as its record says (under one lock of the host heap).
+        let same = same_records();
+        let (records, made_as) = if same {
+            let records: Vec<Option<[u32; 3]>> = slots
+                .iter()
+                .map(|&i| {
+                    heap.handle(i)
+                        // SAFETY: the handle is a descriptor slot in title memory.
+                        .map(|h| unsafe { (h as *const [u32; 3]).read_unaligned() })
+                })
+                .collect();
+            let made_as = host.made_as(&slots, &records);
+            (records, made_as)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let mut passed_over = 0u64;
         // Whether the device was there before the pass: a view that removes
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive =
             !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
         HEAP_PASS_PARTS[1].fetch_add(slots.len() as u64, Ordering::Relaxed);
+        // Diagnostics: the parts' times, and the records seen unchanged.
+        #[cfg(feature = "diagnostics")]
+        let loop_began = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        let (mut mirror_ns, mut copy_ns, mut unchanged) = (0u64, 0u64, 0u64);
+        #[cfg(feature = "diagnostics")]
+        let mut why = [0u64; 3];
+        #[cfg(feature = "diagnostics")]
+        static LAST_KEYS: std::sync::Mutex<Option<std::collections::HashMap<u64, u64>>> =
+            std::sync::Mutex::new(None);
+        #[cfg(feature = "diagnostics")]
+        let mut last_keys = LAST_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(feature = "diagnostics")]
+        let last_keys = last_keys.get_or_insert_with(Default::default);
         for (n, &index) in slots.iter().enumerate() {
+            #[cfg(feature = "diagnostics")]
+            if let Some(handle) = heap.handle(index) {
+                // SAFETY: the handle is a descriptor slot in title memory.
+                let [_, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+                let key = u64::from(generation) << 32 | u64::from(i);
+                if last_keys.insert(handle, key) == Some(key) {
+                    unchanged += 1;
+                    if same && !(made_as[n] && (!swept(index) || ranges.contains_key(&index))) {
+                        let made = host.made_key(index);
+                        let k = if made_as[n] {
+                            0
+                        } else if made == 0 || made == key {
+                            1
+                        } else {
+                            2
+                        };
+                        why[k] += 1;
+                    }
+                }
+            }
+            if same {
+                match records[n] {
+                    Some(record)
+                        if made_as[n]
+                            && (!swept(index) || ranges.contains_key(&index))
+                            && seen.insert(index, record) == Some(record) =>
+                    {
+                        passed_over += 1;
+                        continue;
+                    }
+                    Some(record) => {
+                        seen.insert(index, record);
+                    }
+                    None => {
+                        seen.remove(&index);
+                    }
+                }
+            }
             ranges.remove(&index);
             let Some(handle) = heap.handle(index) else {
                 continue;
             };
-            let Some(view) = host.mirror(index, handle, true) else {
+            #[cfg(feature = "diagnostics")]
+            let mirror_began = std::time::Instant::now();
+            let mirrored = host.mirror(index, handle, true);
+            #[cfg(feature = "diagnostics")]
+            {
+                mirror_ns += mirror_began.elapsed().as_nanos() as u64;
+            }
+            let Some(view) = mirrored else {
                 continue;
             };
             // Every 64 views while the device lives (a cheap query).
@@ -1739,7 +1874,14 @@ impl State {
             }
             // The copy the slot shows (`buffer_copy`), not the one the
             // view's range alone would find.
-            let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(&view) else {
+            #[cfg(feature = "diagnostics")]
+            let copy_began = std::time::Instant::now();
+            let copy = crate::descriptor::host::buffer_copy(&view);
+            #[cfg(feature = "diagnostics")]
+            {
+                copy_ns += copy_began.elapsed().as_nanos() as u64;
+            }
+            let Some((shadow, address, len)) = copy else {
                 continue;
             };
             #[cfg(feature = "diagnostics")]
@@ -1749,6 +1891,8 @@ impl State {
             ranges.insert(index, (shadow, address, address + len));
         }
         let views = ranges.len() as u32;
+        #[cfg(feature = "diagnostics")]
+        let spans_began = std::time::Instant::now();
         // Per host copy, the span its picked views cover.
         let mut spans: std::collections::HashMap<
             usize,
@@ -1763,6 +1907,8 @@ impl State {
             span.2 = span.2.max(*to);
         }
         drop(kept);
+        #[cfg(feature = "diagnostics")]
+        let refresh_began = std::time::Instant::now();
         let bytes: u64 = spans.values().map(|s| s.2 - s.1).sum();
         // Memory that is not write-watched is copied whole by every refresh.
         // It was once refreshed only every 120 frames (unmapped pages read
@@ -1797,6 +1943,26 @@ impl State {
             }
             shadow.refresh(list, *from, to - from);
         }
+        #[cfg(feature = "diagnostics")]
+        {
+            let us = |d: std::time::Duration| d.as_micros() as u64;
+            let t = &HEAP_PASS_TIMES;
+            t[0].fetch_add(us(spans_began - loop_began), Ordering::Relaxed);
+            t[1].fetch_add(mirror_ns / 1000, Ordering::Relaxed);
+            t[2].fetch_add(copy_ns / 1000, Ordering::Relaxed);
+            t[3].fetch_add(us(refresh_began - spans_began), Ordering::Relaxed);
+            t[4].fetch_add(us(refresh_began.elapsed()), Ordering::Relaxed);
+            t[5].fetch_add(slots.len() as u64, Ordering::Relaxed);
+            t[6].fetch_add(unchanged, Ordering::Relaxed);
+            t[7].store(spans.len() as u64, Ordering::Relaxed);
+            t[8].store(u64::from(views), Ordering::Relaxed);
+            t[9].fetch_add(passed_over, Ordering::Relaxed);
+            for (k, w) in why.into_iter().enumerate() {
+                t[10 + k].fetch_add(w, Ordering::Relaxed);
+            }
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = passed_over;
         let textures_began = std::time::Instant::now();
         self.heap_textures(list, heap, host);
         HEAP_PASS_PARTS[0].fetch_add(

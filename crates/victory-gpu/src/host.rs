@@ -10092,6 +10092,29 @@ impl Meter {
                     other_us as f64 / 1e3 / other.max(1) as f64,
                 );
             }
+            let t = &crate::draw::HEAP_PASS_TIMES;
+            let [looped, mirror, copy, spans, refresh, slots, unchanged] =
+                [0, 1, 2, 3, 4, 5, 6].map(|i| t[i].swap(0, Ordering::Relaxed));
+            if slots > 0 {
+                tracing::info!(
+                    "  the heap's buffer-view passes per frame, by part: the loop over {:.0} slots {:.1} ms \
+                     (mirror {:.1}, buffer_copy {:.1}; {:.0} slots' records unchanged since their last look, {:.0} passed over by VICTORY_HEAP_SAME; of the rest {:.0} swept without a range, \
+                     {:.0} unmade or gone, {:.0} made from another record), spans {:.1} ms ({} copies from {} kept ranges), refreshes {:.1} ms",
+                    slots as f64 / frames,
+                    looped as f64 / 1e3 / frames,
+                    mirror as f64 / 1e3 / frames,
+                    copy as f64 / 1e3 / frames,
+                    unchanged as f64 / frames,
+                    t[9].swap(0, Ordering::Relaxed) as f64 / frames,
+                    t[10].swap(0, Ordering::Relaxed) as f64 / frames,
+                    t[11].swap(0, Ordering::Relaxed) as f64 / frames,
+                    t[12].swap(0, Ordering::Relaxed) as f64 / frames,
+                    spans as f64 / 1e3 / frames,
+                    t[7].load(Ordering::Relaxed),
+                    t[8].load(Ordering::Relaxed),
+                    refresh as f64 / 1e3 / frames,
+                );
+            }
         }
         let picked = crate::draw::HEAP_BUFFER_PASSES.swap(0, Ordering::Relaxed) as f64 / frames;
         let picked_ms =
