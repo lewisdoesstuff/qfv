@@ -101,6 +101,8 @@ mod choice_tests;
 mod compute_pair_tests;
 mod container;
 #[cfg(all(test, windows))]
+mod cube_level_tests;
+#[cfg(all(test, windows))]
 mod diff_tests;
 #[cfg(windows)]
 pub mod dxc;
