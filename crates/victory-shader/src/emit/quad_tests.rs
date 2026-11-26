@@ -27,24 +27,47 @@ fn element(name: &str, kind: u8, interp: u8, usage: u8) -> SigElement {
     }
 }
 
+/// How [`program`] reads the other lanes of its quad.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum How {
+    /// `ds_swizzle_b32` in quad mode.
+    Swizzle,
+    /// DPP `quad_perm`.
+    QuadPerm,
+    /// DPP8, each half of the eight picking in itself.
+    Dpp8,
+}
+
+const HOWS: [How; 3] = [How::Swizzle, How::QuadPerm, How::Dpp8];
+
 /// v2 = v0 of the quad's lane 0, v3 = v0 of its lane 1, v4 = v3 - v2: the
-/// coarse x derivative of the pixel's x, 1 in every pixel. `swizzle` reads
-/// the lanes with `ds_swizzle_b32` quad patterns, else with DPP quad
-/// permutations. Exports v4, v0, v2, v3.
-fn program(swizzle: bool) -> Vec<u32> {
+/// coarse x derivative of the pixel's x, 1 in every pixel, the lanes read
+/// as `how` says. Exports v4, v0, v2, v3.
+fn program(how: How) -> Vec<u32> {
     let mut words = Vec::new();
     for (dst, pattern) in [(2u32, 0x00u32), (3, 0x55)] {
-        if swizzle {
-            // ds_swizzle_b32 v<dst>, v0 offset:0x80<pattern> (quad mode)
-            words.push(0xD800_0000 | 0x35 << 18 | 0x80 << 8 | pattern);
-            words.push(dst << 24);
-        } else {
-            // v_mov_b32_dpp v<dst>, v0 quad_perm:<pattern> row_mask:0xf bank_mask:0xf
-            words.push(0x7E00_0000 | dst << 17 | 1 << 9 | 0xFA);
-            words.push(0xFF00_0000 | pattern << 8);
+        match how {
+            How::Swizzle => {
+                // ds_swizzle_b32 v<dst>, v0 offset:0x80<pattern> (quad mode)
+                words.push(0xD800_0000 | 0x35 << 18 | 0x80 << 8 | pattern);
+                words.push(dst << 24);
+            }
+            How::QuadPerm => {
+                // v_mov_b32_dpp v<dst>, v0 quad_perm:<pattern> row_mask:0xf bank_mask:0xf
+                words.push(0x7E00_0000 | dst << 17 | 1 << 9 | 0xFA);
+                words.push(0xFF00_0000 | pattern << 8);
+            }
+            How::Dpp8 => {
+                // v_mov_b32_dpp8 v<dst>, v0 dpp8:[...]: lane i of the eight
+                // picks lane (i & 4) + (pattern's lane), its own quad's.
+                let pick = pattern & 3;
+                let sel = (0..8u32).fold(0, |s, lane| s | ((lane & 4) + pick) << (3 * lane));
+                words.push(0x7E00_0000 | dst << 17 | 1 << 9 | 0xE9);
+                words.push(sel << 8);
+            }
         }
     }
-    if swizzle {
+    if how == How::Swizzle {
         words.push(0xBF8C_C07F); // s_waitcnt lgkmcnt(0)
     }
     words.push(4 << 25 | 4 << 17 | 2 << 9 | (256 + 3)); // v_sub_f32 v4, v3, v2
@@ -108,9 +131,9 @@ fn pass_through_vs() -> HostShader {
 /// Draws the program on WARP over a triangle whose long edge crosses quads
 /// diagonally, with the switch `on`; the covered texels and, of them, the
 /// ones whose derivative is not 1.
-fn draw(host: &Host, vs: &HostShader, swizzle: bool, on: bool) -> (usize, Vec<String>) {
+fn draw(host: &Host, vs: &HostShader, how: How, on: bool) -> (usize, Vec<String>) {
     let was = quad_helpers::TEST.replace(Some(on));
-    let ps = translate(&program(swizzle));
+    let ps = translate(&program(how));
     quad_helpers::TEST.set(was);
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut ps.dxil.clone()).unwrap();
@@ -165,11 +188,11 @@ fn text(shader: &HostShader) -> Option<String> {
 /// operations; without it, through wave reads, as before.
 #[test]
 fn a_pixel_shaders_quad_reads_are_quad_operations() {
-    for swizzle in [false, true] {
+    for how in HOWS {
         let was = quad_helpers::TEST.replace(Some(true));
-        let on = translate(&program(swizzle));
+        let on = translate(&program(how));
         quad_helpers::TEST.set(Some(false));
-        let off = translate(&program(swizzle));
+        let off = translate(&program(how));
         quad_helpers::TEST.set(was);
         let (Some(on), Some(off)) = (text(&on), text(&off)) else {
             eprintln!("no dxcompiler.dll; skipped");
@@ -177,11 +200,11 @@ fn a_pixel_shaders_quad_reads_are_quad_operations() {
         };
         assert!(
             on.contains("quadReadLaneAt") && !on.contains("waveReadLaneAt"),
-            "{on}"
+            "{how:?}: {on}"
         );
         assert!(
             off.contains("waveReadLaneAt") && !off.contains("quadReadLaneAt"),
-            "{off}"
+            "{how:?}: {off}"
         );
     }
 }
@@ -198,13 +221,9 @@ fn a_quads_derivative_at_a_triangles_edge_reads_its_helper_lanes() {
             eprintln!("no {device}; skipped");
             continue;
         };
-        for swizzle in [false, true] {
-            let what = if swizzle {
-                "ds_swizzle"
-            } else {
-                "dpp quad_perm"
-            };
-            let (covered, wrong) = draw(&host, &vs, swizzle, true);
+        for how in HOWS {
+            let what = format!("{how:?}");
+            let (covered, wrong) = draw(&host, &vs, how, true);
             assert!(
                 covered > 100,
                 "{device}, {what}: only {covered} texels drawn"
@@ -217,7 +236,7 @@ fn a_quads_derivative_at_a_triangles_edge_reads_its_helper_lanes() {
 "
                 )
             );
-            let (_, before) = draw(&host, &vs, swizzle, false);
+            let (_, before) = draw(&host, &vs, how, false);
             eprintln!(
                 "{device}, {what}: {} of {covered} texels wrong through wave reads",
                 before.len()

@@ -14,6 +14,12 @@
 //! Quad operations (`QuadReadLaneAt`) do read helper lanes, so in a pixel
 //! shader a read that stays in the quad goes through them.
 //!
+//! DPP8 (`v_mov_b32_dpp8` and the like) picks, for each lane of a group of
+//! eight, any lane of the group. When every lane picks in its own half of
+//! the eight, its own quad, it is a quad read too (each quad may permute
+//! its own way), and goes the same way: before, a pixel shader with one
+//! failed to translate ("a cross-lane operation outside compute").
+//!
 //! `VICTORY_QUAD_HELPERS=0` reads through wave operations, as before. Part of
 //! the translation: the shader cache keys on it.
 
@@ -32,4 +38,37 @@ pub(super) fn on() -> bool {
 thread_local! {
     /// A test's choice for [`on`], for its thread only.
     pub(super) static TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the DPP8 selection `sel` (three bits a lane, lane 0 lowest) has
+/// every lane of the eight pick a lane of its own quad: lanes 0-3 among
+/// 0-3, lanes 4-7 among 4-7.
+pub(super) fn dpp8_in_quads(sel: u32) -> bool {
+    (0..8).all(|lane| (sel >> (3 * lane) & 7) >> 2 == lane >> 2)
+}
+
+#[cfg(test)]
+mod dpp8_tests {
+    use super::dpp8_in_quads;
+
+    /// `sel` of the picks of lanes 0..8.
+    fn sel(picks: [u32; 8]) -> u32 {
+        picks
+            .iter()
+            .enumerate()
+            .fold(0, |s, (lane, &p)| s | p << (3 * lane))
+    }
+
+    #[test]
+    fn dpp8_stays_in_quads_only_when_each_half_picks_in_itself() {
+        assert!(dpp8_in_quads(sel([0, 1, 2, 3, 4, 5, 6, 7])));
+        // Each quad its own permutation.
+        assert!(dpp8_in_quads(sel([1, 0, 3, 2, 7, 7, 4, 5])));
+        assert!(dpp8_in_quads(sel([3, 3, 3, 3, 4, 4, 4, 4])));
+        // Lane 0 reads lane 4; lane 7 reads lane 0.
+        assert!(!dpp8_in_quads(sel([4, 1, 2, 3, 4, 5, 6, 7])));
+        assert!(!dpp8_in_quads(sel([0, 1, 2, 3, 4, 5, 6, 0])));
+        // Halves swapped.
+        assert!(!dpp8_in_quads(sel([4, 5, 6, 7, 0, 1, 2, 3])));
+    }
 }
