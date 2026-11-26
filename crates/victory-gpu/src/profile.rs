@@ -2304,6 +2304,20 @@ struct RoleSummary {
 /// role's time or more; the rest go to one line per role.
 const FOLD_LEAST: f64 = 0.00005;
 
+/// The share of a role's time under which stacks are lumped together in
+/// the stacks file: [`FOLD_LEAST`], or none with `VICTORY_PROFILE_FOLD_ALL=1`
+/// (every stack written; the file grows several times over). Lumped, run
+/// 367 put 35 % of the usual frames' recording samples in one line, so
+/// sums of a function's time from the file came out low.
+fn fold_least() -> f64 {
+    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ALL.get_or_init(|| std::env::var_os("VICTORY_PROFILE_FOLD_ALL").is_some_and(|v| v == "1")) {
+        0.0
+    } else {
+        FOLD_LEAST
+    }
+}
+
 impl Sampler {
     fn report(&mut self) -> Report {
         let began = Instant::now();
@@ -2777,7 +2791,7 @@ impl Sampler {
                         .join(" > "),
                 );
             }
-            let least = (FOLD_LEAST * r.wall as f64) as u64;
+            let least = (fold_least() * r.wall as f64) as u64;
             let mut rest = 0;
             for &(stack, us) in &stacks {
                 if us >= least {
@@ -2791,7 +2805,7 @@ impl Sampler {
                     folded,
                     "{};[stacks_under_{:.3}_%_each] {rest}",
                     role.name(),
-                    100.0 * FOLD_LEAST
+                    100.0 * fold_least()
                 );
             }
             summaries.push(RoleSummary {
