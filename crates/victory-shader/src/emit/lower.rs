@@ -7048,7 +7048,9 @@ impl<'a> Lower<'a> {
         // quad, stay in groups the pixel layout shares.
         let quad = match dpp {
             Dpp::Row { ctrl, .. } => ctrl <= 0xFF,
-            Dpp::Lanes { sel, .. } => super::quad_helpers::dpp8_in_quads(sel),
+            Dpp::Lanes { sel, .. } => {
+                super::quad_helpers::dpp8_on() && super::quad_helpers::dpp8_in_quads(sel)
+            }
         };
         let mesh_quad = self.s.mesh.is_some() && quad;
         if !mesh_quad {
@@ -10347,8 +10349,13 @@ impl<'a> Lower<'a> {
                     // length of 0 gives minus infinity, which the sampler
                     // clamps to its least level. `_cl`: no level below the
                     // shader's minimum, as `sampleGrad`'s clamp operand.
+                    // `VICTORY_CUBE_LOD_FIX=0`: as before (the factor, no
+                    // minimum), to tell a look apart (base30's walls).
                     let lod = self.unary(23, texels);
-                    let lod = if has_cl {
+                    let lod = if !super::cube_lod_fix() {
+                        let per_ln2 = self.s.m.f32(std::f32::consts::LOG2_E.to_bits());
+                        self.s.m.bin(c, Bin::Mul, lod, per_ln2)
+                    } else if has_cl {
                         self.binary(35, lod, clamp) // maximum
                     } else {
                         lod

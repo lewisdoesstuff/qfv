@@ -8,8 +8,8 @@
 //! the title read those two kinds), and boats sank.
 //!
 //! For textures of the kinds in `VICTORY_TEXTURE_BACK` (comma-separated
-//! `<width>x<height>f<format>`; `1` for the four water formats found by
-//! the upstream trace), a list in which shaders write one copies it
+//! `<width>x<height>f<format>`; `1` or unset (the default since base30) for
+//! the four water formats found by the upstream trace; `0` for none), a list in which shaders write one copies it
 //! into a read-back buffer of ours when it closes, and once the list has run
 //! the texels are tiled into the texture's title memory in the console's
 //! layout, as the console's GPU would have left them.
@@ -32,9 +32,11 @@ fn kinds() -> &'static [(u64, u32, u32)] {
     KINDS.get_or_init(|| {
         const DEFAULT: &str = "256x256f41,256x256f16,64x64f16,128x128f36";
         let list = match std::env::var("VICTORY_TEXTURE_BACK").as_deref() {
+            // Unset: on, but not in tests (they set their own).
             Ok("1") => DEFAULT.to_owned(),
+            Err(_) if !cfg!(test) => DEFAULT.to_owned(),
+            Ok("0") | Err(_) => String::new(),
             Ok(spec) => spec.to_owned(),
-            Err(_) => String::new(),
         };
         let kinds: Vec<(u64, u32, u32)> = list
             .split(',')

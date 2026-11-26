@@ -107,7 +107,7 @@ Tested on the machine above, first rooms, at like draw counts (runs 274 and 275)
   card is faster for it is not measured yet.
 - **Pull request #999 merged** (cxy0072019-sketch, porting a patch by Geckomacabre):
   `VICTORY_TEXTURE_BACK=1` copies textures of the ocean's kinds that shaders write back into title
-  memory, where the title's own code reads them. Off by default. Without it a boat sank here and
+  memory, where the title's own code reads them. On by default in our base30 (`=0` turns it off). Without it a boat sank here and
   its mission failed at once (run 275). With it (run 276, both shader caches wiped first): 22,900
   read-backs landed in six minutes of play and the tester got past that point: the largest step
   of the day. The same run then ended with the card lost (the driver logged two errors, then

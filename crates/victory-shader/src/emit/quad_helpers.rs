@@ -19,6 +19,8 @@
 //! the eight, its own quad, it is a quad read too (each quad may permute
 //! its own way), and goes the same way: before, a pixel shader with one
 //! failed to translate ("a cross-lane operation outside compute").
+//! `VICTORY_DPP8_QUAD=0` leaves DPP8 out of quad reads, as before (part of
+//! the translation too).
 //!
 //! `VICTORY_QUAD_HELPERS=0` reads through wave operations, as before. Part of
 //! the translation: the shader cache keys on it.
@@ -32,6 +34,14 @@ pub(super) fn on() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_QUAD_HELPERS").is_none_or(|v| v != "0"))
+}
+
+/// Whether DPP8 within quads is a quad read in a pixel shader (on unless
+/// `VICTORY_DPP8_QUAD=0`, which leaves such shaders untranslated, as
+/// before quadlod29).
+pub(super) fn dpp8_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DPP8_QUAD").is_none_or(|v| v != "0"))
 }
 
 #[cfg(test)]

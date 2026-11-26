@@ -239,12 +239,24 @@ const TRANSLATION_SWITCHES: &[&str] = &[
     "VICTORY_INDIRECT_SPLIT",
     // Quad reads in pixel shaders (`quad_helpers.rs`).
     "VICTORY_QUAD_HELPERS",
+    // quadlod29's two changes, each with its own switch.
+    "VICTORY_DPP8_QUAD",
+    "VICTORY_CUBE_LOD_FIX",
     // The translator-review items (`review.rs`).
     "VICTORY_GUARD_FAULTS",
     "VICTORY_PRUNE_ROOTS",
     "VICTORY_WIDE_SCALAR_LOADS",
     "VICTORY_MESH_COUNTS",
 ];
+
+/// Whether a cube sample with gradients takes log2 of the gradient's length
+/// in texels as its level, with `_cl`'s minimum (on unless
+/// `VICTORY_CUBE_LOD_FIX=0`, which takes 1/ln 2 times that and no minimum,
+/// as before quadlod29).
+pub(crate) fn cube_lod_fix() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CUBE_LOD_FIX").is_none_or(|v| v != "0"))
+}
 
 /// What, besides the translator itself ([`crate::TRANSLATOR_FINGERPRINT`]),
 /// decides what [`translate`] emits in this process, as text: the loop
