@@ -2376,6 +2376,14 @@ impl HostHeap {
             .collect()
     }
 
+    /// The record host slot `index` was last made from (0: none;
+    /// diagnostics).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn made_key(&self, index: u32) -> u64 {
+        let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        made.get(index as usize).copied().unwrap_or(0)
+    }
+
     /// Whether slot `index` is backed by a made host descriptor (tests).
     #[cfg(test)]
     pub(crate) fn made(&self, index: u32) -> bool {

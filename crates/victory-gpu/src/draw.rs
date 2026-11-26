@@ -605,9 +605,11 @@ pub(crate) static HEAP_SWEEPS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5]
 /// refreshes; then slots looked at, of them those whose record (resource
 /// and generation) was the one the slot had at its last look, and the
 /// spans and kept ranges of the last pass; then slots passed over as
-/// unchanged ([`same_records`]).
+/// unchanged ([`same_records`]), and of the slots holding the record of
+/// their last look that were not: those of the sweep, those whose host
+/// slot is not made, those whose host slot is made from another record.
 #[cfg(feature = "diagnostics")]
-pub(crate) static HEAP_PASS_TIMES: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+pub(crate) static HEAP_PASS_TIMES: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 
 /// Whether the pass over the heap's buffer views passes over a written
 /// slot whose record (tag, view and generation) is the one it found there
@@ -1770,6 +1772,8 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let (mut mirror_ns, mut copy_ns, mut unchanged) = (0u64, 0u64, 0u64);
         #[cfg(feature = "diagnostics")]
+        let mut why = [0u64; 3];
+        #[cfg(feature = "diagnostics")]
         static LAST_KEYS: std::sync::Mutex<Option<std::collections::HashMap<u64, u64>>> =
             std::sync::Mutex::new(None);
         #[cfg(feature = "diagnostics")]
@@ -1784,6 +1788,16 @@ impl State {
                 let key = u64::from(generation) << 32 | u64::from(i);
                 if last_keys.insert(handle, key) == Some(key) {
                     unchanged += 1;
+                    if same && !(made_as[n] && !swept(index)) {
+                        let k = if swept(index) {
+                            0
+                        } else if host.made_key(index) == 0 {
+                            1
+                        } else {
+                            2
+                        };
+                        why[k] += 1;
+                    }
                 }
             }
             if same {
@@ -1924,6 +1938,9 @@ impl State {
             t[7].store(spans.len() as u64, Ordering::Relaxed);
             t[8].store(u64::from(views), Ordering::Relaxed);
             t[9].fetch_add(passed_over, Ordering::Relaxed);
+            for (k, w) in why.into_iter().enumerate() {
+                t[10 + k].fetch_add(w, Ordering::Relaxed);
+            }
         }
         #[cfg(not(feature = "diagnostics"))]
         let _ = passed_over;
