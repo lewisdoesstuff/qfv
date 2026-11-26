@@ -606,8 +606,9 @@ pub(crate) static HEAP_SWEEPS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5]
 /// and generation) was the one the slot had at its last look, and the
 /// spans and kept ranges of the last pass; then slots passed over as
 /// unchanged ([`same_records`]), and of the slots holding the record of
-/// their last look that were not: those of the sweep, those whose host
-/// slot is not made, those whose host slot is made from another record.
+/// their last look that were not: those of the sweep without a range,
+/// those whose host slot is not made (or whose view's resource went),
+/// those whose host slot is made from another record.
 #[cfg(feature = "diagnostics")]
 pub(crate) static HEAP_PASS_TIMES: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 
@@ -623,6 +624,16 @@ pub(crate) static HEAP_PASS_TIMES: [AtomicU64; 13] = [const { AtomicU64::new(0) 
 /// slots of the sweep (every 16 passes each) are looked at in full as
 /// before: a view of a released resource, or one whose memory has a host
 /// copy only now, is found there, as for slots not written at all.
+///
+/// Of the sweep's slots too (run 245: 4,700-7,500 a frame of the slots
+/// holding their record were the sweep's, about a third of the loop), each
+/// one that holds the record of its last look, is made from it, whose
+/// view's resource is alive (`made_as`) and that has a range: what the
+/// sweep looks for is a view whose resource went (`made_as` says no) or a
+/// slot that had no copy (it has no range). Its copy stays: a slot's copy
+/// is never let go while the slot holds it, and the host slot shows the
+/// copy it was made on, which the kept range is; `buffer_copy` asked again
+/// might name another one.
 fn same_records() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SAME").is_some_and(|v| v == "1"))
@@ -1717,7 +1728,6 @@ impl State {
             // Each pass, the sixteenth of the slots whose number is `phase`
             // mod 16, with those written: every slot is still looked at
             // every 16 passes, and no pass looks at all of them.
-            ranges.retain(|&i, _| u64::from(i) % 16 != phase);
             let mut slots = changed;
             slots.extend(
                 host.buffer_slots()
@@ -1726,6 +1736,14 @@ impl State {
             );
             slots.sort_unstable();
             slots.dedup();
+            // The sixteenth's ranges go, but (`same_records`) those of its
+            // slots still there, which the loop below drops or keeps.
+            if same_records() {
+                ranges
+                    .retain(|&i, _| u64::from(i) % 16 != phase || slots.binary_search(&i).is_ok());
+            } else {
+                ranges.retain(|&i, _| u64::from(i) % 16 != phase);
+            }
             slots
         } else if phase == 0 {
             ranges.clear();
@@ -1788,10 +1806,11 @@ impl State {
                 let key = u64::from(generation) << 32 | u64::from(i);
                 if last_keys.insert(handle, key) == Some(key) {
                     unchanged += 1;
-                    if same && !(made_as[n] && !swept(index)) {
-                        let k = if swept(index) {
+                    if same && !(made_as[n] && (!swept(index) || ranges.contains_key(&index))) {
+                        let made = host.made_key(index);
+                        let k = if made_as[n] {
                             0
-                        } else if host.made_key(index) == 0 {
+                        } else if made == 0 || made == key {
                             1
                         } else {
                             2
@@ -1804,7 +1823,7 @@ impl State {
                 match records[n] {
                     Some(record)
                         if made_as[n]
-                            && !swept(index)
+                            && (!swept(index) || ranges.contains_key(&index))
                             && seen.insert(index, record) == Some(record) =>
                     {
                         passed_over += 1;

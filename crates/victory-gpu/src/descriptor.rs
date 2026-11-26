@@ -925,6 +925,18 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
     }
 }
 
+/// Whether [`view_at`] would find a view (its resource alive), without
+/// making it.
+pub(crate) fn view_alive(i: u32, generation: u32) -> bool {
+    match generation >> KIND_SHIFT {
+        0 => views_read()
+            .list
+            .get(i as usize)
+            .is_some_and(|(_, current)| *current == generation),
+        _ => view_at(i, generation).is_some(),
+    }
+}
+
 /// The view recorded at `handle`, if one is (and its resource is alive).
 pub(crate) fn view(handle: u64) -> Option<View> {
     if handle == 0 {

@@ -10098,8 +10098,8 @@ impl Meter {
             if slots > 0 {
                 tracing::info!(
                     "  the heap's buffer-view passes per frame, by part: the loop over {:.0} slots {:.1} ms \
-                     (mirror {:.1}, buffer_copy {:.1}; {:.0} slots' records unchanged since their last look, {:.0} passed over by VICTORY_HEAP_SAME; of the rest {:.0} swept, \
-                     {:.0} unmade, {:.0} made from another record), spans {:.1} ms ({} copies from {} kept ranges), refreshes {:.1} ms",
+                     (mirror {:.1}, buffer_copy {:.1}; {:.0} slots' records unchanged since their last look, {:.0} passed over by VICTORY_HEAP_SAME; of the rest {:.0} swept without a range, \
+                     {:.0} unmade or gone, {:.0} made from another record), spans {:.1} ms ({} copies from {} kept ranges), refreshes {:.1} ms",
                     slots as f64 / frames,
                     looped as f64 / 1e3 / frames,
                     mirror as f64 / 1e3 / frames,

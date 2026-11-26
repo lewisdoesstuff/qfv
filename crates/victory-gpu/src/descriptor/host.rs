@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-use super::{VIEW_TAG, View, view_at};
+use super::{VIEW_TAG, View, view_alive, view_at};
 use crate::host::host;
 
 pub(crate) struct HostHeap {
@@ -2353,10 +2353,11 @@ impl HostHeap {
     }
 
     /// Per slot, whether its host slot is made as `mirror` leaves it for a
-    /// draw from the record given: a view's from its record, any other not
-    /// at all (`false` without a record, or past the host heap). The pass
-    /// over buffer views passes over such slots when their record is the
-    /// one it saw at their last look (`VICTORY_HEAP_SAME`).
+    /// draw from the record given: a view's from its record (and the view's
+    /// resource still alive, else `mirror` would make the slot null), any
+    /// other not at all (`false` without a record, or past the host heap).
+    /// The pass over buffer views passes over such slots when their record
+    /// is the one it saw at their last look (`VICTORY_HEAP_SAME`).
     pub(crate) fn made_as(&self, slots: &[u32], records: &[Option<[u32; 3]>]) -> Vec<bool> {
         let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
         slots
@@ -2367,10 +2368,10 @@ impl HostHeap {
                 else {
                     return false;
                 };
-                m == if tag == VIEW_TAG {
-                    u64::from(generation) << 32 | u64::from(i)
+                if tag == VIEW_TAG {
+                    m == u64::from(generation) << 32 | u64::from(i) && view_alive(i, generation)
                 } else {
-                    0
+                    m == 0
                 }
             })
             .collect()
