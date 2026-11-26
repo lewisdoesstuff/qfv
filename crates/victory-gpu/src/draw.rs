@@ -4306,19 +4306,39 @@ impl State {
         if kind == DISPATCH {
             crate::indirect_hoist::note_dispatch(list);
         }
-        let hoisted = (kind != DISPATCH && crate::indirect_hoist::hoists(list))
+        let hoist_kind = (kind != DISPATCH || crate::indirect_hoist::dispatches())
+            && crate::indirect_hoist::hoists(list);
+        let hoisted = hoist_kind
             .then(|| {
                 args.refresh(list, arguments, len);
                 if let Some((s, at)) = &counter {
                     s.refresh(list, *at, 4);
                 }
                 let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
-                crate::indirect_hoist::bound(
-                    list,
-                    (&args.buffer, offset),
-                    count_arg,
-                    (kind, stride, max),
-                )
+                if kind == DISPATCH {
+                    // As `crate::indirect::bound_dispatch`: kind 3 when the
+                    // program runs in parts.
+                    let note = p
+                        .stages
+                        .first()
+                        .and_then(|s| crate::indirect_split::note(&s.shader.hash));
+                    let k = if split.is_some() { 3 } else { 2 };
+                    crate::indirect_hoist::bound(
+                        list,
+                        (&args.buffer, offset),
+                        count_arg,
+                        (k, stride, max),
+                        note,
+                    )
+                } else {
+                    crate::indirect_hoist::bound(
+                        list,
+                        (&args.buffer, offset),
+                        count_arg,
+                        (kind, stride, max),
+                        None,
+                    )
+                }
             })
             .flatten();
         if hoisted.is_some() {

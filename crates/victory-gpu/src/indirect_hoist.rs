@@ -248,6 +248,21 @@ fn batch() -> bool {
     })
 }
 
+/// `VICTORY_HOIST_DISPATCH=1` (off by default; gpu-passes "fewer drains",
+/// run 409: of ~975 indirect dispatches a frame ~800 follow another with no
+/// write between): indirect dispatches' clamps are hoisted too, with a
+/// list cut before the first after a write, as draws' are.
+pub(crate) fn dispatches() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = on() && std::env::var("VICTORY_HOIST_DISPATCH").is_ok_and(|v| v == "1");
+        if on {
+            tracing::info!("indirect dispatches' clamps are hoisted into their list's clamp prelude (VICTORY_HOIST_DISPATCH=1)");
+        }
+        on
+    })
+}
+
 /// Whether draw clamps are hoisted into the clamp prelude
 /// (`VICTORY_HOIST_CLAMPS` 1 or 2, the default).
 pub(crate) fn on() -> bool {
@@ -358,16 +373,23 @@ pub(crate) fn bound(
     src: (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     (kind, stride, records): (u32, u32, u32),
+    note: Option<(u64, u32)>,
 ) -> Option<(ID3D12Resource, u64, Option<u64>)> {
     if !on() || records == 0 {
         return None;
     }
-    let batch = batch();
+    // Dispatches (kind 2, or 3 split in parts: `crate::indirect_split`) are
+    // clamped one by one: the batch clamp is the draws'.
+    let dispatch = matches!(kind, 2 | 3);
+    let batch = batch() && !dispatch;
     let word = batch && records <= 64;
-    let bytes = u64::from(stride)
-        .checked_mul(u64::from(records))?
-        .next_multiple_of(16)
-        + if word { 16 } else { 0 };
+    let bytes = if dispatch {
+        crate::indirect::scratch_bytes(kind, stride, records).next_multiple_of(16)
+    } else {
+        u64::from(stride)
+            .checked_mul(u64::from(records))?
+            .next_multiple_of(16)
+    } + if word { 16 } else { 0 };
     if bytes > CHUNK {
         return None;
     }
@@ -480,6 +502,7 @@ pub(crate) fn bound(
         src,
         count,
         (kind, stride, records),
+        note,
         &mut bound,
     );
     h.bound = bound;

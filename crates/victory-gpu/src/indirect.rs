@@ -493,7 +493,7 @@ fn min_stride(kind: u32) -> Option<u32> {
 /// Bytes of clamped records in the scratch buffer: the source's stride, or
 /// for a split dispatch (kind 3) [`crate::indirect_split::PARTS`] records
 /// of 16 bytes per source record.
-fn scratch_bytes(kind: u32, stride: u32, records: u32) -> u64 {
+pub(crate) fn scratch_bytes(kind: u32, stride: u32, records: u32) -> u64 {
     if kind == 3 {
         u64::from(records) * u64::from(crate::indirect_split::PARTS) * 16
     } else {
@@ -894,13 +894,14 @@ pub(crate) fn record_clamp_into(
     src: (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     spec: (u32, u32, u32),
+    note: Option<(u64, u32)>,
     bound: &mut bool,
 ) -> bool {
     let Some(c) = clamp() else {
         return false;
     };
     let Some((constants, src_gpu, count_gpu)) =
-        clamp_constants(dst_gpu, budget, src, count, spec, false, None)
+        clamp_constants(dst_gpu, budget, src, count, spec, false, note)
     else {
         return false;
     };

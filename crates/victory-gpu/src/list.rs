@@ -1911,7 +1911,7 @@ extern "system" fn execute_indirect(
         } else {
             *kind
         };
-        if kind != DISPATCH {
+        if kind != DISPATCH || crate::indirect_hoist::dispatches() {
             hoist_cut(this);
         }
         with_state(this, |list, s| {
