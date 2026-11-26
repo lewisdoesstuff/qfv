@@ -3196,8 +3196,10 @@ mod fill_ahead {
 
     static READ: Mutex<Option<HashMap<usize, Piece>>> = Mutex::new(None);
 
+    // At `host/fill_ahead/tests.rs`, where an inline module's child is
+    // looked for (a `#[path]` through `host/fill_ahead/../..` does not
+    // resolve on Linux, where that directory did not exist).
     #[cfg(test)]
-    #[path = "../../fill_ahead_tests.rs"]
     mod tests;
 
     pub(super) fn on() -> bool {
