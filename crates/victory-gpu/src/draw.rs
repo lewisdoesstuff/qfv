@@ -1220,7 +1220,7 @@ fn heap_recheck() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_RECHECK").is_none_or(|v| v != "0"))
 }
 
-/// `VICTORY_HEAP_RECHECK_KEEP=1` (off by default): textures picked by index
+/// `VICTORY_HEAP_RECHECK_KEEP` (on by default since base30l; `=0` off): textures picked by index
 /// are looked at for changes for as long as their slot holds them, by a
 /// wider fingerprint ([`crate::texture::fingerprint_wide`]).
 ///
@@ -1240,9 +1240,11 @@ fn heap_recheck() -> bool {
 ///   upload, its mapped part is compared with what it was then (at most
 ///   [`KEEP_PER_PASS`] such compares a pass; the rest as before).
 /// - Both by the wide fingerprint.
+/// On by default since base30l (run 312: stale sampled textures 125 -> 55,
+/// no device loss); `VICTORY_HEAP_RECHECK_KEEP=0` off.
 pub(crate) fn keep_looking() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_RECHECK_KEEP").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_RECHECK_KEEP").is_none_or(|v| v != "0"))
 }
 
 /// [`keep_looking`]: frames between looks once the first ones are done.
@@ -1264,7 +1266,7 @@ pub(crate) fn keep_line(frames: f64) {
         .each_ref()
         .map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
     tracing::info!(
-        "textures picked by index looked at for as long as their slot holds them (VICTORY_HEAP_RECHECK_KEEP=1), per frame: {late:.1} late looks ({late_changed:.2} \
+        "textures picked by index looked at for as long as their slot holds them (VICTORY_HEAP_RECHECK_KEEP), per frame: {late:.1} late looks ({late_changed:.2} \
          found changed and uploaded again); {partly:.1} compares of partly uploaded ones ({partly_changed:.2} changed)"
     );
 }
