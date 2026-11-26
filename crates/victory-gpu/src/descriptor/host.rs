@@ -39,6 +39,11 @@ static FORCE_QUICK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 pub(crate) static SPANS_QUICK: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Parts of [`HostHeap`]'s `buffers` and `changed`, by slot number: as many
+/// as the heap pass's sixteenths (`draw::State::heap_buffers`), so that its
+/// sweep reads one part.
+const PARTS: usize = 16;
+
 /// Parts of [`HostHeap`]'s `kept`, each under a lock of its own.
 const KEPT_STRIPES: usize = 256;
 use crate::host::host;
@@ -117,10 +122,14 @@ pub(crate) struct HostHeap {
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
     /// buffers from the whole heap.
-    buffers: Mutex<std::collections::BTreeSet<u32>>,
+    /// In [`PARTS`] parts by slot number, each under a lock of its own
+    /// (one lock was 10.6 ms a frame of the recording threads' waits in
+    /// `note_buffer`, profile s4d-prof, run 283); part `p` holds the slots
+    /// whose number is `p` mod 16, the heap pass's sixteenth.
+    buffers: Box<[Mutex<std::collections::BTreeSet<u32>>]>,
     /// Of those and of the slots that left the set: the ones written since
-    /// [`HostHeap::buffer_changes`] last took them.
-    changed: Mutex<std::collections::HashSet<u32>>,
+    /// [`HostHeap::buffer_changes`] last took them (in parts as `buffers`).
+    changed: Box<[Mutex<crate::heap_spans::Set<u32>>]>,
     /// Title slots holding a view of a texture the title may fill itself (a
     /// placed texture, a texture object), with the frame from which they
     /// are due: such a texture is uploaded when a draw reads it through a
@@ -1196,8 +1205,8 @@ impl HostHeap {
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
-            buffers: Mutex::default(),
-            changed: Mutex::default(),
+            buffers: (0..PARTS).map(|_| Mutex::default()).collect(),
+            changed: (0..PARTS).map(|_| Mutex::default()).collect(),
             textures: Mutex::default(),
             tabled: (0..if sampler { 0 } else { count })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
@@ -1904,26 +1913,32 @@ impl HostHeap {
 
     /// The title slots that hold buffer views.
     pub(crate) fn buffer_slots(&self) -> Vec<u32> {
-        let buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-        buffers.iter().copied().collect()
+        let mut slots: Vec<u32> = Vec::new();
+        for part in &self.buffers {
+            slots.extend(part.lock().unwrap_or_else(|e| e.into_inner()).iter());
+        }
+        slots.sort_unstable();
+        slots
     }
 
     /// [`HostHeap::buffer_slots`] whose number is `phase` mod 16 (the
     /// sweep's sixteenth: not all of them copied first).
     pub(crate) fn buffer_slots_in(&self, phase: u64) -> Vec<u32> {
-        let buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-        buffers
-            .iter()
-            .copied()
-            .filter(|&i| u64::from(i) % 16 == phase)
-            .collect()
+        let part = self.buffers[(phase % PARTS as u64) as usize]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        part.iter().copied().collect()
     }
 
     /// The title slots whose buffer view was written, or went, since the
     /// last call.
     pub(crate) fn buffer_changes(&self) -> Vec<u32> {
-        let mut changed = self.changed.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *changed).into_iter().collect()
+        let mut slots: Vec<u32> = Vec::new();
+        for part in &self.changed {
+            let mut changed = part.lock().unwrap_or_else(|e| e.into_inner());
+            slots.extend(changed.drain());
+        }
+        slots
     }
 
     /// Records what title slot `index` now holds for shaders that pick
@@ -2041,7 +2056,8 @@ impl HostHeap {
                     .write_volatile((address >> 32) as u32);
             }
         }
-        let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        let part = index as usize % PARTS;
+        let mut buffers = self.buffers[part].lock().unwrap_or_else(|e| e.into_inner());
         let was = if stride.is_some() {
             buffers.insert(index);
             true
@@ -2049,7 +2065,7 @@ impl HostHeap {
             buffers.remove(&index)
         };
         if was {
-            self.changed
+            self.changed[part]
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(index);
