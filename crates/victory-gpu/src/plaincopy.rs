@@ -188,6 +188,14 @@ fn install() {
         if context.Rip != (&raw const victory_copy_guarded_at) as u64 {
             return EXCEPTION_CONTINUE_SEARCH;
         }
+        // A page lazy copy-back owns: its bytes come back, the copy goes on.
+        if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
+            && r.NumberParameters >= 2
+            && crate::owner::on()
+            && crate::owner::on_fault(r.ExceptionInformation[1])
+        {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         const READ: usize = 0;
         let read = r.NumberParameters >= 1 && r.ExceptionInformation[0] == READ;
         let gone = (r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION

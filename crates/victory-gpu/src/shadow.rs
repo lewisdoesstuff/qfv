@@ -576,6 +576,10 @@ pub(crate) type CardSend = (
 /// that send knows the card did not hold these bytes yet
 /// ([`Shadow::card_merge_relay`]). Notes of sends that every fetch still to
 /// be merged came after are dropped.
+/// Bytes of copies' CPU sides not sent up because lazy copy-back owns
+/// their pages (the card's are newer), since the last frame line.
+pub(crate) static SENDS_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
 pub(crate) fn card_dirty(sent_as: u64) -> Vec<CardSend> {
     let mut out = Vec::new();
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
@@ -602,7 +606,33 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<CardSend> {
                 (ranges, masked, sorted)
             })
             .unwrap_or_default();
-        let (ranges, masked, sorted) = ranges;
+        let (mut ranges, mut masked, sorted) = ranges;
+        // Lazy copy-back: pages a copy owns are newer on its card than on
+        // its CPU side; nothing of them is sent up.
+        if crate::owner::on() && (!ranges.is_empty() || !masked.is_empty()) {
+            let start = shadow.start as usize;
+            let mut kept = Vec::with_capacity(ranges.len());
+            for &(a, b) in &ranges {
+                let owned = crate::owner::owned_runs(start + a, b - a);
+                if owned.is_empty() {
+                    kept.push((a, b));
+                    continue;
+                }
+                let mut cursor = start + a;
+                for (oa, ob) in owned {
+                    if cursor < oa {
+                        kept.push((cursor - start, oa - start));
+                    }
+                    SENDS_SKIPPED.fetch_add((ob - oa) as u64, Ordering::Relaxed);
+                    cursor = ob;
+                }
+                if cursor < start + b {
+                    kept.push((cursor - start, b));
+                }
+            }
+            ranges = kept;
+            masked.retain(|m| !crate::owner::owned_in(start + m.at, m.len));
+        }
         if !ranges.is_empty() || !masked.is_empty() {
             // In order and apart already: nothing to sort or join.
             out.push((shadow, if sorted { ranges } else { joined(ranges) }, masked));
@@ -2861,6 +2891,11 @@ static LIVE: [std::sync::atomic::AtomicU64; 2] =
 
 impl Drop for Shadow {
     fn drop(&mut self) {
+        // Lazy copy-back (R7): the pages this copy owns come back while its
+        // card buffer is still there.
+        if crate::owner::on() {
+            crate::lazy_back::dropped(self.id);
+        }
         if self.place.is_some() {
             // Never counted with the copies (`Shadow::placed`).
             crate::inplace::gone(self.window, self.len);

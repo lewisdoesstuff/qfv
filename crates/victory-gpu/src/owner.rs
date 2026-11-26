@@ -1,0 +1,758 @@
+//! S4 step 0 (inplace/S4.md): lazy copy-back by ownership.
+//!
+//! What a flight's shaders write to title memory the title never reads
+//! (class D, STRUCTURAL.md §11.1) does not come back after each flight.
+//! The pages are **claimed** by the card copy the flight writes ([`claim`]):
+//! the card holds their only current bytes, and the CPU's access to them
+//! is taken away at every address that shows them. The first CPU touch,
+//! by whoever makes it, **releases** them ([`release`]): it waits for the
+//! claiming flight, fetches the pages from the card, writes them into
+//! title memory through the section (not the view), gives the access back
+//! and tells the pages' consumers they were written. A wrong guess costs
+//! a stall, never correctness; a range the title keeps touching goes back
+//! to eager copy-back ([`DEMOTE`]).
+//!
+//! Each page has an owner word: CPU-current, owned by a copy (a slot of the
+//! owner slab) since a submission, or being released. The word is read
+//! with one atomic load, so the fault handler and every CPU-side path can
+//! ask it ([`owned`]).
+//!
+//! Rules from S1 (inplace/S1.md §1.7):
+//! - [`release`] never runs with the guards', the journal's or the
+//!   remapping lock held: callers collect pages and release after dropping
+//!   them. The fetcher does not take `title_memory_reading`; the writer
+//!   writes through the section.
+//! - The write guard paths and S1's re-arm skip owned pages ([`owned`]),
+//!   or they would turn no-access into read-only.
+//! - A range whose arming is refused (an alias that refuses no-access,
+//!   too many views) is not claimed: it goes back the eager way.
+//!
+//! Self-contained until S1's drain lands: the card fetch, the fence wait,
+//! the section writer, the arming and the delivery come in as [`Hooks`].
+//! `VICTORY_LAZY_BACK=1` turns it on; off (the default) nothing is claimed.
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use std::sync::{Mutex, RwLock};
+
+/// A copy that can own pages (`Shadow::id`).
+pub(crate) type ConsumerId = u64;
+/// Ownership is per guard block (64 KiB).
+pub(crate) const PAGE: usize = crate::watch::PAGE;
+
+/// Pages per leaf of the owner table (4 GiB of title addresses).
+const LEAF: usize = 1 << 16;
+/// Leaves: title addresses up to 2^47.
+const LEAVES: usize = 1 << 15;
+
+/// Releases by title fault after which a page is never claimed again.
+pub(crate) const DEMOTE: u32 = 4;
+
+/// Whether lazy copy-back runs (`VICTORY_LAZY_BACK=1`; off by default).
+pub(crate) fn on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    #[cfg(test)]
+    if FORCE.load(Ordering::Relaxed) {
+        return true;
+    }
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_BACK").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+static FORCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tests that set the hooks run one at a time.
+#[cfg(test)]
+pub(crate) static TEST_SERIAL: Mutex<()> = Mutex::new(());
+
+/// Tests: demotions forgotten (tests reuse addresses).
+#[cfg(test)]
+pub(crate) fn forget_demotions() {
+    *FAULTED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+#[cfg(test)]
+pub(crate) fn force_on() {
+    FORCE.store(true, Ordering::Relaxed);
+}
+
+/// Who holds the only current bytes of a claimed page: the card copy, and
+/// the submission that claimed it last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Owner {
+    pub copy: ConsumerId,
+    pub submission: u64,
+}
+
+/// A page's owner word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) enum State {
+    /// Title memory holds the page's current bytes.
+    Cpu,
+    /// The card copy does; the CPU's access is taken away.
+    Owned(Owner),
+    /// A release is fetching it.
+    Releasing(Owner),
+}
+
+/// Why pages were released (S4.md §4, R1-R9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Release {
+    /// R1: the title read or wrote one.
+    TitleFault,
+    /// R2: another consumer took the range (S1's take; without S1 other
+    /// copies read through our copy primitives, R4).
+    #[cfg_attr(not(test), allow(dead_code))]
+    OtherConsumer,
+    /// R3: a kernel call or DirectStorage reads or writes it.
+    KernelCall,
+    /// R4: our own CPU read or write (copies, fills, heaps, textures).
+    OurCopy,
+    /// R5: a title copy held past its flight (#2810) reads or writes it.
+    /// (Wired: held copies copy through `copy_mapped`, counted as R4.)
+    #[allow(dead_code)]
+    HeldCopy,
+    /// R6: the runtime is about to unmap or remap it.
+    Remap,
+    /// R7: the owning card copy is let go.
+    CopyDropped,
+    /// R8: a new copy is made over it. (Wired: its first refresh reads
+    /// through `copy_mapped`, counted as R4.)
+    #[allow(dead_code)]
+    NewCopy,
+    /// R9: saves, suspend, exit. (Not wired: the title's own kernel
+    /// reads of its memory are not seen; nothing owned has been read so.)
+    #[allow(dead_code)]
+    Shutdown,
+}
+
+const RELEASES: usize = 9;
+
+/// What S4 needs from the rest: given once S1's drain and the card side
+/// are wired; tests give fakes.
+#[derive(Clone, Copy)]
+pub(crate) struct Hooks {
+    /// Waits until submission `.0` has run on the card.
+    pub wait: fn(u64),
+    /// Fetches `[at, at + out.len())` from the owner's card copy.
+    pub fetch: fn(Owner, usize, &mut [u8]) -> bool,
+    /// Writes title memory at `at` through the section, with the view's
+    /// access still taken away.
+    pub write: fn(usize, &[u8]),
+    /// Takes the CPU's access to `[at, at + len)` away at every address
+    /// that shows it; false if one refuses (nothing is left taken).
+    pub arm: fn(usize, usize) -> bool,
+    /// Gives it back.
+    pub disarm: fn(usize, usize),
+    /// `[at, at + len)` was written: its consumers are told.
+    pub written: fn(usize, usize),
+}
+
+static HOOKS: RwLock<Option<Hooks>> = RwLock::new(None);
+
+/// Gives S4 what it needs ([`Hooks`]); claims are refused before.
+pub(crate) fn set_hooks(hooks: Hooks) {
+    *HOOKS.write().unwrap_or_else(|e| e.into_inner()) = Some(hooks);
+}
+
+fn hooks() -> Option<Hooks> {
+    *HOOKS.read().unwrap_or_else(|e| e.into_inner())
+}
+
+// The owner word: state in the top two bits, the owner slab's slot in the
+// next 22, the submission in the low 40.
+const OWNED: u64 = 1 << 62;
+const RELEASING: u64 = 2 << 62;
+const SLOT_SHIFT: u32 = 40;
+const SLOT_MASK: u64 = (1 << 22) - 1;
+const SUBMISSION_MASK: u64 = (1 << SLOT_SHIFT) - 1;
+
+static WORDS: [AtomicPtr<Box<[AtomicU64]>>; LEAVES] =
+    [const { AtomicPtr::new(std::ptr::null_mut()) }; LEAVES];
+
+/// The word of `page`, its leaf made if `make`.
+fn word(page: usize, make: bool) -> Option<&'static AtomicU64> {
+    let slot = WORDS.get(page / LEAF)?;
+    let mut at = slot.load(Ordering::Acquire);
+    if at.is_null() {
+        if !make {
+            return None;
+        }
+        let made = Box::into_raw(Box::new(
+            (0..LEAF)
+                .map(|_| AtomicU64::new(0))
+                .collect::<Box<[AtomicU64]>>(),
+        ));
+        match slot.compare_exchange(
+            std::ptr::null_mut(),
+            made,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => at = made,
+            Err(theirs) => {
+                // SAFETY: ours, never shared.
+                drop(unsafe { Box::from_raw(made) });
+                at = theirs;
+            }
+        }
+    }
+    // SAFETY: leaves are never freed.
+    Some(&unsafe { &*at }[page % LEAF])
+}
+
+/// The owner slab: card copies by slot, and the pages each owns.
+#[derive(Default)]
+struct Slab {
+    slot_of: HashMap<ConsumerId, u64>,
+    copies: Vec<ConsumerId>,
+    pages: HashMap<ConsumerId, BTreeSet<usize>>,
+}
+
+static SLAB: Mutex<Option<Slab>> = Mutex::new(None);
+
+fn slab<R>(f: impl FnOnce(&mut Slab) -> R) -> R {
+    let mut g = SLAB.lock().unwrap_or_else(|e| e.into_inner());
+    f(g.get_or_insert_with(Slab::default))
+}
+
+fn slot_of(copy: ConsumerId) -> u64 {
+    slab(|s| {
+        if let Some(&slot) = s.slot_of.get(&copy) {
+            return slot;
+        }
+        let slot = s.copies.len() as u64;
+        assert!(slot <= SLOT_MASK, "owner slab full");
+        s.copies.push(copy);
+        s.slot_of.insert(copy, slot);
+        slot
+    })
+}
+
+fn copy_at(slot: u64) -> ConsumerId {
+    slab(|s| s.copies[slot as usize])
+}
+
+fn pack(state: u64, slot: u64, submission: u64) -> u64 {
+    state | (slot & SLOT_MASK) << SLOT_SHIFT | (submission & SUBMISSION_MASK)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn unpack(w: u64) -> State {
+    if w == 0 {
+        return State::Cpu;
+    }
+    let owner = Owner {
+        copy: copy_at(w >> SLOT_SHIFT & SLOT_MASK),
+        submission: w & SUBMISSION_MASK,
+    };
+    if w & RELEASING != 0 {
+        State::Releasing(owner)
+    } else {
+        State::Owned(owner)
+    }
+}
+
+/// `page`'s owner word.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn state(page: usize) -> State {
+    word(page, false).map_or(State::Cpu, |w| unpack(w.load(Ordering::Acquire)))
+}
+
+/// Whether `page` is not CPU-current (owned or being released, or showing
+/// such a page at another address): one atomic load when nothing is
+/// aliased, for the fault handler, the guards and our copy primitives.
+#[inline]
+pub(crate) fn owned(page: usize) -> bool {
+    word(page, false).is_some_and(|w| w.load(Ordering::Acquire) != 0) || alias_of(page).is_some()
+}
+
+/// Pages that show an owned page at another address (the same physical
+/// pages mapped twice): alias page -> owned page. The arming adds them
+/// before it takes their access away, the disarming removes them.
+static ALIASES: RwLock<Option<HashMap<usize, usize>>> = RwLock::new(None);
+static ALIASED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// `alias` shows owned page `page` from now on.
+pub(crate) fn add_alias(alias: usize, page: usize) {
+    let mut a = ALIASES.write().unwrap_or_else(|e| e.into_inner());
+    if a.get_or_insert_with(HashMap::new)
+        .insert(alias, page)
+        .is_none()
+    {
+        ALIASED.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// The aliases of owned page `page` are forgotten.
+pub(crate) fn remove_aliases_of(page: usize) {
+    if ALIASED.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut a = ALIASES.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(m) = a.as_mut() {
+        let before = m.len();
+        m.retain(|_, p| *p != page);
+        ALIASED.fetch_sub(before - m.len(), Ordering::AcqRel);
+    }
+}
+
+/// The owned page `page` shows, if it is an alias of one.
+#[inline]
+fn alias_of(page: usize) -> Option<usize> {
+    if ALIASED.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    ALIASES
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()?
+        .get(&page)
+        .copied()
+}
+
+/// Whether any page of `[at, at + len)` is not CPU-current.
+pub(crate) fn owned_in(at: usize, len: usize) -> bool {
+    len != 0 && (at / PAGE..at.saturating_add(len).div_ceil(PAGE)).any(owned)
+}
+
+/// The runs of `[at, at + len)` that are not CPU-current, cut to the
+/// range: what a send from the owner's CPU side must leave out (the card
+/// holds newer bytes there).
+pub(crate) fn owned_runs(at: usize, len: usize) -> Vec<(usize, usize)> {
+    let end = at.saturating_add(len);
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for page in at / PAGE..end.div_ceil(PAGE) {
+        if !owned(page) {
+            continue;
+        }
+        let (a, b) = ((page * PAGE).max(at), ((page + 1) * PAGE).min(end));
+        match out.last_mut() {
+            Some(last) if last.1 == a => last.1 = b,
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
+/// Releases by title fault, per page (demotion).
+static FAULTED: Mutex<Option<HashMap<usize, u32>>> = Mutex::new(None);
+
+/// Whether `page` was released by the title often enough to stay eager.
+pub(crate) fn demoted(page: usize) -> bool {
+    FAULTED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(&page))
+        .is_some_and(|&n| n >= DEMOTE)
+}
+
+/// What a [`claim`] did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Claimed {
+    /// Pages newly claimed.
+    pub pages: usize,
+    /// Pages the same copy owned already: moved to the new submission,
+    /// nothing fetched.
+    pub reclaimed: usize,
+    /// Runs left to eager copy-back: off, refused arming, owned by another
+    /// copy, being released, or demoted.
+    pub eager: Vec<(usize, usize)>,
+}
+
+/// The pages of `[at, at + len)` (whole pages: the caller declares whole
+/// pages of view memory) are written by `owner.submission`'s shaders into
+/// `owner.copy`'s card copy, which keeps them: nothing comes back.
+pub(crate) fn claim(at: usize, len: usize, owner: Owner) -> Claimed {
+    let mut done = Claimed::default();
+    if len == 0 {
+        return done;
+    }
+    let end = at.saturating_add(len);
+    let first = at / PAGE;
+    let last = end.div_ceil(PAGE);
+    let eager = |done: &mut Claimed, page: usize| {
+        let (a, b) = ((page * PAGE).max(at), ((page + 1) * PAGE).min(end));
+        match done.eager.last_mut() {
+            Some(e) if e.1 == a => e.1 = b,
+            _ => done.eager.push((a, b)),
+        }
+    };
+    let Some(h) = hooks().filter(|_| on()) else {
+        for page in first..last {
+            eager(&mut done, page);
+        }
+        COUNTS
+            .eager
+            .fetch_add((last - first) as u64, Ordering::Relaxed);
+        return done;
+    };
+    let slot = slot_of(owner.copy);
+    let mine = pack(OWNED, slot, owner.submission);
+    // Pages to arm, in runs; reverted to the CPU if arming is refused.
+    let mut new: Vec<usize> = Vec::new();
+    for page in first..last {
+        // Demoted, or another address of a page owned already.
+        if demoted(page) || alias_of(page).is_some() {
+            eager(&mut done, page);
+            continue;
+        }
+        let Some(w) = word(page, true) else {
+            eager(&mut done, page);
+            continue;
+        };
+        let cur = w.load(Ordering::Acquire);
+        if cur == 0 {
+            if w.compare_exchange(0, mine, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                new.push(page);
+            } else {
+                eager(&mut done, page);
+            }
+        } else if cur & RELEASING == 0
+            && cur >> SLOT_SHIFT & SLOT_MASK == slot
+            && w.compare_exchange(cur, mine, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            done.reclaimed += 1;
+        } else {
+            // Another copy's, or being released: this flight's writes come
+            // back the eager way once.
+            eager(&mut done, page);
+        }
+    }
+    // Arm the new pages in runs.
+    let mut i = 0;
+    while i < new.len() {
+        let mut j = i + 1;
+        while j < new.len() && new[j] == new[j - 1] + 1 {
+            j += 1;
+        }
+        let (a, n) = (new[i] * PAGE, (j - i) * PAGE);
+        if (h.arm)(a, n) {
+            done.pages += j - i;
+            slab(|s| {
+                s.pages
+                    .entry(owner.copy)
+                    .or_default()
+                    .extend(new[i]..new[j - 1] + 1)
+            });
+        } else {
+            for &page in &new[i..j] {
+                if let Some(w) = word(page, false) {
+                    let _ = w.compare_exchange(mine, 0, Ordering::AcqRel, Ordering::Acquire);
+                }
+                eager(&mut done, page);
+            }
+            COUNTS.refused.fetch_add((j - i) as u64, Ordering::Relaxed);
+        }
+        i = j;
+    }
+    COUNTS
+        .claimed
+        .fetch_add(done.pages as u64, Ordering::Relaxed);
+    COUNTS.claimed_bytes.fetch_add(
+        ((done.pages + done.reclaimed) * PAGE) as u64,
+        Ordering::Relaxed,
+    );
+    COUNTS
+        .reclaimed
+        .fetch_add(done.reclaimed as u64, Ordering::Relaxed);
+    COUNTS.eager.fetch_add(
+        done.eager
+            .iter()
+            .map(|e| e.1.div_ceil(PAGE) - e.0 / PAGE)
+            .sum::<usize>() as u64,
+        Ordering::Relaxed,
+    );
+    done
+}
+
+/// What a [`release`] did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Released {
+    pub pages: usize,
+    /// Bytes fetched from the card (0 for pages dropped whole).
+    pub fetched: usize,
+}
+
+/// Makes `[at, at + len)` CPU-current again, for `why`: for each page not
+/// CPU-current, waits for the claiming submission, fetches the page from
+/// the owner's card copy, writes it into title memory through the
+/// section, gives the access back and tells the page's consumers. A page
+/// another thread is releasing is waited for. Never called with the
+/// guards', the journal's or the remapping lock held.
+pub(crate) fn release(at: usize, len: usize, why: Release) -> Released {
+    release_pages(at, len, why, false)
+}
+
+/// A kernel call (or DirectStorage) is about to write `[at, at + len)`:
+/// pages it writes whole are given back with nothing fetched; pages it
+/// writes in part are released (R3).
+pub(crate) fn before_kernel_write(at: usize, len: usize) -> Released {
+    before_write(at, len, Release::KernelCall)
+}
+
+/// [`before_kernel_write`] for `why`: pages written whole are given back
+/// with nothing fetched, pages written in part are released.
+fn before_write(at: usize, len: usize, why: Release) -> Released {
+    let end = at.saturating_add(len);
+    let (wa, wb) = (at.div_ceil(PAGE), end / PAGE);
+    if wa >= wb {
+        return release(at, len, why);
+    }
+    let mut r = release_pages(wa * PAGE, (wb - wa) * PAGE, why, true);
+    for (a, b) in [(at, wa * PAGE), (wb * PAGE, end)] {
+        if a < b {
+            let p = release(a, b - a, why);
+            r.pages += p.pages;
+            r.fetched += p.fetched;
+        }
+    }
+    r
+}
+
+/// Before our own CPU read of title memory `[at, at + len)` (R4: copies,
+/// fills, refreshes, read-backs): its pages that are not CPU-current are
+/// released. One load per page when nothing is owned.
+#[inline]
+pub(crate) fn before_our_read(at: usize, len: usize) {
+    if on() && owned_in(at, len) {
+        release(at, len, Release::OurCopy);
+    }
+}
+
+/// Before our own CPU write into title memory `[at, at + len)` (R4): pages
+/// it writes whole are given back with nothing fetched, the rest released.
+#[inline]
+pub(crate) fn before_our_write(at: usize, len: usize) {
+    if on() && owned_in(at, len) {
+        before_write(at, len, Release::OurCopy);
+    }
+}
+
+/// Before `consumer` takes `[from, to)` (S1's `take`): pages another copy
+/// owns are released first (R2); its own are current on its card.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn before_take(consumer: ConsumerId, from: usize, to: usize) -> Released {
+    let mut r = Released::default();
+    for page in from / PAGE..to.div_ceil(PAGE) {
+        match state(page) {
+            State::Owned(o) | State::Releasing(o) if o.copy != consumer => {
+                let p = release(page * PAGE, PAGE, Release::OtherConsumer);
+                r.pages += p.pages;
+                r.fetched += p.fetched;
+            }
+            _ => {}
+        }
+    }
+    r
+}
+
+/// The fault handler's question (R1), asked first for reads and writes:
+/// whether `at` faulted because its page is not CPU-current. If so the
+/// page is released and the access may be retried.
+pub(crate) fn on_fault(at: usize) -> bool {
+    let page = at / PAGE;
+    if !owned(page) {
+        return false;
+    }
+    release(page * PAGE, PAGE, Release::TitleFault);
+    true
+}
+
+/// Releases every page `copy` owns, before its card copy is let go (R7).
+pub(crate) fn release_all_of(copy: ConsumerId, why: Release) -> Released {
+    let pages: Vec<usize> = slab(|s| {
+        s.pages
+            .get(&copy)
+            .map(|p| p.iter().copied().collect())
+            .unwrap_or_default()
+    });
+    let mut r = Released::default();
+    for page in pages {
+        let p = release(page * PAGE, PAGE, why);
+        r.pages += p.pages;
+        r.fetched += p.fetched;
+    }
+    r
+}
+
+fn release_pages(at: usize, len: usize, why: Release, whole: bool) -> Released {
+    let mut r = Released::default();
+    if len == 0 {
+        return r;
+    }
+    let end = at.saturating_add(len);
+    // Pages asked for at another address of theirs: their owned page.
+    let mut pages: Vec<usize> = (at / PAGE..end.div_ceil(PAGE))
+        .map(|p| alias_of(p).unwrap_or(p))
+        .collect();
+    pages.sort_unstable();
+    pages.dedup();
+    // Take each page this thread releases: Owned -> Releasing.
+    let mut mine: Vec<(usize, u64)> = Vec::new();
+    for page in pages {
+        let Some(w) = word(page, false) else {
+            continue;
+        };
+        loop {
+            let cur = w.load(Ordering::Acquire);
+            if cur == 0 {
+                break;
+            }
+            if cur & RELEASING != 0 {
+                // Another thread fetches it: wait until it is current.
+                std::thread::yield_now();
+                continue;
+            }
+            if w.compare_exchange(cur, cur | RELEASING, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                mine.push((page, cur));
+                break;
+            }
+        }
+    }
+    if mine.is_empty() {
+        return r;
+    }
+    let h = hooks().expect("pages owned with no hooks");
+    // In runs of consecutive pages with the same owner word.
+    let mut i = 0;
+    while i < mine.len() {
+        let mut j = i + 1;
+        while j < mine.len() && mine[j].0 == mine[j - 1].0 + 1 && mine[j].1 == mine[i].1 {
+            j += 1;
+        }
+        let (a, n) = (mine[i].0 * PAGE, (j - i) * PAGE);
+        let w = mine[i].1;
+        let owner = Owner {
+            copy: copy_at(w >> SLOT_SHIFT & SLOT_MASK),
+            submission: w & SUBMISSION_MASK,
+        };
+        if !whole {
+            (h.wait)(owner.submission);
+            let mut buf = vec![0u8; n];
+            if (h.fetch)(owner, a, &mut buf) {
+                (h.write)(a, &buf);
+                r.fetched += n;
+            } else {
+                COUNTS
+                    .fetch_failed
+                    .fetch_add((j - i) as u64, Ordering::Relaxed);
+                tracing::error!(
+                    at = a,
+                    len = n,
+                    copy = owner.copy,
+                    "lazy copy-back: the card copy's bytes could not be fetched; title memory there is stale"
+                );
+            }
+        }
+        (h.disarm)(a, n);
+        for &(page, _) in &mine[i..j] {
+            if let Some(word) = word(page, false) {
+                word.store(0, Ordering::Release);
+            }
+        }
+        slab(|s| {
+            if let Some(p) = s.pages.get_mut(&owner.copy) {
+                for &(page, _) in &mine[i..j] {
+                    p.remove(&page);
+                }
+            }
+        });
+        (h.written)(a, n);
+        i = j;
+    }
+    r.pages = mine.len();
+    if why == Release::TitleFault {
+        let mut f = FAULTED.lock().unwrap_or_else(|e| e.into_inner());
+        let m = f.get_or_insert_with(HashMap::new);
+        for &(page, _) in &mine {
+            let n = m.entry(page).or_insert(0);
+            *n += 1;
+            if *n == DEMOTE {
+                COUNTS.demoted.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    COUNTS.releases[why as usize].fetch_add(r.pages as u64, Ordering::Relaxed);
+    COUNTS.fetched[why as usize].fetch_add(r.fetched as u64, Ordering::Relaxed);
+    r
+}
+
+struct Counts {
+    claimed: AtomicU64,
+    claimed_bytes: AtomicU64,
+    reclaimed: AtomicU64,
+    eager: AtomicU64,
+    refused: AtomicU64,
+    demoted: AtomicU64,
+    fetch_failed: AtomicU64,
+    releases: [AtomicU64; RELEASES],
+    fetched: [AtomicU64; RELEASES],
+}
+
+static COUNTS: Counts = Counts {
+    claimed: AtomicU64::new(0),
+    claimed_bytes: AtomicU64::new(0),
+    reclaimed: AtomicU64::new(0),
+    eager: AtomicU64::new(0),
+    refused: AtomicU64::new(0),
+    demoted: AtomicU64::new(0),
+    fetch_failed: AtomicU64::new(0),
+    releases: [const { AtomicU64::new(0) }; RELEASES],
+    fetched: [const { AtomicU64::new(0) }; RELEASES],
+};
+
+/// The frame report's line, per frame over `frames` (counts taken).
+pub(crate) fn line(frames: f64) {
+    if !on() || frames <= 0.0 {
+        return;
+    }
+    let t = |a: &AtomicU64| a.swap(0, Ordering::Relaxed) as f64 / frames;
+    const NAMES: [&str; RELEASES] = [
+        "title fault",
+        "other consumer",
+        "kernel",
+        "our copy",
+        "held copy",
+        "remap",
+        "copy let go",
+        "new copy",
+        "shutdown",
+    ];
+    let releases = NAMES
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            format!(
+                "{n} {:.1} ({:.2} MB)",
+                t(&COUNTS.releases[i]),
+                t(&COUNTS.fetched[i]) / 1048576.0
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let owned = slab(|s| s.pages.values().map(BTreeSet::len).sum::<usize>());
+    tracing::info!(
+        "lazy copy-back per frame (VICTORY_LAZY_BACK): {:.1} pages claimed, {:.1} claimed again with nothing fetched ({:.2} MB not copied back), {:.1} left eager ({:.1} refused arming); released: {releases}; {:.2} MB of sends left out for owned pages; {owned} pages owned now ({:.1} MB), {} pages demoted, {} fetches failed since the start",
+        t(&COUNTS.claimed),
+        t(&COUNTS.reclaimed),
+        // Every page claimed or claimed again is a page not copied back.
+        (COUNTS.claimed_bytes.swap(0, Ordering::Relaxed) as f64 / frames) / 1048576.0,
+        t(&COUNTS.eager),
+        t(&COUNTS.refused),
+        (crate::shadow::SENDS_SKIPPED.swap(0, Ordering::Relaxed) as f64 / frames) / 1048576.0,
+        (owned * PAGE) as f64 / 1048576.0,
+        COUNTS.demoted.load(Ordering::Relaxed),
+        COUNTS.fetch_failed.load(Ordering::Relaxed),
+    );
+}
+
+#[cfg(test)]
+mod tests;

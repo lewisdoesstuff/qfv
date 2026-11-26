@@ -109,6 +109,9 @@ fn virtual_alloc(
     protect: u32,
     on_commit: impl FnOnce(usize, usize),
 ) -> *mut c_void {
+    // As the title asked, for the GPU side (lazy copy-back takes
+    // write-combined placeholders only).
+    let (asked_kind, asked_protect) = (kind, protect);
     let (lowest, highest) = address_range(flags);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
@@ -171,6 +174,9 @@ fn virtual_alloc(
             constrained.into(),
         )
     };
+    if base.is_null() && !at.is_null() {
+        victory_gpu::title_memory_reserved(at as usize, size, asked_protect, asked_kind);
+    }
     if base.is_null() {
         tracing::debug!(
             size,

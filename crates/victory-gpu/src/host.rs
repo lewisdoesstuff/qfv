@@ -3902,6 +3902,28 @@ pub(crate) fn late_met_known(wait: &crate::list::ValueWait) -> bool {
     false
 }
 
+/// Waits up to `ms` milliseconds until the host's fence has reached
+/// `value` (lazy copy-back: a release waits for the claiming
+/// submission). False if it had not by then, or there is no host.
+pub(crate) fn wait_host_fence(value: u64, ms: u32) -> bool {
+    let Some(host) = host() else {
+        return false;
+    };
+    // SAFETY: a plain query; our fence and a fresh event of this call.
+    unsafe {
+        if host.fence.GetCompletedValue() >= value {
+            return true;
+        }
+        let Ok(event) = CreateEventW(None, false, false, None) else {
+            return false;
+        };
+        let done = host.fence.SetEventOnCompletion(value, event).is_ok()
+            && WaitForSingleObject(event, ms) == windows::Win32::Foundation::WAIT_OBJECT_0;
+        let _ = windows::Win32::Foundation::CloseHandle(event);
+        done
+    }
+}
+
 /// Settles the flights in the air, if any ([`Host::settle`]), for reason
 /// `why` (one of the `WHY_` places). Not from inside a submission.
 pub(crate) fn settle_now(why: usize) {
@@ -4438,6 +4460,65 @@ fn continues(last: (usize, usize, usize), next: (usize, usize, usize)) -> bool {
 
 /// The ranges the shaders of `runs` may write, per host copy, as declared.
 /// One list's lock at a time: a submission may name a list twice.
+/// [`Host::card_before`]'s claims for lazy copy-back: in each copy's
+/// declared ranges, the whole blocks inside the copy that watch takes for
+/// lazy ([`crate::watch::lazy_candidates`]) are claimed by the copy for
+/// `submission` ([`crate::owner::claim`]); what a claim leaves eager, and
+/// everything else, stays declared.
+fn claim_lazy(
+    declared: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)>,
+    submission: u64,
+) {
+    use crate::owner::PAGE;
+    crate::lazy_back::install();
+    for (shadow, ranges) in declared.iter_mut() {
+        let (start, len) = shadow.span();
+        let (start, end) = (start as usize, (start + len) as usize);
+        let mut kept: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+        let mut registered = false;
+        for &(from, to) in ranges.iter() {
+            let (a, b) = (
+                from.max(start).div_ceil(PAGE) * PAGE,
+                to.min(end) / PAGE * PAGE,
+            );
+            let candidates = if a < b {
+                crate::watch::lazy_candidates(a, b)
+            } else {
+                Vec::new()
+            };
+            if candidates.is_empty() {
+                kept.push((from, to));
+                continue;
+            }
+            if !registered {
+                crate::lazy_back::register(shadow.id(), &shadow.buffer, start, end - start);
+                registered = true;
+            }
+            let mut cursor = from;
+            for (ca, cb) in candidates {
+                let claimed = crate::owner::claim(
+                    ca,
+                    cb - ca,
+                    crate::owner::Owner {
+                        copy: shadow.id(),
+                        submission,
+                    },
+                );
+                if cursor < ca {
+                    kept.push((cursor, ca));
+                }
+                kept.extend(claimed.eager.iter().copied());
+                cursor = cb;
+            }
+            if cursor < to {
+                kept.push((cursor, to));
+            }
+        }
+        *ranges = kept;
+    }
+    declared.retain(|(_, ranges)| !ranges.is_empty());
+}
+
 fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
     budget!(Declared);
     let mut back: Vec<Declared> = Vec::new();
@@ -5051,7 +5132,13 @@ impl Host {
     /// copies, inside the card's memory, in the same place of its order as
     /// before. So the copies change exactly when they did on one queue; what
     /// leaves the direct queue is the crossing from the PC's memory.
-    fn card_before(&self, runs: &[&HostList], flown: bool, sent: u64) -> Option<CardPlan> {
+    fn card_before(
+        &self,
+        runs: &[&HostList],
+        flown: bool,
+        sent: u64,
+        claim: bool,
+    ) -> Option<CardPlan> {
         budget!(CardBefore);
         use std::sync::Arc;
         if !crate::shadow::cards() {
@@ -5085,6 +5172,15 @@ impl Host {
                     }
                 }
             }
+        }
+        // Lazy copy-back (S4, `VICTORY_LAZY_BACK=1`): whole blocks
+        // of write-combined view memory the CPU has not written since they
+        // were guarded are claimed by the copy for this submission, which
+        // the caller signals as `sent + 1` right behind its lists (`claim`:
+        // sent ahead, one signal). They leave the plan: no snapshot, compare,
+        // fetch or landing; the first CPU touch fetches them.
+        if claim && crate::owner::on() {
+            claim_lazy(&mut declared, sent + 1);
         }
         // With the relay: the order of the queue is held from here until
         // what is taken is on the queue, and the taking is numbered.
@@ -7019,7 +7115,7 @@ impl Host {
             self.settle(&mut submitted, WHY_MOST);
             settled += settling.elapsed();
         }
-        let card = self.card_before(runs, flown, *submitted);
+        let card = self.card_before(runs, flown, *submitted, late);
         // The sends so far go to the queue ahead of these lists.
         let queue_order = if relay() {
             *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner())
@@ -9610,6 +9706,12 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     if len == 0 {
         return;
     }
+    // Lazy copy-back (R4): what the card holds of these pages comes back
+    // first; a kernel read of a page with no access would read nothing.
+    crate::owner::before_our_read(src as usize, len);
+    if title_dst {
+        crate::owner::before_our_write(dst as usize, len);
+    }
     #[cfg(feature = "diagnostics")]
     {
         crate::backreads::touched(src as usize, len, false);
@@ -9725,6 +9827,7 @@ fn read_pieces(src: *const u8, dst: *mut u8, len: usize) {
 /// Reads title memory at `src` into `dst`; false if a page of it is not
 /// readable.
 pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
+    crate::owner::before_our_read(src as usize, dst.len());
     #[cfg(feature = "diagnostics")]
     crate::backreads::touched(src as usize, dst.len(), false);
     // In place first, if asked for (`crate::plaincopy`): the destination is
@@ -9793,6 +9896,7 @@ fn direct_writes() -> bool {
 pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
     use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    crate::owner::before_our_write(dst as usize, len);
     #[cfg(feature = "diagnostics")]
     crate::backreads::touched(dst as usize, len, true);
     let direct = direct_writes();

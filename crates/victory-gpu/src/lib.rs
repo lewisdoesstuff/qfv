@@ -85,11 +85,18 @@ pub mod list;
 mod lod_staging;
 #[cfg(windows)]
 mod memory;
+// S4's card side: the owners' card buffers, the fetch, the hooks.
+#[cfg(windows)]
+mod lazy_back;
 #[cfg(windows)]
 mod merge_mask;
 pub mod object;
+// S4, lazy copy-back by ownership (inplace/S4.md), behind
+// VICTORY_LAZY_BACK.
 #[cfg(windows)]
 mod once_per_list;
+#[cfg(windows)]
+mod owner;
 pub mod pipeline;
 #[cfg(windows)]
 mod plaincopy;
@@ -151,6 +158,6 @@ pub use inplace::{title_memory_freeing, title_memory_section, title_memory_view}
 #[cfg(windows)]
 pub use watch::{
     Remapping, Writing as KernelWrite, lock_waits, set_title_alias_writer, title_memory_committed,
-    title_memory_reading, title_memory_remapped, title_memory_remapping, title_memory_written,
-    title_pages_written, writing as kernel_will_write,
+    title_memory_reading, title_memory_remapped, title_memory_remapping, title_memory_reserved,
+    title_memory_written, title_pages_written, writing as kernel_will_write,
 };
