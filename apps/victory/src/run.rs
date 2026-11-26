@@ -66,6 +66,20 @@ pub fn run(
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     victory_hle::modules::files::mount_at('T', &temp);
     victory_hle::runtime::set_title(victory_hle::runtime::Title { storage, ..title });
+    // `VICTORY_CONSOLE=series-s` (or `series-x`) stands for `--console`: the
+    // run queue's jobs (`tools/runq`) pass environment variables only. It
+    // wins over the flag.
+    let console = match std::env::var("VICTORY_CONSOLE").as_deref() {
+        Ok("series-s") => Console::SeriesS,
+        Ok("series-x") => Console::SeriesX,
+        Ok(other) => {
+            println!(
+                "VICTORY_CONSOLE={other} is no console (series-x, series-s): --console stands"
+            );
+            console
+        }
+        Err(_) => console,
+    };
     victory_hle::console::set(match console {
         Console::SeriesX => victory_hle::console::Console::SeriesX,
         Console::SeriesS => victory_hle::console::Console::SeriesS,
