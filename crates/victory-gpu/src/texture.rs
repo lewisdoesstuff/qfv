@@ -1750,6 +1750,40 @@ pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64)> {
     Some((at as u64, len as u64))
 }
 
+/// [`fingerprint`], and 32 samples of 256 bytes spread evenly over the rest
+/// of the memory (`crate::draw::keep_looking`): the title streams a
+/// texture's finer levels into the place of another, or fills them in
+/// parts, and run 308 found half of the textures whose memory changed
+/// after their upload with the three windows unchanged. Never 0.
+pub(crate) fn fingerprint_wide(at: u64, len: u64) -> u64 {
+    const WINDOWS: u64 = 3 * (16 << 10);
+    const SAMPLES: u64 = 32;
+    const SAMPLE: usize = 256;
+    let first = fingerprint(at, len);
+    if len <= WINDOWS {
+        return first;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&first.to_le_bytes());
+    let mut read = [0u8; SAMPLE];
+    let step = len / SAMPLES;
+    for i in 0..SAMPLES {
+        // Inside a 4 KiB page, away from its start (the windows' places).
+        let from = ((i * step) & !0xfff) + 2048;
+        if from >= len {
+            break;
+        }
+        let n = SAMPLE.min((len - from) as usize);
+        read[..n].fill(0);
+        crate::host::copy_mapped(read.as_mut_ptr(), (at + from) as *const u8, n, false);
+        hasher.update(&read[..n]);
+    }
+    let hash = hasher.finalize();
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&hash.as_bytes()[..8]);
+    u64::from_le_bytes(bytes) | 1
+}
+
 /// A fingerprint of the title memory `[at, at + len)`, never 0: of all of
 /// it up to 48 KiB, else of 16 KiB at its start, its middle and its end
 /// (a texture streams in whole mips; the small ones lie first). Read

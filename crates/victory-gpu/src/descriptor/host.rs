@@ -633,6 +633,10 @@ struct Waiting {
     /// the fingerprint it had at the upload, how many looks found it
     /// unchanged, and the frame of the upload. A fingerprint of 0: none.
     checked: (u64, u64, u64, u8, u64),
+    /// For a slot uploaded without all of its memory there, with
+    /// `crate::draw::keep_looking`: the memory's wide fingerprint at that
+    /// upload (0: none).
+    partial: u64,
 }
 
 /// The queue of title slots whose texture view waits to be brought up to
@@ -668,6 +672,7 @@ impl TextureQueue {
                 looks: 0,
                 mapped: 0,
                 checked: (0, 0, 0, 0, 0),
+                partial: 0,
             },
         );
     }
@@ -825,6 +830,7 @@ impl TextureQueue {
                 looks: 0,
                 mapped: 0,
                 checked: (0, 0, 0, 0, 0),
+                partial: 0,
             },
         );
     }
@@ -833,6 +839,20 @@ impl TextureQueue {
     /// (0: not uploaded, or all of it was).
     fn mapped(&self, index: u32) -> u64 {
         self.slots.get(&index).map_or(0, |w| w.mapped)
+    }
+
+    /// Slot `index` (as handed out with `write`), uploaded in part, had
+    /// memory with the wide fingerprint `print` then.
+    fn partial_print(&mut self, index: u32, write: u64, print: u64) {
+        if let Some(w) = self.same(index, write) {
+            w.partial = print;
+        }
+    }
+
+    /// What [`TextureQueue::partial_print`] noted of slot `index` (0:
+    /// nothing).
+    fn partial(&self, index: u32) -> u64 {
+        self.slots.get(&index).map_or(0, |w| w.partial)
     }
 
     /// For the frame line: slots in the queue; of them due at `frame`;
@@ -1505,6 +1525,22 @@ impl HostHeap {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .room(frame)
+    }
+
+    /// See [`TextureQueue::partial_print`].
+    pub(crate) fn texture_slot_partial_print(&self, index: u32, write: u64, print: u64) {
+        self.textures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .partial_print(index, write, print);
+    }
+
+    /// See [`TextureQueue::partial`].
+    pub(crate) fn texture_slot_partial(&self, index: u32) -> u64 {
+        self.textures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .partial(index)
     }
 
     /// Bytes of title slot `index`'s memory that were mapped when it was
@@ -4086,6 +4122,29 @@ mod tests {
         assert_eq!(q.room(5), 1);
         assert!(q.due(5, 100).iter().any(|d| d.0 == 20));
         assert_eq!(q.room(6), 0);
+    }
+
+    /// A slot uploaded in part keeps the fingerprint of what was uploaded
+    /// (`crate::draw::keep_looking`) until the title writes the slot again;
+    /// a stale hand-out notes nothing.
+    #[test]
+    fn a_partly_uploaded_slot_keeps_its_print_until_written_again() {
+        let mut q = TextureQueue::default();
+        q.written(7, 1, 0, false);
+        let (index, write) = q.due(1, 10)[0];
+        assert_eq!(q.partial(index), 0);
+        q.partly(index, write, 2, 4096);
+        q.partial_print(index, write, 0xabcd);
+        assert_eq!(q.partial(index), 0xabcd);
+        assert_eq!(q.mapped(index), 4096);
+        // Looked at later (nothing more mapped): the print stays.
+        q.later(index, write, 2, 8);
+        assert_eq!(q.partial(index), 0xabcd);
+        // Written again: a new texture, no print; the old hand-out notes nothing.
+        q.written(7, 3, 0, false);
+        assert_eq!(q.partial(index), 0);
+        q.partial_print(index, write, 0x1234);
+        assert_eq!(q.partial(index), 0);
     }
 
     /// Textures of which only the smallest levels are held, packed into
