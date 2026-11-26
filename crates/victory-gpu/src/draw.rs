@@ -3698,9 +3698,10 @@ impl State {
                 }
                 (table, n, u128::from(h.finish()))
             };
-            // How many of these repeat a frame before's (`VICTORY_REUSE_COUNT`).
-            if crate::reuse_count::on() {
-                crate::reuse_count::note(
+            // How many of these repeat a frame before's, and the time the
+            // rest of this table takes (`VICTORY_REUSE_COUNT`).
+            let _timed = crate::reuse_count::on().then(|| {
+                let seen = crate::reuse_count::note(
                     if compute {
                         crate::reuse_count::Kind::ComputeTable
                     } else {
@@ -3713,7 +3714,24 @@ impl State {
                         (key.2 >> 64) as u64,
                     ]),
                 );
-            }
+                let (mut cbv, mut texture) = (false, false);
+                for k in 0..n {
+                    match crate::descriptor::view(table + u64::from(k) * 32) {
+                        Some(View::Constant(..)) => cbv = true,
+                        Some(v) if v.is_buffer() => {}
+                        Some(_) => texture = true,
+                        None => {}
+                    }
+                }
+                let class = if texture {
+                    crate::reuse_count::Class::WithTexture
+                } else if cbv {
+                    crate::reuse_count::Class::WithCbv
+                } else {
+                    crate::reuse_count::Class::BufferOnly
+                };
+                crate::reuse_count::Timed::new(class, seen)
+            });
             let hit = self
                 .fresh_tables
                 .get(&key)

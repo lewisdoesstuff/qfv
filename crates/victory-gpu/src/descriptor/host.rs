@@ -3065,7 +3065,7 @@ fn buffer_srv(
     mut desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<Kept> {
-    if crate::reuse_count::on() {
+    let _timed = crate::reuse_count::on().then(|| {
         // SAFETY: a buffer view's union member.
         let b = unsafe { desc.Anonymous.Buffer };
         note_buffer_view(
@@ -3078,8 +3078,8 @@ fn buffer_srv(
                 u64::from(b.Flags.0 as u32),
             ],
             0,
-        );
-    }
+        )
+    });
     let shadow = crate::shadow::find(address, len)?;
     let offset = shadow.offset(address);
     // Off the elements of that copy: on a copy of its own bytes, from its
@@ -3179,8 +3179,14 @@ fn buffer_srv(
 /// Notes a host buffer view about to be made (`crate::reuse_count`): by
 /// title address, bytes, format and elements (`kind`: 0 shader resource,
 /// 1 unordered access).
-fn note_buffer_view(address: u64, len: u64, format: i32, elements: [u64; 3], kind: u64) {
-    crate::reuse_count::note(
+fn note_buffer_view(
+    address: u64,
+    len: u64,
+    format: i32,
+    elements: [u64; 3],
+    kind: u64,
+) -> crate::reuse_count::Timed {
+    let seen = crate::reuse_count::note(
         crate::reuse_count::Kind::BufferView,
         crate::reuse_count::key(&[
             address,
@@ -3192,6 +3198,7 @@ fn note_buffer_view(address: u64, len: u64, format: i32, elements: [u64; 3], kin
             kind,
         ]),
     );
+    crate::reuse_count::Timed::new(crate::reuse_count::Class::BufferView, seen)
 }
 
 fn buffer_uav(
@@ -3200,7 +3207,7 @@ fn buffer_uav(
     mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<Kept> {
-    if crate::reuse_count::on() {
+    let _timed = crate::reuse_count::on().then(|| {
         // SAFETY: a buffer view's union member.
         let b = unsafe { desc.Anonymous.Buffer };
         note_buffer_view(
@@ -3213,8 +3220,8 @@ fn buffer_uav(
                 b.CounterOffsetInBytes ^ u64::from(b.Flags.0 as u32) << 48,
             ],
             1,
-        );
-    }
+        )
+    });
     let shadow = crate::shadow::find(address, len)?;
     // Off the elements of that copy: on a copy of its own bytes, from its
     // element 0 (`own_bytes`).
