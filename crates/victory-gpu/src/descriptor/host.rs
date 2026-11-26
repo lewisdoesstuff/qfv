@@ -12,6 +12,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::{VIEW_TAG, View, view_alive, view_at};
 
+pub(crate) mod null_kind;
 mod slots;
 
 /// Whether a write of a view that is no placed texture leaves `placed`'s
@@ -67,6 +68,9 @@ pub(crate) struct HostHeap {
     sampler: bool,
     /// The record (view index and generation) each slot was last made from.
     made: Mutex<Vec<u64>>,
+    /// Per title slot, the kind of the view it was last made from (a null
+    /// of that kind if the view goes: `null_kind`).
+    kinds: Box<[std::sync::atomic::AtomicU16]>,
     /// Unless `VICTORY_SLOT_LOCKS=0`: the slot locks ([`slots`]) a slot is
     /// made under; `made` is then held only to read or write a key.
     stripes: Box<[Mutex<()>]>,
@@ -1210,6 +1214,7 @@ impl HostHeap {
             dynamic: extra,
             sampler,
             made: Mutex::new(vec![0; count as usize]),
+            kinds: null_kind::kinds(count),
             copied: Mutex::new(Vec::new()),
             kept: (0..KEPT_STRIPES)
                 .map(|s| {
@@ -1824,7 +1829,7 @@ impl HostHeap {
         }
         match view_at(key as u32, (key >> 32) as u32) {
             Some(view) => null_for(&view, self.cpu(index)),
-            None => null_view(self.cpu(index)),
+            None => return self.null_gone(index, null_kind::Path::Unmake),
         }
         self.keep(index, None);
     }
@@ -2484,14 +2489,18 @@ impl HostHeap {
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
         let Some(view) = view else {
             // Not a view of ours (never written, or of a resource the
-            // title released): nothing to read.
+            // title released): nothing to read; a null of the kind the
+            // slot held (`null_kind`).
             if made[index as usize] != 0 {
                 made[index as usize] = 0;
-                self.make_null(index);
+                self.null_gone(index, null_kind::Path::Mirror);
                 let _ = self.note_buffer(index, None, false);
-            } else if for_draw {
-                // Left for later and stale since: out of the sets and the stride table.
-                let _ = self.note_buffer(index, None, false);
+            } else {
+                self.null_left(index);
+                if for_draw {
+                    // Left for later and stale since: out of the sets and the stride table.
+                    let _ = self.note_buffer(index, None, false);
+                }
             }
             return None;
         };
@@ -2544,6 +2553,7 @@ impl HostHeap {
             if kept.is_none() && !self.sampler {
                 null_for(&view, self.cpu(index));
             }
+            self.note_kind(index, &view);
             self.keep(index, kept.flatten());
         }
         Some(view)

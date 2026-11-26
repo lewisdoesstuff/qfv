@@ -129,13 +129,17 @@ impl HostHeap {
             let current = self.key_of(index);
             match (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten() {
                 None => {
-                    // Not a view of ours: nothing to read.
+                    // Not a view of ours: nothing to read; a null of the
+                    // kind the slot held (`null_kind`).
                     if current != 0 {
                         self.set_key(index, 0);
-                        self.make_null(index);
+                        self.null_gone(index, super::null_kind::Path::Mirror);
                         let _ = self.note_buffer(index, None, false);
-                    } else if for_draw {
-                        let _ = self.note_buffer(index, None, false);
+                    } else {
+                        self.null_left(index);
+                        if for_draw {
+                            let _ = self.note_buffer(index, None, false);
+                        }
                     }
                     None
                 }
@@ -177,6 +181,7 @@ impl HostHeap {
                         if first && !old.is_some_and(|old| same_texture(&old, &view)) {
                             // Nothing, of the new view's kind, meanwhile.
                             null_for(&view, self.cpu(index));
+                            self.note_kind(index, &view);
                             self.keep(index, None);
                             self.set_key(index, 0);
                         }
@@ -195,6 +200,7 @@ impl HostHeap {
                         if kept.is_none() && !self.sampler {
                             null_for(&view, self.cpu(index));
                         }
+                        self.note_kind(index, &view);
                         self.keep(index, kept.flatten());
                         // The key last: one who reads it finds the slot made.
                         self.set_key(index, if later { 0 } else { key });
