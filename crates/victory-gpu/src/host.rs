@@ -6997,6 +6997,12 @@ impl Host {
         budget!(Submit);
         #[cfg(feature = "diagnostics")]
         crate::profile::seen(crate::profile::Seen::Submit);
+        // `VICTORY_HEAP_JOIN_LATE`: the heap passes the lists handed off,
+        // their refreshes in place before anything below reads the steps
+        // (and before the submission lock, which the pass does not need).
+        for list in runs {
+            list.join_heap_pass();
+        }
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut submitted = {
@@ -7863,7 +7869,10 @@ impl HostList {
 
     pub(crate) fn close(&self) {
         budget!(ListClose);
-        self.join_heap_pass();
+        // (`VICTORY_HEAP_JOIN_LATE`: at its submission instead.)
+        if !crate::heap_async::join_late() {
+            self.join_heap_pass();
+        }
         self.twins_to_depth();
         self.textures_back();
         let scratch = self
@@ -8626,6 +8635,7 @@ impl HostList {
         {
             let deferred = self.deferred();
             if !(deferred.copies.is_empty()
+                && deferred.heap_pass.is_none()
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.textures.is_empty()
@@ -8784,9 +8794,9 @@ impl HostList {
     }
 
     /// Waits for the heap pass the list handed off, if any, and puts its
-    /// refreshes in their place among the list's steps (before it closes:
-    /// the submission reads the steps).
-    fn join_heap_pass(&self) {
+    /// refreshes in their place among the list's steps (before it closes,
+    /// or with `VICTORY_HEAP_JOIN_LATE` before its submission reads them).
+    pub(crate) fn join_heap_pass(&self) {
         let pass = self.deferred().heap_pass.take();
         if let Some((at, job)) = pass {
             self.put_heap_refreshes(at, job.wait());
@@ -10549,7 +10559,12 @@ impl Meter {
                         .each_ref()
                         .map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
                     tracing::info!(
-                        "  the heap pass on its own thread per frame (VICTORY_HEAP_ASYNC): {joined:.1} joined at a list's                          close, {waited:.1} of them waited for it, {:.1} ms in all",
+                        "  the heap pass on its own thread per frame (VICTORY_HEAP_ASYNC): {joined:.1} joined at a list's                          {}, {waited:.1} of them waited for it, {:.1} ms in all",
+                        if crate::heap_async::join_late() {
+                            "submission (VICTORY_HEAP_JOIN_LATE)"
+                        } else {
+                            "close"
+                        },
                         us / 1e3,
                     );
                 }

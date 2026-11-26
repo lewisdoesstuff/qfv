@@ -27,6 +27,17 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_ASYNC").is_none_or(|v| v != "0"))
 }
 
+/// Whether the list waits for its pass only when it is submitted, not when
+/// it closes (`VICTORY_HEAP_JOIN_LATE=1`; off: at its close). In run 317
+/// 0.8 of 0.9 lists a frame closed before their pass was done and waited
+/// 9.8 ms in all on the recording thread; the steps the pass adds are read
+/// first by the submission (`Host::submit`, on the submitting thread), so
+/// the wait can move there.
+pub(crate) fn join_late() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_JOIN_LATE").is_some_and(|v| v == "1"))
+}
+
 /// A refresh the pass asks of the list: copy, title address, bytes.
 pub(crate) type Refresh = (Arc<Shadow>, u64, u64);
 
@@ -59,8 +70,9 @@ impl Job {
     }
 }
 
-/// Since the last frame-rate line: lists that waited for their pass at
-/// their close, the microseconds they waited, and passes joined.
+/// Since the last frame-rate line: lists that waited for their pass (at
+/// their close, or with [`join_late`] at their submission), the
+/// microseconds they waited, and passes joined.
 pub(crate) static WAITS: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
