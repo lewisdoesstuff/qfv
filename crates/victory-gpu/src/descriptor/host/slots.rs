@@ -1,5 +1,6 @@
-//! A lock per slot for making host slots (`VICTORY_SLOT_LOCKS=1`; off by
-//! default).
+//! A lock per slot for making host slots (on by default since base30,
+//! after run 256: recording threads 68-89 ms a frame in list calls against
+//! 92-105, frame 133 ms against 148; `VICTORY_SLOT_LOCKS=0` as before).
 //!
 //! [`HostHeap::mirror`] held the heap's one `made` lock while it made a
 //! slot: the view's look-up, [`HostHeap::note_buffer`] (four locks of its
@@ -29,10 +30,11 @@ use std::sync::{Mutex, MutexGuard};
 /// Slot locks per heap: slot `i` takes lock `i % STRIPES`.
 pub(super) const STRIPES: usize = 4096;
 
-/// Whether slots are made under locks of their own (`VICTORY_SLOT_LOCKS=1`).
+/// Whether slots are made under locks of their own (`VICTORY_SLOT_LOCKS=0`:
+/// not).
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SLOT_LOCKS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SLOT_LOCKS").is_none_or(|v| v != "0"))
 }
 
 /// The locks of a new heap.
