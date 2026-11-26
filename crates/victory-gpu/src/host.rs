@@ -435,6 +435,13 @@ pub(crate) fn log_removal_context() {
             crate::hang_ring::report(64)
         );
     }
+    // Which lists the card was in (`VICTORY_HANG_MARKS`).
+    if crate::hang_marks::on() {
+        tracing::error!(
+            "the card's marks of the lists it ran (VICTORY_HANG_MARKS): {}",
+            crate::hang_marks::report()
+        );
+    }
     if let Some(host) = host() {
         match host.video_memory_groups() {
             Some(_) => host.log_video_memory("where the removal was found"),
@@ -1089,6 +1096,9 @@ pub(crate) struct HostList {
     /// With `crate::cardmeter::pipelines`: the pair of the pipeline bound
     /// last, open until the next one is bound or the list closes.
     pipeline_meter: AtomicU32,
+    /// The list's slot and serial among the hang marks
+    /// (`crate::hang_marks`), from its start to its close.
+    pub(crate) mark: std::sync::atomic::AtomicU64,
     /// The records its draws read from slots that its prelude fills
     /// (`crate::indirect::gather`).
     gather: Mutex<Gather>,
@@ -4948,6 +4958,7 @@ impl Host {
             if !lazy_prelude() {
                 let _ = prelude.set(self.make_prelude());
             }
+            let mark = crate::hang_marks::begin(&list);
             Ok(HostList {
                 allocator,
                 list,
@@ -4965,6 +4976,7 @@ impl Host {
                 _alive: Counted::new(),
                 meter: AtomicU32::new(u32::MAX),
                 pipeline_meter: AtomicU32::new(u32::MAX),
+                mark: std::sync::atomic::AtomicU64::new(mark),
                 gather: Mutex::default(),
                 #[cfg(feature = "diagnostics")]
                 notes: Mutex::default(),
@@ -8015,6 +8027,11 @@ impl HostList {
                     .ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
         }
+        crate::hang_marks::end(
+            &self.list,
+            self.mark.swap(crate::hang_marks::none(), Ordering::Relaxed),
+            &self.pipelines.lock().unwrap_or_else(|e| e.into_inner()),
+        );
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
             fail(format_args!(
@@ -8086,6 +8103,8 @@ impl HostList {
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
         }
+        self.mark
+            .store(crate::hang_marks::begin(&self.list), Ordering::Relaxed);
         self.meter.store(
             crate::cardmeter::begin(&self.list, crate::cardmeter::Kind::Lists).raw(),
             Ordering::Relaxed,
@@ -10668,6 +10687,15 @@ impl Meter {
                     t[8].load(Ordering::Relaxed),
                     refresh as f64 / 1e3 / frames,
                 );
+                if crate::hang_marks::on() {
+                    let [n, ns] = crate::hang_marks::COST
+                        .each_ref()
+                        .map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+                    tracing::info!(
+                        "  the card's marks of lists started and finished, per frame (VICTORY_HANG_MARKS): {n:.0} recorded, {:.3} ms recording them",
+                        ns / 1e6
+                    );
+                }
                 if crate::hang_ring::on() {
                     let [n, ns] = crate::hang_ring::COST
                         .each_ref()

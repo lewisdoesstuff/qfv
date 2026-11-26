@@ -69,6 +69,8 @@ pub mod frame;
 #[cfg(windows)]
 pub mod framelog;
 #[cfg(windows)]
+mod hang_marks;
+#[cfg(windows)]
 mod hang_ring;
 #[cfg(windows)]
 mod heap_async;

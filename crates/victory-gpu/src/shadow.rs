@@ -5385,10 +5385,21 @@ struct Entry {
 }
 
 /// Title buffers by (start address, resource), with their copy once made.
-static BUFFERS: Mutex<BTreeMap<(u64, usize), Entry>> = Mutex::new(BTreeMap::new());
+/// (A lock readers share: `VICTORY_BUFFERS_READ=1`, [`buffers_read`].)
+static BUFFERS: std::sync::RwLock<BTreeMap<(u64, usize), Entry>> =
+    std::sync::RwLock::new(BTreeMap::new());
 
-fn buffers() -> std::sync::MutexGuard<'static, BTreeMap<(u64, usize), Entry>> {
-    BUFFERS.lock().unwrap_or_else(|e| e.into_inner())
+fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entry>> {
+    BUFFERS.write().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether finding a buffer's copy that is made already shares the lock
+/// with other finders (`VICTORY_BUFFERS_READ=1`; off: every finder takes
+/// it alone, as with the mutex before). Run 329 had the recording threads
+/// wait 1.67 ms a frame in all for it (`shadow::buffers`); vspeed f766c5d4.
+fn buffers_read() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BUFFERS_READ").is_some_and(|v| v == "1"))
 }
 
 /// A title buffer exists at `start` (`len` bytes).
@@ -5741,6 +5752,25 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
 
 fn lookup_tables(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
+    // A copy made already is found under the shared lock; one to make (or
+    // none) as before, under the lock alone, looked for again.
+    if buffers_read() {
+        let map = BUFFERS.read().unwrap_or_else(|e| e.into_inner());
+        let found = map
+            .range(..=(address, usize::MAX))
+            .rev()
+            .take(64)
+            .find(|(_, e)| e.end >= end)
+            .map(|(_, e)| e.shadow.clone());
+        match found {
+            Some(Some(shadow)) => return Some(shadow),
+            None => {
+                drop(map);
+                return loose(address, end, len <= 1, any);
+            }
+            Some(None) => {}
+        }
+    }
     let mut map = buffers();
     let key = map
         .range(..=(address, usize::MAX))
