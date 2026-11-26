@@ -1,6 +1,6 @@
 //! Title buffer copies that read title memory flights in the air write,
 //! done on the card behind the flights instead of on the CPU after a wait
-//! for them (`VICTORY_CARD_COPIES=1`; off by default). Narrowed from
+//! for them (`VICTORY_CARD_COPIES`, on by default since base30m; `=0` off). Narrowed from
 //! AvatarManz's `VICTORY_CARD_STEPS` (cc03ecbc, stage 2), copies only.
 //!
 //! Why: one title copy of 2 KiB a frame (0xdc07ea000+0x800 in runs 309 and
@@ -51,14 +51,16 @@ use std::sync::Arc;
 use super::*;
 use crate::shadow::Shadow;
 
-/// Whether the switch is on (`VICTORY_CARD_COPIES=1`).
+/// Whether the switch is on (`VICTORY_CARD_COPIES`, on by default since
+/// base30m after run 335: the "title memory read" settle 4.6 ms -> 0,
+/// 0.5 copies a frame done on the card, none refused; `=0` off).
 pub(super) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_CARD_COPIES").is_some_and(|v| v == "1");
+        let on = std::env::var_os("VICTORY_CARD_COPIES").is_none_or(|v| v != "0");
         if on {
             tracing::info!(
-                "title buffer copies that read what flights write: done on the card behind them (VICTORY_CARD_COPIES=1)"
+                "title buffer copies that read what flights write: done on the card behind them (VICTORY_CARD_COPIES; =0 off)"
             );
         }
         on
@@ -666,7 +668,7 @@ pub(super) fn log(frames: f64) {
         .map(|d| d.swap(0, Ordering::Relaxed) as f64 / frames)
         .collect();
     tracing::info!(
-        "title copies done on the card instead of waiting for flights, per frame (VICTORY_CARD_COPIES=1): {:.2} copies, {:.1} KB, \
+        "title copies done on the card instead of waiting for flights, per frame (VICTORY_CARD_COPIES): {:.2} copies, {:.1} KB, \
          in {:.2} submissions; {:.2} submissions refused and waited",
         d[0],
         d[1] / 1024.0,
