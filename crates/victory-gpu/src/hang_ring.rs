@@ -133,7 +133,11 @@ pub(crate) fn report(newest: usize) -> String {
     let Ok(ring) = RING.try_lock() else {
         return "busy (its lock is held where the removal was found)".to_owned();
     };
-    let now = crate::host::now_us();
+    report_of(&ring, crate::host::now_us(), newest)
+}
+
+/// [`report`] of the entries `ring`, at `now`.
+fn report_of(ring: &VecDeque<Entry>, now: u64, newest: usize) -> String {
     let mut text = format!(
         "{} entries over the last {:.1} s",
         ring.len(),
@@ -221,16 +225,26 @@ mod tests {
     /// totals count each kind.
     #[test]
     fn a_range_made_over_one_let_go_is_named() {
-        if !on() {
-            return;
-        }
-        RING.lock().unwrap().clear();
-        note(true, Kind::Copy, 0x1_0000, 1, 0x1000, 0x7000);
-        note(false, Kind::Copy, 0x1_0000, 1, 0x1000, 0x7000);
-        note(true, Kind::Copy, 0x1_0800, 2, 0x1000, 0x9000);
-        note(true, Kind::Copy, 0x2_0000, 3, 0x1000, 0xa000);
-        note(false, Kind::Texture, 0, 4, 0x4000, 0);
-        let text = report(8);
+        // A ring of the test's own: other tests' threads let real copies go
+        // into the shared one meanwhile.
+        let entry = |us, made, kind, gpu, object, bytes, title| Entry {
+            us,
+            made,
+            kind,
+            gpu,
+            object,
+            bytes,
+            title,
+        };
+        let ring: VecDeque<Entry> = [
+            entry(1, true, Kind::Copy, 0x1_0000, 1, 0x1000, 0x7000),
+            entry(2, false, Kind::Copy, 0x1_0000, 1, 0x1000, 0x7000),
+            entry(3, true, Kind::Copy, 0x1_0800, 2, 0x1000, 0x9000),
+            entry(4, true, Kind::Copy, 0x2_0000, 3, 0x1000, 0xa000),
+            entry(5, false, Kind::Texture, 0, 4, 0x4000, 0),
+        ]
+        .into();
+        let text = report_of(&ring, 10, 8);
         assert!(text.contains("1 made over a range let go first"), "{text}");
         assert!(text.contains("host copy let go 1 (4 KiB)"), "{text}");
         assert!(text.contains("host copy made 3 (12 KiB)"), "{text}");
