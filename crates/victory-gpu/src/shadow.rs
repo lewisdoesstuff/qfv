@@ -522,6 +522,15 @@ fn whole_pages() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_WHOLE_PAGES").is_some_and(|v| v == "1"))
 }
 
+/// `[from, to)` grown to the 64 KiB pages it touches, cut to the copy's
+/// `[start, end)` ([`whole_pages`]).
+fn whole_pages_of(from: usize, to: usize, start: usize, end: usize) -> (usize, usize) {
+    (
+        (from / PAGE * PAGE).max(start),
+        to.div_ceil(PAGE).saturating_mul(PAGE).min(end),
+    )
+}
+
 /// The most bytes of windows outside buffers whose copies go to the card's
 /// memory (`VICTORY_CARD_WINDOWS_MB`; 0, the default, none).
 ///
@@ -3198,6 +3207,39 @@ fn stale_pages_in(
 mod stale_tests {
     use super::*;
 
+    /// A refresh widened to whole pages (`VICTORY_REFRESH_WHOLE_PAGES`)
+    /// takes every page it touches whole, and nothing outside the copy.
+    #[test]
+    fn a_refresh_grows_to_the_whole_pages_it_touches_within_the_copy() {
+        let at = |page: usize| page * PAGE;
+        // Inside one page; across two; already whole.
+        assert_eq!(
+            whole_pages_of(at(5) + 64, at(5) + 80, at(4), at(9)),
+            (at(5), at(6))
+        );
+        assert_eq!(
+            whole_pages_of(at(5) + 64, at(6) + 1, at(4), at(9)),
+            (at(5), at(7))
+        );
+        assert_eq!(whole_pages_of(at(5), at(7), at(4), at(9)), (at(5), at(7)));
+        // A copy that starts and ends inside pages: cut to it.
+        let (start, end) = (at(4) + 100, at(6) + 200);
+        assert_eq!(
+            whole_pages_of(at(4) + 300, at(4) + 400, start, end),
+            (start, at(5))
+        );
+        assert_eq!(
+            whole_pages_of(at(6) + 10, at(6) + 20, start, end),
+            (at(6), end)
+        );
+        // Near the address space's end: no overflow.
+        let top = usize::MAX / PAGE * PAGE;
+        assert_eq!(
+            whole_pages_of(top + 8, top + 16, top, usize::MAX),
+            (top, usize::MAX)
+        );
+    }
+
     #[test]
     fn pages_never_taken_are_stale_written_or_not() {
         let base = 0x100;
@@ -4452,10 +4494,7 @@ impl Shadow {
         // again by every later refresh that reaches it. Widened, it is taken
         // once. Ranges shaders are writing are still left out (below).
         let (from, to) = if whole_pages() && self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
-            let (low, high) = (
-                (from / PAGE * PAGE).max(start),
-                to.div_ceil(PAGE).saturating_mul(PAGE).min(end),
-            );
+            let (low, high) = whole_pages_of(from, to, start, end);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(
                 crate::copystat::C::WidenedBytes,
