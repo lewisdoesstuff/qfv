@@ -1368,6 +1368,75 @@ mod tests {
         unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
     }
 
+    /// `VICTORY_SLOT_LOCKS`'s path: threads making the same slots while
+    /// the title rewrites them leave every slot made as its record says.
+    #[cfg(windows)]
+    #[test]
+    fn slots_made_by_threads_at_once_agree_with_their_records() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        let memory = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                crate::watch::PAGE,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!memory.is_null());
+        let desc = HeapDesc {
+            kind: VIEWS_KIND,
+            count: 64,
+            flags: SHADER_VISIBLE,
+            nodes: 1,
+        };
+        let placement = Placement {
+            address: memory as u64,
+            size: 64 * 32,
+        };
+        let mut h: This = std::ptr::null();
+        assert_eq!(create(desc, placement, &mut h), S_OK);
+        let base = memory as u64;
+        let at = move |i: u64| base + 32 * i;
+        // SAFETY: slot `i` of the heap's 64 slots of 32 bytes.
+        let record = move |i: u64| Some(unsafe { (at(i) as *const [u32; 3]).read_unaligned() });
+        if let Some(host) = heap(h).host() {
+            let null = std::ptr::null();
+            for i in 0..64 {
+                create_cbv(null, &[0x1000 + 0x100 * i as u32, 1, 256, 0], at(i));
+            }
+            std::thread::scope(|s| {
+                for t in 0..4u64 {
+                    s.spawn(move || {
+                        for round in 0..200u64 {
+                            for i in 0..64 {
+                                let i = (i + t * 16 + round) % 64;
+                                host.mirror_locked(i as u32, at(i), true);
+                            }
+                        }
+                    });
+                }
+                s.spawn(move || {
+                    let null = std::ptr::null();
+                    for round in 0..200u32 {
+                        let i = u64::from(round % 64);
+                        create_cbv(null, &[0x8000 + 0x100 * round, 1, 256, 0], at(i));
+                    }
+                });
+            });
+            let slots: Vec<u32> = (0..64).collect();
+            for i in 0..64 {
+                host.mirror_locked(i as u32, at(i), true);
+            }
+            let records: Vec<_> = (0..64).map(record).collect();
+            assert!(host.made_as(&slots, &records).iter().all(|&m| m));
+        }
+        slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+        // SAFETY: this allocation belongs to the test.
+        unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
+    }
+
     #[test]
     fn views_survive_copies() {
         let null = std::ptr::null();

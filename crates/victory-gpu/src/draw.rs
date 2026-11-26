@@ -612,6 +612,14 @@ pub(crate) static HEAP_SWEEPS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5]
 #[cfg(feature = "diagnostics")]
 pub(crate) static HEAP_PASS_TIMES: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 
+/// Of the slots the pass over buffer views looked at in full, by the kind
+/// of their view (constant buffer, shader view of a buffer, of a texture,
+/// unordered, placed, none): looked at, made (their key changed), and
+/// nanoseconds in `mirror` (diagnostics).
+#[cfg(feature = "diagnostics")]
+pub(crate) static HEAP_MIRROR_KINDS: [[AtomicU64; 3]; 6] =
+    [const { [const { AtomicU64::new(0) }; 3] }; 6];
+
 /// Whether the pass over the heap's buffer views passes over a written
 /// slot whose record (tag, view and generation) is the one it found there
 /// at its last look, and whose host slot is still made as that record says
@@ -1844,11 +1852,34 @@ impl State {
                 continue;
             };
             #[cfg(feature = "diagnostics")]
+            let key_before = host.made_key(index);
+            #[cfg(feature = "diagnostics")]
             let mirror_began = std::time::Instant::now();
             let mirrored = host.mirror(index, handle, true);
             #[cfg(feature = "diagnostics")]
             {
-                mirror_ns += mirror_began.elapsed().as_nanos() as u64;
+                use crate::descriptor::View;
+                let ns = mirror_began.elapsed().as_nanos() as u64;
+                mirror_ns += ns;
+                let kind = match &mirrored {
+                    Some(View::Constant(..)) => 0,
+                    Some(View::Shader(r, _)) => {
+                        if crate::resource::buffer_bytes(*r as crate::object::This).is_some() {
+                            1
+                        } else {
+                            2
+                        }
+                    }
+                    Some(View::Unordered(..)) => 3,
+                    Some(View::Placed(..)) => 4,
+                    _ => 5,
+                };
+                let k = &HEAP_MIRROR_KINDS[kind];
+                k[0].fetch_add(1, Ordering::Relaxed);
+                if host.made_key(index) != key_before {
+                    k[1].fetch_add(1, Ordering::Relaxed);
+                }
+                k[2].fetch_add(ns, Ordering::Relaxed);
             }
             let Some(view) = mirrored else {
                 continue;
