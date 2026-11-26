@@ -67,6 +67,10 @@ pub(crate) struct Shadow {
     /// hold the copy's bytes as they are now, and whether the snapshot is
     /// counted in [`KEPT_BYTES`].
     kept: Mutex<(Vec<bool>, bool)>,
+    /// Diagnostics: pages copied in part (only partly in a refreshed
+    /// range), and the asking that did it last ([`Shadow::copy_stale`]).
+    #[cfg(feature = "diagnostics")]
+    partial: Mutex<std::collections::HashMap<usize, u64>>,
     /// When the copy was last asked for (`crate::host::moment`): a window
     /// outside buffers nothing asked for in a while, and nothing holds, is
     /// let go ([`let_go_idle`]).
@@ -505,6 +509,17 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
     }
     buffer
+}
+
+/// Whether a refresh of watched memory takes the whole 64 KiB pages it
+/// touches (`VICTORY_REFRESH_WHOLE_PAGES=1`; off by default). A page only
+/// partly in a refreshed range is copied in part and stays stale, so every
+/// later refresh that reaches it copies it again until one takes it whole
+/// (upstream #3289, re-made here: our refreshes cut to the range in
+/// `Shadow::copy_stale` the same way).
+fn whole_pages() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_WHOLE_PAGES").is_some_and(|v| v == "1"))
 }
 
 /// The most bytes of windows outside buffers whose copies go to the card's
@@ -3477,6 +3492,8 @@ impl Shadow {
             flights: Mutex::default(),
             before: Mutex::default(),
             kept: Mutex::default(),
+            #[cfg(feature = "diagnostics")]
+            partial: Mutex::default(),
             used: AtomicU64::new(crate::host::moment()),
             asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
             unsized_asks: AtomicU64::new(0),
@@ -4430,6 +4447,24 @@ impl Shadow {
         if from >= to {
             return 0;
         }
+        // Whole pages (`VICTORY_REFRESH_WHOLE_PAGES=1`): a page only partly
+        // in the range would be copied in part and stay stale, and be copied
+        // again by every later refresh that reaches it. Widened, it is taken
+        // once. Ranges shaders are writing are still left out (below).
+        let (from, to) = if whole_pages() && self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
+            let (low, high) = (
+                (from / PAGE * PAGE).max(start),
+                to.div_ceil(PAGE).saturating_mul(PAGE).min(end),
+            );
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(
+                crate::copystat::C::WidenedBytes,
+                ((from - low) + (high - to)) as u64,
+            );
+            (low, high)
+        } else {
+            (from, to)
+        };
         let mut busy: Vec<(usize, usize)> = self
             .pending
             .lock()
@@ -4667,8 +4702,28 @@ impl Shadow {
                 // A page only partly in the range is copied in part: it
                 // stays stale for the rest.
                 let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-                if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
+                let whole = (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to;
+                if whole {
                     *at = now;
+                }
+                #[cfg(feature = "diagnostics")]
+                {
+                    use crate::copystat::{C, add};
+                    let part = (((page + 1) * PAGE).min(end).min(to)
+                        - (page * PAGE).max(start).max(from)) as u64;
+                    if whole {
+                        add(C::TakenWholeBytes, part);
+                    } else {
+                        let mut p = self.partial.lock().unwrap_or_else(|e| e.into_inner());
+                        let again = p.get(&page).is_some_and(|&last| write <= last);
+                        p.insert(page, now);
+                        if again {
+                            add(C::TakenPartAgainBytes, part);
+                        } else {
+                            add(C::TakenPartFirst, 1);
+                            add(C::TakenPartFirstBytes, part);
+                        }
+                    }
                 }
                 // A page our copy-back wrote (that this copy had taken):
                 // compared, only what differs copied. Exact whatever else

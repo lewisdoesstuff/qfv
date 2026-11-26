@@ -3367,7 +3367,6 @@ pub(crate) fn written_now(start: usize, end: usize) -> Option<(u64, Vec<(usize, 
     j.asked += 1;
     let now = j.asked;
     for k in 0..count {
-        crate::hints::count(j.found[k], crate::hints::K::WatchPages, 1);
         let page = j.found[k] / PAGE;
         note(j, page, now);
     }
