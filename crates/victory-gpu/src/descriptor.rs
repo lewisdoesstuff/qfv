@@ -749,7 +749,9 @@ fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
 }
 
 /// Whether draws find the views their tables name without [`VIEWS`]' lock
-/// (`VICTORY_VIEWS_QUICK=1`; off by default). After upstream #3275, re-made
+/// (`VICTORY_VIEWS_QUICK`; on by default since run 397, `=0` off: recording
+/// list calls 242 ms a frame summed against 274 in 387, and `view_at` no
+/// longer waits on the lock in its WPR stacks). After upstream #3275, re-made
 /// for our records.
 ///
 /// Every slot a draw reads is looked up in [`VIEWS`] (`view_at`: 1.5 ms a
@@ -770,7 +772,9 @@ fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
 /// under the lock as before.
 fn views_quick() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEWS_QUICK").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        crate::switches::on_unless_0(std::env::var_os("VICTORY_VIEWS_QUICK").as_deref())
+    })
 }
 
 /// Entries of [`LIVE`] a chunk holds: chunks are made as the entries grow.

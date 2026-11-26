@@ -1209,13 +1209,16 @@ static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// Whether [`alias_of`] knows a texture has no target to show without
-/// [`TARGETS_AT`]' lock (`VICTORY_ALIAS_QUICK=1`; off by default). After
+/// [`TARGETS_AT`]' lock (`VICTORY_ALIAS_QUICK`; on by default since run 397,
+/// `=0` off). After
 /// upstream #3274, re-made for our table: every shader view of a placed
 /// texture a draw reads asks, on all the recording threads at once.
 #[cfg(windows)]
 fn alias_quick() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_QUICK").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        crate::switches::on_unless_0(std::env::var_os("VICTORY_ALIAS_QUICK").as_deref())
+    })
 }
 
 /// Changes to [`TARGETS_AT`], counted in buckets of memory addresses (made
