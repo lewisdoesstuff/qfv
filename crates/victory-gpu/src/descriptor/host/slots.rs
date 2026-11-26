@@ -1,0 +1,139 @@
+//! A lock per slot for making host slots (`VICTORY_SLOT_LOCKS=1`; off by
+//! default).
+//!
+//! [`HostHeap::mirror`] held the heap's one `made` lock while it made a
+//! slot: the view's look-up, [`HostHeap::note_buffer`] (four locks of its
+//! own), the host copy's look-up (the shadows' lock) and the descriptor
+//! itself. Every recording thread making a slot for a draw, the pass over
+//! buffer views, the heap sync and the title's `Create*View` calls went
+//! through it one at a time. Profile base30-prof (run 249, the five
+//! recording threads and the submit thread): 41.8 ms a frame of the
+//! recording threads stood waiting for locks, 40 % of all the process's
+//! contended lock time was `mirror` waiting for `made`, and 80 % of
+//! `mirror`'s time under `State::bind` was that wait.
+//!
+//! With the switch, a slot is made under a lock of its own (one of
+//! [`STRIPES`], by its index), and `made` is held only to read or write a
+//! slot's key. Everything that writes a title slot's host descriptor or its
+//! key takes the slot's lock first, so the two always agree, and two
+//! threads never make the same slot at once. Slots another slot's view
+//! makes stale are made null after its lock is let go (a thread holds one
+//! slot lock at a time, so none waits for another in a circle), and only if
+//! they still hold the key they had when found stale.
+
+use super::{
+    HostHeap, KEPT_VIEWS, VIEW_TAG, View, keep_views, make, null_for, same_placed_texture, view_at,
+};
+use std::sync::{Mutex, MutexGuard};
+
+/// Slot locks per heap: slot `i` takes lock `i % STRIPES`.
+pub(super) const STRIPES: usize = 4096;
+
+/// Whether slots are made under locks of their own (`VICTORY_SLOT_LOCKS=1`).
+pub(crate) fn on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SLOT_LOCKS").is_some_and(|v| v == "1"))
+}
+
+/// The locks of a new heap.
+pub(super) fn stripes() -> Box<[Mutex<()>]> {
+    (0..STRIPES).map(|_| Mutex::new(())).collect()
+}
+
+impl HostHeap {
+    /// Slot `index`'s lock.
+    pub(super) fn slot_lock(&self, index: u32) -> MutexGuard<'_, ()> {
+        self.stripes[index as usize % STRIPES]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn key_of(&self, index: u32) -> u64 {
+        let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        made.get(index as usize).copied().unwrap_or(0)
+    }
+
+    fn set_key(&self, index: u32, key: u64) {
+        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = made.get_mut(index as usize) {
+            *slot = key;
+        }
+    }
+
+    /// [`HostHeap::mirror`] with the slot's own lock (`index` is in the
+    /// heap): the same steps in the same order, but for the slots made
+    /// stale, made null afterwards.
+    pub(crate) fn mirror_locked(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
+        // SAFETY: the handle is a descriptor slot in title memory.
+        let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        let key = u64::from(generation) << 32 | u64::from(i);
+        let mut stale_keys: Vec<(u32, u64)> = Vec::new();
+        let shown = {
+            let _slot = self.slot_lock(index);
+            let current = self.key_of(index);
+            match (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten() {
+                None => {
+                    // Not a view of ours: nothing to read.
+                    if current != 0 {
+                        self.set_key(index, 0);
+                        self.make_null(index);
+                        let _ = self.note_buffer(index, None, false);
+                    } else if for_draw {
+                        let _ = self.note_buffer(index, None, false);
+                    }
+                    None
+                }
+                Some(view) if current == key => Some(view),
+                Some(view) => {
+                    let stale = self.note_buffer(index, Some(&view), for_draw);
+                    if !stale.is_empty() {
+                        let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+                        stale_keys = stale
+                            .into_iter()
+                            .filter(|&s| s != index)
+                            .filter_map(|s| Some((s, *made.get(s as usize)?)))
+                            .filter(|&(_, k)| k != 0)
+                            .collect();
+                    }
+                    let waiting = if for_draw {
+                        None
+                    } else {
+                        view.waiting_texture()
+                    };
+                    if let Some(texture) = waiting {
+                        super::super::wait_for(texture, handle);
+                    }
+                    let later = !for_draw && (view.is_buffer() || waiting.is_some());
+                    if later
+                        && keep_views()
+                        && view_at(current as u32, (current >> 32) as u32)
+                            .is_some_and(|old| same_placed_texture(&old, &view))
+                    {
+                        KEPT_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    } else {
+                        let kept = if later {
+                            None
+                        } else {
+                            make(&view, self.cpu(index))
+                        };
+                        if kept.is_none() && !self.sampler {
+                            null_for(&view, self.cpu(index));
+                        }
+                        self.keep(index, kept.flatten());
+                        // The key last: one who reads it finds the slot made.
+                        self.set_key(index, if later { 0 } else { key });
+                    }
+                    Some(view)
+                }
+            }
+        };
+        for (slot, key) in stale_keys {
+            let _slot = self.slot_lock(slot);
+            let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+            if made.get(slot as usize) == Some(&key) {
+                self.unmake(&mut made, slot);
+            }
+        }
+        shown
+    }
+}

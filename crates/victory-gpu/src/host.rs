@@ -10127,6 +10127,31 @@ impl Meter {
                     t[8].load(Ordering::Relaxed),
                     refresh as f64 / 1e3 / frames,
                 );
+                let kinds = crate::draw::HEAP_MIRROR_KINDS
+                    .iter()
+                    .zip([
+                        "constant",
+                        "buffer SRV",
+                        "texture SRV",
+                        "UAV",
+                        "placed",
+                        "none",
+                    ])
+                    .map(|(k, name)| {
+                        let [looked, made, ns] = [0, 1, 2].map(|i| k[i].swap(0, Ordering::Relaxed));
+                        format!(
+                            "{name} {:.0}/{:.0}/{:.1}",
+                            looked as f64 / frames,
+                            made as f64 / frames,
+                            ns as f64 / 1e6 / frames
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                tracing::info!(
+                    "  the heap's buffer-view passes per frame, the slots looked at in full by view kind \
+                     (looked at / made / mirror ms): {kinds}"
+                );
             }
         }
         let picked = crate::draw::HEAP_BUFFER_PASSES.swap(0, Ordering::Relaxed) as f64 / frames;
