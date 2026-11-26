@@ -1,7 +1,8 @@
 //! The ranges the pass over the heap's buffer views keeps per slot
 //! (`draw::State::heap_buffers`), and per host copy the span they cover,
-//! kept up to date as ranges come and go (`VICTORY_HEAP_SPANS=1`; off by
-//! default: the spans are built from every range each pass, as before).
+//! kept up to date as ranges come and go (on by default since base30, after
+//! run 259: spans 1.0-1.7 ms a frame against 6-9; `VICTORY_HEAP_SPANS=0`:
+//! the spans are built from every range each pass, as before).
 //!
 //! Built each pass, the spans walked some 115,000-122,000 kept ranges for
 //! about 4,500 copies: 6-9 ms a frame on a recording thread (runs 248,
@@ -14,10 +15,11 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-/// Whether the spans are kept as ranges come and go (`VICTORY_HEAP_SPANS=1`).
+/// Whether the spans are kept as ranges come and go (`VICTORY_HEAP_SPANS=0`:
+/// not).
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SPANS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SPANS").is_none_or(|v| v != "0"))
 }
 
 /// A copy's ranges: how many start and end at each offset.
