@@ -512,14 +512,19 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
 }
 
 /// Whether a refresh of watched memory takes the whole 64 KiB pages it
-/// touches (`VICTORY_REFRESH_WHOLE_PAGES=1`; off by default). A page only
+/// touches (`VICTORY_REFRESH_WHOLE_PAGES`; on by default, `=0` off). A page only
 /// partly in a refreshed range is copied in part and stays stale, so every
 /// later refresh that reaches it copies it again until one takes it whole
 /// (upstream #3289, re-made here: our refreshes cut to the range in
 /// `Shadow::copy_stale` the same way).
 fn whole_pages() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_WHOLE_PAGES").is_some_and(|v| v == "1"))
+    // On (cell pair 417/413: 88.1 vs 88.4 ms by wall, 54 vs 70 MB copied a
+    // frame, no partial pages copied again); tests keep the old ranges.
+    *ON.get_or_init(|| match std::env::var_os("VICTORY_REFRESH_WHOLE_PAGES") {
+        Some(v) => v != "0",
+        None => !cfg!(test),
+    })
 }
 
 /// `[from, to)` grown to the 64 KiB pages it touches, cut to the copy's
