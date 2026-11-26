@@ -185,9 +185,15 @@ pub(crate) enum C {
     /// Refreshes later in a submission of ranges a held title copy writes:
     /// what they read is from before the copy.
     HeldReadLater,
+    /// Asks left out as repeats (`crate::once_per_list`): fills of upload
+    /// memory, ranges shaders write; records the heap pass left to the
+    /// draws that read buffer views through tables (`VICTORY_TABLE_BUFFERS`).
+    FillsOnce,
+    GpuWritesOnce,
+    TableBuffersLeft,
 }
-const COUNTERS: usize = 106;
-const _: () = assert!((C::HeldReadLater as usize) < COUNTERS);
+const COUNTERS: usize = 109;
+const _: () = assert!((C::TableBuffersLeft as usize) < COUNTERS);
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
 pub(crate) fn add(c: C, n: u64) {
@@ -1360,6 +1366,12 @@ pub(crate) fn log(frames: f64) {
         ms(c[C::PaceUs as usize]),
         c[C::GpuWritesLeftOut as usize],
         mb(c[C::GpuWritesLeftOutBytes as usize]),
+    );
+    tracing::info!(
+        "asked again per frame and left out (once per list): {:.0} fills of upload memory, {:.0}          ranges shaders write; heap records left to draws that read buffer views through tables          (VICTORY_TABLE_BUFFERS): {:.0}",
+        c[C::FillsOnce as usize],
+        c[C::GpuWritesOnce as usize],
+        c[C::TableBuffersLeft as usize],
     );
     {
         use crate::descriptor::host::DYNAMIC_HELD;

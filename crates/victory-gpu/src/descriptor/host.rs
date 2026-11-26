@@ -87,6 +87,10 @@ pub(crate) struct HostHeap {
     /// one of them stood in the queue of textures picked by index, ahead
     /// of or behind the ones shaders do pick by index.
     tabled: Vec<std::sync::atomic::AtomicU32>,
+    /// Per title slot, the frame (plus one; 0: never) in which a draw last
+    /// read a buffer or constant view of it through a table
+    /// (`VICTORY_TABLE_BUFFERS=1`: [`HostHeap::buffer_slot_tabled`]).
+    tabled_buffers: Vec<std::sync::atomic::AtomicU32>,
     /// The title memory each placed texture view of this heap describes,
     /// by slot and by address ([`Spans`]): which slots a newer view of
     /// other memory there makes stale, and which to look at again when the
@@ -1132,6 +1136,13 @@ impl HostHeap {
             tabled: (0..if sampler { 0 } else { count })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
+            tabled_buffers: (0..if sampler || !table_buffers() {
+                0
+            } else {
+                count
+            })
+                .map(|_| std::sync::atomic::AtomicU32::new(0))
+                .collect(),
             placed: {
                 let spans = std::sync::Arc::<Mutex<Spans>>::default();
                 if !sampler {
@@ -1686,6 +1697,46 @@ impl HostHeap {
         self.tabled_in(index, read, crate::frame::current());
     }
 
+    /// A draw read a buffer or constant view of title slot `index` through
+    /// a table and made it itself (`VICTORY_TABLE_BUFFERS=1`; myokex/
+    /// victory-amd c3723f3 by way of VItoriaBr 8c0758dd).
+    pub(crate) fn buffer_slot_tabled(&self, index: u32) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(stamp) = self.tabled_buffers.get(index as usize) else {
+            return;
+        };
+        let now = (crate::frame::current() as u32).wrapping_add(1);
+        if stamp.load(Relaxed) != now {
+            stamp.store(now, Relaxed);
+        }
+    }
+
+    /// Whether the pass over copied records leaves `record` of title slot
+    /// `index` to the draws (`VICTORY_TABLE_BUFFERS=1`): a draw read a buffer
+    /// view of the slot through a table in this frame or the last, and the
+    /// record is a buffer view again. Such a record the pass made null only
+    /// ("later": buffer views are made for draws); the draw that reads the
+    /// slot makes it. Not marked seen, so it is looked at again.
+    fn buffer_left_to_draws(&self, index: u32, record: &[u8], frame: u64) -> bool {
+        let Some(stamp) = self.tabled_buffers.get(index as usize) else {
+            return false;
+        };
+        let stamp = stamp.load(std::sync::atomic::Ordering::Relaxed);
+        let now = (frame as u32).wrapping_add(1);
+        if stamp == 0 || now.wrapping_sub(stamp) > 1 || record.len() < 12 {
+            return false;
+        }
+        let word =
+            |at: usize| u32::from_le_bytes(record[at..at + 4].try_into().unwrap_or_default());
+        let left = word(0) == VIEW_TAG
+            && view_at(word(4), word(8)).is_some_and(|v| v.is_buffer() && !is_texture_view(&v));
+        #[cfg(feature = "diagnostics")]
+        if left {
+            crate::copystat::add(crate::copystat::C::TableBuffersLeft, 1);
+        }
+        left
+    }
+
     /// [`HostHeap::texture_slot_tabled`] in frame `frame`.
     fn tabled_in(&self, index: u32, read: bool, frame: u64) {
         use std::sync::atomic::Ordering::Relaxed;
@@ -2111,6 +2162,9 @@ impl HostHeap {
             COPIED_TABLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return false;
         }
+        if self.buffer_left_to_draws(index, record, crate::frame::current()) {
+            return false;
+        }
         let n = record.len();
         // Never 0, which is "never looked at". (A multiply-and-fold over
         // the record's words: BLAKE3 here was most of the 35 to 42 ms a
@@ -2191,6 +2245,9 @@ impl HostHeap {
                 // again next time.
                 if !tables && self.tabled_lately(index as u32, frame) {
                     COPIED_TABLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    continue;
+                }
+                if self.buffer_left_to_draws(index as u32, record, frame) {
                     continue;
                 }
                 *last = print;
@@ -2539,6 +2596,18 @@ fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
 
 /// The host resource a slot made by [`make`] views, if any.
 type Kept = Option<ID3D12Resource>;
+
+/// Whether the pass over records copied in as bytes leaves buffer and
+/// constant views to the draws that read them through tables lately
+/// (`VICTORY_TABLE_BUFFERS=1`; off by default: [`HostHeap::buffer_slot_tabled`]).
+pub(crate) fn table_buffers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_TABLE_BUFFERS").is_some_and(|v| v == "1");
+        tracing::info!("VICTORY_TABLE_BUFFERS: {}", if on { "on" } else { "off" });
+        on
+    })
+}
 
 /// Whether the pass over records copied in as bytes also mirrors slots
 /// that draws read through tables lately (`VICTORY_HEAP_SYNC_TABLES=1`;

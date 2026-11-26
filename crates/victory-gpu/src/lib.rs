@@ -84,6 +84,8 @@ mod memory;
 #[cfg(windows)]
 mod merge_mask;
 pub mod object;
+#[cfg(windows)]
+mod once_per_list;
 pub mod pipeline;
 #[cfg(windows)]
 mod plaincopy;

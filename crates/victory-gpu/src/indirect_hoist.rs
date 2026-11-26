@@ -106,6 +106,9 @@ pub(crate) struct Hoist {
     /// Shader writes to title buffers declared in the host list since its
     /// reset.
     written: bool,
+    /// The open prelude's clamps bound their signature, pipeline and
+    /// budget (`crate::once_per_list::clamp_bind`).
+    bound: bool,
     /// Batches (`VICTORY_HOIST_BATCH`): the rows of this recording's
     /// clamps, each with its source, count and argument buffer
     /// addresses.
@@ -216,6 +219,7 @@ pub(crate) fn bound(
             )]);
         }
         h.open = true;
+        h.bound = false;
         h.used = 0;
         h.at = 0;
         h.rows.clear();
@@ -264,8 +268,18 @@ pub(crate) fn bound(
         )
     };
     let l = h.made.as_ref()?.1.clone();
-    if !crate::indirect::record_clamp_into(&l, dst_gpu, budget, src, count, (kind, stride, records))
-    {
+    let mut bound = h.bound;
+    let recorded = crate::indirect::record_clamp_into(
+        &l,
+        dst_gpu,
+        budget,
+        src,
+        count,
+        (kind, stride, records),
+        &mut bound,
+    );
+    h.bound = bound;
+    if !recorded {
         return None;
     }
     h.at += bytes;
