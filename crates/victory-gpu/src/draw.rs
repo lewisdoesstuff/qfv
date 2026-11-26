@@ -604,9 +604,27 @@ pub(crate) static HEAP_SWEEPS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5]
 /// it in `mirror` and in `buffer_copy`; in building the spans; in the
 /// refreshes; then slots looked at, of them those whose record (resource
 /// and generation) was the one the slot had at its last look, and the
-/// spans and kept ranges of the last pass.
+/// spans and kept ranges of the last pass; then slots passed over as
+/// unchanged ([`same_records`]).
 #[cfg(feature = "diagnostics")]
-pub(crate) static HEAP_PASS_TIMES: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+pub(crate) static HEAP_PASS_TIMES: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+
+/// Whether the pass over the heap's buffer views passes over a written
+/// slot whose record (tag, view and generation) is the one it found there
+/// at its last look, and whose host slot is still made as that record says
+/// (`VICTORY_HEAP_SAME=1`; off by default). `mirror` would do nothing for
+/// it and `buffer_copy` find the copy it found then, so the slot keeps its
+/// range. In run 238 the loop over the slots was 53-80 ms of the pass's
+/// 60-90 (`mirror` 24-38, `buffer_copy` 14-23), and some 55% of the
+/// 17,000-25,000 slots it looked at a frame held the record they held at
+/// their last look (the title writes its records again unchanged). The
+/// slots of the sweep (every 16 passes each) are looked at in full as
+/// before: a view of a released resource, or one whose memory has a host
+/// copy only now, is found there, as for slots not written at all.
+fn same_records() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SAME").is_some_and(|v| v == "1"))
+}
 
 /// Whether the pass over the heap's buffer views looks at every slot a
 /// sixteenth at a time, one sixteenth a pass (on by default since base30,
@@ -1681,13 +1699,16 @@ impl State {
         // before its memory had a host copy is only made then.
         type Ranges =
             std::collections::HashMap<u32, (std::sync::Arc<crate::shadow::Shadow>, u64, u64)>;
-        static RANGES: std::sync::Mutex<Option<std::collections::HashMap<usize, (u64, Ranges)>>> =
+        // With `same_records`, per slot the record it held at its last look.
+        type Seen = std::collections::HashMap<u32, [u32; 3]>;
+        type Kept = (u64, Ranges, Seen);
+        static RANGES: std::sync::Mutex<Option<std::collections::HashMap<usize, Kept>>> =
             std::sync::Mutex::new(None);
         let mut kept = RANGES.lock().unwrap_or_else(|e| e.into_inner());
-        let (passes, ranges) = kept
+        let (passes, ranges, seen) = kept
             .get_or_insert_with(Default::default)
             .entry(std::ptr::from_ref(host) as usize)
-            .or_insert_with(|| (0, Ranges::new()));
+            .or_insert_with(|| (0, Ranges::new(), Seen::new()));
         let changed = host.buffer_changes();
         let phase = *passes % 16;
         let slots = if spread_sweep() {
@@ -1710,7 +1731,33 @@ impl State {
         } else {
             changed
         };
+        // The slots of this pass's sweep, looked at in full whatever they hold.
+        let swept = |i: u32| {
+            if spread_sweep() {
+                u64::from(i) % 16 == phase
+            } else {
+                phase == 0
+            }
+        };
         *passes += 1;
+        // `same_records`: the slots' records, and whether each host slot is
+        // made as its record says (under one lock of the host heap).
+        let same = same_records();
+        let (records, made_as) = if same {
+            let records: Vec<Option<[u32; 3]>> = slots
+                .iter()
+                .map(|&i| {
+                    heap.handle(i)
+                        // SAFETY: the handle is a descriptor slot in title memory.
+                        .map(|h| unsafe { (h as *const [u32; 3]).read_unaligned() })
+                })
+                .collect();
+            let made_as = host.made_as(&slots, &records);
+            (records, made_as)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let mut passed_over = 0u64;
         // Whether the device was there before the pass: a view that removes
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1730,12 +1777,8 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let last_keys = last_keys.get_or_insert_with(Default::default);
         for (n, &index) in slots.iter().enumerate() {
-            ranges.remove(&index);
-            let Some(handle) = heap.handle(index) else {
-                continue;
-            };
             #[cfg(feature = "diagnostics")]
-            {
+            if let Some(handle) = heap.handle(index) {
                 // SAFETY: the handle is a descriptor slot in title memory.
                 let [_, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
                 let key = u64::from(generation) << 32 | u64::from(i);
@@ -1743,6 +1786,28 @@ impl State {
                     unchanged += 1;
                 }
             }
+            if same {
+                match records[n] {
+                    Some(record)
+                        if made_as[n]
+                            && !swept(index)
+                            && seen.insert(index, record) == Some(record) =>
+                    {
+                        passed_over += 1;
+                        continue;
+                    }
+                    Some(record) => {
+                        seen.insert(index, record);
+                    }
+                    None => {
+                        seen.remove(&index);
+                    }
+                }
+            }
+            ranges.remove(&index);
+            let Some(handle) = heap.handle(index) else {
+                continue;
+            };
             #[cfg(feature = "diagnostics")]
             let mirror_began = std::time::Instant::now();
             let mirrored = host.mirror(index, handle, true);
@@ -1858,7 +1923,10 @@ impl State {
             t[6].fetch_add(unchanged, Ordering::Relaxed);
             t[7].store(spans.len() as u64, Ordering::Relaxed);
             t[8].store(u64::from(views), Ordering::Relaxed);
+            t[9].fetch_add(passed_over, Ordering::Relaxed);
         }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = passed_over;
         let textures_began = std::time::Instant::now();
         self.heap_textures(list, heap, host);
         HEAP_PASS_PARTS[0].fetch_add(

@@ -2352,6 +2352,30 @@ impl HostHeap {
         Some(view)
     }
 
+    /// Per slot, whether its host slot is made as `mirror` leaves it for a
+    /// draw from the record given: a view's from its record, any other not
+    /// at all (`false` without a record, or past the host heap). The pass
+    /// over buffer views passes over such slots when their record is the
+    /// one it saw at their last look (`VICTORY_HEAP_SAME`).
+    pub(crate) fn made_as(&self, slots: &[u32], records: &[Option<[u32; 3]>]) -> Vec<bool> {
+        let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        slots
+            .iter()
+            .zip(records)
+            .map(|(&index, record)| {
+                let (Some([tag, i, generation]), Some(&m)) = (*record, made.get(index as usize))
+                else {
+                    return false;
+                };
+                m == if tag == VIEW_TAG {
+                    u64::from(generation) << 32 | u64::from(i)
+                } else {
+                    0
+                }
+            })
+            .collect()
+    }
+
     /// Whether slot `index` is backed by a made host descriptor (tests).
     #[cfg(test)]
     pub(crate) fn made(&self, index: u32) -> bool {
