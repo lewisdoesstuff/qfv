@@ -708,6 +708,7 @@ fn heap_pass(
     // `VICTORY_HEAP_WIDE`: the slots to make, made after this loop on
     // the kept threads and this one ([`make_heap_slots`]).
     let wide = heap_wide();
+    let quick = heap_find_quick();
     let mut todo: Vec<(usize, u32, u64)> = Vec::new();
     // Every 64 views while the device lives (a cheap query).
     let mut check_device = |n: usize, index: u32| {
@@ -771,8 +772,15 @@ fn heap_pass(
                 }
             }
         }
-        ranges.remove(index);
+        // `VICTORY_HEAP_FIND_QUICK`: the range is dropped or replaced once
+        // the slot is made, and left alone if it is the same.
+        if !quick {
+            ranges.remove(index);
+        }
         let Some(handle) = heap.handle(index) else {
+            if quick {
+                ranges.remove(index);
+            }
             continue;
         };
         if wide {
@@ -786,12 +794,18 @@ fn heap_pass(
             copy_ns += made.copy_ns;
         }
         if !made.viewed {
+            if quick {
+                ranges.remove(index);
+            }
             continue;
         }
         check_device(n, index);
         // The copy the slot shows (`buffer_copy`), not the one the
         // view's range alone would find.
         let Some((shadow, address, len)) = made.copy else {
+            if quick {
+                ranges.remove(index);
+            }
             continue;
         };
         #[cfg(feature = "diagnostics")]
@@ -799,7 +813,11 @@ fn heap_pass(
             HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
         }
         let key = std::sync::Arc::as_ptr(&shadow) as usize;
-        ranges.insert(index, key, shadow, address, address + len);
+        if quick {
+            ranges.set(index, key, shadow, address, address + len);
+        } else {
+            ranges.insert(index, key, shadow, address, address + len);
+        }
     }
     #[cfg(feature = "diagnostics")]
     let made_began = std::time::Instant::now();
@@ -820,10 +838,16 @@ fn heap_pass(
                 copy_ns += made.copy_ns;
             }
             if !made.viewed {
+                if quick {
+                    ranges.remove(index);
+                }
                 continue;
             }
             check_device(n, index);
             let Some((shadow, address, len)) = made.copy else {
+                if quick {
+                    ranges.remove(index);
+                }
                 continue;
             };
             #[cfg(feature = "diagnostics")]
@@ -831,7 +855,11 @@ fn heap_pass(
                 HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
             }
             let key = std::sync::Arc::as_ptr(&shadow) as usize;
-            ranges.insert(index, key, shadow, address, address + len);
+            if quick {
+                ranges.set(index, key, shadow, address, address + len);
+            } else {
+                ranges.insert(index, key, shadow, address, address + len);
+            }
         }
     }
     #[cfg(feature = "diagnostics")]
@@ -944,6 +972,19 @@ fn heap_pass(
 fn heap_wide() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_WIDE").is_none_or(|v| v != "0"))
+}
+
+/// Whether the pass over the heap's buffer views leaves a slot's kept
+/// range alone while it makes the slot, and then drops it, replaces it, or
+/// leaves it if it is the same copy and range (`VICTORY_HEAP_FIND_QUICK=1`;
+/// off: dropped while the slots to make are found, put back once made).
+/// The same ranges are kept either way; with span tallies
+/// (`VICTORY_HEAP_SPANS`) each drop and put is four ordered-map steps, and
+/// most slots made again show what they showed (run 317: finding the slots
+/// 10.4 ms, keeping their ranges 2.2 ms of the pass).
+fn heap_find_quick() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_FIND_QUICK").is_some_and(|v| v == "1"))
 }
 
 /// Whether the pass over the heap's buffer views does its per-slot

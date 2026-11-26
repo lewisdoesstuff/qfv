@@ -121,6 +121,18 @@ impl<C: Clone> Ranges<C> {
         self.slots.insert(slot, (key, copy, from, to));
     }
 
+    /// [`Ranges::insert`], unless `slot` already holds this copy's range
+    /// `[from, to)`: then nothing changes. Whether it changed.
+    pub(crate) fn set(&mut self, slot: u32, key: usize, copy: C, from: u64, to: u64) -> bool {
+        if let Some(&(k, _, f, t)) = self.slots.get(&slot)
+            && (k, f, t) == (key, from, to)
+        {
+            return false;
+        }
+        self.insert(slot, key, copy, from, to);
+        true
+    }
+
     pub(crate) fn remove(&mut self, slot: u32) {
         if let Some((key, copy, from, to)) = self.slots.remove(&slot) {
             self.counted(key, &copy, from, to, false);
@@ -197,6 +209,40 @@ mod tests {
     use super::*;
 
     /// Kept spans equal spans built from every range, whatever comes and goes.
+    /// `set` keeps what a drop and a put keep, and leaves a slot that holds
+    /// the same copy's same range alone.
+    #[test]
+    fn set_keeps_what_remove_and_insert_keep() {
+        for tally in [false, true] {
+            let (mut a, mut b) = (Ranges::<u32>::new(tally), Ranges::<u32>::new(tally));
+            let steps: [(u32, usize, u64, u64); 6] = [
+                (1, 10, 0, 64),
+                (2, 10, 32, 96),
+                (1, 10, 0, 64),
+                (2, 11, 0, 16),
+                (3, 10, 128, 256),
+                (1, 10, 8, 64),
+            ];
+            let mut changed = Vec::new();
+            for &(slot, key, from, to) in &steps {
+                a.remove(slot);
+                a.insert(slot, key, key as u32, from, to);
+                changed.push(b.set(slot, key, key as u32, from, to));
+            }
+            assert_eq!(changed, [true, true, false, true, true, true]);
+            let sorted = |r: &Ranges<u32>| {
+                let mut v: Vec<_> = r.spans().into_iter().collect();
+                v.sort_unstable();
+                v
+            };
+            assert_eq!(sorted(&a), sorted(&b));
+            assert_eq!(a.len(), b.len());
+            b.remove(2);
+            a.remove(2);
+            assert_eq!(sorted(&a), sorted(&b));
+        }
+    }
+
     #[test]
     fn kept_spans_match_spans_built_from_every_range() {
         let mut kept = Ranges::<u8>::new(true);
