@@ -24,8 +24,8 @@
 //! - an unordered view is kept only once its write was noted, so a shader
 //!   that stores through it after one that did not still notes it.
 
-use std::collections::HashSet;
-use std::hash::{BuildHasherDefault, Hasher};
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -36,6 +36,94 @@ pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_READABLE_ONCE").is_some_and(|v| v == "1"))
 }
+
+/// `VICTORY_READABLE_QUICK=1` (off by default): the rest of what a bind
+/// asks of a view, made cheaper with nothing recorded changed.
+/// - A list's sets and maps of copies, ranges and textures it has noted
+///   (`Deferred::refreshed`, `gpu_written`, `filled`, `bound`, `textures`,
+///   `texture_aliases`, `HostList::states`) hash their keys (pointers and
+///   addresses) with [`Quick`], not SipHash ([`Hashing`]).
+/// - A texture the title placed in its memory is found from the asking
+///   thread's memory of earlier answers (`crate::resource::texture_at`):
+///   the table's entries are made once and kept for the run, so an answer
+///   once given stays the answer. That skips the table's lock and the
+///   log count's set, which the earlier asking already filled.
+/// - A texture's state move asks for its host copy once, not twice
+///   (`HostList::transition`).
+///
+/// Run 283's profile (`readable`'s shares): `defer_refresh` 13 %,
+/// `transition` 12 %, `texture_at` 10 %.
+pub(crate) fn quick() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_READABLE_QUICK").is_some_and(|v| v == "1"))
+}
+
+/// The hashing of a list's sets and maps: [`Quick`] with [`quick`], else
+/// SipHash as the standard library's sets have it (with fixed keys: the
+/// keys are ours, not the title's).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Hashing;
+
+impl BuildHasher for Hashing {
+    type Hasher = Hashed;
+    fn build_hasher(&self) -> Hashed {
+        if quick() {
+            Hashed::Quick(Quick::default())
+        } else {
+            Hashed::Sip(std::hash::DefaultHasher::new())
+        }
+    }
+}
+
+/// [`Hashing`]'s hasher.
+pub(crate) enum Hashed {
+    Sip(std::hash::DefaultHasher),
+    Quick(Quick),
+}
+
+impl Hasher for Hashed {
+    fn write(&mut self, bytes: &[u8]) {
+        match self {
+            Hashed::Sip(h) => h.write(bytes),
+            Hashed::Quick(h) => h.write(bytes),
+        }
+    }
+    fn write_u8(&mut self, i: u8) {
+        match self {
+            Hashed::Sip(h) => h.write_u8(i),
+            Hashed::Quick(h) => h.write_u8(i),
+        }
+    }
+    fn write_u32(&mut self, i: u32) {
+        match self {
+            Hashed::Sip(h) => h.write_u32(i),
+            Hashed::Quick(h) => h.write_u32(i),
+        }
+    }
+    fn write_u64(&mut self, i: u64) {
+        match self {
+            Hashed::Sip(h) => h.write_u64(i),
+            Hashed::Quick(h) => h.write_u64(i),
+        }
+    }
+    fn write_usize(&mut self, i: usize) {
+        match self {
+            Hashed::Sip(h) => h.write_usize(i),
+            Hashed::Quick(h) => h.write_usize(i),
+        }
+    }
+    fn finish(&self) -> u64 {
+        match self {
+            Hashed::Sip(h) => h.finish(),
+            Hashed::Quick(h) => h.finish(),
+        }
+    }
+}
+
+/// A set hashed by [`Hashing`].
+pub(crate) type Set<T> = HashSet<T, Hashing>;
+/// A map hashed by [`Hashing`].
+pub(crate) type Map<K, V> = HashMap<K, V, Hashing>;
 
 /// A hasher for views (words and pointers): a multiply and a rotate per
 /// word. The default one costs as much as the lookup saved.
@@ -153,6 +241,25 @@ pub(crate) fn line(frames: f64) {
 mod tests {
     use super::{Seen, buffer_view};
     use crate::descriptor::View;
+
+    /// Both hashings put equal keys together and tell different ones apart.
+    #[test]
+    fn both_hashings_keep_a_set() {
+        let mut set: super::Set<(usize, usize, usize)> = super::Set::default();
+        for i in 0..1000usize {
+            assert!(set.insert((0x1_0000 + i * 64, i << 16, 4096)));
+        }
+        assert!(!set.insert((0x1_0000, 0, 4096)), "the same key");
+        assert_eq!(set.len(), 1000);
+        let mut quick = super::Quick::default();
+        std::hash::Hasher::write_usize(&mut quick, 7);
+        let mut again = super::Quick::default();
+        std::hash::Hasher::write_usize(&mut again, 7);
+        assert_eq!(
+            std::hash::Hasher::finish(&quick),
+            std::hash::Hasher::finish(&again)
+        );
+    }
 
     /// Buffer views by their own words; textures and the rest are not.
     #[test]
