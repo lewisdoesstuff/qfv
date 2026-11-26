@@ -72,6 +72,11 @@ impl SentNotes {
             .collect()
     }
 
+    /// Whether it holds no notes.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.order.is_empty() && self.masked.is_empty()
+    }
+
     /// Drops the notes of sends at or before `fetched`.
     pub(crate) fn prune(&mut self, fetched: u64) {
         while self.masked.front().is_some_and(|m| m.0 <= fetched) {

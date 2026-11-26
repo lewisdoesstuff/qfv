@@ -125,6 +125,9 @@ struct Card {
     masked: Mutex<Vec<crate::merge_mask::Masked>>,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
+    /// On the list of copies with something to send up
+    /// (`crate::send_list`).
+    listed: crate::send_list::Listed,
 }
 
 /// Whether the host copies of big title buffers are in the card's own
@@ -328,8 +331,11 @@ pub(crate) fn card_stats() -> [u64; 10] {
         out[i] = stat.swap(0, Ordering::Relaxed);
     }
     out[7] = {
-        let carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
-        carded.iter().filter(|w| w.strong_count() > 0).count() as u64
+        // Gone ones leave here (with `crate::send_list`, `card_dirty` no
+        // longer goes through all of them).
+        let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+        carded.retain(|w| w.strong_count() > 0);
+        carded.len() as u64
     };
     out[8] = CARD_BYTES[0].load(Ordering::Relaxed) + WINDOW_CARD_BYTES.load(Ordering::Relaxed);
     out[9] = CARD_BYTES[1].load(Ordering::Relaxed);
@@ -582,64 +588,96 @@ pub(crate) static SENDS_SKIPPED: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn card_dirty(sent_as: u64) -> Vec<CardSend> {
     let mut out = Vec::new();
+    // Held throughout: the takings are one at a time, in the order of
+    // their send numbers.
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
     let fetched = RELAY_FETCHED.load(Ordering::Acquire);
+    // The copies listed as changed, and those holding notes of sends to
+    // prune (`crate::send_list`); not all of them.
+    if crate::send_list::on() {
+        let mut noted = crate::send_list::NOTED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let visit = crate::send_list::to_visit(crate::send_list::take(), &noted);
+        noted.clear();
+        crate::send_list::LOOKED[0].fetch_add(1, Ordering::Relaxed);
+        crate::send_list::LOOKED[1].fetch_add(visit.len() as u64, Ordering::Relaxed);
+        for weak in visit {
+            if let Some(shadow) = weak.upgrade()
+                && card_take(shadow, fetched, sent_as, &mut out)
+            {
+                noted.push(weak);
+            }
+        }
+        return out;
+    }
+    crate::send_list::LOOKED[0].fetch_add(1, Ordering::Relaxed);
+    crate::send_list::LOOKED[1].fetch_add(carded.len() as u64, Ordering::Relaxed);
     carded.retain(|weak| {
         let Some(shadow) = weak.upgrade() else {
             return false;
         };
-        let ranges = shadow
-            .card
-            .as_ref()
-            .map(|c| {
-                let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                let ranges = std::mem::take(&mut *dirty);
-                let masked =
-                    std::mem::take(&mut *c.masked.lock().unwrap_or_else(|e| e.into_inner()));
-                let sorted = c.dirty_sorted.swap(true, Ordering::Relaxed);
-                if relay() {
-                    let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
-                    sent.prune(fetched);
-                    sent.push(&ranges, sent_as);
-                    sent.push_masked(&masked, sent_as);
-                }
-                (ranges, masked, sorted)
-            })
-            .unwrap_or_default();
-        let (mut ranges, mut masked, sorted) = ranges;
-        // Lazy copy-back: pages a copy owns are newer on its card than on
-        // its CPU side; nothing of them is sent up.
-        if crate::owner::on() && (!ranges.is_empty() || !masked.is_empty()) {
-            let start = shadow.start as usize;
-            let mut kept = Vec::with_capacity(ranges.len());
-            for &(a, b) in &ranges {
-                let owned = crate::owner::owned_runs(start + a, b - a);
-                if owned.is_empty() {
-                    kept.push((a, b));
-                    continue;
-                }
-                let mut cursor = start + a;
-                for (oa, ob) in owned {
-                    if cursor < oa {
-                        kept.push((cursor - start, oa - start));
-                    }
-                    SENDS_SKIPPED.fetch_add((ob - oa) as u64, Ordering::Relaxed);
-                    cursor = ob;
-                }
-                if cursor < start + b {
-                    kept.push((cursor - start, b));
-                }
-            }
-            ranges = kept;
-            masked.retain(|m| !crate::owner::owned_in(start + m.at, m.len));
-        }
-        if !ranges.is_empty() || !masked.is_empty() {
-            // In order and apart already: nothing to sort or join.
-            out.push((shadow, if sorted { ranges } else { joined(ranges) }, masked));
-        }
+        card_take(shadow, fetched, sent_as, &mut out);
         true
     });
     out
+}
+
+/// [`card_dirty`] of one copy: what changed on its CPU side goes to `out`.
+/// Returns whether it holds notes of sends after this (with [`relay`]).
+fn card_take(shadow: Arc<Shadow>, fetched: u64, sent_as: u64, out: &mut Vec<CardSend>) -> bool {
+    let mut noted = false;
+    let ranges = shadow
+        .card
+        .as_ref()
+        .map(|c| {
+            let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
+            let ranges = std::mem::take(&mut *dirty);
+            let masked = std::mem::take(&mut *c.masked.lock().unwrap_or_else(|e| e.into_inner()));
+            let sorted = c.dirty_sorted.swap(true, Ordering::Relaxed);
+            c.listed.taken();
+            if relay() {
+                let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
+                sent.prune(fetched);
+                sent.push(&ranges, sent_as);
+                sent.push_masked(&masked, sent_as);
+                noted = !sent.is_empty();
+            }
+            (ranges, masked, sorted)
+        })
+        .unwrap_or_default();
+    let (mut ranges, mut masked, sorted) = ranges;
+    // Lazy copy-back: pages a copy owns are newer on its card than on
+    // its CPU side; nothing of them is sent up.
+    if crate::owner::on() && (!ranges.is_empty() || !masked.is_empty()) {
+        let start = shadow.start as usize;
+        let mut kept = Vec::with_capacity(ranges.len());
+        for &(a, b) in &ranges {
+            let owned = crate::owner::owned_runs(start + a, b - a);
+            if owned.is_empty() {
+                kept.push((a, b));
+                continue;
+            }
+            let mut cursor = start + a;
+            for (oa, ob) in owned {
+                if cursor < oa {
+                    kept.push((cursor - start, oa - start));
+                }
+                SENDS_SKIPPED.fetch_add((ob - oa) as u64, Ordering::Relaxed);
+                cursor = ob;
+            }
+            if cursor < start + b {
+                kept.push((cursor - start, b));
+            }
+        }
+        ranges = kept;
+        masked.retain(|m| !crate::owner::owned_in(start + m.at, m.len));
+    }
+    if !ranges.is_empty() || !masked.is_empty() {
+        // In order and apart already: nothing to sort or join.
+        out.push((shadow, if sorted { ranges } else { joined(ranges) }, masked));
+    }
+    noted
 }
 
 /// Ranges in order, those that overlap or touch as one.
@@ -4724,6 +4762,7 @@ impl Shadow {
         }
         let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
         Self::note_dirty(card, &mut dirty, from, to);
+        card.listed.changed();
     }
 
     /// [`Shadow::card_changed`] of the runs `(offset, bytes)` from `at`, under
@@ -4738,6 +4777,9 @@ impl Shadow {
             if m > 0 {
                 Self::note_dirty(card, &mut dirty, at + r, at + r + m);
             }
+        }
+        if !dirty.is_empty() {
+            card.listed.changed();
         }
     }
 
@@ -4757,6 +4799,7 @@ impl Shadow {
             Some(m) => m.or(&page),
             None => masked.push(page),
         }
+        card.listed.changed();
     }
 
     fn note_dirty(card: &Card, dirty: &mut Vec<(usize, usize)>, from: usize, to: usize) {
@@ -5566,6 +5609,7 @@ fn lookup_tables(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     sent: Mutex::default(),
                     masked: Mutex::default(),
                     size,
+                    listed: Default::default(),
                 };
                 (on_card, Some(card))
             }
@@ -5590,7 +5634,8 @@ fn lookup_tables(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
         shadow.card = card;
         let shadow = Arc::new(shadow);
-        if shadow.card.is_some() {
+        if let Some(card) = &shadow.card {
+            card.listed.made(Arc::downgrade(&shadow));
             CARDED
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -5818,6 +5863,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 sent: Mutex::default(),
                 masked: Mutex::default(),
                 size: len,
+                listed: Default::default(),
             };
             (on_card, Some(card))
         }
@@ -5834,7 +5880,8 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     shadow.window = true;
     shadow.card = card;
     let shadow = Arc::new(shadow);
-    if shadow.card.is_some() {
+    if let Some(card) = &shadow.card {
+        card.listed.made(Arc::downgrade(&shadow));
         CARDED
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -6147,6 +6194,7 @@ mod card_merge_tests {
                 masked: Mutex::default(),
                 // 0: no card bytes counted (`Drop` takes them off again).
                 size: 0,
+                listed: Default::default(),
             });
             // As `card_dirty` with the mark set by the old-way fetch.
             if let Some(card) = &shadow.card {
@@ -6235,6 +6283,7 @@ mod card_merge_tests {
             sent: Mutex::new(sent),
             masked: Mutex::new(vec![unsent.clone()]),
             size: 0,
+            listed: Default::default(),
         });
         // Flight 6's slot: the card had send 6 (the third page), not send
         // 7 nor the unsent page; its shaders wrote bytes 0 and 3 of the

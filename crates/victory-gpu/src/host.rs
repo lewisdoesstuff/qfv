@@ -4248,6 +4248,7 @@ fn late_line(frames: f64) {
     bulk_line(frames);
     crate::desc_cache::line(frames);
     crate::shadow::lookup_line(frames);
+    crate::send_list::line(frames);
     crate::lod_staging::line(frames);
     crate::staging_prefill::line(frames);
     let s: Vec<f64> = LATE_STATS
@@ -9411,7 +9412,7 @@ fn bulk_copy(shadow: &crate::shadow::Shadow) -> bool {
     a_bulk() && shadow.span().1 as usize >= most && shadow.carded()
 }
 
-/// `VICTORY_A_BULK=1` (off by default): the title's 174 MB buffer (census
+/// `VICTORY_A_BULK` (on by default since base30; `=0` off): the title's 174 MB buffer (census
 /// class A: the ring of constants and what the skinning passes write) is
 /// refreshed once a submission, whole, in place of once per view at every
 /// step that flushes refreshes.
@@ -9441,7 +9442,14 @@ fn bulk_copy(shadow: &crate::shadow::Shadow) -> bool {
 /// go up too, a submission early.
 pub(crate) fn a_bulk() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_A_BULK").is_some_and(|v| v == "1"))
+    // On by default since base30 (run 286 against ref5: preparing 3-4 ms
+    // less, a quarter fewer MB checked, the picture right), but not in
+    // tests; `=0` off.
+    *ON.get_or_init(|| match std::env::var("VICTORY_A_BULK").as_deref() {
+        Ok("0") => false,
+        Ok(_) => true,
+        Err(_) => !cfg!(test),
+    })
 }
 
 /// [`a_bulk`]: an ask of the big copy `key` (spanning `span`) in a
