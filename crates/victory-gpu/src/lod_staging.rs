@@ -1,5 +1,6 @@
 //! Cheaper staging for textures streamed level by level
-//! (`VICTORY_LOD_STAGING=1`; off by default).
+//! (`VICTORY_LOD_STAGING`; on by default since base30, run 274: the opening
+//! cinematic 4.45 -> 5.18 fps against run 271; `=0` turns it off).
 //!
 //! With levels on demand (`crate::tiles`) the title's streaming bursts cost
 //! twice what they cost without (run 258 against 260, the opening
@@ -31,7 +32,12 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_LOD_STAGING").is_some_and(|v| v == "1");
+        // On by default since base30 (run 274), but not in tests; `=0` off.
+        let on = match std::env::var("VICTORY_LOD_STAGING").as_deref() {
+            Ok("0") => false,
+            Ok(_) => true,
+            Err(_) => !cfg!(test),
+        };
         if on {
             tracing::info!(
                 "staging buffers of up to 32 MiB are pooled, and a staging buffer's levels are zeroed only where a detiling \

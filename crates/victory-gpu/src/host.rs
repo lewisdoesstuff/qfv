@@ -785,15 +785,16 @@ fn create() -> windows::core::Result<Host> {
             D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
-        // `VICTORY_D3D12_BACKGROUND=0`: the runtime's background work (the
-        // driver compiling shaders again on the "D3D Background Thread"s,
-        // for minutes after pipelines were made or loaded) is switched off.
-        // An experiment: while those threads ran, the same shot took
-        // 1,000-1,200 ms a frame, and 830-950 ms from the moment they
-        // stopped (run 54, 08:32:01 to 08:32:06). Left as it is by default:
-        // whether the card is slower with the shaders it then keeps is not
-        // known.
-        if std::env::var_os("VICTORY_D3D12_BACKGROUND").is_some_and(|v| v == "0")
+        // The runtime's background work (the driver compiling shaders again
+        // on the "D3D Background Thread"s, for minutes after pipelines were
+        // made or loaded) is switched off by default since base30;
+        // `VICTORY_D3D12_BACKGROUND=1` leaves it on. While those threads
+        // ran, the same shot took 1,000-1,200 ms a frame, and 830-950 ms
+        // from the moment they stopped (run 54); run 272 against 271: the
+        // frame 116.6 -> 100.2 ms, the process's CPU 1,136 -> 653 ms a
+        // frame, the cinematic 4.45 -> 5.32 fps, the card busier (47-52 %
+        // against 36-47 %), not slower.
+        if !std::env::var_os("VICTORY_D3D12_BACKGROUND").is_some_and(|v| v == "1")
             && let Ok(device6) = device.cast::<ID3D12Device6>()
         {
             let set = device6.SetBackgroundProcessingMode(
@@ -804,7 +805,7 @@ fn create() -> windows::core::Result<Host> {
             );
             tracing::info!(
                 ok = set.is_ok(),
-                "the host's background shader work is switched off (VICTORY_D3D12_BACKGROUND=0)"
+                "the host's background shader work is switched off (VICTORY_D3D12_BACKGROUND=1 leaves it on)"
             );
         }
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
