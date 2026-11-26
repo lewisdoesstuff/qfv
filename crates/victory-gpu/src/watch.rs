@@ -1893,21 +1893,16 @@ enum Fast {
 /// for the shown views' lock.
 fn fast_open(at: usize) -> (Fast, u64) {
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE, VirtualProtect,
-        VirtualQuery,
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualProtect, VirtualQuery,
     };
     let block = at / BLOCK;
     let mut waited = claim(block);
-    // SAFETY: plain data filled in by the query.
-    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: a valid out pointer of the right size.
-    let asked = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) } != 0
-        && info.State == MEM_COMMIT;
-    let out = if ARMED.get(block)
-        && asked
-        && info.Protect == PAGE_READONLY
-        && !(crate::owner::on() && crate::owner::owned(block))
-    {
+    // Armed under its claim: read-only by our hand, unless lazy copy-back
+    // owns it (no access then; its own handler had the first word). Windows
+    // is not asked: `VirtualQuery` walks the page tables to the end of the
+    // pages that share this one's state, a long way in a guarded view
+    // (run 359: 90 us a fault in the handler, against ~55 with the lock).
+    let out = if ARMED.get(block) && !(crate::owner::on() && crate::owner::owned(block)) {
         ARMED.clear(block);
         // The light refresh's bits, before write access is given back
         // (as `open` and `unclean` do), here and wherever the block is shown.
@@ -1930,10 +1925,19 @@ fn fast_open(at: usize) -> (Fast, u64) {
         // SAFETY: a block we made read-only.
         unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) };
         Fast::Opened
-    } else if asked && info.Protect == PAGE_READWRITE {
-        Fast::Retry
     } else {
-        Fast::Slow
+        // Not armed: opened by another fault already (writable now), or
+        // not ours. Asked of Windows, rarely.
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        let asked = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) } != 0
+            && info.State == MEM_COMMIT;
+        if asked && info.Protect == PAGE_READWRITE {
+            Fast::Retry
+        } else {
+            Fast::Slow
+        }
     };
     CLAIMS.clear(block);
     (out, waited)
