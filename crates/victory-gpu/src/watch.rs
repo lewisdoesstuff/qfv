@@ -1026,7 +1026,7 @@ fn guards() -> std::sync::MutexGuard<'static, Guards> {
     let mut g = locked(&GUARDS, 0);
     #[cfg(feature = "diagnostics")]
     held::took(&held::GUARDS);
-    // With `VICTORY_PORT_GUARD=1`: what faults opened meanwhile.
+    // With the guard port (`VICTORY_PORT_GUARD`, [`port_guard`]): what faults opened meanwhile.
     if port_guard() {
         drain_faults(&mut g);
     }
@@ -1122,7 +1122,7 @@ pub(crate) mod fault_waits {
 
     /// Faults handled, their time in the handler, faults that waited for
     /// the guards' lock, and the time they waited (ns), since the last line.
-    /// Then, with `VICTORY_PORT_GUARD=1`, faults opened under their block's
+    /// Then, with the guard port ([`port_guard`]), faults opened under their block's
     /// claim and their waits for a claim or the shown views' lock (ns).
     static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
     /// The longest wait since the last line (ns).
@@ -1154,7 +1154,7 @@ pub(crate) mod fault_waits {
         let longest = LONGEST.swap(0, Relaxed) as f64;
         tracing::info!(
             "guard faults of the title's threads per frame: {:.0}, {:.2} ms in the handler; {:.0} waited for the guards' lock, \
-             {:.2} ms in all; {:.0} taken under the block's claim (VICTORY_PORT_GUARD=1), {:.2} ms waiting for a claim or the \
+             {:.2} ms in all; {:.0} taken under the block's claim (VICTORY_PORT_GUARD), {:.2} ms waiting for a claim or the \
              views' lock (longest wait {:.2} ms since the last line)",
             n / frames,
             ns / frames / 1e6,
@@ -1748,7 +1748,9 @@ impl Bits {
 static PUBLISHED: Bits = Bits::new();
 
 /// Whether the title's write faults on guarded blocks are taken without
-/// the guards' lock (`VICTORY_PORT_GUARD=1`; off by default). After
+/// the guards' lock (`VICTORY_PORT_GUARD`; on by default since run 369,
+/// `0` off: 90.2 ms by wall against 95.8, the title's ~37 ms a frame of
+/// waits for the lock gone, `inplace/GUARD-WAITS.md` §5). After
 /// AvatarManz's port 6, re-made for our guards.
 ///
 /// In run 344, 290-303 of the 400-429 guard faults a frame waited for the
@@ -1780,7 +1782,7 @@ static PUBLISHED: Bits = Bits::new();
 /// views' lock under its claim; nobody takes a claim with that lock held.
 pub(crate) fn port_guard() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PORT_GUARD").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PORT_GUARD").is_none_or(|v| v != "0"))
 }
 
 /// With [`port_guard`]: blocks made read-only by our hand (as
@@ -2649,7 +2651,7 @@ fn protect(g: &mut Guards, from: usize, to: usize) {
             ) != 0
         }
     };
-    // With `VICTORY_PORT_GUARD=1`: the blocks are claimed while their
+    // With the guard port (`VICTORY_PORT_GUARD`, [`port_guard`]): the blocks are claimed while their
     // protection changes, and armed with it.
     let _claims = Claims::of(from..to);
     let note = |g: &mut Guards, from: usize, to: usize| {
@@ -3214,7 +3216,7 @@ pub(crate) fn owner_arm(at: usize, len: usize) -> bool {
         plan.push((block, shows));
     }
     drop(s);
-    // With `VICTORY_PORT_GUARD=1`: claimed while their protection changes;
+    // With the guard port (`VICTORY_PORT_GUARD`, [`port_guard`]): claimed while their protection changes;
     // a block a fault opened that the guards have not taken in is written
     // (as `lazy_refusal` refuses).
     let _claims = Claims::of(
@@ -3630,7 +3632,7 @@ pub(crate) unsafe extern "system" fn on_write(
     }
     #[cfg(feature = "diagnostics")]
     let fault_began = std::time::Instant::now();
-    // With `VICTORY_PORT_GUARD=1`: under the block's claim, not the lock.
+    // With the guard port (`VICTORY_PORT_GUARD`, [`port_guard`]): under the block's claim, not the lock.
     if port_guard() {
         let (fast, _waited) = fast_open(at);
         match fast {
@@ -4457,7 +4459,7 @@ mod tests {
     }
 
     /// Threads write guarded blocks while other askings guard blocks of
-    /// the same view again and again (with `VICTORY_PORT_GUARD=1` the
+    /// the same view again and again (with the guard port, [`port_guard`], the
     /// faults take the blocks' claims, not the guards' lock): no fault goes
     /// unhandled, and each write is reported by the first asking after it.
     #[test]
