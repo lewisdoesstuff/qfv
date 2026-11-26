@@ -4393,8 +4393,12 @@ fn texture_state(this: This) -> String {
         Some((uploaded, dirty)) => format!("staged=yes uploaded={uploaded} dirty={dirty}"),
         None => "staged=no".into(),
     };
+    // `VICTORY_STAGED_CHECK`: what was uploaded against the memory now.
+    let check = crate::texture::staged_check(this)
+        .map(|c| format!(" {c}"))
+        .unwrap_or_default();
     format!(
-        "{}x{} f{} levels={} host_copy={} {staged} host_written={} title_fills={} {}",
+        "{}x{} f{} levels={} host_copy={} {staged} host_written={} title_fills={} {}{check}",
         u64::from(words[4]) | u64::from(words[5]) << 32,
         words[6],
         words[8],

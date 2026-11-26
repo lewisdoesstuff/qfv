@@ -1798,6 +1798,100 @@ pub(crate) fn staged_state(resource: This) -> Option<(bool, bool)> {
     Some((staging.uploaded.load(Relaxed), staging.dirty.load(Relaxed)))
 }
 
+/// `VICTORY_STAGED_CHECK=1` (diagnostics; with `VICTORY_LIST_SLOTS`): for
+/// the frame listing, whether a title texture's staging buffer (what was
+/// last detiled, and what an upload sends to its host copy) still holds
+/// what its title memory holds now. Title memory is detiled again into a
+/// scratch buffer and compared level by level (the first layer). Each
+/// texture once a run: `None` after its first look, or without the switch
+/// or a staging buffer.
+///
+/// For each level: `ok` (the same bytes), or the part of its bytes that
+/// differ, then how much of the staging buffer's level is zeros and how
+/// much of the memory's is (`d12% z0%/z0%`); `held-not` for a level the
+/// staging buffer holds no bytes of (levels on demand).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn staged_check(resource: This) -> Option<String> {
+    use std::fmt::Write;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_STAGED_CHECK").is_some_and(|v| v == "1")) {
+        return None;
+    }
+    static LOOKED: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+    if !LOOKED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert(resource as usize)
+    {
+        return None;
+    }
+    let staging = STAGING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()?
+        .get(&(resource as usize))?
+        .clone();
+    let held = if staging.on_demand {
+        staging.detiled.load(std::sync::atomic::Ordering::Relaxed)
+    } else {
+        u32::MAX
+    };
+    let zeros = |b: &[u8]| b.iter().filter(|&&x| x == 0).count() * 100 / b.len().max(1);
+    let size = staging.layout.size as usize;
+    let mut text = String::new();
+    with_title(staging.memory, size, |tiled| {
+        for (i, (footprint, &rows)) in staging.footprints.iter().zip(&staging.rows).enumerate() {
+            let (mip, slice) = (i as u32 % staging.mips, i as u32 / staging.mips);
+            if slice > 0 {
+                break;
+            }
+            if mip < 32 && held & (1 << mip) == 0 {
+                let _ = write!(text, " m{mip}:held-not");
+                continue;
+            }
+            let f = footprint.Footprint;
+            let pitch = f.RowPitch as usize;
+            let len = pitch * rows as usize * f.Depth as usize;
+            // SAFETY: the subresource's part of the mapped staging buffer
+            // (read only; a detiling under way shows as a difference).
+            let staged = unsafe {
+                std::slice::from_raw_parts(
+                    staging.data.add(footprint.Offset as usize).cast_const(),
+                    len,
+                )
+            };
+            let mut fresh = vec![0u8; len];
+            if staging
+                .layout
+                .detile(tiled, mip, slice, &mut fresh, pitch, pitch * rows as usize)
+                .is_err()
+            {
+                let _ = write!(text, " m{mip}:no-detile");
+                continue;
+            }
+            let differ = staged.iter().zip(&fresh).filter(|(a, b)| a != b).count();
+            if differ == 0 {
+                let _ = write!(text, " m{mip}:ok");
+            } else {
+                let _ = write!(
+                    text,
+                    " m{mip}:d{}% z{}%/z{}%",
+                    (differ * 100).div_ceil(len.max(1)),
+                    zeros(staged),
+                    zeros(&fresh)
+                );
+            }
+        }
+    });
+    Some(format!(
+        "check=[{}] uploaded={} dirty={}",
+        text.trim_start(),
+        staging.uploaded.load(std::sync::atomic::Ordering::Relaxed),
+        staging.dirty.load(std::sync::atomic::Ordering::Relaxed)
+    ))
+}
+
 pub(crate) fn is_staged(resource: This) -> bool {
     let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     map.as_ref()
