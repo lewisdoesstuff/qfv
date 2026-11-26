@@ -79,6 +79,11 @@ fn left_to_draws_when(view: &View, now: bool) -> bool {
     }
 }
 
+/// Whether `view` is a placed texture shader view the switch makes at once.
+fn placed_texture_now(view: &View) -> bool {
+    placed_now() && !left_to_draws_when(view, true) && matches!(view, View::Placed(..))
+}
+
 /// `VICTORY_PLACED_NOW=1` (off by default): see [`left_to_draws`].
 fn placed_now() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -228,9 +233,15 @@ impl HostHeap {
                             null_for(&view, self.cpu(index));
                         }
                         self.note_kind(index, &view);
+                        // With `VICTORY_PLACED_NOW`, a placed texture made
+                        // too early (its memory not mapped yet: run 403's cyan
+                        // mangroves) is left to the draws that read it, as
+                        // before the switch, rather than kept failed.
+                        let retry =
+                            later || kept.is_none() && !for_draw && placed_texture_now(&view);
                         self.keep(index, kept.flatten());
                         // The key last: one who reads it finds the slot made.
-                        self.set_key(index, if later { 0 } else { key });
+                        self.set_key(index, if retry { 0 } else { key });
                     }
                     Some(view)
                 }
