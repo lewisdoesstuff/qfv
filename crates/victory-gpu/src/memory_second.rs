@@ -22,9 +22,22 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_MEMORY_SECOND").is_some_and(|v| v == "1"))
 }
 
-/// The PC's hard page reads a second (`\Memory\Pages Input/sec`): a PDH
-/// query and its counter, sampled once a line.
-struct Pdh(PDH_HQUERY, PDH_HCOUNTER);
+/// The PC's paging counters, sampled once a line through one PDH query:
+/// hard page reads (all of them, pagefile and mapped files alike), pages
+/// written out (the pagefile and dirty mapped pages), faults met from the
+/// file cache, the pagefile's use in percent, and bytes read from disk. Pages
+/// read with few written and the pagefile flat is file I/O (mapped data
+/// files streaming in); pages written and the pagefile filling is memory
+/// pressure.
+const COUNTERS: [&str; 5] = [
+    r"\Memory\Pages Input/sec",
+    r"\Memory\Pages Output/sec",
+    r"\Memory\Cache Faults/sec",
+    r"\Paging File(_Total)\% Usage",
+    r"\PhysicalDisk(_Total)\Disk Read Bytes/sec",
+];
+
+struct Pdh(PDH_HQUERY, Vec<PDH_HCOUNTER>);
 
 // SAFETY: PDH handles may be used from any thread; the mutex keeps one at a
 // time.
@@ -33,37 +46,80 @@ unsafe impl Send for Pdh {}
 fn pdh() -> Option<&'static Mutex<Pdh>> {
     static PDH: OnceLock<Option<Mutex<Pdh>>> = OnceLock::new();
     PDH.get_or_init(|| {
-        let path: Vec<u16> = "\\Memory\\Pages Input/sec\0".encode_utf16().collect();
         let mut query: PDH_HQUERY = std::ptr::null_mut();
-        let mut counter: PDH_HCOUNTER = std::ptr::null_mut();
-        // SAFETY: out-parameters of the calls; a NUL-ended path.
-        unsafe {
-            if PdhOpenQueryW(std::ptr::null(), 0, &mut query) != 0
-                || PdhAddEnglishCounterW(query, path.as_ptr(), 0, &mut counter) != 0
-            {
-                return None;
-            }
-            // A rate needs two samples: the first is taken here.
-            PdhCollectQueryData(query);
+        // SAFETY: an out-parameter.
+        if unsafe { PdhOpenQueryW(std::ptr::null(), 0, &mut query) } != 0 {
+            return None;
         }
-        Some(Mutex::new(Pdh(query, counter)))
+        let mut counters = Vec::new();
+        for path in COUNTERS {
+            let path: Vec<u16> = path.encode_utf16().chain([0]).collect();
+            let mut counter: PDH_HCOUNTER = std::ptr::null_mut();
+            // SAFETY: a live query, a NUL-ended path and an out-parameter; a
+            // counter that cannot be had stays null and reads as unknown.
+            if unsafe { PdhAddEnglishCounterW(query, path.as_ptr(), 0, &mut counter) } != 0 {
+                counter = std::ptr::null_mut();
+            }
+            counters.push(counter);
+        }
+        // A rate needs two samples: the first is taken here.
+        // SAFETY: a live query.
+        unsafe { PdhCollectQueryData(query) };
+        Some(Mutex::new(Pdh(query, counters)))
     })
     .as_ref()
 }
 
-/// Hard page reads a second since the last asking; `None` if PDH could not
-/// be had.
+/// [`COUNTERS`] since the last asking (`None` each for one PDH could not
+/// give).
+fn paging() -> [Option<f64>; 5] {
+    let mut out = [None; 5];
+    let Some(pdh) = pdh() else { return out };
+    let pdh = pdh.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: a live query.
+    if unsafe { PdhCollectQueryData(pdh.0) } != 0 {
+        return out;
+    }
+    for (slot, &counter) in out.iter_mut().zip(&pdh.1) {
+        if counter.is_null() {
+            continue;
+        }
+        let mut value = PDH_FMT_COUNTERVALUE::default();
+        // SAFETY: a live counter and an out-parameter; the value was asked
+        // for as a double.
+        unsafe {
+            if PdhGetFormattedCounterValue(
+                counter,
+                PDH_FMT_DOUBLE,
+                std::ptr::null_mut(),
+                &mut value,
+            ) == 0
+            {
+                *slot = Some(value.Anonymous.doubleValue);
+            }
+        }
+    }
+    out
+}
+
+/// Hard page reads a second since the last asking.
+#[cfg(test)]
 fn hard_reads() -> Option<f64> {
-    let pdh = pdh()?.lock().unwrap_or_else(|e| e.into_inner());
-    let mut value = PDH_FMT_COUNTERVALUE::default();
-    // SAFETY: live handles and an out-parameter.
-    let ok = unsafe {
-        PdhCollectQueryData(pdh.0) == 0
-            && PdhGetFormattedCounterValue(pdh.1, PDH_FMT_DOUBLE, std::ptr::null_mut(), &mut value)
-                == 0
+    paging()[0]
+}
+
+/// The bytes this process read through file reads (not mapped views), from
+/// its start.
+fn read_bytes() -> u64 {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetProcessIoCounters, IO_COUNTERS,
     };
-    // SAFETY: the value was asked for as a double.
-    ok.then(|| unsafe { value.Anonymous.doubleValue })
+    // SAFETY: plain data the call fills in, our own process.
+    unsafe {
+        let mut io: IO_COUNTERS = std::mem::zeroed();
+        GetProcessIoCounters(GetCurrentProcess(), &mut io);
+        io.ReadTransferCount
+    }
 }
 
 /// The memory line, once a second with the frame lines.
@@ -97,15 +153,23 @@ pub(crate) fn line() {
         faults.saturating_sub(before) as f64 / seconds
     };
     let mb = |n: usize| (n as u64 * p.PageSize as u64) >> 20;
+    static READ: AtomicU64 = AtomicU64::new(0);
+    let read = read_bytes();
+    let read_mb = read.saturating_sub(READ.swap(read, Relaxed)) as f64 / seconds / (1 << 20) as f64;
+    let [input, output, cache, pagefile, disk] = paging();
+    let n = |v: Option<f64>| v.map_or_else(|| "?".to_owned(), |v| format!("{v:.0}"));
     tracing::info!(
-        "memory this second (VICTORY_MEMORY_SECOND): the process {} MB private, {} MB in memory, {per_second:.0} page faults a second; \
-         the PC {} MB free, {} MB committed of {} MB; hard page reads {} a second",
+        "memory this second (VICTORY_MEMORY_SECOND): the process {} MB private, {} MB in memory, {per_second:.0} page faults a second,          {read_mb:.1} MB a second read through files; the PC {} MB free, {} MB committed of {} MB; hard page reads {} a second, pages          written out {}, cache faults {}, the pagefile {}% used, {} MB a second read from disk",
         c.PagefileUsage as u64 >> 20,
         c.WorkingSetSize as u64 >> 20,
         mb(p.PhysicalAvailable),
         mb(p.CommitTotal),
         mb(p.CommitLimit),
-        hard_reads().map_or_else(|| "?".to_owned(), |r| format!("{r:.0}")),
+        n(input),
+        n(output),
+        n(cache),
+        pagefile.map_or_else(|| "?".to_owned(), |v| format!("{v:.1}")),
+        n(disk.map(|b| b / (1 << 20) as f64)),
     );
 }
 
