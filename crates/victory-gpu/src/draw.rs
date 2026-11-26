@@ -615,7 +615,9 @@ pub(crate) static HEAP_PASS_TIMES: [AtomicU64; 13] = [const { AtomicU64::new(0) 
 /// Whether the pass over the heap's buffer views passes over a written
 /// slot whose record (tag, view and generation) is the one it found there
 /// at its last look, and whose host slot is still made as that record says
-/// (`VICTORY_HEAP_SAME=1`; off by default). `mirror` would do nothing for
+/// (on by default since base30, after runs 243-248: the loop over the
+/// slots 37-51 ms a frame against 53-80, end frame alike;
+/// `VICTORY_HEAP_SAME=0` as before). `mirror` would do nothing for
 /// it and `buffer_copy` find the copy it found then, so the slot keeps its
 /// range. In run 238 the loop over the slots was 53-80 ms of the pass's
 /// 60-90 (`mirror` 24-38, `buffer_copy` 14-23), and some 55% of the
@@ -636,7 +638,7 @@ pub(crate) static HEAP_PASS_TIMES: [AtomicU64; 13] = [const { AtomicU64::new(0) 
 /// might name another one.
 fn same_records() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SAME").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SAME").is_none_or(|v| v != "0"))
 }
 
 /// Whether the pass over the heap's buffer views looks at every slot a
