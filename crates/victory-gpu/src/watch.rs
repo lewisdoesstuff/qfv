@@ -1109,6 +1109,47 @@ fn locked<T>(lock: &'static Mutex<T>, which: usize) -> std::sync::MutexGuard<'st
     }
 }
 
+/// Diagnostics: the title's threads' guard faults and their waits for the
+/// guards' lock, which our refreshes, askings and re-arming hold too
+/// (AvatarManz's port 6 found 29 ms a frame of such waits on theirs).
+#[cfg(feature = "diagnostics")]
+pub(crate) mod fault_waits {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    /// Faults handled, their time in the handler, faults that waited for
+    /// the guards' lock, and the time they waited (ns), since the last line.
+    static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    /// The longest wait since the last line (ns).
+    static LONGEST: AtomicU64 = AtomicU64::new(0);
+
+    pub(crate) fn waited(ns: u64) {
+        if ns > 0 {
+            COUNTS[2].fetch_add(1, Relaxed);
+            COUNTS[3].fetch_add(ns, Relaxed);
+            LONGEST.fetch_max(ns, Relaxed);
+        }
+    }
+
+    pub(crate) fn handled(ns: u64) {
+        COUNTS[0].fetch_add(1, Relaxed);
+        COUNTS[1].fetch_add(ns, Relaxed);
+    }
+
+    /// Per frame.
+    pub(crate) fn line(frames: f64) {
+        let [n, ns, waits, waited] = [0, 1, 2, 3].map(|i| COUNTS[i].swap(0, Relaxed) as f64);
+        let longest = LONGEST.swap(0, Relaxed) as f64;
+        tracing::info!(
+            "guard faults of the title's threads per frame: {:.0}, {:.2} ms in the handler; {:.0} waited for the guards' lock,              {:.2} ms in all (longest {:.2} ms since the last line)",
+            n / frames,
+            ns / frames / 1e6,
+            waits / frames,
+            waited / frames / 1e6,
+            longest / 1e6
+        );
+    }
+}
+
 /// Nanoseconds this thread has waited for the guards' lock and for the
 /// shown views' lock since it started (DirectStorage's debug summary
 /// subtracts two of these around a request).
@@ -3317,7 +3358,11 @@ pub(crate) unsafe extern "system" fn on_write(
     // Held across both checks: another thread may have opened the block
     // since this one faulted, and a copy may have guarded it again since
     // (then it is ours again, not read-only for some other reason).
+    #[cfg(feature = "diagnostics")]
+    let (fault_began, waited_before) = (std::time::Instant::now(), lock_waits()[0]);
     let mut g = guards();
+    #[cfg(feature = "diagnostics")]
+    fault_waits::waited(lock_waits()[0] - waited_before);
     if open(&mut g, at, at + 1, opened::FAULT) != 0 {
         drop(g);
         #[cfg(feature = "diagnostics")]
@@ -3327,6 +3372,8 @@ pub(crate) unsafe extern "system" fn on_write(
             unsafe { crate::write_sites::guard_fault(info, at, BLOCK) };
         }
         crate::framelog::add(crate::framelog::T::GuardFaults, 1);
+        #[cfg(feature = "diagnostics")]
+        fault_waits::handled(fault_began.elapsed().as_nanos() as u64);
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     if writable(at) {

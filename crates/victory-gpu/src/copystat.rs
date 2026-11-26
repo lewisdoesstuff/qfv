@@ -1569,6 +1569,7 @@ pub(crate) fn log(frames: f64) {
     );
     crate::owner::line(frames);
     crate::watch::lazy_line(frames);
+    crate::watch::fault_waits::line(frames);
     crate::draw::window_line(frames);
     tracing::info!(
         "  waits for every earlier shader write, per frame: {:.0} for the title's barrier groups, {:.0} \
