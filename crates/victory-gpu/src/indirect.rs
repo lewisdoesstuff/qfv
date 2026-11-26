@@ -218,6 +218,13 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV_G
         if (ahead && g.x > 65535u) {
             g = uint3(0, 0, 0);
         }
+#ifdef ZERO_GARBAGE
+        // Any record over the most a mesh dispatch runs, ahead of its draw
+        // or not, is one the title has not written: empty.
+        if (any(g > uint3(65535u, 1u, 1u))) {
+            g = uint3(0, 0, 0);
+        }
+#endif
         asked = g.x;
         g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
         cost = g.x * g.y * g.z * 128u;
@@ -390,7 +397,35 @@ fn make() -> windows::core::Result<Clamp> {
 }
 
 fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
+    if zero_garbage() {
+        return make_from(
+            device,
+            &format!(
+                "#define ZERO_GARBAGE 1
+{SOURCE}"
+            ),
+        );
+    }
     make_from(device, SOURCE)
+}
+
+/// Whether every mesh record over the most a dispatch runs (x over 65,535,
+/// or y or z over 1) is made empty, not only those ahead of their draw
+/// (`VICTORY_INDIRECT_ZERO_GARBAGE=1`; off by default). An unwritten slot
+/// holds all ones, which the clamp otherwise cuts to 65,535 groups and
+/// runs. After M1LK e2825136 (from ApexIV 1acecac, upstream #1799), its
+/// zeroing only: our budget already gives a record that does not fit
+/// nothing. A hang lead: 388/401/402 died on one mesh-pass list that never
+/// finished (hangs-2026-11-26.md).
+fn zero_garbage() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_INDIRECT_ZERO_GARBAGE").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("the indirect clamp makes every oversized mesh record empty (VICTORY_INDIRECT_ZERO_GARBAGE=1)");
+        }
+        on
+    })
 }
 
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
@@ -2486,10 +2521,17 @@ void main(uint3 group : SV_GroupID) {
             )
         };
         // Slot i holds record i as the clamp leaves a mesh record clamped
-        // alone: the groups bounded to 65,535 and the other two to one.
+        // alone: the groups bounded to 65,535 and the other two to one; with
+        // `VICTORY_INDIRECT_ZERO_GARBAGE=1` a record over that is empty.
         let want: Vec<[u32; 3]> = records
             .iter()
-            .map(|(_, w)| [w[0].min(65535), w[1].min(1), w[2].min(1)])
+            .map(|(_, w)| {
+                if zero_garbage() && (w[0] > 65535 || w[1] > 1 || w[2] > 1) {
+                    [0, 0, 0]
+                } else {
+                    [w[0].min(65535), w[1].min(1), w[2].min(1)]
+                }
+            })
             .collect();
         for (i, want) in want.iter().enumerate() {
             assert_eq!(
@@ -2595,6 +2637,18 @@ void main(uint3 group : SV_GroupID) {
                         out[i * 8 + 3],
                         u32::MAX,
                         "the words after the record are copied as they are"
+                    );
+                }
+                assert_eq!(spent, charged_filled, "unfilled slots charge nothing");
+                assert_eq!(largest, 519, "and are not counted as asked for");
+            } else if zero_garbage() {
+                // `VICTORY_INDIRECT_ZERO_GARBAGE=1`: the unfilled (all ones)
+                // slots are empty whether or not ahead of their draw.
+                for i in filled.len()..RECORDS as usize {
+                    assert_eq!(
+                        out[i * 8..i * 8 + 3],
+                        [0, 0, 0],
+                        "unfilled slot {i} must come out empty"
                     );
                 }
                 assert_eq!(spent, charged_filled, "unfilled slots charge nothing");
