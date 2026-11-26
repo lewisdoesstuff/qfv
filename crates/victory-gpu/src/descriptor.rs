@@ -12,6 +12,8 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 
 #[cfg(windows)]
 pub(crate) mod host;
+#[cfg(windows)]
+mod sync_thread;
 
 const HEAP_IIDS: [Iid; 4] = [
     guid(
@@ -186,6 +188,12 @@ pub(crate) fn sync_heaps() {
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SYNC").is_none_or(|v| v != "0")) {
         return;
     }
+    // With `VICTORY_SYNC_THREAD=1`, a thread of its own looks at the
+    // changed pages while the lists record; here, the ones it has not.
+    if sync_thread::on() {
+        sync_thread::catch_up();
+        return;
+    }
     let started = std::time::Instant::now();
     let (mut pages, mut looked, mut mirrored) = (0u64, 0u64, 0u64);
     let mut page_bytes: Vec<u8> = Vec::new();
@@ -200,50 +208,17 @@ pub(crate) fn sync_heaps() {
             continue;
         };
         let step = u64::from(step);
-        // Capped host heaps have no counterparts for the title slots reserved
-        // for per-draw tables; raw writes there must not be mirrored.
-        let mirrored_count = heap.desc.count.min(host.count());
         for (range_from, range_end) in written.take(start as usize, end as usize) {
             let mut page = range_from & !(crate::watch::PAGE - 1);
             while page < range_end {
                 let from = page.max(range_from);
                 let to = (page + crate::watch::PAGE).min(range_end);
-                // The page's records are read through the kernel, into a
-                // copy: a page the title unmaps meanwhile fails the read
-                // where 2,048 reads in place would fault.
-                page_bytes.resize(to - from, 0);
-                if crate::host::read_into(from as *const u8, &mut page_bytes) {
+                if let Some((seen, made)) =
+                    look_at_page(heap, host, (start, step), (from, to), &mut page_bytes)
+                {
                     pages += 1;
-                    let slots = changed_slots(from, to, start as usize, step, mirrored_count);
-                    // The page's records in one go, under one lock
-                    // (`HostHeap::mirror_copied_page`); one by one below
-                    // with `VICTORY_HEAP_SYNC_PAGE=0`.
-                    let slots = if page_at_once() {
-                        let (seen, made) =
-                            host.mirror_copied_page(slots, (start, step), from, &page_bytes);
-                        looked += seen;
-                        mirrored += made;
-                        0..0
-                    } else {
-                        slots
-                    };
-                    for index in slots {
-                        let handle = start + index * step;
-                        // A record that straddles the range's ends is left
-                        // to the range that holds its first byte.
-                        let Some(at) = (handle as usize).checked_sub(from) else {
-                            continue;
-                        };
-                        let Some(record) = page_bytes.get(at..at + step as usize) else {
-                            continue;
-                        };
-                        looked += 1;
-                        // Only a record that is not the one last seen there
-                        // (`HostHeap::mirror_copied`).
-                        if host.mirror_copied(index as u32, handle, record) {
-                            mirrored += 1;
-                        }
-                    }
+                    looked += seen;
+                    mirrored += made;
                 }
                 page += crate::watch::PAGE;
             }
@@ -260,6 +235,56 @@ pub(crate) fn sync_heaps() {
     }
 }
 
+/// [`sync_heaps`]' look at the changed range `[from, to)` (in one page) of
+/// the placed heap `heap` at `start`, of `step` bytes a record, whose host
+/// heap is `host`: its records read and those not last seen there mirrored.
+/// The records looked at and mirrored; `None` if the page could not be read.
+#[cfg(windows)]
+fn look_at_page(
+    heap: &Heap,
+    host: &host::HostHeap,
+    (start, step): (u64, u64),
+    (from, to): (usize, usize),
+    page_bytes: &mut Vec<u8>,
+) -> Option<(u64, u64)> {
+    // Capped host heaps have no counterparts for the title slots reserved
+    // for per-draw tables; raw writes there must not be mirrored.
+    let mirrored_count = heap.desc.count.min(host.count());
+    // The page's records are read through the kernel, into a copy: a page
+    // the title unmaps meanwhile fails the read where 2,048 reads in place
+    // would fault.
+    page_bytes.resize(to - from, 0);
+    if !crate::host::read_into(from as *const u8, page_bytes) {
+        return None;
+    }
+    let slots = changed_slots(from, to, start as usize, step, mirrored_count);
+    // The page's records in one go, under one lock
+    // (`HostHeap::mirror_copied_page`); one by one below with
+    // `VICTORY_HEAP_SYNC_PAGE=0`.
+    if page_at_once() {
+        return Some(host.mirror_copied_page(slots, (start, step), from, page_bytes));
+    }
+    let (mut looked, mut mirrored) = (0, 0);
+    for index in slots {
+        let handle = start + index * step;
+        // A record that straddles the range's ends is left to the range
+        // that holds its first byte.
+        let Some(at) = (handle as usize).checked_sub(from) else {
+            continue;
+        };
+        let Some(record) = page_bytes.get(at..at + step as usize) else {
+            continue;
+        };
+        looked += 1;
+        // Only a record that is not the one last seen there
+        // (`HostHeap::mirror_copied`).
+        if host.mirror_copied(index as u32, handle, record) {
+            mirrored += 1;
+        }
+    }
+    Some((looked, mirrored))
+}
+
 /// Since the last frame line, of [`sync_heaps`]: changed pages of placed
 /// shader-visible heaps looked at, slots on them, slots whose record was
 /// not the one last seen (mirrored), and the microseconds it took.
@@ -271,6 +296,7 @@ pub(crate) static SYNCED: [std::sync::atomic::AtomicU64; 4] =
 /// Nothing while no heap page changed.
 #[cfg(windows)]
 pub(crate) fn sync_line(frames: f64) {
+    sync_thread::line(frames);
     let [pages, looked, mirrored, micros] =
         [0, 1, 2, 3].map(|i| SYNCED[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if pages == 0 {
@@ -1264,6 +1290,74 @@ mod tests {
         assert_eq!(increment_size(null, 9), 0);
         let bad = HeapDesc { kind: 9, ..desc };
         assert_eq!(create(bad, none, &mut h), E_INVALIDARG);
+    }
+
+    /// With the heap sync's thread (`sync_thread`): a record the thread
+    /// took from the watch and did not look at yet, and one written after
+    /// its pass, are both made by the worker's catch-up before the
+    /// submission; one written before its pass, by the pass.
+    #[cfg(windows)]
+    #[test]
+    fn the_catch_up_makes_what_the_sync_thread_did_not() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        let memory = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                crate::watch::PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!memory.is_null());
+        let desc = HeapDesc {
+            kind: SAMPLERS,
+            count: 64,
+            flags: SHADER_VISIBLE,
+            nodes: 1,
+        };
+        let placement = Placement {
+            address: memory as u64,
+            size: 64 * 16,
+        };
+        let mut h: This = std::ptr::null();
+        assert_eq!(create(desc, placement, &mut h), S_OK);
+        if let Some(host) = heap(h).host() {
+            let mut elsewhere = [0u64; 2];
+            let source = elsewhere.as_mut_ptr() as u64;
+            let sampler = [21, 3, 3, 3, 0, 1, 0, 0, 0, 0, 0, 0x7f7f_ffff, 0];
+            create_sampler(std::ptr::null(), &sampler, source);
+            let write = |slot: usize| {
+                // SAFETY: the heap slot and source both hold 16 descriptor bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        source as *const u8,
+                        memory.cast::<u8>().add(slot * 16),
+                        16,
+                    )
+                }
+            };
+            // Taken by the thread, not looked at: the catch-up makes it.
+            write(5);
+            sync_thread::take_now();
+            assert!(!host.made(5));
+            sync_thread::catch_up();
+            assert!(host.made(5));
+            // Written before a pass: the pass makes it.
+            write(6);
+            sync_thread::pass_now();
+            assert!(host.made(6));
+            // Written after the pass: the catch-up makes it.
+            write(7);
+            assert!(!host.made(7));
+            sync_thread::catch_up();
+            assert!(host.made(7));
+        }
+        slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+        // SAFETY: this allocation belongs to the test.
+        unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
     }
 
     /// A descriptor copied into a placed heap as bytes is mirrored before
