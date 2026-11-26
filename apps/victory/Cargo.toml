@@ -26,6 +26,7 @@ walkdir.workspace = true
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading"] }
 
 [features]
+default = ["mimalloc"]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.
 diagnostics = [
@@ -34,6 +35,9 @@ diagnostics = [
     "victory-loader/diagnostics",
     "victory-shader/diagnostics",
 ]
+# Rust allocations through mimalloc instead of the process heap the title and
+# the drivers share (VICTORY_ALLOC=system goes back for a run).
+mimalloc = ["victory-hle/mimalloc"]
 
 [lints]
 workspace = true
