@@ -417,10 +417,21 @@ pub(crate) fn removal_context() -> String {
 /// Says [`removal_context`] in the log, once: called by whoever finds the
 /// host device removed.
 pub(crate) fn log_removal_context() {
-    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !(trail_on() || dred_any()) || SAID.swap(true, Ordering::Relaxed) {
+    // Said once, and whoever comes second waits for it to be said: the
+    // thread that ends the run (`fail`) must not exit while another is
+    // still writing it (run 377: a recording thread found the removal and
+    // took the report, the submitting thread failed and exited 1 ms later,
+    // and nothing of it reached the log). Said also with device-removed
+    // data off when the hang ring or marks are on (the Aftermath runs).
+    static SAID: std::sync::Once = std::sync::Once::new();
+    if !(trail_on() || dred_any() || crate::hang_ring::on() || crate::hang_marks::on()) {
         return;
     }
+    SAID.call_once(say_removal_context);
+}
+
+/// [`log_removal_context`]'s text, said once.
+fn say_removal_context() {
     if trail_on() {
         tracing::error!("when the host device went: {}", removal_context());
     }
