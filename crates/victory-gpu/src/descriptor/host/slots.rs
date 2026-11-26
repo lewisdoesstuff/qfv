@@ -59,7 +59,7 @@ pub(crate) fn show_new_later() -> bool {
 }
 
 /// Whether `mirror` (not for a draw) leaves slot view `view` to the draws
-/// that read it: buffer views, and (unless `VICTORY_PLACED_NOW=1`) views of
+/// that read it: buffer views, and (with `VICTORY_PLACED_NOW=0`) views of
 /// textures the title placed in memory itself, which `View::is_buffer`
 /// counts as buffers. A slot left so is null until a draw mirrors it for
 /// itself, and one a shader picks by index that no draw names never is
@@ -84,10 +84,14 @@ fn placed_texture_now(view: &View) -> bool {
     placed_now() && !left_to_draws_when(view, true) && matches!(view, View::Placed(..))
 }
 
-/// `VICTORY_PLACED_NOW=1` (off by default): see [`left_to_draws`].
+/// `VICTORY_PLACED_NOW` (on by default, `=0` off; run 403: "refused" marks
+/// 760k -> 0, the child's face and the police windows right): see
+/// [`left_to_draws`].
 fn placed_now() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_NOW").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        crate::switches::on_unless_0(std::env::var_os("VICTORY_PLACED_NOW").as_deref())
+    })
 }
 
 /// Tests: [`show_new_later`] as if set.
