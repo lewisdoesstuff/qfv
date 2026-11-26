@@ -721,6 +721,7 @@ static COUNTS: Counts = Counts {
 };
 
 /// The frame report's line, per frame over `frames` (counts taken).
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn line(frames: f64) {
     if !on() || frames <= 0.0 {
         return;

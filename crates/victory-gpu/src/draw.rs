@@ -586,6 +586,159 @@ type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
 /// read stale.
 #[cfg(feature = "diagnostics")]
 pub(crate) static HEAP_VIEWS_ELSEWHERE: AtomicU64 = AtomicU64::new(0);
+/// Whether the pass over the heap's buffer views makes the slots it finds
+/// to make on the kept threads too (`VICTORY_HEAP_WIDE=1`; off: one by
+/// one on the thread that binds, as before). The pass runs once a frame
+/// inside the first `bind` that needs it, on that recording thread: in
+/// run 289 its loop was 34.5 ms of one thread's frame (13.4 in `mirror`),
+/// the heaviest of the recording jobs. Which slots to make, and the ranges
+/// kept for them, stay on the binding thread, in the slots' order; only
+/// the making (`mirror` under each slot's lock, and the host copy the
+/// slot shows) is spread ([`make_heap_slots`]).
+fn heap_wide() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_WIDE").is_some_and(|v| v == "1"))
+}
+
+/// Whether the pass over the heap's buffer views does its per-slot
+/// diagnostics (`VICTORY_HEAP_DIAG=1`; off by default, so that the
+/// diagnostics builds the runs measure do on this path what a release
+/// build does): the records seen unchanged and why, the time in `mirror`
+/// and `buffer_copy` and by view kind, and the views whose slot shows
+/// another copy. The map of records seen alone was about 6 ms a frame of
+/// the pass's thread in run 283's profile. The pass's own times (the
+/// loop, the spans, the refreshes) are measured either way.
+fn heap_diag() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_DIAG").is_some_and(|v| v == "1"))
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    false
+}
+
+/// A slot the pass over buffer views made ([`make_heap_slot`]): whether
+/// it holds a view of ours, the host copy and range it shows, and the
+/// nanoseconds in `mirror` and `buffer_copy` (with [`heap_diag`]).
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) struct HeapSlot {
+    pub(crate) viewed: bool,
+    copy: Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    mirror_ns: u64,
+    copy_ns: u64,
+}
+
+/// Makes slot `index` (title handle `handle`) of `host` as a draw would,
+/// and finds the host copy its view shows.
+#[cfg_attr(not(feature = "diagnostics"), allow(unused_variables, unused_mut))]
+fn make_heap_slot(
+    host: &crate::descriptor::host::HostHeap,
+    index: u32,
+    handle: u64,
+    diag: bool,
+) -> HeapSlot {
+    #[cfg(feature = "diagnostics")]
+    let key_before = if diag { host.made_key(index) } else { 0 };
+    #[cfg(feature = "diagnostics")]
+    let began = diag.then(std::time::Instant::now);
+    let mirrored = host.mirror(index, handle, true);
+    let mut made = HeapSlot {
+        viewed: mirrored.is_some(),
+        copy: None,
+        mirror_ns: 0,
+        copy_ns: 0,
+    };
+    #[cfg(feature = "diagnostics")]
+    if let Some(began) = began {
+        use crate::descriptor::View;
+        let ns = began.elapsed().as_nanos() as u64;
+        made.mirror_ns = ns;
+        let kind = match &mirrored {
+            Some(View::Constant(..)) => 0,
+            Some(View::Shader(r, _)) => {
+                if crate::resource::buffer_bytes(*r as crate::object::This).is_some() {
+                    1
+                } else {
+                    2
+                }
+            }
+            Some(View::Unordered(..)) => 3,
+            Some(View::Placed(..)) => 4,
+            _ => 5,
+        };
+        let k = &HEAP_MIRROR_KINDS[kind];
+        k[0].fetch_add(1, Ordering::Relaxed);
+        if host.made_key(index) != key_before {
+            k[1].fetch_add(1, Ordering::Relaxed);
+        }
+        k[2].fetch_add(ns, Ordering::Relaxed);
+    }
+    let Some(view) = mirrored else {
+        return made;
+    };
+    #[cfg(feature = "diagnostics")]
+    let began = diag.then(std::time::Instant::now);
+    made.copy = crate::descriptor::host::buffer_copy(&view);
+    #[cfg(feature = "diagnostics")]
+    if let Some(began) = began {
+        made.copy_ns = began.elapsed().as_nanos() as u64;
+    }
+    made
+}
+
+/// Slots made per piece of work by [`make_heap_slots`].
+const HEAP_SLOTS_A_JOB: usize = 256;
+
+/// [`make_heap_slot`] for each of `todo` (position in the pass, slot,
+/// handle), on the kept threads and this one; the results in `todo`'s
+/// order. Each slot is made under its own lock, as draws on other threads
+/// make slots at the same moment.
+pub(crate) fn make_heap_slots(
+    host: &crate::descriptor::host::HostHeap,
+    todo: &[(usize, u32, u64)],
+    diag: bool,
+) -> Vec<HeapSlot> {
+    if todo.len() <= HEAP_SLOTS_A_JOB {
+        return todo
+            .iter()
+            .map(|&(_, index, handle)| make_heap_slot(host, index, handle, diag))
+            .collect();
+    }
+    type Out = std::sync::Mutex<Vec<HeapSlot>>;
+    let pieces: Vec<Vec<(u32, u64)>> = todo
+        .chunks(HEAP_SLOTS_A_JOB)
+        .map(|c| c.iter().map(|&(_, i, h)| (i, h)).collect())
+        .collect();
+    let out: std::sync::Arc<Vec<Out>> =
+        std::sync::Arc::new((0..pieces.len()).map(|_| Out::default()).collect());
+    let at = std::ptr::from_ref(host) as usize;
+    let jobs: Vec<Box<dyn FnOnce() + Send>> = pieces
+        .into_iter()
+        .enumerate()
+        .map(|(k, piece)| {
+            let out = out.clone();
+            Box::new(move || {
+                // SAFETY: the heap outlives the jobs: `wide_run_own`
+                // returns only when every one of them is done, and the
+                // caller holds the heap until then.
+                let host = unsafe { &*(at as *const crate::descriptor::host::HostHeap) };
+                let made: Vec<HeapSlot> = piece
+                    .into_iter()
+                    .map(|(index, handle)| make_heap_slot(host, index, handle, diag))
+                    .collect();
+                *out[k].lock().unwrap_or_else(|e| e.into_inner()) = made;
+            }) as Box<dyn FnOnce() + Send>
+        })
+        .collect();
+    // The caller runs only these jobs while it waits: it holds the pass's
+    // lock, which no job takes, and takes no other caller's work.
+    crate::shadow::wide_run_own(jobs);
+    out.iter()
+        .flat_map(|o| std::mem::take(&mut *o.lock().unwrap_or_else(|e| e.into_inner())))
+        .collect()
+}
+
 /// Passes over the view heap's buffer views for shaders that pick them by
 /// index ([`State::heap_buffers`]), and the microseconds they took.
 pub(crate) static HEAP_BUFFER_PASSES: AtomicU64 = AtomicU64::new(0);
@@ -1836,9 +1989,38 @@ impl State {
         let mut last_keys = LAST_KEYS.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(feature = "diagnostics")]
         let last_keys = last_keys.get_or_insert_with(Default::default);
+        // Diagnostics per slot only with `VICTORY_HEAP_DIAG=1`.
+        let diag = heap_diag();
+        // `VICTORY_HEAP_WIDE`: the slots to make, made after this loop on
+        // the kept threads and this one ([`make_heap_slots`]).
+        let wide = heap_wide();
+        let mut todo: Vec<(usize, u32, u64)> = Vec::new();
+        // Every 64 views while the device lives (a cheap query).
+        let mut check_device = |n: usize, index: u32| {
+            if alive
+                && n % 64 == 63
+                && let Some(why) = crate::descriptor::host::device_removed()
+            {
+                alive = false;
+                GONE.store(true, Ordering::Relaxed);
+                let last: Vec<String> = slots[n.saturating_sub(63)..=n]
+                    .iter()
+                    .filter_map(|&i| {
+                        crate::descriptor::view(heap.handle(i)?).map(|v| format!("{i}: {v:?}"))
+                    })
+                    .map(|s| s.chars().take(200).collect())
+                    .collect();
+                tracing::error!(
+                    why,
+                    slot = index,
+                    "the host device went while buffer views of the heap were made; one of: {last:#?}"
+                );
+                crate::host::log_removal_context();
+            }
+        };
         for (n, &index) in slots.iter().enumerate() {
             #[cfg(feature = "diagnostics")]
-            if let Some(handle) = heap.handle(index) {
+            if diag && let Some(handle) = heap.handle(index) {
                 // SAFETY: the handle is a descriptor slot in title memory.
                 let [_, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
                 let key = u64::from(generation) << 32 | u64::from(i);
@@ -1879,78 +2061,55 @@ impl State {
             let Some(handle) = heap.handle(index) else {
                 continue;
             };
-            #[cfg(feature = "diagnostics")]
-            let key_before = host.made_key(index);
-            #[cfg(feature = "diagnostics")]
-            let mirror_began = std::time::Instant::now();
-            let mirrored = host.mirror(index, handle, true);
-            #[cfg(feature = "diagnostics")]
-            {
-                use crate::descriptor::View;
-                let ns = mirror_began.elapsed().as_nanos() as u64;
-                mirror_ns += ns;
-                let kind = match &mirrored {
-                    Some(View::Constant(..)) => 0,
-                    Some(View::Shader(r, _)) => {
-                        if crate::resource::buffer_bytes(*r as crate::object::This).is_some() {
-                            1
-                        } else {
-                            2
-                        }
-                    }
-                    Some(View::Unordered(..)) => 3,
-                    Some(View::Placed(..)) => 4,
-                    _ => 5,
-                };
-                let k = &HEAP_MIRROR_KINDS[kind];
-                k[0].fetch_add(1, Ordering::Relaxed);
-                if host.made_key(index) != key_before {
-                    k[1].fetch_add(1, Ordering::Relaxed);
-                }
-                k[2].fetch_add(ns, Ordering::Relaxed);
-            }
-            let Some(view) = mirrored else {
+            if wide {
+                todo.push((n, index, handle));
                 continue;
-            };
-            // Every 64 views while the device lives (a cheap query).
-            if alive
-                && n % 64 == 63
-                && let Some(why) = crate::descriptor::host::device_removed()
-            {
-                alive = false;
-                GONE.store(true, Ordering::Relaxed);
-                let last: Vec<String> = slots[n - 63..=n]
-                    .iter()
-                    .filter_map(|&i| {
-                        crate::descriptor::view(heap.handle(i)?).map(|v| format!("{i}: {v:?}"))
-                    })
-                    .map(|s| s.chars().take(200).collect())
-                    .collect();
-                tracing::error!(
-                    why,
-                    slot = index,
-                    "the host device went while buffer views of the heap were made; one of: {last:#?}"
-                );
-                crate::host::log_removal_context();
             }
+            let made = make_heap_slot(host, index, handle, diag);
+            #[cfg(feature = "diagnostics")]
+            {
+                mirror_ns += made.mirror_ns;
+                copy_ns += made.copy_ns;
+            }
+            if !made.viewed {
+                continue;
+            }
+            check_device(n, index);
             // The copy the slot shows (`buffer_copy`), not the one the
             // view's range alone would find.
-            #[cfg(feature = "diagnostics")]
-            let copy_began = std::time::Instant::now();
-            let copy = crate::descriptor::host::buffer_copy(&view);
-            #[cfg(feature = "diagnostics")]
-            {
-                copy_ns += copy_began.elapsed().as_nanos() as u64;
-            }
-            let Some((shadow, address, len)) = copy else {
+            let Some((shadow, address, len)) = made.copy else {
                 continue;
             };
             #[cfg(feature = "diagnostics")]
-            if host.shows(index, &shadow.buffer) == Some(false) {
+            if diag && host.shows(index, &shadow.buffer) == Some(false) {
                 HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
             }
             let key = std::sync::Arc::as_ptr(&shadow) as usize;
             ranges.insert(index, key, shadow, address, address + len);
+        }
+        if !todo.is_empty() {
+            let made = make_heap_slots(host, &todo, diag);
+            // The ranges kept in the slots' order, as without the switch.
+            for (&(n, index, _), made) in todo.iter().zip(made) {
+                #[cfg(feature = "diagnostics")]
+                {
+                    mirror_ns += made.mirror_ns;
+                    copy_ns += made.copy_ns;
+                }
+                if !made.viewed {
+                    continue;
+                }
+                check_device(n, index);
+                let Some((shadow, address, len)) = made.copy else {
+                    continue;
+                };
+                #[cfg(feature = "diagnostics")]
+                if diag && host.shows(index, &shadow.buffer) == Some(false) {
+                    HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
+                }
+                let key = std::sync::Arc::as_ptr(&shadow) as usize;
+                ranges.insert(index, key, shadow, address, address + len);
+            }
         }
         let views = ranges.len() as u32;
         #[cfg(feature = "diagnostics")]
