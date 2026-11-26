@@ -744,6 +744,54 @@ fn pbits(mode: u16) -> bool {
     matches!(mode, 0 | 1 | 3 | 6 | 7)
 }
 
+/// Whether a rotated block of a mode with p-bits keeps its p-bit
+/// (`VICTORY_BC7_PBIT`, on by default; `=0`: as before). Before, such a
+/// block's precisions got no p-bit, but the packing still dropped a bit of
+/// stored channel 0 for it, so the block was written two bits short (mode 6,
+/// rotation 1: 126 bits) and every later field moved: whole 4x4 blocks of
+/// wrong colour and alpha (run 351's shirt; fixed in run 357). The p-bit
+/// stays with red through the rotation, as in an unrotated block: in the
+/// stored channel red moves to (3 for rotation 1, else 0).
+/// (In this title's BCPack data the rotation (ctrl bits 4:3) is real in
+/// every mode, not only in BC7 modes 4 and 5: reading it only there, as
+/// upstream pull request #3111 does, made run 351's shirt worse.)
+fn pbit_fix() -> bool {
+    #[cfg(test)]
+    if PBIT_FIX_TEST.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BC7_PBIT").is_none_or(|v| v != "0"))
+}
+
+#[cfg(test)]
+static PBIT_FIX_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The stored channel whose lowest bit is the p-bit, for the precisions
+/// ([`bc7_precision`]): `None` where the block's precisions carry none.
+fn pbit_slot(ctrl: u16) -> Option<usize> {
+    let (mode, rot) = (ctrl & 7, usize::from(ctrl >> 3 & 3));
+    if !pbits(mode) {
+        None
+    } else if rot == 0 {
+        Some(0)
+    } else if pbit_fix() {
+        Some(if rot == 1 { 3 } else { 0 })
+    } else {
+        None
+    }
+}
+
+/// The stored channel the packing takes the p-bit from ([`bc7_pack`]): as
+/// [`pbit_slot`] with the fix, channel 0 for every mode with p-bits before.
+fn pbit_slot_packed(ctrl: u16) -> Option<usize> {
+    if pbit_fix() {
+        pbit_slot(ctrl)
+    } else {
+        pbits(ctrl & 7).then_some(0)
+    }
+}
+
 /// Channel precisions: the p-bit is red's lowest bit; rotation swaps alpha
 /// with the rotated channel.
 fn bc7_precision(ctrl: u16) -> [u8; 4] {
@@ -751,8 +799,9 @@ fn bc7_precision(ctrl: u16) -> [u8; 4] {
     let mut p = BC7_BITS[usize::from(mode)];
     if rot != 0 {
         p.swap(3, rot - 1);
-    } else if pbits(mode) {
-        p[0] += 1;
+    }
+    if let Some(slot) = pbit_slot(ctrl) {
+        p[slot] += 1;
     }
     p
 }
@@ -847,8 +896,9 @@ fn bc7<'a>(
     Ok(())
 }
 
-fn bc7_pack(ep: &Bc7Ep, ix: &Bc7Ix, prec: [u8; 4], out: &mut [u8]) {
+fn bc7_pack(ep: &Bc7Ep, ix: &Bc7Ix, prec: [u8; 4], out: &mut [u8]) -> u32 {
     let ctrl = ep.ctrl;
+    let pslot = pbit_slot_packed(ctrl);
     let mode = ctrl & 7;
     let subsets = usize::from((ctrl & 0xff) >> 6);
     let part = usize::from(ctrl >> 8 & 63);
@@ -876,14 +926,18 @@ fn bc7_pack(ep: &Bc7Ep, ix: &Bc7Ix, prec: [u8; 4], out: &mut [u8]) {
         if p == 0 {
             continue;
         }
-        let drop = u32::from(ch == 0 && pbits(mode));
+        let drop = u32::from(Some(ch) == pslot);
         for e in 0..ends {
             w.put(field(e / 2, 2 * ch + e % 2, p) >> drop, u32::from(p) - drop);
         }
     }
+    // (Without the p-bit's stored channel, as before the fix: channel 0.)
+    let ps = pslot.unwrap_or(0);
     match mode {
-        1 => (0..subsets).for_each(|row| w.put(field(row, 0, prec[0]) & 1, 1)),
-        m if pbits(m) => (0..ends).for_each(|e| w.put(field(e / 2, e % 2, prec[0]) & 1, 1)),
+        1 => (0..subsets).for_each(|row| w.put(field(row, 2 * ps, prec[ps]) & 1, 1)),
+        m if pbits(m) => {
+            (0..ends).for_each(|e| w.put(field(e / 2, 2 * ps + e % 2, prec[ps]) & 1, 1));
+        }
         _ => {}
     }
     let anchors: &[u8] = match subsets {
@@ -910,6 +964,7 @@ fn bc7_pack(ep: &Bc7Ep, ix: &Bc7Ix, prec: [u8; 4], out: &mut [u8]) {
         _ => indices(0),
     }
     out.copy_from_slice(&w.v.to_le_bytes());
+    w.at
 }
 
 // BC6H.
@@ -1339,6 +1394,34 @@ mod tests {
         w.put(1, 1);
         w.put(1, 1);
         assert_eq!(dst, w.v.to_le_bytes());
+    }
+
+    /// Every BC7 block is 128 bits, whatever its mode and rotation: with
+    /// `VICTORY_BC7_PBIT` (on), a rotated block of a mode with p-bits keeps
+    /// its p-bit; before, mode 6 with a rotation was packed two bits short.
+    #[test]
+    fn every_bc7_block_packs_to_128_bits() {
+        let subsets = [3u16, 2, 3, 2, 1, 1, 1, 2];
+        let pack = |ctrl: u16| {
+            let mode = usize::from(ctrl & 7);
+            let ep = Bc7Ep {
+                ctrl,
+                ..Default::default()
+            };
+            let ix = Bc7Ix {
+                bits: BC7_INDEX[mode],
+                ..Default::default()
+            };
+            let mut out = [0u8; 16];
+            bc7_pack(&ep, &ix, bc7_precision(ctrl), &mut out)
+        };
+        PBIT_FIX_TEST.store(true, std::sync::atomic::Ordering::Relaxed);
+        for mode in 0..8u16 {
+            for rot in 0..4u16 {
+                let ctrl = subsets[usize::from(mode)] << 6 | rot << 3 | mode;
+                assert_eq!(pack(ctrl), 128, "mode {mode} rotation {rot}");
+            }
+        }
     }
 
     #[test]
