@@ -139,8 +139,9 @@ struct Card {
 }
 
 /// Whether merges into a copy in the card's memory lock only the title
-/// pages they touch (`VICTORY_MERGE_STRIPES=1`; off: the copy's one lock,
-/// as before). Both merges (the submit worker's of title writes under
+/// pages they touch (`VICTORY_MERGE_STRIPES`; on by default since the sw4
+/// pair, `=0` off: the copy's one lock; 406/411: the worker's merge waits
+/// 4.8 -> 0.2 ms a frame, the relay's 62.8 -> 2.6). Both merges (the submit worker's of title writes under
 /// flights, [`Shadow::merge_under_writes`], and the relay's of what the
 /// card wrote, [`Shadow::card_merge_relay`]) work page by page, and need
 /// each other kept out only on the same page: with one lock a copy, the
@@ -148,7 +149,9 @@ struct Card {
 /// threads, which also waited for one another on the big copies.
 pub(crate) fn merge_stripes() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_MERGE_STRIPES").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        crate::switches::on_unless_0(std::env::var_os("VICTORY_MERGE_STRIPES").as_deref())
+    })
 }
 
 /// Merge locks a card copy has with [`merge_stripes`]: the wide merge runs

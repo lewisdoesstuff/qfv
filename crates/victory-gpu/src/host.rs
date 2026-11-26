@@ -4378,9 +4378,9 @@ fn late_line(frames: f64) {
         tracing::info!(
             "merge locks per frame ({}): the worker's merge under flights waited {:.2} ms ({:.1} of {:.0} locks), the relay's              merge {:.2} ms ({:.1} of {:.0})",
             if crate::shadow::merge_stripes() {
-                "by page, VICTORY_MERGE_STRIPES=1"
+                "by page, VICTORY_MERGE_STRIPES"
             } else {
-                "one a copy; VICTORY_MERGE_STRIPES=1 locks by page"
+                "one a copy, VICTORY_MERGE_STRIPES=0"
             },
             w[0] / 1000.0,
             w[2],

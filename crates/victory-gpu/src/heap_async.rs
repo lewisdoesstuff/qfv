@@ -28,14 +28,17 @@ pub(crate) fn on() -> bool {
 }
 
 /// Whether the list waits for its pass only when it is submitted, not when
-/// it closes (`VICTORY_HEAP_JOIN_LATE=1`; off: at its close). In run 317
+/// it closes (`VICTORY_HEAP_JOIN_LATE`; on by default since the sw4 pair,
+/// `=0` off: at its close; 406/411: 11.2 -> 1.0 ms a frame joining). In run 317
 /// 0.8 of 0.9 lists a frame closed before their pass was done and waited
 /// 9.8 ms in all on the recording thread; the steps the pass adds are read
 /// first by the submission (`Host::submit`, on the submitting thread), so
 /// the wait can move there.
 pub(crate) fn join_late() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_JOIN_LATE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        crate::switches::on_unless_0(std::env::var_os("VICTORY_HEAP_JOIN_LATE").as_deref())
+    })
 }
 
 /// A refresh the pass asks of the list: copy, title address, bytes.
