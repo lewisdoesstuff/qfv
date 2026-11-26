@@ -75,7 +75,9 @@ pub(crate) fn compare(pages: Vec<Page>) -> HashMap<usize, Compared> {
             }) as Box<dyn FnOnce() + Send>
         })
         .collect();
-    crate::shadow::wide_run(jobs);
+    // Only our own jobs on this thread: we hold the reference's lock, which
+    // the relay's merges on the same threads take (`wide_run_own`).
+    crate::shadow::wide_run_own(jobs);
     std::mem::take(&mut *out.lock().unwrap_or_else(|e| e.into_inner()))
 }
 

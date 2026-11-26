@@ -1861,6 +1861,65 @@ fn wide(jobs: Vec<Job>) {
     }
 }
 
+/// [`wide`], where the calling thread runs only `jobs`, never another
+/// caller's: for a caller that holds a lock while it waits here, which a
+/// job of another thread's may take (`crate::under_wide` holds a copy's
+/// reference lock; the relay's merges on these threads take it). With
+/// [`wide`] the waiting caller could run such a job itself and lock what it
+/// holds: run 239 hung its submitting thread that way, and the title died at
+/// its fatal 30 s later. The kept threads take the jobs through stand-ins in
+/// the shared line; one that finds them all taken does nothing.
+pub(crate) fn wide_run_own(jobs: Vec<Job>) {
+    if jobs.len() < 2 {
+        for job in jobs {
+            job();
+        }
+        return;
+    }
+    let n = jobs.len();
+    let left = Arc::new((Mutex::new(n), std::sync::Condvar::new()));
+    let mine: Arc<Mutex<std::collections::VecDeque<Job>>> = Arc::new(Mutex::new(
+        jobs.into_iter()
+            .map(|job| {
+                let left = left.clone();
+                Box::new(move || {
+                    job();
+                    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
+                    *n -= 1;
+                    if *n == 0 {
+                        left.1.notify_all();
+                    }
+                }) as Job
+            })
+            .collect(),
+    ));
+    let workers = workers();
+    {
+        let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        for _ in 1..n {
+            let mine = mine.clone();
+            queue.push_back(Box::new(move || {
+                let job = mine.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+                if let Some(job) = job {
+                    job();
+                }
+            }));
+        }
+    }
+    workers.more.notify_all();
+    loop {
+        let job = mine.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+        match job {
+            Some(job) => job(),
+            None => break,
+        }
+    }
+    let mut left_now = left.0.lock().unwrap_or_else(|e| e.into_inner());
+    while *left_now > 0 {
+        left_now = left.1.wait(left_now).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
 /// [`wide`], for the host's own work on host copies (a submission's
 /// refreshes, the merge of what shaders wrote to card copies).
 pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
@@ -2070,6 +2129,48 @@ pub(crate) fn back_line(frames: f64) {
 
 #[cfg(test)]
 mod wide_tests {
+    /// A caller that holds a lock and waits in `wide_run_own` never runs
+    /// another thread's job that takes the same lock (run 239's hang): with
+    /// the line full of such jobs it still returns, its own jobs all run.
+    #[test]
+    fn a_caller_holding_a_lock_runs_only_its_own_jobs() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        static DONE: AtomicUsize = AtomicUsize::new(0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let held = LOCK.lock().unwrap();
+            // Another thread fills the line with jobs that take the lock.
+            let flood = std::thread::spawn(|| {
+                let jobs: Vec<super::Job> = (0..64)
+                    .map(|_| {
+                        Box::new(|| {
+                            drop(LOCK.lock().unwrap_or_else(|e| e.into_inner()));
+                        }) as super::Job
+                    })
+                    .collect();
+                super::wide_run(jobs);
+            });
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let jobs: Vec<super::Job> = (0..16)
+                .map(|_| {
+                    Box::new(|| {
+                        DONE.fetch_add(1, Relaxed);
+                    }) as super::Job
+                })
+                .collect();
+            super::wide_run_own(jobs);
+            drop(held);
+            flood.join().unwrap();
+            tx.send(()).unwrap();
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_secs(30)).is_ok(),
+            "the caller ran a job that takes the lock it holds"
+        );
+        assert_eq!(DONE.load(Relaxed), 16);
+    }
+
     use super::{Job, PIECE, WIDE_JOB, copy_jobs, find_pieces, wide};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
