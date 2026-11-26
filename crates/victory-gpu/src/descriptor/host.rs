@@ -19,6 +19,7 @@ const KEPT_STRIPES: usize = 256;
 use crate::host::host;
 #[cfg(test)]
 pub(crate) use slots::FORCE_LATER;
+#[cfg(feature = "diagnostics")]
 pub(crate) use slots::{NEW_LATER, show_new_later};
 
 pub(crate) struct HostHeap {

@@ -10119,7 +10119,7 @@ impl Meter {
                 tracing::info!(
                     "  the heap's buffer-view passes per frame, by part: the loop over {:.0} slots {:.1} ms \
                      (mirror {:.1}, buffer_copy {:.1}; {:.0} slots' records unchanged since their last look, {:.0} passed over by VICTORY_HEAP_SAME; of the rest {:.0} swept without a range, \
-                     {:.0} unmade or gone, {:.0} made from another record), spans {:.1} ms ({} copies from {} kept ranges), refreshes {:.1} ms",
+                     {:.0} unmade or gone, {:.0} made from another record; stale ranges found by the check every 64 passes, since the start: {}), spans {:.1} ms ({} copies from {} kept ranges), refreshes {:.1} ms",
                     slots as f64 / frames,
                     looped as f64 / 1e3 / frames,
                     mirror as f64 / 1e3 / frames,
@@ -10129,6 +10129,7 @@ impl Meter {
                     t[10].swap(0, Ordering::Relaxed) as f64 / frames,
                     t[11].swap(0, Ordering::Relaxed) as f64 / frames,
                     t[12].swap(0, Ordering::Relaxed) as f64 / frames,
+                    t[13].load(Ordering::Relaxed),
                     spans as f64 / 1e3 / frames,
                     t[7].load(Ordering::Relaxed),
                     t[8].load(Ordering::Relaxed),

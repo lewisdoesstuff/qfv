@@ -14,6 +14,35 @@
 //! pass's own bookkeeping.
 
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// A hasher for slot numbers and pointers (a multiply and a rotate per
+/// word): the default one was most of an insert's or remove's cost, some
+/// 0.1 us each, two of them for each slot the pass looks at.
+#[derive(Default)]
+struct Quick(u64);
+
+impl Hasher for Quick {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+    fn write_u32(&mut self, i: u32) {
+        self.write_u64(u64::from(i));
+    }
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type Map<K, V> = HashMap<K, V, BuildHasherDefault<Quick>>;
 
 /// Whether the spans are kept as ranges come and go (`VICTORY_HEAP_SPANS=0`:
 /// not).
@@ -46,22 +75,17 @@ fn take(counts: &mut BTreeMap<u64, u32>, at: u64) {
 /// held here) and the range `[from, to)` its view reads; with `tally`, per
 /// copy the counts its span is read from.
 pub(crate) struct Ranges<C> {
-    slots: HashMap<u32, (usize, C, u64, u64)>,
-    copies: HashMap<usize, Tally<C>>,
+    slots: Map<u32, (usize, C, u64, u64)>,
+    copies: Map<usize, Tally<C>>,
     tally: bool,
-    /// The slots kept, by their number mod 16: the sweep's sixteenth
-    /// ([`Ranges::retain_phase`]) without a walk over all of them (3 % of
-    /// `State::bind` in run 265's profile, on the thread of the pass).
-    phases: [std::collections::HashSet<u32>; 16],
 }
 
 impl<C: Clone> Ranges<C> {
     pub(crate) fn new(tally: bool) -> Self {
         Ranges {
-            slots: HashMap::new(),
-            copies: HashMap::new(),
+            slots: Map::default(),
+            copies: Map::default(),
             tally,
-            phases: Default::default(),
         }
     }
 
@@ -89,14 +113,12 @@ impl<C: Clone> Ranges<C> {
     pub(crate) fn insert(&mut self, slot: u32, key: usize, copy: C, from: u64, to: u64) {
         self.remove(slot);
         self.counted(key, &copy, from, to, true);
-        self.phases[slot as usize % 16].insert(slot);
         self.slots.insert(slot, (key, copy, from, to));
     }
 
     pub(crate) fn remove(&mut self, slot: u32) {
         if let Some((key, copy, from, to)) = self.slots.remove(&slot) {
             self.counted(key, &copy, from, to, false);
-            self.phases[slot as usize % 16].remove(&slot);
         }
     }
 
@@ -111,22 +133,24 @@ impl<C: Clone> Ranges<C> {
     }
 
     /// Of the slots whose number is `phase` mod 16, keeps those `keep`
-    /// says yes to (the others' ranges go).
-    pub(crate) fn retain_phase(&mut self, phase: u64, mut keep: impl FnMut(u32) -> bool) {
-        let gone: Vec<u32> = self.phases[phase as usize % 16]
-            .iter()
+    /// says yes to (the others' ranges go); how many went. A walk over
+    /// every slot kept.
+    pub(crate) fn retain_phase(&mut self, phase: u64, mut keep: impl FnMut(u32) -> bool) -> usize {
+        let gone: Vec<u32> = self
+            .slots
+            .keys()
             .copied()
-            .filter(|&s| !keep(s))
+            .filter(|&s| u64::from(s) % 16 == phase && !keep(s))
             .collect();
-        for slot in gone {
+        for &slot in &gone {
             self.remove(slot);
         }
+        gone.len()
     }
 
     pub(crate) fn clear(&mut self) {
         self.slots.clear();
         self.copies.clear();
-        self.phases = Default::default();
     }
 
     pub(crate) fn contains(&self, slot: u32) -> bool {

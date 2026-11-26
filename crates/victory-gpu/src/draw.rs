@@ -610,7 +610,7 @@ pub(crate) static HEAP_SWEEPS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5]
 /// those whose host slot is not made (or whose view's resource went),
 /// those whose host slot is made from another record.
 #[cfg(feature = "diagnostics")]
-pub(crate) static HEAP_PASS_TIMES: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+pub(crate) static HEAP_PASS_TIMES: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
 
 /// Of the slots the pass over buffer views looked at in full, by the kind
 /// of their view (constant buffer, shader view of a buffer, of a texture,
@@ -1744,12 +1744,21 @@ impl State {
             slots.extend(host.buffer_slots_in(phase));
             slots.sort_unstable();
             slots.dedup();
-            // The sixteenth's ranges go, but (`same_records`) those of its
-            // slots still there, which the loop below drops or keeps.
-            if same_records() {
-                ranges.retain_phase(phase, |i| slots.binary_search(&i).is_ok());
-            } else {
+            // The sixteenth's ranges go, for the loop below to find again.
+            // With `same_records` the loop drops or keeps each slot's range
+            // itself: a slot no longer a buffer view is among those written
+            // (`note_buffer` notes it changed), and the loop drops its range.
+            // There a walk over every kept range (3 % of the recording
+            // threads' `bind`, run 265) would find none to drop: diagnostics
+            // builds check that every 64 passes.
+            if !same_records() {
                 ranges.retain_phase(phase, |_| false);
+            } else {
+                #[cfg(feature = "diagnostics")]
+                if phase == 0 && (*passes / 16) % 4 == 0 {
+                    let gone = ranges.retain_phase(phase, |i| slots.binary_search(&i).is_ok());
+                    HEAP_PASS_TIMES[13].fetch_add(gone as u64, Ordering::Relaxed);
+                }
             }
             slots
         } else if phase == 0 {
