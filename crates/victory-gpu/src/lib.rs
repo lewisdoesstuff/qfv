@@ -122,6 +122,8 @@ mod hang_ring;
 mod heap_async;
 mod heap_spans;
 #[cfg(windows)]
+mod heap_worker;
+#[cfg(windows)]
 mod host;
 #[cfg(windows)]
 mod indirect;
