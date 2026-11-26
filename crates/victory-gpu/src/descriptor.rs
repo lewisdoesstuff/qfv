@@ -667,15 +667,9 @@ impl Views {
 
     /// The view of placed memory [`placed_words`] named.
     fn placed_of(&self, i: u32, generation: u32) -> Option<View> {
-        let payload = payload(i, generation);
-        let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
-        let &(unordered, resource, rest) =
-            self.shapes.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
-        let mut desc = [0u32; 16];
-        desc[..10].copy_from_slice(&rest[..10]);
-        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
-        desc[12..].copy_from_slice(&rest[10..]);
-        Some(View::Placed(unordered, resource, desc))
+        let n = payload(i, generation) >> PLACED_ADDRESS_BITS;
+        let &shape = self.shapes.get(n as usize)?;
+        Some(placed_view(shape, i, generation))
     }
 
     /// The record words of `view` as a table entry, if it has one.
@@ -704,6 +698,7 @@ impl Views {
                     self.by_resource.entry(r).or_default().push(i);
                 }
                 self.index.insert(view, i);
+                set_live(i, self.list[i as usize].1);
                 i
             }
         };
@@ -751,6 +746,151 @@ fn views_read() -> std::sync::RwLockReadGuard<'static, Views> {
 
 fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
     VIEWS.write().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether draws find the views their tables name without [`VIEWS`]' lock
+/// (`VICTORY_VIEWS_QUICK=1`; off by default). After upstream #3275, re-made
+/// for our records.
+///
+/// Every slot a draw reads is looked up in [`VIEWS`] (`view_at`: 1.5 ms a
+/// busy recording thread in run 363). Its read lock is shared, but taking
+/// it writes its reader count, one cache line every recording thread
+/// writes for every slot. Two facts make a lookup without it safe:
+///
+/// - Entry `i` holds one view under one generation from when [`Views::entry`]
+///   gives it out until [`forget`] frees it and moves its generation on;
+///   records are made only with an entry's generation of the time. So a view
+///   once found for `(i, generation)` is the one there while [`LIVE`] says
+///   `generation` is still entry `i`'s.
+/// - Shapes of placed views are only ever added: shape `n` is the same
+///   from when it is made.
+///
+/// Each thread keeps what it looked up lately ([`QUICK`]) and checks an
+/// entry's [`LIVE`] generation before using it; anything else is looked up
+/// under the lock as before.
+fn views_quick() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEWS_QUICK").is_some_and(|v| v == "1"))
+}
+
+/// Entries of [`LIVE`] a chunk holds: chunks are made as the entries grow.
+const LIVE_CHUNK: usize = 4096;
+
+/// For each entry of [`Views::list`]: the generation of the view it holds,
+/// 0 while it is free. Written under [`VIEWS`]' write lock, read without
+/// it. Entries past `LIVE_CHUNK * 1024` are not kept here (looked up under
+/// the lock).
+static LIVE: [std::sync::atomic::AtomicPtr<[std::sync::atomic::AtomicU32; LIVE_CHUNK]>; 1024] =
+    [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; 1024];
+
+/// Entry `i`'s [`LIVE`] generation (`None`: not kept).
+fn live(i: u32) -> Option<u32> {
+    use std::sync::atomic::Ordering::Acquire;
+    let chunk = LIVE.get(i as usize / LIVE_CHUNK)?.load(Acquire);
+    // SAFETY: a chunk, once made, is never freed.
+    (!chunk.is_null()).then(|| unsafe { &(*chunk)[i as usize % LIVE_CHUNK] }.load(Acquire))
+}
+
+/// Entry `i` holds a view under `generation` (0: it is free). Called under
+/// [`VIEWS`]' write lock (so no two threads make a chunk).
+fn set_live(i: u32, generation: u32) {
+    use std::sync::atomic::Ordering::{Acquire, Release};
+    let Some(at) = LIVE.get(i as usize / LIVE_CHUNK) else {
+        return;
+    };
+    let mut chunk = at.load(Acquire);
+    if chunk.is_null() {
+        chunk = Box::into_raw(Box::new(
+            [const { std::sync::atomic::AtomicU32::new(0) }; LIVE_CHUNK],
+        ));
+        at.store(chunk, Release);
+    }
+    // SAFETY: as in `live`.
+    unsafe { &(*chunk)[i as usize % LIVE_CHUNK] }.store(generation, Release);
+}
+
+/// Slots of each thread's [`QUICK`]: entries and shapes, by number.
+const QUICK_SLOTS: usize = 1024;
+
+/// What a thread looked up lately: views of entries (entry, generation,
+/// view) and shapes of placed views (number, shape), by number.
+#[derive(Default)]
+struct Quick {
+    entries: Vec<Option<(u32, u32, View)>>,
+    shapes: Vec<Option<(u32, Shape)>>,
+}
+
+std::thread_local! {
+    static QUICK: std::cell::RefCell<Quick> = std::cell::RefCell::new(Quick::default());
+}
+
+/// [`view_at`] of an entry (kind 0), with [`views_quick`].
+fn entry_quick(i: u32, generation: u32) -> Option<View> {
+    let slot = i as usize % QUICK_SLOTS;
+    let live = live(i);
+    if live == Some(generation)
+        && let Ok(Some(view)) = QUICK.try_with(|q| match q.borrow().entries.get(slot) {
+            Some(Some((at, g, view))) if *at == i && *g == generation => Some(view.clone()),
+            _ => None,
+        })
+    {
+        return Some(view);
+    }
+    let view = view_at_locked(i, generation)?;
+    // Kept only where `LIVE` can tell it went (the entry is kept there and
+    // holds this generation: a free entry has moved on, `forget` sets 0).
+    if live.is_some() {
+        let _ = QUICK.try_with(|q| {
+            if let Ok(mut q) = q.try_borrow_mut() {
+                if q.entries.is_empty() {
+                    q.entries.resize(QUICK_SLOTS, None);
+                }
+                q.entries[slot] = Some((i, generation, view.clone()));
+            }
+        });
+    }
+    Some(view)
+}
+
+/// [`Views::placed_of`] with [`views_quick`]: the shape from this thread's
+/// [`QUICK`] if it has it (a shape never changes).
+fn placed_quick(i: u32, generation: u32) -> Option<View> {
+    let n = (payload(i, generation) >> PLACED_ADDRESS_BITS) as u32;
+    let slot = n as usize % QUICK_SLOTS;
+    let shape = QUICK
+        .try_with(|q| match q.borrow().shapes.get(slot) {
+            Some(Some((at, shape))) if *at == n => Some(*shape),
+            _ => None,
+        })
+        .ok()
+        .flatten();
+    let shape = match shape {
+        Some(shape) => shape,
+        None => {
+            let shape = *views_read().shapes.get(n as usize)?;
+            let _ = QUICK.try_with(|q| {
+                if let Ok(mut q) = q.try_borrow_mut() {
+                    if q.shapes.is_empty() {
+                        q.shapes.resize(QUICK_SLOTS, None);
+                    }
+                    q.shapes[slot] = Some((n, shape));
+                }
+            });
+            shape
+        }
+    };
+    Some(placed_view(shape, i, generation))
+}
+
+/// The view of placed memory of `shape` that the record words name.
+fn placed_view(shape: Shape, i: u32, generation: u32) -> View {
+    let address = payload(i, generation) & ((1 << PLACED_ADDRESS_BITS) - 1);
+    let (unordered, resource, rest) = shape;
+    let mut desc = [0u32; 16];
+    desc[..10].copy_from_slice(&rest[..10]);
+    (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+    desc[12..].copy_from_slice(&rest[10..]);
+    View::Placed(unordered, resource, desc)
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
@@ -930,6 +1070,7 @@ pub(crate) fn forget(resource: usize) {
         views.index.remove(&view);
         // (Below the bits that say a record is no table entry.)
         views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        set_live(i, 0);
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
@@ -940,21 +1081,33 @@ pub(crate) fn forget(resource: usize) {
 /// whole, or the view of entry `i` if `generation` is still its own.
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
-        0 => {
-            let views = views_read();
-            let (view, current) = views.list.get(i as usize)?;
-            (*current == generation).then(|| view.clone())
-        }
+        0 if views_quick() => entry_quick(i, generation),
+        0 => view_at_locked(i, generation),
         CONSTANT => Some(constant_of(i, generation)),
+        PLACED if views_quick() => placed_quick(i, generation),
         PLACED => views_read().placed_of(i, generation),
         _ => None,
     }
+}
+
+/// The view of entry `i` if `generation` is still its own, under the lock.
+fn view_at_locked(i: u32, generation: u32) -> Option<View> {
+    let views = views_read();
+    let (view, current) = views.list.get(i as usize)?;
+    (*current == generation).then(|| view.clone())
 }
 
 /// Whether [`view_at`] would find a view (its resource alive), without
 /// making it.
 pub(crate) fn view_alive(i: u32, generation: u32) -> bool {
     match generation >> KIND_SHIFT {
+        // `LIVE` holds the entry's generation while it holds a view (and
+        // no record names a free entry's next one).
+        0 if views_quick()
+            && let Some(live) = live(i) =>
+        {
+            live == generation
+        }
         0 => views_read()
             .list
             .get(i as usize)
@@ -1802,6 +1955,87 @@ mod tests {
         assert_eq!(words(at), words(other.as_ptr() as u64));
         create_cbv(null, &[0x140, 6, 512, 0], other.as_ptr() as u64);
         assert_ne!(words(at), words(other.as_ptr() as u64));
+    }
+
+    /// Lookups without the lock (`VICTORY_VIEWS_QUICK`, called directly
+    /// here) by a thread that looked the views up before find a slot's new
+    /// view once the title rewrites it, and none for a released resource's,
+    /// also when its entry holds another view since; `LIVE` answers as the
+    /// table does.
+    #[test]
+    fn quick_lookups_see_views_rewritten_and_released() {
+        let null = std::ptr::null();
+        let slots = [0u64; 3 * 4];
+        let a = slots.as_ptr() as u64;
+        let (b, c) = (a + 32, a + 64);
+        let (first, second, third) = (0x7788_0000usize, 0x7789_0000usize, 0x778a_0000usize);
+        // SAFETY: slots of `slots`.
+        let words = |at: u64| unsafe { *(at as *const [u32; 3]) };
+        let (ask, asked) = std::sync::mpsc::channel::<[u32; 3]>();
+        let (answer, answers) = std::sync::mpsc::channel::<(Option<View>, bool)>();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                for [_, i, generation] in asked {
+                    let alive = live(i).map(|l| l == generation);
+                    let locked = view_at_locked(i, generation).is_some();
+                    assert_eq!(alive, Some(locked), "LIVE as the table");
+                    answer.send((entry_quick(i, generation), locked)).unwrap();
+                }
+            });
+            let look = |at: u64| {
+                ask.send(words(at)).unwrap();
+                answers.recv().unwrap().0
+            };
+            create_srv(null, first as This, std::ptr::null(), a);
+            assert_eq!(look(a), Some(View::Shader(first, None)));
+            assert_eq!(look(a), Some(View::Shader(first, None)), "again, kept");
+            create_srv(null, second as This, std::ptr::null(), a);
+            assert_eq!(look(a), Some(View::Shader(second, None)), "rewritten");
+            create_srv(null, first as This, std::ptr::null(), b);
+            assert_eq!(look(b), Some(View::Shader(first, None)));
+            let old = words(b);
+            forget(first);
+            assert_eq!(look(b), None, "released");
+            create_srv(null, third as This, std::ptr::null(), c);
+            assert_eq!(look(c), Some(View::Shader(third, None)));
+            // The old record, whether or not its entry holds the new view.
+            ask.send(old).unwrap();
+            assert_eq!(
+                answers.recv().unwrap(),
+                (None, false),
+                "released, its entry reused or free"
+            );
+            drop(ask);
+        });
+        forget(second);
+        forget(third);
+    }
+
+    /// A view of placed memory found without the lock (its shape kept by the
+    /// thread) is the one found under it.
+    #[test]
+    fn quick_placed_views_are_the_same() {
+        let null = std::ptr::null();
+        let slots = [0u64; 4];
+        let at = slots.as_ptr() as u64;
+        let mut desc = [0u32; 16];
+        desc[0] = 41; // a format
+        desc[10] = 0x5000; // the address
+        let resource = [0x51u32; 14];
+        create_placed_srv(null, &resource, &desc, at);
+        // SAFETY: a slot of `slots`.
+        let [_, i, generation] = unsafe { *(at as *const [u32; 3]) };
+        if generation >> KIND_SHIFT != PLACED {
+            return; // `VICTORY_VIEW_INLINE=0`: an entry
+        }
+        let locked = views_read().placed_of(i, generation);
+        assert_eq!(placed_quick(i, generation), locked);
+        assert_eq!(
+            placed_quick(i, generation),
+            locked,
+            "from the thread's shapes"
+        );
+        assert_eq!(locked, Some(View::Placed(false, resource, desc)));
     }
 
     /// A released resource's views go stale; the same view of a new
