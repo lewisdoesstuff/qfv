@@ -38,7 +38,8 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_READABLE_ONCE").is_none_or(|v| v != "0"))
 }
 
-/// `VICTORY_READABLE_QUICK=1` (off by default): the rest of what a bind
+/// Unless `VICTORY_READABLE_QUICK=0` (on by default since base30k; run
+/// 301 with READABLE_ONCE: frame 98 -> 91 ms against 289): the rest of what a bind
 /// asks of a view, made cheaper with nothing recorded changed.
 /// - A list's sets and maps of copies, ranges and textures it has noted
 ///   (`Deferred::refreshed`, `gpu_written`, `filled`, `bound`, `textures`,
@@ -56,7 +57,7 @@ pub(crate) fn on() -> bool {
 /// `transition` 12 %, `texture_at` 10 %.
 pub(crate) fn quick() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_READABLE_QUICK").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_READABLE_QUICK").is_none_or(|v| v != "0"))
 }
 
 /// The hashing of a list's sets and maps: [`Quick`] with [`quick`], else
