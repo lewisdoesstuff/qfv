@@ -4365,6 +4365,23 @@ fn late_line(frames: f64) {
             bytes / (1 << 20) as f64
         );
     }
+    let w = crate::shadow::merge_wait_stats().map(|n| n as f64 / frames);
+    if w[4] + w[5] > 0.0 {
+        tracing::info!(
+            "merge locks per frame ({}): the worker's merge under flights waited {:.2} ms ({:.1} of {:.0} locks), the relay's              merge {:.2} ms ({:.1} of {:.0})",
+            if crate::shadow::merge_stripes() {
+                "by page, VICTORY_MERGE_STRIPES=1"
+            } else {
+                "one a copy; VICTORY_MERGE_STRIPES=1 locks by page"
+            },
+            w[0] / 1000.0,
+            w[2],
+            w[4],
+            w[1] / 1000.0,
+            w[3],
+            w[5],
+        );
+    }
 }
 
 #[cfg(test)]
