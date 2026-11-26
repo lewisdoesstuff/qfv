@@ -173,8 +173,8 @@ pub fn view_heap_limit() -> u32 {
 
 #[cfg(test)]
 thread_local! {
-    /// For a test's thread alone: [`constants_raw`].
-    pub(crate) static CONSTANTS_RAW_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For a test's thread alone: [`constants_mode`].
+    pub(crate) static CONSTANTS_RAW_HERE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
 }
 
 /// Renderer port 5 (`VICTORY_PORT_CBV=1`; off by default; from upstream 3920dc26, made for
@@ -185,13 +185,41 @@ thread_local! {
 /// submission. Root constant buffers and those picked from the heap stay constant buffers.
 /// Part of the translation (`TRANSLATION_SWITCHES`).
 pub fn constants_raw() -> bool {
-    #[cfg(test)]
-    if let Some(on) = CONSTANTS_RAW_HERE.get() {
-        return on;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_PORT_CBV").is_ok_and(|v| v.trim() == "1"))
+    constants_mode() == 1
 }
+
+/// `VICTORY_PORT_CBV=aligned`: a table's constant buffer stays a constant buffer read (NVIDIA's
+/// constant cache; run 339 had the raw reads cost ~9 ms of card time a frame), and the host
+/// makes its view on 256 bytes below the title's address. The shader adds the 16-byte rows it
+/// starts early by, from the root SRV `t<SLOT_CBV_ROWS>` ([`SLOT_CBV_ROWS`]) at the slot's
+/// heap index. Part of the translation (`TRANSLATION_SWITCHES`).
+pub fn constants_aligned() -> bool {
+    constants_mode() == 2
+}
+
+/// `VICTORY_PORT_CBV`: 0 off, 1 (`1`) raw, 2 (`aligned`).
+pub fn constants_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = CONSTANTS_RAW_HERE.get() {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("VICTORY_PORT_CBV").as_deref().map(str::trim) {
+            Ok("1") => 1,
+            Ok("aligned") => 2,
+            _ => 0,
+        },
+    )
+}
+
+/// The root SRV `t<SLOT_CBV_ROWS>` in [`ROOT_CBV_SPACE`] (`VICTORY_PORT_CBV=aligned`,
+/// [`constants_aligned`]): [`SLOT_CBV_ROWS_COUNT`] dwords the host keeps, dword `i` the 16-byte
+/// rows the constant buffer view in view-heap slot `i` starts before the title's bytes (0 for
+/// every other slot).
+pub const SLOT_CBV_ROWS: u8 = 252;
+/// Dwords of the [`SLOT_CBV_ROWS`] buffer: heap indices are clamped to it.
+pub const SLOT_CBV_ROWS_COUNT: u32 = 1 << 21;
 
 pub(crate) struct Shader {
     pub m: Module,

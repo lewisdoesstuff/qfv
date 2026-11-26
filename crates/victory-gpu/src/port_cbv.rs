@@ -34,10 +34,28 @@ pub(crate) fn place() -> bool {
     on() && *ON.get_or_init(|| std::env::var("VICTORY_PORT_CBV_PLACE").as_deref() != Ok("0"))
 }
 
+/// `VICTORY_PORT_CBV=aligned` (`victory_shader::emit::constants_aligned`):
+/// tables' constant buffers stay constant buffer views, made on 256 bytes
+/// below the title's address, and the shader adds the 16-byte rows they
+/// start early by (`HostHeap::set_cbv_rows`).
+pub(crate) fn aligned() -> bool {
+    victory_shader::emit::constants_aligned()
+}
+
+/// The size of a constant buffer view of `size` bytes that starts `early`
+/// bytes before them: 256-byte steps, the bytes past 64 KiB left out as a
+/// constant buffer view of them would; `None` when the padding takes it over
+/// 64 KiB (D3D12's largest).
+pub(crate) fn padded(early: u64, size: u32) -> Option<u64> {
+    let size = u64::from(size.min(4096 * 16));
+    let padded = (early + size).next_multiple_of(256).max(256);
+    (padded <= 4096 * 16).then_some(padded)
+}
+
 /// The alignment in its copy a table's constant buffer needs to be read in
 /// place.
 pub(crate) fn align() -> u64 {
-    if place() { 16 } else { 256 }
+    if place() || aligned() { 16 } else { 256 }
 }
 
 /// The bytes a raw view of a constant buffer of `size` bytes takes, with
@@ -98,5 +116,17 @@ mod tests {
         assert_eq!(view_bytes(480, 302), 300);
         assert_eq!(view_bytes(1 << 20, 1 << 30), 65536);
         assert_eq!(view_bytes(0, 1 << 20), 0);
+    }
+
+    #[test]
+    fn aligned_views_are_padded_by_the_bytes_they_start_early() {
+        assert_eq!(padded(0, 480), Some(512));
+        assert_eq!(padded(0x20, 480), Some(512));
+        assert_eq!(padded(0x30, 480), Some(768));
+        assert_eq!(padded(0xf0, 480), Some(768));
+        assert_eq!(padded(0, 65536), Some(65536));
+        assert_eq!(padded(0x10, 65536), None);
+        assert_eq!(padded(0x10, 65536 - 16), Some(65536));
+        assert_eq!(padded(0x10, 1 << 20), None);
     }
 }

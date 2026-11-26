@@ -2009,6 +2009,24 @@ impl State {
                         }
                         continue;
                     }
+                    if srv && slot == victory_shader::emit::SLOT_CBV_ROWS {
+                        // Ours (`VICTORY_PORT_CBV=aligned`): the rows each
+                        // slot's constant buffer view starts early by.
+                        match self.cbv_rows(list) {
+                            // SAFETY: an open list; the list holds the table.
+                            Some(gpu) => unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, gpu);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, gpu);
+                                }
+                            },
+                            None => {
+                                once!("a shader reads constant buffer rows without a table of them")
+                            }
+                        }
+                        continue;
+                    }
                     if srv && slot == victory_shader::emit::SLOT_STRIDES {
                         // Ours, not the title's: the shader picks buffers
                         // from the view heap by an index it computes.
@@ -2324,6 +2342,25 @@ impl State {
     /// writes through a picked unordered access view stays in the host
     /// copy. A list refreshes them where it first runs such a shader;
     /// title writes recorded later in the same list are not seen.
+    /// `VICTORY_PORT_CBV=aligned`: the GPU address of the view heap's table
+    /// of constant buffer rows by slot, held by `list`.
+    fn cbv_rows(&self, list: &HostList) -> Option<u64> {
+        let heap = self
+            .heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .map(|&h| crate::descriptor::heap(h as This))
+            .find(|h| !h.samplers())?;
+        let host = heap.host()?;
+        let (gpu, buffer) = host.cbv_rows()?;
+        // Once per list: the list may outlive the title's heap object.
+        const ONCE: usize = usize::MAX - 0x5f;
+        if list.first_use(ONCE) {
+            list.keep(buffer);
+        }
+        Some(gpu)
+    }
+
     fn heap_buffers(&self, list: &HostList) -> Option<u64> {
         budget!(HeapBuffers);
         let heap = self
@@ -3866,9 +3903,15 @@ impl State {
             let mut batch = host.table_batch();
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
+            let aligned = crate::port_cbv::aligned();
             for k in 0..n {
                 let index = first + k;
                 let used = entries.iter().find(|u| u.table_offset_dwords / 8 == k);
+                if aligned {
+                    // Renderer port 5, aligned: no rows early unless an
+                    // aligned view is made below.
+                    host.set_cbv_rows(index, 0);
+                }
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
                         // Read where it is, in the queue's order
@@ -3881,6 +3924,11 @@ impl State {
                             if crate::port_cbv::on() {
                                 // Renderer port 5: read as raw bytes.
                                 host.constant_raw(index, &buffer, gpu, size, true);
+                                crate::port_cbv::in_place();
+                            } else if aligned {
+                                // Renderer port 5, aligned: a view on 256
+                                // bytes below, the shader adding the rows.
+                                host.constant_aligned(index, gpu, size, buffer);
                                 crate::port_cbv::in_place();
                             } else {
                                 host.constant_in(index, gpu, size, buffer);

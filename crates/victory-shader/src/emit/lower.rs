@@ -6014,6 +6014,8 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let h = self.handle(site, src, false, (13, 0x1_0000))?;
+        // (`VICTORY_PORT_CBV=aligned`: the rows the host's view starts early by.)
+        let early = self.constant_rows(src)?;
         let constant = match addr {
             V::Const(_)
                 if matches!(soffset, Operand::Scalar { code: NULL, .. }) && extra.is_none() =>
@@ -6030,7 +6032,10 @@ impl<'a> Lower<'a> {
                     let row = match rows.get(&(byte >> 4)) {
                         Some(&r) => r,
                         None => {
-                            let ri = self.s.m.i32(byte >> 4);
+                            let mut ri = self.s.m.i32(byte >> 4);
+                            if let Some(early) = early {
+                                ri = self.s.m.bin(c, Bin::Add, ri, early);
+                            }
                             let r = self.s.op(
                                 c,
                                 "cbufferLoadLegacy.i32",
@@ -6047,7 +6052,10 @@ impl<'a> Lower<'a> {
                 }
                 None => {
                     let off = self.s.m.i32(4 * k);
-                    let a = self.s.m.bin(c, Bin::Add, addr, off);
+                    let mut a = self.s.m.bin(c, Bin::Add, addr, off);
+                    if let Some(early) = early {
+                        a = self.row_bytes(a, early);
+                    }
                     self.cbuffer_dword(h, a)
                 }
             };
@@ -10830,7 +10838,8 @@ impl<'a> Lower<'a> {
             let raw = self.table_constants_raw(src);
             let props = if raw { (11, 0) } else { (13, 0x1_0000) };
             let h = self.handle(site, src, false, props)?;
-            let byte = match index {
+            let early = self.constant_rows(src)?;
+            let mut byte = match index {
                 Some(i) => {
                     let sixteen = self.s.m.i32(16);
                     let rows = self.s.m.bin(c, Bin::Mul, i, sixteen);
@@ -10838,6 +10847,9 @@ impl<'a> Lower<'a> {
                 }
                 None => off,
             };
+            if let Some(early) = early {
+                byte = self.row_bytes(byte, early);
+            }
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };

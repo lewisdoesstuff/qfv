@@ -160,6 +160,7 @@ pub use shader::{
     USER_MEMORY_BASE, USER_VIEW_ADDRESS, USER_VIEW_BIAS, constants_raw, set_view_heap_limit,
     view_heap_limit,
 };
+pub use shader::{SLOT_CBV_ROWS, SLOT_CBV_ROWS_COUNT, constants_aligned};
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;

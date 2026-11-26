@@ -99,14 +99,14 @@ fn program() -> NativeProgram {
     }
 }
 
-/// `native` lowered with the switch on or off, validated by `dxil.dll` when present.
-fn lowered(native: &NativeProgram, raw: bool) -> HostShader {
+/// `native` lowered with `VICTORY_PORT_CBV` mode `mode` (0 off, 1 raw, 2 aligned), validated by `dxil.dll` when present.
+fn lowered(native: &NativeProgram, mode: u8) -> HostShader {
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let st = structure::structure(&p).expect("structure");
     let res =
         resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
     let io = io::raise(&p, native).expect("io::raise");
-    CONSTANTS_RAW_HERE.set(Some(raw));
+    CONSTANTS_RAW_HERE.set(Some(mode));
     let lowered = lower::lower(&lower::Parts {
         native,
         p: &p,
@@ -145,7 +145,7 @@ fn table_constant_buffers_read_as_raw_bytes_give_what_they_did() {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let native = program();
-    let (before, after) = (lowered(&native, false), lowered(&native, true));
+    let (before, after) = (lowered(&native, 0), lowered(&native, 1));
     assert_ne!(
         before.dxil, after.dxil,
         "the switch changes the translation"
@@ -189,6 +189,72 @@ fn table_constant_buffers_read_as_raw_bytes_give_what_they_did() {
                 )
                 .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
             assert_eq!(out[0], want, "{label}: raw {raw}");
+        }
+        ran.push(label);
+    }
+    assert!(!ran.is_empty(), "no SM 6.6 device");
+}
+
+/// `VICTORY_PORT_CBV=aligned`: the constant buffer view starts rows early (the host's on 256
+/// bytes below the title's address), the shader adds the rows `t<SLOT_CBV_ROWS>` gives for its
+/// slot, and reads the dwords it read without the switch from a view at their own place.
+#[test]
+fn aligned_constant_buffers_read_from_rows_early_give_what_they_did() {
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let native = program();
+    let (before, after) = (lowered(&native, 0), lowered(&native, 2));
+    assert!(
+        after.root_srvs.contains(&super::SLOT_CBV_ROWS),
+        "{:?}",
+        after.root_srvs
+    );
+    let data: Vec<u32> = (0..64u32)
+        .map(|i| 0x0202_0303u32.wrapping_mul(i + 5) ^ 0x2000_0000)
+        .collect();
+    let mut want = Vec::new();
+    for (dwords, _, offset) in LOADS {
+        want.extend((0..dwords).map(|k| data[(offset / 4 + k) as usize]));
+    }
+    let mut ran = Vec::new();
+    for (label, warp) in [("warp", true), ("hardware", false)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        // Rows early 0 (without the switch), then 3 and 15.
+        for (shader, early) in [(&before, 0u32), (&after, 3), (&after, 15)] {
+            let mut view: Vec<u32> = (0..4 * early).map(|i| 0xdead_0000 | i).collect();
+            view.extend(&data);
+            let (root, pso) = host
+                .compute_pipeline(shader)
+                .unwrap_or_else(|e| panic!("compute_pipeline: {e}"));
+            let ud = vec![0u32; shader.user_data_dwords().max(4) as usize];
+            let mut roots = vec![(0, Root::Constants(ud))];
+            if early > 0 {
+                // Slot 1 holds the constant buffer.
+                roots.push((
+                    1,
+                    Root::View {
+                        srv: true,
+                        data: vec![0, early, 0, 0],
+                    },
+                ));
+            }
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots,
+                        views: &[View::RawUav(want.len() as u32), View::Cbv(&view)],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
+            assert_eq!(out[0], want, "{label}: rows early {early}");
         }
         ran.push(label);
     }

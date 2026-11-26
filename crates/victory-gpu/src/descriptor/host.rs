@@ -133,6 +133,11 @@ pub(crate) struct HostHeap {
     /// them (`SLOT_ADDRESSES_AT`), two dwords per slot: the title address of
     /// the buffer view there.
     strides: Option<(ID3D12Resource, u64, usize)>,
+    /// `VICTORY_PORT_CBV=aligned` (`crate::port_cbv::aligned`), view heaps:
+    /// a dword per slot, the 16-byte rows the constant buffer view there
+    /// starts before the title's bytes (`t<SLOT_CBV_ROWS>`), in upload
+    /// memory: the buffer, its GPU address and its mapping.
+    cbv_rows: Option<(ID3D12Resource, u64, usize)>,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
@@ -1266,6 +1271,21 @@ impl HostHeap {
                 Some((buffer, gpu, data as usize))
             })
             .flatten();
+        let cbv_rows = (!sampler && crate::port_cbv::aligned())
+            .then(|| {
+                let bytes = u64::from(victory_shader::emit::SLOT_CBV_ROWS_COUNT) * 4;
+                let (buffer, data) = host.upload_buffer(bytes)?;
+                // SAFETY: the buffer's whole mapping; a live buffer.
+                let gpu = unsafe {
+                    std::ptr::write_bytes(data, 0, bytes as usize);
+                    buffer.GetGPUVirtualAddress()
+                };
+                crate::host::name(&buffer, || {
+                    "constant buffer rows by view heap slot".to_owned()
+                });
+                Some((buffer, gpu, data as usize))
+            })
+            .flatten();
         // The queue of textures' slots, a bit each (`TextureQueue::put`).
         let queued: std::sync::Arc<[std::sync::atomic::AtomicU64]> =
             bits::bits(if sampler { 0 } else { count + extra }).into();
@@ -1302,6 +1322,7 @@ impl HostHeap {
             },
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
+            cbv_rows,
             buffers: (0..PARTS).map(|_| Mutex::default()).collect(),
             buffer_bits: bits::bits(if sampler { 0 } else { count + extra }),
             buffers_stale: std::sync::atomic::AtomicBool::new(false),
@@ -1516,6 +1537,25 @@ impl HostHeap {
     /// The table's buffer, for a list to hold.
     pub(crate) fn strides_buffer(&self) -> Option<&ID3D12Resource> {
         self.strides.as_ref().map(|s| &s.0)
+    }
+
+    /// `VICTORY_PORT_CBV=aligned`: the table of constant buffer rows by slot
+    /// (`t<SLOT_CBV_ROWS>`), its GPU address and buffer.
+    pub(crate) fn cbv_rows(&self) -> Option<(u64, &ID3D12Resource)> {
+        self.cbv_rows.as_ref().map(|r| (r.1, &r.0))
+    }
+
+    /// `VICTORY_PORT_CBV=aligned`: slot `index`'s constant buffer view starts
+    /// `rows` 16-byte rows before the bytes the title named (0: none, or not
+    /// a constant buffer).
+    pub(crate) fn set_cbv_rows(&self, index: u32, rows: u32) {
+        if let Some((_, _, data)) = &self.cbv_rows
+            && index < victory_shader::emit::SLOT_CBV_ROWS_COUNT
+        {
+            // SAFETY: inside the mapping. Dynamic slots are taken again only
+            // once the lists that read them have run, as their views are.
+            unsafe { (*data as *mut u32).add(index as usize).write_volatile(rows) };
+        }
     }
 
     /// Up to `max` title slots whose texture view is due at `frame`, each
@@ -2494,6 +2534,30 @@ impl HostHeap {
         unsafe {
             host.device
                 .CreateShaderResourceView(buffer, Some(&desc), at)
+        };
+    }
+
+    /// `VICTORY_PORT_CBV=aligned` (`crate::port_cbv`): makes slot `index` (a
+    /// dynamic one) a constant buffer view of the `size` bytes at `gpu` of
+    /// `buffer` (a host copy read in place, which the slot keeps) that starts
+    /// on 256 bytes below them, padded to take them all, and notes the rows it
+    /// starts early by for the shader (`cbv_in_place::place` checked that the
+    /// view fits).
+    pub(crate) fn constant_aligned(&self, index: u32, gpu: u64, size: u32, buffer: ID3D12Resource) {
+        let early = gpu & 255;
+        let padded = crate::port_cbv::padded(early, size).unwrap_or(256);
+        self.keep(index, Some(buffer));
+        self.set_cbv_rows(index, (early / 16) as u32);
+        let Some(host) = host() else { return };
+        let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+            BufferLocation: gpu - early,
+            SizeInBytes: padded as u32,
+        };
+        // SAFETY: a slot of our heap; the view lies in the buffer, which the
+        // slot keeps.
+        unsafe {
+            host.device
+                .CreateConstantBufferView(Some(&desc), self.cpu(index))
         };
     }
 
