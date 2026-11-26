@@ -47,7 +47,10 @@ fn program() -> NativeProgram {
     for (dwords, sdata, _) in LOADS {
         for k in 0..dwords {
             words.push(0x7E02_0200 | (sdata + k)); // v_mov_b32 v1, s(sdata + k)
-            words.extend([0x38 << 26 | 0x1C << 18 | 4 * n, 0x80 << 24 | 2 << 16 | 1 << 8]);
+            words.extend([
+                0x38 << 26 | 0x1C << 18 | 4 * n,
+                0x80 << 24 | 2 << 16 | 1 << 8,
+            ]);
             n += 1;
         }
     }
@@ -84,8 +87,14 @@ fn program() -> NativeProgram {
                 slot: 1,
             },
         ],
-        used: vec![entry(ResourceType::Uav, 0, 0), entry(ResourceType::Cbv, 8, 0)],
-        io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [1, 1, 1] }),
+        used: vec![
+            entry(ResourceType::Uav, 0, 0),
+            entry(ResourceType::Cbv, 8, 0),
+        ],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 5 << 1,
+            threads: [1, 1, 1],
+        }),
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     }
 }
@@ -137,8 +146,13 @@ fn table_constant_buffers_read_as_raw_bytes_give_what_they_did() {
         .unwrap_or_else(|e| e.into_inner());
     let native = program();
     let (before, after) = (lowered(&native, false), lowered(&native, true));
-    assert_ne!(before.dxil, after.dxil, "the switch changes the translation");
-    let data: Vec<u32> = (0..64u32).map(|i| 0x0101_0101u32.wrapping_mul(i + 3) ^ 0x4000_0000).collect();
+    assert_ne!(
+        before.dxil, after.dxil,
+        "the switch changes the translation"
+    );
+    let data: Vec<u32> = (0..64u32)
+        .map(|i| 0x0101_0101u32.wrapping_mul(i + 3) ^ 0x4000_0000)
+        .collect();
     let mut want = Vec::new();
     for (dwords, _, offset) in LOADS {
         want.extend((0..dwords).map(|k| data[(offset / 4 + k) as usize]));
@@ -155,7 +169,10 @@ fn table_constant_buffers_read_as_raw_bytes_give_what_they_did() {
                 .unwrap_or_else(|e| panic!("compute_pipeline: {e}"));
             let ud = vec![0u32; shader.user_data_dwords().max(4) as usize];
             let constants = if raw {
-                View::Buffer { data: &data, stride: Stride::Raw }
+                View::Buffer {
+                    data: &data,
+                    stride: Stride::Raw,
+                }
             } else {
                 View::Cbv(&data)
             };

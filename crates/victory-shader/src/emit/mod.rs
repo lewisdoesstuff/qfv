@@ -124,12 +124,12 @@ mod own_bits;
 mod quad_helpers;
 #[cfg(all(test, windows))]
 mod quad_tests;
+#[cfg(all(test, windows))]
+mod raw_cbv_tests;
 mod rect;
 mod review;
 #[cfg(all(test, windows))]
 mod review_tests;
-#[cfg(all(test, windows))]
-mod raw_cbv_tests;
 mod sampler;
 mod shader;
 #[cfg(all(test, windows))]
