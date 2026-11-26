@@ -46,8 +46,16 @@
 //!
 //! The prelude has a budget word of its own (2^27 vertex instances or
 //! groups, as each list's): the clamps in it and those inline each have
-//! theirs. shortcut: the budget's notes on mesh records (largest group
-//! count asked for, groups asked) are not read back for hoisted clamps.
+//! theirs. shortcut: release builds do not read the budget's notes on mesh
+//! records (largest group count asked for, groups asked) back for hoisted
+//! clamps. Diagnostics builds do ([`Notes`]): each prelude copies its
+//! budget's words, with its host list's mark serial after them, into a
+//! buffer the processor reads; the totals go in the frame-rate lines, a
+//! list that asked for more than [`MANY`] groups is named, and on a removal
+//! every prelude's last words are (run 375: the frames slowed for ~10 s
+//! before the MMU fault, while the indirect draws clamped in preludes rose
+//! from ~1,200 to ~1,600 a frame, and nothing said how many groups they
+//! asked for).
 
 use std::sync::Mutex;
 
@@ -58,6 +66,163 @@ use crate::host::{HostList, host, transition};
 
 /// Bytes of one argument buffer of a list's clamp prelude.
 const CHUNK: u64 = 256 << 10;
+
+/// A prelude that asked for more groups than this in all (or charged its
+/// budget past it) is named as its notes are read.
+#[cfg(feature = "diagnostics")]
+const MANY: u64 = 1 << 20;
+
+/// A prelude's budget notes as its last run left them, in memory the
+/// processor reads (diagnostics): the budget's five words (charged, the
+/// largest mesh group count asked for, mesh groups asked in all, the widest
+/// compute x, compute records over 65,535) copied there at the prelude's
+/// end, then the host list's mark serial (`crate::hang_marks`) written
+/// after the copy, so words with that serial are that run's.
+#[cfg(feature = "diagnostics")]
+pub(crate) struct Notes {
+    buffer: ID3D12Resource,
+    data: usize,
+    /// The serial the run in flight will write ([`close`]); 0: none.
+    serial: std::sync::atomic::AtomicU32,
+}
+
+// SAFETY: a D3D12 resource (free-threaded) and its persistent mapping,
+// which the card writes and the processor only reads.
+#[cfg(feature = "diagnostics")]
+unsafe impl Send for Notes {}
+#[cfg(feature = "diagnostics")]
+unsafe impl Sync for Notes {}
+
+/// Every prelude's [`Notes`], for the removal report.
+#[cfg(feature = "diagnostics")]
+static NOTES: Mutex<Vec<std::sync::Arc<Notes>>> = Mutex::new(Vec::new());
+
+/// Since the last frame-rate line, from the preludes' notes: the largest
+/// group count a mesh record asked for, mesh groups asked in all, budget
+/// charged in all, preludes read, and preludes that asked for more than
+/// [`MANY`].
+#[cfg(feature = "diagnostics")]
+pub(crate) static HOISTED: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Preludes named in this frame-rate line's time ([`MANY`]): at most 8.
+#[cfg(feature = "diagnostics")]
+static NAMED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(feature = "diagnostics")]
+impl Notes {
+    fn new() -> Option<Notes> {
+        let (buffer, data) = host()?.shared_buffer(64)?;
+        crate::host::name(&buffer, || "hoisted clamps' notes".to_owned());
+        // SAFETY: the mapping is 64 bytes, ours.
+        unsafe { std::ptr::write_bytes(data, 0, 64) };
+        Some(Notes {
+            buffer,
+            data: data as usize,
+            serial: std::sync::atomic::AtomicU32::new(0),
+        })
+    }
+
+    /// The five words and the serial written after them.
+    fn words(&self) -> ([u32; 5], u32) {
+        // SAFETY: the mapping holds 16 words; the card writes them.
+        let w = unsafe { std::slice::from_raw_parts(self.data as *const u32, 16) };
+        // SAFETY: as above.
+        let read = |i: usize| unsafe { std::ptr::read_volatile(&raw const w[i]) };
+        ([read(0), read(1), read(2), read(3), read(4)], read(8))
+    }
+}
+
+/// The notes of a prelude run that finished (its host list was reset):
+/// into the frame-rate line's totals, and named if it asked for many.
+#[cfg(feature = "diagnostics")]
+fn take(notes: &Notes) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let serial = notes.serial.load(Relaxed);
+    let (w, written) = notes.words();
+    if serial == 0 || written != serial {
+        return;
+    }
+    let (charged, largest, all) = (u64::from(w[0]), u64::from(w[1]), u64::from(w[2]));
+    HOISTED[0].fetch_max(largest, Relaxed);
+    HOISTED[1].fetch_add(all, Relaxed);
+    HOISTED[2].fetch_add(charged, Relaxed);
+    HOISTED[3].fetch_add(1, Relaxed);
+    if all > MANY || charged > MANY {
+        HOISTED[4].fetch_add(1, Relaxed);
+        if NAMED.fetch_add(1, Relaxed) < 8 {
+            tracing::warn!(
+                "a host list's clamp prelude asked for many: list {serial} (its hang mark), {all} mesh groups asked in all, the largest record {largest}, {charged} of its budget charged (of {}), compute x up to {}, {} compute records over 65,535",
+                1u64 << 27,
+                w[3],
+                w[4]
+            );
+        }
+    }
+}
+
+/// The frame-rate line's text for the preludes' notes, its counts taken.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn line(frames: f64) -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let [largest, all, charged, read, many] = HOISTED.each_ref().map(|c| c.swap(0, Relaxed));
+    NAMED.store(0, Relaxed);
+    format!(
+        "indirect draws clamped in preludes (read back, diagnostics): the largest mesh group count asked for {largest}, {:.0} mesh groups asked and {:.0} budget charged per frame, {:.1} preludes read per frame, {many} of them over {MANY}",
+        all as f64 / frames,
+        charged as f64 / frames,
+        read as f64 / frames,
+    )
+}
+
+/// For the removal report: every prelude whose last words are its run's,
+/// by serial (newest last), those over [`MANY`] or past 65,535 marked, the
+/// newest 16 and every marked one.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn report() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Ok(notes) = NOTES.try_lock() else {
+        return "busy (their lock is held where the removal was found)".to_owned();
+    };
+    let mut rows: Vec<(u32, [u32; 5])> = Vec::new();
+    let mut stale = 0;
+    for n in notes.iter() {
+        let serial = n.serial.load(Relaxed);
+        if serial == 0 {
+            continue;
+        }
+        let (w, written) = n.words();
+        if written == serial {
+            rows.push((serial, w));
+        } else {
+            stale += 1;
+        }
+    }
+    rows.sort_by_key(|r| r.0);
+    let marked = |w: &[u32; 5]| u64::from(w[2]) > MANY || u64::from(w[0]) > MANY || w[1] > 65_535;
+    let mut text = format!(
+        "{} preludes with their last run's words, {stale} closed and not finished (their words not written), {} asked for many",
+        rows.len(),
+        rows.iter().filter(|r| marked(&r.1)).count()
+    );
+    let newest = rows.len().saturating_sub(16);
+    for (k, (serial, w)) in rows.iter().enumerate() {
+        if k < newest && !marked(w) {
+            continue;
+        }
+        text.push_str(&format!(
+            "
+  list {serial}: {} mesh groups asked, the largest record {}, {} of the budget charged, compute x up to {}, {} compute records over 65,535{}",
+            w[2],
+            w[1],
+            w[0],
+            w[3],
+            w[4],
+            if marked(w) { " <- many" } else { "" }
+        ));
+    }
+    text
+}
 
 /// `VICTORY_HOIST_CLAMPS`: 2 (the default since gpu-passes run 149, card
 /// busy 170 -> 72 ms a frame with small buffers on the card) hoists the
@@ -113,6 +278,12 @@ pub(crate) struct Hoist {
     /// clamps, each with its source, count and argument buffer
     /// addresses.
     rows: Vec<crate::indirect::BatchRow>,
+    /// Where the budget's words are copied for the processor (diagnostics).
+    #[cfg(feature = "diagnostics")]
+    notes: Option<std::sync::Arc<Notes>>,
+    /// A run of the prelude was submitted whose notes are not taken yet.
+    #[cfg(feature = "diagnostics")]
+    pending: bool,
 }
 
 /// What a host list keeps for its clamp prelude.
@@ -363,13 +534,52 @@ pub(crate) fn close(list: &HostList) {
         })
         .collect();
     // SAFETY: both lists open; the buffers are the list's own.
-    let closed = unsafe {
+    unsafe {
         l.ResourceBarrier(&readable);
         if !back.is_empty() {
             list.list.ResourceBarrier(&back);
         }
-        l.Close()
-    };
+    }
+    // The budget's words, for the processor, and the list's mark serial
+    // after them once they are copied (diagnostics).
+    #[cfg(feature = "diagnostics")]
+    {
+        if h.notes.is_none() {
+            h.notes = Notes::new().map(std::sync::Arc::new);
+            if let Some(n) = &h.notes {
+                NOTES
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(n.clone());
+            }
+        }
+        let serial = list.mark.load(std::sync::atomic::Ordering::Relaxed) as u32;
+        if let (Some(n), Some(budget), Ok(list2)) = (
+            h.notes.clone(),
+            h.budget.clone(),
+            l.cast::<ID3D12GraphicsCommandList2>(),
+        ) && serial != 0
+            && serial != u32::MAX
+        {
+            n.serial.store(serial, std::sync::atomic::Ordering::Relaxed);
+            // SAFETY: an open list; the budget is common (promoted to a
+            // copy source), the notes buffer ours (promoted to a copy
+            // destination); the serial is written once the copy is done.
+            unsafe {
+                l.CopyBufferRegion(&n.buffer, 0, &budget, 0, 20);
+                let at = n.buffer.GetGPUVirtualAddress() + 32;
+                let parameter = D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+                    Dest: at,
+                    Value: serial,
+                };
+                let mode = D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT;
+                list2.WriteBufferImmediate(1, &raw const parameter, Some(&raw const mode));
+            }
+            h.pending = true;
+        }
+    }
+    // SAFETY: an open list.
+    let closed = unsafe { l.Close() };
     match closed {
         Ok(()) => h.ready = true,
         Err(e) => crate::host::fail(format_args!(
@@ -392,6 +602,13 @@ pub(crate) fn prelude(list: &HostList) -> Option<ID3D12CommandList> {
 /// and nothing written.
 pub(crate) fn reset(list: &HostList) {
     let mut h = lock(list);
+    // The last run is done: its notes are final.
+    #[cfg(feature = "diagnostics")]
+    if std::mem::take(&mut h.pending)
+        && let Some(n) = &h.notes
+    {
+        take(n);
+    }
     h.open = false;
     h.ready = false;
     h.used = 0;

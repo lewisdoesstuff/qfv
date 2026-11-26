@@ -77,6 +77,13 @@ fn say_removal_context() {
             crate::hang_marks::report()
         );
     }
+    // What the clamp preludes asked for (diagnostics): a prelude runs
+    // before its list draws, so a list the card stopped in has its words.
+    #[cfg(feature = "diagnostics")]
+    tracing::error!(
+        "the clamp preludes' last notes, by their list's hang mark: {}",
+        crate::indirect_hoist::report()
+    );
     if let Some(host) = host() {
         match host.video_memory_groups() {
             Some(_) => host.log_video_memory("where the removal was found"),
