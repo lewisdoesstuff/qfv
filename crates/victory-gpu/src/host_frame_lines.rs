@@ -204,9 +204,13 @@ impl Meter {
                         .each_ref()
                         .map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
                     tracing::info!(
-                        "  host memory made and let go, noted per frame (VICTORY_HANG_RING): {n:.0} entries, {:.3} ms noting them; {:.1} textures made level by level went while a slot still held their resource",
+                        "  host memory made and let go, noted per frame (VICTORY_HANG_RING): {n:.0} entries, {:.3} ms noting them; {:.1} textures made level by level went while a slot still held their resource (their tiles given back: the hazard); VICTORY_TILES_KEEP {}: {:.1} held instead, {:.1} held ones given back, {} held now",
                         ns / 1e6,
                         crate::hang_ring::TILED_OUTLIVED.swap(0, Ordering::Relaxed) as f64 / frames,
+                        if crate::tiles::keep_on() { "on" } else { "off" },
+                        crate::tiles::HELD_COUNTS[0].swap(0, Ordering::Relaxed) as f64 / frames,
+                        crate::tiles::HELD_COUNTS[1].swap(0, Ordering::Relaxed) as f64 / frames,
+                        crate::tiles::held_now(),
                     );
                 }
                 if crate::heap_async::on() {

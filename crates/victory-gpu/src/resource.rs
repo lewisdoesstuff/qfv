@@ -2186,19 +2186,23 @@ impl Drop for HostTexture {
         // Levels on demand: the tiles go back to the pool with this
         // (`Tiled::drop`), but a host slot may still hold the reserved
         // resource (slots keep the resource, not this), which then maps
-        // tiles another texture may be given, or a heap dropped.
-        if self.tiled.is_some() && crate::hang_ring::on() {
-            let raw = windows::core::Interface::as_raw(&self.texture) as usize;
-            // Not the CPU-side view cache's: the card reads none of those.
-            let refs = crate::host::references(&self.texture)
-                .saturating_sub(crate::desc_cache::holds(raw).unwrap_or(0));
-            if refs > 1 {
+        // tiles another texture may be given, or a heap dropped. With
+        // `VICTORY_TILES_KEEP` they wait for the resource (`tiles::hold`).
+        let keep = crate::tiles::keep_on();
+        if self.tiled.is_some() && (keep || crate::hang_ring::on()) {
+            // A busy view cache counts as holding it.
+            let refs = crate::tiles::references_held(&self.texture).unwrap_or(u32::MAX);
+            if refs > 1 && keep {
+                if let Some(tiled) = self.tiled.take() {
+                    crate::tiles::hold(self.texture.clone(), tiled);
+                }
+            } else if refs > 1 {
                 crate::hang_ring::TILED_OUTLIVED.fetch_add(1, Relaxed);
                 crate::hang_ring::note(
                     false,
                     crate::hang_ring::Kind::TiledOutlived,
                     0,
-                    raw,
+                    windows::core::Interface::as_raw(&self.texture) as usize,
                     self.bytes,
                     u64::from(refs),
                 );
