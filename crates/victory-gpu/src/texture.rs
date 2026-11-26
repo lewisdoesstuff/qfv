@@ -1409,6 +1409,8 @@ impl Staging {
         #[cfg(feature = "diagnostics")]
         self.saw(tiled);
         #[cfg(feature = "diagnostics")]
+        detiled_note(self.memory as usize, tiled);
+        #[cfg(feature = "diagnostics")]
         if crate::bytes::all_zero(tiled) {
             tracing::debug!(
                 memory = ?self.memory,
@@ -1811,10 +1813,89 @@ pub(crate) fn staged_state(resource: This) -> Option<(bool, bool)> {
 /// much of the memory's is (`d12% z0%/z0%`); `held-not` for a level the
 /// staging buffer holds no bytes of (levels on demand).
 #[cfg(feature = "diagnostics")]
+fn staged_check_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STAGED_CHECK").is_some_and(|v| v == "1"))
+}
+
+/// With `VICTORY_STAGED_CHECK`: per title memory address, what was last
+/// detiled there: its bytes, a hash of all of them, the 48 KiB fingerprint
+/// the heap pass's rechecks compare ([`fingerprint`]), and the frame.
+#[cfg(feature = "diagnostics")]
+type Detiled = std::collections::HashMap<usize, (usize, u64, u64, u64)>;
+#[cfg(feature = "diagnostics")]
+static DETILED: Mutex<Option<Detiled>> = Mutex::new(None);
+
+#[cfg(feature = "diagnostics")]
+fn hash64(bytes: &[u8]) -> u64 {
+    let hash = blake3::hash(bytes);
+    let mut first = [0u8; 8];
+    first.copy_from_slice(&hash.as_bytes()[..8]);
+    u64::from_le_bytes(first)
+}
+
+/// `tiled` (title memory at `at`) was detiled into a staging buffer.
+#[cfg(feature = "diagnostics")]
+fn detiled_note(at: usize, tiled: &[u8]) {
+    if !staged_check_on() {
+        return;
+    }
+    let print = fingerprint(at as u64, tiled.len() as u64);
+    let entry = (tiled.len(), hash64(tiled), print, crate::frame::current());
+    DETILED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert(at, entry);
+}
+
+/// With `VICTORY_STAGED_CHECK` (the frame listing): whether title memory
+/// at `at` still holds what was last detiled from it, whatever became of
+/// the staging buffer: `same`, or `CHANGED`, with whether the heap pass's
+/// 48 KiB fingerprint shows it (`print-same`: it cannot) and the frames
+/// since. Each address once a run.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn detiled_check(at: u64) -> Option<String> {
+    if !staged_check_on() {
+        return None;
+    }
+    static LOOKED: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+    if !LOOKED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert(at)
+    {
+        return None;
+    }
+    let found = DETILED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|map| map.get(&(at as usize)).copied());
+    let Some((len, hash, print, frame)) = found else {
+        return Some("detiled=never-seen".into());
+    };
+    let now = with_title(at as *const u8, len, hash64);
+    let since = crate::frame::current().saturating_sub(frame);
+    if now == hash {
+        return Some(format!("detiled=same ({since} frames ago)"));
+    }
+    let print_now = fingerprint(at, len as u64);
+    Some(format!(
+        "detiled=CHANGED ({since} frames ago; {})",
+        if print_now == print {
+            "print-same: the recheck cannot see it"
+        } else {
+            "print differs"
+        }
+    ))
+}
+
+#[cfg(feature = "diagnostics")]
 pub(crate) fn staged_check(resource: This) -> Option<String> {
     use std::fmt::Write;
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_STAGED_CHECK").is_some_and(|v| v == "1")) {
+    if !staged_check_on() {
         return None;
     }
     static LOOKED: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);

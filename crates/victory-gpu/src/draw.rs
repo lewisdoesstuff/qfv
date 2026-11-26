@@ -4395,8 +4395,10 @@ fn texture_state(this: This) -> String {
     };
     // `VICTORY_STAGED_CHECK`: what was uploaded against the memory now.
     let check = crate::texture::staged_check(this)
+        .into_iter()
+        .chain(crate::texture::detiled_check(at as u64))
         .map(|c| format!(" {c}"))
-        .unwrap_or_default();
+        .collect::<String>();
     format!(
         "{}x{} f{} levels={} host_copy={} {staged} host_written={} title_fills={} {}{check}",
         u64::from(words[4]) | u64::from(words[5]) << 32,
