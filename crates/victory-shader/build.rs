@@ -28,6 +28,14 @@ fn main() {
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
         .unwrap_or_default();
+    // Not the machine it runs on (`host:`): the same compiler for the same
+    // target makes the same code on Windows and in a cross build from Linux
+    // (tools/rbuild.sh), whose exes then share one shader cache.
+    let version = version
+        .lines()
+        .filter(|l| !l.starts_with("host:"))
+        .collect::<Vec<_>>()
+        .join("\n");
     let var = |name: &str| std::env::var(name).unwrap_or_default();
     let mut features: Vec<String> = std::env::vars()
         .filter_map(|(k, _)| k.strip_prefix("CARGO_FEATURE_").map(str::to_owned))
