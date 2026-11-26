@@ -393,6 +393,11 @@ fn submit_split(this: This, lists: &[This]) {
             .filter_map(|&l| crate::list::host_list(l))
             .collect();
         host.execute(&now);
+        // They have run: their tables' slots are free again, as in
+        // `submit_cut` (fxceless af23c652, #1320: without it, with
+        // `VICTORY_CUT_WAITS=0` every submission's slots stayed taken until
+        // the title's reset).
+        crate::list::tables_done(&lists[..cut]);
     }
     if cut < lists.len() {
         static SEEN: AtomicU64 = AtomicU64::new(0);
