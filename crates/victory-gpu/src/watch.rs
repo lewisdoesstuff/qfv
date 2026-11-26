@@ -2739,9 +2739,12 @@ enum Lazy {
     ArmFailed,
     /// Of the claimable: shown at more than one address.
     Aliased,
+    /// Demoted (released by the title or our copies too often): left to
+    /// the eager way before a claim is tried.
+    Demoted,
 }
 
-const LAZY_KINDS: usize = 8;
+const LAZY_KINDS: usize = 9;
 static LAZY_COUNTS: [std::sync::atomic::AtomicU64; LAZY_KINDS] =
     [const { std::sync::atomic::AtomicU64::new(0) }; LAZY_KINDS];
 
@@ -2759,7 +2762,7 @@ pub(crate) fn lazy_line(frames: f64) {
         LAZY_COUNTS[k as usize].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames
     };
     tracing::info!(
-        "lazy copy-back's blocks of write-combined view memory per frame: claimable {:.1} guarded clean, {:.1} never guarded ({:.1} of them shown at more than one address); not: {:.1} a kernel write under way, {:.1} written by the CPU since guarded, {:.1} guarded but not clean, {:.1} shown at more than {LAZY_MANY} addresses, {:.1} arming failed",
+        "lazy copy-back's blocks of write-combined view memory per frame: claimable {:.1} guarded clean, {:.1} never guarded ({:.1} of them shown at more than one address); not: {:.1} a kernel write under way, {:.1} written by the CPU since guarded, {:.1} guarded but not clean, {:.1} shown at more than {LAZY_MANY} addresses, {:.1} arming failed, {:.1} demoted",
         t(Lazy::Guarded),
         t(Lazy::Never),
         t(Lazy::Aliased),
@@ -2768,6 +2771,7 @@ pub(crate) fn lazy_line(frames: f64) {
         t(Lazy::NotClean),
         t(Lazy::Many),
         t(Lazy::ArmFailed),
+        t(Lazy::Demoted),
     );
 }
 
@@ -2832,6 +2836,10 @@ pub(crate) fn lazy_candidates(a: usize, b: usize) -> Vec<(usize, usize)> {
     let g = guards();
     let s = aliases_on().then(shown);
     for block in blocks {
+        if in_kind(block) && !crate::owner::owned(block) && crate::owner::demoted(block) {
+            lazy_count(Lazy::Demoted);
+            continue;
+        }
         let ok = crate::owner::owned(block)
             || in_kind(block) && {
                 let aliases = s.as_ref().map(|s| s.aliases(block)).unwrap_or_default();
@@ -4446,6 +4454,21 @@ mod write_back_tests {
             title_memory_reserved(other.view, 2 * BLOCK, 0x4, 0x2040_2000);
             other.ask();
             assert_eq!(lazy_candidates(other.view, other.view + 2 * BLOCK), vec![]);
+        }
+
+        /// A demoted block is not offered for a claim again.
+        #[test]
+        fn a_demoted_block_is_no_candidate() {
+            let (_s, t) = rig();
+            for _ in 0..owner::DEMOTE {
+                assert_eq!(claim(&t, 1).pages, 1);
+                // SAFETY: the title view; the handler fetches it.
+                unsafe { (t.view as *const u8).read_volatile() };
+            }
+            assert_eq!(
+                lazy_candidates(t.view, t.view + 2 * BLOCK),
+                vec![(t.view + BLOCK, t.view + 2 * BLOCK)]
+            );
         }
 
         #[test]
