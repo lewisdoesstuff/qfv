@@ -5354,10 +5354,21 @@ mod registration_tests {
 /// them, and asks that went to the tables.
 pub(crate) static LOOKUPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// [`lookup_cache`]'s mode: 0 off, 1 on, 2 in turn.
+fn lookup_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_LOOKUP_CACHE").as_deref() {
+        Ok("0") => 0,
+        Ok("1") => 1,
+        Ok("alt") => 2,
+        _ => u8::from(!cfg!(test)),
+    })
+}
+
 /// The line of [`LOOKUPS`] per frame (with the late-wait lines), when the
-/// switch is on.
+/// cache is on.
 pub(crate) fn lookup_line(frames: f64) {
-    if std::env::var_os("VICTORY_LOOKUP_CACHE").is_none() {
+    if lookup_mode() == 0 {
         return;
     }
     let found = [0, 1].map(|i| LOOKUPS[i].swap(0, Ordering::Relaxed) as f64 / frames);
@@ -5369,7 +5380,7 @@ pub(crate) fn lookup_line(frames: f64) {
 }
 
 /// Whether a thread remembers what its asks found (fork pull request
-/// #1237; `VICTORY_LOOKUP_CACHE=1`).
+/// #1237; on by default, `VICTORY_LOOKUP_CACHE=0` turns it off).
 ///
 /// Every bind of a draw asks for the host copy of each buffer it reads:
 /// under the tables' one lock, among the 64 buffers that start below the
@@ -5380,17 +5391,13 @@ pub(crate) fn lookup_line(frames: f64) {
 /// found, weakly (a copy nothing else holds can still be let go), for as
 /// long as the tables have not changed ([`TABLES_CHANGED`]).
 ///
-/// Here: OFF unless `VICTORY_LOOKUP_CACHE=1` until a run of ours has carried
-/// it (the pull request has it on by default); `alt`: twenty seconds with,
-/// twenty without, in turn, each change said in the log.
+/// Here: on by default since base30 (run 257, `alt`: 135-142 ms a frame with
+/// it, 151-155 without, at the same world point; recording 384-400 against
+/// 445-451 ms on all threads), but not in tests; `VICTORY_LOOKUP_CACHE=0`
+/// turns it off; `alt`: twenty seconds with, twenty without, in turn, each
+/// change said in the log.
 fn lookup_cache() -> bool {
-    /// 0 off, 1 on, 2 in turn.
-    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    match *MODE.get_or_init(|| match std::env::var("VICTORY_LOOKUP_CACHE").as_deref() {
-        Ok("1") => 1,
-        Ok("alt") => 2,
-        _ => 0,
-    }) {
+    match lookup_mode() {
         0 => false,
         1 => true,
         _ => {
