@@ -1,6 +1,9 @@
 //! Marks the card writes as it starts and finishes each host list, read
-//! when the host device is removed (`VICTORY_HANG_MARKS`; on in
-//! diagnostics builds, `=0` off; off in release builds unless `=1`).
+//! when the host device is removed (`VICTORY_HANG_MARKS=1`; off by
+//! default in every build: the marks trio, runs 382/387/392, found them
+//! costing the recording threads ~45 ms a frame summed, ~10 ms on the
+//! busiest, far more than their own logged cost; mission1 and hang-hunt
+//! runs set it).
 //!
 //! Device-removed data's breadcrumbs say which list and command a removed
 //! device stopped in, but with them on (`light`, `crumbs`) none of nine
@@ -25,10 +28,7 @@ use windows::core::Interface;
 /// Whether lists are marked.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| match std::env::var_os("VICTORY_HANG_MARKS") {
-        Some(v) => v != "0",
-        None => cfg!(feature = "diagnostics"),
-    })
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HANG_MARKS").is_some_and(|v| v == "1"))
 }
 
 /// Slots, one per list begun, used round: a frame begins some 55 lists,
