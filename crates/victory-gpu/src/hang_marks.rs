@@ -68,7 +68,7 @@ fn marks() -> Option<&'static Marks> {
 }
 
 /// What the CPU noted of the list in a slot: its serial, when it was begun
-/// and closed (microseconds since the start), and up to 8 of the pipelines
+/// and closed (microseconds since the start), and all of the pipelines
 /// it binds, with how many there were.
 #[derive(Clone, Default)]
 struct Noted {
@@ -167,7 +167,7 @@ pub(crate) fn end(
             && n.serial == serial
         {
             n.closed_us = crate::host::now_us();
-            n.pipelines = pipelines.iter().take(8).cloned().collect();
+            n.pipelines = pipelines.iter().cloned().collect();
             n.pipeline_count = pipelines.len();
         }
     }
@@ -212,7 +212,7 @@ pub(crate) fn report() -> String {
                     now.saturating_sub(n.begun_us) as f64 / 1e3,
                     now.saturating_sub(n.closed_us) as f64 / 1e3,
                     n.pipeline_count,
-                    if n.pipeline_count > n.pipelines.len() { ", the first 8: " } else { ": " },
+                    ": ",
                     n.pipelines,
                 ),
             ));
