@@ -2378,6 +2378,7 @@ impl State {
         }
         let textures_began = std::time::Instant::now();
         if !crate::heap_worker::kick(heap) {
+            let _pass = crate::heap_worker::own_pass();
             Self::heap_textures(Into::List(list), heap, host);
         }
         HEAP_PASS_PARTS[0].fetch_add(
@@ -2438,7 +2439,7 @@ impl State {
         if !bake && crate::heap_worker::kick(heap) {
             return;
         }
-        let _pass = crate::heap_worker::on().then(crate::heap_worker::urgent);
+        let _pass = crate::heap_worker::own_pass();
         let n = EARLY_TEXTURE_PASSES[usize::from(bake)].fetch_add(1, Ordering::Relaxed) + 1;
         if bake && n.is_power_of_two() {
             let [slots, due, ..] = HEAP_TEXTURES_QUEUE

@@ -1442,7 +1442,14 @@ extern "system" fn present(
         crate::fence::pace::frame();
         // `VICTORY_AB`: the next phase may begin (switches flip here).
         #[cfg(feature = "diagnostics")]
-        crate::ab::presented(|_, _, _| {});
+        crate::ab::presented(|switch, was, will| {
+            if switch == "VICTORY_HEAP_WORKER" && was && !will {
+                let (ready, busy) = crate::heap_worker::backlog();
+                tracing::info!(
+                    "A/B: heap worker off; {ready} upload lists still to run, worker in a pass: {busy}"
+                );
+            }
+        });
     }
     hr
 }

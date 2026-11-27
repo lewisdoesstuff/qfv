@@ -37,11 +37,30 @@ use crate::descriptor::Heap;
 use crate::host::HostList;
 use crate::object::This;
 
-/// Whether the pass runs on its own thread now.
+/// Whether the pass runs on its own thread now. `VICTORY_AB` may flip it
+/// while the title runs (`crate::toggled!`). Once the worker is made it
+/// stays: switched off, a pass it has begun ends under [`PASS`], which the
+/// recording threads then take for their own passes ([`own_pass`]); a pass
+/// due but not begun is dropped ([`kick`]); lists it closed are still run by
+/// the next submissions ([`take_ready`]).
 pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_WORKER").is_some_and(|v| v == "1"))
-        && crate::host::late()
+    crate::toggled!("VICTORY_HEAP_WORKER") && crate::host::late()
+}
+
+/// Whether the worker was made (it may be off now).
+static MADE: AtomicBool = AtomicBool::new(false);
+
+/// For a recording thread about to run the pass itself: the pass, once the
+/// worker exists (on or switched off since), so the two never run at once.
+pub(crate) fn own_pass() -> Option<MutexGuard<'static, ()>> {
+    MADE.load(Relaxed).then(urgent)
+}
+
+/// Upload lists closed and not yet given to a submission, and whether the
+/// worker is in a pass (for the A/B flip's log line).
+#[allow(dead_code)]
+pub(crate) fn backlog() -> (usize, bool) {
+    (lock(&READY).len(), PASS.try_lock().is_err())
 }
 
 /// For the frame line, since the last one: nanoseconds the worker was at
@@ -224,6 +243,10 @@ static URGENT: AtomicBool = AtomicBool::new(false);
 /// the caller runs the pass itself.
 pub(crate) fn kick(heap: &Heap) -> bool {
     if !on() {
+        // Switched off: a pass due and not begun is the caller's now.
+        if let Some(job) = JOB.get() {
+            drop(lock(&job.heap).take());
+        }
         return false;
     }
     static STARTED: OnceLock<bool> = OnceLock::new();
@@ -231,6 +254,7 @@ pub(crate) fn kick(heap: &Heap) -> bool {
         JOB.get_or_init(|| Job { heap: Mutex::new(None), wake: Condvar::new() });
         match std::thread::Builder::new().name("victory-heap".into()).spawn(worker) {
             Ok(_) => {
+                MADE.store(true, Relaxed);
                 tracing::info!("textures picked by index are uploaded by a thread of their own (VICTORY_HEAP_WORKER)");
                 true
             }
