@@ -14,6 +14,7 @@ use super::{VIEW_TAG, View, view_alive, view_at};
 
 pub(crate) mod null_kind;
 mod slots;
+pub(crate) mod table_views;
 
 /// Whether a write of a view that is no placed texture leaves `placed`'s
 /// lock alone when the slot is not in its spans (on by default since

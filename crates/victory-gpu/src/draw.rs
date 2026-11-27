@@ -3885,7 +3885,9 @@ impl State {
                         host.constant_at(index, gpu, size);
                     }
                     Some(view) => {
-                        host.make_at(index, &view);
+                        // `VICTORY_TABLE_VIEWS`: a buffer view from this
+                        // thread's kept views.
+                        host.make_at_kept(index, &view, table + u64::from(k) * 32);
                         let kind = used.map(|u| u.kind).or_else(|| {
                             selected
                                 .binary_search(&k)

@@ -297,6 +297,7 @@ pub(crate) static SYNCED: [std::sync::atomic::AtomicU64; 4] =
 #[cfg(windows)]
 pub(crate) fn sync_line(frames: f64) {
     sync_thread::line(frames);
+    host::table_views::line(frames);
     let [pages, looked, mirrored, micros] =
         [0, 1, 2, 3].map(|i| SYNCED[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if pages == 0 {
