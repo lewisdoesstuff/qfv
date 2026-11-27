@@ -1829,8 +1829,16 @@ void look() {
         assert_eq!(tiled.claim(1 << 0), 1 << 0);
         let changed = tiled.card_wrote_on(&rig.queue, &rig.device, &texture, 1 << 0);
         rig.check("the card's own write, without room");
-        assert!(changed && tiled.has_tiles(0) && !tiled.has_tiles(1) && !tiled.has_tiles(2));
-        assert_eq!(tiled.first_shown(), Some(0));
+        assert!(tiled.has_tiles(0) && !tiled.has_tiles(1) && !tiled.has_tiles(2));
+        if tiles_tail() {
+            // Levels 1 and 2 have none: views keep showing from 3, the
+            // finest of the unbroken run that ends at the coarsest.
+            assert!(!changed, "with VICTORY_TILES_TAIL the view stays at 3");
+            assert_eq!(tiled.first_shown(), Some(3));
+        } else {
+            assert!(changed);
+            assert_eq!(tiled.first_shown(), Some(0));
+        }
         assert_eq!(
             tiled.claim(1 << 0),
             0,
