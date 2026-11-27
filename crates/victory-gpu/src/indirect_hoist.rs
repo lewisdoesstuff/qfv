@@ -323,13 +323,16 @@ fn batch() -> bool {
     })
 }
 
-/// `VICTORY_HOIST_DISPATCH=1` (off by default; gpu-passes "fewer drains",
-/// run 409: of ~975 indirect dispatches a frame ~800 follow another with no
-/// write between): indirect dispatches' clamps are hoisted too, with a
-/// list cut before the first after a write, as draws' are.
-/// Read through `toggled!`, so an in-run A/B can switch it.
+/// `VICTORY_HOIST_DISPATCH` (on by default since base30; `=0` off;
+/// gpu-passes "fewer drains"): indirect dispatches' clamps are hoisted too,
+/// with a list cut before the first after a write where the site's bursts
+/// pay for it ([`cut_pays`]). A clamp just before its execution drains the
+/// card's compute (trace 557: 763 x 15.4 us a frame in mission1); in the
+/// prelude it does not. Run 565 (mission1, in-run A/B): GPU queued -13.4 ms
+/// a frame, wall +0.1 +-1.2 ms. Read through `toggled!`, so an in-run A/B
+/// can switch it.
 pub(crate) fn dispatches() -> bool {
-    on() && crate::toggled!("VICTORY_HOIST_DISPATCH")
+    on() && crate::toggled!("VICTORY_HOIST_DISPATCH", on)
 }
 
 /// Whether draw clamps are hoisted into the clamp prelude
