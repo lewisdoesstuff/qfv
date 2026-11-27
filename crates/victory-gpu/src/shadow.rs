@@ -5999,14 +5999,14 @@ fn found_quick() -> bool {
 
 /// Whether [`lookup`] first looks in a small array of this thread's latest
 /// asks, one place per key by its hash, before [`FOUND`]'s map
-/// (`VICTORY_LOOKUP_FRONT=1`; off by default; in-run A/B). Run 586:
+/// (on by default, `VICTORY_LOOKUP_FRONT=0` turns it off; in-run A/B). Run 586:
 /// `lookup` was 13.5 ms a frame of the recording threads, 6.9 of it in the
 /// map (hashing with SipHash, probing up to 8,192 keys) at 83 % of asks
 /// answered from it; a draw asks for the same few ranges again and again.
 /// Same rule as the map: a key found under another count of table changes
 /// is not used.
 fn lookup_front() -> bool {
-    crate::toggled!("VICTORY_LOOKUP_FRONT")
+    crate::toggled!("VICTORY_LOOKUP_FRONT", on)
 }
 
 /// Places in [`Front`].
