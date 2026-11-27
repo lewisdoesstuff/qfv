@@ -1,8 +1,8 @@
 //! Diagnostics: switches that change while the title runs, so that one run
 //! measures both sides in the same scene. `VICTORY_AB=<seconds>,<switch>[,<switch>..]`:
-//! every so many seconds, at a present, the next phase begins; switch number
-//! n is on in the phases whose number has bit n, so that all combinations
-//! come one after another, again and again. Each phase's frame times are
+//! every so many seconds, at a present, the next phase begins; a cycle of
+//! 2^switches phases goes through every combination of them (switch n on
+//! where bit n of the phase's bits is set), odd cycles in reverse. Each phase's frame times are
 //! logged at its end (the frames of its first second left out). A switch
 //! named here does not go by its own variable any more. `<a>+<b>` names
 //! several switches that share one bit (a bundle flipped as one).
@@ -82,9 +82,18 @@ pub(crate) fn on(bit: u32) -> bool {
     BITS.load(Relaxed) >> bit & 1 != 0
 }
 
-/// The bits of phase `number` with `count` switches.
+/// The bits of phase `number` with `count` switches: every combination in
+/// a cycle of 2^count phases, odd cycles in reverse, so that a trend in
+/// the scene (frames falling as it streams in) weighs on neither side of
+/// any switch (with 0,1,2,3 alone, bit 1 is off in each cycle's first half).
 fn bits_of(number: u64, count: usize) -> u32 {
-    (number % (1u64 << count)) as u32
+    let size = 1u64 << count;
+    let at = number % size;
+    (if (number / size) % 2 == 1 {
+        size - 1 - at
+    } else {
+        at
+    }) as u32
 }
 
 /// What the run has seen of the phase under way.
@@ -228,12 +237,27 @@ mod tests {
 
     #[test]
     fn phases_walk_every_combination() {
-        let one: Vec<u32> = (0..5).map(|n| bits_of(n, 1)).collect();
-        assert_eq!(one, [0, 1, 0, 1, 0]);
+        let one: Vec<u32> = (0..6).map(|n| bits_of(n, 1)).collect();
+        assert_eq!(one, [0, 1, 1, 0, 0, 1]);
         let two: Vec<u32> = (0..9).map(|n| bits_of(n, 2)).collect();
-        assert_eq!(two, [0, 1, 2, 3, 0, 1, 2, 3, 0]);
+        assert_eq!(two, [0, 1, 2, 3, 3, 2, 1, 0, 0]);
         assert_eq!(bits_of(255, 8), 255);
-        assert_eq!(bits_of(256, 8), 0);
+        assert_eq!(bits_of(256, 8), 255);
+        // Over two cycles every bit is on as long as off, and a straight
+        // trend (phase number) sums the same on both sides.
+        for count in 1..=3 {
+            for bit in 0..count {
+                let (mut on, mut off) = (0u64, 0u64);
+                for n in 0..(2u64 << count) {
+                    if bits_of(n, count) >> bit & 1 != 0 {
+                        on += n
+                    } else {
+                        off += n
+                    }
+                }
+                assert_eq!(on, off, "count {count} bit {bit}");
+            }
+        }
     }
 
     #[test]
