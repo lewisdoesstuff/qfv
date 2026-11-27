@@ -7015,7 +7015,7 @@ impl<'a> Lower<'a> {
             && !sampler
             && slot_view::on()
         {
-            return Ok(self.slot_view(slot));
+            return Ok(self.slot_view(slot, slot_view::FETCHED));
         }
         Ok(slot)
     }
@@ -7067,7 +7067,12 @@ impl<'a> Lower<'a> {
             && !sampler
             && slot_view::on()
         {
-            return Ok(self.slot_view(slot));
+            let site = if root == Some(RootType::Table) {
+                slot_view::TABLE
+            } else {
+                slot_view::HEAP
+            };
+            return Ok(self.slot_view(slot, site));
         }
         Ok(slot)
     }
