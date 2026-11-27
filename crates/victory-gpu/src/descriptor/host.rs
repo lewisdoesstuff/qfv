@@ -148,6 +148,12 @@ pub(crate) struct HostHeap {
     /// they are starts (dynamic slot `count + j` at `ident + j`); a table
     /// made in dynamic slots is given its offset there ([`HostHeap::table_offset`]).
     ident: u32,
+    /// With entries: per entry, whether it was made null since it was last
+    /// made ([`HostHeap::unmake`]: a view of other memory written over
+    /// it), so the next write of its record makes it again, as that write
+    /// made the title slot again before entries. Atomic: set under the
+    /// `made` lock, which the entries' lock is never taken inside.
+    unmade: Box<[std::sync::atomic::AtomicU64]>,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
@@ -1367,6 +1373,9 @@ impl HostHeap {
                 ))
             }),
             ident,
+            unmade: (0..if entries_here { count.div_ceil(64) } else { 0 })
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
             buffers: (0..PARTS).map(|_| Mutex::default()).collect(),
             buffer_bits: bits::bits(if sampler { 0 } else { count + extra }),
             buffers_stale: std::sync::atomic::AtomicBool::new(false),
@@ -1983,6 +1992,7 @@ impl HostHeap {
         if key == 0 {
             return;
         }
+        self.note_unmade(index);
         match view_at(key as u32, (key >> 32) as u32) {
             Some(view) => null_for(&view, self.cpu(index)),
             None => return self.null_gone(index, null_kind::Path::Unmake),

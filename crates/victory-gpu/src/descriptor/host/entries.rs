@@ -61,9 +61,10 @@ type ByFold = HashMap<u64, u32, std::hash::BuildHasherDefault<Folded>>;
 
 /// Since the last line: records written to a slot whose entry existed,
 /// entries made, slots given the null for want of an entry, entries made
-/// null and freed, table stores held for `keep_views`.
-pub(crate) static COUNTS: [std::sync::atomic::AtomicU64; 5] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+/// null and freed, table stores held for `keep_views`, entries made again
+/// after `unmake` made them null.
+pub(crate) static COUNTS: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// The entries of one view heap.
 pub(super) struct Entries {
@@ -246,7 +247,11 @@ impl HostHeap {
             // Named by the slot from here on (so not let go of meanwhile).
             en.add_ref(e);
             // An existing entry and nothing to make: done under this lock.
-            if !fresh && !for_draw && null_new.is_none() {
+            // One made null since (`unmake`) is made again, as the title
+            // slot was when the title wrote the record again.
+            let remake = !fresh && self.take_unmade(e);
+            COUNTS[5].fetch_add(u64::from(remake), Relaxed);
+            if !fresh && !for_draw && null_new.is_none() && !remake {
                 COUNTS[0].fetch_add(u64::from(e != 0), Relaxed);
                 let store = self.entry_named(&mut en, title, e, None);
                 drop(en);
@@ -255,7 +260,7 @@ impl HostHeap {
                 }
                 return None;
             }
-            (e, fresh, en.handle(e))
+            (e, fresh || remake, en.handle(e))
         };
         if let Some((n, kind)) = null_new {
             if let Some(k) = self.kinds.get(n as usize) {
@@ -277,6 +282,23 @@ impl HostHeap {
             self.store_slot_view(title, e);
         }
         view
+    }
+
+    /// Entry `index` was made null by [`HostHeap::unmake`] (with entries).
+    pub(super) fn note_unmade(&self, index: u32) {
+        if let Some(word) = self.unmade.get(index as usize / 64) {
+            word.fetch_or(1 << (index % 64), std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Whether entry `e` was made null since it was last made; cleared.
+    fn take_unmade(&self, e: u32) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(word) = self.unmade.get(e as usize / 64) else {
+            return false;
+        };
+        let bit = 1u64 << (e % 64);
+        word.load(Relaxed) & bit != 0 && word.fetch_and(!bit, Relaxed) & bit != 0
     }
 
     /// Title slot `title` names entry `e` (its ref taken): the slot's old
@@ -416,16 +438,17 @@ pub(crate) fn line(frames: f64) {
     if !on() || frames <= 0.0 {
         return;
     }
-    let [hit, made, none, freed, held] =
-        [0, 1, 2, 3, 4].map(|i| COUNTS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    let [hit, made, none, freed, held, remade] =
+        [0, 1, 2, 3, 4, 5].map(|i| COUNTS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     tracing::info!(
         "view entries per frame (VICTORY_SLOT_VIEW=1): {:.0} records whose entry existed, {:.0} entries made, {:.1} slots \
-         given the null for want of a free entry, {:.0} entries made null and freed, {:.1} slots held on their old entry",
+         given the null for want of a free entry, {:.0} entries made null and freed, {:.1} slots held on their old entry,          {:.1} entries made again after being made null",
         hit as f64 / frames,
         made as f64 / frames,
         none as f64 / frames,
         freed as f64 / frames,
-        held as f64 / frames
+        held as f64 / frames,
+        remade as f64 / frames
     );
 }
 
@@ -527,6 +550,29 @@ mod tests {
         heap.entries_ready();
         assert_eq!(heap.entries.as_ref().unwrap().lock().unwrap().free, [e]);
         crate::host::set_submissions(saved.0, saved.1);
+    }
+
+    /// An entry `unmake` made null (another view of its memory was made)
+    /// is made again by the next write of its record to any slot, as the
+    /// title slot was before entries; an entry not made null is not.
+    #[test]
+    fn an_entry_made_null_is_made_again_by_its_record() {
+        if !on() {
+            return;
+        }
+        let Some(heap) = HostHeap::new(false, 64) else {
+            return; // no host GPU
+        };
+        let r = record(23456);
+        heap.entry_write(5, r.as_ptr() as u64, false);
+        let e = heap.entry_of(5);
+        assert_ne!(e, 0);
+        heap.entry_write(9, r.as_ptr() as u64, false);
+        assert!(!heap.take_unmade(e), "not made null: nothing to make");
+        heap.note_unmade(e);
+        heap.entry_write(11, r.as_ptr() as u64, false);
+        assert_eq!(heap.entry_of(11), e);
+        assert!(!heap.take_unmade(e), "the write took it and made it");
     }
 
     /// With entries, a table made in dynamic slots is given an offset into
