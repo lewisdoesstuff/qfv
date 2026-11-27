@@ -7619,6 +7619,14 @@ impl Host {
 
     /// Moves the debug layer's messages into our log; returns the first
     /// error among them.
+    /// Whether the debug layer's messages can be read: `VICTORY_D3D12_DEBUG`
+    /// in a diagnostics build, with the layer installed (tests check it
+    /// before trusting that none came).
+    #[cfg(test)]
+    pub(crate) fn debug_live(&self) -> bool {
+        self.messages.is_some()
+    }
+
     pub(crate) fn log_messages(&self) -> Option<String> {
         let Some(queue) = &self.messages else {
             return None;

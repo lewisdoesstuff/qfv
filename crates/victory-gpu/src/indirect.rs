@@ -3059,6 +3059,14 @@ void main(uint3 group : SV_GroupID) {
         let Ok(list) = host.new_list() else {
             return;
         };
+        // Asked for, the debug layer must be live, or "no message" proves
+        // nothing (it was missing from this PC until 2026-11-27).
+        if std::env::var_os("VICTORY_D3D12_DEBUG").is_some() {
+            assert!(
+                host.debug_live(),
+                "VICTORY_D3D12_DEBUG set but no debug layer messages can be read"
+            );
+        }
         crate::clamp_ring::FORCE.store(true, std::sync::atomic::Ordering::Relaxed);
         if !crate::clamp_ring::active(&list) {
             crate::clamp_ring::FORCE.store(false, std::sync::atomic::Ordering::Relaxed);
