@@ -2569,6 +2569,8 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
     let mut page = first;
     while page <= last {
         let n = (last - page + 1).min(info.len());
+        MAPPED[1].fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+        MAPPED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         for (i, entry) in info[..n].iter_mut().enumerate() {
             entry.VirtualAddress = ((page + i) * KERNEL_PAGE) as *mut _;
         }
@@ -2585,7 +2587,17 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
             // SAFETY: plain data the query filled in.
             let valid = asked && unsafe { entry.VirtualAttributes.Flags } & 1 != 0;
             let mut byte = [0u8];
-            if valid || crate::host::read_into(((page + i) * KERNEL_PAGE) as *const u8, &mut byte) {
+            let mut read = || {
+                use std::sync::atomic::Ordering::Relaxed;
+                MAPPED[3].fetch_add(1, Relaxed);
+                let read =
+                    crate::host::read_into(((page + i) * KERNEL_PAGE) as *const u8, &mut byte);
+                if !read {
+                    MAPPED[4].fetch_add(1, Relaxed);
+                }
+                read
+            };
+            if valid || read() {
                 there += 1;
             } else if all {
                 return (there, of);
@@ -2594,6 +2606,346 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
         page += n;
     }
     (there, of)
+}
+
+/// Whether [`mapped_bytes`] asks the kernel about all of a texture's 64 KiB
+/// blocks in one `QueryWorkingSetEx` (up to 256 pages a question) instead
+/// of one question a block (`VICTORY_MAPPED_BATCH=1`; off by default;
+/// in-run A/B). Run 568: the pass over the heap's views spent 11.7 ms a
+/// frame of the recording threads in `mapped_bytes`, 6.5 of it in
+/// `QueryWorkingSetEx` asked page by page.
+fn mapped_batch() -> bool {
+    #[cfg(test)]
+    if let Some((batch, _)) = MAPPED_TEST.with(std::cell::Cell::get) {
+        return batch;
+    }
+    crate::toggled!("VICTORY_MAPPED_BATCH")
+}
+
+/// Whether [`mapped_bytes`] leaves out the one-byte read of a page found
+/// absent (not readable) in the last [`absent_ms`] and not mapped since by
+/// the runtime ([`absent_forget`]) (`VICTORY_MAPPED_ABSENT=1`; off by
+/// default; in-run A/B). Run 568: 7.1 ms a frame of the recording threads
+/// in those reads, most of them failing on blocks of textures still
+/// streaming in. Known absent pages are kept either way (counted on the
+/// frame line: what would be left out, and how often such a page was
+/// readable after all); with the switch on they are not read again, but
+/// `VICTORY_MAPPED_ABSENT_VERIFY=1` reads them anyway and counts.
+fn mapped_absent() -> bool {
+    #[cfg(test)]
+    if let Some((_, absent)) = MAPPED_TEST.with(std::cell::Cell::get) {
+        return absent;
+    }
+    crate::toggled!("VICTORY_MAPPED_ABSENT")
+}
+
+#[cfg(test)]
+thread_local! {
+    static MAPPED_TEST: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+fn absent_verify() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MAPPED_ABSENT_VERIFY").is_some_and(|v| v == "1"))
+}
+
+/// How long a page found absent is taken as absent with no word from the
+/// runtime (`VICTORY_MAPPED_ABSENT_MS`, 1000): memory the runtime maps
+/// without telling ([`crate::descriptor::host::remapped`]) is found within
+/// it.
+fn absent_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_MAPPED_ABSENT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(1000)
+    })
+}
+
+/// Since the last frame line: calls of [`mapped_bytes`]; pages asked about
+/// by it and by [`readable`]; `QueryWorkingSetEx` questions; one-byte
+/// reads; of them failed; reads left out as known absent (or, switch off,
+/// that would have been); known absent pages read and found there.
+static MAPPED: [std::sync::atomic::AtomicU64; 7] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
+/// Kernel pages (address / 4096) found not readable, with when (ms).
+static ABSENT: Mutex<Option<HashMap<usize, u64>>> = Mutex::new(None);
+/// Ranges the runtime mapped since: their pages leave [`ABSENT`].
+static FORGET: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+static FORGET_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether [`ABSENT`] has had pages (no lock taken in [`absent_forget`]
+/// before).
+static ABSENT_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The most pages kept before [`ABSENT`] starts again.
+const ABSENT_MOST: usize = 1 << 20;
+
+/// The runtime mapped, unmapped or writes `[at, at + len)`: pages there
+/// found absent are read again. Called with the runtime's locks held: one
+/// lock of its own, a leaf.
+pub(crate) fn absent_forget(at: usize, len: usize) {
+    use std::sync::atomic::Ordering::{Acquire, Release};
+    if !ABSENT_ANY.load(Acquire) {
+        return;
+    }
+    FORGET
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((at, at.saturating_add(len)));
+    FORGET_ANY.store(true, Release);
+}
+
+/// [`ABSENT`], with the ranges of [`absent_forget`] taken out first.
+fn absent_with<R>(f: impl FnOnce(&mut HashMap<usize, u64>) -> R) -> R {
+    use std::sync::atomic::Ordering::AcqRel;
+    const KERNEL_PAGE: usize = 4096;
+    let mut map = ABSENT.lock().unwrap_or_else(|e| e.into_inner());
+    let map = map.get_or_insert_with(HashMap::new);
+    if FORGET_ANY.swap(false, AcqRel) {
+        let ranges = std::mem::take(&mut *FORGET.lock().unwrap_or_else(|e| e.into_inner()));
+        for (start, end) in ranges {
+            let pages = start / KERNEL_PAGE..end.div_ceil(KERNEL_PAGE);
+            if pages.len() < map.len() {
+                for page in pages {
+                    map.remove(&page);
+                }
+            } else {
+                map.retain(|page, _| !pages.contains(page));
+            }
+        }
+    }
+    f(map)
+}
+
+/// Whether each page holding the addresses `at` can be read, into `out`
+/// (in order): one `QueryWorkingSetEx` for up to 256 of them
+/// ([`mapped_batch`]; else one each); a page not in the working set is
+/// read one byte, unless it is known absent ([`mapped_absent`]).
+fn pages_there(at: &[usize], out: &mut Vec<bool>) {
+    use std::sync::atomic::Ordering::{Relaxed, Release};
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    const KERNEL_PAGE: usize = 4096;
+    let chunk = if mapped_batch() { 256 } else { 1 };
+    let consult = mapped_absent() && !absent_verify();
+    let (now, most) = (crate::host::now_ms(), absent_ms());
+    MAPPED[1].fetch_add(at.len() as u64, Relaxed);
+    // SAFETY: plain data.
+    let mut info: [PSAPI_WORKING_SET_EX_INFORMATION; 256] = unsafe { std::mem::zeroed() };
+    for part in at.chunks(chunk) {
+        for (entry, &a) in info.iter_mut().zip(part) {
+            entry.VirtualAddress = (a & !(KERNEL_PAGE - 1)) as *mut _;
+        }
+        MAPPED[2].fetch_add(1, Relaxed);
+        // SAFETY: `part.len()` entries of the size given; our own process.
+        let asked = unsafe {
+            K32QueryWorkingSetEx(
+                GetCurrentProcess(),
+                info.as_mut_ptr().cast(),
+                (part.len() * size_of::<PSAPI_WORKING_SET_EX_INFORMATION>()) as u32,
+            )
+        } != 0;
+        for (entry, &a) in info.iter().zip(part) {
+            // Bit 0 of the answer: the page is in the working set.
+            // SAFETY: plain data the query filled in.
+            if asked && unsafe { entry.VirtualAttributes.Flags } & 1 != 0 {
+                out.push(true);
+                continue;
+            }
+            let page = a / KERNEL_PAGE;
+            let known = ABSENT_ANY.load(Relaxed)
+                && absent_with(|m| m.get(&page).is_some_and(|&t| now.saturating_sub(t) < most));
+            if known {
+                MAPPED[5].fetch_add(1, Relaxed);
+                if consult {
+                    out.push(false);
+                    continue;
+                }
+            }
+            MAPPED[3].fetch_add(1, Relaxed);
+            let mut byte = [0u8];
+            let there = crate::host::read_into((page * KERNEL_PAGE) as *const u8, &mut byte);
+            if there {
+                if known {
+                    MAPPED[6].fetch_add(1, Relaxed);
+                    absent_with(|m| m.remove(&page));
+                }
+            } else {
+                MAPPED[4].fetch_add(1, Relaxed);
+                absent_with(|m| {
+                    if m.len() >= ABSENT_MOST {
+                        m.clear();
+                    }
+                    m.insert(page, now);
+                });
+                ABSENT_ANY.store(true, Release);
+            }
+            out.push(there);
+        }
+    }
+}
+
+/// [`mapped_bytes`] by 64 KiB block through [`pages_there`]: the first and
+/// last page first (neither there: none), then one page of each block.
+fn mapped_by_blocks(start: usize, end: usize) -> u64 {
+    const BLOCK: usize = 64 << 10;
+    let mut there = Vec::with_capacity(64);
+    pages_there(&[start, end - 1], &mut there);
+    if !there[0] && !there[1] {
+        return 0;
+    }
+    let blocks: Vec<usize> = (start & !(BLOCK - 1)..end)
+        .step_by(BLOCK)
+        .map(|block| block.max(start))
+        .collect();
+    there.clear();
+    pages_there(&blocks, &mut there);
+    blocks
+        .iter()
+        .zip(&there)
+        .filter(|&(_, &t)| t)
+        .map(|(&lo, _)| (((lo & !(BLOCK - 1)) + BLOCK).min(end) - lo) as u64)
+        .sum()
+}
+
+/// The frame line of [`mapped_batch`] and [`mapped_absent`].
+pub(crate) fn mapped_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if frames <= 0.0 {
+        return;
+    }
+    let c = [0, 1, 2, 3, 4, 5, 6].map(|i| MAPPED[i].swap(0, Relaxed) as f64 / frames);
+    tracing::info!(
+        "texture memory questions per frame (VICTORY_MAPPED_BATCH={}, VICTORY_MAPPED_ABSENT={}{}): {:.0} mapped_bytes calls, \
+         {:.0} pages asked about, {:.0} working-set questions, {:.0} one-byte reads, {:.0} of them failed; {:.0} pages known absent \
+         (not read with the switch on), {:.2} of them read and found there",
+        u8::from(mapped_batch()),
+        u8::from(mapped_absent()),
+        if absent_verify() { ", verify" } else { "" },
+        c[0],
+        c[1],
+        c[2],
+        c[3],
+        c[4],
+        c[5],
+        c[6]
+    );
+}
+
+#[cfg(test)]
+mod mapped_tests {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+        VirtualFree,
+    };
+
+    const BLOCK: usize = 64 << 10;
+
+    /// Four reserved 64 KiB blocks, the ones in `commit` committed.
+    fn blocks(commit: &[usize]) -> usize {
+        // SAFETY: a fresh reservation of our own.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 4 * BLOCK, MEM_RESERVE, PAGE_READWRITE) }
+            as usize;
+        assert_ne!(at, 0);
+        for &b in commit {
+            map(at, b);
+        }
+        at
+    }
+
+    fn map(at: usize, b: usize) {
+        // SAFETY: inside our reservation.
+        let p = unsafe {
+            VirtualAlloc(
+                (at + b * BLOCK) as *const _,
+                BLOCK,
+                MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!p.is_null());
+    }
+
+    struct Switches;
+
+    impl Switches {
+        fn set(batch: bool, absent: bool) -> Switches {
+            super::MAPPED_TEST.with(|t| t.set(Some((batch, absent))));
+            Switches
+        }
+    }
+
+    impl Drop for Switches {
+        fn drop(&mut self) {
+            super::MAPPED_TEST.with(|t| t.set(None));
+        }
+    }
+
+    /// Batched or not, known absent or not: the same bytes as page by page,
+    /// for whole, partial and absent ranges.
+    #[test]
+    fn mapped_bytes_answers_the_same_every_way() {
+        let at = blocks(&[0, 2]);
+        let ranges = [
+            (at, 4 * BLOCK),
+            (at + 100, 3 * BLOCK),
+            (at + BLOCK, BLOCK),
+            (at + BLOCK + 10, 2 * BLOCK),
+            (at + 3 * BLOCK, BLOCK),
+        ];
+        let old: Vec<u64> = {
+            let _s = Switches::set(false, false);
+            ranges
+                .iter()
+                .map(|&(a, l)| super::mapped_bytes(a as *const u8, l))
+                .collect()
+        };
+        assert_eq!(old[0], 2 * BLOCK as u64);
+        assert_eq!(old[2], 0);
+        for (batch, absent) in [(true, false), (false, true), (true, true)] {
+            let _s = Switches::set(batch, absent);
+            for _ in 0..2 {
+                let new: Vec<u64> = ranges
+                    .iter()
+                    .map(|&(a, l)| super::mapped_bytes(a as *const u8, l))
+                    .collect();
+                assert_eq!(new, old, "batch {batch} absent {absent}");
+            }
+        }
+        // SAFETY: ours.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// A block found absent is not read again until the runtime says it
+    /// mapped it; then it is found.
+    #[test]
+    fn an_absent_block_is_found_after_the_runtime_maps_it() {
+        let _s = Switches::set(true, true);
+        let at = blocks(&[0]);
+        let len = 2 * BLOCK;
+        assert_eq!(super::mapped_bytes(at as *const u8, len), BLOCK as u64);
+        let page = (at + BLOCK) / 4096;
+        assert!(
+            super::absent_with(|m| m.contains_key(&page)),
+            "known absent"
+        );
+        map(at, 1);
+        // Not told: still taken as absent (within the time).
+        assert_eq!(super::mapped_bytes(at as *const u8, len), BLOCK as u64);
+        super::absent_forget(at + BLOCK, BLOCK);
+        assert_eq!(super::mapped_bytes(at as *const u8, len), 2 * BLOCK as u64);
+        assert!(!super::absent_with(|m| m.contains_key(&page)));
+        // Unmapped again: found absent again.
+        // SAFETY: ours.
+        unsafe { VirtualFree((at + BLOCK) as *mut _, BLOCK, MEM_DECOMMIT) };
+        super::absent_forget(at + BLOCK, BLOCK);
+        assert_eq!(super::mapped_bytes(at as *const u8, len), BLOCK as u64);
+        // SAFETY: ours.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
 }
 
 fn committed_by_query(at: *const u8, len: usize) -> bool {
@@ -2626,6 +2978,13 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     }
     let start = at as usize;
     let end = start.saturating_add(len);
+    MAPPED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if !by_query()
+        && (mapped_batch() || mapped_absent())
+        && std::env::var_os("VICTORY_MAPPED_BY_PAGE").is_none_or(|v| v != "1")
+    {
+        return mapped_by_blocks(start, end);
+    }
     if !committed(at, 1) && !committed((end - 1) as *const u8, 1) {
         return 0;
     }
