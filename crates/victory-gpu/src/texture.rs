@@ -3017,16 +3017,20 @@ mod slab_tests {
 }
 
 /// Whether a guarded texture of view memory that nothing wrote is hashed
-/// on its turn every 32nd frame, not every 8th (`VICTORY_TEXTURE_HASH_RARE=1`;
-/// off by default; in-run A/B).
+/// on its turn every 32nd frame, not every 8th (`VICTORY_TEXTURE_HASH_RARE`;
+/// on by default since run 528, `=0` every 8th as before; in-run A/B).
 ///
 /// The turn hash finds what the guard cannot see. In run 518 the
 /// submitting thread hashed 26 MB of textures a frame, 0.8 MB of them
 /// changed: nearly all of it turns (xxh3 2.1 ms a frame, and the commit
 /// asking before it 1.5 ms). [`turn_hashes_line`] says how many turns found
 /// a change; a write the guard misses shows up to 32 frames late with this.
+///
+/// Run 528 (in-run A/B, 8 cycles): -2.9 +-1.3 ms a frame on the 5 clean
+/// cycles (t=-4.4, on beat off in 5 of 5); turn hashes 23.2 -> 6.9 MB a
+/// frame, and in 150 lines of both phases no turn found a texture changed.
 fn hash_rare() -> bool {
-    crate::toggled!("VICTORY_TEXTURE_HASH_RARE")
+    crate::toggled!("VICTORY_TEXTURE_HASH_RARE", on)
 }
 
 /// Since the last frame line: turn hashes of unwritten guarded textures,
