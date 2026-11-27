@@ -51,6 +51,10 @@ pub(super) struct Entries {
     /// Title slots whose new entry waits to be made while they go on
     /// showing the old one (`keep_views`): slot -> (new, old).
     pending: HashMap<u32, (u32, u32)>,
+    /// Per null kind (`null_kind`), an entry that is a null of that kind:
+    /// a slot whose view goes names the one of its last view's kind, as
+    /// the title slot itself was made such a null before entries.
+    nulls: HashMap<u16, u32>,
 }
 
 impl Entries {
@@ -66,6 +70,7 @@ impl Entries {
             grave: VecDeque::new(),
             next: 1,
             pending: HashMap::new(),
+            nulls: HashMap::new(),
         }
     }
 
@@ -99,6 +104,26 @@ impl Entries {
         };
         self.records[e as usize] = *record;
         self.by_record.insert(*record, e);
+        (e, true)
+    }
+
+    /// The entry that is a null of `kind`, and whether it is new (to be
+    /// made null by the caller). 0 if no entry is free.
+    fn null_entry(&mut self, kind: u16) -> (u32, bool) {
+        if let Some(&e) = self.nulls.get(&kind) {
+            return (e, false);
+        }
+        let e = match self.free.pop() {
+            Some(e) => e,
+            None if (self.next as usize) < self.records.len() => {
+                self.next += 1;
+                self.next - 1
+            }
+            None => return (0, false),
+        };
+        // Never let go of.
+        self.refs[e as usize] = u32::MAX / 2;
+        self.nulls.insert(kind, e);
         (e, true)
     }
 
@@ -153,16 +178,40 @@ impl HostHeap {
         // SAFETY: the handle is a descriptor slot in title memory, read in
         // place as `mirror` reads it.
         let record = unsafe { (handle as *const [u8; RECORD]).read_unaligned() };
+        let mut null_new = None;
         let (e, fresh, e_handle) = {
             let mut en = entries.lock().unwrap_or_else(|e| e.into_inner());
             if title as usize >= en.slot_entry.len() {
                 return None;
             }
-            let (e, fresh) = en.entry_for(&record);
+            let (mut e, fresh) = en.entry_for(&record);
+            // Not a view of ours (or no entry free): a null of the kind the
+            // slot's last view had.
+            if e == 0 {
+                let old = en.slot_entry[title as usize];
+                let kind = self
+                    .kinds
+                    .get(old as usize)
+                    .filter(|_| old != 0)
+                    .map(|k| k.load(Relaxed));
+                if let Some(kind) = kind {
+                    let (n, new) = en.null_entry(kind);
+                    if new {
+                        null_new = Some((n, kind));
+                    }
+                    e = n;
+                }
+            }
             // Named by the slot from here on (so not let go of meanwhile).
             en.add_ref(e);
             (e, fresh, en.handle(e))
         };
+        if let Some((n, kind)) = null_new {
+            if let Some(k) = self.kinds.get(n as usize) {
+                k.store(kind, Relaxed);
+            }
+            self.null_gone(n, super::null_kind::Path::Mirror);
+        }
         COUNTS[if fresh { 1 } else { 0 }].fetch_add(u64::from(e != 0), Relaxed);
         // A new entry is made; an existing one again only for a draw (one
         // left to draws is made by the first draw that reads it).
