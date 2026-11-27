@@ -266,6 +266,7 @@ const TRANSLATION_SWITCHES: &[&str] = &[
     "VICTORY_SLOT_VIEW",
     // Diagnostic: the table read kept, its value unused (`lower/slot_view.rs`).
     "VICTORY_SLOT_VIEW_KEEP",
+    "VICTORY_SLOT_VIEW_VERIFY",
 ];
 
 /// For a cube sample with gradients: whether its level is log2 of the

@@ -68,6 +68,37 @@ pub(crate) fn keep(site: u8) -> bool {
     }
 }
 
+/// `VICTORY_SLOT_VIEW_VERIFY` (diagnostic, a translation switch, for the
+/// host's `VICTORY_SLOT_VIEW_IDENTITY=1`, whose table names each slot
+/// itself): at the kinds of site it names (as [`keep`]) the index is the
+/// title slot when the value read is that slot, and the null slot
+/// (`u32::MAX`, clamped there) when it is not. A view gone where the
+/// lookup read something else.
+pub(crate) fn verify(site: u8) -> bool {
+    #[cfg(test)]
+    {
+        let _ = site;
+        false
+    }
+    #[cfg(not(test))]
+    {
+        static MASK: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        let mask = *MASK.get_or_init(|| {
+            let v = std::env::var("VICTORY_SLOT_VIEW_VERIFY").unwrap_or_default();
+            v.split(',').fold(0, |m, w| {
+                m | match w.trim() {
+                    "1" => HEAP | TABLE | FETCHED,
+                    "heap" => HEAP,
+                    "table" => TABLE,
+                    "fetched" => FETCHED,
+                    _ => 0,
+                }
+            })
+        });
+        mask & site != 0
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// [`keep`] in this test thread.
@@ -111,6 +142,11 @@ impl Lower<'_> {
         );
         let f = self.s.m.extract(c, r, 0);
         let read = self.as_int(f);
+        if verify(site) {
+            let null = self.s.m.i32(u32::MAX);
+            let same = self.s.m.cmp(c, pred::EQ, read, slot);
+            return self.s.m.select(c, same, slot, null);
+        }
         if keep(site) {
             let never = self.s.m.i32(u32::MAX);
             let is = self.s.m.cmp(c, pred::EQ, read, never);
