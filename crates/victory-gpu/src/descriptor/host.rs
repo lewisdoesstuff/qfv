@@ -2763,17 +2763,22 @@ impl HostHeap {
             budget!(SyncMirror);
             #[cfg(feature = "diagnostics")]
             IN_SYNC.set(true);
+            #[cfg(feature = "diagnostics")]
+            let metered = mirror_meter::on();
             for &(index, handle) in &due {
                 #[cfg(feature = "diagnostics")]
-                let (kind, began) = (mirror_meter::kind(handle), std::time::Instant::now());
+                if metered {
+                    let (kind, began) = (mirror_meter::kind(handle), std::time::Instant::now());
+                    self.mirror_title(index, handle, false);
+                    mirror_meter::add(
+                        index,
+                        kind,
+                        began.elapsed().as_nanos() as u64,
+                        kind.1 != 0 && self.made_key(index) == kind.1,
+                    );
+                    continue;
+                }
                 self.mirror_title(index, handle, false);
-                #[cfg(feature = "diagnostics")]
-                mirror_meter::add(
-                    index,
-                    kind,
-                    began.elapsed().as_nanos() as u64,
-                    kind.1 != 0 && self.made_key(index) == kind.1,
-                );
             }
             #[cfg(feature = "diagnostics")]
             IN_SYNC.set(false);

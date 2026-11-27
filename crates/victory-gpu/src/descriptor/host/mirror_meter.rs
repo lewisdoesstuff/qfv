@@ -45,6 +45,14 @@ struct Meter {
 
 static METER: Mutex<Option<Meter>> = Mutex::new(None);
 
+/// Whether the meter runs (`VICTORY_MIRROR_METER=1`; off by default: in
+/// run 536 it was some 5 ms a frame of the heap sync itself, on both sides
+/// of every pair).
+pub(crate) fn on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MIRROR_METER").is_some_and(|v| v == "1"))
+}
+
 /// What [`kind`] says of a record: its kind, the key a host slot made
 /// from it keeps (0: not a view of ours), and a fold of its 32 bytes (never
 /// 0; records named whole, constant and placed views, differ past the key).
