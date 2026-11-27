@@ -145,6 +145,8 @@ impl Target {
 /// The readback resources and the allocation the pixels belong to.
 pub(crate) struct Back {
     buffer: ID3D12Resource,
+    /// `buffer`'s bytes, its size in [`POOL`].
+    size: u64,
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     rows: Vec<u32>,
     mips: u32,
@@ -156,6 +158,85 @@ impl Back {
     pub(crate) fn range(&self) -> (usize, usize) {
         (self.ticket.at, self.ticket.end)
     }
+}
+
+/// A `Back` goes when its list is reset, after the list has run and its
+/// texels have landed: its buffer goes back to [`POOL`] ([`pool_on`]).
+impl Drop for Back {
+    fn drop(&mut self) {
+        give(self.size, self.buffer.clone());
+    }
+}
+
+/// Whether read-back buffers are kept for the next records of the same size
+/// instead of made and let go for every list (`VICTORY_TEXBACK_POOL=1`; off
+/// by default; in-run A/B). Run 568: making them was 7.4 ms a frame of the
+/// recording threads (`CreateCommittedResource`), letting them go 4.0 ms of
+/// the thread that resets lists (the kernel freeing their memory and
+/// addresses). They come in a few sizes (the water's maps, 256 KiB).
+fn pool_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = POOL_TEST.with(std::cell::Cell::get) {
+        return on;
+    }
+    crate::toggled!("VICTORY_TEXBACK_POOL")
+}
+
+#[cfg(test)]
+thread_local! {
+    static POOL_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Read-back buffers no list holds, by size.
+static POOL: Mutex<Vec<(u64, ID3D12Resource)>> = Mutex::new(Vec::new());
+/// The most buffers [`POOL`] keeps, and the most bytes.
+const POOL_MOST: usize = 64;
+const POOL_MOST_BYTES: u64 = 64 << 20;
+/// Since the last frame line: buffers taken from [`POOL`], made, given
+/// back, let go (the pool full or off).
+static POOLED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// A read-back buffer of `size` bytes no list holds, from [`POOL`].
+fn take(size: u64) -> Option<ID3D12Resource> {
+    if !pool_on() {
+        return None;
+    }
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let at = pool.iter().rposition(|&(s, _)| s == size)?;
+    POOLED[0].fetch_add(1, Ordering::Relaxed);
+    Some(pool.swap_remove(at).1)
+}
+
+/// `buffer` (`size` bytes) is held by no list any more: kept for a later
+/// record, within the pool's bounds, or let go.
+fn give(size: u64, buffer: ID3D12Resource) {
+    if pool_on() {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let bytes: u64 = pool.iter().map(|&(s, _)| s).sum();
+        if pool.len() < POOL_MOST && bytes + size <= POOL_MOST_BYTES {
+            pool.push((size, buffer));
+            POOLED[2].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    }
+    POOLED[3].fetch_add(1, Ordering::Relaxed);
+    drop(buffer);
+}
+
+/// The frame line of [`pool_on`].
+pub(crate) fn pool_line(frames: f64) {
+    if frames <= 0.0 {
+        return;
+    }
+    let [taken, made, given, gone] = POOLED
+        .each_ref()
+        .map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+    let kept = POOL.lock().unwrap_or_else(|e| e.into_inner()).len();
+    tracing::info!(
+        "texture read-back buffers per frame (VICTORY_TEXBACK_POOL={}): {taken:.1} taken from the pool, {made:.1} made, \
+         {given:.1} given back, {gone:.1} let go; {kept} in the pool",
+        u8::from(pool_on())
+    );
 }
 
 /// Records a host copy from a texture already in COPY_SOURCE.
@@ -195,12 +276,19 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
             .checked_mul(u64::from(format.Depth))?;
         total = total.max(footprint.Offset.checked_add(pitched)?);
     }
-    let buffer = host.read_back_buffer(total)?;
-    // With device-removed data on: a page fault in it, alive or freed, is
-    // reported under this name (it was "unnamed").
-    crate::host::name_frame(&buffer, || {
-        format!("texback read-back buffer of {total} bytes")
-    });
+    let buffer = match take(total) {
+        Some(buffer) => buffer,
+        None => {
+            let buffer = host.read_back_buffer(total)?;
+            POOLED[1].fetch_add(1, Ordering::Relaxed);
+            // With device-removed data on: a page fault in it, alive or
+            // freed, is reported under this name (it was "unnamed").
+            crate::host::name_frame(&buffer, || {
+                format!("texback read-back buffer of {total} bytes")
+            });
+            buffer
+        }
+    };
     for (i, footprint) in footprints.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -223,6 +311,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
     }
     Some(Back {
         buffer,
+        size: total,
         footprints,
         rows,
         mips,
@@ -295,6 +384,42 @@ pub(crate) fn land(back: &Back) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A buffer given back is taken again for its size only; the pool keeps
+    /// at most its bound; off, nothing is kept or taken.
+    #[test]
+    fn read_back_buffers_are_kept_by_size_within_bounds() {
+        use windows::core::Interface;
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU
+        };
+        POOL_TEST.with(|t| t.set(Some(true)));
+        POOL.lock().unwrap().clear();
+        // Sizes no record uses.
+        let (a, b) = (4096 * 3 + 7, 4096 * 5 + 11);
+        let first = host.read_back_buffer(a).unwrap();
+        let raw = first.as_raw();
+        give(a, first);
+        assert!(take(b).is_none(), "another size");
+        let again = take(a).expect("kept");
+        assert_eq!(again.as_raw(), raw, "the same buffer");
+        assert!(take(a).is_none(), "taken once");
+        drop(again);
+        for _ in 0..POOL_MOST + 5 {
+            give(a, host.read_back_buffer(a).unwrap());
+        }
+        assert_eq!(POOL.lock().unwrap().len(), POOL_MOST, "bounded");
+        POOL.lock().unwrap().clear();
+        POOL_TEST.with(|t| t.set(Some(false)));
+        give(a, host.read_back_buffer(a).unwrap());
+        assert!(POOL.lock().unwrap().is_empty(), "off: let go");
+        POOL_TEST.with(|t| t.set(Some(true)));
+        give(a, host.read_back_buffer(a).unwrap());
+        POOL_TEST.with(|t| t.set(Some(false)));
+        assert!(take(a).is_none(), "off: not taken");
+        POOL.lock().unwrap().clear();
+        POOL_TEST.with(|t| t.set(None));
+    }
 
     #[test]
     fn only_readbacks_for_changed_allocations_are_invalidated() {

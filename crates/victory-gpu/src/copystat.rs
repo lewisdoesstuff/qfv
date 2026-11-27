@@ -1623,6 +1623,7 @@ pub(crate) fn log(frames: f64) {
     crate::texture::turn_hashes_line(frames);
     crate::texture::mapped_line(frames);
     crate::readable_once::texture_line(frames);
+    crate::texback::pool_line(frames);
     crate::watch::fault_waits::line(frames);
     tracing::info!(
         "  stale pages an asking copied, per frame: {:.1} MB of pages taken whole; pages only partly in the range (copied in          part, left stale): {:.0} the first time since written, {:.1} MB, and {:.1} MB again since (#3289's case); refreshes          widened to whole pages by {:.1} MB (VICTORY_REFRESH_WHOLE_PAGES)",

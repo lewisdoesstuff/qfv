@@ -5940,11 +5940,24 @@ fn lookup_cache() -> bool {
 const FOUND_MOST: usize = 8192;
 
 type Found = std::collections::HashMap<(u64, u64, bool), std::sync::Weak<Shadow>>;
+/// [`Found`] hashed by `crate::readable_once::Quick` ([`found_quick`]).
+type FoundQuick = crate::readable_once::Map<(u64, u64, bool), std::sync::Weak<Shadow>>;
 
 thread_local! {
     /// What this thread's asks found, and the count of table changes they
-    /// are from.
-    static FOUND: std::cell::RefCell<(u64, Found)> = std::cell::RefCell::new((u64::MAX, Found::new()));
+    /// are from: hashed as std's maps are, and quickly ([`found_quick`]).
+    static FOUND: std::cell::RefCell<(u64, Found, FoundQuick)> =
+        std::cell::RefCell::new((u64::MAX, Found::new(), FoundQuick::default()));
+}
+
+/// Whether [`lookup`]'s memory of its asks is hashed by
+/// `crate::readable_once::Quick` (a multiply and a rotate per word) instead
+/// of std's keyed SipHash (`VICTORY_FOUND_QUICK=1`; off by default; in-run
+/// A/B). Run 568: 14.6 ms a frame of the recording threads in `lookup`,
+/// 2.3 of it hashing the key and 2.7 finding it, at 85-87 % of asks
+/// answered from that memory.
+fn found_quick() -> bool {
+    crate::toggled!("VICTORY_FOUND_QUICK")
 }
 
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
@@ -5952,14 +5965,20 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         return lookup_tables(address, len, any);
     }
     let changes = TABLES_CHANGED.load(Ordering::Acquire);
+    let quick = found_quick();
     let found = FOUND.with(|f| {
         let f = &mut *f.borrow_mut();
         if f.0 != changes {
             f.1.clear();
+            f.2.clear();
             f.0 = changes;
         }
-        f.1.get(&(address, len, any))
-            .and_then(std::sync::Weak::upgrade)
+        if quick {
+            f.2.get(&(address, len, any))
+        } else {
+            f.1.get(&(address, len, any))
+        }
+        .and_then(std::sync::Weak::upgrade)
     });
     // (The count again: a copy the sweep is taking out of its table at
     // this moment can still be alive for the weak handle.)
@@ -5983,10 +6002,17 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // (from the count read before the tables were: a change since
         // clears it at the next ask)
         if f.0 == changes {
-            if f.1.len() >= FOUND_MOST {
-                f.1.clear();
+            if quick {
+                if f.2.len() >= FOUND_MOST {
+                    f.2.clear();
+                }
+                f.2.insert((address, len, any), Arc::downgrade(&shadow));
+            } else {
+                if f.1.len() >= FOUND_MOST {
+                    f.1.clear();
+                }
+                f.1.insert((address, len, any), Arc::downgrade(&shadow));
             }
-            f.1.insert((address, len, any), Arc::downgrade(&shadow));
         }
     });
     Some(shadow)
