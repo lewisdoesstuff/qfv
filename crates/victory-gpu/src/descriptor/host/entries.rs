@@ -464,4 +464,24 @@ mod tests {
         assert_eq!(heap.entries.as_ref().unwrap().lock().unwrap().free, [e]);
         crate::host::set_submissions(saved.0, saved.1);
     }
+
+    /// With entries, a table made in dynamic slots is given an offset into
+    /// the table's region that names those slots as they are.
+    #[test]
+    fn dynamic_tables_are_named_as_they_are() {
+        if !on() {
+            return;
+        }
+        let Some(heap) = HostHeap::new(false, 64) else {
+            return; // no host GPU
+        };
+        let (_, _, data) = heap.strides.as_ref().unwrap();
+        let first = heap.count + 5;
+        let offset = heap.table_offset(first);
+        let at = victory_shader::emit::SLOT_VIEW_AT as usize / 4 + offset as usize / 32;
+        // SAFETY: inside the mapping.
+        let named = unsafe { (*data as *const u32).add(at).read_volatile() };
+        assert_eq!(named, first);
+        assert!(offset / 32 >= 64, "past every title slot");
+    }
 }

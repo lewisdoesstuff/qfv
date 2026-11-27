@@ -8,7 +8,10 @@
 //! design-2b-slot-lookup-2026-11-27.md). What the host index names (the
 //! view's descriptor, its stride and title address in the same SRV) is read
 //! at that index, so the stride and address tables are by host index too.
-//! Tables (root type `Table`) and samplers are as before.
+//! A table's views (root type `Table`) are found the same way: the host
+//! gives a table of title slots their byte offset as before, and a table it
+//! made in dynamic slots of its own an offset into a region of the table
+//! that names those slots as they are. Samplers are as before.
 
 use super::{Attr, Bin, Lower, Tag, V};
 

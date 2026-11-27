@@ -3871,7 +3871,7 @@ impl State {
                         readable(list, kind, &view);
                     }
                 }
-                made.push((slot, first * 32));
+                made.push((slot, host.table_offset(first)));
                 continue;
             }
             let Some(first) = host.dynamic(n) else {
@@ -3999,10 +3999,10 @@ impl State {
                     }
                 }
             }
-            if let Some(batch) = batch {
-                host.table_done(batch);
-            }
-            made.push((slot, first * 32));
+                if let Some(batch) = batch {
+                    host.table_done(batch);
+                }
+                made.push((slot, host.table_offset(first)));
         }
         made
     }

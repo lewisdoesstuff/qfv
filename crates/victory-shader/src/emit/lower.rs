@@ -7048,9 +7048,14 @@ impl<'a> Lower<'a> {
         }
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
         let slot = self.s.m.bin(c, Bin::LShr, addr, shift);
-        // `VICTORY_SLOT_VIEW`: a view picked from the heap is found by the
-        // host index the host's table holds for its title slot.
-        if root == Some(RootType::ResourceHeap) && !sampler && slot_view::on() {
+        // `VICTORY_SLOT_VIEW`: a view picked from the heap, or read through
+        // a table, is found by the host index the host's table holds for its
+        // slot (a table's slots are the title's, or the host's own dynamic
+        // ones through a region of the table that names them as they are).
+        if matches!(root, Some(RootType::ResourceHeap | RootType::Table))
+            && !sampler
+            && slot_view::on()
+        {
             return Ok(self.slot_view(slot));
         }
         Ok(slot)

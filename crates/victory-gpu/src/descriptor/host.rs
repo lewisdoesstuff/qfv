@@ -144,6 +144,10 @@ pub(crate) struct HostHeap {
     /// `VICTORY_SLOT_VIEW=1` (view heaps): the host slots below `count`
     /// are entries, one per distinct record ([`entries`]).
     entries: Option<Mutex<entries::Entries>>,
+    /// With entries: where the table's region naming the dynamic slots as
+    /// they are starts (dynamic slot `count + j` at `ident + j`); a table
+    /// made in dynamic slots is given its offset there ([`HostHeap::table_offset`]).
+    ident: u32,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
@@ -1178,6 +1182,8 @@ pub(crate) static DYNAMIC_HELD: [std::sync::atomic::AtomicU32; 2] =
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;
+        // The title's slot count (`count` becomes the host's below).
+        let title_count = count;
         let kind = if sampler {
             D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
         } else {
@@ -1297,6 +1303,29 @@ impl HostHeap {
         // The queue of textures' slots, a bit each (`TextureQueue::put`).
         let queued: std::sync::Arc<[std::sync::atomic::AtomicU64]> =
             bits::bits(if sampler { 0 } else { count + extra }).into();
+        // With entries, the dynamic slots are named as they are at the end
+        // of the table, past every title slot.
+        let ident = victory_shader::emit::SLOT_STRIDES_COUNT.saturating_sub(extra);
+        let entries_here = !sampler
+            && entries::on()
+            && strides.is_some()
+            && if ident >= title_count {
+                true
+            } else {
+                tracing::warn!(
+                    title_count,
+                    extra,
+                    "VICTORY_SLOT_VIEW: no room in the table for the dynamic slots; this heap goes without entries"
+                );
+                false
+            };
+        if entries_here && let Some((_, _, data)) = &strides {
+            let at = victory_shader::emit::SLOT_VIEW_AT as usize / 4 + ident as usize;
+            for j in 0..extra {
+                // SAFETY: inside the mapping (4 x SLOT_STRIDES_COUNT dwords).
+                unsafe { (*data as *mut u32).add(at + j as usize).write(count + j) };
+            }
+        }
         static IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let h = HostHeap {
             heap,
@@ -1331,12 +1360,13 @@ impl HostHeap {
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
             cbv_rows,
-            entries: (!sampler && entries::on()).then(|| {
+            entries: entries_here.then(|| {
                 Mutex::new(entries::Entries::new(
                     count,
                     victory_shader::emit::SLOT_STRIDES_COUNT,
                 ))
             }),
+            ident,
             buffers: (0..PARTS).map(|_| Mutex::default()).collect(),
             buffer_bits: bits::bits(if sampler { 0 } else { count + extra }),
             buffers_stale: std::sync::atomic::AtomicBool::new(false),
@@ -2766,6 +2796,17 @@ impl HostHeap {
         let shown = self.mirror(index, handle, true).is_some();
         PUBLISHING.set(false);
         shown
+    }
+
+    /// The byte offset a table made in dynamic slots from `first` is given
+    /// as its shaders' user data: of the slot itself, or with entries of
+    /// the table's region naming the dynamic slots.
+    pub(crate) fn table_offset(&self, first: u32) -> u32 {
+        if self.entries.is_some() {
+            (self.ident + first.saturating_sub(self.count)) * 32
+        } else {
+            first * 32
+        }
     }
 
     /// [`HostHeap::mirror`] for title slot `index`: with entries

@@ -611,10 +611,10 @@ fn small_floats_widen_as_halves() {
 }
 
 /// `VICTORY_SLOT_VIEW` (`slot_view.rs`): a buffer the code picks from the
-/// view heap is found through the host's table (one more raw load from the
-/// strides SRV), and a table's view is as before.
+/// view heap, or reads through a table, is found through the host's table
+/// (one more raw load from the strides SRV).
 #[test]
-fn slot_view_changes_heap_picked_views_only() {
+fn slot_view_finds_heap_and_table_views_through_the_table() {
     // A buffer descriptor loaded from the heap (or a table) at s0, loaded
     // through by index and stored to LDS so the load is needed.
     let words = [
@@ -665,5 +665,6 @@ fn slot_view_changes_heap_picked_views_only() {
         lowered(RootType::Table, false),
         lowered(RootType::Table, true),
     );
-    assert_eq!(off.dxil, on.dxil, "a table's view is as before");
+    assert_ne!(off.dxil, on.dxil, "a table's view reads the table too");
+    assert!(on.root_srvs.contains(&crate::emit::shader::SLOT_STRIDES));
 }
