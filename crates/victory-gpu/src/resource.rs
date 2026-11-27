@@ -1958,6 +1958,39 @@ pub(crate) fn card_accounting(
 /// Every caller uses it at once, within the title's call.
 /// Called before a submission starts, by the thread that submits.
 /// `VICTORY_TEXTURE_SWEEP=0` lets nothing go.
+/// The shortest idle time a copy may be let go after by [`sweep_target`]'s
+/// age-ordered pass (the old rule's cliff at >= 85 %).
+const FLOOR_MS: u64 = 1_000;
+
+/// With `VICTORY_SWEEP_TARGET` on (flippable, `crate::toggled!`; the target
+/// in percent of the card's budget from `VICTORY_SWEEP_TARGET_PCT`, 80 by
+/// default): the sweep no longer lets every copy idle for 1 s go at once
+/// when the card is at >= 85 % (3,271 copies in one sweep, 11,125 in the
+/// release that ended run 438's slide; 13-16 % of copies made again).
+/// Idle copies go after 5 s, or 2.5 s at >= 75 %; over the target, the
+/// oldest copies idle for 1 s go next, oldest first, until the card is
+/// projected under it. inplace/M1-VRAM-CHURN.md cut 2; structural review 5.
+#[cfg(windows)]
+fn sweep_target() -> Option<u64> {
+    if !crate::toggled!("VICTORY_SWEEP_TARGET") {
+        return None;
+    }
+    static PCT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    Some(*PCT.get_or_init(|| {
+        std::env::var("VICTORY_SWEEP_TARGET_PCT")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|&p: &u64| (50..=100).contains(&p))
+            .unwrap_or(80)
+    }))
+}
+
+/// [`sweep_target`]'s age-ordered passes since the start: passes, copies
+/// let go, their bytes.
+#[cfg(windows)]
+pub(crate) static SWEPT_BY_AGE: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 #[cfg(windows)]
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
@@ -1966,7 +1999,27 @@ pub(crate) fn let_go_idle() {
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
         return;
     }
-    let idle_ms = crate::host::vram_idle_ms(crate::host::host().and_then(|h| h.video_memory()));
+    let video_memory = crate::host::host().and_then(|h| h.video_memory());
+    // With [`sweep_target`]: the idle floor stays at 2.5 s under pressure
+    // (no 1 s cliff), and the bytes over the target go oldest first below.
+    let target = sweep_target().and_then(|pct| {
+        let [budget, used, ..] = video_memory?;
+        (budget > 0).then(|| {
+            let idle = if u128::from(used) * 100 >= u128::from(budget) * 75 {
+                2_500
+            } else {
+                5_000
+            };
+            (idle, used.saturating_sub(budget / 100 * pct))
+        })
+    });
+    let idle_ms = match target {
+        Some((idle, _)) => idle,
+        None => crate::host::vram_idle_ms(video_memory),
+    };
+    // Copies idle by the pressure floor but not by `idle_ms`: candidates
+    // for the age-ordered pass (their last use, the texture).
+    let mut older: Vec<(u64, usize)> = Vec::new();
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
@@ -1991,6 +2044,14 @@ pub(crate) fn let_go_idle() {
                 crate::texture::unstage(at as This);
                 made.take()
             } else {
+                if target.is_some_and(|(_, over)| over > 0)
+                    && made.as_ref().is_some_and(|(host, _)| {
+                        crate::host::long_ago(r.host.used.load(Relaxed), FLOOR_MS, IDLE_FRAMES)
+                            && std::sync::Arc::strong_count(host) == 1
+                    })
+                {
+                    older.push((r.host.used.load(Relaxed), at));
+                }
                 None
             }
         };
@@ -2005,6 +2066,49 @@ pub(crate) fn let_go_idle() {
             }
             crate::host::retire(host);
         }
+    }
+    // [`sweep_target`]: over the target, the oldest idle copies go until
+    // the card is projected under it.
+    if let Some((_, over)) = target
+        && over > bytes
+        && !older.is_empty()
+    {
+        older.sort_unstable();
+        let (mut aged, mut aged_bytes) = (0u64, 0u64);
+        for &(_, at) in &older {
+            if bytes + aged_bytes >= over {
+                break;
+            }
+            // SAFETY: as above, under the table's lock.
+            let r = unsafe { &*(at as *const Resource) };
+            let gone = {
+                let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+                let idle = made.as_ref().is_some_and(|(host, _)| {
+                    crate::host::long_ago(r.host.used.load(Relaxed), FLOOR_MS, IDLE_FRAMES)
+                        && std::sync::Arc::strong_count(host) == 1
+                        && crate::host::references(&host.texture) == 1
+                });
+                if idle {
+                    crate::texture::unstage(at as This);
+                    made.take()
+                } else {
+                    None
+                }
+            };
+            if let Some((host, _)) = gone {
+                r.host.gone.store(true, Relaxed);
+                KINDS[2].fetch_add(1, Relaxed);
+                KINDS[3].fetch_add(host.bytes, Relaxed);
+                aged += 1;
+                aged_bytes += host.bytes;
+                crate::host::retire(host);
+            }
+        }
+        SWEPT_BY_AGE[0].fetch_add(1, Relaxed);
+        SWEPT_BY_AGE[1].fetch_add(aged, Relaxed);
+        SWEPT_BY_AGE[2].fetch_add(aged_bytes, Relaxed);
+        went += aged;
+        bytes += aged_bytes;
     }
     if went > 0 {
         crate::host::trail(|| {

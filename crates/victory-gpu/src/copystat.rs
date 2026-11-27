@@ -938,6 +938,20 @@ fn log_memory() {
         mb(card[0]),
         mb(card[3]),
     );
+    {
+        let aged: Vec<u64> = crate::resource::SWEPT_BY_AGE
+            .iter()
+            .map(|a| a.load(Relaxed))
+            .collect();
+        if aged[0] > 0 {
+            tracing::info!(
+                "sweep to a target (VICTORY_SWEEP_TARGET): {} passes over the target, {} copies let go oldest first {:.0} MB, since the start",
+                aged[0],
+                aged[1],
+                mb(aged[2]),
+            );
+        }
+    }
     let targets = crate::resource::targets_census();
     tracing::info!(
         "host copies the sweep never lets go: {} the host renders to or writes {:.0} MB ({} of them placed {:.0} MB);          of them {} have title memory that is not mapped now {:.0} MB, {} were not used for 30 s and are held by no          list and no slot {:.0} MB, {} are both {:.0} MB; and {} copies of textures the title fills that the host          copied into {:.0} MB",
