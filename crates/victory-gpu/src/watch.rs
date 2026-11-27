@@ -112,6 +112,50 @@ const AHEAD_GAP: usize = (8 << 20) / PAGE;
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 const AHEAD_MAX: usize = (1 << 30) / PAGE;
 
+/// With [`ahead_tight`]: the gap two ranges are asked about together across.
+const AHEAD_GAP_TIGHT: usize = (2 << 20) / PAGE;
+
+/// Whether a submission's ranges are asked about together only across gaps
+/// of up to 2 MiB, not 8 (`VICTORY_AHEAD_TIGHT=1`; off by default; in-run
+/// A/B).
+///
+/// What an asking costs is the span it walks, not the call: on this PC
+/// (11-27, GetWriteWatch over committed write-watched memory) 2.7 us a
+/// call and 0.86 us a MiB of span, with or without the reset, and nearly
+/// the same with pages written. A gap of 8 MiB costs as much as three calls
+/// walking it; the gaps between a submission's ranges were walked at every
+/// submission (run 518: ask_once 5.0 ms a frame on the submitting thread,
+/// 3.5 of it the kernel's walk). Past about 3 MiB two calls cost less.
+fn ahead_tight() -> bool {
+    crate::toggled!("VICTORY_AHEAD_TIGHT")
+}
+
+/// Since the last frame line: the askings ahead ([`ask_run`]) that the
+/// kernel answered and those it refused (a run over more than one
+/// reservation: asked again by halves), the pages they walked, and the
+/// pages of the ranges themselves (what was asked for).
+static AHEAD_COUNTS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// The frame line of [`AHEAD_COUNTS`].
+pub(crate) fn ahead_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let [ok, refused, walked, ranges] =
+        [0, 1, 2, 3].map(|i| AHEAD_COUNTS[i].swap(0, Relaxed) as f64);
+    if frames <= 0.0 || ok + refused == 0.0 {
+        return;
+    }
+    let mb = |pages: f64| pages * PAGE as f64 / (1 << 20) as f64 / frames;
+    tracing::info!(
+        "write-watch askings ahead per frame (VICTORY_AHEAD_TIGHT={}): {:.1} answered, {:.1} refused (asked again by halves); {:.0} MB walked for {:.0} MB of ranges asked about",
+        u8::from(ahead_tight()),
+        ok / frames,
+        refused / frames,
+        mb(walked),
+        mb(ranges)
+    );
+}
+
 /// Asks the kernel about many ranges `(start, end)` at once, before the
 /// [`writes`] of each: ranges close together are one asking, and `writes`
 /// then answers from the journal until [`ask_ahead_done`]. The world's
@@ -153,13 +197,30 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     j.asked += 1;
     j.ahead_asked = j.asked;
     j.ahead.clear();
+    // What was asked for: the pages of the ranges, overlaps once.
+    {
+        let (mut pages, mut end) = (0usize, 0usize);
+        for &(a, b) in &pieces {
+            let a = a.max(end);
+            if b > a {
+                pages += b - a;
+                end = b;
+            }
+        }
+        AHEAD_COUNTS[3].fetch_add(pages as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+    let gap = if ahead_tight() {
+        AHEAD_GAP_TIGHT
+    } else {
+        AHEAD_GAP
+    };
     let mut i = 0;
     while i < pieces.len() {
         let first = pieces[i].0;
         let mut last = pieces[i].1;
         let mut k = i + 1;
         while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
+            && pieces[k].0 <= last + gap
             && last.max(pieces[k].1) - first <= AHEAD_MAX
         {
             last = last.max(pieces[k].1);
@@ -400,10 +461,13 @@ fn ask_run(j: &mut Journal, pieces: &[(usize, usize)]) {
     }
     let first = pieces[0].0;
     let last = pieces.iter().map(|p| p.1).max().unwrap_or(first);
+    AHEAD_COUNTS[2].fetch_add((last - first) as u64, std::sync::atomic::Ordering::Relaxed);
     if ask_kernel(j, first, last) {
+        AHEAD_COUNTS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         j.ahead.push((first, last));
         return;
     }
+    AHEAD_COUNTS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let (a, b) = pieces.split_at(pieces.len() / 2);
     ask_run(j, a);
     ask_run(j, b);
@@ -3198,6 +3262,7 @@ fn lazy_count(k: Lazy) {
 /// The frame line of [`lazy_candidates`]'s answers, per frame.
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn lazy_line(frames: f64) {
+    ahead_line(frames);
     if !crate::owner::on() || frames <= 0.0 {
         return;
     }
