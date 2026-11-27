@@ -748,8 +748,13 @@ fn record_clamp_as(
     // waits for every earlier shader write out (the state changes stay).
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
+    // `VICTORY_CLAMP_NO_WAIT=1` (diagnostics, flippable by `VICTORY_AB`):
+    // the same, for an in-run A/B of what the drain before each clamp costs
+    // (m1 trace 496/502: 979 of ~19 us a frame). Not a way to run: the
+    // clamp may read arguments the title is still writing.
     #[cfg(feature = "diagnostics")]
-    let waits = crate::copystat::barrier_test() & 2 == 0;
+    let waits =
+        crate::copystat::barrier_test() & 2 == 0 && !crate::toggled!("VICTORY_CLAMP_NO_WAIT");
     #[cfg(not(feature = "diagnostics"))]
     let waits = true;
     let first = [
