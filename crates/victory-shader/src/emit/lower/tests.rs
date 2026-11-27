@@ -458,6 +458,25 @@ fn slot_view_finds_per_lane_fetched_views_through_the_table() {
     );
 }
 
+/// `VICTORY_SLOT_VIEW_KEEP`: the table is still read (its view declared),
+/// but the code differs from the lookup's.
+#[test]
+fn slot_view_keep_reads_the_table_and_uses_the_slot() {
+    use crate::resource::tests::WATERFALL_FETCHED_WAVE32;
+    let lowered = |keep: bool| {
+        super::slot_view::TEST_ON.with(|c| c.set(true));
+        super::slot_view::TEST_KEEP.with(|c| c.set(keep));
+        let (layout, used) = texture_tables();
+        let l = lower_wave(WATERFALL_FETCHED_WAVE32, layout, used, false).unwrap();
+        super::slot_view::TEST_ON.with(|c| c.set(false));
+        super::slot_view::TEST_KEEP.with(|c| c.set(false));
+        l
+    };
+    let (on, keep) = (lowered(false), lowered(true));
+    assert_ne!(on.dxil, keep.dxil);
+    assert!(keep.root_srvs.contains(&crate::emit::shader::SLOT_STRIDES));
+}
+
 /// [`texture_tables`] with a raw buffer UAV at dword 16 of the first.
 pub(crate) fn texture_and_uav_tables() -> (Vec<RootParam>, Vec<UsedResource>) {
     let (layout, mut used) = texture_tables();

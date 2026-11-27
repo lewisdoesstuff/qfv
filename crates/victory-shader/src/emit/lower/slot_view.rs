@@ -13,7 +13,7 @@
 //! made in dynamic slots of its own an offset into a region of the table
 //! that names those slots as they are. Samplers are as before.
 
-use super::{Attr, Bin, Lower, Tag, V};
+use super::{Attr, Bin, Lower, Tag, V, pred};
 
 /// Whether heap-picked views go through the host's table.
 pub(crate) fn on() -> bool {
@@ -26,6 +26,29 @@ pub(crate) fn on() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var_os("VICTORY_SLOT_VIEW").is_some_and(|v| v == "1"))
     }
+}
+
+/// `VICTORY_SLOT_VIEW_KEEP=1` (diagnostic, a translation switch): the
+/// table is read as with `VICTORY_SLOT_VIEW=1` (its view declared, bound
+/// and loaded), but the index used is the title slot, unless the value
+/// read is `u32::MAX`, which no entry is. Tells a wrong value read from
+/// the table from a fault of reading it at all.
+pub(crate) fn keep() -> bool {
+    #[cfg(test)]
+    {
+        TEST_KEEP.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_SLOT_VIEW_KEEP").is_some_and(|v| v == "1"))
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`keep`] in this test thread.
+    pub(crate) static TEST_KEEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -64,6 +87,12 @@ impl Lower<'_> {
             &[h, byte, iu, mask, align],
         );
         let f = self.s.m.extract(c, r, 0);
-        self.as_int(f)
+        let read = self.as_int(f);
+        if keep() {
+            let never = self.s.m.i32(u32::MAX);
+            let is = self.s.m.cmp(c, pred::EQ, read, never);
+            return self.s.m.select(c, is, read, slot);
+        }
+        read
     }
 }
