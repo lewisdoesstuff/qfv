@@ -531,10 +531,10 @@ pub(crate) fn bound(
     src: (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     spec: (u32, u32, u32),
-) -> Option<ID3D12Resource> {
+) -> Option<(ID3D12Resource, u64)> {
     let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
-    let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
-    clamp_into(list, c, &dst, budget, src, count, spec, false, None).then_some(dst)
+    let (c, budget) = (clamp()?, list.budget()?);
+    clamp_placed(list, c, bytes, budget, src, count, spec, false, None)
 }
 
 /// [`bound`] for dispatches (`stride`, `records`): `split`, each record as
@@ -550,13 +550,13 @@ pub(crate) fn bound_dispatch(
     (stride, records): (u32, u32),
     split: bool,
     note: Option<(u64, u32)>,
-) -> Option<ID3D12Resource> {
+) -> Option<(ID3D12Resource, u64)> {
     let kind = if split { 3 } else { 2 };
     validate_layout((kind, stride, records), src.1, count.map(|(_, off)| off))?;
     let bytes = scratch_bytes(kind, stride, records);
-    let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
+    let (c, budget) = (clamp()?, list.budget()?);
     let spec = (kind, stride, records);
-    clamp_into(list, c, &dst, budget, src, count, spec, false, note).then_some(dst)
+    clamp_placed(list, c, bytes, budget, src, count, spec, false, note)
 }
 
 /// [`bound`] for a window of records clamped ahead of the draws that will
@@ -573,10 +573,103 @@ pub(crate) fn bound_ahead(
     list: &HostList,
     src: (&ID3D12Resource, u64),
     spec: (u32, u32, u32),
-) -> Option<ID3D12Resource> {
+) -> Option<(ID3D12Resource, u64)> {
     let bytes = validate_layout(spec, src.1, None)?;
-    let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
-    clamp_into(list, c, &dst, budget, src, None, spec, true, None).then_some(dst)
+    let (c, budget) = (clamp()?, list.budget()?);
+    clamp_placed(list, c, bytes, budget, src, None, spec, true, None)
+}
+
+/// The clamp of `bytes` of records into the list's scratch buffer: at its
+/// start as before, or with `VICTORY_CLAMP_RING` at the recording's next
+/// free stretch ([`crate::clamp_ring`]). The buffer and the offset the
+/// clamped records start at.
+#[allow(clippy::too_many_arguments)]
+fn clamp_placed(
+    list: &HostList,
+    c: &Clamp,
+    bytes: u64,
+    budget: u64,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    spec: (u32, u32, u32),
+    ahead: bool,
+    note: Option<(u64, u32)>,
+) -> Option<(ID3D12Resource, u64)> {
+    #[cfg(windows)]
+    if crate::clamp_ring::active(list) {
+        let (dst, at) = crate::clamp_ring::place(list, bytes)?;
+        return record_clamp_ring(
+            c,
+            &list.list,
+            (&dst, at, bytes),
+            budget,
+            src,
+            count,
+            spec,
+            ahead,
+            note,
+        )
+        .then_some((dst, at));
+    }
+    let dst = list.indirect_scratch(bytes)?;
+    clamp_into(list, c, &dst, budget, src, count, spec, ahead, note).then_some((dst, 0))
+}
+
+/// [`record_clamp_as`] into a stretch of its own at `at` (`bytes` long) of
+/// `dst`: the wait for the title's earlier shader writes before it, as
+/// there, but no state change of `dst`, and after it one buffer barrier
+/// from the clamp's writes to indirect reads ([`crate::clamp_ring`]).
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn record_clamp_ring(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
+    (dst, at, bytes): (&ID3D12Resource, u64, u64),
+    budget: u64,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    (kind, stride, records): (u32, u32, u32),
+    ahead: bool,
+    note: Option<(u64, u32)>,
+) -> bool {
+    // SAFETY: a live D3D12 buffer resource.
+    let dst_gpu = unsafe { dst.GetGPUVirtualAddress() } + at;
+    let Some((constants, src_gpu, count_gpu)) = clamp_constants(
+        dst_gpu,
+        budget,
+        src,
+        count,
+        (kind, stride, records),
+        ahead,
+        note,
+    ) else {
+        return false;
+    };
+    let notes = note.map_or(budget, |n| n.0);
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
+    // SAFETY: an open list; our root signature and pipeline; live source,
+    // count, scratch and budget buffers. The stretch at `at` is written by
+    // no other clamp of this recording.
+    unsafe {
+        // Earlier shader writes (the title's argument and count passes) first.
+        l.ResourceBarrier(&[uav_barrier()]);
+        if records > 0 {
+            l.SetComputeRootSignature(&c.root);
+            l.SetPipelineState(&c.pso);
+            l.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
+            l.SetComputeRootShaderResourceView(1, src_gpu);
+            l.SetComputeRootShaderResourceView(2, count_gpu);
+            l.SetComputeRootUnorderedAccessView(3, dst_gpu);
+            l.SetComputeRootUnorderedAccessView(4, budget);
+            l.SetComputeRootUnorderedAccessView(5, notes);
+            l.Dispatch(records.div_ceil(64), 1, 1);
+        }
+        // The budget's charges in order for the next clamp of the list.
+        l.ResourceBarrier(&[uav_barrier()]);
+    }
+    let _ = bytes;
+    crate::clamp_ring::readable(l, dst)
 }
 
 /// [`record_clamp_as`] into `list`'s scratch buffer `dst`, from the state
@@ -2810,13 +2903,17 @@ void main(uint3 group : SV_GroupID) {
         // First two calls fit inside the initial 64 KiB scratch buffer and
         // must reuse the exact same `ID3D12Resource`, which stays readable
         // as arguments between them.
-        let b1 = bound(&list, (&src_buf, 0), Some((&count_buf, 0)), (0, 16, 64)).unwrap();
+        let b1 = bound(&list, (&src_buf, 0), Some((&count_buf, 0)), (0, 16, 64))
+            .unwrap()
+            .0;
         assert_eq!(
             list.indirect_state(&b1),
             args,
             "a clamp leaves the scratch readable as arguments"
         );
-        let b2 = bound(&list, (&src_buf, 64), Some((&count_buf, 0)), (1, 20, 128)).unwrap();
+        let b2 = bound(&list, (&src_buf, 64), Some((&count_buf, 0)), (1, 20, 128))
+            .unwrap()
+            .0;
         assert_eq!(
             b1.as_raw(),
             b2.as_raw(),
@@ -2832,7 +2929,9 @@ void main(uint3 group : SV_GroupID) {
             D3D12_RESOURCE_STATE_COMMON,
             "a new scratch buffer is common"
         );
-        let b3 = bound(&list, (&src_buf, 0), Some((&count_buf, 0)), (1, 20, 5000)).unwrap();
+        let b3 = bound(&list, (&src_buf, 0), Some((&count_buf, 0)), (1, 20, 5000))
+            .unwrap()
+            .0;
         assert_eq!(b3.as_raw(), grown.as_raw());
         assert_ne!(
             b3.as_raw(),
@@ -2862,7 +2961,9 @@ void main(uint3 group : SV_GroupID) {
             D3D12_RESOURCE_STATE_COMMON,
             "a reset list starts with a common scratch buffer"
         );
-        let b4 = bound(&list, (&src_buf, 0), Some((&count_buf, 0)), (1, 20, 4096)).unwrap();
+        let b4 = bound(&list, (&src_buf, 0), Some((&count_buf, 0)), (1, 20, 4096))
+            .unwrap()
+            .0;
         assert_eq!(
             b4.as_raw(),
             b3.as_raw(),
@@ -2946,6 +3047,89 @@ void main(uint3 group : SV_GroupID) {
         );
     }
 
+    /// `VICTORY_CLAMP_RING`: two clamps of one recording go to stretches of
+    /// their own of one scratch buffer, and both executions read their
+    /// record there (two groups run); the debug layer finds no error in the
+    /// enhanced barriers or the buffer's promotions.
+    #[test]
+    fn clamp_ring_gives_each_clamp_its_own_stretch() {
+        let Some(host) = super::host() else {
+            return;
+        };
+        let Ok(list) = host.new_list() else {
+            return;
+        };
+        crate::clamp_ring::FORCE.store(true, std::sync::atomic::Ordering::Relaxed);
+        if !crate::clamp_ring::active(&list) {
+            crate::clamp_ring::FORCE.store(false, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        let _ = host.log_messages();
+        let worker = compile_cs(&host.device, WORKER_CS).expect("worker shader must compile");
+        const KIND_DISPATCH: u32 = 2;
+        const STRIDE: u32 = 12;
+        let signature = {
+            let arg = D3D12_INDIRECT_ARGUMENT_DESC {
+                Type: D3D12_INDIRECT_ARGUMENT_TYPE(KIND_DISPATCH as i32),
+                ..Default::default()
+            };
+            let desc = D3D12_COMMAND_SIGNATURE_DESC {
+                ByteStride: STRIDE,
+                NumArgumentDescs: 1,
+                pArgumentDescs: &arg,
+                NodeMask: 0,
+            };
+            let mut sig: Option<ID3D12CommandSignature> = None;
+            // SAFETY: a valid single-argument command signature description.
+            unsafe {
+                host.device
+                    .CreateCommandSignature(&desc, None::<&ID3D12RootSignature>, &mut sig)
+                    .unwrap();
+            }
+            sig.unwrap()
+        };
+        let Some((one, one_ptr)) = host.shared_buffer(u64::from(STRIDE)) else {
+            return;
+        };
+        let Some((hits_buf, hits_ptr)) = host.shared_buffer(256) else {
+            return;
+        };
+        // SAFETY: mapped buffers of these sizes; nothing runs yet.
+        unsafe {
+            std::ptr::copy_nonoverlapping([1u32, 1, 1].as_ptr().cast::<u8>(), one_ptr, 12);
+            std::ptr::write_bytes(hits_ptr, 0, 256);
+        }
+        // SAFETY: a live buffer.
+        let hits_gpu = unsafe { hits_buf.GetGPUVirtualAddress() };
+        let mut places = Vec::new();
+        for _ in 0..2 {
+            let (scratch, at) = bound(&list, (&one, 0), None, (KIND_DISPATCH, STRIDE, 1)).unwrap();
+            // SAFETY: an open list; the worker's root signature and
+            // pipeline; buffers the test holds until the list has run.
+            unsafe {
+                list.list.SetComputeRootSignature(&worker.root);
+                list.list.SetPipelineState(&worker.pso);
+                list.list.SetComputeRootUnorderedAccessView(0, hits_gpu);
+                list.list
+                    .ExecuteIndirect(&signature, 1, &scratch, at, None, 0);
+            }
+            places.push((scratch.as_raw() as usize, at));
+        }
+        crate::clamp_ring::FORCE.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(places[0].0, places[1].0, "one scratch buffer");
+        assert_ne!(
+            places[0].1, places[1].1,
+            "a stretch of its own for each clamp"
+        );
+        list.close();
+        assert_eq!(host.log_messages(), None, "the debug layer found an error");
+        host.execute(&[&list]);
+        list.reset();
+        // SAFETY: the list has run; a mapped buffer.
+        let hits = unsafe { (hits_ptr as *const u32).read_volatile() };
+        assert_eq!(hits, 2, "both executions read their own clamped record");
+    }
+
     /// The list's budget starts empty at each submission, wherever it
     /// lives (the card's copy is zeroed in the list): a recording whose
     /// clamps spend all of it is followed, after the reset, by one whose
@@ -3009,8 +3193,12 @@ void main(uint3 group : SV_GroupID) {
         let hits_gpu = unsafe { hits_buf.GetGPUVirtualAddress() };
         for round in 0..2 {
             // Spends the budget (clamped, not executed), then one group.
-            bound(&list, (&big, 0), None, (KIND_DISPATCH, STRIDE, 3)).unwrap();
-            let scratch = bound(&list, (&small, 0), None, (KIND_DISPATCH, STRIDE, 1)).unwrap();
+            bound(&list, (&big, 0), None, (KIND_DISPATCH, STRIDE, 3))
+                .unwrap()
+                .0;
+            let scratch = bound(&list, (&small, 0), None, (KIND_DISPATCH, STRIDE, 1))
+                .unwrap()
+                .0;
             // SAFETY: an open list; the worker's root signature and
             // pipeline; buffers the test holds until the list has run.
             unsafe {
@@ -3035,7 +3223,9 @@ void main(uint3 group : SV_GroupID) {
         }
         // A recording with only the small record: the budget is empty
         // again, so it runs.
-        let scratch = bound(&list, (&small, 0), None, (KIND_DISPATCH, STRIDE, 1)).unwrap();
+        let scratch = bound(&list, (&small, 0), None, (KIND_DISPATCH, STRIDE, 1))
+            .unwrap()
+            .0;
         // SAFETY: as above.
         unsafe {
             list.list.SetComputeRootSignature(&worker.root);
@@ -3088,7 +3278,7 @@ void main(uint3 group : SV_GroupID) {
             std::ptr::copy_nonoverlapping([11u32, 2, 1].as_ptr().cast::<u8>(), patch_ptr, 12);
         }
         let spec = (KIND_DISPATCH, STEP, records.len() as u32);
-        let scratch = bound_ahead(&list, (&src, 0), spec).unwrap();
+        let scratch = bound_ahead(&list, (&src, 0), spec).unwrap().0;
         // Record 0: nothing wrote it.
         assert!(check_hit(
             &list,
@@ -3285,7 +3475,7 @@ void main(uint3 group : SV_GroupID) {
             unsafe { std::ptr::write_bytes(hits_ptr, 0, 256) };
             for (groups, src) in windows.iter().zip(&sources) {
                 let spec = (KIND_DISPATCH, STEP, groups.len() as u32);
-                let scratch = bound_ahead(&list, (src, 0), spec).unwrap();
+                let scratch = bound_ahead(&list, (src, 0), spec).unwrap().0;
                 assert_eq!(
                     list.indirect_state(&scratch),
                     D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT

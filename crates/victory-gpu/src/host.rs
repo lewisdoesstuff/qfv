@@ -2317,6 +2317,8 @@ struct Deferred {
     /// indirect arguments; 0 if none. It stays readable until the next
     /// clamp into it ([`HostList::indirect_state`]).
     indirect_readable: usize,
+    /// `VICTORY_CLAMP_RING`'s place in the scratch buffer this recording.
+    clamp_ring: crate::clamp_ring::Ring,
 }
 
 impl Deferred {
@@ -8644,6 +8646,11 @@ impl HostList {
 
     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
         self.deferred.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// This recording's clamp ring (`crate::clamp_ring`).
+    pub(crate) fn with_ring<R>(&self, f: impl FnOnce(&mut crate::clamp_ring::Ring) -> R) -> R {
+        f(&mut self.deferred().clamp_ring)
     }
 
     /// Copies `len` bytes from `src` to `dst` when the list is submitted.

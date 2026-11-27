@@ -92,6 +92,8 @@ mod card_time;
 mod cardmeter;
 #[cfg(windows)]
 mod cbv_in_place;
+#[cfg(windows)]
+mod clamp_ring;
 pub mod console;
 #[cfg(windows)]
 mod copy_queue;

@@ -144,6 +144,8 @@ struct Window {
     base: u64,
     records: u32,
     scratch: ID3D12Resource,
+    /// Where its records start in `scratch` (`crate::clamp_ring`; else 0).
+    scratch_at: u64,
 }
 
 /// The most records clamped in one pass ([`windows`]).
@@ -4296,7 +4298,7 @@ impl State {
                 (offset - w.base) % u64::from(w.step) == 0
                     && (offset - w.base) / u64::from(w.step) < u64::from(w.records)
             })
-            .map(|w| (w.scratch.clone(), offset - w.base, w.step));
+            .map(|w| (w.scratch.clone(), w.scratch_at + offset - w.base, w.step));
         // Clamped in the list's clamp prelude, ahead of the list
         // (`crate::indirect_hoist`): while no shader of the list has written
         // title buffers, so the clamp there reads what it would read here.
@@ -4546,9 +4548,10 @@ impl State {
                     step,
                     base: offset,
                     records,
-                    scratch: bounded.clone(),
+                    scratch: bounded.0.clone(),
+                    scratch_at: bounded.1,
                 });
-                (bounded, 0)
+                bounded
             }
         };
         #[cfg(feature = "diagnostics")]
