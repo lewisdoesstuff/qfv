@@ -672,7 +672,7 @@ fn heap_pass(
         let records: Vec<Option<[u32; 3]>> = slots
             .iter()
             .map(|&i| {
-                heap.handle(i)
+                heap.record(i)
                     // SAFETY: the handle is a descriptor slot in title memory.
                     .map(|h| unsafe { (h as *const [u32; 3]).read_unaligned() })
             })
@@ -723,7 +723,7 @@ fn heap_pass(
             let last: Vec<String> = slots[n.saturating_sub(63)..=n]
                 .iter()
                 .filter_map(|&i| {
-                    crate::descriptor::view(heap.handle(i)?).map(|v| format!("{i}: {v:?}"))
+                    crate::descriptor::view(heap.record(i)?).map(|v| format!("{i}: {v:?}"))
                 })
                 .map(|s| s.chars().take(200).collect())
                 .collect();
@@ -737,7 +737,7 @@ fn heap_pass(
     };
     for (n, &index) in slots.iter().enumerate() {
         #[cfg(feature = "diagnostics")]
-        if diag && let Some(handle) = heap.handle(index) {
+        if diag && let Some(handle) = heap.record(index) {
             // SAFETY: the handle is a descriptor slot in title memory.
             let [_, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
             let key = u64::from(generation) << 32 | u64::from(i);
@@ -779,7 +779,7 @@ fn heap_pass(
         if !quick {
             ranges.remove(index);
         }
-        let Some(handle) = heap.handle(index) else {
+        let Some(handle) = heap.record(index) else {
             if quick {
                 ranges.remove(index);
             }
@@ -2553,7 +2553,7 @@ impl State {
         for (index, uploaded) in host.texture_slots_all_due(frame) {
             due[0] += 1;
             due[1] += u64::from(uploaded);
-            let state = match heap.handle(index).and_then(crate::descriptor::view) {
+            let state = match heap.record(index).and_then(crate::descriptor::view) {
                 Some(View::Placed(false, resource, desc)) if resource[0] != 1 => {
                     let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                     match crate::resource::placed_known(address, &resource) {
@@ -2753,7 +2753,7 @@ impl State {
             // The record the slot has now, and the texture it names held
             // while a thread of ours works on it. (Released meanwhile, or
             // not a texture: nothing to upload.)
-            let record = heap.handle(index).and_then(crate::descriptor::view_and_key);
+            let record = heap.record(index).and_then(crate::descriptor::view_and_key);
             let _held = match &record {
                 Some((View::Shader(object, _), _)) if ahead => {
                     let held = crate::resource::hold(*object as This);
@@ -2897,7 +2897,7 @@ impl State {
             if !room {
                 let has_its_texture = reupload_when_full()
                     && heap
-                        .handle(index)
+                        .record(index)
                         .is_some_and(|handle| host.texture_slot_made_from(index, handle));
                 if !has_its_texture {
                     refused += 1;
@@ -2927,7 +2927,7 @@ impl State {
             // the queue ([`crate::heap_worker::Batch::publish`]).
             let view = match &into {
                 Into::List(_) => heap
-                    .handle(index)
+                    .record(index)
                     .and_then(|handle| host.mirror(index, handle, true)),
                 Into::Ahead(_) => record.as_ref().map(|(view, _)| view.clone()),
             };
@@ -2960,7 +2960,7 @@ impl State {
                             return;
                         };
                         readable(list, sampled.kind, view);
-                        if let (Some(handle), Some((_, key))) = (heap.handle(index), &record) {
+                        if let (Some(handle), Some((_, key))) = (heap.record(index), &record) {
                             batch.publish(index, handle, *key);
                         }
                     }
@@ -3651,7 +3651,7 @@ impl State {
         let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
             return;
         };
-        if let Some(view) = host.mirror(index, handle, true) {
+        if let Some(view) = host.mirror_title(index, handle, true) {
             readable(list, u.kind, &view);
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(&view) {
@@ -3979,7 +3979,7 @@ impl State {
                             if crate::descriptor::host::is_texture_view(&view) {
                                 host.texture_slot_tabled(title + k, kind.is_some());
                                 if kind.is_some() {
-                                    host.mirror(title + k, table + u64::from(k) * 32, true);
+                                    host.mirror_title(title + k, table + u64::from(k) * 32, true);
                                 }
                             } else {
                                 host.buffer_slot_tabled(title + k);

@@ -157,7 +157,7 @@ pub use sampler::StaticSampler;
 pub use shader::{CBV_ROWS_MISSED, SLOT_CBV_ROWS, SLOT_CBV_ROWS_COUNT, constants_aligned};
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_ADDRESSES_AT, SLOT_FAULTS,
-    SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_GROUP_BASE,
+    SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_VIEW_AT, USER_DATA_SPACE, USER_GROUP_BASE,
     USER_MEMORY_BASE, USER_VIEW_ADDRESS, USER_VIEW_BIAS, constants_raw, set_view_heap_limit,
     view_heap_limit,
 };
@@ -288,6 +288,13 @@ pub(crate) fn cube_lod_fix() -> (bool, bool) {
 /// [`TRANSLATION_SWITCHES`] that are set. A cache of translations keys on
 /// it with the fingerprint. Cheap enough to ask per translation: the two
 /// host values can be set after the first one.
+/// Whether `VICTORY_SLOT_VIEW=1`: views the code picks from the view heap are
+/// read at the host index the host's table holds for their title slot
+/// (`lower/slot_view.rs`). The host reads it too, to keep that table.
+pub fn slot_view_on() -> bool {
+    lower::slot_view::on()
+}
+
 pub fn translation_settings() -> String {
     static SWITCHES: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let switches = SWITCHES.get_or_init(|| {

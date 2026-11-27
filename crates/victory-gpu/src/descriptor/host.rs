@@ -13,6 +13,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{VIEW_TAG, View, view_alive, view_at};
 
 pub(crate) mod bits;
+pub(crate) mod entries;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod mirror_meter;
 pub(crate) mod null_kind;
@@ -140,6 +141,9 @@ pub(crate) struct HostHeap {
     /// starts before the title's bytes (`t<SLOT_CBV_ROWS>`), in upload
     /// memory: the buffer, its GPU address and its mapping.
     cbv_rows: Option<(ID3D12Resource, u64, usize)>,
+    /// `VICTORY_SLOT_VIEW=1` (view heaps): the host slots below `count`
+    /// are entries, one per distinct record ([`entries`]).
+    entries: Option<Mutex<entries::Entries>>,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
@@ -1261,8 +1265,10 @@ impl HostHeap {
         ));
         let strides = (!sampler)
             .then(|| {
-                // strides, then address pairs (`SLOT_ADDRESSES_AT`)
-                let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * 12;
+                // strides, then address pairs (`SLOT_ADDRESSES_AT`), then
+                // with entries the entry of each title slot (`SLOT_VIEW_AT`)
+                let dwords = if entries::on() { 16 } else { 12 };
+                let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * dwords;
                 let (buffer, data) = host.upload_buffer(bytes)?;
                 // SAFETY: the buffer's whole mapping; a live buffer.
                 let gpu = unsafe {
@@ -1325,6 +1331,12 @@ impl HostHeap {
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
             cbv_rows,
+            entries: (!sampler && entries::on()).then(|| {
+                Mutex::new(entries::Entries::new(
+                    count,
+                    victory_shader::emit::SLOT_STRIDES_COUNT,
+                ))
+            }),
             buffers: (0..PARTS).map(|_| Mutex::default()).collect(),
             buffer_bits: bits::bits(if sampler { 0 } else { count + extra }),
             buffers_stale: std::sync::atomic::AtomicBool::new(false),
@@ -2015,8 +2027,14 @@ impl HostHeap {
         if old != now | TABLED_READ {
             stamp.store(now | TABLED_READ, Relaxed);
             if tabled_out() {
+                // With entries, the queue holds the slot's entry.
+                let queued = if self.entries.is_some() {
+                    self.entry_of(index)
+                } else {
+                    index
+                };
                 let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-                if textures.take(index).is_some() {
+                if textures.take(queued).is_some() {
                     TABLED_WRITES[1].fetch_add(1, Relaxed);
                 }
             }
@@ -2032,8 +2050,25 @@ impl HostHeap {
         tabled_out() && stamp != 0 && u64::from(now.wrapping_sub(stamp)) <= TABLED_FRAMES
     }
 
-    /// What `tabled` holds for title slot `index`; 0: never a table's.
+    /// [`HostHeap::tabled_lately`] of a title slot also with entries (where
+    /// `index` elsewhere names an entry, which no table has).
+    fn tabled_lately_title(&self, index: u32, frame: u64) -> bool {
+        let stamp = self.tabled_stamp_title(index) & !TABLED_READ;
+        let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
+        tabled_out() && stamp != 0 && u64::from(now.wrapping_sub(stamp)) <= TABLED_FRAMES
+    }
+
+    /// What `tabled` holds for host slot `index` (0: never a table's, and
+    /// always with entries: an entry is no title slot).
     fn tabled_stamp(&self, index: u32) -> u32 {
+        if self.entries.is_some() {
+            return 0;
+        }
+        self.tabled_stamp_title(index)
+    }
+
+    /// What `tabled` holds for title slot `index`; 0: never a table's.
+    fn tabled_stamp_title(&self, index: u32) -> u32 {
         self.tabled
             .get(index as usize)
             .map_or(0, |s| s.load(std::sync::atomic::Ordering::Relaxed))
@@ -2597,7 +2632,7 @@ impl HostHeap {
         // made and brought up to date once more by the pass over buffer
         // views (some 50 ms a frame). `VICTORY_HEAP_SYNC_TABLES=1`: they
         // are mirrored too, as in run 200.
-        if !sync_tables() && self.tabled_lately(index, crate::frame::current()) {
+        if !sync_tables() && self.tabled_lately_title(index, crate::frame::current()) {
             COPIED_TABLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return false;
         }
@@ -2624,7 +2659,7 @@ impl HostHeap {
             }
             *last = print;
         }
-        self.mirror(index, handle, false);
+        self.mirror_title(index, handle, false);
         true
     }
 
@@ -2683,7 +2718,7 @@ impl HostHeap {
                 }
                 // A table's slot lately: left to its draws, and looked at
                 // again next time.
-                if !tables && self.tabled_lately(index as u32, frame) {
+                if !tables && self.tabled_lately_title(index as u32, frame) {
                     COPIED_TABLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     continue;
                 }
@@ -2701,7 +2736,7 @@ impl HostHeap {
             for &(index, handle) in &due {
                 #[cfg(feature = "diagnostics")]
                 let (kind, began) = (mirror_meter::kind(handle), std::time::Instant::now());
-                self.mirror(index, handle, false);
+                self.mirror_title(index, handle, false);
                 #[cfg(feature = "diagnostics")]
                 mirror_meter::add(
                     index,
@@ -2731,6 +2766,15 @@ impl HostHeap {
         let shown = self.mirror(index, handle, true).is_some();
         PUBLISHING.set(false);
         shown
+    }
+
+    /// [`HostHeap::mirror`] for title slot `index`: with entries
+    /// ([`entries`]), its entry found or made and the host's table told.
+    pub(crate) fn mirror_title(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
+        if self.entries.is_some() {
+            return self.entry_write(index, handle, for_draw);
+        }
+        self.mirror(index, handle, for_draw)
     }
 
     /// Makes host slot `index` from the record the title has at `handle`

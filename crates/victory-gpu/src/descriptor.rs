@@ -98,7 +98,7 @@ impl Heap {
                 let step = u64::from(increment(self.desc.kind)?);
                 let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
                 for i in pending.drain(..) {
-                    h.mirror(i, self.start + u64::from(i) * step, false);
+                    h.mirror_title(i, self.start + u64::from(i) * step, false);
                 }
                 Some(h)
             })
@@ -110,6 +110,19 @@ impl Heap {
     pub(crate) fn handle(&self, index: u32) -> Option<u64> {
         let step = u64::from(increment(self.desc.kind)?);
         (index < self.desc.count).then(|| self.start + u64::from(index) * step)
+    }
+
+    /// Where the record host slot `index` is made from is read: the title
+    /// slot's handle, or with entries (`VICTORY_SLOT_VIEW=1`) the entry's
+    /// own copy of its record. For the passes over host slots.
+    #[cfg(windows)]
+    pub(crate) fn record(&self, index: u32) -> Option<u64> {
+        if let Some(Some(host)) = self.host.get()
+            && host::entries::on()
+        {
+            return host.record_handle(index);
+        }
+        self.handle(index)
     }
 
     /// The descriptor index of `handle` in this heap, if it lies in it.
@@ -166,7 +179,7 @@ fn mirror(handle: u64) {
         Some(host) => {
             drop(pending);
             if let Some(host) = host {
-                host.mirror(index, handle, false);
+                host.mirror_title(index, handle, false);
             }
         }
     }
@@ -225,6 +238,15 @@ pub(crate) fn sync_heaps() {
                     mirrored += made;
                 }
                 page += crate::watch::PAGE;
+            }
+        }
+    }
+    // With entries: slots waiting for a new entry, entries let go of.
+    if host::entries::on() {
+        for &(_, _, at) in heaps.iter() {
+            // SAFETY: registered heaps are live (removed when dropped).
+            if let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() {
+                host.entries_ready();
             }
         }
     }
@@ -330,6 +352,7 @@ pub(crate) fn sync_line(frames: f64) {
     }
     host::table_views::line(frames);
     host::bits::line(frames);
+    host::entries::line(frames);
     #[cfg(feature = "diagnostics")]
     host::mirror_meter::line(frames);
     let [pages, looked, mirrored, micros] =
@@ -1176,7 +1199,7 @@ pub(crate) fn make_waiting() {
                 _ => false,
             };
             if same && let Some(Some(host)) = heap.host.get() {
-                host.mirror(index, handle, true);
+                host.mirror_title(index, handle, true);
             }
         }
     }

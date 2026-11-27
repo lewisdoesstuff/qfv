@@ -1,0 +1,415 @@
+//! `VICTORY_SLOT_VIEW=1` (structural review 11-27 item 2b-1;
+//! design-2b-slot-lookup-2026-11-27.md): the host slots below `count` of a
+//! view heap are **entries**, one per distinct 32-byte title record, not one
+//! per title slot. Shaders that pick a view from the heap read the entry of
+//! its title slot from the host's table (`SLOT_VIEW_AT` in the strides
+//! buffer, `victory_shader::emit::shader::SLOT_VIEW_AT`) and index the heap
+//! with it. A record the title copies into a slot is then a table dword
+//! when its entry exists already (some 190k records looked at a frame, 11k
+//! of them new to their slot, mostly records other slots hold too); only a
+//! record new to every slot is made, by the host heap's usual per-slot
+//! bookkeeping keyed by the entry, from the entry's own copy of the record.
+//!
+//! An entry no title slot names any more is made null and reused only once
+//! every submission begun while it was named has run.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Mutex;
+
+use super::super::VIEW_TAG;
+use super::HostHeap;
+
+/// Whether host slots are entries (the translator reads the same switch).
+pub(crate) fn on() -> bool {
+    victory_shader::emit::slot_view_on()
+}
+
+/// Bytes of a record.
+const RECORD: usize = 32;
+
+/// Since the last line: records written to a slot whose entry existed,
+/// entries made, slots given the null for want of an entry, entries made
+/// null and freed, table stores held for `keep_views`.
+pub(crate) static COUNTS: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// The entries of one view heap.
+pub(super) struct Entries {
+    /// Each entry's record: the record's address is the handle the host
+    /// heap's bookkeeping reads it at (stable: allocated once).
+    records: Box<[[u8; RECORD]]>,
+    by_record: HashMap<[u8; RECORD], u32>,
+    /// Title slots naming each entry.
+    refs: Vec<u32>,
+    /// Per title slot, its entry (0: the null slot).
+    slot_entry: Vec<u32>,
+    free: Vec<u32>,
+    /// Entries let go of, with the submissions begun when they were.
+    grave: VecDeque<(u64, u32)>,
+    /// The next entry never used (entry 0 is the null slot).
+    next: u32,
+    /// Title slots whose new entry waits to be made while they go on
+    /// showing the old one (`keep_views`): slot -> (new, old).
+    pending: HashMap<u32, (u32, u32)>,
+}
+
+impl Entries {
+    /// Entries for a heap of `count` host slots and title slots up to
+    /// `slots`.
+    pub(super) fn new(count: u32, slots: u32) -> Entries {
+        Entries {
+            records: vec![[0u8; RECORD]; count as usize].into_boxed_slice(),
+            by_record: HashMap::new(),
+            refs: vec![0; count as usize],
+            slot_entry: vec![0; slots as usize],
+            free: Vec::new(),
+            grave: VecDeque::new(),
+            next: 1,
+            pending: HashMap::new(),
+        }
+    }
+
+    /// The handle of entry `e`'s record.
+    pub(super) fn handle(&self, e: u32) -> Option<u64> {
+        self.records
+            .get(e as usize)
+            .filter(|_| e != 0)
+            .map(|r| r.as_ptr() as u64)
+    }
+
+    /// The entry for `record`, made if there is none: (entry, made now).
+    /// 0 if the record is not a view of ours, or no entry is free.
+    fn entry_for(&mut self, record: &[u8; RECORD]) -> (u32, bool) {
+        if record[..4] != VIEW_TAG.to_le_bytes() {
+            return (0, false);
+        }
+        if let Some(&e) = self.by_record.get(record) {
+            return (e, false);
+        }
+        let e = match self.free.pop() {
+            Some(e) => e,
+            None if (self.next as usize) < self.records.len() => {
+                self.next += 1;
+                self.next - 1
+            }
+            None => {
+                COUNTS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return (0, false);
+            }
+        };
+        self.records[e as usize] = *record;
+        self.by_record.insert(*record, e);
+        (e, true)
+    }
+
+    /// One title slot fewer names entry `e`; let go of at no slot.
+    fn unref(&mut self, e: u32) {
+        let Some(refs) = self.refs.get_mut(e as usize).filter(|_| e != 0) else {
+            return;
+        };
+        *refs = refs.saturating_sub(1);
+        if *refs == 0 {
+            let record = self.records[e as usize];
+            if self.by_record.get(&record) == Some(&e) {
+                self.by_record.remove(&record);
+            }
+            self.grave.push_back((crate::host::started(), e));
+        }
+    }
+
+    fn add_ref(&mut self, e: u32) {
+        if let Some(refs) = self.refs.get_mut(e as usize).filter(|_| e != 0) {
+            *refs += 1;
+        }
+    }
+}
+
+impl HostHeap {
+    /// The entries, if host slots are entries in this heap.
+    fn entries(&self) -> Option<&Mutex<Entries>> {
+        self.entries.as_ref()
+    }
+
+    /// The handle of the record host slot `index` was made from: an
+    /// entry's own copy with entries; none without (the title slot's).
+    pub(crate) fn record_handle(&self, index: u32) -> Option<u64> {
+        let entries = self.entries()?.lock().unwrap_or_else(|e| e.into_inner());
+        entries.handle(index)
+    }
+
+    /// The title slot `title` now holds the record at `handle` (with
+    /// entries): its entry found or made, the table's dword stored, the
+    /// entry made as [`HostHeap::mirror`] makes a slot when it is new or
+    /// `for_draw`. Returns the view, as `mirror` does (`None` also when no
+    /// entry is free).
+    pub(super) fn entry_write(
+        &self,
+        title: u32,
+        handle: u64,
+        for_draw: bool,
+    ) -> Option<super::View> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let entries = self.entries()?;
+        // SAFETY: the handle is a descriptor slot in title memory, read in
+        // place as `mirror` reads it.
+        let record = unsafe { (handle as *const [u8; RECORD]).read_unaligned() };
+        let (e, fresh, e_handle) = {
+            let mut en = entries.lock().unwrap_or_else(|e| e.into_inner());
+            if title as usize >= en.slot_entry.len() {
+                return None;
+            }
+            let (e, fresh) = en.entry_for(&record);
+            // Named by the slot from here on (so not let go of meanwhile).
+            en.add_ref(e);
+            (e, fresh, en.handle(e))
+        };
+        COUNTS[if fresh { 1 } else { 0 }].fetch_add(u64::from(e != 0), Relaxed);
+        // A new entry is made; an existing one again only for a draw (one
+        // left to draws is made by the first draw that reads it).
+        let view = match e_handle {
+            Some(h) if fresh || for_draw => self.mirror(e, h, for_draw),
+            _ => None,
+        };
+        let mut en = entries.lock().unwrap_or_else(|e| e.into_inner());
+        // The slot was written again while its last entry waited.
+        if let Some((waiting, kept)) = en.pending.remove(&title) {
+            en.unref(waiting);
+            en.slot_entry[title as usize] = kept;
+        }
+        let old = en.slot_entry[title as usize];
+        if old == e {
+            en.unref(e);
+            return view;
+        }
+        // keep_views: a new entry left unmade (its texture waits) while the
+        // old one shows the same placed texture: the slot goes on showing
+        // the old one until the new one is made ([`HostHeap::entries_ready`]).
+        if e != 0
+            && old != 0
+            && super::keep_views()
+            && self.key_at(e) == 0
+            && self.key_at(old) != 0
+            && let (Some(a), Some(b)) = (
+                en.handle(old).and_then(super::super::view),
+                e_handle.and_then(super::super::view),
+            )
+            && super::same_placed_texture(&a, &b)
+        {
+            en.pending.insert(title, (e, old));
+            COUNTS[4].fetch_add(1, Relaxed);
+            return view;
+        }
+        en.slot_entry[title as usize] = e;
+        en.unref(old);
+        drop(en);
+        self.store_slot_view(title, e);
+        view
+    }
+
+    /// The key host slot `e` was last made from (0: unmade).
+    fn key_at(&self, e: u32) -> u64 {
+        let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        made.get(e as usize).copied().unwrap_or(0)
+    }
+
+    /// Stores entry `e` in the table's dword of title slot `title`.
+    fn store_slot_view(&self, title: u32, e: u32) {
+        let Some((_, _, data)) = &self.strides else {
+            return;
+        };
+        if title >= victory_shader::emit::SLOT_STRIDES_COUNT {
+            return;
+        }
+        let at = victory_shader::emit::SLOT_VIEW_AT as usize / 4 + title as usize;
+        // SAFETY: inside the mapping (4 x SLOT_STRIDES_COUNT dwords with
+        // entries); shaders read it while we write (a dword, either value
+        // names an entry the slot had, kept until its submissions ran).
+        unsafe { (*data as *mut u32).add(at).write_volatile(e) };
+    }
+
+    /// The entry title slot `title` names now (0: none).
+    pub(crate) fn entry_of(&self, title: u32) -> u32 {
+        self.entries().map_or(0, |entries| {
+            let en = entries.lock().unwrap_or_else(|e| e.into_inner());
+            en.slot_entry.get(title as usize).copied().unwrap_or(0)
+        })
+    }
+
+    /// Once a frame (with entries): slots waiting for their new entry show
+    /// it once it is made; entries let go of whose submissions have run are
+    /// made null and freed.
+    pub(crate) fn entries_ready(&self) {
+        let Some(entries) = self.entries() else {
+            return;
+        };
+        let (ready, done): (Vec<(u32, u32, u32)>, Vec<u32>) = {
+            let mut en = entries.lock().unwrap_or_else(|e| e.into_inner());
+            let ready: Vec<(u32, u32, u32)> = en
+                .pending
+                .iter()
+                .map(|(&title, &(new, old))| (title, new, old))
+                .filter(|&(_, new, _)| self.key_at(new) != 0)
+                .collect();
+            for &(title, new, old) in &ready {
+                en.pending.remove(&title);
+                en.slot_entry[title as usize] = new;
+                en.unref(old);
+            }
+            let finished = crate::host::finished();
+            let mut done = Vec::new();
+            while let Some(&(at, e)) = en.grave.front() {
+                if at > finished {
+                    break;
+                }
+                en.grave.pop_front();
+                // Named again meanwhile (the same record came back).
+                if en.refs[e as usize] == 0 {
+                    en.records[e as usize] = [0; RECORD];
+                    done.push(e);
+                }
+            }
+            (ready, done)
+        };
+        for &(title, new, _) in &ready {
+            self.store_slot_view(title, new);
+        }
+        for &e in &done {
+            // A record of nothing: the slot made null as the title's slot
+            // would be, its resource let go of and its bookkeeping cleared.
+            if let Some(h) = self.record_handle_raw(e) {
+                self.mirror(e, h, false);
+            }
+        }
+        if !done.is_empty() {
+            COUNTS[3].fetch_add(done.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            let mut en = entries.lock().unwrap_or_else(|e| e.into_inner());
+            for e in done {
+                if en.refs[e as usize] == 0 {
+                    en.free.push(e);
+                }
+            }
+        }
+    }
+
+    /// The handle of entry `e`'s record, also while it is let go of.
+    fn record_handle_raw(&self, e: u32) -> Option<u64> {
+        let entries = self.entries()?.lock().unwrap_or_else(|e| e.into_inner());
+        entries.handle(e)
+    }
+}
+
+/// With the frame line: what the entries did per frame over `frames`.
+pub(crate) fn line(frames: f64) {
+    if !on() || frames <= 0.0 {
+        return;
+    }
+    let [hit, made, none, freed, held] =
+        [0, 1, 2, 3, 4].map(|i| COUNTS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    tracing::info!(
+        "view entries per frame (VICTORY_SLOT_VIEW=1): {:.0} records whose entry existed, {:.0} entries made, {:.1} slots \
+         given the null for want of a free entry, {:.0} entries made null and freed, {:.1} slots held on their old entry",
+        hit as f64 / frames,
+        made as f64 / frames,
+        none as f64 / frames,
+        freed as f64 / frames,
+        held as f64 / frames
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A record of ours naming view entry `i` (none need exist: the host
+    /// heap makes its slot null, which these tests leave alone).
+    fn record(i: u32) -> [u8; RECORD] {
+        let mut r = [0u8; RECORD];
+        r[..4].copy_from_slice(&VIEW_TAG.to_le_bytes());
+        r[4..8].copy_from_slice(&i.to_le_bytes());
+        r[8..12].copy_from_slice(&1u32.to_le_bytes());
+        r
+    }
+
+    #[test]
+    fn equal_records_share_an_entry_and_others_get_their_own() {
+        let mut en = Entries::new(8, 16);
+        let (a, fresh) = en.entry_for(&record(7));
+        assert!(fresh && a != 0);
+        assert_eq!(en.entry_for(&record(7)), (a, false));
+        let (b, fresh) = en.entry_for(&record(8));
+        assert!(fresh && b != a && b != 0);
+        // Not a view of ours: the null slot.
+        assert_eq!(en.entry_for(&[0; RECORD]), (0, false));
+    }
+
+    #[test]
+    fn an_entry_named_by_no_slot_waits_for_its_submissions_and_is_not_found_again() {
+        let mut en = Entries::new(8, 16);
+        let (a, _) = en.entry_for(&record(7));
+        en.add_ref(a);
+        en.add_ref(a);
+        en.unref(a);
+        assert!(en.grave.is_empty(), "still named by one slot");
+        en.unref(a);
+        assert_eq!(en.grave.len(), 1);
+        // The same record again is a new entry: the old one may still be
+        // read by a running submission.
+        let (b, fresh) = en.entry_for(&record(7));
+        assert!(fresh && b != a);
+    }
+
+    #[test]
+    fn no_free_entry_gives_the_null_slot() {
+        let mut en = Entries::new(3, 16);
+        assert_ne!(en.entry_for(&record(1)).0, 0);
+        assert_ne!(en.entry_for(&record(2)).0, 0);
+        assert_eq!(en.entry_for(&record(3)), (0, false));
+    }
+
+    /// With `VICTORY_SLOT_VIEW=1` set for the test process and a host GPU:
+    /// two title slots with the same record name one entry, and the host's
+    /// table says so; the entry is freed once neither does and the
+    /// submissions begun meanwhile have run.
+    #[test]
+    fn title_slots_name_entries_through_the_table() {
+        if !on() {
+            return;
+        }
+        let Some(heap) = HostHeap::new(false, 64) else {
+            return; // no host GPU
+        };
+        let table = |title: u32| -> u32 {
+            let (_, _, data) = heap.strides.as_ref().unwrap();
+            let at = victory_shader::emit::SLOT_VIEW_AT as usize / 4 + title as usize;
+            // SAFETY: inside the mapping.
+            unsafe { (*data as *const u32).add(at).read_volatile() }
+        };
+        let saved = crate::host::set_submissions(10, 10);
+        let r = record(12345);
+        heap.entry_write(5, r.as_ptr() as u64, false);
+        heap.entry_write(9, r.as_ptr() as u64, false);
+        let e = heap.entry_of(5);
+        assert!(e != 0 && heap.entry_of(9) == e);
+        assert_eq!((table(5), table(9)), (e, e));
+        let zero = [0u8; RECORD];
+        heap.entry_write(5, zero.as_ptr() as u64, false);
+        assert_eq!((heap.entry_of(5), table(5), table(9)), (0, 0, e));
+        // Let go of while submission 11 runs: kept until it has.
+        crate::host::set_submissions(11, 10);
+        heap.entry_write(9, zero.as_ptr() as u64, false);
+        heap.entries_ready();
+        assert!(
+            heap.entries
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .free
+                .is_empty()
+        );
+        crate::host::set_submissions(11, 11);
+        heap.entries_ready();
+        assert_eq!(heap.entries.as_ref().unwrap().lock().unwrap().free, [e]);
+        crate::host::set_submissions(saved.0, saved.1);
+    }
+}
