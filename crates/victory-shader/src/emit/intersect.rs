@@ -133,7 +133,7 @@ impl<'a> Lower<'a> {
             direction: [f[4], f[5], f[6]],
             inverse: [f[7], f[8], f[9]],
         };
-        // `VICTORY_BVH_MISS=1` (upstream #3398, off by default): every node
+        // `VICTORY_BVH_MISS` (upstream #3398, on unless `=0`): every node
         // test misses without reading the structure: no box child, no
         // triangle hit. Our builder is off, so the walks otherwise read
         // nodes nothing built.
@@ -573,10 +573,11 @@ impl<'a> Lower<'a> {
     }
 }
 
-/// `VICTORY_BVH_MISS=1` (upstream #3398 by its author, off by default):
+/// `VICTORY_BVH_MISS` (upstream #3398; on by default since m1 pair 465/471:
+/// ~6-7 ms off the card's queued time, no picture change seen; `=0` off):
 /// ray-node tests miss every node (in the translation settings, so the
 /// shader cache keys on it).
 pub(crate) fn bvh_miss() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_MISS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_MISS").is_none_or(|v| v != "0"))
 }
