@@ -201,8 +201,8 @@ fn walk(j: &mut Journal, first: usize, last: usize) -> Option<usize> {
 }
 
 /// Whether lazy copy-back's owned pages are left out of the write watch's
-/// walks once a walk has walked them owned (`VICTORY_WATCH_SKIP_OWNED=1`;
-/// off by default; in-run A/B).
+/// walks once a walk has walked them owned (on by default since bundle2, `VICTORY_WATCH_SKIP_OWNED=0`
+/// turns it off; in-run A/B).
 ///
 /// An owned page has no CPU access (lazy copy-back took it away when it
 /// claimed the page, `crate::owner`): the CPU cannot write it without a
@@ -222,7 +222,7 @@ fn skip_owned_on() -> bool {
     if let Some(on) = SKIP_OWNED_TEST.with(std::cell::Cell::get) {
         return on;
     }
-    crate::toggled!("VICTORY_WATCH_SKIP_OWNED")
+    crate::toggled!("VICTORY_WATCH_SKIP_OWNED", on)
 }
 
 #[cfg(test)]

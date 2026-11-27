@@ -169,8 +169,8 @@ impl Drop for Back {
 }
 
 /// Whether read-back buffers are kept for the next records of the same size
-/// instead of made and let go for every list (`VICTORY_TEXBACK_POOL=1`; off
-/// by default; in-run A/B). Run 568: making them was 7.4 ms a frame of the
+/// instead of made and let go for every list (on by default since bundle2, `VICTORY_TEXBACK_POOL=0` turns
+/// it off; in-run A/B). Run 568: making them was 7.4 ms a frame of the
 /// recording threads (`CreateCommittedResource`), letting them go 4.0 ms of
 /// the thread that resets lists (the kernel freeing their memory and
 /// addresses). They come in a few sizes (the water's maps, 256 KiB).
@@ -179,7 +179,7 @@ fn pool_on() -> bool {
     if let Some(on) = POOL_TEST.with(std::cell::Cell::get) {
         return on;
     }
-    crate::toggled!("VICTORY_TEXBACK_POOL")
+    crate::toggled!("VICTORY_TEXBACK_POOL", on)
 }
 
 #[cfg(test)]

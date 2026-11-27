@@ -81,9 +81,9 @@ impl NotWatched {
 static VIEWS: RwLock<NotWatched> = RwLock::new(NotWatched::new());
 
 /// Whether askings in views the write watch refused are skipped
-/// (`VICTORY_WATCH_SKIP_VIEWS=1`; off by default; in-run A/B).
+/// (on by default since bundle2, `VICTORY_WATCH_SKIP_VIEWS=0` turns it off; in-run A/B).
 pub(super) fn skip_on() -> bool {
-    crate::toggled!("VICTORY_WATCH_SKIP_VIEWS")
+    crate::toggled!("VICTORY_WATCH_SKIP_VIEWS", on)
 }
 
 /// Since the last frame line: askings skipped, and views remembered.

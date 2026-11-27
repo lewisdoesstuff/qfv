@@ -331,8 +331,8 @@ pub(crate) fn line(frames: f64) {
 }
 
 /// Whether a texture a list already made readable in a state is passed
-/// over at its next reads in that list (`VICTORY_TEXTURE_READ_ONCE=1`; off
-/// by default; in-run A/B): the texture side of [`on`]. A texture view's
+/// over at its next reads in that list (on by default since bundle2, `VICTORY_TEXTURE_READ_ONCE=0` turns
+/// it off; in-run A/B): the texture side of [`on`]. A texture view's
 /// read asks whether it aliases another texture, for its host copy,
 /// uploads it once a list (`crate::texture::upload`, already once), asks
 /// for a colour twin and moves it to the read state: run 568, 28.9 ms a
@@ -345,7 +345,7 @@ pub(crate) fn line(frames: f64) {
 /// `VICTORY_TEXTURE_READ_ONCE_VERIFY=1`: goes the whole way anyway and
 /// counts the reads that moved a state or found an alias (missed).
 pub(crate) fn texture_on() -> bool {
-    crate::toggled!("VICTORY_TEXTURE_READ_ONCE")
+    crate::toggled!("VICTORY_TEXTURE_READ_ONCE", on)
 }
 
 pub(crate) fn texture_verify() -> bool {

@@ -2610,7 +2610,7 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
 
 /// Whether [`mapped_bytes`] asks the kernel about all of a texture's 64 KiB
 /// blocks in one `QueryWorkingSetEx` (up to 256 pages a question) instead
-/// of one question a block (`VICTORY_MAPPED_BATCH=1`; off by default;
+/// of one question a block (on by default since bundle2, `VICTORY_MAPPED_BATCH=0` turns it off;
 /// in-run A/B). Run 568: the pass over the heap's views spent 11.7 ms a
 /// frame of the recording threads in `mapped_bytes`, 6.5 of it in
 /// `QueryWorkingSetEx` asked page by page.
@@ -2619,13 +2619,13 @@ fn mapped_batch() -> bool {
     if let Some((batch, _)) = MAPPED_TEST.with(std::cell::Cell::get) {
         return batch;
     }
-    crate::toggled!("VICTORY_MAPPED_BATCH")
+    crate::toggled!("VICTORY_MAPPED_BATCH", on)
 }
 
 /// Whether [`mapped_bytes`] leaves out the one-byte read of a page found
 /// absent (not readable) in the last [`absent_ms`] and not mapped since by
-/// the runtime ([`absent_forget`]) (`VICTORY_MAPPED_ABSENT=1`; off by
-/// default; in-run A/B). Run 568: 7.1 ms a frame of the recording threads
+/// the runtime ([`absent_forget`]) (on by default since bundle2, `VICTORY_MAPPED_ABSENT=0` turns it
+/// off; in-run A/B). Run 568: 7.1 ms a frame of the recording threads
 /// in those reads, most of them failing on blocks of textures still
 /// streaming in. Known absent pages are kept either way (counted on the
 /// frame line: what would be left out, and how often such a page was
@@ -2636,7 +2636,7 @@ fn mapped_absent() -> bool {
     if let Some((_, absent)) = MAPPED_TEST.with(std::cell::Cell::get) {
         return absent;
     }
-    crate::toggled!("VICTORY_MAPPED_ABSENT")
+    crate::toggled!("VICTORY_MAPPED_ABSENT", on)
 }
 
 #[cfg(test)]
