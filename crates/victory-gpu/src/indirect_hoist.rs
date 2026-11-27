@@ -252,15 +252,9 @@ fn batch() -> bool {
 /// run 409: of ~975 indirect dispatches a frame ~800 follow another with no
 /// write between): indirect dispatches' clamps are hoisted too, with a
 /// list cut before the first after a write, as draws' are.
+/// Read through `toggled!`, so an in-run A/B can switch it.
 pub(crate) fn dispatches() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = on() && std::env::var("VICTORY_HOIST_DISPATCH").is_ok_and(|v| v == "1");
-        if on {
-            tracing::info!("indirect dispatches' clamps are hoisted into their list's clamp prelude (VICTORY_HOIST_DISPATCH=1)");
-        }
-        on
-    })
+    on() && crate::toggled!("VICTORY_HOIST_DISPATCH")
 }
 
 /// Whether draw clamps are hoisted into the clamp prelude
