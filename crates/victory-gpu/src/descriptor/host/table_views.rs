@@ -34,6 +34,23 @@ pub(crate) fn on() -> bool {
 
 /// Views kept per thread (a full cache is emptied and starts again).
 const SLOTS: u32 = 8192;
+/// The slots with [`table_big`].
+const SLOTS_BIG: u32 = 65536;
+
+/// Whether a thread keeps up to [`SLOTS_BIG`] views instead of [`SLOTS`]
+/// (`VICTORY_TABLE_BIG=1`; off by default; in-run A/B). Run 594: 10-15
+/// thousand cacheable views a frame were made as before because a thread's
+/// 8,192 slots were full, each a `CreateShaderResourceView` of its own.
+fn table_big() -> bool {
+    crate::toggled!("VICTORY_TABLE_BIG")
+}
+
+/// Whether the kept views are found by `crate::readable_once::Quick`
+/// instead of SipHash (`VICTORY_TABLE_QUICK=1`; off by default; in-run
+/// A/B). Run 594: the look-up 2.5 ms a frame of the recording threads.
+fn table_quick() -> bool {
+    crate::toggled!("VICTORY_TABLE_QUICK")
+}
 
 /// Since the last line: hits, views made into the cache, caches emptied by
 /// a change of the copies' tables, views made as before (not cacheable or
@@ -50,6 +67,25 @@ struct Cache {
     count: u64,
     /// Record -> (slot in `heap`, the resource the view shows).
     views: HashMap<[u8; 32], (u32, Option<ID3D12Resource>)>,
+    /// The same, hashed by `Quick` ([`table_quick`]).
+    quick: crate::readable_once::Map<[u8; 32], (u32, Option<ID3D12Resource>)>,
+    /// Slots used (in the map of the mode in use).
+    used: u32,
+    /// [`table_quick`] when the views were made: another mode empties them
+    /// (the two maps would name the same slots).
+    mode: bool,
+}
+
+impl Cache {
+    fn clear(&mut self) {
+        self.views.clear();
+        self.quick.clear();
+        self.used = 0;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.used == 0
+    }
 }
 
 impl Cache {
@@ -61,7 +97,7 @@ impl Cache {
                 .device
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                    NumDescriptors: SLOTS,
+                    NumDescriptors: SLOTS_BIG,
                     ..Default::default()
                 })
                 .ok()?;
@@ -76,6 +112,9 @@ impl Cache {
                 step,
                 count: u64::MAX,
                 views: HashMap::new(),
+                quick: Default::default(),
+                used: 0,
+                mode: false,
             })
         }
     }
@@ -122,12 +161,14 @@ impl HostHeap {
             let Some(cache) = cell.get_or_insert_with(Cache::new).as_mut() else {
                 return false;
             };
-            if cache.count != count {
-                if !cache.views.is_empty() {
+            let mode = table_quick();
+            if cache.count != count || cache.mode != mode {
+                if !cache.is_empty() {
                     COUNTS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
-                cache.views.clear();
+                cache.clear();
                 cache.count = count;
+                cache.mode = mode;
             }
             true
         });
@@ -161,19 +202,30 @@ impl HostHeap {
         let found = CACHE.with(|cell| {
             let mut cell = cell.borrow_mut();
             let cache = cell.as_mut()?.as_mut()?;
-            let (slot, kept) = match cache.views.get(&record) {
+            let found = if cache.mode {
+                cache.quick.get(&record)
+            } else {
+                cache.views.get(&record)
+            };
+            let (slot, kept) = match found {
                 Some((slot, kept)) => {
                     COUNTS[0].fetch_add(1, Relaxed);
                     (*slot, kept.clone())
                 }
                 None => {
-                    if cache.views.len() >= SLOTS as usize {
+                    let most = if table_big() { SLOTS_BIG } else { SLOTS };
+                    if cache.used >= most {
                         return None;
                     }
-                    let slot = cache.views.len() as u32;
+                    let slot = cache.used;
                     let kept = make(view, cache.at(slot))?;
+                    cache.used += 1;
                     COUNTS[1].fetch_add(1, Relaxed);
-                    cache.views.insert(record, (slot, kept.clone()));
+                    if cache.mode {
+                        cache.quick.insert(record, (slot, kept.clone()));
+                    } else {
+                        cache.views.insert(record, (slot, kept.clone()));
+                    }
                     (slot, kept)
                 }
             };
@@ -228,7 +280,9 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     tracing::info!(
-        "table buffer views per frame (VICTORY_TABLE_VIEWS): {:.0} copied from a kept view, {:.0} made and kept, {:.1} caches emptied by a change of the copies' tables, {:.0} made as before (one CopyDescriptors a table; the list holds the views' resources)",
+        "table buffer views per frame (VICTORY_TABLE_VIEWS; VICTORY_TABLE_QUICK={}, VICTORY_TABLE_BIG={}): {:.0} copied from a kept view, {:.0} made and kept, {:.1} caches emptied by a change of the copies' tables, {:.0} made as before (one CopyDescriptors a table; the list holds the views' resources)",
+        u8::from(table_quick()),
+        u8::from(table_big()),
         hit as f64 / frames,
         made as f64 / frames,
         emptied as f64 / frames,

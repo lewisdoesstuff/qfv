@@ -3406,7 +3406,7 @@ pub(crate) fn let_go_idle() {
         // thread that took one from its own memory of asks before the
         // count moved holds it by now, and it stays.
         if !keys.is_empty() {
-            tables_changed();
+            tables_changed(Changed::LetGo);
         }
         let mut gone = Vec::new();
         for key in keys {
@@ -5731,13 +5731,13 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
     // After the insert, with the table's lock still held ([`TABLES_CHANGED`];
     // fork pull request #1245: said before it, a thread that asked between
     // the two kept the old table's answer under the new count for good).
-    tables_changed();
+    tables_changed(Changed::Register);
 }
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
     let mut map = buffers();
-    tables_changed();
+    tables_changed(Changed::Unregister);
     map.remove(&(start, resource));
 }
 
@@ -5782,7 +5782,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
             .map(|(key, _)| *key)
             .collect();
         if !keys.is_empty() {
-            tables_changed();
+            tables_changed(Changed::InPlaceLetGo);
         }
         gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
     }
@@ -5798,7 +5798,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
             .take(256)
             .any(|(_, entry)| placed(entry))
         {
-            tables_changed();
+            tables_changed(Changed::InPlaceLetGo);
             for (_, entry) in map.range_mut(..(end, 0)).rev().take(256) {
                 if placed(entry) {
                     gone.extend(entry.shadow.take());
@@ -5880,9 +5880,30 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
 /// count are both locked instructions, which is what it needs.)
 static TABLES_CHANGED: AtomicU64 = AtomicU64::new(0);
 
-fn tables_changed() {
+fn tables_changed(why: Changed) {
     TABLES_CHANGED.fetch_add(1, Ordering::SeqCst);
+    CHANGES[why as usize].fetch_add(1, Ordering::Relaxed);
 }
+
+/// What moved [`TABLES_CHANGED`] (counted for the lookup line).
+#[derive(Clone, Copy)]
+enum Changed {
+    /// The idle sweep let copies go.
+    LetGo,
+    /// A title buffer registered.
+    Register,
+    /// A title buffer released.
+    Unregister,
+    /// In-place copies let go over a range.
+    InPlaceLetGo,
+    /// A window made over loose memory (in place, a copy, or other).
+    LooseInPlace,
+    LooseWindow,
+    LooseOther,
+}
+
+/// Since the last lookup line: [`TABLES_CHANGED`] moves by [`Changed`].
+static CHANGES: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// The count of [`TABLES_CHANGED`] now: an answer of the tables found under
 /// one count is the tables' answer while the count stays
@@ -5998,6 +6019,20 @@ pub(crate) fn lookup_line(frames: f64) {
         found[0],
         u8::from(lookup_front()),
         found[1]
+    );
+    let c = CHANGES
+        .each_ref()
+        .map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+    tracing::info!(
+        "copy table changes per frame, by what: {:.2} idle copies let go, {:.2} title buffers registered, {:.2} released, \
+         {:.2} in-place copies let go, windows made: {:.2} in place, {:.2} copies, {:.2} other",
+        c[0],
+        c[1],
+        c[2],
+        c[3],
+        c[4],
+        c[5],
+        c[6]
     );
 }
 
@@ -6508,7 +6543,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
         note(&shadow);
         map.insert((start, len), shadow.clone());
-        tables_changed();
+        tables_changed(Changed::LooseInPlace);
         return Some(shadow);
     }
     // In a GPU upload heap, if asked for and there is room: one buffer in
@@ -6525,7 +6560,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let shadow = Arc::new(shadow);
         note(&shadow);
         map.insert((start, len), shadow.clone());
-        tables_changed();
+        tables_changed(Changed::LooseWindow);
         return Some(shadow);
     }
     let (buffer, data) = host()?.shared_buffer(len)?;
@@ -6574,7 +6609,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     }
     note(&shadow);
     map.insert((start, len), shadow.clone());
-    tables_changed();
+    tables_changed(Changed::LooseOther);
     Some(shadow)
 }
 
