@@ -4800,19 +4800,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
     }
     match (view, kind) {
         (View::Shader(resource, _), ResourceType::Srv) => {
-            // A view the title placed, in another format, in the memory of
-            // a texture the host writes: that texture's texels, copied on
-            // the host (title memory does not have them).
-            let aliased = crate::resource::alias_of(*resource as This)
-                .is_some_and(|source| crate::texture::alias(list, *resource as This, source.get()));
-            if !aliased
-                && let Some((t, stored)) = crate::resource::host_described(*resource as This)
-                && crate::texture::title_written(t, Some(stored))
-            {
-                crate::texture::upload(list, *resource as This, t);
-            }
-            // A depth texture shaders also write: what they wrote, first.
-            list.twin_use(*resource as This, false, false);
+            use std::sync::atomic::Ordering::Relaxed;
             // The depth target the draw only tests is read in both ways at
             // once: both read states, which its preparation asks for too.
             let (tested, _) = TESTED_DEPTH.get();
@@ -4822,7 +4810,54 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             } else {
                 SHADER_RESOURCE
             };
+            // Made readable in this state already in this list, nothing
+            // moved since (`crate::readable_once::texture_on`).
+            let once = crate::readable_once::texture_on();
+            let serial = if once {
+                crate::resource::serial(*resource as This)
+            } else {
+                0
+            };
+            let passed = once && list.texture_read_seen(serial, state);
+            if passed {
+                crate::readable_once::TEXTURE_COUNTS[0].fetch_add(1, Relaxed);
+                if !crate::readable_once::texture_verify() {
+                    return;
+                }
+            }
+            let moves = list.state_moves();
+            // A view the title placed, in another format, in the memory of
+            // a texture the host writes: that texture's texels, copied on
+            // the host (title memory does not have them).
+            let alias = crate::resource::alias_of(*resource as This);
+            let aliased = alias
+                .as_ref()
+                .is_some_and(|source| crate::texture::alias(list, *resource as This, source.get()));
+            let described = if aliased {
+                None
+            } else {
+                crate::resource::host_described(*resource as This)
+            };
+            if let Some((t, stored)) = described
+                && crate::texture::title_written(t, Some(stored))
+            {
+                crate::texture::upload(list, *resource as This, t);
+            }
+            // A depth texture shaders also write: what they wrote, first.
+            list.twin_use(*resource as This, false, false);
             crate::list::ensure_state(list, *resource as This, state);
+            if passed {
+                if alias.is_some() || list.state_moves() != moves {
+                    crate::readable_once::TEXTURE_COUNTS[2].fetch_add(1, Relaxed);
+                }
+            } else if once
+                && alias.is_none()
+                && described.is_some()
+                && crate::resource::twin(*resource as This).is_none()
+            {
+                list.texture_read_note(serial, state);
+                crate::readable_once::TEXTURE_COUNTS[1].fetch_add(1, Relaxed);
+            }
             #[cfg(feature = "diagnostics")]
             if let Some((t, stored)) = crate::resource::host_described(*resource as This) {
                 let d = crate::desc_cache::resource_desc!(&t, Some(stored));

@@ -167,7 +167,86 @@ impl Hasher for Quick {
 pub(crate) struct Seen {
     /// Shader views, then unordered access views.
     views: [HashSet<View, BuildHasherDefault<Quick>>; 2],
+    /// The same by 128-bit fingerprint ([`compact`]).
+    ids: [HashSet<u128, BuildHasherDefault<Low>>; 2],
     tables: u64,
+}
+
+/// Whether [`Seen`] keeps a view by a 128-bit fingerprint of its words
+/// instead of the view itself (`VICTORY_READABLE_COMPACT=1`; off by
+/// default; in-run A/B): one pass over the words, a 16-byte key to find
+/// and compare, no copy of the view kept. Run 568: 3.9 ms a frame of the
+/// recording threads in [`Seen::seen`]. Two views alike in all 128 bits
+/// and different (a wrong pass-over) are as likely as a random 128-bit
+/// match among the few thousand views of a list.
+pub(crate) fn compact() -> bool {
+    crate::toggled!("VICTORY_READABLE_COMPACT")
+}
+
+/// Two lanes over the view's words, each mixed at the end.
+struct Wide(u64, u64);
+
+impl Hasher for Wide {
+    fn write(&mut self, bytes: &[u8]) {
+        let mut words = bytes.chunks_exact(8);
+        for word in &mut words {
+            let mut w = [0u8; 8];
+            w.copy_from_slice(word);
+            self.write_u64(u64::from_le_bytes(w));
+        }
+        for &b in words.remainder() {
+            self.write_u64(u64::from(b));
+        }
+    }
+    fn write_u8(&mut self, i: u8) {
+        self.write_u64(u64::from(i));
+    }
+    fn write_u32(&mut self, i: u32) {
+        self.write_u64(u64::from(i));
+    }
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+        self.1 = (self.1.rotate_left(23) ^ i).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+/// SplitMix64's finisher.
+fn mix(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// `view`'s 128-bit fingerprint ([`compact`]).
+pub(crate) fn fingerprint(view: &View) -> u128 {
+    use std::hash::Hash;
+    let mut w = Wide(0x243f_6a88_85a3_08d3, 0x1319_8a2e_0370_7344);
+    view.hash(&mut w);
+    u128::from(mix(w.0)) | u128::from(mix(w.1 ^ 0xa409_3822_299f_31d0)) << 64
+}
+
+/// A hasher for keys already mixed: their low 64 bits.
+#[derive(Default)]
+pub(crate) struct Low(u64);
+
+impl Hasher for Low {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(b);
+        }
+    }
+    fn write_u128(&mut self, i: u128) {
+        self.0 = i as u64;
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
 }
 
 /// Whether `view` is of a buffer by its own words (what the memo is for):
@@ -186,14 +265,18 @@ impl Seen {
     /// tables' count now). A count that moved forgets everything.
     pub(crate) fn seen(&mut self, unordered: bool, view: &View, tables: u64) -> bool {
         if self.tables != tables {
-            if self.views.iter().any(|v| !v.is_empty()) {
+            if self.views.iter().any(|v| !v.is_empty()) || self.ids.iter().any(|v| !v.is_empty()) {
                 COUNTS[2].fetch_add(1, Ordering::Relaxed);
             }
             self.forget();
             self.tables = tables;
             return false;
         }
-        let found = self.views[usize::from(unordered)].contains(view);
+        let found = if compact() {
+            self.ids[usize::from(unordered)].contains(&fingerprint(view))
+        } else {
+            self.views[usize::from(unordered)].contains(view)
+        };
         if found {
             COUNTS[0].fetch_add(1, Ordering::Relaxed);
         }
@@ -207,7 +290,12 @@ impl Seen {
             self.forget();
             self.tables = tables;
         }
-        if self.views[usize::from(unordered)].insert(view.clone()) {
+        let new = if compact() {
+            self.ids[usize::from(unordered)].insert(fingerprint(view))
+        } else {
+            self.views[usize::from(unordered)].insert(view.clone())
+        };
+        if new {
             COUNTS[1].fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -217,6 +305,9 @@ impl Seen {
     pub(crate) fn forget(&mut self) {
         for views in &mut self.views {
             views.clear();
+        }
+        for ids in &mut self.ids {
+            ids.clear();
         }
     }
 }
@@ -239,10 +330,82 @@ pub(crate) fn line(frames: f64) {
     );
 }
 
+/// Whether a texture a list already made readable in a state is passed
+/// over at its next reads in that list (`VICTORY_TEXTURE_READ_ONCE=1`; off
+/// by default; in-run A/B): the texture side of [`on`]. A texture view's
+/// read asks whether it aliases another texture, for its host copy,
+/// uploads it once a list (`crate::texture::upload`, already once), asks
+/// for a colour twin and moves it to the read state: run 568, 28.9 ms a
+/// frame of the recording threads in all of `draw::readable`. Noted only
+/// for a texture with a host copy and neither an alias nor a twin; passed
+/// over only while none of the list's textures changed state since
+/// ([`crate::host::HostList::state_moves`]). The list holds the copy from
+/// the first read, so it is not let go meanwhile, and the key is the
+/// resource's serial (an address released and used again is another).
+/// `VICTORY_TEXTURE_READ_ONCE_VERIFY=1`: goes the whole way anyway and
+/// counts the reads that moved a state or found an alias (missed).
+pub(crate) fn texture_on() -> bool {
+    crate::toggled!("VICTORY_TEXTURE_READ_ONCE")
+}
+
+pub(crate) fn texture_verify() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_TEXTURE_READ_ONCE_VERIFY").is_some_and(|v| v == "1")
+    })
+}
+
+/// Since the last frame line: texture reads passed over, noted, and (with
+/// verify) gone the whole way after a pass-over and found doing something.
+pub(crate) static TEXTURE_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The frame line of [`texture_on`].
+pub(crate) fn texture_line(frames: f64) {
+    if frames <= 0.0 {
+        return;
+    }
+    let [passed, noted, missed] = TEXTURE_COUNTS
+        .each_ref()
+        .map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+    tracing::info!(
+        "texture views made readable once a list (VICTORY_TEXTURE_READ_ONCE={}{}), per frame: {passed:.0} passed over, {noted:.0} noted, \
+         {missed:.2} passed over that moved a state or found an alias (missed)",
+        u8::from(texture_on()),
+        if texture_verify() { ", verify" } else { "" }
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Seen, buffer_view};
     use crate::descriptor::View;
+
+    /// Views differing in any one word (or variant) have different
+    /// fingerprints; equal views the same.
+    #[test]
+    fn fingerprints_tell_views_apart() {
+        let mut seen = std::collections::HashSet::new();
+        let base = [0u32; 10];
+        for r in 0..64usize {
+            for w in 0..10 {
+                for v in [1u32, 2, 1 << 31] {
+                    let mut d = base;
+                    d[w] = v;
+                    assert!(seen.insert(super::fingerprint(&View::Shader(r, Some(d)))));
+                    assert!(seen.insert(super::fingerprint(&View::Unordered(r, 0, Some(d)))));
+                }
+            }
+            assert!(seen.insert(super::fingerprint(&View::Shader(r, None))));
+        }
+        assert_eq!(
+            super::fingerprint(&View::Placed(true, [3; 14], [4; 16])),
+            super::fingerprint(&View::Placed(true, [3; 14], [4; 16]))
+        );
+        assert_ne!(
+            super::fingerprint(&View::Placed(true, [3; 14], [4; 16])),
+            super::fingerprint(&View::Placed(false, [3; 14], [4; 16]))
+        );
+    }
 
     /// Both hashings put equal keys together and tell different ones apart.
     #[test]

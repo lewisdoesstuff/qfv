@@ -1174,6 +1174,9 @@ struct Hosted {
     gone: std::sync::atomic::AtomicBool,
     /// A texture of [`PLACED_TEXTURES`].
     placed: std::sync::atomic::AtomicBool,
+    /// This resource among all made (from 1): an address the title used
+    /// again names another one ([`serial`]).
+    serial: u64,
     /// The [`TARGETS_AT`] change count of its memory's bucket when
     /// [`alias_of`] last found no texture the host writes to show through
     /// it: while the count is the same, it still finds none, without the
@@ -2445,6 +2448,16 @@ pub(crate) fn host_made_at(this: This) -> Option<u64> {
     Some(host.made_at)
 }
 
+/// Which resource `this` is among all made (0: none): an address the title
+/// released and used again names another serial.
+#[cfg(windows)]
+pub(crate) fn serial(this: This) -> u64 {
+    if this.is_null() {
+        return 0;
+    }
+    resource(this).host.serial
+}
+
 pub(crate) fn host_described<'a>(
     this: This,
 ) -> Option<(
@@ -2752,6 +2765,10 @@ fn hand_out_resource(
             gone: std::sync::atomic::AtomicBool::new(false),
             placed: std::sync::atomic::AtomicBool::new(false),
             no_target_seen: std::sync::atomic::AtomicU64::new(0),
+            serial: {
+                static SERIALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                SERIALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            },
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).

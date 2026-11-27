@@ -897,6 +897,28 @@ use steps::*;
 
 #[cfg(test)]
 mod tests {
+    /// A texture read noted in a list is passed over in that state, under
+    /// that serial, until any of the list's textures changes state; a
+    /// reset (which takes the deferred state) forgets it.
+    #[test]
+    fn a_noted_texture_read_holds_until_a_state_moves() {
+        let Some(list) = crate::list::fresh_list() else {
+            return; // no host GPU
+        };
+        assert!(!list.texture_read_seen(7, 0x40));
+        list.texture_read_note(7, 0x40);
+        assert!(list.texture_read_seen(7, 0x40));
+        assert!(!list.texture_read_seen(7, 0x40 | 0x20), "another state");
+        assert!(!list.texture_read_seen(8, 0x40), "another serial");
+        list.state_moved();
+        assert!(!list.texture_read_seen(7, 0x40), "a state moved since");
+        list.texture_read_note(7, 0x40);
+        assert!(list.texture_read_seen(7, 0x40));
+        // (A reset takes the deferred state whole, the notes with it.)
+        drop(std::mem::take(&mut *list.deferred()));
+        assert!(!list.texture_read_seen(7, 0x40), "reset");
+    }
+
     #[test]
     fn sparse_copies_preserve_islands_and_observe_remaps() {
         use windows_sys::Win32::System::Memory::*;
@@ -988,6 +1010,11 @@ pub(crate) struct HostList {
     /// list names alive until it is reset, even if the title releases the
     /// resource first.
     states: Mutex<States>,
+    /// Changes to [`Self::states`] (a texture first named, or moved to
+    /// another state) since the list was made: a texture read the list
+    /// noted under a count that moved since is read the whole way again
+    /// (`crate::readable_once::texture_on`).
+    state_moves: std::sync::atomic::AtomicU64,
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
@@ -2294,6 +2321,9 @@ struct Deferred {
     bound: crate::readable_once::Set<usize>,
     /// Textures whose contents the list brings up to date.
     textures: crate::readable_once::Set<usize>,
+    /// Textures (serial, state) made readable, with the list's
+    /// [`HostList::state_moves`] then (`crate::readable_once::texture_on`).
+    texture_reads: crate::readable_once::Map<(u64, u32), u64>,
     /// Last GPU source copied into each aliased host texture in this list.
     texture_aliases: crate::readable_once::Map<usize, usize>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
@@ -5011,6 +5041,7 @@ impl Host {
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
+                state_moves: std::sync::atomic::AtomicU64::new(0),
                 twins: Mutex::default(),
                 prelude,
                 pipelines: Mutex::default(),
@@ -8035,6 +8066,7 @@ impl HostList {
             match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
                 std::collections::hash_map::Entry::Vacant(v) => {
                     v.insert((wanted, wanted, copy.clone()));
+                    self.state_moved();
                     None
                 }
                 std::collections::hash_map::Entry::Occupied(mut o) => {
@@ -8045,6 +8077,7 @@ impl HostList {
         if before == wanted {
             return None;
         }
+        self.state_moved();
         // A frame shot copies a texture where it leaves a state shaders
         // write in, and leaves it in that state: the caller's move is the
         // same as in any other frame.
@@ -8078,10 +8111,14 @@ impl HostList {
         let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert((wanted, wanted, copy.clone()));
+                self.state_moved();
                 None
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
                 let before = std::mem::replace(&mut o.get_mut().1, wanted);
+                if before != wanted {
+                    self.state_moved();
+                }
                 (before != wanted).then_some(before)
             }
         };
@@ -9177,6 +9214,32 @@ impl HostList {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
             self.deferred().kept.push(object);
         }
+    }
+
+    fn state_moved(&self) {
+        self.state_moves
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// [`Self::state_moves`] now.
+    pub(crate) fn state_moves(&self) -> u64 {
+        self.state_moves.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether this list made texture `resource` (by serial) readable in
+    /// `state` with no change of its textures' states since
+    /// (`crate::readable_once::texture_on`).
+    pub(crate) fn texture_read_seen(&self, resource: u64, state: u32) -> bool {
+        let moves = self.state_moves();
+        self.deferred().texture_reads.get(&(resource, state)) == Some(&moves)
+    }
+
+    /// Texture `resource` (by serial) was made readable in `state`.
+    pub(crate) fn texture_read_note(&self, resource: u64, state: u32) {
+        let moves = self.state_moves();
+        self.deferred()
+            .texture_reads
+            .insert((resource, state), moves);
     }
 
     /// Whether this is the first time since the reset that the list asks
