@@ -3901,6 +3901,9 @@ impl State {
             // `VICTORY_TABLE_VIEWS`: the table's buffer views from this
             // thread's kept views, copied in one call when it is done.
             let mut batch = host.table_batch();
+            #[cfg(feature = "diagnostics")]
+            let mut metered =
+                crate::descriptor::host::mirror_meter::TableMeter::new(title_first.is_some());
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             let aligned = crate::port_cbv::aligned();
@@ -3912,6 +3915,8 @@ impl State {
                     // aligned view is made below.
                     host.set_cbv_rows(index, 0);
                 }
+                #[cfg(feature = "diagnostics")]
+                metered.entry(crate::descriptor::view(table + u64::from(k) * 32).as_ref());
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
                         // Read where it is, in the queue's order

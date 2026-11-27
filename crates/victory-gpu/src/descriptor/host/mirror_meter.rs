@@ -185,3 +185,67 @@ pub(crate) fn line(frames: f64) {
         m.slots.clear();
     }
 }
+
+/// Since the last line, of the tables `State::tables` filled (2b-2's
+/// question): tables, of them with a constant view, of them whose title
+/// slots have no host counterparts (no entries possible); entries that are
+/// constant views, texture views, other views, nothing.
+static TABLES: [std::sync::atomic::AtomicU64; 7] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
+/// One table being filled.
+pub(crate) struct TableMeter {
+    constant: bool,
+    placed: bool,
+}
+
+impl TableMeter {
+    pub(crate) fn new(title_slots: bool) -> TableMeter {
+        TableMeter {
+            constant: false,
+            placed: title_slots,
+        }
+    }
+
+    /// One of its entries.
+    pub(crate) fn entry(&mut self, view: Option<&View>) {
+        let at = match view {
+            Some(View::Constant(..)) => {
+                self.constant = true;
+                3
+            }
+            Some(v) if super::is_texture_view(v) => 4,
+            Some(_) => 5,
+            None => 6,
+        };
+        TABLES[at].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl Drop for TableMeter {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        TABLES[0].fetch_add(1, Relaxed);
+        TABLES[1].fetch_add(u64::from(self.constant), Relaxed);
+        TABLES[2].fetch_add(u64::from(!self.placed), Relaxed);
+    }
+}
+
+/// The tables' line, per frame over `frames`.
+pub(crate) fn table_line(frames: f64) {
+    let t = [0, 1, 2, 3, 4, 5, 6].map(|i| TABLES[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    if t[0] == 0 || frames <= 0.0 {
+        return;
+    }
+    let f = |n: u64| n as f64 / frames;
+    tracing::info!(
+        "tables filled per frame (diagnostics; 2b-2): {:.0} tables, {:.0} with a constant view, {:.0} whose title slots have no host counterparts; entries: {:.0} constant views, {:.0} texture views, {:.0} other views, {:.0} nothing",
+        f(t[0]),
+        f(t[1]),
+        f(t[2]),
+        f(t[3]),
+        f(t[4]),
+        f(t[5]),
+        f(t[6])
+    );
+}
