@@ -137,6 +137,7 @@ mod threading;
 pub mod validator;
 #[cfg(all(test, windows))]
 mod valu_tests;
+mod water_tile_slots;
 #[cfg(all(test, windows))]
 mod waterfall_tests;
 mod wave;
@@ -418,6 +419,17 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     }
 }
 
+/// Brings a console program into the form this host translates, where one differs from the
+/// program as the title has it: on a host of 32-lane waves the water light's tile lists take
+/// a slot a lane ([`water_tile_slots`]). [`translate`] does this itself; a caller that parses
+/// the container and calls [`emit`] calls this first. Returns whether the program changed.
+pub fn host_form(c: &Container, native: &mut NativeProgram) -> bool {
+    lower::host_max_wave() == 32
+        && c.digest == water_tile_slots::CONTAINER
+        && water_tile_slots::on()
+        && water_tile_slots::rewrite(native)
+}
+
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
@@ -427,7 +439,7 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     // export program; where its container has the plain vertex program
     // too, that one feeds the host's geometry stage just as well.
     let mut programs = crate::native_programs(dxil.data)?;
-    let native = programs
+    let mut native = programs
         .iter()
         .position(translated_first)
         .or_else(|| programs.iter().position(|p| p.stage == HwStage::Es))
@@ -436,6 +448,9 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
             offset: 0,
             what: "a container without a vertex, geometry, pixel, compute or mesh program",
         })?;
+    // The water light's tile lists on a host of 32-lane waves: a slot a lane
+    // ([`water_tile_slots`]), so no tile is lost between the two host waves of a group.
+    host_form(&c, &mut native);
     let p = crate::spill::build(&native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
