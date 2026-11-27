@@ -3761,8 +3761,10 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
         // after this; a landing may take a copy's away meanwhile, and then
         // its span is as if the landing came before or after all its
         // steps, and the merge below finds nothing pending.
-        let mut known: std::collections::HashMap<usize, Option<usize>> =
-            std::collections::HashMap::new();
+        // Keyed by address: a multiply a word, not SipHash (run 518: 0.73
+        // ms a frame of this pass's 2.2 on the submitting thread).
+        let mut known: crate::heap_spans::Map<usize, Option<usize>> =
+            crate::heap_spans::Map::default();
         let mut last: (usize, Option<usize>) = (0, None);
         for list in runs {
             for step in &list.deferred().copies {
