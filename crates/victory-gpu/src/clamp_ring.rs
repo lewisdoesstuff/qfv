@@ -74,13 +74,13 @@ pub(crate) fn active(list: &HostList) -> bool {
     if let Some(on) = list.with_ring(|r| r.on) {
         return on;
     }
+    // Tests take the ring only when they ask for it ([`FORCE`]): the
+    // others check the clamp at offset 0.
     #[cfg(test)]
-    let forced = FORCE.load(std::sync::atomic::Ordering::Relaxed);
+    let wanted = FORCE.load(std::sync::atomic::Ordering::Relaxed);
     #[cfg(not(test))]
-    let forced = false;
-    let on = (forced || crate::toggled!("VICTORY_CLAMP_RING", on))
-        && supported()
-        && list.list.cast::<ID3D12GraphicsCommandList7>().is_ok();
+    let wanted = crate::toggled!("VICTORY_CLAMP_RING", on);
+    let on = wanted && supported() && list.list.cast::<ID3D12GraphicsCommandList7>().is_ok();
     list.with_ring(|r| r.on = Some(on));
     on
 }
