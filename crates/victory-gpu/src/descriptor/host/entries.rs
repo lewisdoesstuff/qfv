@@ -442,7 +442,10 @@ mod tests {
         assert_eq!((table(5), table(9)), (e, e));
         let zero = [0u8; RECORD];
         heap.entry_write(5, zero.as_ptr() as u64, false);
-        assert_eq!((heap.entry_of(5), table(5), table(9)), (0, 0, e));
+        // Slot 5 names the null entry of its last view's kind now.
+        let null = heap.entry_of(5);
+        assert!(null != 0 && null != e);
+        assert_eq!((table(5), table(9)), (null, e));
         // Let go of while submission 11 runs: kept until it has.
         crate::host::set_submissions(11, 10);
         heap.entry_write(9, zero.as_ptr() as u64, false);

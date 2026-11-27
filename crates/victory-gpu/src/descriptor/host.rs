@@ -5018,6 +5018,10 @@ mod tests {
     /// frames if none reads it.
     #[test]
     fn slots_read_through_tables_leave_the_texture_queue() {
+        // With entries the queue holds entries, not title slots.
+        if entries::on() {
+            return;
+        }
         let Some(heap) = HostHeap::new(false, 8) else {
             return; // no host GPU
         };
