@@ -68,6 +68,27 @@ pub(crate) fn keep(site: u8) -> bool {
     }
 }
 
+/// `VICTORY_SLOT_VIEW_NONUNIFORM=1` (diagnostic, a translation switch): a
+/// heap index read from the table makes its handle with
+/// `NonUniformResourceIndex`, as if each lane's read were its own. Runs
+/// 558 (index = the read: no clouds or waves) and 574 (index = slot where
+/// the read matched, else null: clouds and waves, posterised) differ only
+/// in how the read is used, which a wave taking one lane's read for all
+/// would explain.
+pub(crate) fn nonuniform() -> bool {
+    #[cfg(test)]
+    {
+        false
+    }
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var_os("VICTORY_SLOT_VIEW_NONUNIFORM").is_some_and(|v| v == "1")
+        })
+    }
+}
+
 /// `VICTORY_SLOT_VIEW_VERIFY` (diagnostic, a translation switch, for the
 /// host's `VICTORY_SLOT_VIEW_IDENTITY=1`, whose table names each slot
 /// itself): at the kinds of site it names (as [`keep`]) the index is the
@@ -142,16 +163,23 @@ impl Lower<'_> {
         );
         let f = self.s.m.extract(c, r, 0);
         let read = self.as_int(f);
+        // (the index heap_handle receives: the read, or what is made of
+        // it below)
         if verify(site) {
             let null = self.s.m.i32(u32::MAX);
             let same = self.s.m.cmp(c, pred::EQ, read, slot);
-            return self.s.m.select(c, same, slot, null);
+            let v = self.s.m.select(c, same, slot, null);
+            self.s.slot_viewed.insert(v);
+            return v;
         }
         if keep(site) {
             let never = self.s.m.i32(u32::MAX);
             let is = self.s.m.cmp(c, pred::EQ, read, never);
-            return self.s.m.select(c, is, read, slot);
+            let v = self.s.m.select(c, is, read, slot);
+            self.s.slot_viewed.insert(v);
+            return v;
         }
+        self.s.slot_viewed.insert(read);
         read
     }
 }

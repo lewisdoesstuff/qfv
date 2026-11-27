@@ -11876,3 +11876,7 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
 
 #[cfg(test)]
 mod tests;
+/// [`slot_view::nonuniform`], for the shader's handles.
+pub(crate) fn slot_view_nonuniform() -> bool {
+    slot_view::nonuniform()
+}

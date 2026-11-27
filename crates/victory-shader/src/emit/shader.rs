@@ -260,6 +260,9 @@ pub(crate) struct Shader {
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
+    /// Heap indices read from the host's slot table (`lower/slot_view.rs`),
+    /// for `VICTORY_SLOT_VIEW_NONUNIFORM`.
+    pub slot_viewed: std::collections::HashSet<V>,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
@@ -325,6 +328,7 @@ impl Shader {
             root_uavs: Vec::new(),
             flags: 0,
             nonuniform_handles: 0,
+            slot_viewed: std::collections::HashSet::new(),
             threads: None,
             wave_size: None,
             lds_dwords: 0,
@@ -517,6 +521,12 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
+        // `VICTORY_SLOT_VIEW_NONUNIFORM`: an index read from the host's
+        // slot table is the lane's own (`NonUniformResourceIndex`).
+        let nonuniform = nonuniform
+            || (!sampler
+                && super::lower::slot_view_nonuniform()
+                && self.slot_viewed.contains(&index));
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
