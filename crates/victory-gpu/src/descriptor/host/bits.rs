@@ -12,7 +12,10 @@
 //! taking the queue's lock (contended on the recording threads in 594).
 //!
 //! Both bitsets are kept up to date with either switch on or off, so they
-//! flip live (`crate::toggled!`); off by default.
+//! flip live (`crate::toggled!`). `VICTORY_TEXTURE_QUICK` is on by default
+//! (`=0` off; runs 602/607: p99 -28.9 / -17.4 ms, wall within noise);
+//! `VICTORY_BUFFER_BITS` is off (`=1` on: `sync_heaps` -1.3 to -1.7 ms on
+//! the submitting thread, but wall +0.7 / +1.6 ms, within noise).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -24,7 +27,7 @@ pub(crate) fn buffer_bits() -> bool {
 /// Whether a buffer view's write skips the queue of textures when its bit
 /// says the slot is not there.
 pub(crate) fn texture_quick() -> bool {
-    crate::toggled!("VICTORY_TEXTURE_QUICK")
+    crate::toggled!("VICTORY_TEXTURE_QUICK", on)
 }
 
 /// A bit for each of `n` slots, all clear.
