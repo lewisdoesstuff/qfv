@@ -97,6 +97,7 @@ static JOURNAL: Mutex<Journal> = Mutex::new(Journal {
 /// Pages (and guarded blocks) per bucket of the change maxima: 4 MiB.
 const BUCKET: usize = 64;
 
+mod notwatched;
 mod states;
 
 /// Notes page `page` written at asking `now`.
@@ -485,6 +486,9 @@ fn ask_run(j: &mut Journal, pieces: &[(usize, usize)]) {
 fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
+    if notwatched::skip(first * PAGE) {
+        return false;
+    }
     let mut count = (last - first) * PAGE / KERNEL_PAGE;
     j.found.resize(count.max(j.found.len()), 0);
     let mut granularity = 0;
@@ -502,6 +506,7 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
         )
     } != 0;
     if failed {
+        notwatched::failed(first * PAGE);
         return false;
     }
     #[cfg(feature = "diagnostics")]
@@ -510,6 +515,7 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
         add(C::Watches, 1);
         add(C::WatchUs, started.elapsed().as_micros() as u64);
         slow(started.elapsed().as_micros() as u64);
+        notwatched::cold_note(first * PAGE, last * PAGE, &j.found[..count]);
     }
     let now = j.ahead_asked;
     for k in 0..count {
@@ -651,8 +657,11 @@ fn writes_memo_as(
     // kernel asking would only fail. Copies of it are flushed many times a
     // frame, each time paying that failed call before the guards answer.
     let known_view = guarded && fast() && known_view(first * PAGE);
+    // A view the write watch refused before (`VICTORY_WATCH_SKIP_VIEWS`).
+    let skipped = !known_view && notwatched::skip(first * PAGE);
     // SAFETY: the answer buffer holds `count` entries.
     let failed = known_view
+        || skipped
         || unsafe {
             GetWriteWatch(
                 WRITE_WATCH_FLAG_RESET,
@@ -665,16 +674,23 @@ fn writes_memo_as(
         } != 0;
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(
-        if known_view {
+        if known_view || skipped {
             crate::copystat::C::WatchKnownView
         } else {
             crate::copystat::C::WatchFailed
         },
         failed as u64,
     );
+    if failed && !known_view && !skipped {
+        notwatched::failed(first * PAGE);
+        #[cfg(feature = "diagnostics")]
+        if guarded {
+            failed_asking(first * PAGE, last * PAGE);
+        }
+    }
     #[cfg(feature = "diagnostics")]
-    if failed && !known_view && guarded {
-        failed_asking(first * PAGE, last * PAGE);
+    if !failed {
+        notwatched::cold_note(first * PAGE, last * PAGE, &j.found[..count]);
     }
     let (guarded, seq) = if failed {
         count = 0;
@@ -3258,6 +3274,8 @@ pub fn title_memory_reserved(at: usize, len: usize, protect: u32, kind: u32) {
     if len == 0 {
         return;
     }
+    // Views the write watch refused there are gone.
+    notwatched::changed(at, len);
     let end = at.saturating_add(len);
     let mut kinds = LAZY_KIND.write().unwrap_or_else(|e| e.into_inner());
     let stale: Vec<usize> = kinds
@@ -3464,6 +3482,7 @@ fn lazy_count(k: Lazy) {
 /// The frame line of [`lazy_candidates`]'s answers, per frame.
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn lazy_line(frames: f64) {
+    notwatched::line(frames);
     ahead_line(frames);
     states::line();
     if !crate::owner::on() || frames <= 0.0 {
@@ -3613,6 +3632,9 @@ pub(crate) fn written_now(start: usize, end: usize) -> Option<(u64, Vec<(usize, 
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    if notwatched::skip(first * PAGE) {
+        return None;
+    }
     let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
     let j = &mut *j;
     let mut count = (last - first) * PAGE / KERNEL_PAGE;
@@ -3630,8 +3652,11 @@ pub(crate) fn written_now(start: usize, end: usize) -> Option<(u64, Vec<(usize, 
         )
     } != 0;
     if failed {
+        notwatched::failed(first * PAGE);
         return None;
     }
+    #[cfg(feature = "diagnostics")]
+    notwatched::cold_note(first * PAGE, last * PAGE, &j.found[..count]);
     j.asked += 1;
     let now = j.asked;
     for k in 0..count {
@@ -4054,6 +4079,8 @@ pub fn title_memory_committed(at: usize, len: usize) {
 /// shows is new and read-write, so it is no longer guarded (nor known
 /// unmapped).
 pub fn title_memory_remapped(at: usize, len: usize) {
+    // What the write watch refused there may be watched memory now.
+    notwatched::changed(at, len);
     // Lazy copy-back (R6): owned pages there come back first. On an unmap
     // the view still shows them (the runtime tells us before it unmaps)
     // and holds its own lock, so they are written through the view, not
