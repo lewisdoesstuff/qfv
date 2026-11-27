@@ -4106,13 +4106,7 @@ impl Shadow {
             return scan(from, to);
         }
         // Cut on piece boundaries, so that every thread sees whole pieces.
-        let cut = |i: usize| {
-            if i == threads {
-                return to;
-            }
-            let at = from + (to - from) / threads * i;
-            (at - (start + at) % PIECE).max(from)
-        };
+        let cut = |i: usize| slice_cut(start, from, to, threads, i);
         let scan = &scan;
         std::thread::scope(|s| {
             let parts: Vec<_> = (0..threads)
@@ -6688,4 +6682,40 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+/// [`Shadow::differing`]'s cut `i` of `threads` over `[from, to)` of a copy
+/// whose title memory starts at `start`: on a piece of title memory, never
+/// below `from`. (Saturating: near the copy's start the piece the cut lies
+/// in may begin before the copy does; it wrapped before, and the first
+/// slice was never compared: fork pull request #1407, fxceless 81d54b06f.)
+fn slice_cut(start: usize, from: usize, to: usize, threads: usize, i: usize) -> usize {
+    if i == threads {
+        return to;
+    }
+    let at = from + (to - from) / threads * i;
+    at.saturating_sub((start + at) % PIECE).max(from)
+}
+
+#[cfg(test)]
+mod slice_cut_tests {
+    /// A copy whose title memory starts 32 KiB into a piece: the first cut
+    /// is its start, every cut lies on a piece or the range's ends, and the
+    /// cuts go up.
+    #[test]
+    fn the_first_slice_starts_at_the_range() {
+        let piece = super::PIECE;
+        let start = 0x0012_3456_8000usize;
+        let (from, to) = (0usize, 48 << 20);
+        let threads = 3;
+        let cuts: Vec<usize> = (0..=threads)
+            .map(|i| super::slice_cut(start, from, to, threads, i))
+            .collect();
+        assert_eq!(cuts[0], from);
+        assert_eq!(cuts[threads], to);
+        assert!(cuts.windows(2).all(|w| w[0] <= w[1]), "{cuts:x?}");
+        for &c in &cuts[1..threads] {
+            assert_eq!((start + c) % piece, 0, "{c:#x}");
+        }
+    }
 }
