@@ -6976,7 +6976,8 @@ impl<'a> Lower<'a> {
             .scalar
             .get(&load)
             .ok_or("an untracked descriptor load")?;
-        match self.x.native.layout.get(a.param).map(|p| p.root) {
+        let root = self.x.native.layout.get(a.param).map(|p| p.root);
+        match root {
             Some(RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap) => {}
             _ => return Err("a descriptor outside the heaps"),
         }
@@ -7006,7 +7007,17 @@ impl<'a> Lower<'a> {
             .i32((offset as i32 as u32).wrapping_add(4 * u32::from(first)));
         at = self.s.m.bin(c, Bin::Add, at, k);
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
-        Ok(self.s.m.bin(c, Bin::LShr, at, shift))
+        let slot = self.s.m.bin(c, Bin::LShr, at, shift);
+        // `VICTORY_SLOT_VIEW`: through the host's table, as
+        // [`Self::heap_index`] (a per-lane index is clamped to the table
+        // like any other).
+        if matches!(root, Some(RootType::ResourceHeap | RootType::Table))
+            && !sampler
+            && slot_view::on()
+        {
+            return Ok(self.slot_view(slot));
+        }
+        Ok(slot)
     }
 
     /// The heap index of the descriptor at dword `first` of what the scalar

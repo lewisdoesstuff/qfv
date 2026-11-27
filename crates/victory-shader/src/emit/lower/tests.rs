@@ -430,6 +430,34 @@ fn waterfall_loops_over_per_lane_descriptors_sample_with_each_lanes_own() {
     }
 }
 
+/// `VICTORY_SLOT_VIEW`: a descriptor each lane fetches from a table (a
+/// global load, not a scalar one) is found through the host's table too:
+/// its title slot otherwise names a host slot that is an entry of another
+/// record (run 544/548: no clouds, no waves).
+#[test]
+fn slot_view_finds_per_lane_fetched_views_through_the_table() {
+    use crate::resource::tests::WATERFALL_FETCHED_WAVE32;
+    let lowered = |on: bool| {
+        super::slot_view::TEST_ON.with(|c| c.set(on));
+        let (layout, used) = texture_tables();
+        let l = lower_wave(WATERFALL_FETCHED_WAVE32, layout, used, false).unwrap();
+        super::slot_view::TEST_ON.with(|c| c.set(false));
+        l
+    };
+    let (off, on) = (lowered(false), lowered(true));
+    assert_eq!(on.nonuniform_handles, 1);
+    assert!(
+        !off.root_srvs.contains(&crate::emit::shader::SLOT_STRIDES),
+        "off, nothing reads the table: {:?}",
+        off.root_srvs
+    );
+    assert!(
+        on.root_srvs.contains(&crate::emit::shader::SLOT_STRIDES),
+        "the per-lane view reads the table: {:?}",
+        on.root_srvs
+    );
+}
+
 /// [`texture_tables`] with a raw buffer UAV at dword 16 of the first.
 pub(crate) fn texture_and_uav_tables() -> (Vec<RootParam>, Vec<UsedResource>) {
     let (layout, mut used) = texture_tables();
