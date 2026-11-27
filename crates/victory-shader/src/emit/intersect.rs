@@ -133,6 +133,23 @@ impl<'a> Lower<'a> {
             direction: [f[4], f[5], f[6]],
             inverse: [f[7], f[8], f[9]],
         };
+        // `VICTORY_BVH_MISS=1` (upstream #3398, off by default): every node
+        // test misses without reading the structure: no box child, no
+        // triangle hit. Our builder is off, so the walks otherwise read
+        // nodes nothing built.
+        if bvh_miss() {
+            let c = self.cur;
+            let (k4, k6) = (self.s.m.i32(4), self.s.m.i32(6));
+            let pair = self.s.m.bin(c, Bin::And, pointer, k6);
+            let is_box = self.s.m.cmp(c, pred::EQ, pair, k4);
+            let none = self.s.m.i32(bvh::NONE);
+            let miss = bvh::MISS.map(|f| self.s.m.i32(f.to_bits()));
+            for (k, &m) in miss.iter().enumerate() {
+                let r = self.s.m.select(c, is_box, none, m);
+                self.write(inst, Reg::V(dst + k as u8), r, guard);
+            }
+            return Ok(());
+        }
         let c = self.cur;
         let at = match nodes {
             BvhNodes::Resource => {
@@ -554,4 +571,12 @@ impl<'a> Lower<'a> {
             self.as_int(f)
         })
     }
+}
+
+/// `VICTORY_BVH_MISS=1` (upstream #3398 by its author, off by default):
+/// ray-node tests miss every node (in the translation settings, so the
+/// shader cache keys on it).
+pub(crate) fn bvh_miss() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_MISS").is_some_and(|v| v == "1"))
 }

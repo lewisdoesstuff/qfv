@@ -253,6 +253,8 @@ const TRANSLATION_SWITCHES: &[&str] = &[
     "VICTORY_SMEM_ALIGN",
     "VICTORY_CODE_RECORDS",
     "VICTORY_OPSEL_VOP3",
+    // Upstream #3398 (`intersect.rs`): every ray-node test misses.
+    "VICTORY_BVH_MISS",
 ];
 
 /// For a cube sample with gradients: whether its level is log2 of the
