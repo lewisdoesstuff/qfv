@@ -1194,6 +1194,7 @@ pub(crate) fn make_waiting() {
             // (Looked up first: the handle is read only while its heap is
             // there.)
             let Some((heap, index)) = shader_slot(handle) else {
+                entry_waited(handle, resource);
                 continue;
             };
             let same = match view(handle) {
@@ -1204,6 +1205,40 @@ pub(crate) fn make_waiting() {
                 host.mirror_title(index, handle, true);
             }
         }
+    }
+}
+
+/// [`make_waiting`] for a handle in no title heap: with entries
+/// (`VICTORY_SLOT_VIEW=1`) a host slot is an entry, made from the entry's
+/// own copy of its record, so that copy is what waited. Made as the title
+/// slot was, if it is an entry's still and still views `resource`.
+#[cfg(windows)]
+fn entry_waited(handle: u64, resource: usize) {
+    let hosts: Vec<usize> = SHADER_HEAPS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|&(_, _, at)| at)
+        .collect();
+    for at in hosts {
+        // SAFETY: registered heaps are live (removed when dropped), as
+        // `shader_slot` has it.
+        let heap = unsafe { &*(at as *const Heap) };
+        let Some(Some(host)) = heap.host.get() else {
+            continue;
+        };
+        // The handle is read only once it is known to be this heap's.
+        let Some(e) = host.entry_at(handle) else {
+            continue;
+        };
+        let same = match view(handle) {
+            Some(View::Shader(r, _) | View::Unordered(r, _, _)) => r == resource,
+            _ => false,
+        };
+        if same {
+            host.mirror(e, handle, true);
+        }
+        return;
     }
 }
 

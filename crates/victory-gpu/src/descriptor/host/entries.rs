@@ -426,6 +426,21 @@ impl HostHeap {
         }
     }
 
+    /// The entry whose record copy is at `handle`, if one of this heap's
+    /// and named by a title slot (a waiting texture's view was noted at
+    /// the entry's copy: `make_waiting`).
+    pub(crate) fn entry_at(&self, handle: u64) -> Option<u32> {
+        let en = self.entries()?.lock().unwrap_or_else(|e| e.into_inner());
+        let base = en.records.as_ptr() as u64;
+        let at = handle.checked_sub(base)?;
+        let e = u32::try_from(at / RECORD as u64).ok()?;
+        (at % RECORD as u64 == 0
+            && e != 0
+            && (e as usize) < en.records.len()
+            && en.refs[e as usize] > 0)
+            .then_some(e)
+    }
+
     /// The handle of entry `e`'s record, also while it is let go of.
     fn record_handle_raw(&self, e: u32) -> Option<u64> {
         let entries = self.entries()?.lock().unwrap_or_else(|e| e.into_inner());
