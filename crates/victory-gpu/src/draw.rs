@@ -3060,6 +3060,11 @@ impl State {
             .is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores))
     }
 
+    /// The title pipeline bound now, as a key (a hoist cut site).
+    pub(crate) fn pipeline_key(&self) -> usize {
+        self.pipeline
+    }
+
     /// Runs a dispatch on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32) {
         // It may write the arguments a window holds clamped.

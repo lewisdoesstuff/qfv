@@ -161,6 +161,61 @@ fn take(notes: &Notes) {
     }
 }
 
+/// `VICTORY_HOIST_MIN_BURST` (4 by default; 1: every cut): a list is cut
+/// for a dispatch's clamp only where the cut site's last prelude took at
+/// least this many dispatch clamps. Run 561: of ~180 preludes a frame ~130
+/// took 1-3 clamps and the 11 that took 32+ held ~70% of them; a cut costs
+/// the submit thread more than 1-3 clamps save on the card.
+fn min_burst() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_HOIST_MIN_BURST")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(4)
+    })
+}
+
+/// Cut sites (the pipeline of the dispatch that would cut): the dispatch
+/// clamps the last prelude it made took, and the cuts passed over since.
+static SITES: std::sync::Mutex<Option<std::collections::HashMap<usize, (u32, u32)>>> =
+    std::sync::Mutex::new(None);
+
+/// Whether a dispatch at cut site `site` is worth a cut: a site not seen
+/// yet is cut once to be measured, one under [`min_burst`] is measured
+/// again every 64th time (the title's work changes).
+pub(crate) fn cut_pays(site: usize) -> bool {
+    let min = min_burst();
+    if min <= 1 {
+        return true;
+    }
+    let mut sites = SITES.lock().unwrap_or_else(|e| e.into_inner());
+    let map = sites.get_or_insert_with(Default::default);
+    match map.get_mut(&site) {
+        None => true,
+        Some((last, _)) if *last >= min => true,
+        Some((_, passed)) => {
+            *passed += 1;
+            *passed % 64 == 0
+        }
+    }
+}
+
+/// The host list `list` was cut at `site`.
+pub(crate) fn cut_at(list: &HostList, site: usize) {
+    lock(list).site = site;
+}
+
+fn burst(site: usize, clamps: u32) {
+    let mut sites = SITES.lock().unwrap_or_else(|e| e.into_inner());
+    let map = sites.get_or_insert_with(Default::default);
+    if map.len() > 4096 {
+        map.clear();
+    }
+    let passed = map.get(&site).map_or(0, |e| e.1);
+    map.insert(site, (clamps, passed));
+}
+
 /// Diagnostics: preludes closed by the dispatch clamps they took (0, 1,
 /// 2-3, 4-7, 8-15, 16-31, 32+), then the clamps in all: the run lengths a
 /// cut buys (a cut costs ~0.15 ms of CPU, a hoisted clamp saves ~6 us of
@@ -318,9 +373,10 @@ pub(crate) struct Hoist {
     /// indirect dispatch.
     #[cfg(feature = "diagnostics")]
     wrote: (bool, bool),
-    /// Diagnostics: dispatch clamps this prelude took ([`RUNS`]).
-    #[cfg(feature = "diagnostics")]
+    /// Dispatch clamps this prelude took ([`RUNS`], [`cut_pays`]).
     dispatches: u32,
+    /// The cut site that made this host list ([`cut_pays`]), 0 if none.
+    site: usize,
 }
 
 /// What a host list keeps for its clamp prelude.
@@ -529,7 +585,6 @@ pub(crate) fn bound(
     h.at += bytes;
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectHoisted, 1);
-    #[cfg(feature = "diagnostics")]
     if dispatch {
         h.dispatches += 1;
     }
@@ -569,13 +624,19 @@ pub(crate) fn close(list: &HostList) {
         return;
     }
     let mut h = lock(list);
+    // The cut site's run: what its next cut is worth.
+    let site = std::mem::take(&mut h.site);
+    if site != 0 {
+        burst(site, if h.open { h.dispatches } else { 0 });
+    }
     if !h.open {
         return;
     }
     h.open = false;
+    let _n = std::mem::take(&mut h.dispatches);
     #[cfg(feature = "diagnostics")]
     {
-        let n = std::mem::take(&mut h.dispatches);
+        let n = _n;
         let bucket = match n {
             0 => 0,
             1 => 1,

@@ -384,7 +384,7 @@ fn cut(this: This, wait: ValueWait) {
 /// a new one, whose clamp prelude takes their clamps. (Belobug's ccab973
 /// cuts the same way at the first draw of a run.)
 #[cfg(windows)]
-fn hoist_cut(this: This) {
+fn hoist_cut(this: This, site: usize) {
     if this.is_null() || !crate::indirect_hoist::cuts() || !crate::queue::cuts() {
         return;
     }
@@ -406,6 +406,9 @@ fn hoist_cut(this: This) {
     // ~22 ms of recording and ~7 ms of the submit thread's preparing).
     if crate::toggled!("VICTORY_CUT_MEMOS", on) {
         current.hand_memos(&fresh);
+    }
+    if site != 0 {
+        crate::indirect_hoist::cut_at(&fresh, site);
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectHoistCuts, 1);
@@ -1921,11 +1924,18 @@ extern "system" fn execute_indirect(
         // while nothing in its list has written, with no cut for it (run
         // 542: ~200 cuts a frame cost ~22 ms of recording summed over
         // threads, more than the clamps they saved on the card).
-        if kind != DISPATCH
-            || (crate::indirect_hoist::dispatches()
-                && crate::toggled!("VICTORY_HOIST_DISPATCH_CUT", on))
+        if kind != DISPATCH {
+            hoist_cut(this, 0);
+        } else if crate::indirect_hoist::dispatches()
+            && crate::toggled!("VICTORY_HOIST_DISPATCH_CUT", on)
         {
-            hoist_cut(this);
+            // The cut site: the pipeline of the dispatch that would cut
+            // (`VICTORY_HOIST_MIN_BURST`).
+            let mut site = 0;
+            with_state(this, |_, s| site = s.pipeline_key());
+            if site != 0 && crate::indirect_hoist::cut_pays(site) {
+                hoist_cut(this, site);
+            }
         }
         with_state(this, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
