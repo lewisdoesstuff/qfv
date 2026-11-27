@@ -27,6 +27,38 @@ pub(crate) fn on() -> bool {
 /// Bytes of a record.
 const RECORD: usize = 32;
 
+/// A record's fold (FNV-1a over its dwords; never 0): the key entries are
+/// found by, the record itself compared after.
+fn fold(record: &[u8; RECORD]) -> u64 {
+    record
+        .chunks_exact(4)
+        .fold(0xcbf2_9ce4_8422_2325u64, |h, w| {
+            (h ^ u64::from(u32::from_le_bytes([w[0], w[1], w[2], w[3]])))
+                .wrapping_mul(0x0000_0100_0000_01b3)
+        })
+        | 1
+}
+
+/// Hashes a fold as it is (it is mixed already).
+#[derive(Default)]
+struct Folded(u64);
+
+impl std::hash::Hasher for Folded {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(b);
+        }
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = n;
+    }
+}
+
+type ByFold = HashMap<u64, u32, std::hash::BuildHasherDefault<Folded>>;
+
 /// Since the last line: records written to a slot whose entry existed,
 /// entries made, slots given the null for want of an entry, entries made
 /// null and freed, table stores held for `keep_views`.
@@ -38,7 +70,8 @@ pub(super) struct Entries {
     /// Each entry's record: the record's address is the handle the host
     /// heap's bookkeeping reads it at (stable: allocated once).
     records: Box<[[u8; RECORD]]>,
-    by_record: HashMap<[u8; RECORD], u32>,
+    /// Entries by their record's [`fold`].
+    by_record: ByFold,
     /// Title slots naming each entry.
     refs: Vec<u32>,
     /// Per title slot, its entry (0: the null slot).
@@ -63,7 +96,7 @@ impl Entries {
     pub(super) fn new(count: u32, slots: u32) -> Entries {
         Entries {
             records: vec![[0u8; RECORD]; count as usize].into_boxed_slice(),
-            by_record: HashMap::new(),
+            by_record: ByFold::default(),
             refs: vec![0; count as usize],
             slot_entry: vec![0; slots as usize],
             free: Vec::new(),
@@ -88,7 +121,11 @@ impl Entries {
         if record[..4] != VIEW_TAG.to_le_bytes() {
             return (0, false);
         }
-        if let Some(&e) = self.by_record.get(record) {
+        let key = fold(record);
+        let found = self.by_record.get(&key).copied();
+        if let Some(e) = found
+            && self.records[e as usize] == *record
+        {
             return (e, false);
         }
         let e = match self.free.pop() {
@@ -103,7 +140,11 @@ impl Entries {
             }
         };
         self.records[e as usize] = *record;
-        self.by_record.insert(*record, e);
+        // (Another record with the same fold keeps the key: this one is not
+        // shared, which costs only its making.)
+        if found.is_none() {
+            self.by_record.insert(key, e);
+        }
         (e, true)
     }
 
@@ -134,9 +175,9 @@ impl Entries {
         };
         *refs = refs.saturating_sub(1);
         if *refs == 0 {
-            let record = self.records[e as usize];
-            if self.by_record.get(&record) == Some(&e) {
-                self.by_record.remove(&record);
+            let key = fold(&self.records[e as usize]);
+            if self.by_record.get(&key) == Some(&e) {
+                self.by_record.remove(&key);
             }
             self.grave.push_back((crate::host::started(), e));
         }
@@ -204,6 +245,16 @@ impl HostHeap {
             }
             // Named by the slot from here on (so not let go of meanwhile).
             en.add_ref(e);
+            // An existing entry and nothing to make: done under this lock.
+            if !fresh && !for_draw && null_new.is_none() {
+                COUNTS[0].fetch_add(u64::from(e != 0), Relaxed);
+                let store = self.entry_named(&mut en, title, e, None);
+                drop(en);
+                if store {
+                    self.store_slot_view(title, e);
+                }
+                return None;
+            }
             (e, fresh, en.handle(e))
         };
         if let Some((n, kind)) = null_new {
@@ -220,15 +271,30 @@ impl HostHeap {
             _ => None,
         };
         let mut en = entries.lock().unwrap_or_else(|e| e.into_inner());
+        let store = self.entry_named(&mut en, title, e, e_handle);
+        drop(en);
+        if store {
+            self.store_slot_view(title, e);
+        }
+        view
+    }
+
+    /// Title slot `title` names entry `e` (its ref taken): the slot's old
+    /// entry let go of, or held while `e` waits to be made (`keep_views`).
+    /// True if the table's dword is to be stored.
+    fn entry_named(&self, en: &mut Entries, title: u32, e: u32, e_handle: Option<u64>) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
         // The slot was written again while its last entry waited.
-        if let Some((waiting, kept)) = en.pending.remove(&title) {
+        if !en.pending.is_empty()
+            && let Some((waiting, kept)) = en.pending.remove(&title)
+        {
             en.unref(waiting);
             en.slot_entry[title as usize] = kept;
         }
         let old = en.slot_entry[title as usize];
         if old == e {
             en.unref(e);
-            return view;
+            return false;
         }
         // keep_views: a new entry left unmade (its texture waits) while the
         // old one shows the same placed texture: the slot goes on showing
@@ -246,13 +312,11 @@ impl HostHeap {
         {
             en.pending.insert(title, (e, old));
             COUNTS[4].fetch_add(1, Relaxed);
-            return view;
+            return false;
         }
         en.slot_entry[title as usize] = e;
         en.unref(old);
-        drop(en);
-        self.store_slot_view(title, e);
-        view
+        true
     }
 
     /// The key host slot `e` was last made from (0: unmade).
