@@ -2657,8 +2657,7 @@ fn merge_gap() -> usize {
 
 /// Whether a refresh of a copy in the card's memory stores and sends on
 /// only the bytes that differ from the copy's CPU side
-/// (`VICTORY_COPY_CHANGED=1`; `alt`: twenty seconds with, twenty without,
-/// in turn, each change said in the log). Off by default.
+/// (`VICTORY_COPY_CHANGED=1`; off by default; flips with the in-run A/B).
 ///
 /// Why: the write watch and the guards say which pages the title wrote
 /// to, 4 KiB or 64 KiB at a time, not which bytes changed. A refresh
@@ -2670,34 +2669,11 @@ fn merge_gap() -> usize {
 /// the card's side holds outside the ranges shaders are writing (which a
 /// refresh leaves alone), so bytes that are equal there need not go.
 fn copy_changed() -> bool {
-    /// 0 off, 1 on, 2 in turn.
-    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    match *MODE.get_or_init(|| match std::env::var("VICTORY_COPY_CHANGED").as_deref() {
-        Ok("1") => 1,
-        Ok("alt") => 2,
-        _ => 0,
-    }) {
-        0 => false,
-        1 => true,
-        _ => {
-            static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-            let on = (EPOCH
-                .get_or_init(std::time::Instant::now)
-                .elapsed()
-                .as_secs()
-                / 20)
-                % 2
-                == 1;
-            static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
-            if LAST.swap(u8::from(on), Ordering::Relaxed) != u8::from(on) {
-                tracing::info!(
-                    "copies in the card's memory are refreshed by what differs from now (VICTORY_COPY_CHANGED=alt): {}",
-                    if on { "ON" } else { "off, as usual" }
-                );
-            }
-            on
-        }
-    }
+    // Flippable with the in-run A/B (was `alt`: twenty seconds each way).
+    // Run 596: the refreshes store ~43 MB a frame, 65% of it (sampled, 4 KiB
+    // chunks) equal to the copy's CPU side already: carded private memory
+    // ~89%, carded scattered views ~46%.
+    crate::toggled!("VICTORY_COPY_CHANGED")
 }
 
 /// Since the start, with [`copy_changed`]: bytes of title memory read,
