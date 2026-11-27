@@ -1633,6 +1633,7 @@ pub(crate) fn log(frames: f64) {
     crate::owner::line(frames);
     crate::watch::lazy_line(frames);
     crate::texture::turn_hashes_line(frames);
+    crate::descriptor::view_at_line(frames);
     crate::texture::mapped_line(frames);
     crate::readable_once::texture_line(frames);
     crate::texback::pool_line(frames);

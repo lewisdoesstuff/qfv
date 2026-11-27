@@ -818,12 +818,44 @@ fn set_live(i: u32, generation: u32) {
 /// Slots of each thread's [`QUICK`]: entries and shapes, by number.
 const QUICK_SLOTS: usize = 1024;
 
+/// Slots of the tagged halves of [`QUICK`] ([`view_tags`]).
+const TAG_SLOTS: usize = 4096;
+
+/// Whether a thread's [`QUICK`] keeps what it looked up as tags apart from
+/// the views, four times the slots (`VICTORY_VIEW_TAGS=1`; off by default;
+/// in-run A/B). Run 609: `view_at` 11.5 ms a frame of the recording
+/// threads, all its own time, in 1,024 slots of some 140 bytes each, the
+/// tag beside the view: whether a slot holds the entry asked read its
+/// line of a 140 KB table. Tags alone are 32 KB.
+fn view_tags() -> bool {
+    crate::toggled!("VICTORY_VIEW_TAGS")
+}
+
 /// What a thread looked up lately: views of entries (entry, generation,
 /// view) and shapes of placed views (number, shape), by number.
 #[derive(Default)]
 struct Quick {
     entries: Vec<Option<(u32, u32, View)>>,
     shapes: Vec<Option<(u32, Shape)>>,
+    /// With [`view_tags`]: per slot, `generation << 32 | entry` (0: none;
+    /// generations start at 1), and the view.
+    entry_tags: Vec<u64>,
+    entry_views: Vec<View>,
+    /// With [`view_tags`]: per slot, the shape's number + 1 (0: none), and
+    /// the shape.
+    shape_tags: Vec<u32>,
+    shape_views: Vec<Shape>,
+}
+
+impl Quick {
+    fn tagged(&mut self) {
+        if self.entry_tags.is_empty() {
+            self.entry_tags = vec![0; TAG_SLOTS];
+            self.entry_views = vec![View::Constant(0, 0); TAG_SLOTS];
+            self.shape_tags = vec![0; TAG_SLOTS];
+            self.shape_views = vec![(false, [0; 14], [0; 14]); TAG_SLOTS];
+        }
+    }
 }
 
 std::thread_local! {
@@ -832,6 +864,9 @@ std::thread_local! {
 
 /// [`view_at`] of an entry (kind 0), with [`views_quick`].
 fn entry_quick(i: u32, generation: u32) -> Option<View> {
+    if view_tags() {
+        return entry_tagged(i, generation);
+    }
     let slot = i as usize % QUICK_SLOTS;
     let live = live(i);
     if live == Some(generation)
@@ -840,8 +875,10 @@ fn entry_quick(i: u32, generation: u32) -> Option<View> {
             _ => None,
         })
     {
+        count_view_at(At::EntryKept);
         return Some(view);
     }
+    count_view_at(At::Locked);
     let view = view_at_locked(i, generation)?;
     // Kept only where `LIVE` can tell it went (the entry is kept there and
     // holds this generation: a free entry has moved on, `forget` sets 0).
@@ -858,9 +895,72 @@ fn entry_quick(i: u32, generation: u32) -> Option<View> {
     Some(view)
 }
 
+/// [`entry_quick`] with [`view_tags`].
+fn entry_tagged(i: u32, generation: u32) -> Option<View> {
+    let slot = i as usize % TAG_SLOTS;
+    let tag = u64::from(generation) << 32 | u64::from(i);
+    let live = live(i);
+    if live == Some(generation)
+        && let Ok(Some(view)) = QUICK.try_with(|q| {
+            let q = q.borrow();
+            (q.entry_tags.get(slot) == Some(&tag)).then(|| q.entry_views[slot].clone())
+        })
+    {
+        count_view_at(At::EntryKept);
+        return Some(view);
+    }
+    count_view_at(At::Locked);
+    let view = view_at_locked(i, generation)?;
+    if live.is_some() {
+        let _ = QUICK.try_with(|q| {
+            if let Ok(mut q) = q.try_borrow_mut() {
+                q.tagged();
+                q.entry_tags[slot] = tag;
+                q.entry_views[slot] = view.clone();
+            }
+        });
+    }
+    Some(view)
+}
+
+/// [`placed_quick`] with [`view_tags`].
+fn placed_tagged(i: u32, generation: u32) -> Option<View> {
+    let n = (payload(i, generation) >> PLACED_ADDRESS_BITS) as u32;
+    let slot = n as usize % TAG_SLOTS;
+    let shape = QUICK
+        .try_with(|q| {
+            let q = q.borrow();
+            (q.shape_tags.get(slot) == Some(&(n + 1))).then(|| q.shape_views[slot])
+        })
+        .ok()
+        .flatten();
+    let shape = match shape {
+        Some(shape) => {
+            count_view_at(At::ShapeKept);
+            shape
+        }
+        None => {
+            count_view_at(At::ShapeLocked);
+            let shape = *views_read().shapes.get(n as usize)?;
+            let _ = QUICK.try_with(|q| {
+                if let Ok(mut q) = q.try_borrow_mut() {
+                    q.tagged();
+                    q.shape_tags[slot] = n + 1;
+                    q.shape_views[slot] = shape;
+                }
+            });
+            shape
+        }
+    };
+    Some(placed_view(shape, i, generation))
+}
+
 /// [`Views::placed_of`] with [`views_quick`]: the shape from this thread's
 /// [`QUICK`] if it has it (a shape never changes).
 fn placed_quick(i: u32, generation: u32) -> Option<View> {
+    if view_tags() {
+        return placed_tagged(i, generation);
+    }
     let n = (payload(i, generation) >> PLACED_ADDRESS_BITS) as u32;
     let slot = n as usize % QUICK_SLOTS;
     let shape = QUICK
@@ -871,8 +971,12 @@ fn placed_quick(i: u32, generation: u32) -> Option<View> {
         .ok()
         .flatten();
     let shape = match shape {
-        Some(shape) => shape,
+        Some(shape) => {
+            count_view_at(At::ShapeKept);
+            shape
+        }
         None => {
+            count_view_at(At::ShapeLocked);
             let shape = *views_read().shapes.get(n as usize)?;
             let _ = QUICK.try_with(|q| {
                 if let Ok(mut q) = q.try_borrow_mut() {
@@ -1088,12 +1192,90 @@ pub(crate) fn forget(resource: usize) {
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 if views_quick() => entry_quick(i, generation),
-        0 => view_at_locked(i, generation),
-        CONSTANT => Some(constant_of(i, generation)),
+        0 => {
+            count_view_at(At::Locked);
+            view_at_locked(i, generation)
+        }
+        CONSTANT => {
+            count_view_at(At::Constant);
+            Some(constant_of(i, generation))
+        }
         PLACED if views_quick() => placed_quick(i, generation),
-        PLACED => views_read().placed_of(i, generation),
-        _ => None,
+        PLACED => {
+            count_view_at(At::Locked);
+            views_read().placed_of(i, generation)
+        }
+        _ => {
+            count_view_at(At::Other);
+            None
+        }
     }
+}
+
+/// What a [`view_at`] call found its view by (counted for its frame line).
+#[derive(Clone, Copy)]
+enum At {
+    /// An entry from this thread's [`QUICK`].
+    EntryKept,
+    /// An entry looked up under the lock (and kept, with [`views_quick`]).
+    Locked,
+    /// A constant buffer view, from its record words.
+    Constant,
+    /// A placed view's shape from [`QUICK`].
+    ShapeKept,
+    /// A placed view's shape looked up under the lock.
+    ShapeLocked,
+    /// No view: another kind, or an entry gone.
+    Other,
+}
+
+/// [`view_at`] calls by [`At`], summed from each thread's counts every
+/// 1024 calls (so the counting writes no line other threads share).
+static VIEW_AT: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+std::thread_local! {
+    static VIEW_AT_HERE: std::cell::Cell<([u32; 6], u32)> = const { std::cell::Cell::new(([0; 6], 0)) };
+}
+
+fn count_view_at(at: At) {
+    let _ = VIEW_AT_HERE.try_with(|c| {
+        let (mut counts, mut n) = c.get();
+        counts[at as usize] += 1;
+        n += 1;
+        if n >= 1024 {
+            for (sum, k) in VIEW_AT.iter().zip(&mut counts) {
+                sum.fetch_add(
+                    u64::from(std::mem::take(k)),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
+            n = 0;
+        }
+        c.set((counts, n));
+    });
+}
+
+/// The frame line of [`view_at`]: calls by how they found the view.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn view_at_line(frames: f64) {
+    if frames <= 0.0 {
+        return;
+    }
+    let c = VIEW_AT
+        .each_ref()
+        .map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+    tracing::info!(
+        "view lookups per frame (VICTORY_VIEW_TAGS={}): {:.0} entries kept by the thread, {:.0} under the lock, {:.0} constant buffer views, \
+         {:.0} placed with the shape kept, {:.0} placed with the shape under the lock, {:.0} no view",
+        u8::from(view_tags()),
+        c[0],
+        c[1],
+        c[2],
+        c[3],
+        c[4],
+        c[5]
+    );
 }
 
 /// The view of entry `i` if `generation` is still its own, under the lock.
@@ -2145,11 +2327,21 @@ mod tests {
     /// table does.
     #[test]
     fn quick_lookups_see_views_rewritten_and_released() {
+        quick_lookups_by(entry_quick, 0x7788_0000);
+    }
+
+    /// The same with the tags apart from the views (`VICTORY_VIEW_TAGS`).
+    #[test]
+    fn tagged_lookups_see_views_rewritten_and_released() {
+        quick_lookups_by(entry_tagged, 0x7798_0000);
+    }
+
+    fn quick_lookups_by(find: fn(u32, u32) -> Option<View>, base: usize) {
         let null = std::ptr::null();
         let slots = [0u64; 3 * 4];
         let a = slots.as_ptr() as u64;
         let (b, c) = (a + 32, a + 64);
-        let (first, second, third) = (0x7788_0000usize, 0x7789_0000usize, 0x778a_0000usize);
+        let (first, second, third) = (base, base + 0x1_0000, base + 0x2_0000);
         // SAFETY: slots of `slots`.
         let words = |at: u64| unsafe { *(at as *const [u32; 3]) };
         let (ask, asked) = std::sync::mpsc::channel::<[u32; 3]>();
@@ -2160,7 +2352,7 @@ mod tests {
                     let alive = live(i).map(|l| l == generation);
                     let locked = view_at_locked(i, generation).is_some();
                     assert_eq!(alive, Some(locked), "LIVE as the table");
-                    answer.send((entry_quick(i, generation), locked)).unwrap();
+                    answer.send((find(i, generation), locked)).unwrap();
                 }
             });
             let look = |at: u64| {
@@ -2212,12 +2404,10 @@ mod tests {
             return; // `VICTORY_VIEW_INLINE=0`: an entry
         }
         let locked = views_read().placed_of(i, generation);
-        assert_eq!(placed_quick(i, generation), locked);
-        assert_eq!(
-            placed_quick(i, generation),
-            locked,
-            "from the thread's shapes"
-        );
+        for find in [placed_quick as fn(u32, u32) -> Option<View>, placed_tagged] {
+            assert_eq!(find(i, generation), locked);
+            assert_eq!(find(i, generation), locked, "from the thread's shapes");
+        }
         assert_eq!(locked, Some(View::Placed(false, resource, desc)));
     }
 
