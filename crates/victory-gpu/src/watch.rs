@@ -1483,22 +1483,8 @@ pub fn title_pages_written(section: usize, offset: u64, len: usize) {
 /// Its next check reports it written once, then notes it clean.
 fn protect_alias(g: &mut Guards, block: usize) -> AliasGuard {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
-    if g.protected.contains(&block) {
-        return AliasGuard::Already;
-    }
-    // Owned by lazy copy-back (here or at another address): no access
-    // there already.
-    if crate::owner::on() && crate::owner::owned(block) {
-        return AliasGuard::Already;
-    }
-    // The end of the write under way there takes every address of its
-    // pages again (`Writing`'s drop).
-    if g.busy(block) {
-        return AliasGuard::Busy;
-    }
-    #[cfg(test)]
-    if REFUSE.with(|r| r.borrow().contains(&block)) {
-        return AliasGuard::Failed;
+    if let Some(decided) = alias_decided(g, block) {
+        return decided;
     }
     let _claim = Claims::of([block]);
     let mut old = 0;
@@ -1506,19 +1492,110 @@ fn protect_alias(g: &mut Guards, block: usize) -> AliasGuard {
     let done =
         unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READONLY, &mut old) != 0 };
     if done {
-        if port_guard() {
-            ARMED.set(block);
-        }
-        g.protected.insert(block);
-        g.written_open.remove(&block);
-        if view_known() {
-            g.viewed.insert(block);
-        }
+        alias_armed(g, block);
         AliasGuard::Guarded
     } else {
         AliasGuard::Failed
     }
 }
+
+/// What [`protect_alias`] does for `block` without a call to Windows, if
+/// anything: already guarded or owned, or busy.
+fn alias_decided(g: &Guards, block: usize) -> Option<AliasGuard> {
+    if g.protected.contains(&block) {
+        return Some(AliasGuard::Already);
+    }
+    // Owned by lazy copy-back (here or at another address): no access
+    // there already.
+    if crate::owner::on() && crate::owner::owned(block) {
+        return Some(AliasGuard::Already);
+    }
+    // The end of the write under way there takes every address of its
+    // pages again (`Writing`'s drop).
+    if g.busy(block) {
+        return Some(AliasGuard::Busy);
+    }
+    #[cfg(test)]
+    if REFUSE.with(|r| r.borrow().contains(&block)) {
+        return Some(AliasGuard::Failed);
+    }
+    None
+}
+
+/// `block`, an address of pages just taken again, is read-only now.
+fn alias_armed(g: &mut Guards, block: usize) {
+    if port_guard() {
+        ARMED.set(block);
+    }
+    g.protected.insert(block);
+    g.written_open.remove(&block);
+    if view_known() {
+        g.viewed.insert(block);
+    }
+}
+
+/// `VICTORY_GUARD_ALIAS_RUNS` (off; flips with the in-run A/B): the other
+/// addresses of blocks just taken again are guarded by runs of adjacent
+/// blocks, one `VirtualProtect` a run, instead of one a block (run 568:
+/// `protect_alias` 0.95 ms a frame of the guards' 4.4, nearly all of it the
+/// kernel call). A run Windows refuses is done block by block, as before.
+fn alias_runs() -> bool {
+    crate::toggled!("VICTORY_GUARD_ALIAS_RUNS")
+}
+
+/// [`guard_aliases`] by runs ([`alias_runs`]): what each of `blocks`
+/// (in order, distinct) came to.
+fn protect_alias_runs(g: &mut Guards, blocks: &[usize]) -> Vec<AliasGuard> {
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
+    let mut done: Vec<Option<AliasGuard>> = blocks.iter().map(|&b| alias_decided(g, b)).collect();
+    let mut i = 0;
+    while i < blocks.len() {
+        if done[i].is_some() {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        while j < blocks.len() && done[j].is_none() && blocks[j] == blocks[j - 1] + 1 {
+            j += 1;
+        }
+        let (from, to) = (blocks[i], blocks[j - 1] + 1);
+        let whole = {
+            let _claims = Claims::of(from..to);
+            let mut old = 0;
+            // SAFETY: title view memory; only its protection changes.
+            unsafe {
+                VirtualProtect(
+                    (from * BLOCK) as *const _,
+                    (to - from) * BLOCK,
+                    PAGE_READONLY,
+                    &mut old,
+                ) != 0
+            }
+        };
+        #[cfg(feature = "diagnostics")]
+        ALIAS_RUNS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        for k in i..j {
+            done[k] = Some(if whole {
+                alias_armed(g, blocks[k]);
+                AliasGuard::Guarded
+            } else {
+                // Refused as a whole: block by block, as before.
+                protect_alias(g, blocks[k])
+            });
+        }
+        #[cfg(feature = "diagnostics")]
+        ALIAS_RUNS[1].fetch_add((j - i) as u64, std::sync::atomic::Ordering::Relaxed);
+        i = j;
+    }
+    done.into_iter()
+        .map(|d| d.unwrap_or(AliasGuard::Already))
+        .collect()
+}
+
+/// [`alias_runs`]: `VirtualProtect` calls for runs, and the blocks in them.
+#[cfg(feature = "diagnostics")]
+pub(crate) static ALIAS_RUNS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// What [`protect_alias`] did.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1576,8 +1653,21 @@ fn guard_aliases(g: &mut Guards, written: &[usize]) {
         }
         others
     };
+    let by_runs: Option<(Vec<usize>, Vec<AliasGuard>)> = alias_runs().then(|| {
+        let mut blocks: Vec<usize> = others.iter().map(|&(o, _)| o).collect();
+        blocks.sort_unstable();
+        blocks.dedup();
+        let got = protect_alias_runs(g, &blocks);
+        (blocks, got)
+    });
     for (other, source) in others {
-        match protect_alias(g, other) {
+        let got = match &by_runs {
+            Some((blocks, got)) => blocks
+                .binary_search(&other)
+                .map_or(AliasGuard::Already, |at| got[at]),
+            None => protect_alias(g, other),
+        };
+        match got {
             AliasGuard::Guarded => {
                 #[cfg(feature = "diagnostics")]
                 ALIASES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4765,6 +4855,46 @@ mod tests {
         assert_eq!(guard(guarded, guarded + SIZE), Some(vec![pages(1)]));
         assert!(!writable(other + BLOCK + 8), "guarded now");
         assert_eq!(guard(guarded, guarded + SIZE), Some(Vec::new()));
+        drop_views(section, &[guarded, other], SIZE);
+    }
+
+    /// [`protect_alias_runs`]: adjacent blocks go read-only in one call; a
+    /// refused block breaks the run and comes back failed; the others are
+    /// guarded and noted so.
+    #[test]
+    fn alias_runs_guard_adjacent_blocks_and_report_each() {
+        const SIZE: usize = 4 * BLOCK;
+        let (section, guarded, other) = two_views(SIZE);
+        let b = other / BLOCK;
+        REFUSE.with(|r| r.borrow_mut().insert(b + 1));
+        let got = {
+            let mut g = guards();
+            protect_alias_runs(&mut g, &[b, b + 1, b + 2, b + 3])
+        };
+        REFUSE.with(|r| r.borrow_mut().clear());
+        assert_eq!(
+            got,
+            vec![
+                AliasGuard::Guarded,
+                AliasGuard::Failed,
+                AliasGuard::Guarded,
+                AliasGuard::Guarded
+            ]
+        );
+        assert!(!writable(other + 8));
+        assert!(writable(other + BLOCK + 8), "the refused block stays open");
+        assert!(!writable(other + 2 * BLOCK + 8));
+        assert!(!writable(other + 3 * BLOCK + 8));
+        {
+            let g = guards();
+            assert!(g.protected.contains(&b) && g.protected.contains(&(b + 3)));
+            assert!(!g.protected.contains(&(b + 1)));
+        }
+        let again = {
+            let mut g = guards();
+            protect_alias_runs(&mut g, &[b, b + 2])
+        };
+        assert_eq!(again, vec![AliasGuard::Already, AliasGuard::Already]);
         drop_views(section, &[guarded, other], SIZE);
     }
 

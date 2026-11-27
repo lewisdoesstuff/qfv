@@ -99,6 +99,10 @@ pub(crate) struct Shadow {
     /// A window whose one buffer is in a GPU upload heap ([`window_upload`]):
     /// its bytes, counted with the windows on the card.
     uploaded: u64,
+    /// `crate::host`'s pass over the refresh steps under flights
+    /// (`VICTORY_STALE_SLOT`): that pass's number in the high half, this
+    /// copy's place in its list plus one (0: nothing pending) in the low.
+    flight_slot: std::sync::atomic::AtomicU64,
     /// With `crate::inplace`: not a copy at all. `buffer` is placed in a
     /// heap opened on the title memory itself, so shaders read and write
     /// the title's own bytes and nothing is copied either way. The heap,
@@ -3653,6 +3657,7 @@ impl Shadow {
             card: None,
             window: false,
             uploaded: 0,
+            flight_slot: std::sync::atomic::AtomicU64::new(0),
             place: None,
         }
     }
@@ -4244,6 +4249,11 @@ impl Shadow {
 
     /// Whether shaders of a submission not yet copied back may be writing
     /// the copy.
+    /// [`Shadow::flight_slot`].
+    pub(crate) fn flight_slot(&self) -> &std::sync::atomic::AtomicU64 {
+        &self.flight_slot
+    }
+
     pub(crate) fn writes_pending(&self) -> bool {
         !self
             .pending

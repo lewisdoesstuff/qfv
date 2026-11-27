@@ -3746,6 +3746,13 @@ mod merge_runs_tests {
 /// may write and that the title wrote since it was last copied. The
 /// refresh leaves ranges shaders are writing alone (`Shadow::update`), so
 /// the title's bytes there would reach the card a submission late.
+/// `VICTORY_STALE_SLOT` (off; flips with the in-run A/B): [`stale_under_flights`]
+/// keeps each copy's answer on the copy ([`crate::shadow::Shadow::flight_slot`]),
+/// not in a map.
+fn stale_slot() -> bool {
+    crate::toggled!("VICTORY_STALE_SLOT")
+}
+
 fn stale_under_flights(runs: &[&HostList]) -> bool {
     budget!(LateMerge);
     use std::sync::Arc;
@@ -3766,12 +3773,40 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
         let mut known: crate::heap_spans::Map<usize, Option<usize>> =
             crate::heap_spans::Map::default();
         let mut last: (usize, Option<usize>) = (0, None);
+        // `VICTORY_STALE_SLOT`: the answer kept on the copy itself, stamped
+        // with this pass's number, instead of the map (run 568: the map's
+        // entry 1.3 ms a frame of this pass's 3.2). A stamp of another pass,
+        // or a place that holds another copy, is asked again as before.
+        static PASS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let slot = stale_slot();
+        let pass = (PASS.fetch_add(1, Ordering::Relaxed) + 1) & 0xffff_ffff;
         for list in runs {
             for step in &list.deferred().copies {
                 if let Step::Refresh(shadow, address, len) = step {
                     let key = Arc::as_ptr(shadow) as usize;
                     let at = if last.0 == key {
                         last.1
+                    } else if slot {
+                        let stamp = shadow.flight_slot().load(Ordering::Relaxed);
+                        let kept = (stamp >> 32 == pass)
+                            .then(|| ((stamp & 0xffff_ffff) as usize).checked_sub(1))
+                            .filter(|at| at.is_none_or(|i| Arc::ptr_eq(&spans[i].0, shadow)));
+                        let at = match kept {
+                            Some(at) => at,
+                            None => {
+                                let at = shadow.writes_pending().then(|| {
+                                    spans.push((shadow.clone(), usize::MAX, 0));
+                                    spans.len() - 1
+                                });
+                                let low = at.map_or(0, |i| i as u64 + 1);
+                                shadow
+                                    .flight_slot()
+                                    .store(pass << 32 | low, Ordering::Relaxed);
+                                at
+                            }
+                        };
+                        last = (key, at);
+                        at
                     } else {
                         let at = *known.entry(key).or_insert_with(|| {
                             shadow.writes_pending().then(|| {

@@ -1433,7 +1433,9 @@ pub(crate) fn log(frames: f64) {
     tracing::info!(
         "guards over several views of a page, since the start: {together} blocks guarded with their other views, \
          {written} blocks made not clean by a write through another view, {mapped} views guarded as they were mapped, \
-         {unguarded} times another view could not be guarded (its pages left not clean)"
+         {unguarded} times another view could not be guarded (its pages left not clean); by runs          (VICTORY_GUARD_ALIAS_RUNS): {} calls to Windows for {} blocks",
+        crate::watch::ALIAS_RUNS[0].load(std::sync::atomic::Ordering::Relaxed),
+        crate::watch::ALIAS_RUNS[1].load(std::sync::atomic::Ordering::Relaxed),
     );
     // Where the wall clock of a frame goes: the phases of a frame, the
     // processor time of the whole process, and what each submitting and
