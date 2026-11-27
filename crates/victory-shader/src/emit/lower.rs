@@ -52,6 +52,8 @@ mod sampler_choice;
 /// Upstream #3325, #3333, #3349, #3351, #3364 (`VICTORY_DPP_REV_SRC1`, `_HALF_STRADDLE`,
 /// `_SMEM_ALIGN`, `_CODE_RECORDS`, `_OPSEL_VOP3`; on unless `=0`).
 mod dpp_rev;
+// `VICTORY_SLOT_VIEW`: heap-picked views through the host's table (structural item 2b-1).
+pub(crate) mod slot_view;
 use sampler_choice::constant_samplers;
 
 type Why = &'static str;
@@ -7014,7 +7016,8 @@ impl<'a> Lower<'a> {
             .scalar
             .get(&load)
             .ok_or("an untracked descriptor load")?;
-        match self.x.native.layout.get(a.param).map(|p| p.root) {
+        let root = self.x.native.layout.get(a.param).map(|p| p.root);
+        match root {
             Some(RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap) => {}
             _ => return Err("a descriptor outside the heaps"),
         }
@@ -7044,7 +7047,13 @@ impl<'a> Lower<'a> {
             addr = self.s.m.bin(c, Bin::Add, addr, so);
         }
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
-        Ok(self.s.m.bin(c, Bin::LShr, addr, shift))
+        let slot = self.s.m.bin(c, Bin::LShr, addr, shift);
+        // `VICTORY_SLOT_VIEW`: a view picked from the heap is found by the
+        // host index the host's table holds for its title slot.
+        if root == Some(RootType::ResourceHeap) && !sampler && slot_view::on() {
+            return Ok(self.slot_view(slot));
+        }
+        Ok(slot)
     }
 
     fn valu(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {

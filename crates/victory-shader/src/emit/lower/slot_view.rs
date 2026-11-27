@@ -1,0 +1,66 @@
+//! `VICTORY_SLOT_VIEW=1` (off by default; part of the shader cache's key):
+//! a view the code picks from the view heap at an index it computes (root
+//! type `ResourceHeap`) is found through the host's table of views by title
+//! slot ([`crate::emit::shader::SLOT_VIEW_AT`] in the `SLOT_STRIDES` root
+//! SRV) instead of at the title slot itself: the host keeps one descriptor
+//! per distinct view, made once, and writes only the table's dword when the
+//! title copies a record into a slot (structural review 11-27, item 2b-1;
+//! design-2b-slot-lookup-2026-11-27.md). What the host index names (the
+//! view's descriptor, its stride and title address in the same SRV) is read
+//! at that index, so the stride and address tables are by host index too.
+//! Tables (root type `Table`) and samplers are as before.
+
+use super::{Attr, Bin, Lower, Tag, V};
+
+/// Whether heap-picked views go through the host's table.
+pub(crate) fn on() -> bool {
+    #[cfg(test)]
+    {
+        TEST_ON.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_SLOT_VIEW").is_some_and(|v| v == "1"))
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The switch in this test thread (off unless a test sets it).
+    pub(crate) static TEST_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+impl Lower<'_> {
+    /// The host index of the view at title heap slot `slot`, read from the
+    /// host's table in the current block: dword `slot` (clamped to the
+    /// table) at [`crate::emit::shader::SLOT_VIEW_AT`].
+    pub(super) fn slot_view(&mut self, slot: V) -> V {
+        let c = self.cur;
+        let last = self.s.m.i32(crate::emit::shader::SLOT_STRIDES_COUNT - 1);
+        let i32t = self.s.t.i32;
+        // UMin: lanes that compute no index read inside the table too.
+        let slot = self
+            .s
+            .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last]);
+        self.s.m.tag(slot, Tag::Clamp);
+        let two = self.s.m.i32(2);
+        let byte = self.s.m.bin(c, Bin::Shl, slot, two);
+        let at = self.s.m.i32(crate::emit::shader::SLOT_VIEW_AT);
+        let byte = self.s.m.bin(c, Bin::Add, byte, at);
+        let h = self.s.root_srv_handle(crate::emit::shader::SLOT_STRIDES);
+        let iu = self.s.m.undef(self.s.t.i32);
+        let mask = self.s.m.i8(1);
+        let align = self.s.m.i32(4);
+        let r = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, byte, iu, mask, align],
+        );
+        let f = self.s.m.extract(c, r, 0);
+        self.as_int(f)
+    }
+}

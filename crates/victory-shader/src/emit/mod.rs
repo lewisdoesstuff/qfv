@@ -262,6 +262,8 @@ const TRANSLATION_SWITCHES: &[&str] = &[
     "VICTORY_BVH_MISS",
     // Renderer port 5: tables' constant buffers read as raw bytes (`lower/raw_cbv.rs`).
     "VICTORY_PORT_CBV",
+    // Structural review item 2b-1 (`lower/slot_view.rs`): heap-picked views by host index.
+    "VICTORY_SLOT_VIEW",
 ];
 
 /// For a cube sample with gradients: whether its level is log2 of the

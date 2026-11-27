@@ -609,3 +609,61 @@ fn small_floats_widen_as_halves() {
     // A 16-bit float is a half already, sign included.
     assert_eq!(half(0xBC00 << half_shift(16)), -1.0);
 }
+
+/// `VICTORY_SLOT_VIEW` (`slot_view.rs`): a buffer the code picks from the
+/// view heap is found through the host's table (one more raw load from the
+/// strides SRV), and a table's view is as before.
+#[test]
+fn slot_view_changes_heap_picked_views_only() {
+    // A buffer descriptor loaded from the heap (or a table) at s0, loaded
+    // through by index and stored to LDS so the load is needed.
+    let words = [
+        0xBE84_0300, // s_mov_b32 s4, s0
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], null
+        0xE030_2000,
+        0x8002_0100, // buffer_load_dword v1, v0, s[8:11], 0 idxen
+        0xD834_0000,
+        0x0000_0100, // ds_write_b32 v0, v1
+        S_ENDPGM,
+    ];
+    let table_used = || {
+        vec![UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 4,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        }]
+    };
+    let lowered = |root_type: RootType, on: bool| {
+        super::slot_view::TEST_ON.with(|c| c.set(on));
+        let used = if root_type == RootType::Table {
+            table_used()
+        } else {
+            vec![]
+        };
+        let l = lower_with(&words, vec![root(root_type, 0, 0)], used).unwrap();
+        super::slot_view::TEST_ON.with(|c| c.set(false));
+        l
+    };
+    let (off, on) = (
+        lowered(RootType::ResourceHeap, false),
+        lowered(RootType::ResourceHeap, true),
+    );
+    assert_ne!(off.dxil, on.dxil, "the heap-picked view reads the table");
+    assert!(
+        on.root_srvs.contains(&crate::emit::shader::SLOT_STRIDES),
+        "the table is in the strides SRV: {:?}",
+        on.root_srvs
+    );
+    let (off, on) = (
+        lowered(RootType::Table, false),
+        lowered(RootType::Table, true),
+    );
+    assert_eq!(off.dxil, on.dxil, "a table's view is as before");
+}

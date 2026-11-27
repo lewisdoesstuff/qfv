@@ -31,6 +31,12 @@ pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 /// that picks a buffer descriptor at an index it computes and reads only its address out of
 /// it, as a pointer to walk (the shadow-mask trace programs' structures), takes it from here.
 pub const SLOT_ADDRESSES_AT: u32 = SLOT_STRIDES_COUNT * 4;
+/// Byte offset in the [`SLOT_STRIDES`] buffer of a third table (`VICTORY_SLOT_VIEW=1`,
+/// `lower/slot_view.rs`): a dword per title heap slot, the host index of the view there (the
+/// host keeps one descriptor per distinct view). Code that picks a view from the heap at an
+/// index it computes reads its host index here and uses it for the heap, the strides and the
+/// addresses.
+pub const SLOT_VIEW_AT: u32 = SLOT_STRIDES_COUNT * 12;
 
 /// Title memory by address (`resource::MEMORY`): console code reads and
 /// writes through raw 40-bit addresses it takes from root constants,
