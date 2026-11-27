@@ -97,6 +97,8 @@ static JOURNAL: Mutex<Journal> = Mutex::new(Journal {
 /// Pages (and guarded blocks) per bucket of the change maxima: 4 MiB.
 const BUCKET: usize = 64;
 
+mod states;
+
 /// Notes page `page` written at asking `now`.
 fn note(j: &mut Journal, page: usize, now: u64) {
     j.written.insert(page, now);
@@ -909,12 +911,12 @@ fn known_view(start: usize) -> bool {
 
 struct Guards {
     /// Blocks we made read-only.
-    protected: BTreeSet<usize>,
+    protected: states::Mirrored<{ states::PROTECTED }>,
     /// Of those, the ones not written since a copy took them.
-    clean: BTreeSet<usize>,
+    clean: states::Mirrored<{ states::CLEAN }>,
     /// Blocks already copied as zeros. While they remain wholly uncommitted,
     /// the copy can skip hundreds of MB of failing kernel reads per world frame.
-    absent: BTreeSet<usize>,
+    absent: states::Mirrored<{ states::ABSENT }>,
     /// Counts changes that leave a block not clean (a write opened it, the
     /// runtime remapped it): [`Memo`]s of view memory are against it.
     seq: u64,
@@ -1040,9 +1042,9 @@ impl Guards {
 }
 
 static GUARDS: Mutex<Guards> = Mutex::new(Guards {
-    protected: BTreeSet::new(),
-    clean: BTreeSet::new(),
-    absent: BTreeSet::new(),
+    protected: states::Mirrored::new(),
+    clean: states::Mirrored::new(),
+    absent: states::Mirrored::new(),
     seq: 0,
     changed_at: BTreeMap::new(),
     bucket: BTreeMap::new(),
@@ -2436,6 +2438,7 @@ fn guard_at(start: usize, end: usize, now: u64, keep: u64) -> Option<Guarded> {
     // view memory, 150,000 blocks, nearly all clean: the lookups were most
     // of the 60-90 ms a frame of "guards" (run 54). What the loop adds to
     // the set meanwhile is the block it stands at or ones before it.
+    states::verify(first, last, &g.protected, &g.clean, &g.absent);
     let clean: Vec<usize> = g.clean.range(first..last).copied().collect();
     if clean.len() == last - first {
         // Nothing written, mapped or new since the range was last taken.
@@ -3263,6 +3266,7 @@ fn lazy_count(k: Lazy) {
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn lazy_line(frames: f64) {
     ahead_line(frames);
+    states::line();
     if !crate::owner::on() || frames <= 0.0 {
         return;
     }
