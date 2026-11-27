@@ -81,3 +81,20 @@ debug = "line-tables-only"
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"
+
+# Measuring builds of the CPU flags (from local/flags30 7f98fb52b + aa76f2f4;
+# profiles only, the mimalloc feature is left to its own port): release with
+# the whole program optimised as one unit. Built with
+# `RB_RUSTFLAGS=-Ctarget-cpu=x86-64-v3` for the flags runs; `release` itself
+# is unchanged.
+[profile.release-lto]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+
+# The same with thin LTO (yuriko's release setting; builds in 2m43s against
+# fat's 3m51s on t3).
+[profile.release-thin]
+inherits = "release"
+lto = "thin"
+codegen-units = 1
