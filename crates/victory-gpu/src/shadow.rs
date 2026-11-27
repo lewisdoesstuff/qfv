@@ -5861,6 +5861,41 @@ mod registration_tests {
     }
 }
 
+#[cfg(test)]
+mod front_tests {
+    use super::Front;
+    use std::sync::Arc;
+
+    /// A key put is found under the same count, not under another, not
+    /// once what it found is gone, and not for a key sharing its place.
+    #[test]
+    fn the_front_answers_only_its_key_under_its_count() {
+        let mut f = Front::<u32>::new();
+        let a = Arc::new(7);
+        let key = (0x1000, 64, false);
+        assert!(f.get(1, key).is_none());
+        f.put(1, key, &a);
+        assert_eq!(f.get(1, key).as_deref(), Some(&7));
+        assert!(f.get(1, (0x1000, 64, true)).is_none(), "another kind");
+        assert!(f.get(1, (0x1000, 65, false)).is_none(), "another length");
+        // Another key in the same place takes it.
+        let other = (1..u64::MAX)
+            .map(|i| (0x1000 + i * 16, 64, false))
+            .find(|&k| Front::<u32>::place(k) == Front::<u32>::place(key))
+            .unwrap();
+        let b = Arc::new(8);
+        f.put(1, other, &b);
+        assert!(f.get(1, key).is_none(), "replaced");
+        assert_eq!(f.get(1, other).as_deref(), Some(&8));
+        // A count that moved forgets all.
+        assert!(f.get(2, other).is_none());
+        f.put(2, key, &a);
+        assert!(f.get(2, key).is_some());
+        drop(a);
+        assert!(f.get(2, key).is_none(), "gone");
+    }
+}
+
 /// Since the last frame line: asks answered from a thread's own memory of
 /// them, and asks that went to the tables.
 pub(crate) static LOOKUPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -5883,9 +5918,11 @@ pub(crate) fn lookup_line(frames: f64) {
         return;
     }
     let found = [0, 1].map(|i| LOOKUPS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let front = FRONT_HITS.swap(0, Ordering::Relaxed) as f64 / frames;
     tracing::info!(
-        "asks for a buffer's host copy per frame: {:.0} answered from the asking thread's memory of them, {:.0} from the tables (VICTORY_LOOKUP_CACHE)",
+        "asks for a buffer's host copy per frame: {:.0} answered from the asking thread's memory of them ({front:.0} of them from its latest asks, VICTORY_LOOKUP_FRONT={}), {:.0} from the tables (VICTORY_LOOKUP_CACHE)",
         found[0],
+        u8::from(lookup_front()),
         found[1]
     );
 }
@@ -5960,30 +5997,116 @@ fn found_quick() -> bool {
     crate::toggled!("VICTORY_FOUND_QUICK")
 }
 
+/// Whether [`lookup`] first looks in a small array of this thread's latest
+/// asks, one place per key by its hash, before [`FOUND`]'s map
+/// (`VICTORY_LOOKUP_FRONT=1`; off by default; in-run A/B). Run 586:
+/// `lookup` was 13.5 ms a frame of the recording threads, 6.9 of it in the
+/// map (hashing with SipHash, probing up to 8,192 keys) at 83 % of asks
+/// answered from it; a draw asks for the same few ranges again and again.
+/// Same rule as the map: a key found under another count of table changes
+/// is not used.
+fn lookup_front() -> bool {
+    crate::toggled!("VICTORY_LOOKUP_FRONT")
+}
+
+/// Places in [`Front`].
+const FRONT_PLACES: usize = 256;
+
+/// The latest asks by place: key and what it found, weakly; all under one
+/// count of table changes.
+struct Front<T> {
+    changes: u64,
+    places: [((u64, u64, bool), Option<std::sync::Weak<T>>); FRONT_PLACES],
+}
+
+impl<T> Front<T> {
+    const fn new() -> Self {
+        Front {
+            changes: u64::MAX,
+            places: [const { ((0, 0, false), None) }; FRONT_PLACES],
+        }
+    }
+
+    fn place(key: (u64, u64, bool)) -> usize {
+        let h =
+            (key.0 ^ key.1.rotate_left(29) ^ u64::from(key.2)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        (h >> 56) as usize % FRONT_PLACES
+    }
+
+    /// What `key` found under `changes`, if it is still alive.
+    fn get(&mut self, changes: u64, key: (u64, u64, bool)) -> Option<Arc<T>> {
+        if self.changes != changes {
+            for place in &mut self.places {
+                place.1 = None;
+            }
+            self.changes = changes;
+            return None;
+        }
+        let (k, found) = &self.places[Self::place(key)];
+        if *k != key {
+            return None;
+        }
+        found.as_ref().and_then(std::sync::Weak::upgrade)
+    }
+
+    /// `key` found `it`, under `changes` (read before the asking).
+    fn put(&mut self, changes: u64, key: (u64, u64, bool), it: &Arc<T>) {
+        if self.changes != changes {
+            for place in &mut self.places {
+                place.1 = None;
+            }
+            self.changes = changes;
+        }
+        self.places[Self::place(key)] = (key, Some(Arc::downgrade(it)));
+    }
+}
+
+thread_local! {
+    static FRONT: std::cell::RefCell<Front<Shadow>> = const { std::cell::RefCell::new(Front::new()) };
+}
+
+/// Since the last frame line: asks answered by [`Front`].
+pub(crate) static FRONT_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     if !lookup_cache() {
         return lookup_tables(address, len, any);
     }
     let changes = TABLES_CHANGED.load(Ordering::Acquire);
     let quick = found_quick();
-    let found = FOUND.with(|f| {
-        let f = &mut *f.borrow_mut();
-        if f.0 != changes {
-            f.1.clear();
-            f.2.clear();
-            f.0 = changes;
-        }
-        if quick {
-            f.2.get(&(address, len, any))
-        } else {
-            f.1.get(&(address, len, any))
-        }
-        .and_then(std::sync::Weak::upgrade)
+    let front = lookup_front();
+    let key = (address, len, any);
+    let in_front = if front {
+        FRONT.with(|f| f.borrow_mut().get(changes, key))
+    } else {
+        None
+    };
+    let from_front = in_front.is_some();
+    let found = in_front.or_else(|| {
+        FOUND.with(|f| {
+            let f = &mut *f.borrow_mut();
+            if f.0 != changes {
+                f.1.clear();
+                f.2.clear();
+                f.0 = changes;
+            }
+            if quick {
+                f.2.get(&(address, len, any))
+            } else {
+                f.1.get(&(address, len, any))
+            }
+            .and_then(std::sync::Weak::upgrade)
+        })
     });
     // (The count again: a copy the sweep is taking out of its table at
     // this moment can still be alive for the weak handle.)
     if let Some(shadow) = found.filter(|_| TABLES_CHANGED.load(Ordering::SeqCst) == changes) {
         LOOKUPS[0].fetch_add(1, Ordering::Relaxed);
+        if from_front {
+            FRONT_HITS.fetch_add(1, Ordering::Relaxed);
+        } else if front {
+            FRONT.with(|f| f.borrow_mut().put(changes, key, &shadow));
+        }
         if shadow.window {
             // As `loose` notes an ask of a window it hands out.
             shadow.used.store(crate::host::moment(), Ordering::Relaxed);
@@ -6015,6 +6138,9 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             }
         }
     });
+    if front {
+        FRONT.with(|f| f.borrow_mut().put(changes, key, &shadow));
+    }
     Some(shadow)
 }
 
