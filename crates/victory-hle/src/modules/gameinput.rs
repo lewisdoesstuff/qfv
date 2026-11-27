@@ -1199,19 +1199,33 @@ mod host {
         }
     }
 
-    /// Debugging aid: `VICTORY_KEYS=<seconds>:<key>,...` holds each key for
-    /// 0.2 s that long after input starts, with or without focus. A key is a
-    /// letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down`,
-    /// `Left`, `Right` (the stand-in pad's table maps them to buttons).
+    /// Debugging aid: `VICTORY_KEYS=<seconds>:<key>[:<hold seconds>],...`
+    /// holds each key that long after input starts (0.2 s when no hold is
+    /// given), with or without focus. A key is a letter, a digit, or
+    /// `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down`, `Left`, `Right` (the
+    /// stand-in pad's table maps them to buttons). A long hold skips a
+    /// cutscene that asks for the button held (`20:Enter:3`).
     /// In every build, not only diagnostics ones: the run queue drives the
     /// menus with it, release builds included (without it they sat at the
     /// account picker). Unset, it costs one empty list per poll.
     fn scripted() -> Vec<u8> {
-        static SCRIPT: LazyLock<(Instant, Vec<(Duration, u8)>)> = LazyLock::new(|| {
+        static SCRIPT: LazyLock<(Instant, Vec<(Duration, Duration, u8)>)> = LazyLock::new(|| {
             let list = std::env::var("VICTORY_KEYS").unwrap_or_default();
-            let keys = list.split(',').filter_map(|entry| {
-                let (at, key) = entry.split_once(':')?;
-                let vk = match key.trim() {
+            (Instant::now(), parse_script(&list))
+        });
+        let (start, keys) = &*SCRIPT;
+        held_at(keys, start.elapsed())
+    }
+
+    /// The entries of a `VICTORY_KEYS` list ([`scripted`]): when, for how
+    /// long, which virtual key. Entries that do not parse are left out.
+    fn parse_script(list: &str) -> Vec<(Duration, Duration, u8)> {
+        let seconds = |s: &str| Duration::try_from_secs_f64(s.trim().parse().ok()?).ok();
+        list.split(',')
+            .filter_map(|entry| {
+                let mut fields = entry.splitn(3, ':');
+                let at = seconds(fields.next()?)?;
+                let vk = match fields.next()?.trim() {
                     "Enter" => 0x0D,
                     "Esc" => 0x1B,
                     "Tab" => 0x09,
@@ -1225,19 +1239,44 @@ mod host {
                     }
                     _ => return None,
                 };
-                Some((
-                    Duration::try_from_secs_f64(at.trim().parse().ok()?).ok()?,
-                    vk,
-                ))
-            });
-            (Instant::now(), keys.collect())
-        });
-        let (start, keys) = &*SCRIPT;
-        let now = start.elapsed();
-        keys.iter()
-            .filter(|&&(at, _)| (at..at + Duration::from_millis(200)).contains(&now))
-            .map(|&(_, vk)| vk)
+                let hold = match fields.next() {
+                    None => Duration::from_millis(200),
+                    Some(hold) => seconds(hold)?,
+                };
+                Some((at, hold, vk))
+            })
             .collect()
+    }
+
+    /// The keys of `keys` ([`parse_script`]) held `now` after input started.
+    fn held_at(keys: &[(Duration, Duration, u8)], now: Duration) -> Vec<u8> {
+        keys.iter()
+            .filter(|&&(at, hold, _)| (at..at + hold).contains(&now))
+            .map(|&(_, _, vk)| vk)
+            .collect()
+    }
+
+    #[test]
+    fn scripted_keys_take_an_optional_hold() {
+        let ms = Duration::from_millis;
+        let keys = parse_script("1:Enter, 2.5:a:3 ,4:Esc:0.5,5:Nope,x:Enter,6:Up:bad");
+        assert_eq!(
+            keys,
+            vec![
+                (ms(1000), ms(200), 0x0D),
+                (ms(2500), ms(3000), b'A'),
+                (ms(4000), ms(500), 0x1B),
+            ]
+        );
+        assert_eq!(held_at(&keys, ms(1100)), vec![0x0D]);
+        assert!(
+            held_at(&keys, ms(1200)).is_empty(),
+            "the default hold is 0.2 s"
+        );
+        assert_eq!(held_at(&keys, ms(4200)), vec![b'A', 0x1B]);
+        assert_eq!(held_at(&keys, ms(5400)), vec![b'A']);
+        assert!(held_at(&keys, ms(5500)).is_empty());
+        assert!(parse_script("").is_empty());
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
