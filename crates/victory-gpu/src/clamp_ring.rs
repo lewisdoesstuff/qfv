@@ -1,4 +1,5 @@
-//! `VICTORY_CLAMP_RING=1` (off by default; `VICTORY_AB` can flip it): each
+//! `VICTORY_CLAMP_RING` (on by default since base30; `=0` off; `VICTORY_AB`
+//! can flip it): each
 //! inline indirect clamp of a recording writes its own stretch of the
 //! list's scratch buffer, one after the other, and an enhanced buffer
 //! barrier makes it readable as indirect arguments.
@@ -77,7 +78,7 @@ pub(crate) fn active(list: &HostList) -> bool {
     let forced = FORCE.load(std::sync::atomic::Ordering::Relaxed);
     #[cfg(not(test))]
     let forced = false;
-    let on = (forced || crate::toggled!("VICTORY_CLAMP_RING"))
+    let on = (forced || crate::toggled!("VICTORY_CLAMP_RING", on))
         && supported()
         && list.list.cast::<ID3D12GraphicsCommandList7>().is_ok();
     list.with_ring(|r| r.on = Some(on));

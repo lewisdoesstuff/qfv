@@ -616,7 +616,7 @@ fn clamp_placed(
         // every earlier shader write and compared ("window check" counts):
         // a record that differs was read before the title had written it.
         #[cfg(feature = "diagnostics")]
-        if crate::toggled!("VICTORY_CLAMP_NO_WAIT") && window_check() {
+        if crate::toggled!("VICTORY_CLAMP_NO_WAIT", on) && window_check() {
             static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             // Split dispatches (kind 3) lay records out otherwise: not checked.
             if spec.0 != 3 && N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 16 == 0 {
@@ -668,14 +668,13 @@ fn record_clamp_ring(
     // count, scratch and budget buffers. The stretch at `at` is written by
     // no other clamp of this recording.
     unsafe {
-        // Earlier shader writes (the title's argument and count passes) first.
-        // `VICTORY_CLAMP_NO_WAIT` (diagnostics): left out, for the A/B of the
-        // drain (the title's own last wait already made its arguments final:
-        // it has none of its own before the execution).
-        #[cfg(feature = "diagnostics")]
-        let wait = !crate::toggled!("VICTORY_CLAMP_NO_WAIT");
-        #[cfg(not(feature = "diagnostics"))]
-        let wait = true;
+        // Earlier shader writes (the title's argument and count passes) first,
+        // only with `VICTORY_CLAMP_NO_WAIT=0`. By default (since base30, run
+        // 517: GPU queued -3.5 ms a frame in mission1, no stale record in the
+        // window check) left out: the title's own last wait already made its
+        // arguments final, and it has none of its own before the execution.
+        // The wait after the clamp stays (the budget's order).
+        let wait = !crate::toggled!("VICTORY_CLAMP_NO_WAIT", on);
         if wait {
             l.ResourceBarrier(&[uav_barrier()]);
         }
