@@ -1188,6 +1188,68 @@ pub(crate) extern "system" fn create_uav(
     record(handle, view);
 }
 
+/// Whether placed views are recorded with the words the title may leave
+/// unwritten set to zero ([`placed_resource_words`], [`placed_view_words`];
+/// on unless `VICTORY_PLACED_NORMALIZE=0`). Each such word that came in
+/// with other bytes made the same view a new shape: run 598 kept ~740 new
+/// shapes a second (733,000 after 14 minutes), toward the
+/// 2^(62 - PLACED_ADDRESS_BITS) cap past which every placed view is a table
+/// entry kept for the run (upstream: 34.9 million entries, 16.7 GB after
+/// 70 minutes, at half the frame rate).
+///
+/// After trustno1-coder/VIctory-NVIDIA 4eead678b (the resource
+/// description's padding; from JMAN730/project-flamingo b1e0cd1d) and
+/// 144aca0fa (the view description's unused words), GPL-3.0, audited
+/// (descriptor words only) and re-made here, with their tests.
+fn placed_normalize() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_NORMALIZE").is_none_or(|v| v != "0"))
+}
+
+/// A placed resource description's named fields, its padding zero: words
+/// 1 (after Dimension, before the 8-byte Alignment) and 13 (after Flags, to
+/// 56 bytes) may be left unwritten by the title.
+fn placed_resource_words(desc: *const [u32; 14]) -> Option<[u32; 14]> {
+    let mut d = words(desc)?;
+    if placed_normalize() {
+        (d[1], d[13]) = (0, 0);
+    }
+    Some(d)
+}
+
+/// A placed view description with the words its kind does not use set to
+/// zero. Words 0-9 are the PC's view description: for a shader resource
+/// view the format, the dimension, the component mapping, a word of
+/// padding (the union starts on 8 bytes) and the union's six words; for an
+/// unordered access view the format, the dimension and the union's eight
+/// words. Each dimension uses only the head of the union (D3D12_BUFFER_SRV,
+/// D3D12_TEX2D_SRV and the like). Words 10 on (the address, the console's
+/// own) are kept, and so is all of an unknown dimension.
+fn placed_view_words(desc: *const [u32; 16], unordered: bool) -> Option<[u32; 16]> {
+    let mut d = words(desc)?;
+    if !placed_normalize() {
+        return Some(d);
+    }
+    let (start, used) = if unordered {
+        // D3D12_UAV_DIMENSION: buffer, 1D, 1D array, 2D, 2D array, 2D MS,
+        // 2D MS array, 3D.
+        const USED: [usize; 9] = [0, 7, 1, 3, 2, 4, 0, 2, 3];
+        (2, USED.get(d[1] as usize).copied())
+    } else {
+        // D3D12_SRV_DIMENSION: buffer, 1D, 1D array, 2D, 2D array, 2D MS,
+        // 2D MS array, 3D, cube, cube array, acceleration structure.
+        const USED: [usize; 12] = [0, 5, 3, 5, 4, 6, 0, 2, 3, 3, 5, 2];
+        (4, USED.get(d[1] as usize).copied())
+    };
+    if let Some(used) = used.filter(|_| d[1] != 0) {
+        if !unordered {
+            d[3] = 0;
+        }
+        d[start + used..10].fill(0);
+    }
+    Some(d)
+}
+
 /// Device methods 0x230 and 0x238: shader resource and unordered access
 /// views of memory the title placed itself, `(resource desc, view desc,
 /// handle)`.
@@ -1197,7 +1259,10 @@ pub(crate) extern "system" fn create_placed_srv(
     desc: *const [u32; 16],
     handle: u64,
 ) {
-    if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+    if let (Some(resource), Some(desc)) = (
+        placed_resource_words(resource),
+        placed_view_words(desc, false),
+    ) {
         record(handle, View::Placed(false, resource, desc));
     }
 }
@@ -1208,7 +1273,10 @@ pub(crate) extern "system" fn create_placed_uav(
     desc: *const [u32; 16],
     handle: u64,
 ) {
-    if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+    if let (Some(resource), Some(desc)) = (
+        placed_resource_words(resource),
+        placed_view_words(desc, true),
+    ) {
         record(handle, View::Placed(true, resource, desc));
     }
 }
@@ -1402,6 +1470,88 @@ static FUNCTIONS: Table<24> = {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Placed views alike but for the resource description's padding are
+    /// one record; a named field still tells them apart.
+    #[test]
+    fn placed_views_share_resources_across_description_padding() {
+        let mut slot = [0u32; 8];
+        let handle = slot.as_mut_ptr() as u64;
+        let view_desc = [0u32; 16];
+        let null = std::ptr::null();
+        let mut resource = [3, 0, 0, 0, 8, 0, 8, 0x10001, 28, 1, 0, 0, 0, 0];
+        let expected = resource;
+        for (unordered, create) in [
+            (false, create_placed_srv as extern "system" fn(_, _, _, _)),
+            (true, create_placed_uav),
+        ] {
+            create(null, &expected, &view_desc, handle);
+            let first = slot;
+            resource[1] = 0xaaaa_aaaa;
+            resource[13] = 0xbbbb_bbbb;
+            create(null, &resource, &view_desc, handle);
+            assert_eq!(slot, first);
+            assert_eq!(
+                view(handle),
+                Some(View::Placed(unordered, expected, view_desc))
+            );
+            let mut other = resource;
+            other[12] = 4;
+            create(null, &other, &view_desc, handle);
+            assert_ne!(slot, first);
+        }
+    }
+
+    /// Two placed views alike but for the words their kind does not use
+    /// (the padding after the component mapping, the union's unused tail)
+    /// are one record; a used word still tells them apart.
+    #[test]
+    fn placed_views_ignore_unused_view_words() {
+        let mut slot = [0u32; 8];
+        let handle = slot.as_mut_ptr() as u64;
+        let null = std::ptr::null();
+        let resource = [1, 0, 0, 0, 0x4000, 0, 1, 0x10001, 0, 1, 0, 1, 0, 0];
+        // A structured buffer view: words 4-5 first element, 6 count, 7
+        // stride, 8 flags; 3 and 9 are not used.
+        let srv = [
+            0, 1, 0x1688, 0, 16, 0, 64, 16, 0, 0, 0x1000, 0x6, 0, 0, 0, 0,
+        ];
+        // An unordered buffer view: words 2-3 first element, 4 count, 5
+        // stride, 6-7 counter offset, 8 flags; 9 is not used.
+        let uav = [0, 1, 16, 0, 64, 16, 0, 0, 0, 0, 0x1000, 0x6, 0, 0, 0, 0];
+        for (unordered, create, desc, unused, used) in [
+            (
+                false,
+                create_placed_srv as extern "system" fn(_, _, _, _),
+                srv,
+                [3usize, 9],
+                6usize,
+            ),
+            (true, create_placed_uav, uav, [9, 9], 4),
+        ] {
+            create(null, &resource, &desc, handle);
+            let first = slot;
+            assert_eq!(view(handle), Some(View::Placed(unordered, resource, desc)));
+            let mut noisy = desc;
+            for w in unused {
+                noisy[w] = 0xdead_beef;
+            }
+            create(null, &resource, &noisy, handle);
+            assert_eq!(slot, first, "unused words left out");
+            let mut other = desc;
+            other[used] += 1;
+            create(null, &resource, &other, handle);
+            assert_ne!(slot, first, "a used word counts");
+        }
+        // A 2D texture view uses four words of the union (4-7): 8 and 9 go.
+        let mut tex = [
+            28, 4, 0x1688, 0x77, 0, 1, 0, 0, 0x55, 0x66, 0x2000, 0x6, 0, 0, 0, 0,
+        ];
+        create_placed_srv(null, &resource, &tex, handle);
+        tex[3] = 0;
+        (tex[8], tex[9]) = (0, 0);
+        assert_eq!(view(handle), Some(View::Placed(false, resource, tex)));
+    }
     use crate::object::{S_OK, slot};
 
     /// What newer titles pass; tests use it throughout, so that reading the
@@ -1923,7 +2073,14 @@ mod tests {
         let slots = [0u64; 4];
         let at = slots.as_ptr() as u64;
         // A resource description and a view no other test uses.
-        let resource: [u32; 14] = std::array::from_fn(|k| 0x5ee0_0000 + k as u32);
+        // (Padding words 1 and 13 zero, as placed views record them.)
+        let resource: [u32; 14] = std::array::from_fn(|k| {
+            if k == 1 || k == 13 {
+                0
+            } else {
+                0x5ee0_0000 + k as u32
+            }
+        });
         let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a70_0000 + k as u32);
         let mine = |v: &View| match v {
             View::Constant(address, _) => (0x6_0000_0000..0x6_1000_0000).contains(address),
@@ -2044,7 +2201,9 @@ mod tests {
         let mut desc = [0u32; 16];
         desc[0] = 41; // a format
         desc[10] = 0x5000; // the address
-        let resource = [0x51u32; 14];
+        // (Padding words 1 and 13 zero, as placed views record them.)
+        let mut resource = [0x51u32; 14];
+        (resource[1], resource[13]) = (0, 0);
         create_placed_srv(null, &resource, &desc, at);
         // SAFETY: a slot of `slots`.
         let [_, i, generation] = unsafe { *(at as *const [u32; 3]) };
