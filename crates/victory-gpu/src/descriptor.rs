@@ -330,6 +330,8 @@ pub(crate) fn sync_line(frames: f64) {
     }
     host::table_views::line(frames);
     host::bits::line(frames);
+    #[cfg(feature = "diagnostics")]
+    host::mirror_meter::line(frames);
     let [pages, looked, mirrored, micros] =
         [0, 1, 2, 3].map(|i| SYNCED[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if pages == 0 {
