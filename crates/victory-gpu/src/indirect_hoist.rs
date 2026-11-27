@@ -315,12 +315,16 @@ fn mode() -> u8 {
 
 /// `VICTORY_HOIST_BATCH=1`: hoisted clamps go in batches, and draws read
 /// their counts from the clamp (above). Off by default until measured.
+///
+/// Live-flippable (`crate::toggled!`), read per draw: a prelude may hold
+/// batched rows and clamps recorded one by one side by side (dispatches
+/// are always the latter), each draw reading the slot its own clamp
+/// writes. Run 174/175 (base25) judged it on card time only (~1 ms); the
+/// clamps recorded one by one also cost the recording threads (run 609:
+/// `record_clamp_into` with its pipeline, root and dispatch calls ~7 ms a
+/// frame summed), on the frame's narrow stretches in run 610.
 fn batch() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("VICTORY_HOIST_BATCH").is_ok_and(|v| v == "1")
-            && crate::indirect::batch_ready()
-    })
+    crate::toggled!("VICTORY_HOIST_BATCH") && crate::indirect::batch_ready()
 }
 
 /// `VICTORY_HOIST_DISPATCH` (on by default since base30; `=0` off;
