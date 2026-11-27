@@ -1911,7 +1911,14 @@ extern "system" fn execute_indirect(
         } else {
             *kind
         };
-        if kind != DISPATCH || crate::indirect_hoist::dispatches() {
+        // `VICTORY_HOIST_DISPATCH_CUT=0`: a dispatch takes the prelude only
+        // while nothing in its list has written, with no cut for it (run
+        // 542: ~200 cuts a frame cost ~22 ms of recording summed over
+        // threads, more than the clamps they saved on the card).
+        if kind != DISPATCH
+            || (crate::indirect_hoist::dispatches()
+                && crate::toggled!("VICTORY_HOIST_DISPATCH_CUT", on))
+        {
             hoist_cut(this);
         }
         with_state(this, |list, s| {
