@@ -63,6 +63,22 @@ const TILE: u64 = 64 << 10;
 /// 4096x4096 one of one byte a texel: 256 tiles.
 const HEAP_TILES: u32 = 1024;
 
+/// Views of textures with levels on demand: whether they show from the
+/// finest level of the unbroken run of levels with tiles that ends at the
+/// coarsest, and the packed levels get tiles without room
+/// (`VICTORY_TILES_TAIL=1`; off by default). Without it, views show from the
+/// finest level with tiles, reaching coarser ones that may have none.
+fn tiles_tail() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TILES_TAIL").is_some_and(|v| v == "1"))
+}
+
+/// Since the start: times the first level views may show was told where a
+/// coarser level had no tiles (the finest level with tiles is not the start
+/// of the unbroken run that ends at the coarsest), and of them, times no
+/// such run existed at all (the coarsest level had none).
+pub(crate) static GAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// Since the start, or now: such textures alive; the bytes all their
 /// levels would take; the bytes of the tiles given to them; the bytes of
 /// the pool's heaps; such textures made in all; levels given; calls of
@@ -528,13 +544,21 @@ impl Tiled {
         let named = held | card;
         // The levels the card itself writes are few and are not kept
         // waiting: a write of the card's into no memory is lost.
+        // With [`tiles_tail`] the levels the card packs together (a few
+        // tiles at most) get theirs without room too: the coarsest levels
+        // are what a view can always show.
+        let tail = if tiles_tail() {
+            named & self.with_level(self.standard.len() as u32)
+        } else {
+            0
+        };
         let changed = self.give_locked(
             &mut given,
             queue,
             device,
             texture,
             named,
-            if room { named } else { card },
+            if room { named } else { card | tail },
         );
         let missing = self.without_locked(&given, named) != 0;
         (changed, missing)
@@ -762,9 +786,24 @@ impl Tiled {
                 given.packed
             }
         };
-        let shown = (0..self.levels)
+        // The finest level named with tiles: what views showed from. A view
+        // from there reaches every coarser level too, and one of those may
+        // have no tiles (no room, or no heap: `take` failed), which reads
+        // zeros, black at a distance. With [`tiles_tail`] views show from
+        // the finest level of the unbroken run of levels with tiles that
+        // ends at the coarsest.
+        let finest = (0..self.levels)
             .find(|&level| has(level) && with_tiles(level))
             .unwrap_or(u32::MAX);
+        let tail = (0..self.levels)
+            .rev()
+            .take_while(|&level| has(level) && with_tiles(level))
+            .last()
+            .unwrap_or(u32::MAX);
+        if finest != tail {
+            GAPS[usize::from(tail == u32::MAX)].fetch_add(1, Ordering::Relaxed);
+        }
+        let shown = if tiles_tail() { tail } else { finest };
         self.shown.swap(shown, Ordering::Relaxed) != shown
     }
 
@@ -865,6 +904,12 @@ pub(crate) fn show_from(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, first: u32, 
 /// For the log, with the texture queue's line: what this saves, and what
 /// the mapping calls cost since the line before.
 pub(crate) fn status() {
+    tracing::info!(
+        "textures with levels on demand: views told where a coarser level had no tiles {} times since the start, {} of them with the coarsest level without (VICTORY_TILES_TAIL={})",
+        GAPS[0].load(Ordering::Relaxed) + GAPS[1].load(Ordering::Relaxed),
+        GAPS[1].load(Ordering::Relaxed),
+        u8::from(tiles_tail())
+    );
     static BEFORE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
     if s[4] == 0 {
