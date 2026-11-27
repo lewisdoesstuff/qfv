@@ -2669,7 +2669,9 @@ fn merge_gap() -> usize {
 /// bytes, or had written the same bytes again. The CPU side holds what
 /// the card's side holds outside the ranges shaders are writing (which a
 /// refresh leaves alone), so bytes that are equal there need not go.
-/// `VICTORY_COPY_MERGE` (off; flips with the in-run A/B): a refresh
+/// `VICTORY_COPY_MERGE` (on by default since run 605, `=0` off; flips with
+/// the in-run A/B; run 605: clean 5 cycles -4.0 +-4.9 ms wall, 4 of 5, p90
+/// -17.4, the card idle behind the submitting thread -6.7): a refresh
 /// compares title memory with the copy's CPU side in place, 256 bytes at a
 /// time (`crate::safe_copy::merge`: fault-guarded like the copies), and
 /// stores and notes only the chunks that differ, with ordinary stores.
@@ -2678,7 +2680,7 @@ fn merge_gap() -> usize {
 /// equal (carded private memory 89%); run 600: of what `copy_changed` read,
 /// 25% differed. For every copy, in the card's memory or not.
 fn copy_merge() -> bool {
-    crate::toggled!("VICTORY_COPY_MERGE")
+    crate::toggled!("VICTORY_COPY_MERGE", on)
 }
 
 /// [`copy_merge`]: bytes refreshed through it, bytes of them stored.
