@@ -7200,8 +7200,10 @@ impl Host {
         if crate::watch::once() {
             #[cfg(feature = "diagnostics")]
             let gathering = crate::budget::span(crate::budget::K::AskOnceSpans);
-            let mut spans: std::collections::HashMap<usize, (usize, usize)> =
-                std::collections::HashMap::new();
+            // Keyed by address: a multiply a word, not SipHash (run 518:
+            // ~0.4 ms a frame hashing and growing it on the submitting thread).
+            let mut spans: crate::heap_spans::Map<usize, (usize, usize)> =
+                crate::heap_spans::Map::default();
             for list in runs {
                 for step in &list.deferred().copies {
                     if let Step::Refresh(shadow, address, len) = step
