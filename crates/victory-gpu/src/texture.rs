@@ -1663,23 +1663,29 @@ impl Staging {
         // Whether the memory is guarded view memory, whose mapping changes
         // only through the runtime, which says so.
         let mut view = false;
+        // Hashed only as the guarded texture's turn came ([`turn_hashes`]).
+        let mut turn_only = false;
         if *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
             && let Some((now, written)) =
                 waited(1, || crate::watch::writes(start, start + size, true))
         {
             view = true;
-            const HASH_EVERY: u64 = 8;
+            let hash_every: u64 = if hash_rare() { 32 } else { 8 };
             let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
             last.asked = now;
             let frame = crate::frame::current();
             let turn = frame
                 .wrapping_add((start >> 16) as u64)
-                .is_multiple_of(HASH_EVERY)
+                .is_multiple_of(hash_every)
                 && last.ahead.is_none_or(|at| frame > at + 1);
             if unwritten && !turn {
                 #[cfg(feature = "diagnostics")]
                 self.kept("guarded");
                 return 0;
+            }
+            turn_only = unwritten;
+            if turn_only {
+                turn_hashed(size);
             }
         }
         // From here on the texture's memory may be read in place. Held until
@@ -1738,6 +1744,9 @@ impl Staging {
                 if last.hash == Some(hash) {
                     return false;
                 }
+                if turn_only {
+                    turn_changed(size);
+                }
                 last.hash = Some(hash);
                 if crate::bytes::all_zero(read) {
                     return false;
@@ -1760,6 +1769,9 @@ impl Staging {
                 if last.hash == Some(hash) {
                     return size;
                 }
+                if turn_only {
+                    turn_changed(size);
+                }
                 last.hash = Some(hash);
                 self.detile(tiled);
                 #[cfg(feature = "diagnostics")]
@@ -1775,6 +1787,9 @@ impl Staging {
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
         if last.hash == Some(hash) {
             return size;
+        }
+        if turn_only {
+            turn_changed(size);
         }
         last.hash = Some(hash);
         self.detile(tiled);
@@ -2974,4 +2989,49 @@ mod slab_tests {
         ];
         assert_eq!(super::slabs_to_let_go(&shape), vec![3, 6]);
     }
+}
+
+/// Whether a guarded texture of view memory that nothing wrote is hashed
+/// on its turn every 32nd frame, not every 8th (`VICTORY_TEXTURE_HASH_RARE=1`;
+/// off by default; in-run A/B).
+///
+/// The turn hash finds what the guard cannot see. In run 518 the
+/// submitting thread hashed 26 MB of textures a frame, 0.8 MB of them
+/// changed: nearly all of it turns (xxh3 2.1 ms a frame, and the commit
+/// asking before it 1.5 ms). [`turn_hashes_line`] says how many turns found
+/// a change; a write the guard misses shows up to 32 frames late with this.
+fn hash_rare() -> bool {
+    crate::toggled!("VICTORY_TEXTURE_HASH_RARE")
+}
+
+/// Since the last frame line: turn hashes of unwritten guarded textures,
+/// their bytes, those that found the texture changed, and their bytes.
+static TURNS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+fn turn_hashed(size: usize) {
+    TURNS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    TURNS[1].fetch_add(size as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn turn_changed(size: usize) {
+    TURNS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    TURNS[3].fetch_add(size as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The frame line of the turn hashes ([`hash_rare`]).
+pub(crate) fn turn_hashes_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let [n, bytes, changed, changed_bytes] = [0, 1, 2, 3].map(|i| TURNS[i].swap(0, Relaxed) as f64);
+    if frames <= 0.0 {
+        return;
+    }
+    tracing::info!(
+        "texture turn hashes per frame (unwritten guarded textures, VICTORY_TEXTURE_HASH_RARE={}): {:.1}, {:.1} MB; {:.2} found the texture changed, {:.2} MB",
+        u8::from(hash_rare()),
+        n / frames,
+        bytes / frames / 1e6,
+        changed / frames,
+        changed_bytes / frames / 1e6
+    );
 }
