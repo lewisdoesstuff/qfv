@@ -598,6 +598,11 @@ struct Last {
     asked: u64,
     /// The frame a partly mapped texture was last read in.
     partial: Option<u64>,
+    /// With [`partial_quiet`]: the remap generation taken before that read
+    /// (`crate::texture_present::stamp`), and whether a write was found
+    /// since it.
+    partial_stamp: Option<u64>,
+    partial_written: bool,
     /// The remap generation at which all of the memory was last found
     /// there (`crate::texture_present`); `None`: not known.
     present: Option<u64>,
@@ -1665,6 +1670,8 @@ impl Staging {
         let mut view = false;
         // Hashed only as the guarded texture's turn came ([`turn_hashes`]).
         let mut turn_only = false;
+        // Whether this refresh found the memory written (or cannot tell).
+        let mut written_now = true;
         if *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
             && let Some((now, written)) =
                 waited(1, || crate::watch::writes(start, start + size, true))
@@ -1684,6 +1691,7 @@ impl Staging {
                 return 0;
             }
             turn_only = unwritten;
+            written_now = !unwritten;
             if turn_only {
                 turn_hashed(size);
             }
@@ -1727,12 +1735,29 @@ impl Staging {
             // unmapped pages is slow, and nothing tells us when pages
             // arrive): a mip that streams in shows up to 30 frames late.
             let frame = crate::frame::current();
+            last.partial_written |= written_now;
+            if view
+                && partial_quiet()
+                && partial_unchanged(last.partial_written, last.partial_stamp, |since| {
+                    crate::texture_present::unchanged_since(start, size, since)
+                })
+            {
+                PARTIALS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                self.kept("partial-quiet");
+                return 0;
+            }
             if last.partial.is_some_and(|at| frame < at + 30) {
                 #[cfg(feature = "diagnostics")]
                 self.kept("partial");
                 return 0;
             }
             last.partial = Some(frame);
+            // Before the read: a remap after this stamp reads it again.
+            last.partial_stamp = Some(crate::texture_present::stamp());
+            last.partial_written = false;
+            PARTIALS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            PARTIALS[2].fetch_add(size as u64, std::sync::atomic::Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
@@ -3019,9 +3044,68 @@ fn turn_changed(size: usize) {
     TURNS[3].fetch_add(size as u64, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// The frame line of the turn hashes ([`hash_rare`]).
+/// Whether a partly mapped texture of guarded view memory is read again
+/// only if a write was found since its last read or a remap touched its
+/// memory since (`VICTORY_PARTIAL_QUIET=1`; off by default; in-run A/B),
+/// not every 30 frames whatever happened.
+///
+/// Pages of view memory arrive only by the runtime's mapping, which stamps
+/// the chunks it touches (`crate::texture_present::remapped`), and the
+/// title's writes there fault the guard. Run 518: 1.3 ms a frame on the
+/// submitting thread reading such textures whole around their holes.
+/// Private memory is read every 30 frames as before (it can be committed
+/// with no word to us).
+fn partial_quiet() -> bool {
+    crate::toggled!("VICTORY_PARTIAL_QUIET")
+}
+
+/// [`partial_quiet`]'s test: nothing written since the last read, which
+/// took the remap stamp `stamp`, and no remap since it (`unchanged`).
+fn partial_unchanged(
+    written: bool,
+    stamp: Option<u64>,
+    unchanged: impl FnOnce(u64) -> bool,
+) -> bool {
+    !written && stamp.is_some_and(unchanged)
+}
+
+/// Since the last frame line: partly mapped textures left as they were by
+/// [`partial_quiet`], those read, and the bytes read.
+static PARTIALS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+#[cfg(test)]
+mod partial_tests {
+    use super::partial_unchanged;
+
+    /// Never read: read. Read, nothing since: left. A write since, or a
+    /// remap since: read.
+    #[test]
+    fn a_partial_texture_is_read_again_only_after_a_write_or_a_remap() {
+        assert!(!partial_unchanged(false, None, |_| true), "never read");
+        assert!(partial_unchanged(false, Some(7), |g| g == 7), "quiet");
+        assert!(!partial_unchanged(true, Some(7), |_| true), "written since");
+        assert!(
+            !partial_unchanged(false, Some(7), |_| false),
+            "remapped since"
+        );
+    }
+}
+
+/// The frame line of the turn hashes ([`hash_rare`]) and of partly mapped
+/// textures ([`partial_quiet`]).
 pub(crate) fn turn_hashes_line(frames: f64) {
     use std::sync::atomic::Ordering::Relaxed;
+    let [quiet, read, read_bytes] = [0, 1, 2].map(|i| PARTIALS[i].swap(0, Relaxed) as f64);
+    if frames > 0.0 {
+        tracing::info!(
+            "partly mapped textures per frame (VICTORY_PARTIAL_QUIET={}): {:.1} left as no write or remap came since their last read, {:.1} read, {:.1} MB",
+            u8::from(partial_quiet()),
+            quiet / frames,
+            read / frames,
+            read_bytes / frames / 1e6
+        );
+    }
     let [n, bytes, changed, changed_bytes] = [0, 1, 2, 3].map(|i| TURNS[i].swap(0, Relaxed) as f64);
     if frames <= 0.0 {
         return;
