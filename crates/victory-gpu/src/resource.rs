@@ -1962,7 +1962,8 @@ pub(crate) fn card_accounting(
 /// age-ordered pass (the old rule's cliff at >= 85 %).
 const FLOOR_MS: u64 = 1_000;
 
-/// With `VICTORY_SWEEP_TARGET` on (flippable, `crate::toggled!`; the target
+/// With `VICTORY_SWEEP_TARGET` on (on by default since run 540, `=0` off;
+/// flippable, `crate::toggled!`; the target
 /// in percent of the card's budget from `VICTORY_SWEEP_TARGET_PCT`, 80 by
 /// default): the sweep no longer lets every copy idle for 1 s go at once
 /// when the card is at >= 85 % (3,271 copies in one sweep, 11,125 in the
@@ -1972,7 +1973,7 @@ const FLOOR_MS: u64 = 1_000;
 /// projected under it. inplace/M1-VRAM-CHURN.md cut 2; structural review 5.
 #[cfg(windows)]
 fn sweep_target() -> Option<u64> {
-    if !crate::toggled!("VICTORY_SWEEP_TARGET") {
+    if !crate::toggled!("VICTORY_SWEEP_TARGET", on) {
         return None;
     }
     static PCT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();

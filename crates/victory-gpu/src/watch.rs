@@ -119,7 +119,7 @@ const AHEAD_MAX: usize = (1 << 30) / PAGE;
 const AHEAD_GAP_TIGHT: usize = (2 << 20) / PAGE;
 
 /// Whether a submission's ranges are asked about together only across gaps
-/// of up to 2 MiB, not 8 (`VICTORY_AHEAD_TIGHT=1`; off by default; in-run
+/// of up to 2 MiB, not 8 (`VICTORY_AHEAD_TIGHT`; on by default since run 540, `=0` off; in-run
 /// A/B).
 ///
 /// What an asking costs is the span it walks, not the call: on this PC
@@ -130,7 +130,7 @@ const AHEAD_GAP_TIGHT: usize = (2 << 20) / PAGE;
 /// submission (run 518: ask_once 5.0 ms a frame on the submitting thread,
 /// 3.5 of it the kernel's walk). Past about 3 MiB two calls cost less.
 fn ahead_tight() -> bool {
-    crate::toggled!("VICTORY_AHEAD_TIGHT")
+    crate::toggled!("VICTORY_AHEAD_TIGHT", on)
 }
 
 /// Since the last frame line: the askings ahead ([`ask_run`]) that the
@@ -2254,7 +2254,7 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64])
 /// Whether a copy keeps the ranges [`nothing_new`] found nothing new in,
 /// and answers a range inside one of them again with no lock and no walk
 /// while nothing that answer read has changed ([`quiet_mark`];
-/// `VICTORY_QUIET=1`, off by default).
+/// `VICTORY_QUIET`, on by default since run 540, `=0` off).
 ///
 /// A submission refreshes the same copies over and over: at every title
 /// buffer copy and before every dispatch that writes one (run 283's
@@ -2276,7 +2276,7 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64])
 pub(crate) fn quiet() -> bool {
     // (Flippable in the in-run A/B: the marks move whether it is on or not,
     // so answers kept while on stay true while off.)
-    crate::toggled!("VICTORY_QUIET")
+    crate::toggled!("VICTORY_QUIET", on)
 }
 
 /// The marks of [`quiet`]: one per [`BUCKET`] of pages (hashed: buckets
@@ -2485,15 +2485,15 @@ fn guard(start: usize, end: usize) -> Option<Guarded> {
     guarded
 }
 
-/// Page tracker step 3 (`inplace/PAGE-TRACKER.md`; `VICTORY_TRACKER_BYTES=1`,
-/// off by default; flips with the in-run A/B): [`guard_at`] reads the
+/// Page tracker step 3 (`inplace/PAGE-TRACKER.md`; `VICTORY_TRACKER_BYTES`,
+/// on by default since run 540, `=0` off; flips with the in-run A/B): [`guard_at`] reads the
 /// blocks' state bytes ([`states::STATES`]) instead of the guards' sets: the
 /// question whether a range is a known view with no lock taken (it was a
 /// lock of its own, and a `VirtualQuery` when not known), and the range's
 /// clean blocks off a flat array instead of the tree. The bytes mirror the
 /// sets (step 2's verify: 0 disagreements is the gate).
 fn tracker_bytes() -> bool {
-    crate::toggled!("VICTORY_TRACKER_BYTES")
+    crate::toggled!("VICTORY_TRACKER_BYTES", on)
 }
 
 /// [`guard`] at the moment `now` ([`guard_ms`]). `keep`: for how many

@@ -667,8 +667,8 @@ mod join_mode_tests {
 
 /// Whether [`join_parts`] joins more at a time: [`join_most`] and
 /// [`join_lists`] become `VICTORY_JOIN_WIDE_MOST` (16) parts and
-/// `VICTORY_JOIN_WIDE_LISTS` (192) lists (`VICTORY_JOIN_WIDE=1`; off by
-/// default; flips with the in-run A/B).
+/// `VICTORY_JOIN_WIDE_LISTS` (192) lists (`VICTORY_JOIN_WIDE`; on by
+/// default since run 540, `=0` off; flips with the in-run A/B).
 ///
 /// Why: in m1 (run 468) a host submission took 3.6 parts on average against
 /// the cap of 4, 11-18 host submissions a frame. Peppa's
@@ -680,7 +680,7 @@ mod join_mode_tests {
 /// submission. The card has less work queued meanwhile, so it is measured.
 #[cfg(windows)]
 fn join_wide() -> bool {
-    crate::toggled!("VICTORY_JOIN_WIDE")
+    crate::toggled!("VICTORY_JOIN_WIDE", on)
 }
 
 #[cfg(windows)]
