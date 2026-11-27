@@ -12,6 +12,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::{VIEW_TAG, View, view_alive, view_at};
 
+pub(crate) mod bits;
 pub(crate) mod null_kind;
 mod slots;
 pub(crate) mod table_views;
@@ -134,6 +135,13 @@ pub(crate) struct HostHeap {
     /// `note_buffer`, profile s4d-prof, run 283); part `p` holds the slots
     /// whose number is `p` mod 16, the heap pass's sixteenth.
     buffers: Box<[Mutex<std::collections::BTreeSet<u32>>]>,
+    /// The same slots as `buffers`, a bit each, kept up to date whatever
+    /// the switch: with `VICTORY_BUFFER_BITS` the heap pass reads these,
+    /// and writes leave `buffers` alone and set `buffers_stale`.
+    buffer_bits: Box<[std::sync::atomic::AtomicU64]>,
+    /// `buffers` missed writes made with `VICTORY_BUFFER_BITS` on: made
+    /// again from `buffer_bits` before it is read with the switch off.
+    buffers_stale: std::sync::atomic::AtomicBool,
     /// Of those and of the slots that left the set: the ones written since
     /// [`HostHeap::buffer_changes`] last took them (in parts as `buffers`).
     changed: Box<[Mutex<crate::heap_spans::Set<u32>>]>,
@@ -143,6 +151,8 @@ pub(crate) struct HostHeap {
     /// table; one a shader picks by a computed index is brought up to date
     /// from here ([`HostHeap::texture_slots_due`]).
     textures: Mutex<TextureQueue>,
+    /// The queue's slots, a bit each ([`TextureQueue::put`]).
+    queued: std::sync::Arc<[std::sync::atomic::AtomicU64]>,
     /// Per title slot, the frame (plus one; 0: never) in which a draw last
     /// read it through a table, or made a table it lies in (with
     /// [`TABLED_READ`] set if the draw read it). The draw that
@@ -664,9 +674,40 @@ pub(crate) struct TextureQueue {
     /// they need ([`TextureQueue::hold`]), each with the write it was
     /// held as.
     held: std::collections::BTreeMap<u32, u64>,
+    /// A bit per title slot, set while `slots` holds it (changed with it,
+    /// under the queue's lock, only by [`TextureQueue::put`] and
+    /// [`TextureQueue::take`]): read without the lock by
+    /// [`HostHeap::queue_texture`] (`VICTORY_TEXTURE_QUICK`). `None` in
+    /// tests that make a queue alone.
+    queued: Option<std::sync::Arc<[std::sync::atomic::AtomicU64]>>,
 }
 
 impl TextureQueue {
+    /// A queue whose slots are also kept in `queued`.
+    fn with_bits(queued: std::sync::Arc<[std::sync::atomic::AtomicU64]>) -> Self {
+        Self {
+            queued: Some(queued),
+            ..Self::default()
+        }
+    }
+
+    /// Puts slot `index` in the queue as `waiting` (or replaces its entry).
+    fn put(&mut self, index: u32, waiting: Waiting) {
+        self.slots.insert(index, waiting);
+        if let Some(queued) = &self.queued {
+            bits::put(queued, index, true);
+        }
+    }
+
+    /// Takes slot `index` out of the queue; its entry, if it was there.
+    fn take(&mut self, index: u32) -> Option<Waiting> {
+        let was = self.slots.remove(&index);
+        if let Some(queued) = &self.queued {
+            bits::put(queued, index, false);
+        }
+        was
+    }
+
     /// A texture view was written into slot `index` in `frame`, due from
     /// frame `due`. `seen`: it was not written, a draw or the pass made
     /// the host slot from a view the queue may hold already, which then
@@ -677,7 +718,7 @@ impl TextureQueue {
         }
         self.writes += 1;
         let write = self.writes;
-        self.slots.insert(
+        self.put(
             index,
             Waiting {
                 due,
@@ -692,7 +733,7 @@ impl TextureQueue {
     }
 
     fn remove(&mut self, index: u32) {
-        self.slots.remove(&index);
+        self.take(index);
     }
 
     /// Up to `max` slots due at `frame`, each with its write number, in
@@ -745,7 +786,7 @@ impl TextureQueue {
     /// Slot `index` is up to date: out of the queue until written again.
     fn done(&mut self, index: u32, write: u64) {
         if self.same(index, write).is_some() {
-            self.slots.remove(&index);
+            self.take(index);
         }
     }
 
@@ -835,7 +876,7 @@ impl TextureQueue {
         self.writes += 1;
         let write = self.writes;
         let due = self.slots.get(&index).map_or(due, |w| w.due.min(due));
-        self.slots.insert(
+        self.put(
             index,
             Waiting {
                 due,
@@ -1212,6 +1253,9 @@ impl HostHeap {
                 Some((buffer, gpu, data as usize))
             })
             .flatten();
+        // The queue of textures' slots, a bit each (`TextureQueue::put`).
+        let queued: std::sync::Arc<[std::sync::atomic::AtomicU64]> =
+            bits::bits(if sampler { 0 } else { count + extra }).into();
         static IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let h = HostHeap {
             heap,
@@ -1243,8 +1287,11 @@ impl HostHeap {
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
             buffers: (0..PARTS).map(|_| Mutex::default()).collect(),
+            buffer_bits: bits::bits(if sampler { 0 } else { count + extra }),
+            buffers_stale: std::sync::atomic::AtomicBool::new(false),
             changed: (0..PARTS).map(|_| Mutex::default()).collect(),
-            textures: Mutex::default(),
+            textures: Mutex::new(TextureQueue::with_bits(queued.clone())),
+            queued,
             tabled: (0..if sampler { 0 } else { count })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
@@ -1910,7 +1957,7 @@ impl HostHeap {
             stamp.store(now | TABLED_READ, Relaxed);
             if tabled_out() {
                 let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-                if textures.slots.remove(&index).is_some() {
+                if textures.take(index).is_some() {
                     TABLED_WRITES[1].fetch_add(1, Relaxed);
                 }
             }
@@ -1953,6 +2000,17 @@ impl HostHeap {
         // Made now by a draw of this frame that read it through a table:
         // up to date.
         let read_now = seen && stamp == now | TABLED_READ;
+        // `VICTORY_TEXTURE_QUICK`: a slot to take out of the queue that is
+        // not in it leaves the queue's lock alone. (The bit changes under
+        // that lock; a slot put in meanwhile is as if put in after this
+        // write took it out.)
+        if !(texture && !read_now)
+            && bits::texture_quick()
+            && bits::get(&self.queued, index) == Some(false)
+        {
+            bits::COUNTS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         if texture && !read_now {
             let due = if lately && !seen {
@@ -1969,6 +2027,10 @@ impl HostHeap {
 
     /// The title slots that hold buffer views.
     pub(crate) fn buffer_slots(&self) -> Vec<u32> {
+        if bits::buffer_bits() {
+            return bits::listed(&self.buffer_bits, None);
+        }
+        self.buffers_caught_up();
         let mut slots: Vec<u32> = Vec::new();
         for part in &self.buffers {
             slots.extend(part.lock().unwrap_or_else(|e| e.into_inner()).iter());
@@ -1980,10 +2042,35 @@ impl HostHeap {
     /// [`HostHeap::buffer_slots`] whose number is `phase` mod 16 (the
     /// sweep's sixteenth: not all of them copied first).
     pub(crate) fn buffer_slots_in(&self, phase: u64) -> Vec<u32> {
+        if bits::buffer_bits() {
+            return bits::listed(&self.buffer_bits, Some(phase % PARTS as u64));
+        }
+        self.buffers_caught_up();
         let part = self.buffers[(phase % PARTS as u64) as usize]
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         part.iter().copied().collect()
+    }
+
+    /// `buffers` made again from `buffer_bits` if writes with
+    /// `VICTORY_BUFFER_BITS` on left it behind. Each part under its lock,
+    /// where writes with the switch off change it and its bits together; a
+    /// write with the switch on during this marks it behind again after its
+    /// bit, so the next look makes it again.
+    fn buffers_caught_up(&self) {
+        if !self
+            .buffers_stale
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        bits::COUNTS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        for (p, part) in self.buffers.iter().enumerate() {
+            let mut buffers = part.lock().unwrap_or_else(|e| e.into_inner());
+            *buffers = bits::listed(&self.buffer_bits, Some(p as u64))
+                .into_iter()
+                .collect();
+        }
     }
 
     /// The title slots whose buffer view was written, or went, since the
@@ -2113,12 +2200,26 @@ impl HostHeap {
             }
         }
         let part = index as usize % PARTS;
-        let mut buffers = self.buffers[part].lock().unwrap_or_else(|e| e.into_inner());
-        let was = if stride.is_some() {
-            buffers.insert(index);
-            true
+        let holds = stride.is_some();
+        // `VICTORY_BUFFER_BITS`: the bit alone, `buffers` marked as behind.
+        let quick = bits::buffer_bits()
+            .then(|| bits::put(&self.buffer_bits, index, holds))
+            .flatten();
+        let was = if let Some(before) = quick {
+            if !self.buffers_stale.load(std::sync::atomic::Ordering::SeqCst) {
+                self.buffers_stale
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            holds || before
         } else {
-            buffers.remove(&index)
+            let mut buffers = self.buffers[part].lock().unwrap_or_else(|e| e.into_inner());
+            bits::put(&self.buffer_bits, index, holds);
+            if holds {
+                buffers.insert(index);
+                true
+            } else {
+                buffers.remove(&index)
+            }
         };
         if was {
             self.changed[part]
@@ -4089,6 +4190,126 @@ mod tests {
             (1, 0),
             "then it is left alone"
         );
+    }
+
+    /// `VICTORY_TEXTURE_QUICK`: the queue's bit for a slot is set exactly
+    /// while the queue holds the slot, through every way in and out
+    /// (written, changed, done for the write or for an older one, remove,
+    /// held, take), whatever the order.
+    #[test]
+    fn the_texture_queue_bits_follow_its_slots() {
+        let queued: std::sync::Arc<[std::sync::atomic::AtomicU64]> = bits::bits(130).into();
+        let mut q = TextureQueue::with_bits(queued.clone());
+        let check = |q: &TextureQueue, step: usize| {
+            for i in 0..130u32 {
+                assert_eq!(
+                    bits::get(&queued, i),
+                    Some(q.slots.contains_key(&i)),
+                    "slot {i} after step {step}"
+                );
+            }
+        };
+        // A fixed pseudo-random walk over a few slots in two words.
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        for step in 0..4000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let index = [0u32, 1, 63, 64, 65, 127, 129][(x % 7) as usize];
+            let frame = step as u64;
+            match (x >> 8) % 7 {
+                0 => q.written(index, frame, 0, false),
+                1 => q.written(index, frame, frame + 2, true),
+                2 => q.changed(index, frame, frame + 1),
+                3 => q.remove(index),
+                4 => {
+                    // Done for the write the pass was handed, or an older one.
+                    let write = q.slots.get(&index).map_or(0, |w| w.write);
+                    let write = if (x >> 16) & 1 == 0 {
+                        write
+                    } else {
+                        write.saturating_sub(1)
+                    };
+                    q.done(index, write);
+                }
+                5 => {
+                    let write = q.slots.get(&index).map_or(0, |w| w.write);
+                    q.later(index, write, frame, 4);
+                    q.hold(index, write, frame + 1);
+                    q.room(frame);
+                }
+                _ => {
+                    let _ = q.take(index);
+                }
+            }
+            check(&q, step);
+        }
+    }
+
+    /// `VICTORY_BUFFER_BITS`: the bitset holds the slots `note_buffer`
+    /// says hold buffer views, by sixteenth as the locked sets do, and the
+    /// sets made again from it after writes that left them behind match.
+    #[test]
+    fn buffer_bits_hold_the_buffer_slots_and_the_sets_catch_up() {
+        let Some(heap) = HostHeap::new(false, 64) else {
+            return;
+        };
+        // Writes as either switch would make them: bits always, the sets
+        // only from the locked path.
+        for i in [1u32, 17, 33, 40, 63] {
+            bits::put(&heap.buffer_bits, i, true);
+        }
+        heap.buffers_stale
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        heap.buffers_caught_up();
+        let from_sets =
+            |p: usize| -> Vec<u32> { heap.buffers[p].lock().unwrap().iter().copied().collect() };
+        assert_eq!(from_sets(1), vec![1, 17, 33]);
+        assert_eq!(from_sets(8), vec![40]);
+        assert_eq!(from_sets(15), vec![63]);
+        assert_eq!(bits::listed(&heap.buffer_bits, Some(1)), vec![1, 17, 33]);
+        assert_eq!(
+            bits::listed(&heap.buffer_bits, None),
+            vec![1, 17, 33, 40, 63]
+        );
+        assert!(!heap.buffers_stale.load(std::sync::atomic::Ordering::SeqCst));
+        // Not behind: the sets are left as they are.
+        heap.buffers[1].lock().unwrap().insert(49);
+        heap.buffers_caught_up();
+        assert_eq!(from_sets(1), vec![1, 17, 33, 49]);
+    }
+
+    /// Buffer slots as `note_buffer` notes them, read back by the heap
+    /// pass's calls, with `VICTORY_BUFFER_BITS` and `VICTORY_TEXTURE_QUICK`
+    /// as the run's environment sets them (the suite runs off and on): a
+    /// buffer view's slot is listed, by sixteenth too, until another view
+    /// is written there; and every change is in `buffer_changes`.
+    #[test]
+    fn buffer_slots_follow_the_views_written_whatever_the_switches() {
+        let Some(heap) = HostHeap::new(false, 64) else {
+            return;
+        };
+        let resource = [1, 0, 0, 0, 0x4000, 0, 1, 0x10001, 0, 1, 0, 1, 0, 0];
+        let mut desc = [0u32; 16];
+        (desc[1], desc[6], desc[7], desc[10], desc[11]) = (1, 64, 16, 0x1000, 0x6);
+        let buffer = View::Placed(false, resource, desc);
+        let constant = View::Constant(0x1_0000_1000, 256);
+        for i in [2u32, 18, 34, 50, 7] {
+            let _ = heap.note_buffer(i, Some(&buffer), false);
+        }
+        assert_eq!(heap.buffer_slots(), vec![2, 7, 18, 34, 50]);
+        assert_eq!(heap.buffer_slots_in(2), vec![2, 18, 34, 50]);
+        let _ = heap.note_buffer(18, Some(&constant), false);
+        let _ = heap.note_buffer(7, None, false);
+        assert_eq!(heap.buffer_slots(), vec![2, 34, 50]);
+        assert_eq!(heap.buffer_slots_in(2), vec![2, 34, 50]);
+        assert!(heap.buffer_slots_in(7).is_empty());
+        let mut changes = heap.buffer_changes();
+        changes.sort_unstable();
+        assert_eq!(changes, vec![2, 7, 18, 34, 50]);
+        // A slot never a buffer's, written with another view: no change.
+        let _ = heap.note_buffer(9, Some(&constant), false);
+        assert!(heap.buffer_changes().is_empty());
     }
 
     /// A null 3D UAV made on the real device leaves it alive.
