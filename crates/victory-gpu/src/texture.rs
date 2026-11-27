@@ -2654,6 +2654,13 @@ fn absent_verify() -> bool {
 /// without telling ([`crate::descriptor::host::remapped`]) is found within
 /// it.
 fn absent_ms() -> u64 {
+    if absent_long() {
+        return ABSENT_LONG_MS;
+    }
+    absent_base_ms()
+}
+
+fn absent_base_ms() -> u64 {
     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MS.get_or_init(|| {
         std::env::var("VICTORY_MAPPED_ABSENT_MS")
@@ -2662,6 +2669,21 @@ fn absent_ms() -> u64 {
             .unwrap_or(1000)
     })
 }
+
+/// Whether a page found absent is taken as absent for [`ABSENT_LONG_MS`]
+/// instead of [`absent_base_ms`] (`VICTORY_MAPPED_ABSENT_LONG=1`; off by
+/// default; in-run A/B). The runtime's maps, unmaps and kernel writes still
+/// forget it at once ([`absent_forget`]). Run 594: ~470-520 one-byte reads
+/// a frame still failed (5.9 ms of the recording threads in
+/// `mapped_bytes`), the same blocks read again each second. One in
+/// [`ABSENT_LONG_TURN`] of the pages left out only for the longer time is
+/// read anyway, and one found there is counted (missed).
+fn absent_long() -> bool {
+    crate::toggled!("VICTORY_MAPPED_ABSENT_LONG")
+}
+
+const ABSENT_LONG_MS: u64 = 8000;
+const ABSENT_LONG_TURN: u64 = 8;
 
 /// Since the last frame line: calls of [`mapped_bytes`]; pages asked about
 /// by it and by [`readable`]; `QueryWorkingSetEx` questions; one-byte
@@ -2756,11 +2778,20 @@ fn pages_there(at: &[usize], out: &mut Vec<bool>) {
                 continue;
             }
             let page = a / KERNEL_PAGE;
-            let known = ABSENT_ANY.load(Relaxed)
-                && absent_with(|m| m.get(&page).is_some_and(|&t| now.saturating_sub(t) < most));
+            let age = if ABSENT_ANY.load(Relaxed) {
+                absent_with(|m| m.get(&page).map(|&t| now.saturating_sub(t)))
+            } else {
+                None
+            };
+            let known = age.is_some_and(|age| age < most);
             if known {
                 MAPPED[5].fetch_add(1, Relaxed);
-                if consult {
+                // Left out only for the longer time: one in a turn read
+                // anyway (`absent_long`).
+                static TURN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let spot = age.is_some_and(|age| age >= absent_base_ms())
+                    && TURN.fetch_add(1, Relaxed).is_multiple_of(ABSENT_LONG_TURN);
+                if consult && !spot {
                     out.push(false);
                     continue;
                 }
@@ -2819,11 +2850,12 @@ pub(crate) fn mapped_line(frames: f64) {
     }
     let c = [0, 1, 2, 3, 4, 5, 6].map(|i| MAPPED[i].swap(0, Relaxed) as f64 / frames);
     tracing::info!(
-        "texture memory questions per frame (VICTORY_MAPPED_BATCH={}, VICTORY_MAPPED_ABSENT={}{}): {:.0} mapped_bytes calls, \
+        "texture memory questions per frame (VICTORY_MAPPED_BATCH={}, VICTORY_MAPPED_ABSENT={}, VICTORY_MAPPED_ABSENT_LONG={}{}): {:.0} mapped_bytes calls, \
          {:.0} pages asked about, {:.0} working-set questions, {:.0} one-byte reads, {:.0} of them failed; {:.0} pages known absent \
          (not read with the switch on), {:.2} of them read and found there",
         u8::from(mapped_batch()),
         u8::from(mapped_absent()),
+        u8::from(absent_long()),
         if absent_verify() { ", verify" } else { "" },
         c[0],
         c[1],
