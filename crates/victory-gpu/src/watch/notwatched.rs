@@ -154,6 +154,45 @@ static STREAKS: std::sync::Mutex<Option<std::collections::HashMap<usize, u32>>> 
 static WALKED: [std::sync::atomic::AtomicU64; 5] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
+/// Diagnostics: of the bytes walked in chunks cold for 64 askings or more,
+/// per frame: in lazy copy-back's classes C/D; otherwise a whole 2 MiB
+/// chunk inside the walked range; a part of a chunk, in whole 64 KiB blocks;
+/// the rest of such parts; and (of all but lazy) write-combined memory.
+#[cfg(feature = "diagnostics")]
+static SPLIT: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Diagnostics: per chunk, whether Windows said it is write-combined (asked
+/// once).
+#[cfg(feature = "diagnostics")]
+static WC: std::sync::Mutex<Option<std::collections::HashMap<usize, bool>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(feature = "diagnostics")]
+fn write_combined(chunk: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEMORY_BASIC_INFORMATION, PAGE_WRITECOMBINE, VirtualQuery,
+    };
+    let mut guard = WC.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(std::collections::HashMap::new);
+    if map.len() > 1 << 16 {
+        map.clear();
+    }
+    *map.entry(chunk).or_insert_with(|| {
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        let answered = unsafe {
+            VirtualQuery(
+                (chunk << CHUNK_SHIFT) as *const _,
+                &mut info,
+                size_of_val(&info),
+            )
+        } != 0;
+        answered && info.Protect & PAGE_WRITECOMBINE != 0
+    })
+}
+
 /// A successful asking walked `[start, end)` and found the pages at
 /// `found` (addresses) written (diagnostics): each chunk's streak, and the
 /// bytes walked by streak.
@@ -179,6 +218,27 @@ pub(super) fn cold_note(start: usize, end: usize, found: &[usize]) {
         // Bucketed by the streak before this asking: how long it had been
         // cold when walked again.
         WALKED[bucket(*streak)].fetch_add((b - a) as u64, std::sync::atomic::Ordering::Relaxed);
+        if bucket(*streak) == BUCKETS.len() - 1 {
+            use std::sync::atomic::Ordering::Relaxed;
+            let base = chunk << CHUNK_SHIFT;
+            let bytes = (b - a) as u64;
+            if super::lazy_region(base, 1 << CHUNK_SHIFT) {
+                SPLIT[0].fetch_add(bytes, Relaxed);
+            } else {
+                if a == base && b == base + (1 << CHUNK_SHIFT) {
+                    SPLIT[1].fetch_add(bytes, Relaxed);
+                } else {
+                    const BLOCK: usize = 64 << 10;
+                    let (ba, bb) = (a.div_ceil(BLOCK) * BLOCK, b / BLOCK * BLOCK);
+                    let whole = bb.saturating_sub(ba) as u64;
+                    SPLIT[2].fetch_add(whole, Relaxed);
+                    SPLIT[3].fetch_add(bytes - whole, Relaxed);
+                }
+                if write_combined(chunk) {
+                    SPLIT[4].fetch_add(bytes, Relaxed);
+                }
+            }
+        }
         if written.binary_search(&chunk).is_ok() {
             *streak = 0;
         } else {
@@ -213,6 +273,18 @@ pub(super) fn line(frames: f64) {
             mb[2],
             mb[3],
             mb[4]
+        );
+        let split = SPLIT
+            .each_ref()
+            .map(|w| w.swap(0, Relaxed) as f64 / (1 << 20) as f64 / frames);
+        tracing::info!(
+            "  of the 64+ walk per frame: {:.0} MB in lazy copy-back's classes (C/D); else {:.0} MB whole 2 MiB chunks inside the range, \
+             {:.0} MB parts of chunks in whole 64 KiB blocks, {:.0} MB the rest; write-combined (not lazy) {:.0} MB",
+            split[0],
+            split[1],
+            split[2],
+            split[3],
+            split[4]
         );
     }
 }

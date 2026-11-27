@@ -75,6 +75,19 @@ static TURNS: AtomicU64 = AtomicU64::new(0);
 /// out of walks, writes found in a guarded chunk (missed by the guard).
 static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
+/// Since the last frame line: chunks that turned cold, of them skipped as
+/// lazy copy-back's, and refusals by reason (not committed read-write
+/// throughout, write-combined, the protection call failed).
+static WHY: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// A chunk turned cold (`lazy`: and was left to lazy copy-back).
+pub(super) fn turned(lazy: bool) {
+    WHY[0].fetch_add(1, Relaxed);
+    if lazy {
+        WHY[1].fetch_add(1, Relaxed);
+    }
+}
+
 fn cold() -> std::sync::MutexGuard<'static, BTreeSet<usize>> {
     COLD.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -182,6 +195,15 @@ pub(super) fn guard(chunk: usize) -> bool {
         && info.State == MEM_COMMIT
         && info.Protect == PAGE_READWRITE
         && info.BaseAddress as usize + info.RegionSize >= at + CHUNK;
+    if !whole {
+        const PAGE_WRITECOMBINE: u32 = 0x400;
+        WHY[if answered && info.State == MEM_COMMIT && info.Protect & PAGE_WRITECOMBINE != 0 {
+            3
+        } else {
+            2
+        }]
+        .fetch_add(1, Relaxed);
+    }
     let mut set = cold();
     let guarded = whole && {
         let mut old = 0;
@@ -195,6 +217,9 @@ pub(super) fn guard(chunk: usize) -> bool {
         COUNTS[0].fetch_add(1, Relaxed);
     } else {
         COUNTS[1].fetch_add(1, Relaxed);
+        if whole {
+            WHY[4].fetch_add(1, Relaxed);
+        }
         drop(set);
         reset(chunk);
     }
@@ -296,6 +321,12 @@ pub(super) fn line(frames: f64) {
         if verify() { ", verify" } else { "" },
         n * CHUNK >> 20,
         skipped / (1 << 20) as f64
+    );
+    let [turned, lazy, not_whole, wc, failed] =
+        [0, 1, 2, 3, 4].map(|i| WHY[i].swap(0, Relaxed) as f64 / frames);
+    tracing::info!(
+        "  cold chunks per frame: {turned:.2} turned cold, {lazy:.2} of them left to lazy copy-back; refused: {not_whole:.2} not committed \
+         read-write throughout, {wc:.2} write-combined, {failed:.2} the protection call failed"
     );
 }
 

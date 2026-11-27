@@ -147,7 +147,9 @@ fn walk(j: &mut Journal, first: usize, last: usize) -> Option<usize> {
     if cold::on() {
         for chunk in turned {
             let at = chunk << cold::SHIFT;
-            if lazy_region(at, cold::CHUNK) || !cold::guard(chunk) {
+            let lazy = lazy_region(at, cold::CHUNK);
+            cold::turned(lazy);
+            if lazy || !cold::guard(chunk) {
                 continue;
             }
             // Written between the walk and the guard: the bits are still
