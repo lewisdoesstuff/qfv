@@ -3746,11 +3746,12 @@ mod merge_runs_tests {
 /// may write and that the title wrote since it was last copied. The
 /// refresh leaves ranges shaders are writing alone (`Shadow::update`), so
 /// the title's bytes there would reach the card a submission late.
-/// `VICTORY_STALE_SLOT` (off; flips with the in-run A/B): [`stale_under_flights`]
-/// keeps each copy's answer on the copy ([`crate::shadow::Shadow::flight_slot`]),
-/// not in a map.
+/// `VICTORY_STALE_SLOT` (on by default since run 579, `=0` off; flips with
+/// the in-run A/B): [`stale_under_flights`] keeps each copy's answer on the
+/// copy ([`crate::shadow::Shadow::flight_slot`]), not in a map. Run 579:
+/// -3.5 +-2.6 ms wall over the clean cycles, 3 of 3, p90 -11 ms.
 fn stale_slot() -> bool {
-    crate::toggled!("VICTORY_STALE_SLOT")
+    crate::toggled!("VICTORY_STALE_SLOT", on)
 }
 
 fn stale_under_flights(runs: &[&HostList]) -> bool {
