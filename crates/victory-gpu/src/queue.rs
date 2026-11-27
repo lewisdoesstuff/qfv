@@ -665,9 +665,41 @@ mod join_mode_tests {
     }
 }
 
-/// The most parts joined into one host submission (`VICTORY_JOIN_MOST`, 4).
+/// Whether [`join_parts`] joins more at a time: [`join_most`] and
+/// [`join_lists`] become `VICTORY_JOIN_WIDE_MOST` (16) parts and
+/// `VICTORY_JOIN_WIDE_LISTS` (192) lists (`VICTORY_JOIN_WIDE=1`; off by
+/// default; flips with the in-run A/B).
+///
+/// Why: in m1 (run 468) a host submission took 3.6 parts on average against
+/// the cap of 4, 11-18 host submissions a frame. Peppa's
+/// VICTORY_MERGE_SUBMISSIONS (9cbc10100; LooperSalty/AnyXboxX #337 by
+/// Skyfrye), the same joining of consecutive title submissions with no part
+/// cap, took about 41 a frame to 8 there: -1.9 ms in 10 of 11 cycles. The
+/// fixed work of a host submission (the write-watch asking, the card
+/// copies' passes, the heaps' records, a relay flight) is paid once per
+/// submission. The card has less work queued meanwhile, so it is measured.
+#[cfg(windows)]
+fn join_wide() -> bool {
+    crate::toggled!("VICTORY_JOIN_WIDE")
+}
+
+#[cfg(windows)]
+fn wide_value(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(default)
+}
+
+/// The most parts joined into one host submission (`VICTORY_JOIN_MOST`, 4;
+/// [`join_wide`]: `VICTORY_JOIN_WIDE_MOST`, 16).
 #[cfg(windows)]
 fn join_most() -> usize {
+    if join_wide() {
+        static WIDE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        return *WIDE.get_or_init(|| wide_value("VICTORY_JOIN_WIDE_MOST", 16));
+    }
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
         std::env::var("VICTORY_JOIN_MOST")
@@ -678,9 +710,14 @@ fn join_most() -> usize {
     })
 }
 
-/// The most host lists joined into one host submission (`VICTORY_JOIN_LISTS`, 48).
+/// The most host lists joined into one host submission (`VICTORY_JOIN_LISTS`, 48;
+/// [`join_wide`]: `VICTORY_JOIN_WIDE_LISTS`, 192).
 #[cfg(windows)]
 fn join_lists() -> usize {
+    if join_wide() {
+        static WIDE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        return *WIDE.get_or_init(|| wide_value("VICTORY_JOIN_WIDE_LISTS", 192));
+    }
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
         std::env::var("VICTORY_JOIN_LISTS")
