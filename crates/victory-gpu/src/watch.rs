@@ -2630,13 +2630,14 @@ pub(crate) fn quiet_mark(start: usize, end: usize) -> Option<(u64, u64)> {
     Some((ahead, sum))
 }
 
-/// `VICTORY_JOURNAL_FLAT` (off; flips with the in-run A/B): [`nothing_noted`]
+/// `VICTORY_JOURNAL_FLAT` (on by default since run 584, `=0` off; flips with
+/// the in-run A/B; run 584: -2.4 +-1.3 ms wall, 4 of 4): [`nothing_noted`]
 /// reads the pages' last writes off a flat array ([`states::STAMPS`]) under
 /// the journal's lock, not by walking the journal's tree over the range
 /// (run 568: `nothing_new` 2.8 ms a frame on the submitting thread, most of
 /// it the tree's search and steps).
 fn journal_flat() -> bool {
-    crate::toggled!("VICTORY_JOURNAL_FLAT")
+    crate::toggled!("VICTORY_JOURNAL_FLAT", on)
 }
 
 /// [`nothing_new`], whatever the switch says.
