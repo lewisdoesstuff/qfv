@@ -107,6 +107,8 @@ mod draw;
 mod drvwatch;
 pub mod dxgi;
 pub mod fence;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod fetch_rate;
 #[cfg(windows)]
 mod fpsbox;
 pub mod frame;

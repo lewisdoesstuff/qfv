@@ -97,6 +97,8 @@ impl Meter {
             }
         }
         crate::shadow::back_line(frames);
+        #[cfg(feature = "diagnostics")]
+        crate::fetch_rate::line(frames);
         {
             let [passes, pieces, compares, scattered, scatter_pieces] =
                 [0, 1, 2, 3, 4].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);

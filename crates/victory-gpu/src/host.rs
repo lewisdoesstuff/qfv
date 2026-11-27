@@ -6176,6 +6176,8 @@ impl Host {
     ) {
         let us = waiting.elapsed().as_micros() as u64;
         RELAY_STATS[3].fetch_add(us, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        crate::fetch_rate::note(us, total);
         {
             use crate::shadow::CARD_STATS;
             CARD_STATS[3].fetch_add(pieces.len() as u64, Ordering::Relaxed);
