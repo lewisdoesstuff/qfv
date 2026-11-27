@@ -112,10 +112,15 @@ fn walk(j: &mut Journal, first: usize, last: usize) -> Option<usize> {
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     let mut anyway = Vec::new();
     let parts = cold::parts(first, last, PAGE, &mut anyway);
+    // Lazy copy-back's owned pages walked owned before
+    // (`VICTORY_WATCH_SKIP_OWNED`): left out.
+    let token = crate::owner::walk_begin();
+    let mut owned_anyway = Vec::new();
+    let parts = skip_owned(parts, &mut owned_anyway);
     let need = (last - first) * PAGE / KERNEL_PAGE;
     j.found.resize(need.max(j.found.len()), 0);
     let mut total = 0;
-    for (a, b) in parts {
+    for &(a, b) in &parts {
         let mut count = (b - a) * PAGE / KERNEL_PAGE;
         let mut granularity = 0;
         // SAFETY: the answer buffer holds `count` entries past `total`
@@ -140,6 +145,24 @@ fn walk(j: &mut Journal, first: usize, last: usize) -> Option<usize> {
             return None;
         }
         total += count;
+    }
+    if skip_owned_on() && crate::owner::on() {
+        for &(a, b) in &parts {
+            crate::owner::walked(a, b, token);
+        }
+        // Skippable pages walked anyway (their turn, or verify) and found
+        // written: the CPU wrote them with no fault. Counted; walked again.
+        if !owned_anyway.is_empty() {
+            let mut written: Vec<usize> = j.found[..total].iter().map(|&at| at / PAGE).collect();
+            written.sort_unstable();
+            written.dedup();
+            for &page in &owned_anyway {
+                if written.binary_search(&page).is_ok() {
+                    OWNED_COUNTS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    crate::owner::walk_unmark(page);
+                }
+            }
+        }
     }
     #[cfg(feature = "diagnostics")]
     notwatched::cold_note(first * PAGE, last * PAGE, &j.found[..total]);
@@ -175,6 +198,102 @@ fn walk(j: &mut Journal, first: usize, last: usize) -> Option<usize> {
         }
     }
     Some(total)
+}
+
+/// Whether lazy copy-back's owned pages are left out of the write watch's
+/// walks once a walk has walked them owned (`VICTORY_WATCH_SKIP_OWNED=1`;
+/// off by default; in-run A/B).
+///
+/// An owned page has no CPU access (lazy copy-back took it away when it
+/// claimed the page, `crate::owner`): the CPU cannot write it without a
+/// fault, which releases the page first (its word changes, so it is walked
+/// again) and then lets the write through, which sets its watch bit. So
+/// once a walk has taken what was written before the claim (the walk marks
+/// the page with its owner word: [`crate::owner::walked`]), walking it
+/// again finds nothing until the word changes. Pages being released, held
+/// claims (class C's check after arming) and other addresses of owned
+/// pages are always walked. Run 552: 640-744 MB a frame of the walks lay
+/// in lazy copy-back's memory unwritten for 64 askings and more.
+/// One in [`SKIP_TURN`] of the pages left out is walked anyway, and a write
+/// found there is counted as missed; `VICTORY_WATCH_SKIP_OWNED_VERIFY=1`
+/// walks them all (counting, not saving).
+fn skip_owned_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = SKIP_OWNED_TEST.with(std::cell::Cell::get) {
+        return on;
+    }
+    crate::toggled!("VICTORY_WATCH_SKIP_OWNED")
+}
+
+#[cfg(test)]
+thread_local! {
+    static SKIP_OWNED_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn skip_owned_verify() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_WATCH_SKIP_OWNED_VERIFY").is_some_and(|v| v == "1")
+    })
+}
+
+/// One in this many pages a walk could leave out is walked anyway.
+const SKIP_TURN: u64 = 16;
+
+/// Since the last frame line: bytes left out, pages walked anyway, writes
+/// found in pages that could have been left out (missed).
+static OWNED_COUNTS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// `parts` (pages) without the pages [`crate::owner::walk_skips`] allows to
+/// leave out; those walked anyway go to `anyway`.
+fn skip_owned(parts: Vec<(usize, usize)>, anyway: &mut Vec<usize>) -> Vec<(usize, usize)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !skip_owned_on() || !crate::owner::on() {
+        return parts;
+    }
+    static TURNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let verify = skip_owned_verify();
+    let mut out = Vec::with_capacity(parts.len());
+    for (a, b) in parts {
+        let mut from = a;
+        for page in a..b {
+            if !crate::owner::walk_skips(page) {
+                continue;
+            }
+            if verify || TURNS.fetch_add(1, Relaxed) % SKIP_TURN == 0 {
+                anyway.push(page);
+                OWNED_COUNTS[1].fetch_add(1, Relaxed);
+                continue;
+            }
+            if page > from {
+                out.push((from, page));
+            }
+            from = page + 1;
+            OWNED_COUNTS[0].fetch_add(PAGE as u64, Relaxed);
+        }
+        if b > from {
+            out.push((from, b));
+        }
+    }
+    out
+}
+
+/// The frame line of [`skip_owned_on`].
+fn skip_owned_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if frames <= 0.0 {
+        return;
+    }
+    let [left, anyway, missed] =
+        [0, 1, 2].map(|i| OWNED_COUNTS[i].swap(0, Relaxed) as f64 / frames);
+    tracing::info!(
+        "write-watch walks per frame leaving out lazy copy-back's owned pages (VICTORY_WATCH_SKIP_OWNED={}{}): {:.0} MB left out, \
+         {anyway:.0} pages walked anyway, {missed:.2} of them found written (missed)",
+        u8::from(skip_owned_on()),
+        if skip_owned_verify() { ", verify" } else { "" },
+        left / (1 << 20) as f64
+    );
 }
 
 /// Pages found written outside an asking's own notes: noted under a new
@@ -3565,6 +3684,7 @@ fn lazy_count(k: Lazy) {
 pub(crate) fn lazy_line(frames: f64) {
     notwatched::line(frames);
     cold::line(frames);
+    skip_owned_line(frames);
     ahead_line(frames);
     states::line();
     if !crate::owner::on() || frames <= 0.0 {
@@ -5625,6 +5745,104 @@ mod write_back_tests {
             let other = Private::new(1);
             title_memory_reserved(other.at, BLOCK, 0x4, 0x2000_3000);
             assert_eq!(lazy_candidates(other.at, other.at + BLOCK), vec![]);
+        }
+
+        /// `VICTORY_WATCH_SKIP_OWNED` on this thread while it lives.
+        struct SkipOwned;
+
+        impl SkipOwned {
+            fn on() -> SkipOwned {
+                crate::watch::SKIP_OWNED_TEST.with(|t| t.set(Some(true)));
+                SkipOwned
+            }
+        }
+
+        impl Drop for SkipOwned {
+            fn drop(&mut self) {
+                crate::watch::SKIP_OWNED_TEST.with(|t| t.set(None));
+            }
+        }
+
+        /// Whether the last asking of `c` found page `page` written.
+        fn found_now(c: &Private, page: usize) -> bool {
+            let (now, written) = written_now(c.at, c.at + c.len).expect("write-watched");
+            written.iter().any(|&(p, w)| p == page && w == now)
+        }
+
+        fn left_out() -> u64 {
+            crate::watch::OWNED_COUNTS[0].load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        /// An owned page is walked once after its claim (marked), then left
+        /// out; a title write faults it released (walked again) and the
+        /// next asking finds the write.
+        #[test]
+        fn an_owned_page_walked_once_is_left_out_until_a_write_releases_it() {
+            let _s = hooks();
+            let _on = SkipOwned::on();
+            let c = Private::new(2);
+            c.refresh();
+            claim_at(c.at, 2);
+            let page = c.at / PAGE;
+            assert!(!owner::walk_skips(page), "not walked since the claim");
+            c.refresh();
+            assert!(owner::walk_skips(page), "walked owned: marked");
+            let before = left_out();
+            c.refresh();
+            assert!(left_out() > before, "left out of the walk");
+            poke(c.at + 10, 0x22);
+            assert!(!owner::owned(page), "the fault released it");
+            assert!(!owner::walk_skips(page));
+            assert!(found_now(&c, page), "the write is found");
+        }
+
+        /// A write made before the claim (the page still read-write) is
+        /// found by the first asking after the claim: the page is not left
+        /// out before a walk has walked it owned.
+        #[test]
+        fn a_write_before_the_claim_is_found_after_it() {
+            let _s = hooks();
+            let _on = SkipOwned::on();
+            let c = Private::new(2);
+            c.refresh();
+            poke(c.at + BLOCK + 3, 0x33);
+            claim_at(c.at, 2);
+            let page = (c.at + BLOCK) / PAGE;
+            assert!(owner::owned(page));
+            assert!(
+                found_now(&c, page),
+                "found by the first asking after the claim"
+            );
+        }
+
+        /// A walk during which a claim began marks nothing; a held claim
+        /// (class C, checked after arming) is always walked; a release
+        /// (here our copy's) and a claim again make a page walked again.
+        #[test]
+        fn claims_during_a_walk_held_claims_and_releases_are_walked() {
+            let _s = hooks();
+            let _on = SkipOwned::on();
+            let c = Private::new(2);
+            c.refresh();
+            let token = owner::walk_begin();
+            claim_at(c.at, 1);
+            let page = c.at / PAGE;
+            owner::walked(page, page + 1, token);
+            assert!(!owner::walk_skips(page), "a claim began during the walk");
+            c.refresh();
+            assert!(owner::walk_skips(page));
+            owner::release(c.at, BLOCK, owner::Release::OurCopy);
+            assert!(!owner::walk_skips(page), "released: walked again");
+            claim_at(c.at, 1);
+            assert!(!owner::walk_skips(page), "claimed again: not walked since");
+            let held = claim_held_at(c.at + BLOCK, 1);
+            assert_eq!(held.held, vec![page + 1]);
+            c.refresh();
+            assert!(!owner::walk_skips(page + 1), "held: always walked");
+            assert!(owner::walk_skips(page));
+            for &h in &held.held {
+                owner::settle(h, true);
+            }
         }
 
         /// A page the title wrote after the copy took it, before the claim

@@ -394,10 +394,111 @@ pub(crate) fn claim_held(at: usize, len: usize, owner: Owner) -> Claimed {
 }
 
 fn claim_as(at: usize, len: usize, owner: Owner, hold: bool) -> Claimed {
-    let mut done = Claimed::default();
+    let done = Claimed::default();
     if len == 0 {
         return done;
     }
+    // A walk of the write watch meanwhile marks nothing ([`walk_begin`]):
+    // a page owned but not yet armed can still be written unseen.
+    CLAIMING.fetch_add(1, Ordering::AcqRel);
+    CLAIMS.fetch_add(1, Ordering::AcqRel);
+    let done = claim_inner(at, len, owner, hold, done);
+    CLAIMING.fetch_sub(1, Ordering::AcqRel);
+    done
+}
+
+/// Claims under way, and claims begun since the start (for [`walk_begin`]).
+static CLAIMING: AtomicU64 = AtomicU64::new(0);
+static CLAIMS: AtomicU64 = AtomicU64::new(0);
+
+/// Per page, the owner word a walk of the write watch saw when it walked
+/// the page owned and armed (`crate::watch`'s `VICTORY_WATCH_SKIP_OWNED`):
+/// while the page's word is still that one, the CPU cannot have written it
+/// without a fault (it has no access since before that walk, which took
+/// what came before), so later walks leave it out.
+static MARKS: [AtomicPtr<Box<[AtomicU64]>>; LEAVES] =
+    [const { AtomicPtr::new(std::ptr::null_mut()) }; LEAVES];
+
+fn mark_word(page: usize, make: bool) -> Option<&'static AtomicU64> {
+    let slot = MARKS.get(page / LEAF)?;
+    let mut at = slot.load(Ordering::Acquire);
+    if at.is_null() {
+        if !make {
+            return None;
+        }
+        // Only where owner words are (a page never owned is never marked).
+        word(page, false)?;
+        let made = Box::into_raw(Box::new(
+            (0..LEAF)
+                .map(|_| AtomicU64::new(0))
+                .collect::<Box<[AtomicU64]>>(),
+        ));
+        match slot.compare_exchange(
+            std::ptr::null_mut(),
+            made,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => at = made,
+            Err(theirs) => {
+                // SAFETY: ours, never shared.
+                drop(unsafe { Box::from_raw(made) });
+                at = theirs;
+            }
+        }
+    }
+    // SAFETY: leaves are never freed.
+    Some(&unsafe { &*at }[page % LEAF])
+}
+
+/// Before a walk of the write watch: a token for [`walked`], `None` if a
+/// claim is under way (then the walk marks nothing).
+pub(crate) fn walk_begin() -> Option<u64> {
+    let claims = CLAIMS.load(Ordering::Acquire);
+    (CLAIMING.load(Ordering::Acquire) == 0).then_some(claims)
+}
+
+/// A walk begun with `token` walked pages `[first, last)`: each page owned
+/// (not being released) is marked with its word, if no claim began or ran
+/// during the walk.
+pub(crate) fn walked(first: usize, last: usize, token: Option<u64>) {
+    let Some(token) = token else { return };
+    if CLAIMING.load(Ordering::Acquire) != 0 || CLAIMS.load(Ordering::Acquire) != token {
+        return;
+    }
+    for page in first..last {
+        let Some(w) = word(page, false) else { continue };
+        let cur = w.load(Ordering::Acquire);
+        if cur != 0 && cur & RELEASING == 0 {
+            if let Some(m) = mark_word(page, true) {
+                m.store(cur, Ordering::Release);
+            }
+        }
+    }
+}
+
+/// Whether a walk may leave `page` out: owned, armed, not being released,
+/// and walked owned under this same word since.
+#[inline]
+pub(crate) fn walk_skips(page: usize) -> bool {
+    let Some(w) = word(page, false) else {
+        return false;
+    };
+    let cur = w.load(Ordering::Acquire);
+    cur != 0
+        && cur & RELEASING == 0
+        && mark_word(page, false).is_some_and(|m| m.load(Ordering::Acquire) == cur)
+}
+
+/// A walk found `page` written though it skipped it as owned: it is walked
+/// again from now on.
+pub(crate) fn walk_unmark(page: usize) {
+    if let Some(m) = mark_word(page, false) {
+        m.store(0, Ordering::Release);
+    }
+}
+
+fn claim_inner(at: usize, len: usize, owner: Owner, hold: bool, mut done: Claimed) -> Claimed {
     let end = at.saturating_add(len);
     let first = at / PAGE;
     let last = end.div_ceil(PAGE);
@@ -441,6 +542,9 @@ fn claim_as(at: usize, len: usize, owner: Owner, hold: bool) -> Claimed {
             if w.compare_exchange(0, fresh, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
+                // A new claim: walked again before it is left out, even if
+                // its word is the one a walk marked before a release.
+                walk_unmark(page);
                 new.push(page);
             } else {
                 eager(&mut done, page);
@@ -731,6 +835,7 @@ fn release_pages(at: usize, len: usize, why: Release, whole: bool) -> Released {
             if let Some(word) = word(page, false) {
                 word.store(0, Ordering::Release);
             }
+            walk_unmark(page);
         }
         slab(|s| {
             if let Some(p) = s.pages.get_mut(&owner.copy) {
