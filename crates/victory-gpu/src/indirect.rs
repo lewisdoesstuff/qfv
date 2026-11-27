@@ -920,9 +920,15 @@ pub(crate) fn record_clamp_into(
             l.SetComputeRootSignature(&c.root);
             l.SetPipelineState(&c.pso);
             l.SetComputeRootUnorderedAccessView(4, budget);
-            l.SetComputeRootUnorderedAccessView(5, budget);
             *bound = crate::once_per_list::clamp_bind();
         }
+        // The notes slot: the program's notes for a dispatch
+        // (`indirect_split`), as the inline clamp binds them. Bound for
+        // every clamp: a dispatch's note written through the budget (256
+        // bytes) at its slot times 8 overwrote the budget's words, and past
+        // its end wrote out of bounds (runs 525/529: the card hung in a
+        // hoisted prelude with VICTORY_HOIST_DISPATCH=1).
+        l.SetComputeRootUnorderedAccessView(5, note.map_or(budget, |n| n.0));
         l.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
         l.SetComputeRootShaderResourceView(1, src_gpu);
         l.SetComputeRootShaderResourceView(2, count_gpu);
