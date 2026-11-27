@@ -38,11 +38,11 @@ const SLOTS: u32 = 8192;
 const SLOTS_BIG: u32 = 65536;
 
 /// Whether a thread keeps up to [`SLOTS_BIG`] views instead of [`SLOTS`]
-/// (`VICTORY_TABLE_BIG=1`; off by default; in-run A/B). Run 594: 10-15
+/// (on by default, `VICTORY_TABLE_BIG=0` turns it off; in-run A/B). Run 594: 10-15
 /// thousand cacheable views a frame were made as before because a thread's
 /// 8,192 slots were full, each a `CreateShaderResourceView` of its own.
 fn table_big() -> bool {
-    crate::toggled!("VICTORY_TABLE_BIG")
+    crate::toggled!("VICTORY_TABLE_BIG", on)
 }
 
 /// Whether the kept views are found by `crate::readable_once::Quick`
