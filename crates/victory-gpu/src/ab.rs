@@ -1,0 +1,253 @@
+//! Diagnostics: switches that change while the title runs, so that one run
+//! measures both sides in the same scene. `VICTORY_AB=<seconds>,<switch>[,<switch>..]`:
+//! every so many seconds, at a present, the next phase begins; switch number
+//! n is on in the phases whose number has bit n, so that all combinations
+//! come one after another, again and again. Each phase's frame times are
+//! logged at its end (the frames of its first second left out). A switch
+//! named here does not go by its own variable any more. `<a>+<b>` names
+//! several switches that share one bit (a bundle flipped as one).
+//!
+//! Ported from Peppacodes/playablegames-peppa (GPL-3.0) e042b3a6
+//! `crates/victory-gpu/src/ab.rs` (4137064c9 bundles), audited: it uses only
+//! the environment, a mutex, the clock and the log. The line format below is
+//! read by `tools/runq/measure.py` (the "A/B" table); keep it stable:
+//!
+//! `A/B phase <k> bits <b> on [<sw> ..]: <n> frames, wall <ms> ms/frame, median <ms>, p90 <ms>, p99 <ms>, over125 <pct>%, <d> draws a frame`
+//!
+//! Only the diagnostics build reads it; with `VICTORY_AB` unset nothing changes.
+
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
+
+/// Seconds at the start of each phase whose frames are not counted.
+const SETTLE_S: f64 = 1.0;
+
+struct Asked {
+    seconds: f64,
+    switches: Vec<String>,
+}
+
+fn parse(text: &str) -> Option<Asked> {
+    let mut parts = text.split(',').map(str::trim);
+    let seconds = parts
+        .next()?
+        .parse::<f64>()
+        .ok()
+        .filter(|s| *s > SETTLE_S)?;
+    let switches: Vec<String> = parts
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    (!switches.is_empty() && switches.len() <= 8).then_some(Asked { seconds, switches })
+}
+
+fn asked() -> Option<&'static Asked> {
+    static ASKED: OnceLock<Option<Asked>> = OnceLock::new();
+    ASKED
+        .get_or_init(|| {
+            let asked = parse(&std::env::var("VICTORY_AB").ok()?)?;
+            tracing::info!(
+                "A/B: every {} s, switches [{}] (first {SETTLE_S} s of each phase not counted)",
+                asked.seconds,
+                asked.switches.join(" ")
+            );
+            Some(asked)
+        })
+        .as_ref()
+}
+
+/// The switches that are on now, a bit each.
+static BITS: AtomicU32 = AtomicU32::new(0);
+
+/// Whether `switch` is on now, if it is one of those that change.
+#[allow(dead_code)]
+pub(crate) fn pick(switch: &str) -> Option<bool> {
+    bit(switch).map(on)
+}
+
+/// The number of `switch` among those that change.
+pub(crate) fn bit(switch: &str) -> Option<u32> {
+    Some(position(&asked()?.switches, switch)? as u32)
+}
+
+/// Which of `switches` holds `switch`, alone or in a `<a>+<b>` bundle.
+fn position(switches: &[String], switch: &str) -> Option<usize> {
+    switches
+        .iter()
+        .position(|s| s.split('+').any(|part| part == switch))
+}
+
+/// Whether the switch of that number is on now.
+pub(crate) fn on(bit: u32) -> bool {
+    BITS.load(Relaxed) >> bit & 1 != 0
+}
+
+/// The bits of phase `number` with `count` switches.
+fn bits_of(number: u64, count: usize) -> u32 {
+    (number % (1u64 << count)) as u32
+}
+
+/// What the run has seen of the phase under way.
+struct Phase {
+    started: std::time::Instant,
+    number: u64,
+    began: std::time::Instant,
+    last: std::time::Instant,
+    drawn: u64,
+    frames: Vec<f32>,
+    draws: u64,
+}
+
+/// A phase's frames: wall (mean), median, p90, p99, % over 125 ms.
+#[derive(Debug, PartialEq)]
+struct Summary {
+    wall: f32,
+    median: f32,
+    p90: f32,
+    p99: f32,
+    over125: f32,
+}
+
+fn summary(frames: &mut [f32]) -> Summary {
+    if frames.is_empty() {
+        return Summary {
+            wall: 0.0,
+            median: 0.0,
+            p90: 0.0,
+            p99: 0.0,
+            over125: 0.0,
+        };
+    }
+    let n = frames.len();
+    let wall = frames.iter().sum::<f32>() / n as f32;
+    frames.sort_by(f32::total_cmp);
+    let at = |q: usize| frames[(n * q / 100).min(n - 1)];
+    let over = frames.iter().filter(|f| **f > 125.0).count();
+    Summary {
+        wall,
+        median: frames[n / 2],
+        p90: at(90),
+        p99: at(99),
+        over125: over as f32 * 100.0 / n as f32,
+    }
+}
+
+/// The title's present is over (any thread; one at a time under the lock).
+/// `change`: called when another phase begins, before any switch changes,
+/// with what `switch` is and what it will be.
+pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
+    let Some(asked) = asked() else {
+        return;
+    };
+    static PHASE: Mutex<Option<Phase>> = Mutex::new(None);
+    let now = std::time::Instant::now();
+    let drawn = crate::draw::drawn();
+    let mut phase = PHASE.lock().unwrap_or_else(|e| e.into_inner());
+    let p = phase.get_or_insert_with(|| Phase {
+        started: now,
+        number: 0,
+        began: now,
+        last: now,
+        drawn,
+        frames: Vec::new(),
+        draws: 0,
+    });
+    if (now - p.began).as_secs_f64() > SETTLE_S {
+        p.frames.push((now - p.last).as_secs_f32() * 1000.0);
+        p.draws += drawn.saturating_sub(p.drawn);
+    }
+    (p.last, p.drawn) = (now, drawn);
+    let number = ((now - p.started).as_secs_f64() / asked.seconds) as u64;
+    if number == p.number {
+        return;
+    }
+    let (was, will) = (
+        bits_of(p.number, asked.switches.len()),
+        bits_of(number, asked.switches.len()),
+    );
+    let s = summary(&mut p.frames);
+    let on: Vec<&str> = asked
+        .switches
+        .iter()
+        .enumerate()
+        .filter(|(n, _)| was >> n & 1 != 0)
+        .map(|(_, s)| s.as_str())
+        .collect();
+    tracing::info!(
+        "A/B phase {} bits {was} on [{}]: {} frames, wall {:.1} ms/frame, median {:.1}, p90 {:.1}, p99 {:.1}, over125 {:.1}%, {:.0} draws a frame",
+        p.number,
+        on.join(" "),
+        p.frames.len(),
+        s.wall,
+        s.median,
+        s.p90,
+        s.p99,
+        s.over125,
+        p.draws as f64 / p.frames.len().max(1) as f64
+    );
+    for (n, switches) in asked.switches.iter().enumerate() {
+        for switch in switches.split('+') {
+            change(switch, was >> n & 1 != 0, will >> n & 1 != 0);
+        }
+    }
+    BITS.store(will, Relaxed);
+    (p.number, p.began, p.draws) = (number, now, 0);
+    p.frames.clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switches_and_seconds_are_read() {
+        let a = parse("10, VICTORY_A,VICTORY_B").unwrap();
+        assert_eq!(
+            (a.seconds, a.switches),
+            (10.0, vec!["VICTORY_A".to_string(), "VICTORY_B".to_string()])
+        );
+        assert!(parse("10").is_none());
+        assert!(parse("x,VICTORY_A").is_none());
+        assert!(parse("0,VICTORY_A").is_none());
+        assert!(parse("1,VICTORY_A").is_none());
+        assert!(parse("5,A,B,C,D,E,F,G,H,I").is_none());
+        assert!(parse("5,A,B,C,D,E,F,G,H").is_some());
+    }
+
+    #[test]
+    fn bundles_share_a_bit() {
+        let bundle = parse("10,VICTORY_A,VICTORY_B+VICTORY_C").unwrap().switches;
+        assert_eq!(bundle.len(), 2);
+        assert_eq!(position(&bundle, "VICTORY_A"), Some(0));
+        assert_eq!(position(&bundle, "VICTORY_B"), Some(1));
+        assert_eq!(position(&bundle, "VICTORY_C"), Some(1));
+        assert_eq!(position(&bundle, "VICTORY_B+VICTORY_C"), None);
+        assert_eq!(position(&bundle, "VICTORY_D"), None);
+        assert_eq!(pick("VICTORY_NONE_SUCH"), None);
+    }
+
+    #[test]
+    fn phases_walk_every_combination() {
+        let one: Vec<u32> = (0..5).map(|n| bits_of(n, 1)).collect();
+        assert_eq!(one, [0, 1, 0, 1, 0]);
+        let two: Vec<u32> = (0..9).map(|n| bits_of(n, 2)).collect();
+        assert_eq!(two, [0, 1, 2, 3, 0, 1, 2, 3, 0]);
+        assert_eq!(bits_of(255, 8), 255);
+        assert_eq!(bits_of(256, 8), 0);
+    }
+
+    #[test]
+    fn frames_are_summed_up() {
+        let mut f: Vec<f32> = (1..=100).map(|n| n as f32).collect();
+        f.push(200.0);
+        f.reverse();
+        let s = summary(&mut f);
+        assert_eq!(s.median, 51.0);
+        assert_eq!(s.p90, 91.0);
+        assert_eq!(s.p99, 100.0);
+        assert!((s.over125 - 100.0 / 101.0).abs() < 1e-4);
+        assert!((s.wall - (5050.0 + 200.0) / 101.0).abs() < 1e-3);
+        assert_eq!(summary(&mut []).wall, 0.0);
+        assert_eq!(summary(&mut [30.0, 10.0, 20.0]).median, 20.0);
+    }
+}

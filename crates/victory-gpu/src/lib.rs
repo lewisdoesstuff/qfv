@@ -24,6 +24,48 @@ macro_rules! budget {
     };
 }
 
+/// (`ab`) An on/off switch read at its decision point. Off unless its variable is
+/// set and not `0` (`toggled!("VICTORY_X")`), or on unless it is `0`
+/// (`toggled!("VICTORY_X", on)`). Read once, except in diagnostics builds when
+/// `VICTORY_AB` names it: then it follows the current A/B phase (an atomic
+/// load per call).
+#[macro_export]
+#[doc(hidden)]
+macro_rules! toggled {
+    ($name:literal) => {
+        $crate::toggled!(@ $name, false)
+    };
+    ($name:literal, on) => {
+        $crate::toggled!(@ $name, true)
+    };
+    (@ $name:literal, $default:expr) => {{
+        fn from_env() -> bool {
+            match std::env::var_os($name) {
+                None => $default,
+                Some(v) => v != "0",
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            static BIT: std::sync::OnceLock<Result<bool, u32>> = std::sync::OnceLock::new();
+            match BIT.get_or_init(|| match $crate::ab::bit($name) {
+                Some(bit) => Err(bit),
+                None => Ok(from_env()),
+            }) {
+                Ok(on) => *on,
+                Err(bit) => $crate::ab::on(*bit),
+            }
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(from_env)
+        }
+    }};
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+mod ab;
 #[cfg(windows)]
 mod ambient;
 #[cfg(all(windows, feature = "diagnostics"))]

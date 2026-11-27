@@ -1440,6 +1440,9 @@ extern "system" fn present(
         crate::framelog::frame();
         #[cfg(feature = "diagnostics")]
         crate::fence::pace::frame();
+        // `VICTORY_AB`: the next phase may begin (switches flip here).
+        #[cfg(feature = "diagnostics")]
+        crate::ab::presented(|_, _, _| {});
     }
     hr
 }
