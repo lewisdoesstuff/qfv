@@ -401,6 +401,12 @@ fn hoist_cut(this: This) {
         return;
     };
     current.close();
+    // `VICTORY_CUT_MEMOS` (on; `=0` off): what the part so far noted is not
+    // noted again by the part after it (run 542: ~200 cuts a frame cost
+    // ~22 ms of recording and ~7 ms of the submit thread's preparing).
+    if crate::toggled!("VICTORY_CUT_MEMOS", on) {
+        current.hand_memos(&fresh);
+    }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectHoistCuts, 1);
     if let Some(done) = list.host.replace(fresh) {

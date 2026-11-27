@@ -161,10 +161,30 @@ fn take(notes: &Notes) {
     }
 }
 
+/// Diagnostics: preludes closed by the dispatch clamps they took (0, 1,
+/// 2-3, 4-7, 8-15, 16-31, 32+), then the clamps in all: the run lengths a
+/// cut buys (a cut costs ~0.15 ms of CPU, a hoisted clamp saves ~6 us of
+/// card, run 542).
+#[cfg(feature = "diagnostics")]
+static RUNS: [std::sync::atomic::AtomicU64; 8] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
 /// The frame-rate line's text for the preludes' notes, its counts taken.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn line(frames: f64) -> String {
     use std::sync::atomic::Ordering::Relaxed;
+    let runs = RUNS.each_ref().map(|c| c.swap(0, Relaxed) as f64 / frames);
+    tracing::info!(
+        "hoisted dispatch clamps per prelude, preludes per frame by clamps taken: none {:.1}, 1 {:.1}, 2-3 {:.1}, 4-7 {:.1}, 8-15 {:.1}, 16-31 {:.1}, 32+ {:.1}; {:.0} dispatch clamps hoisted per frame",
+        runs[0],
+        runs[1],
+        runs[2],
+        runs[3],
+        runs[4],
+        runs[5],
+        runs[6],
+        runs[7]
+    );
     let [largest, all, charged, read, many] = HOISTED.each_ref().map(|c| c.swap(0, Relaxed));
     NAMED.store(0, Relaxed);
     format!(
@@ -298,6 +318,9 @@ pub(crate) struct Hoist {
     /// indirect dispatch.
     #[cfg(feature = "diagnostics")]
     wrote: (bool, bool),
+    /// Diagnostics: dispatch clamps this prelude took ([`RUNS`]).
+    #[cfg(feature = "diagnostics")]
+    dispatches: u32,
 }
 
 /// What a host list keeps for its clamp prelude.
@@ -506,6 +529,10 @@ pub(crate) fn bound(
     h.at += bytes;
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectHoisted, 1);
+    #[cfg(feature = "diagnostics")]
+    if dispatch {
+        h.dispatches += 1;
+    }
     Some((chunk, at, None))
 }
 
@@ -546,6 +573,21 @@ pub(crate) fn close(list: &HostList) {
         return;
     }
     h.open = false;
+    #[cfg(feature = "diagnostics")]
+    {
+        let n = std::mem::take(&mut h.dispatches);
+        let bucket = match n {
+            0 => 0,
+            1 => 1,
+            2..=3 => 2,
+            4..=7 => 3,
+            8..=15 => 4,
+            16..=31 => 5,
+            _ => 6,
+        };
+        RUNS[bucket].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        RUNS[7].fetch_add(u64::from(n), std::sync::atomic::Ordering::Relaxed);
+    }
     let Some(l) = h.made.as_ref().map(|(_, l)| l.clone()) else {
         return;
     };

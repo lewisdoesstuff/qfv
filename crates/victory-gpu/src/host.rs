@@ -8657,6 +8657,20 @@ impl HostList {
         self.deferred().copies.len()
     }
 
+    /// A list cut for hoisted clamps (`crate::list`'s hoist cut): the
+    /// closed part's memos of what it noted (refreshes, shader writes,
+    /// readable views, fills) go to the part after it, as if uncut. The
+    /// parts run their deferred steps back to back at submission, and the
+    /// memos are cleared at the same steps either way.
+    pub(crate) fn hand_memos(&self, to: &HostList) {
+        let mut from = self.deferred();
+        let mut into = to.deferred();
+        std::mem::swap(&mut from.refreshed, &mut into.refreshed);
+        std::mem::swap(&mut from.gpu_written, &mut into.gpu_written);
+        std::mem::swap(&mut from.readable, &mut into.readable);
+        std::mem::swap(&mut from.filled, &mut into.filled);
+    }
+
     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
         self.deferred.lock().unwrap_or_else(|e| e.into_inner())
     }
