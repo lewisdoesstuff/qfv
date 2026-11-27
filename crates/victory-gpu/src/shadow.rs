@@ -2657,7 +2657,8 @@ fn merge_gap() -> usize {
 
 /// Whether a refresh of a copy in the card's memory stores and sends on
 /// only the bytes that differ from the copy's CPU side
-/// (`VICTORY_COPY_CHANGED=1`; off by default; flips with the in-run A/B).
+/// (`VICTORY_COPY_CHANGED`; on by default since run 600, `=0` off; flips
+/// with the in-run A/B; run 600: -0.6 +-0.3 ms wall, 4 of 4).
 ///
 /// Why: the write watch and the guards say which pages the title wrote
 /// to, 4 KiB or 64 KiB at a time, not which bytes changed. A refresh
@@ -2673,7 +2674,7 @@ fn copy_changed() -> bool {
     // Run 596: the refreshes store ~43 MB a frame, 65% of it (sampled, 4 KiB
     // chunks) equal to the copy's CPU side already: carded private memory
     // ~89%, carded scattered views ~46%.
-    crate::toggled!("VICTORY_COPY_CHANGED")
+    crate::toggled!("VICTORY_COPY_CHANGED", on)
 }
 
 /// Since the start, with [`copy_changed`]: bytes of title memory read,
