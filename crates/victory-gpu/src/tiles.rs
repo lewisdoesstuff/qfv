@@ -66,11 +66,14 @@ const HEAP_TILES: u32 = 1024;
 /// Views of textures with levels on demand: whether they show from the
 /// finest level of the unbroken run of levels with tiles that ends at the
 /// coarsest, and the packed levels get tiles without room
-/// (`VICTORY_TILES_TAIL=1`; off by default). Without it, views show from the
+/// (`VICTORY_TILES_TAIL`; on by default since mission1 runs 470-507, `=0` off:
+/// the white long-sleeve's black blotches gone in all of them). Without it, views show from the
 /// finest level with tiles, reaching coarser ones that may have none.
 fn tiles_tail() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TILES_TAIL").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        crate::switches::on_unless_0(std::env::var_os("VICTORY_TILES_TAIL").as_deref())
+    })
 }
 
 /// Since the start: times the first level views may show was told where a
