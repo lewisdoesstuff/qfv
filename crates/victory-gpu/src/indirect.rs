@@ -598,7 +598,7 @@ fn clamp_placed(
     #[cfg(windows)]
     if crate::clamp_ring::active(list) {
         let (dst, at) = crate::clamp_ring::place(list, bytes)?;
-        return record_clamp_ring(
+        if !record_clamp_ring(
             c,
             &list.list,
             (&dst, at, bytes),
@@ -608,8 +608,24 @@ fn clamp_placed(
             spec,
             ahead,
             note,
-        )
-        .then_some((dst, at));
+        ) {
+            return None;
+        }
+        // `VICTORY_CLAMP_NO_WAIT` with `VICTORY_INDIRECT_WINDOW_CHECK=1`
+        // (diagnostics): one clamp in 16 is clamped again after a wait for
+        // every earlier shader write and compared ("window check" counts):
+        // a record that differs was read before the title had written it.
+        #[cfg(feature = "diagnostics")]
+        if crate::toggled!("VICTORY_CLAMP_NO_WAIT") && window_check() {
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            // Split dispatches (kind 3) lay records out otherwise: not checked.
+            if spec.0 != 3 && N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 16 == 0 {
+                // SAFETY: an open list.
+                unsafe { list.list.ResourceBarrier(&[uav_barrier()]) };
+                check_hit(list, src, (spec.0, spec.1), &dst, at);
+            }
+        }
+        return Some((dst, at));
     }
     let dst = list.indirect_scratch(bytes)?;
     clamp_into(list, c, &dst, budget, src, count, spec, ahead, note).then_some((dst, 0))
