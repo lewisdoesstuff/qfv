@@ -1,4 +1,6 @@
-//! `VICTORY_TABLE_VIEWS` (off by default; live-flippable, `crate::toggled!`):
+//! `VICTORY_TABLE_VIEWS` (on by default since run 585, `=0` off;
+//! live-flippable, `crate::toggled!`; 585's in-run A/B: wall -2.6 +-1.0 ms,
+//! 6/6 clean cycles):
 //! the buffer views a draw's table makes in its dynamic slots are made once
 //! per thread into a heap the processor alone sees, keyed by the title's
 //! 32-byte record, and copied from there into each later table that names
@@ -27,7 +29,7 @@ use super::{HostHeap, View, is_texture_view, make};
 
 /// Whether table buffer views are kept and copied.
 pub(crate) fn on() -> bool {
-    crate::toggled!("VICTORY_TABLE_VIEWS")
+    crate::toggled!("VICTORY_TABLE_VIEWS", on)
 }
 
 /// Views kept per thread (a full cache is emptied and starts again).
