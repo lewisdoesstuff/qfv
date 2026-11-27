@@ -3047,6 +3047,47 @@ void main(uint3 group : SV_GroupID) {
         );
     }
 
+    /// A control for the test below: with the debug layer live, a barrier
+    /// that names the wrong state before is reported. Run with
+    /// `VICTORY_D3D12_DEBUG=1` in a diagnostics build; skipped otherwise.
+    /// Ends the process through the host's failure path (the list does not
+    /// close), which names the debug layer's message: proof enough, so run
+    /// on demand (`--ignored`). 2026-11-27: it named "Before and after
+    /// states must be different".
+    #[test]
+    #[ignore]
+    fn debug_layer_reports_a_wrong_barrier() {
+        let Some(host) = super::host() else {
+            return;
+        };
+        if !host.debug_live() {
+            return;
+        }
+        let Ok(list) = host.new_list() else {
+            return;
+        };
+        let _ = host.log_messages();
+        let Some(buffer) = host.uav_buffer(64 << 10) else {
+            return;
+        };
+        // SAFETY: an open list and a live buffer; a transition to the state
+        // it names as before, on purpose (always invalid).
+        unsafe {
+            list.list.ResourceBarrier(&[transition(
+                &buffer,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+        }
+        list.close();
+        host.execute(&[&list]);
+        list.reset();
+        assert!(
+            host.log_messages().is_some(),
+            "the debug layer said nothing of a wrong barrier"
+        );
+    }
+
     /// `VICTORY_CLAMP_RING`: two clamps of one recording go to stretches of
     /// their own of one scratch buffer, and both executions read their
     /// record there (two groups run); the debug layer finds no error in the
