@@ -10226,6 +10226,9 @@ pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
     use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     crate::owner::before_our_write(dst as usize, len);
+    // The kernel's write changes no protection: guarded cold chunks there
+    // are opened first.
+    crate::watch::cold_open(dst as usize, len);
     #[cfg(feature = "diagnostics")]
     crate::backreads::touched(dst as usize, len, true);
     let direct = direct_writes();

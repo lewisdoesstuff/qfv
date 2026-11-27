@@ -97,7 +97,111 @@ static JOURNAL: Mutex<Journal> = Mutex::new(Journal {
 /// Pages (and guarded blocks) per bucket of the change maxima: 4 MiB.
 const BUCKET: usize = 64;
 
+mod cold;
 mod notwatched;
+
+/// Asks the kernel's write watch about pages `[first, last)`, resetting
+/// what it finds, leaving out guarded cold chunks ([`cold`]): the
+/// addresses written are `j.found[..n]`. `None` if the kernel refused (not
+/// write-watched memory of one reservation); a part already asked is noted
+/// then, under a new asking. Chunks the walk found cold for long are
+/// guarded (with [`cold::on`]), and what was written there between the
+/// walk and the guard is asked at once and noted under a new asking.
+fn walk(j: &mut Journal, first: usize, last: usize) -> Option<usize> {
+    use windows_sys::Win32::System::Memory::GetWriteWatch;
+    const WRITE_WATCH_FLAG_RESET: u32 = 1;
+    let mut anyway = Vec::new();
+    let parts = cold::parts(first, last, PAGE, &mut anyway);
+    let need = (last - first) * PAGE / KERNEL_PAGE;
+    j.found.resize(need.max(j.found.len()), 0);
+    let mut total = 0;
+    for (a, b) in parts {
+        let mut count = (b - a) * PAGE / KERNEL_PAGE;
+        let mut granularity = 0;
+        // SAFETY: the answer buffer holds `count` entries past `total`
+        // (the parts add up to at most `need`).
+        let failed = unsafe {
+            GetWriteWatch(
+                WRITE_WATCH_FLAG_RESET,
+                (a * PAGE) as *const _,
+                (b - a) * PAGE,
+                j.found[total..].as_mut_ptr().cast(),
+                &mut count,
+                &mut granularity,
+            )
+        } != 0;
+        if failed {
+            if total > 0 {
+                // Parts before were asked and reset: what they found is
+                // noted all the same.
+                let pages: Vec<usize> = j.found[..total].iter().map(|&at| at / PAGE).collect();
+                note_new(j, &pages);
+            }
+            return None;
+        }
+        total += count;
+    }
+    #[cfg(feature = "diagnostics")]
+    notwatched::cold_note(first * PAGE, last * PAGE, &j.found[..total]);
+    let turned = cold::walked(first * PAGE, last * PAGE, &j.found[..total], &anyway);
+    if cold::on() {
+        for chunk in turned {
+            let at = chunk << cold::SHIFT;
+            if lazy_region(at, cold::CHUNK) || !cold::guard(chunk) {
+                continue;
+            }
+            // Written between the walk and the guard: the bits are still
+            // set; asked now (the chunk is read-only, nothing more comes).
+            let mut found = vec![0usize; cold::CHUNK / KERNEL_PAGE];
+            let mut count = found.len();
+            let mut granularity = 0;
+            // SAFETY: the answer buffer holds `count` entries.
+            let ok = unsafe {
+                GetWriteWatch(
+                    WRITE_WATCH_FLAG_RESET,
+                    at as *const _,
+                    cold::CHUNK,
+                    found.as_mut_ptr().cast(),
+                    &mut count,
+                    &mut granularity,
+                )
+            } == 0;
+            if ok && count > 0 {
+                let pages: Vec<usize> = found[..count].iter().map(|&a| a / PAGE).collect();
+                note_new(j, &pages);
+            }
+        }
+    }
+    Some(total)
+}
+
+/// Pages found written outside an asking's own notes: noted under a new
+/// asking (as [`wrote`] does; a standing asking moves with it).
+fn note_new(j: &mut Journal, pages: &[usize]) {
+    j.asked += 1;
+    let now = j.asked;
+    if j.kept || !j.ahead.is_empty() {
+        j.ahead_asked = now;
+    }
+    for &page in pages {
+        note(j, page, now);
+    }
+}
+
+/// Whether `[at, at + len)` lies in memory lazy copy-back may claim (its
+/// classes C and D): cold guards leave it alone.
+fn lazy_region(at: usize, len: usize) -> bool {
+    let end = at.saturating_add(len);
+    let overlaps = |m: &BTreeMap<usize, usize>| m.range(..end).any(|(_, &e)| e > at);
+    overlaps(&LAZY_KIND.read().unwrap_or_else(|e| e.into_inner()))
+        || overlaps(&LAZY_PRIVATE.read().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// We are about to write `[at, at + len)` of title memory without a fault
+/// (through the kernel): guarded cold chunks there are opened first.
+pub(crate) fn cold_open(at: usize, len: usize) {
+    cold::open_range(at, len);
+}
 mod states;
 
 /// Notes page `page` written at asking `now`.
@@ -484,38 +588,21 @@ fn ask_run(j: &mut Journal, pieces: &[(usize, usize)]) {
 /// them in the journal under the ahead asking; false (and nothing changed)
 /// if the range is not write-watched memory of one reservation.
 fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
-    use windows_sys::Win32::System::Memory::GetWriteWatch;
-    const WRITE_WATCH_FLAG_RESET: u32 = 1;
     if notwatched::skip(first * PAGE) {
         return false;
     }
-    let mut count = (last - first) * PAGE / KERNEL_PAGE;
-    j.found.resize(count.max(j.found.len()), 0);
-    let mut granularity = 0;
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
-    // SAFETY: the answer buffer holds `count` entries.
-    let failed = unsafe {
-        GetWriteWatch(
-            WRITE_WATCH_FLAG_RESET,
-            (first * PAGE) as *const _,
-            (last - first) * PAGE,
-            j.found.as_mut_ptr().cast(),
-            &mut count,
-            &mut granularity,
-        )
-    } != 0;
-    if failed {
+    let Some(count) = walk(j, first, last) else {
         notwatched::failed(first * PAGE);
         return false;
-    }
+    };
     #[cfg(feature = "diagnostics")]
     {
         use crate::copystat::{C, add};
         add(C::Watches, 1);
         add(C::WatchUs, started.elapsed().as_micros() as u64);
         slow(started.elapsed().as_micros() as u64);
-        notwatched::cold_note(first * PAGE, last * PAGE, &j.found[..count]);
     }
     let now = j.ahead_asked;
     for k in 0..count {
@@ -608,8 +695,6 @@ fn writes_memo_as(
     guarded: bool,
     light: u8,
 ) -> Option<(u64, Vec<(usize, u64)>, Option<Memo>)> {
-    use windows_sys::Win32::System::Memory::GetWriteWatch;
-    const WRITE_WATCH_FLAG_RESET: u32 = 1;
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
     let j = &mut *j;
@@ -648,9 +733,7 @@ fn writes_memo_as(
             None,
         ));
     }
-    let mut count = (last - first) * PAGE / KERNEL_PAGE;
-    j.found.resize(count.max(j.found.len()), 0);
-    let mut granularity = 0;
+    let mut count = 0;
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // View memory the guards already hold cannot be write-watched: the
@@ -659,19 +742,15 @@ fn writes_memo_as(
     let known_view = guarded && fast() && known_view(first * PAGE);
     // A view the write watch refused before (`VICTORY_WATCH_SKIP_VIEWS`).
     let skipped = !known_view && notwatched::skip(first * PAGE);
-    // SAFETY: the answer buffer holds `count` entries.
     let failed = known_view
         || skipped
-        || unsafe {
-            GetWriteWatch(
-                WRITE_WATCH_FLAG_RESET,
-                (first * PAGE) as *const _,
-                (last - first) * PAGE,
-                j.found.as_mut_ptr().cast(),
-                &mut count,
-                &mut granularity,
-            )
-        } != 0;
+        || match walk(j, first, last) {
+            Some(n) => {
+                count = n;
+                false
+            }
+            None => true,
+        };
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(
         if known_view || skipped {
@@ -687,10 +766,6 @@ fn writes_memo_as(
         if guarded {
             failed_asking(first * PAGE, last * PAGE);
         }
-    }
-    #[cfg(feature = "diagnostics")]
-    if !failed {
-        notwatched::cold_note(first * PAGE, last * PAGE, &j.found[..count]);
     }
     let (guarded, seq) = if failed {
         count = 0;
@@ -3066,6 +3141,9 @@ fn open(g: &mut Guards, start: usize, end: usize, why: u8) -> usize {
 /// the same pages guarded it again, and the title stopped on an assertion).
 /// When it is dropped they count as written, there and at those addresses.
 pub fn writing(at: usize, len: usize) -> Writing {
+    // A guarded cold chunk the kernel writes: opened first (the kernel's
+    // write would fail on a read-only page).
+    cold::open_range(at, len);
     // Lazy copy-back (R3): pages the kernel writes whole are given back
     // with nothing fetched, pages it writes in part are fetched first.
     if crate::owner::on() && crate::owner::owned_in(at, len) {
@@ -3274,8 +3352,9 @@ pub fn title_memory_reserved(at: usize, len: usize, protect: u32, kind: u32) {
     if len == 0 {
         return;
     }
-    // Views the write watch refused there are gone.
+    // Views the write watch refused there are gone, and cold guards.
     notwatched::changed(at, len);
+    cold::changed(at, len);
     let end = at.saturating_add(len);
     let mut kinds = LAZY_KIND.write().unwrap_or_else(|e| e.into_inner());
     let stale: Vec<usize> = kinds
@@ -3483,6 +3562,7 @@ fn lazy_count(k: Lazy) {
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn lazy_line(frames: f64) {
     notwatched::line(frames);
+    cold::line(frames);
     ahead_line(frames);
     states::line();
     if !crate::owner::on() || frames <= 0.0 {
@@ -3629,34 +3709,16 @@ pub(crate) fn lazy_candidates(a: usize, b: usize) -> Vec<(usize, usize)> {
 /// [`writes`] it never answers from an asking ahead: what came after that
 /// asking is wanted. `None` if the memory is not write-watched.
 pub(crate) fn written_now(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
-    use windows_sys::Win32::System::Memory::GetWriteWatch;
-    const WRITE_WATCH_FLAG_RESET: u32 = 1;
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     if notwatched::skip(first * PAGE) {
         return None;
     }
     let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
     let j = &mut *j;
-    let mut count = (last - first) * PAGE / KERNEL_PAGE;
-    j.found.resize(count.max(j.found.len()), 0);
-    let mut granularity = 0;
-    // SAFETY: the answer buffer holds `count` entries.
-    let failed = unsafe {
-        GetWriteWatch(
-            WRITE_WATCH_FLAG_RESET,
-            (first * PAGE) as *const _,
-            (last - first) * PAGE,
-            j.found.as_mut_ptr().cast(),
-            &mut count,
-            &mut granularity,
-        )
-    } != 0;
-    if failed {
+    let Some(count) = walk(j, first, last) else {
         notwatched::failed(first * PAGE);
         return None;
-    }
-    #[cfg(feature = "diagnostics")]
-    notwatched::cold_note(first * PAGE, last * PAGE, &j.found[..count]);
+    };
     j.asked += 1;
     let now = j.asked;
     for k in 0..count {
@@ -4079,8 +4141,10 @@ pub fn title_memory_committed(at: usize, len: usize) {
 /// shows is new and read-write, so it is no longer guarded (nor known
 /// unmapped).
 pub fn title_memory_remapped(at: usize, len: usize) {
-    // What the write watch refused there may be watched memory now.
+    // What the write watch refused there may be watched memory now; cold
+    // guards there are gone with what they guarded.
     notwatched::changed(at, len);
+    cold::changed(at, len);
     // Lazy copy-back (R6): owned pages there come back first. On an unmap
     // the view still shows them (the runtime tells us before it unmaps)
     // and holds its own lock, so they are written through the view, not
@@ -4192,6 +4256,11 @@ pub(crate) unsafe extern "system" fn on_write(
         return EXCEPTION_CONTINUE_SEARCH;
     }
     let at = r.ExceptionInformation[1];
+    // A guarded cold chunk of write-watched memory (`VICTORY_COLD_GUARD`):
+    // opened; the write, made again, sets its watch bit.
+    if cold::on_fault(at) {
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
     // A write-site sample's read-only page (diagnostics).
     #[cfg(feature = "diagnostics")]
     // SAFETY: the exception being dispatched.
