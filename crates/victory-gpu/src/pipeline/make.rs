@@ -16,6 +16,7 @@
 //! runs only once and whose pipeline takes longer is lost.
 
 use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -41,6 +42,9 @@ pub(crate) struct Pending {
     /// ([`for_formats`]): a chain from the title's pipeline, one link per
     /// set of formats met, never shortened.
     variant: OnceLock<Arc<Pending>>,
+    /// How long draws have waited for it so far, in microseconds
+    /// ([`wait_once`]).
+    waited_us: AtomicU64,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -72,16 +76,32 @@ impl Pending {
             made: Slot::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
+            waited_us: AtomicU64::new(0),
         }
     }
 
     fn make(&self) {
-        self.made.get_or_init(|| {
+        self.make_with(|| {
             let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
             #[cfg(feature = "diagnostics")]
             crate::reload::note_pipeline(made.is_some());
             made
         });
+    }
+
+    /// Makes it with `build`; a panic there leaves it refused (none), so
+    /// the worker goes on and the threads waiting for it are woken.
+    /// Adapted from rorodev6/victory-nvidia-megafork b5fc03002 (fxceless
+    /// #1353, 46da5eec).
+    fn make_with(&self, build: impl FnOnce() -> Option<HostPipeline>) {
+        self.made
+            .get_or_init(|| match catch_unwind(AssertUnwindSafe(build)) {
+                Ok(pipeline) => pipeline,
+                Err(_) => {
+                    tracing::warn!(key = self.key, "host pipeline build panicked; refused");
+                    None
+                }
+            });
         let (lock, done) = &DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
@@ -350,11 +370,35 @@ fn shared_budget() -> bool {
 }
 
 /// Waits for `p` while frame `frame` has budget left.
+/// Whether one pipeline is waited for at most one budget over the whole
+/// run, not one budget every frame: a pipeline whose make takes longer
+/// than the budget (a long driver compile, or one that never ends) cost
+/// the whole budget in every frame a draw asked for it. After its budget
+/// its draws are dropped until it is made. On unless
+/// `VICTORY_PIPELINE_WAIT_ONCE=0`. From rorodev6/victory-nvidia-megafork
+/// 77e13a974 (the problem of fxceless issue #1181).
+fn wait_once() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_ONCE").is_none_or(|v| v != "0"))
+}
+
+/// What is left of `p`'s own budget ([`wait_once`]): `None` once spent.
+fn own_left(p: &Pending, budget: Duration) -> Option<Duration> {
+    if !wait_once() {
+        return Some(Duration::MAX);
+    }
+    let own = budget.saturating_sub(Duration::from_micros(p.waited_us.load(Ordering::Relaxed)));
+    (!own.is_zero()).then_some(own)
+}
+
 fn wait(p: &Pending, frame: u64) {
     let budget = wait_budget();
     if budget.is_zero() {
         return;
     }
+    let Some(own) = own_left(p, budget) else {
+        return;
+    };
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now).
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
@@ -364,7 +408,7 @@ fn wait(p: &Pending, frame: u64) {
         if spent.0 != frame {
             *spent = (frame, Duration::ZERO);
         }
-        let left = budget.saturating_sub(spent.1);
+        let left = budget.saturating_sub(spent.1).min(own);
         if shared {
             spent.1 += left;
         }
@@ -388,6 +432,20 @@ fn wait(p: &Pending, frame: u64) {
     }
     drop(held);
     let waited = started.elapsed().min(left);
+    if wait_once() && p.made.get().is_none() {
+        let before = p
+            .waited_us
+            .fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+        if Duration::from_micros(before) < budget
+            && Duration::from_micros(before) + waited >= budget
+        {
+            tracing::info!(
+                key = p.key,
+                ms = budget.as_millis() as u64,
+                "a pipeline not made within its wait: its draws are dropped until it is (VICTORY_PIPELINE_WAIT_ONCE=0: waited for every frame)"
+            );
+        }
+    }
     {
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
         // A frame that began meanwhile has its own budget.
@@ -548,6 +606,34 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panicking_pipeline_is_refused_and_the_worker_continues() {
+        let failed = Arc::new(Pending::new(Vec::new(), None));
+        let next = Arc::new(Pending::new(Vec::new(), None));
+        let (failed_job, next_job) = (failed.clone(), next.clone());
+        std::thread::spawn(move || {
+            failed_job.make_with(|| panic!("synthetic pipeline build panic"));
+            next_job.make_with(|| None);
+        })
+        .join()
+        .expect("the pipeline worker survives");
+        assert!(matches!(failed.made.get(), Some(None)));
+        assert!(matches!(next.made.get(), Some(None)));
+        // Made once: not built again.
+        failed.make_with(|| panic!("a finished pipeline is not built again"));
+    }
+
+    #[test]
+    fn a_pipeline_waited_its_budget_is_not_waited_again() {
+        let p = Pending::new(Vec::new(), None);
+        let budget = Duration::from_millis(10);
+        assert_eq!(own_left(&p, budget), Some(budget));
+        p.waited_us.store(4_000, Ordering::Relaxed);
+        assert_eq!(own_left(&p, budget), Some(Duration::from_millis(6)));
+        p.waited_us.store(10_000, Ordering::Relaxed);
+        assert_eq!(own_left(&p, budget), None);
+    }
 
     /// A first use queues the pipeline and, within the budget, gets the
     /// worker's answer (here: no host pipeline for no shaders).
