@@ -653,7 +653,16 @@ fn record_clamp_ring(
     // no other clamp of this recording.
     unsafe {
         // Earlier shader writes (the title's argument and count passes) first.
-        l.ResourceBarrier(&[uav_barrier()]);
+        // `VICTORY_CLAMP_NO_WAIT` (diagnostics): left out, for the A/B of the
+        // drain (the title's own last wait already made its arguments final:
+        // it has none of its own before the execution).
+        #[cfg(feature = "diagnostics")]
+        let wait = !crate::toggled!("VICTORY_CLAMP_NO_WAIT");
+        #[cfg(not(feature = "diagnostics"))]
+        let wait = true;
+        if wait {
+            l.ResourceBarrier(&[uav_barrier()]);
+        }
         if records > 0 {
             l.SetComputeRootSignature(&c.root);
             l.SetPipelineState(&c.pso);
