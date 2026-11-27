@@ -34,15 +34,45 @@ pub(crate) fn bits(n: u32) -> Box<[AtomicU64]> {
 
 /// Sets (`on`) or clears slot `index`'s bit; the bit before. `None` past
 /// the end.
+///
+/// A bit already as asked is only read: a locked or/and takes the cache
+/// line (512 slots) from every other thread that has it even when it
+/// changes nothing. Callers change a slot's bit one at a time (the slot's
+/// lock, or the lock of what the bits follow), so the bit read is the bit
+/// before.
 pub(crate) fn put(bits: &[AtomicU64], index: u32, on: bool) -> Option<bool> {
     let word = bits.get(index as usize / 64)?;
     let bit = 1u64 << (index % 64);
+    let now = word.load(Ordering::SeqCst) & bit != 0;
+    noted(now == on);
+    if now == on {
+        return Some(now);
+    }
     let before = if on {
         word.fetch_or(bit, Ordering::SeqCst)
     } else {
         word.fetch_and(!bit, Ordering::SeqCst)
     };
     Some(before & bit != 0)
+}
+
+/// Counts a [`put`], and whether it changed nothing, per thread; added to
+/// [`COUNTS`] every 1,024 so the counting shares no cache line per put.
+fn noted(unchanged: bool) {
+    thread_local! {
+        static HERE: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    }
+    HERE.with(|here| {
+        let (puts, same) = here.get();
+        let (puts, same) = (puts + 1, same + u64::from(unchanged));
+        if puts >= 1024 {
+            COUNTS[2].fetch_add(puts, Ordering::Relaxed);
+            COUNTS[3].fetch_add(same, Ordering::Relaxed);
+            here.set((0, 0));
+        } else {
+            here.set((puts, same));
+        }
+    });
 }
 
 /// Slot `index`'s bit; `None` past the end.
@@ -69,22 +99,25 @@ pub(crate) fn listed(bits: &[AtomicU64], phase: Option<u64>) -> Vec<u32> {
 }
 
 /// Since the last frame line: buffer sets rebuilt from the bitset after
-/// writes with `VICTORY_BUFFER_BITS` on, and buffer views' writes that left
-/// the queue of textures alone (`VICTORY_TEXTURE_QUICK`).
-pub(crate) static COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// writes with `VICTORY_BUFFER_BITS` on, buffer views' writes that left
+/// the queue of textures alone (`VICTORY_TEXTURE_QUICK`), and [`put`]s, of
+/// them those that found the bit as asked (in steps of 1,024 a thread).
+pub(crate) static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// With the frame line: [`COUNTS`] per frame over `frames`. Nothing while
 /// both are zero.
 pub(crate) fn line(frames: f64) {
-    let [rebuilt, skipped] = [0, 1].map(|i| COUNTS[i].swap(0, Ordering::Relaxed));
-    if rebuilt == 0 && skipped == 0 {
+    let [rebuilt, skipped, puts, same] = [0, 1, 2, 3].map(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    if rebuilt == 0 && skipped == 0 && puts == 0 {
         return;
     }
     tracing::info!(
-        "slot bits: buffer slots read from the bitset (VICTORY_BUFFER_BITS={}), {rebuilt} sets made again from it; buffer views' writes that left the queue of textures alone (VICTORY_TEXTURE_QUICK={}): {:.0} per frame",
+        "slot bits: buffer slots read from the bitset (VICTORY_BUFFER_BITS={}), {rebuilt} sets made again from it; buffer views' writes that left the queue of textures alone (VICTORY_TEXTURE_QUICK={}): {:.0} per frame; bits put {:.0} per frame, {:.0} of them already as asked (read, not written)",
         u8::from(buffer_bits()),
         u8::from(texture_quick()),
-        skipped as f64 / frames
+        skipped as f64 / frames,
+        puts as f64 / frames,
+        same as f64 / frames
     );
 }
 
