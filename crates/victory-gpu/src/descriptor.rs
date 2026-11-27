@@ -118,7 +118,7 @@ impl Heap {
     #[cfg(windows)]
     pub(crate) fn record(&self, index: u32) -> Option<u64> {
         if let Some(Some(host)) = self.host.get()
-            && host::entries::on()
+            && host.has_entries()
         {
             return host.record_handle(index);
         }

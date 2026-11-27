@@ -24,6 +24,24 @@ pub(crate) fn on() -> bool {
     victory_shader::emit::slot_view_on()
 }
 
+/// `VICTORY_SLOT_VIEW_IDENTITY=1` (diagnostic, with `VICTORY_SLOT_VIEW=1`):
+/// shaders read the host's table as with entries, but the host mirrors
+/// title slots one to one as without them and the table names each slot
+/// itself. Tells a fault of the entries (the host side) from one of the
+/// table's reads (the translator's side).
+pub(crate) fn identity() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_SLOT_VIEW_IDENTITY").is_some_and(|v| v == "1");
+        if on && self::on() {
+            tracing::warn!(
+                "VICTORY_SLOT_VIEW_IDENTITY=1: host slots are title slots and the slot table names each itself (diagnostic)"
+            );
+        }
+        on
+    })
+}
+
 /// Bytes of a record.
 const RECORD: usize = 32;
 
@@ -192,6 +210,12 @@ impl Entries {
 }
 
 impl HostHeap {
+    /// Whether host slots are entries in this heap (not in a sampler heap,
+    /// nor with `identity`, nor in one with no room in the table).
+    pub(crate) fn has_entries(&self) -> bool {
+        self.entries.is_some()
+    }
+
     /// The entries, if host slots are entries in this heap.
     fn entries(&self) -> Option<&Mutex<Entries>> {
         self.entries.as_ref()

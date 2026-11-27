@@ -1312,7 +1312,16 @@ impl HostHeap {
         // With entries, the dynamic slots are named as they are at the end
         // of the table, past every title slot.
         let ident = victory_shader::emit::SLOT_STRIDES_COUNT.saturating_sub(extra);
+        let identity = !sampler && entries::on() && entries::identity();
+        if identity && let Some((_, _, data)) = &strides {
+            let at = victory_shader::emit::SLOT_VIEW_AT as usize / 4;
+            for j in 0..victory_shader::emit::SLOT_STRIDES_COUNT {
+                // SAFETY: inside the mapping (4 x SLOT_STRIDES_COUNT dwords).
+                unsafe { (*data as *mut u32).add(at + j as usize).write(j) };
+            }
+        }
         let entries_here = !sampler
+            && !identity
             && entries::on()
             && strides.is_some()
             && if ident >= title_count {
