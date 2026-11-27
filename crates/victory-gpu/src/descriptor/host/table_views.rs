@@ -94,68 +94,126 @@ fn cacheable(view: &View) -> bool {
     !matches!(view, View::Constant(..)) && view.is_buffer() && !is_texture_view(view)
 }
 
+/// One table's kept views, copied into its dynamic slots in one
+/// `CopyDescriptors` when the table is done ([`HostHeap::table_done`]).
+pub(crate) struct TableBatch {
+    dsts: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    srcs: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+}
+
+/// Keys a list holds a kept view's resource under (`HostList::first_use`,
+/// apart from its texture keys).
+const HELD: usize = 1 << 62;
+
 impl HostHeap {
-    /// [`HostHeap::make_at`] for a table's dynamic slot `index` whose title
-    /// record at `handle` names `view`: from this thread's kept views when
-    /// [`on`] and the view is a buffer view.
-    pub(crate) fn make_at_kept(&self, index: u32, view: &View, handle: u64) {
-        use std::sync::atomic::Ordering::Relaxed;
-        if self.sampler || !on() || !cacheable(view) {
-            self.make_at(index, view);
-            return;
+    /// A batch for a table about to be filled, when [`on`]: this thread's
+    /// kept views brought to the copies' tables' count of changes now (a
+    /// change empties them; never in the middle of a table, whose batch
+    /// names their slots).
+    pub(crate) fn table_batch(&self) -> Option<TableBatch> {
+        if self.sampler || !on() {
+            return None;
         }
-        // SAFETY: the handle is a descriptor slot in title memory, as the
-        // caller read the view from it.
-        let record = unsafe { (handle as *const [u8; 32]).read_unaligned() };
         let count = crate::shadow::tables_count();
-        let done = CACHE.with(|cell| {
+        let ready = CACHE.with(|cell| {
             let mut cell = cell.borrow_mut();
             let Some(cache) = cell.get_or_insert_with(Cache::new).as_mut() else {
                 return false;
             };
-            if cache.count != count || cache.views.len() >= SLOTS as usize {
-                if cache.count != count && !cache.views.is_empty() {
-                    COUNTS[2].fetch_add(1, Relaxed);
+            if cache.count != count {
+                if !cache.views.is_empty() {
+                    COUNTS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 cache.views.clear();
                 cache.count = count;
             }
-            let Some(host) = crate::host::host() else {
-                return false;
-            };
+            true
+        });
+        ready.then(|| TableBatch {
+            dsts: Vec::new(),
+            srcs: Vec::new(),
+        })
+    }
+
+    /// The table's dynamic slot `index` shows `view`, the title record at
+    /// `handle`: from this thread's kept views (made into them if new), to
+    /// be copied with the batch. False if it is not one to keep (not a
+    /// buffer view, not made, or no room left until the next table): the
+    /// caller makes the slot as before. The list holds the view's resource
+    /// (once per list), not the slot.
+    pub(crate) fn table_view(
+        &self,
+        batch: &mut TableBatch,
+        list: &crate::host::HostList,
+        index: u32,
+        view: &View,
+        handle: u64,
+    ) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !cacheable(view) {
+            return false;
+        }
+        // SAFETY: the handle is a descriptor slot in title memory, as the
+        // caller read the view from it.
+        let record = unsafe { (handle as *const [u8; 32]).read_unaligned() };
+        let found = CACHE.with(|cell| {
+            let mut cell = cell.borrow_mut();
+            let cache = cell.as_mut()?.as_mut()?;
             let (slot, kept) = match cache.views.get(&record) {
                 Some((slot, kept)) => {
                     COUNTS[0].fetch_add(1, Relaxed);
                     (*slot, kept.clone())
                 }
                 None => {
+                    if cache.views.len() >= SLOTS as usize {
+                        return None;
+                    }
                     let slot = cache.views.len() as u32;
-                    // Not made (no host copy yet, or a view the host takes
-                    // not): as before, into the slot itself.
-                    let Some(kept) = make(view, cache.at(slot)) else {
-                        return false;
-                    };
+                    let kept = make(view, cache.at(slot))?;
                     COUNTS[1].fetch_add(1, Relaxed);
                     cache.views.insert(record, (slot, kept.clone()));
                     (slot, kept)
                 }
             };
-            // SAFETY: a slot of the host heap and a made slot of this
-            // thread's processor-only heap, both of views.
-            unsafe {
-                host.device.CopyDescriptorsSimple(
-                    1,
-                    self.cpu(index),
-                    cache.at(slot),
-                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                );
-            }
-            self.keep(index, kept);
-            true
+            Some((cache.at(slot), kept))
         });
-        if !done {
+        let Some((src, kept)) = found else {
             COUNTS[3].fetch_add(1, Relaxed);
-            self.make_at(index, view);
+            return false;
+        };
+        if let Some(resource) = &kept
+            && list.first_use(windows::core::Interface::as_raw(resource) as usize | HELD)
+        {
+            list.keep(resource);
+        }
+        batch.dsts.push(self.cpu(index));
+        batch.srcs.push(src);
+        true
+    }
+
+    /// Copies the batch's kept views into their slots: one call.
+    pub(crate) fn table_done(&self, batch: TableBatch) {
+        if batch.dsts.is_empty() {
+            return;
+        }
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let n = batch.dsts.len() as u32;
+        let ones = vec![1u32; n as usize];
+        // SAFETY: `n` single-slot ranges of the host heap and `n` made
+        // slots of this thread's processor-only heap, all views; the arrays
+        // live through the call.
+        unsafe {
+            host.device.CopyDescriptors(
+                n,
+                batch.dsts.as_ptr(),
+                Some(ones.as_ptr()),
+                n,
+                batch.srcs.as_ptr(),
+                Some(ones.as_ptr()),
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            );
         }
     }
 }
@@ -168,7 +226,7 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     tracing::info!(
-        "table buffer views per frame (VICTORY_TABLE_VIEWS): {:.0} copied from a kept view, {:.0} made and kept, {:.1} caches emptied by a change of the copies' tables, {:.0} made as before",
+        "table buffer views per frame (VICTORY_TABLE_VIEWS): {:.0} copied from a kept view, {:.0} made and kept, {:.1} caches emptied by a change of the copies' tables, {:.0} made as before (one CopyDescriptors a table; the list holds the views' resources)",
         hit as f64 / frames,
         made as f64 / frames,
         emptied as f64 / frames,

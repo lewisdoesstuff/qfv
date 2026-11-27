@@ -3860,6 +3860,9 @@ impl State {
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
+            // `VICTORY_TABLE_VIEWS`: the table's buffer views from this
+            // thread's kept views, copied in one call when it is done.
+            let mut batch = host.table_batch();
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
@@ -3885,9 +3888,12 @@ impl State {
                         host.constant_at(index, gpu, size);
                     }
                     Some(view) => {
-                        // `VICTORY_TABLE_VIEWS`: a buffer view from this
-                        // thread's kept views.
-                        host.make_at_kept(index, &view, table + u64::from(k) * 32);
+                        let kept = batch.as_mut().is_some_and(|b| {
+                            host.table_view(b, list, index, &view, table + u64::from(k) * 32)
+                        });
+                        if !kept {
+                            host.make_at(index, &view);
+                        }
                         let kind = used.map(|u| u.kind).or_else(|| {
                             selected
                                 .binary_search(&k)
@@ -3920,6 +3926,9 @@ impl State {
                         }
                     }
                 }
+            }
+            if let Some(batch) = batch {
+                host.table_done(batch);
             }
             made.push((slot, first * 32));
         }
