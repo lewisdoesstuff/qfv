@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU64, Ordering};
 pub(super) const PROTECTED: u8 = 1;
 pub(super) const CLEAN: u8 = 2;
 pub(super) const ABSENT: u8 = 4;
+pub(super) const VIEWED: u8 = 8;
 
 /// Blocks a piece: 4 GiB of address space.
 const PIECE_BLOCKS: usize = 1 << 16;
@@ -81,7 +82,6 @@ impl States {
 
     /// Whether every block of `[first, last)` has all of `bits` (not so of
     /// an empty range).
-    #[allow(dead_code)]
     pub(super) fn all(&self, first: usize, last: usize, bits: u8) -> bool {
         first < last && (first..last).all(|b| self.get(b) & bits == bits)
     }
@@ -149,6 +149,7 @@ pub(super) fn verify(
     protected: &Mirrored<PROTECTED>,
     clean: &Mirrored<CLEAN>,
     absent: &Mirrored<ABSENT>,
+    viewed: &Mirrored<VIEWED>,
 ) {
     use Ordering::Relaxed;
     if !CALLS.fetch_add(1, Relaxed).is_multiple_of(VERIFY_EVERY) {
@@ -161,8 +162,9 @@ pub(super) fn verify(
     for b in first..last {
         let want = u8::from(protected.contains(&b)) * PROTECTED
             | u8::from(clean.contains(&b)) * CLEAN
-            | u8::from(absent.contains(&b)) * ABSENT;
-        if STATES.get(b) & (PROTECTED | CLEAN | ABSENT) != want {
+            | u8::from(absent.contains(&b)) * ABSENT
+            | u8::from(viewed.contains(&b)) * VIEWED;
+        if STATES.get(b) & (PROTECTED | CLEAN | ABSENT | VIEWED) != want {
             if cfg!(test) {
                 panic!(
                     "block {b:#x}: state byte {:#x}, the sets say {want:#x}",

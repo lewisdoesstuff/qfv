@@ -933,7 +933,7 @@ struct Guards {
     /// With [`view_known`]: blocks made read-only at least once since the
     /// runtime last mapped or unmapped them. They are view memory whether
     /// their guard stands now or a write has opened it.
-    viewed: BTreeSet<usize>,
+    viewed: states::Mirrored<{ states::VIEWED }>,
     /// Blocks a write opened (a fault, a kernel write, our own) since they
     /// were last guarded; a remap is not a write. Lazy copy-back claims
     /// none of them ([`lazy_refusal`]).
@@ -1050,7 +1050,7 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     bucket: BTreeMap::new(),
     busy: Vec::new(),
     why: BTreeMap::new(),
-    viewed: BTreeSet::new(),
+    viewed: states::Mirrored::new(),
     written_open: BTreeSet::new(),
     verified: BTreeMap::new(),
     holes: BTreeSet::new(),
@@ -2405,6 +2405,17 @@ fn guard(start: usize, end: usize) -> Option<Guarded> {
     guarded
 }
 
+/// Page tracker step 3 (`inplace/PAGE-TRACKER.md`; `VICTORY_TRACKER_BYTES=1`,
+/// off by default; flips with the in-run A/B): [`guard_at`] reads the
+/// blocks' state bytes ([`states::STATES`]) instead of the guards' sets: the
+/// question whether a range is a known view with no lock taken (it was a
+/// lock of its own, and a `VirtualQuery` when not known), and the range's
+/// clean blocks off a flat array instead of the tree. The bytes mirror the
+/// sets (step 2's verify: 0 disagreements is the gate).
+fn tracker_bytes() -> bool {
+    crate::toggled!("VICTORY_TRACKER_BYTES")
+}
+
 /// [`guard`] at the moment `now` ([`guard_ms`]). `keep`: for how many
 /// milliseconds a block Windows said is uncommitted is not asked about
 /// again ([`absent_once`]); 0: it is asked about at every asking.
@@ -2419,11 +2430,18 @@ fn guard_at(start: usize, end: usize, now: u64, keep: u64) -> Option<Guarded> {
     static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let known =
         !*ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1")) && {
-            let g = guards();
             let first = start / BLOCK;
-            g.protected.contains(&first)
-                || g.absent.contains(&first)
-                || (view_known() && g.viewed.contains(&first))
+            if tracker_bytes() {
+                // From the block's byte, with no lock (page tracker step 3).
+                let b = states::STATES.get(first);
+                b & (states::PROTECTED | states::ABSENT) != 0
+                    || (view_known() && b & states::VIEWED != 0)
+            } else {
+                let g = guards();
+                g.protected.contains(&first)
+                    || g.absent.contains(&first)
+                    || (view_known() && g.viewed.contains(&first))
+            }
         };
     if !known && !is_view(start, end) {
         return None;
@@ -2438,8 +2456,15 @@ fn guard_at(start: usize, end: usize, now: u64, keep: u64) -> Option<Guarded> {
     // view memory, 150,000 blocks, nearly all clean: the lookups were most
     // of the 60-90 ms a frame of "guards" (run 54). What the loop adds to
     // the set meanwhile is the block it stands at or ones before it.
-    states::verify(first, last, &g.protected, &g.clean, &g.absent);
-    let clean: Vec<usize> = g.clean.range(first..last).copied().collect();
+    states::verify(first, last, &g.protected, &g.clean, &g.absent, &g.viewed);
+    let clean: Vec<usize> = if tracker_bytes() {
+        // Off the blocks' bytes, a flat array, instead of the set's tree.
+        (first..last)
+            .filter(|&b| states::STATES.get(b) & states::CLEAN != 0)
+            .collect()
+    } else {
+        g.clean.range(first..last).copied().collect()
+    };
     if clean.len() == last - first {
         // Nothing written, mapped or new since the range was last taken.
         return Some(Guarded {
@@ -2504,7 +2529,11 @@ fn guard_at(start: usize, end: usize, now: u64, keep: u64) -> Option<Guarded> {
         }
     }
     guard_aliases(&mut g, &taken);
-    let whole = g.clean.range(first..last).count() == last - first;
+    let whole = if tracker_bytes() {
+        states::STATES.all(first, last, states::CLEAN)
+    } else {
+        g.clean.range(first..last).count() == last - first
+    };
     Some(Guarded {
         written,
         seq: g.seq,
