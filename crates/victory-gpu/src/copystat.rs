@@ -1428,6 +1428,18 @@ pub(crate) fn log(frames: f64) {
         let size = DYNAMIC_HELD[1].load(std::sync::atomic::Ordering::Relaxed);
         tracing::info!("dynamic view slots: at most {held} of {size} held since the last line");
     }
+    {
+        let read = crate::shadow::COPY_MERGE[0].swap(0, std::sync::atomic::Ordering::Relaxed);
+        let stored = crate::shadow::COPY_MERGE[1].swap(0, std::sync::atomic::Ordering::Relaxed);
+        if read > 0 {
+            tracing::info!(
+                "refreshes compared in place (VICTORY_COPY_MERGE) per frame: {:.1} MB read, {:.1} MB of it stored ({:.0}%)",
+                read as f64 / 1048576.0 / frames,
+                stored as f64 / 1048576.0 / frames,
+                100.0 * stored as f64 / read as f64
+            );
+        }
+    }
     let [together, written, mapped, unguarded] =
         [0, 1, 2, 3].map(|n| crate::watch::ALIASES[n].load(std::sync::atomic::Ordering::Relaxed));
     tracing::info!(

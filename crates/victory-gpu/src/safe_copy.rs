@@ -93,6 +93,101 @@ core::arch::global_asm!(
     "ret",
 );
 
+// `victory_safe_merge(dst, src, len, flags) -> bytes not done`: for each
+// whole 256-byte chunk of `len` (the caller passes a multiple of 256), the
+// chunk of `src` is compared with `dst` 16 bytes at a time (SSE2); a chunk
+// that differs is copied over whole, with ordinary stores, and its byte in
+// `flags` (one a chunk) set to 1, else 0. Same rules as the copy above: a
+// leaf with no stack, only volatile registers (rcx, rdx, r8, r9, r10, rax,
+// xmm0, xmm1); a fault in the body resumes at the fixup with r8 the bytes
+// not done (never 0 there: the loop runs while r8 >= 256).
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    ".text",
+    ".p2align 4",
+    ".globl victory_safe_merge",
+    "victory_safe_merge:",
+    ".globl victory_safe_merge_body",
+    "victory_safe_merge_body:",
+    "2:",
+    "cmp r8, 256",
+    "jb 6f",
+    "xor eax, eax",
+    "3:",
+    "movdqu xmm0, [rdx + rax]",
+    "movdqu xmm1, [rcx + rax]",
+    "pcmpeqb xmm0, xmm1",
+    "pmovmskb r10d, xmm0",
+    "cmp r10d, 0xffff",
+    "jne 4f",
+    "add rax, 16",
+    "cmp rax, 256",
+    "jb 3b",
+    "mov byte ptr [r9], 0",
+    "jmp 5f",
+    "4:",
+    "xor eax, eax",
+    "7:",
+    "movdqu xmm0, [rdx + rax]",
+    "movdqu [rcx + rax], xmm0",
+    "add rax, 16",
+    "cmp rax, 256",
+    "jb 7b",
+    "mov byte ptr [r9], 1",
+    "5:",
+    "add rdx, 256",
+    "add rcx, 256",
+    "sub r8, 256",
+    "inc r9",
+    "jmp 2b",
+    ".globl victory_safe_merge_body_end",
+    "victory_safe_merge_body_end:",
+    "6:",
+    "xor eax, eax",
+    "ret",
+    ".globl victory_safe_merge_fixup",
+    "victory_safe_merge_fixup:",
+    "mov rax, r8",
+    "ret",
+);
+
+#[cfg(target_arch = "x86_64")]
+unsafe extern "C" {
+    fn victory_safe_merge(dst: *mut u8, src: *const u8, len: usize, flags: *mut u8) -> usize;
+    static victory_safe_merge_body: u8;
+    static victory_safe_merge_body_end: u8;
+    static victory_safe_merge_fixup: u8;
+}
+
+/// The merge routine's chunk: what it compares and copies whole.
+pub(crate) const MERGE_CHUNK: usize = 256;
+
+/// For each whole [`MERGE_CHUNK`] of `len` (a multiple of it): stores
+/// `src`'s chunk into `dst` only if it differs, and says so in `flags[i]`
+/// (1 stored, 0 equal and left as it was). False if a page of either
+/// faulted (then a prefix of the chunks was done, as `flags` says up to
+/// there; the caller copies the range again its usual way).
+///
+/// # Safety
+/// As [`copy`]; `flags` holds `len / MERGE_CHUNK` bytes.
+pub(crate) unsafe fn merge(dst: *mut u8, src: *const u8, len: usize, flags: &mut [u8]) -> bool {
+    debug_assert!(len.is_multiple_of(MERGE_CHUNK) && flags.len() >= len / MERGE_CHUNK);
+    if len == 0 {
+        return true;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: the caller vouches for the ranges and `flags`; a fault in
+        // the routine comes back as bytes left (the handler is installed by `on`).
+        unsafe { victory_safe_merge(dst, src, len, flags.as_mut_ptr()) == 0 }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (dst, src, flags);
+        false
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 unsafe extern "C" {
     fn victory_safe_copy(dst: *mut u8, src: *const u8, len: usize) -> usize;
@@ -208,9 +303,18 @@ unsafe extern "system" fn on_fault(
     let (r, c) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
     let (start, end, fixup) = addresses();
     let rip = c.Rip as usize;
-    if rip < start || rip >= end {
+    let merge = (
+        (&raw const victory_safe_merge_body) as usize,
+        (&raw const victory_safe_merge_body_end) as usize,
+        (&raw const victory_safe_merge_fixup) as usize,
+    );
+    let fixup = if rip >= start && rip < end {
+        fixup
+    } else if rip >= merge.0 && rip < merge.1 {
+        merge.2
+    } else {
         return EXCEPTION_CONTINUE_SEARCH;
-    }
+    };
     let code = r.ExceptionCode;
     if code != EXCEPTION_ACCESS_VIOLATION
         && code != STATUS_GUARD_PAGE_VIOLATION

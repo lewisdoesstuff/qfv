@@ -2669,6 +2669,21 @@ fn merge_gap() -> usize {
 /// bytes, or had written the same bytes again. The CPU side holds what
 /// the card's side holds outside the ranges shaders are writing (which a
 /// refresh leaves alone), so bytes that are equal there need not go.
+/// `VICTORY_COPY_MERGE` (off; flips with the in-run A/B): a refresh
+/// compares title memory with the copy's CPU side in place, 256 bytes at a
+/// time (`crate::safe_copy::merge`: fault-guarded like the copies), and
+/// stores and notes only the chunks that differ, with ordinary stores.
+/// [`copy_changed`] read the title's bytes into a buffer first; this reads
+/// them once. Run 596: 65% of the refreshes' ~43 MB a frame was already
+/// equal (carded private memory 89%); run 600: of what `copy_changed` read,
+/// 25% differed. For every copy, in the card's memory or not.
+fn copy_merge() -> bool {
+    crate::toggled!("VICTORY_COPY_MERGE")
+}
+
+/// [`copy_merge`]: bytes refreshed through it, bytes of them stored.
+pub(crate) static COPY_MERGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 fn copy_changed() -> bool {
     // Flippable with the in-run A/B (was `alt`: twenty seconds each way).
     // Run 596: the refreshes store ~43 MB a frame, 65% of it (sampled, 4 KiB
@@ -5060,6 +5075,9 @@ impl Shadow {
         let _reads_as = crate::backreads::reading_as(crate::backreads::REFRESH, self.id);
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
+        if from < to && copy_merge() && self.copy_merge(from, to) {
+            return to - from;
+        }
         if self.card.is_some() && from < to && copy_changed() && self.copy_changed(from, to) {
             return to - from;
         }
@@ -5072,6 +5090,83 @@ impl Shadow {
         self.changed(from - start, to - start);
         self.card_changed(from - start, to - start);
         to - from
+    }
+
+    /// [`Shadow::copy`] with [`copy_merge`]: title memory `[from, to)` is
+    /// compared in place with the copy's CPU side, 256 bytes at a time, and
+    /// only the chunks that differ are stored and noted (for snapshots and
+    /// the card). False with the chunks done so far noted if title memory
+    /// could not be read whole there: the caller copies the range as before.
+    fn copy_merge(&self, from: usize, to: usize) -> bool {
+        use crate::safe_copy::MERGE_CHUNK;
+        thread_local! {
+            static FLAGS: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        if !crate::safe_copy::on() {
+            return false;
+        }
+        let start = self.start as usize;
+        let n = to - from;
+        let whole = n / MERGE_CHUNK * MERGE_CHUNK;
+        crate::owner::before_our_read(from, n);
+        #[cfg(feature = "diagnostics")]
+        crate::backreads::touched(from, n, false);
+        let (ok, stored) = FLAGS.with(|flags| {
+            let mut flags = flags.borrow_mut();
+            let chunks = whole / MERGE_CHUNK;
+            if flags.len() < chunks {
+                flags.resize(chunks, 0);
+            }
+            flags[..chunks].fill(0);
+            // SAFETY: the copy's CPU side, inside its mapping (`from` and
+            // `to` are within the buffer); title memory faults are caught.
+            let ok = unsafe {
+                crate::safe_copy::merge(
+                    self.data.add(from - start),
+                    from as *const u8,
+                    whole,
+                    &mut flags[..chunks],
+                )
+            };
+            // Runs of stored chunks, noted (also those done before a fault).
+            let mut stored = 0usize;
+            let mut i = 0;
+            while i < chunks {
+                if flags[i] == 0 {
+                    i += 1;
+                    continue;
+                }
+                let mut j = i + 1;
+                while j < chunks && flags[j] == 1 {
+                    j += 1;
+                }
+                let (a, b) = (
+                    from - start + i * MERGE_CHUNK,
+                    from - start + j * MERGE_CHUNK,
+                );
+                self.changed(a, b);
+                self.card_changed(a, b);
+                stored += b - a;
+                i = j;
+            }
+            (ok, stored)
+        });
+        if !ok {
+            return false;
+        }
+        // The tail under a chunk: copied as before.
+        if whole < n {
+            // SAFETY: inside the mapping.
+            let at = unsafe { self.data.add(from - start + whole) };
+            crate::host::copy_mapped(at, (from + whole) as *const u8, n - whole, false);
+            self.changed(from - start + whole, to - start);
+            self.card_changed(from - start + whole, to - start);
+        }
+        COPY_MERGE[0].fetch_add(n as u64, Ordering::Relaxed);
+        COPY_MERGE[1].fetch_add((stored + (n - whole)) as u64, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        crate::write_sites::copied(from, to);
+        true
     }
 
     /// [`Shadow::copy`] for a copy in the card's memory, with

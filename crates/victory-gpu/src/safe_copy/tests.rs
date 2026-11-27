@@ -493,3 +493,61 @@ fn long_reads_and_reads_into_holes_take_the_kernel_s_way() {
         &mut small
     ));
 }
+
+/// [`merge`]: chunks equal to the destination are left as they are and
+/// flagged 0; chunks that differ anywhere are copied whole and flagged 1; a
+/// source running into a reserved page fails, with the chunks before it
+/// done as flagged.
+#[test]
+fn merge_stores_only_the_chunks_that_differ() {
+    assert!(on());
+    const C: usize = MERGE_CHUNK;
+    let src: Vec<u8> = (0..16 * C).map(pattern).collect();
+    for at in [0usize, 3] {
+        let mut dst = vec![0u8; 16 * C + at];
+        dst[at..].copy_from_slice(&src);
+        // Change one byte in chunks 1, 5 (its last) and 15 of the source's copy.
+        let mut changed = src.clone();
+        changed[C + 7] ^= 0xff;
+        changed[6 * C - 1] ^= 0x01;
+        changed[15 * C] ^= 0x80;
+        // A chunk of dst that marks "left alone": equal to the source already.
+        let mut flags = vec![9u8; 16];
+        // SAFETY: both in our vectors.
+        let ok = unsafe {
+            merge(
+                dst.as_mut_ptr().add(at),
+                changed.as_ptr(),
+                16 * C,
+                &mut flags,
+            )
+        };
+        assert!(ok);
+        assert_eq!(&dst[at..], &changed[..]);
+        let want: Vec<u8> = (0..16).map(|i| u8::from([1, 5, 15].contains(&i))).collect();
+        assert_eq!(flags, want, "offset {at}");
+    }
+    // A source over the committed edge: fails, chunks before it flagged.
+    let r = Region::new(3, 2, 0);
+    let edge = r.at + 2 * K4;
+    let mut dst = vec![0u8; 8 * C];
+    let mut flags = vec![9u8; 8];
+    // SAFETY: the source's missing page faults into our handler.
+    let ok = unsafe {
+        merge(
+            dst.as_mut_ptr(),
+            (edge - 4 * C) as *const u8,
+            8 * C,
+            &mut flags,
+        )
+    };
+    assert!(!ok);
+    assert_eq!(
+        &flags[..4],
+        &[1, 1, 1, 1],
+        "the chunks before the edge differed from zeros"
+    );
+    for i in 0..4 * C {
+        assert_eq!(dst[i], pattern(2 * K4 - 4 * C + i));
+    }
+}
