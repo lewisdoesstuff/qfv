@@ -38,19 +38,30 @@ struct Meter {
     repeat: [u64; 3],
     /// Per slot: its last four keys.
     slots: HashMap<u32, [u64; 4]>,
-    /// Per key: the frame it was last mirrored in.
-    keys: HashMap<u64, u64>,
+    /// Per record (a fold of its 32 bytes): its kind and the frame it was
+    /// last mirrored in.
+    keys: HashMap<u64, (usize, u64)>,
 }
 
 static METER: Mutex<Option<Meter>> = Mutex::new(None);
 
-/// The kind of the record at `handle` and its key (0: not a view of ours).
-pub(super) fn kind(handle: u64) -> (usize, u64) {
+/// What [`kind`] says of a record: its kind, the key a host slot made
+/// from it keeps (0: not a view of ours), and a fold of its 32 bytes (never
+/// 0; records named whole, constant and placed views, differ past the key).
+pub(super) type Kind = (usize, u64, u64);
+
+/// The kind of the record at `handle`.
+pub(super) fn kind(handle: u64) -> Kind {
     // SAFETY: the handle is a descriptor slot in title memory (the caller
-    // read the page it is on just now).
-    let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    // read the page it is on just now; `HostHeap::mirror` reads it in place
+    // too).
+    let words = unsafe { (handle as *const [u32; 8]).read_unaligned() };
+    let record = words.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &w| {
+        (h ^ u64::from(w)).wrapping_mul(0x0000_0100_0000_01b3)
+    }) | 1;
+    let [tag, i, generation, ..] = words;
     if tag != VIEW_TAG {
-        return (0, 0);
+        return (0, 0, record);
     }
     let key = u64::from(generation) << 32 | u64::from(i);
     let kind = match view_at(i, generation) {
@@ -75,13 +86,13 @@ pub(super) fn kind(handle: u64) -> (usize, u64) {
         Some(View::Placed(false, ..)) => 8,
         Some(View::Placed(true, ..)) => 9,
     };
-    (kind, key)
+    (kind, key, record)
 }
 
 /// Counts one mirrored record: slot `index`, its `kind` and `key`, the
 /// nanoseconds `HostHeap::mirror` took, and whether the slot was made from
 /// it (`made`).
-pub(super) fn add(index: u32, (kind, key): (usize, u64), nanos: u64, made: bool) {
+pub(super) fn add(index: u32, (kind, key, record): Kind, nanos: u64, made: bool) {
     let frame = crate::frame::current();
     let mut meter = METER.lock().unwrap_or_else(|e| e.into_inner());
     let m = meter.get_or_insert_with(Meter::default);
@@ -91,12 +102,12 @@ pub(super) fn add(index: u32, (kind, key): (usize, u64), nanos: u64, made: bool)
     k.2 += u64::from(made);
     if key != 0 {
         let last = m.slots.entry(index).or_insert([0; 4]);
-        let class = if last.contains(&key) {
+        let class = if last.contains(&record) {
             0
         } else if m
             .keys
-            .get(&key)
-            .is_some_and(|&seen| frame.saturating_sub(seen) <= 2)
+            .get(&record)
+            .is_some_and(|&(_, seen)| frame.saturating_sub(seen) <= 2)
         {
             1
         } else {
@@ -104,8 +115,8 @@ pub(super) fn add(index: u32, (kind, key): (usize, u64), nanos: u64, made: bool)
         };
         m.repeat[class] += 1;
         last.rotate_right(1);
-        last[0] = key;
-        m.keys.insert(key, frame);
+        last[0] = record;
+        m.keys.insert(record, (kind, frame));
     }
 }
 
@@ -136,20 +147,40 @@ pub(crate) fn line(frames: f64) {
         })
         .collect();
     let r = m.repeat;
+    m.keys
+        .retain(|_, (_, seen)| frame.saturating_sub(*seen) <= 120);
+    let mut distinct = [0u64; KINDS.len()];
+    for &(kind, _) in m.keys.values() {
+        distinct[kind] += 1;
+    }
+    let distinct: Vec<String> = KINDS
+        .iter()
+        .zip(distinct)
+        .filter(|(_, n)| *n > 0)
+        .map(|(name, n)| format!("{name} {n}"))
+        .collect();
+    let entries = {
+        let views = super::super::VIEWS
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        (views.list.len(), views.free.len())
+    };
     let keyed = (r[0] + r[1] + r[2]).max(1) as f64;
     tracing::info!(
         "heap sync mirrors per frame (diagnostics): {:.0} records, {:.2} ms in HostHeap::mirror; by kind: {}; of the views, \
-         {:.0}% one the slot held among its last four, {:.0}% one some slot held within two frames, {:.0}% new",
+         {:.0}% one the slot held among its last four, {:.0}% one some slot held within two frames, {:.0}% new;          distinct records mirrored in the last 120 frames by kind: {}; view table: {} entries, {} free",
         all as f64 / frames,
         nanos as f64 / 1e6 / frames,
         kinds.join(", "),
         100.0 * r[0] as f64 / keyed,
         100.0 * r[1] as f64 / keyed,
-        100.0 * r[2] as f64 / keyed
+        100.0 * r[2] as f64 / keyed,
+        distinct.join(", "),
+        entries.0,
+        entries.1
     );
     m.kinds = Default::default();
     m.repeat = [0; 3];
-    m.keys.retain(|_, seen| frame.saturating_sub(*seen) <= 120);
     if m.slots.len() > 400_000 {
         m.slots.clear();
     }
