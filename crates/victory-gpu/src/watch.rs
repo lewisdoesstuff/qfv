@@ -329,6 +329,7 @@ mod states;
 fn note(j: &mut Journal, page: usize, now: u64) {
     quiet_moved(page);
     j.written.insert(page, now);
+    states::STAMPS.raise(page, now);
     let b = j.bucket.entry(page / BUCKET).or_insert(0);
     *b = (*b).max(now);
 }
@@ -2629,6 +2630,15 @@ pub(crate) fn quiet_mark(start: usize, end: usize) -> Option<(u64, u64)> {
     Some((ahead, sum))
 }
 
+/// `VICTORY_JOURNAL_FLAT` (off; flips with the in-run A/B): [`nothing_noted`]
+/// reads the pages' last writes off a flat array ([`states::STAMPS`]) under
+/// the journal's lock, not by walking the journal's tree over the range
+/// (run 568: `nothing_new` 2.8 ms a frame on the submitting thread, most of
+/// it the tree's search and steps).
+fn journal_flat() -> bool {
+    crate::toggled!("VICTORY_JOURNAL_FLAT")
+}
+
 /// [`nothing_new`], whatever the switch says.
 fn nothing_noted(start: usize, end: usize, base: usize, copied: &[u64]) -> bool {
     if start >= end {
@@ -2652,10 +2662,13 @@ fn nothing_noted(start: usize, end: usize, base: usize, copied: &[u64]) -> bool 
     if by_bits && !published(&j, first * PAGE, last * PAGE) {
         return false;
     }
-    let same = j
-        .written
-        .range(first..last)
-        .all(|(&page, &write)| write <= taken[page - first]);
+    let same = if journal_flat() {
+        states::STAMPS.none_after(first, taken)
+    } else {
+        j.written
+            .range(first..last)
+            .all(|(&page, &write)| write <= taken[page - first])
+    };
     if same && by_bits {
         LIGHT_ASKS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
