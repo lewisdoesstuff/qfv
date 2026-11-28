@@ -750,6 +750,8 @@ fn create() -> windows::core::Result<Host> {
             D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        #[cfg(feature = "diagnostics")]
+        crate::vram_meter::install(&device);
         // Step 2: the driver's stall at the first placed heap, paid now
         // (`crate::vram_home::warm`).
         crate::vram_home::warm(&device);

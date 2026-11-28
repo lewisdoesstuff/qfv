@@ -889,6 +889,7 @@ fn log_memory() {
     let card = crate::host::host()
         .and_then(|h| h.video_memory())
         .unwrap_or_default();
+    crate::vram_meter::line(card[1], card[3]);
     // Everything the system says of the two memory groups, beside the
     // budget and use the lines below print.
     if let Some(h) = crate::host::host() {

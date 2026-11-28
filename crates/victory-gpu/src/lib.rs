@@ -280,6 +280,8 @@ mod texture_survey;
 mod tiles;
 #[cfg(windows)]
 mod under_wide;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod vram_meter;
 #[cfg(windows)]
 mod watch;
 #[cfg(all(windows, feature = "diagnostics"))]
