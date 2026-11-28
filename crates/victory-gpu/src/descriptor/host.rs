@@ -152,6 +152,10 @@ pub(crate) struct HostHeap {
     /// the record it named it for, for draws to read without a lock
     /// (`VICTORY_SLOT_READONLY`, [`entries::SlotWord`]); empty without.
     slot_words: Box<[entries::SlotWord]>,
+    /// With entries: per entry, a bit: made for draws from its record
+    /// (`VICTORY_SLOT_READONLY`), cleared when the entry takes another
+    /// record or is freed.
+    ready: Box<[std::sync::atomic::AtomicU64]>,
     /// With entries: where the table's region naming the dynamic slots as
     /// they are starts (dynamic slot `count + j` at `ident + j`); a table
     /// made in dynamic slots is given its offset there ([`HostHeap::table_offset`]).
@@ -1405,6 +1409,9 @@ impl HostHeap {
             } else {
                 count
             }),
+            ready: (0..if entries_here { count.div_ceil(64) } else { 0 })
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
             entries: entries_here.then(|| {
                 Mutex::new(entries::Entries::new(
                     count,
