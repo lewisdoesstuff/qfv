@@ -822,13 +822,14 @@ const QUICK_SLOTS: usize = 1024;
 const TAG_SLOTS: usize = 4096;
 
 /// Whether a thread's [`QUICK`] keeps what it looked up as tags apart from
-/// the views, four times the slots (`VICTORY_VIEW_TAGS=1`; off by default;
-/// in-run A/B). Run 609: `view_at` 11.5 ms a frame of the recording
+/// the views, four times the slots (on by default since run 616: view
+/// lookups under the lock 16.2k -> 4.1k a frame, wall within noise;
+/// `VICTORY_VIEW_TAGS=0` turns it off; in-run A/B). Run 609: `view_at` 11.5 ms a frame of the recording
 /// threads, all its own time, in 1,024 slots of some 140 bytes each, the
 /// tag beside the view: whether a slot holds the entry asked read its
 /// line of a 140 KB table. Tags alone are 32 KB.
 fn view_tags() -> bool {
-    crate::toggled!("VICTORY_VIEW_TAGS")
+    crate::toggled!("VICTORY_VIEW_TAGS", on)
 }
 
 /// What a thread looked up lately: views of entries (entry, generation,
