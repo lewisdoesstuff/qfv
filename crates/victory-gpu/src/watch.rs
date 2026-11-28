@@ -1337,7 +1337,10 @@ fn journal() -> lockmeter::Metered<std::sync::RwLockWriteGuard<'static, Journal>
 }
 
 /// Whether the journal's askings that only read it share its lock
-/// (`VICTORY_JOURNAL_RW=1`; off by default; flips with the in-run A/B).
+/// (`VICTORY_JOURNAL_RW`; on by default since run 662 with
+/// `VICTORY_WIDE_REFRESH`, `=0` off; flips with the in-run A/B). Run 659:
+/// journal waits under the wide refresh 19.6 -> 15.7 ms a frame, wall not
+/// worse (-0.3 +-1.1).
 /// Run 657: the journal's lock was held 8.7 ms a frame on the submitting
 /// thread against 15.9 ms of copies brought up to date, and with
 /// `VICTORY_WIDE_REFRESH` the helpers waited 12.9 ms a frame for it, most
@@ -1347,7 +1350,7 @@ fn journal() -> lockmeter::Metered<std::sync::RwLockWriteGuard<'static, Journal>
 /// journal holds it alone, as before. Off: every taking holds it alone,
 /// as with the mutex it was.
 fn journal_rw() -> bool {
-    crate::toggled!("VICTORY_JOURNAL_RW")
+    crate::toggled!("VICTORY_JOURNAL_RW", on)
 }
 
 /// The journal, to read: shared with other readers with [`journal_rw`],

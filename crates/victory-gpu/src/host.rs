@@ -9542,7 +9542,7 @@ impl HostList {
 }
 
 /// Whether a submission's refreshes of host copies run on several threads,
-/// a copy to a thread (`VICTORY_WIDE_REFRESH=1`; off by default).
+/// a copy to a thread (`VICTORY_WIDE_REFRESH`; on by default, `=0` off).
 ///
 /// A submission brings some sixty copies up to date, one after the other
 /// on the submitting thread: for each, the pages the title wrote are asked
@@ -9554,13 +9554,16 @@ impl HostList {
 /// The write-watch journal and the guards are behind their own locks, as
 /// they are for the title's threads.
 ///
-/// `VICTORY_WIDE_REFRESH=1` flips with the in-run A/B (run 112 measured
+/// On by default since runs 657/659/662 (`=0` off; flips with the in-run
+/// A/B): 662, clean 8 cycles, wall -1.6 +-1.0 (8/8), with 657 -1.1 +-0.6
+/// and 659 -0.9 +-1.0; the opening cinematic's pictures match across its
+/// phases. (Run 112 measured
 /// the switch worse, copies 52 -> 68 ms, in a build whose copies went
 /// through the kernel one by one; run 627, plain copies: the flushes went
 /// wide but each copy ran ~2x slower four at a time, preparing unchanged;
 /// `crate::watch::lockmeter` says where they wait).
 fn wide_refresh() -> bool {
-    crate::toggled!("VICTORY_WIDE_REFRESH")
+    crate::toggled!("VICTORY_WIDE_REFRESH", on)
 }
 
 /// Whether a range of a host copy brought up to date in a submission is
