@@ -109,7 +109,53 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// R1 ([`r1_switch`]): [`R1_OLD`], [`R1_ON`] or [`R1_NEVER`].
+    r1: AtomicU8,
+    /// R1: pages (indices from `start`'s page) whose CPU side is older than
+    /// the card's, left so by R1 ([`Shadow::r1_leave`]), with how many are
+    /// set. Each is copied whole, with no compare, before compares resume
+    /// there ([`Shadow::copy_unsynced`]). Locked inside `copied`'s lock.
+    unsynced: Mutex<Option<(Vec<bool>, usize)>>,
 }
+
+/// R1 (`inplace/R1.md`; `VICTORY_R1`, `toggled!`, off by default; flips
+/// with the in-run A/B): a copy in the card's memory that the title-VA
+/// table holds (C4-3, `VICTORY_C4_TABLE=1 VICTORY_C4_READ=1`), and whose
+/// range no shader has been declared to write, is refreshed by writes, not
+/// by compares. The write watch and guards are asked as before, and the
+/// stale pages they give go to the card straight from title memory, through
+/// an upload chunk (`crate::c4push::stage`). Its CPU side is not written,
+/// nothing is compared, and nothing is sent up from it.
+/// - Leaving R1 (the switch off): the CPU side is older than the card's
+///   wherever R1 took pages. Those pages are copied whole once, with no
+///   compare, before compares resume.
+/// - Shaders declared to write the copy (`Shadow::gpu_writes`): the copy
+///   leaves R1 for good, and its CPU side is copied whole there and then,
+///   so the snapshot of what shaders write starts from current bytes.
+fn r1_switch() -> bool {
+    #[cfg(test)]
+    match R1_FORCE.load(Ordering::Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    crate::toggled!("VICTORY_R1")
+}
+
+/// Tests: 0 as the switch says, 1 on, 2 off.
+#[cfg(test)]
+pub(crate) static R1_FORCE: AtomicU8 = AtomicU8::new(0);
+
+/// R1: the copy takes the old way.
+const R1_OLD: u8 = 0;
+/// R1: the copy takes writes straight to the card.
+const R1_ON: u8 = 1;
+/// R1: shaders write the copy; never R1 again.
+const R1_NEVER: u8 = 2;
+
+/// R1, since the last line: copies that went into R1, that left it, and
+/// bytes copied whole to bring CPU sides back.
+pub(crate) static R1_MOVES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
 /// shaders see.
@@ -3713,7 +3759,146 @@ impl Shadow {
             uploaded: 0,
             flight_slot: std::sync::atomic::AtomicU64::new(0),
             place: None,
+            r1: AtomicU8::new(R1_OLD),
+            unsynced: Mutex::new(None),
         }
+    }
+
+    /// Tests: the copy's R1 state (0 old, 1 R1, 2 never).
+    #[cfg(test)]
+    pub(crate) fn r1_state(&self) -> u8 {
+        self.r1.load(Ordering::Acquire)
+    }
+
+    /// R1: whether the table holds this copy (and so R1 may take it).
+    #[cfg(windows)]
+    fn r1_eligible(&self) -> bool {
+        self.place.is_none()
+            && self
+                .card
+                .as_ref()
+                .and_then(|c| c.c4.as_ref())
+                .is_some_and(crate::c4read::Backing::in_table)
+    }
+
+    /// R1, at a refresh's start: moves the copy into R1 or out of it as the
+    /// switch says.
+    #[cfg(windows)]
+    fn r1_follow(&self) {
+        let state = self.r1.load(Ordering::Acquire);
+        if state == R1_NEVER {
+            return;
+        }
+        let want = r1_switch() && self.r1_eligible();
+        match (state, want) {
+            (R1_OLD, true) => {
+                if self
+                    .r1
+                    .compare_exchange(R1_OLD, R1_ON, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    R1_MOVES[0].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            (R1_ON, false) => self.r1_leave(R1_OLD, false),
+            _ => {}
+        }
+    }
+
+    /// R1: the copy leaves R1 for `to`. Every page R1 may have taken has a
+    /// CPU side older than the card's: marked to be copied whole, or, with
+    /// `now`, copied whole here (with what is marked from an earlier leave).
+    #[cfg(windows)]
+    fn r1_leave(&self, to: u8, now: bool) {
+        let _copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let was = self.r1.swap(to, Ordering::AcqRel);
+        let mut unsynced = self.unsynced.lock().unwrap_or_else(|e| e.into_inner());
+        if was == R1_ON {
+            R1_MOVES[1].fetch_add(1, Ordering::Relaxed);
+            let pages =
+                (self.start + self.len).div_ceil(PAGE as u64) as usize - self.start as usize / PAGE;
+            *unsynced = Some((vec![true; pages], pages));
+        }
+        if !now {
+            return;
+        }
+        let Some((marks, _)) = unsynced.take() else {
+            return;
+        };
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let base = start / PAGE;
+        let mut i = 0;
+        while i < marks.len() {
+            if !marks[i] {
+                i += 1;
+                continue;
+            }
+            let mut j = i + 1;
+            while j < marks.len() && marks[j] {
+                j += 1;
+            }
+            let (a, b) = (((base + i) * PAGE).max(start), ((base + j) * PAGE).min(end));
+            if a < b {
+                self.copy_plain(a, b);
+                R1_MOVES[2].fetch_add((b - a) as u64, Ordering::Relaxed);
+            }
+            i = j;
+        }
+    }
+
+    /// Title memory `[from, to)` (inside the buffer) copied into the CPU
+    /// side whole, with no compare, and noted for snapshots and the card.
+    fn copy_plain(&self, from: usize, to: usize) {
+        let start = self.start as usize;
+        // SAFETY: inside the mapping (`from` and `to` are within the buffer).
+        let at = unsafe { self.data.add(from - start) };
+        crate::host::copy_mapped(at, from as *const u8, to - from, false);
+        self.changed(from - start, to - start);
+        self.card_changed(from - start, to - start);
+    }
+
+    /// R1: `[from, to)` (inside the buffer) where pages R1 left are: those
+    /// copied whole ([`Shadow::copy_plain`], unmarked where the whole page
+    /// is), the rest as usual. False with nothing done if none is marked.
+    fn copy_unsynced(&self, from: usize, to: usize) -> bool {
+        let mut unsynced = self.unsynced.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((marks, left)) = unsynced.as_mut() else {
+            return false;
+        };
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let base = start / PAGE;
+        let mut plain: Vec<(usize, usize)> = Vec::new();
+        let mut rest: Vec<(usize, usize)> = Vec::new();
+        for page in from / PAGE..=(to - 1) / PAGE {
+            let (a, b) = ((page * PAGE).max(from), ((page + 1) * PAGE).min(to));
+            let i = page - base;
+            let out = if marks[i] {
+                // Whole (as far as the copy goes): unmarked.
+                if a == (page * PAGE).max(start) && b == ((page + 1) * PAGE).min(end) {
+                    marks[i] = false;
+                    *left -= 1;
+                }
+                &mut plain
+            } else {
+                &mut rest
+            };
+            match out.last_mut() {
+                Some(last) if last.1 == a => last.1 = b,
+                _ => out.push((a, b)),
+            }
+        }
+        if *left == 0 {
+            *unsynced = None;
+        }
+        drop(unsynced);
+        for (a, b) in plain {
+            self.copy_plain(a, b);
+            R1_MOVES[2].fetch_add((b - a) as u64, Ordering::Relaxed);
+        }
+        for (a, b) in rest {
+            self.copy_old(a, b);
+        }
+        true
     }
 
     /// `[address, address + len)` cut to the buffer, as offsets in the copy.
@@ -3742,6 +3927,10 @@ impl Shadow {
         // told: the card's writes are not seen by write watching.
         if self.place.is_some() {
             return;
+        }
+        #[cfg(windows)]
+        if self.r1.load(Ordering::Acquire) != R1_NEVER {
+            self.r1_leave(R1_NEVER, true);
         }
         let len = len.min(self.left(address));
         list.defer_gpu_write(self, address as usize, len as usize);
@@ -4651,6 +4840,8 @@ impl Shadow {
         if self.place.is_some() {
             return 0;
         }
+        #[cfg(windows)]
+        self.r1_follow();
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
@@ -5104,6 +5295,16 @@ impl Shadow {
         if from >= to {
             return 0;
         }
+        // R1, or pages R1 left: the CPU side is not what the card holds.
+        if self.r1.load(Ordering::Acquire) == R1_ON
+            || self
+                .unsynced
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+        {
+            return self.copy(from, to);
+        }
         let mut title = pooled(to - from);
         title.resize(to - from, 0);
         #[cfg(feature = "diagnostics")]
@@ -5160,6 +5361,34 @@ impl Shadow {
         let _reads_as = crate::backreads::reading_as(crate::backreads::REFRESH, self.id);
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
+        if from >= to {
+            return 0;
+        }
+        // R1: straight to the card, from title memory.
+        #[cfg(windows)]
+        if self.r1.load(Ordering::Acquire) == R1_ON
+            && let Some(host) = crate::host::host()
+            && crate::c4push::stage(
+                &host.device,
+                &self.buffer,
+                (from - start) as u64,
+                from,
+                to - from,
+            )
+        {
+            #[cfg(feature = "diagnostics")]
+            crate::write_sites::copied(from, to);
+            return to - from;
+        }
+        if self.copy_unsynced(from, to) {
+            return to - from;
+        }
+        self.copy_old(from, to)
+    }
+
+    /// [`Shadow::copy`] the old way: into the CPU side.
+    fn copy_old(&self, from: usize, to: usize) -> usize {
+        let start = self.start as usize;
         if from < to && copy_merge() && self.copy_merge(from, to) {
             return to - from;
         }
