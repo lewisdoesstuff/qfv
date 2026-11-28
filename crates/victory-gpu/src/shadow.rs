@@ -146,6 +146,34 @@ fn r1_switch() -> bool {
 #[cfg(test)]
 pub(crate) static R1_FORCE: AtomicU8 = AtomicU8::new(0);
 
+/// Diagnostics (R1 slice 2's sizing, `crate::r1probe`): what copies in R1
+/// cost today, since the last line: [`Shadow::update`] ns and calls,
+/// [`Shadow::refresh`] (per-draw noting) ns and calls.
+#[cfg(feature = "diagnostics")]
+pub(crate) static R1_COST: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Diagnostics: times a call for [`R1_COST`] (at `at`, `at + 1`) while
+/// the copy is in R1.
+#[cfg(feature = "diagnostics")]
+struct R1Cost(Option<(std::time::Instant, usize)>);
+
+#[cfg(feature = "diagnostics")]
+impl R1Cost {
+    fn new(on: bool, at: usize) -> R1Cost {
+        R1Cost(on.then(|| (std::time::Instant::now(), at)))
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+impl Drop for R1Cost {
+    fn drop(&mut self) {
+        if let Some((t, at)) = self.0 {
+            R1_COST[at].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            R1_COST[at + 1].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 /// R1: the copy takes the old way.
 const R1_OLD: u8 = 0;
 /// R1: the copy takes writes straight to the card.
@@ -3704,6 +3732,8 @@ impl Shadow {
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         budget!(RecordRefresh);
+        #[cfg(feature = "diagnostics")]
+        let _cost = R1Cost::new(self.r1_on(), 2);
         let len = self.refresh_len(address, len);
         list.defer_refresh(self, address as usize, len as usize);
     }
@@ -3764,6 +3794,11 @@ impl Shadow {
             r1: AtomicU8::new(R1_OLD),
             unsynced: Mutex::new(None),
         }
+    }
+
+    /// Whether R1 takes this copy's bytes now.
+    pub(crate) fn r1_on(&self) -> bool {
+        self.r1.load(Ordering::Acquire) == R1_ON
     }
 
     /// Tests: the copy's R1 state (0 old, 1 R1, 2 never).
@@ -4844,6 +4879,8 @@ impl Shadow {
         }
         #[cfg(windows)]
         self.r1_follow();
+        #[cfg(feature = "diagnostics")]
+        let _cost = R1Cost::new(self.r1_on(), 0);
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
