@@ -208,6 +208,8 @@ const S_WARM_MS: usize = 3;
 const S_PLACE_MS: usize = 4;
 const S_IN_PLACE: usize = 5;
 const S_STREAMED: usize = 6;
+/// The arena's residency priority: 0 normal (not asked), 1 asked and refused, 2 the maximum.
+const S_PRIORITY: usize = 10;
 
 /// Where a streaming read of home memory came from.
 #[derive(Clone, Copy)]
@@ -345,6 +347,26 @@ fn place_on(device: &ID3D12Device, size: usize, lowest: usize, highest: usize) -
         );
         return None;
     };
+    // Kept in the card's memory first (`VICTORY_VRAM_HOME_PRIORITY=0`: the
+    // normal priority, as run 703). Offline, `home_memory_under_card_
+    // memory_pressure`: at the normal priority the driver moved the arena
+    // out with the card 13.9 of 14.8 GB in use, under its budget, and every
+    // submission that read it waited (0.8 -> 10.5 ms, one of 103 ms; 703's
+    // long frames waited 87-219 ms for the card); at the maximum it stayed
+    // at 0.8 ms even 1.5 GB over the budget.
+    let first = std::env::var_os("VICTORY_VRAM_HOME_PRIORITY").is_none_or(|v| v != "0");
+    if first {
+        use windows::core::Interface;
+        let set = device.cast::<ID3D12Device1>().and_then(|d| {
+            let pageable: [Option<ID3D12Pageable>; 1] = [Some(heap.cast()?)];
+            // SAFETY: our heap, one entry each.
+            unsafe { d.SetResidencyPriority(1, pageable.as_ptr(), [D3D12_RESIDENCY_PRIORITY_MAXIMUM].as_ptr()) }
+        });
+        STATS[S_PRIORITY].store(set.is_ok() as u64 + 1, Relaxed);
+        if let Err(e) = set {
+            tracing::warn!(error = %e, "VRAM home: the arena's residency priority not set");
+        }
+    }
     // SAFETY: a plain query.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     ARENAS
@@ -599,10 +621,11 @@ pub(crate) fn line(frames: f64) {
         .collect();
     let (budget, used, shared) = memory.map_or((0, 0, 0), |m| (m[0], m[1], m[3]));
     tracing::info!(
-        "VRAM home (VICTORY_VRAM_HOME={}), since the start: {} arenas placed ({} MB), {} refused; warmed in {} ms, placed in {} ms; {} host copies made in place on them; our reads of home memory by streaming loads: {}; the card now {} MB in use of a budget of {} MB (at the worst {} MB in use, the budget {} MB), the PC's shared in use {} MB (at most {} MB; {} jumps of 256 MB or more)",
+        "VRAM home (VICTORY_VRAM_HOME={}), since the start: {} arenas placed ({} MB, residency priority {}), {} refused; warmed in {} ms, placed in {} ms; {} host copies made in place on them; our reads of home memory by streaming loads: {}; the card now {} MB in use of a budget of {} MB (at the worst {} MB in use, the budget {} MB), the PC's shared in use {} MB (at most {} MB; {} jumps of 256 MB or more)",
         mode(),
         s[S_PLACED],
         mb(s[S_BYTES]),
+        ["normal", "refused", "maximum"][s[S_PRIORITY].min(2) as usize],
         s[S_REFUSED],
         s[S_WARM_MS],
         s[S_PLACE_MS],
@@ -924,6 +947,120 @@ mod tests {
         println!(
             "card reads under guards: {copies} copies of 64 MB, {cycles:?} guard-and-write rounds (ms asking, ms writing), {raw:?} (rounds of 512 VirtualProtects, refused, last error); device: {removed:?}"
         );
+        assert!(removed.is_ok(), "{removed:?}");
+    }
+
+    /// Run 703's lead (ignored, as above; under gpu-test.sh): is home memory
+    /// paged? The arena (one 2.2 GB GPU_UPLOAD heap, or four of 576 MB),
+    /// the card filled with default buffers to a headroom under its budget,
+    /// and submissions that read the arena at spread places and touch every
+    /// fill buffer, with CPU writes into the arena between them (as the
+    /// title's). Each submission's time to its fence and the PC's shared
+    /// memory in use say whether anything is moved; with the arena at the
+    /// normal residency priority and at the maximum.
+    #[test]
+    #[ignore]
+    fn home_memory_under_card_memory_pressure() {
+        use windows::Win32::Graphics::Dxgi::*;
+        use windows::core::Interface;
+        let Some(mut gpu) = crate::card_compare_tests::Gpu::new() else {
+            return;
+        };
+        // SAFETY: plain creation and queries.
+        let adapter: IDXGIAdapter3 = unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            factory.EnumAdapterByLuid(gpu.device.GetAdapterLuid()).unwrap()
+        };
+        let memory = || {
+            let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            let mut shared = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            // SAFETY: plain queries into our structures.
+            unsafe {
+                adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut own).unwrap();
+                adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared).unwrap();
+            }
+            (own.CurrentUsage as i64 >> 20, own.Budget as i64 >> 20, shared.CurrentUsage as i64 >> 20)
+        };
+        let device1: ID3D12Device1 = gpu.device.cast().unwrap();
+        const TOTAL: u64 = 2304 << 20;
+        const PIECE: u64 = 32 << 20;
+        let dst = gpu.buffer(D3D12_HEAP_TYPE_DEFAULT, PIECE);
+        let small = gpu.buffer(D3D12_HEAP_TYPE_DEFAULT, 64 << 10);
+        let mut lines = Vec::new();
+        for heaps in [1u64, 4] {
+            for maximum in [false, true] {
+                let arena: Vec<((ID3D12Heap, ID3D12Resource), usize)> = (0..heaps)
+                    .map(|_| make(&gpu.device, TOTAL / heaps).expect("arena"))
+                    .collect();
+                if maximum {
+                    let pageable: Vec<Option<ID3D12Pageable>> =
+                        arena.iter().map(|((h, _), _)| Some(h.cast().unwrap())).collect();
+                    let priorities = vec![D3D12_RESIDENCY_PRIORITY_MAXIMUM; pageable.len()];
+                    // SAFETY: our heaps.
+                    unsafe { device1.SetResidencyPriority(pageable.len() as u32, pageable.as_ptr(), priorities.as_ptr()) }
+                        .unwrap();
+                }
+                let mut fill: Vec<ID3D12Resource> = Vec::new();
+                let source = vec![0x3cu8; 4 << 20];
+                for headroom in [2600i64, 1000, 0, -1500] {
+                    let (mut used, budget, _) = memory();
+                    while used < budget - headroom {
+                        fill.push(gpu.buffer(D3D12_HEAP_TYPE_DEFAULT, 256 << 20));
+                        used = memory().0;
+                    }
+                    let (_, _, shared0) = memory();
+                    let mut ms = Vec::new();
+                    let mut shared_max = shared0;
+                    for i in 0..24u64 {
+                        // The title's CPU writes: 8 spread 4 MB pieces.
+                        for k in 0..8u64 {
+                            let at = (k * 7 + i) % 64 * (TOTAL / 64);
+                            let (h, o) = ((at / (TOTAL / heaps)) as usize, at % (TOTAL / heaps));
+                            // SAFETY: inside that heap's mapping.
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    source.as_ptr(),
+                                    (arena[h].1 + o as usize) as *mut u8,
+                                    source.len(),
+                                )
+                            };
+                        }
+                        let t = std::time::Instant::now();
+                        gpu.run(|list| {
+                            // SAFETY: our buffers, alive through the run.
+                            unsafe {
+                                for k in 0..8u64 {
+                                    let at = (k * 13 + i * 5) % 64 * (TOTAL / 64);
+                                    let (h, o) = ((at / (TOTAL / heaps)) as usize, at % (TOTAL / heaps));
+                                    list.CopyBufferRegion(&dst, 0, &arena[h].0.1, o, PIECE);
+                                }
+                                for f in &fill {
+                                    list.CopyBufferRegion(&small, 0, f, (i % 4) * (64 << 20), 64 << 10);
+                                }
+                            }
+                        });
+                        ms.push(t.elapsed().as_secs_f64() * 1e3);
+                        shared_max = shared_max.max(memory().2);
+                    }
+                    let (used, budget, shared) = memory();
+                    ms.sort_by(f64::total_cmp);
+                    let line = format!(
+                        "{heaps} heap(s), priority {}, headroom {headroom:>5} MB: in use {used} of {budget} MB ({} fill buffers), shared {shared0} -> {shared} MB (at most {shared_max}); submission ms median {:.1}, p90 {:.1}, max {:.1}",
+                        if maximum { "MAXIMUM" } else { "normal " },
+                        fill.len(),
+                        ms[ms.len() / 2],
+                        ms[ms.len() * 9 / 10],
+                        ms[ms.len() - 1]
+                    );
+                    println!("{line}");
+                    lines.push(line);
+                }
+                drop(fill);
+                drop(arena);
+            }
+        }
+        // SAFETY: a plain question.
+        let removed = unsafe { gpu.device.GetDeviceRemovedReason() };
         assert!(removed.is_ok(), "{removed:?}");
     }
 

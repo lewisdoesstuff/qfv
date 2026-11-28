@@ -275,6 +275,11 @@ fn valid(seen: &Seen) -> Option<(u32, u32)> {
     let pages = ((seen.to - seen.from) / KERNEL_PAGE).min(16);
     let mut touched = [false; 16];
     for &base in &seen.shown {
+        // Home memory (`crate::vram_home`): the card's pages, never in the
+        // working set; not asked.
+        if crate::vram_home::touches(base + seen.from, pages * KERNEL_PAGE) {
+            continue;
+        }
         // SAFETY: plain data.
         let mut info: [PSAPI_WORKING_SET_EX_INFORMATION; 16] = unsafe { std::mem::zeroed() };
         for (i, entry) in info[..pages].iter_mut().enumerate() {

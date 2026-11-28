@@ -675,6 +675,15 @@ fn memory_map() -> bool {
 fn in_memory(asked: &mut Vec<[usize; 2]>, stands: &mut Vec<(usize, u64)>, present: &mut [u64; 10]) {
     use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // Home memory (`crate::vram_home`) is the card's: counted as there,
+    // and not asked (address 0 answers not there).
+    let mut home = vec![false; asked.len()];
+    for (a, h) in asked.iter_mut().zip(home.iter_mut()) {
+        if crate::vram_home::inside(a[0], 1) {
+            *h = true;
+            a[0] = 0;
+        }
+    }
     crate::vram_home::asked(asked.first().map_or(0, |a| a[0]), crate::vram_home::Ask::WorkingSet);
     // SAFETY: our own process; `asked` holds that many entries of two
     // words each, as the call fills them in.
@@ -686,9 +695,9 @@ fn in_memory(asked: &mut Vec<[usize; 2]>, stands: &mut Vec<(usize, u64)>, presen
         )
     } != 0;
     if ok {
-        for (a, &(kind, bytes)) in asked.iter().zip(stands.iter()) {
+        for ((a, &(kind, bytes)), &h) in asked.iter().zip(stands.iter()).zip(home.iter()) {
             // Bit 0 of the answer: the page is in the process's memory.
-            if a[1] & 1 != 0 {
+            if h || a[1] & 1 != 0 {
                 present[kind] += bytes;
             }
         }

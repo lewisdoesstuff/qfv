@@ -2775,6 +2775,22 @@ fn absent_with<R>(f: impl FnOnce(&mut HashMap<usize, u64>) -> R) -> R {
 /// ([`mapped_batch`]; else one each); a page not in the working set is
 /// read one byte, unless it is known absent ([`mapped_absent`]).
 fn pages_there(at: &[usize], out: &mut Vec<bool>) {
+    // Home memory (`crate::vram_home`) is mapped whole for good; its pages
+    // are the card's and never in the working set (which would send each
+    // to the one-byte read below).
+    if at.iter().any(|&a| crate::vram_home::inside(a, 1)) {
+        let rest: Vec<usize> = at.iter().copied().filter(|&a| !crate::vram_home::inside(a, 1)).collect();
+        let mut answered = Vec::with_capacity(rest.len());
+        pages_there_asked(&rest, &mut answered);
+        let mut answered = answered.into_iter();
+        out.extend(at.iter().map(|&a| crate::vram_home::inside(a, 1) || answered.next().unwrap_or(false)));
+        return;
+    }
+    pages_there_asked(at, out);
+}
+
+/// [`pages_there`] of memory not home memory.
+fn pages_there_asked(at: &[usize], out: &mut Vec<bool>) {
     use std::sync::atomic::Ordering::{Relaxed, Release};
     use windows_sys::Win32::System::ProcessStatus::{
         K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION,
