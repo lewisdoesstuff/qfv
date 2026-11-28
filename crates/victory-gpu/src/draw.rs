@@ -1727,7 +1727,7 @@ impl State {
             return match self.roots_ref(compute).get(usize::from(slot)) {
                 Some(&Root::View(address)) => crate::shadow::find(address, 1).map_or(0, |s| {
                     // SAFETY: a live buffer.
-                    let base = unsafe { s.buffer.GetGPUVirtualAddress() };
+                    let base = s.buffer_va();
                     ((s.gpu(address) - base) & 15) as u32
                 }),
                 _ => 0,
@@ -2194,7 +2194,7 @@ impl State {
             ready(a, &s);
             // From the 16 bytes below: the shader adds the rest.
             // SAFETY: a live buffer.
-            let base = unsafe { s.buffer.GetGPUVirtualAddress() };
+            let base = s.buffer_va();
             let gpu = base + ((s.gpu(a) - base) & !15);
             // SAFETY: an open list; the address is in a live buffer.
             unsafe {
@@ -2225,7 +2225,7 @@ impl State {
                 self.dynamic.push((key.0, host.id, index, 1));
                 if let Some((a, s)) = &shadow {
                     // SAFETY: a live buffer.
-                    let base = unsafe { s.buffer.GetGPUVirtualAddress() };
+                    let base = s.buffer_va();
                     let offset = s.gpu(*a) - base;
                     // Raw views start on 16 bytes: from the 16 bytes
                     // below, and the shader adds the rest to its offsets
@@ -2304,7 +2304,7 @@ impl State {
                 match &shadow {
                     Some((a, s)) => {
                         // SAFETY: a live buffer.
-                        let base = unsafe { s.buffer.GetGPUVirtualAddress() };
+                        let base = s.buffer_va();
                         let offset = s.gpu(*a) - base;
                         if biased {
                             // From the 16 bytes below; the shader adds the

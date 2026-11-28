@@ -1551,6 +1551,8 @@ fn unclean(g: &mut Guards, block: usize, why: u8) {
     // A write, not a remap (what a remap shows is new, not written).
     if !matches!(why & !opened::ALIAS, opened::REMAP | opened::REMAP_ABSENT) {
         g.written_open.insert(block);
+        #[cfg(feature = "diagnostics")]
+        crate::r1probe::dirtied(block);
     }
     #[cfg(feature = "diagnostics")]
     g.why.insert(block, why);
@@ -1561,6 +1563,21 @@ fn unclean(g: &mut Guards, block: usize, why: u8) {
     g.changed_at.insert(block, seq);
     let b = g.bucket.entry(block / BUCKET).or_insert(0);
     *b = (*b).max(seq);
+}
+
+/// Diagnostics (`crate::r1probe`): for guarded view memory, whether
+/// `block` is open (written since it was last guarded) by its state byte,
+/// with no lock; `None` for memory the guards don't know (write-watched).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn block_open(block: usize) -> Option<bool> {
+    let b = states::STATES.get(block);
+    if b & states::ABSENT != 0 {
+        Some(false)
+    } else if b & (states::PROTECTED | states::VIEWED) != 0 {
+        Some(b & states::CLEAN == 0)
+    } else {
+        None
+    }
 }
 
 /// What [`guard`] found of a range of view memory.
@@ -3508,6 +3525,7 @@ pub(crate) mod guardmeter {
 /// they were last guarded (all of a block's pages), guarding them again
 /// before the caller copies them. `None` if the memory is not a view.
 fn guard(start: usize, end: usize) -> Option<Guarded> {
+    budget!(GuardAll);
     let keep = if absent_once() { absent_keep_ms() } else { 0 };
     let guarded = guard_at(start, end, if keep != 0 { guard_ms() } else { 0 }, keep);
     // Always on: the counts every 65,536 askings (in turn they are said
@@ -3569,7 +3587,10 @@ fn guard_at(start: usize, end: usize, now: u64, keep: u64) -> Option<Guarded> {
     install();
     #[cfg(feature = "diagnostics")]
     let mut meter = guardmeter::Call::begin(start, end);
-    let mut g = guards();
+    let mut g = {
+        budget!(GuardLock);
+        guards()
+    };
     #[cfg(feature = "diagnostics")]
     meter.locked();
     let mut written = Vec::new();
@@ -3583,13 +3604,16 @@ fn guard_at(start: usize, end: usize, now: u64, keep: u64) -> Option<Guarded> {
     states::verify(first, last, &g.protected, &g.clean, &g.absent, &g.viewed);
     #[cfg(feature = "diagnostics")]
     meter.verified();
-    let clean: Vec<usize> = if tracker_bytes() {
-        // Off the blocks' bytes, a flat array, instead of the set's tree.
-        (first..last)
-            .filter(|&b| states::STATES.get(b) & states::CLEAN != 0)
-            .collect()
-    } else {
-        g.clean.range(first..last).copied().collect()
+    let clean: Vec<usize> = {
+        budget!(GuardClean);
+        if tracker_bytes() {
+            // Off the blocks' bytes, a flat array, instead of the set's tree.
+            (first..last)
+                .filter(|&b| states::STATES.get(b) & states::CLEAN != 0)
+                .collect()
+        } else {
+            g.clean.range(first..last).copied().collect()
+        }
     };
     if clean.len() == last - first {
         // Nothing written, mapped or new since the range was last taken.
@@ -3602,6 +3626,7 @@ fn guard_at(start: usize, end: usize, now: u64, keep: u64) -> Option<Guarded> {
     let mut next_clean = 0;
     let mut uncommitted_until = first;
     let mut taken = Vec::new();
+    let walk = budget_span!(GuardWalk);
     for block in first..=last {
         while next_clean < clean.len() && clean[next_clean] < block {
             next_clean += 1;
@@ -3665,7 +3690,11 @@ fn guard_at(start: usize, end: usize, now: u64, keep: u64) -> Option<Guarded> {
         meter.looped();
         guardmeter::aliases_begin();
     }
-    guard_aliases(&mut g, &taken);
+    drop(walk);
+    {
+        budget!(GuardAliases);
+        guard_aliases(&mut g, &taken);
+    }
     #[cfg(feature = "diagnostics")]
     meter.aliased();
     let whole = if tracker_bytes() {
@@ -3873,6 +3902,7 @@ pub(crate) static ALIASES: [std::sync::atomic::AtomicU64; 4] =
 /// block by block if they span views, leaving out any that fail, and
 /// noting those not committed (unmapped) absent.
 fn protect(g: &mut Guards, from: usize, to: usize) {
+    budget!(GuardProtect);
     use windows_sys::Win32::System::Memory::PAGE_READONLY;
     let set = |from: usize, to: usize| {
         let mut old = 0;
@@ -4494,6 +4524,8 @@ pub(crate) fn lazy_line(frames: f64) {
     }
     #[cfg(feature = "diagnostics")]
     titlemeter::line(frames);
+    remap_line(frames);
+    crate::c4table::line(frames);
     notwatched::line(frames);
     cold::line(frames);
     skip_owned_line(frames);
@@ -5087,6 +5119,77 @@ impl Drop for Remapping {
             self.1.elapsed().as_micros() as u64,
         );
     }
+}
+
+/// C4-1 (inplace/C4-PROBE.md): what a page table of title memory in one
+/// reserved buffer would have to follow. The runtime says each change of
+/// physical pages it makes: `pages` 64 KiB pages changed at title address
+/// `at` (unmapped and mapped again, or mapped, or unmapped), in `runs`
+/// runs of consecutive pages (each a tile range of one UpdateTileMappings
+/// region). And each reservation's end, for the highest title address.
+/// Counters only; the line is `remap_line`.
+pub fn title_memory_remap_counted(at: usize, pages: usize, runs: usize, mapped: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    crate::c4table::remapped(at, pages, mapped);
+    let c = &REMAP_COUNTS;
+    c[0].fetch_add(1, Relaxed);
+    c[1].fetch_add(pages as u64, Relaxed);
+    c[2].fetch_add(runs as u64, Relaxed);
+    let bucket = match pages {
+        0..=1 => 3,
+        2..=16 => 4,
+        17..=256 => 5,
+        _ => 6,
+    };
+    c[bucket].fetch_add(1, Relaxed);
+    c[7].fetch_max(pages as u64, Relaxed);
+    HIGHEST.fetch_max((at + pages * PAGE) as u64, Relaxed);
+}
+
+/// A reservation of title memory ends at `end` ([`title_memory_remap_counted`]).
+pub fn title_memory_reserved_to(end: usize) {
+    HIGHEST.fetch_max(end as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Since the last line: changes, pages, runs, changes of 1 / 2-16 / 17-256
+/// / more pages, the most pages in one.
+static REMAP_COUNTS: [std::sync::atomic::AtomicU64; 8] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+/// The highest title address mapped or reserved since the start.
+static HIGHEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The frame line of [`title_memory_remap_counted`].
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn remap_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let seconds = {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        let s = last.map_or(0.0, |t| now.duration_since(t).as_secs_f64());
+        *last = Some(now);
+        s
+    };
+    let c = REMAP_COUNTS.each_ref().map(|c| c.swap(0, Relaxed));
+    let high = HIGHEST.load(Relaxed);
+    if frames <= 0.0 || seconds <= 0.0 {
+        return;
+    }
+    tracing::info!(
+        "title page changes (C4-1) per frame: {:.1} calls, {:.1} pages of 64 KiB in {:.1} runs ({:.0} calls/s, {:.0} pages/s); calls of 1 / 2-16 / 17-256 / more pages: {} / {} / {} / {}, the most {} pages; highest title address so far {:#x} (2^{:.1})",
+        c[0] as f64 / frames,
+        c[1] as f64 / frames,
+        c[2] as f64 / frames,
+        c[0] as f64 / seconds,
+        c[1] as f64 / seconds,
+        c[3],
+        c[4],
+        c[5],
+        c[6],
+        c[7],
+        high,
+        (high.max(1) as f64).log2()
+    );
 }
 
 /// The runtime is about to map, unmap or move physical pages of title

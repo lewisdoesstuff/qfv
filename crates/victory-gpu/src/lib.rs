@@ -24,6 +24,18 @@ macro_rules! budget {
     };
 }
 
+/// [`budget!`] as a value, to end before its scope does (`drop`); `()`
+/// without diagnostics.
+macro_rules! budget_span {
+    ($k:ident) => {{
+        #[cfg(feature = "diagnostics")]
+        let span = Some(crate::budget::span(crate::budget::K::$k));
+        #[cfg(not(feature = "diagnostics"))]
+        let span: Option<()> = None;
+        span
+    }};
+}
+
 /// (`ab`) An on/off switch read at its decision point. Off unless its variable is
 /// set and not `0` (`toggled!("VICTORY_X")`), or on unless it is `0`
 /// (`toggled!("VICTORY_X", on)`). Read once, except in diagnostics builds when
@@ -91,6 +103,11 @@ mod backreads;
 mod budget;
 #[cfg(windows)]
 mod bytes;
+#[cfg(windows)]
+mod c4push;
+mod c4read;
+#[cfg(windows)]
+mod c4table;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(windows)]
@@ -116,6 +133,8 @@ mod copy_queue;
 mod copystat;
 #[cfg(feature = "mimalloc")]
 mod heap;
+#[cfg(feature = "diagnostics")]
+mod r1probe;
 /// Builds with the `mimalloc` feature and without diagnostics: the Rust side
 /// allocates through mimalloc (per-thread caches) instead of the process
 /// heap it shares with the title and the drivers, unless `VICTORY_ALLOC=system`.
@@ -253,12 +272,15 @@ mod watch;
 mod write_sites;
 
 #[cfg(windows)]
+pub use c4table::{BITS as C4_TABLE_BITS, on as c4_table_on, over_cap as c4_table_over_cap};
+#[cfg(windows)]
 pub use host::on_failure;
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_view};
 #[cfg(windows)]
 pub use watch::{
     Remapping, Writing as KernelWrite, lock_waits, set_title_alias_writer, title_memory_committed,
-    title_memory_reading, title_memory_remapped, title_memory_remapping, title_memory_reserved,
-    title_memory_written, title_pages_written, writing as kernel_will_write,
+    title_memory_reading, title_memory_remap_counted, title_memory_remapped,
+    title_memory_remapping, title_memory_reserved, title_memory_reserved_to, title_memory_written,
+    title_pages_written, writing as kernel_will_write,
 };

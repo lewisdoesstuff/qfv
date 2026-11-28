@@ -340,6 +340,9 @@ fn record(
     // them. The buffers start in the common state (the list is the first of
     // its call) and are promoted by their first use.
     unsafe {
+        // C4-3: what shaders wrote through the page table, seen through the
+        // copies' own buffers.
+        crate::c4read::alias_barrier(list);
         // What earlier lists' shaders wrote, first.
         list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
