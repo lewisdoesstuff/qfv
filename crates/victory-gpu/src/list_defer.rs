@@ -54,6 +54,19 @@ fn workers() -> usize {
     })
 }
 
+/// `VICTORY_DEFER_WIDE` (toggled!, live): as many threads again
+/// ([`workers`] more) take recorded lists. Run 621: with 4, a frame's
+/// recordings ran 222 ms of calls and the title's submitting thread waited
+/// 50 ms a frame for them, with 5 of 12 logical processors idle.
+fn wide() -> bool {
+    crate::toggled!("VICTORY_DEFER_WIDE")
+}
+
+/// Pool threads taking recordings now.
+fn active() -> usize {
+    if wide() { 2 * workers() } else { workers() }
+}
+
 thread_local! {
     /// This thread runs recorded calls (a pool thread, or a test's).
     static RUNNING: Cell<bool> = const { Cell::new(false) };
@@ -265,19 +278,32 @@ impl Pool {
         q.push_back((recs, job));
         COUNTS[5].fetch_max(q.len() as u64, Relaxed);
         drop(q);
-        self.ready.notify_one();
+        // All: a thread of the wide half may be shut ([`wide`]) and go
+        // back to sleep without it.
+        self.ready.notify_all();
     }
 
-    fn work(&self) {
+    fn work(&self, i: usize) {
         RUNNING.set(true);
         loop {
             let (recs, job) = {
                 let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
-                    if let Some(next) = q.pop_front() {
+                    if i < active()
+                        && let Some(next) = q.pop_front()
+                    {
                         break next;
                     }
-                    q = self.ready.wait(q).unwrap_or_else(|e| e.into_inner());
+                    // A shut thread of the wide half looks again now and
+                    // then, so a live flip on reaches it.
+                    q = if i < workers() {
+                        self.ready.wait(q).unwrap_or_else(|e| e.into_inner())
+                    } else {
+                        self.ready
+                            .wait_timeout(q, std::time::Duration::from_millis(100))
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0
+                    };
                 }
             };
             let started = std::time::Instant::now();
@@ -297,11 +323,11 @@ fn pool() -> &'static Pool {
             queue: Mutex::new(VecDeque::new()),
             ready: Condvar::new(),
         }));
-        for i in 0..workers() {
+        for i in 0..2 * workers() {
             // Normal priority (the do-not list: no starving our own work).
             let spawned = std::thread::Builder::new()
                 .name(format!("victory-defer-{i}"))
-                .spawn(move || pool.work());
+                .spawn(move || pool.work(i));
             if let Err(e) = spawned {
                 tracing::warn!(error = %e, "a list worker thread could not start");
             }
@@ -328,7 +354,7 @@ pub(crate) fn line(frames: f64) {
     tracing::info!(
         "lists recorded and run on our threads (VICTORY_DEFER_LISTS={}, {} threads) per frame: {:.1} lists, {:.0} calls, run in {:.1} ms; submissions waited for {:.1} recordings still running, {:.2} ms (on the title's submitting thread); at most {most} waiting for a thread",
         u8::from(on()),
-        workers(),
+        active(),
         lists as f64 / frames,
         calls as f64 / frames,
         run_us as f64 / 1000.0 / frames,
