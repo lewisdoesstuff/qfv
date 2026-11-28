@@ -132,6 +132,13 @@ pub(crate) enum K {
     MergeAsk,
     MergeCompare,
     MergeNote,
+    // Inside `watch::guard` (inplace, after cpath's 635: ~74 us a call).
+    GuardAll,
+    GuardLock,
+    GuardClean,
+    GuardWalk,
+    GuardProtect,
+    GuardAliases,
     Kinds,
 }
 
@@ -221,6 +228,12 @@ const NAMES: [&str; KINDS] = [
     "merge under flights: what the title wrote (watch::writes)",
     "merge under flights: title memory read and compared",
     "merge under flights: changed runs noted for the card",
+    "guards: all of an asking (watch::guard)",
+    "guards: waiting for the guards' lock",
+    "guards: the range's clean blocks listed",
+    "guards: the walk over the range's blocks (protect included)",
+    "guards: made read-only again (VirtualProtect)",
+    "guards: aliases of the blocks taken",
 ];
 
 /// Whether the measurement is on (`VICTORY_FRAME_BUDGET`, not `0`).
