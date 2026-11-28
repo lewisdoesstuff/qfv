@@ -539,6 +539,7 @@ fn worker() {
             }
             *work = false;
         }
+        crate::gating_priority::apply();
         let started = std::time::Instant::now();
         let (user, kernel) = crate::framelog::thread_times();
         if crate::framelog::on() {

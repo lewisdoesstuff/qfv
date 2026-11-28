@@ -163,6 +163,7 @@ mod fpsbox;
 pub mod frame;
 #[cfg(windows)]
 pub mod framelog;
+mod gating_priority;
 #[cfg(windows)]
 mod hang_marks;
 #[cfg(windows)]

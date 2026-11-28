@@ -1,0 +1,76 @@
+//! `VICTORY_GATING_PRIORITY` (toggled!, off): our threads that gate a frame
+//! (the list workers `victory-defer-N`, `victory-submit`, the wide workers
+//! `victory-wide-N`) at the title's own thread priority. review3 §7 (run
+//! 688, ETW): every logical processor busy 48% of the time, the title's
+//! threads at priority 10 and ours at 8; the list workers were preempted
+//! ~356 times a frame and waited ~350 us a wake when nothing was idle, and
+//! the submit chain spent 9 ms of a 57 ms frame runnable with no processor.
+//! Run 560 tried above normal (9) for the submit, wide and heap threads
+//! alone (`VICTORY_SUBMIT_PRIORITY`): noise; the list workers were not in it.
+//!
+//! `VICTORY_GATING_PRIORITY_LEVEL`: 2 (default) `THREAD_PRIORITY_HIGHEST`,
+//! 10 in the normal class, the title's; 1 `THREAD_PRIORITY_ABOVE_NORMAL`
+//! (9). A gating thread applies the switch at the top of its loop, so it
+//! follows the in-run A/B phase.
+
+/// Whether gating threads run at the title's priority.
+pub(crate) fn on() -> bool {
+    crate::toggled!("VICTORY_GATING_PRIORITY")
+}
+
+/// The priority asked for when on (`VICTORY_GATING_PRIORITY_LEVEL`).
+fn level() -> i32 {
+    static LEVEL: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        match std::env::var("VICTORY_GATING_PRIORITY_LEVEL")
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+        {
+            Some(1) => 1,
+            _ => 2,
+        }
+    })
+}
+
+thread_local! {
+    /// What this thread last set (none: never).
+    static APPLIED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// At the top of a gating thread's loop: this thread's priority as the
+/// switch says now, set only when that changed.
+pub(crate) fn apply() {
+    let want = on();
+    if APPLIED.with(std::cell::Cell::get) == Some(want) {
+        return;
+    }
+    APPLIED.with(|a| a.set(Some(want)));
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY,
+        };
+        let priority = THREAD_PRIORITY(if want { level() } else { 0 });
+        // SAFETY: a plain call on our own thread.
+        let _ = unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The thread's priority follows the switch, set once per change.
+    #[cfg(windows)]
+    #[test]
+    fn a_gating_thread_follows_the_switch() {
+        use windows::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+        std::thread::spawn(|| {
+            super::apply();
+            // SAFETY: a plain call on our own thread.
+            let now = unsafe { GetThreadPriority(GetCurrentThread()) };
+            let want = if super::on() { super::level() } else { 0 };
+            assert_eq!(now, want);
+        })
+        .join()
+        .unwrap();
+    }
+}
