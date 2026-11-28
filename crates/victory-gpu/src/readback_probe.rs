@@ -846,6 +846,12 @@ fn sites(p: &Probe) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tests that guard units share the probe's state: one at a time.
+    fn probe_turn() -> std::sync::MutexGuard<'static, ()> {
+        static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        TURN.lock().unwrap_or_else(|e| e.into_inner())
+    }
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
@@ -866,6 +872,7 @@ mod tests {
     /// guard bit; `reprotected` gives it back (run 226's "lost" samples).
     #[test]
     fn a_unit_the_watch_reprotects_is_guarded_again() {
+        let _turn = probe_turn();
         use windows_sys::Win32::System::Memory::PAGE_READONLY;
         // SAFETY: fresh private memory of ours.
         let data = unsafe {
@@ -934,6 +941,7 @@ mod tests {
     /// when our copy-back comes first, and its guard is gone either way.
     #[test]
     fn a_guarded_unit_ends_by_what_touched_it() {
+        let _turn = probe_turn();
         // SAFETY: fresh private memory of ours.
         let base = unsafe {
             VirtualAlloc(
@@ -1004,6 +1012,7 @@ mod tests {
     /// the title's read.
     #[test]
     fn a_read_by_code_outside_our_image_is_the_titles() {
+        let _turn = probe_turn();
         use windows_sys::Win32::System::Memory::PAGE_EXECUTE_READWRITE;
         // SAFETY: fresh private memory of ours.
         let (data, code) = unsafe {
