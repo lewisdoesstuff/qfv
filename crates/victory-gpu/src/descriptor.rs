@@ -2251,8 +2251,8 @@ mod tests {
         unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
     }
 
-    /// With entries (`VICTORY_SLOT_VIEW=1`), a heap the size of the
-    /// title's (1,245,184 views) on a host that caps view heaps (NVIDIA:
+    /// With entries (`VICTORY_SLOT_VIEW=1`) and `VICTORY_SLOT_VIEW_PAST_CAP=1`,
+    /// a heap the size of the title's (1,245,184 views) on a host that caps view heaps (NVIDIA:
     /// 1,000,000): a record copied as bytes into a title slot past the host
     /// heap's own slots is mirrored by `sync_heaps` all the same, its entry
     /// a host slot below the cap and the host's table naming it there. Run
@@ -2290,7 +2290,9 @@ mod tests {
         };
         let mut h: This = std::ptr::null();
         assert_eq!(create(desc, placement, &mut h), S_OK);
-        if let Some(host) = heap(h).host().filter(|host| host.has_entries()) {
+        if let Some(host) = heap(h).host().filter(|host| host.has_entries())
+            && host::entries::past_cap()
+        {
             assert_eq!(host.slots(), TITLE, "every title slot is mirrored");
             // Past the host heap's own slots where it has fewer (a capped
             // host), else near the end.

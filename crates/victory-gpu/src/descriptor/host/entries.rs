@@ -224,6 +224,16 @@ pub(crate) fn record_tables() -> bool {
     crate::toggled!("VICTORY_RECORD_TABLES")
 }
 
+/// R2.4b: whether a heap with entries mirrors title slots past the host's
+/// cap too (`VICTORY_SLOT_VIEW_PAST_CAP`, toggled!, off; read when a heap
+/// is made, so not for an in-run A/B). Off: run 685 with it drew blocky
+/// squares on a character's shirt in both phases (not root-caused) and its
+/// heap sync took ~15 ms a frame more (the title writes its per-draw
+/// tables past the cap). R2 is parked (cpath/C2-RECORD-INDEX.md §10).
+pub(crate) fn past_cap() -> bool {
+    crate::toggled!("VICTORY_SLOT_VIEW_PAST_CAP")
+}
+
 /// `VICTORY_RECORD_INDEX=1`: records of zeros to bind when the card has
 /// no view heap's records (the push off or not holding them): every view
 /// a shader picks from the heap reads null. Counted ([`RECORDS`]).

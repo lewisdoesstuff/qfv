@@ -1362,7 +1362,11 @@ impl HostHeap {
             cpu,
             step,
             count,
-            slots: if entries_here { title_count } else { count },
+            slots: if entries_here && entries::past_cap() {
+                title_count
+            } else {
+                count
+            },
             dynamic: extra,
             sampler,
             made: Mutex::new(vec![0; count as usize]),
@@ -1410,7 +1414,7 @@ impl HostHeap {
             // By title slot.
             tabled: (0..if sampler {
                 0
-            } else if entries_here {
+            } else if entries_here && entries::past_cap() {
                 title_count
             } else {
                 count
@@ -1419,7 +1423,7 @@ impl HostHeap {
                 .collect(),
             tabled_buffers: (0..if sampler || !table_buffers() {
                 0
-            } else if entries_here {
+            } else if entries_here && entries::past_cap() {
                 title_count
             } else {
                 count
