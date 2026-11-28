@@ -75,6 +75,15 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
     })
 }
 
+/// Names the code holding the watch's locks from here to the end of the
+/// block (diagnostics: [`lockmeter`]'s split of hold times by site).
+macro_rules! lock_site {
+    ($site:ident) => {
+        #[cfg(feature = "diagnostics")]
+        let _lock_site = lockmeter::at(lockmeter::$site);
+    };
+}
+
 struct Journal {
     /// Numbers the askings; 0 is "never".
     asked: u64,
@@ -318,6 +327,7 @@ fn skip_owned_line(frames: f64) {
 /// Pages found written outside an asking's own notes: noted under a new
 /// asking (as [`wrote`] does; a standing asking moves with it).
 fn note_new(j: &mut Journal, pages: &[usize]) {
+    lock_site!(NOTE_NEW);
     j.asked += 1;
     let now = j.asked;
     if j.kept || !j.ahead.is_empty() {
@@ -412,6 +422,7 @@ pub(crate) fn ahead_line(frames: f64) {
 /// 456 ms, in run 14). Ranges that are not write-watched, or lie alone, are
 /// left to `writes`.
 pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
+    lock_site!(AHEAD);
     // View memory we guard is not write-watched: the asking would fail.
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
@@ -515,6 +526,7 @@ pub(crate) fn slow_asks() -> [u64; 3] {
 
 /// The submission's refreshes are done: `writes` asks the kernel again.
 pub(crate) fn ask_ahead_done() {
+    lock_site!(AHEAD);
     let mut j = journal();
     if !j.kept {
         quiet_ahead_moved();
@@ -550,6 +562,7 @@ pub(crate) fn once() -> bool {
 /// refresh) as [`ask_ahead`] does, and lets that asking stand until
 /// [`ask_once_end`].
 pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
+    lock_site!(ONCE);
     if !once() {
         return;
     }
@@ -599,6 +612,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
 /// The submission's one asking stands no longer: its refreshes are done,
 /// or title memory was written in a way the journal was not told.
 pub(crate) fn ask_once_end() {
+    lock_site!(ONCE);
     let mut j = journal();
     if j.kept {
         j.kept = false;
@@ -611,6 +625,7 @@ pub(crate) fn ask_once_end() {
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
 pub(crate) fn wrote(at: usize, len: usize) {
+    lock_site!(WROTE);
     let mut j = journal();
     if !j.kept || len == 0 {
         return;
@@ -637,6 +652,7 @@ pub(crate) fn wrote(at: usize, len: usize) {
 /// last found `page` written (0: never) and the new one, for the copy
 /// that wrote to note itself current.
 pub(crate) fn wrote_own(page: usize, others: &[usize]) -> (u64, u64) {
+    lock_site!(WROTE_OWN);
     let mut j = journal();
     let j = &mut *j;
     j.asked += 1;
@@ -759,6 +775,7 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
 /// written, with the number of the asking that stands (as [`writes`] gives
 /// it). `None` if the kernel would have to be asked.
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+    lock_site!(LOOKUPS);
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal_read();
     j.ahead
@@ -836,11 +853,14 @@ fn writes_memo_as(
     guarded: bool,
     light: u8,
 ) -> Option<(u64, Vec<(usize, u64)>, Option<Memo>)> {
+    lock_site!(WRITES);
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let mut j = journal();
     let j = &mut *j;
     // Asked ahead with the submission's other ranges: the journal has it.
     if j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+        #[cfg(feature = "diagnostics")]
+        lockmeter::seg(lockmeter::SEG_AHEAD, std::time::Instant::now());
         let memo = Memo {
             from: start,
             to: end,
@@ -864,6 +884,8 @@ fn writes_memo_as(
     // memo: the bits answer the next asking as cheaply.)
     if guarded && light == 2 && published(j, first * PAGE, last * PAGE) {
         LIGHT_ASKS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        lockmeter::seg(lockmeter::SEG_LIGHT, std::time::Instant::now());
         j.asked += 1;
         return Some((
             j.asked,
@@ -880,6 +902,8 @@ fn writes_memo_as(
     // View memory the guards already hold cannot be write-watched: the
     // kernel asking would only fail. Copies of it are flushed many times a
     // frame, each time paying that failed call before the guards answer.
+    #[cfg(feature = "diagnostics")]
+    let walking = std::time::Instant::now();
     let known_view = guarded && fast() && known_view(first * PAGE);
     // A view the write watch refused before (`VICTORY_WATCH_SKIP_VIEWS`).
     let skipped = !known_view && notwatched::skip(first * PAGE);
@@ -892,6 +916,8 @@ fn writes_memo_as(
             }
             None => true,
         };
+    #[cfg(feature = "diagnostics")]
+    lockmeter::seg(lockmeter::SEG_WALK, walking);
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(
         if known_view || skipped {
@@ -921,6 +947,8 @@ fn writes_memo_as(
             crate::copystat::C::GuardUs,
             guarding.elapsed().as_micros() as u64,
         );
+        #[cfg(feature = "diagnostics")]
+        lockmeter::seg(lockmeter::SEG_GUARD, guarding);
         let g = written?;
         (g.written, g.whole.then_some(g.seq))
     } else {
@@ -933,6 +961,8 @@ fn writes_memo_as(
         add(C::WatchUs, started.elapsed().as_micros() as u64);
         slow(started.elapsed().as_micros() as u64);
     }
+    #[cfg(feature = "diagnostics")]
+    let noting = std::time::Instant::now();
     j.asked += 1;
     let now = j.asked;
     let pages: Vec<usize> = j.found[..count]
@@ -943,12 +973,18 @@ fn writes_memo_as(
     for &page in &pages {
         note(j, page, now);
     }
+    #[cfg(feature = "diagnostics")]
+    lockmeter::seg(lockmeter::SEG_NOTE, noting);
     // The light refresh: the guards were asked, and what they found is
     // noted. The blocks they made clean are known by their bits from now
     // on (the journal's lock is still held: no other asking came between).
     if failed && light != 0 {
         LIGHT_ASKS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        let publishing = std::time::Instant::now();
         publish(j, &pages, first * PAGE, last * PAGE, told());
+        #[cfg(feature = "diagnostics")]
+        lockmeter::seg(lockmeter::SEG_PUBLISH, publishing);
     }
     // A view that is not all guarded now (blocks unmapped, or refused the
     // guard) is looked at again at every refresh, as before.
@@ -974,6 +1010,7 @@ fn writes_memo_as(
 /// what the memory is and what the guards hold of its first block.
 #[cfg(feature = "diagnostics")]
 fn failed_asking(start: usize, end: usize) {
+    lock_site!(LOOKUPS);
     use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 2048 != 0 {
@@ -1124,6 +1161,7 @@ const BLOCK: usize = PAGE;
 /// watch about it can only fail. `VICTORY_VIEW_ASK=1` (or
 /// `VICTORY_GUARD_ASK=1`) asks the kernel anyway, as before.
 fn known_view(start: usize) -> bool {
+    lock_site!(LOOKUPS);
     static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let ask = *ASK.get_or_init(|| {
         ["VICTORY_VIEW_ASK", "VICTORY_GUARD_ASK"]
@@ -1740,6 +1778,7 @@ pub(crate) fn views_of_page(at: usize) -> Option<Vec<usize>> {
 /// pages that are guarded at another address, it is guarded too: a write
 /// through it is one to them.
 pub(crate) fn view_mapped(at: usize, len: usize, section: usize, offset: u64) {
+    lock_site!(TITLE);
     if !aliases_on() {
         return;
     }
@@ -1777,6 +1816,7 @@ pub(crate) fn view_mapped(at: usize, len: usize, section: usize, offset: u64) {
 /// view of its own (DirectStorage destinations): no guard faulted, so the
 /// addresses that show those pages count as written.
 pub fn title_pages_written(section: usize, offset: u64, len: usize) {
+    lock_site!(TITLE);
     if len == 0 || !aliases_on() {
         return;
     }
@@ -2207,6 +2247,7 @@ pub(crate) mod titlemeter {
 /// Whether the block `page` is read-only by our hand and unwritten since a
 /// copy took it (diagnostics of `VICTORY_BACK_OWN_CHECK`).
 pub(crate) fn clean(page: usize) -> bool {
+    lock_site!(LOOKUPS);
     guards().clean.contains(&page)
 }
 
@@ -2214,6 +2255,7 @@ pub(crate) fn clean(page: usize) -> bool {
 /// never). Read only, for `crate::backreads`.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn stamp(page: usize) -> u64 {
+    lock_site!(LOOKUPS);
     journal_read().written.get(&page).copied().unwrap_or(0)
 }
 
@@ -2801,6 +2843,7 @@ const HOLES_A_LOOK: usize = 16;
 /// could be made read-only before the runtime's word, which forgets the
 /// guard and leaves the protection.
 fn look_at_holes(most: usize) {
+    lock_site!(HOLES);
     static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let Some(_still) = title_memory_reading_now() else {
         return;
@@ -2949,6 +2992,7 @@ fn journal_flat() -> bool {
 
 /// [`nothing_new`], whatever the switch says.
 fn nothing_noted(start: usize, end: usize, base: usize, copied: &[u64]) -> bool {
+    lock_site!(LOOKUPS);
     if start >= end {
         return false;
     }
@@ -3583,6 +3627,7 @@ fn open(g: &mut Guards, start: usize, end: usize, why: u8) -> usize {
 /// the same pages guarded it again, and the title stopped on an assertion).
 /// When it is dropped they count as written, there and at those addresses.
 pub fn writing(at: usize, len: usize) -> Writing {
+    lock_site!(TITLE);
     #[cfg(feature = "diagnostics")]
     let _site = titlemeter::enter(titlemeter::WRITING);
     // A guarded cold chunk the kernel writes: opened first (the kernel's
@@ -3744,6 +3789,7 @@ pub(crate) enum WriteBack {
 /// takes its own lock there, and holds it when it tells us of a remapping
 /// (which takes the guards' lock).
 pub(crate) fn write_back(at: usize, data: &[u8]) -> WriteBack {
+    lock_site!(WRITE_BACK);
     let len = data.len();
     if len == 0 {
         return WriteBack::Plain;
@@ -4125,6 +4171,7 @@ fn lazy_refusal(g: &Guards, block: usize, aliases: &[usize]) -> Option<Lazy> {
 /// them ([`lazy_refusal`]); or owned already (a claim by the same copy
 /// moves on).
 pub(crate) fn lazy_candidates(a: usize, b: usize) -> Vec<(usize, usize)> {
+    lock_site!(LOOKUPS);
     let kinds = LAZY_KIND.read().unwrap_or_else(|e| e.into_inner());
     let private = |block: usize| lazy_private_at(block * BLOCK);
     let in_kind = |block: usize| {
@@ -4200,6 +4247,7 @@ pub(crate) fn lazy_candidates(a: usize, b: usize) -> Vec<(usize, usize)> {
 /// [`writes`] it never answers from an asking ahead: what came after that
 /// asking is wanted. `None` if the memory is not write-watched.
 pub(crate) fn written_now(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+    lock_site!(WRITTEN_NOW);
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     if notwatched::skip(first * PAGE) {
         return None;
@@ -4293,6 +4341,7 @@ fn lazy_restore(guarded: bool) -> u32 {
 /// the owner first, so a fault there finds the block. False, with nothing
 /// changed, otherwise.
 pub(crate) fn owner_arm(at: usize, len: usize) -> bool {
+    lock_site!(WRITE_BACK);
     use windows_sys::Win32::System::Memory::PAGE_NOACCESS;
     let g = guards();
     let s = aliases_on().then(shown);
@@ -4368,6 +4417,7 @@ pub(crate) fn owner_arm(at: usize, len: usize) -> bool {
 /// gets back what it had (read-only where it was guarded: a title write
 /// then opens it as usual), and the other addresses are forgotten.
 pub(crate) fn owner_disarm(at: usize, len: usize) {
+    lock_site!(WRITE_BACK);
     let _g = guards();
     let mut armed = LAZY_ARMED.lock().unwrap_or_else(|e| e.into_inner());
     for block in at / BLOCK..(at + len).div_ceil(BLOCK) {
@@ -4400,6 +4450,7 @@ fn lazy_aliases(block: usize) -> Vec<usize> {
 /// view, opened for the write. The journal notes the pages written, at
 /// every address that shows them, so the copies that ask take them.
 pub(crate) fn owner_write(at: usize, data: &[u8]) {
+    lock_site!(WRITE_BACK);
     use windows_sys::Win32::System::Memory::{PAGE_NOACCESS, PAGE_READWRITE};
     let len = data.len();
     let raw = RAW_WRITE.with(std::cell::Cell::get);
@@ -4503,6 +4554,7 @@ pub(crate) static WRITTEN: [std::sync::atomic::AtomicU64; 4] =
 /// takes the guards' lock, then, alone, the lock of the ranges kept for
 /// the texture pass.
 pub fn title_memory_written(at: usize, len: usize, pages: bool) {
+    lock_site!(TITLE);
     use std::sync::atomic::Ordering::Relaxed;
     if len == 0 {
         return;
@@ -4688,6 +4740,7 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// this and [`title_memory_remapped`] are the only ways a block noted
 /// uncommitted is asked about again.
 pub fn title_memory_committed(at: usize, len: usize) {
+    lock_site!(TITLE);
     if len == 0 || absent_mode() == 0 {
         return;
     }
@@ -4713,6 +4766,7 @@ pub fn title_memory_committed(at: usize, len: usize) {
 /// shows is new and read-write, so it is no longer guarded (nor known
 /// unmapped).
 pub fn title_memory_remapped(at: usize, len: usize) {
+    lock_site!(TITLE);
     #[cfg(feature = "diagnostics")]
     let _site = titlemeter::enter(titlemeter::REMAPPED);
     // What the write watch refused there may be watched memory now; cold
@@ -7137,8 +7191,76 @@ pub(crate) mod lockmeter {
     /// [kind][calls, ns] of `Batch::update`.
     static UPDATES: [[AtomicU64; 2]; KINDS] = [const { [const { AtomicU64::new(0) }; 2] }; KINDS];
 
+    /// Where a lock is taken (`lock_site!`); 0: anywhere else.
+    pub(crate) const WRITES: u8 = 1;
+    pub(crate) const AHEAD: u8 = 2;
+    pub(crate) const ONCE: u8 = 3;
+    pub(crate) const WROTE: u8 = 4;
+    pub(crate) const WROTE_OWN: u8 = 5;
+    pub(crate) const NOTE_NEW: u8 = 6;
+    pub(crate) const WRITTEN_NOW: u8 = 7;
+    pub(crate) const WRITE_BACK: u8 = 8;
+    pub(crate) const HOLES: u8 = 9;
+    pub(crate) const TITLE: u8 = 10;
+    pub(crate) const LOOKUPS: u8 = 11;
+    const SITES: usize = 12;
+    const SITE_NAMES: [&str; SITES] = [
+        "other",
+        "writes",
+        "ask_ahead",
+        "ask_once",
+        "wrote",
+        "wrote_own",
+        "note_new",
+        "written_now",
+        "write_back/owner",
+        "look_at_holes",
+        "title calls",
+        "lookups",
+    ];
+    /// [kind][lock as in `LOCKS`][site][takings, hold ns].
+    static BY_SITE: [[[[AtomicU64; 2]; SITES]; 3]; KINDS] =
+        [const { [const { [const { [const { AtomicU64::new(0) }; 2] }; SITES] }; 3] }; KINDS];
+
+    /// Parts of `writes_memo_as`: answered from the ranges asked ahead, by
+    /// the light refresh's bits (both counted only), then the kernel's walk
+    /// (with the known-view and skip looks), the guards' asking, noting,
+    /// publishing.
+    pub(crate) const SEG_AHEAD: usize = 0;
+    pub(crate) const SEG_LIGHT: usize = 1;
+    pub(crate) const SEG_WALK: usize = 2;
+    pub(crate) const SEG_GUARD: usize = 3;
+    pub(crate) const SEG_NOTE: usize = 4;
+    pub(crate) const SEG_PUBLISH: usize = 5;
+    const SEGS: usize = 6;
+    const SEG_NAMES: [&str; SEGS] = ["from ahead", "light", "walk", "guard()", "note", "publish"];
+    /// [kind][part][calls, ns].
+    static SEG: [[[AtomicU64; 2]; SEGS]; KINDS] =
+        [const { [const { [const { AtomicU64::new(0) }; 2] }; SEGS] }; KINDS];
+
     std::thread_local! {
         static KIND: std::cell::Cell<u8> = const { std::cell::Cell::new(u8::MAX) };
+        static SITE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The site set by `lock_site!`, put back when dropped.
+    pub(crate) struct At(u8);
+
+    pub(crate) fn at(site: u8) -> At {
+        At(SITE.with(|s| s.replace(site)))
+    }
+
+    impl Drop for At {
+        fn drop(&mut self) {
+            SITE.with(|s| s.set(self.0));
+        }
+    }
+
+    /// A part (`SEG_*`) of `writes_memo_as` that began at `began`.
+    pub(crate) fn seg(part: usize, began: std::time::Instant) {
+        let c = &SEG[kind()][part];
+        c[0].fetch_add(1, Relaxed);
+        c[1].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
     }
 
     fn kind() -> usize {
@@ -7164,6 +7286,7 @@ pub(crate) mod lockmeter {
     pub(crate) struct Metered<G: std::ops::Deref> {
         guard: G,
         lock: usize,
+        site: u8,
         since: std::time::Instant,
     }
 
@@ -7182,7 +7305,12 @@ pub(crate) mod lockmeter {
 
     impl<G: std::ops::Deref> Drop for Metered<G> {
         fn drop(&mut self) {
-            LOCKS[kind()][self.lock][2].fetch_add(self.since.elapsed().as_nanos() as u64, Relaxed);
+            let held = self.since.elapsed().as_nanos() as u64;
+            let k = kind();
+            LOCKS[k][self.lock][2].fetch_add(held, Relaxed);
+            let c = &BY_SITE[k][self.lock][usize::from(self.site)];
+            c[0].fetch_add(1, Relaxed);
+            c[1].fetch_add(held, Relaxed);
         }
     }
 
@@ -7194,6 +7322,7 @@ pub(crate) mod lockmeter {
         Metered {
             guard,
             lock,
+            site: SITE.with(|s| s.get()),
             since: std::time::Instant::now(),
         }
     }
@@ -7261,6 +7390,40 @@ pub(crate) mod lockmeter {
             "the watch's locks and kernel calls per frame (VICTORY_WIDE_REFRESH={}, VICTORY_JOURNAL_RW={}), by thread: {}",
             u8::from(crate::host::wide_refresh()),
             u8::from(super::journal_rw()),
+            parts.join(" | ")
+        );
+        // Hold times by site, and writes_memo_as's parts.
+        let mut parts = Vec::new();
+        for k in 0..KINDS {
+            let mut locks = Vec::new();
+            for (l, name) in [(0, "journal alone"), (1, "guards"), (2, "journal shared")] {
+                let sites: Vec<String> = (0..SITES)
+                    .filter_map(|s| {
+                        let c = &BY_SITE[k][l][s];
+                        let (t, h) = (n(&c[0]), ms(&c[1]));
+                        (t > 0.0).then(|| format!("{} {t:.0} {h:.2} ms", SITE_NAMES[s]))
+                    })
+                    .collect();
+                if !sites.is_empty() {
+                    locks.push(format!("{name}: {}", sites.join(", ")));
+                }
+            }
+            let segs: Vec<String> = (0..SEGS)
+                .filter_map(|p| {
+                    let c = &SEG[k][p];
+                    let (t, h) = (n(&c[0]), ms(&c[1]));
+                    (t > 0.0).then(|| format!("{} {t:.0} {h:.2} ms", SEG_NAMES[p]))
+                })
+                .collect();
+            if !segs.is_empty() {
+                locks.push(format!("writes' parts: {}", segs.join(", ")));
+            }
+            if !locks.is_empty() {
+                parts.push(format!("{}: {}", NAMES[k], locks.join("; ")));
+            }
+        }
+        tracing::info!(
+            "the watch's locks held by site per frame (takings, ms held): {}",
             parts.join(" | ")
         );
     }
