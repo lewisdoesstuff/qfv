@@ -167,7 +167,8 @@ pub(super) fn stripes() -> Box<[Mutex<()>]> {
     (0..STRIPES).map(|_| Mutex::new(())).collect()
 }
 
-/// Lock audit (`VICTORY_SLOT_WORDS`, off; flips with the in-run A/B):
+/// Lock audit (`VICTORY_SLOT_WORDS`, on by default since run 707, `=0` off;
+/// flips with the in-run A/B):
 /// slot keys and the resources slots keep are read and written as atomic
 /// words, without the heap-wide `made` lock and `kept`'s stripe locks
 /// (the slot locks still order every writer), and `mirror_locked` answers a
@@ -176,9 +177,11 @@ pub(super) fn stripes() -> Box<[Mutex<()>]> {
 /// a frame of the recording threads right after its stripe lock's `lock
 /// cmpxchg`, `mirror_locked` 1.9 ms a frame blocked on `made`, and the
 /// recorders, the heap sync and the title's view writes all take `made`
-/// for every key.
+/// for every key. Run 707 (in-run A/B, the three lock-audit switches as
+/// one bit, 8 clean cycles): wait for recordings -1.23 +-0.88 ms, recording
+/// thread-ms -4.3, process -9.6 thread-ms, wall -1.0 +-1.6 (7/8 cycles).
 pub(crate) fn words() -> bool {
-    crate::toggled!("VICTORY_SLOT_WORDS")
+    crate::toggled!("VICTORY_SLOT_WORDS", on)
 }
 
 

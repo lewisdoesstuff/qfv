@@ -20,10 +20,11 @@ const EVERY: u32 = 256;
 /// Counters a thread keeps tallies for at once (by address).
 const PLACES: usize = 16;
 
-/// `VICTORY_HOT_COUNTS` (off; flips with the in-run A/B): counters bumped
+/// `VICTORY_HOT_COUNTS` (on by default since run 707, `=0` off; flips with
+/// the in-run A/B): counters bumped
 /// per record are batched per thread.
 pub(crate) fn on() -> bool {
-    crate::toggled!("VICTORY_HOT_COUNTS")
+    crate::toggled!("VICTORY_HOT_COUNTS", on)
 }
 
 struct Tally {

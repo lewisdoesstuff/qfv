@@ -1434,7 +1434,8 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     hosted_in(this, make, Made::clone)
 }
 
-/// Lock audit (`VICTORY_HOSTED_BORROW`, off; flips with the in-run A/B):
+/// Lock audit (`VICTORY_HOSTED_BORROW`, on by default since run 707, `=0`
+/// off; flips with the in-run A/B):
 /// the callers of [`hosted`] that only read the host copy look at it under
 /// its lock instead of taking two shared reference counts (the host copy's
 /// and its twin's) and dropping them again, and the copy's `used` moment is
@@ -1443,7 +1444,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
 /// its locked instructions, 0.73 of it the reference count.
 #[cfg(windows)]
 fn hosted_borrow() -> bool {
-    crate::toggled!("VICTORY_HOSTED_BORROW")
+    crate::toggled!("VICTORY_HOSTED_BORROW", on)
 }
 
 /// `f` on title texture `this`'s host side ([`hosted`]), under its lock:

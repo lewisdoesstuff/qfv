@@ -4166,8 +4166,8 @@ mod tests {
     /// Lock audit (lock-audit-2026-11-28): the recorders' per-record steps
     /// on shared heap and texture state, ns per op, on 1, 4 and 6 threads at
     /// once (4: the working defer pool). Ignored: run by hand, once as is
-    /// and once with `VICTORY_SLOT_WORDS=1 VICTORY_HOSTED_BORROW=1
-    /// VICTORY_HOT_COUNTS=1` (the switches are read once per process
+    /// (the switches on, their default) and once with `VICTORY_SLOT_WORDS=0
+    /// VICTORY_HOSTED_BORROW=0 VICTORY_HOT_COUNTS=0` (read once per process
     /// outside diagnostics): `lock_bench --ignored --nocapture --test-threads=1`.
     #[test]
     #[ignore]
@@ -4242,7 +4242,7 @@ mod tests {
         println!(
             "lock_bench (VICTORY_SLOT_WORDS={} VICTORY_HOSTED_BORROW={} VICTORY_HOT_COUNTS={}): ns per op, slowest thread, median of 3",
             u8::from(slots::words()),
-            u8::from(std::env::var_os("VICTORY_HOSTED_BORROW").is_some_and(|v| v != "0")),
+            u8::from(std::env::var_os("VICTORY_HOSTED_BORROW").is_none_or(|v| v != "0")),
             u8::from(crate::hot_count::on()),
         );
         for (name, step) in &steps {
