@@ -1412,7 +1412,8 @@ fn guards() -> GuardsHeld {
     let mut g = lockmeter::metered(g, 1, lockmeter::waited_guards());
     #[cfg(not(feature = "diagnostics"))]
     let mut g = g;
-    // DirectStorage writes queued meanwhile (`VICTORY_WRITTEN_QUEUE`).
+    // Writes told and queued meanwhile (`VICTORY_WRITTEN_QUEUE`,
+    // `VICTORY_WRITING_QUEUE`).
     if WRITTEN_QN.load(std::sync::atomic::Ordering::SeqCst) != 0 {
         drain_written(&mut g);
     }
@@ -1787,12 +1788,33 @@ pub fn title_pages_written(section: usize, offset: u64, len: usize) {
     if runs.is_empty() {
         return;
     }
+    #[cfg(feature = "diagnostics")]
+    let _site = titlemeter::enter(titlemeter::PAGES_WRITTEN);
+    let runs: Vec<(usize, usize)> = runs.into_iter().map(|(b, _, count)| (b, count)).collect();
+    if writing_queue() {
+        // [`writing_queue`]: bits now, the rest at the next taker.
+        for &(b, count) in &runs {
+            for block in b..b + count {
+                unpublish(block);
+            }
+        }
+        tell(Told::Pages(runs));
+        #[cfg(feature = "diagnostics")]
+        titlemeter::QUEUED[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return;
+    }
     let mut g = guards();
-    for (b, _, count) in runs {
+    pages_written(&mut g, &runs);
+}
+
+/// Blocks `runs` (first, count) written through a view of the runtime's own
+/// ([`title_pages_written`]), under the guards' lock.
+fn pages_written(g: &mut Guards, runs: &[(usize, usize)]) {
+    for &(b, count) in runs {
         let clean: Vec<usize> = g.clean.range(b..b + count).copied().collect();
         for block in clean {
             g.clean.remove(&block);
-            unclean(&mut g, block, opened::SECTION | opened::ALIAS);
+            unclean(g, block, opened::SECTION | opened::ALIAS);
         }
     }
 }
@@ -2033,7 +2055,10 @@ pub(crate) mod titlemeter {
     pub(crate) const RESERVED: u8 = 5;
     pub(crate) const MAPPING_WAIT: u8 = 6;
     pub(crate) const OTHER: u8 = 7;
-    const SITES: usize = 8;
+    pub(crate) const WRITING: u8 = 8;
+    pub(crate) const WRITING_DONE: u8 = 9;
+    pub(crate) const PAGES_WRITTEN: u8 = 10;
+    const SITES: usize = 11;
     const NAMES: [&str; SITES] = [
         "guard fault, port's fast way",
         "guard fault, under the lock",
@@ -2043,12 +2068,16 @@ pub(crate) mod titlemeter {
         "reserved",
         "waiting to change a mapping (MAPPING)",
         "guards' lock taken elsewhere",
+        "before a kernel write (writing)",
+        "after a kernel write (Writing's drop)",
+        "written through a view (title_pages_written)",
     ];
     /// [site][calls, ns there, guards' lock waited ns, VirtualProtect calls, its ns].
     static M: [[AtomicU64; 5]; SITES] = [const { [const { AtomicU64::new(0) }; 5] }; SITES];
-    /// Queued DirectStorage writes (`VICTORY_WRITTEN_QUEUE`), and those
-    /// opened when drained.
-    pub(crate) static QUEUED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    /// Told writes queued for the next taker of the guards' lock: DirectStorage
+    /// writes (`VICTORY_WRITTEN_QUEUE`), all kinds drained, kernel writes'
+    /// ends and writes through a view (`VICTORY_WRITING_QUEUE`).
+    pub(crate) static QUEUED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
     std::thread_local! {
         /// 2: not known yet; 1: a thread not ours; 0: ours.
@@ -2161,13 +2190,15 @@ pub(crate) mod titlemeter {
             .collect();
         let q = QUEUED.each_ref().map(|a| a.swap(0, Relaxed));
         tracing::info!(
-            "title threads in the watch per frame, by where they came in: {}; DirectStorage writes queued (VICTORY_WRITTEN_QUEUE) {:.1}, opened when drained {:.1}",
+            "title threads in the watch per frame, by where they came in: {}; DirectStorage writes queued (VICTORY_WRITTEN_QUEUE) {:.1}, kernel writes' ends queued {:.1} and writes through a view {:.1} (VICTORY_WRITING_QUEUE), drained {:.1}",
             if parts.is_empty() {
                 "none".to_string()
             } else {
                 parts.join(" | ")
             },
             q[0] as f64 / frames,
+            q[2] as f64 / frames,
+            q[3] as f64 / frames,
             q[1] as f64 / frames
         );
     }
@@ -3552,6 +3583,8 @@ fn open(g: &mut Guards, start: usize, end: usize, why: u8) -> usize {
 /// the same pages guarded it again, and the title stopped on an assertion).
 /// When it is dropped they count as written, there and at those addresses.
 pub fn writing(at: usize, len: usize) -> Writing {
+    #[cfg(feature = "diagnostics")]
+    let _site = titlemeter::enter(titlemeter::WRITING);
     // A guarded cold chunk the kernel writes: opened first (the kernel's
     // write would fail on a read-only page).
     cold::open_range(at, len);
@@ -3590,6 +3623,8 @@ impl Drop for Writing {
         let Some((first, last)) = self.blocks else {
             return;
         };
+        #[cfg(feature = "diagnostics")]
+        let _site = titlemeter::enter(titlemeter::WRITING_DONE);
         // What shows the written blocks elsewhere (a long range, as a
         // saturated `fread` length makes, is not looked through).
         const MOST: usize = (1 << 30) / BLOCK;
@@ -3599,19 +3634,59 @@ impl Drop for Writing {
         } else {
             Vec::new()
         };
+        if writing_queue() {
+            // The port's road ([`writing_queue`]): bits now, the rest at
+            // the next taker of the guards' lock.
+            for &block in &others {
+                unpublish(block);
+            }
+            for block in first..last {
+                unpublish(block);
+            }
+            tell(Told::Done(first, last, others));
+            #[cfg(feature = "diagnostics")]
+            titlemeter::QUEUED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
         let mut g = guards();
-        if let Some(i) = g.busy.iter().position(|&(a, b, _)| (a, b) == (first, last)) {
-            g.busy.swap_remove(i);
-        }
-        // Taken by a copy while the write went on: taken again.
-        let taken: Vec<usize> = g.clean.range(first..last).copied().collect();
-        let own = taken.len();
-        for (i, block) in taken.into_iter().chain(others).enumerate() {
-            g.clean.remove(&block);
-            let alias = if i < own { 0 } else { opened::ALIAS };
-            unclean(&mut g, block, opened::KERNEL_DONE | alias);
-        }
+        writing_done(&mut g, first, last, others);
     }
+}
+
+/// The end of a kernel write over blocks `[first, last)`, shown also at the
+/// blocks `others` ([`Writing`]'s drop), under the guards' lock.
+fn writing_done(g: &mut Guards, first: usize, last: usize, others: Vec<usize>) {
+    if let Some(i) = g.busy.iter().position(|&(a, b, _)| (a, b) == (first, last)) {
+        g.busy.swap_remove(i);
+    }
+    // Taken by a copy while the write went on: taken again.
+    let taken: Vec<usize> = g.clean.range(first..last).copied().collect();
+    let own = taken.len();
+    for (i, block) in taken.into_iter().chain(others).enumerate() {
+        g.clean.remove(&block);
+        let alias = if i < own { 0 } else { opened::ALIAS };
+        unclean(g, block, opened::KERNEL_DONE | alias);
+    }
+}
+
+/// Whether the end of a kernel write ([`Writing`]'s drop) and a write
+/// through a view of the runtime's own ([`title_pages_written`]) are taken
+/// in by the next taker of the guards' lock instead of on the thread that
+/// tells of them (`VICTORY_WRITING_QUEUE`, on by default since run 663, `=0`
+/// off; inplace, after run 661: the title's threads waited 2.8 ms a frame in the clean world,
+/// 11 ms in all, for the guards' lock outside the places then metered,
+/// which were these and [`writing`]). As [`written_queue`]: the blocks'
+/// bits go at once ([`unpublish`]), so no light answer holds them current,
+/// and every other question about the blocks (`busy`, `clean`) takes the
+/// guards' lock, which takes the queue in first ([`guards`]); so nobody
+/// sees a difference but the thread that no longer waits. The start of a
+/// kernel write ([`writing`]) stays on the lock: its blocks must be open
+/// and marked busy before the kernel writes (run 41). Run 663 (in-run
+/// A/B): the title's threads' wait for the guards' lock 9.1 -> 2.1 ms a
+/// frame in the clean world (14.9 -> 3.0 in all), `title_pages_written`'s
+/// share 6.2 -> 0.3; wall -0.8 +-1.4 ms clean, captures unchanged.
+fn writing_queue() -> bool {
+    crate::toggled!("VICTORY_WRITING_QUEUE", on)
 }
 
 /// The runtime's writer of title memory through another mapping of the
@@ -4452,9 +4527,7 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
         for block in at / BLOCK..end.div_ceil(BLOCK) {
             unpublish(block);
         }
-        let mut q = WRITTEN_Q.lock().unwrap_or_else(|e| e.into_inner());
-        q.push((at, end, pages));
-        WRITTEN_QN.store(q.len(), std::sync::atomic::Ordering::SeqCst);
+        tell(Told::Written(at, end, pages));
         #[cfg(feature = "diagnostics")]
         titlemeter::QUEUED[0].fetch_add(1, Relaxed);
     } else {
@@ -4484,7 +4557,25 @@ fn written_queue() -> bool {
 
 /// [`written_queue`]: writes told and not yet opened (start, end, pages),
 /// and how many (read without the lock; set under it).
-static WRITTEN_Q: Mutex<Vec<(usize, usize, bool)>> = Mutex::new(Vec::new());
+static WRITTEN_Q: Mutex<Vec<Told>> = Mutex::new(Vec::new());
+
+/// A write told and queued for the next taker of the guards' lock.
+enum Told {
+    /// [`title_memory_written`] (start, end, pages): [`written_open`].
+    Written(usize, usize, bool),
+    /// [`Writing`]'s drop (first block, end block, other addresses):
+    /// [`writing_done`].
+    Done(usize, usize, Vec<usize>),
+    /// [`title_pages_written`]'s runs of blocks: [`pages_written`].
+    Pages(Vec<(usize, usize)>),
+}
+
+/// Queues `told` ([`WRITTEN_Q`]).
+fn tell(told: Told) {
+    let mut q = WRITTEN_Q.lock().unwrap_or_else(|e| e.into_inner());
+    q.push(told);
+    WRITTEN_QN.store(q.len(), std::sync::atomic::Ordering::SeqCst);
+}
 static WRITTEN_QN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// [`written_queue`]'s queue opened, under the guards' lock.
@@ -4495,8 +4586,12 @@ fn drain_written(g: &mut Guards) {
         std::mem::take(&mut *q)
     };
     let mode = page_writes();
-    for (at, end, pages) in taken {
-        written_open(g, at, end, pages, mode);
+    for told in taken {
+        match told {
+            Told::Written(at, end, pages) => written_open(g, at, end, pages, mode),
+            Told::Done(first, last, others) => writing_done(g, first, last, others),
+            Told::Pages(runs) => pages_written(g, &runs),
+        }
         #[cfg(feature = "diagnostics")]
         titlemeter::QUEUED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
