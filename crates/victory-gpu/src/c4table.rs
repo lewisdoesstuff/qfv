@@ -793,4 +793,317 @@ void main() { dst.Store(0, src.Load(0)); }
             }
         }
     }
+
+    /// The process's private bytes.
+    fn private_now() -> u64 {
+        use windows_sys::Win32::System::ProcessStatus::{
+            K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut c = PROCESS_MEMORY_COUNTERS {
+            cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: our own process and a sized structure.
+        unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+        c.PagefileUsage as u64
+    }
+
+    /// C4-3's cost question (`inplace/C4-3.md`): a reserved buffer for each
+    /// card copy, mapped onto heap tiles that the table maps too. Times, for
+    /// 4,096 copies of in-game sizes, the making of the reserved buffers,
+    /// their own mapping (one `UpdateTileMappings` each: one resource a
+    /// call), the table's mapping of the same tiles (batched), the queue's
+    /// time, private bytes, and the letting go; then checks that a marker
+    /// sent through a copy's own buffer reads back through the table.
+    #[test]
+    #[ignore]
+    fn c4_per_copy_cost() {
+        let Some(mut gpu) = Gpu::new() else {
+            return;
+        };
+        let device = gpu.device.clone();
+        let queue = gpu.queue().clone();
+        // 256 MiB; copies alias it round-robin.
+        const HEAP_TILES: u32 = 4096;
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation.
+        unsafe {
+            device
+                .CreateHeap(
+                    &D3D12_HEAP_DESC {
+                        SizeInBytes: u64::from(HEAP_TILES) * TILE,
+                        Properties: D3D12_HEAP_PROPERTIES {
+                            Type: D3D12_HEAP_TYPE_DEFAULT,
+                            ..Default::default()
+                        },
+                        Alignment: 0,
+                        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+                    },
+                    &mut heap,
+                )
+                .unwrap();
+        }
+        let heap = heap.unwrap();
+        // C4_PROBE_TABLE_BITS (35-39; 39 by default): the table's size, to
+        // see whether its private cost a tile follows the size.
+        let bits: u32 = std::env::var("C4_PROBE_TABLE_BITS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|b| (35..=39).contains(b))
+            .unwrap_or(39);
+        let span = 1u64 << bits;
+        println!("c4 per-copy: table of 2^{bits}");
+        let table = reserved(&device, span);
+        // Sizes in tiles: 632 has 3,834 card copies of 2,832 MB (~12 tiles
+        // on average). 40% of 1 tile, 40% of 2-16, 20% of 17-64.
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        const COPIES: usize = 4096;
+        let sizes: Vec<u32> = (0..COPIES)
+            .map(|_| match next() % 10 {
+                0..=3 => 1,
+                4..=7 => 2 + (next() % 15) as u32,
+                _ => 17 + (next() % 48) as u32,
+            })
+            .collect();
+        let total: u64 = sizes.iter().map(|&n| u64::from(n)).sum();
+        // Title addresses: packed from 2^34 with a gap of 0-3 tiles.
+        let mut at = (1u64 << 34) / TILE;
+        let places: Vec<u32> = sizes
+            .iter()
+            .map(|&n| {
+                let here = at as u32;
+                at += u64::from(n) + next() % 4;
+                here
+            })
+            .collect();
+        let private0 = private_now();
+        // 1. Make the reserved buffers.
+        let t = std::time::Instant::now();
+        let bufs: Vec<ID3D12Resource> = sizes
+            .iter()
+            .map(|&n| reserved(&device, u64::from(n) * TILE))
+            .collect();
+        let made = t.elapsed();
+        let private1 = private_now();
+        // 2. Map each onto its heap tiles: one call a buffer, one region.
+        let mut heap_at = 0u32;
+        let firsts: Vec<u32> = sizes
+            .iter()
+            .map(|&n| {
+                if heap_at + n > HEAP_TILES {
+                    heap_at = 0;
+                }
+                let f = heap_at;
+                heap_at += n;
+                f
+            })
+            .collect();
+        let map_one = |res: &ID3D12Resource, n: u32, first: u32| {
+            let coord = D3D12_TILED_RESOURCE_COORDINATE {
+                X: 0,
+                Y: 0,
+                Z: 0,
+                Subresource: 0,
+            };
+            let size = D3D12_TILE_REGION_SIZE {
+                NumTiles: n,
+                UseBox: false.into(),
+                Width: n,
+                Height: 1,
+                Depth: 1,
+            };
+            let flag = D3D12_TILE_RANGE_FLAG_NONE;
+            // SAFETY: one region and one range, alive through the call.
+            unsafe {
+                queue.UpdateTileMappings(
+                    res,
+                    1,
+                    Some(&raw const coord),
+                    Some(&raw const size),
+                    &heap,
+                    1,
+                    Some(&raw const flag),
+                    Some(&raw const first),
+                    Some(&raw const n),
+                    D3D12_TILE_MAPPING_FLAG_NONE,
+                );
+            }
+        };
+        let t = std::time::Instant::now();
+        for (i, b) in bufs.iter().enumerate() {
+            map_one(b, sizes[i], firsts[i]);
+        }
+        let own_calls = t.elapsed();
+        let t = std::time::Instant::now();
+        gpu.run(|_| {});
+        let own_queue = t.elapsed();
+        let private2 = private_now();
+        // 3. The table: the same tiles at the title pages, in one call.
+        let t = std::time::Instant::now();
+        let coords: Vec<D3D12_TILED_RESOURCE_COORDINATE> = places
+            .iter()
+            .map(|&x| D3D12_TILED_RESOURCE_COORDINATE {
+                X: x,
+                Y: 0,
+                Z: 0,
+                Subresource: 0,
+            })
+            .collect();
+        let rsizes: Vec<D3D12_TILE_REGION_SIZE> = sizes
+            .iter()
+            .map(|&n| D3D12_TILE_REGION_SIZE {
+                NumTiles: n,
+                UseBox: false.into(),
+                Width: n,
+                Height: 1,
+                Depth: 1,
+            })
+            .collect();
+        let flags = vec![D3D12_TILE_RANGE_FLAG_NONE; COPIES];
+        // SAFETY: arrays of COPIES entries, alive through the call.
+        unsafe {
+            queue.UpdateTileMappings(
+                &table,
+                COPIES as u32,
+                Some(coords.as_ptr()),
+                Some(rsizes.as_ptr()),
+                &heap,
+                COPIES as u32,
+                Some(flags.as_ptr()),
+                Some(firsts.as_ptr()),
+                Some(sizes.as_ptr()),
+                D3D12_TILE_MAPPING_FLAG_NONE,
+            );
+        }
+        let table_call = t.elapsed();
+        let t = std::time::Instant::now();
+        gpu.run(|_| {});
+        let table_queue = t.elapsed();
+        let private3 = private_now();
+        // 4. A marker through a copy's own buffer reads back through the
+        // table, at title offsets of 2^34 on (>= 4 GiB). One at a time, so
+        // round-robin aliasing can't overwrite a marker before it is read.
+        let shader = shader_reader(&gpu);
+        let sink = gpu.buffer(D3D12_HEAP_TYPE_DEFAULT, 256);
+        let sink_back = gpu.buffer(D3D12_HEAP_TYPE_READBACK, 256);
+        let upload = gpu.buffer(D3D12_HEAP_TYPE_UPLOAD, 256);
+        let mut bad = 0;
+        for (k, i) in [0usize, 1, 7, 100, 1000, COPIES - 1]
+            .into_iter()
+            .enumerate()
+        {
+            let marker = 0x1000_0000u32 + k as u32;
+            let mut p = std::ptr::null_mut();
+            // SAFETY: the upload mapping.
+            unsafe {
+                upload.Map(0, None, Some(&mut p)).unwrap();
+                *p.cast::<u32>() = marker;
+                upload.Unmap(0, None);
+            }
+            let last_tile = u64::from(sizes[i] - 1);
+            let (b, u) = (bufs[i].clone(), upload.clone());
+            gpu.run(move |l| unsafe { l.CopyBufferRegion(&b, last_tile * TILE, &u, 0, 4) });
+            let (root, pso) = (shader.0.clone(), shader.1.clone());
+            let (s, sb) = (sink.clone(), sink_back.clone());
+            // SAFETY: a plain query.
+            let va =
+                unsafe { table.GetGPUVirtualAddress() } + (u64::from(places[i]) + last_tile) * TILE;
+            gpu.run(move |l| unsafe {
+                l.SetComputeRootSignature(&root);
+                l.SetPipelineState(&pso);
+                l.SetComputeRootShaderResourceView(0, va);
+                l.SetComputeRootUnorderedAccessView(1, s.GetGPUVirtualAddress());
+                l.Dispatch(1, 1, 1);
+                to_copy_source(l, &s);
+                l.CopyBufferRegion(&sb, 0, &s, 0, 256);
+            });
+            let mut m = std::ptr::null_mut();
+            // SAFETY: the read-back's mapping.
+            let got = unsafe {
+                sink_back.Map(0, None, Some(&mut m)).unwrap();
+                let v = *m.cast::<u32>();
+                sink_back.Unmap(0, None);
+                v
+            };
+            if got != marker {
+                bad += 1;
+                println!("c4 per-copy: copy {i}: table read {got:#x}, want {marker:#x}");
+            }
+        }
+        // 5. Let go.
+        let t = std::time::Instant::now();
+        drop(bufs);
+        let dropped = t.elapsed();
+        // 3b. C4-2a's way (run 632): a second table, the same regions all on
+        // one dummy tile (REUSE_SINGLE_TILE). Its private cost is what 632
+        // could not tell from noise.
+        // Only once the real table is let go: a second 2^39 reserved buffer
+        // beside it fails to be made on the 5070 Ti.
+        drop(table);
+        let private3z = private_now();
+        let dummy_table = reserved(&device, span);
+        let reuse = vec![D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE; COPIES];
+        let zeros = vec![0u32; COPIES];
+        let private3a = private_now();
+        // SAFETY: arrays of COPIES entries, alive through the call.
+        unsafe {
+            queue.UpdateTileMappings(
+                &dummy_table,
+                COPIES as u32,
+                Some(coords.as_ptr()),
+                Some(rsizes.as_ptr()),
+                &heap,
+                COPIES as u32,
+                Some(reuse.as_ptr()),
+                Some(zeros.as_ptr()),
+                Some(sizes.as_ptr()),
+                D3D12_TILE_MAPPING_FLAG_NONE,
+            );
+        }
+        gpu.run(|_| {});
+        let private3b = private_now();
+        drop(dummy_table);
+        let private3c = private_now();
+        let us = |d: std::time::Duration| d.as_secs_f64() * 1e6;
+        let mb = |b: u64| b as f64 / 1048576.0;
+        println!(
+            "c4 per-copy cost, {COPIES} copies, {total} tiles ({} MB):\n  \
+             reserved buffers made: {:.1} ms ({:.1} us a copy), private +{:.1} MB\n  \
+             own mappings: {:.1} ms of calls ({:.1} us a copy), queue {:.1} ms after, private +{:.1} MB\n  \
+             table mapping: {:.2} ms in 1 call of {COPIES} regions ({:.2} us a tile), queue {:.1} ms after, private +{:.1} MB\n  \
+             the table let go (after the copies): private -{:.1} MB\n  \
+             C4-2a's dummy table, the same regions: private +{:.1} MB mapped, -{:.1} MB when let go\n  \
+             let go: {:.1} ms ({:.1} us a copy)\n  \
+             reads through the table: {} of 6 wrong",
+            (total * TILE) >> 20,
+            us(made) / 1e3,
+            us(made) / COPIES as f64,
+            mb(private1.saturating_sub(private0)),
+            us(own_calls) / 1e3,
+            us(own_calls) / COPIES as f64,
+            us(own_queue) / 1e3,
+            mb(private2.saturating_sub(private1)),
+            us(table_call) / 1e3,
+            us(table_call) / total as f64,
+            us(table_queue) / 1e3,
+            mb(private3.saturating_sub(private2)),
+            mb(private3.saturating_sub(private3z)),
+            mb(private3b.saturating_sub(private3a)),
+            mb(private3b.saturating_sub(private3c)),
+            us(dropped) / 1e3,
+            us(dropped) / COPIES as f64,
+            bad
+        );
+        assert_eq!(
+            bad, 0,
+            "a marker sent through a copy's buffer is not where the table reads"
+        );
+    }
 }
