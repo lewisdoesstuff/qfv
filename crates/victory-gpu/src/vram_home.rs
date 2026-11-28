@@ -67,6 +67,10 @@ struct Arena {
     heap: ID3D12Heap,
     buffer: ID3D12Resource,
     gpu: u64,
+    /// A second buffer over the same heap (buffers alias freely), only ever
+    /// a copy source: it comes to COPY_SOURCE from COMMON in any list,
+    /// whatever `buffer` is in there ([`reader`]).
+    reader: Option<ID3D12Resource>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the rest is plain data.
@@ -320,6 +324,53 @@ fn make(device: &ID3D12Device, len: u64) -> Option<((ID3D12Heap, ID3D12Resource)
     Some(((heap, buffer), p as usize))
 }
 
+/// A buffer of `len` bytes over all of `heap`, made in the common state.
+fn buffer_on(device: &ID3D12Device, heap: &ID3D12Heap, len: u64) -> Option<ID3D12Resource> {
+    let mut buffer: Option<ID3D12Resource> = None;
+    // SAFETY: a buffer over all of our heap.
+    unsafe {
+        device
+            .CreatePlacedResource(
+                heap,
+                0,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: len,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    Flags: D3D12_RESOURCE_FLAG_NONE,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut buffer,
+            )
+            .ok()?;
+    }
+    if let Some(b) = &buffer {
+        crate::host::name(b, || "VRAM home: the arena's reader".to_string());
+    }
+    buffer
+}
+
+/// For a card copy out of home memory `[at, at + len)` (all of it in one
+/// arena): the arena's reader buffer and the offset of `at` in it. The
+/// card reads its own memory; the CPU never does (`crate::texback`).
+pub(crate) fn reader(at: usize, len: usize) -> Option<(ID3D12Resource, u64)> {
+    if !inside(at, len) {
+        return None;
+    }
+    let arenas = ARENAS.read().unwrap_or_else(|e| e.into_inner());
+    let a = arenas.iter().find(|a| a.at <= at && at + len <= a.at + a.len)?;
+    Some((a.reader.clone()?, (at - a.at) as u64))
+}
+
 /// At the host device's making: the driver's stall at the first heap made
 /// inside a squeeze, paid now with a throwaway heap (J4: 11-20 s once per
 /// process; every placement after it 0.1-0.4 s).
@@ -407,6 +458,7 @@ fn place_on(device: &ID3D12Device, size: usize, lowest: usize, highest: usize) -
     }
     // SAFETY: a plain query.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    let reader = buffer_on(device, &heap, len as u64);
     ARENAS
         .write()
         .unwrap_or_else(|e| e.into_inner())
@@ -416,6 +468,7 @@ fn place_on(device: &ID3D12Device, size: usize, lowest: usize, highest: usize) -
             heap,
             buffer,
             gpu,
+            reader,
         });
     // Before LO/HI let anyone take it for home memory: its one question.
     note_first_page(at, len);
@@ -1380,6 +1433,99 @@ mod tests {
                 println!("{line}");
             }
         }
+    }
+
+    /// The texture read-backs' landing by the card (`crate::texback`,
+    /// `VICTORY_TEXBACK_CARD`; ignored, under gpu-test.sh): in one list the
+    /// card writes the arena through its buffer, then (a UAV barrier on all)
+    /// copies it out through the arena's reader into a read-back buffer; the
+    /// bytes are the card's, and bytes the CPU wrote are seen too. And what
+    /// 17 landings of 256-512 KiB cost so, against streaming loads.
+    #[test]
+    #[ignore]
+    fn the_card_copies_home_memory_out_for_a_landing() {
+        let Some(mut gpu) = crate::card_compare_tests::Gpu::new() else {
+            return;
+        };
+        let len = 2304usize << 20;
+        let at = place_on(&gpu.device, len, 4 << 30, (1 << 37) - 1).expect("placed");
+        let placed = placed(at as u64, len as u64).expect("in place");
+        let (reader, base) = reader(at, len).expect("a reader");
+        assert_eq!(base, 0);
+        const N: u64 = 512 << 10;
+        let upload = gpu.buffer(D3D12_HEAP_TYPE_UPLOAD, N);
+        let back = gpu.buffer(D3D12_HEAP_TYPE_READBACK, 3 * N);
+        let pattern: Vec<u8> = (0..N as usize).map(|i| (i * 31 + 7) as u8).collect();
+        // SAFETY: our upload buffer, N bytes.
+        unsafe {
+            let mut p = std::ptr::null_mut();
+            upload.Map(0, None, Some(&mut p)).unwrap();
+            std::ptr::copy_nonoverlapping(pattern.as_ptr(), p.cast::<u8>(), N as usize);
+            upload.Unmap(0, None);
+        }
+        // The CPU's bytes at another place of the arena.
+        let cpu_at = 300u64 << 20;
+        let cpu: Vec<u8> = (0..N as usize).map(|i| (i * 13 + 1) as u8).collect();
+        // SAFETY: inside the arena.
+        unsafe { std::ptr::copy_nonoverlapping(cpu.as_ptr(), (at + cpu_at as usize) as *mut u8, N as usize) };
+        let card_at = 100u64 << 20;
+        let all = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(None),
+                }),
+            },
+        };
+        gpu.run(|list| {
+            // SAFETY: our resources.
+            unsafe {
+                list.CopyBufferRegion(&placed.buffer, placed.bias + card_at, &upload, 0, N);
+                list.ResourceBarrier(std::slice::from_ref(&all));
+                list.CopyBufferRegion(&back, 0, &reader, base + card_at, N);
+                list.CopyBufferRegion(&back, N, &reader, base + cpu_at, N);
+            }
+        });
+        let mut got = vec![0u8; 2 * N as usize];
+        // SAFETY: our read-back buffer.
+        unsafe {
+            let mut p = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut p)).unwrap();
+            std::ptr::copy_nonoverlapping(p.cast::<u8>(), got.as_mut_ptr(), got.len());
+            back.Unmap(0, None);
+        }
+        assert!(got[..N as usize] == pattern[..], "the card's bytes through the reader");
+        assert!(got[N as usize..] == cpu[..], "the CPU's bytes through the reader");
+        // 17 landings: one list of 17 copies and the read of RAM, against
+        // streaming loads of the same.
+        let t = std::time::Instant::now();
+        let rounds = 20;
+        for r in 0..rounds {
+            gpu.run(|list| {
+                // SAFETY: our resources.
+                unsafe {
+                    list.ResourceBarrier(std::slice::from_ref(&all));
+                    for k in 0..17u64 {
+                        let n = if k % 2 == 0 { 256 << 10 } else { N };
+                        list.CopyBufferRegion(&back, (k % 3) * N, &reader, ((k * 37 + r) % 2000) * N, n);
+                    }
+                }
+            });
+        }
+        let card = t.elapsed().as_secs_f64() * 1e3 / rounds as f64;
+        let mut out = vec![0u8; N as usize];
+        let t = std::time::Instant::now();
+        for r in 0..rounds {
+            for k in 0..17u64 {
+                let n = if k % 2 == 0 { 256 << 10 } else { N as usize };
+                copy_from(out.as_mut_ptr(), (at + (((k * 37 + r) % 2000) * N) as usize) as *const u8, n, Site::Other);
+            }
+        }
+        let streamed = t.elapsed().as_secs_f64() * 1e3 / rounds as f64;
+        println!(
+            "landing from home memory, 17 of 256-512 KiB (6.4 MB) a frame: by the card {card:.2} ms (one list, waited for), by streaming loads {streamed:.2} ms"
+        );
     }
 
     #[test]

@@ -145,6 +145,9 @@ impl Target {
 /// The readback resources and the allocation the pixels belong to.
 pub(crate) struct Back {
     buffer: ID3D12Resource,
+    /// Where in `buffer` the card copied the title's bytes of the range
+    /// (home memory, [`card_landing`]); none: read at the landing.
+    title: Option<u64>,
     /// `buffer`'s bytes, its size in [`POOL`].
     size: u64,
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
@@ -237,7 +240,28 @@ pub(crate) fn pool_line(frames: f64) {
          {given:.1} given back, {gone:.1} let go; {kept} in the pool",
         u8::from(pool_on())
     );
+    let [card, home, other] = LANDED
+        .each_ref()
+        .map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+    tracing::info!(
+        "texture read-backs landed per frame (VICTORY_TEXBACK_CARD={}): {card:.1} with the title's bytes copied by the card (home memory), {home:.1} reading home memory on the CPU (streaming loads), {other:.1} reading other title memory",
+        u8::from(card_landing())
+    );
 }
+
+/// Whether a landing's title bytes in home memory (`crate::vram_home`) are
+/// copied by the card into the read-back buffer with the texels, so that the
+/// CPU never reads the card's memory (`VICTORY_TEXBACK_CARD`, on; `=0`:
+/// streaming loads at the landing; in-run A/B). Offline, a CPU read of the
+/// arena runs at 34-42 MB/s plain, 450-590 MB/s streaming; run 705's ~17
+/// landings a frame of 256-512 KiB stalled the submit chain 100+ ms.
+fn card_landing() -> bool {
+    crate::toggled!("VICTORY_TEXBACK_CARD", on)
+}
+
+/// Landings since the last line: title bytes copied by the card, read by
+/// the CPU from home memory, read by the CPU from other memory.
+static LANDED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Records a host copy from a texture already in COPY_SOURCE.
 pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option<Back> {
@@ -276,6 +300,16 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
             .checked_mul(u64::from(format.Depth))?;
         total = total.max(footprint.Offset.checked_add(pitched)?);
     }
+    // Home memory: the title's bytes of the range too, after the texels.
+    let (at, end) = (target.ticket.at, target.ticket.end);
+    #[cfg(windows)]
+    let reader = if card_landing() { crate::vram_home::reader(at, end - at) } else { None };
+    #[cfg(not(windows))]
+    let reader: Option<(ID3D12Resource, u64)> = None;
+    let title = reader.as_ref().map(|_| total.next_multiple_of(512));
+    if let Some(t) = title {
+        total = t + (end - at) as u64;
+    }
     let buffer = match take(total) {
         Some(buffer) => buffer,
         None => {
@@ -309,7 +343,25 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
         // SAFETY: an open list; the texture is in the copy-source state.
         unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
+    if let (Some((reader, offset)), Some(t)) = (&reader, title) {
+        // After every write of the list so far (a UAV barrier on all), the
+        // title's bytes from the arena's reader, which only ever is a copy
+        // source.
+        let all = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
+            },
+        };
+        // SAFETY: an open list; our read-back buffer, the arena's reader.
+        unsafe {
+            list.ResourceBarrier(&[all]);
+            list.CopyBufferRegion(&buffer, t, reader, *offset, (end - at) as u64);
+        }
+    }
     Some(Back {
+        title,
         buffer,
         size: total,
         footprints,
@@ -339,9 +391,29 @@ pub(crate) fn land(back: &Back) {
     let (at, end) = back.range();
     let size = end - at;
     let mut tiled = vec![0u8; size];
-    // Keep title bytes the subresources do not cover.
-    if !crate::host::read_into(at as *const u8, &mut tiled) {
-        return;
+    // Keep title bytes the subresources do not cover: copied by the card
+    // into the read-back buffer (home memory, [`card_landing`]), or read.
+    if let Some(t) = back.title {
+        let mut data = std::ptr::null_mut();
+        // SAFETY: our read-back buffer, written by the list that has run;
+        // the title's bytes at `t`, `size` of them.
+        unsafe {
+            if back.buffer.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
+                return;
+            }
+            std::ptr::copy_nonoverlapping(data.cast::<u8>().add(t as usize), tiled.as_mut_ptr(), size);
+            back.buffer.Unmap(0, None);
+        }
+        LANDED[0].fetch_add(1, Ordering::Relaxed);
+    } else {
+        #[cfg(windows)]
+        let home = crate::vram_home::inside(at, size);
+        #[cfg(not(windows))]
+        let home = false;
+        LANDED[if home { 1 } else { 2 }].fetch_add(1, Ordering::Relaxed);
+        if !crate::host::read_into(at as *const u8, &mut tiled) {
+            return;
+        }
     }
     let mut data = std::ptr::null_mut();
     // SAFETY: our read-back buffer, written by the list that has run.
