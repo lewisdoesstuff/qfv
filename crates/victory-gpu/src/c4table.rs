@@ -1175,6 +1175,111 @@ void main() { dst.Store(0, src.Load(0)); }
                 println!("c4 per-copy: copy {i}: table read {got:#x}, want {marker:#x}");
             }
         }
+        // 4b. C4-3's pool as in run 638: 44 heaps of 64 MiB, and a
+        // reserved buffer on each tile of them in copies of in-game sizes.
+        // Private bytes of each part (638/639 settled +0.3-0.7 GB).
+        let p_heaps0 = private_now();
+        let pool: Vec<ID3D12Heap> = (0..44)
+            .map(|_| {
+                let mut h: Option<ID3D12Heap> = None;
+                // SAFETY: plain creation.
+                unsafe {
+                    device
+                        .CreateHeap(
+                            &D3D12_HEAP_DESC {
+                                SizeInBytes: 1024 * TILE,
+                                Properties: D3D12_HEAP_PROPERTIES {
+                                    Type: D3D12_HEAP_TYPE_DEFAULT,
+                                    ..Default::default()
+                                },
+                                Alignment: 0,
+                                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+                            },
+                            &mut h,
+                        )
+                        .unwrap();
+                }
+                h.unwrap()
+            })
+            .collect();
+        let p_heaps1 = private_now();
+        let mut pooled = Vec::new();
+        let (mut heap_i, mut heap_at) = (0usize, 0u32);
+        for &n in sizes.iter().take(3900) {
+            if heap_at + n > 1024 {
+                heap_i += 1;
+                heap_at = 0;
+            }
+            if heap_i >= pool.len() {
+                break;
+            }
+            let b = reserved(&device, u64::from(n) * TILE);
+            let coord = D3D12_TILED_RESOURCE_COORDINATE {
+                X: 0,
+                Y: 0,
+                Z: 0,
+                Subresource: 0,
+            };
+            let size = D3D12_TILE_REGION_SIZE {
+                NumTiles: n,
+                UseBox: false.into(),
+                Width: n,
+                Height: 1,
+                Depth: 1,
+            };
+            let flag = D3D12_TILE_RANGE_FLAG_NONE;
+            // SAFETY: one region and range, alive through the call.
+            unsafe {
+                queue.UpdateTileMappings(
+                    &b,
+                    1,
+                    Some(&raw const coord),
+                    Some(&raw const size),
+                    &pool[heap_i],
+                    1,
+                    Some(&raw const flag),
+                    Some(&raw const heap_at),
+                    Some(&raw const n),
+                    D3D12_TILE_MAPPING_FLAG_NONE,
+                );
+            }
+            heap_at += n;
+            pooled.push(b);
+        }
+        gpu.run(|_| {});
+        let p_heaps2 = private_now();
+        println!(
+            "c4 per-copy: 44 heaps of 64 MiB: private +{:.1} MB; {} reserved buffers mapped on them: +{:.1} MB",
+            (p_heaps1.saturating_sub(p_heaps0)) as f64 / 1048576.0,
+            pooled.len(),
+            (p_heaps2.saturating_sub(p_heaps1)) as f64 / 1048576.0
+        );
+        drop(pooled);
+        drop(pool);
+        // 4c. The same bytes as committed buffers, as card copies were
+        // before C4-3 (`Host::uav_buffer`): 44 of 64 MiB, and 3,725 of the
+        // copies' sizes.
+        let p_c0 = private_now();
+        let big: Vec<ID3D12Resource> = (0..44)
+            .map(|_| gpu.buffer(D3D12_HEAP_TYPE_DEFAULT, 1024 * TILE))
+            .collect();
+        let p_c1 = private_now();
+        drop(big);
+        let p_c2 = private_now();
+        let small: Vec<ID3D12Resource> = sizes
+            .iter()
+            .take(3725)
+            .map(|&n| gpu.buffer(D3D12_HEAP_TYPE_DEFAULT, u64::from(n) * TILE))
+            .collect();
+        let p_c3 = private_now();
+        let small_mb: u64 =
+            sizes.iter().take(3725).map(|&n| u64::from(n)).sum::<u64>() * TILE >> 20;
+        println!(
+            "c4 per-copy: committed DEFAULT buffers: 44 of 64 MiB private +{:.1} MB; 3725 of the copies' sizes ({small_mb} MB) +{:.1} MB",
+            (p_c1.saturating_sub(p_c0)) as f64 / 1048576.0,
+            (p_c3.saturating_sub(p_c2)) as f64 / 1048576.0
+        );
+        drop(small);
         // 5. Let go.
         let t = std::time::Instant::now();
         drop(bufs);
