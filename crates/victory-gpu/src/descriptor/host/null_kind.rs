@@ -197,7 +197,9 @@ fn class(kind: u16) -> usize {
 }
 
 fn log(path: &str, wrote: &str, was: u16, slot: u32) {
-    if LOGGED.fetch_add(1, Relaxed) < 16 {
+    // (Read first: once 16 are said, the line stays shared, not taken by
+    // every null written; lock audit.)
+    if LOGGED.load(Relaxed) < 16 && LOGGED.fetch_add(1, Relaxed) < 16 {
         tracing::info!(
             "null-view path={path} wrote={wrote} was={}{} slot={slot} view=-",
             KIND_NAMES[class(was)],

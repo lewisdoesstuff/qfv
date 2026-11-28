@@ -11,7 +11,10 @@
 //! glyph) into a buffer the card copies from; a buffer is made once for a
 //! text and never written again, so a present still in the air reads what
 //! it was recorded with. On by default; `VICTORY_FPS_COUNTER=0` leaves the
-//! frame as the title drew it.
+//! frame as the title drew it. This box is drawn only while the stats
+//! overlay (`stats_draw`: frame times and their graph, CPU, GPU, RAM, VRAM;
+//! on by default since the stats branch, `VICTORY_STATS=0` turns it off) is
+//! off: the two would overlap, and its first line is this one's number.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -37,9 +40,96 @@ pub(crate) fn set(fps: f64) {
     }
 }
 
-/// A glyph's seven rows, five dots each (bit 4 is the left one).
-fn glyph(c: char) -> [u8; 7] {
+/// A glyph's seven rows, five dots each (bit 4 is the left one). The
+/// stats overlay (`stats_draw`) uses the whole set: capitals, digits and
+/// a few signs.
+pub(crate) fn glyph(c: char) -> [u8; 7] {
     match c {
+        'A' => [
+            0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
+        ],
+        'B' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110,
+        ],
+        'C' => [
+            0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110,
+        ],
+        'D' => [
+            0b11110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11110,
+        ],
+        'E' => [
+            0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111,
+        ],
+        'G' => [
+            0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01111,
+        ],
+        'H' => [
+            0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
+        ],
+        'I' => [
+            0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        'J' => [
+            0b00111, 0b00010, 0b00010, 0b00010, 0b00010, 0b10010, 0b01100,
+        ],
+        'K' => [
+            0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001,
+        ],
+        'L' => [
+            0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111,
+        ],
+        'M' => [
+            0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001,
+        ],
+        'N' => [
+            0b10001, 0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001,
+        ],
+        'O' => [
+            0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        'Q' => [
+            0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101,
+        ],
+        'R' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001,
+        ],
+        'T' => [
+            0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+        'U' => [
+            0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        'V' => [
+            0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100,
+        ],
+        'W' => [
+            0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001,
+        ],
+        'X' => [
+            0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001,
+        ],
+        'Y' => [
+            0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+        'Z' => [
+            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111,
+        ],
+        '/' => [
+            0b00001, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b10000,
+        ],
+        '(' => [
+            0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010,
+        ],
+        ')' => [
+            0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000,
+        ],
+        '-' => [0, 0, 0, 0b11111, 0, 0, 0],
+        '_' => [0, 0, 0, 0, 0, 0, 0b11111],
+        '+' => [0, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0],
+        ':' => [0, 0b01100, 0b01100, 0, 0b01100, 0b01100, 0],
+        '%' => [
+            0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011,
+        ],
         '0' => [
             0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110,
         ],
@@ -90,7 +180,7 @@ fn text(tenths: u32) -> String {
 }
 
 /// Bytes a pixel of a swap chain format this layer presents in, or none.
-fn pixel_bytes(format: DXGI_FORMAT) -> Option<usize> {
+pub(crate) fn pixel_bytes(format: DXGI_FORMAT) -> Option<usize> {
     match format {
         DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R10G10B10A2_UNORM => {
             Some(4)
@@ -103,11 +193,19 @@ fn pixel_bytes(format: DXGI_FORMAT) -> Option<usize> {
 /// One pixel of `format`: of the text (`lit`) or of the box behind it.
 fn pixel(format: DXGI_FORMAT, lit: bool, out: &mut [u8]) {
     // The text: a bright yellow. The box: nearly black.
-    let (r, g, b): (f32, f32, f32) = if lit {
-        (1.0, 0.92, 0.16)
-    } else {
-        (0.03, 0.03, 0.03)
-    };
+    pixel_rgb(
+        format,
+        if lit {
+            (1.0, 0.92, 0.16)
+        } else {
+            (0.03, 0.03, 0.03)
+        },
+        out,
+    );
+}
+
+/// One opaque pixel of `format` of this colour (each from 0 to 1).
+pub(crate) fn pixel_rgb(format: DXGI_FORMAT, (r, g, b): (f32, f32, f32), out: &mut [u8]) {
     let byte = |v: f32| (v * 255.0).round() as u8;
     match format {
         DXGI_FORMAT_R8G8B8A8_UNORM => out.copy_from_slice(&[byte(r), byte(g), byte(b), 255]),

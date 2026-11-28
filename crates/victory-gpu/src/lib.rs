@@ -107,6 +107,7 @@ mod bytes;
 mod c4push;
 mod c4read;
 mod hints;
+mod hot_count;
 pub use hints::{title_memory_alloc_hint, title_memory_physical_hint, title_memory_within_hint};
 #[cfg(windows)]
 mod c4table;
@@ -197,6 +198,10 @@ mod memory;
 mod port_cbv;
 #[cfg(windows)]
 mod staging_prefill;
+#[cfg(windows)]
+mod stats;
+#[cfg(windows)]
+mod stats_draw;
 // S4's card side: the owners' card buffers, the fetch, the hooks.
 #[cfg(windows)]
 mod lazy_back;

@@ -111,6 +111,12 @@ pub fn add(t: T, n: u64) {
     TOTAL[t as usize].fetch_add(n, Relaxed);
 }
 
+/// A total as it is now (a plain atomic load; the stats overlay takes
+/// differences of it).
+pub(crate) fn total(t: T) -> u64 {
+    TOTAL[t as usize].load(Relaxed)
+}
+
 /// Takes from a total (a time that was summed over threads is corrected
 /// to the time it took).
 pub fn sub(t: T, n: u64) {
@@ -341,7 +347,7 @@ pub fn thread_times() -> (u64, u64) {
 }
 
 /// The process's processor time so far (user, kernel), in microseconds.
-fn process_times() -> (u64, u64) {
+pub(crate) fn process_times() -> (u64, u64) {
     use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
     let zero = FILETIME {

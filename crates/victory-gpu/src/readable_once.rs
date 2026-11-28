@@ -266,7 +266,7 @@ impl Seen {
     pub(crate) fn seen(&mut self, unordered: bool, view: &View, tables: u64) -> bool {
         if self.tables != tables {
             if self.views.iter().any(|v| !v.is_empty()) || self.ids.iter().any(|v| !v.is_empty()) {
-                COUNTS[2].fetch_add(1, Ordering::Relaxed);
+                crate::hot_count::add(&COUNTS[2], 1);
             }
             self.forget();
             self.tables = tables;
@@ -278,7 +278,7 @@ impl Seen {
             self.views[usize::from(unordered)].contains(view)
         };
         if found {
-            COUNTS[0].fetch_add(1, Ordering::Relaxed);
+            crate::hot_count::add(&COUNTS[0], 1);
         }
         found
     }
@@ -296,7 +296,7 @@ impl Seen {
             self.views[usize::from(unordered)].insert(view.clone())
         };
         if new {
-            COUNTS[1].fetch_add(1, Ordering::Relaxed);
+            crate::hot_count::add(&COUNTS[1], 1);
         }
     }
 

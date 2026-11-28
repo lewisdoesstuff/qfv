@@ -5200,7 +5200,6 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
     }
     match (view, kind) {
         (View::Shader(resource, _), ResourceType::Srv) => {
-            use std::sync::atomic::Ordering::Relaxed;
             // The depth target the draw only tests is read in both ways at
             // once: both read states, which its preparation asks for too.
             let (tested, _) = TESTED_DEPTH.get();
@@ -5220,7 +5219,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             };
             let passed = once && list.texture_read_seen(serial, state);
             if passed {
-                crate::readable_once::TEXTURE_COUNTS[0].fetch_add(1, Relaxed);
+                crate::hot_count::add(&crate::readable_once::TEXTURE_COUNTS[0], 1);
                 if !crate::readable_once::texture_verify() {
                     return;
                 }
@@ -5248,7 +5247,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             crate::list::ensure_state(list, *resource as This, state);
             if passed {
                 if alias.is_some() || list.state_moves() != moves {
-                    crate::readable_once::TEXTURE_COUNTS[2].fetch_add(1, Relaxed);
+                    crate::hot_count::add(&crate::readable_once::TEXTURE_COUNTS[2], 1);
                 }
             } else if once
                 && alias.is_none()
@@ -5256,7 +5255,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
                 && crate::resource::twin(*resource as This).is_none()
             {
                 list.texture_read_note(serial, state);
-                crate::readable_once::TEXTURE_COUNTS[1].fetch_add(1, Relaxed);
+                crate::hot_count::add(&crate::readable_once::TEXTURE_COUNTS[1], 1);
             }
             #[cfg(feature = "diagnostics")]
             if let Some((t, stored)) = crate::resource::host_described(*resource as This) {

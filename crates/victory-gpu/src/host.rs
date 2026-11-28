@@ -258,11 +258,11 @@ fn sweep() {
 pub(crate) fn retire<T: 'static>(object: T) {
     let started = STARTED.load(Ordering::Acquire);
     if started <= FINISHED.load(Ordering::Acquire) {
-        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
+        crate::hot_count::add(&RETIREMENTS[0], 1);
         drop(object);
         return;
     }
-    RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+    crate::hot_count::add(&RETIREMENTS[1], 1);
     if crate::record_locks::on() {
         RETIRED_PARTS[crate::record_locks::part(RETIRED_PARTS.len())]
             .lock()
@@ -10700,6 +10700,9 @@ struct Presenter {
     ahead: Vec<(HostList, u64)>,
     hwnd: HWND,
     meter: Meter,
+    /// The stats overlay (`VICTORY_STATS`): its buffers, kept here because
+    /// only the present uses them, under the presenter's lock.
+    overlay: crate::stats_draw::Overlay,
 }
 
 /// The frame rate, shown in the window's caption every second and logged
@@ -10833,8 +10836,28 @@ impl Host {
             ]);
             list.CopyResource(&back, texture);
             // The frame rate, into the corner of what is shown (not of the
-            // title's own frame, which the lines below read back).
-            crate::fpsbox::draw(self, list, &back, (width, height, format));
+            // title's own frame, which the lines below read back); with
+            // `VICTORY_STATS` the stats overlay instead, which has the
+            // frame rate in its first line.
+            // The stats' numbers run while `VICTORY_STATS` is set, drawn or not.
+            if crate::stats::level() > 0 {
+                crate::stats::start();
+                p.overlay.note(&crate::stats::SOURCE);
+            }
+            let overlay = if crate::stats_draw::enabled() {
+                p.overlay.draw(
+                    &crate::stats::SOURCE,
+                    crate::stats_draw::Config::get(),
+                    &mut |size| self.shared_buffer(size),
+                    list,
+                    &back,
+                    (width, height, format),
+                    FINISHED.load(Ordering::Acquire),
+                )
+            } else {
+                crate::fpsbox::draw(self, list, &back, (width, height, format));
+                None
+            };
             #[cfg(feature = "diagnostics")]
             let capture = crate::capture::wanted(frame)
                 .then(|| crate::capture::read_back(&self.device, list, texture))
@@ -10860,8 +10883,17 @@ impl Host {
                 Some(i) => {
                     let flown = self.execute_own(copy);
                     p.ahead[i].1 = flown;
+                    if let Some(o) = overlay {
+                        p.overlay.sent(o, flown);
+                    }
                 }
-                None => self.execute(&[copy]),
+                None => {
+                    self.execute(&[copy]);
+                    // (Waited for, as the list `copy` is reset for the next.)
+                    if let Some(o) = overlay {
+                        p.overlay.sent(o, 0);
+                    }
+                }
             }
             #[cfg(feature = "diagnostics")]
             if let Some((buffer, footprint)) = capture {
@@ -10928,6 +10960,7 @@ impl Host {
                 ahead: Vec::new(),
                 hwnd,
                 meter: Meter::new(),
+                overlay: Default::default(),
             })
         }
     }

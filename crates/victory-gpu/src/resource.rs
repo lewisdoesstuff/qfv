@@ -407,10 +407,12 @@ pub(crate) fn twin_resource<'a>(
     if this.is_null() {
         return None;
     }
-    let (_, twin) = hosted(this, true)?;
     // SAFETY: as in `host_resource`: the twin lives as long as the host
     // copy, which a depth texture keeps until the title releases it.
-    twin.map(|t| unsafe { &*std::ptr::from_ref(&t.colour.texture) })
+    hosted_read(this, true, |(_, twin)| {
+        twin.as_ref()
+            .map(|t| unsafe { &*std::ptr::from_ref(&t.colour.texture) })
+    })?
 }
 
 /// The texture of the twin of the depth plane of `this`, a depth texture
@@ -422,12 +424,13 @@ pub(crate) fn twin_plane_resource<'a>(
     if this.is_null() {
         return None;
     }
-    let (_, twin) = hosted(this, true)?;
-    let twin = twin?;
     // SAFETY: as in `twin_resource`.
-    twin.plane
-        .as_ref()
-        .map(|p| unsafe { &*std::ptr::from_ref(&p.texture) })
+    hosted_read(this, true, |(_, twin)| {
+        twin.as_ref()?
+            .plane
+            .as_ref()
+            .map(|p| unsafe { &*std::ptr::from_ref(&p.texture) })
+    })?
 }
 
 /// The colour twin for a texture described by `desc` whose host copy is
@@ -1428,6 +1431,36 @@ pub(crate) fn host_waits(this: This) -> bool {
 /// `make` says so. `None` for buffers and for textures the host refuses.
 #[cfg(windows)]
 fn hosted(this: This, make: bool) -> Option<Made> {
+    hosted_in(this, make, Made::clone)
+}
+
+/// Lock audit (`VICTORY_HOSTED_BORROW`, on by default since run 707, `=0`
+/// off; flips with the in-run A/B):
+/// the callers of [`hosted`] that only read the host copy look at it under
+/// its lock instead of taking two shared reference counts (the host copy's
+/// and its twin's) and dropping them again, and the copy's `used` moment is
+/// written only when it changed (a tenth of a second). Run 688's trace:
+/// `hosted` 1.1 of its 2.1 ms a frame on the recording threads right after
+/// its locked instructions, 0.73 of it the reference count.
+#[cfg(windows)]
+fn hosted_borrow() -> bool {
+    crate::toggled!("VICTORY_HOSTED_BORROW", on)
+}
+
+/// `f` on title texture `this`'s host side ([`hosted`]), under its lock:
+/// with [`hosted_borrow`], else on a clone as before.
+#[cfg(windows)]
+fn hosted_read<R>(this: This, make: bool, f: impl FnOnce(&Made) -> R) -> Option<R> {
+    if hosted_borrow() {
+        hosted_in(this, make, f)
+    } else {
+        hosted(this, make).map(|made| f(&made))
+    }
+}
+
+/// [`hosted`], with `f` on what it found, under the texture's lock.
+#[cfg(windows)]
+fn hosted_in<R>(this: This, make: bool, f: impl FnOnce(&Made) -> R) -> Option<R> {
     use std::sync::atomic::Ordering::Relaxed;
     let r = resource(this);
     if r.desc.dimension == BUFFER {
@@ -1529,8 +1562,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         // are made before the next submission runs.
         crate::descriptor::texture_made(this as usize);
     }
-    r.host.used.store(crate::host::moment(), Relaxed);
-    made.clone()
+    let now = crate::host::moment();
+    if !hosted_borrow() || r.host.used.load(Relaxed) != now {
+        r.host.used.store(now, Relaxed);
+    }
+    made.as_ref().map(f)
 }
 
 /// The host copy of title texture `this` if it is made, without making it
@@ -2376,11 +2412,12 @@ pub(crate) fn placed_textures() -> u64 {
 #[cfg(windows)]
 pub(crate) fn host_transition(this: This, wanted: u32) -> Option<(*mut c_void, u32)> {
     use windows::core::Interface;
-    let (host, _) = hosted(this, true)?;
-    let before = host
-        .state
-        .swap(wanted, std::sync::atomic::Ordering::Relaxed);
-    (before != wanted).then(|| (host.texture.as_raw(), before))
+    hosted_read(this, true, |(host, _)| {
+        let before = host
+            .state
+            .swap(wanted, std::sync::atomic::Ordering::Relaxed);
+        (before != wanted).then(|| (host.texture.as_raw(), before))
+    })?
 }
 
 /// The host GPU's copy of a title resource, if it has one: made now if
@@ -2393,13 +2430,14 @@ pub(crate) fn host_resource<'a>(
     if this.is_null() {
         return None;
     }
-    let (host, _) = hosted(this, true)?;
     // SAFETY: the resource holds the host copy until the title releases it
     // (lists and slots that name the texture hold it past that), or until
     // `let_go_idle` takes it: only from a texture the title fills, that no
     // list and no slot holds and that nothing asked for in seconds (the
     // asking just made is noted under the same lock).
-    Some(unsafe { &*std::ptr::from_ref(&host.texture) })
+    hosted_read(this, true, |(host, _)| unsafe {
+        &*std::ptr::from_ref(&host.texture)
+    })
 }
 
 /// [`host_resource`] with the description its record keeps.
@@ -2487,8 +2525,7 @@ pub(crate) fn host_made_at(this: This) -> Option<u64> {
     if this.is_null() {
         return None;
     }
-    let (host, _) = hosted(this, true)?;
-    Some(host.made_at)
+    hosted_read(this, true, |(host, _)| host.made_at)
 }
 
 /// Which resource `this` is among all made (0: none): an address the title
@@ -2510,10 +2547,11 @@ pub(crate) fn host_described<'a>(
     if this.is_null() {
         return None;
     }
-    let (host, _) = hosted(this, true)?;
     // SAFETY: as in `host_resource`: the record outlives the use.
-    let host = unsafe { &*std::sync::Arc::as_ptr(&host) };
-    Some((&host.texture, &host.desc))
+    hosted_read(this, true, |(host, _)| {
+        let host = unsafe { &*std::sync::Arc::as_ptr(host) };
+        (&host.texture, &host.desc)
+    })
 }
 
 /// A title texture's host copy, shared, for a list to hold.

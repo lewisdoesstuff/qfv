@@ -167,6 +167,24 @@ pub(super) fn stripes() -> Box<[Mutex<()>]> {
     (0..STRIPES).map(|_| Mutex::new(())).collect()
 }
 
+/// Lock audit (`VICTORY_SLOT_WORDS`, on by default since run 707, `=0` off;
+/// flips with the in-run A/B):
+/// slot keys and the resources slots keep are read and written as atomic
+/// words, without the heap-wide `made` lock and `kept`'s stripe locks
+/// (the slot locks still order every writer), and `mirror_locked` answers a
+/// slot already made from its record without taking the slot's lock.
+/// Off, the same words under the old locks. Run 688's trace: `keep` 3.7 ms
+/// a frame of the recording threads right after its stripe lock's `lock
+/// cmpxchg`, `mirror_locked` 1.9 ms a frame blocked on `made`, and the
+/// recorders, the heap sync and the title's view writes all take `made`
+/// for every key. Run 707 (in-run A/B, the three lock-audit switches as
+/// one bit, 8 clean cycles): wait for recordings -1.23 +-0.88 ms, recording
+/// thread-ms -4.3, process -9.6 thread-ms, wall -1.0 +-1.6 (7/8 cycles).
+pub(crate) fn words() -> bool {
+    crate::toggled!("VICTORY_SLOT_WORDS", on)
+}
+
+
 impl HostHeap {
     /// Slot `index`'s lock.
     pub(super) fn slot_lock(&self, index: u32) -> MutexGuard<'_, ()> {
@@ -176,15 +194,11 @@ impl HostHeap {
     }
 
     fn key_of(&self, index: u32) -> u64 {
-        let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-        made.get(index as usize).copied().unwrap_or(0)
+        self.keys().get(index as usize).unwrap_or(0)
     }
 
     fn set_key(&self, index: u32, key: u64) {
-        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(slot) = made.get_mut(index as usize) {
-            *slot = key;
-        }
+        self.keys().set(index as usize, key);
     }
 
     /// [`HostHeap::mirror`] with the slot's own lock (`index` is in the
@@ -194,6 +208,21 @@ impl HostHeap {
         // SAFETY: the handle is a descriptor slot in title memory.
         let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
         let key = u64::from(generation) << 32 | u64::from(i);
+        // `VICTORY_SLOT_WORDS`: a slot made from this record already is
+        // read without its lock. Its key is written last, after the slot is
+        // made (Release; read here with Acquire), so a reader that finds it
+        // finds the slot made from it. A writer making the slot from
+        // another record meanwhile is the title rewriting a slot a list in
+        // recording reads: the reader is then ordered before it, as when it
+        // takes the lock first.
+        if words()
+            && tag == VIEW_TAG
+            && !show_new_later()
+            && self.key_of(index) == key
+            && let Some(view) = view_at(i, generation)
+        {
+            return Some(view);
+        }
         let mut stale_keys: Vec<(u32, u64)> = Vec::new();
         let shown = {
             let _slot = {
@@ -234,11 +263,11 @@ impl HostHeap {
                         sync_budget!(MirNoteBuffer);
                         let stale = self.note_buffer(index, Some(&view), for_draw);
                         if !stale.is_empty() {
-                            let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+                            let made = self.keys();
                             stale_keys = stale
                                 .into_iter()
                                 .filter(|&s| s != index)
-                                .filter_map(|s| Some((s, *made.get(s as usize)?)))
+                                .filter_map(|s| Some((s, made.get(s as usize)?)))
                                 .filter(|&(_, k)| k != 0)
                                 .collect();
                         }
@@ -342,9 +371,9 @@ impl HostHeap {
         for (slot, key) in stale_keys {
             sync_path!(8);
             let _slot = self.slot_lock(slot);
-            let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-            if made.get(slot as usize) == Some(&key) {
-                self.unmake(&mut made, slot);
+            let made = self.keys();
+            if made.get(slot as usize) == Some(key) {
+                self.unmake(&made, slot);
             }
         }
         shown
