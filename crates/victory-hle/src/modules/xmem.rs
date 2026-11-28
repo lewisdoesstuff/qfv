@@ -81,6 +81,13 @@ fn address_range(flags: u64) -> (usize, usize) {
         (0, field) => 47 - field,
         _ => return (0, u32::MAX as usize),
     };
+    // C4-2a's page table stands for title addresses under 2^39 only
+    // (`victory_gpu::c4_table_on`; inplace/C4-2.md).
+    let bits = if victory_gpu::c4_table_on() {
+        bits.min(39)
+    } else {
+        bits
+    };
     (1 << 32, (1 << bits) - 1)
 }
 
@@ -1042,7 +1049,7 @@ fn map_pages_in(
     let base = address as usize;
     unmap(physical, base, n * PAGE);
     if pages.is_null() {
-        victory_gpu::title_memory_remap_counted(base, n, 1);
+        victory_gpu::title_memory_remap_counted(base, n, 1, false);
         return address;
     }
     // SAFETY: the title passes `n` page numbers.
@@ -1071,7 +1078,7 @@ fn map_pages_in(
         runs += 1;
         i += run;
     }
-    victory_gpu::title_memory_remap_counted(counted.0, counted.1, runs);
+    victory_gpu::title_memory_remap_counted(counted.0, counted.1, runs, true);
     address
 }
 

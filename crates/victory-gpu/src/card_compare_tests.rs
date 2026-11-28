@@ -56,6 +56,10 @@ impl Gpu {
         }
     }
 
+    pub(crate) fn queue(&self) -> &ID3D12CommandQueue {
+        &self.queue
+    }
+
     pub(crate) fn buffer(&self, kind: D3D12_HEAP_TYPE, size: u64) -> ID3D12Resource {
         Self::buffer_on(&self.device, kind, size)
     }
