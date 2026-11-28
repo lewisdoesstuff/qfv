@@ -37,14 +37,22 @@ pub const SLOT_ADDRESSES_AT: u32 = SLOT_STRIDES_COUNT * 4;
 /// index it computes reads its host index here and uses it for the heap, the strides and the
 /// addresses.
 pub const SLOT_VIEW_AT: u32 = SLOT_STRIDES_COUNT * 12;
-/// Byte offset in the [`SLOT_STRIDES`] buffer of a fourth table (`VICTORY_RECORD_INDEX=1`,
-/// `lower/record_index.rs`): a dword per host view index, the generation of the view it holds
-/// now (dword 0 is `u32::MAX`, which no record carries). A record whose dword 4 differs names a
-/// view that is gone.
+/// Byte offset in the [`SLOT_STRIDES`] buffer of a fifth table (`VICTORY_RECORD_INDEX=1`,
+/// `lower/record_index.rs`): a dword per host view index, the generation of the entry it holds
+/// now (dword 0 is `u32::MAX`, which no record carries). A record whose generation differs
+/// names an entry let go of since. The buffer is [`RECORD_GEN_AT`] + 4 x [`SLOT_STRIDES_COUNT`]
+/// bytes with it.
 pub const RECORD_GEN_AT: u32 = SLOT_STRIDES_COUNT * 16;
+/// Bits of a record's dword 3 that hold the host index (`VICTORY_RECORD_INDEX=1`); the
+/// [`RECORD_GEN_BITS`] above them hold the entry's generation. 2^20 is past NVIDIA's cap of
+/// 1,000,000 slots in a view heap.
+pub const RECORD_INDEX_BITS: u32 = 20;
+/// Bits of a record's generation: generations go 1..2^12 and round (0 is never given).
+pub const RECORD_GEN_BITS: u32 = 32 - RECORD_INDEX_BITS;
 /// The root SRV `t<SLOT_RECORDS>` in [`ROOT_CBV_SPACE`] (`VICTORY_RECORD_INDEX=1`): a card copy
-/// of the bound view heap's 32-byte records, by title slot, whose dwords 3 and 4 are the host
-/// index and generation of the view the record names (`lower/record_index.rs`).
+/// of the bound view heap's 32-byte records, by title slot, whose dword 3 holds the host index
+/// and generation of the entry the record names ([`RECORD_INDEX_BITS`];
+/// `lower/record_index.rs`): the heap's title memory on the card (`c4push::gpu_va`).
 pub const SLOT_RECORDS: u8 = 251;
 
 /// Title memory by address (`resource::MEMORY`): console code reads and

@@ -658,8 +658,8 @@ fn small_floats_widen_as_halves() {
 }
 
 /// `VICTORY_RECORD_INDEX` (`record_index.rs`, C2): a buffer the code picks
-/// from the view heap is found by the host index its record carries (dwords
-/// 3-4 from the records SRV, the generation checked in the strides SRV); a
+/// from the view heap is found by the host index its record carries (dword
+/// 3 from the records SRV, the generation checked in the strides SRV); a
 /// table's views are as before.
 #[test]
 fn record_index_finds_heap_views_by_their_record() {

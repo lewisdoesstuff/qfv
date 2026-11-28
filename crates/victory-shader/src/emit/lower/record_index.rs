@@ -3,15 +3,18 @@
 //! code picks from the view heap at an index it computes (root type
 //! `ResourceHeap`, and per-lane fetched descriptors) is found by the host
 //! index its 32-byte record carries: the title's record holds, besides our
-//! tag and the view's own words (dwords 0-2), the host index `h` of the
-//! view's one host descriptor (dword 3) and that index's generation `g`
-//! (dword 4), written when the record was made. The record is read from a
-//! card copy of the bound view heap's records (root SRV
-//! [`crate::emit::shader::SLOT_RECORDS`]); `g` is checked against the
-//! host's generation table ([`crate::emit::shader::RECORD_GEN_AT`] in the
-//! strides SRV), so a record whose view is gone (or not ours at all, `h`
-//! 0) reads the null slot. Unlike 2b-1 (`slot_view.rs`) the host keeps no
-//! table by title slot: copying a record copies its index.
+//! tag and the view's own words (dwords 0-2), dword 3: the host index `h`
+//! of the record's entry (the low
+//! [`crate::emit::shader::RECORD_INDEX_BITS`]) and that entry's generation
+//! `g` above it, written by the host's heap sync (one dword, so the host
+//! sets it with one compare-and-swap of dwords 0-3 against the title's own
+//! copies). The record is read from the bound view heap's title memory on
+//! the card (root SRV [`crate::emit::shader::SLOT_RECORDS`]); `g` is
+//! checked against the host's generation table
+//! ([`crate::emit::shader::RECORD_GEN_AT`] in the strides SRV), so a record
+//! whose entry is gone (or not ours at all, dword 3 zero) reads the null
+//! slot. Unlike 2b-1 (`slot_view.rs`) the host keeps no table by title
+//! slot: copying a record copies its index.
 //!
 //! Tables (root type `Table`) and samplers are as before (C2 step 2).
 
@@ -40,8 +43,8 @@ impl Lower<'_> {
     /// The host index of the view whose record is at title heap slot
     /// `slot` of the bound view heap, or `u32::MAX` (the null slot after
     /// the clamp every view index takes) when the record names none that
-    /// lives: dwords 3 and 4 of the record from the records SRV, the
-    /// generation checked against the host's table.
+    /// lives: dword 3 of the record from the records SRV, its generation
+    /// checked against the host's table.
     pub(super) fn record_index(&mut self, slot: V) -> V {
         let c = self.cur;
         let i32t = self.s.t.i32;
@@ -63,7 +66,7 @@ impl Lower<'_> {
         let byte = self.s.m.bin(c, Bin::Add, byte, twelve);
         let records = self.s.root_srv_handle(crate::emit::shader::SLOT_RECORDS);
         let iu = self.s.m.undef(i32t);
-        let two_dwords = self.s.m.i8(3);
+        let one = self.s.m.i8(1);
         let align = self.s.m.i32(4);
         let r = self.s.op(
             c,
@@ -71,25 +74,24 @@ impl Lower<'_> {
             Attr::ReadOnly,
             self.s.t.res_ret,
             139,
-            &[records, byte, iu, two_dwords, align],
+            &[records, byte, iu, one, align],
         );
-        let h = self.s.m.extract(c, r, 0);
-        let h = self.as_int(h);
-        let g = self.s.m.extract(c, r, 1);
-        let g = self.as_int(g);
-        // The generation table: a dword per host index (clamped: `h` comes
-        // from title memory).
-        let most = self.s.m.i32(crate::emit::shader::SLOT_STRIDES_COUNT - 1);
-        let hc = self
+        let word = self.s.m.extract(c, r, 0);
+        let word = self.as_int(word);
+        // The host index (below 2^20: inside the generation table and the
+        // heap's clamp alike) and the generation above it.
+        let mask = self
             .s
-            .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[h, most]);
-        self.s.m.tag(hc, Tag::Clamp);
+            .m
+            .i32((1 << crate::emit::shader::RECORD_INDEX_BITS) - 1);
+        let hc = self.s.m.bin(c, Bin::And, word, mask);
+        let bits = self.s.m.i32(crate::emit::shader::RECORD_INDEX_BITS);
+        let g = self.s.m.bin(c, Bin::LShr, word, bits);
         let two = self.s.m.i32(2);
         let gbyte = self.s.m.bin(c, Bin::Shl, hc, two);
         let at = self.s.m.i32(crate::emit::shader::RECORD_GEN_AT);
         let gbyte = self.s.m.bin(c, Bin::Add, gbyte, at);
         let strides = self.s.root_srv_handle(crate::emit::shader::SLOT_STRIDES);
-        let one = self.s.m.i8(1);
         let lives = self.s.op(
             c,
             "rawBufferLoad.f32",
@@ -100,8 +102,8 @@ impl Lower<'_> {
         );
         let lives = self.s.m.extract(c, lives, 0);
         let lives = self.as_int(lives);
-        // Generation 0 is never given out, so a zero record (h 0, g 0)
-        // fails here too: the host keeps the table's dword 0 at u32::MAX.
+        // Generation 0 is never given out, and the table's dword 0 is
+        // u32::MAX, which no generation is: a zero dword 3 fails here.
         let same = self.s.m.cmp(c, pred::EQ, lives, g);
         let null = self.s.m.i32(u32::MAX);
         let v = self.s.m.select(c, same, hc, null);
