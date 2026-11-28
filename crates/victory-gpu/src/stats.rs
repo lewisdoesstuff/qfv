@@ -19,31 +19,37 @@
 //! Not the frame budget (`budget.rs`): its span timers cost 10 to 25 ms a
 //! frame, and it is a diagnostics build's.
 //!
-//! `VICTORY_STATS`: 0 or unset off; 1 the frame rate, the frame times and
-//! their graph; 2 adds CPU, GPU, RAM and VRAM; 3 adds more and the
-//! overlay's own cost. `VICTORY_FPS_COUNTER` is as before (the small
-//! frame-rate box) while the stats are off.
+//! `VICTORY_STATS`: unset (or empty) 3, the default; `0` off; 1 the frame
+//! rate, the frame times and their graph; 2 adds CPU, GPU, RAM and VRAM; 3
+//! adds the PC's free RAM and draws a frame. While it is off
+//! `VICTORY_FPS_COUNTER` is as before (the small frame-rate box); while it
+//! is on that box is not drawn (the two would overlap).
+//! The overlay's own cost is in the log (`stats overlay:` lines), not on screen.
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
 
-/// The level `VICTORY_STATS` asks for: 0 (off), 1, 2 or 3.
+/// The level when `VICTORY_STATS` is not set.
+pub(crate) const DEFAULT_LEVEL: u8 = 3;
+
+/// The level `VICTORY_STATS` asks for: 0 (off), 1, 2 or 3 (unset: 3).
 pub(crate) fn level() -> u8 {
     static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *LEVEL.get_or_init(|| parse_level(std::env::var("VICTORY_STATS").ok().as_deref()))
 }
 
-/// A level from the switch's text: numbers as they are (to 3), "off" and
-/// friends 0, anything else that is set (`on`, `true`) 2.
+/// A level from the switch's text: unset or empty 3 (the default), numbers
+/// as they are (to 3), "off" and friends 0, anything else (`on`, `true`) 3.
 pub(crate) fn parse_level(v: Option<&str>) -> u8 {
     match v.map(str::trim) {
-        None | Some("" | "0" | "off" | "false" | "no") => 0,
-        Some(s) => s.parse::<u8>().map_or(2, |n| n.min(3)),
+        None | Some("") => DEFAULT_LEVEL,
+        Some("0" | "off" | "false" | "no") => 0,
+        Some(s) => s.parse::<u8>().map_or(DEFAULT_LEVEL, |n| n.min(3)),
     }
 }
 
 /// Frame lengths kept (a power of two): the graph shows the newest of them.
-pub(crate) const RING: usize = 256;
+pub(crate) const RING: usize = 2048;
 
 /// The lengths of the last frames, in microseconds, written by one thread
 /// (the one that presents) and read by any.
@@ -117,6 +123,10 @@ pub(crate) enum F {
     /// Draws a frame, and ms a frame the overlay itself took on the CPU.
     Draws,
     OverlayMs,
+    /// Of that, ms a frame making the text again (a copy into each buffer
+    /// for every new snapshot), and the text copies a frame.
+    OverlayTextMs,
+    TextWrites,
     Count,
 }
 
@@ -166,6 +176,10 @@ pub(crate) struct Source {
     /// drawn in.
     pub(crate) overlay_ns: AtomicU64,
     pub(crate) overlay_frames: AtomicU64,
+    /// Of that time, what making the text took, and how many buffers it was
+    /// made into.
+    pub(crate) overlay_text_ns: AtomicU64,
+    pub(crate) overlay_text_writes: AtomicU64,
 }
 
 impl Source {
@@ -175,6 +189,8 @@ impl Source {
             snap: SnapCell::new(),
             overlay_ns: AtomicU64::new(0),
             overlay_frames: AtomicU64::new(0),
+            overlay_text_ns: AtomicU64::new(0),
+            overlay_text_writes: AtomicU64::new(0),
         }
     }
 }
@@ -213,6 +229,8 @@ pub(crate) struct Point {
     pub(crate) draws: u64,
     pub(crate) overlay_ns: u64,
     pub(crate) overlay_frames: u64,
+    pub(crate) overlay_text_ns: u64,
+    pub(crate) overlay_text_writes: u64,
 }
 
 /// Rates between two points.
@@ -226,6 +244,8 @@ pub(crate) struct Rates {
     pub(crate) wait_ms: f64,
     pub(crate) draws: f64,
     pub(crate) overlay_ms: f64,
+    pub(crate) overlay_text_ms: f64,
+    pub(crate) text_writes: f64,
 }
 
 /// The rates from `old` to `new`; zeros where nothing happened to divide by.
@@ -257,6 +277,18 @@ pub(crate) fn rates(old: &Point, new: &Point) -> Rates {
         } else {
             0.0
         },
+        overlay_text_ms: if overlay_frames > 0.0 {
+            new.overlay_text_ns.saturating_sub(old.overlay_text_ns) as f64 / overlay_frames / 1e6
+        } else {
+            0.0
+        },
+        text_writes: if overlay_frames > 0.0 {
+            new.overlay_text_writes
+                .saturating_sub(old.overlay_text_writes) as f64
+                / overlay_frames
+        } else {
+            0.0
+        },
     }
 }
 
@@ -284,6 +316,21 @@ impl History {
     }
 }
 
+/// The newest of `lengths` (microseconds, oldest first) that ended within
+/// the last `window_us`: walking back from the newest, a frame counts while
+/// the frames after it came to less than the window. (A long frame that
+/// ended a few seconds ago still counts, whatever its length; it leaves
+/// when the window has passed its end.)
+pub(crate) fn within(lengths: &[u32], window_us: u64) -> &[u32] {
+    let mut start = lengths.len();
+    let mut sum = 0u64;
+    while start > 0 && sum < window_us {
+        start -= 1;
+        sum += u64::from(lengths[start]);
+    }
+    &lengths[start..]
+}
+
 /// How the last frames were: the median, the 99th percentile and the
 /// longest, in microseconds. `lengths` is sorted by the call.
 pub(crate) fn window(lengths: &mut [u32]) -> (u32, u32, u32) {
@@ -294,6 +341,18 @@ pub(crate) fn window(lengths: &mut [u32]) -> (u32, u32, u32) {
     let n = lengths.len();
     let at = |q: f64| lengths[(((n - 1) as f64) * q).round() as usize];
     (at(0.5), at(0.99), lengths[n - 1])
+}
+
+/// The numbers of the frames in the last `window_us` of `lengths`
+/// (microseconds, oldest first; sorted in part by the call): the usual
+/// frame (median), the 99th percentile, the longest, and the graph's full
+/// scale that holds them (`graph_scale`, from the 99th percentile and
+/// twice the usual: the scale follows the frames of the window).
+pub(crate) fn recent(lengths: &mut [u32], window_us: u64) -> (u32, u32, u32, u32) {
+    let first = lengths.len() - within(lengths, window_us).len();
+    let (usual, p99, max) = window(&mut lengths[first..]);
+    let need = (f64::from(p99) * 1.15).max(f64::from(usual) * 2.0);
+    (usual, p99, max, graph_scale(need))
 }
 
 /// The graph's full scale: the first of a few round frame times (in
@@ -332,12 +391,15 @@ fn sample(source: &Source, history: &mut History) {
         draws: crate::draw::drawn(),
         overlay_ns: source.overlay_ns.load(Relaxed),
         overlay_frames: source.overlay_frames.load(Relaxed),
+        overlay_text_ns: source.overlay_text_ns.load(Relaxed),
+        overlay_text_writes: source.overlay_text_writes.load(Relaxed),
     };
     let r = history.note(point);
+    // The frames of the last WINDOW_S seconds (or the ring's, if they are
+    // so short that it holds fewer).
     let mut lengths = [0u32; RING - 16];
     let n = source.ring.last(&mut lengths);
-    let (usual, p99, max) = window(&mut lengths[..n]);
-    let need = (f64::from(p99) * 1.15).max(f64::from(usual) * 2.0);
+    let (usual, p99, max, graph_max) = recent(&mut lengths[..n], WINDOW_S * 1_000_000);
     // SAFETY: plain data the call fills in, and our own process.
     let mut c: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
     c.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
@@ -353,7 +415,7 @@ fn sample(source: &Source, history: &mut History) {
     s[F::P99Ms as usize] = f64::from(p99) / 1e3;
     s[F::MaxMs as usize] = f64::from(max) / 1e3;
     s[F::UsualUs as usize] = f64::from(usual);
-    s[F::GraphMaxUs as usize] = f64::from(graph_scale(need));
+    s[F::GraphMaxUs as usize] = f64::from(graph_max);
     s[F::Cores as usize] = r.cores;
     s[F::PrepMs as usize] = r.prep_ms;
     s[F::GpuBusy as usize] = r.gpu_busy;
@@ -366,6 +428,8 @@ fn sample(source: &Source, history: &mut History) {
     s[F::FreeMb as usize] = crate::framelog::free_mb() as f64;
     s[F::Draws as usize] = r.draws;
     s[F::OverlayMs as usize] = r.overlay_ms;
+    s[F::OverlayTextMs as usize] = r.overlay_text_ms;
+    s[F::TextWrites as usize] = r.text_writes;
     source.snap.publish(&s);
     // For a run's log (and its check against the frame-rate line's and the
     // memory line's own numbers): the snapshot, every fifth second.
@@ -373,9 +437,9 @@ fn sample(source: &Source, history: &mut History) {
     if history.ticks % 20 == 0 {
         let g = |f: F| s[f as usize];
         tracing::info!(
-            "stats overlay: {:.1} fps {:.1} ms/frame (p99 {:.1}, longest {:.1} of the last frames); {:.2} cores, {:.1} ms preparing, \
+            "stats overlay: {:.1} fps {:.1} ms/frame (p99 {:.1}, longest {:.1} over the last 10 s); {:.2} cores, {:.1} ms preparing, \
              the card {:.0}% busy and waited for {:.1} ms; RAM {:.0} MB, commit {:.0} MB; video memory {:.0} of {:.0} MB, shared {:.0} MB; \
-             the overlay itself {:.3} ms/frame on the CPU",
+             the overlay itself {:.3} ms/frame on the CPU, of it {:.3} ms making its text again ({:.2} buffers a frame)",
             g(F::Fps),
             g(F::Ms),
             g(F::P99Ms),
@@ -390,6 +454,8 @@ fn sample(source: &Source, history: &mut History) {
             g(F::VramBudgetMb),
             g(F::SharedMb),
             g(F::OverlayMs),
+            g(F::OverlayTextMs),
+            g(F::TextWrites),
         );
     }
 }
@@ -411,14 +477,77 @@ pub(crate) struct Line {
 /// Most columns a line of text may have.
 pub(crate) const COLS: u32 = 36;
 
-/// How many lines of text `level` has, the graph's scale line included.
-pub(crate) fn line_count(level: u8) -> u32 {
-    match level {
-        0 => 0,
+/// Where an `VICTORY_AB` run is, for the overlay's two lines about it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct AbView<'a> {
+    pub(crate) phase: u64,
+    pub(crate) cycle: u64,
+    /// Which switches are on, a bit each, and their names (a bundle `a+b`
+    /// is one).
+    pub(crate) bits: u32,
+    pub(crate) names: &'a [String],
+    pub(crate) left_s: f64,
+    pub(crate) settling: bool,
+}
+
+/// The overlay's lines about an A/B run: none (no `VICTORY_AB`), two that
+/// say it has not begun, or two that say where it is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum AbSlot<'a> {
+    Off,
+    Waiting,
+    Phase(AbView<'a>),
+}
+
+/// Lines the overlay reserves for an A/B run's status.
+pub(crate) const AB_LINES: u32 = 2;
+
+/// Whether `VICTORY_AB` is set (and read): diagnostics builds only.
+pub(crate) fn ab_enabled() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::ab::switches().is_some()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        false
+    }
+}
+
+/// The run's status now (atomics and the clock; no lock), if `enabled`.
+pub(crate) fn ab_slot(enabled: bool) -> AbSlot<'static> {
+    #[cfg(feature = "diagnostics")]
+    if enabled {
+        return match (crate::ab::status(), crate::ab::switches()) {
+            (Some(s), Some(names)) => AbSlot::Phase(AbView {
+                phase: s.phase,
+                cycle: s.cycle,
+                bits: s.bits,
+                names,
+                left_s: s.left_s,
+                settling: s.settling,
+            }),
+            _ => AbSlot::Waiting,
+        };
+    }
+    let _ = enabled;
+    AbSlot::Off
+}
+
+/// Colours of the A/B lines: the switches on, and off.
+pub(crate) const AB_ON: u8 = 4;
+pub(crate) const AB_OFF: u8 = AMBER;
+
+/// How many lines of text `level` has, the graph's scale line included, and
+/// two more for an A/B run's status (`ab`).
+pub(crate) fn line_count(level: u8, ab: bool) -> u32 {
+    let base = match level {
+        0 => return 0,
         1 => 3,
         2 => 7,
-        _ => 9,
-    }
+        _ => 8,
+    };
+    base + if ab { AB_LINES } else { 0 }
 }
 
 /// A size in MB as GB with a decimal.
@@ -436,54 +565,141 @@ fn ms_label(us: f64) -> String {
     }
 }
 
+/// Where the second column of a line of two begins, in characters.
+pub(crate) const COL2: usize = 20;
+
+/// The window the 99th percentile and the longest frame are taken over.
+pub(crate) const WINDOW_S: u64 = 10;
+
+/// Lines being filled in, one after another.
+struct Fill<'a> {
+    out: &'a mut [Line],
+    at: usize,
+}
+
+impl Fill<'_> {
+    /// A line of one cell.
+    fn one(&mut self, colour: u8, args: std::fmt::Arguments) {
+        let line = &mut self.out[self.at];
+        line.colour = colour;
+        let _ = line.text.write_fmt(args);
+        self.at += 1;
+    }
+
+    /// A line of two cells: the second begins at [`COL2`] in every line.
+    fn two(&mut self, colour: u8, left: std::fmt::Arguments, right: std::fmt::Arguments) {
+        let line = &mut self.out[self.at];
+        line.colour = colour;
+        let _ = line.text.write_fmt(left);
+        let pad = COL2.saturating_sub(line.text.chars().count()).max(1);
+        line.text.extend(std::iter::repeat_n(' ', pad));
+        let _ = line.text.write_fmt(right);
+        self.at += 1;
+    }
+}
+
+/// The two lines about an A/B run: `A/B PHASE 7 CYCLE 2  12 S LEFT` (or
+/// `SETTLING` in the first second, whose frames are not counted), and which
+/// switches are on: `ON: NAME` or `OFF: NAME` for one, `ON: A B` for more
+/// (`ON: NONE` with all off). Green while a switch is on, amber when none.
+fn ab_lines(f: &mut Fill, ab: AbSlot) {
+    match ab {
+        AbSlot::Off => {}
+        AbSlot::Waiting => {
+            f.one(DIM, format_args!("A/B WAITING FOR THE FIRST PHASE"));
+            f.one(DIM, format_args!(""));
+        }
+        AbSlot::Phase(v) => {
+            let colour = if v.bits != 0 { AB_ON } else { AB_OFF };
+            if v.settling {
+                f.one(
+                    colour,
+                    format_args!("A/B PHASE {} CYCLE {}  SETTLING", v.phase, v.cycle + 1),
+                );
+            } else {
+                f.one(
+                    colour,
+                    format_args!(
+                        "A/B PHASE {} CYCLE {}  {:.0} S LEFT",
+                        v.phase,
+                        v.cycle + 1,
+                        v.left_s.ceil()
+                    ),
+                );
+            }
+            // The switches' names, as capitals (the font has no others).
+            let at = f.at;
+            let text = &mut f.out[at].text;
+            if let [only] = v.names {
+                let _ = write!(
+                    text,
+                    "{}: {}",
+                    if v.bits & 1 != 0 { "ON" } else { "OFF" },
+                    only.to_ascii_uppercase()
+                );
+            } else {
+                text.push_str("ON:");
+                let mut none = true;
+                for (n, name) in v.names.iter().enumerate() {
+                    if v.bits >> n & 1 != 0 {
+                        text.push(' ');
+                        text.push_str(&name.to_ascii_uppercase());
+                        none = false;
+                    }
+                }
+                if none {
+                    text.push_str(" NONE");
+                }
+            }
+            if let Some((i, _)) = text.char_indices().nth(COLS as usize) {
+                text.truncate(i);
+            }
+            f.out[at].colour = colour;
+            f.at += 1;
+        }
+    }
+}
+
 /// The overlay's text for `level`, into `out` (its strings are reused).
-/// Capitals only: the font has no others. The last line is the graph's.
-pub(crate) fn lines(s: &Snap, level: u8, out: &mut Vec<Line>) {
+/// Capitals only: the font has no others. Lines of two cells put the
+/// second at column [`COL2`]. The last line is the graph's.
+pub(crate) fn lines(s: &Snap, level: u8, ab: AbSlot, out: &mut Vec<Line>) {
     let g = |f: F| s[f as usize];
-    let n = line_count(level) as usize;
+    let n = line_count(level, ab != AbSlot::Off) as usize;
     out.resize_with(n, Line::default);
     for line in out.iter_mut() {
         line.text.clear();
         line.colour = WHITE;
     }
-    let mut at = 0;
-    let mut put = |colour: u8, args: std::fmt::Arguments| {
-        out[at].colour = colour;
-        let _ = out[at].text.write_fmt(args);
-        at += 1;
-    };
+    let mut f = Fill { out, at: 0 };
     if g(F::Ms) > 0.0 {
-        put(
+        f.one(
             YELLOW,
             format_args!("{:.1} FPS  {:.1} MS", g(F::Fps), g(F::Ms)),
         );
     } else {
-        put(YELLOW, format_args!("-- FPS"));
+        f.one(YELLOW, format_args!("-- FPS"));
     }
-    put(
+    f.two(
         WHITE,
-        format_args!("P99 {:.1} MS  MAX {:.1} MS", g(F::P99Ms), g(F::MaxMs)),
+        format_args!("P99 ({WINDOW_S}S) {:.1} MS", g(F::P99Ms)),
+        format_args!("MAX {:.1} MS", g(F::MaxMs)),
     );
     if level >= 2 {
-        put(
+        f.two(
             WHITE,
-            format_args!("CPU {:.1} CORES  PREP {:.1} MS", g(F::Cores), g(F::PrepMs)),
+            format_args!("CPU {:.1} CORES", g(F::Cores)),
+            format_args!("PREP {:.1} MS", g(F::PrepMs)),
         );
-        put(
+        f.two(
             WHITE,
-            format_args!(
-                "GPU {:.0}% BUSY  WAIT {:.1} MS",
-                g(F::GpuBusy),
-                g(F::WaitMs)
-            ),
+            format_args!("GPU {:.0}% BUSY", g(F::GpuBusy)),
+            format_args!("WAIT {:.1} MS", g(F::WaitMs)),
         );
-        put(
+        f.two(
             WHITE,
-            format_args!(
-                "RAM {} GB  COMMIT {} GB",
-                gb(g(F::RamMb)),
-                gb(g(F::CommitMb))
-            ),
+            format_args!("RAM {} GB", gb(g(F::RamMb))),
+            format_args!("COMMIT {} GB", gb(g(F::CommitMb))),
         );
         // The card's memory near its budget is what lost the device in
         // runs 277 and 279 (90 and 92 hundredths of it).
@@ -492,32 +708,41 @@ pub(crate) fn lines(s: &Snap, level: u8, out: &mut Vec<Line>) {
         } else {
             0.0
         };
-        put(
+        f.two(
             match full {
                 f if f >= 0.95 => RED,
                 f if f >= 0.85 => AMBER,
                 _ => WHITE,
             },
             format_args!(
-                "VRAM {} / {} GB  SHARED {} GB",
+                "VRAM {} / {} GB",
                 gb(g(F::VramUsedMb)),
-                gb(g(F::VramBudgetMb)),
-                gb(g(F::SharedMb))
+                gb(g(F::VramBudgetMb))
             ),
+            format_args!("SHARED {} GB", gb(g(F::SharedMb))),
         );
     }
     if level >= 3 {
-        put(
+        f.two(
             WHITE,
-            format_args!("PC FREE {} GB  DRAWS {:.0}", gb(g(F::FreeMb)), g(F::Draws)),
+            format_args!("PC FREE {} GB", gb(g(F::FreeMb))),
+            format_args!("DRAWS {:.0}", g(F::Draws)),
         );
-        put(DIM, format_args!("OVERLAY {:.3} MS CPU", g(F::OverlayMs)));
     }
-    put(
-        DIM,
-        format_args!("GRAPH 0 TO {} MS", ms_label(g(F::GraphMaxUs))),
-    );
-    debug_assert_eq!(at, n);
+    ab_lines(&mut f, ab);
+    // The line across the graph is the 33.3 ms target where the scale covers it.
+    if g(F::GraphMaxUs) >= 33_300.0 {
+        f.one(
+            DIM,
+            format_args!("GRAPH 0 TO {} MS  LINE 33.3 MS", ms_label(g(F::GraphMaxUs))),
+        );
+    } else {
+        f.one(
+            DIM,
+            format_args!("GRAPH 0 TO {} MS", ms_label(g(F::GraphMaxUs))),
+        );
+    }
+    debug_assert_eq!(f.at, n);
 }
 
 #[cfg(test)]
@@ -526,14 +751,14 @@ mod tests {
 
     #[test]
     fn the_switch_reads_as_a_level() {
-        assert_eq!(parse_level(None), 0);
-        assert_eq!(parse_level(Some("")), 0);
+        assert_eq!(parse_level(None), 3, "unset: on at level 3");
+        assert_eq!(parse_level(Some("")), 3);
         assert_eq!(parse_level(Some("0")), 0);
         assert_eq!(parse_level(Some("off")), 0);
         assert_eq!(parse_level(Some("1")), 1);
         assert_eq!(parse_level(Some("3")), 3);
         assert_eq!(parse_level(Some("9")), 3);
-        assert_eq!(parse_level(Some("on")), 2);
+        assert_eq!(parse_level(Some("on")), 3);
         assert_eq!(parse_level(Some(" 2 ")), 2);
     }
 
@@ -624,6 +849,8 @@ mod tests {
             draws: 1_000,
             overlay_ns: 1_000,
             overlay_frames: 10,
+            overlay_text_ns: 500,
+            overlay_text_writes: 4,
         };
         let new = Point {
             at_us: 2_000_000,
@@ -635,8 +862,18 @@ mod tests {
             draws: 1_000 + 12 * 4_000,
             overlay_ns: 1_000 + 12 * 50_000,
             overlay_frames: 22,
+            overlay_text_ns: 500 + 12 * 30_000,
+            overlay_text_writes: 4 + 18,
         };
         let r = rates(&old, &new);
+        assert!(
+            (r.overlay_text_ms - 0.03).abs() < 1e-9,
+            "30 us of the 50 us a frame is the text"
+        );
+        assert!(
+            (r.text_writes - 1.5).abs() < 1e-9,
+            "18 buffers in 12 frames"
+        );
         assert!((r.fps - 12.0).abs() < 1e-9);
         assert!((r.ms - 1000.0 / 12.0).abs() < 1e-9);
         assert!((r.cores - 3.4).abs() < 1e-9);
@@ -703,37 +940,40 @@ mod tests {
     #[test]
     fn the_text_has_each_level_s_lines_and_fits_the_columns() {
         let mut out = Vec::new();
-        lines(&snap(), 1, &mut out);
+        lines(&snap(), 1, AbSlot::Off, &mut out);
         let text: Vec<&str> = out.iter().map(|l| l.text.as_str()).collect();
         assert_eq!(
             text,
             [
                 "12.3 FPS  81.0 MS",
-                "P99 140.0 MS  MAX 201.3 MS",
-                "GRAPH 0 TO 200 MS"
+                "P99 (10S) 140.0 MS  MAX 201.3 MS",
+                "GRAPH 0 TO 200 MS  LINE 33.3 MS"
             ]
         );
-        lines(&snap(), 2, &mut out);
+        lines(&snap(), 2, AbSlot::Off, &mut out);
         let text: Vec<&str> = out.iter().map(|l| l.text.as_str()).collect();
         assert_eq!(
             text,
             [
                 "12.3 FPS  81.0 MS",
-                "P99 140.0 MS  MAX 201.3 MS",
-                "CPU 3.4 CORES  PREP 52.1 MS",
-                "GPU 74% BUSY  WAIT 30.2 MS",
-                "RAM 22.1 GB  COMMIT 28.0 GB",
+                "P99 (10S) 140.0 MS  MAX 201.3 MS",
+                "CPU 3.4 CORES       PREP 52.1 MS",
+                "GPU 74% BUSY        WAIT 30.2 MS",
+                "RAM 22.1 GB         COMMIT 28.0 GB",
                 "VRAM 9.8 / 11.0 GB  SHARED 1.2 GB",
-                "GRAPH 0 TO 200 MS",
+                "GRAPH 0 TO 200 MS  LINE 33.3 MS",
             ]
         );
-        lines(&snap(), 3, &mut out);
-        assert_eq!(out.len(), line_count(3) as usize);
-        assert_eq!(out[6].text, "PC FREE 3.1 GB  DRAWS 4200");
-        assert_eq!(out[7].text, "OVERLAY 0.051 MS CPU");
+        lines(&snap(), 3, AbSlot::Off, &mut out);
+        assert_eq!(out.len(), line_count(3, false) as usize);
+        assert_eq!(out[6].text, "PC FREE 3.1 GB      DRAWS 4200");
+        assert!(
+            out.iter().all(|l| !l.text.contains("OVERLAY")),
+            "the overlay's own cost is in the log, not on screen"
+        );
         for level in 1..=3 {
-            lines(&snap(), level, &mut out);
-            assert_eq!(out.len(), line_count(level) as usize);
+            lines(&snap(), level, AbSlot::Off, &mut out);
+            assert_eq!(out.len(), line_count(level, false) as usize);
             for l in &out {
                 assert!(l.text.chars().count() as u32 <= COLS, "{:?}", l.text);
                 assert!(
@@ -745,6 +985,193 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn view<'a>(names: &'a [String], bits: u32, left_s: f64, settling: bool) -> AbSlot<'a> {
+        AbSlot::Phase(AbView {
+            phase: 7,
+            cycle: 1,
+            bits,
+            names,
+            left_s,
+            settling,
+        })
+    }
+
+    #[test]
+    fn an_ab_run_adds_two_lines_that_say_where_it_is() {
+        let one = vec!["VICTORY_HEAP_WORKER".to_string()];
+        let mut out = Vec::new();
+        // No VICTORY_AB: nothing added.
+        lines(&snap(), 1, AbSlot::Off, &mut out);
+        assert_eq!(out.len(), line_count(1, false) as usize);
+        // On, 11.2 s left in the phase: whole seconds, rounded up.
+        lines(&snap(), 1, view(&one, 1, 11.2, false), &mut out);
+        assert_eq!(out.len(), line_count(1, true) as usize);
+        assert_eq!(out.len(), line_count(1, false) as usize + 2);
+        let ab: Vec<(&str, u8)> = out[2..4]
+            .iter()
+            .map(|l| (l.text.as_str(), l.colour))
+            .collect();
+        assert_eq!(
+            ab,
+            [
+                ("A/B PHASE 7 CYCLE 2  12 S LEFT", AB_ON),
+                ("ON: VICTORY_HEAP_WORKER", AB_ON)
+            ]
+        );
+        // The graph's line stays last.
+        assert!(out.last().unwrap().text.starts_with("GRAPH"));
+        // Off: another colour, and the switch named as off.
+        lines(&snap(), 1, view(&one, 0, 3.0, false), &mut out);
+        assert_eq!(out[2].text, "A/B PHASE 7 CYCLE 2  3 S LEFT");
+        assert_eq!(out[3].text, "OFF: VICTORY_HEAP_WORKER");
+        assert_eq!((out[2].colour, out[3].colour), (AB_OFF, AB_OFF));
+        assert_ne!(AB_ON, AB_OFF);
+        // The first second of a phase is marked as not counted.
+        lines(&snap(), 1, view(&one, 1, 19.5, true), &mut out);
+        assert_eq!(out[2].text, "A/B PHASE 7 CYCLE 2  SETTLING");
+        // Two or more switches: the ones that are on (bit 1 is the second).
+        let two = vec!["VICTORY_A".to_string(), "VICTORY_B+VICTORY_C".to_string()];
+        lines(&snap(), 2, view(&two, 2, 5.0, false), &mut out);
+        assert_eq!(out[7].text, "ON: VICTORY_B+VICTORY_C");
+        lines(&snap(), 2, view(&two, 3, 5.0, false), &mut out);
+        assert_eq!(out[7].text, "ON: VICTORY_A VICTORY_B+VICTORY_C");
+        lines(&snap(), 2, view(&two, 0, 5.0, false), &mut out);
+        assert_eq!((out[7].text.as_str(), out[7].colour), ("ON: NONE", AB_OFF));
+        // A line too long for the box is cut at its width, and every character
+        // of it is in the font.
+        let long = vec!["VICTORY_A_VERY_LONG_SWITCH_NAME_INDEED_SO_LONG".to_string()];
+        lines(&snap(), 3, view(&long, 1, 5.0, false), &mut out);
+        assert_eq!(out[8].text.chars().count() as u32, COLS);
+        for l in &out {
+            assert!(
+                l.text
+                    .chars()
+                    .all(|c| c == ' ' || crate::fpsbox::glyph(c) != [0; 7]),
+                "{:?}",
+                l.text
+            );
+        }
+        // Lowercase names are shown as capitals.
+        let lower = vec!["victory_x".to_string()];
+        lines(&snap(), 1, view(&lower, 1, 5.0, false), &mut out);
+        assert_eq!(out[3].text, "ON: VICTORY_X");
+        // Before the first present: two lines that say so.
+        lines(&snap(), 1, AbSlot::Waiting, &mut out);
+        assert_eq!(out.len(), line_count(1, true) as usize);
+        assert_eq!(out[2].text, "A/B WAITING FOR THE FIRST PHASE");
+        // None of it without a diagnostics build or without VICTORY_AB.
+        assert!(!ab_enabled() || cfg!(feature = "diagnostics"));
+        assert_eq!(ab_slot(false), AbSlot::Off);
+    }
+
+    #[test]
+    fn the_second_column_begins_at_the_same_place_in_every_line_of_two() {
+        let mut out = Vec::new();
+        for level in 2..=3 {
+            lines(&snap(), level, AbSlot::Off, &mut out);
+            // Every line from the third on but the graph's is a line of two cells.
+            for l in &out[2..out.len() - 1] {
+                let second = l.text.char_indices().find(|&(i, c)| i >= COL2 && c != ' ');
+                let (at, _) = second.unwrap();
+                assert_eq!(at, COL2, "{:?}", l.text);
+                assert_eq!(l.text.as_bytes()[COL2 - 1], b' ', "{:?}", l.text);
+            }
+        }
+        // The P99 line as well, with the widest first cell and the widest second.
+        let mut s = snap();
+        s[F::P99Ms as usize] = 9999.9;
+        s[F::MaxMs as usize] = 99999.9;
+        lines(&s, 1, AbSlot::Off, &mut out);
+        assert_eq!(out[1].text, "P99 (10S) 9999.9 MS MAX 99999.9 MS");
+        // A first cell longer than the column still gets a space before the second.
+        s[F::VramUsedMb as usize] = 100.0 * 1024.0;
+        s[F::VramBudgetMb as usize] = 100.0 * 1024.0;
+        lines(&s, 2, AbSlot::Off, &mut out);
+        assert_eq!(out[5].text, "VRAM 100.0 / 100.0 GB SHARED 1.2 GB");
+    }
+
+    #[test]
+    fn the_line_across_the_graph_is_named_only_when_the_scale_holds_it() {
+        let mut out = Vec::new();
+        let mut s = snap();
+        s[F::GraphMaxUs as usize] = 100_000.0;
+        lines(&s, 1, AbSlot::Off, &mut out);
+        assert_eq!(out[2].text, "GRAPH 0 TO 100 MS  LINE 33.3 MS");
+        s[F::GraphMaxUs as usize] = 33_300.0;
+        lines(&s, 1, AbSlot::Off, &mut out);
+        assert_eq!(out[2].text, "GRAPH 0 TO 33.3 MS  LINE 33.3 MS");
+        s[F::GraphMaxUs as usize] = 20_000.0;
+        lines(&s, 1, AbSlot::Off, &mut out);
+        assert_eq!(out[2].text, "GRAPH 0 TO 20 MS");
+    }
+
+    #[test]
+    fn only_the_frames_that_ended_in_the_window_count() {
+        let frames = [40_000_000u32, 50_000, 60_000, 70_000];
+        // The newest 10 s: the three short frames (180 ms), and back to the
+        // long one, which is counted whole, as the sum is still short of 10 s
+        // before it.
+        assert_eq!(within(&frames, 10_000_000), &frames[..]);
+        // Frames of 1 s each: the last ten, not eleven.
+        let second = vec![1_000_000u32; 30];
+        assert_eq!(within(&second, 10_000_000).len(), 10);
+        assert_eq!(within(&second, 10_500_000).len(), 11);
+        // Fewer than the window: all of them; none: none.
+        assert_eq!(within(&second[..4], 10_000_000).len(), 4);
+        assert_eq!(within(&[], 10_000_000).len(), 0);
+        // A window of nothing holds nothing.
+        assert_eq!(within(&second, 0).len(), 0);
+    }
+
+    #[test]
+    fn a_stall_is_in_the_numbers_for_ten_seconds_after_it_ended_and_then_gone() {
+        // A 40 s load among 56 ms frames (the screenshot: P99 1125 ms and the
+        // longest 40,295 ms were of the last frames, however long ago).
+        let mut frames: Vec<u32> = vec![56_000; 100];
+        frames.push(40_295_000);
+        let window = 10_000_000;
+        // Just after it: it counts.
+        let mut v = frames.clone();
+        v.extend(std::iter::repeat_n(56_000, 20));
+        let (usual, p99, max, scale) = recent(&mut v, window);
+        assert_eq!(max, 40_295_000);
+        assert_eq!(usual, 56_000);
+        assert_eq!(
+            p99, max,
+            "21 frames in the window: the stall is the 99th percentile"
+        );
+        assert_eq!(scale, 5_000_000);
+        // After 10 s of frames (179 of 56 ms): gone, the window is what is normal.
+        let mut v = frames.clone();
+        v.extend(std::iter::repeat_n(56_000, 180));
+        let (usual, p99, max, scale) = recent(&mut v, window);
+        assert_eq!((usual, p99, max, scale), (56_000, 56_000, 56_000, 150_000));
+    }
+
+    #[test]
+    fn the_scale_follows_the_window_up_and_down() {
+        let window = 10_000_000;
+        // A steady 16 ms game: the scale holds 2x the usual frame (33 ms).
+        let mut v = vec![16_000u32; 600];
+        assert_eq!(recent(&mut v, window).3, 33_300);
+        // The same with a few long frames: the P99 raises it.
+        let mut v = vec![16_000u32; 600];
+        for i in 0..8 {
+            v[i * 70] = 120_000;
+        }
+        let (_, p99, max, scale) = recent(&mut v, window);
+        assert_eq!((p99, max), (120_000, 120_000));
+        assert_eq!(scale, 150_000);
+        // Nothing yet: the smallest scale.
+        assert_eq!(recent(&mut [], window), (0, 0, 0, 5_000));
+        // A slow game, 56 ms with the odd 130: 2x the usual and 1.15 P99 both under 150.
+        let mut v = vec![56_000u32; 170];
+        v[10] = 130_000;
+        v[90] = 130_000;
+        v[150] = 130_000;
+        assert_eq!(recent(&mut v, window).3, 150_000);
     }
 
     #[test]
@@ -763,7 +1190,7 @@ mod tests {
         s[F::VramBudgetMb as usize] = 16.0 * 1024.0;
         s[F::SharedMb as usize] = 99.0 * 1024.0;
         let mut out = Vec::new();
-        lines(&s, 3, &mut out);
+        lines(&s, 3, AbSlot::Off, &mut out);
         for l in &out {
             assert!(l.text.chars().count() as u32 <= COLS, "{:?}", l.text);
         }
@@ -774,23 +1201,23 @@ mod tests {
         let mut s = snap();
         let mut out = Vec::new();
         s[F::VramUsedMb as usize] = 0.8 * 11.0 * 1024.0;
-        lines(&s, 2, &mut out);
+        lines(&s, 2, AbSlot::Off, &mut out);
         assert_eq!(out[5].colour, WHITE, "8 tenths of the budget");
         s[F::VramUsedMb as usize] = 0.9 * 11.0 * 1024.0;
-        lines(&s, 2, &mut out);
+        lines(&s, 2, AbSlot::Off, &mut out);
         assert_eq!(out[5].colour, AMBER);
         s[F::VramUsedMb as usize] = 0.96 * 11.0 * 1024.0;
-        lines(&s, 2, &mut out);
+        lines(&s, 2, AbSlot::Off, &mut out);
         assert_eq!(out[5].colour, RED);
         s[F::VramBudgetMb as usize] = 0.0;
-        lines(&s, 2, &mut out);
+        lines(&s, 2, AbSlot::Off, &mut out);
         assert_eq!(out[5].colour, WHITE, "no budget known");
     }
 
     #[test]
     fn before_the_first_frames_the_text_says_so() {
         let mut out = Vec::new();
-        lines(&[0.0; FIELDS], 1, &mut out);
+        lines(&[0.0; FIELDS], 1, AbSlot::Off, &mut out);
         assert_eq!(out[0].text, "-- FPS");
         assert_eq!(out[2].text, "GRAPH 0 TO 0 MS");
     }

@@ -10787,8 +10787,12 @@ impl Host {
             // title's own frame, which the lines below read back); with
             // `VICTORY_STATS` the stats overlay instead, which has the
             // frame rate in its first line.
-            let overlay = if crate::stats_draw::enabled() {
+            // The stats' numbers run while `VICTORY_STATS` is set, drawn or not.
+            if crate::stats::level() > 0 {
                 crate::stats::start();
+                p.overlay.note(&crate::stats::SOURCE);
+            }
+            let overlay = if crate::stats_draw::enabled() {
                 p.overlay.draw(
                     &crate::stats::SOURCE,
                     crate::stats_draw::Config::get(),

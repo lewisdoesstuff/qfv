@@ -76,6 +76,64 @@ fn position(switches: &[String], switch: &str) -> Option<usize> {
         .position(|s| s.split('+').any(|part| part == switch))
 }
 
+/// When the first phase began, in microseconds since [`epoch`] plus one (0:
+/// not yet), and the number of the phase under way: for the stats overlay,
+/// which reads them (atomics, no lock) to show where the run is.
+static STARTED_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PHASE_NUMBER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn epoch() -> std::time::Instant {
+    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+    *EPOCH.get_or_init(std::time::Instant::now)
+}
+
+/// The switches the run flips, as `VICTORY_AB` named them (a bundle is one
+/// entry, `a+b`); none unless `VICTORY_AB` is set and read.
+pub(crate) fn switches() -> Option<&'static [String]> {
+    Some(&asked()?.switches)
+}
+
+/// Where the run is: the phase under way, its bits (which switches are on),
+/// the cycle it is in (from 0), seconds left in it, and whether it is still
+/// in its first second, whose frames are not counted.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Status {
+    pub(crate) phase: u64,
+    pub(crate) bits: u32,
+    pub(crate) cycle: u64,
+    pub(crate) left_s: f64,
+    pub(crate) settling: bool,
+}
+
+/// [`Status`] for phase `phase` of `count` switches, `into_s` seconds into
+/// a phase of `seconds`.
+fn status_of(phase: u64, bits: u32, count: usize, seconds: f64, into_s: f64) -> Status {
+    Status {
+        phase,
+        bits,
+        cycle: phase >> count,
+        left_s: (seconds - into_s).clamp(0.0, seconds),
+        settling: into_s <= SETTLE_S,
+    }
+}
+
+/// The run's phase now, from atomics and the clock; none until the first
+/// present, or without `VICTORY_AB`.
+pub(crate) fn status() -> Option<Status> {
+    let asked = asked()?;
+    let started = STARTED_US.load(Relaxed).checked_sub(1)?;
+    let elapsed = epoch().elapsed().as_secs_f64() - started as f64 / 1e6;
+    let phase = PHASE_NUMBER.load(Relaxed);
+    let into = (elapsed - phase as f64 * asked.seconds).max(0.0);
+    Some(status_of(
+        phase,
+        BITS.load(Relaxed),
+        asked.switches.len(),
+        asked.seconds,
+        into,
+    ))
+}
+
 /// Whether the switch of that number is on now.
 pub(crate) fn on(bit: u32) -> bool {
     BITS.load(Relaxed) >> bit & 1 != 0
@@ -151,14 +209,17 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
     let now = std::time::Instant::now();
     let drawn = crate::draw::drawn();
     let mut phase = PHASE.lock().unwrap_or_else(|e| e.into_inner());
-    let p = phase.get_or_insert_with(|| Phase {
-        started: now,
-        number: 0,
-        began: now,
-        last: now,
-        drawn,
-        frames: Vec::new(),
-        draws: 0,
+    let p = phase.get_or_insert_with(|| {
+        STARTED_US.store(now.duration_since(epoch()).as_micros() as u64 + 1, Relaxed);
+        Phase {
+            started: now,
+            number: 0,
+            began: now,
+            last: now,
+            drawn,
+            frames: Vec::new(),
+            draws: 0,
+        }
     });
     if (now - p.began).as_secs_f64() > SETTLE_S {
         p.frames.push((now - p.last).as_secs_f32() * 1000.0);
@@ -199,6 +260,7 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
         }
     }
     BITS.store(will, Relaxed);
+    PHASE_NUMBER.store(number, Relaxed);
     (p.number, p.began, p.draws) = (number, now, 0);
     p.frames.clear();
 }
@@ -257,6 +319,35 @@ mod tests {
                 assert_eq!(on, off, "count {count} bit {bit}");
             }
         }
+    }
+
+    #[test]
+    fn the_status_says_where_the_run_is() {
+        // Two switches, phases of 20 s: phase 5 is bits 2, in cycle 1.
+        let s = status_of(5, bits_of(5, 2), 2, 20.0, 7.5);
+        assert_eq!(
+            s,
+            Status {
+                phase: 5,
+                bits: 2,
+                cycle: 1,
+                left_s: 12.5,
+                settling: false
+            }
+        );
+        // The first second of a phase is not counted.
+        assert!(status_of(0, 0, 1, 20.0, 0.4).settling);
+        assert!(status_of(0, 0, 1, 20.0, 1.0).settling);
+        assert!(!status_of(0, 0, 1, 20.0, 1.01).settling);
+        // Never negative, never more than the phase (a present late to change it).
+        assert_eq!(status_of(3, 0, 1, 20.0, 20.4).left_s, 0.0);
+        assert_eq!(status_of(3, 0, 1, 20.0, 0.0).left_s, 20.0);
+        // Cycles: one switch, 2 phases a cycle; three, 8.
+        assert_eq!(status_of(3, 0, 1, 20.0, 5.0).cycle, 1);
+        assert_eq!(status_of(15, 0, 3, 20.0, 5.0).cycle, 1);
+        assert_eq!(status_of(16, 0, 3, 20.0, 5.0).cycle, 2);
+        // Without VICTORY_AB, nothing.
+        assert!(status().is_none() && switches().is_none());
     }
 
     #[test]

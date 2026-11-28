@@ -49,7 +49,7 @@ const COLOURS: [(f32, f32, f32); 8] = [
     (0.25, 0.85, 0.45),
     (1.0, 0.70, 0.12),
     (1.0, 0.27, 0.22),
-    (0.28, 0.30, 0.34),
+    (0.42, 0.46, 0.52),
 ];
 
 /// Where in the frame the box goes.
@@ -81,6 +81,8 @@ pub(crate) struct Config {
     pub(crate) scale: Option<u32>,
     /// `VICTORY_STATS_CORNER`: `tl` (default), `tr`, `bl`, `br`.
     pub(crate) corner: Corner,
+    /// Two more lines for an A/B run (`VICTORY_AB`, diagnostics builds).
+    pub(crate) ab: bool,
 }
 
 impl Config {
@@ -93,14 +95,15 @@ impl Config {
                 .and_then(|v| v.trim().parse::<u32>().ok())
                 .map(|s| s.clamp(1, 8)),
             corner: Corner::parse(std::env::var("VICTORY_STATS_CORNER").ok().as_deref()),
+            ab: stats::ab_enabled(),
         })
     }
 }
 
 /// Whether the overlay is on (and so the small frame-rate box is not drawn).
-/// In a diagnostics build `VICTORY_AB=<s>,VICTORY_STATS` flips it in a run
-/// (with `VICTORY_STATS=<level>` set for the on phases; the off phases draw
-/// the small frame-rate box as today), to measure what the overlay costs
+/// On unless `VICTORY_STATS=0`. In a diagnostics build
+/// `VICTORY_AB=<s>,VICTORY_STATS` flips it in a run (the off phases draw
+/// the small frame-rate box), to measure what the overlay costs
 /// by the frame times of the same scene.
 pub(crate) fn enabled() -> bool {
     #[cfg(feature = "diagnostics")]
@@ -119,10 +122,16 @@ pub(crate) struct Layout {
 }
 
 impl Layout {
+    #[cfg(test)]
     pub(crate) fn new(level: u8, scale: u32) -> Layout {
+        Layout::with_ab(level, scale, false)
+    }
+
+    /// As [`Layout::new`], with the two lines of an A/B run's status if `ab`.
+    pub(crate) fn with_ab(level: u8, scale: u32, ab: bool) -> Layout {
         Layout {
             scale: scale.clamp(1, 8),
-            lines: stats::line_count(level),
+            lines: stats::line_count(level, ab),
         }
     }
 
@@ -216,8 +225,13 @@ struct Shape {
 }
 
 impl Shape {
+    #[cfg(test)]
     fn new(level: u8, scale: u32, format: DXGI_FORMAT, bpp: usize) -> Shape {
-        let layout = Layout::new(level, scale);
+        Shape::with_ab(level, false, scale, format, bpp)
+    }
+
+    fn with_ab(level: u8, ab: bool, scale: u32, format: DXGI_FORMAT, bpp: usize) -> Shape {
+        let layout = Layout::with_ab(level, scale, ab);
         let pal = Palette::new(format, bpp);
         let row_bytes = layout.width() as usize * bpp;
         let mut bg_row = Vec::with_capacity(row_bytes);
@@ -230,7 +244,7 @@ impl Shape {
             grid_row[x as usize * bpp..][..bpp].copy_from_slice(&pal.px[GRID as usize][..bpp]);
         }
         Shape {
-            key: (level, layout.scale, format.0),
+            key: (level | if ab { 0x80 } else { 0 }, layout.scale, format.0),
             layout,
             bpp,
             pitch: row_bytes.next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT as usize),
@@ -336,13 +350,30 @@ fn write_static<const BPP: usize>(sh: &Shape, ink: &[u8], out: &mut [u8]) {
     }
 }
 
+/// The 33.3 ms target, microseconds.
+pub(crate) const TARGET_US: u32 = 33_333;
+
+/// How many pixels up from the graph's bottom its line goes: the 33.3 ms
+/// target where the scale (`max_us`) covers it, else the middle.
+pub(crate) fn line_from_bottom(max_us: u32, graph_h: u32) -> u32 {
+    if max_us >= 33_300 {
+        (f64::from(TARGET_US) * f64::from(graph_h) / f64::from(max_us))
+            .round()
+            .clamp(1.0, f64::from(graph_h)) as u32
+    } else {
+        graph_h - graph_h / 2
+    }
+}
+
 /// The graph's rows, written every frame: from the bottom, a bar a
-/// column up to its height, the middle line behind them.
+/// column up to its height, the line (`line_from_bottom` pixels up) behind
+/// them.
 fn write_graph<const BPP: usize>(
     sh: &Shape,
     heights: &[u16],
     colours: &[u8],
     tallest: u32,
+    line: u32,
     out: &mut [u8],
 ) {
     let l = &sh.layout;
@@ -355,7 +386,7 @@ fn write_graph<const BPP: usize>(
     for y in 0..rows {
         let from_bottom = (rows - y) as u32;
         let row = &mut out[(top + y) * sh.pitch..][..row_bytes];
-        row.copy_from_slice(if y == rows / 2 {
+        row.copy_from_slice(if from_bottom == line {
             &sh.grid_row
         } else {
             &sh.bg_row
@@ -410,9 +441,29 @@ pub(crate) struct Overlay {
     heights: Vec<u16>,
     colours: Vec<u8>,
     last: Option<Instant>,
+    /// The box's static part drawn once for a snapshot (`static_built`),
+    /// that each buffer takes by copying: the text is made again for each
+    /// buffer in rotation, and a copy costs a fifth of drawing it.
+    static_px: Vec<u8>,
+    static_built: Option<u32>,
 }
 
 impl Overlay {
+    /// Notes that a frame was presented: its length, from the one before,
+    /// goes in the ring. Called at every present while the stats are on,
+    /// drawn or not (a diagnostics A/B has phases without the overlay, and
+    /// the sampler's numbers must not stop in them).
+    pub(crate) fn note(&mut self, source: &Source) {
+        let now = Instant::now();
+        if let Some(last) = self.last.replace(now) {
+            source.ring.push(
+                now.duration_since(last)
+                    .as_micros()
+                    .min(u128::from(u32::MAX)) as u32,
+            );
+        }
+    }
+
     /// Notes this frame's length and records the overlay's copy onto
     /// `back` (a frame of `width` by `height` pixels of `format`, which
     /// `list` holds as a copy's destination). `make` makes a buffer of a
@@ -431,26 +482,24 @@ impl Overlay {
         (width, height, format): (u32, u32, DXGI_FORMAT),
         finished: u64,
     ) -> Option<usize> {
+        use std::sync::atomic::Ordering::Relaxed;
         let began = Instant::now();
-        if let Some(last) = self.last.replace(began) {
-            source.ring.push(
-                began
-                    .duration_since(last)
-                    .as_micros()
-                    .min(u128::from(u32::MAX)) as u32,
-            );
-        }
+        let mut text_ns = 0u64;
         let bpp = crate::fpsbox::pixel_bytes(format)?;
         let level = config.level;
         let scale = Layout::scale_for(config, height);
         if self
             .shape
             .as_ref()
-            .is_none_or(|s| s.key != (level, scale, format.0))
+            .is_none_or(|s| s.key != (level | if config.ab { 0x80 } else { 0 }, scale, format.0))
         {
             self.stale.append(&mut self.slots);
-            self.shape = Some(Shape::new(level, scale, format, bpp));
+            self.shape = Some(Shape::with_ab(level, config.ab, scale, format, bpp));
             self.built = None;
+            self.static_built = None;
+            self.static_px.clear();
+            self.static_px
+                .resize(self.shape.as_ref()?.size() as usize, 0);
             self.lengths.resize(SAMPLES, 0);
             self.heights.resize(SAMPLES, 0);
             self.colours.resize(SAMPLES, GREEN);
@@ -465,8 +514,9 @@ impl Overlay {
         // The text, again for a new snapshot of the numbers.
         let generation = source.snap.generation();
         if self.built != Some(generation) {
+            let text_began = Instant::now();
             let snap: Snap = source.snap.load();
-            stats::lines(&snap, level, &mut self.lines);
+            stats::lines(&snap, level, stats::ab_slot(config.ab), &mut self.lines);
             self.ink.fill(BG);
             for (i, line) in self.lines.iter().enumerate() {
                 let (x, y) = shape.layout.line_at(i as u32);
@@ -475,6 +525,7 @@ impl Overlay {
             self.usual_us = snap[stats::F::UsualUs as usize];
             self.max_us = snap[stats::F::GraphMaxUs as usize] as u32;
             self.built = Some(generation);
+            text_ns += text_began.elapsed().as_nanos() as u64;
         }
         // A buffer no flight in the air reads.
         let index = match self.slots.iter().position(|s| s.flown <= finished) {
@@ -503,25 +554,37 @@ impl Overlay {
             &mut self.heights,
             &mut self.colours,
         );
+        let line = line_from_bottom(self.max_us, shape.layout.graph_h());
         let slot = &mut self.slots[index];
         // SAFETY: the buffer's own mapped bytes, `size` of them; no flight
         // in the air reads it (`flown <= finished`), and this is the only
         // thread that writes it.
         let out = unsafe { std::slice::from_raw_parts_mut(slot.data, slot.size) };
-        let fresh = slot.generation != self.built;
+        if slot.generation != self.built {
+            let text_began = Instant::now();
+            // Drawn once for this snapshot, copied into each buffer: the
+            // text rows, and (for a buffer new or of another shape) the
+            // rows under the graph.
+            if self.static_built != self.built {
+                match shape.bpp {
+                    4 => write_static::<4>(shape, &self.ink, &mut self.static_px),
+                    _ => write_static::<8>(shape, &self.ink, &mut self.static_px),
+                }
+                self.static_built = self.built;
+            }
+            let text_end = shape.layout.graph_top() as usize * shape.pitch;
+            out[..text_end].copy_from_slice(&self.static_px[..text_end]);
+            if slot.generation.is_none() {
+                let under =
+                    (shape.layout.graph_top() + shape.layout.graph_h()) as usize * shape.pitch;
+                out[under..].copy_from_slice(&self.static_px[under..]);
+            }
+            text_ns += text_began.elapsed().as_nanos() as u64;
+            source.overlay_text_writes.fetch_add(1, Relaxed);
+        }
         match shape.bpp {
-            4 => {
-                if fresh {
-                    write_static::<4>(shape, &self.ink, out);
-                }
-                write_graph::<4>(shape, &self.heights, &self.colours, tallest, out);
-            }
-            _ => {
-                if fresh {
-                    write_static::<8>(shape, &self.ink, out);
-                }
-                write_graph::<8>(shape, &self.heights, &self.colours, tallest, out);
-            }
+            4 => write_graph::<4>(shape, &self.heights, &self.colours, tallest, line, out),
+            _ => write_graph::<8>(shape, &self.heights, &self.colours, tallest, line, out),
         }
         slot.generation = self.built;
         // SAFETY: an open list; the back buffer is a copy's destination in
@@ -553,13 +616,11 @@ impl Overlay {
             };
             list.CopyTextureRegion(&to, ox, oy, 0, &from, None);
         }
-        source.overlay_ns.fetch_add(
-            began.elapsed().as_nanos() as u64,
-            std::sync::atomic::Ordering::Relaxed,
-        );
         source
-            .overlay_frames
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            .overlay_ns
+            .fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+        source.overlay_text_ns.fetch_add(text_ns, Relaxed);
+        source.overlay_frames.fetch_add(1, Relaxed);
         Some(index)
     }
 
@@ -581,7 +642,7 @@ mod tests {
     fn the_box_has_the_text_then_the_graph() {
         for level in 1..=3u8 {
             let l = Layout::new(level, 3);
-            let lines = stats::line_count(level);
+            let lines = stats::line_count(level, false);
             assert_eq!(l.lines, lines);
             assert_eq!(l.width(), (2 * 2 + 36 * 6 - 1) * 3);
             assert_eq!(l.text_rows_d(), 2 + 9 * lines);
@@ -610,6 +671,7 @@ mod tests {
             level: 1,
             scale: None,
             corner: Corner::TopLeft,
+            ab: false,
         };
         assert_eq!(Layout::scale_for(&c, 720), 2);
         assert_eq!(Layout::scale_for(&c, 1080), 3);
@@ -828,11 +890,11 @@ mod tests {
             heights[SAMPLES - 1] = 1;
             colours[SAMPLES - 1] = stats::AMBER;
             let mut data = vec![0u8; sh.size() as usize];
-            let args = (&sh, &heights[..], &colours[..], rows);
+            let line = rows - rows / 2;
             if sh.bpp == 4 {
-                write_graph::<4>(args.0, args.1, args.2, args.3, &mut data);
+                write_graph::<4>(&sh, &heights, &colours, rows, line, &mut data);
             } else {
-                write_graph::<8>(args.0, args.1, args.2, args.3, &mut data);
+                write_graph::<8>(&sh, &heights, &colours, rows, line, &mut data);
             }
             let top = l.graph_top();
             let col_x = |c: u32| (PAD + c) * scale;
@@ -880,6 +942,7 @@ mod tests {
             &vec![0u16; SAMPLES],
             &vec![GREEN; SAMPLES],
             0,
+            rows as u32 - rows as u32 / 2,
             &mut data,
         );
         let top = sh.layout.graph_top() as usize;
@@ -893,6 +956,56 @@ mod tests {
                     &sh.bg_row[..]
                 }
             );
+        }
+    }
+
+    #[test]
+    fn the_line_is_the_33_ms_target_where_the_scale_holds_it_else_the_middle() {
+        // 72 pixels of graph: 100 ms scale -> 33.3 ms is 24 up; 50 ms -> 48; 33.3 -> the top.
+        assert_eq!(line_from_bottom(100_000, 72), 24);
+        assert_eq!(line_from_bottom(50_000, 72), 48);
+        assert_eq!(line_from_bottom(33_300, 72), 72);
+        assert_eq!(line_from_bottom(2_000_000, 72), 1, "at least a pixel up");
+        // A scale that does not reach it: the middle (36 of 72; 36 of 71).
+        assert_eq!(line_from_bottom(20_000, 72), 36);
+        assert_eq!(line_from_bottom(16_700, 71), 36);
+        assert_eq!(line_from_bottom(0, 72), 36);
+        // In the rows: that line, in the line's colour, where no bar covers it.
+        for (format, scale) in [
+            (DXGI_FORMAT_R8G8B8A8_UNORM, 3),
+            (DXGI_FORMAT_R16G16B16A16_FLOAT, 2),
+        ] {
+            let sh = test_shape(format, scale, 3);
+            let rows = sh.layout.graph_h();
+            let line = line_from_bottom(100_000, rows);
+            let mut heights = vec![0u16; SAMPLES];
+            heights[3] = (rows / 2) as u16;
+            let colours = vec![GREEN; SAMPLES];
+            let mut data = vec![0u8; sh.size() as usize];
+            if sh.bpp == 4 {
+                write_graph::<4>(&sh, &heights, &colours, rows / 2, line, &mut data);
+            } else {
+                write_graph::<8>(&sh, &heights, &colours, rows / 2, line, &mut data);
+            }
+            let top = sh.layout.graph_top();
+            let y = top + rows - line;
+            let x = |c: u32| (PAD + c) * scale;
+            assert_eq!(pixel_of(&sh, &data, x(10), y), colour_of(&sh, GRID));
+            assert_eq!(pixel_of(&sh, &data, x(10), y - 1), colour_of(&sh, BG));
+            assert_eq!(pixel_of(&sh, &data, x(10), y + 1), colour_of(&sh, BG));
+            // No second line in the middle.
+            assert_eq!(
+                pixel_of(&sh, &data, x(10), top + rows / 2 + 1),
+                colour_of(&sh, BG)
+            );
+            // A bar taller than the line stands over it.
+            let tall = vec![rows as u16; SAMPLES];
+            if sh.bpp == 4 {
+                write_graph::<4>(&sh, &tall, &colours, rows, line, &mut data);
+            } else {
+                write_graph::<8>(&sh, &tall, &colours, rows, line, &mut data);
+            }
+            assert_eq!(pixel_of(&sh, &data, x(10), y), colour_of(&sh, GREEN));
         }
     }
 
@@ -1232,6 +1345,7 @@ mod tests {
         let (a, list) = gpu.list();
         let format = DXGI_FORMAT_R8G8B8A8_UNORM;
         let mut make = |size: u64| gpu.upload(size);
+        overlay.note(source);
         let finished = gpu.completed();
         let slot;
         // SAFETY: an open list of ours and resources of ours.
@@ -1283,9 +1397,10 @@ mod tests {
             .flat_map(|y| (0..w).flat_map(move |x| title_pixel(x, y)))
             .collect();
         let config = Config {
-            level: 2,
+            level: stats::parse_level(None),
             scale: Some(2),
             corner: Corner::TopLeft,
+            ab: false,
         };
         let mut overlay = Overlay::default();
         let source = source_with(10_000, 12.0);
@@ -1298,9 +1413,9 @@ mod tests {
             t1 == original,
             "the title's frame was changed by the overlay"
         );
-        let layout = Layout::new(2, 2);
+        let layout = Layout::new(config.level, 2);
         let (ox, oy) = layout.origin(Corner::TopLeft, w, h).unwrap();
-        let sh = test_shape(format, 2, 2);
+        let sh = test_shape(format, 2, config.level);
         let px = |data: &[u8], x: u32, y: u32| data[((y * w + x) * 4) as usize..][..4].to_vec();
         let inside = |x: u32, y: u32| {
             x >= ox && x < ox + layout.width() && y >= oy && y < oy + layout.height()
@@ -1414,6 +1529,7 @@ mod tests {
             level: 1,
             scale: Some(1),
             corner: Corner::BottomRight,
+            ab: false,
         };
         let source = source_with(10_000, 30.0);
         let mut overlay = Overlay::default();
@@ -1486,12 +1602,14 @@ mod tests {
             level: 1,
             scale: Some(1),
             corner: Corner::TopLeft,
+            ab: false,
         };
         let source = Source::new();
         let mut overlay = Overlay::default();
         let mut make = |size: u64| gpu.upload(size);
         let (a, list) = gpu.list();
         let mut go = |overlay: &mut Overlay| {
+            overlay.note(&source);
             let s = overlay.draw(
                 &source,
                 &config,
@@ -1529,6 +1647,73 @@ mod tests {
     // ---- What it costs. `cargo test ... stats_cost -- --ignored --nocapture --test-threads=1`
     // (behind wait-quiet.sh; `VICTORY_STATS_TEST_GPU=1` for the card's own numbers).
 
+    /// As the game: ~17 frames a second, a new snapshot every 4 frames, and
+    /// presents sent ahead so that 4 buffers are in rotation (each buffer's
+    /// text is made again for every snapshot): the mean cost a frame.
+    #[test]
+    #[ignore = "a measurement, not a test"]
+    fn stats_cost_cpu_rotating() {
+        let Some(gpu) = Gpu::new() else {
+            return;
+        };
+        let (w, h, format) = (1920u32, 1080u32, DXGI_FORMAT_R8G8B8A8_UNORM);
+        let back = gpu.texture(w, h, format);
+        for level in [1u8, 2, 3] {
+            let config = Config {
+                level,
+                scale: None,
+                corner: Corner::TopLeft,
+                ab: false,
+            };
+            let source = source_with(56_000, 17.0);
+            let mut overlay = Overlay::default();
+            let mut make = |size: u64| gpu.upload(size);
+            let (a, list) = gpu.list();
+            let mut snap = source.snap.load();
+            let mut total = 0.0;
+            let mut worst: f64 = 0.0;
+            let frames = 1200u64;
+            for i in 0..frames {
+                source.ring.push(56_000);
+                if i % 4 == 0 {
+                    snap[F::Fps as usize] += 0.1;
+                    source.snap.publish(&snap);
+                }
+                let finished = i.saturating_sub(3);
+                let t = Instant::now();
+                let s = overlay.draw(
+                    &source,
+                    &config,
+                    &mut make,
+                    &list,
+                    &back,
+                    (w, h, format),
+                    finished,
+                );
+                let us = t.elapsed().as_secs_f64() * 1e6;
+                overlay.sent(s.unwrap(), i + 1);
+                if i >= 40 {
+                    total += us;
+                    worst = worst.max(us);
+                }
+            }
+            println!(
+                "stats_cost_cpu_rotating 1080p level {level}: {} buffers, mean {:.1} µs a frame, worst {:.1} µs; overlay's own count {:.1} µs a frame",
+                overlay.slots.len(),
+                total / (frames - 40) as f64,
+                worst,
+                source.overlay_ns.load(std::sync::atomic::Ordering::Relaxed) as f64
+                    / source
+                        .overlay_frames
+                        .load(std::sync::atomic::Ordering::Relaxed) as f64
+                    / 1e3,
+            );
+            // SAFETY: closing our list.
+            unsafe { list.Close().unwrap() };
+            drop(a);
+        }
+    }
+
     #[test]
     #[ignore = "a measurement, not a test"]
     fn stats_cost_cpu() {
@@ -1562,6 +1747,7 @@ mod tests {
                     level,
                     scale: None,
                     corner: Corner::TopLeft,
+                    ab: false,
                 };
                 let source = source_with(83_000, 12.0);
                 let mut overlay = Overlay::default();
@@ -1663,6 +1849,7 @@ mod tests {
                     level,
                     scale: None,
                     corner: Corner::TopLeft,
+                    ab: false,
                 };
                 let mut overlay = Overlay::default();
                 let mut make = |size: u64| gpu.upload(size);

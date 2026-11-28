@@ -11,10 +11,10 @@
 //! glyph) into a buffer the card copies from; a buffer is made once for a
 //! text and never written again, so a present still in the air reads what
 //! it was recorded with. On by default; `VICTORY_FPS_COUNTER=0` leaves the
-//! frame as the title drew it. With `VICTORY_STATS=<level>` the stats
-//! overlay (`stats_draw`: frame times and their graph, CPU, GPU, RAM, VRAM)
-//! is drawn instead of this box, whatever `VICTORY_FPS_COUNTER` says; its
-//! first line is this one's number.
+//! frame as the title drew it. This box is drawn only while the stats
+//! overlay (`stats_draw`: frame times and their graph, CPU, GPU, RAM, VRAM;
+//! on by default since the stats branch, `VICTORY_STATS=0` turns it off) is
+//! off: the two would overlap, and its first line is this one's number.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -117,7 +117,15 @@ pub(crate) fn glyph(c: char) -> [u8; 7] {
         '/' => [
             0b00001, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b10000,
         ],
+        '(' => [
+            0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010,
+        ],
+        ')' => [
+            0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000,
+        ],
         '-' => [0, 0, 0, 0b11111, 0, 0, 0],
+        '_' => [0, 0, 0, 0, 0, 0, 0b11111],
+        '+' => [0, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0],
         ':' => [0, 0b01100, 0b01100, 0, 0b01100, 0b01100, 0],
         '%' => [
             0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011,
