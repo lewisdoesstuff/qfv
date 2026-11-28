@@ -324,7 +324,7 @@ pub(crate) fn sync_line(frames: f64) {
                 p[7],
                 p[8],
                 p[9],
-                u8::from(crate::toggled!("VICTORY_NULL_SAME"))
+                u8::from(crate::toggled!("VICTORY_NULL_SAME", on))
             );
         }
     }

@@ -49,15 +49,18 @@ macro_rules! sync_path {
 }
 
 /// Whether a record left to draws in a slot that already holds the null
-/// of its kind (key 0) skips writing it again (`VICTORY_NULL_SAME=1`; off
-/// by default; flips with the in-run A/B). Run 640: ~6.9k of the ~10.3k
+/// of its kind (key 0) skips writing it again (`VICTORY_NULL_SAME`; on by
+/// default since run 666, `=0` off; flips with the in-run A/B). Run 666:
+/// the heap sync's mirror -1.05 ms a frame over threads, its catch-up on
+/// the submitting thread -0.47, submit busy -0.57, ~1.5k skips a frame;
+/// wall within noise (clean -0.2 +-0.8). Run 640: ~6.9k of the ~10.3k
 /// records a frame the heap sync mirrors are buffer views left to draws,
 /// each writing the same null, kind, kept resource and key again
 /// (`null_for`, `note_kind`, `keep`, `set_key`: some 1.5-2.5 ms a frame
 /// over threads). `note_buffer` runs as before: the record changed.
 /// cpath/DESIGN-3-MIRROR.md.
 fn null_same() -> bool {
-    crate::toggled!("VICTORY_NULL_SAME")
+    crate::toggled!("VICTORY_NULL_SAME", on)
 }
 
 /// Slot locks per heap: slot `i` takes lock `i % STRIPES`.
