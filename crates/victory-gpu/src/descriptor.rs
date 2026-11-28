@@ -429,6 +429,27 @@ impl Drop for Heap {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         heaps.retain(|&(_, _, h)| h != at);
+        if let Some(len) = self.records_len() {
+            crate::c4push::unregister(self.start, len);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Heap {
+    /// `VICTORY_RECORD_INDEX=1`, a shader-visible view heap: the bytes of
+    /// its records, which the card reads in place (`c4push`).
+    fn records_len(&self) -> Option<u64> {
+        (victory_shader::emit::record_index_on()
+            && self.desc.kind == VIEWS_KIND
+            && self.desc.flags & SHADER_VISIBLE != 0)
+            .then(|| u64::from(self.desc.count) * 32)
+    }
+
+    /// `VICTORY_RECORD_INDEX=1`: the GPU address of this heap's records in
+    /// title memory on the card, if the push holds them (`c4push::gpu_va`).
+    pub(crate) fn records_gpu(&self) -> Option<u64> {
+        crate::c4push::gpu_va(self.start, self.records_len()?)
     }
 }
 
@@ -1257,8 +1278,16 @@ fn record(handle: u64, view: View) {
         return;
     }
     let [i, generation] = words_for(view);
-    // SAFETY: the handle is a descriptor slot, at least 16 bytes.
-    unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+    // `VICTORY_RECORD_INDEX=1`: dword 3 cleared too, so a record made over
+    // another never carries the old one's host index; the heap sync gives
+    // it its own (`host::entries`).
+    if victory_shader::emit::record_index_on() {
+        // SAFETY: as below; a view descriptor is 32 bytes.
+        unsafe { (handle as *mut [u32; 4]).write_unaligned([VIEW_TAG, i, generation, 0]) };
+    } else {
+        // SAFETY: the handle is a descriptor slot, at least 16 bytes.
+        unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+    }
     #[cfg(windows)]
     mirror(handle);
 }
@@ -1718,6 +1747,10 @@ pub(crate) extern "system" fn create_heap(
         let at = std::ptr::from_ref::<Heap>(&heap) as usize;
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         heaps.push((start, start + size, at));
+        drop(heaps);
+        if let Some(len) = heap.records_len() {
+            crate::c4push::register(start, len, crate::c4push::Class::Descriptors);
+        }
     }
     #[cfg(not(windows))]
     let _ = visible;

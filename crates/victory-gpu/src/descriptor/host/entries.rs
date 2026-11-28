@@ -45,6 +45,102 @@ pub(crate) fn identity() -> bool {
 /// Bytes of a record.
 const RECORD: usize = 32;
 
+/// `VICTORY_RECORD_INDEX=1` with entries (C2/R2, cpath/C2-RECORD-INDEX.md
+/// §10): each record of ours in a shader-visible view heap carries, in
+/// dword 3, its entry and the entry's generation
+/// (`victory_shader::emit::RECORD_INDEX_BITS`), which shaders read from the
+/// heap's title memory on the card (`crate::c4push`) and check against the
+/// generation table (`RECORD_GEN_AT` in the strides buffer). Entries are
+/// then keyed by dwords 0-2 alone (the view), and dword 3 is set here,
+/// where every record that lands in such a heap is seen.
+pub(crate) fn records_on() -> bool {
+    on() && victory_shader::emit::record_index_on()
+}
+
+/// The host index bits of a record's dword 3.
+const INDEX_MASK: u32 = (1 << victory_shader::emit::RECORD_INDEX_BITS) - 1;
+/// The last generation; the next is 1 again (0 is never given).
+const GEN_LAST: u16 = (1 << victory_shader::emit::RECORD_GEN_BITS) - 1;
+
+/// What entries are keyed by: the whole record, or with [`records_on`]
+/// its dwords 0-2 (the rest zero: dword 3 is ours, 4-7 unused).
+fn keyed(record: &[u8; RECORD]) -> [u8; RECORD] {
+    if !records_on() {
+        return *record;
+    }
+    let mut r = [0u8; RECORD];
+    r[..12].copy_from_slice(&record[..12]);
+    r
+}
+
+/// Sets dword 3 of the record at `handle` to `word` if its dwords 0-3 are
+/// still `seen`'s: one 16-byte compare-and-swap, so a record the title
+/// copies over it meanwhile (whole, as bytes) is never given another's
+/// index. False if it was changed, or the record is not on 16 bytes.
+fn stamp(handle: u64, seen: &[u8; RECORD], word: u32) -> bool {
+    if !handle.is_multiple_of(16) {
+        RECORDS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return false;
+    }
+    let half = |at: usize| u64::from_le_bytes(seen[at..at + 8].try_into().unwrap_or_default());
+    let (lo, hi) = (half(0), half(8));
+    let new_hi = (hi & 0xffff_ffff) | u64::from(word) << 32;
+    let ok: u8;
+    // SAFETY: a descriptor slot in title memory, 32 bytes, on 16 (checked);
+    // rbx is restored before the block ends.
+    unsafe {
+        std::arch::asm!(
+            "xchg {tmp}, rbx",
+            "lock cmpxchg16b xmmword ptr [{dst}]",
+            "sete {ok}",
+            "mov rbx, {tmp}",
+            dst = in(reg) handle,
+            tmp = inout(reg) lo => _,
+            ok = out(reg_byte) ok,
+            in("rcx") new_hi,
+            inout("rax") lo => _,
+            inout("rdx") hi => _,
+            options(nostack),
+        );
+    }
+    let ok = ok != 0;
+    RECORDS[if ok { 0 } else { 1 }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    ok
+}
+
+/// Since the last line ([`records_on`]): records given their entry in
+/// dword 3, records the title changed before that could be done, records
+/// found by the entry their dword 3 named, records not on 16 bytes, and
+/// binds of the stand-in of zeros.
+pub(crate) static RECORDS: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// `VICTORY_RECORD_INDEX=1`: records of zeros to bind when the card has
+/// no view heap's records (the push off or not holding them): every view
+/// a shader picks from the heap reads null. Counted ([`RECORDS`]).
+pub(crate) fn records_standin() -> Option<u64> {
+    type Standin = Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u64)>;
+    static STANDIN: std::sync::OnceLock<Standin> = std::sync::OnceLock::new();
+    RECORDS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    STANDIN
+        .get_or_init(|| {
+            tracing::warn!(
+                "VICTORY_RECORD_INDEX=1 without the view heap's records on the card (VICTORY_R1_PUSH=1 with \
+                 VICTORY_C4_TABLE=1 VICTORY_C4_READ=1): heap-picked views read null"
+            );
+            let bytes = u64::from(INDEX_MASK + 1) * RECORD as u64;
+            let (buffer, data) = crate::host::host()?.upload_buffer(bytes)?;
+            // SAFETY: the buffer's whole mapping; kept for the run.
+            let gpu = unsafe {
+                std::ptr::write_bytes(data, 0, bytes as usize);
+                buffer.GetGPUVirtualAddress()
+            };
+            Some((buffer, gpu))
+        })
+        .as_ref()
+        .map(|s| s.1)
+}
+
 /// A record's fold (FNV-1a over its dwords; never 0): the key entries are
 /// found by, the record itself compared after.
 fn fold(record: &[u8; RECORD]) -> u64 {
@@ -107,12 +203,27 @@ pub(super) struct Entries {
     /// a slot whose view goes names the one of its last view's kind, as
     /// the title slot itself was made such a null before entries.
     nulls: HashMap<u16, u32>,
+    /// [`records_on`]: each entry's generation, the next given when it is
+    /// freed, and where the card's table of them is mapped (0: none).
+    gens: Vec<u16>,
+    gen_table: usize,
 }
 
 impl Entries {
     /// Entries for a heap of `count` host slots and title slots up to
     /// `slots`.
-    pub(super) fn new(count: u32, slots: u32) -> Entries {
+    pub(super) fn new(count: u32, slots: u32, gen_table: usize) -> Entries {
+        if gen_table != 0 {
+            // SAFETY: the strides buffer's mapping holds a dword per host
+            // index from `gen_table` (`RECORD_GEN_AT`, 2^21 of them).
+            unsafe {
+                let t = gen_table as *mut u32;
+                t.write(u32::MAX);
+                for e in 1..count.min(INDEX_MASK + 1) {
+                    t.add(e as usize).write(1);
+                }
+            }
+        }
         Entries {
             records: vec![[0u8; RECORD]; count as usize].into_boxed_slice(),
             by_record: ByFold::default(),
@@ -123,7 +234,44 @@ impl Entries {
             next: 1,
             pending: HashMap::new(),
             nulls: HashMap::new(),
+            gens: vec![1; if gen_table != 0 { count as usize } else { 0 }],
+            gen_table,
         }
+    }
+
+    /// The dword 3 that names entry `e` ([`records_on`]); 0 for none.
+    fn word(&self, e: u32) -> u32 {
+        match self.gens.get(e as usize) {
+            Some(&g) if e != 0 && e <= INDEX_MASK => {
+                e | u32::from(g) << victory_shader::emit::RECORD_INDEX_BITS
+            }
+            _ => 0,
+        }
+    }
+
+    /// Entry `e` is freed: records still naming it go stale on the card.
+    fn next_gen(&mut self, e: u32) {
+        let Some(g) = self.gens.get_mut(e as usize) else {
+            return;
+        };
+        *g = if *g >= GEN_LAST { 1 } else { *g + 1 };
+        if self.gen_table != 0 && e <= INDEX_MASK {
+            // SAFETY: as in `new`.
+            unsafe {
+                (self.gen_table as *mut u32)
+                    .add(e as usize)
+                    .write_volatile(u32::from(*g))
+            };
+        }
+    }
+
+    /// The entry dword 3 of `record` names, if it is that record's (its
+    /// view's) and of the generation it has now.
+    fn named_by(&self, record: &[u8; RECORD]) -> Option<u32> {
+        let word = u32::from_le_bytes(record[12..16].try_into().ok()?);
+        let e = word & INDEX_MASK;
+        (e != 0 && self.word(e) == word && self.records.get(e as usize)?[..12] == record[..12])
+            .then_some(e)
     }
 
     /// The handle of entry `e`'s record.
@@ -244,13 +392,24 @@ impl HostHeap {
         // SAFETY: the handle is a descriptor slot in title memory, read in
         // place as `mirror` reads it.
         let record = unsafe { (handle as *const [u8; RECORD]).read_unaligned() };
+        let records = records_on();
         let mut null_new = None;
+        // [`records_on`]: the dword 3 the record is to carry, if not that.
+        let mut restamp = None;
         let (e, fresh, e_handle) = {
             let mut en = entries.lock().unwrap_or_else(|e| e.into_inner());
             if title as usize >= en.slot_entry.len() {
                 return None;
             }
-            let (mut e, fresh) = en.entry_for(&record);
+            let named = if records { en.named_by(&record) } else { None };
+            RECORDS[2].fetch_add(u64::from(named.is_some()), Relaxed);
+            let (mut e, fresh) = match named {
+                Some(e) => (e, false),
+                None => en.entry_for(&keyed(&record)),
+            };
+            if records && e != 0 && named.is_none() {
+                restamp = Some(en.word(e));
+            }
             // Not a view of ours (or no entry free): a null of the kind the
             // slot's last view had.
             if e == 0 {
@@ -282,6 +441,9 @@ impl HostHeap {
                 if store {
                     self.store_slot_view(title, e);
                 }
+                if let Some(word) = restamp {
+                    stamp(handle, &record, word);
+                }
                 return None;
             }
             (e, fresh || remake, en.handle(e))
@@ -304,6 +466,11 @@ impl HostHeap {
         drop(en);
         if store {
             self.store_slot_view(title, e);
+        }
+        // After the entry is made: a shader reading the record from here on
+        // finds it made (or about to be, before the submission that reads).
+        if let Some(word) = restamp {
+            stamp(handle, &record, word);
         }
         view
     }
@@ -444,6 +611,7 @@ impl HostHeap {
             let mut en = entries.lock().unwrap_or_else(|e| e.into_inner());
             for e in done {
                 if en.refs[e as usize] == 0 {
+                    en.next_gen(e);
                     en.free.push(e);
                 }
             }
@@ -489,6 +657,19 @@ pub(crate) fn line(frames: f64) {
         held as f64 / frames,
         remade as f64 / frames
     );
+    if records_on() {
+        let [stamped, raced, named, unaligned, standin] =
+            [0, 1, 2, 3, 4].map(|i| RECORDS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+        tracing::info!(
+            "view records per frame (VICTORY_RECORD_INDEX=1): {:.0} given their entry in dword 3, {:.1} changed by the title \
+             first, {:.0} found by the entry they named, {:.1} not on 16 bytes, {:.1} binds of the stand-in of zeros",
+            stamped as f64 / frames,
+            raced as f64 / frames,
+            named as f64 / frames,
+            unaligned as f64 / frames,
+            standin as f64 / frames
+        );
+    }
 }
 
 #[cfg(test)]
@@ -507,7 +688,7 @@ mod tests {
 
     #[test]
     fn equal_records_share_an_entry_and_others_get_their_own() {
-        let mut en = Entries::new(8, 16);
+        let mut en = Entries::new(8, 16, 0);
         let (a, fresh) = en.entry_for(&record(7));
         assert!(fresh && a != 0);
         assert_eq!(en.entry_for(&record(7)), (a, false));
@@ -519,7 +700,7 @@ mod tests {
 
     #[test]
     fn an_entry_named_by_no_slot_waits_for_its_submissions_and_is_not_found_again() {
-        let mut en = Entries::new(8, 16);
+        let mut en = Entries::new(8, 16, 0);
         let (a, _) = en.entry_for(&record(7));
         en.add_ref(a);
         en.add_ref(a);
@@ -535,7 +716,7 @@ mod tests {
 
     #[test]
     fn no_free_entry_gives_the_null_slot() {
-        let mut en = Entries::new(3, 16);
+        let mut en = Entries::new(3, 16, 0);
         assert_ne!(en.entry_for(&record(1)).0, 0);
         assert_ne!(en.entry_for(&record(2)).0, 0);
         assert_eq!(en.entry_for(&record(3)), (0, false));
@@ -632,5 +813,104 @@ mod tests {
         let named = unsafe { (*data as *const u32).add(at).read_volatile() };
         assert_eq!(named, first);
         assert!(offset / 32 >= 64, "past every title slot");
+    }
+
+    /// Records on 16 bytes, as a heap holds them.
+    #[repr(C, align(32))]
+    struct Slots([[u8; RECORD]; 4]);
+
+    /// `VICTORY_RECORD_INDEX` (R2): dword 3 is set only if dwords 0-3 are
+    /// still the ones seen: a record the title copied over meanwhile keeps
+    /// its own bytes.
+    #[test]
+    fn a_record_is_stamped_only_if_the_title_left_it_alone() {
+        let mut slots = Slots([record(7), record(8), [0; RECORD], [0; RECORD]]);
+        let seen = slots.0[0];
+        let handle = slots.0[0].as_ptr() as u64;
+        assert!(stamp(handle, &seen, 0x0010_0005));
+        assert_eq!(slots.0[0][12..16], 0x0010_0005u32.to_le_bytes());
+        assert_eq!(
+            slots.0[0][..12],
+            seen[..12],
+            "the view's words as they were"
+        );
+        // The title copies another record over it after it was read.
+        slots.0[0] = slots.0[1];
+        assert!(!stamp(handle, &seen, 0x0010_0006));
+        assert_eq!(slots.0[0], record(8), "the title's copy as it wrote it");
+        // Off 16 bytes: not done (a heap's records are on 32).
+        let odd = handle + 8;
+        assert!(!stamp(odd, &slots.0[0], 1));
+    }
+
+    /// `VICTORY_RECORD_INDEX` (R2): a record's dword 3 names its entry while
+    /// the entry holds that view at that generation; once the entry is freed
+    /// (its generation moved on, the card's table with it) it names nothing.
+    #[test]
+    fn dword_3_names_its_entry_until_the_entry_is_freed() {
+        let mut table = vec![0u32; 16];
+        let mut en = Entries::new(8, 16, table.as_mut_ptr() as usize);
+        assert_eq!(table[0], u32::MAX, "no record names the null slot");
+        assert!(table[1..8].iter().all(|&g| g == 1));
+        let mut r = record(7);
+        let (e, fresh) = en.entry_for(&keyed(&r));
+        assert!(fresh && e != 0);
+        let word = en.word(e);
+        assert_eq!(word & INDEX_MASK, e);
+        assert_eq!(word >> victory_shader::emit::RECORD_INDEX_BITS, 1);
+        assert_eq!(en.named_by(&r), None, "dword 3 not set yet");
+        r[12..16].copy_from_slice(&word.to_le_bytes());
+        assert_eq!(en.named_by(&r), Some(e));
+        // Another view with this record's dword 3 (copied over it in part,
+        // or a stale stamp): not named by it.
+        let mut other = record(9);
+        other[12..16].copy_from_slice(&word.to_le_bytes());
+        assert_eq!(en.named_by(&other), None);
+        // Freed: the next generation, in the card's table too.
+        en.next_gen(e);
+        assert_eq!(table[e as usize], 2);
+        assert_eq!(en.named_by(&r), None, "a stale record names nothing");
+        // Generations go round past the last, never to 0.
+        for _ in 0..GEN_LAST {
+            en.next_gen(e);
+        }
+        assert_eq!(table[e as usize], 2);
+        assert!(en.gens.iter().all(|&g| g != 0));
+    }
+
+    /// `VICTORY_RECORD_INDEX=1` with entries (R2): the heap sync gives a
+    /// record its entry in dword 3; a copy of those bytes elsewhere (as the
+    /// title copies records) is found by it, and shares the entry; a record
+    /// whose dword 3 is stale or another's (a scrambled heap) is keyed by
+    /// its view and given the right one.
+    #[test]
+    fn the_heap_sync_gives_records_their_entry_and_copies_keep_it() {
+        if !records_on() {
+            return;
+        }
+        let Some(heap) = HostHeap::new(false, 64) else {
+            return; // no host GPU
+        };
+        let word3 = |r: &[u8; RECORD]| u32::from_le_bytes(r[12..16].try_into().unwrap());
+        let mut slots = Slots([record(12345), [0; RECORD], record(777), [0; RECORD]]);
+        heap.entry_write(5, slots.0[0].as_ptr() as u64, false);
+        let e = heap.entry_of(5);
+        assert_ne!(e, 0);
+        let word = word3(&slots.0[0]);
+        assert_eq!(word & INDEX_MASK, e, "dword 3 names the entry");
+        assert_ne!(word >> victory_shader::emit::RECORD_INDEX_BITS, 0);
+        // The title copies the record as bytes.
+        slots.0[1] = slots.0[0];
+        let named = RECORDS[2].load(std::sync::atomic::Ordering::Relaxed);
+        heap.entry_write(9, slots.0[1].as_ptr() as u64, false);
+        assert_eq!(heap.entry_of(9), e);
+        assert!(RECORDS[2].load(std::sync::atomic::Ordering::Relaxed) > named);
+        assert_eq!(word3(&slots.0[1]), word, "left as it was");
+        // Another view carrying this record's dword 3 (scrambled): its own.
+        slots.0[2][12..16].copy_from_slice(&word.to_le_bytes());
+        heap.entry_write(11, slots.0[2].as_ptr() as u64, false);
+        let other = heap.entry_of(11);
+        assert!(other != 0 && other != e);
+        assert_eq!(word3(&slots.0[2]) & INDEX_MASK, other, "given its own");
     }
 }

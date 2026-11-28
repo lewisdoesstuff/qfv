@@ -2042,6 +2042,23 @@ impl State {
                         }
                         continue;
                     }
+                    if srv && slot == victory_shader::emit::SLOT_RECORDS {
+                        // Ours (`VICTORY_RECORD_INDEX=1`): the bound view
+                        // heap's records on the card.
+                        match self.heap_records(list) {
+                            // SAFETY: an open list; the table (or the
+                            // stand-in) lives as long as the process.
+                            Some(gpu) => unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, gpu);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, gpu);
+                                }
+                            },
+                            None => once!("a shader reads view records with no view heap set"),
+                        }
+                        continue;
+                    }
                     if srv && slot == victory_shader::emit::SLOT_STRIDES {
                         // Ours, not the title's: the shader picks buffers
                         // from the view heap by an index it computes.
@@ -2374,6 +2391,22 @@ impl State {
             list.keep(buffer);
         }
         Some(gpu)
+    }
+
+    /// `VICTORY_RECORD_INDEX=1`: the bound view heap's records on the card
+    /// (the push's), or a stand-in of zeros (every view null) when the push
+    /// does not hold them.
+    fn heap_records(&self, _list: &HostList) -> Option<u64> {
+        let heap = self
+            .heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .map(|&h| crate::descriptor::heap(h as This))
+            .find(|h| !h.samplers())?;
+        match heap.records_gpu() {
+            Some(gpu) => Some(gpu),
+            None => crate::descriptor::host::entries::records_standin(),
+        }
     }
 
     fn heap_buffers(&self, list: &HostList) -> Option<u64> {

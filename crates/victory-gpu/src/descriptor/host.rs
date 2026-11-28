@@ -1279,7 +1279,13 @@ impl HostHeap {
             .then(|| {
                 // strides, then address pairs (`SLOT_ADDRESSES_AT`), then
                 // with entries the entry of each title slot (`SLOT_VIEW_AT`)
-                let dwords = if entries::on() { 16 } else { 12 };
+                // and with C2's records the generation of each entry
+                // (`RECORD_GEN_AT`)
+                let dwords = match (entries::on(), entries::records_on()) {
+                    (true, true) => 20,
+                    (true, false) => 16,
+                    _ => 12,
+                };
                 let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * dwords;
                 let (buffer, data) = host.upload_buffer(bytes)?;
                 // SAFETY: the buffer's whole mapping; a live buffer.
@@ -1341,6 +1347,10 @@ impl HostHeap {
                 unsafe { (*data as *mut u32).add(at + j as usize).write(count + j) };
             }
         }
+        let gen_table = strides
+            .as_ref()
+            .filter(|_| entries_here && entries::records_on())
+            .map_or(0, |s| s.2 + victory_shader::emit::RECORD_GEN_AT as usize);
         static IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let h = HostHeap {
             heap,
@@ -1379,6 +1389,7 @@ impl HostHeap {
                 Mutex::new(entries::Entries::new(
                     count,
                     victory_shader::emit::SLOT_STRIDES_COUNT,
+                    gen_table,
                 ))
             }),
             ident,
