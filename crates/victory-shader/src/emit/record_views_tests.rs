@@ -233,10 +233,11 @@ fn record_views_cost_on_a_sample() {
         ("index", true, false, true),
         ("k", false, false, true),
         ("index+k", true, false, true),
+        ("indexf+k", true, false, true),
     ];
-    let mut sums = [(0usize, 0f64, 0f64, 0usize, 0usize); 5];
+    let mut sums = [(0usize, 0f64, 0f64, 0usize, 0usize); 6];
     // Root signature dwords per mode: the most, and programs past 64.
-    let mut roots = [(0u32, 0usize); 5];
+    let mut roots = [(0u32, 0usize); 6];
     super::shader::CONSTANTS_RAW_HERE.with(|c| c.set(Some(2)));
     for f in &files {
         let bytes = std::fs::read(f).unwrap();
@@ -247,6 +248,7 @@ fn record_views_cost_on_a_sample() {
             super::lower::slot_view::TEST_ON.with(|c| c.set(slots));
             super::lower::record_views::TEST_INDEX.with(|c| c.set(name.starts_with("index")));
             super::lower::raw_cbv::TEST_K.with(|c| c.set(name.ends_with('k')));
+            super::lower::record_views::TEST_FALLBACK.with(|c| c.set(name.starts_with("indexf")));
             super::lower::record_views::LOOKUPS.with(|n| n.set([0; 3]));
             let t = std::time::Instant::now();
             let s = super::translate(&bytes);
@@ -257,6 +259,7 @@ fn record_views_cost_on_a_sample() {
             super::lower::slot_view::TEST_ON.with(|c| c.set(false));
             super::lower::record_views::TEST_INDEX.with(|c| c.set(false));
             super::lower::raw_cbv::TEST_K.with(|c| c.set(false));
+            super::lower::record_views::TEST_FALLBACK.with(|c| c.set(false));
             let Ok(s) = s else {
                 line += &format!(" | {name}: fails");
                 continue;

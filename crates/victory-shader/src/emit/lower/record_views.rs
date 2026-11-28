@@ -74,6 +74,9 @@ thread_local! {
     /// generation checked, else the null slot), with no SLOT_VIEW table and
     /// no record map.
     pub(crate) static TEST_INDEX: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// With `TEST_INDEX`: a record whose index fails its generation reads
+    /// SLOT_VIEW's table (one shader set for slice A's host switch on and off).
+    pub(crate) static TEST_FALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -143,7 +146,13 @@ impl Lower<'_> {
         let slot = self.s.m.select(c, dynamic, zero, slot);
         #[cfg(test)]
         if TEST_INDEX.with(std::cell::Cell::get) {
-            let found = self.record_index(slot);
+            let mut found = self.record_index(slot);
+            if TEST_FALLBACK.with(std::cell::Cell::get) {
+                let fallback = self.slot_view(slot, site);
+                let miss = k(self, u32::MAX);
+                let missed = self.s.m.cmp(c, pred::EQ, found, miss);
+                found = self.s.m.select(c, missed, fallback, found);
+            }
             let v = self.s.m.select(c, dynamic, host_dynamic, found);
             self.s.slot_viewed.insert(v);
             return v;
