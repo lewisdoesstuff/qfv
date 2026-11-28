@@ -502,21 +502,13 @@ pub(crate) enum AbSlot<'a> {
 /// Lines the overlay reserves for an A/B run's status.
 pub(crate) const AB_LINES: u32 = 2;
 
-/// Whether `VICTORY_AB` is set (and read): diagnostics builds only.
+/// Whether `VICTORY_AB` is set (and read), in any build.
 pub(crate) fn ab_enabled() -> bool {
-    #[cfg(feature = "diagnostics")]
-    {
-        crate::ab::switches().is_some()
-    }
-    #[cfg(not(feature = "diagnostics"))]
-    {
-        false
-    }
+    crate::ab::switches().is_some()
 }
 
 /// The run's status now (atomics and the clock; no lock), if `enabled`.
 pub(crate) fn ab_slot(enabled: bool) -> AbSlot<'static> {
-    #[cfg(feature = "diagnostics")]
     if enabled {
         return match (crate::ab::status(), crate::ab::switches()) {
             (Some(s), Some(names)) => AbSlot::Phase(AbView {

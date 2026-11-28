@@ -106,7 +106,6 @@ impl Config {
 /// the small frame-rate box), to measure what the overlay costs
 /// by the frame times of the same scene.
 pub(crate) fn enabled() -> bool {
-    #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_STATS") {
         return on && stats::level() > 0;
     }
