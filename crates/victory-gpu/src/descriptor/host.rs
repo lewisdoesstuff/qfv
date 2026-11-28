@@ -1353,7 +1353,8 @@ impl HostHeap {
                 // with entries the entry of each title slot (`SLOT_VIEW_AT`)
                 // and with C2's records the generation of each entry
                 // (`RECORD_GEN_AT`)
-                let dwords = match (entries::on(), entries::records_on()) {
+                let records = entries::records_on() || crate::record_roots::on();
+                let dwords = match (entries::on(), records) {
                     (true, true) => 20,
                     (true, false) => 16,
                     _ => 12,

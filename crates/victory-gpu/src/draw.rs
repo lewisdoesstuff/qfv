@@ -1963,7 +1963,13 @@ impl State {
         for stage in &p.stages {
             let t = stage.translated();
             STORES.set(t.stores);
-            let made = self.tables(list, &t.used, &t.host.root_indexed_views, compute);
+            let made = self.tables(
+                list,
+                &t.used,
+                &t.host.root_indexed_views,
+                compute,
+                (&t.host.root_cbvs, &t.host.root_srvs),
+            );
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
@@ -2014,8 +2020,44 @@ impl State {
                     }
                 }
             }
+            // `VICTORY_RECORD_ROOTS`: the root views a table's constant buffers
+            // and untyped buffers are read through.
+            let rooted = crate::record_roots::bind(list, t, |u| {
+                match self.roots_ref(compute).get(usize::from(u.slot)) {
+                    Some(&Root::Table(table)) => Some(table + u64::from(u.table_offset_dwords) * 4),
+                    _ => None,
+                }
+            });
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
+                    if crate::record_roots::ours(slot, srv) {
+                        let Some(b) = &rooted else {
+                            once!(
+                                slot,
+                                "a shader reads a root view of a table with none bound"
+                            );
+                            continue;
+                        };
+                        let gpu = if srv && slot == victory_shader::emit::SLOT_ROOT_PARAMS {
+                            b.params
+                        } else if srv {
+                            b.srv[usize::from(slot - victory_shader::emit::ROOT_SRV0)]
+                        } else {
+                            b.cbv[usize::from(slot - victory_shader::emit::ROOT_CBV0)]
+                        };
+                        // SAFETY: an open list; the bytes are a host copy's (the
+                        // list holds it through its refresh), scratch of the
+                        // list's, or the zeros kept for the run.
+                        unsafe {
+                            match (compute, srv) {
+                                (true, true) => l.SetComputeRootShaderResourceView(param, gpu),
+                                (true, false) => l.SetComputeRootConstantBufferView(param, gpu),
+                                (false, true) => l.SetGraphicsRootShaderResourceView(param, gpu),
+                                (false, false) => l.SetGraphicsRootConstantBufferView(param, gpu),
+                            }
+                        }
+                        continue;
+                    }
                     if srv && slot == victory_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
                         if let Some(m) = &memory {
@@ -3796,15 +3838,61 @@ impl State {
         used: &[UsedResource],
         indexed: &[RootIndexedView],
         compute: bool,
+        roots: (&[u8], &[u8]),
     ) -> Vec<(u8, u32)> {
         budget!(Tables);
         let tables = |u: &&UsedResource| u.root == RootType::Table;
+        // `VICTORY_RECORD_ROOTS` (`crate::record_roots`): the table resources
+        // the shader reads through root views; with `VICTORY_ROOTS_K` / `_P`
+        // the table work for them is left out.
+        let rooted = |kind: ResourceType, slot: fn(usize) -> u8, on: bool, list: &[u8]| {
+            let mut v: Vec<*const UsedResource> = Vec::new();
+            if on {
+                for (k, u) in used
+                    .iter()
+                    .filter(|u| u.root == RootType::Table && u.kind == kind)
+                    .take(16)
+                    .enumerate()
+                {
+                    if list.contains(&slot(k)) {
+                        v.push(std::ptr::from_ref(u));
+                    }
+                }
+            }
+            v
+        };
+        let k_rooted = rooted(
+            ResourceType::Cbv,
+            crate::record_roots::cbv_slot,
+            crate::record_roots::k_on(),
+            roots.0,
+        );
+        let p_rooted = rooted(
+            ResourceType::Srv,
+            crate::record_roots::srv_slot,
+            crate::record_roots::p_on(),
+            roots.1,
+        );
         let mut fresh: Vec<u8> = used
             .iter()
             .filter(tables)
             .filter(|u| u.kind == ResourceType::Cbv)
+            .filter(|u| !k_rooted.contains(&std::ptr::from_ref(*u)))
             .map(|u| u.slot)
             .collect();
+        if !k_rooted.is_empty() {
+            let mut kept: Vec<u8> = k_rooted
+                .iter()
+                // SAFETY: pointers into `used`, alive for this call.
+                .map(|&u| unsafe { (*u).slot })
+                .filter(|s| !fresh.contains(s))
+                .collect();
+            kept.sort_unstable();
+            kept.dedup();
+            for _ in kept {
+                crate::record_roots::note_kept();
+            }
+        }
         // Tables reaching past a host heap smaller than the title's (the
         // host's limit, 1,000,000 views on NVIDIA) are made afresh too: the
         // title's slots there have no host slot of their own.
@@ -3837,6 +3925,11 @@ impl State {
         fresh.dedup();
         for u in used.iter().filter(tables) {
             if !fresh.contains(&u.slot) {
+                let at = std::ptr::from_ref(u);
+                if k_rooted.contains(&at) || p_rooted.contains(&at) {
+                    crate::record_roots::note_unmade();
+                    continue;
+                }
                 self.table_entry(list, u, compute);
             }
         }

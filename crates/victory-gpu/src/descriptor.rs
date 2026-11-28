@@ -405,6 +405,26 @@ fn dump_heaps() {
             Err(error) => tracing::warn!(path, %error, "VICTORY_HEAP_DUMP: not written"),
         }
     }
+    // The shapes of placed views (their records hold only a shape number
+    // and an address): per shape, 1 dword (unordered access), then the
+    // resource's 14 dwords and the view's 14, little-endian.
+    let shapes: Vec<Shape> = views_read().shapes.clone();
+    let mut bytes = Vec::with_capacity(shapes.len() * 29 * 4);
+    for (unordered, resource, view) in &shapes {
+        bytes.extend(u32::from(*unordered).to_le_bytes());
+        for w in resource.iter().chain(view.iter()) {
+            bytes.extend(w.to_le_bytes());
+        }
+    }
+    let path = format!("{dir}/shapes-{}-f{frame}.bin", shapes.len());
+    match std::fs::write(&path, &bytes) {
+        Ok(()) => tracing::warn!(
+            path,
+            shapes = shapes.len(),
+            "VICTORY_HEAP_DUMP: placed views' shapes written"
+        ),
+        Err(error) => tracing::warn!(path, %error, "VICTORY_HEAP_DUMP: shapes not written"),
+    }
 }
 
 /// With the frame line: what [`sync_heaps`] did per frame over `frames`.

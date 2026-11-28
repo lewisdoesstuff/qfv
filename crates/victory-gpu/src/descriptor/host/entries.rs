@@ -1245,6 +1245,7 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     super::record_views::line(frames);
+    crate::record_roots::line(frames);
     let [hit, made, none, freed, held, remade] =
         [0, 1, 2, 3, 4, 5].map(|i| COUNTS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     // Loud when the entries run out for long (run 680: none was freed, and

@@ -139,6 +139,7 @@ mod heap;
 mod r1dirty;
 #[cfg(feature = "diagnostics")]
 mod r1probe;
+mod record_roots;
 #[cfg(all(windows, test))]
 mod slot_rewrite_tests;
 /// Builds with the `mimalloc` feature and without diagnostics: the Rust side

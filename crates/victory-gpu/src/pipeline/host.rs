@@ -902,6 +902,7 @@ impl HostPipeline {
                             || slot == victory_shader::emit::SLOT_MEMORY
                             || slot == victory_shader::emit::SLOT_CBV_ROWS
                             || slot == victory_shader::emit::SLOT_RECORDS
+                            || crate::record_roots::ours(slot, true)
                     };
                     if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV)
                         && !ours
