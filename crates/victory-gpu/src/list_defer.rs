@@ -37,9 +37,13 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::object::This;
 
-/// Whether lists that are reset (or made) from now on record their calls.
+/// Whether lists that are reset (or made) from now on record their calls:
+/// on by default since run 621 (solo in-run A/B, mission1: wall -5.3 +-3.5
+/// ms, t=-3.0, 4/4 cycles; GPU queued -10.2); `VICTORY_DEFER_LISTS=0` off.
+/// 627: 8 threads (`VICTORY_DEFER_WIDE`) shortened the wait but not the
+/// wall (the processor is saturated), so 4 stay the default.
 pub(crate) fn on() -> bool {
-    crate::toggled!("VICTORY_DEFER_LISTS")
+    crate::toggled!("VICTORY_DEFER_LISTS", on)
 }
 
 /// The pool's threads (`VICTORY_DEFER_WORKERS`, 4 by default, 1 to 16).
