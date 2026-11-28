@@ -442,8 +442,9 @@ fn views_once() -> bool {
     crate::toggled!("VICTORY_VIEWS_ONCE")
 }
 
-/// [`known_view`] of each range's start, the guards' lock taken once (and
-/// not at all if the light refresh's bits answer every range).
+/// [`known_view`] of each range's start: off the light refresh's bits,
+/// then the page tracker's bytes ([`tracker_bytes`], no lock), else the
+/// guards' sets under one taking of their lock.
 fn known_views(ranges: &[(usize, usize)]) -> Vec<bool> {
     lock_site!(LOOKUPS);
     if view_ask() {
@@ -457,6 +458,20 @@ fn known_views(ranges: &[(usize, usize)]) -> Vec<bool> {
             (light && PUBLISHED.all(first, first + 1)).then_some(true)
         })
         .collect();
+    // With the page tracker's bytes ([`tracker_bytes`], as [`guard_at`]
+    // asks): no lock at all.
+    if tracker_bytes() {
+        let viewed = view_known();
+        for (k, &(start, _)) in known.iter_mut().zip(ranges) {
+            if k.is_none() {
+                let b = states::STATES.get(start / BLOCK);
+                *k = Some(
+                    b & (states::PROTECTED | states::ABSENT) != 0
+                        || (viewed && b & states::VIEWED != 0),
+                );
+            }
+        }
+    }
     if known.iter().any(Option::is_none) {
         let g = guards();
         let viewed = view_known();
