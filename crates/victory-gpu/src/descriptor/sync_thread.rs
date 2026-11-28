@@ -37,7 +37,9 @@
 //! The worker waits for [`WORK`] at most as long as the thread takes over
 //! one chunk.
 //!
-//! `VICTORY_SYNC_SHARE=1` (off by default; flips with the in-run A/B): the
+//! `VICTORY_SYNC_SHARE` (on by default since run 649, `=0` off; flips with
+//! the in-run A/B; 649: wall -1.8 +-2.0 clean, -2.2 +-2.0 all 10 cycles,
+//! catch-up 10.8 -> 7.4 ms a frame, its wait 4.5 -> 1.1): the
 //! worker no longer waits for the thread's chunk (643: 3.3-6.0 ms a frame
 //! over ~4.2 catch-ups, ~185 us a page, chunks of 8). The thread and the
 //! worker both hold [`WORK`] to read, and claim pending pages one at a time
@@ -65,10 +67,10 @@ pub(super) fn on() -> bool {
 }
 
 /// Whether the thread and the worker share the pending pages one at a time
-/// (`VICTORY_SYNC_SHARE=1`; off by default; flips with the in-run A/B; see
-/// the module's note).
+/// (`VICTORY_SYNC_SHARE`; on by default, `=0` off; flips with the in-run
+/// A/B; see the module's note).
 fn share() -> bool {
-    crate::toggled!("VICTORY_SYNC_SHARE")
+    crate::toggled!("VICTORY_SYNC_SHARE", on)
 }
 
 /// Whether the thread was ever started ([`start`]).
