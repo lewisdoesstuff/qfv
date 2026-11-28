@@ -183,12 +183,54 @@ fn made_of_shared(id: u64, count: u32) -> &'static [std::sync::atomic::AtomicU64
             .collect(),
     );
     all.push((id, m));
+    MADE_ANY.store(true, std::sync::atomic::Ordering::Release);
     m
 }
+
+/// Whether [`MADE`] holds any heap's words (R2.4 made a constant): until
+/// then [`made_over`] has nothing to clear.
+static MADE_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Entry `e` of host heap `id` is written (`HostHeap::keep`): what R2.4
 /// made there is gone.
 pub(crate) fn made_over(id: u64, e: u32) {
+    // `VICTORY_KEEP_QUIET` (re-audit 11-29, `fill_bench`): every slot write
+    // took `MADE`'s shared lock (~150-210 ns on 4-6 recorders), dynamic
+    // slots included, which lie past every entry. Now: nothing while no
+    // heap has words, the thread's last heap without the lock, and a word
+    // swapped only when set (the swap dirtied its line every time).
+    if super::keep_quiet() {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        if !MADE_ANY.load(Acquire) {
+            return;
+        }
+        thread_local! {
+            static LAST: std::cell::Cell<Option<(u64, &'static [std::sync::atomic::AtomicU64])>> =
+                const { std::cell::Cell::new(None) };
+        }
+        let m = match LAST.with(std::cell::Cell::get) {
+            Some((last, m)) if last == id => Some(m),
+            _ => {
+                let found = MADE
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .find(|(i, _)| *i == id)
+                    .map(|&(_, m)| m);
+                if let Some(m) = found {
+                    LAST.with(|c| c.set(Some((id, m))));
+                }
+                found
+            }
+        };
+        if let Some(at) = m.and_then(|m| m.get(e as usize))
+            && at.load(Relaxed) != 0
+            && at.swap(0, Relaxed) != 0
+        {
+            TABLE_COUNTS[7].fetch_add(1, Relaxed);
+        }
+        return;
+    }
     if let Some(&(_, m)) = MADE
         .read()
         .unwrap_or_else(|e| e.into_inner())
