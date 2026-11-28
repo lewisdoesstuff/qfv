@@ -94,6 +94,12 @@ impl Gpu {
         }
     }
 
+    /// Whether the run [`Gpu::start`] gave `value` for is done (no wait).
+    pub(crate) fn reached(&self, value: u64) -> bool {
+        // SAFETY: our fence.
+        unsafe { self.fence.GetCompletedValue() >= value }
+    }
+
     pub(crate) fn queue(&self) -> &ID3D12CommandQueue {
         &self.queue
     }

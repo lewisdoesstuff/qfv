@@ -125,3 +125,65 @@ impl Lower<'_> {
         self.s.m.bin(c, Bin::Add, a, bytes)
     }
 }
+
+/// Slice K of review3 step 4 (cost only, tests): a table's constant buffer
+/// read through root CBV `K_SLOT0 + k` (its bytes at the card copy's place,
+/// aligned down to 256), with its rows from dword `k` of `t<SLOT_CBV_ROWS>`.
+pub(super) const K_SLOT0: u8 = 224;
+
+#[cfg(test)]
+thread_local! {
+    /// Slice K in this test thread.
+    pub(crate) static TEST_K: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+impl<'a> Lower<'a> {
+    /// Slice K: the root CBV of table constant buffer `u` (its place among
+    /// the program's table constant buffers, below 16), or `None`.
+    pub(super) fn k_root(&self, u: Option<&UsedResource>) -> Option<u32> {
+        #[cfg(test)]
+        {
+            if !TEST_K.with(std::cell::Cell::get) {
+                return None;
+            }
+            let u = u?;
+            if u.root != RootType::Table || u.kind != ResourceType::Cbv {
+                return None;
+            }
+            let k = self
+                .x
+                .native
+                .used
+                .iter()
+                .filter(|v| v.root == RootType::Table && v.kind == ResourceType::Cbv)
+                .position(|v| std::ptr::eq(v, u))?;
+            (k < 16).then_some(k as u32)
+        }
+        #[cfg(not(test))]
+        {
+            let _ = u;
+            None
+        }
+    }
+
+    /// Slice K: the rows table constant buffer `k`'s root CBV starts early by.
+    pub(super) fn k_rows(&mut self, k: u32) -> V {
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let rows = self.s.root_srv_handle(crate::emit::shader::SLOT_CBV_ROWS);
+        let byte = self.s.m.i32(4 * k);
+        let iu = self.s.m.undef(i32t);
+        let one = self.s.m.i8(1);
+        let align = self.s.m.i32(4);
+        let r = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[rows, byte, iu, one, align],
+        );
+        let word = self.s.m.extract(c, r, 0);
+        self.as_int(word)
+    }
+}

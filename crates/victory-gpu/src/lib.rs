@@ -138,6 +138,8 @@ mod heap;
 mod r1dirty;
 #[cfg(feature = "diagnostics")]
 mod r1probe;
+#[cfg(all(windows, test))]
+mod slot_rewrite_tests;
 /// Builds with the `mimalloc` feature and without diagnostics: the Rust side
 /// allocates through mimalloc (per-thread caches) instead of the process
 /// heap it shares with the title and the drivers, unless `VICTORY_ALLOC=system`.

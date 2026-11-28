@@ -225,14 +225,19 @@ fn record_views_cost_on_a_sample() {
         .collect();
     // (name, record views, verify, slot view); "index": review3 step 4's
     // slice 0 (tables by the record's host index, `TEST_INDEX`).
+    // All with `VICTORY_PORT_CBV=aligned` (as the runs have it); "k": slice K (table
+    // constant buffers through root CBVs), "index+k": both.
     let modes = [
         ("off", false, false, false),
         ("slotview", false, false, true),
-        ("on", true, false, true),
-        ("verify", true, true, true),
         ("index", true, false, true),
+        ("k", false, false, true),
+        ("index+k", true, false, true),
     ];
     let mut sums = [(0usize, 0f64, 0f64, 0usize, 0usize); 5];
+    // Root signature dwords per mode: the most, and programs past 64.
+    let mut roots = [(0u32, 0usize); 5];
+    super::shader::CONSTANTS_RAW_HERE.with(|c| c.set(Some(2)));
     for f in &files {
         let bytes = std::fs::read(f).unwrap();
         let mut line = format!("{:>60}", f.file_name().unwrap().to_string_lossy());
@@ -240,7 +245,8 @@ fn record_views_cost_on_a_sample() {
             super::lower::record_views::TEST_ON.with(|c| c.set(views));
             super::lower::record_views::TEST_VERIFY.with(|c| c.set(verify));
             super::lower::slot_view::TEST_ON.with(|c| c.set(slots));
-            super::lower::record_views::TEST_INDEX.with(|c| c.set(name == "index"));
+            super::lower::record_views::TEST_INDEX.with(|c| c.set(name.starts_with("index")));
+            super::lower::raw_cbv::TEST_K.with(|c| c.set(name.ends_with('k')));
             super::lower::record_views::LOOKUPS.with(|n| n.set([0; 3]));
             let t = std::time::Instant::now();
             let s = super::translate(&bytes);
@@ -250,10 +256,18 @@ fn record_views_cost_on_a_sample() {
             super::lower::record_views::TEST_VERIFY.with(|c| c.set(false));
             super::lower::slot_view::TEST_ON.with(|c| c.set(false));
             super::lower::record_views::TEST_INDEX.with(|c| c.set(false));
+            super::lower::raw_cbv::TEST_K.with(|c| c.set(false));
             let Ok(s) = s else {
                 line += &format!(" | {name}: fails");
                 continue;
             };
+            let dwords = s.user_data_dwords()
+                + 2 * (s.root_cbvs.len()
+                    + s.root_srvs.len()
+                    + s.root_uavs.len()
+                    + s.root_indexed_views.len()) as u32;
+            roots[m].0 = roots[m].0.max(dwords);
+            roots[m].1 += usize::from(dwords > 64);
             let t = std::time::Instant::now();
             let made = host.as_ref().map(|h| match s.stage {
                 crate::native::HwStage::Cs => h.compute_pipeline(&s).map(|_| ()),
@@ -287,7 +301,8 @@ fn record_views_cost_on_a_sample() {
     for (m, (name, ..)) in modes.iter().enumerate() {
         let (bytes, tr, pipe, timed, n) = sums[m];
         eprintln!(
-            "{name:>7}: {n} programs, DXIL {bytes} B, translation {tr:.0} ms, pipelines {pipe:.0} ms ({timed} timed)"
+            "{name:>7}: {n} programs, DXIL {bytes} B, translation {tr:.0} ms, pipelines {pipe:.0} ms ({timed} timed); root signature at most {} dwords, {} programs past 64",
+            roots[m].0, roots[m].1
         );
     }
 }

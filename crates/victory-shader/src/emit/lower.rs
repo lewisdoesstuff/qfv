@@ -43,7 +43,7 @@ mod mesh_counts;
 /// (`VICTORY_WIDE_SCALAR_LOADS`).
 mod wide_loads;
 // Renderer port 5 (`VICTORY_PORT_CBV=1`): tables' constant buffers read as raw bytes.
-mod raw_cbv;
+pub(crate) mod raw_cbv;
 
 /// Samplers picked from immediate ones by control flow, a child module too.
 #[path = "sampler_choice.rs"]
@@ -6026,9 +6026,17 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
-        let h = self.handle(site, src, false, (13, 0x1_0000))?;
         // (`VICTORY_PORT_CBV=aligned`: the rows the host's view starts early by.)
-        let early = self.constant_rows(src)?;
+        let (h, early) = match self.k_root(kind) {
+            Some(k) => (
+                self.s.root_cbv_handle(raw_cbv::K_SLOT0 + k as u8),
+                Some(self.k_rows(k)),
+            ),
+            None => {
+                let h = self.handle(site, src, false, (13, 0x1_0000))?;
+                (h, self.constant_rows(src)?)
+            }
+        };
         let constant = match addr {
             V::Const(_)
                 if matches!(soffset, Operand::Scalar { code: NULL, .. }) && extra.is_none() =>
@@ -10983,8 +10991,16 @@ impl<'a> Lower<'a> {
             // stride, as the vector loads of whole rows suggest.
             let raw = self.table_constants_raw(src);
             let props = if raw { (11, 0) } else { (13, 0x1_0000) };
-            let h = self.handle(site, src, false, props)?;
-            let early = self.constant_rows(src)?;
+            let (h, early) = match self.k_root(used).filter(|_| !raw) {
+                Some(k) => (
+                    self.s.root_cbv_handle(raw_cbv::K_SLOT0 + k as u8),
+                    Some(self.k_rows(k)),
+                ),
+                None => {
+                    let h = self.handle(site, src, false, props)?;
+                    (h, self.constant_rows(src)?)
+                }
+            };
             let mut byte = match index {
                 Some(i) => {
                     let sixteen = self.s.m.i32(16);
