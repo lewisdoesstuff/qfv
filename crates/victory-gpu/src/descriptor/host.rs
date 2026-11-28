@@ -2780,9 +2780,9 @@ impl HostHeap {
         // made and brought up to date once more by the pass over buffer
         // views (some 50 ms a frame). `VICTORY_HEAP_SYNC_TABLES=1`: they
         // are mirrored too, as in run 200.
-        // `VICTORY_RECORD_VIEWS`: every record is made by the sync (draws
-        // make none).
-        let all = record_views::on();
+        // `VICTORY_RECORD_VIEWS` or `VICTORY_D1_LITE`: every record is made
+        // by the sync (draws make none).
+        let all = record_views::sync_makes();
         if !sync_tables() && !all && self.tabled_lately_title(index, crate::frame::current()) {
             COPIED_TABLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return false;
@@ -2836,11 +2836,11 @@ impl HostHeap {
         from: usize,
         page: &[u8],
     ) -> (u64, u64) {
-        let all = record_views::on();
+        let all = record_views::sync_makes();
         let (frame, tables) = (crate::frame::current(), sync_tables() || all);
         // The card reads the records in place (RECORD_INDEX or
         // RECORD_VIEWS): changed ones go up with the next push.
-        let records = entries::records_on() || all;
+        let records = entries::records_on() || record_views::on();
         let mut looked = 0u64;
         let mut due: Vec<(u32, u64)> = Vec::new();
         {

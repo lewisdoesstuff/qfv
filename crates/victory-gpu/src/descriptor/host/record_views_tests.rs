@@ -165,3 +165,36 @@ fn a_buffer_written_between_two_draws_is_seen_by_the_second() {
     };
     assert_eq!(got, [0x1111_0001, 0x2222_0002]);
 }
+
+/// `VICTORY_D1_LITE=1` (with `VICTORY_SLOT_VIEW=1`; skipped otherwise): the
+/// sync's entry is made for draws and SLOT_VIEW's table names it; once the
+/// title writes another view there and the sync looks again, the table
+/// names the new one, made from the record there (what the verify checks).
+#[test]
+fn d1_lite_the_sync_makes_the_entry_the_slot_table_names() {
+    if !record_views::lite() || record_views::on() {
+        return;
+    }
+    let Some(heap) = HostHeap::new(false, 64) else {
+        return; // no host GPU
+    };
+    let saved = crate::host::set_submissions(40, 40);
+    let slots = Box::new([[0u8; 32]; 8]);
+    let a = slots[5].as_ptr() as u64;
+    let (ta, tb) = (
+        crate::resource::test_texture(4, 4),
+        crate::resource::test_texture(8, 4),
+    );
+    crate::descriptor::create_srv(std::ptr::null(), ta, std::ptr::null(), a);
+    heap.entry_write(5, a, false);
+    heap.entries_ready();
+    assert_eq!(heap.entry_shows(5, a), Some((true, true)));
+    let e = heap.entry_of(5);
+    crate::descriptor::create_srv(std::ptr::null(), tb, std::ptr::null(), a);
+    heap.entry_write(5, a, false);
+    crate::host::set_submissions(41, 41);
+    heap.entries_ready();
+    assert_ne!(heap.entry_of(5), e);
+    assert_eq!(heap.entry_shows(5, a), Some((true, true)));
+    crate::host::set_submissions(saved.0, saved.1);
+}

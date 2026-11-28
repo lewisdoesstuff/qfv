@@ -3758,7 +3758,7 @@ impl State {
         };
         // `VICTORY_RECORD_VIEWS`: the card finds the view by its record; the
         // sync made its entry. Only readable here.
-        if host.has_entries() && crate::descriptor::host::record_views::on() {
+        if host.has_entries() && crate::descriptor::host::record_views::sync_makes() {
             budget!(TabEntryViews);
             record_view_readable(list, host, index, handle, u.kind);
             return;
@@ -5105,6 +5105,7 @@ pub(crate) fn record_view_readable(
     handle: u64,
     kind: ResourceType,
 ) {
+    crate::descriptor::host::record_views::note_read(list, handle);
     if let Some(view) = crate::descriptor::view(handle) {
         readable(list, kind, &view);
         if crate::descriptor::host::is_texture_view(&view) {

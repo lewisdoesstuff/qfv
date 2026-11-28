@@ -29,6 +29,31 @@ pub(crate) fn on() -> bool {
     super::entries::on() && victory_shader::emit::record_views_on()
 }
 
+/// `VICTORY_D1_LITE` (toggled!, live, off; with `VICTORY_SLOT_VIEW=1`):
+/// D1's host half alone. Shaders are SLOT_VIEW's (no translation changes):
+/// the card reads SLOT_VIEW's table at execution, after the submission's
+/// catch-up, so with the sync making every entry (and the table's dword)
+/// before then, a table at its title slots needs nothing of its draws but
+/// readable. What the record map would add is safety against the title
+/// rewriting a slot a running submission reads, which the console's
+/// contract rules out.
+pub(crate) fn lite() -> bool {
+    super::entries::on() && crate::toggled!("VICTORY_D1_LITE")
+}
+
+/// Whether the heap sync makes every entry for draws (D1 or D1-lite).
+pub(crate) fn sync_makes() -> bool {
+    on() || lite()
+}
+
+/// `VICTORY_D1_LITE_VERIFY` (toggled!, off; diagnostics): at each
+/// submission, after its catch-up, every title slot its lists' tables read
+/// is checked: does SLOT_VIEW's table name an entry made from the record
+/// there now, made for draws?
+pub(crate) fn lite_verify() -> bool {
+    lite() && crate::toggled!("VICTORY_D1_LITE_VERIFY")
+}
+
 /// Whether the map is only verified.
 pub(crate) fn verify() -> bool {
     on() && victory_shader::emit::record_views_verify()
@@ -54,18 +79,73 @@ pub(crate) fn note_sync_thread() {
     SYNC_THREAD.with(|s| s.set(true));
 }
 
-/// Since the last line: entries put in the map by the sync's thread and
-/// elsewhere (the catch-up on victory-submit, or a draw), and records of
-/// ours the sync made no entry for (none free).
+/// Since the last line: entries made for draws by the sync's thread, and
+/// elsewhere (the catch-up on victory-submit).
 static PUT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// An entry went into the map (or `refused`: its group was full).
-pub(crate) fn note_put(refused: bool) {
-    if refused {
-        return;
-    }
+/// The sync made an entry for draws.
+pub(crate) fn note_made() {
     let sync = SYNC_THREAD.with(std::cell::Cell::get);
     PUT[usize::from(!sync)].fetch_add(1, Relaxed);
+}
+
+/// `VICTORY_D1_LITE_VERIFY`: per host list, the title slots (record
+/// handles) its tables read.
+static READS: std::sync::Mutex<Vec<(usize, Vec<u64>)>> = std::sync::Mutex::new(Vec::new());
+
+/// Since the last line: slots checked, wrong (SLOT_VIEW's entry made from
+/// another record), unmade (the right entry, not made for draws).
+static CHECKED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// A draw of `list` reads the title slot at `handle` through a table.
+pub(crate) fn note_read(list: &crate::host::HostList, handle: u64) {
+    if !lite_verify() {
+        return;
+    }
+    let at = std::ptr::from_ref(list) as usize;
+    let mut reads = READS.lock().unwrap_or_else(|e| e.into_inner());
+    match reads.iter_mut().find(|(l, _)| *l == at) {
+        Some((_, v)) => {
+            if v.len() < 1 << 18 {
+                v.push(handle);
+            }
+        }
+        None => reads.push((at, vec![handle])),
+    }
+}
+
+/// At a submission, after its catch-up: the slots `runs` read, checked.
+pub(crate) fn verify_submission(runs: &[&crate::host::HostList]) {
+    if !lite_verify() {
+        return;
+    }
+    let mut taken = Vec::new();
+    {
+        let mut reads = READS.lock().unwrap_or_else(|e| e.into_inner());
+        for l in runs {
+            let at = std::ptr::from_ref(*l) as usize;
+            if let Some(k) = reads.iter().position(|(r, _)| *r == at) {
+                taken.push(reads.swap_remove(k).1);
+            }
+        }
+    }
+    let (mut checked, mut wrong, mut unmade) = (0u64, 0u64, 0u64);
+    for handle in taken.into_iter().flatten() {
+        let Some((heap, index)) = crate::descriptor::shader_slot(handle) else {
+            continue;
+        };
+        let Some(host) = heap.host() else {
+            continue;
+        };
+        if let Some((same, ready)) = host.entry_shows(index, handle) {
+            checked += 1;
+            wrong += u64::from(!same);
+            unmade += u64::from(same && !ready);
+        }
+    }
+    for (k, v) in [checked, wrong, unmade].into_iter().enumerate() {
+        CHECKED[k].fetch_add(v, Relaxed);
+    }
 }
 
 /// The verify counters (`SLOT_RECORD_VERIFY`): a buffer the card adds to
@@ -108,19 +188,45 @@ pub(crate) fn verify_gpu() -> Option<u64> {
 /// With the frame line: the map's counts per frame and, verifying, the
 /// card's counters since the last line.
 pub(crate) fn line(frames: f64) {
-    if !on() || frames <= 0.0 {
+    if frames <= 0.0 {
+        return;
+    }
+    let [sync, elsewhere, _] = [0, 1, 2].map(|i| PUT[i].swap(0, Relaxed));
+    let [checked, wrong, unmade] = [0, 1, 2].map(|i| CHECKED[i].swap(0, Relaxed));
+    if sync + elsewhere > 0 || sync_makes() {
+        tracing::info!(
+            "entries made for draws by the heap sync per frame (VICTORY_D1_LITE={}, VICTORY_RECORD_VIEWS={}): {:.0} by \
+             the sync's thread, {:.0} elsewhere (the catch-up on victory-submit)",
+            u8::from(lite()),
+            u8::from(on()),
+            sync as f64 / frames,
+            elsewhere as f64 / frames,
+        );
+    }
+    if checked > 0 {
+        if wrong > 0 {
+            tracing::error!(
+                wrong,
+                "VICTORY_D1_LITE_VERIFY: a table's title slot names an entry made from another record at its submission"
+            );
+        }
+        tracing::info!(
+            "D1-lite verify per frame (VICTORY_D1_LITE_VERIFY=1): {:.0} tables' title slots checked at their \
+             submission, {:.1} wrong (SLOT_VIEW's entry made from another record), {:.1} right but not made for draws",
+            checked as f64 / frames,
+            wrong as f64 / frames,
+            unmade as f64 / frames,
+        );
+    }
+    if !on() {
         return;
     }
     use super::record_map::COUNTS;
     let [inserted, removed, refused, reused] = [0, 1, 2, 3].map(|i| COUNTS[i].swap(0, Relaxed));
-    let [sync, elsewhere, _] = [0, 1, 2].map(|i| PUT[i].swap(0, Relaxed));
     tracing::info!(
-        "record map per frame (VICTORY_RECORD_VIEWS=1): {:.0} entries put in ({:.0} by the sync's thread, {:.0} \
-         elsewhere: the catch-up on victory-submit), {:.0} let go of, {:.1} refused (their group full: SLOT_VIEW's way), \
-         {:.1} into a tomb",
+        "record map per frame (VICTORY_RECORD_VIEWS=1): {:.0} entries put in, {:.0} let go of, {:.1} refused (their \
+         group full: SLOT_VIEW's way), {:.1} into a tomb",
         inserted as f64 / frames,
-        sync as f64 / frames,
-        elsewhere as f64 / frames,
         removed as f64 / frames,
         refused as f64 / frames,
         reused as f64 / frames,

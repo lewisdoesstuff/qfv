@@ -7348,6 +7348,9 @@ impl Host {
             budget!(SyncHeaps);
             crate::descriptor::sync_heaps();
         }
+        // `VICTORY_D1_LITE_VERIFY`: the tables' slots these lists read, as
+        // the card will read them.
+        crate::descriptor::host::record_views::verify_submission(runs);
         let behind = late && flying();
         // Before this submission counts as started: what the sweep lets go
         // of is named by no list, and nothing runs now (behind flights the

@@ -166,7 +166,7 @@ static SYNCING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// The shader-visible heap holding `handle`, and the descriptor's index.
 #[cfg(windows)]
-fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
+pub(crate) fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     let &(_, _, at) = heaps
         .iter()
@@ -2559,6 +2559,11 @@ mod tests {
         };
         if crate::host::host().is_none() {
             return; // no host GPU here
+        }
+        // `VICTORY_SHOW_NEW_LATER` (off by default) is not kept under D1 or
+        // D1-lite: the sync makes a new texture's entry for draws at once.
+        if host::record_views::sync_makes() {
+            return;
         }
         let memory = unsafe {
             VirtualAlloc(

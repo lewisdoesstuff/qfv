@@ -241,7 +241,7 @@ pub(crate) static TABLE_COUNTS: [std::sync::atomic::AtomicU64; 10] =
 pub(crate) fn record_tables() -> bool {
     // R2.4 and `VICTORY_RECORD_VIEWS` both bind tables at their title slots;
     // the map's way wins.
-    if super::record_views::on() {
+    if super::record_views::sync_makes() {
         return false;
     }
     crate::toggled!("VICTORY_RECORD_TABLES")
@@ -546,8 +546,7 @@ impl Entries {
                 at.add(1).write_volatile(g);
             }
         }
-        let put = map.insert(i, g, e, crate::host::finished());
-        super::record_views::note_put(!put);
+        map.insert(i, g, e, crate::host::finished());
     }
 
     /// The dword 3 that names entry `e` ([`records_on`]); 0 for none.
@@ -709,10 +708,10 @@ impl HostHeap {
         let records = records_on();
         // `VICTORY_RECORD_VIEWS`: entries are made for draws by the sync,
         // when first named (draws make none).
-        let all = super::record_views::on();
+        let all = super::record_views::sync_makes();
         // The card reads the record where it is: its page goes up with the
         // next push (`crate::c4push`; a stamp below lands before it too).
-        if records || all {
+        if records || super::record_views::on() {
             crate::c4push::mark(handle, RECORD as u64);
         }
         let mut null_new = None;
@@ -792,6 +791,7 @@ impl HostHeap {
         };
         if all && view.is_some() && e != 0 {
             self.set_ready(e, true);
+            super::record_views::note_made();
         }
         // R2.4: a new constant entry is made viewing its copy now, before
         // any list can read it, so no draw has to make it over later.
@@ -1117,8 +1117,7 @@ impl HostHeap {
     }
 
     /// The host table's dword for title slot `title`: the entry shaders
-    /// read there (tests).
-    #[cfg(test)]
+    /// read there (tests; `VICTORY_D1_LITE_VERIFY`).
     pub(crate) fn slot_view_dword(&self, title: u32) -> u32 {
         let Some((_, _, data)) = &self.strides else {
             return 0;
@@ -1126,6 +1125,25 @@ impl HostHeap {
         let at = victory_shader::emit::SLOT_VIEW_AT as usize / 4 + title as usize;
         // SAFETY: inside the mapping (`store_slot_view`).
         unsafe { (*data as *const u32).add(at).read_volatile() }
+    }
+
+    /// `VICTORY_D1_LITE_VERIFY`: for title slot `title`, whose record (of
+    /// ours) is at `handle`: whether the entry SLOT_VIEW's table names for
+    /// it now was made from that record, and whether it is made for draws.
+    /// None for a record not of ours or a slot past the table.
+    pub(crate) fn entry_shows(&self, title: u32, handle: u64) -> Option<(bool, bool)> {
+        let entries = self.entries()?;
+        if title >= victory_shader::emit::SLOT_STRIDES_COUNT {
+            return None;
+        }
+        // SAFETY: a title slot of a live heap (a list that reads it is
+        // being submitted).
+        let record = unsafe { (handle as *const [u8; RECORD]).read_unaligned() };
+        super::record_views::key_of(&record)?;
+        let e = self.slot_view_dword(title);
+        let en = entries.lock().unwrap_or_else(|e| e.into_inner());
+        let made = en.records.get(e as usize)?;
+        Some((*made == keyed(&record), bit(&self.ready, e)))
     }
 
     /// The entry title slot `title` names now (0: none).
@@ -1749,13 +1767,19 @@ mod tests {
         let e = heap.entry_of(5);
         assert_ne!(e, 0);
         // Made with its entry if the constant has a host copy here (the
-        // sync's own make); else by this draw, at a place of our buffer.
+        // sync's own make); else by this draw, at a place of our buffer: 16
+        // bytes in under `VICTORY_PORT_CBV=aligned` (made on the 256 below),
+        // else on 256 as the copies are (a constant buffer view off 256 is
+        // invalid: this test removed the device that way, failing the
+        // SLOT_VIEW=1 suite's later GPU tests).
         let created =
             made_of(heap.id, heap.count)[e as usize].load(std::sync::atomic::Ordering::Relaxed);
         let gpu = if created != 0 {
             created
-        } else {
+        } else if crate::port_cbv::aligned() {
             base + 256 + 16
+        } else {
+            base + 256
         };
         let over = use_count(7);
         assert!(heap.table_constant(5, handle, gpu, 256, buffer.clone()));
@@ -2280,7 +2304,9 @@ mod tests {
     #[test]
     fn an_entry_made_for_draws_stays_ready_until_freed_and_reused() {
         use std::sync::atomic::Ordering::Relaxed;
-        if !on() {
+        // Draws make entries here: under D1 or D1-lite the sync does
+        // (`record_views_tests`).
+        if !on() || super::super::record_views::sync_makes() {
             return;
         }
         let Some(heap) = HostHeap::new(false, 64) else {
