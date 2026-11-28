@@ -1,4 +1,4 @@
-//! `VICTORY_GATING_PRIORITY` (toggled!, off): our threads that gate a frame
+//! `VICTORY_GATING_PRIORITY` (toggled!, on; =0 off): our threads that gate a frame
 //! (the list workers `victory-defer-N`, `victory-submit`, the wide workers
 //! `victory-wide-N`) at the title's own thread priority. review3 §7 (run
 //! 688, ETW): every logical processor busy 48% of the time, the title's
@@ -12,10 +12,15 @@
 //! 10 in the normal class, the title's; 1 `THREAD_PRIORITY_ABOVE_NORMAL`
 //! (9). A gating thread applies the switch at the top of its loop, so it
 //! follows the in-run A/B phase.
+//!
+//! Run 692 (in-run A/B, mission1, LEVEL=2): wall -3.5 +-0.6 ms (6/6 clean
+//! cycles), p90 -7.5, p99 -3.8; the title waited 7.4 ms less for
+//! recordings, run in -22 thread-ms, process CPU -8 (noise); no title
+//! starvation seen (pacing, audio or input lines). On by default.
 
 /// Whether gating threads run at the title's priority.
 pub(crate) fn on() -> bool {
-    crate::toggled!("VICTORY_GATING_PRIORITY")
+    crate::toggled!("VICTORY_GATING_PRIORITY", on)
 }
 
 /// The priority asked for when on (`VICTORY_GATING_PRIORITY_LEVEL`).
