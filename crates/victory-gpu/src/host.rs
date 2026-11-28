@@ -4700,7 +4700,13 @@ fn claim_lazy(
                 continue;
             }
             if !registered {
-                crate::lazy_back::register(shadow.id(), &shadow.buffer, start, end - start);
+                crate::lazy_back::register(
+                    shadow.id(),
+                    &shadow.buffer,
+                    start,
+                    end - start,
+                    shadow.res(0),
+                );
                 registered = true;
             }
             let mut cursor = from;
@@ -5563,7 +5569,7 @@ impl Host {
                                     &landing,
                                     at,
                                     staging,
-                                    a as u64,
+                                    shadow.res(a as u64),
                                     (b - a) as u64,
                                 );
                                 at += (b - a) as u64;
@@ -5608,7 +5614,10 @@ impl Host {
                         for (shadow, ranges, masked) in &dirty {
                             // Masked pages (`crate::merge_mask`) go only
                             // through the pass.
+                            // (Not a copy with a bias, `Shadow::res`: the
+                            // pass takes offsets from the buffers' start.)
                             if (ranges.len() >= crate::card_scatter::LEAST || !masked.is_empty())
+                                && shadow.res(0) == 0
                                 && let Some((staging, _, _)) = shadow.card_sides()
                             {
                                 copies.push((
@@ -5666,16 +5675,16 @@ impl Host {
                                 match &landed {
                                     Some(landing) => list.CopyBufferRegion(
                                         &shadow.buffer,
-                                        a as u64,
+                                        shadow.res(a as u64),
                                         landing,
                                         at,
                                         (b - a) as u64,
                                     ),
                                     None => list.CopyBufferRegion(
                                         &shadow.buffer,
-                                        a as u64,
+                                        shadow.res(a as u64),
                                         staging,
-                                        a as u64,
+                                        shadow.res(a as u64),
                                         (b - a) as u64,
                                     ),
                                 }
@@ -5705,10 +5714,7 @@ impl Host {
                         }
                         list.SetComputeRootSignature(&work.root);
                         list.SetPipelineState(&work.pso);
-                        list.SetComputeRootShaderResourceView(
-                            1,
-                            shadow.buffer.GetGPUVirtualAddress(),
-                        );
+                        list.SetComputeRootShaderResourceView(1, shadow.res_va());
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(
                             3,
@@ -5878,10 +5884,7 @@ impl Host {
                             if flown { 2 } else { 1 },
                         ];
                         list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
-                        list.SetComputeRootShaderResourceView(
-                            1,
-                            r.shadow.buffer.GetGPUVirtualAddress(),
-                        );
+                        list.SetComputeRootShaderResourceView(1, r.shadow.res_va());
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
                         let (x, y, z) = card_compare_groups(r.span.pieces);
                         list.Dispatch(x, y, z);
@@ -5932,10 +5935,7 @@ impl Host {
                                 groups,
                             ];
                             list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
-                            list.SetComputeRootShaderResourceView(
-                                1,
-                                r.shadow.buffer.GetGPUVirtualAddress(),
-                            );
+                            list.SetComputeRootShaderResourceView(1, r.shadow.res_va());
                             list.Dispatch(groups, 1, 1);
                         }
                         plan.inflight = every;
@@ -6216,7 +6216,7 @@ impl Host {
                 copy.run(
                     &buffer,
                     pieces.iter().map(|(shadow, lo, hi, at)| {
-                        (*at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64)
+                        (*at, &shadow.buffer, shadow.res(*lo as u64), (*hi - *lo) as u64)
                     }),
                     &fence,
                     sent,
@@ -6262,7 +6262,7 @@ impl Host {
                             &buffer,
                             *at,
                             &shadow.buffer,
-                            *lo as u64,
+                            shadow.res(*lo as u64),
                             (*hi - *lo) as u64,
                         );
                     }
@@ -6297,7 +6297,7 @@ impl Host {
                         &buffer,
                         *at,
                         &shadow.buffer,
-                        *lo as u64,
+                        shadow.res(*lo as u64),
                         (*hi - *lo) as u64,
                     );
                 }
@@ -6782,7 +6782,7 @@ impl Host {
                                 fetched,
                                 at,
                                 &plan.ranges[i].shadow.buffer,
-                                lo as u64,
+                                plan.ranges[i].shadow.res(lo as u64),
                                 (hi - lo) as u64,
                             );
                         }
@@ -6807,7 +6807,7 @@ impl Host {
                             fetched,
                             at,
                             &plan.ranges[i].shadow.buffer,
-                            lo as u64,
+                            plan.ranges[i].shadow.res(lo as u64),
                             (hi - lo) as u64,
                         );
                     }

@@ -40,6 +40,22 @@ mod queue2_tests {
 
     #[test]
     fn warp_title_bytes_go_up_and_shader_writes_come_back_whatever_the_queues() {
+        round_trip(0);
+    }
+
+    /// The same with the title buffer off a 64 KiB line and its copy made
+    /// from the line below (`Shadow::bias`, `VICTORY_C4_UNALIGNED`): every
+    /// offset of the card paths (sends, hashes, compares, fetches, merges)
+    /// goes through the bias, and title memory comes out the same.
+    #[test]
+    fn warp_a_copy_with_a_bias_takes_the_same_round_trip() {
+        crate::shadow::UNALIGNED_FORCE.with(|f| f.set(true));
+        round_trip(0x3100);
+        crate::shadow::UNALIGNED_FORCE.with(|f| f.set(false));
+    }
+
+    /// The round trip of title memory from `bias` bytes past a 64 KiB line.
+    fn round_trip(bias: usize) {
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
         };
@@ -63,24 +79,32 @@ mod queue2_tests {
         const PIECE: usize = 64 << 10;
         const LEN: usize = 4 << 20;
         const ROUNDS: usize = 12;
-        // "Title memory": write-watched, as the title's is.
+        // "Title memory": write-watched, as the title's is; the buffer
+        // `bias` bytes in.
         // SAFETY: a plain allocation of our own.
-        let title = unsafe {
+        let base = unsafe {
             VirtualAlloc(
                 std::ptr::null(),
-                LEN,
+                LEN + PIECE,
                 MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
                 PAGE_READWRITE,
             )
         } as *mut u8;
-        assert!(!title.is_null());
+        assert!(!base.is_null());
+        // SAFETY: inside the allocation.
+        let title = unsafe { base.add(bias) };
         let dword = |at: usize| unsafe { title.add(at).cast::<u32>() };
         for i in 0..LEN / 4 {
             // SAFETY: inside the allocation.
             unsafe { dword(i * 4).write_volatile(0x5A00_0000 | i as u32) };
         }
-        crate::shadow::register(0x51_5151, title as u64, LEN as u64);
+        crate::shadow::register(0x51_5151 + bias, title as u64, LEN as u64);
         let shadow = crate::shadow::find(title as u64, LEN as u64).expect("a host copy");
+        assert_eq!(
+            shadow.res(0),
+            if shadow.carded() { bias as u64 } else { 0 },
+            "the copy's bias"
+        );
         if !shadow.carded() {
             eprintln!(
                 "queue2_tests: skipped, the copy is not in the card's memory (VICTORY_CARD_BUFFERS_MIN_MB=1)"
@@ -135,7 +159,7 @@ mod queue2_tests {
                 list.list
                     .SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
                 list.list
-                    .SetComputeRootUnorderedAccessView(1, shadow.buffer.GetGPUVirtualAddress());
+                    .SetComputeRootUnorderedAccessView(1, shadow.gpu(title as u64));
                 list.list.Dispatch(1, 1, 1);
             }
             list.close();
@@ -837,6 +861,22 @@ void main() { memory.Store(to, memory.Load(from) + add); }
 
     #[test]
     fn r1_pushes_writes_and_leaves_cleanly() {
+        r1_round(0);
+    }
+
+    /// The same for a title buffer off a 64 KiB line whose copy is made
+    /// from the line below (`Shadow::bias`, `VICTORY_C4_UNALIGNED`): on the
+    /// real card its tiles are the title's, so it is in the table, and R1's
+    /// pushes, the reads through the table and the shaders' writes coming
+    /// back all go through the bias.
+    #[test]
+    fn r1_a_copy_with_a_bias_is_in_the_table_and_round_trips() {
+        crate::shadow::UNALIGNED_FORCE.with(|f| f.set(true));
+        r1_round(0x3100);
+        crate::shadow::UNALIGNED_FORCE.with(|f| f.set(false));
+    }
+
+    fn r1_round(bias: usize) {
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };
@@ -849,15 +889,16 @@ void main() { memory.Store(to, memory.Load(from) + add); }
         // the copy is not in the table and this says so.)
         const LEN: usize = 4 << 20;
         let piece = TILE as usize;
-        // "Title memory", write-watched, under the table's 2^37.
-        let title = (0..64u64)
+        // "Title memory", write-watched, under the table's 2^37; the
+        // buffer `bias` bytes in.
+        let base = (0..64u64)
             .map(|k| (1u64 << 34) + (5 << 30) + k * (1 << 30))
             .find_map(|at| {
                 // SAFETY: a fresh allocation of ours where the range is free.
                 let p = unsafe {
                     VirtualAlloc(
                         at as *const _,
-                        LEN,
+                        LEN + piece,
                         MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
                         PAGE_READWRITE,
                     )
@@ -865,12 +906,14 @@ void main() { memory.Store(to, memory.Load(from) + add); }
                 (!p.is_null()).then_some(p as *mut u8)
             })
             .expect("title memory under 2^37");
+        // SAFETY: inside the allocation.
+        let title = unsafe { base.add(bias) };
         let dword = |at: usize| unsafe { title.add(at).cast::<u32>() };
         for i in 0..LEN / 4 {
             // SAFETY: inside the allocation.
             unsafe { dword(i * 4).write_volatile(0x5A00_0000 | i as u32) };
         }
-        crate::shadow::register(0x52_3131, title as u64, LEN as u64);
+        crate::shadow::register(0x52_3131 + bias, title as u64, LEN as u64);
         let shadow = crate::shadow::find(title as u64, LEN as u64).expect("a host copy");
         if !shadow.carded() {
             eprintln!(
@@ -878,6 +921,7 @@ void main() { memory.Store(to, memory.Load(from) + add); }
             );
             return;
         }
+        assert_eq!(shadow.res(0), bias as u64, "the copy's bias");
         let read = pipeline(&host, READ);
         let add = pipeline(&host, ADD);
         let out =
@@ -950,6 +994,10 @@ void main() { memory.Store(to, memory.Load(from) + add); }
             crate::shadow::R1_FORCE.store(0, Ordering::Relaxed);
             return;
         }
+        assert!(
+            crate::c4read::table_covers(title as u64, LEN as u64).is_some(),
+            "the copy is in the table (bias {bias:#x})"
+        );
         assert_eq!(
             shadow.r1_state(),
             1,
@@ -1004,7 +1052,7 @@ void main() { memory.Store(to, memory.Load(from) + add); }
             list.list
                 .SetComputeRoot32BitConstants(0, 3, c.as_ptr().cast(), 0);
             list.list
-                .SetComputeRootUnorderedAccessView(1, shadow.buffer.GetGPUVirtualAddress());
+                .SetComputeRootUnorderedAccessView(1, shadow.gpu(title as u64));
             list.list.Dispatch(1, 1, 1);
         }
         list.close();
@@ -1027,8 +1075,9 @@ void main() { memory.Store(to, memory.Load(from) + add); }
         }
         crate::shadow::R1_FORCE.store(0, Ordering::Relaxed);
         drop(lists);
+        crate::shadow::unregister(0x52_3131 + bias, title as u64);
         drop(shadow);
         // SAFETY: ours, released once.
-        unsafe { VirtualFree(title.cast(), 0, MEM_RELEASE) };
+        unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) };
     }
 }

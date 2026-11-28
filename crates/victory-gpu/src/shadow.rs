@@ -109,6 +109,14 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// With [`unaligned_on_tiles`]: the bytes from the first byte of the
+    /// copy's buffers (card side and CPU side alike) to `start`. A card copy
+    /// of a title buffer that starts off a 64 KiB line is made from the line
+    /// below, so its tiles are the title's and it can be in the table. Every
+    /// offset into either buffer is the copy's own offset plus this
+    /// ([`Shadow::res`]); `data` points `bias` bytes into the CPU side's
+    /// mapping and `gpu` `bias` bytes into the card side. 0 otherwise.
+    bias: u64,
     /// R1 ([`r1_switch`]): [`R1_OLD`], [`R1_ON`] or [`R1_NEVER`].
     r1: AtomicU8,
     /// R1: pages (indices from `start`'s page) whose CPU side is older than
@@ -253,7 +261,7 @@ pub(crate) fn class_line(frames: f64) {
         .map(|x| x.swap(0, Ordering::Relaxed))
         .collect();
     tracing::info!(
-        "copies' cost per frame by class (summed over threads; diagnostics): {}; R1 drain (VICTORY_R1_DRAIN): {:.0} refreshes by marks spanning {:.0} pages, {:.0} marked runs asked ({:.0} pages), {} askings refused, {:.0} refreshes outside a standing asking (the old way), {:.0} outside one but all guarded view memory (drained); not covered: {:.0} with holes, {:.0} view memory mixed with write-watched, {:.0} write-watched with no asking standing, {:.0} write-watched joined to the standing asking (drained), {:.0} write-watched the kernel did not answer; {:.0} pages remapped (marked whole)",
+        "copies' cost per frame by class (summed over threads; diagnostics): {}; R1 drain (VICTORY_R1_DRAIN): {:.0} refreshes by marks spanning {:.0} pages, {:.0} marked runs asked ({:.0} pages), {} askings refused, {:.0} refreshes outside a standing asking (the old way), {:.0} outside one but all guarded view memory (drained); not covered: {:.0} with holes, {:.0} view memory mixed with write-watched, {:.0} write-watched with no asking standing, {:.0} write-watched joined to the standing asking (drained), {:.0} write-watched the kernel did not answer; {:.0} pages remapped (marked whole); card copies with a bias (VICTORY_C4_UNALIGNED) {} made so far, {} of them in the table",
         parts.join("; "),
         d[0] as f64 / frames,
         d[1] as f64 / frames,
@@ -268,6 +276,8 @@ pub(crate) fn class_line(frames: f64) {
         d[10] as f64 / frames,
         d[11] as f64 / frames,
         crate::r1dirty::REMAPPED.swap(0, Ordering::Relaxed) as f64 / frames,
+        UNALIGNED[0].load(Ordering::Relaxed),
+        UNALIGNED[1].load(Ordering::Relaxed),
     );
 }
 
@@ -726,6 +736,54 @@ fn card_for(start: u64, size: u64) -> Option<(ID3D12Resource, Option<CardBacking
     }
     buffer
 }
+
+/// Whether a card copy of a title buffer that starts off a 64 KiB line is
+/// made from the line below, both its sides biased, so its tiles are the
+/// title's and it can be in the table (`VICTORY_C4_UNALIGNED=1`; off by
+/// default; read once: a copy keeps the bias it was made with, so the
+/// switch is not for the in-run A/B). R1-WIDEN population 2: run 684's
+/// copies outside the table were all card copies off the table's tiles,
+/// 12.4 ms a frame, and C4-3 turned down 108.6 unaligned a frame while
+/// loading against 19.3 made.
+fn unaligned_on_tiles() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_C4_UNALIGNED").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`unaligned_on_tiles`] on this thread whatever the
+    /// environment, C4-3 or not (a card copy off the table's tiles takes the
+    /// bias too: the offsets are what is tested).
+    pub(crate) static UNALIGNED_FORCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The bias a copy of the title buffer `[start, start + len)` takes
+/// ([`Shadow::bias`]), if [`unaligned_on_tiles`] and C4-3 say so: its start
+/// off a 64 KiB line, on 256 bytes (so every view's offset keeps the
+/// alignment it has without one: constant views 256, raw views 16).
+fn unaligned_bias(start: u64, len: u64) -> Option<u64> {
+    #[cfg(test)]
+    let forced = UNALIGNED_FORCE.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let forced = false;
+    let on = forced || (unaligned_on_tiles() && c4_read_on());
+    let bias = start % (1 << 16);
+    (on && bias != 0 && bias.is_multiple_of(256) && len > 0).then_some(bias)
+}
+
+#[cfg(windows)]
+fn c4_read_on() -> bool {
+    crate::c4read::on()
+}
+#[cfg(not(windows))]
+fn c4_read_on() -> bool {
+    false
+}
+
+/// Copies made with a bias ([`unaligned_bias`]), and of them those in the
+/// table, since the start.
+pub(crate) static UNALIGNED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// C4-3's tiles for a copy in the card's memory (`crate::c4read`), if any.
 #[cfg(windows)]
@@ -3334,7 +3392,8 @@ impl Drop for Shadow {
             if window {
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
             } else {
-                CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
+                // Counted with the bytes below `start` (`Shadow::bias`).
+                CARD_BYTES[0].fetch_sub(card.size + self.bias, Ordering::Relaxed);
             }
             if card
                 .before
@@ -3730,7 +3789,7 @@ impl Shadow {
     pub(crate) fn buffer_va(&self) -> u64 {
         #[cfg(windows)]
         if let Some(va) = self.table_va(self.start) {
-            return va;
+            return va - self.bias;
         }
         // SAFETY: a live buffer.
         unsafe { self.buffer.GetGPUVirtualAddress() }
@@ -3781,7 +3840,22 @@ impl Shadow {
 
     /// Offset of a title address from the buffer's start.
     pub(crate) fn offset(&self, address: u64) -> u64 {
-        address - self.start + self.place.as_ref().map_or(0, |place| place.1)
+        address - self.start + self.place.as_ref().map_or(0, |place| place.1) + self.bias
+    }
+
+    /// The offset in the copy's buffers (card side and CPU side) of the
+    /// copy's own offset `off` (from `start`): `off` plus [`Shadow::bias`].
+    /// Every offset handed to Direct3D for those buffers goes through it.
+    pub(crate) fn res(&self, off: u64) -> u64 {
+        off + self.bias
+    }
+
+    /// The GPU address of the card side's (or the only buffer's) offset
+    /// `res(0)`: where the copy's own offset 0 is, for passes that take
+    /// offsets from `start` (hashes, compares).
+    pub(crate) fn res_va(&self) -> u64 {
+        // SAFETY: a live buffer.
+        unsafe { self.buffer.GetGPUVirtualAddress() + self.bias }
     }
 
     /// Title memory `[start, start + len)` in place: `placed` is a buffer
@@ -3914,6 +3988,7 @@ impl Shadow {
             uploaded: 0,
             flight_slot: std::sync::atomic::AtomicU64::new(0),
             place: None,
+            bias: 0,
             r1: AtomicU8::new(R1_OLD),
             unsynced: Mutex::new(None),
         }
@@ -5702,7 +5777,7 @@ impl Shadow {
             && crate::c4push::stage(
                 &host.device,
                 &self.buffer,
-                (from - start) as u64,
+                self.res((from - start) as u64),
                 from,
                 to - from,
             )
@@ -6948,11 +7023,42 @@ fn lookup_tables(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
-        let (buffer, data) = host()?.shared_buffer(size)?;
+        // Off a 64 KiB line, with `unaligned_on_tiles`: both sides from the
+        // line below, so the card side's tiles are the title's and the copy
+        // can be in the table (`Shadow::bias`).
+        let bias = unaligned_bias(key.0, len);
+        let sides = bias.and_then(|bias| {
+            let wide = (len + bias).next_multiple_of(1 << 16);
+            let (staging, data) = host()?.shared_buffer(wide)?;
+            match card_for(key.0 - bias, wide) {
+                Some(card) => {
+                    UNALIGNED[0].fetch_add(1, Ordering::Relaxed);
+                    #[cfg(windows)]
+                    if card.1.as_ref().is_some_and(|c| c.in_table()) {
+                        UNALIGNED[1].fetch_add(1, Ordering::Relaxed);
+                    }
+                    // SAFETY: inside the mapping (`bias` < `wide`).
+                    Some((staging, unsafe { data.add(bias as usize) }, wide - bias, bias, card))
+                }
+                // No card side: made as before, with no bias.
+                None => None,
+            }
+        });
+        let (bias, size, buffer, data, carded) = match sides {
+            Some((staging, data, size, bias, card)) => (bias, size, staging, data, Some(card)),
+            None => {
+                let (buffer, data) = host()?.shared_buffer(size)?;
+                (0, size, buffer, data, None)
+            }
+        };
         crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
         // A big one, with `cards`: shaders get a buffer in the card's own
         // memory, and the one just made is the CPU's side.
-        let (buffer, card) = match card_for(key.0, size) {
+        let made = match carded {
+            Some(card) => Some(card),
+            None => card_for(key.0, size),
+        };
+        let (buffer, card) = match made {
             Some((on_card, c4)) => {
                 crate::host::name(&on_card, || {
                     format!("title buffer {:#x}+{len:#x} on the card", key.0)
@@ -6981,7 +7087,7 @@ fn lookup_tables(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         };
         placed_count(size, card.is_some());
         // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() } + bias;
         if len >= 16 << 20 {
             tracing::info!(
                 start = format_args!("{:#x}", key.0),
@@ -6997,6 +7103,7 @@ fn lookup_tables(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         }
         let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
         shadow.card = card;
+        shadow.bias = bias;
         #[cfg(windows)]
         shadow.note_staging();
         let shadow = Arc::new(shadow);
