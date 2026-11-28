@@ -60,11 +60,14 @@ const RACE: u64 = 2;
 const MAX_UNITS: usize = 16384;
 
 /// The probe's level from `VICTORY_READBACK_PROBE`: 0 off, 1 copied-back
-/// bytes sampled, 2 refreshed bytes sampled too.
+/// bytes sampled, 2 refreshed bytes and the shader-visible descriptor heaps
+/// sampled too, 3 the heaps alone (run 695 died at level 2: an unhandled
+/// write fault on a refresh-sampled range).
 fn level_of(value: Option<&str>) -> u8 {
     match value.map(str::trim) {
         Some("1") => 1,
         Some("2") => 2,
+        Some("3") => 3,
         _ => 0,
     }
 }
@@ -75,9 +78,15 @@ fn level() -> u8 {
         let level = level_of(std::env::var("VICTORY_READBACK_PROBE").ok().as_deref());
         if level > 0 {
             tracing::info!(
-                "copy-back read probe on (VICTORY_READBACK_PROBE={level}): one 4 KiB unit in {} copied back{} is guarded until something touches it",
-                every(),
-                if level == 2 { " or refreshed" } else { "" }
+                "copy-back read probe on (VICTORY_READBACK_PROBE={level}): {}",
+                match level {
+                    3 => format!("only the shader-visible descriptor heaps, {HEAP_PER_PRESENT} units a present, are guarded until something touches them"),
+                    _ => format!(
+                        "one 4 KiB unit in {} copied back{} is guarded until something touches it",
+                        every(),
+                        if level == 2 { " or refreshed (and the descriptor heaps)" } else { "" }
+                    ),
+                }
             );
         }
         level
@@ -386,6 +395,9 @@ fn picked(unit: usize, present: u64) -> bool {
 /// Our copy-back wrote title memory `[at, at + len)`, into a buffer copy of
 /// `copy_len` bytes: samples some of its units.
 pub(crate) fn copied_back(at: usize, len: usize, copy_len: u64) {
+    if level() == 3 {
+        return;
+    }
     sample(at, len, copy_len, 0);
 }
 
@@ -686,7 +698,7 @@ pub(crate) fn frame() {
         let present = p.present;
         p.ended.retain(|_, e| present - *e <= RACE);
         ended = std::mem::take(&mut p.by_hint);
-        heap = refresh_too();
+        heap = level() >= 2;
         let now = std::time::Instant::now();
         let since = *p.last_line.get_or_insert(now);
         if now.duration_since(since).as_secs() < 10 {
@@ -847,6 +859,7 @@ mod tests {
         assert_eq!(level_of(Some("1")), 1);
         assert_eq!(level_of(Some("2")), 2);
         assert_eq!(level_of(Some(" 2 ")), 2);
+        assert_eq!(level_of(Some("3")), 3);
     }
 
     /// The write watch changing a sampled unit's protection takes its
