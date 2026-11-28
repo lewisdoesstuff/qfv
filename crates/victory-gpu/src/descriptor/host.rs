@@ -55,6 +55,13 @@ pub(crate) use slots::FORCE_LATER;
 #[cfg(feature = "diagnostics")]
 pub(crate) use slots::{NEW_LATER, show_new_later};
 
+impl Drop for HostHeap {
+    fn drop(&mut self) {
+        // The run of slots `crate::memory` keeps in it is gone with it.
+        crate::memory::heap_gone(self.id);
+    }
+}
+
 pub(crate) struct HostHeap {
     pub(crate) heap: ID3D12DescriptorHeap,
     /// Which host heap this is, never reused ([`HostHeap::release`]).

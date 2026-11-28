@@ -70,9 +70,11 @@ struct Memory {
     faults: (ID3D12Resource, *mut u32, u64),
     /// Copy `n` is `copies[n - 1]`.
     copies: Vec<Arc<Shadow>>,
-    /// Per host view heap (by address): the first slot of its run, and how
-    /// many copies have their view there.
-    heaps: HashMap<usize, (u32, u32)>,
+    /// Per host view heap (by [`HostHeap::id`], not its address: a heap
+    /// made where a dropped one was is not that heap, and holds none of its
+    /// slots): the first slot of its run, and how many copies have their
+    /// view there. A dropped heap's entry goes ([`heap_gone`]).
+    heaps: HashMap<u64, (u32, u32)>,
     /// The frame the faults were last read in.
     frame: u64,
     /// Pages asked for this frame that are not the title's memory.
@@ -84,6 +86,33 @@ struct Memory {
 unsafe impl Send for Memory {}
 
 static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
+
+/// Host view heaps dropped since [`Memory::heaps`] was last brought up to
+/// date (by [`HostHeap::id`]). A leaf lock: a heap's drop takes no other.
+static GONE: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// The host view heap `id` is gone: its run of slots with it.
+pub(crate) fn heap_gone(id: u64) {
+    GONE.lock().unwrap_or_else(|e| e.into_inner()).push(id);
+}
+
+impl Memory {
+    /// The run of slots `heap` keeps the copies' views in, and how many of
+    /// them have their view there: taken from the heap the first time, held
+    /// for the heap's life (not given back with a list's slots).
+    fn run(&mut self, heap: &HostHeap) -> Option<(u32, u32)> {
+        for id in std::mem::take(&mut *GONE.lock().unwrap_or_else(|e| e.into_inner())) {
+            self.heaps.remove(&id);
+        }
+        if let Some(&run) = self.heaps.get(&heap.id) {
+            return Some(run);
+        }
+        let base = heap.dynamic(COPIES + 1)?;
+        heap.null_raw_uav_at(base);
+        self.heaps.insert(heap.id, (base, 0));
+        Some((base, 0))
+    }
+}
 
 /// What a draw binds.
 pub(crate) struct Ready {
@@ -283,21 +312,12 @@ pub(crate) fn ready(
             m.name(u64::from(c) << 8);
         }
     }
-    let key = std::ptr::from_ref(heap) as usize;
-    let (base, made) = match m.heaps.get(&key) {
-        Some(&run) => run,
-        None => {
-            // Held for the heap's life: not given back with a list's slots.
-            let base = heap.dynamic(COPIES + 1)?;
-            heap.null_raw_uav_at(base);
-            (base, 0)
-        }
-    };
+    let (base, made) = m.run(heap)?;
     for (n, shadow) in m.copies.iter().enumerate().skip(made as usize) {
         let (_, len) = shadow.span();
         heap.raw_uav_at(base + 1 + n as u32, &shadow.buffer, 0, len);
     }
-    m.heaps.insert(key, (base, m.copies.len() as u32));
+    m.heaps.insert(heap.id, (base, m.copies.len() as u32));
     // Once per list, and for copies numbered since: the builder alone
     // dispatches hundreds of times a frame.
     // shortcut: a copy another list numbers meanwhile is brought up to date
@@ -324,4 +344,58 @@ pub(crate) fn ready(
         faults: m.faults.2,
         base,
     })
+}
+
+#[cfg(test)]
+mod heap_tests {
+    use super::*;
+
+    /// A heap made where a dropped one was takes a run of its own: the run
+    /// the dropped heap kept is not looked for in the new one, whose
+    /// allocator would hand those slots out again (upstream #3611's hole,
+    /// here keyed by heap).
+    #[test]
+    fn a_new_heap_at_a_dropped_ones_address_takes_its_own_run() {
+        let Some(first) = HostHeap::new(false, 64) else {
+            return; // No host device.
+        };
+        let mut slot = Some(first);
+        let at = std::ptr::from_ref(slot.as_ref().unwrap()) as usize;
+        let run = |heap: &HostHeap| {
+            let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                *guard = Memory::new();
+            }
+            guard.as_mut().and_then(|m| m.run(heap))
+        };
+        let (old, _) = run(slot.as_ref().unwrap()).expect("a run");
+        let old_id = slot.as_ref().unwrap().id;
+        // Asked again: the same run.
+        assert_eq!(run(slot.as_ref().unwrap()).map(|r| r.0), Some(old));
+        drop(slot.take());
+        slot = Some(HostHeap::new(false, 64).expect("a second heap"));
+        let heap = slot.as_ref().unwrap();
+        assert_eq!(std::ptr::from_ref(heap) as usize, at, "the same address");
+        assert_ne!(heap.id, old_id);
+        let (new, made) = run(heap).expect("a run of its own");
+        assert_eq!(made, 0, "no copy's view is in the new heap yet");
+        // The run is the new heap's: what it hands out next is past it.
+        let next = heap.dynamic(1).expect("a slot");
+        assert!(
+            next < new || next > new + COPIES,
+            "slot {next} is in the run {new}..={}",
+            new + COPIES
+        );
+        assert!(
+            !MEMORY
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_mut()
+                .is_some_and(|m| {
+                    m.run(heap);
+                    m.heaps.contains_key(&old_id)
+                }),
+            "the dropped heap's run is forgotten"
+        );
+    }
 }
