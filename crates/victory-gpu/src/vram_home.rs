@@ -40,10 +40,13 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 /// `VICTORY_VRAM_HOME`: 0 off, 1 on, 2 on with the verify counts.
 pub(crate) fn mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    // On by default (landed 11-29; runs 708-711: copied bytes -12 MB/f,
+    // preparing -3.2 ms, the cinematic -8 ms, the world within noise);
+    // `=0` off, `=verify` adds the diagnostics' checks.
     *MODE.get_or_init(|| match std::env::var("VICTORY_VRAM_HOME").as_deref() {
-        Ok("1") => 1,
+        Ok("0") => 0,
         Ok("verify") | Ok("2") => 2,
-        _ => 0,
+        _ => 1,
     })
 }
 
