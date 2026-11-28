@@ -10356,6 +10356,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
 /// After a failed bulk read into host memory, skip contiguous holes. Never
 /// cache the query across copies: the title may remap the same address.
 fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
+    crate::vram_home::plain_read(src as usize, len);
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualQuery,
     };
@@ -10422,6 +10423,13 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
     crate::owner::before_our_read(src as usize, dst.len());
     #[cfg(feature = "diagnostics")]
     crate::backreads::touched(src as usize, dst.len(), false);
+    // Home memory (`crate::vram_home`): mapped whole for good, and a plain
+    // load of it crosses the bus at 34-42 MB/s (streaming loads 450-590;
+    // run 705: the texture read-backs' landings, ~5 MB a frame, 100+ ms).
+    if crate::vram_home::inside(src as usize, dst.len()) {
+        crate::vram_home::copy_from(dst.as_mut_ptr(), src, dst.len(), crate::vram_home::Site::ReadInto);
+        return true;
+    }
     // In place first, if asked for (`crate::plaincopy`): the destination is
     // memory of ours, as in `copy_mapped`.
     crate::plaincopy::copy(dst.as_mut_ptr(), src, dst.len())
@@ -10431,6 +10439,7 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
 /// Copies `len` bytes from `src` to `dst` unless a source page is not
 /// readable.
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    crate::vram_home::plain_read(src as usize, len);
     // In user mode (`crate::safe_copy`) up to its size: a page that faults
     // comes back as a failure, and the caller's fallback reads around what
     // is missing through the kernel, as after a failed kernel copy. The
@@ -10450,6 +10459,7 @@ fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
 /// again. A fault costs an exception dispatch, several microseconds; run 86
 /// took 6,126 a frame in such retries, for 312 copies that failed.
 fn read_kernel(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    crate::vram_home::plain_read(src as usize, len);
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut done = 0;

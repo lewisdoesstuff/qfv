@@ -104,6 +104,24 @@ static ASKED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// microseconds detiling.
 static TEXTURES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
+/// Plain reads of home memory (a load of the card's memory across the bus
+/// at 34-42 MB/s, offline `read_speed_of_home_memory`; streaming loads
+/// 450-590 MB/s): calls and bytes, by the read paths that should send it to
+/// [`copy_from`] instead (`host::read_into`'s fallbacks, the kernel's copy,
+/// `plaincopy`). Should stay 0.
+static PLAIN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Counts a plain read of `[at, at + len)` if any of it is home memory.
+#[inline]
+#[track_caller]
+pub(crate) fn plain_read(at: usize, len: usize) {
+    if touches(at, len) {
+        PLAIN[0].fetch_add(1, Relaxed);
+        PLAIN[1].fetch_add(len as u64, Relaxed);
+        said_where(std::panic::Location::caller());
+    }
+}
+
 /// A home texture's refresh: `bytes` read and hashed in `us` µs, and
 /// detiled in `detile_us` µs if its hash changed (`detiled`).
 pub(crate) fn texture(bytes: usize, us: u64, detiled: bool, detile_us: u64) {
@@ -226,7 +244,7 @@ const S_PLACE_MS: usize = 4;
 const S_IN_PLACE: usize = 5;
 const S_STREAMED: usize = 6;
 /// The arena's residency priority: 0 normal (not asked), 1 asked and refused, 2 the maximum.
-const S_PRIORITY: usize = 10;
+const S_PRIORITY: usize = 11;
 
 /// Where a streaming read of home memory came from.
 #[derive(Clone, Copy)]
@@ -240,8 +258,11 @@ pub(crate) enum Site {
     /// Anything else.
     #[cfg_attr(not(test), allow(dead_code))]
     Other = 3,
+    /// `host::read_into` and `plaincopy` (texture read-backs' landings,
+    /// fills of upload memory).
+    ReadInto = 4,
 }
-const SITE_NAMES: [&str; 4] = ["the kernel's copy", "textures", "draws", "other"];
+const SITE_NAMES: [&str; 5] = ["the kernel's copy", "textures", "draws", "other", "read_into"];
 
 /// A GPU_UPLOAD heap of `len` bytes, a buffer over all of it, mapped: the
 /// heap, the buffer, and where the mapping is.
@@ -569,7 +590,7 @@ pub(crate) fn line(frames: f64) {
     if !on() {
         return;
     }
-    static FRAMES: std::sync::Mutex<(f64, [u64; 10])> = std::sync::Mutex::new((0.0, [0; 10]));
+    static FRAMES: std::sync::Mutex<(f64, [u64; 12])> = std::sync::Mutex::new((0.0, [0; 12]));
     FRAMES.lock().unwrap_or_else(|e| e.into_inner()).0 += frames;
     let mb = |v: u64| v >> 20;
     let memory = crate::host::host().and_then(|h| h.video_memory());
@@ -593,16 +614,14 @@ pub(crate) fn line(frames: f64) {
     if !LINES.fetch_add(1, Relaxed).is_multiple_of(5) {
         return;
     }
-    let now: [u64; 10] = std::array::from_fn(|i| {
-        if i < 5 {
-            ASKED[i].load(Relaxed)
-        } else {
-            TEXTURES[i - 5].load(Relaxed)
-        }
+    let now: [u64; 12] = std::array::from_fn(|i| match i {
+        0..5 => ASKED[i].load(Relaxed),
+        5..10 => TEXTURES[i - 5].load(Relaxed),
+        _ => PLAIN[i - 10].load(Relaxed),
     });
     let (span, since) = {
         let mut g = FRAMES.lock().unwrap_or_else(|e| e.into_inner());
-        let since: [u64; 10] = std::array::from_fn(|i| now[i] - g.1[i]);
+        let since: [u64; 12] = std::array::from_fn(|i| now[i] - g.1[i]);
         let span = std::mem::take(&mut g.0);
         g.1 = now;
         (span.max(1.0), since)
@@ -632,8 +651,15 @@ pub(crate) fn line(frames: f64) {
         now[6] >> 20,
         now[8]
     );
+    tracing::info!(
+        "VRAM home: plain reads of home memory a frame (should be 0; a plain load of the card's memory runs at 34-42 MB/s): {:.2} reads, {:.2} MB; since the start {} reads, {} MB",
+        f(10),
+        f(11) / (1 << 20) as f64,
+        now[10],
+        now[11] >> 20
+    );
     let s: Vec<u64> = STATS.iter().map(|x| x.load(Relaxed)).collect();
-    let streamed: Vec<String> = (0..4)
+    let streamed: Vec<String> = (0..5)
         .map(|i| format!("{} {} MB", SITE_NAMES[i], mb(s[S_STREAMED + i])))
         .collect();
     let (budget, used, shared) = memory.map_or((0, 0, 0), |m| (m[0], m[1], m[3]));
@@ -1079,6 +1105,281 @@ mod tests {
         // SAFETY: a plain question.
         let removed = unsafe { gpu.device.GetDeviceRemovedReason() };
         assert!(removed.is_ok(), "{removed:?}");
+    }
+
+    /// Run 705/706's matrix (ignored; under gpu-test.sh): what stalls the
+    /// card with home memory on. The arena at the maximum priority, the card
+    /// filled to 703's level, and per "frame" one submission that reads the
+    /// arena (8 x 32 MB at spread places) and touches the fill, in cases:
+    /// 0 alone; (a) title CPU writes at game scale (6 threads, scattered
+    /// 64 KiB pieces) all the while; (b) the card writes 4 x 4 MB into the
+    /// arena, read back after the fence by streaming loads (copy-back);
+    /// (c) both, and the heap made resident before every submission. Each
+    /// submission: the card's own time (timestamps) and the fence wait.
+    #[test]
+    #[ignore]
+    fn what_stalls_the_card_with_home_memory() {
+        use std::sync::atomic::AtomicBool;
+        use windows::Win32::Graphics::Dxgi::*;
+        use windows::core::Interface;
+        let Some(mut gpu) = crate::card_compare_tests::Gpu::new() else {
+            return;
+        };
+        // SAFETY: plain creation and queries.
+        let adapter: IDXGIAdapter3 = unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            factory.EnumAdapterByLuid(gpu.device.GetAdapterLuid()).unwrap()
+        };
+        let used = || {
+            let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            // SAFETY: a plain query into our structure.
+            unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut own).unwrap() };
+            (own.CurrentUsage as i64 >> 20, own.Budget as i64 >> 20)
+        };
+        const TOTAL: u64 = 2304 << 20;
+        const PIECE: u64 = 32 << 20;
+        let ((heap, arena), mapped) = make(&gpu.device, TOTAL).expect("arena");
+        let device1: ID3D12Device1 = gpu.device.cast().unwrap();
+        let pageable: [Option<ID3D12Pageable>; 1] = [Some(heap.cast().unwrap())];
+        // SAFETY: our heap.
+        unsafe {
+            device1.SetResidencyPriority(1, pageable.as_ptr(), [D3D12_RESIDENCY_PRIORITY_MAXIMUM].as_ptr())
+        }
+        .unwrap();
+        let dst = gpu.buffer(D3D12_HEAP_TYPE_DEFAULT, PIECE);
+        let src = gpu.buffer(D3D12_HEAP_TYPE_DEFAULT, 16 << 20);
+        let small = gpu.buffer(D3D12_HEAP_TYPE_DEFAULT, 64 << 10);
+        let mut fill = Vec::new();
+        let (mut u, budget) = used();
+        while u < budget - 2400 {
+            fill.push(gpu.buffer(D3D12_HEAP_TYPE_DEFAULT, 256 << 20));
+            u = used().0;
+        }
+        let mut queries: Option<ID3D12QueryHeap> = None;
+        // SAFETY: plain creation.
+        unsafe {
+            gpu.device
+                .CreateQueryHeap(
+                    &D3D12_QUERY_HEAP_DESC {
+                        Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+                        Count: 2,
+                        NodeMask: 0,
+                    },
+                    &mut queries,
+                )
+                .unwrap()
+        };
+        let queries = queries.unwrap();
+        let stamps = gpu.buffer(D3D12_HEAP_TYPE_READBACK, 16);
+        // SAFETY: a plain query.
+        let hz = unsafe { gpu.queue().GetTimestampFrequency() }.unwrap() as f64;
+        let mut back = vec![0u8; 16 << 20];
+        for case in ["0 reads alone", "a CPU writes", "b card writes + read-back", "c both + resident"] {
+            let (writes, card_writes, resident) = match case.as_bytes()[0] {
+                b'0' => (false, false, false),
+                b'a' => (true, false, false),
+                b'b' => (false, true, false),
+                _ => (true, true, true),
+            };
+            let stop = AtomicBool::new(false);
+            let written = AtomicU64::new(0);
+            let mut fence_ms = Vec::new();
+            let mut card_ms = Vec::new();
+            let started = std::time::Instant::now();
+            std::thread::scope(|s| {
+                if writes {
+                    for t in 0..6u64 {
+                        let (stop, written) = (&stop, &written);
+                        s.spawn(move || {
+                            let piece = vec![t as u8; 64 << 10];
+                            let mut x = 0x9e37_79b9_7f4a_7c15u64 ^ t;
+                            while !stop.load(Relaxed) {
+                                x ^= x << 13;
+                                x ^= x >> 7;
+                                x ^= x << 17;
+                                let o = (x % (TOTAL / (64 << 10))) as usize * (64 << 10);
+                                // SAFETY: inside the arena's mapping.
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(piece.as_ptr(), (mapped + o) as *mut u8, piece.len())
+                                };
+                                written.fetch_add(64 << 10, Relaxed);
+                            }
+                        });
+                    }
+                }
+                for i in 0..40u64 {
+                    if resident {
+                        // SAFETY: our heap.
+                        unsafe { gpu.device.MakeResident(&pageable) }.unwrap();
+                    }
+                    let t = std::time::Instant::now();
+                    gpu.run(|list| {
+                        // SAFETY: our resources, alive through the run.
+                        unsafe {
+                            list.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                            for k in 0..8u64 {
+                                let at = (k * 13 + i * 5) % 64 * (TOTAL / 64);
+                                list.CopyBufferRegion(&dst, 0, &arena, at, PIECE);
+                            }
+                            if card_writes {
+                                for k in 0..4u64 {
+                                    let at = (k * 17 + i * 3) % 64 * (TOTAL / 64);
+                                    list.CopyBufferRegion(&arena, at, &src, 0, 4 << 20);
+                                }
+                            }
+                            for f in &fill {
+                                list.CopyBufferRegion(&small, 0, f, (i % 4) * (64 << 20), 64 << 10);
+                            }
+                            list.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                            list.ResolveQueryData(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &stamps, 0);
+                        }
+                    });
+                    fence_ms.push(t.elapsed().as_secs_f64() * 1e3);
+                    let mut p = std::ptr::null_mut();
+                    // SAFETY: our read-back buffer of 2 stamps.
+                    unsafe {
+                        stamps.Map(0, None, Some(&mut p)).unwrap();
+                        let st = std::slice::from_raw_parts(p as *const u64, 2);
+                        card_ms.push(st[1].wrapping_sub(st[0]) as f64 / hz * 1e3);
+                        stamps.Unmap(0, None);
+                    }
+                    if card_writes {
+                        for k in 0..4u64 {
+                            let at = (k * 17 + i * 3) % 64 * (TOTAL / 64);
+                            // SAFETY: inside `back` and the arena's mapping.
+                            let to = unsafe { back.as_mut_ptr().add(k as usize * (4 << 20)) };
+                            copy_from(to, (mapped + at as usize) as *const u8, 4 << 20, Site::Other);
+                        }
+                    }
+                }
+                stop.store(true, Relaxed);
+            });
+            let secs = started.elapsed().as_secs_f64();
+            let seq: Vec<String> = fence_ms.iter().map(|m| format!("{m:.0}")).collect();
+            let q = |v: &[f64], f: f64| {
+                let mut v = v.to_vec();
+                v.sort_by(f64::total_cmp);
+                v[((v.len() - 1) as f64 * f) as usize]
+            };
+            let long = fence_ms.iter().filter(|&&m| m > 50.0).count();
+            println!(
+                "{case}: fence ms median {:.1} p90 {:.1} max {:.1} ({long} over 50 ms); card's own ms median {:.1} max {:.1}; CPU writes {:.0} MB/s; fence ms in order: {}",
+                q(&fence_ms, 0.5),
+                q(&fence_ms, 0.9),
+                q(&fence_ms, 1.0),
+                q(&card_ms, 0.5),
+                q(&card_ms, 1.0),
+                written.load(Relaxed) as f64 / secs / (1 << 20) as f64,
+                seq.join(" ")
+            );
+        }
+        println!("card filled: {} fill buffers, in use {} of {} MB", fill.len(), used().0, used().1);
+        // SAFETY: a plain question.
+        let removed = unsafe { gpu.device.GetDeviceRemovedReason() };
+        assert!(removed.is_ok(), "{removed:?}");
+    }
+
+    /// Mythos's suspect for 705 (ignored; under gpu-test.sh): the texture
+    /// read-backs' `host::read_into` of title memory in the arena, 256-512
+    /// KiB at a time, idle and while the card writes the arena; against
+    /// streaming loads.
+    #[test]
+    #[ignore]
+    fn read_into_home_memory() {
+        use std::sync::atomic::AtomicBool;
+        let Some(mut gpu) = crate::card_compare_tests::Gpu::new() else {
+            return;
+        };
+        let len = 2304usize << 20;
+        let at = place_on(&gpu.device, len, 4 << 30, (1 << 37) - 1).expect("placed");
+        let placed = placed(at as u64, len as u64).expect("in place");
+        let src = gpu.buffer(D3D12_HEAP_TYPE_DEFAULT, 64 << 20);
+        let measure = |label: &str| {
+            let mut out = vec![0u8; 512 << 10];
+            let mut ms = [0f64; 2];
+            let mut bytes = 0usize;
+            for i in 0..34usize {
+                let n = if i % 2 == 0 { 256 << 10 } else { 512 << 10 };
+                let from = at + (i * 7919 % 4000) * (512 << 10);
+                let t = std::time::Instant::now();
+                assert!(crate::host::read_into(from as *const u8, &mut out[..n]));
+                ms[0] += t.elapsed().as_secs_f64() * 1e3;
+                let t = std::time::Instant::now();
+                copy_from(out.as_mut_ptr(), from as *const u8, n, Site::Other);
+                ms[1] += t.elapsed().as_secs_f64() * 1e3;
+                bytes += n;
+            }
+            let mb = bytes as f64 / (1 << 20) as f64;
+            let line = format!(
+                "{label}: {mb:.1} MB in 34 reads (as 17 a frame, two frames): read_into {:.1} ms ({:.0} MB/s), streaming loads {:.1} ms ({:.0} MB/s)",
+                ms[0],
+                mb / ms[0] * 1e3,
+                ms[1],
+                mb / ms[1] * 1e3
+            );
+            println!("{line}");
+            ms[0]
+        };
+        let idle = measure("idle");
+        let stop = AtomicBool::new(false);
+        let busy = std::thread::scope(|s| {
+            let reader = s.spawn(|| {
+                let r = measure("the card writing the arena");
+                stop.store(true, Relaxed);
+                r
+            });
+            let mut i = 0u64;
+            while !stop.load(Relaxed) {
+                gpu.run(|list| {
+                    // SAFETY: our resources, alive through the run.
+                    unsafe {
+                        for k in 0..4u64 {
+                            let o = placed.bias + ((k * 5 + i) % 32) * (64 << 20);
+                            list.CopyBufferRegion(&placed.buffer, o, &src, 0, 64 << 20);
+                        }
+                    }
+                });
+                i += 1;
+            }
+            reader.join().unwrap()
+        });
+        println!("read_into of home memory: idle {idle:.1} ms, card writing {busy:.1} ms for 34 reads");
+    }
+
+    /// Why streaming loads read the placed arena at ~150 MB/s in
+    /// `read_into_home_memory` (G6: 6.5 GB/s a thread): the same reads of a
+    /// heap made and mapped where the driver chose (`make`), and of the
+    /// placed arena, by size, three times each.
+    #[test]
+    #[ignore]
+    fn read_speed_of_home_memory() {
+        let Some(gpu) = crate::card_compare_tests::Gpu::new() else {
+            return;
+        };
+        let len = 2304usize << 20;
+        let ((_h, _b), plain) = make(&gpu.device, 256 << 20).expect("made");
+        let at = place_on(&gpu.device, len, 4 << 30, (1 << 37) - 1).expect("placed");
+        let mut out = vec![0u8; 64 << 20];
+        for (name, base) in [("made, driver's address", plain), ("placed arena", at + (256 << 20))] {
+            for n in [512usize << 10, 8 << 20, 64 << 20] {
+                let mut line = format!("{name}, {} KiB:", n >> 10);
+                for round in 0..3 {
+                    let t = std::time::Instant::now();
+                    copy_from(out.as_mut_ptr(), base as *const u8, n, Site::Other);
+                    let s1 = t.elapsed().as_secs_f64();
+                    let t = std::time::Instant::now();
+                    // SAFETY: inside the mapping.
+                    unsafe { std::ptr::copy_nonoverlapping(base as *const u8, out.as_mut_ptr(), n.min(8 << 20)) };
+                    let s2 = t.elapsed().as_secs_f64();
+                    line += &format!(
+                        " [{round}] streaming {:.0} MB/s, plain {:.0} MB/s;",
+                        n as f64 / s1 / 1048576.0,
+                        n.min(8 << 20) as f64 / s2 / 1048576.0
+                    );
+                }
+                println!("{line}");
+            }
+        }
     }
 
     #[test]
