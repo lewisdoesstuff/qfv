@@ -1306,7 +1306,15 @@ struct Guarded {
 
 #[cfg_attr(feature = "diagnostics", track_caller)]
 fn guards() -> std::sync::MutexGuard<'static, Guards> {
+    #[cfg(feature = "diagnostics")]
+    let before = WAITED.with(|w| w.get()[0]);
     let mut g = locked(&GUARDS, 0);
+    #[cfg(feature = "diagnostics")]
+    titlemeter::guards_taken(WAITED.with(|w| w.get()[0]).saturating_sub(before));
+    // DirectStorage writes queued meanwhile (`VICTORY_WRITTEN_QUEUE`).
+    if WRITTEN_QN.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+        drain_written(&mut g);
+    }
     #[cfg(feature = "diagnostics")]
     held::took(&held::GUARDS);
     // With the guard port (`VICTORY_PORT_GUARD`, [`port_guard`]): what faults opened meanwhile.
@@ -1695,15 +1703,14 @@ pub fn title_pages_written(section: usize, offset: u64, len: usize) {
 /// they were last written here, and noted clean it would not be told so.
 /// Its next check reports it written once, then notes it clean.
 fn protect_alias(g: &mut Guards, block: usize) -> AliasGuard {
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
+    use windows_sys::Win32::System::Memory::PAGE_READONLY;
     if let Some(decided) = alias_decided(g, block) {
         return decided;
     }
     let _claim = Claims::of([block]);
     let mut old = 0;
     // SAFETY: title view memory; only its protection changes.
-    let done =
-        unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READONLY, &mut old) != 0 };
+    let done = unsafe { vp((block * BLOCK) as *const _, BLOCK, PAGE_READONLY, &mut old) != 0 };
     if done {
         alias_armed(g, block);
         AliasGuard::Guarded
@@ -1759,7 +1766,7 @@ fn alias_runs() -> bool {
 /// [`guard_aliases`] by runs ([`alias_runs`]): what each of `blocks`
 /// (in order, distinct) came to.
 fn protect_alias_runs(g: &mut Guards, blocks: &[usize]) -> Vec<AliasGuard> {
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
+    use windows_sys::Win32::System::Memory::PAGE_READONLY;
     let mut done: Vec<Option<AliasGuard>> = blocks.iter().map(|&b| alias_decided(g, b)).collect();
     let mut i = 0;
     while i < blocks.len() {
@@ -1777,7 +1784,7 @@ fn protect_alias_runs(g: &mut Guards, blocks: &[usize]) -> Vec<AliasGuard> {
             let mut old = 0;
             // SAFETY: title view memory; only its protection changes.
             unsafe {
-                VirtualProtect(
+                vp(
                     (from * BLOCK) as *const _,
                     (to - from) * BLOCK,
                     PAGE_READONLY,
@@ -1888,6 +1895,177 @@ fn guard_aliases(g: &mut Guards, written: &[usize]) {
             AliasGuard::Failed => unguarded_alias(g, source),
             AliasGuard::Already | AliasGuard::Busy => {}
         }
+    }
+}
+
+/// `VirtualProtect`, counted for the title threads' meter ([`titlemeter`]).
+///
+/// # Safety
+/// As `VirtualProtect`.
+#[inline]
+unsafe fn vp(at: *const std::ffi::c_void, len: usize, protect: u32, old: *mut u32) -> i32 {
+    #[cfg(feature = "diagnostics")]
+    let began = std::time::Instant::now();
+    // SAFETY: the caller's.
+    let done = unsafe { windows_sys::Win32::System::Memory::VirtualProtect(at, len, protect, old) };
+    #[cfg(feature = "diagnostics")]
+    titlemeter::vp(began);
+    done
+}
+
+/// Diagnostics (inplace, `inplace/TITLE-GUARDS.md`): on threads not ours
+/// (the title's, and the runtime's that call in for it: DirectStorage
+/// completions, the mapping calls), per place they come in at: calls, time
+/// there, the guards' lock waited for, `VirtualProtect` calls and time.
+#[cfg(feature = "diagnostics")]
+pub(crate) mod titlemeter {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    pub(crate) const FAULT_FAST: u8 = 0;
+    pub(crate) const FAULT_SLOW: u8 = 1;
+    pub(crate) const WRITTEN: u8 = 2;
+    pub(crate) const REMAPPED: u8 = 3;
+    pub(crate) const COMMITTED: u8 = 4;
+    pub(crate) const RESERVED: u8 = 5;
+    pub(crate) const MAPPING_WAIT: u8 = 6;
+    pub(crate) const OTHER: u8 = 7;
+    const SITES: usize = 8;
+    const NAMES: [&str; SITES] = [
+        "guard fault, port's fast way",
+        "guard fault, under the lock",
+        "DirectStorage write (title_memory_written)",
+        "remapped",
+        "committed",
+        "reserved",
+        "waiting to change a mapping (MAPPING)",
+        "guards' lock taken elsewhere",
+    ];
+    /// [site][calls, ns there, guards' lock waited ns, VirtualProtect calls, its ns].
+    static M: [[AtomicU64; 5]; SITES] = [const { [const { AtomicU64::new(0) }; 5] }; SITES];
+    /// Queued DirectStorage writes (`VICTORY_WRITTEN_QUEUE`), and those
+    /// opened when drained.
+    pub(crate) static QUEUED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+    std::thread_local! {
+        /// 2: not known yet; 1: a thread not ours; 0: ours.
+        static TITLE: std::cell::Cell<u8> = const { std::cell::Cell::new(2) };
+        static SITE: std::cell::Cell<u8> = const { std::cell::Cell::new(u8::MAX) };
+        static VP: std::cell::Cell<[u64; 2]> = const { std::cell::Cell::new([0; 2]) };
+    }
+
+    fn title() -> bool {
+        TITLE.with(|t| {
+            if t.get() == 2 {
+                let thread = std::thread::current();
+                let name = thread.name().unwrap_or("");
+                t.set(u8::from(
+                    !(name.starts_with("victory") || name.starts_with("guard ")),
+                ));
+            }
+            t.get() == 1
+        })
+    }
+
+    pub(crate) fn vp(began: std::time::Instant) {
+        let ns = began.elapsed().as_nanos() as u64;
+        VP.with(|v| {
+            let mut x = v.get();
+            x[0] += 1;
+            x[1] += ns;
+            v.set(x);
+        });
+    }
+
+    fn waited() -> u64 {
+        super::WAITED.with(|w| w.get()[0])
+    }
+
+    pub(crate) struct Site {
+        site: u8,
+        prev: u8,
+        since: std::time::Instant,
+        wait: u64,
+        vp: [u64; 2],
+    }
+
+    /// A title-side call comes in at `site` (nothing on our threads).
+    pub(crate) fn enter(site: u8) -> Option<Site> {
+        if !title() {
+            return None;
+        }
+        Some(Site {
+            site,
+            prev: SITE.with(|s| s.replace(site)),
+            since: std::time::Instant::now(),
+            wait: waited(),
+            vp: VP.with(std::cell::Cell::get),
+        })
+    }
+
+    impl Site {
+        /// The call turned out to be of `site` after all.
+        pub(crate) fn retag(&mut self, site: u8) {
+            self.site = site;
+            SITE.with(|s| s.set(site));
+        }
+    }
+
+    impl Drop for Site {
+        fn drop(&mut self) {
+            SITE.with(|s| s.set(self.prev));
+            let vp = VP.with(std::cell::Cell::get);
+            let m = &M[usize::from(self.site)];
+            m[0].fetch_add(1, Relaxed);
+            m[1].fetch_add(self.since.elapsed().as_nanos() as u64, Relaxed);
+            m[2].fetch_add(waited().saturating_sub(self.wait), Relaxed);
+            m[3].fetch_add(vp[0] - self.vp[0], Relaxed);
+            m[4].fetch_add(vp[1] - self.vp[1], Relaxed);
+        }
+    }
+
+    /// The guards' lock taken by a thread not ours outside every site,
+    /// after `waited` ns.
+    pub(crate) fn guards_taken(waited: u64) {
+        if title() && SITE.with(std::cell::Cell::get) == u8::MAX {
+            let m = &M[usize::from(OTHER)];
+            m[0].fetch_add(1, Relaxed);
+            m[2].fetch_add(waited, Relaxed);
+        }
+    }
+
+    /// The frame line.
+    pub(crate) fn line(frames: f64) {
+        if frames <= 0.0 {
+            return;
+        }
+        let ms = |ns: u64| ns as f64 / 1e6 / frames;
+        let parts: Vec<String> = (0..SITES)
+            .filter_map(|i| {
+                let c = M[i].each_ref().map(|a| a.swap(0, Relaxed));
+                (c[0] > 0).then(|| {
+                    format!(
+                        "{}: {:.1} calls, {:.2} ms there, {:.2} ms waiting for the guards' lock, VirtualProtect {:.1} calls {:.2} ms",
+                        NAMES[i],
+                        c[0] as f64 / frames,
+                        ms(c[1]),
+                        ms(c[2]),
+                        c[3] as f64 / frames,
+                        ms(c[4])
+                    )
+                })
+            })
+            .collect();
+        let q = QUEUED.each_ref().map(|a| a.swap(0, Relaxed));
+        tracing::info!(
+            "title threads in the watch per frame, by where they came in: {}; DirectStorage writes queued (VICTORY_WRITTEN_QUEUE) {:.1}, opened when drained {:.1}",
+            if parts.is_empty() {
+                "none".to_string()
+            } else {
+                parts.join(" | ")
+            },
+            q[0] as f64 / frames,
+            q[1] as f64 / frames
+        );
     }
 }
 
@@ -2268,7 +2446,7 @@ enum Fast {
 /// for the shown views' lock.
 fn fast_open(at: usize) -> (Fast, u64) {
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualProtect, VirtualQuery,
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery,
     };
     let block = at / BLOCK;
     let mut waited = claim(block);
@@ -2298,7 +2476,7 @@ fn fast_open(at: usize) -> (Fast, u64) {
         }
         let mut old = 0;
         // SAFETY: a block we made read-only.
-        unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) };
+        unsafe { vp((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) };
         Fast::Opened
     } else {
         // Not armed: opened by another fault already (writable now), or
@@ -3130,12 +3308,12 @@ pub(crate) static ALIASES: [std::sync::atomic::AtomicU64; 4] =
 /// block by block if they span views, leaving out any that fail, and
 /// noting those not committed (unmapped) absent.
 fn protect(g: &mut Guards, from: usize, to: usize) {
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
+    use windows_sys::Win32::System::Memory::PAGE_READONLY;
     let set = |from: usize, to: usize| {
         let mut old = 0;
         // SAFETY: title view memory; only its protection changes.
         unsafe {
-            VirtualProtect(
+            vp(
                 (from * BLOCK) as *const _,
                 (to - from) * BLOCK,
                 PAGE_READONLY,
@@ -3221,7 +3399,7 @@ fn uncommitted_end(block: usize) -> usize {
 /// Gives write access back to the guarded blocks of `[start, end)` and
 /// notes them written; how many were guarded.
 fn open(g: &mut Guards, start: usize, end: usize, why: u8) -> usize {
-    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Memory::PAGE_READWRITE;
     let lazy = crate::owner::on();
     // Blocks lazy copy-back owns stay without access: their release, not
     // this, gives it back.
@@ -3258,7 +3436,7 @@ fn open(g: &mut Guards, start: usize, end: usize, why: u8) -> usize {
         unclean(g, block, why);
         let mut old = 0;
         // SAFETY: a block we made read-only.
-        unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) };
+        unsafe { vp((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) };
     }
     blocks.len()
 }
@@ -3481,6 +3659,8 @@ thread_local! {
 /// frees reservations with the host's own call, unseen: a new reservation
 /// replaces what was noted at its addresses.
 pub fn title_memory_reserved(at: usize, len: usize, protect: u32, kind: u32) {
+    #[cfg(feature = "diagnostics")]
+    let _site = titlemeter::enter(titlemeter::RESERVED);
     const WRITECOMBINE: u32 = 0x400;
     const PAGES_64K: u32 = 0x2040_0000;
     const MEM_COMMIT: u32 = 0x1000;
@@ -3696,6 +3876,8 @@ fn lazy_count(k: Lazy) {
 /// The frame line of [`lazy_candidates`]'s answers, per frame.
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn lazy_line(frames: f64) {
+    #[cfg(feature = "diagnostics")]
+    titlemeter::line(frames);
     notwatched::line(frames);
     cold::line(frames);
     skip_owned_line(frames);
@@ -3911,10 +4093,9 @@ pub(crate) fn lazy_private_given_back(
 
 /// Sets `[at, at + len)` to `protect`, as one call.
 fn set_protection(at: usize, len: usize, protect: u32) -> bool {
-    use windows_sys::Win32::System::Memory::VirtualProtect;
     let mut old = 0;
     // SAFETY: title view memory; only its protection changes.
-    unsafe { VirtualProtect(at as *const _, len, protect, &mut old) != 0 }
+    unsafe { vp(at as *const _, len, protect, &mut old) != 0 }
 }
 
 /// Blocks lazy copy-back armed: owned block -> every address of it (the
@@ -4153,6 +4334,8 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     if len == 0 {
         return;
     }
+    #[cfg(feature = "diagnostics")]
+    let _site = titlemeter::enter(titlemeter::WRITTEN);
     let mode = page_writes();
     let end = at.saturating_add(len);
     if pages {
@@ -4164,18 +4347,72 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
             return;
         }
     }
-    {
+    if written_queue() {
+        // The port's road ([`written_queue`]): the blocks' bits go now,
+        // their mark moved first, so nothing answers from them; the
+        // opening waits for the next taker of the guards' lock.
+        for block in at / BLOCK..end.div_ceil(BLOCK) {
+            unpublish(block);
+        }
+        let mut q = WRITTEN_Q.lock().unwrap_or_else(|e| e.into_inner());
+        q.push((at, end, pages));
+        WRITTEN_QN.store(q.len(), std::sync::atomic::Ordering::SeqCst);
+        #[cfg(feature = "diagnostics")]
+        titlemeter::QUEUED[0].fetch_add(1, Relaxed);
+    } else {
         let mut g = guards();
-        let guarded = g.protected.range(at / BLOCK..end.div_ceil(BLOCK)).count() as u64;
-        if pages {
-            WRITTEN[2].fetch_add(guarded, Relaxed);
-        }
-        if mode & 1 != 0 && guarded != 0 {
-            open(&mut g, at, end, opened::OURS);
-        }
+        written_open(&mut g, at, end, pages, mode);
     }
     // A placed texture there changed with no descriptor written.
     crate::descriptor::host::page_written(at, len);
+}
+
+/// Whether a DirectStorage write's guarded blocks are opened by the next
+/// taker of the guards' lock instead of on the thread that tells of it
+/// (`VICTORY_WRITTEN_QUEUE`, on by default since run 661, `=0` off; inplace,
+/// after run 657: the title's threads, the runtime's DirectStorage
+/// completions among them, waited ~7.6 ms a frame for the guards' lock).
+/// Run 661 (in-run A/B): this site's lock wait 2.32 -> 0.09 ms a frame (all
+/// phases), 0.67 -> 0.00 (clean), its VirtualProtect calls 102 -> 1.8; wall
+/// +0.1 +-1.8 ms clean, captures unchanged. As the guard port does
+/// with faults: the blocks' bits are cleared at once ([`unpublish`]: their
+/// marks move first), so no light answer holds them current; every other
+/// question about them takes the guards' lock, which drains the queue
+/// first ([`guards`]). Until then the blocks stay read-only: a title write
+/// there faults and is opened the fault's way.
+fn written_queue() -> bool {
+    crate::toggled!("VICTORY_WRITTEN_QUEUE", on)
+}
+
+/// [`written_queue`]: writes told and not yet opened (start, end, pages),
+/// and how many (read without the lock; set under it).
+static WRITTEN_Q: Mutex<Vec<(usize, usize, bool)>> = Mutex::new(Vec::new());
+static WRITTEN_QN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// [`written_queue`]'s queue opened, under the guards' lock.
+fn drain_written(g: &mut Guards) {
+    let taken = {
+        let mut q = WRITTEN_Q.lock().unwrap_or_else(|e| e.into_inner());
+        WRITTEN_QN.store(0, std::sync::atomic::Ordering::SeqCst);
+        std::mem::take(&mut *q)
+    };
+    let mode = page_writes();
+    for (at, end, pages) in taken {
+        written_open(g, at, end, pages, mode);
+        #[cfg(feature = "diagnostics")]
+        titlemeter::QUEUED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// A DirectStorage write's guarded blocks opened ([`title_memory_written`]).
+fn written_open(g: &mut Guards, at: usize, end: usize, pages: bool, mode: u8) {
+    let guarded = g.protected.range(at / BLOCK..end.div_ceil(BLOCK)).count() as u64;
+    if pages {
+        WRITTEN[2].fetch_add(guarded, std::sync::atomic::Ordering::Relaxed);
+    }
+    if mode & 1 != 0 && guarded != 0 {
+        open(g, at, end, opened::OURS);
+    }
 }
 
 /// Held shared by a read of title memory in place, and alone by the runtime
@@ -4216,7 +4453,11 @@ impl Drop for Remapping {
 /// around the whole change, the unmapping and the mapping again.
 pub fn title_memory_remapping() -> Remapping {
     let asked = std::time::Instant::now();
+    #[cfg(feature = "diagnostics")]
+    let site = titlemeter::enter(titlemeter::MAPPING_WAIT);
     let held = MAPPING.write().unwrap_or_else(|e| e.into_inner());
+    #[cfg(feature = "diagnostics")]
+    drop(site);
     crate::framelog::add(crate::framelog::T::Remaps, 1);
     crate::framelog::add(
         crate::framelog::T::RemapWaitUs,
@@ -4257,6 +4498,8 @@ pub fn title_memory_committed(at: usize, len: usize) {
     if len == 0 || absent_mode() == 0 {
         return;
     }
+    #[cfg(feature = "diagnostics")]
+    let _site = titlemeter::enter(titlemeter::COMMITTED);
     let mut g = guards();
     if g.verified.is_empty() {
         return;
@@ -4277,6 +4520,8 @@ pub fn title_memory_committed(at: usize, len: usize) {
 /// shows is new and read-write, so it is no longer guarded (nor known
 /// unmapped).
 pub fn title_memory_remapped(at: usize, len: usize) {
+    #[cfg(feature = "diagnostics")]
+    let _site = titlemeter::enter(titlemeter::REMAPPED);
     // What the write watch refused there may be watched memory now; cold
     // guards there are gone with what they guarded.
     notwatched::changed(at, len);
@@ -4405,6 +4650,8 @@ pub(crate) unsafe extern "system" fn on_write(
     }
     #[cfg(feature = "diagnostics")]
     let fault_began = std::time::Instant::now();
+    #[cfg(feature = "diagnostics")]
+    let mut _site = titlemeter::enter(titlemeter::FAULT_FAST);
     // With the guard port (`VICTORY_PORT_GUARD`, [`port_guard`]): under the block's claim, not the lock.
     if port_guard() {
         let (fast, _waited) = fast_open(at);
@@ -4424,6 +4671,10 @@ pub(crate) unsafe extern "system" fn on_write(
             Fast::Retry => return EXCEPTION_CONTINUE_EXECUTION,
             Fast::Slow => {}
         }
+    }
+    #[cfg(feature = "diagnostics")]
+    if let Some(site) = _site.as_mut() {
+        site.retag(titlemeter::FAULT_SLOW);
     }
     // Held across both checks: another thread may have opened the block
     // since this one faulted, and a copy may have guarded it again since
@@ -5145,12 +5396,10 @@ mod tests {
         title_memory_remapped(other, SIZE);
         // Mapped anew: read-write, as a fresh view is.
         {
-            use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+            use windows_sys::Win32::System::Memory::PAGE_READWRITE;
             let mut old = 0;
             // SAFETY: the test's own view.
-            assert!(
-                unsafe { VirtualProtect(other as *const _, SIZE, PAGE_READWRITE, &mut old) } != 0
-            );
+            assert!(unsafe { vp(other as *const _, SIZE, PAGE_READWRITE, &mut old) } != 0);
         }
         REFUSE.with(|r| r.borrow_mut().insert(other / BLOCK));
         crate::inplace::title_memory_view(other, SIZE, section, 0);
