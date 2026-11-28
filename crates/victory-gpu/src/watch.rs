@@ -429,7 +429,10 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
 /// Whether a submission's ranges are looked up in the guards once each,
 /// all under one taking of their lock and before the journal's
 /// ([`known_views`]), by [`ask_ahead`] and [`ask_once`]
-/// (`VICTORY_VIEWS_ONCE=1`; off by default; flips with the in-run A/B).
+/// (`VICTORY_VIEWS_ONCE`; on by default since run 668, `=0` off; flips
+/// with the in-run A/B). Run 668: the submitting thread's guards takings
+/// 15,297 -> 561 a frame, `ask_once` + asking ahead -2.7 ms, busy -0.8;
+/// wall within noise (clean -0.6 +-0.9), landed as work deleted.
 /// Run 666: [`known_view`] took the guards' lock ~15,400 times a frame on
 /// the submitting thread (2.8 ms held), up to four times per range a
 /// submission, two of them holding the journal alone: most of
@@ -439,7 +442,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
 /// memory): read a moment earlier it changes what is asked, not what is
 /// answered.
 fn views_once() -> bool {
-    crate::toggled!("VICTORY_VIEWS_ONCE")
+    crate::toggled!("VICTORY_VIEWS_ONCE", on)
 }
 
 /// [`known_view`] of each range's start: off the light refresh's bits,
