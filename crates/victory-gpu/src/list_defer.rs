@@ -1,0 +1,393 @@
+//! `VICTORY_DEFER_LISTS`: the title's list calls are recorded, not run, on
+//! its own threads, and run in order on threads of ours when it closes the
+//! list (cpath/DEFERRED-RECORDING.md).
+//!
+//! Run 610's timeline: the frame is gated by stretches where one or two of
+//! the title's recording threads work alone, 80-90% of that time in our
+//! list-call code (binding, descriptor tables, the driver's calls), while
+//! the others wait for that thread's job. Recorded and run later, that code
+//! leaves the title's chain; what stays on its threads is a copy of each
+//! call's arguments.
+//!
+//! - **Latched per list** at its creation and at each reset: a list records
+//!   all its calls or none, so a live flip (`crate::toggled!`) takes effect
+//!   at list boundaries. Order within a list is what the calls' state
+//!   depends on.
+//! - **A call recorded** keeps its arguments by value, and what its
+//!   pointers point to as owned copies (barrier arrays, constants,
+//!   viewports, copy locations and the like); the call then runs as it
+//!   would have, on a thread of ours, with pointers to those copies.
+//! - **At close** the list's calls go to the pool (`VICTORY_DEFER_WORKERS`,
+//!   4 by default), which runs them and the close in order.
+//! - **Waited for**: a submission (`crate::queue`'s execute, on the title's
+//!   thread) waits for each list it names before taking its host side; a
+//!   reset or release of a list waits for its last recording first.
+//! - **Not recorded**: calls that return something the title uses
+//!   (`allocate_upload`, queries, allocator calls), and the device's
+//!   descriptor writes, which are not list calls.
+//!
+//! What the GPU would read at execution (title memory, descriptor heaps,
+//! indirect arguments) is read later than before but still before the
+//! submission: no less what it would read than at the call.
+
+use std::cell::Cell;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
+use crate::object::This;
+
+/// Whether lists that are reset (or made) from now on record their calls.
+pub(crate) fn on() -> bool {
+    crate::toggled!("VICTORY_DEFER_LISTS")
+}
+
+/// The pool's threads (`VICTORY_DEFER_WORKERS`, 4 by default, 1 to 16).
+fn workers() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_DEFER_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(4usize)
+            .clamp(1, 16)
+    })
+}
+
+thread_local! {
+    /// This thread runs recorded calls (a pool thread, or a test's).
+    static RUNNING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A recorded call.
+pub(crate) type Rec = Box<dyn FnOnce() + Send>;
+
+/// Arguments that hold raw pointers, moved into a recorded call. Sound
+/// because what they point to is either an owned copy moved along with
+/// them, or an object of ours or the host's that the title keeps alive
+/// until the list has run (as D3D12 requires of it).
+pub(crate) struct Own<T>(T);
+
+// SAFETY: see above.
+unsafe impl<T> Send for Own<T> {}
+
+impl<T> Own<T> {
+    pub(crate) fn new(value: T) -> Self {
+        Own(value)
+    }
+    /// The value (a method, so a closure moves the whole wrapper).
+    pub(crate) fn take(self) -> T {
+        self.0
+    }
+}
+
+/// `count` values at `ptr` as an owned copy; `None` for a null pointer.
+pub(crate) fn copy<T: Copy>(ptr: *const T, count: usize) -> Option<Box<[T]>> {
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: the title passes `count` values at `ptr`.
+    Some(unsafe { std::slice::from_raw_parts(ptr, count) }.into())
+}
+
+/// The pointer a recorded call passes for a copy made by [`copy`].
+pub(crate) fn ptr<T>(copied: &Option<Box<[T]>>) -> *const T {
+    copied.as_ref().map_or(std::ptr::null(), |b| b.as_ptr())
+}
+
+/// A list's recorded calls once closed: done when they have run.
+struct Job {
+    done: Mutex<bool>,
+    ran: Condvar,
+}
+
+impl Job {
+    fn finish(&self) {
+        *self.done.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.ran.notify_all();
+    }
+    fn wait(&self) {
+        let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            done = self.ran.wait(done).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+/// A list's side of it: the calls recorded since its reset (`None` while
+/// it runs them as they come), and its last closed recording's job.
+#[derive(Default)]
+pub(crate) struct Deferred {
+    inner: Mutex<(Option<Vec<Rec>>, Option<Arc<Job>>)>,
+}
+
+impl Deferred {
+    /// A list's start: recording if the switch is on.
+    pub(crate) fn new() -> Self {
+        let d = Deferred::default();
+        d.begin();
+        d
+    }
+
+    fn begin(&self) {
+        self.begin_as(on());
+    }
+
+    /// Starts a recording (`recording`) or runs calls as they come.
+    pub(crate) fn begin_as(&self, recording: bool) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.0 = recording.then(|| Vec::with_capacity(256));
+    }
+}
+
+/// The list's [`Deferred`].
+fn of<'a>(this: This) -> Option<&'a Deferred> {
+    crate::list::deferred_of(this)
+}
+
+/// Whether a call on `this` is to be recorded (not run here).
+pub(crate) fn recording(this: This) -> bool {
+    if RUNNING.get() {
+        return false;
+    }
+    of(this).is_some_and(|d| {
+        d.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .is_some()
+    })
+}
+
+/// Records `call` on `this` (after [`recording`] said so).
+pub(crate) fn push(this: This, call: impl FnOnce() + Send + 'static) {
+    let Some(d) = of(this) else {
+        return;
+    };
+    let mut inner = d.inner.lock().unwrap_or_else(|e| e.into_inner());
+    match inner.0.as_mut() {
+        Some(recs) => {
+            recs.push(Box::new(call));
+            COUNTS[1].fetch_add(1, Relaxed);
+        }
+        // Not recording after all (a racing reset): run it now.
+        None => {
+            drop(inner);
+            run_now(call);
+        }
+    }
+}
+
+fn run_now(call: impl FnOnce()) {
+    let was = RUNNING.replace(true);
+    call();
+    RUNNING.set(was);
+}
+
+/// At the title's close: if `this` was recording, its calls and `close`
+/// go to the pool, and true (the close is done for the title).
+pub(crate) fn close(this: This, close: impl FnOnce() + Send + 'static) -> bool {
+    if RUNNING.get() {
+        return false;
+    }
+    let Some(d) = of(this) else {
+        return false;
+    };
+    let mut inner = d.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut recs) = inner.0.take() else {
+        return false;
+    };
+    recs.push(Box::new(close));
+    let job = Arc::new(Job {
+        done: Mutex::new(false),
+        ran: Condvar::new(),
+    });
+    inner.1 = Some(job.clone());
+    drop(inner);
+    COUNTS[0].fetch_add(1, Relaxed);
+    pool().give(recs, job);
+    true
+}
+
+/// Waits for `this`'s last closed recording to have run (a submission, a
+/// reset, a release); then its host side is as if it had run at the calls.
+pub(crate) fn wait(this: This) {
+    let Some(d) = of(this) else {
+        return;
+    };
+    let job = d.inner.lock().unwrap_or_else(|e| e.into_inner()).1.take();
+    if let Some(job) = job {
+        let started = std::time::Instant::now();
+        let already = *job.done.lock().unwrap_or_else(|e| e.into_inner());
+        job.wait();
+        if !already {
+            COUNTS[2].fetch_add(1, Relaxed);
+            COUNTS[3].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+        }
+    }
+}
+
+/// Before a reset or release: the last recording has run, and one that was
+/// left open (never closed) is run now.
+pub(crate) fn before_reset(this: This) {
+    if RUNNING.get() {
+        return;
+    }
+    wait(this);
+    let Some(d) = of(this) else {
+        return;
+    };
+    let open = d.inner.lock().unwrap_or_else(|e| e.into_inner()).0.take();
+    if let Some(recs) = open {
+        run_now(|| recs.into_iter().for_each(|r| r()));
+    }
+}
+
+/// After a reset: recording again if the switch is on.
+pub(crate) fn after_reset(this: This) {
+    if RUNNING.get() {
+        return;
+    }
+    if let Some(d) = of(this) {
+        d.begin();
+    }
+}
+
+/// The pool: closed recordings in the order given, run by its threads.
+struct Pool {
+    queue: Mutex<VecDeque<(Vec<Rec>, Arc<Job>)>>,
+    ready: Condvar,
+}
+
+impl Pool {
+    fn give(&self, recs: Vec<Rec>, job: Arc<Job>) {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.push_back((recs, job));
+        COUNTS[5].fetch_max(q.len() as u64, Relaxed);
+        drop(q);
+        self.ready.notify_one();
+    }
+
+    fn work(&self) {
+        RUNNING.set(true);
+        loop {
+            let (recs, job) = {
+                let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some(next) = q.pop_front() {
+                        break next;
+                    }
+                    q = self.ready.wait(q).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            let started = std::time::Instant::now();
+            for r in recs {
+                r();
+            }
+            COUNTS[4].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+            job.finish();
+        }
+    }
+}
+
+fn pool() -> &'static Pool {
+    static POOL: OnceLock<&'static Pool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let pool: &'static Pool = Box::leak(Box::new(Pool {
+            queue: Mutex::new(VecDeque::new()),
+            ready: Condvar::new(),
+        }));
+        for i in 0..workers() {
+            // Normal priority (the do-not list: no starving our own work).
+            let spawned = std::thread::Builder::new()
+                .name(format!("victory-defer-{i}"))
+                .spawn(move || pool.work());
+            if let Err(e) = spawned {
+                tracing::warn!(error = %e, "a list worker thread could not start");
+            }
+        }
+        pool
+    })
+}
+
+/// Since the last frame line: lists whose recording went to the pool,
+/// calls recorded, submissions' waits for a recording still running and
+/// their microseconds, the pool's microseconds running calls, and the most
+/// recordings waiting for a thread at once.
+static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// With the frame line: [`COUNTS`] per frame over `frames`. Nothing while
+/// no list recorded.
+pub(crate) fn line(frames: f64) {
+    let [lists, calls, waits, wait_us, run_us, most] =
+        [0, 1, 2, 3, 4, 5].map(|i| COUNTS[i].swap(0, Relaxed));
+    if lists == 0 && calls == 0 {
+        return;
+    }
+    tracing::info!(
+        "lists recorded and run on our threads (VICTORY_DEFER_LISTS={}, {} threads) per frame: {:.1} lists, {:.0} calls, run in {:.1} ms; submissions waited for {:.1} recordings still running, {:.2} ms (on the title's submitting thread); at most {most} waiting for a thread",
+        u8::from(on()),
+        workers(),
+        lists as f64 / frames,
+        calls as f64 / frames,
+        run_us as f64 / 1000.0 / frames,
+        waits as f64 / frames,
+        wait_us as f64 / 1000.0 / frames,
+    );
+}
+
+/// Tests: what each list call received when it ran (its name, its
+/// arguments, and the bytes its pointers pointed to), per list, in order.
+#[cfg(test)]
+pub(crate) mod journal {
+    use super::*;
+    use std::collections::HashMap;
+
+    static ON: Mutex<Option<HashMap<usize, Vec<String>>>> = Mutex::new(None);
+
+    pub(crate) fn start() {
+        *ON.lock().unwrap() = Some(HashMap::new());
+    }
+
+    pub(crate) fn take(this: This) -> Vec<String> {
+        ON.lock()
+            .unwrap()
+            .as_mut()
+            .and_then(|m| m.remove(&(this as usize)))
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn stop() {
+        *ON.lock().unwrap() = None;
+    }
+
+    pub(crate) fn note(this: This, line: String) {
+        if let Some(m) = ON.lock().unwrap().as_mut() {
+            m.entry(this as usize).or_default().push(line);
+        }
+    }
+}
+
+/// Bytes of `count` values at `ptr` (for the journal).
+#[cfg(test)]
+pub(crate) fn bytes<T>(ptr: *const T, count: usize) -> Vec<u8> {
+    if ptr.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: tests pass `count` values at `ptr`.
+    unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), count * size_of::<T>()) }.to_vec()
+}
+
+/// A call as it runs, for the journal: in tests only.
+#[macro_export]
+#[doc(hidden)]
+macro_rules! defer_note {
+    ($this:expr, $name:literal, [$($v:expr),*], [$(($p:expr, $n:expr)),*]) => {
+        #[cfg(test)]
+        {
+            let values: Vec<u64> = vec![$(($v) as u64),*];
+            let pointed: Vec<Vec<u8>> = vec![$($crate::list_defer::bytes($p, ($n) as usize)),*];
+            $crate::list_defer::journal::note($this, format!("{} {:?} {:?}", $name, values, pointed));
+        }
+    };
+}

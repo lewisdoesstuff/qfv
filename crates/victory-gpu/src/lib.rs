@@ -148,6 +148,8 @@ mod inplace;
 #[cfg(windows)]
 mod large_tables;
 pub mod list;
+#[cfg(windows)]
+pub(crate) mod list_defer;
 mod lod_staging;
 #[cfg(windows)]
 mod memory;

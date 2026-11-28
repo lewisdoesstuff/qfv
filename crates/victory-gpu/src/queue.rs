@@ -1179,6 +1179,14 @@ fn execute_now(this: This, count: u32, lists: *const This) {
     if lists.is_null() {
         return;
     }
+    // `VICTORY_DEFER_LISTS`: the lists' recorded calls have run.
+    #[cfg(windows)]
+    {
+        // SAFETY: the title passes `count` lists.
+        for &l in unsafe { std::slice::from_raw_parts(lists, count as usize) } {
+            crate::list_defer::wait(l);
+        }
+    }
     #[cfg(windows)]
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.

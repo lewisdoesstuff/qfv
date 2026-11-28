@@ -9258,6 +9258,31 @@ impl HostList {
         self.deferred().texture_aliases.insert(view, source) != Some(source)
     }
 
+    /// Tests (`crate::list_defer`): the kinds of this recording's steps, in
+    /// order, after running its title-memory copies and its work.
+    #[cfg(test)]
+    pub(crate) fn run_steps_for_test(&self) -> Vec<&'static str> {
+        let deferred = self.deferred();
+        let mut kinds = Vec::new();
+        for step in &deferred.copies {
+            match step {
+                &Step::Copy(dst, src, len) => {
+                    // SAFETY: the test's own memory.
+                    unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len) };
+                    kinds.push("copy");
+                }
+                Step::Run(work) => {
+                    work();
+                    kinds.push("run");
+                }
+                Step::Fill(..) => kinds.push("fill"),
+                Step::Refresh(..) => kinds.push("refresh"),
+                _ => kinds.push("other"),
+            }
+        }
+        kinds
+    }
+
     /// Runs `work` when the list is submitted, in order with its copies.
     /// `work` may write title memory (refreshes after it copy again).
     pub(crate) fn defer(&self, work: impl Fn() + Send + 'static) {

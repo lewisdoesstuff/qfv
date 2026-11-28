@@ -7,7 +7,7 @@ use crate::object::{
 };
 use crate::resource::PAGEABLE_IIDS;
 
-const SIGNATURE_IIDS: [Iid; 4] = [
+pub(crate) const SIGNATURE_IIDS: [Iid; 4] = [
     guid(
         0xc36a797c,
         0xec80,
