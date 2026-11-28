@@ -1,13 +1,16 @@
-//! `VICTORY_TITLE_AFFINITY=ignore`: where the title asks its threads to run
-//! is remembered and told back to it, and never given to the host.
+//! `VICTORY_TITLE_AFFINITY` (on by default since run 622; `=0` off): where
+//! the title asks its threads to run is remembered and told back to it, and
+//! never given to the host.
 //!
 //! A console title ties its threads to the console's processors, whose
 //! numbers mean something else on the host: two of them may be the two
 //! threads of one host core while other cores idle. With the switch the
 //! system places the title's threads on any processor.
 //!
-//! With the variable unset (the default) this module is not registered, so
-//! these imports go to the host exactly as before.
+//! With `VICTORY_TITLE_AFFINITY=0` this module is not registered, so these
+//! imports go to the host as the title asked. Run 622 (in-run A/B, mission1):
+//! every processor instead of the title's masks (4 threads on 0xf, 8 on 0xff)
+//! was -5.7 +-0.7 ms of wall on 6/6 clean cycles (t=-17), -8.0 on all 10.
 //!
 //! Asks the host would refuse for their shape (no processors, another
 //! processor group, a handle that is not a thread's) still go to the host,
@@ -80,9 +83,13 @@ fn asked() -> MutexGuard<'static, HashMap<u32, Asked>> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
-/// Whether a `VICTORY_TITLE_AFFINITY` value asks for the asks to be ignored.
+/// Whether a `VICTORY_TITLE_AFFINITY` value has the asks ignored: unset,
+/// empty, `ignore` or `1` (the default); `0` gives them to the host.
 fn ignore_from(value: Option<&str>) -> bool {
-    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("ignore"))
+    match value.map(str::trim) {
+        None | Some("") | Some("1") => true,
+        Some(v) => v.eq_ignore_ascii_case("ignore"),
+    }
 }
 
 /// Whether this module takes the title's placement calls
@@ -99,12 +106,12 @@ pub(crate) fn serving() -> bool {
     let ignore = ignore_from(value.as_deref());
     if ignore {
         tracing::info!(
-            "VICTORY_TITLE_AFFINITY=ignore: the title's thread placement is remembered, not given to the host"
+            "VICTORY_TITLE_AFFINITY (on by default; =0 off): the title's thread placement is remembered, not given to the host"
         );
-    } else if let Some(value) = value.filter(|v| !v.is_empty()) {
+    } else if let Some(value) = value.filter(|v| v.trim() != "0") {
         tracing::warn!(
             value,
-            "VICTORY_TITLE_AFFINITY: only `ignore` is known; nothing changes"
+            "VICTORY_TITLE_AFFINITY: only `0` (off) and `ignore`/`1` (on, the default) are known; taken as off"
         );
     }
     ignore
@@ -526,10 +533,11 @@ mod tests {
     }
 
     #[test]
-    fn only_ignore_takes_the_calls() {
-        assert!(ignore_from(Some("ignore")));
-        assert!(ignore_from(Some(" Ignore ")));
-        for off in [None, Some(""), Some("0"), Some("1"), Some("passthrough")] {
+    fn the_calls_are_taken_unless_switched_off() {
+        for on in [None, Some(""), Some("1"), Some("ignore"), Some(" Ignore ")] {
+            assert!(ignore_from(on), "{on:?}");
+        }
+        for off in [Some("0"), Some(" 0 "), Some("passthrough")] {
             assert!(!ignore_from(off), "{off:?}");
         }
     }
