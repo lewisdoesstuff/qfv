@@ -659,6 +659,129 @@ mod tests {
     /// CPU write to it faults and is noted, and the next asking finds it;
     /// each asking quick (no question to Windows about the arena's 2.2 GB
     /// run of pages: 4.4 ms each, run 700).
+    /// Run 701's suspect: the card reading home memory while the CPU guards
+    /// it (VirtualProtect read-only and back, on the driver's mapping) and
+    /// the title writes through the guards' faults. The device must stay.
+    #[test]
+    #[ignore]
+    fn the_card_reads_home_memory_while_it_is_guarded() {
+        use std::sync::atomic::AtomicBool;
+        let _turn = crate::watch::journal_turn();
+        let Some(mut gpu) = crate::card_compare_tests::Gpu::new() else {
+            return;
+        };
+        let len = 2304usize << 20;
+        let at = place_on(&gpu.device, len, 4 << 30, (1 << 37) - 1).expect("placed");
+        const SPAN: usize = 64 << 20;
+        let from = at + (128 << 20);
+        let placed = placed(from as u64, SPAN as u64).expect("in place");
+        let dst = gpu.buffer(D3D12_HEAP_TYPE_DEFAULT, SPAN as u64);
+        {
+            use windows_sys::Win32::System::Memory::{
+                MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOMBINE,
+                VirtualProtect, VirtualQuery,
+            };
+            let p = (from + 3 * SPAN) as *const core::ffi::c_void;
+            let protect = || {
+                // SAFETY: plain data, a valid out pointer.
+                let mut i: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+                unsafe { VirtualQuery(p, &mut i, size_of_val(&i)) };
+                i.Protect
+            };
+            let mut tried = vec![format!("first {:#x}", protect())];
+            for how in [
+                PAGE_READONLY,
+                PAGE_READWRITE,
+                PAGE_READWRITE | PAGE_WRITECOMBINE,
+                PAGE_READONLY | PAGE_WRITECOMBINE,
+                PAGE_READWRITE | PAGE_WRITECOMBINE,
+            ] {
+                let mut old = 0;
+                // SAFETY: committed arena pages of ours.
+                let ok = unsafe { VirtualProtect(p, 64 << 10, how, &mut old) } != 0;
+                let e = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+                tried.push(format!(
+                    "{how:#x}: {} (old {old:#x}, now {:#x})",
+                    if ok { "ok".to_string() } else { format!("refused {e}") },
+                    protect()
+                ));
+            }
+            println!("arena protections: {}", tried.join("; "));
+        }
+        let stop = AtomicBool::new(false);
+        let (copies, cycles, raw) = std::thread::scope(|s| {
+            // The watch's guards over the span, and writes through them.
+            let guarded = s.spawn(|| {
+                let mut n = 0u64;
+                let mut ms = [0f64; 2];
+                let mut x = 0x9e37_79b9u64;
+                while !stop.load(Relaxed) {
+                    let t = std::time::Instant::now();
+                    let _ = crate::watch::writes(from, from + SPAN, true);
+                    ms[0] += t.elapsed().as_secs_f64() * 1e3;
+                    let t = std::time::Instant::now();
+                    for _ in 0..64 {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        let o = (x as usize % (SPAN / 4)) * 4;
+                        // SAFETY: inside the arena; a write the guard lets through.
+                        unsafe { ((from + o) as *mut u32).write_volatile(x as u32) };
+                    }
+                    ms[1] += t.elapsed().as_secs_f64() * 1e3;
+                    n += 1;
+                }
+                (n, ms)
+            });
+            // Plain protection changes, read-only and back, over the next span.
+            let raw = s.spawn(|| {
+                use windows_sys::Win32::System::Memory::{
+                    PAGE_READONLY, PAGE_READWRITE, VirtualProtect,
+                };
+                let (mut n, mut refused, mut code) = (0u64, 0u64, 0u32);
+                let base = from + SPAN;
+                while !stop.load(Relaxed) {
+                    let mut old = 0;
+                    for i in 0..256usize {
+                        let p = base + i * (64 << 10);
+                        // SAFETY: committed arena pages of ours.
+                        unsafe {
+                            for how in [PAGE_READONLY, PAGE_READWRITE] {
+                                if VirtualProtect(p as *const _, 64 << 10, how, &mut old) == 0 {
+                                    refused += 1;
+                                    code = windows_sys::Win32::Foundation::GetLastError();
+                                }
+                            }
+                        }
+                    }
+                    n += 1;
+                }
+                (n, refused, code)
+            });
+            let t = std::time::Instant::now();
+            let mut copies = 0u64;
+            while t.elapsed().as_secs_f64() < 15.0 {
+                gpu.run(|list| {
+                    // SAFETY: both buffers are ours and alive.
+                    unsafe {
+                        for k in 0..2u64 {
+                            list.CopyBufferRegion(&dst, 0, &placed.buffer, placed.bias + k * SPAN as u64, SPAN as u64);
+                        }
+                    }
+                });
+                copies += 2;
+            }
+            stop.store(true, Relaxed);
+            (copies, guarded.join().unwrap(), raw.join().unwrap())
+        });
+        // SAFETY: a plain question.
+        let removed = unsafe { gpu.device.GetDeviceRemovedReason() };
+        println!(
+            "card reads under guards: {copies} copies of 64 MB, {cycles:?} guard-and-write rounds (ms asking, ms writing), {raw:?} (rounds of 512 VirtualProtects, refused, last error); device: {removed:?}"
+        );
+        assert!(removed.is_ok(), "{removed:?}");
+    }
+
     #[test]
     #[ignore]
     fn the_watch_guards_home_memory() {
