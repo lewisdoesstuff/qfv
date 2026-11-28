@@ -97,6 +97,16 @@ impl Heap {
             .get_or_init(|| {
                 let step = u64::from(increment(self.desc.kind)?);
                 let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
+                // C2 (cpath/C2-RECORD-INDEX.md §1a): how many shader-visible
+                // heaps get a host heap, and how big each is.
+                static MADE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                tracing::info!(
+                    samplers = self.samplers(),
+                    count = self.desc.count,
+                    start = format_args!("{:#x}", self.start),
+                    made = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
+                    "a shader-visible heap gets its host heap"
+                );
                 for i in pending.drain(..) {
                     h.mirror_title(i, self.start + u64::from(i) * step, false);
                 }

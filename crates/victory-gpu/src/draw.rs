@@ -1444,6 +1444,21 @@ impl State {
         for &h in heaps {
             if !h.is_null() {
                 let samplers = crate::descriptor::heap(h).samplers();
+                // C2 (cpath/C2-RECORD-INDEX.md §1a): every distinct heap the
+                // title binds, said once.
+                {
+                    static BOUND: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+                    let mut bound = BOUND.lock().unwrap_or_else(|e| e.into_inner());
+                    if !bound.contains(&(h as usize)) {
+                        bound.push(h as usize);
+                        tracing::info!(
+                            samplers,
+                            distinct = bound.len(),
+                            heap = format_args!("{:#x}", h as usize),
+                            "the title binds a descriptor heap for the first time"
+                        );
+                    }
+                }
                 self.heaps[usize::from(samplers)] = h as usize;
             }
         }
@@ -3999,10 +4014,10 @@ impl State {
                     }
                 }
             }
-                if let Some(batch) = batch {
-                    host.table_done(batch);
-                }
-                made.push((slot, host.table_offset(first)));
+            if let Some(batch) = batch {
+                host.table_done(batch);
+            }
+            made.push((slot, host.table_offset(first)));
         }
         made
     }
