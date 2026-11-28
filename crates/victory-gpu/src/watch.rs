@@ -97,7 +97,7 @@ struct Journal {
     bucket: BTreeMap<usize, u64>,
 }
 
-static JOURNAL: Mutex<Journal> = Mutex::new(Journal {
+static JOURNAL: std::sync::RwLock<Journal> = std::sync::RwLock::new(Journal {
     asked: 0,
     written: BTreeMap::new(),
     found: Vec::new(),
@@ -760,7 +760,7 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
 /// it). `None` if the kernel would have to be asked.
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let j = journal();
+    let j = journal_read();
     j.ahead
         .iter()
         .any(|&(a, b)| a <= first && last <= b)
@@ -1078,7 +1078,7 @@ impl Memo {
         }
         let (first, last) = (from / PAGE, to.div_ceil(PAGE));
         {
-            let j = journal();
+            let j = journal_read();
             if self.guards.is_none() && !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
                 return false;
             }
@@ -1323,21 +1323,80 @@ struct Guarded {
     whole: bool,
 }
 
-/// The journal's lock (metered in diagnostics, [`lockmeter`]).
+/// The journal's lock, to write (metered in diagnostics, [`lockmeter`]).
 #[cfg(not(feature = "diagnostics"))]
-fn journal() -> std::sync::MutexGuard<'static, Journal> {
-    JOURNAL.lock().unwrap_or_else(|e| e.into_inner())
+fn journal() -> std::sync::RwLockWriteGuard<'static, Journal> {
+    JOURNAL.write().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(feature = "diagnostics")]
-fn journal() -> lockmeter::Metered<Journal> {
-    lockmeter::take(&JOURNAL, 0)
+fn journal() -> lockmeter::Metered<std::sync::RwLockWriteGuard<'static, Journal>> {
+    let began = std::time::Instant::now();
+    let guard = JOURNAL.write().unwrap_or_else(|e| e.into_inner());
+    lockmeter::metered(guard, 0, began.elapsed().as_nanos() as u64)
+}
+
+/// Whether the journal's askings that only read it share its lock
+/// (`VICTORY_JOURNAL_RW=1`; off by default; flips with the in-run A/B).
+/// Run 657: the journal's lock was held 8.7 ms a frame on the submitting
+/// thread against 15.9 ms of copies brought up to date, and with
+/// `VICTORY_WIDE_REFRESH` the helpers waited 12.9 ms a frame for it, most
+/// of it in the light check ([`nothing_noted`]), which only reads. With
+/// the switch those askings ([`nothing_noted`], [`asked`], `Memo::holds`,
+/// [`stamp`]) hold it to read, side by side; everything that changes the
+/// journal holds it alone, as before. Off: every taking holds it alone,
+/// as with the mutex it was.
+fn journal_rw() -> bool {
+    crate::toggled!("VICTORY_JOURNAL_RW")
+}
+
+/// The journal, to read: shared with other readers with [`journal_rw`],
+/// else alone.
+enum JournalRead {
+    Shared(std::sync::RwLockReadGuard<'static, Journal>),
+    Alone(std::sync::RwLockWriteGuard<'static, Journal>),
+}
+
+impl std::ops::Deref for JournalRead {
+    type Target = Journal;
+    fn deref(&self) -> &Journal {
+        match self {
+            JournalRead::Shared(g) => g,
+            JournalRead::Alone(g) => g,
+        }
+    }
+}
+
+#[cfg(not(feature = "diagnostics"))]
+fn journal_read() -> JournalRead {
+    if journal_rw() {
+        JournalRead::Shared(JOURNAL.read().unwrap_or_else(|e| e.into_inner()))
+    } else {
+        JournalRead::Alone(JOURNAL.write().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+fn journal_read() -> lockmeter::Metered<JournalRead> {
+    let began = std::time::Instant::now();
+    let (guard, which) = if journal_rw() {
+        (
+            JournalRead::Shared(JOURNAL.read().unwrap_or_else(|e| e.into_inner())),
+            2,
+        )
+    } else {
+        (
+            JournalRead::Alone(JOURNAL.write().unwrap_or_else(|e| e.into_inner())),
+            0,
+        )
+    };
+    lockmeter::metered(guard, which, began.elapsed().as_nanos() as u64)
 }
 
 #[cfg(not(feature = "diagnostics"))]
 type GuardsHeld = std::sync::MutexGuard<'static, Guards>;
 #[cfg(feature = "diagnostics")]
-type GuardsHeld = lockmeter::Metered<Guards>;
+type GuardsHeld = lockmeter::Metered<std::sync::MutexGuard<'static, Guards>>;
 
 #[cfg_attr(feature = "diagnostics", track_caller)]
 fn guards() -> GuardsHeld {
@@ -2121,7 +2180,7 @@ pub(crate) fn clean(page: usize) -> bool {
 /// never). Read only, for `crate::backreads`.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn stamp(page: usize) -> u64 {
-    journal().written.get(&page).copied().unwrap_or(0)
+    journal_read().written.get(&page).copied().unwrap_or(0)
 }
 
 /// `VICTORY_LIGHT_REFRESH`: 0 off, 1 on, 2 in turn ([`light`]).
@@ -2871,7 +2930,7 @@ fn nothing_noted(start: usize, end: usize, base: usize, copied: &[u64]) -> bool 
     if taken.contains(&0) {
         return false;
     }
-    let j = journal();
+    let j = journal_read();
     // The bits first, then the journal, both under its lock ([`published`]).
     let by_bits = !j.ahead.iter().any(|&(a, b)| a <= first && last <= b);
     if by_bits && !published(&j, first * PAGE, last * PAGE) {
@@ -3249,7 +3308,7 @@ mod held {
             let taken = [
                 super::GUARDS.try_lock().is_err(),
                 super::SHOWN.try_lock().is_err(),
-                super::JOURNAL.try_lock().is_err(),
+                super::JOURNAL.try_write().is_err(),
                 super::MAPPING.try_read().is_err(),
             ];
             for (i, name) in ["guards", "shown views", "journal", "mapping"]
@@ -6970,9 +7029,10 @@ pub(crate) mod lockmeter {
     const KINDS: usize = 4;
     const NAMES: [&str; KINDS] = ["submit", "helpers", "ours", "title"];
 
-    /// [kind][lock: journal, guards][takings, wait ns, hold ns].
-    static LOCKS: [[[AtomicU64; 3]; 2]; KINDS] =
-        [const { [const { [const { AtomicU64::new(0) }; 3] }; 2] }; KINDS];
+    /// [kind][lock: the journal alone, the guards, the journal shared
+    /// (`VICTORY_JOURNAL_RW`)][takings, wait ns, hold ns].
+    static LOCKS: [[[AtomicU64; 3]; 3]; KINDS] =
+        [const { [const { [const { AtomicU64::new(0) }; 3] }; 3] }; KINDS];
     /// [kind][call: VirtualProtect, GetWriteWatch, kernel read][calls, ns].
     static KERNEL: [[[AtomicU64; 2]; 3]; KINDS] =
         [const { [const { [const { AtomicU64::new(0) }; 2] }; 3] }; KINDS];
@@ -7002,38 +7062,34 @@ pub(crate) mod lockmeter {
         })
     }
 
-    /// A lock held, its time counted when dropped.
-    pub(crate) struct Metered<T: 'static> {
-        guard: std::sync::MutexGuard<'static, T>,
+    /// A lock held (`G`: its guard), its time counted when dropped.
+    pub(crate) struct Metered<G: std::ops::Deref> {
+        guard: G,
         lock: usize,
         since: std::time::Instant,
     }
 
-    impl<T> std::ops::Deref for Metered<T> {
-        type Target = T;
-        fn deref(&self) -> &T {
+    impl<G: std::ops::Deref> std::ops::Deref for Metered<G> {
+        type Target = G::Target;
+        fn deref(&self) -> &G::Target {
             &self.guard
         }
     }
 
-    impl<T> std::ops::DerefMut for Metered<T> {
-        fn deref_mut(&mut self) -> &mut T {
+    impl<G: std::ops::DerefMut> std::ops::DerefMut for Metered<G> {
+        fn deref_mut(&mut self) -> &mut G::Target {
             &mut self.guard
         }
     }
 
-    impl<T> Drop for Metered<T> {
+    impl<G: std::ops::Deref> Drop for Metered<G> {
         fn drop(&mut self) {
             LOCKS[kind()][self.lock][2].fetch_add(self.since.elapsed().as_nanos() as u64, Relaxed);
         }
     }
 
     /// `lock` taken, `waited` ns spent waiting for it.
-    pub(crate) fn metered<T>(
-        guard: std::sync::MutexGuard<'static, T>,
-        lock: usize,
-        waited: u64,
-    ) -> Metered<T> {
+    pub(crate) fn metered<G: std::ops::Deref>(guard: G, lock: usize, waited: u64) -> Metered<G> {
         let c = &LOCKS[kind()][lock];
         c[0].fetch_add(1, Relaxed);
         c[1].fetch_add(waited, Relaxed);
@@ -7042,13 +7098,6 @@ pub(crate) mod lockmeter {
             lock,
             since: std::time::Instant::now(),
         }
-    }
-
-    /// Takes `lock` (counted as `which`: 0 the journal).
-    pub(crate) fn take<T>(lock: &'static std::sync::Mutex<T>, which: usize) -> Metered<T> {
-        let began = std::time::Instant::now();
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        metered(guard, which, began.elapsed().as_nanos() as u64)
     }
 
     /// The guards' lock's wait just counted by `super::locked` on this
@@ -7085,15 +7134,18 @@ pub(crate) mod lockmeter {
         let n = |a: &AtomicU64| a.swap(0, Relaxed) as f64 / frames;
         let mut parts = Vec::new();
         for k in 0..KINDS {
-            let [j, g] = &LOCKS[k];
+            let [j, g, r] = &LOCKS[k];
             let [vp, ww, kr] = &KERNEL[k];
             let u = &UPDATES[k];
             parts.push(format!(
-                "{}: journal {:.0} takings, {:.2} ms waiting, {:.2} held; guards {:.0}, {:.2} waiting, {:.2} held; VirtualProtect {:.0}, {:.2} ms; GetWriteWatch {:.0}, {:.2} ms; kernel reads {:.0}, {:.2} ms; copies brought up to date {:.0}, {:.2} ms",
+                "{}: journal {:.0} takings, {:.2} ms waiting, {:.2} held; journal shared {:.0}, {:.2} waiting, {:.2} held; guards {:.0}, {:.2} waiting, {:.2} held; VirtualProtect {:.0}, {:.2} ms; GetWriteWatch {:.0}, {:.2} ms; kernel reads {:.0}, {:.2} ms; copies brought up to date {:.0}, {:.2} ms",
                 NAMES[k],
                 n(&j[0]),
                 ms(&j[1]),
                 ms(&j[2]),
+                n(&r[0]),
+                ms(&r[1]),
+                ms(&r[2]),
                 n(&g[0]),
                 ms(&g[1]),
                 ms(&g[2]),
@@ -7108,8 +7160,9 @@ pub(crate) mod lockmeter {
             ));
         }
         tracing::info!(
-            "the watch's locks and kernel calls per frame (VICTORY_WIDE_REFRESH={}), by thread: {}",
+            "the watch's locks and kernel calls per frame (VICTORY_WIDE_REFRESH={}, VICTORY_JOURNAL_RW={}), by thread: {}",
             u8::from(crate::toggled!("VICTORY_WIDE_REFRESH")),
+            u8::from(super::journal_rw()),
             parts.join(" | ")
         );
     }
