@@ -99,6 +99,8 @@ impl Meter {
         late_line(frames);
         #[cfg(feature = "diagnostics")]
         crate::stale_diag::line(frames);
+        #[cfg(feature = "diagnostics")]
+        crate::watch::lockmeter::line(frames);
         crate::descriptor::host::null_kind::line(frames);
         crate::release_later::line(frames);
         crate::memory_second::line();

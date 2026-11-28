@@ -9554,43 +9554,13 @@ impl HostList {
 /// The write-watch journal and the guards are behind their own locks, as
 /// they are for the title's threads.
 ///
-/// `VICTORY_WIDE_REFRESH=alt`: twenty seconds with, twenty without, in
-/// turn, each change said in the log (run 112 measured the switch worse,
-/// copies 52 -> 68 ms, in a build whose copies went through the kernel one
-/// by one; they are plain copies with one asking ahead now).
+/// `VICTORY_WIDE_REFRESH=1` flips with the in-run A/B (run 112 measured
+/// the switch worse, copies 52 -> 68 ms, in a build whose copies went
+/// through the kernel one by one; run 627, plain copies: the flushes went
+/// wide but each copy ran ~2x slower four at a time, preparing unchanged;
+/// `crate::watch::lockmeter` says where they wait).
 fn wide_refresh() -> bool {
-    /// 0 off, 1 on, 2 in turn.
-    static MODE: OnceLock<u8> = OnceLock::new();
-    match *MODE.get_or_init(|| match std::env::var("VICTORY_WIDE_REFRESH").as_deref() {
-        Ok("1") => 1,
-        Ok("alt") => 2,
-        _ => 0,
-    }) {
-        0 => false,
-        1 => true,
-        _ => {
-            static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
-            let on = (EPOCH
-                .get_or_init(std::time::Instant::now)
-                .elapsed()
-                .as_secs()
-                / 20)
-                % 2
-                == 1;
-            static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
-            if LAST.swap(u8::from(on), Ordering::Relaxed) != u8::from(on) {
-                tracing::info!(
-                    "a submission's copies are spread over the helper threads from now (VICTORY_WIDE_REFRESH=alt): {}",
-                    if on {
-                        "ON"
-                    } else {
-                        "off, one after the other as usual"
-                    }
-                );
-            }
-            on
-        }
-    }
+    crate::toggled!("VICTORY_WIDE_REFRESH")
 }
 
 /// Whether a range of a host copy brought up to date in a submission is
@@ -10001,6 +9971,8 @@ impl Batch {
         budget!(Refresh);
         let started = std::time::Instant::now();
         let copied = shadow.update(from, to - from);
+        #[cfg(feature = "diagnostics")]
+        crate::watch::lockmeter::update(started);
         let us = started.elapsed().as_micros() as u64;
         if a_bulk() && bulk_copy(shadow) {
             BULK[0].fetch_add(1, Ordering::Relaxed);
@@ -10364,9 +10336,16 @@ fn read_kernel(src: *const u8, dst: *mut u8, len: usize) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut done = 0;
+    #[cfg(feature = "diagnostics")]
+    let began = std::time::Instant::now();
     // SAFETY: the destination is mapped writable memory of `len` bytes; the
     // kernel checks the source.
-    unsafe { ReadProcessMemory(GetCurrentProcess(), src.cast(), dst.cast(), len, &mut done) != 0 }
+    let read = unsafe {
+        ReadProcessMemory(GetCurrentProcess(), src.cast(), dst.cast(), len, &mut done) != 0
+    };
+    #[cfg(feature = "diagnostics")]
+    crate::watch::lockmeter::kernel(2, began);
+    read
 }
 
 #[link(name = "ntdll", kind = "raw-dylib")]

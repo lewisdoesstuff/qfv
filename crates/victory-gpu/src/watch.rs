@@ -34,6 +34,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
+/// A kernel call, timed for [`lockmeter`] (`k`: 0 VirtualProtect, 1
+/// GetWriteWatch, 2 a kernel read).
+macro_rules! kernel_timed {
+    ($k:expr, $e:expr) => {{
+        #[cfg(feature = "diagnostics")]
+        let began = std::time::Instant::now();
+        let done = $e;
+        #[cfg(feature = "diagnostics")]
+        crate::watch::lockmeter::kernel($k, began);
+        done
+    }};
+}
+
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
 /// 4 KiB pages fold into it). Finer units made the checks of the world's
 /// big buffers cost more than the copies they saved.
@@ -126,13 +139,16 @@ fn walk(j: &mut Journal, first: usize, last: usize) -> Option<usize> {
         // SAFETY: the answer buffer holds `count` entries past `total`
         // (the parts add up to at most `need`).
         let failed = unsafe {
-            GetWriteWatch(
-                WRITE_WATCH_FLAG_RESET,
-                (a * PAGE) as *const _,
-                (b - a) * PAGE,
-                j.found[total..].as_mut_ptr().cast(),
-                &mut count,
-                &mut granularity,
+            kernel_timed!(
+                1,
+                GetWriteWatch(
+                    WRITE_WATCH_FLAG_RESET,
+                    (a * PAGE) as *const _,
+                    (b - a) * PAGE,
+                    j.found[total..].as_mut_ptr().cast(),
+                    &mut count,
+                    &mut granularity,
+                )
             )
         } != 0;
         if failed {
@@ -182,13 +198,16 @@ fn walk(j: &mut Journal, first: usize, last: usize) -> Option<usize> {
             let mut granularity = 0;
             // SAFETY: the answer buffer holds `count` entries.
             let ok = unsafe {
-                GetWriteWatch(
-                    WRITE_WATCH_FLAG_RESET,
-                    at as *const _,
-                    cold::CHUNK,
-                    found.as_mut_ptr().cast(),
-                    &mut count,
-                    &mut granularity,
+                kernel_timed!(
+                    1,
+                    GetWriteWatch(
+                        WRITE_WATCH_FLAG_RESET,
+                        at as *const _,
+                        cold::CHUNK,
+                        found.as_mut_ptr().cast(),
+                        &mut count,
+                        &mut granularity,
+                    )
                 )
             } == 0;
             if ok && count > 0 {
@@ -403,7 +422,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         return;
     }
     pieces.sort_unstable();
-    let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut j = journal();
     let j = &mut *j;
     // The submission's one asking stands ([`ask_once`]): what it does not
     // hold is left to `writes`.
@@ -496,7 +515,7 @@ pub(crate) fn slow_asks() -> [u64; 3] {
 
 /// The submission's refreshes are done: `writes` asks the kernel again.
 pub(crate) fn ask_ahead_done() {
-    let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut j = journal();
     if !j.kept {
         quiet_ahead_moved();
         j.ahead.clear();
@@ -541,7 +560,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     }
     ask_once_end();
     ask_ahead(ranges);
-    let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut j = journal();
     let j = &mut *j;
     if j.ahead.is_empty() {
         // `ask_ahead` asked nothing (fewer than two ranges).
@@ -580,7 +599,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
 /// The submission's one asking stands no longer: its refreshes are done,
 /// or title memory was written in a way the journal was not told.
 pub(crate) fn ask_once_end() {
-    let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut j = journal();
     if j.kept {
         j.kept = false;
         quiet_ahead_moved();
@@ -592,7 +611,7 @@ pub(crate) fn ask_once_end() {
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
 pub(crate) fn wrote(at: usize, len: usize) {
-    let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut j = journal();
     if !j.kept || len == 0 {
         return;
     }
@@ -618,7 +637,7 @@ pub(crate) fn wrote(at: usize, len: usize) {
 /// last found `page` written (0: never) and the new one, for the copy
 /// that wrote to note itself current.
 pub(crate) fn wrote_own(page: usize, others: &[usize]) -> (u64, u64) {
-    let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut j = journal();
     let j = &mut *j;
     j.asked += 1;
     let now = j.asked;
@@ -658,7 +677,7 @@ mod wrote_own_tests {
             as usize;
         assert_ne!(at, 0);
         let (p, q) = (at / PAGE, at / PAGE + 1);
-        let asked = JOURNAL.lock().unwrap_or_else(|e| e.into_inner()).asked;
+        let asked = journal().asked;
         // Only the journal is looked at: the guards' number is past any.
         let memo = |page: usize, now: u64| Memo {
             from: page * PAGE,
@@ -741,7 +760,7 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
 /// it). `None` if the kernel would have to be asked.
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    let j = journal();
     j.ahead
         .iter()
         .any(|&(a, b)| a <= first && last <= b)
@@ -818,7 +837,7 @@ fn writes_memo_as(
     light: u8,
 ) -> Option<(u64, Vec<(usize, u64)>, Option<Memo>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut j = journal();
     let j = &mut *j;
     // Asked ahead with the submission's other ranges: the journal has it.
     if j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
@@ -1059,7 +1078,7 @@ impl Memo {
         }
         let (first, last) = (from / PAGE, to.div_ceil(PAGE));
         {
-            let j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+            let j = journal();
             if self.guards.is_none() && !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
                 return false;
             }
@@ -1304,13 +1323,33 @@ struct Guarded {
     whole: bool,
 }
 
+/// The journal's lock (metered in diagnostics, [`lockmeter`]).
+#[cfg(not(feature = "diagnostics"))]
+fn journal() -> std::sync::MutexGuard<'static, Journal> {
+    JOURNAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(feature = "diagnostics")]
+fn journal() -> lockmeter::Metered<Journal> {
+    lockmeter::take(&JOURNAL, 0)
+}
+
+#[cfg(not(feature = "diagnostics"))]
+type GuardsHeld = std::sync::MutexGuard<'static, Guards>;
+#[cfg(feature = "diagnostics")]
+type GuardsHeld = lockmeter::Metered<Guards>;
+
 #[cfg_attr(feature = "diagnostics", track_caller)]
-fn guards() -> std::sync::MutexGuard<'static, Guards> {
+fn guards() -> GuardsHeld {
     #[cfg(feature = "diagnostics")]
     let before = WAITED.with(|w| w.get()[0]);
-    let mut g = locked(&GUARDS, 0);
+    let g = locked(&GUARDS, 0);
     #[cfg(feature = "diagnostics")]
     titlemeter::guards_taken(WAITED.with(|w| w.get()[0]).saturating_sub(before));
+    #[cfg(feature = "diagnostics")]
+    let mut g = lockmeter::metered(g, 1, lockmeter::waited_guards());
+    #[cfg(not(feature = "diagnostics"))]
+    let mut g = g;
     // DirectStorage writes queued meanwhile (`VICTORY_WRITTEN_QUEUE`).
     if WRITTEN_QN.load(std::sync::atomic::Ordering::SeqCst) != 0 {
         drain_written(&mut g);
@@ -1909,7 +1948,10 @@ unsafe fn vp(at: *const std::ffi::c_void, len: usize, protect: u32, old: *mut u3
     // SAFETY: the caller's.
     let done = unsafe { windows_sys::Win32::System::Memory::VirtualProtect(at, len, protect, old) };
     #[cfg(feature = "diagnostics")]
-    titlemeter::vp(began);
+    {
+        titlemeter::vp(began);
+        lockmeter::kernel(0, began);
+    }
     done
 }
 
@@ -2079,13 +2121,7 @@ pub(crate) fn clean(page: usize) -> bool {
 /// never). Read only, for `crate::backreads`.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn stamp(page: usize) -> u64 {
-    JOURNAL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .written
-        .get(&page)
-        .copied()
-        .unwrap_or(0)
+    journal().written.get(&page).copied().unwrap_or(0)
 }
 
 /// `VICTORY_LIGHT_REFRESH`: 0 off, 1 on, 2 in turn ([`light`]).
@@ -2835,7 +2871,7 @@ fn nothing_noted(start: usize, end: usize, base: usize, copied: &[u64]) -> bool 
     if taken.contains(&0) {
         return false;
     }
-    let j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    let j = journal();
     // The bits first, then the journal, both under its lock ([`published`]).
     let by_bits = !j.ahead.iter().any(|&(a, b)| a <= first && last <= b);
     if by_bits && !published(&j, first * PAGE, last * PAGE) {
@@ -3598,7 +3634,7 @@ pub(crate) fn write_back(at: usize, data: &[u8]) -> WriteBack {
         // A placed texture there changes with no descriptor written (as
         // `writing` says).
         crate::descriptor::host::remapped(at, len);
-        let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut j = journal();
         let mut g = guards();
         let clean = shut(&g);
         // Other addresses that show these pages show our bytes too: there
@@ -4031,7 +4067,7 @@ pub(crate) fn written_now(start: usize, end: usize) -> Option<(u64, Vec<(usize, 
     if notwatched::skip(first * PAGE) {
         return None;
     }
-    let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut j = journal();
     let j = &mut *j;
     let Some(count) = walk(j, first, last) else {
         notwatched::failed(first * PAGE);
@@ -4255,7 +4291,7 @@ pub(crate) fn owner_write(at: usize, data: &[u8]) {
         pages.push(block * BLOCK / PAGE);
         pages.extend(lazy_aliases(block).into_iter().map(|b| b * BLOCK / PAGE));
     }
-    let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut j = journal();
     j.asked += 1;
     let now = j.asked;
     for page in pages {
@@ -6479,11 +6515,7 @@ mod light_tests {
 
     /// Whether `[start, end)` is known by its bits.
     fn known(start: usize, end: usize) -> bool {
-        published(
-            &JOURNAL.lock().unwrap_or_else(|e| e.into_inner()),
-            start,
-            end,
-        )
+        published(&journal(), start, end)
     }
 
     /// The pages of an answer of [`writes`] written after the asking `since`.
@@ -6712,13 +6744,7 @@ mod light_tests {
             guard_at(from, to, 1, u64::MAX).map(|g| g.written),
             Some(Vec::new())
         );
-        publish(
-            &JOURNAL.lock().unwrap_or_else(|e| e.into_inner()),
-            &[],
-            from,
-            to,
-            true,
-        );
+        publish(&journal(), &[], from, to, true);
         assert!(known(from, to), "holes in a placeholder, noted for good");
         let before = light_counts();
         let (three, written) = writes_as(from, to, true, 2).expect("a view");
@@ -6774,13 +6800,7 @@ mod light_tests {
             Some(Vec::new()),
             "noted"
         );
-        publish(
-            &JOURNAL.lock().unwrap_or_else(|e| e.into_inner()),
-            &[],
-            plain,
-            plain + BLOCK,
-            true,
-        );
+        publish(&journal(), &[], plain, plain + BLOCK, true);
         assert!(!known(plain, plain + BLOCK));
         // Nor does its note live for good: committed with no word, it is
         // found when the note is old.
@@ -6885,7 +6905,7 @@ mod light_tests {
         let _ = writes_as(one, one + SIZE, true, 2).expect("a view");
         let noted = quiet_mark(one, one + SIZE).expect("a narrow range");
         assert_ne!(noted.1, written.1, "a page noted written moves it");
-        JOURNAL.lock().unwrap_or_else(|e| e.into_inner()).kept = true;
+        journal().kept = true;
         ask_once_end();
         assert_ne!(
             quiet_mark(one, one + SIZE).expect("a narrow range").0,
@@ -6932,6 +6952,165 @@ mod light_tests {
         assert!(
             !BITS.all(1 << 40, (1 << 40) + 1),
             "outside the address space"
+        );
+    }
+}
+
+/// Diagnostics: the journal's and the guards' locks and the kernel calls of
+/// the watch, by kind of thread (sizing NEXT-STRUCTURAL 2(a): run 627's
+/// copies ran ~2x slower four at a time). Per thread kind: the locks'
+/// takings, time waiting and time held; VirtualProtect, GetWriteWatch and
+/// kernel reads, calls and time; copies brought up to date, calls and time.
+#[cfg(feature = "diagnostics")]
+pub(crate) mod lockmeter {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    /// Thread kinds: the submitting thread, the wide helpers, our other
+    /// threads, the title's.
+    const KINDS: usize = 4;
+    const NAMES: [&str; KINDS] = ["submit", "helpers", "ours", "title"];
+
+    /// [kind][lock: journal, guards][takings, wait ns, hold ns].
+    static LOCKS: [[[AtomicU64; 3]; 2]; KINDS] =
+        [const { [const { [const { AtomicU64::new(0) }; 3] }; 2] }; KINDS];
+    /// [kind][call: VirtualProtect, GetWriteWatch, kernel read][calls, ns].
+    static KERNEL: [[[AtomicU64; 2]; 3]; KINDS] =
+        [const { [const { [const { AtomicU64::new(0) }; 2] }; 3] }; KINDS];
+    /// [kind][calls, ns] of `Batch::update`.
+    static UPDATES: [[AtomicU64; 2]; KINDS] = [const { [const { AtomicU64::new(0) }; 2] }; KINDS];
+
+    std::thread_local! {
+        static KIND: std::cell::Cell<u8> = const { std::cell::Cell::new(u8::MAX) };
+    }
+
+    fn kind() -> usize {
+        KIND.with(|k| {
+            if k.get() == u8::MAX {
+                let thread = std::thread::current();
+                let name = thread.name().unwrap_or("");
+                k.set(if name == "victory-submit" {
+                    0
+                } else if name.starts_with("victory-wide-") {
+                    1
+                } else if name.starts_with("victory-") || name.starts_with("guard ") {
+                    2
+                } else {
+                    3
+                });
+            }
+            usize::from(k.get())
+        })
+    }
+
+    /// A lock held, its time counted when dropped.
+    pub(crate) struct Metered<T: 'static> {
+        guard: std::sync::MutexGuard<'static, T>,
+        lock: usize,
+        since: std::time::Instant,
+    }
+
+    impl<T> std::ops::Deref for Metered<T> {
+        type Target = T;
+        fn deref(&self) -> &T {
+            &self.guard
+        }
+    }
+
+    impl<T> std::ops::DerefMut for Metered<T> {
+        fn deref_mut(&mut self) -> &mut T {
+            &mut self.guard
+        }
+    }
+
+    impl<T> Drop for Metered<T> {
+        fn drop(&mut self) {
+            LOCKS[kind()][self.lock][2].fetch_add(self.since.elapsed().as_nanos() as u64, Relaxed);
+        }
+    }
+
+    /// `lock` taken, `waited` ns spent waiting for it.
+    pub(crate) fn metered<T>(
+        guard: std::sync::MutexGuard<'static, T>,
+        lock: usize,
+        waited: u64,
+    ) -> Metered<T> {
+        let c = &LOCKS[kind()][lock];
+        c[0].fetch_add(1, Relaxed);
+        c[1].fetch_add(waited, Relaxed);
+        Metered {
+            guard,
+            lock,
+            since: std::time::Instant::now(),
+        }
+    }
+
+    /// Takes `lock` (counted as `which`: 0 the journal).
+    pub(crate) fn take<T>(lock: &'static std::sync::Mutex<T>, which: usize) -> Metered<T> {
+        let began = std::time::Instant::now();
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        metered(guard, which, began.elapsed().as_nanos() as u64)
+    }
+
+    /// The guards' lock's wait just counted by `super::locked` on this
+    /// thread (its per-thread total, taken as it grew).
+    pub(crate) fn waited_guards() -> u64 {
+        std::thread_local! {
+            static SEEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        }
+        let now = super::WAITED.with(|w| w.get()[0]);
+        SEEN.with(|s| {
+            let before = s.replace(now);
+            now.saturating_sub(before)
+        })
+    }
+
+    /// A kernel call (`k`) that began at `began`.
+    pub(crate) fn kernel(k: usize, began: std::time::Instant) {
+        let c = &KERNEL[kind()][k];
+        c[0].fetch_add(1, Relaxed);
+        c[1].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+    }
+
+    /// A copy brought up to date (`host::Batch::update`) that began at
+    /// `began`.
+    pub(crate) fn update(began: std::time::Instant) {
+        let c = &UPDATES[kind()];
+        c[0].fetch_add(1, Relaxed);
+        c[1].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+    }
+
+    /// With the frame line: per kind of thread, per frame over `frames`.
+    pub(crate) fn line(frames: f64) {
+        let ms = |a: &AtomicU64| a.swap(0, Relaxed) as f64 / 1e6 / frames;
+        let n = |a: &AtomicU64| a.swap(0, Relaxed) as f64 / frames;
+        let mut parts = Vec::new();
+        for k in 0..KINDS {
+            let [j, g] = &LOCKS[k];
+            let [vp, ww, kr] = &KERNEL[k];
+            let u = &UPDATES[k];
+            parts.push(format!(
+                "{}: journal {:.0} takings, {:.2} ms waiting, {:.2} held; guards {:.0}, {:.2} waiting, {:.2} held; VirtualProtect {:.0}, {:.2} ms; GetWriteWatch {:.0}, {:.2} ms; kernel reads {:.0}, {:.2} ms; copies brought up to date {:.0}, {:.2} ms",
+                NAMES[k],
+                n(&j[0]),
+                ms(&j[1]),
+                ms(&j[2]),
+                n(&g[0]),
+                ms(&g[1]),
+                ms(&g[2]),
+                n(&vp[0]),
+                ms(&vp[1]),
+                n(&ww[0]),
+                ms(&ww[1]),
+                n(&kr[0]),
+                ms(&kr[1]),
+                n(&u[0]),
+                ms(&u[1]),
+            ));
+        }
+        tracing::info!(
+            "the watch's locks and kernel calls per frame (VICTORY_WIDE_REFRESH={}), by thread: {}",
+            u8::from(crate::toggled!("VICTORY_WIDE_REFRESH")),
+            parts.join(" | ")
         );
     }
 }
