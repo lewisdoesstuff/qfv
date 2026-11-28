@@ -3890,10 +3890,12 @@ thread_local! {
 /// mirrored, by the way `mirror_locked` went: not a view (null), the key
 /// made already, a texture waiting (wait_for), left to draws (later, not
 /// made), an older view of the same placed texture kept, made, made and
-/// failed (null for it), held to show later; and the stale slots unmade.
+/// failed (null for it), held to show later; and the stale slots unmade;
+/// and of those left to draws, the null of their kind there already
+/// (`VICTORY_NULL_SAME` skips them; counted with it off too).
 #[cfg(feature = "diagnostics")]
-pub(crate) static MIRROR_PATHS: [std::sync::atomic::AtomicU64; 9] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+pub(crate) static MIRROR_PATHS: [std::sync::atomic::AtomicU64; 10] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 10];
 
 /// [`MIRROR_PATHS`]: counts path `i` if this thread mirrors for the sync.
 #[cfg(feature = "diagnostics")]

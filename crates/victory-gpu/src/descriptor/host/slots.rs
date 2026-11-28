@@ -48,6 +48,18 @@ macro_rules! sync_path {
     };
 }
 
+/// Whether a record left to draws in a slot that already holds the null
+/// of its kind (key 0) skips writing it again (`VICTORY_NULL_SAME=1`; off
+/// by default; flips with the in-run A/B). Run 640: ~6.9k of the ~10.3k
+/// records a frame the heap sync mirrors are buffer views left to draws,
+/// each writing the same null, kind, kept resource and key again
+/// (`null_for`, `note_kind`, `keep`, `set_key`: some 1.5-2.5 ms a frame
+/// over threads). `note_buffer` runs as before: the record changed.
+/// cpath/DESIGN-3-MIRROR.md.
+fn null_same() -> bool {
+    crate::toggled!("VICTORY_NULL_SAME")
+}
+
 /// Slot locks per heap: slot `i` takes lock `i % STRIPES`.
 pub(super) const STRIPES: usize = 4096;
 
@@ -271,6 +283,14 @@ impl HostHeap {
                     {
                         sync_path!(4);
                         KEPT_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    } else if later && current == 0 && self.null_already(index, &view) && {
+                        // Counted in both phases: what the switch would skip.
+                        sync_path!(9);
+                        null_same()
+                    } {
+                        // `VICTORY_NULL_SAME`: the null of this view's kind
+                        // is there already, kept nothing, key 0: writing it
+                        // again changes nothing.
                     } else {
                         let kept = {
                             sync_budget!(MirMake);

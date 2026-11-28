@@ -219,6 +219,24 @@ impl HostHeap {
         }
     }
 
+    /// Whether title slot `index`, at key 0, holds the null `null_for(view)`
+    /// would make there: its noted kind is `view`'s (known), with the
+    /// switch on. Every path that leaves a slot at key 0 writes the null of
+    /// the kind it notes and keeps nothing (`mirror_locked`'s later and
+    /// retry ways, `unmake`, [`HostHeap::null_gone`]); with the switch off
+    /// `null_gone` writes a 2D null, so not then.
+    pub(crate) fn null_already(&self, index: u32, view: &View) -> bool {
+        if self.sampler || !on() {
+            return false;
+        }
+        let k = kind_of(view);
+        k != UNKNOWN
+            && self
+                .kinds
+                .get(index as usize)
+                .is_some_and(|s| s.load(Relaxed) == k)
+    }
+
     /// Title slot `index`'s view went (`path`): made null of the kind it
     /// held ([`on`]; else the null 2D view, as before), and let go of what
     /// it held.

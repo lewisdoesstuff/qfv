@@ -313,7 +313,7 @@ pub(crate) fn sync_line(frames: f64) {
             .collect();
         if p.iter().any(|&n| n > 0.0) {
             tracing::info!(
-                "the heap sync's records mirrored, by way per frame: {:.0} not a view (null), {:.0} made already, {:.0} a texture waiting, {:.0} left to draws (not made), {:.0} an older view of the same texture kept, {:.0} made, {:.0} made and failed (null), {:.0} held to show later; {:.0} stale slots made null",
+                "the heap sync's records mirrored, by way per frame: {:.0} not a view (null), {:.0} made already, {:.0} a texture waiting, {:.0} left to draws (not made), {:.0} an older view of the same texture kept, {:.0} made, {:.0} made and failed (null), {:.0} held to show later; {:.0} stale slots made null; {:.0} left to draws with their null there already (VICTORY_NULL_SAME={})",
                 p[0],
                 p[1],
                 p[2],
@@ -322,7 +322,9 @@ pub(crate) fn sync_line(frames: f64) {
                 p[5],
                 p[6],
                 p[7],
-                p[8]
+                p[8],
+                p[9],
+                u8::from(crate::toggled!("VICTORY_NULL_SAME"))
             );
         }
     }
