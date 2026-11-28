@@ -73,6 +73,10 @@ pub(crate) struct HostHeap {
     step: u32,
     /// Slots mirroring the title's; view heaps have `dynamic` more.
     count: u32,
+    /// The title slots mirrored: `count`, or with entries every title slot
+    /// (past the host's cap too, NVIDIA's 1,000,000 views: their entries
+    /// are host slots below `count`, the table names them by title slot).
+    slots: u32,
     /// Dynamic slots past `count`: [`dynamic_reserve`] in view heaps (at
     /// least [`DYNAMIC`]), none in sampler heaps. (Upstream falls back to 2^16 on a capped host heap;
     /// ours keeps 2^18 there: 2^16 and 2^17 both ran out in this title.)
@@ -1358,6 +1362,7 @@ impl HostHeap {
             cpu,
             step,
             count,
+            slots: if entries_here { title_count } else { count },
             dynamic: extra,
             sampler,
             made: Mutex::new(vec![0; count as usize]),
@@ -1402,11 +1407,20 @@ impl HostHeap {
             changed: (0..PARTS).map(|_| Mutex::default()).collect(),
             textures: Mutex::new(TextureQueue::with_bits(queued.clone())),
             queued,
-            tabled: (0..if sampler { 0 } else { count })
+            // By title slot.
+            tabled: (0..if sampler {
+                0
+            } else if entries_here {
+                title_count
+            } else {
+                count
+            })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
             tabled_buffers: (0..if sampler || !table_buffers() {
                 0
+            } else if entries_here {
+                title_count
             } else {
                 count
             })
@@ -1594,6 +1608,12 @@ impl HostHeap {
     /// when the host caps its size.
     pub(crate) fn count(&self) -> u32 {
         self.count
+    }
+
+    /// The title slots this heap mirrors: [`HostHeap::count`], or with
+    /// entries all of the title's (past the host's cap too).
+    pub(crate) fn slots(&self) -> u32 {
+        self.slots
     }
 
     /// The dynamic slots this heap has (none in sampler heaps).
@@ -2688,7 +2708,7 @@ impl HostHeap {
     /// kernel, which fails on a page the title unmapped meanwhile where a
     /// read in place would fault: the title unmaps heap pages too).
     pub(crate) fn mirror_copied(&self, index: u32, handle: u64, record: &[u8]) -> bool {
-        if index >= self.count {
+        if index >= self.slots {
             return false;
         }
         // A slot draws read through a table lately is left to its draws,
@@ -2717,7 +2737,7 @@ impl HostHeap {
         {
             let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
             if copied.is_empty() {
-                copied.resize(self.count as usize, 0);
+                copied.resize(self.slots as usize, 0);
             }
             let Some(last) = copied.get_mut(index as usize) else {
                 return false;
@@ -2762,7 +2782,7 @@ impl HostHeap {
             budget!(SyncCompare);
             let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
             if copied.is_empty() {
-                copied.resize(self.count as usize, 0);
+                copied.resize(self.slots as usize, 0);
             }
             for index in slots {
                 let handle = start + index * step;

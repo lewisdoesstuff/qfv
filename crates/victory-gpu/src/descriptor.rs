@@ -279,8 +279,9 @@ fn look_at_page(
     page_bytes: &mut Vec<u8>,
 ) -> Option<(u64, u64)> {
     // Capped host heaps have no counterparts for the title slots reserved
-    // for per-draw tables; raw writes there must not be mirrored.
-    let mirrored_count = heap.desc.count.min(host.count());
+    // for per-draw tables; raw writes there must not be mirrored. With
+    // entries every title slot is (`HostHeap::slots`).
+    let mirrored_count = heap.desc.count.min(host.slots());
     // The page's records are read through the kernel, into a copy: a page
     // the title unmaps meanwhile fails the read where 2,048 reads in place
     // would fault.
@@ -2244,6 +2245,67 @@ mod tests {
                 sync_thread::on()
             );
             crate::host::set_submissions(saved.0, saved.1);
+        }
+        slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+        // SAFETY: this allocation belongs to the test.
+        unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
+    }
+
+    /// With entries (`VICTORY_SLOT_VIEW=1`), a heap the size of the
+    /// title's (1,245,184 views) on a host that caps view heaps (NVIDIA:
+    /// 1,000,000): a record copied as bytes into a title slot past the host
+    /// heap's own slots is mirrored by `sync_heaps` all the same, its entry
+    /// a host slot below the cap and the host's table naming it there. Run
+    /// 683: 4,700 tables a frame lay past the cap and were made afresh.
+    #[cfg(windows)]
+    #[test]
+    fn title_slots_past_the_hosts_cap_are_mirrored_with_entries() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        const TITLE: u32 = 1_245_184;
+        if !host::entries::on() {
+            return;
+        }
+        let bytes = (u64::from(TITLE) * 32).next_multiple_of(crate::watch::PAGE as u64);
+        let memory = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                bytes as usize,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!memory.is_null());
+        let desc = HeapDesc {
+            kind: VIEWS_KIND,
+            count: TITLE,
+            flags: SHADER_VISIBLE,
+            nodes: 1,
+        };
+        let placement = Placement {
+            address: memory as u64,
+            size: u64::from(TITLE) * 32,
+        };
+        let mut h: This = std::ptr::null();
+        assert_eq!(create(desc, placement, &mut h), S_OK);
+        if let Some(host) = heap(h).host().filter(|host| host.has_entries()) {
+            assert_eq!(host.slots(), TITLE, "every title slot is mirrored");
+            // Past the host heap's own slots where it has fewer (a capped
+            // host), else near the end.
+            let past = (host.count() + 5).min(TITLE - 1);
+            let mut elsewhere = [0u64; 4];
+            let source = elsewhere.as_mut_ptr() as u64;
+            create_cbv(std::ptr::null(), &[0x1000, 0x7, 256, 0], source);
+            let at = memory as u64 + u64::from(past) * 32;
+            // SAFETY: the heap slot and source both hold 32 descriptor bytes.
+            unsafe { std::ptr::copy_nonoverlapping(source as *const u8, at as *mut u8, 32) };
+            sync_heaps();
+            let e = host.entry_of(past);
+            assert_ne!(e, 0, "title slot {past} names an entry");
+            assert!(e < host.count(), "its entry is a host slot");
+            assert_eq!(host.slot_view_dword(past), e, "the host's table names it");
         }
         slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
         // SAFETY: this allocation belongs to the test.

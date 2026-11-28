@@ -139,6 +139,18 @@ pub(crate) enum K {
     GuardWalk,
     GuardProtect,
     GuardAliases,
+    // Inside `State::tables` (R2.4b sizing, cpath 11-28).
+    TabKey,
+    TabHit,
+    TabFill,
+    TabFillPlace,
+    TabFillReadable,
+    TabEntry,
+    TabRecord,
+    TabRecordPlace,
+    TabRecordReadable,
+    TabRecordKey,
+    TabRecordHit,
     Kinds,
 }
 
@@ -234,6 +246,17 @@ const NAMES: [&str; KINDS] = [
     "guards: the walk over the range's blocks (protect included)",
     "guards: made read-only again (VirtualProtect)",
     "guards: aliases of the blocks taken",
+    "tables: records read, hashed and looked up in the list's cache (fresh_tables)",
+    "tables: a list-cache hit's tail (constants again, views readable)",
+    "tables: made in dynamic slots (all of it)",
+    "tables, made: constants placed (cbv_in_place::place)",
+    "tables, made: views made readable",
+    "tables: read at title slots without R2.4 (table_entry)",
+    "tables, R2.4: bound at title slots (record_table, all of it)",
+    "tables, R2.4: constants placed (cbv_in_place::place)",
+    "tables, R2.4: views made readable",
+    "tables, R2.4: records read and hashed for the list's cache",
+    "tables, R2.4: a list-cache hit's tail (constants again, views readable)",
 ];
 
 /// Whether the measurement is on (`VICTORY_FRAME_BUDGET`, not `0`).

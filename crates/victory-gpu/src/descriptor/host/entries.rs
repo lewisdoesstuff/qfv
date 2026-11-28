@@ -186,6 +186,22 @@ pub(crate) fn made_over(id: u64, e: u32) {
     }
 }
 
+/// Entry `e` of host heap `id` is freed (its submissions have run, its
+/// slots let it go): what R2.4 made there is gone, counted apart from
+/// [`made_over`] (run 683: ~630 a frame, all of them frees).
+fn made_freed(id: u64, e: u32) {
+    if let Some(&(_, m)) = MADE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(i, _)| *i == id)
+        && let Some(at) = m.get(e as usize)
+        && at.swap(0, std::sync::atomic::Ordering::Relaxed) != 0
+    {
+        TABLE_COUNTS[8].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// R2.4, since the last line: tables bound at their title slots, their
 /// constant entries found made, constant entries made by a draw (unmade
 /// till then), tables left to the dynamic slots (a constant not read in
@@ -195,9 +211,12 @@ pub(crate) fn made_over(id: u64, e: u32) {
 /// entry views another place (its copy moved: never made over, as lists
 /// already recorded may read it), and constant entries R2.4 made that
 /// another writer made over ([`made_over`]: each a rewrite lists in flight
-/// may see, frame to frame).
-pub(crate) static TABLE_COUNTS: [std::sync::atomic::AtomicU64; 8] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+/// may see, frame to frame), and constant entries R2.4 made that were freed
+/// ([`made_freed`]: no list can read them any more), and tables found in
+/// the list's cache of tables bound at their title slots (`crate::draw`:
+/// the same records bound earlier in the list).
+pub(crate) static TABLE_COUNTS: [std::sync::atomic::AtomicU64; 10] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 10];
 
 /// R2.4: whether tables with constants are read at their title slots
 /// (`VICTORY_RECORD_TABLES`, toggled!, off; with entries).
@@ -734,6 +753,18 @@ impl HostHeap {
         unsafe { (*data as *mut u32).add(at).write_volatile(e) };
     }
 
+    /// The host table's dword for title slot `title`: the entry shaders
+    /// read there (tests).
+    #[cfg(test)]
+    pub(crate) fn slot_view_dword(&self, title: u32) -> u32 {
+        let Some((_, _, data)) = &self.strides else {
+            return 0;
+        };
+        let at = victory_shader::emit::SLOT_VIEW_AT as usize / 4 + title as usize;
+        // SAFETY: inside the mapping (`store_slot_view`).
+        unsafe { (*data as *const u32).add(at).read_volatile() }
+    }
+
     /// The entry title slot `title` names now (0: none).
     pub(crate) fn entry_of(&self, title: u32) -> u32 {
         self.entries().map_or(0, |entries| {
@@ -781,6 +812,7 @@ impl HostHeap {
             self.store_slot_view(title, new);
         }
         for &e in &done {
+            made_freed(self.id, e);
             // A record of nothing: the slot made null as the title's slot
             // would be, its resource let go of and its bookkeeping cleared.
             if let Some(h) = self.record_handle_raw(e) {
@@ -857,22 +889,37 @@ pub(crate) fn line(frames: f64) {
         held as f64 / frames,
         remade as f64 / frames
     );
-    let [tables, found, made, left, unnamed, created, moved, over] = [0, 1, 2, 3, 4, 5, 6, 7]
+    let [
+        tables,
+        found,
+        made,
+        left,
+        unnamed,
+        created,
+        moved,
+        over,
+        freed,
+        again,
+    ] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
         .map(|i| TABLE_COUNTS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
-    if tables + left > 0 {
+    if tables + left + again > 0 {
         tracing::info!(
-            "tables at their title slots per frame (VICTORY_RECORD_TABLES): {:.0} tables, {:.0} constant entries found made, \
+            "tables at their title slots per frame (VICTORY_RECORD_TABLES): {:.0} tables, {:.0} found in the list's cache, \
+             {:.0} constant entries found made, \
              {:.1} made by a draw, {:.1} made with their entry, {:.0} tables left to dynamic slots (a constant not read in \
              place), {:.1} left because a constant's entry views another place (not made over), {:.1} constants no shader \
-             names (made all the same), {:.1} constant entries made over by another writer",
+             names (made all the same), {:.1} constant entries made over by another writer (lists may read them), \
+             {:.1} freed",
             tables as f64 / frames,
+            again as f64 / frames,
             found as f64 / frames,
             made as f64 / frames,
             created as f64 / frames,
             left as f64 / frames,
             moved as f64 / frames,
             unnamed as f64 / frames,
-            over as f64 / frames
+            over as f64 / frames,
+            freed as f64 / frames
         );
     }
     if records_on() {
@@ -1340,5 +1387,19 @@ mod tests {
             made_of(heap.id, heap.count)[e as usize].load(std::sync::atomic::Ordering::Relaxed),
             gpu
         );
+        // Let go of, and freed once its submissions have run: counted as
+        // freed, not as made over (run 683 counted every free as that).
+        let saved = crate::host::set_submissions(30, 30);
+        let (over, freed) = (use_count(7), use_count(8));
+        let zero = [0u8; RECORD];
+        heap.entry_write(5, zero.as_ptr() as u64, false);
+        heap.entries_ready();
+        assert_eq!(use_count(8), freed + 1, "freed");
+        assert_eq!(use_count(7), over, "a free is not a rewrite");
+        assert_eq!(
+            made_of(heap.id, heap.count)[e as usize].load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        crate::host::set_submissions(saved.0, saved.1);
     }
 }
