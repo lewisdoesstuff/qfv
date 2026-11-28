@@ -1794,10 +1794,16 @@ pub(crate) fn log(frames: f64) {
         use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        crate::vram_home::asked(src, crate::vram_home::Ask::Query);
-        // SAFETY: a valid out pointer of the right size.
-        unsafe { VirtualQuery(src as *const _, &mut info, size_of_val(&info)) };
-        let kind = info.Type;
+        // Home memory (`crate::vram_home`): its kind, unasked (a question
+        // there walks the arena's 2.2 GB of pages).
+        let kind = if let Some(q) = crate::vram_home::query(src as usize) {
+            q[6] as u32
+        } else {
+            crate::vram_home::asked(src, crate::vram_home::Ask::Query);
+            // SAFETY: a valid out pointer of the right size.
+            unsafe { VirtualQuery(src as *const _, &mut info, size_of_val(&info)) };
+            info.Type
+        };
         tracing::info!(
             "  copied from {src:#x}+{len:#x} (memory {kind:#x}): {:.1}x/frame, {:.2} MB/frame, {:.2} ms/frame",
             n as f64 / frames,
