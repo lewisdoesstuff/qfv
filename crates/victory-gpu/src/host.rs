@@ -7486,6 +7486,7 @@ impl Host {
         }
         {
             budget!(Deferred);
+            budget!(DeferredFlush);
             batch.flush();
         }
         crate::watch::ask_once_end();
@@ -9621,6 +9622,7 @@ impl HostList {
                     len
                 }
                 Step::Refresh(shadow, address, len) => {
+                    budget!(StepRefresh);
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::Refreshes, 1);

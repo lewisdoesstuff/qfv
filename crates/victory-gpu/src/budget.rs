@@ -50,6 +50,10 @@ pub(crate) enum K {
     StepRun,
     StepGpuWrite,
     StepTexture,
+    // Inside run_deferred's umbrella (cpath 11-28, 704: ~6 ms a frame had no
+    // span): refreshes noted into the batch, and the final flush.
+    StepRefresh,
+    DeferredFlush,
     AskAhead,
     Refresh,
     Snapshots,
@@ -170,6 +174,8 @@ const NAMES: [&str; KINDS] = [
     "step: work run on title memory",
     "step: ranges shaders write (snapshots)",
     "step: texture staging refresh",
+    "step: refresh noted into the batch (batch.add)",
+    "submit: the lists' steps' final refresh flush (batch.flush, wide)",
     "refresh: write-watch asking ahead",
     "refresh: buffer copies brought up to date",
     "submit: snapshots taken (take_snapshots)",
