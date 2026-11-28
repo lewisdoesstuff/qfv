@@ -148,6 +148,10 @@ pub(crate) struct HostHeap {
     /// `VICTORY_SLOT_VIEW=1` (view heaps): the host slots below `count`
     /// are entries, one per distinct record ([`entries`]).
     entries: Option<Mutex<entries::Entries>>,
+    /// With entries: per title slot, the entry the heap sync named there and
+    /// the record it named it for, for draws to read without a lock
+    /// (`VICTORY_SLOT_READONLY`, [`entries::SlotWord`]); empty without.
+    slot_words: Box<[entries::SlotWord]>,
     /// With entries: where the table's region naming the dynamic slots as
     /// they are starts (dynamic slot `count + j` at `ident + j`); a table
     /// made in dynamic slots is given its offset there ([`HostHeap::table_offset`]).
@@ -1394,6 +1398,13 @@ impl HostHeap {
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
             cbv_rows,
+            slot_words: entries::slot_words(if !entries_here {
+                0
+            } else if entries::past_cap() {
+                title_count
+            } else {
+                count
+            }),
             entries: entries_here.then(|| {
                 Mutex::new(entries::Entries::new(
                     count,

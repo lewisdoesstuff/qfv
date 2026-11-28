@@ -3707,7 +3707,12 @@ impl State {
         let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
             return;
         };
-        if let Some(view) = host.mirror_title(index, handle, true) {
+        let made = if host.has_entries() && crate::descriptor::host::entries::readonly() {
+            host.draw_slot(index, handle)
+        } else {
+            host.mirror_title(index, handle, true)
+        };
+        if let Some(view) = made {
             readable(list, u.kind, &view);
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(&view) {
@@ -4950,11 +4955,14 @@ fn record_table(
     // The constants' entries: each must view its copy where the draw put
     // it (made now if its entry is unmade), else the table is made as
     // before.
+    let readonly = crate::descriptor::host::entries::readonly();
     for (k, _, handle, view, placed) in &looked {
         if let (Some(View::Constant(_, size)), Some((gpu, buffer))) = (view, placed) {
-            host.mirror_title(title + k, *handle, false);
-            if !host.table_constant(title + k, *handle, *gpu, *size, buffer.clone()) {
-                return false;
+            if !(readonly && host.constant_found(title + k, *handle, *gpu)) {
+                host.mirror_title(title + k, *handle, false);
+                if !host.table_constant(title + k, *handle, *gpu, *size, buffer.clone()) {
+                    return false;
+                }
             }
             host.buffer_slot_tabled(title + k);
         }
@@ -4969,7 +4977,13 @@ fn record_table(
                 // Named: made readable as its list says (or by its kind when
                 // picked by root index); unnamed: made for the draw only.
                 let kind = kind.map(|kind| kind.or_else(|| view_kind(&view)));
-                if let Some(view) = host.mirror_title(title + k, handle, true) {
+                // (The view is alive: `descriptor::view` found it above.)
+                let made = if readonly {
+                    host.draw_slot_seen(title + k, handle).then_some(view)
+                } else {
+                    host.mirror_title(title + k, handle, true)
+                };
+                if let Some(view) = made {
                     if let Some(Some(kind)) = kind {
                         budget!(TabRecordReadable);
                         readable(list, kind, &view);

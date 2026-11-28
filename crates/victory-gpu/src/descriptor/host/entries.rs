@@ -147,6 +147,22 @@ static MADE: std::sync::RwLock<Vec<(u64, &'static [std::sync::atomic::AtomicU64]
 /// [`MADE`] of host heap `id` with `count` entries, made on first use
 /// (kept for the run: a heap or two, 8 bytes an entry).
 fn made_of(id: u64, count: u32) -> &'static [std::sync::atomic::AtomicU64] {
+    thread_local! {
+        /// The last heap's: no shared lock a lookup (`walk_bench`).
+        static LAST: std::cell::Cell<Option<(u64, &'static [std::sync::atomic::AtomicU64])>> =
+            const { std::cell::Cell::new(None) };
+    }
+    if let Some((last, m)) = LAST.with(std::cell::Cell::get)
+        && last == id
+    {
+        return m;
+    }
+    let m = made_of_shared(id, count);
+    LAST.with(|c| c.set(Some((id, m))));
+    m
+}
+
+fn made_of_shared(id: u64, count: u32) -> &'static [std::sync::atomic::AtomicU64] {
     if let Some(&(_, m)) = MADE
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -222,6 +238,101 @@ pub(crate) static TABLE_COUNTS: [std::sync::atomic::AtomicU64; 10] =
 /// (`VICTORY_RECORD_TABLES`, toggled!, off; with entries).
 pub(crate) fn record_tables() -> bool {
     crate::toggled!("VICTORY_RECORD_TABLES")
+}
+
+/// R2 read-only draws (`VICTORY_SLOT_READONLY`, toggled!, off; with
+/// entries): a draw finds a title slot's entry in the slot's word, which
+/// the heap sync publishes under the entries' lock whenever a slot names
+/// another entry, with one atomic read and no lock, and takes the locked
+/// way (`mirror_title`) only when the word is not for the record the slot
+/// holds now, or its entry is not made for draws yet. Run 685: the locked
+/// walk took ~3 us a record with six recorders and the sync thread on the
+/// heap-wide locks (`walk_bench`: ~100 ns alone, ~2.2 us on six threads).
+pub(crate) fn readonly() -> bool {
+    crate::toggled!("VICTORY_SLOT_READONLY")
+}
+
+/// A title slot's word ([`readonly`]): `word` is the entry (bits 0-20), a
+/// count of the publishes (bits 21-30, so a word is never published twice
+/// alike) and whether a draw made the entry (bit 31); 0 while it is being
+/// published. `key` is the record it is for (`record_key`). The sync
+/// writes both under the entries' lock, a draw reads `word`, `key`,
+/// `word` again (a sequence lock).
+pub(crate) struct SlotWord {
+    key: std::sync::atomic::AtomicU64,
+    word: std::sync::atomic::AtomicU32,
+}
+
+const WORD_ENTRY: u32 = (1 << 21) - 1;
+const WORD_READY: u32 = 1 << 31;
+
+/// Words for `n` title slots, none published.
+pub(super) fn slot_words(n: u32) -> Box<[SlotWord]> {
+    (0..n)
+        .map(|_| SlotWord {
+            key: std::sync::atomic::AtomicU64::new(u64::MAX),
+            word: std::sync::atomic::AtomicU32::new(0),
+        })
+        .collect()
+}
+
+/// The key of `record` for [`SlotWord`]: generation and index of a view of
+/// ours whose dwords 3-7 are zero (so that two records with one key are the
+/// same record, as entries are by whole record); `u64::MAX` for any other.
+fn record_key(record: &[u8; RECORD]) -> u64 {
+    let w = |at: usize| u32::from_le_bytes(record[at..at + 4].try_into().unwrap_or_default());
+    if w(0) != VIEW_TAG || record[12..].iter().any(|&b| b != 0) {
+        return u64::MAX;
+    }
+    u64::from(w(8)) << 32 | u64::from(w(4))
+}
+
+/// Since the last line ([`readonly`]): records a draw found made without a
+/// lock, and records it sent the locked way.
+pub(crate) static READONLY_COUNTS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+thread_local! {
+    /// This thread's [`READONLY_COUNTS`] and constant entries found made
+    /// ([`TABLE_COUNTS`] 1) not yet added: one shared counter bumped by six
+    /// recorders a record cost ~70 ns a record (`walk_bench`).
+    static LOCAL_COUNTS: std::cell::Cell<[u32; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
+
+/// Counts one of [`LOCAL_COUNTS`] (0, 1: [`READONLY_COUNTS`]; 2: constants
+/// found made), added to the shared counters every 64.
+fn count_local(i: usize) {
+    LOCAL_COUNTS.with(|c| {
+        let mut v = c.get();
+        v[i] += 1;
+        if v[i] >= 64 {
+            flush_counts_of(&mut v);
+        }
+        c.set(v);
+    });
+}
+
+fn flush_counts_of(v: &mut [u32; 3]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    for (i, n) in v.iter_mut().enumerate() {
+        if *n != 0 {
+            match i {
+                0 | 1 => READONLY_COUNTS[i].fetch_add(u64::from(*n), Relaxed),
+                _ => TABLE_COUNTS[1].fetch_add(u64::from(*n), Relaxed),
+            };
+            *n = 0;
+        }
+    }
+}
+
+/// Adds this thread's [`LOCAL_COUNTS`] to the shared counters (tests).
+#[cfg(test)]
+fn flush_counts() {
+    LOCAL_COUNTS.with(|c| {
+        let mut v = c.get();
+        flush_counts_of(&mut v);
+        c.set(v);
+    });
 }
 
 /// R2.4b: whether a heap with entries mirrors title slots past the host's
@@ -465,7 +576,10 @@ impl Entries {
             if self.by_record.get(&key) == Some(&e) {
                 self.by_record.remove(&key);
             }
-            self.grave.push_back((crate::host::started(), e));
+            // Freed once a submission begun after this has run, not only
+            // those begun before: a list recorded already and not yet
+            // submitted may read the entry (main 11-28, R2 read-only).
+            self.grave.push_back((crate::host::started() + 1, e));
         }
     }
 
@@ -712,7 +826,7 @@ impl HostHeap {
             && let Some((waiting, kept)) = en.pending.remove(&title)
         {
             en.unref(waiting);
-            en.slot_entry[title as usize] = kept;
+            self.set_slot(en, title, kept);
         }
         let old = en.slot_entry[title as usize];
         if old == e {
@@ -737,9 +851,125 @@ impl HostHeap {
             COUNTS[4].fetch_add(1, Relaxed);
             return false;
         }
-        en.slot_entry[title as usize] = e;
+        self.set_slot(en, title, e);
         en.unref(old);
         true
+    }
+
+    /// Title slot `title` names entry `e` from here on: its word published
+    /// for draws ([`readonly`]), not yet made for them. Under the entries'
+    /// lock, so one writer at a time.
+    fn set_slot(&self, en: &mut Entries, title: u32, e: u32) {
+        use std::sync::atomic::Ordering::{Relaxed, Release};
+        en.slot_entry[title as usize] = e;
+        let Some(w) = self.slot_words.get(title as usize) else {
+            return;
+        };
+        let key = en
+            .records
+            .get(e as usize)
+            .filter(|_| e != 0)
+            .map_or(u64::MAX, record_key);
+        let count = ((w.word.load(Relaxed) >> 21) + 1) & 0x3ff;
+        w.word.store(0, Relaxed);
+        std::sync::atomic::fence(Release);
+        w.key.store(key, Relaxed);
+        w.word.store((e & WORD_ENTRY) | count << 21, Release);
+    }
+
+    /// The entry title slot `title` names and its word, read without a
+    /// lock ([`readonly`]), if the word is for the record at `handle` now
+    /// and the entry was not made null since (`unmake`); `None`: the
+    /// locked way.
+    fn slot_lookup(&self, title: u32, handle: u64) -> Option<(u32, u32)> {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        let w = self.slot_words.get(title as usize)?;
+        let first = w.word.load(Acquire);
+        if first == 0 {
+            return None;
+        }
+        let key = w.key.load(Relaxed);
+        std::sync::atomic::fence(Acquire);
+        if w.word.load(Relaxed) != first || key == u64::MAX {
+            return None;
+        }
+        // SAFETY: a descriptor slot in title memory, read as `mirror` reads it.
+        let record = unsafe { (handle as *const [u8; RECORD]).read_unaligned() };
+        if record_key(&record) != key {
+            return None;
+        }
+        let e = first & WORD_ENTRY;
+        let unmade = self
+            .unmade
+            .get(e as usize / 64)
+            .is_some_and(|bits| bits.load(Relaxed) & (1 << (e % 64)) != 0);
+        (e != 0 && !unmade).then_some((e, first))
+    }
+
+    /// For a draw ([`readonly`]): title slot `title`, whose record is at
+    /// `handle`, made for the draw, and its view; as
+    /// `mirror_title(title, handle, true)`, but without a lock when the
+    /// slot's word says its entry is the record's and made for draws.
+    pub(crate) fn draw_slot(&self, title: u32, handle: u64) -> Option<super::View> {
+        if self.slot_ready(title, handle)
+            && let Some(view) = super::super::view(handle)
+        {
+            count_local(0);
+            return Some(view);
+        }
+        self.draw_slot_locked(title, handle)
+    }
+
+    /// [`HostHeap::draw_slot`] for a caller that has the record's view
+    /// already (alive): true if the slot is made for the draw.
+    pub(crate) fn draw_slot_seen(&self, title: u32, handle: u64) -> bool {
+        if self.slot_ready(title, handle) {
+            count_local(0);
+            return true;
+        }
+        self.draw_slot_locked(title, handle).is_some()
+    }
+
+    /// Whether the slot's word is for the record at `handle` and made for
+    /// draws.
+    fn slot_ready(&self, title: u32, handle: u64) -> bool {
+        self.slot_lookup(title, handle)
+            .is_some_and(|(_, word)| word & WORD_READY != 0)
+    }
+
+    /// The locked way of [`HostHeap::draw_slot`].
+    fn draw_slot_locked(&self, title: u32, handle: u64) -> Option<super::View> {
+        use std::sync::atomic::Ordering::Relaxed;
+        count_local(1);
+        let view = self.entry_write(title, handle, true);
+        // Made for draws now: later draws read the word alone (unless the
+        // sync published another meanwhile, which this leaves as it is).
+        if view.is_some()
+            && let Some((_, word)) = self.slot_lookup(title, handle)
+            && let Some(w) = self.slot_words.get(title as usize)
+        {
+            let _ = w
+                .word
+                .compare_exchange(word, word | WORD_READY, Relaxed, Relaxed);
+        }
+        view
+    }
+
+    /// [`HostHeap::table_constant`] for a draw without a lock
+    /// ([`readonly`]): true if title slot `title` (record at `handle`)
+    /// names an entry made viewing `gpu` already.
+    pub(crate) fn constant_found(&self, title: u32, handle: u64, gpu: u64) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let found = self.slot_lookup(title, handle).is_some_and(|(e, _)| {
+            made_of(self.id, self.count)
+                .get(e as usize)
+                .is_some_and(|at| at.load(Relaxed) == gpu)
+        });
+        if found {
+            count_local(0);
+            count_local(2);
+        }
+        found
     }
 
     /// The key host slot `e` was last made from (0: unmade).
@@ -800,7 +1030,7 @@ impl HostHeap {
                 .collect();
             for &(title, new, old) in &ready {
                 en.pending.remove(&title);
-                en.slot_entry[title as usize] = new;
+                self.set_slot(&mut en, title, new);
                 en.unref(old);
             }
             let finished = crate::host::finished();
@@ -912,6 +1142,15 @@ pub(crate) fn line(frames: f64) {
         again,
     ] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
         .map(|i| TABLE_COUNTS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    let [quick, locked] =
+        [0, 1].map(|i| READONLY_COUNTS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    if quick + locked > 0 {
+        tracing::info!(
+            "slot words per frame (VICTORY_SLOT_READONLY): {:.0} records a draw found made without a lock, {:.0} the locked way",
+            quick as f64 / frames,
+            locked as f64 / frames
+        );
+    }
     if tables + left + again > 0 {
         tracing::info!(
             "tables at their title slots per frame (VICTORY_RECORD_TABLES): {:.0} tables, {:.0} found in the list's cache, \
@@ -1043,7 +1282,19 @@ mod tests {
                 .free
                 .is_empty()
         );
+        // Freed once a submission begun after the let-go (12) has run.
         crate::host::set_submissions(11, 11);
+        heap.entries_ready();
+        assert!(
+            heap.entries
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .free
+                .is_empty()
+        );
+        crate::host::set_submissions(12, 12);
         heap.entries_ready();
         assert_eq!(heap.entries.as_ref().unwrap().lock().unwrap().free, [e]);
         crate::host::set_submissions(saved.0, saved.1);
@@ -1403,6 +1654,7 @@ mod tests {
         let (over, freed) = (use_count(7), use_count(8));
         let zero = [0u8; RECORD];
         heap.entry_write(5, zero.as_ptr() as u64, false);
+        crate::host::set_submissions(31, 31);
         heap.entries_ready();
         assert_eq!(use_count(8), freed + 1, "freed");
         assert_eq!(use_count(7), over, "a free is not a rewrite");
@@ -1471,6 +1723,28 @@ mod tests {
                 heap.table_constant(s as u32, at(s), gpu_of(s), 256, upload.clone());
             }
         }
+        // Where each constant's entry was made (where the draws find it).
+        let made_at: Vec<u64> = (0..SLOTS)
+            .map(|s| {
+                let e = heap.entry_of(s as u32);
+                made_of(heap.id, heap.count)
+                    .get(e as usize)
+                    .map_or(0, |m| m.load(Relaxed))
+            })
+            .collect();
+        let gpu_of = |s: usize| {
+            if made_at[s] != 0 {
+                made_at[s]
+            } else {
+                gpu_of(s)
+            }
+        };
+        // Made for draws once, as the first draws of each slot do.
+        for s in 0..SLOTS {
+            if s % N != 0 {
+                heap.draw_slot(s as u32, at(s));
+            }
+        }
         let read_only: Vec<std::sync::atomic::AtomicU32> = (0..SLOTS)
             .map(|s| std::sync::atomic::AtomicU32::new(heap.entry_of(s as u32)))
             .collect();
@@ -1525,6 +1799,68 @@ mod tests {
                         heap.buffer_slot_tabled(s as u32);
                     }
                     0
+                }),
+            ),
+            (
+                "slot_lookup",
+                Box::new(|s: usize| u64::from(heap.slot_lookup(s as u32, at(s)).is_some())),
+            ),
+            (
+                "draw_slot (non-constants)",
+                Box::new(|s: usize| {
+                    if s % N == 0 {
+                        return 0;
+                    }
+                    u64::from(heap.draw_slot(s as u32, at(s)).is_some())
+                }),
+            ),
+            (
+                "constant_found (constants)",
+                Box::new(|s: usize| {
+                    if s % N != 0 {
+                        return 0;
+                    }
+                    u64::from(heap.constant_found(s as u32, at(s), gpu_of(s)))
+                }),
+            ),
+            (
+                "the walk read-only (VICTORY_SLOT_READONLY)",
+                Box::new(|s: usize| {
+                    if s % N != 0 {
+                        return 0;
+                    }
+                    let mut made = 0u64;
+                    for r in s..s + N {
+                        match crate::descriptor::view(at(r)) {
+                            Some(crate::descriptor::View::Constant(..)) => {
+                                if !heap.constant_found(r as u32, at(r), gpu_of(r)) {
+                                    heap.mirror_title(r as u32, at(r), false);
+                                    heap.table_constant(
+                                        r as u32,
+                                        at(r),
+                                        gpu_of(r),
+                                        256,
+                                        upload.clone(),
+                                    );
+                                }
+                                heap.buffer_slot_tabled(r as u32);
+                            }
+                            Some(view) => {
+                                if heap.draw_slot_seen(r as u32, at(r)) {
+                                    made += 1;
+                                    if super::super::is_texture_view(&view) {
+                                        heap.texture_slot_tabled(r as u32, true);
+                                    } else {
+                                        heap.buffer_slot_tabled(r as u32);
+                                    }
+                                }
+                            }
+                            None => {
+                                heap.mirror_title(r as u32, at(r), false);
+                            }
+                        }
+                    }
+                    made
                 }),
             ),
             (
@@ -1591,10 +1927,210 @@ mod tests {
         };
         println!("walk_bench: ns per record ({SLOTS} records in tables of {N}; per thread)");
         for (name, step) in &steps {
+            flush_counts();
+            let before = READONLY_COUNTS.each_ref().map(|c| c.load(Relaxed));
             let one = time(step.as_ref(), 1);
             let six = time(step.as_ref(), 6);
+            flush_counts();
+            let [quick, locked] = [0, 1].map(|i| READONLY_COUNTS[i].load(Relaxed) - before[i]);
+            if quick + locked > 0 {
+                println!(
+                    "  ({name}: {quick} records without a lock, {locked} the locked way, this thread's)"
+                );
+            }
             println!("  {name:58} 1 thread {one:8.1}   6 threads {six:8.1}");
         }
         drop(memory);
+    }
+
+    /// Title slot 5's record at `a` (our own memory standing for the
+    /// title's), with a live texture view of `texture` written there.
+    fn texture_record(texture: crate::descriptor::This) -> (Box<Slots>, u64) {
+        let slots = Box::new(Slots([[0; RECORD]; 4]));
+        let a = slots.0[0].as_ptr() as u64;
+        crate::descriptor::create_srv(std::ptr::null(), texture, std::ptr::null(), a);
+        (slots, a)
+    }
+
+    /// `VICTORY_SLOT_READONLY` (main 11-28): a slot the title writes after
+    /// the sync named its entry and before a draw reads it is made by the
+    /// locked way, from the record it holds now: the draw never gets the
+    /// entry of the record the slot held (whose word it finds).
+    #[test]
+    fn a_slot_written_after_the_sync_takes_the_locked_way() {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !on() {
+            return;
+        }
+        let Some(heap) = HostHeap::new(false, 64) else {
+            return; // no host GPU
+        };
+        let (ta, tb) = (
+            crate::resource::test_texture(4, 4),
+            crate::resource::test_texture(8, 4),
+        );
+        let (_slots, a) = texture_record(ta);
+        // The sync names A's entry; the first draw makes it for draws.
+        heap.entry_write(5, a, false);
+        let ea = heap.entry_of(5);
+        assert_ne!(ea, 0);
+        assert!(heap.draw_slot(5, a).is_some());
+        let quick = {
+            flush_counts();
+            READONLY_COUNTS[0].load(Relaxed)
+        };
+        assert_eq!(
+            heap.draw_slot(5, a),
+            Some(crate::descriptor::View::Shader(ta as usize, None))
+        );
+        assert_eq!(
+            {
+                flush_counts();
+                READONLY_COUNTS[0].load(Relaxed)
+            },
+            quick + 1,
+            "read without a lock"
+        );
+        // The title writes B into the slot; no sync before the draw.
+        crate::descriptor::create_srv(std::ptr::null(), tb, std::ptr::null(), a);
+        let (quick, locked) = (
+            {
+                flush_counts();
+                READONLY_COUNTS[0].load(Relaxed)
+            },
+            {
+                flush_counts();
+                READONLY_COUNTS[1].load(Relaxed)
+            },
+        );
+        assert_eq!(
+            heap.draw_slot(5, a),
+            Some(crate::descriptor::View::Shader(tb as usize, None)),
+            "B's view, never A's"
+        );
+        assert_eq!(
+            {
+                flush_counts();
+                READONLY_COUNTS[0].load(Relaxed)
+            },
+            quick,
+            "not read without a lock"
+        );
+        assert_eq!(
+            {
+                flush_counts();
+                READONLY_COUNTS[1].load(Relaxed)
+            },
+            locked + 1,
+            "the locked way"
+        );
+        let eb = heap.entry_of(5);
+        assert!(eb != 0 && eb != ea, "the slot names B's entry");
+        // And B's word from here on.
+        assert_eq!(
+            heap.draw_slot(5, a),
+            Some(crate::descriptor::View::Shader(tb as usize, None))
+        );
+        assert_eq!(
+            {
+                flush_counts();
+                READONLY_COUNTS[0].load(Relaxed)
+            },
+            quick + 1
+        );
+    }
+
+    /// `VICTORY_SLOT_READONLY`: an entry made null since a draw made it
+    /// (`unmake`: another view of its memory was made) is not read without
+    /// a lock; the locked way makes it again.
+    #[test]
+    fn an_entry_made_null_since_is_not_read_without_a_lock() {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !on() {
+            return;
+        }
+        let Some(heap) = HostHeap::new(false, 64) else {
+            return; // no host GPU
+        };
+        let t = crate::resource::test_texture(4, 4);
+        let (_slots, a) = texture_record(t);
+        heap.entry_write(5, a, false);
+        assert!(heap.draw_slot(5, a).is_some());
+        let e = heap.entry_of(5);
+        heap.note_unmade(e);
+        let locked = {
+            flush_counts();
+            READONLY_COUNTS[1].load(Relaxed)
+        };
+        assert!(heap.draw_slot(5, a).is_some());
+        assert_eq!(
+            {
+                flush_counts();
+                READONLY_COUNTS[1].load(Relaxed)
+            },
+            locked + 1,
+            "the locked way"
+        );
+        let quick = {
+            flush_counts();
+            READONLY_COUNTS[0].load(Relaxed)
+        };
+        assert!(heap.draw_slot(5, a).is_some());
+        assert_eq!(
+            {
+                flush_counts();
+                READONLY_COUNTS[0].load(Relaxed)
+            },
+            quick + 1,
+            "made again: read without a lock"
+        );
+    }
+
+    /// The grave (main 11-28): an entry a list recorded already reads, let
+    /// go of before the list is submitted, is freed only once a submission
+    /// begun after the let-go has run, not when those begun before have.
+    #[test]
+    fn a_let_go_entry_waits_for_a_submission_begun_after() {
+        if !on() {
+            return;
+        }
+        let Some(heap) = HostHeap::new(false, 64) else {
+            return; // no host GPU
+        };
+        let (ta, tb) = (
+            crate::resource::test_texture(4, 4),
+            crate::resource::test_texture(8, 4),
+        );
+        let saved = crate::host::set_submissions(40, 40);
+        let (_slots, a) = texture_record(ta);
+        heap.entry_write(5, a, false);
+        let e = heap.entry_of(5);
+        // A list records a draw that reads slot 5; not submitted yet.
+        assert!(heap.draw_slot(5, a).is_some());
+        // The title writes another record there and the sync sees it.
+        crate::descriptor::create_srv(std::ptr::null(), tb, std::ptr::null(), a);
+        heap.entry_write(5, a, false);
+        assert_ne!(heap.entry_of(5), e);
+        let freed = |heap: &HostHeap| {
+            heap.entries
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .free
+                .contains(&e)
+        };
+        // Every submission begun before the let-go has run: kept.
+        heap.entries_ready();
+        assert!(!freed(&heap), "kept for the list not yet submitted");
+        // The list goes as submission 41, running: kept.
+        crate::host::set_submissions(41, 40);
+        heap.entries_ready();
+        assert!(!freed(&heap), "kept while it runs");
+        // It has run: freed.
+        crate::host::set_submissions(41, 41);
+        heap.entries_ready();
+        assert!(freed(&heap), "freed after the submission begun after");
+        crate::host::set_submissions(saved.0, saved.1);
     }
 }

@@ -2236,8 +2236,10 @@ mod tests {
                 freed,
                 "not freed while submission 21 may read it"
             );
-            // Submission 21 has run: the next sync frees it.
-            crate::host::set_submissions(21, 21);
+            // Submission 21 has run, and 22, begun after the let-go (a
+            // list recorded before it may be submitted then): the next sync
+            // frees it.
+            crate::host::set_submissions(22, 22);
             sync_heaps();
             assert!(
                 host::entries::COUNTS[3].load(std::sync::atomic::Ordering::Relaxed) > freed,
