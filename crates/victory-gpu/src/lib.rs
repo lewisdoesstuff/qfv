@@ -104,6 +104,7 @@ mod budget;
 #[cfg(windows)]
 mod bytes;
 #[cfg(windows)]
+mod c4push;
 mod c4read;
 #[cfg(windows)]
 mod c4table;
