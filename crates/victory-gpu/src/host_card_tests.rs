@@ -771,3 +771,260 @@ void main() {
         unsafe { VirtualFree(title.cast(), 0, MEM_RELEASE) };
     }
 }
+
+/// R1 (`crate::shadow`'s `VICTORY_R1`) end to end on the software adapter:
+/// a copy the title-VA table holds is refreshed by writes straight to the
+/// card. Leaving R1, the card still gets what the title wrote, even where
+/// the copy's old CPU side happens to equal it again. Declared shader
+/// writes take the copy out of R1 for good, and they still come back.
+///
+/// `VICTORY_CARD_BUFFERS_MIN_MB=1 VICTORY_C4_TABLE=1 VICTORY_C4_READ=1
+///  cargo test -p victory-gpu --features diagnostics r1_tests --
+///  --nocapture --test-threads=1` (on the real card: behind wait-quiet).
+#[cfg(feature = "diagnostics")]
+mod r1_tests {
+    use super::*;
+    use crate::c4table::TILE;
+
+    /// `out[slot] = src[at]`.
+    const READ: &str = r#"
+#define RS "RootConstants(num32BitConstants=2, b0), SRV(t0), UAV(u0)"
+cbuffer What : register(b0) { uint at; uint slot; };
+ByteAddressBuffer src : register(t0);
+RWByteAddressBuffer dst : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() { dst.Store(slot * 4u, src.Load(at)); }
+"#;
+
+    /// `memory[to] = memory[from] + add`.
+    const ADD: &str = r#"
+#define RS "RootConstants(num32BitConstants=3, b0), UAV(u0)"
+cbuffer What : register(b0) { uint to; uint from; uint add; };
+RWByteAddressBuffer memory : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() { memory.Store(to, memory.Load(from) + add); }
+"#;
+
+    fn pipeline(host: &Host, source: &str) -> (ID3D12RootSignature, ID3D12PipelineState) {
+        let code = compile(
+            source,
+            windows::core::s!("main"),
+            windows::core::s!("cs_5_1"),
+        )
+        .expect("the test's shader");
+        // SAFETY: the shader's own root signature; plain creation.
+        unsafe {
+            let root: ID3D12RootSignature = host
+                .device
+                .CreateRootSignature(0, &code)
+                .expect("a root signature");
+            let pso = host
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.as_ptr().cast(),
+                        BytecodeLength: code.len(),
+                    },
+                    ..Default::default()
+                })
+                .expect("a pipeline");
+            (root, pso)
+        }
+    }
+
+    #[test]
+    fn r1_pushes_writes_and_leaves_cleanly() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+        let Some(host) = host() else {
+            return;
+        };
+        // (The real card or the software adapter: the table needs a 2^37
+        // reserved buffer, which the software adapter may turn down; then
+        // the copy is not in the table and this says so.)
+        const LEN: usize = 4 << 20;
+        let piece = TILE as usize;
+        // "Title memory", write-watched, under the table's 2^37.
+        let title = (0..64u64)
+            .map(|k| (1u64 << 34) + (5 << 30) + k * (1 << 30))
+            .find_map(|at| {
+                // SAFETY: a fresh allocation of ours where the range is free.
+                let p = unsafe {
+                    VirtualAlloc(
+                        at as *const _,
+                        LEN,
+                        MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                        PAGE_READWRITE,
+                    )
+                };
+                (!p.is_null()).then_some(p as *mut u8)
+            })
+            .expect("title memory under 2^37");
+        let dword = |at: usize| unsafe { title.add(at).cast::<u32>() };
+        for i in 0..LEN / 4 {
+            // SAFETY: inside the allocation.
+            unsafe { dword(i * 4).write_volatile(0x5A00_0000 | i as u32) };
+        }
+        crate::shadow::register(0x52_3131, title as u64, LEN as u64);
+        let shadow = crate::shadow::find(title as u64, LEN as u64).expect("a host copy");
+        if !shadow.carded() {
+            eprintln!(
+                "r1_tests: skipped, the copy is not in the card's memory (VICTORY_CARD_BUFFERS_MIN_MB=1)"
+            );
+            return;
+        }
+        let read = pipeline(&host, READ);
+        let add = pipeline(&host, ADD);
+        let out =
+            crate::card_compare_tests::Gpu::buffer_on(&host.device, D3D12_HEAP_TYPE_DEFAULT, 4096);
+        let back =
+            crate::card_compare_tests::Gpu::buffer_on(&host.device, D3D12_HEAP_TYPE_READBACK, 4096);
+        let mut lists = Vec::new();
+        // One submission: the copy refreshed whole, then `out[slot]` read
+        // from the copy at title offset `at`.
+        let round = |at: usize, slot: u32, lists: &mut Vec<HostList>| {
+            let list = host.new_list().expect("a host list");
+            shadow.refresh(&list, title as u64, LEN as u64);
+            let va = shadow.gpu(title as u64 + at as u64);
+            // SAFETY: an open list; the copy and the output live.
+            unsafe {
+                list.list.SetComputeRootSignature(&read.0);
+                list.list.SetPipelineState(&read.1);
+                let c = [0u32, slot];
+                list.list
+                    .SetComputeRoot32BitConstants(0, 2, c.as_ptr().cast(), 0);
+                list.list.SetComputeRootShaderResourceView(1, va);
+                list.list
+                    .SetComputeRootUnorderedAccessView(2, out.GetGPUVirtualAddress());
+                list.list.Dispatch(1, 1, 1);
+            }
+            list.close();
+            host.execute(&[&list]);
+            lists.push(list);
+            settle_now(WHY_SYNC);
+        };
+        let results = |lists: &mut Vec<HostList>| -> Vec<u32> {
+            let list = host.new_list().expect("a host list");
+            // SAFETY: an open list; both buffers live.
+            unsafe { list.list.CopyBufferRegion(&back, 0, &out, 0, 4096) };
+            list.close();
+            host.execute(&[&list]);
+            lists.push(list);
+            settle_now(WHY_SYNC);
+            let mut m = std::ptr::null_mut();
+            // SAFETY: the read-back's mapping.
+            unsafe {
+                back.Map(0, None, Some(&mut m)).unwrap();
+                let v = std::slice::from_raw_parts(m.cast::<u32>(), 16).to_vec();
+                back.Unmap(0, None);
+                v
+            }
+        };
+        let at = |k: usize| (1 + k) * piece + 4 * k + 64;
+        // 0. The old way first: the CPU side takes the first bytes.
+        crate::shadow::R1_FORCE.store(2, Ordering::Relaxed);
+        round(at(0), 0, &mut lists);
+        assert_eq!(shadow.r1_state(), 0);
+        let v0 = 0x5A00_0000 | (at(0) / 4) as u32;
+        // 1. R1: title writes go straight to the card.
+        crate::shadow::R1_FORCE.store(1, Ordering::Relaxed);
+        let staged = crate::c4push::STAGED_EVER.load(Ordering::Relaxed);
+        // SAFETY: inside the allocation.
+        unsafe { dword(at(0)).write_volatile(0x0D1F_F001) };
+        round(at(0), 1, &mut lists);
+        eprintln!(
+            "r1_tests: copy at {:#x}+{LEN:#x}, {}; table tiles held: {:?}",
+            title as usize,
+            shadow.placement(),
+            crate::c4read::owned_tiles()
+        );
+        if crate::c4read::owned_tiles().is_empty() {
+            eprintln!(
+                "r1_tests: skipped, the copy is not in the title-VA table (VICTORY_C4_TABLE=1 VICTORY_C4_READ=1, and a device that makes it)"
+            );
+            crate::shadow::R1_FORCE.store(0, Ordering::Relaxed);
+            return;
+        }
+        assert_eq!(
+            shadow.r1_state(),
+            1,
+            "the copy went into R1 (is it in the table?)"
+        );
+        assert!(
+            crate::c4push::STAGED_EVER.load(Ordering::Relaxed) > staged,
+            "R1 staged bytes"
+        );
+        // SAFETY: inside the allocation.
+        unsafe { dword(at(1)).write_volatile(0x0D1F_F002) };
+        round(at(1), 2, &mut lists);
+        // 2. Leaving R1: the title puts back what the old CPU side holds.
+        crate::shadow::R1_FORCE.store(2, Ordering::Relaxed);
+        // SAFETY: inside the allocation.
+        unsafe { dword(at(0)).write_volatile(v0) };
+        round(at(0), 3, &mut lists);
+        assert_eq!(shadow.r1_state(), 0, "the copy left R1");
+        // SAFETY: inside the allocation.
+        unsafe { dword(at(2)).write_volatile(0x0D1F_F003) };
+        round(at(2), 4, &mut lists);
+        let got = results(&mut lists);
+        assert_eq!(got[0], v0, "the old way read the first bytes");
+        assert_eq!(got[1], 0x0D1F_F001, "R1 sent the title's write");
+        assert_eq!(got[2], 0x0D1F_F002, "R1 sent the next");
+        assert_eq!(
+            got[3], v0,
+            "after leaving R1, the card has what the title put back (the old CPU side held the same bytes)"
+        );
+        assert_eq!(got[4], 0x0D1F_F003, "the old way after R1");
+        // 3. R1 again, then shaders declared to write: out of R1 for good,
+        // and what they write comes back.
+        crate::shadow::R1_FORCE.store(1, Ordering::Relaxed);
+        // SAFETY: inside the allocation.
+        unsafe { dword(at(3)).write_volatile(0x0D1F_F004) };
+        round(at(3), 5, &mut lists);
+        assert_eq!(shadow.r1_state(), 1);
+        let (from, to) = (at(3), 30 * piece + 128);
+        let list = host.new_list().expect("a host list");
+        shadow.refresh(&list, title as u64, LEN as u64);
+        shadow.gpu_writes(&list, (title as usize + 30 * piece) as u64, piece as u64);
+        assert_eq!(shadow.r1_state(), 2, "declared writes: never R1");
+        // SAFETY: an open list; the copy's buffer, with unordered access.
+        unsafe {
+            list.list.SetComputeRootSignature(&add.0);
+            list.list.SetPipelineState(&add.1);
+            let c = [to as u32, from as u32, 5u32];
+            list.list
+                .SetComputeRoot32BitConstants(0, 3, c.as_ptr().cast(), 0);
+            list.list
+                .SetComputeRootUnorderedAccessView(1, shadow.buffer.GetGPUVirtualAddress());
+            list.list.Dispatch(1, 1, 1);
+        }
+        list.close();
+        host.execute(&[&list]);
+        lists.push(list);
+        settle_now(WHY_SYNC);
+        // SAFETY: inside the allocation.
+        let sum = unsafe { dword(to).read_volatile() };
+        assert_eq!(sum, 0x0D1F_F004 + 5, "the shader's write came back");
+        // Nothing else in title memory moved.
+        let touched = [at(0), at(1), at(2), at(3), to];
+        for i in (0..LEN / 4).filter(|i| !touched.contains(&(i * 4))) {
+            // SAFETY: inside the allocation.
+            let got = unsafe { dword(i * 4).read_volatile() };
+            assert_eq!(
+                got,
+                0x5A00_0000 | i as u32,
+                "dword {i} of title memory changed"
+            );
+        }
+        crate::shadow::R1_FORCE.store(0, Ordering::Relaxed);
+        drop(lists);
+        drop(shadow);
+        // SAFETY: ours, released once.
+        unsafe { VirtualFree(title.cast(), 0, MEM_RELEASE) };
+    }
+}
