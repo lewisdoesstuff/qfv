@@ -4494,6 +4494,7 @@ pub(crate) fn lazy_line(frames: f64) {
     }
     #[cfg(feature = "diagnostics")]
     titlemeter::line(frames);
+    remap_line(frames);
     notwatched::line(frames);
     cold::line(frames);
     skip_owned_line(frames);
@@ -5087,6 +5088,76 @@ impl Drop for Remapping {
             self.1.elapsed().as_micros() as u64,
         );
     }
+}
+
+/// C4-1 (inplace/C4-PROBE.md): what a page table of title memory in one
+/// reserved buffer would have to follow. The runtime says each change of
+/// physical pages it makes: `pages` 64 KiB pages changed at title address
+/// `at` (unmapped and mapped again, or mapped, or unmapped), in `runs`
+/// runs of consecutive pages (each a tile range of one UpdateTileMappings
+/// region). And each reservation's end, for the highest title address.
+/// Counters only; the line is `remap_line`.
+pub fn title_memory_remap_counted(at: usize, pages: usize, runs: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let c = &REMAP_COUNTS;
+    c[0].fetch_add(1, Relaxed);
+    c[1].fetch_add(pages as u64, Relaxed);
+    c[2].fetch_add(runs as u64, Relaxed);
+    let bucket = match pages {
+        0..=1 => 3,
+        2..=16 => 4,
+        17..=256 => 5,
+        _ => 6,
+    };
+    c[bucket].fetch_add(1, Relaxed);
+    c[7].fetch_max(pages as u64, Relaxed);
+    HIGHEST.fetch_max((at + pages * PAGE) as u64, Relaxed);
+}
+
+/// A reservation of title memory ends at `end` ([`title_memory_remap_counted`]).
+pub fn title_memory_reserved_to(end: usize) {
+    HIGHEST.fetch_max(end as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Since the last line: changes, pages, runs, changes of 1 / 2-16 / 17-256
+/// / more pages, the most pages in one.
+static REMAP_COUNTS: [std::sync::atomic::AtomicU64; 8] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+/// The highest title address mapped or reserved since the start.
+static HIGHEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The frame line of [`title_memory_remap_counted`].
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn remap_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let seconds = {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        let s = last.map_or(0.0, |t| now.duration_since(t).as_secs_f64());
+        *last = Some(now);
+        s
+    };
+    let c = REMAP_COUNTS.each_ref().map(|c| c.swap(0, Relaxed));
+    let high = HIGHEST.load(Relaxed);
+    if frames <= 0.0 || seconds <= 0.0 {
+        return;
+    }
+    tracing::info!(
+        "title page changes (C4-1) per frame: {:.1} calls, {:.1} pages of 64 KiB in {:.1} runs ({:.0} calls/s, {:.0} pages/s); calls of 1 / 2-16 / 17-256 / more pages: {} / {} / {} / {}, the most {} pages; highest title address so far {:#x} (2^{:.1})",
+        c[0] as f64 / frames,
+        c[1] as f64 / frames,
+        c[2] as f64 / frames,
+        c[0] as f64 / seconds,
+        c[1] as f64 / seconds,
+        c[3],
+        c[4],
+        c[5],
+        c[6],
+        c[7],
+        high,
+        (high.max(1) as f64).log2()
+    );
 }
 
 /// The runtime is about to map, unmap or move physical pages of title

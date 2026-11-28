@@ -91,14 +91,18 @@ pub extern "system" fn XMemVirtualAlloc(
     flags: u64,
     protect: u32,
 ) -> *mut c_void {
-    virtual_alloc(
+    let at = virtual_alloc(
         base,
         size,
         kind,
         flags,
         protect,
         victory_gpu::title_memory_committed,
-    )
+    );
+    if !at.is_null() {
+        victory_gpu::title_memory_reserved_to(at as usize + size);
+    }
+    at
 }
 
 fn virtual_alloc(
@@ -1038,10 +1042,13 @@ fn map_pages_in(
     let base = address as usize;
     unmap(physical, base, n * PAGE);
     if pages.is_null() {
+        victory_gpu::title_memory_remap_counted(base, n, 1);
         return address;
     }
     // SAFETY: the title passes `n` page numbers.
     let pages = unsafe { std::slice::from_raw_parts(pages, n) };
+    let mut runs = 0;
+    let counted = (base, n);
     let mut i = 0;
     while i < n {
         let Some(first) = physical.pages.get(&pages[i]).cloned() else {
@@ -1061,8 +1068,10 @@ fn map_pages_in(
         if !map(physical, base + i * PAGE, run * PAGE, first) {
             return std::ptr::null_mut();
         }
+        runs += 1;
         i += run;
     }
+    victory_gpu::title_memory_remap_counted(counted.0, counted.1, runs);
     address
 }
 
