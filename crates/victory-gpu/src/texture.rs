@@ -1804,23 +1804,30 @@ impl Staging {
                 size
             });
         }
-        // SAFETY: committed memory of the texture's layout size, and it
-        // stays committed while `_mapped` is held.
-        let tiled = unsafe { std::slice::from_raw_parts(self.memory, size) };
-        let hash = self::hash(tiled);
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
-        if last.hash == Some(hash) {
-            return size;
-        }
-        if turn_only {
-            turn_changed(size);
-        }
-        last.hash = Some(hash);
-        self.detile(tiled);
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
-        size
+        // Committed memory of the texture's layout size, and it stays
+        // committed while `_mapped` is held; read in place, or (home memory,
+        // `crate::vram_home`) by streaming loads into a bounce buffer.
+        crate::vram_home::with(
+            self.memory,
+            size,
+            crate::vram_home::Site::Texture,
+            |tiled| {
+                let hash = self::hash(tiled);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
+                if last.hash == Some(hash) {
+                    return size;
+                }
+                if turn_only {
+                    turn_changed(size);
+                }
+                last.hash = Some(hash);
+                self.detile(tiled);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
+                size
+            },
+        )
     }
 
     /// Detiles the texture memory into the staging buffer ahead of the

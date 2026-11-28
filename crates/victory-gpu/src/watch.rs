@@ -4397,7 +4397,11 @@ pub fn title_memory_reserved(at: usize, len: usize, protect: u32, kind: u32) {
         for s in stale {
             private.remove(&s);
         }
-        if protect & WRITECOMBINE != 0 && kind & PAGES_64K == 0x2000_0000 {
+        // Home memory (`crate::vram_home`) has no copy to take it.
+        if protect & WRITECOMBINE != 0
+            && kind & PAGES_64K == 0x2000_0000
+            && !crate::vram_home::touches(at, len)
+        {
             private.insert(at, end);
         }
     }
@@ -4586,6 +4590,7 @@ pub(crate) fn lazy_line(frames: f64) {
     titlemeter::line(frames);
     remap_line(frames);
     crate::c4table::line(frames);
+    crate::vram_home::line();
     notwatched::line(frames);
     cold::line(frames);
     skip_owned_line(frames);

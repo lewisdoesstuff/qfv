@@ -7019,6 +7019,14 @@ fn lookup_tables(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // memory. Not the big ones `cards` puts in the card's memory: those
         // are read too often to stay in the PC's.
         let big = cards() && size >= card_limits().0;
+        // Home memory (`crate::vram_home`): the title's memory is the card's;
+        // in place, big or not.
+        #[cfg(windows)]
+        if let Some(placed) = crate::vram_home::placed(key.0, len) {
+            crate::inplace::taken(false, len);
+            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
+            return entry.shadow.clone();
+        }
         if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
@@ -7038,7 +7046,13 @@ fn lookup_tables(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                         UNALIGNED[1].fetch_add(1, Ordering::Relaxed);
                     }
                     // SAFETY: inside the mapping (`bias` < `wide`).
-                    Some((staging, unsafe { data.add(bias as usize) }, wide - bias, bias, card))
+                    Some((
+                        staging,
+                        unsafe { data.add(bias as usize) },
+                        wide - bias,
+                        bias,
+                        card,
+                    ))
                 }
                 // No card side: made as before, with no bias.
                 None => None,
@@ -7293,9 +7307,14 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         note(shadow);
         return Some(shadow.clone());
     }
-    // In place, if asked for and the window's memory can be opened: the
-    // window is the title's own memory, with nothing to copy.
-    if let Some(placed) = crate::inplace::place_for(start, len, true) {
+    // In place, if asked for and the window's memory can be opened, or home
+    // memory (`crate::vram_home`): the window is the title's own memory,
+    // with nothing to copy.
+    #[cfg(windows)]
+    let home = crate::vram_home::placed(start, len).inspect(|_| crate::inplace::taken(true, len));
+    #[cfg(not(windows))]
+    let home = None;
+    if let Some(placed) = home.or_else(|| crate::inplace::place_for(start, len, true)) {
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
         note(&shadow);
         map.insert((start, len), shadow.clone());

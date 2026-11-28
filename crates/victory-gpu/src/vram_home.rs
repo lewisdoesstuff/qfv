@@ -1,0 +1,526 @@
+//! Step 2 (`inplace/STEP2.md`): class C in the card's memory
+//! (`VICTORY_VRAM_HOME=1`; `=verify` too, with the counts below said; off
+//! by default).
+//!
+//! Class C is the title's write-combined private memory of 2 MiB pages
+//! (one 2.2 GB reservation in mission 1, reserved and committed at once by
+//! our xmem at an address of our choosing). With the switch, xmem asks
+//! [`reserve`] first: a GPU_UPLOAD heap of the whole size is made and its
+//! buffer mapped, inside the address-space squeeze (`crate::squeeze`), so
+//! that the mapping lands at a free address we chose; that address is what
+//! the title gets. The title's memory is then the card's memory, seen by
+//! the CPU through the BAR: CPU writes at 17-20 GB/s, the card at its own
+//! speed, and no copy between (the console's one memory). Host copies of
+//! title buffers there are made in place on the arena's buffer
+//! (`Shadow::placed`: nothing refreshed, copied back, compared or watched;
+//! J4 and gates G1-G7 in STEP2.md).
+//!
+//! - The first heap made inside a squeeze stalls the driver 11-20 s once
+//!   per process: [`warm`] pays it at device creation, before the title
+//!   allocates (J4).
+//! - Not placed (no free range, `Map()` elsewhere after the tries): xmem
+//!   reserves as before and class C is what it was. Nothing is half made.
+//! - Zeroed: the heap is made without `CREATE_NOT_ZEROED` (G2).
+//! - CPU reads of the mapping are uncached: plain loads 76 MB/s, streaming
+//!   loads (MOVNTDQA) 6.5 GB/s a thread (G6). Our reads of title memory
+//!   there go through [`copy_from`]; the title's own cannot be seen (the
+//!   mapping takes neither no-access nor the guard bit, G3) and J2 found
+//!   none (run 697: 0.000 MB a frame of fetches for title reads).
+//! - Read-only does take (G3), so the watch's guards still see the title's
+//!   writes to textures there (the write watch cannot).
+//! - shortcut: the arena lives as long as the process. A title free of the
+//!   reservation is not seen (as for any reservation).
+
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
+/// `VICTORY_VRAM_HOME`: 0 off, 1 on, 2 on with the verify counts.
+pub(crate) fn mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_VRAM_HOME").as_deref() {
+        Ok("1") => 1,
+        Ok("verify") | Ok("2") => 2,
+        _ => 0,
+    })
+}
+
+pub(crate) fn on() -> bool {
+    mode() != 0
+}
+
+/// Whether the title's bits ask for class C: write-combined, 2 MiB pages
+/// without the 64 KiB-page bit, committed at once (`watch`'s rule for
+/// lazy copy-back of private memory, plus the commit).
+pub fn class_c(protect: u32, kind: u32) -> bool {
+    const WRITECOMBINE: u32 = 0x400;
+    const PAGES_64K: u32 = 0x2040_0000;
+    const MEM_COMMIT: u32 = 0x1000;
+    protect & WRITECOMBINE != 0 && kind & PAGES_64K == 0x2000_0000 && kind & MEM_COMMIT != 0
+}
+
+struct Arena {
+    at: usize,
+    len: usize,
+    heap: ID3D12Heap,
+    buffer: ID3D12Resource,
+    gpu: u64,
+}
+
+// SAFETY: D3D12 objects are free-threaded; the rest is plain data.
+unsafe impl Send for Arena {}
+// SAFETY: as above.
+unsafe impl Sync for Arena {}
+
+static ARENAS: RwLock<Vec<Arena>> = RwLock::new(Vec::new());
+/// The lowest start and highest end of the arenas (a quick no).
+static LO: AtomicUsize = AtomicUsize::new(usize::MAX);
+static HI: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts since the start: arenas placed, refused; their bytes; the warm
+/// heap's milliseconds; placement milliseconds; copies made in place;
+/// streaming bytes by site ([`Site`]).
+static STATS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+const S_PLACED: usize = 0;
+const S_REFUSED: usize = 1;
+const S_BYTES: usize = 2;
+const S_WARM_MS: usize = 3;
+const S_PLACE_MS: usize = 4;
+const S_IN_PLACE: usize = 5;
+const S_STREAMED: usize = 6;
+
+/// Where a streaming read of home memory came from.
+#[derive(Clone, Copy)]
+pub(crate) enum Site {
+    /// `host::copy_mapped`.
+    CopyMapped = 0,
+    /// A texture's refresh, hash or detile (`crate::texture`).
+    Texture = 1,
+    /// A draw's CPU read of title memory (`crate::draw`).
+    Draw = 2,
+    /// Anything else.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Other = 3,
+}
+const SITE_NAMES: [&str; 4] = ["the kernel's copy", "textures", "draws", "other"];
+
+/// A GPU_UPLOAD heap of `len` bytes, a buffer over all of it, mapped: the
+/// heap, the buffer, and where the mapping is.
+fn make(device: &ID3D12Device, len: u64) -> Option<((ID3D12Heap, ID3D12Resource), usize)> {
+    let mut heap: Option<ID3D12Heap> = None;
+    // SAFETY: plain creation; zeroed (no CREATE_NOT_ZEROED).
+    unsafe {
+        device
+            .CreateHeap(
+                &D3D12_HEAP_DESC {
+                    SizeInBytes: len,
+                    Properties: D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+                        ..Default::default()
+                    },
+                    Alignment: 0,
+                    Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+                },
+                &mut heap,
+            )
+            .ok()?;
+    }
+    let heap = heap?;
+    let mut buffer: Option<ID3D12Resource> = None;
+    // SAFETY: a buffer over all of our heap.
+    unsafe {
+        device
+            .CreatePlacedResource(
+                &heap,
+                0,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: len,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut buffer,
+            )
+            .ok()?;
+    }
+    let buffer = buffer?;
+    let mut p = std::ptr::null_mut();
+    // SAFETY: mapping a CPU-visible buffer of ours, for good.
+    unsafe { buffer.Map(0, None, Some(&mut p)).ok()? };
+    Some(((heap, buffer), p as usize))
+}
+
+/// At the host device's making: the driver's stall at the first heap made
+/// inside a squeeze, paid now with a throwaway heap (J4: 11-20 s once per
+/// process; every placement after it 0.1-0.4 s).
+pub(crate) fn warm(device: &ID3D12Device) {
+    if !on() {
+        return;
+    }
+    let started = std::time::Instant::now();
+    const WARM: usize = 64 << 20;
+    let Some(at) = crate::squeeze::target(WARM, 4 << 30, 1 << 37) else {
+        tracing::warn!("VRAM home: no free range to warm the driver in");
+        return;
+    };
+    let squeezed = crate::squeeze::squeeze(at, WARM, WARM);
+    let made = make(device, WARM as u64);
+    drop(squeezed);
+    drop(made);
+    let ms = started.elapsed().as_millis() as u64;
+    STATS[S_WARM_MS].store(ms, Relaxed);
+    tracing::info!(
+        "VRAM home (VICTORY_VRAM_HOME): the driver warmed for placed heaps in {ms} ms (a throwaway 64 MiB heap inside a squeeze)"
+    );
+}
+
+/// xmem, for a class C reservation ([`class_c`]) of `size` bytes the title
+/// lets us place in `[lowest, highest]`: the address of an arena placed
+/// for it, or `None` (then reserved as before).
+pub fn reserve(size: usize, lowest: usize, highest: usize) -> Option<usize> {
+    if !on() || size == 0 {
+        return None;
+    }
+    let device = crate::host::host()?.device.clone();
+    place_on(&device, size, lowest, highest)
+}
+
+/// [`reserve`] on `device`, switch or not.
+fn place_on(device: &ID3D12Device, size: usize, lowest: usize, highest: usize) -> Option<usize> {
+    let len = size.next_multiple_of(2 << 20);
+    let from = lowest.max(4 << 30);
+    let to = highest.saturating_add(1).min(1 << 37);
+    let started = std::time::Instant::now();
+    let Some(at) = crate::squeeze::target(len, from, to) else {
+        STATS[S_REFUSED].fetch_add(1, Relaxed);
+        tracing::warn!(
+            size,
+            "VRAM home: no free range for class C; reserved as before"
+        );
+        return None;
+    };
+    let (got, tries, reservations) =
+        crate::squeeze::placed(at, len, 4, || make(device, len as u64));
+    let ms = started.elapsed().as_millis() as u64;
+    STATS[S_PLACE_MS].fetch_add(ms, Relaxed);
+    let Some((heap, buffer)) = got else {
+        STATS[S_REFUSED].fetch_add(1, Relaxed);
+        tracing::warn!(
+            size,
+            at = format_args!("{at:#x}"),
+            tries,
+            reservations,
+            ms,
+            "VRAM home: class C's heap not placed; reserved as before"
+        );
+        return None;
+    };
+    // SAFETY: a plain query.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    ARENAS
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(Arena {
+            at,
+            len,
+            heap,
+            buffer,
+            gpu,
+        });
+    LO.fetch_min(at, Relaxed);
+    HI.fetch_max(at + len, Relaxed);
+    STATS[S_PLACED].fetch_add(1, Relaxed);
+    STATS[S_BYTES].fetch_add(len as u64, Relaxed);
+    tracing::info!(
+        at = format_args!("{at:#x}"),
+        len,
+        tries,
+        reservations,
+        ms,
+        "VRAM home: class C placed in the card's memory (a GPU_UPLOAD heap mapped at the title's address)"
+    );
+    Some(at)
+}
+
+/// Whether any of `[at, at + len)` is home memory.
+#[inline]
+pub(crate) fn touches(at: usize, len: usize) -> bool {
+    if at >= HI.load(Relaxed) || at.saturating_add(len) <= LO.load(Relaxed) {
+        return false;
+    }
+    ARENAS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|a| at < a.at + a.len && a.at < at.saturating_add(len))
+}
+
+/// Whether all of `[at, at + len)` is home memory (one arena).
+#[inline]
+pub(crate) fn inside(at: usize, len: usize) -> bool {
+    let end = at.saturating_add(len.max(1));
+    if at < LO.load(Relaxed) || end > HI.load(Relaxed) {
+        return false;
+    }
+    ARENAS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|a| a.at <= at && end <= a.at + a.len)
+}
+
+/// Title buffer `[start, start + len)` in place on its arena, if it lies
+/// in one: the buffer is the title's memory (`Shadow::placed`).
+pub(crate) fn placed(start: u64, len: u64) -> Option<crate::inplace::Placed> {
+    let (s, e) = (start as usize, (start + len.max(1)) as usize);
+    if s >= HI.load(Relaxed) || e <= LO.load(Relaxed) {
+        return None;
+    }
+    let arenas = ARENAS.read().unwrap_or_else(|e| e.into_inner());
+    let a = arenas.iter().find(|a| a.at <= s && e <= a.at + a.len)?;
+    STATS[S_IN_PLACE].fetch_add(1, Relaxed);
+    Some(crate::inplace::Placed {
+        buffer: a.buffer.clone(),
+        heap: a.heap.clone(),
+        gpu: a.gpu + (s - a.at) as u64,
+        bias: (s - a.at) as u64,
+    })
+}
+
+/// Copies `len` bytes of title memory at `src` (home memory, or partly) to
+/// `dst` with streaming loads: whole 16-byte pieces by MOVNTDQA, the ends
+/// plainly. Big ones on four threads (the bus is not the limit, G6).
+pub(crate) fn copy_from(dst: *mut u8, src: *const u8, len: usize, site: Site) {
+    if len == 0 {
+        return;
+    }
+    STATS[S_STREAMED + site as usize].fetch_add(len as u64, Relaxed);
+    let head = ((16 - (src as usize & 15)) & 15).min(len);
+    // SAFETY: the caller's: `len` bytes readable at `src`, writable at `dst`.
+    unsafe { std::ptr::copy_nonoverlapping(src, dst, head) };
+    let body = (len - head) & !63;
+    // SAFETY: as above, past the head.
+    let (s, d) = unsafe { (src.add(head) as usize, dst.add(head) as usize) };
+    const SPLIT: usize = 8 << 20;
+    if body >= SPLIT {
+        let part = (body / 4) & !63;
+        std::thread::scope(|scope| {
+            for t in 0..4 {
+                let n = if t == 3 { body - 3 * part } else { part };
+                let (s, d) = (s + t * part, d + t * part);
+                // SAFETY: disjoint parts of the caller's ranges.
+                scope.spawn(move || unsafe { stream(s, d, n) });
+            }
+        });
+    } else if body > 0 {
+        // SAFETY: as above.
+        unsafe { stream(s, d, body) };
+    }
+    let done = head + body;
+    // SAFETY: as above: the tail.
+    unsafe { std::ptr::copy_nonoverlapping(src.add(done), dst.add(done), len - done) };
+}
+
+/// MOVNTDQA from `src` (16-aligned) into `dst`, `n` bytes (a multiple of 64).
+///
+/// # Safety
+/// `n` bytes readable at `src` and writable at `dst`.
+unsafe fn stream(src: usize, dst: usize, n: usize) {
+    if n == 0 {
+        return;
+    }
+    // SAFETY: the caller's.
+    unsafe {
+        std::arch::asm!(
+            "2:",
+            "movntdqa xmm0, [{s}]",
+            "movntdqa xmm1, [{s} + 16]",
+            "movntdqa xmm2, [{s} + 32]",
+            "movntdqa xmm3, [{s} + 48]",
+            "movdqu [{d}], xmm0",
+            "movdqu [{d} + 16], xmm1",
+            "movdqu [{d} + 32], xmm2",
+            "movdqu [{d} + 48], xmm3",
+            "add {s}, 64",
+            "add {d}, 64",
+            "cmp {s}, {e}",
+            "jb 2b",
+            s = inout(reg) src => _,
+            d = inout(reg) dst => _,
+            e = in(reg) src + n,
+            out("xmm0") _, out("xmm1") _, out("xmm2") _, out("xmm3") _,
+            options(nostack),
+        );
+    }
+}
+
+thread_local! {
+    static BOUNCE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Calls `f` with the `len` bytes at `src`: in place unless it is all home
+/// memory, else copied out with streaming loads into this thread's bounce
+/// buffer first.
+pub(crate) fn with<R>(src: *const u8, len: usize, site: Site, f: impl FnOnce(&[u8]) -> R) -> R {
+    if !inside(src as usize, len) {
+        // SAFETY: the caller's: `len` bytes readable at `src`.
+        return f(unsafe { std::slice::from_raw_parts(src, len) });
+    }
+    BOUNCE.with(|b| {
+        let mut b = b.borrow_mut();
+        if b.len() < len {
+            b.resize(len, 0);
+        }
+        copy_from(b.as_mut_ptr(), src, len, site);
+        f(&b[..len])
+    })
+}
+
+/// The card's use against its budget at the worst seen (most in use, least
+/// budget, most of the PC's memory shared in use), and jumps of the shared
+/// use of 256 MB or more between lines (the system moving our memory out
+/// of the card's).
+static WORST: [AtomicU64; 5] = [
+    AtomicU64::new(0),
+    AtomicU64::new(u64::MAX),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+const W_USED: usize = 0;
+const W_BUDGET: usize = 1;
+const W_SHARED: usize = 2;
+const W_LAST_SHARED: usize = 3;
+const W_JUMPS: usize = 4;
+
+/// With the frame lines.
+pub(crate) fn line() {
+    if !on() {
+        return;
+    }
+    let mb = |v: u64| v >> 20;
+    let memory = crate::host::host().and_then(|h| h.video_memory());
+    if let Some([budget, used, _, shared]) = memory {
+        WORST[W_USED].fetch_max(used, Relaxed);
+        WORST[W_BUDGET].fetch_min(budget, Relaxed);
+        WORST[W_SHARED].fetch_max(shared, Relaxed);
+        let last = WORST[W_LAST_SHARED].swap(shared, Relaxed);
+        if last != 0 && shared > last + (256 << 20) {
+            WORST[W_JUMPS].fetch_add(1, Relaxed);
+            tracing::info!(
+                "VRAM home: the PC's shared memory in use jumped {} -> {} MB (the card {} MB in use of a budget of {} MB): the system may be moving memory out of the card's",
+                mb(last),
+                mb(shared),
+                mb(used),
+                mb(budget)
+            );
+        }
+    }
+    static LINES: AtomicU64 = AtomicU64::new(0);
+    if !LINES.fetch_add(1, Relaxed).is_multiple_of(5) {
+        return;
+    }
+    let s: Vec<u64> = STATS.iter().map(|x| x.load(Relaxed)).collect();
+    let streamed: Vec<String> = (0..4)
+        .map(|i| format!("{} {} MB", SITE_NAMES[i], mb(s[S_STREAMED + i])))
+        .collect();
+    let (budget, used, shared) = memory.map_or((0, 0, 0), |m| (m[0], m[1], m[3]));
+    tracing::info!(
+        "VRAM home (VICTORY_VRAM_HOME={}), since the start: {} arenas placed ({} MB), {} refused; warmed in {} ms, placed in {} ms; {} host copies made in place on them; our reads of home memory by streaming loads: {}; the card now {} MB in use of a budget of {} MB (at the worst {} MB in use, the budget {} MB), the PC's shared in use {} MB (at most {} MB; {} jumps of 256 MB or more)",
+        mode(),
+        s[S_PLACED],
+        mb(s[S_BYTES]),
+        s[S_REFUSED],
+        s[S_WARM_MS],
+        s[S_PLACE_MS],
+        s[S_IN_PLACE],
+        streamed.join(", "),
+        mb(used),
+        mb(budget),
+        mb(WORST[W_USED].load(Relaxed)),
+        mb(WORST[W_BUDGET].load(Relaxed).min(budget.max(1))),
+        mb(shared),
+        mb(WORST[W_SHARED].load(Relaxed)),
+        WORST[W_JUMPS].load(Relaxed),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The streaming copy gives the bytes a plain copy gives, at every
+    /// head and tail alignment, and through four threads.
+    #[test]
+    fn the_streaming_copy_copies_every_byte() {
+        let src: Vec<u8> = (0..(9usize << 20) + 300)
+            .map(|i| (i * 131 + i / 977) as u8)
+            .collect();
+        for (off, len) in [
+            (0, 0),
+            (0, 1),
+            (3, 15),
+            (1, 64),
+            (7, 200),
+            (13, 4096 + 9),
+            (5, (9 << 20) + 100),
+        ] {
+            let mut dst = vec![0u8; len];
+            copy_from(dst.as_mut_ptr(), src[off..].as_ptr(), len, Site::Other);
+            assert_eq!(dst, src[off..off + len], "off {off} len {len}");
+        }
+    }
+
+    /// On the card (ignored: the driver's first placed heap stalls for
+    /// seconds): an arena placed where asked, zeroed, its in-place
+    /// buffer at the right offsets, read back by the streaming copy.
+    #[test]
+    #[ignore]
+    fn an_arena_is_placed_and_read_in_place() {
+        let Some(gpu) = crate::card_compare_tests::Gpu::new() else {
+            return;
+        };
+        let len = 64usize << 20;
+        let at = place_on(&gpu.device, len, 4 << 30, (1 << 37) - 1).expect("placed");
+        assert!(at >= 4 << 30 && at % (2 << 20) == 0);
+        assert!(inside(at, len) && touches(at + len - 1, 1) && !inside(at + len - 8, 16));
+        // SAFETY: the arena's mapping, ours.
+        let head = unsafe { std::slice::from_raw_parts(at as *const u8, 4096) };
+        assert!(head.iter().all(|&b| b == 0));
+        // SAFETY: as above.
+        unsafe {
+            for i in 0..65536usize {
+                ((at + 4096 + i) as *mut u8).write((i * 7) as u8);
+            }
+        }
+        let p = placed(at as u64 + 4096, 65536).expect("in place");
+        assert_eq!(p.bias, 4096);
+        // SAFETY: a plain query.
+        assert_eq!(p.gpu, unsafe { p.buffer.GetGPUVirtualAddress() } + 4096);
+        let got = with((at + 4096 + 3) as *const u8, 60000, Site::Other, |b| {
+            b.to_vec()
+        });
+        let want: Vec<u8> = (3..60003usize).map(|i| (i * 7) as u8).collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn class_c_is_the_watchs_class_c_committed() {
+        assert!(class_c(0x2404, 0x2000_3000));
+        assert!(!class_c(0x2404, 0x2040_2000));
+        assert!(!class_c(0x2004, 0x2000_3000));
+        assert!(!class_c(0x2404, 0x2000_2000));
+    }
+}

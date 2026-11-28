@@ -137,6 +137,13 @@ mod copystat;
 #[cfg(feature = "mimalloc")]
 mod heap;
 mod r1dirty;
+#[cfg(windows)]
+#[allow(dead_code)]
+mod squeeze;
+#[cfg(windows)]
+mod vram_home;
+#[cfg(windows)]
+pub use vram_home::{class_c as vram_home_class_c, reserve as vram_home_reserve};
 #[cfg(feature = "diagnostics")]
 mod r1probe;
 /// Builds with the `mimalloc` feature and without diagnostics: the Rust side

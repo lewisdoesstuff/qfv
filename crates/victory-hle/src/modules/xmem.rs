@@ -195,7 +195,21 @@ fn virtual_alloc(
             constrained.into(),
         )
     };
-    let mut at = allocate(&mut parameter);
+    // Step 2 (`victory_gpu::vram_home_reserve`, `VICTORY_VRAM_HOME`): class
+    // C, reserved and committed at once at an address of our choosing, is
+    // a GPU_UPLOAD heap mapped there (the card's memory); if it is not
+    // placed, as before.
+    let mut at =
+        if constrained && !placeholder && victory_gpu::vram_home_class_c(asked_protect, asked_kind)
+        {
+            victory_gpu::vram_home_reserve(size, lowest, highest)
+                .map_or(std::ptr::null_mut(), |a| a as *mut c_void)
+        } else {
+            std::ptr::null_mut()
+        };
+    if at.is_null() {
+        at = allocate(&mut parameter);
+    }
     // No room under C4's cap: as asked, and the range stays out of the
     // table (counted by it, as any above its span).
     if at.is_null() && constrained && highest != uncapped {

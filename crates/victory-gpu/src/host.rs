@@ -750,6 +750,9 @@ fn create() -> windows::core::Result<Host> {
             D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        // Step 2: the driver's stall at the first placed heap, paid now
+        // (`crate::vram_home::warm`).
+        crate::vram_home::warm(&device);
         // The runtime's background work (the driver compiling shaders again
         // on the "D3D Background Thread"s, for minutes after pipelines were
         // made or loaded) is switched off by default since base30;
@@ -6216,7 +6219,12 @@ impl Host {
                 copy.run(
                     &buffer,
                     pieces.iter().map(|(shadow, lo, hi, at)| {
-                        (*at, &shadow.buffer, shadow.res(*lo as u64), (*hi - *lo) as u64)
+                        (
+                            *at,
+                            &shadow.buffer,
+                            shadow.res(*lo as u64),
+                            (*hi - *lo) as u64,
+                        )
                     }),
                     &fence,
                     sent,
@@ -10302,6 +10310,12 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     // The kernel writes the destination: it must not be guarded until it
     // is done.
     let _writing = title_dst.then(|| crate::watch::writing(dst as usize, len));
+    // Home memory (`crate::vram_home`): the kernel's copy reads the card's
+    // memory at 11 MB/s (G7), streaming loads at 6.5 GB/s a thread (G6).
+    if crate::vram_home::inside(src as usize, len) {
+        crate::vram_home::copy_from(dst, src, len, crate::vram_home::Site::CopyMapped);
+        return;
+    }
     #[cfg(feature = "diagnostics")]
     let moved = std::time::Instant::now();
     // Into host memory: in place first, if asked for (`crate::plaincopy`);
