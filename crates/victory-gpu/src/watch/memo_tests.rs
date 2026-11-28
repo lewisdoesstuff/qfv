@@ -481,3 +481,57 @@ fn views(blocks: usize) -> (usize, windows_sys::Win32::Foundation::HANDLE) {
         (v, section)
     }
 }
+
+/// A write-watched allocation of `pages` committed pages under 2^37 (where
+/// R1's marks are kept), touched and its bits cleared as [`watched`].
+fn watched_low(pages: usize) -> usize {
+    for step in 24usize..120 {
+        // SAFETY: a fresh allocation of ours at a free address, if any.
+        let p = unsafe {
+            VirtualAlloc(
+                (step << 30) as *const core::ffi::c_void,
+                pages * PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        if p != 0 {
+            for k in 0..pages * PAGE / 4096 {
+                poke(p + k * 4096, 0);
+            }
+            let _ = writes(p, p + pages * PAGE, false);
+            return p;
+        }
+    }
+    panic!("no free span under 2^37");
+}
+
+/// R1 slice 2's join ([`ahead_join`], run 684's fallback): write-watched
+/// memory no asking covers joins the asking that stands. Its written pages
+/// are noted (and marked for R1) at once, the journal answers it while the
+/// asking stands, and with no asking standing it is left to the old way.
+#[test]
+fn write_watched_ranges_join_the_standing_asking() {
+    let p = watched_low(2);
+    let q = watched_low(2);
+    let qend = q + 2 * PAGE;
+    let written_page = (q + PAGE) / PAGE;
+    ask_once_end();
+    assert_eq!(ahead_join(q, qend), 1, "no asking stands");
+    ask_once(&[(p, p + 2 * PAGE)]);
+    assert!(!ahead_covers(q, qend));
+    let _ = crate::r1dirty::take(q / PAGE, qend / PAGE);
+    poke(q + PAGE + 3, 9);
+    assert_eq!(ahead_join(q, qend), 0);
+    assert!(ahead_covers(q, qend));
+    let runs = crate::r1dirty::take(q / PAGE, qend / PAGE);
+    assert!(
+        runs.iter().any(|&(a, b)| a <= written_page && written_page < b),
+        "the write was marked: {runs:?}"
+    );
+    let (_, written) = asked(q, qend).expect("the journal answers it");
+    assert!(written.iter().any(|w| w.0 == written_page));
+    assert_eq!(ahead_join(q, qend), 0, "covered: nothing asked again");
+    ask_once_end();
+    assert!(!ahead_covers(q, qend), "the joined range ends with the asking");
+}

@@ -253,7 +253,7 @@ pub(crate) fn class_line(frames: f64) {
         .map(|x| x.swap(0, Ordering::Relaxed))
         .collect();
     tracing::info!(
-        "copies' cost per frame by class (summed over threads; diagnostics): {}; R1 drain (VICTORY_R1_DRAIN): {:.0} refreshes by marks spanning {:.0} pages, {:.0} marked runs asked ({:.0} pages), {} askings refused, {:.0} refreshes outside a standing asking (the old way), {:.0} outside one but all guarded view memory (drained); {:.0} pages remapped (marked whole)",
+        "copies' cost per frame by class (summed over threads; diagnostics): {}; R1 drain (VICTORY_R1_DRAIN): {:.0} refreshes by marks spanning {:.0} pages, {:.0} marked runs asked ({:.0} pages), {} askings refused, {:.0} refreshes outside a standing asking (the old way), {:.0} outside one but all guarded view memory (drained); not covered: {:.0} with holes, {:.0} view memory mixed with write-watched, {:.0} write-watched with no asking standing, {:.0} write-watched joined to the standing asking (drained), {:.0} write-watched the kernel did not answer; {:.0} pages remapped (marked whole)",
         parts.join("; "),
         d[0] as f64 / frames,
         d[1] as f64 / frames,
@@ -262,6 +262,11 @@ pub(crate) fn class_line(frames: f64) {
         d[4],
         d[5] as f64 / frames,
         d[6] as f64 / frames,
+        d[7] as f64 / frames,
+        d[8] as f64 / frames,
+        d[9] as f64 / frames,
+        d[10] as f64 / frames,
+        d[11] as f64 / frames,
         crate::r1dirty::REMAPPED.swap(0, Ordering::Relaxed) as f64 / frames,
     );
 }
@@ -285,7 +290,18 @@ const R1_NEVER: u8 = 2;
 
 /// R1 slice 2, since the last line: refreshes by marks, pages they span,
 /// runs marked (askings), pages marked, askings refused.
-pub(crate) static R1_DRAIN: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// 7..12: why refreshes were not covered (684's fallback): holes, view
+/// memory partly open or mixed with write-watched pages, write-watched with
+/// no asking standing, write-watched joined to the asking standing
+/// (drained), write-watched the kernel did not answer.
+pub(crate) static R1_DRAIN: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+
+/// Whether R1's drain joins write-watched ranges no asking covers to the
+/// asking that stands (`crate::watch::ahead_join`; `VICTORY_R1_JOIN`, on by
+/// default, `=0` off: the counters alone).
+fn r1_join() -> bool {
+    crate::toggled!("VICTORY_R1_JOIN", on)
+}
 
 /// R1, since the last line: copies that went into R1, that left it, bytes
 /// copied whole to bring CPU sides back; refreshes of copies whose memory
@@ -5115,11 +5131,47 @@ impl Shadow {
             }
         }
         if !crate::watch::ahead_covers(from, to) {
-            if holes || !(first..last).all(|page| crate::watch::block_open(page).is_some()) {
+            let guarded = (first..last)
+                .filter(|&page| crate::watch::block_open(page).is_some())
+                .count();
+            if holes {
+                R1_DRAIN[7].fetch_add(1, Ordering::Relaxed);
                 R1_DRAIN[5].fetch_add(1, Ordering::Relaxed);
                 return None;
             }
-            R1_DRAIN[6].fetch_add(1, Ordering::Relaxed);
+            if guarded == last - first {
+                R1_DRAIN[6].fetch_add(1, Ordering::Relaxed);
+            } else if guarded > 0 {
+                // Mixed: the asking would fail on the guarded pages.
+                R1_DRAIN[8].fetch_add(1, Ordering::Relaxed);
+                R1_DRAIN[5].fetch_add(1, Ordering::Relaxed);
+                return None;
+            } else if !crate::watch::ahead_stands() || !r1_join() {
+                R1_DRAIN[9].fetch_add(1, Ordering::Relaxed);
+                R1_DRAIN[5].fetch_add(1, Ordering::Relaxed);
+                return None;
+            } else {
+                // Write-watched: asked now, into the asking that stands.
+                let joined = {
+                    budget!(ShadowAsk);
+                    crate::watch::ahead_join(from, to)
+                };
+                match joined {
+                    0 => {
+                        R1_DRAIN[10].fetch_add(1, Ordering::Relaxed);
+                    }
+                    1 => {
+                        R1_DRAIN[9].fetch_add(1, Ordering::Relaxed);
+                        R1_DRAIN[5].fetch_add(1, Ordering::Relaxed);
+                        return None;
+                    }
+                    _ => {
+                        R1_DRAIN[11].fetch_add(1, Ordering::Relaxed);
+                        R1_DRAIN[5].fetch_add(1, Ordering::Relaxed);
+                        return None;
+                    }
+                }
+            }
         }
         let runs = crate::r1dirty::take(first, last);
         R1_DRAIN[0].fetch_add(1, Ordering::Relaxed);

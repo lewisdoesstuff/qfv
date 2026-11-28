@@ -28,6 +28,9 @@ mod on {
     /// the protection asked and the kind (or the attributes), how many
     /// allocations, bytes reserved (allocated), bytes committed into them.
     struct Pattern {
+        /// The lowest and highest title address its calls named.
+        low: u64,
+        high: u64,
         source: u8,
         protect: u32,
         kind: u64,
@@ -46,6 +49,10 @@ mod on {
     static C: [[AtomicU64; M]; 256] = [const { [const { AtomicU64::new(0) }; M] }; 256];
 
     fn id(source: u8, protect: u32, kind: u64, bytes: u64) -> u8 {
+        id_at(source, protect, kind, bytes, 0)
+    }
+
+    fn id_at(source: u8, protect: u32, kind: u64, bytes: u64, addr: u64) -> u8 {
         let mut p = PATTERNS.lock().unwrap_or_else(|e| e.into_inner());
         let at = match p
             .iter()
@@ -54,6 +61,8 @@ mod on {
             Some(i) => i,
             None if p.len() < 254 => {
                 p.push(Pattern {
+                    low: u64::MAX,
+                    high: 0,
                     source,
                     protect,
                     kind,
@@ -68,6 +77,10 @@ mod on {
         };
         p[at].count += 1;
         p[at].reserved += bytes;
+        if addr != 0 {
+            p[at].low = p[at].low.min(addr);
+            p[at].high = p[at].high.max(addr.saturating_add(bytes));
+        }
         if source != 1 && kind & 0x1000 != 0 {
             p[at].committed += bytes;
         }
@@ -88,14 +101,14 @@ mod on {
     }
 
     pub(super) fn reserved(at: usize, len: usize, protect: u32, kind: u32) {
-        let g = id(0, protect, u64::from(kind), len as u64);
+        let g = id_at(0, protect, u64::from(kind), len as u64, at as u64);
         set(at, len, g);
     }
 
     /// A call into a reservation (`base` given: a commit, or a part of a
     /// placeholder split off): its pages take its bits.
     pub(super) fn within(at: usize, len: usize, protect: u32, kind: u32) {
-        let g = id(2, protect, u64::from(kind), len as u64);
+        let g = id_at(2, protect, u64::from(kind), len as u64, at as u64);
         set(at, len, g);
     }
 
@@ -106,7 +119,7 @@ mod on {
     }
 
     pub(super) fn allocated(at: usize, len: usize, attributes: u64) {
-        let g = id(1, 0, attributes, len as u64);
+        let g = id_at(1, 0, attributes, len as u64, at as u64);
         // Small blocks share pages: a page takes the last one's pattern.
         if at != 0 && at < crate::c4table::SPAN as usize {
             set(at, len, g);
@@ -123,8 +136,36 @@ mod on {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn count(g: usize, what: usize) -> u64 {
+        C[g][what].load(Relaxed)
+    }
+
     pub(super) fn add(address: usize, what: usize, n: u64) {
         C[of(address)][what].fetch_add(n, Relaxed);
+    }
+
+    /// `len` bytes from `address`, each 64 KiB page's share to its own
+    /// pattern (not all to the start's: main 11-28, the 0x8404 split's
+    /// 350 MB/f of shader writes in 27 MB).
+    pub(super) fn add_range(address: usize, len: usize, what: usize) {
+        let end = address.saturating_add(len);
+        let mut at = address;
+        while at < end {
+            if at / PAGE >= PAGES {
+                C[0][what].fetch_add((end - at) as u64, Relaxed);
+                return;
+            }
+            let next = ((at / PAGE + 1) * PAGE).min(end);
+            // Pages of one pattern in a row, one add.
+            let g = of(at);
+            let mut to = next;
+            while to < end && of(to) == g {
+                to = ((to / PAGE + 1) * PAGE).min(end);
+            }
+            C[g][what].fetch_add((to - at) as u64, Relaxed);
+            at = to;
+        }
     }
 
     /// The class the bits declare (decoded from the platform's public
@@ -190,7 +231,7 @@ mod on {
                     let x = &p[g - 1];
                     (
                         format!(
-                            "{} ({}) protect {:#x} {} {:#x}: {} allocations, {} MB reserved, {} MB committed",
+                            "{} ({}) protect {:#x} {} {:#x}: {} allocations, {} MB reserved, {} MB committed, at {:#x}..{:#x}",
                             match x.source {
                                 0 => "reservation",
                                 1 => "XMemAlloc",
@@ -208,6 +249,8 @@ mod on {
                             x.count,
                             x.reserved >> 20,
                             x.committed >> 20,
+                            if x.low == u64::MAX { 0 } else { x.low },
+                            x.high,
                         ),
                         x.reserved,
                     )
@@ -298,7 +341,7 @@ pub(crate) fn marked(page: usize) {
 /// Shaders declared to write `len` bytes at `address`.
 pub(crate) fn declared(address: usize, len: usize) {
     #[cfg(feature = "diagnostics")]
-    on::add(address, on::DECLARED, len as u64);
+    on::add_range(address, len, on::DECLARED);
     #[cfg(not(feature = "diagnostics"))]
     let _ = (address, len);
 }
@@ -306,7 +349,31 @@ pub(crate) fn declared(address: usize, len: usize) {
 /// A refresh of `len` bytes at `address` by a copy of class `class`.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn refreshed(address: usize, len: usize, class: usize) {
-    on::add(address, on::REFRESHED + class.min(3), len as u64);
+    on::add_range(address, len, on::REFRESHED + class.min(3));
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod tests {
+    use super::on;
+    use crate::watch::PAGE;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    /// A range over two patterns gives each its own pages' bytes, not all
+    /// to the pattern its start lies in.
+    #[test]
+    fn a_range_is_shared_by_the_patterns_of_its_pages() {
+        // Patterns of their own (bits no title asks for), at 100 GiB.
+        let at = 100usize << 30;
+        on::reserved(at, 2 * PAGE, 0x7777_0001, 0x1);
+        on::reserved(at + 2 * PAGE, 6 * PAGE, 0x7777_0002, 0x1);
+        let (a, b) = (on::of(at), on::of(at + 2 * PAGE));
+        assert_ne!(a, b);
+        let before = (on::count(a, on::DECLARED), on::count(b, on::DECLARED));
+        on::add_range(at + PAGE / 2, 3 * PAGE, on::DECLARED);
+        assert_eq!(on::count(a, on::DECLARED) - before.0, (PAGE + PAGE / 2) as u64);
+        assert_eq!(on::count(b, on::DECLARED) - before.1, (PAGE + PAGE / 2) as u64);
+        let _ = Relaxed;
+    }
 }
 
 /// `ns` of a copy's work, the copy starting at `address`.

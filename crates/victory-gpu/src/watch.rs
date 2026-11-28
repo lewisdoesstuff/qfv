@@ -988,6 +988,40 @@ pub(crate) fn ahead_covers(start: usize, end: usize) -> bool {
     j.ahead.iter().any(|&(a, b)| a <= first && last <= b)
 }
 
+/// R1 slice 2's fallback (`inplace/R1.md`, run 684: 430 refreshes a frame
+/// fell back): `[start, end)`, write-watched memory, joins the asking that
+/// stands ([`ask_once`] for the submission, or [`ask_ahead`] for a batch),
+/// asked of the kernel as `ask_once` asks a range that lies alone, so its
+/// written pages are noted (and marked) now and [`ahead_covers`] holds for
+/// it until that asking ends. The caller has made sure no page of it is
+/// guarded view memory or a hole (the asking would fail there).
+/// 0: covered now; 1: no asking stands (left to the old way); 2: the
+/// kernel did not answer (not write-watched).
+pub(crate) fn ahead_join(start: usize, end: usize) -> u8 {
+    lock_site!(AHEAD);
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let mut j = journal();
+    let j = &mut *j;
+    if j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+        return 0;
+    }
+    if !j.kept && j.ahead.is_empty() {
+        return 1;
+    }
+    if ask_kernel(j, first, last) {
+        j.ahead.push((first, last));
+        0
+    } else {
+        2
+    }
+}
+
+/// Whether an asking stands now ([`ahead_join`]'s answer 1 otherwise).
+pub(crate) fn ahead_stands() -> bool {
+    let j = journal_read();
+    j.kept || !j.ahead.is_empty()
+}
+
 /// What [`writes`] would say of `[start, end)` from the journal alone, if
 /// the range lies in one asked ahead ([`ask_ahead`], [`ask_once`]): the
 /// pages written since tracking began and the asking that last found each
