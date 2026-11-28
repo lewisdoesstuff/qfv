@@ -1,0 +1,433 @@
+//! C4-2a (`inplace/C4-2.md`): one reserved buffer of 2^39 bytes kept in step
+//! with the title's mappings, its tile `a >> 16` the title's 64 KiB page at
+//! address `a`. Nothing reads it yet: every tracked tile is mapped to one
+//! shared 64 KiB dummy tile (aliasing is legal, and costs no VRAM), so the
+//! calls, regions, batching, queue order and the driver's page tables are
+//! those C4 proper will have, without the VRAM.
+//!
+//! `VICTORY_C4_TABLE=1` (launch time; off by default) makes the table;
+//! `VICTORY_C4_TABLE_LIVE` (`toggled!`, on) lets each submission bring it up
+//! to date (off: changes wait). Tracked: the pages of every host copy of
+//! title memory (`crate::shadow::Shadow`), counted per tile. Changes come
+//! from copies made and dropped, and from the runtime's page changes
+//! (`title_memory_remap_counted`); they are only recorded where they happen
+//! and applied by victory-submit before a submission's lists run, one
+//! `UpdateTileMappings` per 4,096 regions (the probe: 1.85 us a tile
+//! batched, 181 us a call for one).
+//!
+//! Never more than 2^39: on the 5070 Ti a buffer near 2^40 removes the
+//! device though the card reports 40 bits (C4-PROBE.md (a)).
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
+/// The table's bytes, and the title addresses it can stand for.
+pub(crate) const SPAN: u64 = 1 << 39;
+const TILE: u64 = 64 << 10;
+/// Regions in one `UpdateTileMappings`.
+const PER_CALL: usize = 4096;
+
+/// `VICTORY_C4_TABLE=1`.
+pub fn on() -> bool {
+    #[cfg(test)]
+    if FORCE.load(Relaxed) {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_C4_TABLE").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                "C4-2a page table on (VICTORY_C4_TABLE=1): one reserved buffer of 2^39 bytes kept in step with title mappings, dummy-backed"
+            );
+        }
+        on
+    })
+}
+
+fn live() -> bool {
+    crate::toggled!("VICTORY_C4_TABLE_LIVE", on)
+}
+
+struct Table {
+    buffer: ID3D12Resource,
+    dummy: ID3D12Heap,
+}
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Table {}
+// SAFETY: as above.
+unsafe impl Sync for Table {}
+
+static TABLE: std::sync::OnceLock<Option<Table>> = std::sync::OnceLock::new();
+
+fn table(device: &ID3D12Device) -> Option<&'static Table> {
+    TABLE
+        .get_or_init(|| {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: SPAN,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let started = std::time::Instant::now();
+            let mut buffer: Option<ID3D12Resource> = None;
+            // SAFETY: plain creation, 2^39 (never more: see the module).
+            let made = unsafe {
+                device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
+            };
+            let mut dummy: Option<ID3D12Heap> = None;
+            // SAFETY: plain creation.
+            let heap = unsafe {
+                device.CreateHeap(
+                    &D3D12_HEAP_DESC {
+                        SizeInBytes: TILE,
+                        Properties: D3D12_HEAP_PROPERTIES {
+                            Type: D3D12_HEAP_TYPE_DEFAULT,
+                            ..Default::default()
+                        },
+                        Alignment: 0,
+                        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+                    },
+                    &mut dummy,
+                )
+            };
+            match (made, heap, buffer, dummy) {
+                (Ok(()), Ok(()), Some(buffer), Some(dummy)) => {
+                    crate::host::name(&buffer, || "C4 page table (2^39)".into());
+                    tracing::info!(
+                        us = started.elapsed().as_micros() as u64,
+                        "C4-2a page table made"
+                    );
+                    Some(Table { buffer, dummy })
+                }
+                (made, heap, _, _) => {
+                    tracing::warn!(?made, ?heap, "C4-2a page table not made");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+/// Tracked tiles, with how many copies cover each.
+static TRACKED: Mutex<BTreeMap<u32, u32>> = Mutex::new(BTreeMap::new());
+/// Changes not yet applied: tile, mapped (true) or not.
+static PENDING: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
+
+/// Since the last line: changes queued, applied (after merging), calls,
+/// regions, microseconds of the calls, flushes, the largest flush in
+/// regions, changes from page changes ignored as untracked, tiles above
+/// the table.
+static STATS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+fn tiles(start: u64, len: u64) -> Option<std::ops::Range<u32>> {
+    let end = start.checked_add(len.max(1))?;
+    if end > SPAN {
+        STATS[8].fetch_add(1, Relaxed);
+        return None;
+    }
+    Some((start / TILE) as u32..end.div_ceil(TILE) as u32)
+}
+
+/// A host copy of title memory `[start, start + len)` is made.
+pub(crate) fn track(start: u64, len: u64) {
+    if !on() {
+        return;
+    }
+    let Some(range) = tiles(start, len) else {
+        return;
+    };
+    let mut new = Vec::new();
+    {
+        let mut t = TRACKED.lock().unwrap_or_else(|e| e.into_inner());
+        for tile in range {
+            let n = t.entry(tile).or_insert(0);
+            *n += 1;
+            if *n == 1 {
+                new.push((tile, true));
+            }
+        }
+    }
+    queue(new);
+}
+
+/// That copy goes.
+pub(crate) fn untrack(start: u64, len: u64) {
+    if !on() {
+        return;
+    }
+    let Some(range) = tiles(start, len) else {
+        return;
+    };
+    let mut gone = Vec::new();
+    {
+        let mut t = TRACKED.lock().unwrap_or_else(|e| e.into_inner());
+        for tile in range {
+            if let Some(n) = t.get_mut(&tile) {
+                *n -= 1;
+                if *n == 0 {
+                    t.remove(&tile);
+                    gone.push((tile, false));
+                }
+            }
+        }
+    }
+    queue(gone);
+}
+
+/// The runtime changed `pages` 64 KiB pages at title address `at`: mapped
+/// (`mapped`) or unmapped. Tracked tiles there follow.
+pub(crate) fn remapped(at: usize, pages: usize, mapped: bool) {
+    if !on() {
+        return;
+    }
+    let Some(range) = tiles(at as u64, (pages as u64) * TILE) else {
+        return;
+    };
+    let changes: Vec<(u32, bool)> = {
+        let t = TRACKED.lock().unwrap_or_else(|e| e.into_inner());
+        t.range(range.clone())
+            .map(|(&tile, _)| (tile, mapped))
+            .collect()
+    };
+    STATS[7].fetch_add((range.len() - changes.len()) as u64, Relaxed);
+    queue(changes);
+}
+
+fn queue(changes: Vec<(u32, bool)>) {
+    if changes.is_empty() {
+        return;
+    }
+    STATS[0].fetch_add(changes.len() as u64, Relaxed);
+    PENDING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .extend(changes);
+}
+
+/// Brings the table up to date on `queue`, before a submission's lists run
+/// there (victory-submit).
+pub(crate) fn flush(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
+    if !on() || !live() {
+        return;
+    }
+    let taken = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()));
+    if taken.is_empty() {
+        return;
+    }
+    let Some(table) = table(device) else {
+        return;
+    };
+    // The last change of each tile, in order; then runs of neighbours with
+    // the same state.
+    let last: BTreeMap<u32, bool> = taken.into_iter().collect();
+    STATS[1].fetch_add(last.len() as u64, Relaxed);
+    let mut runs: [Vec<(u32, u32)>; 2] = [Vec::new(), Vec::new()];
+    let mut it = last.into_iter().peekable();
+    while let Some((first, mapped)) = it.next() {
+        let mut n = 1u32;
+        while let Some(&(t, m)) = it.peek() {
+            if t != first + n || m != mapped {
+                break;
+            }
+            n += 1;
+            it.next();
+        }
+        runs[usize::from(mapped)].push((first, n));
+    }
+    let started = std::time::Instant::now();
+    let mut regions_total = 0;
+    for (mapped, runs) in [(false, &runs[0]), (true, &runs[1])] {
+        for chunk in runs.chunks(PER_CALL) {
+            let coords: Vec<D3D12_TILED_RESOURCE_COORDINATE> = chunk
+                .iter()
+                .map(|&(t, _)| D3D12_TILED_RESOURCE_COORDINATE {
+                    X: t,
+                    Y: 0,
+                    Z: 0,
+                    Subresource: 0,
+                })
+                .collect();
+            let sizes: Vec<D3D12_TILE_REGION_SIZE> = chunk
+                .iter()
+                .map(|&(_, n)| D3D12_TILE_REGION_SIZE {
+                    NumTiles: n,
+                    UseBox: false.into(),
+                    Width: n,
+                    Height: 1,
+                    Depth: 1,
+                })
+                .collect();
+            // One range a region: the dummy tile used for all of the
+            // region's tiles, or null.
+            let flags = vec![
+                if mapped {
+                    D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE
+                } else {
+                    D3D12_TILE_RANGE_FLAG_NULL
+                };
+                chunk.len()
+            ];
+            let starts = vec![0u32; chunk.len()];
+            let counts: Vec<u32> = chunk.iter().map(|&(_, n)| n).collect();
+            // SAFETY: arrays of `chunk.len()` entries, alive through the call;
+            // our table and heap.
+            unsafe {
+                queue.UpdateTileMappings(
+                    &table.buffer,
+                    chunk.len() as u32,
+                    Some(coords.as_ptr()),
+                    Some(sizes.as_ptr()),
+                    if mapped { Some(&table.dummy) } else { None },
+                    chunk.len() as u32,
+                    Some(flags.as_ptr()),
+                    Some(starts.as_ptr()),
+                    Some(counts.as_ptr()),
+                    D3D12_TILE_MAPPING_FLAG_NONE,
+                );
+            }
+            STATS[2].fetch_add(1, Relaxed);
+            regions_total += chunk.len();
+        }
+    }
+    STATS[3].fetch_add(regions_total as u64, Relaxed);
+    STATS[4].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+    STATS[5].fetch_add(1, Relaxed);
+    STATS[6].fetch_max(regions_total as u64, Relaxed);
+}
+
+/// The frame line.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn line(frames: f64) {
+    if !on() || frames <= 0.0 {
+        return;
+    }
+    let s = STATS.each_ref().map(|s| s.swap(0, Relaxed));
+    let tracked = TRACKED.lock().unwrap_or_else(|e| e.into_inner()).len() as u64;
+    tracing::info!(
+        "C4-2a page table per frame: {:.1} flushes, {:.0} changes queued, {:.0} applied, {:.1} UpdateTileMappings calls, {:.0} regions, {:.3} ms of calls; the largest flush {} regions; untracked page changes left {:.0}; above 2^39 {}; tracked now {} tiles ({:.0} MB C4 would hold)",
+        s[5] as f64 / frames,
+        s[0] as f64 / frames,
+        s[1] as f64 / frames,
+        s[2] as f64 / frames,
+        s[3] as f64 / frames,
+        s[4] as f64 / 1000.0 / frames,
+        s[6],
+        s[7] as f64 / frames,
+        s[8],
+        tracked,
+        (tracked * TILE) as f64 / 1048576.0
+    );
+}
+
+#[cfg(test)]
+static FORCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::card_compare_tests::Gpu;
+
+    /// Tracked tiles read the dummy tile's bytes through the table, a tile
+    /// the title unmapped reads zeros, and tiles of a copy that went read
+    /// zeros; nothing above 2^39 is taken.
+    #[test]
+    fn the_table_follows_copies_and_page_changes() {
+        let Some(mut gpu) = Gpu::new() else {
+            return;
+        };
+        FORCE.store(true, Relaxed);
+        let device = gpu.device.clone();
+        let queue = gpu.queue().clone();
+        let table = table(&device).expect("a 2^39 table");
+        // A marker in the dummy tile, through a buffer placed over it.
+        let mut over: Option<ID3D12Resource> = None;
+        // SAFETY: a buffer over the dummy heap, ours.
+        unsafe {
+            device
+                .CreatePlacedResource(
+                    &table.dummy,
+                    0,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: TILE,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut over,
+                )
+                .unwrap();
+        }
+        let over = over.unwrap();
+        let upload = gpu.buffer(D3D12_HEAP_TYPE_UPLOAD, TILE);
+        let mut p = std::ptr::null_mut();
+        // SAFETY: the upload buffer's own mapping.
+        unsafe {
+            upload.Map(0, None, Some(&mut p)).unwrap();
+            std::ptr::write_bytes(p.cast::<u8>(), 0xA5, TILE as usize);
+        }
+        let (o, u) = (over.clone(), upload.clone());
+        gpu.run(move |l| unsafe { l.CopyBufferRegion(&o, 0, &u, 0, TILE) });
+
+        let base = 1u64 << 38;
+        let back = gpu.buffer(D3D12_HEAP_TYPE_READBACK, 3 * TILE);
+        let read = |gpu: &mut Gpu| -> [u8; 3] {
+            let (b, t) = (back.clone(), table.buffer.clone());
+            gpu.run(move |l| unsafe { l.CopyBufferRegion(&b, 0, &t, base, 3 * TILE) });
+            let mut r = std::ptr::null_mut();
+            // SAFETY: the read-back's mapping of three tiles.
+            unsafe {
+                back.Map(0, None, Some(&mut r)).unwrap();
+                let s = std::slice::from_raw_parts(r.cast::<u8>(), (3 * TILE) as usize);
+                let firsts = [s[0], s[TILE as usize + 7], s[2 * TILE as usize + 99]];
+                back.Unmap(0, None);
+                firsts
+            }
+        };
+        track(base, 3 * TILE);
+        flush(&device, &queue);
+        assert_eq!(read(&mut gpu), [0xA5; 3], "a copy's tiles are mapped");
+        remapped((base + TILE) as usize, 1, false);
+        flush(&device, &queue);
+        assert_eq!(
+            read(&mut gpu),
+            [0xA5, 0, 0xA5],
+            "an unmapped page reads zeros"
+        );
+        remapped((base + TILE) as usize, 1, true);
+        // An untracked page's change takes nothing.
+        remapped((base + 8 * TILE) as usize, 1, true);
+        flush(&device, &queue);
+        assert_eq!(read(&mut gpu), [0xA5; 3], "mapped again");
+        untrack(base, 3 * TILE);
+        flush(&device, &queue);
+        assert_eq!(read(&mut gpu), [0; 3], "a copy that went: null");
+        track(SPAN - TILE, 2 * TILE);
+        assert!(PENDING.lock().unwrap().is_empty(), "nothing above 2^39");
+        // SAFETY: a plain query.
+        assert!(unsafe { device.GetDeviceRemovedReason() }.is_ok());
+        FORCE.store(false, Relaxed);
+    }
+}

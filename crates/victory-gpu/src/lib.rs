@@ -91,6 +91,8 @@ mod backreads;
 mod budget;
 #[cfg(windows)]
 mod bytes;
+#[cfg(windows)]
+mod c4table;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(windows)]
@@ -250,6 +252,8 @@ mod watch;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod write_sites;
 
+#[cfg(windows)]
+pub use c4table::on as c4_table_on;
 #[cfg(windows)]
 pub use host::on_failure;
 #[cfg(windows)]

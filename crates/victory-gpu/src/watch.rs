@@ -4495,6 +4495,7 @@ pub(crate) fn lazy_line(frames: f64) {
     #[cfg(feature = "diagnostics")]
     titlemeter::line(frames);
     remap_line(frames);
+    crate::c4table::line(frames);
     notwatched::line(frames);
     cold::line(frames);
     skip_owned_line(frames);
@@ -5097,8 +5098,9 @@ impl Drop for Remapping {
 /// runs of consecutive pages (each a tile range of one UpdateTileMappings
 /// region). And each reservation's end, for the highest title address.
 /// Counters only; the line is `remap_line`.
-pub fn title_memory_remap_counted(at: usize, pages: usize, runs: usize) {
+pub fn title_memory_remap_counted(at: usize, pages: usize, runs: usize, mapped: bool) {
     use std::sync::atomic::Ordering::Relaxed;
+    crate::c4table::remapped(at, pages, mapped);
     let c = &REMAP_COUNTS;
     c[0].fetch_add(1, Relaxed);
     c[1].fetch_add(pages as u64, Relaxed);

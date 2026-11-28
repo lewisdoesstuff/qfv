@@ -7424,6 +7424,8 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         drop(queue_ordering);
+        // C4-2a: the page table up to date before the lists run.
+        crate::c4table::flush(&self.device, &self.queue);
         let prepared = std::time::Instant::now();
         if late {
             *submitted += 1;
