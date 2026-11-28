@@ -1551,6 +1551,8 @@ fn unclean(g: &mut Guards, block: usize, why: u8) {
     // A write, not a remap (what a remap shows is new, not written).
     if !matches!(why & !opened::ALIAS, opened::REMAP | opened::REMAP_ABSENT) {
         g.written_open.insert(block);
+        #[cfg(feature = "diagnostics")]
+        crate::r1probe::dirtied(block);
     }
     #[cfg(feature = "diagnostics")]
     g.why.insert(block, why);
@@ -1561,6 +1563,21 @@ fn unclean(g: &mut Guards, block: usize, why: u8) {
     g.changed_at.insert(block, seq);
     let b = g.bucket.entry(block / BUCKET).or_insert(0);
     *b = (*b).max(seq);
+}
+
+/// Diagnostics (`crate::r1probe`): for guarded view memory, whether
+/// `block` is open (written since it was last guarded) by its state byte,
+/// with no lock; `None` for memory the guards don't know (write-watched).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn block_open(block: usize) -> Option<bool> {
+    let b = states::STATES.get(block);
+    if b & states::ABSENT != 0 {
+        Some(false)
+    } else if b & (states::PROTECTED | states::VIEWED) != 0 {
+        Some(b & states::CLEAN == 0)
+    } else {
+        None
+    }
 }
 
 /// What [`guard`] found of a range of view memory.
