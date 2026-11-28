@@ -115,6 +115,59 @@ fn stamp(handle: u64, seen: &[u8; RECORD], word: u32) -> bool {
 pub(crate) static RECORDS: [std::sync::atomic::AtomicU64; 5] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
+/// R2.4 (`VICTORY_RECORD_TABLES`, `crate::draw`'s `record_table`): per
+/// host heap (by id), per entry, the GPU address the constant buffer view
+/// a table's draw made there views (0: none, or the entry written since by
+/// anything else: [`made_over`]). An entry names one record, so one view.
+static MADE: std::sync::RwLock<Vec<(u64, &'static [std::sync::atomic::AtomicU64])>> =
+    std::sync::RwLock::new(Vec::new());
+
+/// [`MADE`] of host heap `id` with `count` entries, made on first use
+/// (kept for the run: a heap or two, 8 bytes an entry).
+fn made_of(id: u64, count: u32) -> &'static [std::sync::atomic::AtomicU64] {
+    if let Some(&(_, m)) = MADE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(i, _)| *i == id)
+    {
+        return m;
+    }
+    let mut all = MADE.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, m)) = all.iter().find(|(i, _)| *i == id) {
+        return m;
+    }
+    let m: &'static [std::sync::atomic::AtomicU64] = Box::leak(
+        (0..count)
+            .map(|_| std::sync::atomic::AtomicU64::new(0))
+            .collect(),
+    );
+    all.push((id, m));
+    m
+}
+
+/// Entry `e` of host heap `id` is written (`HostHeap::keep`): what R2.4
+/// made there is gone.
+pub(crate) fn made_over(id: u64, e: u32) {
+    if let Some(&(_, m)) = MADE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(i, _)| *i == id)
+        && let Some(at) = m.get(e as usize)
+    {
+        at.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// R2.4, since the last line: tables bound at their title slots, their
+/// constant entries found made, constant entries made (or made again: the
+/// copy moved), tables left to the dynamic slots (a constant not read in
+/// place), and (diagnostics, one table in 64) constant records in such a
+/// table that the draw's shaders do not name.
+pub(crate) static TABLE_COUNTS: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
 /// `VICTORY_RECORD_INDEX=1`: records of zeros to bind when the card has
 /// no view heap's records (the push off or not holding them): every view
 /// a shader picks from the heap reads null. Counted ([`RECORDS`]).
@@ -475,6 +528,50 @@ impl HostHeap {
         view
     }
 
+    /// R2.4 (`VICTORY_RECORD_TABLES`): the entry title slot `title` names
+    /// views the constants at `gpu` (`size` bytes) in `buffer`, the host
+    /// copy `crate::cbv_in_place::place` put them in for this draw: made
+    /// unless it does already (aligned down with its rows, `aligned`). The
+    /// entry is then made as its record (at `handle`) says, so the passes
+    /// over buffer views leave it as it is.
+    pub(crate) fn table_constant(
+        &self,
+        title: u32,
+        handle: u64,
+        gpu: u64,
+        size: u32,
+        buffer: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        aligned: bool,
+    ) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let e = self.entry_of(title);
+        let Some(at) = made_of(self.id, self.count)
+            .get(e as usize)
+            .filter(|_| e != 0)
+        else {
+            return;
+        };
+        if at.load(Relaxed) == gpu {
+            TABLE_COUNTS[1].fetch_add(1, Relaxed);
+            return;
+        }
+        // SAFETY: a descriptor slot in title memory, as `mirror` reads it.
+        let [_, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        {
+            let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+            if aligned {
+                self.constant_aligned(e, gpu, size, buffer);
+            } else {
+                self.constant_in(e, gpu, size, buffer);
+            }
+            if let Some(m) = made.get_mut(e as usize) {
+                *m = u64::from(generation) << 32 | u64::from(i);
+            }
+        }
+        at.store(gpu, Relaxed);
+        TABLE_COUNTS[2].fetch_add(1, Relaxed);
+    }
+
     /// Entry `index` was made null by [`HostHeap::unmake`] (with entries).
     pub(super) fn note_unmade(&self, index: u32) {
         if let Some(word) = self.unmade.get(index as usize / 64) {
@@ -657,6 +754,20 @@ pub(crate) fn line(frames: f64) {
         held as f64 / frames,
         remade as f64 / frames
     );
+    let [tables, found, made, left, unnamed] =
+        [0, 1, 2, 3, 4].map(|i| TABLE_COUNTS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    if tables + left > 0 {
+        tracing::info!(
+            "tables at their title slots per frame (VICTORY_RECORD_TABLES): {:.0} tables, {:.0} constant entries found made, \
+             {:.1} made, {:.0} tables left to dynamic slots (a constant not read in place), {:.1} constants no shader names \
+             (one table in 64)",
+            tables as f64 / frames,
+            found as f64 / frames,
+            made as f64 / frames,
+            left as f64 / frames,
+            unnamed as f64 / frames
+        );
+    }
     if records_on() {
         let [stamped, raced, named, unaligned, standin] =
             [0, 1, 2, 3, 4].map(|i| RECORDS[i].swap(0, std::sync::atomic::Ordering::Relaxed));

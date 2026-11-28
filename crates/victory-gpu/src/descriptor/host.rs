@@ -2433,6 +2433,9 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+        if self.entries.is_some() {
+            entries::made_over(self.id, index);
+        }
         let old = self
             .kept_in(index, |slot| std::mem::replace(slot, resource))
             .flatten();
