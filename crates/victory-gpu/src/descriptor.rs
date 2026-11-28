@@ -217,6 +217,7 @@ pub(crate) fn sync_heaps() {
     // changed pages while the lists record; here, the ones it has not.
     if sync_thread::on() {
         sync_thread::catch_up();
+        entries_ready_all(&SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner()));
         return;
     }
     // Off after its thread ran (the switch flips with `VICTORY_AB`): under
@@ -253,15 +254,7 @@ pub(crate) fn sync_heaps() {
             }
         }
     }
-    // With entries: slots waiting for a new entry, entries let go of.
-    if host::entries::on() {
-        for &(_, _, at) in heaps.iter() {
-            // SAFETY: registered heaps are live (removed when dropped).
-            if let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() {
-                host.entries_ready();
-            }
-        }
-    }
+    entries_ready_all(&heaps);
     drop(heaps);
     for (count, n) in SYNCED.iter().zip([
         pages,
@@ -333,6 +326,26 @@ fn look_at_page(
 #[cfg(windows)]
 pub(crate) static SYNCED: [std::sync::atomic::AtomicU64; 4] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// With entries, once a submission (both ways [`sync_heaps`] runs, the
+/// heap sync's own thread among them): slots waiting for a new entry shown
+/// it, entries let go of made null and freed once their submissions ran.
+/// Run 680: with `VICTORY_SYNC_THREAD` (on by default since 2b-1 was
+/// written) this was skipped, no entry was ever freed, the entries ran out
+/// a minute and a half into play, and 10-15k slots a frame showed the null:
+/// black characters, bodies and boats missing.
+#[cfg(windows)]
+fn entries_ready_all(heaps: &[(u64, u64, usize)]) {
+    if !host::entries::on() {
+        return;
+    }
+    for &(_, _, at) in heaps {
+        // SAFETY: registered heaps are live (removed when dropped).
+        if let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() {
+            host.entries_ready();
+        }
+    }
+}
 
 /// `VICTORY_HEAP_DUMP=<frame>` (diagnostics): at the first heap sync of
 /// that frame, each shader-visible view heap's records as bytes, to
