@@ -464,6 +464,8 @@ mod states;
 
 /// Notes page `page` written at asking `now`.
 fn note(j: &mut Journal, page: usize, now: u64) {
+    crate::r1dirty::mark(page);
+    crate::hints::marked(page);
     quiet_moved(page);
     j.written.insert(page, now);
     states::STAMPS.raise(page, now);
@@ -974,6 +976,50 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
         note(j, page, now);
     }
     true
+}
+
+/// Whether `[start, end)` lies in a range asked ahead ([`ask_ahead`],
+/// [`ask_once`]) that stands now: its write-watched pages were walked and
+/// what was found noted (R1 slice 2, `crate::r1dirty`, relies on it).
+pub(crate) fn ahead_covers(start: usize, end: usize) -> bool {
+    lock_site!(LOOKUPS);
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let j = journal_read();
+    j.ahead.iter().any(|&(a, b)| a <= first && last <= b)
+}
+
+/// R1 slice 2's fallback (`inplace/R1.md`, run 684: 430 refreshes a frame
+/// fell back): `[start, end)`, write-watched memory, joins the asking that
+/// stands ([`ask_once`] for the submission, or [`ask_ahead`] for a batch),
+/// asked of the kernel as `ask_once` asks a range that lies alone, so its
+/// written pages are noted (and marked) now and [`ahead_covers`] holds for
+/// it until that asking ends. The caller has made sure no page of it is
+/// guarded view memory or a hole (the asking would fail there).
+/// 0: covered now; 1: no asking stands (left to the old way); 2: the
+/// kernel did not answer (not write-watched).
+pub(crate) fn ahead_join(start: usize, end: usize) -> u8 {
+    lock_site!(AHEAD);
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let mut j = journal();
+    let j = &mut *j;
+    if j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+        return 0;
+    }
+    if !j.kept && j.ahead.is_empty() {
+        return 1;
+    }
+    if ask_kernel(j, first, last) {
+        j.ahead.push((first, last));
+        0
+    } else {
+        2
+    }
+}
+
+/// Whether an asking stands now ([`ahead_join`]'s answer 1 otherwise).
+pub(crate) fn ahead_stands() -> bool {
+    let j = journal_read();
+    j.kept || !j.ahead.is_empty()
 }
 
 /// What [`writes`] would say of `[start, end)` from the journal alone, if
@@ -1544,6 +1590,9 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
 
 /// Block `block` is no longer clean (opened, or remapped): a change.
 fn unclean(g: &mut Guards, block: usize, why: u8) {
+    // R1: a look at this page is due (`crate::r1dirty`), whatever opened it.
+    crate::r1dirty::mark(block);
+    crate::hints::marked(block);
     // The light refresh: not known by its bit from now on ([`PUBLISHED`];
     // nothing to do where no bit was ever set). Before the caller gives
     // write access back.
@@ -1565,10 +1614,15 @@ fn unclean(g: &mut Guards, block: usize, why: u8) {
     *b = (*b).max(seq);
 }
 
-/// Diagnostics (`crate::r1probe`): for guarded view memory, whether
-/// `block` is open (written since it was last guarded) by its state byte,
-/// with no lock; `None` for memory the guards don't know (write-watched).
-#[cfg(feature = "diagnostics")]
+/// Whether `block` is noted absent (a hole the title may fill with no one
+/// telling: only an asking finds it, `look_at_holes`). R1 slice 2.
+pub(crate) fn block_absent(block: usize) -> bool {
+    states::STATES.get(block) & states::ABSENT != 0
+}
+
+/// For guarded view memory, whether `block` is open (written since it was
+/// last guarded) by its state byte, with no lock; `None` for memory the
+/// guards don't know (write-watched). (`crate::r1probe`; R1 slice 2.)
 pub(crate) fn block_open(block: usize) -> Option<bool> {
     let b = states::STATES.get(block);
     if b & states::ABSENT != 0 {
@@ -2870,9 +2924,14 @@ fn fast_open(at: usize) -> (Fast, u64) {
             waited += lock_waits()[1] - before;
             for other in aliases {
                 unpublish(other);
+                crate::r1dirty::mark(other);
             }
         }
         unpublish(block);
+        // R1 (`crate::r1dirty`): marked now, before the write lands. The
+        // queued fault reaches `unclean` only at the next drain, after a
+        // copy in R1 may already have taken its marks.
+        crate::r1dirty::mark(block);
         {
             let mut f = FAULTS.lock().unwrap_or_else(|e| e.into_inner());
             f.push(block);
@@ -4308,6 +4367,7 @@ pub fn title_memory_reserved(at: usize, len: usize, protect: u32, kind: u32) {
     if len == 0 {
         return;
     }
+    crate::hints::reserved(at, len, protect, kind);
     // Views the write watch refused there are gone, and cold guards.
     notwatched::changed(at, len);
     cold::changed(at, len);
@@ -5240,6 +5300,7 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// this and [`title_memory_remapped`] are the only ways a block noted
 /// uncommitted is asked about again.
 pub fn title_memory_committed(at: usize, len: usize) {
+    crate::hints::committed(at, len);
     lock_site!(TITLE);
     if len == 0 || absent_mode() == 0 {
         return;
@@ -5266,6 +5327,10 @@ pub fn title_memory_committed(at: usize, len: usize) {
 /// shows is new and read-write, so it is no longer guarded (nor known
 /// unmapped).
 pub fn title_memory_remapped(at: usize, len: usize) {
+    // R1 (`crate::r1dirty`): what the whole range shows is new, written or
+    // not (the title maps streamed pages into its tiled heap): looked at by
+    // every copy in R1 there.
+    crate::r1dirty::remapped(at / PAGE, at.saturating_add(len).div_ceil(PAGE));
     lock_site!(TITLE);
     #[cfg(feature = "diagnostics")]
     let _site = titlemeter::enter(titlemeter::REMAPPED);
@@ -5479,6 +5544,15 @@ fn writable(at: usize) -> bool {
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
     n != 0 && info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE
+}
+
+/// Tests that stand or end the journal's asking, or read the light
+/// refresh's counts, take turns (`memo_tests`, `tests`' light tests): an
+/// asking one test stands is ended by another's.
+#[cfg(test)]
+fn journal_turn() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TURN.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]
@@ -7215,8 +7289,7 @@ mod light_tests {
     /// which no other test moves (the switch is not set in tests, so
     /// [`writes`] itself keeps no bits and asks none).
     fn light_turn() -> std::sync::MutexGuard<'static, ()> {
-        static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        TURN.lock().unwrap_or_else(|e| e.into_inner())
+        super::journal_turn()
     }
 
     /// Askings answered by the bits, and askings that went to the guards.

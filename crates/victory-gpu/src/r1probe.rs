@@ -54,7 +54,23 @@ const WW_UNREAD: usize = 13;
 const WW_REFUSED: usize = 14;
 const READ_OWNED: usize = 15;
 const NS: usize = 16;
-const N: usize = 17;
+// R1 slice 2's sizing: copies in R1 only.
+/// Pages of R1 copies' read ranges, merged: guarded, write-watched.
+const R1_READ_GUARDED: usize = 17;
+const R1_READ_WW: usize = 18;
+/// Write-watched pages of R1 read ranges as today asks them (each range,
+/// unmerged): the walk option (i) saves against.
+const R1_WW_ASKED_TODAY: usize = 19;
+/// Guarded blocks of table copies that faulted since the last submission
+/// (what a drain re-guards), and their runs (VirtualProtect calls).
+const R1_REGUARD_BLOCKS: usize = 20;
+const R1_REGUARD_RUNS: usize = 21;
+/// Write-watched pages of R1 read ranges written (asked 1 in WW_EVERY, no
+/// reset): faults per submission under option (ii); and their 4 KiB parts.
+const R1_WW_WRITTEN: usize = 22;
+const R1_WW_WRITTEN_PARTS: usize = 23;
+const R1_WW_ASKED: usize = 24;
+const N: usize = 25;
 
 fn on() -> bool {
     crate::c4read::on()
@@ -72,7 +88,7 @@ pub(crate) fn dirtied(block: usize) {
 
 /// A submission begins: `reads` are its refresh steps' title ranges, each
 /// with whether its copy has shader writes pending.
-pub(crate) fn submission(reads: &[(usize, usize, bool)]) {
+pub(crate) fn submission(reads: &[(usize, usize, bool, bool)]) {
     if !on() {
         return;
     }
@@ -82,13 +98,27 @@ pub(crate) fn submission(reads: &[(usize, usize, bool)]) {
     // Pages this submission reads, and those under pending shader writes.
     let mut read: Vec<(usize, usize)> = reads
         .iter()
-        .map(|&(a, b, _)| (a / PAGE, b.div_ceil(PAGE)))
+        .map(|&(a, b, ..)| (a / PAGE, b.div_ceil(PAGE)))
         .collect();
     let mut pending: Vec<(usize, usize)> = reads
         .iter()
         .filter(|r| r.2)
-        .map(|&(a, b, _)| (a / PAGE, b.div_ceil(PAGE)))
+        .map(|&(a, b, ..)| (a / PAGE, b.div_ceil(PAGE)))
         .collect();
+    // R1 copies' read ranges: as today asks them, and merged.
+    let mut r1_read: Vec<(usize, usize)> = reads
+        .iter()
+        .filter(|r| r.3)
+        .map(|&(a, b, ..)| (a / PAGE, b.div_ceil(PAGE)))
+        .collect();
+    let mut n_r1 = [0u64; N];
+    for &(a, b) in &r1_read {
+        for page in a..b {
+            if crate::watch::block_open(page).is_none() {
+                n_r1[R1_WW_ASKED_TODAY] += 1;
+            }
+        }
+    }
     let merge = |v: &mut Vec<(usize, usize)>| {
         v.sort_unstable();
         let mut out: Vec<(usize, usize)> = Vec::with_capacity(v.len());
@@ -102,6 +132,21 @@ pub(crate) fn submission(reads: &[(usize, usize, bool)]) {
     };
     merge(&mut read);
     merge(&mut pending);
+    merge(&mut r1_read);
+    let mut r1_ww_runs: Vec<(usize, usize)> = Vec::new();
+    for &(a, b) in &r1_read {
+        for page in a..b {
+            if crate::watch::block_open(page).is_some() {
+                n_r1[R1_READ_GUARDED] += 1;
+            } else {
+                n_r1[R1_READ_WW] += 1;
+                match r1_ww_runs.last_mut() {
+                    Some(r) if r.1 == page => r.1 = page + 1,
+                    _ => r1_ww_runs.push((page, page + 1)),
+                }
+            }
+        }
+    }
     let inside = |v: &[(usize, usize)], page: usize| {
         let i = v.partition_point(|&(_, b)| b <= page);
         i < v.len() && v[i].0 <= page
@@ -142,6 +187,40 @@ pub(crate) fn submission(reads: &[(usize, usize, bool)]) {
                 }
             }
         }
+    }
+    // What a drain would re-guard: table copies' blocks that faulted since
+    // the last submission, in runs.
+    {
+        let owned_block = |b: usize| {
+            owned
+                .iter()
+                .any(|&(f, c)| (f as usize..f as usize + c as usize).contains(&b))
+        };
+        let mut last: Option<usize> = None;
+        for &b in &dirtied {
+            if !owned_block(b) {
+                continue;
+            }
+            n_r1[R1_REGUARD_BLOCKS] += 1;
+            if last != Some(b.wrapping_sub(1)) {
+                n_r1[R1_REGUARD_RUNS] += 1;
+            }
+            last = Some(b);
+        }
+    }
+    if ask_ww {
+        n_r1[R1_WW_ASKED] = 1;
+        for &(a, b) in &r1_ww_runs {
+            if let Some(parts) = ww_written(a, b) {
+                let mut pages: Vec<usize> = parts.iter().map(|p| p / PAGE).collect();
+                n_r1[R1_WW_WRITTEN_PARTS] += pages.len() as u64;
+                pages.dedup();
+                n_r1[R1_WW_WRITTEN] += pages.len() as u64;
+            }
+        }
+    }
+    for i in R1_READ_GUARDED..N {
+        n[i] += n_r1[i];
     }
     if ask_ww {
         n[WW_ASKED] = 1;
@@ -220,6 +299,22 @@ pub(crate) fn line(frames: f64) {
     let ww = |i: usize| c[i] as f64 / asked;
     let ww_mb_parts = c[WW_PARTS] as f64 / asked * KERNEL_PAGE as f64 / (1 << 20) as f64;
     let spf = subs / frames;
+    let r1_ww = |i: usize| c[i] as f64 / c[R1_WW_ASKED].max(1) as f64;
+    tracing::info!(
+        "R1 slice 2 sizing per submission ({:.1} a frame): R1 copies' read pages, merged: {:.0} guarded, {:.0} write-watched ({:.1} MB to walk once, option i), \
+         as today asks them {:.0} write-watched ({:.1} MB); a drain re-guards {:.0} faulted blocks of table copies in {:.0} runs; \
+         write-watched R1 read pages written {:.0} ({:.0} 4 KiB parts; faults a submission under option ii) (diagnostics)",
+        spf,
+        per(R1_READ_GUARDED),
+        per(R1_READ_WW),
+        mb(per(R1_READ_WW)),
+        per(R1_WW_ASKED_TODAY),
+        mb(per(R1_WW_ASKED_TODAY)),
+        per(R1_REGUARD_BLOCKS),
+        per(R1_REGUARD_RUNS),
+        r1_ww(R1_WW_WRITTEN),
+        r1_ww(R1_WW_WRITTEN_PARTS),
+    );
     tracing::info!(
         "R1 probe (P1) per submission ({:.1} a frame): table pages {:.0} ({:.0} MB), read by the submission {:.0}; \
          guarded, written since the last submission: at least {:.0} pages ({:.1} MB; {:.0} under pending shader writes, {:.0} not read), \

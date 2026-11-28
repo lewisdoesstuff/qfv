@@ -10,6 +10,14 @@ use windows_sys::Win32::System::Memory::{
 
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
 
+/// One test at a time: they share the journal, and an asking one test
+/// stands (`ask_once`) is ended by another's (`ask_once` ends the last one
+/// first). `our_writes_told_to_the_journal_end_the_memo` failed when the
+/// join test ran beside it.
+fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    super::journal_turn()
+}
+
 /// A host copy of title memory `[start, start + data.len())`.
 struct Copy {
     start: usize,
@@ -128,6 +136,7 @@ fn poke(at: usize, v: u8) {
 /// stays answered; with no asking standing, the kernel is asked again.
 #[test]
 fn write_watched_memory_is_taken_again_when_the_asking_finds_a_write() {
+    let _one = one_at_a_time();
     let p = watched(4);
     let end = p + 4 * PAGE;
     let mut c = Copy::new(p, 4 * PAGE);
@@ -160,6 +169,7 @@ fn write_watched_memory_is_taken_again_when_the_asking_finds_a_write() {
 /// title's buffer copies at submission) end the memo where they land.
 #[test]
 fn our_writes_told_to_the_journal_end_the_memo() {
+    let _one = one_at_a_time();
     let p = watched(2);
     let end = p + 2 * PAGE;
     let mut c = Copy::new(p, 2 * PAGE);
@@ -185,6 +195,7 @@ fn our_writes_told_to_the_journal_end_the_memo() {
 /// over its blocks. Range edges inside blocks are kept to.
 #[test]
 fn view_memory_is_taken_again_after_a_fault_or_a_remapping() {
+    let _one = one_at_a_time();
     let v = view(4);
     let (from, to) = (v + 100, v + 4 * BLOCK - 100);
     let mut c = Copy::new(v, 4 * BLOCK);
@@ -224,6 +235,7 @@ fn view_memory_is_taken_again_after_a_fault_or_a_remapping() {
 /// every refresh: no memo vouches for it.
 #[test]
 fn unmapped_view_memory_gets_no_memo() {
+    let _one = one_at_a_time();
     // SAFETY: a fresh reservation, nothing committed (kept for good).
     let r =
         unsafe { VirtualAlloc(std::ptr::null(), 2 * BLOCK, MEM_RESERVE, PAGE_READWRITE) } as usize;
@@ -240,6 +252,7 @@ fn unmapped_view_memory_gets_no_memo() {
 /// to title memory: no write is lost to the memo.
 #[test]
 fn no_title_write_is_lost_while_refreshes_race_it() {
+    let _one = one_at_a_time();
     for viewed in [false, true] {
         let pages = 8;
         let at = if viewed { view(pages) } else { watched(pages) };
@@ -301,6 +314,7 @@ fn no_title_write_is_lost_while_refreshes_race_it() {
 /// answer is the same as when it was.
 #[test]
 fn guarded_views_skip_the_kernel_asking() {
+    let _one = one_at_a_time();
     let v = view(2);
     let (_, first, _) = writes_memo(v, v + 2 * BLOCK, true).unwrap();
     assert!(known_view(v));
@@ -317,6 +331,7 @@ fn guarded_views_skip_the_kernel_asking() {
 /// range by range: a guarded view and plain watched memory.
 #[test]
 fn known_views_answer_as_known_view() {
+    let _one = one_at_a_time();
     let v = view(2);
     let _ = writes_memo(v, v + 2 * BLOCK, true).unwrap();
     let plain = watched(2);
@@ -330,4 +345,210 @@ fn known_views_answer_as_known_view() {
     assert_eq!(known_views(&ranges), one_by_one);
     assert!(one_by_one[0] && !one_by_one[1]);
     title_memory_remapped(v, 2 * BLOCK);
+}
+
+impl Copy {
+    /// R1 slice 2's refresh (`Shadow::r1_update`): only the runs marked
+    /// written (`crate::r1dirty`) are asked and their stale pages taken;
+    /// blocks the asking left open and edge pages are marked again.
+    /// Returns the runs asked.
+    fn r1_refresh(&mut self, from: usize, to: usize) -> usize {
+        let (first, last) = (from / PAGE, to.div_ceil(PAGE));
+        let runs = crate::r1dirty::take(first, last);
+        let base = self.start / PAGE;
+        for &(a, b) in &runs {
+            let (ra, rb) = ((a * PAGE).max(from), (b * PAGE).min(to));
+            let (now, written, _) = writes_memo(ra, rb, true).expect("watched or a view");
+            for page in a..b {
+                let write = written.iter().find(|w| w.0 == page).map_or(0, |w| w.1);
+                let at = &mut self.copied[page - base];
+                if *at == 0 || write > *at {
+                    let (x, y) = ((page * PAGE).max(ra), ((page + 1) * PAGE).min(rb));
+                    let off = x - self.start;
+                    assert!(crate::host::read_into(
+                        x as *const u8,
+                        &mut self.data[off..off + y - x]
+                    ));
+                    if x == page * PAGE && y == (page + 1) * PAGE {
+                        *at = now;
+                    }
+                }
+            }
+            for page in a..b {
+                if block_open(page) == Some(true) {
+                    crate::r1dirty::mark(page);
+                }
+            }
+        }
+        if first * PAGE < from {
+            crate::r1dirty::mark(first);
+        }
+        if last * PAGE > to {
+            crate::r1dirty::mark(last - 1);
+        }
+        runs.len()
+    }
+}
+
+/// R1 slice 2 over guarded view memory: a copy entering R1 is marked whole
+/// and takes everything once; with nothing written nothing is asked; a
+/// title write opens a block (the fault marks it), the drain takes it and
+/// guards it again, so a write landing between drains faults and is taken
+/// too; new bytes under the address with no write through it (another
+/// view of the same pages, as the title's page-mapping copies make) are
+/// taken once the runtime's remap notice marks them. Range edges inside a
+/// block are looked at again.
+#[test]
+fn r1_drain_takes_guarded_writes_and_remaps() {
+    let _one = one_at_a_time();
+    let (v, section) = views(4);
+    let end = v + 4 * BLOCK;
+    let (from, to) = (v + 100, end - 100);
+    let mut c = Copy::new(v, 4 * BLOCK);
+    crate::r1dirty::mark_range(v / PAGE, end / PAGE);
+    assert!(c.r1_refresh(from, to) > 0);
+    // Edge pages only partly taken: looked at again, nothing else.
+    let again = c.r1_refresh(from, to);
+    assert!(again <= 2, "only the edges again: {again} runs");
+    assert!(c.r1_refresh(from, to) <= 2, "at most the edges, each time");
+    assert_eq!(&c.data[100..4 * BLOCK - 100], &title(from, to)[..]);
+    // A title write: the fault marks it; the drain takes it.
+    assert_eq!(
+        block_open((v + 2 * BLOCK) / PAGE),
+        Some(false),
+        "guarded by the first drain"
+    );
+    poke(v + 2 * BLOCK + 3, 0x11);
+    c.r1_refresh(from, to);
+    assert_eq!(c.data[2 * BLOCK + 3], 0x11);
+    // Guarded again: the next write faults and is taken at the next drain.
+    assert_eq!(
+        block_open((v + 2 * BLOCK) / PAGE),
+        Some(false),
+        "guarded again"
+    );
+    poke(v + 2 * BLOCK + 4, 0x12);
+    c.r1_refresh(from, to);
+    assert_eq!(c.data[2 * BLOCK + 4], 0x12);
+    // New bytes under block 1 with no write through the view (another
+    // view of its pages; whether that view's write faults depends on the
+    // aliases the guards know), taken once the runtime tells of it.
+    // SAFETY: a second view of the same section, ours.
+    let alias = unsafe {
+        let a = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 4 * BLOCK).Value as usize;
+        assert_ne!(a, 0);
+        ((a + BLOCK + 7) as *mut u8).write_volatile(0x33);
+        a
+    };
+    title_memory_remapped(v + BLOCK, BLOCK);
+    c.r1_refresh(from, to);
+    assert_eq!(c.data[BLOCK + 7], 0x33, "taken after the remap notice");
+    assert_eq!(&c.data[100..4 * BLOCK - 100], &title(from, to)[..]);
+    title_memory_remapped(v, 4 * BLOCK);
+    // SAFETY: our views, which no other test uses.
+    unsafe {
+        UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: v as *mut _ });
+        UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+            Value: alias as *mut _,
+        });
+        windows_sys::Win32::Foundation::CloseHandle(section);
+    }
+}
+
+/// Title memory `[from, to)` now.
+fn title(from: usize, to: usize) -> Vec<u8> {
+    let mut t = vec![0u8; to - from];
+    assert!(crate::host::read_into(from as *const u8, &mut t));
+    t
+}
+
+/// A view of a pagefile section of `blocks` blocks under 2^37 (view memory
+/// as the title's), and the section, for a second view made later (one
+/// that writes the same pages without touching the first's guards).
+fn views(blocks: usize) -> (usize, windows_sys::Win32::Foundation::HANDLE) {
+    // SAFETY: a fresh section; the views keep it alive.
+    unsafe {
+        let section = CreateFileMappingW(
+            -1isize as _,
+            std::ptr::null(),
+            PAGE_READWRITE,
+            0,
+            (blocks * BLOCK) as u32,
+            std::ptr::null(),
+        );
+        assert!(!section.is_null());
+        // The first under 2^37, where the table and its marks are.
+        let v = (0..64usize)
+            .map(|k| (1usize << 34) + (9 << 30) + k * (1 << 30))
+            .map(|at| {
+                windows_sys::Win32::System::Memory::MapViewOfFileEx(
+                    section,
+                    FILE_MAP_WRITE,
+                    0,
+                    0,
+                    blocks * BLOCK,
+                    at as *const _,
+                )
+                .Value as usize
+            })
+            .find(|&v| v != 0)
+            .unwrap_or(0);
+        assert_ne!(v, 0);
+        (v, section)
+    }
+}
+
+/// A write-watched allocation of `pages` committed pages under 2^37 (where
+/// R1's marks are kept), touched and its bits cleared as [`watched`].
+fn watched_low(pages: usize) -> usize {
+    for step in 24usize..120 {
+        // SAFETY: a fresh allocation of ours at a free address, if any.
+        let p = unsafe {
+            VirtualAlloc(
+                (step << 30) as *const core::ffi::c_void,
+                pages * PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        if p != 0 {
+            for k in 0..pages * PAGE / 4096 {
+                poke(p + k * 4096, 0);
+            }
+            let _ = writes(p, p + pages * PAGE, false);
+            return p;
+        }
+    }
+    panic!("no free span under 2^37");
+}
+
+/// R1 slice 2's join ([`ahead_join`], run 684's fallback): write-watched
+/// memory no asking covers joins the asking that stands. Its written pages
+/// are noted (and marked for R1) at once, the journal answers it while the
+/// asking stands, and with no asking standing it is left to the old way.
+#[test]
+fn write_watched_ranges_join_the_standing_asking() {
+    let _one = one_at_a_time();
+    let p = watched_low(2);
+    let q = watched_low(2);
+    let qend = q + 2 * PAGE;
+    let written_page = (q + PAGE) / PAGE;
+    ask_once_end();
+    assert_eq!(ahead_join(q, qend), 1, "no asking stands");
+    ask_once(&[(p, p + 2 * PAGE)]);
+    assert!(!ahead_covers(q, qend));
+    let _ = crate::r1dirty::take(q / PAGE, qend / PAGE);
+    poke(q + PAGE + 3, 9);
+    assert_eq!(ahead_join(q, qend), 0);
+    assert!(ahead_covers(q, qend));
+    let runs = crate::r1dirty::take(q / PAGE, qend / PAGE);
+    assert!(
+        runs.iter().any(|&(a, b)| a <= written_page && written_page < b),
+        "the write was marked: {runs:?}"
+    );
+    let (_, written) = asked(q, qend).expect("the journal answers it");
+    assert!(written.iter().any(|w| w.0 == written_page));
+    assert_eq!(ahead_join(q, qend), 0, "covered: nothing asked again");
+    ask_once_end();
+    assert!(!ahead_covers(q, qend), "the joined range ends with the asking");
 }

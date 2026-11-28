@@ -959,6 +959,10 @@ void main() { memory.Store(to, memory.Load(from) + add); }
             crate::c4push::STAGED_EVER.load(Ordering::Relaxed) > staged,
             "R1 staged bytes"
         );
+        assert!(
+            crate::shadow::R1_DRAIN[0].load(Ordering::Relaxed) > 0,
+            "R1 refreshed by marks (slice 2)"
+        );
         // SAFETY: inside the allocation.
         unsafe { dword(at(1)).write_volatile(0x0D1F_F002) };
         round(at(1), 2, &mut lists);

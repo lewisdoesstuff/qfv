@@ -146,6 +146,141 @@ fn r1_switch() -> bool {
 #[cfg(test)]
 pub(crate) static R1_FORCE: AtomicU8 = AtomicU8::new(0);
 
+/// Diagnostics (R1's sizing for (A), `inplace/R1.md`): what copies cost by
+/// class ([`Shadow::cost_class`]) and kind of work, since the last line: ns
+/// and calls, summed over threads.
+#[cfg(feature = "diagnostics")]
+pub(crate) static CLASS_COST: [[[AtomicU64; 2]; KINDS]; CLASSES] =
+    [const { [const { [const { AtomicU64::new(0) }; 2] }; KINDS] }; CLASSES];
+/// Classes: in R1; in the table, not in R1 (shader-written, or R1 off); a
+/// window outside buffers; and outside the table: in the PC's memory under
+/// 64 KiB, in the PC's memory from 64 KiB, in the card's memory not on
+/// C4-3's tiles (start or size off a 64 KiB line, or C4-3 off), on its
+/// tiles but out of the table (overlapping another copy there, or above it).
+#[cfg(feature = "diagnostics")]
+pub(crate) const CLASS_NAMES: [&str; CLASSES] = [
+    "R1",
+    "table, not in R1",
+    "window",
+    "outside: PC memory under 64 KiB",
+    "outside: PC memory from 64 KiB",
+    "outside: card, not on table tiles",
+    "outside: card, overlapping or above",
+];
+#[cfg(feature = "diagnostics")]
+const CLASSES: usize = 7;
+/// Kinds: refresh (`update`), per-draw noting (`refresh`), snapshot at
+/// submission (`writing`), the worker's merge under flights
+/// (`merge_under_writes`), the relay's merge (`relay_merge`), copy-back
+/// (`copy_back_with`).
+#[cfg(feature = "diagnostics")]
+pub(crate) const KIND_NAMES: [&str; KINDS] = [
+    "refresh",
+    "noting",
+    "snapshot",
+    "merge under flights",
+    "relay merge",
+    "copy-back",
+];
+#[cfg(feature = "diagnostics")]
+const KINDS: usize = 6;
+#[cfg(feature = "diagnostics")]
+const K_UPDATE: usize = 0;
+#[cfg(feature = "diagnostics")]
+const K_NOTE: usize = 1;
+#[cfg(feature = "diagnostics")]
+const K_SNAPSHOT: usize = 2;
+#[cfg(feature = "diagnostics")]
+const K_MERGE: usize = 3;
+#[cfg(feature = "diagnostics")]
+const K_RELAY: usize = 4;
+#[cfg(feature = "diagnostics")]
+const K_BACK: usize = 5;
+
+/// Diagnostics: times a call into [`CLASS_COST`].
+#[cfg(feature = "diagnostics")]
+struct ClassCost(std::time::Instant, usize, usize, usize);
+
+#[cfg(feature = "diagnostics")]
+impl ClassCost {
+    fn new(shadow: &Shadow, kind: usize) -> ClassCost {
+        ClassCost(
+            std::time::Instant::now(),
+            shadow.cost_class(),
+            kind,
+            shadow.start as usize,
+        )
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+impl Drop for ClassCost {
+    fn drop(&mut self) {
+        let c = &CLASS_COST[self.1][self.2];
+        let ns = self.0.elapsed().as_nanos() as u64;
+        crate::hints::cost(self.3, ns);
+        c[0].fetch_add(ns, Ordering::Relaxed);
+        c[1].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Diagnostics: the class line (`crate::c4read::line`).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn class_line(frames: f64) {
+    if frames <= 0.0 {
+        return;
+    }
+    let mut parts = Vec::new();
+    for (c, name) in CLASS_NAMES.iter().enumerate() {
+        let mut kinds = Vec::new();
+        let mut total = 0.0;
+        for (k, kname) in KIND_NAMES.iter().enumerate() {
+            let ns = CLASS_COST[c][k][0].swap(0, Ordering::Relaxed) as f64;
+            let n = CLASS_COST[c][k][1].swap(0, Ordering::Relaxed) as f64;
+            if n > 0.0 {
+                kinds.push(format!(
+                    "{kname} {:.2} ms in {:.0}",
+                    ns / 1e6 / frames,
+                    n / frames
+                ));
+                total += ns / 1e6 / frames;
+            }
+        }
+        parts.push(format!("{name} {total:.2} ms ({})", kinds.join(", ")));
+    }
+    let d: Vec<u64> = R1_DRAIN
+        .iter()
+        .map(|x| x.swap(0, Ordering::Relaxed))
+        .collect();
+    tracing::info!(
+        "copies' cost per frame by class (summed over threads; diagnostics): {}; R1 drain (VICTORY_R1_DRAIN): {:.0} refreshes by marks spanning {:.0} pages, {:.0} marked runs asked ({:.0} pages), {} askings refused, {:.0} refreshes outside a standing asking (the old way), {:.0} outside one but all guarded view memory (drained); not covered: {:.0} with holes, {:.0} view memory mixed with write-watched, {:.0} write-watched with no asking standing, {:.0} write-watched joined to the standing asking (drained), {:.0} write-watched the kernel did not answer; {:.0} pages remapped (marked whole)",
+        parts.join("; "),
+        d[0] as f64 / frames,
+        d[1] as f64 / frames,
+        d[2] as f64 / frames,
+        d[3] as f64 / frames,
+        d[4],
+        d[5] as f64 / frames,
+        d[6] as f64 / frames,
+        d[7] as f64 / frames,
+        d[8] as f64 / frames,
+        d[9] as f64 / frames,
+        d[10] as f64 / frames,
+        d[11] as f64 / frames,
+        crate::r1dirty::REMAPPED.swap(0, Ordering::Relaxed) as f64 / frames,
+    );
+}
+
+/// R1 slice 2 (`inplace/R1.md`; `VICTORY_R1_DRAIN`, on by default, `=0`
+/// off; matters only with [`r1_switch`]): a copy in R1 whose memory is
+/// watched refreshes a range by the pages marked written there
+/// (`crate::r1dirty`), asking and taking only their runs, with no look at
+/// the rest of the range (no light check, memo or quiet marks, no asking
+/// of pages nothing wrote). Its cost follows the pages written.
+fn r1_drain() -> bool {
+    crate::toggled!("VICTORY_R1_DRAIN", on)
+}
+
 /// R1: the copy takes the old way.
 const R1_OLD: u8 = 0;
 /// R1: the copy takes writes straight to the card.
@@ -153,9 +288,26 @@ const R1_ON: u8 = 1;
 /// R1: shaders write the copy; never R1 again.
 const R1_NEVER: u8 = 2;
 
-/// R1, since the last line: copies that went into R1, that left it, and
-/// bytes copied whole to bring CPU sides back.
-pub(crate) static R1_MOVES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// R1 slice 2, since the last line: refreshes by marks, pages they span,
+/// runs marked (askings), pages marked, askings refused.
+/// 7..12: why refreshes were not covered (684's fallback): holes, view
+/// memory partly open or mixed with write-watched pages, write-watched with
+/// no asking standing, write-watched joined to the asking standing
+/// (drained), write-watched the kernel did not answer.
+pub(crate) static R1_DRAIN: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+
+/// Whether R1's drain joins write-watched ranges no asking covers to the
+/// asking that stands (`crate::watch::ahead_join`; `VICTORY_R1_JOIN`, on by
+/// default, `=0` off: the counters alone).
+fn r1_join() -> bool {
+    crate::toggled!("VICTORY_R1_JOIN", on)
+}
+
+/// R1, since the last line: copies that went into R1, that left it, bytes
+/// copied whole to bring CPU sides back; refreshes of copies whose memory
+/// is not watched (asking refused: every refresh takes the whole range,
+/// never clean) that R1 sent, and their bytes.
+pub(crate) static R1_MOVES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
 /// shaders see.
@@ -3703,6 +3855,8 @@ impl Shadow {
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         budget!(RecordRefresh);
+        #[cfg(feature = "diagnostics")]
+        let _cost = ClassCost::new(self, K_NOTE);
         let len = self.refresh_len(address, len);
         list.defer_refresh(self, address as usize, len as usize);
     }
@@ -3765,6 +3919,36 @@ impl Shadow {
         }
     }
 
+    /// Diagnostics: the copy's class for [`CLASS_COST`].
+    #[cfg(feature = "diagnostics")]
+    fn cost_class(&self) -> usize {
+        if self.r1_on() {
+            return 0;
+        }
+        let in_table = self
+            .card
+            .as_ref()
+            .and_then(|c| c.c4.as_ref())
+            .is_some_and(crate::c4read::Backing::in_table);
+        if in_table {
+            1
+        } else if self.window {
+            2
+        } else {
+            match &self.card {
+                None if self.len < 64 << 10 => 3,
+                None => 4,
+                Some(c) if c.c4.is_none() => 5,
+                Some(_) => 6,
+            }
+        }
+    }
+
+    /// Whether R1 takes this copy's bytes now.
+    pub(crate) fn r1_on(&self) -> bool {
+        self.r1.load(Ordering::Acquire) == R1_ON
+    }
+
     /// Tests: the copy's R1 state (0 old, 1 R1, 2 never).
     #[cfg(test)]
     pub(crate) fn r1_state(&self) -> u8 {
@@ -3798,6 +3982,12 @@ impl Shadow {
                     .compare_exchange(R1_OLD, R1_ON, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
                 {
+                    // Every page looked at once: writes before now were not
+                    // marked for this copy.
+                    crate::r1dirty::mark_range(
+                        self.start as usize / PAGE,
+                        (self.start + self.len).div_ceil(PAGE as u64) as usize,
+                    );
                     R1_MOVES[0].fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -3934,6 +4124,7 @@ impl Shadow {
             self.r1_leave(R1_NEVER, true);
         }
         let len = len.min(self.left(address));
+        crate::hints::declared(address as usize, len as usize);
         list.defer_gpu_write(self, address as usize, len as usize);
     }
 
@@ -3946,6 +4137,8 @@ impl Shadow {
     /// memory (fresh snapshots cost ~2.3 million page faults per world
     /// frame).
     pub(crate) fn writing(&self, address: usize, len: usize) {
+        #[cfg(feature = "diagnostics")]
+        let _cost = ClassCost::new(self, K_SNAPSHOT);
         if self.place.is_some() {
             return;
         }
@@ -4088,6 +4281,8 @@ impl Shadow {
         len: usize,
         found: Option<Vec<(usize, usize)>>,
     ) -> usize {
+        #[cfg(feature = "diagnostics")]
+        let _cost = ClassCost::new(self, K_BACK);
         if self.place.is_some() {
             return 0;
         }
@@ -4209,6 +4404,8 @@ impl Shadow {
         now: &mut Vec<u8>,
         title: &mut Vec<u8>,
     ) -> usize {
+        #[cfg(feature = "diagnostics")]
+        let _cost = ClassCost::new(self, K_RELAY);
         let start = self.start as usize;
         if self.card.is_some() || n == 0 || at + n > self.len as usize {
             return 0;
@@ -4569,6 +4766,8 @@ impl Shadow {
         runs_left: &mut usize,
     ) -> bool {
         #[cfg(feature = "diagnostics")]
+        let _cost = ClassCost::new(self, K_MERGE);
+        #[cfg(feature = "diagnostics")]
         let _reads_as = crate::backreads::reading_as(crate::backreads::UNDER, self.id);
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
@@ -4843,8 +5042,23 @@ impl Shadow {
         }
         #[cfg(windows)]
         self.r1_follow();
+        #[cfg(feature = "diagnostics")]
+        let _cost = ClassCost::new(self, K_UPDATE);
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
+        #[cfg(feature = "diagnostics")]
+        if from < to {
+            crate::hints::refreshed(from, to - from, self.cost_class());
+        }
+        #[cfg(windows)]
+        if from < to
+            && self.r1_on()
+            && r1_drain()
+            && self.watched.load(Ordering::Relaxed) == 1
+            && let Some(bytes) = self.r1_update(from, to)
+        {
+            return bytes;
+        }
         if from >= to {
             return 0;
         }
@@ -4891,6 +5105,122 @@ impl Shadow {
             return bytes;
         }
         self.update_free(from, to)
+    }
+
+    /// R1 slice 2: `[from, to)` (inside the buffer) of a copy in R1 whose
+    /// memory is watched, by the pages marked written there
+    /// (`crate::r1dirty`). Each run is asked (re-guarding what was opened,
+    /// noting what was found) and its stale pages taken as `copy_stale`
+    /// takes them. Pages only partly in the range are marked again. `None`
+    /// if an asking was refused: the memory is not watched after all (the
+    /// caller refreshes the range the old way, whole; marks taken are put
+    /// back).
+    #[cfg(windows)]
+    fn r1_update(&self, from: usize, to: usize) -> Option<usize> {
+        // Write-watched pages are marked only when a walk notes them: the
+        // range must lie in a standing asking ahead, else the old way asks.
+        // Guarded view memory needs no walk: its faults mark at once (the
+        // handler's fast path), so a range all of it is drained anyway.
+        let (first, last) = (from / PAGE, to.div_ceil(PAGE));
+        // Holes are asked every time: one filled with no one telling is
+        // found only by an asking.
+        let mut holes = false;
+        for page in first..last {
+            if crate::watch::block_absent(page) {
+                crate::r1dirty::mark(page);
+                holes = true;
+            }
+        }
+        if !crate::watch::ahead_covers(from, to) {
+            let guarded = (first..last)
+                .filter(|&page| crate::watch::block_open(page).is_some())
+                .count();
+            if holes {
+                R1_DRAIN[7].fetch_add(1, Ordering::Relaxed);
+                R1_DRAIN[5].fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            if guarded == last - first {
+                R1_DRAIN[6].fetch_add(1, Ordering::Relaxed);
+            } else if guarded > 0 {
+                // Mixed: the asking would fail on the guarded pages.
+                R1_DRAIN[8].fetch_add(1, Ordering::Relaxed);
+                R1_DRAIN[5].fetch_add(1, Ordering::Relaxed);
+                return None;
+            } else if !crate::watch::ahead_stands() || !r1_join() {
+                R1_DRAIN[9].fetch_add(1, Ordering::Relaxed);
+                R1_DRAIN[5].fetch_add(1, Ordering::Relaxed);
+                return None;
+            } else {
+                // Write-watched: asked now, into the asking that stands.
+                let joined = {
+                    budget!(ShadowAsk);
+                    crate::watch::ahead_join(from, to)
+                };
+                match joined {
+                    0 => {
+                        R1_DRAIN[10].fetch_add(1, Ordering::Relaxed);
+                    }
+                    1 => {
+                        R1_DRAIN[9].fetch_add(1, Ordering::Relaxed);
+                        R1_DRAIN[5].fetch_add(1, Ordering::Relaxed);
+                        return None;
+                    }
+                    _ => {
+                        R1_DRAIN[11].fetch_add(1, Ordering::Relaxed);
+                        R1_DRAIN[5].fetch_add(1, Ordering::Relaxed);
+                        return None;
+                    }
+                }
+            }
+        }
+        let runs = crate::r1dirty::take(first, last);
+        R1_DRAIN[0].fetch_add(1, Ordering::Relaxed);
+        R1_DRAIN[1].fetch_add((last - first) as u64, Ordering::Relaxed);
+        let mut bytes = 0;
+        for (i, &(a, b)) in runs.iter().enumerate() {
+            let (ra, rb) = ((a * PAGE).max(from), (b * PAGE).min(to));
+            R1_DRAIN[2].fetch_add(1, Ordering::Relaxed);
+            R1_DRAIN[3].fetch_add((b - a) as u64, Ordering::Relaxed);
+            let asked = {
+                budget!(ShadowAsk);
+                crate::watch::writes_memo(ra, rb, true)
+            };
+            let Some((now, written, _memo)) = asked else {
+                for &(a, b) in &runs[i..] {
+                    crate::r1dirty::mark_range(a, b);
+                }
+                self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+                R1_DRAIN[4].fetch_add(1, Ordering::Relaxed);
+                return None;
+            };
+            bytes += {
+                budget!(ShadowStale);
+                self.copy_stale(ra, rb, now, &written)
+            };
+            // A guarded block the asking left open (not guarded again)
+            // takes later writes without a fault: looked at again.
+            for page in a..b {
+                if crate::watch::block_open(page) == Some(true) {
+                    crate::r1dirty::mark(page);
+                }
+            }
+        }
+        // Edge pages only partly in the range: looked at again next time.
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        if (first * PAGE).max(start) < from {
+            crate::r1dirty::mark(first);
+        }
+        if (last * PAGE).min(end) > to {
+            crate::r1dirty::mark(last - 1);
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            use crate::copystat::{C, add};
+            add(C::Checked, (to - from) as u64);
+            add(C::Unchanged, (to - from).saturating_sub(bytes) as u64);
+        }
+        Some(bytes)
     }
 
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
@@ -5377,6 +5707,10 @@ impl Shadow {
                 to - from,
             )
         {
+            if self.unwatched() {
+                R1_MOVES[3].fetch_add(1, Ordering::Relaxed);
+                R1_MOVES[4].fetch_add((to - from) as u64, Ordering::Relaxed);
+            }
             #[cfg(feature = "diagnostics")]
             crate::write_sites::copied(from, to);
             return to - from;

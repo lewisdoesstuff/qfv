@@ -127,6 +127,11 @@ fn virtual_alloc(
     // As the title asked, for the GPU side (lazy copy-back takes
     // write-combined placeholders only).
     let (asked_kind, asked_protect) = (kind, protect);
+    // The hint census (diagnostics): calls into a reservation carry bits of
+    // their own (commits, parts of a placeholder split off).
+    if !base.is_null() {
+        victory_gpu::title_memory_within_hint(base as usize, size, protect, kind);
+    }
     let (lowest, uncapped) = address_range(flags);
     let highest = table_capped(uncapped);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
@@ -310,14 +315,17 @@ fn hooks() -> [usize; 2] {
 /// The title's general allocator, for middleware too: its hook if it has
 /// one, else [`XMemAllocDefault`].
 pub extern "system" fn XMemAlloc(size: usize, attributes: u64) -> *mut c_void {
-    match hooks()[0] {
+    let at = match hooks()[0] {
         0 => XMemAllocDefault(size, attributes),
         hook => {
             // SAFETY: the title's own routine of this type.
             let alloc: AllocRoutine = unsafe { std::mem::transmute(hook) };
             alloc(size, attributes)
         }
-    }
+    };
+    // The hint census (diagnostics): the attributes as asked.
+    victory_gpu::title_memory_alloc_hint(at as usize, size, attributes);
+    at
 }
 
 /// See [`XMemAlloc`].
@@ -662,6 +670,8 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     if n.checked_mul(PAGE).filter(|&s| s > 0).is_none() {
         return 0;
     }
+    // The hint census (diagnostics): the flags as asked.
+    victory_gpu::title_memory_physical_hint(n * PAGE, flags);
     // Pagefile-backed sections, their pages committed when first mapped or
     // written (`commit`): the title asks for 6.1 GiB at once, which a busy
     // host often cannot commit (error 1450). One section for the whole
@@ -1567,6 +1577,22 @@ mod tests {
         let p = XMemAlloc(4096, ALLOC_32BIT);
         assert!(!p.is_null() && (p as usize) < 1 << 32);
         XMemFree(p, ALLOC_32BIT);
+    }
+
+    /// With the C4 table off (the default), xmem's address range is what
+    /// it was before the table: the 2^37 cap applies only with
+    /// `VICTORY_C4_TABLE=1`.
+    #[test]
+    fn the_table_cap_leaves_addresses_alone_with_the_table_off() {
+        if victory_gpu::c4_table_on() {
+            eprintln!("xmem tests: VICTORY_C4_TABLE=1 is set; the default is not tested");
+            return;
+        }
+        for flags in [0u64, 1 << 12, 3 << 12, 7 << 12] {
+            let (_, highest) = address_range(flags);
+            assert_eq!(table_capped(highest), highest, "flags {flags:#x}");
+        }
+        assert_eq!(table_capped(usize::MAX), usize::MAX);
     }
 
     #[test]

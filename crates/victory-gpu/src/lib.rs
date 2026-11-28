@@ -106,6 +106,8 @@ mod bytes;
 #[cfg(windows)]
 mod c4push;
 mod c4read;
+mod hints;
+pub use hints::{title_memory_alloc_hint, title_memory_physical_hint, title_memory_within_hint};
 #[cfg(windows)]
 mod c4table;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -133,6 +135,7 @@ mod copy_queue;
 mod copystat;
 #[cfg(feature = "mimalloc")]
 mod heap;
+mod r1dirty;
 #[cfg(feature = "diagnostics")]
 mod r1probe;
 /// Builds with the `mimalloc` feature and without diagnostics: the Rust side

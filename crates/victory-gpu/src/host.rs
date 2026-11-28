@@ -7418,7 +7418,12 @@ impl Host {
                 for list in runs {
                     for step in &list.deferred().copies {
                         if let Step::Refresh(shadow, address, len) = step {
-                            reads.push((*address, *address + *len, shadow.writes_pending()));
+                            reads.push((
+                                *address,
+                                *address + *len,
+                                shadow.writes_pending(),
+                                shadow.r1_on(),
+                            ));
                         }
                     }
                 }
