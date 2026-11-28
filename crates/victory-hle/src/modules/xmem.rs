@@ -1579,6 +1579,22 @@ mod tests {
         XMemFree(p, ALLOC_32BIT);
     }
 
+    /// With the C4 table off (the default), xmem's address range is what
+    /// it was before the table: the 2^37 cap applies only with
+    /// `VICTORY_C4_TABLE=1`.
+    #[test]
+    fn the_table_cap_leaves_addresses_alone_with_the_table_off() {
+        if victory_gpu::c4_table_on() {
+            eprintln!("xmem tests: VICTORY_C4_TABLE=1 is set; the default is not tested");
+            return;
+        }
+        for flags in [0u64, 1 << 12, 3 << 12, 7 << 12] {
+            let (_, highest) = address_range(flags);
+            assert_eq!(table_capped(highest), highest, "flags {flags:#x}");
+        }
+        assert_eq!(table_capped(usize::MAX), usize::MAX);
+    }
+
     #[test]
     fn virtual_alloc_meets_console_constraints() {
         const GPU_READ_WRITE: u32 = 0x2000;
