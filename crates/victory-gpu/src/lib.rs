@@ -24,6 +24,18 @@ macro_rules! budget {
     };
 }
 
+/// [`budget!`] as a value, to end before its scope does (`drop`); `()`
+/// without diagnostics.
+macro_rules! budget_span {
+    ($k:ident) => {{
+        #[cfg(feature = "diagnostics")]
+        let span = Some(crate::budget::span(crate::budget::K::$k));
+        #[cfg(not(feature = "diagnostics"))]
+        let span: Option<()> = None;
+        span
+    }};
+}
+
 /// (`ab`) An on/off switch read at its decision point. Off unless its variable is
 /// set and not `0` (`toggled!("VICTORY_X")`), or on unless it is `0`
 /// (`toggled!("VICTORY_X", on)`). Read once, except in diagnostics builds when
@@ -91,6 +103,8 @@ mod backreads;
 mod budget;
 #[cfg(windows)]
 mod bytes;
+#[cfg(windows)]
+mod c4read;
 #[cfg(windows)]
 mod c4table;
 #[cfg(all(windows, feature = "diagnostics"))]

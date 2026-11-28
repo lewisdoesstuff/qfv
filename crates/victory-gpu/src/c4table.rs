@@ -33,9 +33,9 @@ pub(crate) const SPAN: u64 = 1 << BITS;
 /// 2^37 +58 MB, 2^39 +202 MB for the same 49k tiles; C4-2.md). xmem caps
 /// GPU-visible reservations below it while the table is on.
 pub const BITS: u32 = 37;
-const TILE: u64 = 64 << 10;
+pub(crate) const TILE: u64 = 64 << 10;
 /// Regions in one `UpdateTileMappings`.
-const PER_CALL: usize = 4096;
+pub(crate) const PER_CALL: usize = 4096;
 
 /// `VICTORY_C4_TABLE=1`.
 pub fn on() -> bool {
@@ -128,6 +128,11 @@ fn table(device: &ID3D12Device) -> Option<&'static Table> {
         .as_ref()
 }
 
+/// The table's buffer (made on first use), for C4-3 (`crate::c4read`).
+pub(crate) fn table_buffer(device: &ID3D12Device) -> Option<&'static ID3D12Resource> {
+    table(device).map(|t| &t.buffer)
+}
+
 /// Tracked tiles, with how many copies cover each.
 static TRACKED: Mutex<BTreeMap<u32, u32>> = Mutex::new(BTreeMap::new());
 /// Changes not yet applied: tile, mapped (true) or not.
@@ -170,7 +175,7 @@ fn tiles(start: u64, len: u64) -> Option<std::ops::Range<u32>> {
 
 /// A host copy of title memory `[start, start + len)` is made.
 pub(crate) fn track(start: u64, len: u64) {
-    if !on() {
+    if !on() || crate::c4read::on() {
         return;
     }
     let Some(range) = tiles(start, len) else {
@@ -192,7 +197,7 @@ pub(crate) fn track(start: u64, len: u64) {
 
 /// That copy goes.
 pub(crate) fn untrack(start: u64, len: u64) {
-    if !on() {
+    if !on() || crate::c4read::on() {
         return;
     }
     let Some(range) = tiles(start, len) else {
@@ -217,7 +222,7 @@ pub(crate) fn untrack(start: u64, len: u64) {
 /// The runtime changed `pages` 64 KiB pages at title address `at`: mapped
 /// (`mapped`) or unmapped. Tracked tiles there follow.
 pub(crate) fn remapped(at: usize, pages: usize, mapped: bool) {
-    if !on() {
+    if !on() || crate::c4read::on() {
         return;
     }
     let Some(range) = tiles(at as u64, (pages as u64) * TILE) else {
@@ -247,6 +252,9 @@ fn queue(changes: Vec<(u32, bool)>) {
 /// Brings the table up to date on `queue`, before a submission's lists run
 /// there (victory-submit).
 pub(crate) fn flush(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
+    // C4-3's copies on real tiles: not gated by C4-2a's bit (their table
+    // tiles must be there before shaders read through them).
+    crate::c4read::flush(device, queue);
     if !on() || !live() {
         return;
     }
@@ -341,6 +349,10 @@ pub(crate) fn line(frames: f64) {
     if !on() || frames <= 0.0 {
         return;
     }
+    if crate::c4read::on() {
+        crate::c4read::line(frames);
+        return;
+    }
     let s = STATS.each_ref().map(|s| s.swap(0, Relaxed));
     let tracked = TRACKED.lock().unwrap_or_else(|e| e.into_inner()).len() as u64;
     tracing::info!(
@@ -411,6 +423,8 @@ mod tests {
             }
         };
         FORCE.store(true, Relaxed);
+        // C4-2a's dummy tracking first: C4-3 off, whatever the environment.
+        crate::c4read::FORCE.store(2, Relaxed);
         let device = gpu.device.clone();
         let queue = gpu.queue().clone();
         let table = table(&device).expect("the table");
@@ -452,7 +466,7 @@ mod tests {
         let (o, u) = (over.clone(), upload.clone());
         gpu.run(move |l| unsafe { l.CopyBufferRegion(&o, 0, &u, 0, TILE) });
 
-        let base = 1u64 << 38;
+        let base = 1u64 << 36;
         // Read through a shader: CopyBufferRegion reads zeros from a
         // source offset of 4 GiB or more on this driver (c4_map_variants),
         // while shaders reach the tiles there.
@@ -524,6 +538,98 @@ mod tests {
             PENDING.lock().unwrap().is_empty(),
             "nothing above the table"
         );
+
+        // C4-3 (`crate::c4read`): copies on tiles of ours, read through the
+        // table, on the same device (the table is made once).
+        crate::c4read::FORCE.store(1, Relaxed);
+        let at = 1u64 << 35;
+        let table_at = |x: u64| unsafe { table.buffer.GetGPUVirtualAddress() } + x;
+        let read_one = |gpu: &mut Gpu, va: u64| -> u32 {
+            let (root, pso) = (shader.0.clone(), shader.1.clone());
+            let (s, sb) = (sink.clone(), sink_back.clone());
+            gpu.run(move |l| unsafe {
+                l.SetComputeRootSignature(&root);
+                l.SetPipelineState(&pso);
+                l.SetComputeRootShaderResourceView(0, va);
+                l.SetComputeRootUnorderedAccessView(1, s.GetGPUVirtualAddress());
+                l.Dispatch(1, 1, 1);
+                super::variants::to_copy_source(l, &s);
+                l.CopyBufferRegion(&sb, 0, &s, 0, 256);
+            });
+            let mut m = std::ptr::null_mut();
+            // SAFETY: the read-back's mapping.
+            unsafe {
+                sink_back.Map(0, None, Some(&mut m)).unwrap();
+                let v = *m.cast::<u32>();
+                sink_back.Unmap(0, None);
+                v
+            }
+        };
+        let put = |gpu: &mut Gpu, into: &ID3D12Resource, offset: u64, v: u32| {
+            let mut p = std::ptr::null_mut();
+            // SAFETY: the upload buffer's own mapping.
+            unsafe {
+                upload.Map(0, None, Some(&mut p)).unwrap();
+                *p.cast::<u32>() = v;
+            }
+            let (b, u) = (into.clone(), upload.clone());
+            gpu.run(move |l| unsafe { l.CopyBufferRegion(&b, offset, &u, 0, 4) });
+        };
+        let (a, a_backing) = crate::c4read::card_buffer_on(&device, &queue, at, 3 * TILE)
+            .expect("a copy on tiles of ours");
+        let a_byte = at + 2 * TILE + 8;
+        put(&mut gpu, &a, 2 * TILE + 8, 0x1234_5678);
+        flush(&device, &queue);
+        assert_eq!(a_backing.table_va(a_byte), Some(table_at(a_byte)));
+        assert_eq!(
+            read_one(&mut gpu, table_at(a_byte)),
+            0x1234_5678,
+            "bytes sent through a copy's buffer read through the table"
+        );
+        // Bytes that overlap: tiles of its own, out of the table.
+        let (b, b_backing) = crate::c4read::card_buffer_on(&device, &queue, at + TILE, 2 * TILE)
+            .expect("an overlapping copy on tiles of ours");
+        assert_eq!(b_backing.table_va(at + TILE), None, "kept out of the table");
+        put(&mut gpu, &b, 8, 0x0bad_0bad);
+        flush(&device, &queue);
+        // SAFETY: a plain query.
+        let b_va = unsafe { b.GetGPUVirtualAddress() };
+        assert_eq!(read_one(&mut gpu, b_va + 8), 0x0bad_0bad, "its own buffer");
+        assert_ne!(
+            read_one(&mut gpu, table_at(at + TILE + 8)),
+            0x0bad_0bad,
+            "the table keeps the first copy's tiles"
+        );
+        assert!(
+            crate::c4read::card_buffer_on(&device, &queue, at + 0x100, TILE).is_none(),
+            "an unaligned start is not for C4-3"
+        );
+        // Let go: null in the table at the next flush; the tiles back in the
+        // pool once the card is past the submission after.
+        let free = crate::c4read::pool_free();
+        drop(a_backing);
+        drop(a);
+        flush(&device, &queue);
+        assert_eq!(read_one(&mut gpu, table_at(a_byte)), 0, "null once let go");
+        for _ in 0..3 {
+            gpu.run(|_| {});
+            flush(&device, &queue);
+        }
+        assert_eq!(crate::c4read::pool_free(), free + 3, "the tiles are back");
+        // Reused: a new copy takes them.
+        let (c, c_backing) =
+            crate::c4read::card_buffer_on(&device, &queue, at + 16 * TILE, 3 * TILE)
+                .expect("a copy on reused tiles");
+        put(&mut gpu, &c, 4, 0x00c0_ffee);
+        flush(&device, &queue);
+        assert_eq!(
+            read_one(&mut gpu, table_at(at + 16 * TILE + 4)),
+            0x00c0_ffee
+        );
+        assert_eq!(crate::c4read::pool_free(), free, "the same tiles again");
+        drop((b_backing, b, c_backing, c));
+        crate::c4read::FORCE.store(0, Relaxed);
+
         // SAFETY: a plain query.
         assert!(unsafe { device.GetDeviceRemovedReason() }.is_ok());
         FORCE.store(false, Relaxed);

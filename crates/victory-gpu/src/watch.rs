@@ -3508,6 +3508,7 @@ pub(crate) mod guardmeter {
 /// they were last guarded (all of a block's pages), guarding them again
 /// before the caller copies them. `None` if the memory is not a view.
 fn guard(start: usize, end: usize) -> Option<Guarded> {
+    budget!(GuardAll);
     let keep = if absent_once() { absent_keep_ms() } else { 0 };
     let guarded = guard_at(start, end, if keep != 0 { guard_ms() } else { 0 }, keep);
     // Always on: the counts every 65,536 askings (in turn they are said
@@ -3569,7 +3570,10 @@ fn guard_at(start: usize, end: usize, now: u64, keep: u64) -> Option<Guarded> {
     install();
     #[cfg(feature = "diagnostics")]
     let mut meter = guardmeter::Call::begin(start, end);
-    let mut g = guards();
+    let mut g = {
+        budget!(GuardLock);
+        guards()
+    };
     #[cfg(feature = "diagnostics")]
     meter.locked();
     let mut written = Vec::new();
@@ -3583,13 +3587,16 @@ fn guard_at(start: usize, end: usize, now: u64, keep: u64) -> Option<Guarded> {
     states::verify(first, last, &g.protected, &g.clean, &g.absent, &g.viewed);
     #[cfg(feature = "diagnostics")]
     meter.verified();
-    let clean: Vec<usize> = if tracker_bytes() {
-        // Off the blocks' bytes, a flat array, instead of the set's tree.
-        (first..last)
-            .filter(|&b| states::STATES.get(b) & states::CLEAN != 0)
-            .collect()
-    } else {
-        g.clean.range(first..last).copied().collect()
+    let clean: Vec<usize> = {
+        budget!(GuardClean);
+        if tracker_bytes() {
+            // Off the blocks' bytes, a flat array, instead of the set's tree.
+            (first..last)
+                .filter(|&b| states::STATES.get(b) & states::CLEAN != 0)
+                .collect()
+        } else {
+            g.clean.range(first..last).copied().collect()
+        }
     };
     if clean.len() == last - first {
         // Nothing written, mapped or new since the range was last taken.
@@ -3602,6 +3609,7 @@ fn guard_at(start: usize, end: usize, now: u64, keep: u64) -> Option<Guarded> {
     let mut next_clean = 0;
     let mut uncommitted_until = first;
     let mut taken = Vec::new();
+    let walk = budget_span!(GuardWalk);
     for block in first..=last {
         while next_clean < clean.len() && clean[next_clean] < block {
             next_clean += 1;
@@ -3665,7 +3673,11 @@ fn guard_at(start: usize, end: usize, now: u64, keep: u64) -> Option<Guarded> {
         meter.looped();
         guardmeter::aliases_begin();
     }
-    guard_aliases(&mut g, &taken);
+    drop(walk);
+    {
+        budget!(GuardAliases);
+        guard_aliases(&mut g, &taken);
+    }
     #[cfg(feature = "diagnostics")]
     meter.aliased();
     let whole = if tracker_bytes() {
@@ -3873,6 +3885,7 @@ pub(crate) static ALIASES: [std::sync::atomic::AtomicU64; 4] =
 /// block by block if they span views, leaving out any that fail, and
 /// noting those not committed (unmapped) absent.
 fn protect(g: &mut Guards, from: usize, to: usize) {
+    budget!(GuardProtect);
     use windows_sys::Win32::System::Memory::PAGE_READONLY;
     let set = |from: usize, to: usize| {
         let mut old = 0;

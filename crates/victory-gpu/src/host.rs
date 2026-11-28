@@ -5694,6 +5694,9 @@ impl Host {
                         "SYNC LIST (changed bytes go up to the card's copies and are hashed)"
                             .to_string()
                     });
+                    // C4-3: what went up through the copies' own buffers,
+                    // seen through the page table.
+                    crate::c4read::alias_barrier(list);
                     list.Close()?;
                     budget!(CardExecute);
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -5771,6 +5774,9 @@ impl Host {
                     let metered = crate::cardmeter::begin(list, crate::cardmeter::Kind::Check);
                     #[cfg(feature = "diagnostics")]
                     let shot_span = crate::shot::span_begin(list);
+                    // C4-3: what shaders wrote through the page table, seen
+                    // through the copies' own buffers.
+                    crate::c4read::alias_barrier(list);
                     // What the submission's shaders wrote, first.
                     list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,

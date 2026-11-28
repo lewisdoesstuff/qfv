@@ -147,6 +147,10 @@ struct Card {
     /// modulo their count), in place of the copy's one lock (`before`'s)
     /// ([`Shadow::merge_hold`]). Empty without the switch.
     stripes: Box<[Mutex<()>]>,
+    /// C4-3 (`crate::c4read`): the buffer is a reserved one on tiles of
+    /// ours, which the page table may map at the copy's title pages too.
+    #[cfg(windows)]
+    c4: Option<crate::c4read::Backing>,
 }
 
 /// Whether merges into a copy in the card's memory lock only the title
@@ -468,7 +472,7 @@ pub(crate) fn card_piece() -> usize {
 /// copy, if the copy is to be there: [`cards`] is on, the size is within
 /// [`card_limits`] and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
-fn card_for(size: u64) -> Option<ID3D12Resource> {
+fn card_for(start: u64, size: u64) -> Option<(ID3D12Resource, Option<CardBacking>)> {
     if !cards() {
         return None;
     }
@@ -518,11 +522,32 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
         return None;
     }
-    let buffer = host.uav_buffer(size);
+    let buffer = card_buffer(start, size, || host.uav_buffer(size));
     if buffer.is_none() {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
     }
     buffer
+}
+
+/// C4-3's tiles for a copy in the card's memory (`crate::c4read`), if any.
+#[cfg(windows)]
+type CardBacking = crate::c4read::Backing;
+#[cfg(not(windows))]
+type CardBacking = ();
+
+/// The card's side of a copy of title memory from `start`: on C4-3's tiles
+/// when that is on and can have it, else `committed`'s buffer.
+fn card_buffer(
+    start: u64,
+    size: u64,
+    committed: impl FnOnce() -> Option<ID3D12Resource>,
+) -> Option<(ID3D12Resource, Option<CardBacking>)> {
+    #[cfg(windows)]
+    if let Some((buffer, backing)) = crate::c4read::card_buffer(start, size) {
+        return Some((buffer, Some(backing)));
+    }
+    let _ = start;
+    committed().map(|b| (b, None))
 }
 
 /// Whether a refresh of watched memory takes the whole 64 KiB pages it
@@ -626,11 +651,12 @@ fn window_upload_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
 
 /// A buffer in the card's memory for a window of `size` bytes, if it is to
 /// be there ([`window_card_most`]).
-fn window_card_for(size: u64) -> Option<ID3D12Resource> {
+fn window_card_for(start: u64, size: u64) -> Option<(ID3D12Resource, Option<CardBacking>)> {
     if !window_card_room(size, "on the card:") {
         return None;
     }
-    let buffer = host()?.uav_buffer(size);
+    let host = host()?;
+    let buffer = card_buffer(start, size, || host.uav_buffer(size));
     if buffer.is_none() {
         WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
     }
@@ -3486,7 +3512,29 @@ unsafe impl Sync for Shadow {}
 impl Shadow {
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
+        #[cfg(windows)]
+        if let Some(va) = self.table_va(address) {
+            return va;
+        }
         self.gpu + (address - self.start)
+    }
+
+    /// C4-3: the page table's address of `address`, while shaders read the
+    /// copy through it (`crate::c4read`).
+    #[cfg(windows)]
+    fn table_va(&self, address: u64) -> Option<u64> {
+        self.card.as_ref()?.c4.as_ref()?.table_va(address)
+    }
+
+    /// The GPU address [`Shadow::gpu`]'s are offsets from, as the buffer's
+    /// own start is: `gpu(a) - buffer_va()` is `a`'s offset in `buffer`.
+    pub(crate) fn buffer_va(&self) -> u64 {
+        #[cfg(windows)]
+        if let Some(va) = self.table_va(self.start) {
+            return va;
+        }
+        // SAFETY: a live buffer.
+        unsafe { self.buffer.GetGPUVirtualAddress() }
     }
 
     /// The title memory the copy is of: its start and length.
@@ -6340,8 +6388,8 @@ fn lookup_tables(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
         // A big one, with `cards`: shaders get a buffer in the card's own
         // memory, and the one just made is the CPU's side.
-        let (buffer, card) = match card_for(size) {
-            Some(on_card) => {
+        let (buffer, card) = match card_for(key.0, size) {
+            Some((on_card, c4)) => {
                 crate::host::name(&on_card, || {
                     format!("title buffer {:#x}+{len:#x} on the card", key.0)
                 });
@@ -6360,6 +6408,8 @@ fn lookup_tables(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     size,
                     listed: Default::default(),
                     stripes: new_stripes(),
+                    #[cfg(windows)]
+                    c4,
                 };
                 (on_card, Some(card))
             }
@@ -6602,8 +6652,8 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
     // With room for windows on the card (`window_card_most`): shaders get a
     // buffer there, and the one just made is the CPU's side.
-    let (buffer, card) = match window_card_for(len) {
-        Some(on_card) => {
+    let (buffer, card) = match window_card_for(start, len) {
+        Some((on_card, c4)) => {
             crate::host::name(&on_card, || {
                 format!("title memory {start:#x}+{len:#x} on the card")
             });
@@ -6617,6 +6667,8 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 size: len,
                 listed: Default::default(),
                 stripes: new_stripes(),
+                #[cfg(windows)]
+                c4,
             };
             (on_card, Some(card))
         }
@@ -6951,6 +7003,8 @@ mod card_merge_tests {
                 size: 0,
                 listed: Default::default(),
                 stripes: new_stripes(),
+                #[cfg(windows)]
+                c4: None,
             });
             // As `card_dirty` with the mark set by the old-way fetch.
             if let Some(card) = &shadow.card {
@@ -7042,6 +7096,8 @@ mod card_merge_tests {
             listed: Default::default(),
             // The merge by page (`VICTORY_MERGE_STRIPES=1`).
             stripes: (0..STRIPES).map(|_| Mutex::new(())).collect(),
+            #[cfg(windows)]
+            c4: None,
         });
         // Flight 6's slot: the card had send 6 (the third page), not send
         // 7 nor the unsent page; its shaders wrote bytes 0 and 3 of the
