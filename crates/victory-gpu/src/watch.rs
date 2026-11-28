@@ -142,6 +142,8 @@ fn walk(j: &mut Journal, first: usize, last: usize) -> Option<usize> {
     let need = (last - first) * PAGE / KERNEL_PAGE;
     j.found.resize(need.max(j.found.len()), 0);
     let mut total = 0;
+    #[cfg(feature = "diagnostics")]
+    let _meter = walkmeter::Walk::begin(last - first, &parts);
     for &(a, b) in &parts {
         let mut count = (b - a) * PAGE / KERNEL_PAGE;
         let mut granularity = 0;
@@ -294,6 +296,8 @@ fn skip_owned(parts: Vec<(usize, usize)>, anyway: &mut Vec<usize>) -> Vec<(usize
                 OWNED_COUNTS[1].fetch_add(1, Relaxed);
                 continue;
             }
+            #[cfg(feature = "diagnostics")]
+            walkmeter::left_out(page > from || page == a);
             if page > from {
                 out.push((from, page));
             }
@@ -305,6 +309,110 @@ fn skip_owned(parts: Vec<(usize, usize)>, anyway: &mut Vec<usize>) -> Vec<(usize
         }
     }
     out
+}
+
+/// Diagnostics (inplace, `inplace/WALKS.md`, run 671): the write watch's
+/// walks by where they were asked for: walks, kernel askings (one per part
+/// a walk is cut into), their time, pages walked of pages asked; runs of
+/// lazy copy-back's owned pages left out (each cuts a walk once more).
+#[cfg(feature = "diagnostics")]
+pub(crate) mod walkmeter {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    pub(crate) const AHEAD: u8 = 0;
+    pub(crate) const LONE: u8 = 1;
+    const OTHER: u8 = 2;
+    const SITES: usize = 3;
+    const NAMES: [&str; SITES] = [
+        "a run asked ahead (ask_run)",
+        "a range alone, asked once (ask_once)",
+        "elsewhere (writes, cold)",
+    ];
+    /// [site][walks, kernel askings, their ns, pages walked, pages asked about].
+    static M: [[AtomicU64; 5]; SITES] = [const { [const { AtomicU64::new(0) }; 5] }; SITES];
+    /// Owned runs left out, their pages.
+    static HOLES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+    std::thread_local! {
+        static SITE: std::cell::Cell<u8> = const { std::cell::Cell::new(OTHER) };
+    }
+
+    pub(crate) struct Site(u8);
+
+    /// Walks on this thread are of `site` until dropped.
+    pub(crate) fn site(site: u8) -> Site {
+        Site(SITE.with(|s| s.replace(site)))
+    }
+
+    impl Drop for Site {
+        fn drop(&mut self) {
+            SITE.with(|s| s.set(self.0));
+        }
+    }
+
+    /// An owned page left out of a walk (`starts`: the first of a run).
+    pub(crate) fn left_out(starts: bool) {
+        if starts {
+            HOLES[0].fetch_add(1, Relaxed);
+        }
+        HOLES[1].fetch_add(1, Relaxed);
+    }
+
+    pub(crate) struct Walk {
+        site: usize,
+        began: std::time::Instant,
+    }
+
+    impl Walk {
+        pub(crate) fn begin(asked: usize, parts: &[(usize, usize)]) -> Walk {
+            let site = usize::from(SITE.with(std::cell::Cell::get));
+            let m = &M[site];
+            m[0].fetch_add(1, Relaxed);
+            m[1].fetch_add(parts.len() as u64, Relaxed);
+            m[3].fetch_add(parts.iter().map(|&(a, b)| (b - a) as u64).sum(), Relaxed);
+            m[4].fetch_add(asked as u64, Relaxed);
+            Walk {
+                site,
+                began: std::time::Instant::now(),
+            }
+        }
+    }
+
+    impl Drop for Walk {
+        fn drop(&mut self) {
+            M[self.site][2].fetch_add(self.began.elapsed().as_nanos() as u64, Relaxed);
+        }
+    }
+
+    /// The frame line.
+    pub(crate) fn line(frames: f64) {
+        if frames <= 0.0 {
+            return;
+        }
+        let f = |n: u64| n as f64 / frames;
+        let mb = |pages: u64| pages as f64 * super::PAGE as f64 / (1 << 20) as f64 / frames;
+        let parts: Vec<String> = (0..SITES)
+            .map(|i| {
+                let c = M[i].each_ref().map(|a| a.swap(0, Relaxed));
+                format!(
+                    "{}: {:.1} walks, {:.1} kernel askings, {:.2} ms, {:.0} MB walked of {:.0} MB asked",
+                    NAMES[i],
+                    f(c[0]),
+                    f(c[1]),
+                    c[2] as f64 / 1e6 / frames,
+                    mb(c[3]),
+                    mb(c[4])
+                )
+            })
+            .collect();
+        let h = HOLES.each_ref().map(|a| a.swap(0, Relaxed));
+        tracing::info!(
+            "write-watch walks per frame by where asked: {}; owned runs left out {:.1} ({:.0} MB)",
+            parts.join(" | "),
+            f(h[0]),
+            mb(h[1])
+        );
+    }
 }
 
 /// The frame line of [`skip_owned_on`].
@@ -694,6 +802,8 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
             continue;
         }
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+        #[cfg(feature = "diagnostics")]
+        let _site = walkmeter::site(walkmeter::LONE);
         if !j.ahead.iter().any(|&(a, b)| a <= first && last <= b)
             && !(fast() && is_view(i, start))
             && ask_kernel(j, first, last)
@@ -825,6 +935,8 @@ fn ask_run(j: &mut Journal, pieces: &[(usize, usize)]) {
     let first = pieces[0].0;
     let last = pieces.iter().map(|p| p.1).max().unwrap_or(first);
     AHEAD_COUNTS[2].fetch_add((last - first) as u64, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(feature = "diagnostics")]
+    let _site = walkmeter::site(walkmeter::AHEAD);
     if ask_kernel(j, first, last) {
         AHEAD_COUNTS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         j.ahead.push((first, last));
@@ -2253,6 +2365,11 @@ pub(crate) mod titlemeter {
         super::WAITED.with(|w| w.get()[0])
     }
 
+    /// `VirtualProtect` calls on this thread so far (any thread).
+    pub(crate) fn vp_calls() -> u64 {
+        VP.with(|v| v.get()[0])
+    }
+
     pub(crate) struct Site {
         site: u8,
         prev: u8,
@@ -3231,6 +3348,162 @@ fn guard_ms() -> u64 {
         .as_millis() as u64
 }
 
+/// Diagnostics (inplace, `inplace/GUARD-CORE.md`, run 669): what a
+/// [`guard_at`] call spends, by thread kind (as `lockmeter`): the guards'
+/// lock waited for, the tracker's check, the look (with questions to
+/// Windows about absent blocks), making runs read-only (`VirtualProtect`
+/// calls, runs, blocks), the other addresses guarded.
+#[cfg(feature = "diagnostics")]
+pub(crate) mod guardmeter {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    const KINDS: usize = 4;
+    const NAMES: [&str; KINDS] = ["submit", "helpers", "ours", "title"];
+    /// [kind][calls, ns, lock wait ns, verify ns, look ns, read-only ns,
+    /// read-only VirtualProtect calls, blocks made read-only, runs, aliases
+    /// ns, alias VirtualProtect calls, questions to Windows, blocks asked].
+    static M: [[AtomicU64; 13]; KINDS] = [const { [const { AtomicU64::new(0) }; 13] }; KINDS];
+
+    pub(crate) struct Call {
+        kind: usize,
+        began: std::time::Instant,
+        at: std::time::Instant,
+        wait: u64,
+        protect_ns: u64,
+    }
+
+    impl Call {
+        pub(crate) fn begin(start: usize, end: usize) -> Call {
+            let kind = super::lockmeter::kind().min(KINDS - 1);
+            M[kind][12].fetch_add(
+                (end.div_ceil(super::BLOCK) - start / super::BLOCK) as u64,
+                Relaxed,
+            );
+            let now = std::time::Instant::now();
+            Call {
+                kind,
+                began: now,
+                at: now,
+                wait: super::WAITED.with(|w| w.get()[0]),
+                protect_ns: 0,
+            }
+        }
+
+        fn lap(&mut self) -> u64 {
+            let now = std::time::Instant::now();
+            let ns = now.duration_since(self.at).as_nanos() as u64;
+            self.at = now;
+            ns
+        }
+
+        pub(crate) fn locked(&mut self) {
+            let waited = super::WAITED.with(|w| w.get()[0]).saturating_sub(self.wait);
+            M[self.kind][2].fetch_add(waited, Relaxed);
+            self.lap();
+        }
+
+        pub(crate) fn verified(&mut self) {
+            let ns = self.lap();
+            M[self.kind][3].fetch_add(ns, Relaxed);
+        }
+
+        pub(crate) fn queried(&mut self) {
+            M[self.kind][11].fetch_add(1, Relaxed);
+        }
+
+        /// Before a run is made read-only: the time and this thread's
+        /// `VirtualProtect` calls.
+        pub(crate) fn protecting(&self) -> (std::time::Instant, u64) {
+            (std::time::Instant::now(), super::titlemeter::vp_calls())
+        }
+
+        pub(crate) fn protected(&mut self, (t, vp): (std::time::Instant, u64), blocks: usize) {
+            let ns = t.elapsed().as_nanos() as u64;
+            self.protect_ns += ns;
+            let m = &M[self.kind];
+            m[5].fetch_add(ns, Relaxed);
+            m[6].fetch_add(super::titlemeter::vp_calls() - vp, Relaxed);
+            m[7].fetch_add(blocks as u64, Relaxed);
+            m[8].fetch_add(1, Relaxed);
+        }
+
+        /// The look done (its time without the runs made read-only).
+        pub(crate) fn looped(&mut self) {
+            let ns = self.lap().saturating_sub(self.protect_ns);
+            M[self.kind][4].fetch_add(ns, Relaxed);
+        }
+
+        pub(crate) fn aliased(&mut self) {
+            let vp = super::titlemeter::vp_calls();
+            let ns = self.lap();
+            M[self.kind][9].fetch_add(ns, Relaxed);
+            // (VirtualProtect calls of the aliases: counted by the
+            // difference since the look, see `vp_since`.)
+            ALIAS_VP.with(|a| {
+                M[self.kind][10].fetch_add(vp - a.get(), Relaxed);
+            });
+        }
+    }
+
+    std::thread_local! {
+        /// This thread's `VirtualProtect` calls when the aliases began.
+        static ALIAS_VP: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The aliases begin on this thread.
+    pub(crate) fn aliases_begin() {
+        ALIAS_VP.with(|a| a.set(super::titlemeter::vp_calls()));
+    }
+
+    impl Drop for Call {
+        fn drop(&mut self) {
+            M[self.kind][0].fetch_add(1, Relaxed);
+            M[self.kind][1].fetch_add(self.began.elapsed().as_nanos() as u64, Relaxed);
+        }
+    }
+
+    /// The frame line.
+    pub(crate) fn line(frames: f64) {
+        if frames <= 0.0 {
+            return;
+        }
+        let f = |n: u64| n as f64 / frames;
+        let ms = |ns: u64| ns as f64 / 1e6 / frames;
+        let parts: Vec<String> = (0..KINDS)
+            .filter_map(|k| {
+                let c = M[k].each_ref().map(|a| a.swap(0, Relaxed));
+                (c[0] > 0).then(|| {
+                    format!(
+                        "{}: {:.1} calls {:.2} ms (lock wait {:.2}, verify {:.2}, look {:.2} with {:.1} questions to Windows, read-only {:.2} ms in {:.1} VirtualProtect for {:.1} runs {:.0} blocks, aliases {:.2} ms {:.1} VirtualProtect; {:.0} blocks asked)",
+                        NAMES[k],
+                        f(c[0]),
+                        ms(c[1]),
+                        ms(c[2]),
+                        ms(c[3]),
+                        ms(c[4]),
+                        f(c[11]),
+                        ms(c[5]),
+                        f(c[6]),
+                        f(c[8]),
+                        f(c[7]),
+                        ms(c[9]),
+                        f(c[10]),
+                        f(c[12])
+                    )
+                })
+            })
+            .collect();
+        tracing::info!(
+            "guard() per frame by thread: {}",
+            if parts.is_empty() {
+                "none".to_string()
+            } else {
+                parts.join(" | ")
+            }
+        );
+    }
+}
+
 /// For view memory: the pages of `[start, end)`'s blocks written since
 /// they were last guarded (all of a block's pages), guarding them again
 /// before the caller copies them. `None` if the memory is not a view.
@@ -3294,7 +3567,11 @@ fn guard_at(start: usize, end: usize, now: u64, keep: u64) -> Option<Guarded> {
         return None;
     }
     install();
+    #[cfg(feature = "diagnostics")]
+    let mut meter = guardmeter::Call::begin(start, end);
     let mut g = guards();
+    #[cfg(feature = "diagnostics")]
+    meter.locked();
     let mut written = Vec::new();
     let mut run: Option<usize> = None;
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
@@ -3304,6 +3581,8 @@ fn guard_at(start: usize, end: usize, now: u64, keep: u64) -> Option<Guarded> {
     // of the 60-90 ms a frame of "guards" (run 54). What the loop adds to
     // the set meanwhile is the block it stands at or ones before it.
     states::verify(first, last, &g.protected, &g.clean, &g.absent, &g.viewed);
+    #[cfg(feature = "diagnostics")]
+    meter.verified();
     let clean: Vec<usize> = if tracker_bytes() {
         // Off the blocks' bytes, a flat array, instead of the set's tree.
         (first..last)
@@ -3347,6 +3626,8 @@ fn guard_at(start: usize, end: usize, now: u64, keep: u64) -> Option<Guarded> {
                 // Ordinary commits need no runtime mapping notification. Reuse
                 // this asking's query for the following blocks in the same region.
                 if block >= uncommitted_until {
+                    #[cfg(feature = "diagnostics")]
+                    meter.queried();
                     ABSENT_LOOKS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     uncommitted_until = uncommitted_end(block);
                 }
@@ -3372,10 +3653,21 @@ fn guard_at(start: usize, end: usize, now: u64, keep: u64) -> Option<Guarded> {
             }
         }
         if let Some(from) = run.take() {
+            #[cfg(feature = "diagnostics")]
+            let protecting = meter.protecting();
             protect(&mut g, from, block);
+            #[cfg(feature = "diagnostics")]
+            meter.protected(protecting, block - from);
         }
     }
+    #[cfg(feature = "diagnostics")]
+    {
+        meter.looped();
+        guardmeter::aliases_begin();
+    }
     guard_aliases(&mut g, &taken);
+    #[cfg(feature = "diagnostics")]
+    meter.aliased();
     let whole = if tracker_bytes() {
         states::STATES.all(first, last, states::CLEAN)
     } else {
@@ -4195,6 +4487,11 @@ fn lazy_count(k: Lazy) {
 /// The frame line of [`lazy_candidates`]'s answers, per frame.
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn lazy_line(frames: f64) {
+    #[cfg(feature = "diagnostics")]
+    {
+        guardmeter::line(frames);
+        walkmeter::line(frames);
+    }
     #[cfg(feature = "diagnostics")]
     titlemeter::line(frames);
     notwatched::line(frames);
@@ -7363,7 +7660,7 @@ pub(crate) mod lockmeter {
         c[1].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
     }
 
-    fn kind() -> usize {
+    pub(crate) fn kind() -> usize {
         KIND.with(|k| {
             if k.get() == u8::MAX {
                 let thread = std::thread::current();
