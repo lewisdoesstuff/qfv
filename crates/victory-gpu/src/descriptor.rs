@@ -188,7 +188,7 @@ pub(crate) fn sync_heaps() {
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SYNC").is_none_or(|v| v != "0")) {
         return;
     }
-    // With `VICTORY_SYNC_THREAD=1`, a thread of its own looks at the
+    // With `VICTORY_SYNC_THREAD` (on by default), a thread of its own looks at the
     // changed pages while the lists record; here, the ones it has not.
     if sync_thread::on() {
         sync_thread::catch_up();

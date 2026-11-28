@@ -1,5 +1,10 @@
-//! The heap sync on a thread of its own (`VICTORY_SYNC_THREAD=1`; off by
-//! default: the submit worker does all of it, as before).
+//! The heap sync on a thread of its own (`VICTORY_SYNC_THREAD`; on by
+//! default since run 637, `=0` off: the submit worker does all of it, as
+//! before). 637's in-run A/B (mission1, 9 clean cycles): wall -2.4 +-1.4 ms,
+//! on beat off 8/9, p90 -7.9, p99 -16.8; victory-submit busy 56.5 -> 50.0
+//! ms a frame, its sync 13.9 -> 9.1; the sync's time over both threads
+//! ~14 -> ~23 ms (passes every 4 ms look at ~11 pages a frame again for the
+//! same submission, and the worker waits ~2.8 ms for the thread's lock).
 //!
 //! [`super::sync_heaps`] looks at the pages of the title's placed
 //! shader-visible heaps that the write watch says changed, and mirrors the
@@ -38,12 +43,12 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-/// Whether the heap sync has a thread of its own (`VICTORY_SYNC_THREAD=1`;
-/// flips with the in-run A/B: the thread rests while it is off, and the
+/// Whether the heap sync has a thread of its own (`VICTORY_SYNC_THREAD`, on
+/// by default; `=0` off; flips with the in-run A/B: the thread rests while it is off, and the
 /// worker's whole sync then runs under [`WORK`], what the thread took first,
 /// [`hold_if_started`]).
 pub(super) fn on() -> bool {
-    crate::toggled!("VICTORY_SYNC_THREAD")
+    crate::toggled!("VICTORY_SYNC_THREAD", on)
 }
 
 /// Whether the thread was ever started ([`start`]).
@@ -260,7 +265,7 @@ fn start() {
         }
         match spawned {
             Ok(_) => tracing::info!(
-                "the heap sync has a thread of its own (VICTORY_SYNC_THREAD=1): changed heap pages are looked at every {} ms while the lists record, the rest before each submission",
+                "the heap sync has a thread of its own (VICTORY_SYNC_THREAD, =0 off): changed heap pages are looked at every {} ms while the lists record, the rest before each submission",
                 rest().as_millis()
             ),
             Err(e) => tracing::warn!(
