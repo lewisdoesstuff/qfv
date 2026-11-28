@@ -17,6 +17,9 @@ pub(crate) mod entries;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod mirror_meter;
 pub(crate) mod null_kind;
+pub(crate) mod record_map;
+#[cfg(all(windows, test))]
+mod record_map_card_tests;
 mod slots;
 pub(crate) mod table_views;
 

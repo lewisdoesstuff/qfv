@@ -126,6 +126,7 @@ mod quad_helpers;
 mod quad_tests;
 #[cfg(all(test, windows))]
 mod raw_cbv_tests;
+mod record_map;
 mod rect;
 mod review;
 #[cfg(all(test, windows))]
@@ -152,6 +153,11 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use lower::set_host_max_wave;
+pub use record_map::{
+    RECORD_DYNAMIC_BASE, RECORD_MAP_BUCKET, RECORD_MAP_BYTES, RECORD_MAP_GROUP_HLSL,
+    RECORD_MAP_GROUPS, RECORD_MAP_GROUPS_LOG2, RECORD_MAP_TOMB, RECORD_MAP_WAYS, SLOT_RECORD_MAP,
+    record_map_group, record_map_group_in,
+};
 pub use rect::rect_list_gs;
 pub use sampler::StaticSampler;
 pub use shader::{CBV_ROWS_MISSED, SLOT_CBV_ROWS, SLOT_CBV_ROWS_COUNT, constants_aligned};
