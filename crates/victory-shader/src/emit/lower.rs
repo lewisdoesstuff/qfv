@@ -56,6 +56,7 @@ mod dpp_rev;
 pub(crate) mod slot_view;
 // `VICTORY_RECORD_INDEX`: heap-picked views by their record's host index (C2).
 pub(crate) mod record_index;
+pub(crate) mod record_views;
 use sampler_choice::constant_samplers;
 
 type Why = &'static str;
@@ -7010,6 +7011,14 @@ impl<'a> Lower<'a> {
         at = self.s.m.bin(c, Bin::Add, at, k);
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
         let slot = self.s.m.bin(c, Bin::LShr, at, shift);
+        // `VICTORY_RECORD_VIEWS` (R2 option (d)): by the record's key in
+        // the record map, as [`Self::heap_index`].
+        if matches!(root, Some(RootType::ResourceHeap | RootType::Table))
+            && !sampler
+            && record_views::on()
+        {
+            return Ok(self.record_view(slot, slot_view::FETCHED));
+        }
         // `VICTORY_RECORD_INDEX`: by the record's own index, as
         // [`Self::heap_index`] (heap-picked views only; tables as before).
         if root == Some(RootType::ResourceHeap) && !sampler && record_index::on() {
@@ -7066,6 +7075,21 @@ impl<'a> Lower<'a> {
         }
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
         let slot = self.s.m.bin(c, Bin::LShr, addr, shift);
+        // `VICTORY_RECORD_VIEWS` (R2 option (d), D1): a view picked from
+        // the heap or read through a table is found by its record's key in
+        // the record map; a table the host made in dynamic slots is given
+        // as such; a record the map does not hold reads SLOT_VIEW's table.
+        if matches!(root, Some(RootType::ResourceHeap | RootType::Table))
+            && !sampler
+            && record_views::on()
+        {
+            let site = if root == Some(RootType::Table) {
+                slot_view::TABLE
+            } else {
+                slot_view::HEAP
+            };
+            return Ok(self.record_view(slot, site));
+        }
         // `VICTORY_RECORD_INDEX` (C2): a view picked from the heap is found
         // by the host index its record carries (tables as before).
         if root == Some(RootType::ResourceHeap) && !sampler && record_index::on() {

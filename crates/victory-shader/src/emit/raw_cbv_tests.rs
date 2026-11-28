@@ -14,7 +14,8 @@ const S_ENDPGM: u32 = 0xBF81_0000;
 const S_WAITCNT_LGKM: u32 = 0xBF8C_C07F;
 
 /// The loads: dwords, first SGPR, byte offset in the constant buffer.
-const LOADS: [(u32, u32, u32); 4] = [(16, 16, 0x10), (4, 32, 0x40), (2, 36, 0x58), (1, 38, 0x9C)];
+pub(super) const LOADS: [(u32, u32, u32); 4] =
+    [(16, 16, 0x10), (4, 32, 0x40), (2, 36, 0x58), (1, 38, 0x9C)];
 
 /// `s_buffer_load_dword*` of `dwords` into s`sdata`.. from the view in s[12:15] at `offset`.
 fn s_buffer_load(dwords: u32, sdata: u32, offset: u32) -> [u32; 2] {
@@ -30,7 +31,7 @@ fn s_buffer_load(dwords: u32, sdata: u32, offset: u32) -> [u32; 2] {
 
 /// One thread: the [`LOADS`] from the constant buffer at table slot 1, each dword stored to
 /// the raw UAV at slot 0 in turn.
-fn program() -> NativeProgram {
+pub(super) fn program() -> NativeProgram {
     let mut words = vec![
         0xBE85_0380, // s_mov_b32 s5, 0
         0x3D << 26 | 0x02 << 18 | 8 << 6 | 2,
@@ -100,7 +101,7 @@ fn program() -> NativeProgram {
 }
 
 /// `native` lowered with `VICTORY_PORT_CBV` mode `mode` (0 off, 1 raw, 2 aligned), validated by `dxil.dll` when present.
-fn lowered(native: &NativeProgram, mode: u8) -> HostShader {
+pub(super) fn lowered(native: &NativeProgram, mode: u8) -> HostShader {
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let st = structure::structure(&p).expect("structure");
     let res =

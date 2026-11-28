@@ -127,6 +127,8 @@ mod quad_tests;
 #[cfg(all(test, windows))]
 mod raw_cbv_tests;
 mod record_map;
+#[cfg(all(test, windows))]
+mod record_views_tests;
 mod rect;
 mod review;
 #[cfg(all(test, windows))]
@@ -154,9 +156,10 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use lower::set_host_max_wave;
 pub use record_map::{
-    RECORD_DYNAMIC_BASE, RECORD_MAP_BUCKET, RECORD_MAP_BYTES, RECORD_MAP_GROUP_HLSL,
-    RECORD_MAP_GROUPS, RECORD_MAP_GROUPS_LOG2, RECORD_MAP_TOMB, RECORD_MAP_WAYS, SLOT_RECORD_MAP,
-    record_map_group, record_map_group_in,
+    RECORD_DYNAMIC_BASE, RECORD_MAP_BUCKET, RECORD_MAP_BUFFER_BYTES, RECORD_MAP_BYTES,
+    RECORD_MAP_GROUP_HLSL, RECORD_MAP_GROUPS, RECORD_MAP_GROUPS_LOG2, RECORD_MAP_KEYS_AT,
+    RECORD_MAP_TOMB, RECORD_MAP_WAYS, RECORD_VERIFY_DWORDS, RECORD_VIEW_TAG, SLOT_RECORD_MAP,
+    SLOT_RECORD_VERIFY, record_map_group, record_map_group_in,
 };
 pub use rect::rect_list_gs;
 pub use sampler::StaticSampler;
@@ -276,6 +279,9 @@ const TRANSLATION_SWITCHES: &[&str] = &[
     "VICTORY_SLOT_VIEW_NONUNIFORM",
     // Clean-slate review C2 (`lower/record_index.rs`): heap-picked views by their record's index.
     "VICTORY_RECORD_INDEX",
+    // R2 option (d) D1 (`lower/record_views.rs`): views by their record, through the record map.
+    "VICTORY_RECORD_VIEWS",
+    "VICTORY_RECORD_VIEWS_VERIFY",
 ];
 
 /// For a cube sample with gradients: whether its level is log2 of the
@@ -312,6 +318,19 @@ pub fn slot_view_on() -> bool {
 /// The host reads it too, to write records' indices and keep their copy.
 pub fn record_index_on() -> bool {
     lower::record_index::on()
+}
+
+/// Whether `VICTORY_RECORD_VIEWS=1` (with `VICTORY_SLOT_VIEW=1`): views read through a table
+/// or picked from the heap are found by their record's key in the record map
+/// (`lower/record_views.rs`). The host reads it too, to keep the map.
+pub fn record_views_on() -> bool {
+    lower::record_views::on()
+}
+
+/// Whether `VICTORY_RECORD_VIEWS_VERIFY=1`: with [`record_views_on`], shaders use SLOT_VIEW's
+/// index and count what the record map would have given (`SLOT_RECORD_VERIFY`).
+pub fn record_views_verify() -> bool {
+    lower::record_views::verify()
 }
 
 pub fn translation_settings() -> String {

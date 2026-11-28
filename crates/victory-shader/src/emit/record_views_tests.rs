@@ -1,0 +1,194 @@
+//! `VICTORY_RECORD_VIEWS=1` (`lower/record_views.rs`), run on WARP and on the hardware
+//! adapter: a table at title slots reads the view its record's key names in the record map; a
+//! record the map does not hold, or not of ours, reads SLOT_VIEW's table; a table in dynamic
+//! slots reads its host slots as they are.
+
+use super::host::{Dispatch, Host, Root, View};
+use super::raw_cbv_tests::{LOADS, lowered, program};
+use super::{
+    RECORD_DYNAMIC_BASE, RECORD_MAP_GROUPS_LOG2, RECORD_VIEW_TAG, SLOT_RECORD_MAP, SLOT_RECORDS,
+    SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_VIEW_AT, record_map_group,
+};
+
+/// The title slot of the table under test (the UAV there, the constant buffer after it).
+const TITLE: u32 = 5;
+
+/// A key (`i`, `g`) of view list index at least `from` whose group is below 16 (so the map's
+/// buffer here is small).
+fn key_from(from: u32, g: u32) -> (u32, u32) {
+    (from..)
+        .map(|i| (i, g))
+        .find(|&(i, g)| record_map_group(i, g) < 16)
+        .unwrap()
+}
+
+/// The lowering with the switches as given.
+fn with(views: bool, verify: bool) -> super::HostShader {
+    super::lower::record_views::TEST_ON.with(|c| c.set(views));
+    super::lower::record_views::TEST_VERIFY.with(|c| c.set(verify));
+    super::lower::slot_view::TEST_ON.with(|c| c.set(views));
+    let s = lowered(&program(), 0);
+    super::lower::record_views::TEST_ON.with(|c| c.set(false));
+    super::lower::record_views::TEST_VERIFY.with(|c| c.set(false));
+    super::lower::slot_view::TEST_ON.with(|c| c.set(false));
+    s
+}
+
+#[test]
+fn the_switch_reads_the_records_the_map_and_the_slot_table() {
+    let off = with(false, false);
+    let on = with(true, false);
+    let verify = with(true, true);
+    assert_ne!(off.dxil, on.dxil);
+    for slot in [SLOT_RECORD_MAP, SLOT_RECORDS, SLOT_STRIDES] {
+        assert!(on.root_srvs.contains(&slot), "{slot}: {:?}", on.root_srvs);
+    }
+    assert!(on.root_uavs.is_empty(), "{:?}", on.root_uavs);
+    assert!(
+        verify.root_uavs.contains(&super::SLOT_RECORD_VERIFY),
+        "{:?}",
+        verify.root_uavs
+    );
+}
+
+/// The heap: the UAV the title's table names (0), two constant buffers (1: A, 2: B), and a
+/// dynamic table's copy of the UAV and B (3, 4).
+#[test]
+fn a_table_reads_the_view_its_record_names_or_falls_back() {
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let shader = with(true, false);
+    let a: Vec<u32> = (0..64u32).map(|i| 0xa000_0000 | i).collect();
+    let b: Vec<u32> = (0..64u32).map(|i| 0xb000_0000 | i).collect();
+    let want = |data: &[u32]| -> Vec<u32> {
+        let mut w = Vec::new();
+        for (dwords, _, offset) in LOADS {
+            w.extend((0..dwords).map(|k| data[(offset / 4 + k) as usize]));
+        }
+        w
+    };
+    let n = want(&a).len() as u32;
+    let (uav_key, cbv_key) = (key_from(100, 1), key_from(5000, 3));
+    // The record map: groups 0-15 (with room for a key table never read
+    // here: verify is off).
+    let map_with = |keys: &[((u32, u32), u32)]| -> Vec<u32> {
+        let mut m = vec![0u32; 16 * 16];
+        for &((i, g), entry) in keys {
+            let first = record_map_group(i, g) as usize * 16;
+            let bucket = (0..4)
+                .map(|w| first + 4 * w)
+                .find(|&b| m[b + 1] == 0)
+                .unwrap();
+            m[bucket..bucket + 3].copy_from_slice(&[i, g, entry]);
+        }
+        m
+    };
+    // Records by title slot: the table's two.
+    let records_with = |cbv_tag: u32| -> Vec<u32> {
+        let mut r = vec![0u32; 8 * (TITLE as usize + 2)];
+        let at = |s: u32| 8 * s as usize;
+        r[at(TITLE)..at(TITLE) + 3].copy_from_slice(&[RECORD_VIEW_TAG, uav_key.0, uav_key.1]);
+        r[at(TITLE + 1)..at(TITLE + 1) + 3].copy_from_slice(&[cbv_tag, cbv_key.0, cbv_key.1]);
+        r
+    };
+    // SLOT_VIEW's table: the UAV at 0, the constant buffer at A.
+    let mut strides = vec![0u32; (SLOT_VIEW_AT / 4) as usize + TITLE as usize + 2];
+    strides[(SLOT_VIEW_AT / 4 + TITLE) as usize] = 0;
+    strides[(SLOT_VIEW_AT / 4 + TITLE + 1) as usize] = 1;
+    assert!(SLOT_VIEW_AT / 4 + TITLE + 2 < SLOT_STRIDES_COUNT * 4);
+    let _ = RECORD_MAP_GROUPS_LOG2;
+    let cases: [(&str, u32, Vec<u32>, Vec<u32>, usize, Vec<u32>); 4] = [
+        (
+            "the map's entries",
+            TITLE * 32,
+            map_with(&[(uav_key, 0), (cbv_key, 2)]),
+            records_with(RECORD_VIEW_TAG),
+            0,
+            want(&b),
+        ),
+        (
+            "a key the map lacks: SLOT_VIEW's",
+            TITLE * 32,
+            map_with(&[(uav_key, 0)]),
+            records_with(RECORD_VIEW_TAG),
+            0,
+            want(&a),
+        ),
+        (
+            "a record not of ours: SLOT_VIEW's",
+            TITLE * 32,
+            map_with(&[(uav_key, 0), (cbv_key, 2)]),
+            records_with(0x1234_5678),
+            0,
+            want(&a),
+        ),
+        (
+            "a dynamic table: its host slots",
+            (RECORD_DYNAMIC_BASE + 3) * 32,
+            map_with(&[]),
+            records_with(RECORD_VIEW_TAG),
+            1,
+            want(&b),
+        ),
+    ];
+    let mut ran = Vec::new();
+    for (label, warp) in [("warp", true), ("hardware", false)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        let (root, pso) = host
+            .compute_pipeline(&shader)
+            .unwrap_or_else(|e| panic!("compute_pipeline: {e}"));
+        for (case, table, map, records, out, want) in &cases {
+            let ud = vec![*table; shader.user_data_dwords().max(4) as usize];
+            // Root views follow the user data by slot: 250, 251, 255.
+            let roots = vec![
+                (0, Root::Constants(ud)),
+                (
+                    1,
+                    Root::View {
+                        srv: true,
+                        data: map.clone(),
+                    },
+                ),
+                (
+                    2,
+                    Root::View {
+                        srv: true,
+                        data: records.clone(),
+                    },
+                ),
+                (
+                    3,
+                    Root::View {
+                        srv: true,
+                        data: strides.clone(),
+                    },
+                ),
+            ];
+            let got = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots,
+                        views: &[
+                            View::RawUav(n),
+                            View::Cbv(&a),
+                            View::Cbv(&b),
+                            View::RawUav(n),
+                            View::Cbv(&b),
+                        ],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
+            assert_eq!(&got[*out], want, "{label}: {case}");
+        }
+        ran.push(label);
+    }
+    assert!(!ran.is_empty(), "no SM 6.6 device");
+}

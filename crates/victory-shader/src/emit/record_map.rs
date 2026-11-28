@@ -29,6 +29,21 @@ pub const RECORD_MAP_BUCKET: u32 = 16;
 pub const RECORD_MAP_BYTES: u32 = RECORD_MAP_GROUPS * RECORD_MAP_WAYS * RECORD_MAP_BUCKET;
 /// The `g` of a bucket let go of.
 pub const RECORD_MAP_TOMB: u32 = u32::MAX;
+/// Byte offset in the record map's buffer of a table of two dwords per host index: the key
+/// (`i`, `g`) of the record the entry there was made for (0, 0: none). Verify mode
+/// (`VICTORY_RECORD_VIEWS_VERIFY`) reads it to tell a wrong entry from a stale fallback.
+pub const RECORD_MAP_KEYS_AT: u32 = RECORD_MAP_BYTES;
+/// Bytes of the record map's buffer: the map, then the keys of 2^21 host indices.
+pub const RECORD_MAP_BUFFER_BYTES: u32 = RECORD_MAP_KEYS_AT + (1 << 21) * 8;
+/// Dword 0 of a view record of ours (`vVIE`).
+pub const RECORD_VIEW_TAG: u32 = 0x4549_5676;
+/// The root UAV `u<SLOT_RECORD_VERIFY>` in `ROOT_CBV_SPACE` (`VICTORY_RECORD_VIEWS_VERIFY`):
+/// [`RECORD_VERIFY_DWORDS`] counters the shaders add to: title-slot reads, map hits, hits whose
+/// entry was made for another key (wrong: blocks a pair), hits where the fallback's entry was
+/// made for another key (stale: what the map fixes), live records the map missed.
+pub const SLOT_RECORD_VERIFY: u8 = 249;
+/// Dwords of the [`SLOT_RECORD_VERIFY`] buffer.
+pub const RECORD_VERIFY_DWORDS: u32 = 8;
 /// A table slot at or past this is a host slot as it is (`slot - RECORD_DYNAMIC_BASE`): the
 /// dynamic slots a table falls back to when one of its records has no bucket.
 pub const RECORD_DYNAMIC_BASE: u32 = 1 << 21;
@@ -93,5 +108,7 @@ mod tests {
     fn the_map_is_sized_as_said() {
         assert_eq!(RECORD_MAP_BYTES, 16 << 20);
         assert_eq!(RECORD_MAP_TOMB >> 30, 3);
+        assert_eq!(RECORD_MAP_BUFFER_BYTES, 32 << 20);
+        assert_eq!(&RECORD_VIEW_TAG.to_le_bytes(), b"vVIE");
     }
 }
