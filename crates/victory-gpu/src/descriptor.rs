@@ -207,6 +207,8 @@ fn mirror(handle: u64) {
 #[cfg(windows)]
 pub(crate) fn sync_heaps() {
     use std::sync::atomic::Ordering::Relaxed;
+    #[cfg(feature = "diagnostics")]
+    dump_heaps();
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SYNC").is_none_or(|v| v != "0")) {
         return;
@@ -331,6 +333,65 @@ fn look_at_page(
 #[cfg(windows)]
 pub(crate) static SYNCED: [std::sync::atomic::AtomicU64; 4] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// `VICTORY_HEAP_DUMP=<frame>` (diagnostics): at the first heap sync of
+/// that frame, each shader-visible view heap's records as bytes, to
+/// `F:/victory-dumps/heap-<slots>-f<frame>.bin` (or `VICTORY_HEAP_DUMP_DIR`):
+/// real records for the entries' offline tests (`host::entries`). Read
+/// through the kernel: a page the title unmapped reads as zeros.
+#[cfg(feature = "diagnostics")]
+fn dump_heaps() {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    static AT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(at) = *AT.get_or_init(|| {
+        std::env::var("VICTORY_HEAP_DUMP")
+            .ok()
+            .and_then(|v| v.parse().ok())
+    }) else {
+        return;
+    };
+    let frame = crate::frame::current();
+    if frame < at || DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let dir = std::env::var("VICTORY_HEAP_DUMP_DIR").unwrap_or_else(|_| "F:/victory-dumps".into());
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(start, end, at) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped).
+        let heap = unsafe { &*(at as *const Heap) };
+        if heap.desc.kind != VIEWS_KIND {
+            continue;
+        }
+        let len = (end - start) as usize;
+        let mut bytes = vec![0u8; len];
+        const PAGE: usize = 4096;
+        for off in (0..len).step_by(PAGE) {
+            let n = PAGE.min(len - off);
+            let mut done = 0;
+            // SAFETY: the destination is ours; the kernel checks the source.
+            unsafe {
+                ReadProcessMemory(
+                    GetCurrentProcess(),
+                    (start as usize + off) as *const _,
+                    bytes[off..].as_mut_ptr().cast(),
+                    n,
+                    &mut done,
+                )
+            };
+        }
+        let path = format!("{dir}/heap-{}-f{frame}.bin", len / 32);
+        match std::fs::write(&path, &bytes) {
+            Ok(()) => tracing::warn!(
+                path,
+                mb = len >> 20,
+                "VICTORY_HEAP_DUMP: a view heap's records written"
+            ),
+            Err(error) => tracing::warn!(path, %error, "VICTORY_HEAP_DUMP: not written"),
+        }
+    }
+}
 
 /// With the frame line: what [`sync_heaps`] did per frame over `frames`.
 /// Nothing while no heap page changed.

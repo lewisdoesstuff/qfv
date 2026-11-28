@@ -2749,6 +2749,7 @@ impl HostHeap {
         page: &[u8],
     ) -> (u64, u64) {
         let (frame, tables) = (crate::frame::current(), sync_tables());
+        let records = entries::records_on();
         let mut looked = 0u64;
         let mut due: Vec<(u32, u64)> = Vec::new();
         {
@@ -2778,6 +2779,12 @@ impl HostHeap {
                 // holds nothing: as it was.
                 if *last == print || (*last == 0 && record.iter().all(|&b| b == 0)) {
                     continue;
+                }
+                // `VICTORY_RECORD_INDEX=1`: the card reads the record where
+                // it is; its page goes up with the next push, whatever this
+                // pass does with it (`crate::c4push`).
+                if records {
+                    crate::c4push::mark(handle, step);
                 }
                 // A table's slot lately: left to its draws, and looked at
                 // again next time.

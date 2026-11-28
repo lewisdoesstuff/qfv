@@ -105,6 +105,11 @@ fn stamp(handle: u64, seen: &[u8; RECORD], word: u32) -> bool {
     }
     let ok = ok != 0;
     RECORDS[if ok { 0 } else { 1 }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // Marked again: a push between the caller's mark and this write would
+    // have sent the page without it.
+    if ok && records_on() {
+        crate::c4push::mark(handle, RECORD as u64);
+    }
     ok
 }
 
@@ -446,6 +451,11 @@ impl HostHeap {
         // place as `mirror` reads it.
         let record = unsafe { (handle as *const [u8; RECORD]).read_unaligned() };
         let records = records_on();
+        // The card reads the record where it is: its page goes up with the
+        // next push (`crate::c4push`; a stamp below lands before it too).
+        if records {
+            crate::c4push::mark(handle, RECORD as u64);
+        }
         let mut null_new = None;
         // [`records_on`]: the dword 3 the record is to carry, if not that.
         let mut restamp = None;
@@ -1023,5 +1033,100 @@ mod tests {
         let other = heap.entry_of(11);
         assert!(other != 0 && other != e);
         assert_eq!(word3(&slots.0[2]) & INDEX_MASK, other, "given its own");
+    }
+
+    /// R2 offline, on real records (`VICTORY_HEAP_DUMP_FILE`, a dump of
+    /// `VICTORY_HEAP_DUMP`; ignored: run it by hand with
+    /// `VICTORY_SLOT_VIEW=1 VICTORY_RECORD_INDEX=1`). Every slot of the
+    /// captured heap goes through the heap sync's write, then again as if
+    /// the title copied every record (all found by their dword 3), then once
+    /// more with the dwords 3 scrambled across slots (each record keyed by
+    /// its view again). Checks that each record of ours names its slot's
+    /// entry, and prints the counts and the time per record.
+    #[test]
+    #[ignore]
+    fn a_captured_heap_goes_through_the_heap_sync() {
+        let Ok(path) = std::env::var("VICTORY_HEAP_DUMP_FILE") else {
+            return;
+        };
+        assert!(
+            records_on(),
+            "run with VICTORY_SLOT_VIEW=1 VICTORY_RECORD_INDEX=1"
+        );
+        let bytes = std::fs::read(&path).unwrap();
+        let slots = (bytes.len() / RECORD) as u32;
+        // On 32 bytes, as a heap holds them.
+        let mut heap_bytes: Vec<Slots> = (0..slots.div_ceil(4))
+            .map(|_| Slots([[0; RECORD]; 4]))
+            .collect();
+        let records: &mut [[u8; RECORD]] = unsafe {
+            std::slice::from_raw_parts_mut(heap_bytes.as_mut_ptr().cast(), heap_bytes.len() * 4)
+        };
+        for (r, b) in records.iter_mut().zip(bytes.chunks_exact(RECORD)) {
+            r.copy_from_slice(b);
+        }
+        let Some(heap) = HostHeap::new(false, slots) else {
+            return; // no host GPU
+        };
+        let ours = |r: &[u8; RECORD]| r[..4] == VIEW_TAG.to_le_bytes();
+        let n_ours = records[..slots as usize].iter().filter(|r| ours(r)).count();
+        let word3 = |r: &[u8; RECORD]| u32::from_le_bytes(r[12..16].try_into().unwrap());
+        let check = |records: &[[u8; RECORD]], what: &str| {
+            let mut bad = 0;
+            for (title, r) in records[..slots as usize].iter().enumerate() {
+                if ours(r) && word3(r) & INDEX_MASK != heap.entry_of(title as u32) {
+                    bad += 1;
+                }
+            }
+            assert_eq!(
+                bad, 0,
+                "{what}: records whose dword 3 is not their slot's entry"
+            );
+        };
+        let counts = || {
+            RECORDS
+                .each_ref()
+                .map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed))
+        };
+        counts();
+        let pass = |records: &[[u8; RECORD]]| {
+            let began = std::time::Instant::now();
+            for (title, r) in records[..slots as usize].iter().enumerate() {
+                heap.entry_write(title as u32, r.as_ptr() as u64, false);
+            }
+            began.elapsed().as_nanos() as f64 / f64::from(slots)
+        };
+        let first = pass(records);
+        let c1 = counts();
+        check(records, "first pass");
+        let again = pass(records);
+        let c2 = counts();
+        check(records, "copied");
+        // Scramble: each record of ours takes the next one's dword 3.
+        let words: Vec<u32> = records.iter().map(word3).collect();
+        for (k, r) in records.iter_mut().enumerate() {
+            if ours(r) {
+                let w = words[(k + 1) % words.len()];
+                r[12..16].copy_from_slice(&w.to_le_bytes());
+            }
+        }
+        let scrambled = pass(records);
+        let c3 = counts();
+        check(records, "scrambled");
+        let distinct = {
+            let mut e: Vec<u32> = (0..slots)
+                .map(|t| heap.entry_of(t))
+                .filter(|&e| e != 0)
+                .collect();
+            e.sort_unstable();
+            e.dedup();
+            e.len()
+        };
+        eprintln!(
+            "{path}: {slots} slots, {n_ours} records of ours, {distinct} entries; ns/record: first {first:.0}, \
+             copied {again:.0}, scrambled {scrambled:.0}; [stamped, raced, named, unaligned, stand-in]: \
+             {c1:?} {c2:?} {c3:?}"
+        );
+        assert_eq!(c2[0], 0, "a copied record needs no stamp");
     }
 }
