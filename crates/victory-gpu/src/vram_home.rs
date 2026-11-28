@@ -184,19 +184,36 @@ impl<T> Addr for *mut T {
 /// Counts a question to Windows about the memory at `at` if it is home
 /// memory (between the lowest and highest arena; one arena in practice).
 #[inline]
+#[track_caller]
 pub(crate) fn asked(at: impl Addr, how: Ask) {
     let at = at.addr();
     if at >= LO.load(Relaxed) && at < HI.load(Relaxed) {
         ASKED[how as usize].fetch_add(1, Relaxed);
+        said_where(std::panic::Location::caller());
+    }
+}
+
+/// Says once per call site where a question about home memory came from
+/// (run 705: 98 VirtualQuery calls from a site not yet known).
+#[cold]
+fn said_where(at: &'static std::panic::Location<'static>) {
+    static SAID: std::sync::Mutex<Vec<(&str, u32)>> = std::sync::Mutex::new(Vec::new());
+    let key = (at.file(), at.line());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.contains(&key) && said.len() < 64 {
+        said.push(key);
+        tracing::info!("VRAM home: a question to Windows about home memory from {}:{} (said once)", at.file(), at.line());
     }
 }
 
 /// [`asked`] for a range: counted if any of `[at, at + len)` is home memory.
 #[inline]
+#[track_caller]
 pub(crate) fn asked_range(at: impl Addr, len: usize, how: Ask) {
     let at = at.addr();
     if touches(at, len) {
         ASKED[how as usize].fetch_add(1, Relaxed);
+        said_where(std::panic::Location::caller());
     }
 }
 

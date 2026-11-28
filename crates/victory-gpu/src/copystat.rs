@@ -749,10 +749,24 @@ fn log_memory_map() {
     loop {
         // SAFETY: plain data filled in by the query.
         let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        crate::vram_home::asked(at, crate::vram_home::Ask::Query);
-        // SAFETY: a valid out pointer of the right size.
-        if unsafe { VirtualQuery(at as *const _, &mut m, size_of_val(&m)) } == 0 {
-            break;
+        // Home memory (`crate::vram_home`): answered without the walk of
+        // its 2.2 GB of pages.
+        if let Some([base, allocation, allocation_protect, region, state, protect, kind]) =
+            crate::vram_home::query(at)
+        {
+            m.BaseAddress = base as *mut _;
+            m.AllocationBase = allocation as *mut _;
+            m.AllocationProtect = allocation_protect as u32;
+            m.RegionSize = region;
+            m.State = state as u32;
+            m.Protect = protect as u32;
+            m.Type = kind as u32;
+        } else {
+            crate::vram_home::asked(at, crate::vram_home::Ask::Query);
+            // SAFETY: a valid out pointer of the right size.
+            if unsafe { VirtualQuery(at as *const _, &mut m, size_of_val(&m)) } == 0 {
+                break;
+            }
         }
         if m.State != MEM_FREE {
             regions.push((
