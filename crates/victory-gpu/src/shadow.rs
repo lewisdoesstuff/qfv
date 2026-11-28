@@ -649,6 +649,27 @@ pub(crate) fn card_stats() -> [u64; 10] {
     out
 }
 
+/// The title ranges the copies in the card's memory hold (J2's census:
+/// what is carded already, by pattern).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn carded_spans() -> Vec<(usize, usize)> {
+    // Taken out first: a copy whose last holder this is drops (and takes
+    // the lock) after it is let go.
+    let alive: Vec<std::sync::Arc<Shadow>> = CARDED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter_map(|w| w.upgrade())
+        .collect();
+    alive
+        .iter()
+        .map(|s| {
+            let (at, len) = s.span();
+            (at as usize, len as usize)
+        })
+        .collect()
+}
+
 /// The bytes of the hashes kept on the card for a copy of `size` bytes: 16
 /// for each piece ([`card_piece`]; a copy that does not start on a piece
 /// boundary has one piece more).
@@ -4583,10 +4604,17 @@ impl Shadow {
         if !crate::inplace::back_own() {
             return false;
         }
+        #[cfg(feature = "diagnostics")]
+        crate::readback_probe::overwriting(at, bytes.len());
         let Some(shown) = crate::inplace::write_own(at, bytes) else {
             OWN_WRITES[3].fetch_add(1, Ordering::Relaxed);
             return false;
         };
+        #[cfg(feature = "diagnostics")]
+        {
+            crate::readback_probe::copied_back(at, bytes.len(), self.len);
+            crate::hints::changed(at, bytes.len());
+        }
         if check {
             // The title's own address must show what went in through ours.
             let mut back = vec![0u8; bytes.len()];
@@ -5360,6 +5388,17 @@ impl Shadow {
                     budget!(ShadowStale);
                     self.copy_stale(from, to, now, &written)
                 };
+                // The read probe's second source: pages the CPU wrote that
+                // this refresh took (`VICTORY_READBACK_PROBE=2`).
+                #[cfg(feature = "diagnostics")]
+                if crate::readback_probe::on() {
+                    for &(page, _) in &written {
+                        let (a, b) = ((page * PAGE).max(from), ((page + 1) * PAGE).min(to));
+                        if a < b {
+                            crate::readback_probe::refreshed(a, b - a, self.len);
+                        }
+                    }
+                }
                 // Every stale page of the range is taken (in the range):
                 // the bytes are current as of the asking.
                 if let Some(memo) = memo.filter(|_| crate::watch::fast()) {
@@ -5676,6 +5715,8 @@ impl Shadow {
         crate::writeback::changed_back(start + at, bytes.len());
         let base = start / PAGE;
         let pages = (start + at) / PAGE..(start + at + bytes.len()).div_ceil(PAGE);
+        #[cfg(feature = "diagnostics")]
+        crate::readback_probe::overwriting(start + at, bytes.len());
         let outcome = if holds {
             crate::watch::write_back(start + at, bytes)
         } else {
@@ -5683,6 +5724,11 @@ impl Shadow {
             crate::host::write_mapped((start + at) as *mut u8, bytes.as_ptr(), bytes.len());
             crate::watch::WriteBack::Plain
         };
+        #[cfg(feature = "diagnostics")]
+        {
+            crate::readback_probe::copied_back(start + at, bytes.len(), self.len);
+            crate::hints::changed(start + at, bytes.len());
+        }
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let mut stale = Vec::new();
         match outcome {

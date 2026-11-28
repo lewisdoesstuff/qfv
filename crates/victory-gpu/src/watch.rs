@@ -1891,6 +1891,15 @@ type GuardsHeld = std::sync::MutexGuard<'static, Guards>;
 type GuardsHeld = lockmeter::Metered<std::sync::MutexGuard<'static, Guards>>;
 
 #[cfg_attr(feature = "diagnostics", track_caller)]
+/// Runs `f` with the guards' lock held: the read probe
+/// (`crate::readback_probe`) changes title pages' protection by the guard
+/// bit, and must not do so between a guard's query and its change here.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn guards_held<R>(f: impl FnOnce() -> R) -> R {
+    let _g = guards();
+    f()
+}
+
 fn guards() -> GuardsHeld {
     #[cfg(feature = "diagnostics")]
     let before = WAITED.with(|w| w.get()[0]);
@@ -2532,6 +2541,11 @@ unsafe fn vp(at: *const std::ffi::c_void, len: usize, protect: u32, old: *mut u3
     {
         titlemeter::vp(began);
         lockmeter::kernel(0, began);
+        // A protection set again takes the read probe's guard bit off: it
+        // puts it back on its samples there.
+        if done != 0 {
+            crate::readback_probe::reprotected(at as usize, len);
+        }
     }
     done
 }
@@ -4448,6 +4462,8 @@ pub fn writing(at: usize, len: usize) -> Writing {
     };
     #[cfg(feature = "diagnostics")]
     crate::write_sites::kernel_writing(at, len, _opened * BLOCK);
+    #[cfg(feature = "diagnostics")]
+    crate::readback_probe::kernel_writing(at, len);
     // A placed texture there changes with no descriptor written.
     crate::descriptor::host::remapped(at, len);
     Writing {
@@ -5674,6 +5690,8 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     crate::texture_present::remapped(at, len);
     #[cfg(feature = "diagnostics")]
     crate::write_sites::remapped(at, len);
+    #[cfg(feature = "diagnostics")]
+    crate::readback_probe::remapped(at, len);
     // Stored pages followed there end (`VICTORY_BACK_READS`): counted only.
     #[cfg(feature = "diagnostics")]
     crate::backreads::remapped(at, len);
@@ -5763,6 +5781,13 @@ pub(crate) unsafe extern "system" fn on_write(
         && crate::owner::on()
         && crate::owner::on_fault(r.ExceptionInformation[1])
     {
+        #[cfg(feature = "diagnostics")]
+        crate::hints::fetched(
+            r.ExceptionInformation[1] / PAGE * PAGE,
+            PAGE,
+            r.ExceptionInformation[0] == WRITE,
+            false,
+        );
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS

@@ -161,7 +161,7 @@ struct Aligned16(CONTEXT);
 /// The faulting instruction and up to `DEPTH - 1` return addresses above
 /// it, by each image's unwind data (a frame without it is taken to have
 /// its return address at `rsp`). Stops at the stack's bounds.
-fn frames_of(context: &CONTEXT) -> [usize; DEPTH] {
+pub(crate) fn frames_of(context: &CONTEXT) -> [usize; DEPTH] {
     let mut out = [0usize; DEPTH];
     let (mut low, mut high) = (0usize, 0usize);
     // SAFETY: writes the current thread's stack bounds.

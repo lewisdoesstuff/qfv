@@ -240,6 +240,8 @@ mod queue2;
 mod read_diag;
 #[cfg(windows)]
 mod readable_once;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod readback_probe;
 #[cfg(windows)]
 mod record_locks;
 #[cfg(windows)]
