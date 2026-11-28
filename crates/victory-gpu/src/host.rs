@@ -1707,14 +1707,78 @@ pub(crate) fn name_frame(object: &impl Interface, text: impl FnOnce() -> String)
 struct Counted {
     /// Not reset since it was made.
     fresh: std::sync::atomic::AtomicBool,
+    /// Where [`Host::new_list`] was called (diagnostics: [`alive_by_site`]).
+    #[cfg(feature = "diagnostics")]
+    site: &'static std::panic::Location<'static>,
+}
+
+/// Diagnostics (C6's unnamed holders, cpath/C6-LIST-POOL.md §5): host lists
+/// alive by the place that made them, and of those the ones never reset.
+#[cfg(feature = "diagnostics")]
+static BY_SITE: Mutex<Option<std::collections::HashMap<(&'static str, u32), (i64, i64)>>> =
+    Mutex::new(None);
+
+#[cfg(feature = "diagnostics")]
+fn by_site(site: &'static std::panic::Location<'static>, alive: i64, fresh: i64) {
+    let mut m = BY_SITE.lock().unwrap_or_else(|e| e.into_inner());
+    let e = m
+        .get_or_insert_with(Default::default)
+        .entry((site.file(), site.line()))
+        .or_insert((0, 0));
+    e.0 += alive;
+    e.1 += fresh;
+}
+
+/// Diagnostics: one line, every `every`th call, of the host lists alive by
+/// the place that made them (`file:line alive (never reset)`), most first.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn alive_by_site_line(every: u64) {
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !(CALLS.fetch_add(1, Ordering::Relaxed)).is_multiple_of(every) {
+        return;
+    }
+    let mut rows: Vec<((&'static str, u32), (i64, i64))> = BY_SITE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|m| {
+            m.iter()
+                .filter(|(_, v)| v.0 != 0)
+                .map(|(k, v)| (*k, *v))
+                .collect()
+        })
+        .unwrap_or_default();
+    if rows.is_empty() {
+        return;
+    }
+    rows.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+    let all: i64 = rows.iter().map(|r| r.1.0).sum();
+    let text: Vec<String> = rows
+        .iter()
+        .map(|((file, line), (alive, fresh))| {
+            let file = file.rsplit(['/', '\\']).next().unwrap_or(file);
+            format!("{file}:{line} {alive} ({fresh})")
+        })
+        .collect();
+    tracing::info!(
+        "host lists alive by where they were made (never reset in brackets): {all} in all; {}",
+        text.join(", ")
+    );
 }
 
 impl Counted {
+    #[track_caller]
     fn new() -> Counted {
         ALIVE[0].fetch_add(1, Ordering::Relaxed);
         LISTS[3].fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        let site = std::panic::Location::caller();
+        #[cfg(feature = "diagnostics")]
+        by_site(site, 1, 1);
         Counted {
             fresh: std::sync::atomic::AtomicBool::new(true),
+            #[cfg(feature = "diagnostics")]
+            site,
         }
     }
 
@@ -1722,6 +1786,8 @@ impl Counted {
     fn used(&self) {
         if self.fresh.swap(false, Ordering::Relaxed) {
             LISTS[3].fetch_sub(1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            by_site(self.site, 0, -1);
         }
     }
 }
@@ -1730,6 +1796,8 @@ impl Drop for Counted {
     fn drop(&mut self) {
         ALIVE[0].fetch_sub(1, Ordering::Relaxed);
         self.used();
+        #[cfg(feature = "diagnostics")]
+        by_site(self.site, -1, 0);
     }
 }
 
@@ -5006,7 +5074,9 @@ impl Host {
         })
     }
 
-    /// A new list, open for recording.
+    /// A new list, open for recording. (`#[track_caller]`: diagnostics count
+    /// the lists alive by the caller, [`alive_by_site_line`].)
+    #[track_caller]
     pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
@@ -5055,6 +5125,7 @@ impl Host {
         }
     }
 
+    #[track_caller]
     fn make_list(&self) -> windows::core::Result<HostList> {
         // SAFETY: plain object creation.
         unsafe {
