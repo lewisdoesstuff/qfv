@@ -2099,6 +2099,7 @@ fn workers() -> &'static Workers {
                                 jobs = workers.more.wait(jobs).unwrap_or_else(|e| e.into_inner());
                             }
                         };
+                        crate::gating_priority::apply();
                         job();
                     }
                 });

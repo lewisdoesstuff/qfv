@@ -319,6 +319,7 @@ impl Pool {
                     };
                 }
             };
+            crate::gating_priority::apply();
             let started = std::time::Instant::now();
             for r in recs {
                 r();
