@@ -1152,6 +1152,12 @@ fn failed_walks_most() -> u64 {
     })
 }
 
+/// Dynamic view slots held now, over every view heap, and the most a view
+/// heap has: what the flights' list cap follows with `VICTORY_LATE_SLOTS`
+/// (`crate::host`).
+pub(crate) static DYNAMIC_IN_USE: [std::sync::atomic::AtomicU32; 2] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; 2];
+
 /// Diagnostics: the most dynamic view slots held at once since the last
 /// report, and how many a view heap has.
 #[cfg(feature = "diagnostics")]
@@ -1290,7 +1296,10 @@ impl HostHeap {
             spanned: (0..(count + extra).div_ceil(64))
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
-            free: std::sync::atomic::AtomicU32::new(extra),
+            free: {
+                DYNAMIC_IN_USE[1].fetch_max(extra, std::sync::atomic::Ordering::Relaxed);
+                std::sync::atomic::AtomicU32::new(extra)
+            },
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
             buffers: (0..PARTS).map(|_| Mutex::default()).collect(),
@@ -1476,6 +1485,7 @@ impl HostHeap {
         let before = self
             .free
             .fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
+        DYNAMIC_IN_USE[0].fetch_add(n as u32, std::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         DYNAMIC_HELD[0].fetch_max(
             self.dynamic - (before - n as u32),
@@ -2257,6 +2267,7 @@ impl HostHeap {
             let given = slots.iter().filter(|taken| **taken).count() as u32;
             self.free
                 .fetch_add(given, std::sync::atomic::Ordering::Relaxed);
+            DYNAMIC_IN_USE[0].fetch_sub(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long
                 .store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
             slots.fill(false);
@@ -4941,6 +4952,29 @@ mod tests {
         heap.release(heap.id, a, 50);
         assert_eq!(heap.dynamic(50), Some(4));
         assert_eq!(heap.dynamic(40), Some(4 + heap.dynamic - 40));
+    }
+
+    /// The slots held over all heaps (`DYNAMIC_IN_USE`, what
+    /// `VICTORY_LATE_SLOTS` follows) rise by what a heap gives and fall by
+    /// what comes back, and a release under another heap's id changes
+    /// nothing. (Deltas: other heaps of the run hold their own.)
+    #[test]
+    fn slots_held_follow_takes_and_releases() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        assert!(DYNAMIC_IN_USE[1].load(Relaxed) >= heap.dynamic);
+        let before = DYNAMIC_IN_USE[0].load(Relaxed);
+        let a = heap.dynamic(100).unwrap();
+        let b = heap.dynamic(30).unwrap();
+        assert_eq!(DYNAMIC_IN_USE[0].load(Relaxed), before + 130);
+        heap.release(heap.id + 1, a, 100);
+        assert_eq!(DYNAMIC_IN_USE[0].load(Relaxed), before + 130);
+        heap.release(heap.id, a, 100);
+        assert_eq!(DYNAMIC_IN_USE[0].load(Relaxed), before + 30);
+        heap.release(heap.id, b, 30);
+        assert_eq!(DYNAMIC_IN_USE[0].load(Relaxed), before);
     }
 }
 

@@ -2812,6 +2812,44 @@ mod relay_tests {
     }
 }
 
+/// Whether the flights' cap follows the dynamic view slots held
+/// (`VICTORY_LATE_SLOTS`, on by default since run 660, `=0` off; inplace).
+/// The cap of [`late_most`] lists stopped victory-submit ~0.5 times a frame
+/// for ~3.3 ms (run 658) while 74-77% of the dynamic slots were held at
+/// most, and the slots are what it guards. With it, flights are settled
+/// when [`LATE_SLOTS_LISTS`] lists are in the air or the slots held pass
+/// [`LATE_SLOTS_PERCENT`] of a view heap's, whichever comes first. Run 660
+/// (in-run A/B): wall -1.3 ms (clean 9 cycles, on beat off 7/9), the cap's
+/// settles 1.9 -> 0.1 ms a frame, slots at most 76%, lists in the air at
+/// most 472, 0 tables refused, commit and private memory unchanged.
+fn late_slots() -> bool {
+    crate::toggled!("VICTORY_LATE_SLOTS", on)
+}
+
+/// [`late_slots`]: the list cap kept for the lists' other memory (upload
+/// memory, scratch chunks), twice [`late_most`]'s default.
+const LATE_SLOTS_LISTS: usize = 512;
+
+/// [`late_slots`]: the share of dynamic view slots held that settles.
+const LATE_SLOTS_PERCENT: u64 = 85;
+
+/// Whether the dynamic view slots held pass [`LATE_SLOTS_PERCENT`].
+fn slots_high() -> bool {
+    use crate::descriptor::host::DYNAMIC_IN_USE;
+    let used = u64::from(DYNAMIC_IN_USE[0].load(Ordering::Relaxed));
+    let size = u64::from(DYNAMIC_IN_USE[1].load(Ordering::Relaxed));
+    size > 0 && used * 100 > size * LATE_SLOTS_PERCENT
+}
+
+/// Whether `lists` in the air are as many as the flights may have.
+fn lists_full(lists: usize) -> bool {
+    if late_slots() {
+        lists >= LATE_SLOTS_LISTS || slots_high()
+    } else {
+        lists >= late_most()
+    }
+}
+
 /// The most host lists in the air before the flights are settled
 /// (`VICTORY_LATE_WAIT_LISTS`, 256; `=128` is the value before: with the
 /// relay it stopped the submitting thread twice a frame for 92-103 ms in
@@ -6888,7 +6926,7 @@ impl Host {
                     .into_iter()
                     .map(|(at, what, bytes)| Late::Write(at, what, bytes)),
             );
-            *flying >= late_most()
+            lists_full(*flying)
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
@@ -6896,7 +6934,9 @@ impl Host {
             self.settle(&mut submitted, WHY_WRITES);
         } else if most && relay_exact() {
             // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < late_most());
+            relay_wait(WHY_MOST, |line| {
+                !lists_full(line.lists) || line.line.is_empty()
+            });
         } else if most {
             self.settle(&mut submitted, WHY_MOST);
         } else {
