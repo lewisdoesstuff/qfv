@@ -14,14 +14,17 @@
 //! Both bitsets are kept up to date with either switch on or off, so they
 //! flip live (`crate::toggled!`). `VICTORY_TEXTURE_QUICK` is on by default
 //! (`=0` off; runs 602/607: p99 -28.9 / -17.4 ms, wall within noise);
-//! `VICTORY_BUFFER_BITS` is off (`=1` on: `sync_heaps` -1.3 to -1.7 ms on
-//! the submitting thread, but wall +0.7 / +1.6 ms, within noise).
+//! `VICTORY_BUFFER_BITS` is on by default since run 643 (`=0` off; with the
+//! heap sync on its own thread: wall -0.9 +-0.8 ms on 8 clean cycles, on
+//! beat off 7/8; the sync over both threads 31.0 -> 28.7 ms a frame, the
+//! worker's catch-up -1.2; captures unchanged. Before the thread, 594-era:
+//! `sync_heaps` -1.3 to -1.7 ms, wall within noise).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Whether buffer slots are read from the bitset.
 pub(crate) fn buffer_bits() -> bool {
-    crate::toggled!("VICTORY_BUFFER_BITS")
+    crate::toggled!("VICTORY_BUFFER_BITS", on)
 }
 
 /// Whether a buffer view's write skips the queue of textures when its bit
