@@ -6029,7 +6029,8 @@ impl<'a> Lower<'a> {
         // (`VICTORY_PORT_CBV=aligned`: the rows the host's view starts early by.)
         let (h, early) = match self.k_root(kind) {
             Some(k) => (
-                self.s.root_cbv_handle(raw_cbv::K_SLOT0 + k as u8),
+                self.s
+                    .root_cbv_handle(crate::emit::shader::ROOT_CBV0 + k as u8),
                 Some(self.k_rows(k)),
             ),
             None => {
@@ -7029,7 +7030,7 @@ impl<'a> Lower<'a> {
         let slot = self.s.m.bin(c, Bin::LShr, at, shift);
         // `VICTORY_RECORD_VIEWS` (R2 option (d)): by the record's key in
         // the record map, as [`Self::heap_index`].
-        if root == Some(RootType::Table) && !sampler && record_views::on() {
+        if root == Some(RootType::Table) && !sampler && record_views::hooked() {
             return Ok(self.record_view(slot, slot_view::FETCHED));
         }
         // `VICTORY_RECORD_INDEX`: by the record's own index, as
@@ -7062,7 +7063,7 @@ impl<'a> Lower<'a> {
             .get(&load)
             .and_then(|a| self.x.native.layout.get(a.param))
             .is_some_and(|p| p.root == RootType::Table);
-        if sampler || !table || !record_views::on() {
+        if sampler || !table || !record_views::hooked() {
             return self.heap_index_here(load, first, sampler);
         }
         // A table's view at a user-data address and a constant offset is
@@ -7175,7 +7176,7 @@ impl<'a> Lower<'a> {
         // not hold reads SLOT_VIEW's table. Views picked from the heap stay
         // SLOT_VIEW's (their slots are not the per-draw tables that go
         // stale, and a lookup at each such load doubled the shaders' code).
-        if root == Some(RootType::Table) && !sampler && record_views::on() {
+        if root == Some(RootType::Table) && !sampler && record_views::hooked() {
             return Ok(self.record_view(slot, slot_view::TABLE));
         }
         // `VICTORY_RECORD_INDEX` (C2): a view picked from the heap is found
@@ -10993,7 +10994,8 @@ impl<'a> Lower<'a> {
             let props = if raw { (11, 0) } else { (13, 0x1_0000) };
             let (h, early) = match self.k_root(used).filter(|_| !raw) {
                 Some(k) => (
-                    self.s.root_cbv_handle(raw_cbv::K_SLOT0 + k as u8),
+                    self.s
+                        .root_cbv_handle(crate::emit::shader::ROOT_CBV0 + k as u8),
                     Some(self.k_rows(k)),
                 ),
                 None => {
@@ -11260,6 +11262,7 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
+        let mut p_clamp: Option<u32> = None;
         let r = if typed {
             if *offen || matches!(off, V::Inst(_)) || *offset != 0 {
                 return Err("a typed buffer load at an offset");
@@ -11310,7 +11313,19 @@ impl<'a> Lower<'a> {
                     )
                 }
                 None => {
-                    let h = self.handle(site, src, false, (11 | u, 0))?;
+                    // Slice P: a table's buffer read untyped, through its
+                    // root SRV (its bytes from the per-draw parameters).
+                    let p = self
+                        .p_root(used)
+                        .filter(|_| !uav && !d16 && narrow.is_none());
+                    let h = match p {
+                        Some(j) => {
+                            p_clamp = Some(j);
+                            self.s
+                                .root_srv_handle(crate::emit::shader::ROOT_SRV0 + j as u8)
+                        }
+                        None => self.handle(site, src, false, (11 | u, 0))?,
+                    };
                     self.s.op(
                         c,
                         "rawBufferLoad.f32",
@@ -11321,6 +11336,17 @@ impl<'a> Lower<'a> {
                     )
                 }
             }
+        };
+        // Slice P: reads at or past the root SRV's bytes give 0, as the
+        // console's buffer bounds do.
+        let p_valid = match p_clamp {
+            Some(j) => {
+                let bytes = self.root_param(16 + j);
+                let n = self.s.m.i32(4 * count);
+                let end = self.s.m.bin(c, Bin::Add, off, n);
+                Some(self.s.m.cmp(c, pred::IULE, end, bytes))
+            }
+            None => None,
         };
         let Some(Operand::Vector { reg, .. }) = *data else {
             return Err("a buffer result");
@@ -11350,7 +11376,11 @@ impl<'a> Lower<'a> {
         }
         for k in 0..count {
             let x = self.s.m.extract(c, r, k);
-            let x = self.as_int(x);
+            let mut x = self.as_int(x);
+            if let Some(valid) = p_valid {
+                let zero = self.s.m.i32(0);
+                x = self.s.m.select(c, valid, x, zero);
+            }
             self.write(inst, Reg::V(reg + k as u8), x, guard);
         }
         Ok(())

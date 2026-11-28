@@ -234,10 +234,12 @@ fn record_views_cost_on_a_sample() {
         ("k", false, false, true),
         ("index+k", true, false, true),
         ("indexf+k", true, false, true),
+        // VICTORY_RECORD_ROOTS as built: A (dwords 1-2, fallback), K, P.
+        ("roots", false, false, true),
     ];
-    let mut sums = [(0usize, 0f64, 0f64, 0usize, 0usize); 6];
+    let mut sums = [(0usize, 0f64, 0f64, 0usize, 0usize); 7];
     // Root signature dwords per mode: the most, and programs past 64.
-    let mut roots = [(0u32, 0usize); 6];
+    let mut roots = [(0u32, 0usize); 7];
     super::shader::CONSTANTS_RAW_HERE.with(|c| c.set(Some(2)));
     for f in &files {
         let bytes = std::fs::read(f).unwrap();
@@ -249,6 +251,7 @@ fn record_views_cost_on_a_sample() {
             super::lower::record_views::TEST_INDEX.with(|c| c.set(name.starts_with("index")));
             super::lower::raw_cbv::TEST_K.with(|c| c.set(name.ends_with('k')));
             super::lower::record_views::TEST_FALLBACK.with(|c| c.set(name.starts_with("indexf")));
+            super::lower::record_views::TEST_ROOTS.with(|c| c.set(name == "roots"));
             super::lower::record_views::LOOKUPS.with(|n| n.set([0; 3]));
             let t = std::time::Instant::now();
             let s = super::translate(&bytes);
@@ -260,6 +263,7 @@ fn record_views_cost_on_a_sample() {
             super::lower::record_views::TEST_INDEX.with(|c| c.set(false));
             super::lower::raw_cbv::TEST_K.with(|c| c.set(false));
             super::lower::record_views::TEST_FALLBACK.with(|c| c.set(false));
+            super::lower::record_views::TEST_ROOTS.with(|c| c.set(false));
             let Ok(s) = s else {
                 line += &format!(" | {name}: fails");
                 continue;
@@ -446,4 +450,113 @@ fn index_mode_reads_and_its_card_cost() {
             );
         }
     }
+}
+
+/// `VICTORY_RECORD_ROOTS=1` as built, on WARP and the card. The table's UAV is a view of the
+/// view list (record kind 0, index 1): live in the generation table it is read at the base
+/// (2) plus its index, host slot 3 (the second UAV); dead it is read at SLOT_VIEW's slot 0
+/// (the first). The table's constant buffer is root CBV 224 (slice K), its bytes 16 past the
+/// view's start, the per-draw parameters giving that one row.
+#[test]
+fn record_roots_read_by_view_index_and_root_cbv() {
+    use super::{RECORD_GEN_AT, RECORD_VIEW_BASE_AT};
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    super::lower::slot_view::TEST_ON.with(|c| c.set(true));
+    super::lower::record_views::TEST_ROOTS.with(|c| c.set(true));
+    let shader = lowered(&program(), 0);
+    super::lower::slot_view::TEST_ON.with(|c| c.set(false));
+    super::lower::record_views::TEST_ROOTS.with(|c| c.set(false));
+    assert!(
+        shader.root_cbvs.contains(&super::ROOT_CBV0),
+        "{:?}",
+        shader.root_cbvs
+    );
+    assert!(
+        shader.root_srvs.contains(&super::SLOT_ROOT_PARAMS),
+        "{:?}",
+        shader.root_srvs
+    );
+    let a: Vec<u32> = (0..64u32).map(|i| 0xa000_0000 | i).collect();
+    let b: Vec<u32> = (0..64u32).map(|i| 0xb000_0000 | i).collect();
+    let want: Vec<u32> = LOADS
+        .iter()
+        .flat_map(|&(dwords, _, offset)| (0..dwords).map(move |k| (offset / 4 + k) as usize))
+        .map(|k| b[k])
+        .collect();
+    let n = want.len() as u32;
+    let generation = 5u32;
+    let mut records = vec![0u32; 8 * (TITLE as usize + 2)];
+    let at = |s: u32| 8 * s as usize;
+    records[at(TITLE)..at(TITLE) + 3].copy_from_slice(&[RECORD_VIEW_TAG, 1, generation]);
+    let strides_with = |live: bool| {
+        let mut s = vec![0u32; (RECORD_VIEW_BASE_AT / 4) as usize + 1];
+        s[(SLOT_VIEW_AT / 4 + TITLE) as usize] = 0;
+        if live {
+            s[(RECORD_GEN_AT / 4 + 1) as usize] = generation;
+            s[(RECORD_VIEW_BASE_AT / 4) as usize] = 2;
+        }
+        s
+    };
+    // Root CBV 224: a row of padding, then B; the parameters: one row.
+    let mut cbv = vec![0u32; 4];
+    cbv.extend(&b);
+    let mut params = vec![0u32; super::ROOT_PARAMS_DWORDS as usize];
+    params[0] = 1;
+    let mut slots: Vec<(u8, u8)> = shader
+        .root_cbvs
+        .iter()
+        .map(|&s| (s, 0))
+        .chain(shader.root_srvs.iter().map(|&s| (s, 1)))
+        .collect();
+    slots.sort_unstable();
+    let mut ran = Vec::new();
+    for (label, warp) in [("warp", true), ("hardware", false)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        let (root, pso) = host
+            .compute_pipeline(&shader)
+            .unwrap_or_else(|e| panic!("compute_pipeline: {e}"));
+        for (case, live, out) in [
+            ("live: its own slot", true, 1),
+            ("dead: SLOT_VIEW's", false, 0),
+        ] {
+            let ud = vec![TITLE * 32; shader.user_data_dwords().max(4) as usize];
+            let mut roots = vec![(0, Root::Constants(ud))];
+            for (k, &(slot, kind)) in slots.iter().enumerate() {
+                let (srv, data) = match (slot, kind) {
+                    (s, 0) if s == super::ROOT_CBV0 => (false, cbv.clone()),
+                    (s, 1) if s == super::SLOT_ROOT_PARAMS => (true, params.clone()),
+                    (s, 1) if s == SLOT_RECORDS => (true, records.clone()),
+                    (s, 1) if s == SLOT_STRIDES => (true, strides_with(live)),
+                    other => panic!("an unexpected root view {other:?}"),
+                };
+                roots.push((k as u32 + 1, Root::View { srv, data }));
+            }
+            let got = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots,
+                        views: &[
+                            View::RawUav(n),
+                            View::Cbv(&a),
+                            View::Cbv(&a),
+                            View::RawUav(n),
+                            View::Cbv(&a),
+                        ],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
+            assert_eq!(&got[out], &want, "{label}: {case}");
+        }
+        ran.push(label);
+    }
+    assert!(!ran.is_empty(), "no SM 6.6 device");
 }

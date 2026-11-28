@@ -165,10 +165,12 @@ pub use rect::rect_list_gs;
 pub use sampler::StaticSampler;
 pub use shader::{CBV_ROWS_MISSED, SLOT_CBV_ROWS, SLOT_CBV_ROWS_COUNT, constants_aligned};
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, RECORD_GEN_AT, RECORD_GEN_BITS, RECORD_INDEX_BITS, ROOT_CBV_SPACE,
-    SAMPLER_SPACE, SLOT_ADDRESSES_AT, SLOT_FAULTS, SLOT_MEMORY, SLOT_RECORDS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_VIEW_AT, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE,
-    USER_VIEW_ADDRESS, USER_VIEW_BIAS, constants_raw, set_view_heap_limit, view_heap_limit,
+    MEMORY_FAULTS, MEMORY_PAGES, RECORD_GEN_AT, RECORD_GEN_BITS, RECORD_INDEX_BITS,
+    RECORD_VIEW_BASE_AT, RECORD_VIEW_SLOTS, ROOT_CBV_SPACE, ROOT_CBV0, ROOT_PARAMS_DWORDS,
+    ROOT_SRV0, SAMPLER_SPACE, SLOT_ADDRESSES_AT, SLOT_FAULTS, SLOT_MEMORY, SLOT_RECORDS,
+    SLOT_ROOT_PARAMS, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_VIEW_AT, USER_DATA_SPACE,
+    USER_GROUP_BASE, USER_MEMORY_BASE, USER_VIEW_ADDRESS, USER_VIEW_BIAS, constants_raw,
+    set_view_heap_limit, view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -281,6 +283,8 @@ const TRANSLATION_SWITCHES: &[&str] = &[
     "VICTORY_RECORD_INDEX",
     // R2 option (d) D1 (`lower/record_views.rs`): views by their record, through the record map.
     "VICTORY_RECORD_VIEWS",
+    // Review3 step 4 (`lower/record_views.rs`, `lower/raw_cbv.rs`): slices A, K and P's shaders.
+    "VICTORY_RECORD_ROOTS",
     "VICTORY_RECORD_VIEWS_VERIFY",
 ];
 
@@ -318,6 +322,13 @@ pub fn slot_view_on() -> bool {
 /// The host reads it too, to write records' indices and keep their copy.
 pub fn record_index_on() -> bool {
     lower::record_index::on()
+}
+
+/// Whether `VICTORY_RECORD_ROOTS=1` (with `VICTORY_SLOT_VIEW=1`): review3 step 4's shaders
+/// (`lower/record_views.rs`'s `roots`). The host reads it too: its root views, the
+/// generation table, the per-draw parameters.
+pub fn record_roots_on() -> bool {
+    lower::record_views::roots()
 }
 
 /// Whether `VICTORY_RECORD_VIEWS=1` (with `VICTORY_SLOT_VIEW=1`): views read through a table

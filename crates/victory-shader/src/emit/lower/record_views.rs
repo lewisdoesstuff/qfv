@@ -49,6 +49,33 @@ pub(crate) fn on() -> bool {
     }
 }
 
+/// `VICTORY_RECORD_ROOTS=1` (with `VICTORY_SLOT_VIEW=1`; part of the cache's
+/// key): review3 step 4 in one translation. A table's or heap-picked view of
+/// the view list is read at its own host slot when the strides buffer's
+/// generation table says it is live, else at SLOT_VIEW's (slice A: the host
+/// fills the table or leaves it zero); a table's constant buffers are root
+/// CBVs and its buffers read untyped root SRVs (slices K and P,
+/// `lower/raw_cbv.rs`), whatever the host binds them to.
+pub(crate) fn roots() -> bool {
+    #[cfg(test)]
+    {
+        TEST_ROOTS.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            super::slot_view::on()
+                && std::env::var_os("VICTORY_RECORD_ROOTS").is_some_and(|v| v == "1")
+        })
+    }
+}
+
+/// Whether table and heap-picked views go through [`Lower::record_view`].
+pub(crate) fn hooked() -> bool {
+    on() || roots()
+}
+
 /// Whether the map is only verified (SLOT_VIEW's index used).
 pub(crate) fn verify() -> bool {
     #[cfg(test)]
@@ -77,6 +104,8 @@ thread_local! {
     /// With `TEST_INDEX`: a record whose index fails its generation reads
     /// SLOT_VIEW's table (one shader set for slice A's host switch on and off).
     pub(crate) static TEST_FALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `VICTORY_RECORD_ROOTS` in this test thread.
+    pub(crate) static TEST_ROOTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -177,6 +206,12 @@ impl Lower<'_> {
         let byte = self.s.m.bin(c, Bin::Shl, title, five);
         let records = self.s.root_srv_handle(crate::emit::shader::SLOT_RECORDS);
         let [tag, i, g] = self.load3(records, byte);
+        if roots() && !on() {
+            let found = self.view_index(tag, i, g, fallback);
+            let v = self.s.m.select(c, dynamic, host_dynamic, found);
+            self.s.slot_viewed.insert(v);
+            return v;
+        }
         // Its group (`crate::emit::record_map_group`).
         let golden = k(self, 0x9E37_79B1);
         let h = self.s.m.bin(c, Bin::Mul, g, golden);
@@ -224,6 +259,42 @@ impl Lower<'_> {
         let v = self.s.m.select(c, dynamic, host_dynamic, used);
         self.s.slot_viewed.insert(v);
         v
+    }
+
+    /// `VICTORY_RECORD_ROOTS` (slice A): the host slot of the view the record
+    /// `[tag, i, g]` names, if it is one of the view list's (kind 0, index
+    /// below [`crate::emit::shader::RECORD_VIEW_SLOTS`]) whose generation the
+    /// host's table holds; else `fallback` (SLOT_VIEW's). Both dwords are the
+    /// API's own record write: nothing is written into title memory.
+    fn view_index(&mut self, tag: V, i: V, g: V, fallback: V) -> V {
+        use crate::emit::shader::{
+            RECORD_GEN_AT, RECORD_VIEW_BASE_AT, RECORD_VIEW_SLOTS, SLOT_STRIDES,
+        };
+        let c = self.cur;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let ours_tag = k(self, RECORD_VIEW_TAG);
+        let ours = self.s.m.cmp(c, pred::EQ, tag, ours_tag);
+        let thirty = k(self, 30);
+        let kind = self.s.m.bin(c, Bin::LShr, g, thirty);
+        let zero = k(self, 0);
+        let listed = self.s.m.cmp(c, pred::EQ, kind, zero);
+        let slots = k(self, RECORD_VIEW_SLOTS);
+        let small = self.s.m.cmp(c, pred::IULT, i, slots);
+        let at = self.s.m.select(c, small, i, zero);
+        let two = k(self, 2);
+        let gbyte = self.s.m.bin(c, Bin::Shl, at, two);
+        let gen_at = k(self, RECORD_GEN_AT);
+        let gbyte = self.s.m.bin(c, Bin::Add, gbyte, gen_at);
+        let strides = self.s.root_srv_handle(SLOT_STRIDES);
+        let [lives, _, _, _] = self.load_n(strides, gbyte, 1);
+        let base_at = k(self, RECORD_VIEW_BASE_AT);
+        let [base, _, _, _] = self.load_n(strides, base_at, 1);
+        let same = self.s.m.cmp(c, pred::EQ, lives, g);
+        let ok = self.s.m.bin(c, Bin::And, ours, listed);
+        let ok = self.s.m.bin(c, Bin::And, ok, small);
+        let ok = self.s.m.bin(c, Bin::And, ok, same);
+        let host = self.s.m.bin(c, Bin::Add, base, i);
+        self.s.m.select(c, ok, host, fallback)
     }
 
     /// `VICTORY_RECORD_VIEWS_VERIFY`: the counters of one title-slot read

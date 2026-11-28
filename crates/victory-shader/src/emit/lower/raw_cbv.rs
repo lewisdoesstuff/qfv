@@ -126,51 +126,112 @@ impl Lower<'_> {
     }
 }
 
-/// Slice K of review3 step 4 (cost only, tests): a table's constant buffer
-/// read through root CBV `K_SLOT0 + k` (its bytes at the card copy's place,
-/// aligned down to 256), with its rows from dword `k` of `t<SLOT_CBV_ROWS>`.
-pub(super) const K_SLOT0: u8 = 224;
-
+// Slices K and P of review3 step 4 (`VICTORY_RECORD_ROOTS=1`, or `TEST_K` in
+// tests): a table's constant buffers read through root CBVs
+// [`crate::emit::shader::ROOT_CBV0`] + k (the host binds each at its bytes'
+// place aligned down to 256, and the 16-byte rows it starts early by in
+// dword k of the per-draw parameters, `t<SLOT_ROOT_PARAMS>`); its buffers
+// read untyped through root SRVs [`crate::emit::shader::ROOT_SRV0`] + j,
+// bounded by dword 16 + j.
 #[cfg(test)]
 thread_local! {
     /// Slice K in this test thread.
     pub(crate) static TEST_K: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Whether a table's constant buffers and untyped buffers become root views.
+pub(crate) fn roots_k() -> bool {
+    #[cfg(test)]
+    if TEST_K.with(std::cell::Cell::get) {
+        return true;
+    }
+    super::record_views::roots()
+}
+
 impl<'a> Lower<'a> {
+    /// The place of `u` among the program's table resources of kind `kind`,
+    /// if below 16.
+    fn table_place(&self, u: &UsedResource, kind: ResourceType) -> Option<u32> {
+        if u.root != RootType::Table || u.kind != kind {
+            return None;
+        }
+        let k = self
+            .x
+            .native
+            .used
+            .iter()
+            .filter(|v| v.root == RootType::Table && v.kind == kind)
+            .position(|v| std::ptr::eq(v, u))?;
+        (k < 16).then_some(k as u32)
+    }
+
     /// Slice K: the root CBV of table constant buffer `u` (its place among
-    /// the program's table constant buffers, below 16), or `None`.
+    /// the program's table constant buffers), or `None`.
     pub(super) fn k_root(&self, u: Option<&UsedResource>) -> Option<u32> {
-        #[cfg(test)]
-        {
-            if !TEST_K.with(std::cell::Cell::get) {
-                return None;
-            }
-            let u = u?;
-            if u.root != RootType::Table || u.kind != ResourceType::Cbv {
-                return None;
-            }
-            let k = self
-                .x
-                .native
-                .used
-                .iter()
-                .filter(|v| v.root == RootType::Table && v.kind == ResourceType::Cbv)
-                .position(|v| std::ptr::eq(v, u))?;
-            (k < 16).then_some(k as u32)
+        if !roots_k() {
+            return None;
         }
-        #[cfg(not(test))]
-        {
-            let _ = u;
-            None
+        self.table_place(u?, ResourceType::Cbv)
+    }
+
+    /// Slice P: the root SRV of table buffer `u` read untyped, or `None`.
+    /// All or nothing per buffer: only one every access of which (in the
+    /// program) is a plain untyped load at a byte offset, so the host may
+    /// leave the table's slot unmade exactly when the shader declares the
+    /// root SRV.
+    pub(super) fn p_root(&self, u: Option<&UsedResource>) -> Option<u32> {
+        if !roots_k() {
+            return None;
         }
+        let u = u?;
+        let j = self.table_place(u, ResourceType::Srv)?;
+        let p = self.x.p;
+        let all = self.descriptors.iter().all(|(&((b, i), sampler), &src)| {
+            if sampler || !self.used_kind(src).is_some_and(|v| std::ptr::eq(v, u)) {
+                return true;
+            }
+            let Some(inst) = p.blocks.get(b).and_then(|blk| blk.insts.get(i)) else {
+                return false;
+            };
+            let name = inst.name();
+            let plain = matches!(
+                name,
+                "buffer_load_dword"
+                    | "buffer_load_dwordx2"
+                    | "buffer_load_dwordx3"
+                    | "buffer_load_dwordx4"
+            );
+            let crate::gfx10::Fields::Buffer {
+                idxen,
+                lds,
+                tfe,
+                format,
+                ..
+            } = &inst.fields
+            else {
+                return false;
+            };
+            plain
+                && !*lds
+                && !*tfe
+                && format.is_none()
+                && (!*idxen || (u.stride >= 4 && u.stride.is_multiple_of(4)))
+        });
+        all.then_some(j)
     }
 
     /// Slice K: the rows table constant buffer `k`'s root CBV starts early by.
     pub(super) fn k_rows(&mut self, k: u32) -> V {
+        self.root_param(k)
+    }
+
+    /// Dword `k` of the per-draw parameters (`t<SLOT_ROOT_PARAMS>`).
+    pub(super) fn root_param(&mut self, k: u32) -> V {
         let c = self.cur;
         let i32t = self.s.t.i32;
-        let rows = self.s.root_srv_handle(crate::emit::shader::SLOT_CBV_ROWS);
+        let params = self
+            .s
+            .root_srv_handle(crate::emit::shader::SLOT_ROOT_PARAMS);
         let byte = self.s.m.i32(4 * k);
         let iu = self.s.m.undef(i32t);
         let one = self.s.m.i8(1);
@@ -181,7 +242,7 @@ impl<'a> Lower<'a> {
             Attr::ReadOnly,
             self.s.t.res_ret,
             139,
-            &[rows, byte, iu, one, align],
+            &[params, byte, iu, one, align],
         );
         let word = self.s.m.extract(c, r, 0);
         self.as_int(word)
