@@ -97,6 +97,10 @@ impl Meter {
             }
         }
         crate::list::lazy_line(frames);
+        // C6's holders: the host lists alive by where they were made, every
+        // tenth frame line.
+        #[cfg(feature = "diagnostics")]
+        crate::host::alive_by_site_line(10);
         late_line(frames);
         #[cfg(feature = "diagnostics")]
         crate::stale_diag::line(frames);
