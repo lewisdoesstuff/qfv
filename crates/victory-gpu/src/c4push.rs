@@ -595,13 +595,22 @@ pub(crate) fn line(frames: f64) {
     let c: Vec<u64> = (0..STATS.len())
         .map(|i| STATS[i].swap(0, Relaxed))
         .collect();
-    if c[S_STAGED] > 0 || c[S_PUSHED_STAGED] > 0 {
+    let moves: Vec<u64> = crate::shadow::R1_MOVES
+        .iter()
+        .map(|m| m.swap(0, Relaxed))
+        .collect();
+    if c[S_STAGED] > 0 || c[S_PUSHED_STAGED] > 0 || moves.iter().any(|&m| m > 0) {
         tracing::info!(
-            "R1 per frame (VICTORY_R1): {:.0} stretches staged, {:.1} MB, {:.2} ms reading them in (summed over threads); {:.1} MB pushed; {} chunks made since the last line",
+            "R1 per frame (VICTORY_R1): {:.0} stretches staged, {:.1} MB, {:.2} ms reading them in (summed over threads); {:.1} MB pushed;              of them unwatched copies (asking refused, whole every refresh) {:.0} refreshes, {:.1} MB;              since the last line: {} copies went into R1, {} left it, {:.1} MB copied whole to bring CPU sides back; {} chunks made",
             c[S_STAGED] as f64 / frames,
             c[S_STAGED_BYTES] as f64 / frames / 1048576.0,
             c[S_STAGE_NS] as f64 / frames / 1e6,
             c[S_PUSHED_STAGED] as f64 / frames / 1048576.0,
+            moves[3] as f64 / frames,
+            moves[4] as f64 / frames / 1048576.0,
+            moves[0],
+            moves[1],
+            moves[2] as f64 / 1048576.0,
             c[S_CHUNKS],
         );
     }

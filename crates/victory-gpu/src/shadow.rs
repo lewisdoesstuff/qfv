@@ -153,9 +153,11 @@ const R1_ON: u8 = 1;
 /// R1: shaders write the copy; never R1 again.
 const R1_NEVER: u8 = 2;
 
-/// R1, since the last line: copies that went into R1, that left it, and
-/// bytes copied whole to bring CPU sides back.
-pub(crate) static R1_MOVES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// R1, since the last line: copies that went into R1, that left it, bytes
+/// copied whole to bring CPU sides back; refreshes of copies whose memory
+/// is not watched (asking refused: every refresh takes the whole range,
+/// never clean) that R1 sent, and their bytes.
+pub(crate) static R1_MOVES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
 /// shaders see.
@@ -5376,6 +5378,10 @@ impl Shadow {
                 to - from,
             )
         {
+            if self.unwatched() {
+                R1_MOVES[3].fetch_add(1, Ordering::Relaxed);
+                R1_MOVES[4].fetch_add((to - from) as u64, Ordering::Relaxed);
+            }
             #[cfg(feature = "diagnostics")]
             crate::write_sites::copied(from, to);
             return to - from;
