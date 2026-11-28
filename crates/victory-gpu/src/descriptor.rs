@@ -1968,6 +1968,16 @@ mod tests {
             sync_thread::catch_up();
             assert!(host.made(11));
             assert_eq!(sync_thread::again_now(), before + 1);
+            // VICTORY_SYNC_SHARE's ways: a pass, and the worker's catch-up
+            // (pages the thread took and those changed since).
+            write(12);
+            sync_thread::pass_shared_now();
+            assert!(host.made(12));
+            write(13);
+            sync_thread::take_now();
+            write(14);
+            sync_thread::catch_up_shared_now();
+            assert!(host.made(13) && host.made(14));
         }
         slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
         // SAFETY: this allocation belongs to the test.

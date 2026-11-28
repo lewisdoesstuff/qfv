@@ -36,11 +36,24 @@
 //!
 //! The worker waits for [`WORK`] at most as long as the thread takes over
 //! one chunk.
+//!
+//! `VICTORY_SYNC_SHARE=1` (off by default; flips with the in-run A/B): the
+//! worker no longer waits for the thread's chunk (643: 3.3-6.0 ms a frame
+//! over ~4.2 catch-ups, ~185 us a page, chunks of 8). The thread and the
+//! worker both hold [`WORK`] to read, and claim pending pages one at a time
+//! ([`claim`]); a page being looked at is claimed by no one else (so never
+//! looked at twice at once), and the worker's catch-up ends when no page is
+//! pending or being looked at, so it waits at most for the one page the
+//! thread has in hand. Takings hold [`TAKE`], so one the worker's catch-up
+//! began after has its pages in [`PENDING`] when the catch-up looks; the
+//! thread takes nothing while a catch-up runs ([`CATCHING`]), so the
+//! catch-up ends. The ways without the switch hold `WORK` to write and so
+//! exclude it.
 
 use super::{SHADER_HEAPS, SYNCED, look_at_page};
 use std::collections::VecDeque;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::{Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 /// Whether the heap sync has a thread of its own (`VICTORY_SYNC_THREAD`, on
@@ -51,6 +64,13 @@ pub(super) fn on() -> bool {
     crate::toggled!("VICTORY_SYNC_THREAD", on)
 }
 
+/// Whether the thread and the worker share the pending pages one at a time
+/// (`VICTORY_SYNC_SHARE=1`; off by default; flips with the in-run A/B; see
+/// the module's note).
+fn share() -> bool {
+    crate::toggled!("VICTORY_SYNC_SHARE")
+}
+
 /// Whether the thread was ever started ([`start`]).
 static RUNS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -59,14 +79,15 @@ static RUNS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(
 /// the flip, looks at no page at the same time) and the pages it took and
 /// has not looked at looked at first. `None` if it never ran: the sync as
 /// without the switch.
-pub(super) fn hold_if_started() -> Option<std::sync::MutexGuard<'static, ()>> {
+pub(super) fn hold_if_started() -> Option<std::sync::RwLockWriteGuard<'static, ()>> {
     if !RUNS.load(Relaxed) {
         return None;
     }
-    let work = WORK.lock().unwrap_or_else(|e| e.into_inner());
+    let work = WORK.write().unwrap_or_else(|e| e.into_inner());
     let pages: Vec<Page> = PENDING
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+        .pages
         .drain(..)
         .collect();
     if !pages.is_empty() {
@@ -102,17 +123,66 @@ const CHUNK: usize = 8;
 /// registered, and its first byte) and the range `[from, to)`, in one page.
 type Page = (usize, u64, usize, usize);
 
-/// Pages taken from the watch and not looked at yet.
-static PENDING: Mutex<VecDeque<Page>> = Mutex::new(VecDeque::new());
+/// Pages taken from the watch and not looked at yet, and (with
+/// [`share`]) the pages (heap, page) being looked at now.
+struct Queue {
+    pages: VecDeque<Page>,
+    busy: Vec<(usize, usize)>,
+}
 
-/// Held while pages are taken from the watch or looked at.
-static WORK: Mutex<()> = Mutex::new(());
+static PENDING: Mutex<Queue> = Mutex::new(Queue {
+    pages: VecDeque::new(),
+    busy: Vec::new(),
+});
+
+/// Told when a page claimed is looked at ([`release`]).
+static DONE: Condvar = Condvar::new();
+
+/// Held while pages are taken from the watch or looked at: to write by the
+/// ways without [`share`], to read by the ways with it.
+static WORK: RwLock<()> = RwLock::new(());
+
+/// With [`share`]: held while pages are taken from the watch and put in
+/// [`PENDING`].
+static TAKE: Mutex<()> = Mutex::new(());
+
+/// With [`share`]: catch-ups running (the thread takes nothing meanwhile).
+static CATCHING: AtomicU32 = AtomicU32::new(0);
+
+/// A page's (heap, page) for [`Queue::busy`].
+fn key(page: &Page) -> (usize, usize) {
+    (page.0, page.2 & !(crate::watch::PAGE - 1))
+}
+
+/// The first pending page not being looked at elsewhere, now claimed.
+fn claim(queue: &mut Queue) -> Option<Page> {
+    let i = queue
+        .pages
+        .iter()
+        .position(|p| !queue.busy.contains(&key(p)))?;
+    let page = queue.pages.remove(i)?;
+    queue.busy.push(key(&page));
+    Some(page)
+}
+
+/// A page [`claim`]ed, looked at.
+fn release(page: &Page) {
+    {
+        let mut queue = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        let k = key(page);
+        if let Some(i) = queue.busy.iter().position(|b| *b == k) {
+            queue.busy.swap_remove(i);
+        }
+    }
+    DONE.notify_all();
+}
 
 /// Since the last line: the thread's passes, pages, records mirrored, and
 /// nanoseconds at work and waiting for [`WORK`]; the worker's catch-ups,
 /// pages, records mirrored, and nanoseconds in all and waiting for `WORK`;
-/// pages looked at again for the same submission ([`EPOCH`]).
-static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+/// pages looked at again for the same submission ([`EPOCH`]); the
+/// worker's waits for a page the thread had in hand ([`share`]).
+static STATS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 
 fn since(began: Instant) -> u64 {
     began.elapsed().as_nanos() as u64
@@ -151,6 +221,7 @@ fn take_all() {
         PENDING
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .pages
             .extend(taken);
     }
 }
@@ -210,19 +281,19 @@ fn pass(page_bytes: &mut Vec<u8>) {
     let mut waited = 0;
     {
         let at = Instant::now();
-        let _work = WORK.lock().unwrap_or_else(|e| e.into_inner());
+        let _work = WORK.write().unwrap_or_else(|e| e.into_inner());
         waited += since(at);
         take_all();
     }
     let (mut pages, mut mirrored) = (0, 0);
     loop {
         let at = Instant::now();
-        let _work = WORK.lock().unwrap_or_else(|e| e.into_inner());
+        let _work = WORK.write().unwrap_or_else(|e| e.into_inner());
         waited += since(at);
         let chunk: Vec<Page> = {
             let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-            let n = pending.len().min(CHUNK);
-            pending.drain(..n).collect()
+            let n = pending.pages.len().min(CHUNK);
+            pending.pages.drain(..n).collect()
         };
         if chunk.is_empty() {
             break;
@@ -238,6 +309,88 @@ fn pass(page_bytes: &mut Vec<u8>) {
     {
         STATS[i].fetch_add(n, Relaxed);
     }
+}
+
+/// One pass of the thread with [`share`]: what changed taken (unless a
+/// catch-up runs), then pending pages looked at one at a time.
+fn pass_shared(page_bytes: &mut Vec<u8>) {
+    budget!(SyncPass);
+    let began = Instant::now();
+    let mut waited = 0;
+    {
+        let at = Instant::now();
+        let _work = WORK.read().unwrap_or_else(|e| e.into_inner());
+        let _take = TAKE.lock().unwrap_or_else(|e| e.into_inner());
+        waited += since(at);
+        if CATCHING.load(Relaxed) == 0 {
+            take_all();
+        }
+    }
+    let (mut pages, mut mirrored) = (0, 0);
+    loop {
+        let at = Instant::now();
+        let _work = WORK.read().unwrap_or_else(|e| e.into_inner());
+        waited += since(at);
+        let claimed = claim(&mut PENDING.lock().unwrap_or_else(|e| e.into_inner()));
+        let Some(page) = claimed else {
+            break;
+        };
+        let (read, looked, made) = look(std::slice::from_ref(&page), page_bytes);
+        release(&page);
+        count(read, looked, made, 0);
+        pages += read;
+        mirrored += made;
+    }
+    for (i, n) in [1, pages, mirrored, since(began) - waited, waited]
+        .into_iter()
+        .enumerate()
+    {
+        STATS[i].fetch_add(n, Relaxed);
+    }
+}
+
+/// The worker's catch-up with [`share`]: what changed since taken, then
+/// pending pages looked at one at a time beside the thread, until none is
+/// pending or being looked at. The pages read, records looked at, records
+/// mirrored, and nanoseconds waiting for the thread.
+fn catch_up_shared(page_bytes: &mut Vec<u8>) -> (u64, u64, u64, u64) {
+    let began = Instant::now();
+    let _work = WORK.read().unwrap_or_else(|e| e.into_inner());
+    CATCHING.fetch_add(1, Relaxed);
+    {
+        let _take = TAKE.lock().unwrap_or_else(|e| e.into_inner());
+        take_all();
+    }
+    let mut waited = since(began);
+    let (mut read, mut looked, mut mirrored) = (0, 0, 0);
+    loop {
+        let claimed = {
+            let mut queue = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(page) = claim(&mut queue) {
+                    break Some(page);
+                }
+                if queue.pages.is_empty() && queue.busy.is_empty() {
+                    break None;
+                }
+                // A page the thread has in hand.
+                STATS[11].fetch_add(1, Relaxed);
+                let at = Instant::now();
+                queue = DONE.wait(queue).unwrap_or_else(|e| e.into_inner());
+                waited += since(at);
+            }
+        };
+        let Some(page) = claimed else {
+            break;
+        };
+        let (r, l, m) = look(std::slice::from_ref(&page), page_bytes);
+        release(&page);
+        read += r;
+        looked += l;
+        mirrored += m;
+    }
+    CATCHING.fetch_sub(1, Relaxed);
+    (read, looked, mirrored, waited)
 }
 
 /// The thread, started with the first catch-up.
@@ -256,7 +409,11 @@ fn start() {
                     std::thread::sleep(rest());
                     // Off (an A/B phase): the worker does all of it.
                     if on() {
-                        pass(&mut page_bytes);
+                        if share() {
+                            pass_shared(&mut page_bytes);
+                        } else {
+                            pass(&mut page_bytes);
+                        }
                     }
                 }
             });
@@ -280,7 +437,7 @@ fn start() {
 #[cfg(test)]
 pub(super) fn take_now() {
     RUNS.store(true, Relaxed);
-    let _work = WORK.lock().unwrap_or_else(|e| e.into_inner());
+    let _work = WORK.write().unwrap_or_else(|e| e.into_inner());
     take_all();
 }
 
@@ -298,22 +455,42 @@ pub(super) fn pass_now() {
     pass(&mut Vec::new());
 }
 
+/// Tests: one pass of the thread with [`share`].
+#[cfg(test)]
+pub(super) fn pass_shared_now() {
+    RUNS.store(true, Relaxed);
+    pass_shared(&mut Vec::new());
+}
+
+/// Tests: the worker's catch-up with [`share`] (no epoch counted).
+#[cfg(test)]
+pub(super) fn catch_up_shared_now() {
+    RUNS.store(true, Relaxed);
+    catch_up_shared(&mut Vec::new());
+}
+
 /// Before a submission (the worker): what changed since the thread's last
 /// taking, and what it took and has not looked at, looked at now.
 pub(super) fn catch_up() {
     budget!(SyncCatchUp);
     start();
     let began = Instant::now();
-    let _work = WORK.lock().unwrap_or_else(|e| e.into_inner());
-    let waited = since(began);
-    take_all();
-    let pages: Vec<Page> = PENDING
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .drain(..)
-        .collect();
     let mut page_bytes: Vec<u8> = Vec::new();
-    let (read, looked, mirrored) = look(&pages, &mut page_bytes);
+    let (read, looked, mirrored, waited) = if share() {
+        catch_up_shared(&mut page_bytes)
+    } else {
+        let _work = WORK.write().unwrap_or_else(|e| e.into_inner());
+        let waited = since(began);
+        take_all();
+        let pages: Vec<Page> = PENDING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pages
+            .drain(..)
+            .collect();
+        let (read, looked, mirrored) = look(&pages, &mut page_bytes);
+        (read, looked, mirrored, waited)
+    };
     let took = since(began);
     count(read, looked, mirrored, took / 1000);
     for (i, n) in [1, read, mirrored, took, waited].into_iter().enumerate() {
@@ -334,7 +511,7 @@ pub(super) fn line(frames: f64) {
         .map(|c| c.swap(0, Relaxed) as f64 / frames)
         .collect();
     tracing::info!(
-        "the heap sync's thread (VICTORY_SYNC_THREAD={}) per frame: {:.1} passes, {:.1} pages, {:.0} records mirrored, {:.2} ms at work, {:.2} ms waiting for the worker; the worker's catch-ups: {:.1}, {:.1} pages, {:.0} records mirrored, {:.2} ms in all, {:.2} ms of it waiting for the thread; {:.1} pages looked at again for the same submission; the sync in all (thread at work + catch-ups) {:.2} ms",
+        "the heap sync's thread (VICTORY_SYNC_THREAD={}) per frame: {:.1} passes, {:.1} pages, {:.0} records mirrored, {:.2} ms at work, {:.2} ms waiting for the worker; the worker's catch-ups: {:.1}, {:.1} pages, {:.0} records mirrored, {:.2} ms in all, {:.2} ms of it waiting for the thread; {:.1} pages looked at again for the same submission; the sync in all (thread at work + catch-ups) {:.2} ms; VICTORY_SYNC_SHARE={}: {:.1} waits for a page the thread had in hand",
         u8::from(on()),
         s[0],
         s[1],
@@ -348,5 +525,55 @@ pub(super) fn line(frames: f64) {
         s[9] / 1e6,
         s[10],
         (s[3] + s[8]) / 1e6,
+        u8::from(share()),
+        s[11],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A page is claimed by one at a time: a second range of a page being
+    /// looked at waits, the next page does not.
+    #[test]
+    fn a_page_being_looked_at_is_claimed_by_no_one_else() {
+        let page = crate::watch::PAGE;
+        let mut queue = Queue {
+            pages: VecDeque::from([(1, 0, 0, 16), (1, 0, 32, 48), (1, 0, page, page + 16)]),
+            busy: Vec::new(),
+        };
+        assert_eq!(claim(&mut queue), Some((1, 0, 0, 16)));
+        assert_eq!(claim(&mut queue), Some((1, 0, page, page + 16)));
+        assert_eq!(claim(&mut queue), None);
+        queue.busy.retain(|&b| b != (1, 0));
+        assert_eq!(claim(&mut queue), Some((1, 0, 32, 48)));
+        assert!(queue.pages.is_empty());
+    }
+
+    /// The worker's catch-up with the switch ends only when the page the
+    /// thread has in hand is looked at.
+    #[test]
+    fn the_shared_catch_up_waits_for_the_page_in_hand() {
+        // A heap never registered: looking at its page passes over it.
+        let in_hand: Page = (usize::MAX - 64, 0, 0, 16);
+        PENDING.lock().unwrap().busy.push(key(&in_hand));
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker = {
+            let done = done.clone();
+            std::thread::spawn(move || {
+                catch_up_shared(&mut Vec::new());
+                done.store(true, Relaxed);
+            })
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            !done.load(Relaxed),
+            "the catch-up ended with a page in hand"
+        );
+        release(&in_hand);
+        worker.join().unwrap();
+        assert!(done.load(Relaxed));
+        assert!(PENDING.lock().unwrap().busy.is_empty());
+    }
 }
