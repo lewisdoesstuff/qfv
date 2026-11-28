@@ -370,8 +370,14 @@ mod tests {
         assert_ne!(a, b);
         let before = (on::count(a, on::DECLARED), on::count(b, on::DECLARED));
         on::add_range(at + PAGE / 2, 3 * PAGE, on::DECLARED);
-        assert_eq!(on::count(a, on::DECLARED) - before.0, (PAGE + PAGE / 2) as u64);
-        assert_eq!(on::count(b, on::DECLARED) - before.1, (PAGE + PAGE / 2) as u64);
+        assert_eq!(
+            on::count(a, on::DECLARED) - before.0,
+            (PAGE + PAGE / 2) as u64
+        );
+        assert_eq!(
+            on::count(b, on::DECLARED) - before.1,
+            (PAGE + PAGE / 2) as u64
+        );
         let _ = Relaxed;
     }
 }
