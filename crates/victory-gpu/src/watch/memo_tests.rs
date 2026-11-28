@@ -10,6 +10,14 @@ use windows_sys::Win32::System::Memory::{
 
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
 
+/// One test at a time: they share the journal, and an asking one test
+/// stands (`ask_once`) is ended by another's (`ask_once` ends the last one
+/// first). `our_writes_told_to_the_journal_end_the_memo` failed when the
+/// join test ran beside it.
+fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    super::journal_turn()
+}
+
 /// A host copy of title memory `[start, start + data.len())`.
 struct Copy {
     start: usize,
@@ -128,6 +136,7 @@ fn poke(at: usize, v: u8) {
 /// stays answered; with no asking standing, the kernel is asked again.
 #[test]
 fn write_watched_memory_is_taken_again_when_the_asking_finds_a_write() {
+    let _one = one_at_a_time();
     let p = watched(4);
     let end = p + 4 * PAGE;
     let mut c = Copy::new(p, 4 * PAGE);
@@ -160,6 +169,7 @@ fn write_watched_memory_is_taken_again_when_the_asking_finds_a_write() {
 /// title's buffer copies at submission) end the memo where they land.
 #[test]
 fn our_writes_told_to_the_journal_end_the_memo() {
+    let _one = one_at_a_time();
     let p = watched(2);
     let end = p + 2 * PAGE;
     let mut c = Copy::new(p, 2 * PAGE);
@@ -185,6 +195,7 @@ fn our_writes_told_to_the_journal_end_the_memo() {
 /// over its blocks. Range edges inside blocks are kept to.
 #[test]
 fn view_memory_is_taken_again_after_a_fault_or_a_remapping() {
+    let _one = one_at_a_time();
     let v = view(4);
     let (from, to) = (v + 100, v + 4 * BLOCK - 100);
     let mut c = Copy::new(v, 4 * BLOCK);
@@ -224,6 +235,7 @@ fn view_memory_is_taken_again_after_a_fault_or_a_remapping() {
 /// every refresh: no memo vouches for it.
 #[test]
 fn unmapped_view_memory_gets_no_memo() {
+    let _one = one_at_a_time();
     // SAFETY: a fresh reservation, nothing committed (kept for good).
     let r =
         unsafe { VirtualAlloc(std::ptr::null(), 2 * BLOCK, MEM_RESERVE, PAGE_READWRITE) } as usize;
@@ -240,6 +252,7 @@ fn unmapped_view_memory_gets_no_memo() {
 /// to title memory: no write is lost to the memo.
 #[test]
 fn no_title_write_is_lost_while_refreshes_race_it() {
+    let _one = one_at_a_time();
     for viewed in [false, true] {
         let pages = 8;
         let at = if viewed { view(pages) } else { watched(pages) };
@@ -301,6 +314,7 @@ fn no_title_write_is_lost_while_refreshes_race_it() {
 /// answer is the same as when it was.
 #[test]
 fn guarded_views_skip_the_kernel_asking() {
+    let _one = one_at_a_time();
     let v = view(2);
     let (_, first, _) = writes_memo(v, v + 2 * BLOCK, true).unwrap();
     assert!(known_view(v));
@@ -317,6 +331,7 @@ fn guarded_views_skip_the_kernel_asking() {
 /// range by range: a guarded view and plain watched memory.
 #[test]
 fn known_views_answer_as_known_view() {
+    let _one = one_at_a_time();
     let v = view(2);
     let _ = writes_memo(v, v + 2 * BLOCK, true).unwrap();
     let plain = watched(2);
@@ -385,6 +400,7 @@ impl Copy {
 /// block are looked at again.
 #[test]
 fn r1_drain_takes_guarded_writes_and_remaps() {
+    let _one = one_at_a_time();
     let (v, section) = views(4);
     let end = v + 4 * BLOCK;
     let (from, to) = (v + 100, end - 100);
@@ -512,6 +528,7 @@ fn watched_low(pages: usize) -> usize {
 /// asking stands, and with no asking standing it is left to the old way.
 #[test]
 fn write_watched_ranges_join_the_standing_asking() {
+    let _one = one_at_a_time();
     let p = watched_low(2);
     let q = watched_low(2);
     let qend = q + 2 * PAGE;

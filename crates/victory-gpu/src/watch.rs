@@ -5546,6 +5546,15 @@ fn writable(at: usize) -> bool {
     n != 0 && info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE
 }
 
+/// Tests that stand or end the journal's asking, or read the light
+/// refresh's counts, take turns (`memo_tests`, `tests`' light tests): an
+/// asking one test stands is ended by another's.
+#[cfg(test)]
+fn journal_turn() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TURN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod memo_tests;
 
@@ -7280,8 +7289,7 @@ mod light_tests {
     /// which no other test moves (the switch is not set in tests, so
     /// [`writes`] itself keeps no bits and asks none).
     fn light_turn() -> std::sync::MutexGuard<'static, ()> {
-        static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        TURN.lock().unwrap_or_else(|e| e.into_inner())
+        super::journal_turn()
     }
 
     /// Askings answered by the bits, and askings that went to the guards.
