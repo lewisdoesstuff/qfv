@@ -2171,6 +2171,85 @@ mod tests {
         unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
     }
 
+    /// With entries (`VICTORY_SLOT_VIEW=1`), through `sync_heaps` itself
+    /// and its own thread (`VICTORY_SYNC_THREAD`, as in a run): an entry a
+    /// title slot let go of (the slot written over as bytes) is made null
+    /// and freed once the submissions begun while it was named have run.
+    /// Run 680: `sync_heaps` returned after the thread's catch-up before
+    /// the pass that frees them, no entry was ever freed, and the entries ran
+    /// out; the tests of the entries called that pass themselves.
+    #[cfg(windows)]
+    #[test]
+    fn entries_let_go_of_are_freed_by_the_heap_sync() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        if !host::entries::on() {
+            return;
+        }
+        let memory = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                crate::watch::PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!memory.is_null());
+        let desc = HeapDesc {
+            kind: VIEWS_KIND,
+            count: 64,
+            flags: SHADER_VISIBLE,
+            nodes: 1,
+        };
+        let placement = Placement {
+            address: memory as u64,
+            size: 64 * 32,
+        };
+        let mut h: This = std::ptr::null();
+        assert_eq!(create(desc, placement, &mut h), S_OK);
+        if let Some(host) = heap(h).host().filter(|host| host.has_entries()) {
+            let saved = crate::host::set_submissions(20, 20);
+            // A constant buffer view copied into slot 5 as bytes (as the
+            // title copies records), seen by the heap sync: its entry.
+            let mut elsewhere = [0u64; 4];
+            let source = elsewhere.as_mut_ptr() as u64;
+            create_cbv(std::ptr::null(), &[0x1000, 0x7, 256, 0], source);
+            let slot5 = memory as u64 + 5 * 32;
+            // SAFETY: the heap slot and source both hold 32 descriptor bytes.
+            unsafe { std::ptr::copy_nonoverlapping(source as *const u8, slot5 as *mut u8, 32) };
+            sync_heaps();
+            let e = host.entry_of(5);
+            assert_ne!(e, 0, "slot 5 names an entry");
+            let freed = host::entries::COUNTS[3].load(std::sync::atomic::Ordering::Relaxed);
+            // The title copies an empty record over it as bytes while
+            // submission 21 runs: the entry is let go of, not yet freed.
+            crate::host::set_submissions(21, 20);
+            // SAFETY: the slot is the test's memory.
+            unsafe { std::ptr::write_bytes(slot5 as *mut u8, 0, 32) };
+            sync_heaps();
+            assert_ne!(host.entry_of(5), e, "slot 5 lets its entry go");
+            assert_eq!(
+                host::entries::COUNTS[3].load(std::sync::atomic::Ordering::Relaxed),
+                freed,
+                "not freed while submission 21 may read it"
+            );
+            // Submission 21 has run: the next sync frees it.
+            crate::host::set_submissions(21, 21);
+            sync_heaps();
+            assert!(
+                host::entries::COUNTS[3].load(std::sync::atomic::Ordering::Relaxed) > freed,
+                "the heap sync freed the entry let go of (VICTORY_SYNC_THREAD on: {})",
+                sync_thread::on()
+            );
+            crate::host::set_submissions(saved.0, saved.1);
+        }
+        slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+        // SAFETY: this allocation belongs to the test.
+        unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
+    }
+
     /// A descriptor copied into a placed heap as bytes is mirrored before
     /// the next submission, even though no descriptor method saw the copy.
     #[cfg(windows)]

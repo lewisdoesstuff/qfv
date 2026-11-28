@@ -828,6 +828,25 @@ pub(crate) fn line(frames: f64) {
     }
     let [hit, made, none, freed, held, remade] =
         [0, 1, 2, 3, 4, 5].map(|i| COUNTS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    // Loud when the entries run out for long (run 680: none was freed, and
+    // from 1.5 min into play 10-15k slots a frame showed the null): five
+    // lines in a row with slots given the null, then every 30.
+    static OUT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let out = if none > 0 {
+        OUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+    } else {
+        OUT.store(0, std::sync::atomic::Ordering::Relaxed);
+        0
+    };
+    if out >= 5 && (out - 5) % 30 == 0 {
+        tracing::error!(
+            lines = out,
+            "VICTORY_SLOT_VIEW: the entries ran out: {:.0} slots a frame shown as the null for want of a free entry, \
+             {:.0} entries freed a frame; the picture is wrong from here on",
+            none as f64 / frames,
+            freed as f64 / frames
+        );
+    }
     tracing::info!(
         "view entries per frame (VICTORY_SLOT_VIEW=1): {:.0} records whose entry existed, {:.0} entries made, {:.1} slots \
          given the null for want of a free entry, {:.0} entries made null and freed, {:.1} slots held on their old entry,          {:.1} entries made again after being made null",
