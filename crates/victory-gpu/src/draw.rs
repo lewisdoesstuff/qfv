@@ -4863,12 +4863,15 @@ fn host_signature(kind: u32, stride: u32) -> Option<&'static ID3D12CommandSignat
 /// copied, textures moved to the state they need.
 /// R2.4 ([`State::tables`], `VICTORY_RECORD_TABLES`): binds table `table`
 /// (`n` records, the title's slots from `title`) at its title slots, read
-/// through the slot table. Only the records the draw's shaders name
-/// (`entries`, and those picked by root index, `selected`) are looked at,
-/// as a table made earlier in the list is: each slot's entry found (made
-/// when new, by the heap sync's rules), its view made ready, its constants
-/// refreshed in their host copies and the entry viewing that copy. False,
-/// with nothing made, when a constant cannot be read in place.
+/// through the slot table. Every record of the range is made ready, as the
+/// dynamic slots make every one (a shader may index past the entries its
+/// list names: run 680 bound 200-900 constants a frame that no list named,
+/// and drew characters black): each slot's entry found (made when new, by
+/// the heap sync's rules), constants refreshed in their host copies with
+/// the entry viewing that copy, other views made for the draw, and those
+/// the draw's shaders name (`entries`, or pick by root index, `selected`)
+/// made readable. False, with no constant entry made, when a constant
+/// cannot be read in place or its entry views another place.
 fn record_table(
     list: &HostList,
     host: &crate::descriptor::host::HostHeap,
@@ -4889,9 +4892,10 @@ fn record_table(
             named.push((k, None));
         }
     }
-    // Constants first: each read in place, or the table is made as before.
-    let mut looked = Vec::with_capacity(named.len());
-    for &(k, kind) in &named {
+    // Every record's view; the constants placed first: each read in place,
+    // or the table is made as before.
+    let mut looked = Vec::with_capacity(n as usize);
+    for k in 0..n {
         let handle = table + u64::from(k) * 32;
         let view = crate::descriptor::view(handle);
         let placed = match view {
@@ -4906,11 +4910,12 @@ fn record_table(
             }
             _ => None,
         };
+        let kind = named.iter().find(|&&(j, _)| j == k).map(|&(_, kind)| kind);
         looked.push((k, kind, handle, view, placed));
     }
     // The constants' entries: each must view its copy where the draw put
     // it (made now if its entry is unmade), else the table is made as
-    // before, nothing else done yet.
+    // before.
     for (k, _, handle, view, placed) in &looked {
         if let (Some(View::Constant(_, size)), Some((gpu, buffer))) = (view, placed) {
             host.mirror_title(title + k, *handle, false);
@@ -4920,17 +4925,22 @@ fn record_table(
             host.buffer_slot_tabled(title + k);
         }
     }
+    let mut unnamed_constants = 0u64;
     for (k, kind, handle, view, placed) in looked {
         match (view, placed) {
-            (Some(View::Constant(..)), Some(_)) => {}
+            (Some(View::Constant(..)), Some(_)) => {
+                unnamed_constants += u64::from(kind.is_none());
+            }
             (Some(view), _) => {
-                let kind = kind.or_else(|| view_kind(&view));
+                // Named: made readable as its list says (or by its kind when
+                // picked by root index); unnamed: made for the draw only.
+                let kind = kind.map(|kind| kind.or_else(|| view_kind(&view)));
                 if let Some(view) = host.mirror_title(title + k, handle, true) {
-                    if let Some(kind) = kind {
+                    if let Some(Some(kind)) = kind {
                         readable(list, kind, &view);
                     }
                     if crate::descriptor::host::is_texture_view(&view) {
-                        host.texture_slot_tabled(title + k, kind.is_some());
+                        host.texture_slot_tabled(title + k, matches!(kind, Some(Some(_))));
                     } else {
                         host.buffer_slot_tabled(title + k);
                     }
@@ -4941,24 +4951,7 @@ fn record_table(
             }
         }
     }
-    // Diagnostics: constants in the table no shader of the draw names (a
-    // shader indexing past its list would read their entry as made last).
-    #[cfg(feature = "diagnostics")]
-    {
-        static EVERY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        if EVERY.fetch_add(1, Ordering::Relaxed) % 64 == 0 {
-            let unnamed = (0..n)
-                .filter(|k| !named.iter().any(|(j, _)| j == k))
-                .filter(|&k| {
-                    matches!(
-                        crate::descriptor::view(table + u64::from(k) * 32),
-                        Some(View::Constant(..))
-                    )
-                })
-                .count();
-            TABLE_COUNTS[4].fetch_add(unnamed as u64 * 64, Ordering::Relaxed);
-        }
-    }
+    TABLE_COUNTS[4].fetch_add(unnamed_constants, Ordering::Relaxed);
     TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
     true
 }

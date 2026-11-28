@@ -177,21 +177,27 @@ pub(crate) fn made_over(id: u64, e: u32) {
         .iter()
         .find(|(i, _)| *i == id)
         && let Some(at) = m.get(e as usize)
+        // A constant R2.4 made, made over by another writer while lists
+        // may read it ([`HostHeap::make_constant`] makes only unmade
+        // entries, so its own writes find 0 here).
+        && at.swap(0, std::sync::atomic::Ordering::Relaxed) != 0
     {
-        at.store(0, std::sync::atomic::Ordering::Relaxed);
+        TABLE_COUNTS[7].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
 /// R2.4, since the last line: tables bound at their title slots, their
 /// constant entries found made, constant entries made by a draw (unmade
 /// till then), tables left to the dynamic slots (a constant not read in
-/// place), (diagnostics, one table in 64) constant records in such a table
+/// place), constant records in such a table
 /// that the draw's shaders do not name, constant entries made when the
 /// entry was, and tables left to the dynamic slots because a constant's
 /// entry views another place (its copy moved: never made over, as lists
-/// already recorded may read it).
-pub(crate) static TABLE_COUNTS: [std::sync::atomic::AtomicU64; 7] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+/// already recorded may read it), and constant entries R2.4 made that
+/// another writer made over ([`made_over`]: each a rewrite lists in flight
+/// may see, frame to frame).
+pub(crate) static TABLE_COUNTS: [std::sync::atomic::AtomicU64; 8] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 
 /// R2.4: whether tables with constants are read at their title slots
 /// (`VICTORY_RECORD_TABLES`, toggled!, off; with entries).
@@ -832,21 +838,22 @@ pub(crate) fn line(frames: f64) {
         held as f64 / frames,
         remade as f64 / frames
     );
-    let [tables, found, made, left, unnamed, created, moved] = [0, 1, 2, 3, 4, 5, 6]
+    let [tables, found, made, left, unnamed, created, moved, over] = [0, 1, 2, 3, 4, 5, 6, 7]
         .map(|i| TABLE_COUNTS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if tables + left > 0 {
         tracing::info!(
             "tables at their title slots per frame (VICTORY_RECORD_TABLES): {:.0} tables, {:.0} constant entries found made, \
              {:.1} made by a draw, {:.1} made with their entry, {:.0} tables left to dynamic slots (a constant not read in \
              place), {:.1} left because a constant's entry views another place (not made over), {:.1} constants no shader \
-             names (one table in 64)",
+             names (made all the same), {:.1} constant entries made over by another writer",
             tables as f64 / frames,
             found as f64 / frames,
             made as f64 / frames,
             created as f64 / frames,
             left as f64 / frames,
             moved as f64 / frames,
-            unnamed as f64 / frames
+            unnamed as f64 / frames,
+            over as f64 / frames
         );
     }
     if records_on() {
@@ -1249,5 +1256,70 @@ mod tests {
         assert!(!stamp_guard(&tail), "title bytes after the record's words");
         // A table entry's record whose view is gone.
         assert!(!stamp_guard(&record(7)));
+    }
+
+    /// R2.4 frame to frame (run 680's flicker): a constant entry a table's
+    /// draw made stays as it was made through the heap's buffer-view pass
+    /// (which makes buffer views for draws: `mirror` with `for_draw`) and
+    /// the next frame's draw of the same table, which finds it made.
+    #[test]
+    fn a_constant_entry_stays_made_from_frame_to_frame() {
+        if !on() {
+            return;
+        }
+        let Some(heap) = HostHeap::new(false, 64) else {
+            return; // no host GPU
+        };
+        let Some((buffer, _)) = crate::host::host().and_then(|h| h.upload_buffer(65536)) else {
+            return;
+        };
+        // SAFETY: a live buffer.
+        let base = unsafe { buffer.GetGPUVirtualAddress() };
+        let [i, generation] = super::super::super::constant_words(0x7_0000_1010, 256).unwrap();
+        let mut slots = Slots([[0; RECORD]; 4]);
+        slots.0[0][..4].copy_from_slice(&VIEW_TAG.to_le_bytes());
+        slots.0[0][4..8].copy_from_slice(&i.to_le_bytes());
+        slots.0[0][8..12].copy_from_slice(&generation.to_le_bytes());
+        let handle = slots.0[0].as_ptr() as u64;
+        let use_count = |k: usize| TABLE_COUNTS[k].load(std::sync::atomic::Ordering::Relaxed);
+        // Frame 1: the sync makes the entry; the table's draw makes the
+        // constant view (16 bytes past 256: rows 1).
+        heap.entry_write(5, handle, false);
+        let e = heap.entry_of(5);
+        assert_ne!(e, 0);
+        // Made with its entry if the constant has a host copy here (the
+        // sync's own make); else by this draw, at a place of our buffer.
+        let created =
+            made_of(heap.id, heap.count)[e as usize].load(std::sync::atomic::Ordering::Relaxed);
+        let gpu = if created != 0 {
+            created
+        } else {
+            base + 256 + 16
+        };
+        let over = use_count(7);
+        assert!(heap.table_constant(5, handle, gpu, 256, buffer.clone()));
+        let made =
+            made_of(heap.id, heap.count)[e as usize].load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(made, gpu);
+        // The buffer-view pass makes the entry for draws: left as it is.
+        let own = heap.record_handle(e).unwrap();
+        heap.mirror(e, own, true);
+        assert_eq!(
+            made_of(heap.id, heap.count)[e as usize].load(std::sync::atomic::Ordering::Relaxed),
+            gpu,
+            "the pass made the constant entry over"
+        );
+        assert_eq!(use_count(7), over, "made over by another writer");
+        // Frame 2: the same table's draw finds it made.
+        let found = use_count(1);
+        heap.entry_write(5, handle, false);
+        assert!(heap.table_constant(5, handle, gpu, 256, buffer.clone()));
+        assert_eq!(use_count(1), found + 1, "found made");
+        // The copy elsewhere: never made over; the table goes to dynamic slots.
+        assert!(!heap.table_constant(5, handle, gpu + 256, 256, buffer.clone()));
+        assert_eq!(
+            made_of(heap.id, heap.count)[e as usize].load(std::sync::atomic::Ordering::Relaxed),
+            gpu
+        );
     }
 }

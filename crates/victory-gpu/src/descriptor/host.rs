@@ -2436,6 +2436,12 @@ impl HostHeap {
         if self.entries.is_some() {
             entries::made_over(self.id, index);
         }
+        // Whatever the slot was made as, its rows are 0 until a constant
+        // view on 256 bytes below says otherwise (`constant_aligned`, after
+        // this): an entry reused kept its last constant's rows (run 680).
+        if self.cbv_rows.is_some() {
+            self.set_cbv_rows(index, 0);
+        }
         let old = self
             .kept_in(index, |slot| std::mem::replace(slot, resource))
             .flatten();
