@@ -159,7 +159,7 @@ pub use record_map::{
     RECORD_DYNAMIC_BASE, RECORD_MAP_BUCKET, RECORD_MAP_BUFFER_BYTES, RECORD_MAP_BYTES,
     RECORD_MAP_GROUP_HLSL, RECORD_MAP_GROUPS, RECORD_MAP_GROUPS_LOG2, RECORD_MAP_KEYS_AT,
     RECORD_MAP_TOMB, RECORD_MAP_WAYS, RECORD_VERIFY_DWORDS, RECORD_VIEW_TAG, SLOT_RECORD_MAP,
-    SLOT_RECORD_VERIFY, record_map_group, record_map_group_in,
+    SLOT_RECORD_VERIFY, record_map_group, record_map_group_in, record_map_word,
 };
 pub use rect::rect_list_gs;
 pub use sampler::StaticSampler;

@@ -4,10 +4,11 @@
 //! A view record's dwords 1-2 (`i`, `g`: the view list index and its generation, or an inline
 //! constant or placed view's payload) are its key. The host keeps a map of keys to host
 //! descriptor indices (entries) in an upload buffer, bound as the root SRV `t<SLOT_RECORD_MAP>`
-//! in `ROOT_CBV_SPACE`: [`RECORD_MAP_GROUPS`] groups of [`RECORD_MAP_WAYS`] buckets of 16 bytes,
-//! `[i, g, entry, 0]`, one 64-byte line a group. A key lives in its group
-//! ([`record_map_group`]) or not at all; a shader loads the four buckets and takes the entry of
-//! the one whose `i` and `g` match, or the null slot.
+//! in `ROOT_CBV_SPACE`: [`RECORD_MAP_GROUPS`] groups of [`RECORD_MAP_WAYS`] buckets, one
+//! 64-byte line a group, laid out `[i0 g0 i1 g1 | i2 g2 i3 g3 | e0 e1 e2 e3 | 0 0 0 0]`
+//! ([`record_map_word`]): a shader reads a group's keys in two 16-byte loads and its entries in
+//! a third. A key lives in its group ([`record_map_group`]) or not at all; the entry of the
+//! bucket whose `i` and `g` match is the host index, else the lookup missed.
 //!
 //! - `g == 0`: an empty bucket (no record's generation is 0);
 //! - `g == RECORD_MAP_TOMB`: a bucket let go of (kind 3, which no record carries).
@@ -48,13 +49,22 @@ pub const RECORD_VERIFY_DWORDS: u32 = 8;
 /// dynamic slots a table falls back to when one of its records has no bucket.
 pub const RECORD_DYNAMIC_BASE: u32 = 1 << 21;
 
-/// The group of key (`i`, `g`) in a map of `2^log2` groups (`log2` 1..=32).
+/// The group of key (`i`, `g`) in a map of `2^log2` groups (`log2` 1..=32): two multiplies, a
+/// xor and a shift (of the mission1 heap's 102,495 keys, 27 find their group full).
 pub const fn record_map_group_in(i: u32, g: u32, log2: u32) -> u32 {
-    let mut h = i ^ g.wrapping_mul(0x9E37_79B1);
-    h ^= h >> 16;
-    h = h.wrapping_mul(0x85EB_CA6B);
-    h ^= h >> 13;
-    h >> (32 - log2)
+    (i ^ g.wrapping_mul(0x9E37_79B1)).wrapping_mul(0x85EB_CA6B) >> (32 - log2)
+}
+
+/// The dword of bucket `bucket` (group `bucket / 4`, way `bucket % 4`) that holds `field`
+/// (0: `i`, 1: `g`, 2: the entry), from the map's start.
+pub const fn record_map_word(bucket: u32, field: u32) -> u32 {
+    let (group, way) = (bucket / RECORD_MAP_WAYS, bucket % RECORD_MAP_WAYS);
+    group * 16
+        + match field {
+            0 => 2 * way,
+            1 => 2 * way + 1,
+            _ => 8 + way,
+        }
 }
 
 /// The group of key (`i`, `g`) in the record map.
@@ -65,11 +75,7 @@ pub const fn record_map_group(i: u32, g: u32) -> u32 {
 /// [`record_map_group_in`] as HLSL, for tests that read the map on the card
 /// (`uint record_map_group(uint i, uint g, uint log2)`).
 pub const RECORD_MAP_GROUP_HLSL: &str = "uint record_map_group(uint i, uint g, uint log2) {\n\
-    uint h = i ^ (g * 0x9E3779B1u);\n\
-    h ^= h >> 16;\n\
-    h *= 0x85EBCA6Bu;\n\
-    h ^= h >> 13;\n\
-    return h >> (32u - log2);\n\
+    return ((i ^ (g * 0x9E3779B1u)) * 0x85EBCA6Bu) >> (32u - log2);\n\
 }\n";
 
 #[cfg(test)]

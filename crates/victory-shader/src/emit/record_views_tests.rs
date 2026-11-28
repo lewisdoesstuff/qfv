@@ -75,12 +75,13 @@ fn a_table_reads_the_view_its_record_names_or_falls_back() {
     let map_with = |keys: &[((u32, u32), u32)]| -> Vec<u32> {
         let mut m = vec![0u32; 16 * 16];
         for &((i, g), entry) in keys {
-            let first = record_map_group(i, g) as usize * 16;
-            let bucket = (0..4)
-                .map(|w| first + 4 * w)
-                .find(|&b| m[b + 1] == 0)
+            let first = record_map_group(i, g) * 4;
+            let bucket = (first..first + 4)
+                .find(|&b| m[super::record_map_word(b, 1) as usize] == 0)
                 .unwrap();
-            m[bucket..bucket + 3].copy_from_slice(&[i, g, entry]);
+            for (field, v) in [(2, entry), (0, i), (1, g)] {
+                m[super::record_map_word(bucket, field) as usize] = v;
+            }
         }
         m
     };
@@ -191,4 +192,98 @@ fn a_table_reads_the_view_its_record_names_or_falls_back() {
         ran.push(label);
     }
     assert!(!ran.is_empty(), "no SM 6.6 device");
+}
+
+/// The cost of the switch on the title's programs (`VICTORY_D1_SAMPLE=<dir>` of `.cdxil`
+/// containers; ignored): per mode (off, on, on with verify), the DXIL bytes, the translation
+/// time and the driver's pipeline time with its cache off, summed, and the descriptor reads the
+/// lookup was emitted at (root views it reads). GPU: one at a time, beside no game run.
+#[test]
+#[ignore]
+fn record_views_cost_on_a_sample() {
+    let Ok(dir) = std::env::var("VICTORY_D1_SAMPLE") else {
+        return;
+    };
+    let host = Host::new(false).ok();
+    // A register of this run's own: no pipeline of an earlier run is the
+    // driver's to give back from its cache.
+    let salt = 1
+        + (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            % 100_000) as u32;
+    super::host::ROOT_SALT.store(salt, std::sync::atomic::Ordering::Relaxed);
+    if let Some(h) = &host {
+        let _ = h.driver_cache_off();
+    }
+    let files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "cdxil"))
+        .collect();
+    // (name, record views, verify, slot view)
+    let modes = [
+        ("off", false, false, false),
+        ("slotview", false, false, true),
+        ("on", true, false, true),
+        ("verify", true, true, true),
+    ];
+    let mut sums = [(0usize, 0f64, 0f64, 0usize, 0usize); 4];
+    for f in &files {
+        let bytes = std::fs::read(f).unwrap();
+        let mut line = format!("{:>60}", f.file_name().unwrap().to_string_lossy());
+        for (m, &(name, views, verify, slots)) in modes.iter().enumerate() {
+            super::lower::record_views::TEST_ON.with(|c| c.set(views));
+            super::lower::record_views::TEST_VERIFY.with(|c| c.set(verify));
+            super::lower::slot_view::TEST_ON.with(|c| c.set(slots));
+            super::lower::record_views::LOOKUPS.with(|n| n.set([0; 3]));
+            let t = std::time::Instant::now();
+            let s = super::translate(&bytes);
+            let lookups = super::lower::record_views::LOOKUPS.with(std::cell::Cell::get);
+            let translate_ms = t.elapsed().as_secs_f64() * 1e3;
+            super::lower::record_views::TEST_ON.with(|c| c.set(false));
+            super::lower::record_views::TEST_VERIFY.with(|c| c.set(false));
+            super::lower::slot_view::TEST_ON.with(|c| c.set(false));
+            let Ok(s) = s else {
+                line += &format!(" | {name}: fails");
+                continue;
+            };
+            let t = std::time::Instant::now();
+            let made = host.as_ref().map(|h| match s.stage {
+                crate::native::HwStage::Cs => h.compute_pipeline(&s).map(|_| ()),
+                crate::native::HwStage::Ps => {
+                    super::host::stub_vs(&s).and_then(|vs| h.pipeline(&vs, &s).map(|_| ()))
+                }
+                _ => Err("not timed".into()),
+            });
+            let pipe_ms = t.elapsed().as_secs_f64() * 1e3;
+            let timed = matches!(made, Some(Ok(())));
+            let e = &mut sums[m];
+            e.0 += s.dxil.len();
+            e.1 += translate_ms;
+            if timed {
+                e.2 += pipe_ms;
+                e.3 += 1;
+            }
+            e.4 += 1;
+            line += &format!(
+                " | {name}: {} B {translate_ms:.1} ms {} lookups {lookups:?}",
+                s.dxil.len(),
+                if timed {
+                    format!("{pipe_ms:.1} ms")
+                } else {
+                    "-".into()
+                }
+            );
+        }
+        eprintln!("{line}");
+    }
+    for (m, (name, ..)) in modes.iter().enumerate() {
+        let (bytes, tr, pipe, timed, n) = sums[m];
+        eprintln!(
+            "{name:>7}: {n} programs, DXIL {bytes} B, translation {tr:.0} ms, pipelines {pipe:.0} ms ({timed} timed)"
+        );
+    }
 }

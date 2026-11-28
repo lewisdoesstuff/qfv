@@ -48,11 +48,14 @@ void main(uint id : SV_DispatchThreadID) {{
     for (uint p = 0; p < passes; p++) {{
         // `zero` is 0, unknown to the compiler: every pass loads again.
         uint at = base + p * zero;
+        uint4 k01 = map.Load4(at);
+        uint4 k23 = map.Load4(at + 16);
+        uint4 e = map.Load4(at + 32);
         uint found = 0xffffffffu;
-        [unroll] for (uint w = 0; w < 4; w++) {{
-            uint4 b = map.Load4(at + w * 16);
-            if (b.x == i && b.y == g) found = b.z;
-        }}
+        if (k01.x == i && k01.y == g) found = e.x;
+        if (k01.z == i && k01.w == g) found = e.y;
+        if (k23.x == i && k23.y == g) found = e.z;
+        if (k23.z == i && k23.w == g) found = e.w;
         if (found == 0xffffffffu) {{ lost += must; }}
         else {{ seen += 1; wrong += found != want ? 1 : 0; }}
     }}

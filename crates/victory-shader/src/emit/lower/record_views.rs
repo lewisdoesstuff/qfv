@@ -1,7 +1,8 @@
 //! `VICTORY_RECORD_VIEWS=1` (off by default; part of the shader cache's
 //! key; with `VICTORY_SLOT_VIEW=1`): R2 option (d), D1
-//! (cpath/R2-OPTION-D.md). A view read through a table, or picked from the
-//! heap at an index the code computes, is found by its record on the card:
+//! (cpath/R2-OPTION-D.md). A view read through a table is found by its
+//! record on the card (views picked from the heap at an index the code
+//! computes stay SLOT_VIEW's):
 //!
 //! - a slot at or past [`crate::emit::RECORD_DYNAMIC_BASE`] is a host slot
 //!   as it is (`slot - base`): a table the host made in dynamic slots;
@@ -23,10 +24,11 @@
 //! `VICTORY_RECORD_VIEWS_VERIFY=1`: the index used is SLOT_VIEW's (the
 //! picture as with `VICTORY_SLOT_VIEW=1`), and each title-slot read adds to
 //! the counters of root UAV [`crate::emit::SLOT_RECORD_VERIFY`] what the
-//! map would have given: dword 0 reads, 1 hits, 2 hits whose entry was made
-//! for another key (wrong), 3 hits whose fallback entry was made for
-//! another key (stale: what the map fixes), 4 records of ours the map
-//! missed. Samplers are as before.
+//! map would have given, one atomic a read into its class: dword 0 found
+//! and right, 1 found an entry made for another key (wrong), 2 found right
+//! where the fallback's entry was made for another key (stale: what the
+//! map fixes), 3 a record of ours the map missed, 4 not a record of ours.
+//! Samplers are as before.
 
 use super::{Attr, Bin, Lower, Tag, V, pred};
 use crate::emit::{
@@ -69,15 +71,34 @@ thread_local! {
     pub(crate) static TEST_VERIFY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Lookups emitted in this test thread: at a table's user-data address
+    /// (in the entry block), at a load's own address (fetched ones apart).
+    pub(crate) static LOOKUPS: std::cell::Cell<[u32; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
+
 /// The entry a lookup that found nothing gives.
 const MISS: u32 = u32::MAX;
 
 impl Lower<'_> {
     /// Three dwords at byte `byte` of the raw root SRV `h`.
     fn load3(&mut self, h: V, byte: V) -> [V; 3] {
+        let [a, b, c, _] = self.load_n(h, byte, 7);
+        [a, b, c]
+    }
+
+    /// Four dwords at byte `byte` of the raw root SRV `h`.
+    fn load4(&mut self, h: V, byte: V) -> [V; 4] {
+        self.load_n(h, byte, 15)
+    }
+
+    /// The dwords `mask` names at byte `byte` of the raw root SRV `h`
+    /// (the others undefined).
+    fn load_n(&mut self, h: V, byte: V, mask: u8) -> [V; 4] {
         let c = self.cur;
         let iu = self.s.m.undef(self.s.t.i32);
-        let mask = self.s.m.i8(7);
+        let mask = self.s.m.i8(mask);
         let align = self.s.m.i32(4);
         let r = self.s.op(
             c,
@@ -87,7 +108,7 @@ impl Lower<'_> {
             139,
             &[h, byte, iu, mask, align],
         );
-        [0, 1, 2].map(|k| {
+        [0, 1, 2, 3].map(|k| {
             let f = self.s.m.extract(c, r, k);
             self.as_int(f)
         })
@@ -96,6 +117,14 @@ impl Lower<'_> {
     /// The host index of the view at slot `slot` (title or dynamic) of the
     /// bound view heap, through the record map (module note).
     pub(super) fn record_view(&mut self, slot: V, site: u8) -> V {
+        #[cfg(test)]
+        if site == super::slot_view::FETCHED {
+            LOOKUPS.with(|n| {
+                let mut v = n.get();
+                v[2] += 1;
+                n.set(v);
+            });
+        }
         let c = self.cur;
         let i32t = self.s.t.i32;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
@@ -131,30 +160,34 @@ impl Lower<'_> {
         let golden = k(self, 0x9E37_79B1);
         let h = self.s.m.bin(c, Bin::Mul, g, golden);
         let h = self.s.m.bin(c, Bin::Xor, i, h);
-        let sixteen = k(self, 16);
-        let hs = self.s.m.bin(c, Bin::LShr, h, sixteen);
-        let h = self.s.m.bin(c, Bin::Xor, h, hs);
         let mix = k(self, 0x85EB_CA6B);
         let h = self.s.m.bin(c, Bin::Mul, h, mix);
-        let thirteen = k(self, 13);
-        let hs = self.s.m.bin(c, Bin::LShr, h, thirteen);
-        let h = self.s.m.bin(c, Bin::Xor, h, hs);
         let shift = k(self, 32 - RECORD_MAP_GROUPS_LOG2);
         let group = self.s.m.bin(c, Bin::LShr, h, shift);
         let line = k(self, (RECORD_MAP_WAYS * RECORD_MAP_BUCKET).trailing_zeros());
         let at = self.s.m.bin(c, Bin::Shl, group, line);
-        // The group's buckets: the entry of the one whose key matches.
+        // The group's keys (two loads) and entries (one): the entry of the
+        // bucket whose key matches (`crate::emit::record_map_word`).
         let map = self.s.root_srv_handle(SLOT_RECORD_MAP);
+        let sixteen = k(self, 16);
+        let thirty_two = k(self, 32);
+        let at2 = self.s.m.bin(c, Bin::Add, at, sixteen);
+        let at3 = self.s.m.bin(c, Bin::Add, at, thirty_two);
+        let [i0, g0, i1, g1] = self.load4(map, at);
+        let [i2, g2, i3, g3] = self.load4(map, at2);
+        let entries = self.load4(map, at3);
         let mut found = k(self, MISS);
-        for w in (0..RECORD_MAP_WAYS).rev() {
-            let off = k(self, w * RECORD_MAP_BUCKET);
-            let byte = self.s.m.bin(c, Bin::Add, at, off);
-            let [bi, bg, be] = self.load3(map, byte);
+        for (w, (bi, bg)) in [(i0, g0), (i1, g1), (i2, g2), (i3, g3)]
+            .into_iter()
+            .enumerate()
+            .rev()
+        {
             let si = self.s.m.cmp(c, pred::EQ, bi, i);
             let sg = self.s.m.cmp(c, pred::EQ, bg, g);
             let same = self.s.m.bin(c, Bin::And, si, sg);
-            found = self.s.m.select(c, same, be, found);
+            found = self.s.m.select(c, same, entries[w], found);
         }
+        let _ = RECORD_MAP_BUCKET;
         let ours_tag = k(self, RECORD_VIEW_TAG);
         let ours = self.s.m.cmp(c, pred::EQ, tag, ours_tag);
         let miss = k(self, MISS);
@@ -212,44 +245,36 @@ impl Lower<'_> {
         let found_right = is_key(self, found_key);
         let fallback_key = key_of(self, fallback);
         let fallback_right = is_key(self, fallback_key);
+        // One count a read, by class (exclusive): 0 found and right, 1
+        // found wrong, 2 found right where the fallback was stale, 3 a
+        // record of ours missed, 4 not a record of ours; a dynamic slot
+        // adds nothing.
         let t = self.s.m.bool(true);
         let title = self.s.m.bin(c, Bin::Xor, dynamic, t);
-        let wrong = self.s.m.bin(c, Bin::Xor, found_right, t);
-        let stale = self.s.m.bin(c, Bin::Xor, fallback_right, t);
-        let unheld = self.s.m.bin(c, Bin::Xor, hit, t);
-        let counts = [
-            title,
-            self.s.m.bin(c, Bin::And, title, hit),
-            {
-                let w = self.s.m.bin(c, Bin::And, hit, wrong);
-                self.s.m.bin(c, Bin::And, title, w)
-            },
-            {
-                let s = self.s.m.bin(c, Bin::And, hit, found_right);
-                let s = self.s.m.bin(c, Bin::And, s, stale);
-                self.s.m.bin(c, Bin::And, title, s)
-            },
-            {
-                let m = self.s.m.bin(c, Bin::And, ours, unheld);
-                self.s.m.bin(c, Bin::And, title, m)
-            },
-        ];
+        let mut class = k(self, 4);
+        let missed = k(self, 3);
+        class = self.s.m.select(c, ours, missed, class);
+        let stale = k(self, 2);
+        let right = k(self, 0);
+        let fine = self.s.m.select(c, fallback_right, right, stale);
+        let wrong = k(self, 1);
+        let found_class = self.s.m.select(c, found_right, fine, wrong);
+        class = self.s.m.select(c, hit, found_class, class);
+        let two = k(self, 2);
+        let byte = self.s.m.bin(c, Bin::Shl, class, two);
+        let (one, zero) = (k(self, 1), k(self, 0));
+        let value = self.s.m.select(c, title, one, zero);
         let uav = self.s.root_uav_handle(SLOT_RECORD_VERIFY);
         let iu = self.s.m.undef(self.s.t.i32);
         let add = k(self, 0);
-        let (one, zero) = (k(self, 1), k(self, 0));
         let i32t = self.s.t.i32;
-        for (n, flag) in counts.into_iter().enumerate() {
-            let value = self.s.m.select(c, flag, one, zero);
-            let byte = k(self, 4 * n as u32);
-            self.s.op(
-                c,
-                "atomicBinOp.i32",
-                Attr::NoUnwind,
-                i32t,
-                78,
-                &[uav, add, byte, iu, iu, value],
-            );
-        }
+        self.s.op(
+            c,
+            "atomicBinOp.i32",
+            Attr::NoUnwind,
+            i32t,
+            78,
+            &[uav, add, byte, iu, iu, value],
+        );
     }
 }

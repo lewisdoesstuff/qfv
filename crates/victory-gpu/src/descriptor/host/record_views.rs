@@ -138,8 +138,12 @@ pub(crate) fn line(frames: f64) {
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     let d: [u32; 5] = std::array::from_fn(|k| now[k].wrapping_sub(last[k]));
     *last = now;
-    let [reads, hits, wrong, stale, missed] = d.map(|v| f64::from(v) / frames);
-    if d[2] > 0 {
+    // By class (`lower/record_views.rs`): found right, wrong, right where
+    // SLOT_VIEW's was stale, a record of ours missed, not ours.
+    let [right, wrong, stale, missed, other] = d.map(|v| f64::from(v) / frames);
+    let reads = right + wrong + stale + missed + other;
+    let hits = right + wrong + stale;
+    if d[1] > 0 {
         tracing::error!(
             wrong,
             "VICTORY_RECORD_VIEWS_VERIFY: the record map named an entry made for another record"

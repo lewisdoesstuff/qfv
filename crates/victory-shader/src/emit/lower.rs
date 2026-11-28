@@ -254,6 +254,12 @@ struct Lower<'a> {
     /// Merged geometry stages: ring accesses and stream messages.
     geo: geometry::Geo<'a>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
+    /// `VICTORY_RECORD_VIEWS`: the host index of each descriptor load and
+    /// dword, made once in the load's block ([`Lower::heap_index`]).
+    record_view_at: HashMap<(Site, u8), V>,
+    /// The same for views at a user-data address (parameter, dword) and a
+    /// constant byte offset, made in the entry block.
+    record_view_entry: HashMap<(usize, u32, u32), V>,
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
     strides: HashMap<(usize, Site, u8), V>,
@@ -1825,6 +1831,8 @@ impl<'a> Lower<'a> {
             geo: geometry::Geo::new(x, plan),
             handles: HashMap::new(),
             strides: HashMap::new(),
+            record_view_at: HashMap::new(),
+            record_view_entry: HashMap::new(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
@@ -7013,10 +7021,7 @@ impl<'a> Lower<'a> {
         let slot = self.s.m.bin(c, Bin::LShr, at, shift);
         // `VICTORY_RECORD_VIEWS` (R2 option (d)): by the record's key in
         // the record map, as [`Self::heap_index`].
-        if matches!(root, Some(RootType::ResourceHeap | RootType::Table))
-            && !sampler
-            && record_views::on()
-        {
+        if root == Some(RootType::Table) && !sampler && record_views::on() {
             return Ok(self.record_view(slot, slot_view::FETCHED));
         }
         // `VICTORY_RECORD_INDEX`: by the record's own index, as
@@ -7038,7 +7043,88 @@ impl<'a> Lower<'a> {
 
     /// The heap index of the descriptor at dword `first` of what the scalar
     /// load at `load` reads, computed in the current block.
+    ///
+    /// `VICTORY_RECORD_VIEWS`: computed once per load and dword, in the
+    /// block the load's IR block ends in (it dominates every use of what
+    /// the load read), so the record and map reads are not made again in
+    /// each block that uses the view (a warm-up 5x slower, run 698).
     fn heap_index(&mut self, load: Site, first: u8, sampler: bool) -> Result<V, Why> {
+        let table = self
+            .scalar
+            .get(&load)
+            .and_then(|a| self.x.native.layout.get(a.param))
+            .is_some_and(|p| p.root == RootType::Table);
+        if sampler || !table || !record_views::on() {
+            return self.heap_index_here(load, first, sampler);
+        }
+        // A table's view at a user-data address and a constant offset is
+        // found once for the program, in the entry block (the user data is
+        // read there), whichever loads read it.
+        let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
+        let entry_key = match &li.fields {
+            Fields::Smem {
+                base: Operand::Scalar { code, .. },
+                offset,
+                soffset: Operand::Scalar { code: NULL, .. },
+                ..
+            } => li
+                .read(Reg::S(*code))
+                .and_then(|b| self.params.get(&b).copied())
+                .map(|(param, dword)| {
+                    (
+                        param,
+                        dword,
+                        (*offset as u32).wrapping_add(4 * u32::from(first)),
+                    )
+                }),
+            _ => None,
+        };
+        if let Some(key) = entry_key
+            && let Some(&v) = self.record_view_entry.get(&key)
+        {
+            return Ok(v);
+        }
+        if let Some(&v) = self.record_view_at.get(&(load, first)) {
+            return Ok(v);
+        }
+        #[cfg(test)]
+        {
+            let heap = self
+                .scalar
+                .get(&load)
+                .and_then(|a| self.x.native.layout.get(a.param))
+                .is_some_and(|p| p.root == RootType::ResourceHeap);
+            record_views::LOOKUPS.with(|n| {
+                let mut v = n.get();
+                v[if entry_key.is_some() {
+                    0
+                } else if heap {
+                    2
+                } else {
+                    1
+                }] += 1;
+                n.set(v);
+            });
+        }
+        let at = if entry_key.is_some() {
+            self.s.entry
+        } else {
+            self.tail.get(load.0).copied().flatten().unwrap_or(self.cur)
+        };
+        let here = std::mem::replace(&mut self.cur, at);
+        let index = self.heap_index_here(load, first, sampler);
+        // (a guarded store may have split the block meanwhile: never here)
+        self.cur = if at == here { self.cur } else { here };
+        if let Ok(v) = index {
+            self.record_view_at.insert((load, first), v);
+            if let Some(key) = entry_key {
+                self.record_view_entry.insert(key, v);
+            }
+        }
+        index
+    }
+
+    fn heap_index_here(&mut self, load: Site, first: u8, sampler: bool) -> Result<V, Why> {
         let a = *self
             .scalar
             .get(&load)
@@ -7075,20 +7161,14 @@ impl<'a> Lower<'a> {
         }
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
         let slot = self.s.m.bin(c, Bin::LShr, addr, shift);
-        // `VICTORY_RECORD_VIEWS` (R2 option (d), D1): a view picked from
-        // the heap or read through a table is found by its record's key in
-        // the record map; a table the host made in dynamic slots is given
-        // as such; a record the map does not hold reads SLOT_VIEW's table.
-        if matches!(root, Some(RootType::ResourceHeap | RootType::Table))
-            && !sampler
-            && record_views::on()
-        {
-            let site = if root == Some(RootType::Table) {
-                slot_view::TABLE
-            } else {
-                slot_view::HEAP
-            };
-            return Ok(self.record_view(slot, site));
+        // `VICTORY_RECORD_VIEWS` (R2 option (d), D1): a view read through a
+        // table is found by its record's key in the record map; a table the
+        // host made in dynamic slots is given as such; a record the map does
+        // not hold reads SLOT_VIEW's table. Views picked from the heap stay
+        // SLOT_VIEW's (their slots are not the per-draw tables that go
+        // stale, and a lookup at each such load doubled the shaders' code).
+        if root == Some(RootType::Table) && !sampler && record_views::on() {
+            return Ok(self.record_view(slot, slot_view::TABLE));
         }
         // `VICTORY_RECORD_INDEX` (C2): a view picked from the heap is found
         // by the host index its record carries (tables as before).

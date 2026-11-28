@@ -80,7 +80,8 @@ impl RecordMap {
     }
 
     fn word(&self, bucket: u32, w: usize) -> *mut u32 {
-        (self.words as *mut u32).wrapping_add(bucket as usize * BUCKET_WORDS + w)
+        (self.words as *mut u32)
+            .wrapping_add(victory_shader::emit::record_map_word(bucket, w as u32) as usize)
     }
 
     fn read(&self, bucket: u32, w: usize) -> u32 {
@@ -271,8 +272,9 @@ pub(crate) mod tests {
         let stop: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
         let reader = std::thread::spawn(move || {
             let read = |b: usize, w: usize| {
+                let at = victory_shader::emit::record_map_word(b as u32, w as u32) as usize;
                 // SAFETY: inside the leaked mapping.
-                unsafe { (words as *const u32).add(b * 4 + w).read_volatile() }
+                unsafe { (words as *const u32).add(at).read_volatile() }
             };
             let (mut wrong, mut lost, mut passes) = (0u64, 0u64, 0u64);
             while !stop.load(Relaxed) {
