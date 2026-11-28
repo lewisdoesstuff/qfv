@@ -73,6 +73,23 @@ fn keyed(record: &[u8; RECORD]) -> [u8; RECORD] {
     r
 }
 
+/// Whether `record` is all a record of ours that names a live view, so
+/// that dword 3 may be written: our tag, words 1-2 a view that is there,
+/// and dwords 4-7 zero, as `descriptor::record` writes them and the title
+/// copies them. Run 677: the title reused memory in a live view heap for a
+/// list node whose first bytes kept a stale tag; the tag alone let a stamp
+/// into the node's pointer, which the title then followed.
+fn stamp_guard(record: &[u8; RECORD]) -> bool {
+    let word = |at: usize| u32::from_le_bytes(record[at..at + 4].try_into().unwrap_or_default());
+    let ok = word(0) == VIEW_TAG
+        && record[16..].iter().all(|&b| b == 0)
+        && super::super::view_alive(word(4), word(8));
+    if !ok {
+        RECORDS[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    ok
+}
+
 /// Sets dword 3 of the record at `handle` to `word` if its dwords 0-3 are
 /// still `seen`'s: one 16-byte compare-and-swap, so a record the title
 /// copies over it meanwhile (whole, as bytes) is never given another's
@@ -115,10 +132,10 @@ fn stamp(handle: u64, seen: &[u8; RECORD], word: u32) -> bool {
 
 /// Since the last line ([`records_on`]): records given their entry in
 /// dword 3, records the title changed before that could be done, records
-/// found by the entry their dword 3 named, records not on 16 bytes, and
-/// binds of the stand-in of zeros.
-pub(crate) static RECORDS: [std::sync::atomic::AtomicU64; 5] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+/// found by the entry their dword 3 named, records not on 16 bytes, binds
+/// of the stand-in of zeros, and records left unstamped by [`stamp_guard`].
+pub(crate) static RECORDS: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// R2.4 (`VICTORY_RECORD_TABLES`, `crate::draw`'s `record_table`): per
 /// host heap (by id), per entry, the GPU address the constant buffer view
@@ -470,7 +487,7 @@ impl HostHeap {
                 Some(e) => (e, false),
                 None => en.entry_for(&keyed(&record)),
             };
-            if records && e != 0 && named.is_none() {
+            if records && e != 0 && named.is_none() && stamp_guard(&record) {
                 restamp = Some(en.word(e));
             }
             // Not a view of ours (or no entry free): a null of the kind the
@@ -779,16 +796,18 @@ pub(crate) fn line(frames: f64) {
         );
     }
     if records_on() {
-        let [stamped, raced, named, unaligned, standin] =
-            [0, 1, 2, 3, 4].map(|i| RECORDS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+        let [stamped, raced, named, unaligned, standin, guarded] =
+            [0, 1, 2, 3, 4, 5].map(|i| RECORDS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
         tracing::info!(
             "view records per frame (VICTORY_RECORD_INDEX=1): {:.0} given their entry in dword 3, {:.1} changed by the title \
-             first, {:.0} found by the entry they named, {:.1} not on 16 bytes, {:.1} binds of the stand-in of zeros",
+             first, {:.0} found by the entry they named, {:.1} not on 16 bytes, {:.1} binds of the stand-in of zeros, \
+             {:.1} left unstamped (not all a live record of ours)",
             stamped as f64 / frames,
             raced as f64 / frames,
             named as f64 / frames,
             unaligned as f64 / frames,
-            standin as f64 / frames
+            standin as f64 / frames,
+            guarded as f64 / frames
         );
     }
 }
@@ -1013,7 +1032,22 @@ mod tests {
             return; // no host GPU
         };
         let word3 = |r: &[u8; RECORD]| u32::from_le_bytes(r[12..16].try_into().unwrap());
-        let mut slots = Slots([record(12345), [0; RECORD], record(777), [0; RECORD]]);
+        // Constant buffer views: named whole in their records, so live
+        // without a table entry ([`stamp_guard`]).
+        let constant = |address: u64| {
+            let [i, generation] = super::super::super::constant_words(address, 256).unwrap();
+            let mut r = [0u8; RECORD];
+            r[..4].copy_from_slice(&VIEW_TAG.to_le_bytes());
+            r[4..8].copy_from_slice(&i.to_le_bytes());
+            r[8..12].copy_from_slice(&generation.to_le_bytes());
+            r
+        };
+        let mut slots = Slots([
+            constant(0x1_0000),
+            [0; RECORD],
+            constant(0x2_0000),
+            [0; RECORD],
+        ]);
         heap.entry_write(5, slots.0[0].as_ptr() as u64, false);
         let e = heap.entry_of(5);
         assert_ne!(e, 0);
@@ -1070,11 +1104,22 @@ mod tests {
         };
         let ours = |r: &[u8; RECORD]| r[..4] == VIEW_TAG.to_le_bytes();
         let n_ours = records[..slots as usize].iter().filter(|r| ours(r)).count();
+        // Dwords 4-7 as `descriptor::record` writes them now (a dump from a
+        // build before had leftovers there).
+        for r in records.iter_mut().filter(|r| ours(r)) {
+            r[16..].fill(0);
+        }
         let word3 = |r: &[u8; RECORD]| u32::from_le_bytes(r[12..16].try_into().unwrap());
+        // Records naming a view that lives in this process (a table entry's
+        // view is gone here: those are left unstamped, as in a run).
+        let live = |r: &[u8; RECORD]| {
+            let w = |at: usize| u32::from_le_bytes(r[at..at + 4].try_into().unwrap());
+            ours(r) && super::super::super::view_alive(w(4), w(8))
+        };
         let check = |records: &[[u8; RECORD]], what: &str| {
             let mut bad = 0;
             for (title, r) in records[..slots as usize].iter().enumerate() {
-                if ours(r) && word3(r) & INDEX_MASK != heap.entry_of(title as u32) {
+                if live(r) && word3(r) & INDEX_MASK != heap.entry_of(title as u32) {
                     bad += 1;
                 }
             }
@@ -1102,6 +1147,7 @@ mod tests {
         let again = pass(records);
         let c2 = counts();
         check(records, "copied");
+        let n_live = records[..slots as usize].iter().filter(|r| live(r)).count();
         // Scramble: each record of ours takes the next one's dword 3.
         let words: Vec<u32> = records.iter().map(word3).collect();
         for (k, r) in records.iter_mut().enumerate() {
@@ -1123,10 +1169,31 @@ mod tests {
             e.len()
         };
         eprintln!(
-            "{path}: {slots} slots, {n_ours} records of ours, {distinct} entries; ns/record: first {first:.0}, \
-             copied {again:.0}, scrambled {scrambled:.0}; [stamped, raced, named, unaligned, stand-in]: \
+            "{path}: {slots} slots, {n_ours} records of ours ({n_live} live here), {distinct} entries; ns/record: first {first:.0}, \
+             copied {again:.0}, scrambled {scrambled:.0}; [stamped, raced, named, unaligned, stand-in, guarded]: \
              {c1:?} {c2:?} {c3:?}"
         );
         assert_eq!(c2[0], 0, "a copied record needs no stamp");
+    }
+
+    /// Run 677: the title reused memory in a live view heap for a list node
+    /// (its `next` pointer over dwords 2-3), a stale tag of ours left in
+    /// front. Such bytes are no record to stamp; a whole record of ours is.
+    #[test]
+    fn a_stale_tag_in_front_of_title_data_is_not_stamped() {
+        let [i, generation] = super::super::super::constant_words(0x1_0000, 256).unwrap();
+        let mut r = [0u8; RECORD];
+        r[..4].copy_from_slice(&VIEW_TAG.to_le_bytes());
+        r[4..8].copy_from_slice(&i.to_le_bytes());
+        r[8..12].copy_from_slice(&generation.to_le_bytes());
+        assert!(stamp_guard(&r), "a whole live record of ours");
+        let mut node = r;
+        node[8..16].copy_from_slice(&0x0000_0000_1362_ffe8u64.to_le_bytes());
+        assert!(!stamp_guard(&node), "a pointer where the view's words were");
+        let mut tail = r;
+        tail[16..24].copy_from_slice(&0xd04_1886a8u64.to_le_bytes());
+        assert!(!stamp_guard(&tail), "title bytes after the record's words");
+        // A table entry's record whose view is gone.
+        assert!(!stamp_guard(&record(7)));
     }
 }

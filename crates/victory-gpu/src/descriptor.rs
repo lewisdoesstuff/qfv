@@ -1338,13 +1338,19 @@ fn record(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
+    let sampler = matches!(view, View::Sampler(_) | View::ConsoleSampler(_));
     let [i, generation] = words_for(view);
-    // `VICTORY_RECORD_INDEX=1`: dword 3 cleared too, so a record made over
-    // another never carries the old one's host index; the heap sync gives
-    // it its own (`host::entries`).
-    if victory_shader::emit::record_index_on() {
+    // `VICTORY_RECORD_INDEX=1`: a view's record is written whole, dwords
+    // 3-7 zero, so a record made over another never carries the old one's
+    // host index, and the heap sync stamps dword 3 only into bytes that are
+    // all a record of ours (`host::entries::stamp_guard`: the title reuses
+    // heap memory for its own data, a stale tag left in front of it, run
+    // 677). Sampler records are 16 bytes: as before.
+    if victory_shader::emit::record_index_on() && !sampler {
         // SAFETY: as below; a view descriptor is 32 bytes.
-        unsafe { (handle as *mut [u32; 4]).write_unaligned([VIEW_TAG, i, generation, 0]) };
+        unsafe {
+            (handle as *mut [u32; 8]).write_unaligned([VIEW_TAG, i, generation, 0, 0, 0, 0, 0])
+        };
     } else {
         // SAFETY: the handle is a descriptor slot, at least 16 bytes.
         unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
