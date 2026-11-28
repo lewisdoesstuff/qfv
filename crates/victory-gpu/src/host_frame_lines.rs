@@ -96,6 +96,7 @@ impl Meter {
                 );
             }
         }
+        crate::list::lazy_line(frames);
         late_line(frames);
         #[cfg(feature = "diagnostics")]
         crate::stale_diag::line(frames);

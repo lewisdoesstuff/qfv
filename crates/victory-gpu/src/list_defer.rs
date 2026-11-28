@@ -150,6 +150,15 @@ impl Deferred {
         self.begin_as(on());
     }
 
+    /// Whether calls are being recorded now (after [`Deferred::begin_as`]).
+    pub(crate) fn is_recording(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .is_some()
+    }
+
     /// Starts a recording (`recording`) or runs calls as they come.
     pub(crate) fn begin_as(&self, recording: bool) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());

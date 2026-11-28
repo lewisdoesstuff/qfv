@@ -130,6 +130,11 @@ struct List {
     /// `VICTORY_DEFER_LISTS`: the calls recorded since the reset.
     #[cfg(windows)]
     deferred: crate::list_defer::Deferred,
+    /// `VICTORY_LIST_LAZY` ([`lazy_lists`]), latched at the list's making and
+    /// at each reset: the list holds a host list only from its close until
+    /// its submission takes it.
+    #[cfg(windows)]
+    lazy: std::sync::atomic::AtomicBool,
 }
 
 /// The [`crate::list_defer::Deferred`] of list `this`.
@@ -140,6 +145,21 @@ pub(crate) fn deferred_of<'a>(this: This) -> Option<&'a crate::list_defer::Defer
     }
     // SAFETY: the title passes one of our lists.
     Some(unsafe { &(*this.cast::<List>()).deferred })
+}
+
+/// Tests: list `this` records its calls (`recording`) or runs them as they
+/// come, latched as a reset latches it, [`lazy_lists`] with it: a list that
+/// runs its calls as they come holds a host list.
+#[cfg(all(windows, test))]
+pub(crate) fn begin_as_for_test(this: This, recording: bool) {
+    deferred_of(this).unwrap().begin_as(recording);
+    // SAFETY: the test's own list, not recording on another thread.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    let lazy = recording && lazy_lists();
+    list.lazy.store(lazy, std::sync::atomic::Ordering::Relaxed);
+    if !lazy && list.host.is_none() {
+        list.host = fresh_list();
+    }
 }
 
 /// One part of a title list cut at its waits: the waits the queue stands
@@ -294,6 +314,12 @@ fn pools() -> bool {
 /// after its reset, or a new one.
 #[cfg(windows)]
 pub(crate) fn fresh_list() -> Option<crate::host::HostList> {
+    fresh_list_as().0
+}
+
+/// [`fresh_list`], and whether it was made new (none idle).
+#[cfg(windows)]
+fn fresh_list_as() -> (Option<crate::host::HostList>, bool) {
     let idle = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         let taken = idle.0.pop();
@@ -303,9 +329,81 @@ pub(crate) fn fresh_list() -> Option<crate::host::HostList> {
         taken
     };
     match idle {
-        Some(Idle(list, _)) => Some(list),
-        None => crate::host::host().and_then(|h| h.new_list().ok()),
+        Some(Idle(list, _)) => (Some(list), false),
+        None => (crate::host::host().and_then(|h| h.new_list().ok()), true),
     }
+}
+
+/// Whether title lists that record their calls (`VICTORY_DEFER_LISTS`)
+/// hold a host list only from their close until their submission takes it
+/// (`VICTORY_LIST_LAZY=1`; off by default). Without it every title list
+/// holds one at all times: at its making, and a fresh one handed back at
+/// each submission, idle until its next close. The title keeps ~1.1k
+/// lists, so ~1.1k host lists (each two allocators, which keep their peak
+/// memory) against ~170 in the air (run 635; cpath/C6-LIST-POOL.md).
+#[cfg(windows)]
+pub(crate) fn lazy_lists() -> bool {
+    crate::toggled!("VICTORY_LIST_LAZY")
+}
+
+/// [`lazy_lists`] per frame: host lists taken at a close, of them made new
+/// (none idle: `new_list` on the title's thread), the microseconds taking
+/// them, host lists given back at a reset, submissions that left the list
+/// none.
+#[cfg(windows)]
+static LAZY: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// With the frame line: [`LAZY`] per frame. Nothing while none counted.
+#[cfg(windows)]
+pub(crate) fn lazy_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let [taken, made, us, given, left] = [0, 1, 2, 3, 4].map(|i| LAZY[i].swap(0, Relaxed));
+    if frames <= 0.0 || taken + given + left == 0 {
+        return;
+    }
+    let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len();
+    tracing::info!(
+        "host lists taken at a close (VICTORY_LIST_LAZY={}) per frame: {:.1}, {:.2} of them made new (none idle), {:.3} ms taking them (on the title's threads); {:.1} given back at a reset, {:.1} submissions left the list none; {idle} idle now",
+        u8::from(lazy_lists()),
+        taken as f64 / frames,
+        made as f64 / frames,
+        us as f64 / 1000.0 / frames,
+        given as f64 / frames,
+        left as f64 / frames,
+    );
+}
+
+/// A host list a lazy title list holds no longer, reset already: kept idle
+/// for [`fresh_list`] within the caps, as [`recycle`] keeps them.
+#[cfg(windows)]
+fn keep_idle(host: crate::host::HostList) {
+    LAZY[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if !pools() {
+        return;
+    }
+    let bytes = host.scratch_kept();
+    let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+        idle.0.push(Idle(host, bytes));
+        idle.1 += bytes;
+    }
+}
+
+/// A lazy list about to record into its host list (at its close, or a
+/// recording run at its reset): one is taken if it holds none.
+#[cfg(windows)]
+fn take_host(list: &mut List) {
+    if list.host.is_some() {
+        return;
+    }
+    use std::sync::atomic::Ordering::Relaxed;
+    let started = std::time::Instant::now();
+    let (host, made) = fresh_list_as();
+    LAZY[0].fetch_add(1, Relaxed);
+    LAZY[1].fetch_add(u64::from(made), Relaxed);
+    LAZY[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+    list.host = host;
 }
 
 /// The host sides of lists whose submission has run (submissions are
@@ -512,16 +610,10 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = fresh_list() else {
-            continue;
-        };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
+        let Some(host) = take_submitted(list) else {
             continue;
         };
         let earlier = std::mem::take(&mut list.earlier);
@@ -569,6 +661,25 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
     parts
 }
 
+/// The host list of a submitted list, taken: a lazy list ([`lazy_lists`])
+/// is left none, another a new, closed one for its next reset (`None`: no
+/// host list to take, or none to leave).
+#[cfg(windows)]
+fn take_submitted(list: &mut List) -> Option<crate::host::HostList> {
+    if list.lazy.load(std::sync::atomic::Ordering::Relaxed) {
+        let host = list.host.take();
+        if host.is_some() {
+            LAZY[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        return host;
+    }
+    let fresh = fresh_list()?;
+    // A new host list is open; the title's next call on its list is a
+    // reset, which wants it closed.
+    fresh.close();
+    list.host.replace(fresh)
+}
+
 /// Takes the host sides of submitted lists (each once, however often the
 /// submission names it) and leaves each list a new, closed host list for
 /// its next reset: what was taken, and which of them run in what order.
@@ -584,17 +695,11 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
-        let Some(fresh) = fresh_list() else {
-            continue;
-        };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
         let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let (host, uploads, state) = unsafe {
-            let Some(host) = (*list).host.replace(fresh) else {
+            let Some(host) = take_submitted(&mut *list) else {
                 continue;
             };
             let uploads =
@@ -682,6 +787,12 @@ fn new_list(
         return E_INVALIDARG;
     }
     tracing::debug!(kind, "command list");
+    #[cfg(windows)]
+    let deferred = crate::list_defer::Deferred::new();
+    // `VICTORY_LIST_LAZY`: a list that records its calls takes its host
+    // list at its close.
+    #[cfg(windows)]
+    let lazy = deferred.is_recording() && lazy_lists();
     let list = Box::new(List {
         object: if crate::device::newer() {
             Object::new(&NEWER_LIST_FUNCTIONS)
@@ -697,13 +808,7 @@ fn new_list(
         newer: [0; 256],
         uploads: Default::default(),
         #[cfg(windows)]
-        host: crate::host::host().and_then(|h| match h.new_list() {
-            Ok(list) => Some(list),
-            Err(e) => {
-                tracing::warn!(error = %e, "no host command list");
-                None
-            }
-        }),
+        host: if lazy { None } else { make_host() },
         #[cfg(windows)]
         state: {
             let mut state = crate::draw::State::default();
@@ -715,7 +820,9 @@ fn new_list(
         #[cfg(windows)]
         gate: Vec::new(),
         #[cfg(windows)]
-        deferred: crate::list_defer::Deferred::new(),
+        deferred,
+        #[cfg(windows)]
+        lazy: std::sync::atomic::AtomicBool::new(lazy),
     });
     #[cfg(not(windows))]
     let _ = pipeline;
@@ -753,6 +860,15 @@ extern "system" fn close(this: This) -> HRESULT {
     // threads.
     #[cfg(windows)]
     {
+        // `VICTORY_LIST_LAZY`: the host list the recorded calls go into.
+        if !this.is_null() {
+            // SAFETY: the title passes one of our lists, and records into
+            // it on this thread only.
+            let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+            if list.lazy.load(std::sync::atomic::Ordering::Relaxed) {
+                take_host(list);
+            }
+        }
         let me = crate::list_defer::Own::new(this);
         if crate::list_defer::close(this, move || {
             let _ = close(me.take());
@@ -770,6 +886,17 @@ extern "system" fn close(this: This) -> HRESULT {
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
     if allocator.is_null() {
         return E_INVALIDARG;
+    }
+    // `VICTORY_LIST_LAZY`: a recording never closed runs at the reset
+    // (`before_reset`), into a host list.
+    #[cfg(windows)]
+    if !this.is_null() && crate::list_defer::recording(this) {
+        // SAFETY: the title passes one of our lists, and neither records
+        // into it nor submits it during its reset.
+        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        if list.lazy.load(std::sync::atomic::Ordering::Relaxed) {
+            take_host(list);
+        }
     }
     // `VICTORY_DEFER_LISTS`: what the list recorded has run first.
     #[cfg(windows)]
@@ -795,15 +922,48 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.gate.clear();
     }
     #[cfg(windows)]
-    with_state(this, |host, state| {
-        host.reset();
-        state.reset(pipeline);
-    });
+    {
+        // SAFETY: as above.
+        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        // The draw state is reset with a host list or without one (a lazy
+        // list holds none between its submission and its close).
+        if let Some(host) = list.host.as_ref() {
+            host.reset();
+        }
+        list.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset(pipeline);
+        crate::list_defer::after_reset(this);
+        // `VICTORY_LIST_LAZY`, latched again: a lazy list gives back the host
+        // list it still holds (closed and never submitted, or held before
+        // the latch); another takes one if it holds none.
+        let lazy = list.deferred.is_recording() && lazy_lists();
+        list.lazy.store(lazy, std::sync::atomic::Ordering::Relaxed);
+        if lazy {
+            if let Some(host) = list.host.take() {
+                keep_idle(host);
+            }
+        } else if list.host.is_none() {
+            list.host = fresh_list();
+        }
+    }
     #[cfg(not(windows))]
     let _ = (this, pipeline);
-    #[cfg(windows)]
-    crate::list_defer::after_reset(this);
     S_OK
+}
+
+/// A host list open for recording, for a title list that is not lazy (as
+/// at its making before [`lazy_lists`]: a new one).
+#[cfg(windows)]
+fn make_host() -> Option<crate::host::HostList> {
+    crate::host::host().and_then(|h| match h.new_list() {
+        Ok(list) => Some(list),
+        Err(e) => {
+            tracing::warn!(error = %e, "no host command list");
+            None
+        }
+    })
 }
 
 /// A resource barrier as titles pass it: type, flags, then a resource and
@@ -2670,6 +2830,80 @@ mod tests {
         assert_eq!(release(allocator), 0);
     }
 
+    /// `VICTORY_LIST_LAZY`: a list that records its calls holds no host list
+    /// until its close; the calls land in the one it takes then; its
+    /// submission takes that one and leaves it none; its reset leaves it
+    /// none and resets its draw state. Without the switch it holds one
+    /// throughout, as before.
+    #[cfg(windows)]
+    #[test]
+    fn lazy_lists_take_a_host_list_at_close() {
+        if crate::host::host().is_none() {
+            eprintln!("lazy lists: no host device");
+            return;
+        }
+        let null = std::ptr::null();
+        let mut allocator = null;
+        assert_eq!(
+            create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator),
+            S_OK
+        );
+        let mut this = null;
+        assert_eq!(
+            create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut this),
+            S_OK
+        );
+        let lazy = crate::list_defer::on() && lazy_lists();
+        // SAFETY: the list is ours; looked at between the calls only.
+        let list = || unsafe { &*this.cast::<List>() };
+        assert_eq!(
+            list().host.is_none(),
+            lazy,
+            "a lazy list is made without one"
+        );
+        let source: Vec<u8> = (0..64u8).map(|i| i ^ 0x33).collect();
+        let landed = vec![0u8; 64];
+        state::stencil_ref(this, 7);
+        copy_memory(this, landed.as_ptr() as u64, source.as_ptr() as u64, 64, 0);
+        if lazy {
+            assert!(list().host.is_none(), "recording takes none");
+        }
+        assert_eq!(close(this), S_OK);
+        crate::list_defer::wait(this);
+        let host = list().host.as_ref().expect("a host list after the close");
+        assert_eq!(host.run_steps_for_test(), ["run"]);
+        assert_eq!(
+            landed, source,
+            "the calls ran into the list taken at the close"
+        );
+        let (taken, order) = detach(&[this]);
+        assert_eq!((taken.len(), order), (1, vec![0]));
+        assert_eq!(
+            list().host.is_none(),
+            lazy,
+            "the submission leaves a lazy list none"
+        );
+        drop(taken);
+        assert_eq!(reset(this, allocator, null), S_OK);
+        assert_eq!(
+            list().host.is_none(),
+            lazy,
+            "a lazy list holds none after its reset"
+        );
+        // Recorded and closed again: a host list is taken again.
+        state::stencil_ref(this, 9);
+        assert_eq!(close(this), S_OK);
+        crate::list_defer::wait(this);
+        assert!(list().host.is_some());
+        // A reset of a list closed and never submitted gives its host list
+        // back (lazy) or keeps it.
+        assert_eq!(reset(this, allocator, null), S_OK);
+        assert_eq!(list().host.is_none(), lazy);
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        assert_eq!(release(this), 0);
+        assert_eq!(release(allocator), 0);
+    }
+
     /// `VICTORY_DEFER_LISTS`: a list that records its calls and runs them
     /// on our threads at close receives what a list that runs them at once
     /// receives: the same calls in the same order, with the same values and
@@ -2742,8 +2976,8 @@ mod tests {
         let slot_at = |i: usize| slots[i * 16..].as_ptr() as u64;
 
         journal::start();
-        crate::list::deferred_of(now).unwrap().begin_as(false);
-        crate::list::deferred_of(later).unwrap().begin_as(true);
+        begin_as_for_test(now, false);
+        begin_as_for_test(later, true);
         let landed_at = landed.as_ptr() as u64;
         let record = |l: This| {
             set_pipeline(l, null);
@@ -2942,7 +3176,7 @@ mod tests {
         // Calls recorded but never closed run at the reset; after it the
         // list follows the switch (latched at reset): off, it runs its
         // calls as they come; on, it records them until its close.
-        crate::list::deferred_of(later).unwrap().begin_as(true);
+        begin_as_for_test(later, true);
         state::stencil_ref(later, 1);
         assert!(journal::take(later).is_empty());
         assert_eq!(reset(later, allocator, null), S_OK);
