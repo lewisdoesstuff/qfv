@@ -152,13 +152,23 @@ pub(crate) static R1_FORCE: AtomicU8 = AtomicU8::new(0);
 #[cfg(feature = "diagnostics")]
 pub(crate) static CLASS_COST: [[[AtomicU64; 2]; KINDS]; CLASSES] =
     [const { [const { [const { AtomicU64::new(0) }; 2] }; KINDS] }; CLASSES];
-/// Classes: in R1; in the table, shader-written; a window outside buffers;
-/// any other (outside the table, or in the PC's memory).
+/// Classes: in R1; in the table, not in R1 (shader-written, or R1 off); a
+/// window outside buffers; and outside the table: in the PC's memory under
+/// 64 KiB, in the PC's memory from 64 KiB, in the card's memory not on
+/// C4-3's tiles (start or size off a 64 KiB line, or C4-3 off), on its
+/// tiles but out of the table (overlapping another copy there, or above it).
 #[cfg(feature = "diagnostics")]
-pub(crate) const CLASS_NAMES: [&str; CLASSES] =
-    ["R1", "table, shader-written", "window", "outside the table"];
+pub(crate) const CLASS_NAMES: [&str; CLASSES] = [
+    "R1",
+    "table, not in R1",
+    "window",
+    "outside: PC memory under 64 KiB",
+    "outside: PC memory from 64 KiB",
+    "outside: card, not on table tiles",
+    "outside: card, overlapping or above",
+];
 #[cfg(feature = "diagnostics")]
-const CLASSES: usize = 4;
+const CLASSES: usize = 7;
 /// Kinds: refresh (`update`), per-draw noting (`refresh`), snapshot at
 /// submission (`writing`), the worker's merge under flights
 /// (`merge_under_writes`), the relay's merge (`relay_merge`), copy-back
@@ -243,7 +253,7 @@ pub(crate) fn class_line(frames: f64) {
         .map(|x| x.swap(0, Ordering::Relaxed))
         .collect();
     tracing::info!(
-        "copies' cost per frame by class (summed over threads; diagnostics): {}; R1 drain (VICTORY_R1_DRAIN): {:.0} refreshes by marks spanning {:.0} pages, {:.0} marked runs asked ({:.0} pages), {} askings refused, {:.0} refreshes outside a standing asking (the old way); {:.0} pages remapped (marked whole)",
+        "copies' cost per frame by class (summed over threads; diagnostics): {}; R1 drain (VICTORY_R1_DRAIN): {:.0} refreshes by marks spanning {:.0} pages, {:.0} marked runs asked ({:.0} pages), {} askings refused, {:.0} refreshes outside a standing asking (the old way), {:.0} outside one but all guarded view memory (drained); {:.0} pages remapped (marked whole)",
         parts.join("; "),
         d[0] as f64 / frames,
         d[1] as f64 / frames,
@@ -251,6 +261,7 @@ pub(crate) fn class_line(frames: f64) {
         d[3] as f64 / frames,
         d[4],
         d[5] as f64 / frames,
+        d[6] as f64 / frames,
         crate::r1dirty::REMAPPED.swap(0, Ordering::Relaxed) as f64 / frames,
     );
 }
@@ -274,7 +285,7 @@ const R1_NEVER: u8 = 2;
 
 /// R1 slice 2, since the last line: refreshes by marks, pages they span,
 /// runs marked (askings), pages marked, askings refused.
-pub(crate) static R1_DRAIN: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+pub(crate) static R1_DRAIN: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// R1, since the last line: copies that went into R1, that left it, bytes
 /// copied whole to bring CPU sides back; refreshes of copies whose memory
@@ -3907,7 +3918,12 @@ impl Shadow {
         } else if self.window {
             2
         } else {
-            3
+            match &self.card {
+                None if self.len < 64 << 10 => 3,
+                None => 4,
+                Some(c) if c.c4.is_none() => 5,
+                Some(_) => 6,
+            }
         }
     }
 
@@ -5086,11 +5102,25 @@ impl Shadow {
     fn r1_update(&self, from: usize, to: usize) -> Option<usize> {
         // Write-watched pages are marked only when a walk notes them: the
         // range must lie in a standing asking ahead, else the old way asks.
-        if !crate::watch::ahead_covers(from, to) {
-            R1_DRAIN[5].fetch_add(1, Ordering::Relaxed);
-            return None;
-        }
+        // Guarded view memory needs no walk: its faults mark at once (the
+        // handler's fast path), so a range all of it is drained anyway.
         let (first, last) = (from / PAGE, to.div_ceil(PAGE));
+        // Holes are asked every time: one filled with no one telling is
+        // found only by an asking.
+        let mut holes = false;
+        for page in first..last {
+            if crate::watch::block_absent(page) {
+                crate::r1dirty::mark(page);
+                holes = true;
+            }
+        }
+        if !crate::watch::ahead_covers(from, to) {
+            if holes || !(first..last).all(|page| crate::watch::block_open(page).is_some()) {
+                R1_DRAIN[5].fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            R1_DRAIN[6].fetch_add(1, Ordering::Relaxed);
+        }
         let runs = crate::r1dirty::take(first, last);
         R1_DRAIN[0].fetch_add(1, Ordering::Relaxed);
         R1_DRAIN[1].fetch_add((last - first) as u64, Ordering::Relaxed);

@@ -127,6 +127,11 @@ fn virtual_alloc(
     // As the title asked, for the GPU side (lazy copy-back takes
     // write-combined placeholders only).
     let (asked_kind, asked_protect) = (kind, protect);
+    // The hint census (diagnostics): calls into a reservation carry bits of
+    // their own (commits, parts of a placeholder split off).
+    if !base.is_null() {
+        victory_gpu::title_memory_within_hint(base as usize, size, protect, kind);
+    }
     let (lowest, uncapped) = address_range(flags);
     let highest = table_capped(uncapped);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
@@ -665,6 +670,8 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     if n.checked_mul(PAGE).filter(|&s| s > 0).is_none() {
         return 0;
     }
+    // The hint census (diagnostics): the flags as asked.
+    victory_gpu::title_memory_physical_hint(n * PAGE, flags);
     // Pagefile-backed sections, their pages committed when first mapped or
     // written (`commit`): the title asks for 6.1 GiB at once, which a busy
     // host often cannot commit (error 1450). One section for the whole

@@ -107,7 +107,7 @@ mod bytes;
 mod c4push;
 mod c4read;
 mod hints;
-pub use hints::title_memory_alloc_hint;
+pub use hints::{title_memory_alloc_hint, title_memory_physical_hint, title_memory_within_hint};
 #[cfg(windows)]
 mod c4table;
 #[cfg(all(windows, feature = "diagnostics"))]

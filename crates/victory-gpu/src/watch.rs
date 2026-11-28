@@ -1580,6 +1580,12 @@ fn unclean(g: &mut Guards, block: usize, why: u8) {
     *b = (*b).max(seq);
 }
 
+/// Whether `block` is noted absent (a hole the title may fill with no one
+/// telling: only an asking finds it, `look_at_holes`). R1 slice 2.
+pub(crate) fn block_absent(block: usize) -> bool {
+    states::STATES.get(block) & states::ABSENT != 0
+}
+
 /// For guarded view memory, whether `block` is open (written since it was
 /// last guarded) by its state byte, with no lock; `None` for memory the
 /// guards don't know (write-watched). (`crate::r1probe`; R1 slice 2.)

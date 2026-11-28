@@ -68,7 +68,7 @@ mod on {
         };
         p[at].count += 1;
         p[at].reserved += bytes;
-        if source == 0 && kind & 0x1000 != 0 {
+        if source != 1 && kind & 0x1000 != 0 {
             p[at].committed += bytes;
         }
         (at + 1) as u8
@@ -90,6 +90,19 @@ mod on {
     pub(super) fn reserved(at: usize, len: usize, protect: u32, kind: u32) {
         let g = id(0, protect, u64::from(kind), len as u64);
         set(at, len, g);
+    }
+
+    /// A call into a reservation (`base` given: a commit, or a part of a
+    /// placeholder split off): its pages take its bits.
+    pub(super) fn within(at: usize, len: usize, protect: u32, kind: u32) {
+        let g = id(2, protect, u64::from(kind), len as u64);
+        set(at, len, g);
+    }
+
+    /// Physical pages allocated with `flags` (counted; where they are
+    /// mapped is not followed).
+    pub(super) fn physical(bytes: usize, flags: u64) {
+        id(3, 0, flags, bytes as u64);
     }
 
     pub(super) fn allocated(at: usize, len: usize, attributes: u64) {
@@ -118,6 +131,9 @@ mod on {
     /// documentation of the protection and memory type values; checked
     /// against the writes counted beside it).
     fn decode(source: u8, protect: u32, kind: u64) -> String {
+        if source == 3 {
+            return "physical pages' flags".to_string();
+        }
         if source == 1 {
             let t = (kind >> 29) & 0xf;
             let name = match t {
@@ -175,14 +191,19 @@ mod on {
                     (
                         format!(
                             "{} ({}) protect {:#x} {} {:#x}: {} allocations, {} MB reserved, {} MB committed",
-                            if x.source == 0 {
-                                "reservation"
-                            } else {
-                                "XMemAlloc"
+                            match x.source {
+                                0 => "reservation",
+                                1 => "XMemAlloc",
+                                2 => "commit or split in a reservation",
+                                _ => "physical pages",
                             },
                             decode(x.source, x.protect, x.kind),
                             x.protect,
-                            if x.source == 0 { "kind" } else { "attributes" },
+                            match x.source {
+                                0 | 2 => "kind",
+                                1 => "attributes",
+                                _ => "flags",
+                            },
                             x.kind,
                             x.count,
                             x.reserved >> 20,
@@ -230,6 +251,24 @@ pub fn title_memory_alloc_hint(at: usize, len: usize, attributes: u64) {
     on::allocated(at, len, attributes);
     #[cfg(not(feature = "diagnostics"))]
     let _ = (at, len, attributes);
+}
+
+/// victory-hle's xmem: a call into a reservation (`base` given) with what
+/// was asked. Diagnostics only.
+pub fn title_memory_within_hint(at: usize, len: usize, protect: u32, kind: u32) {
+    #[cfg(feature = "diagnostics")]
+    on::within(at, len, protect, kind);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (at, len, protect, kind);
+}
+
+/// victory-hle's xmem: physical pages allocated with `flags`.
+/// Diagnostics only.
+pub fn title_memory_physical_hint(bytes: usize, flags: u64) {
+    #[cfg(feature = "diagnostics")]
+    on::physical(bytes, flags);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (bytes, flags);
 }
 
 /// `watch::title_memory_reserved`: a reservation and what was asked.
