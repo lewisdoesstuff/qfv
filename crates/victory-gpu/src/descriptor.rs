@@ -515,7 +515,7 @@ impl Heap {
     /// `VICTORY_RECORD_INDEX=1`, a shader-visible view heap: the bytes of
     /// its records, which the card reads in place (`c4push`).
     fn records_len(&self) -> Option<u64> {
-        (victory_shader::emit::record_index_on()
+        ((victory_shader::emit::record_index_on() || host::record_views::on())
             && self.desc.kind == VIEWS_KIND
             && self.desc.flags & SHADER_VISIBLE != 0)
             .then(|| u64::from(self.desc.count) * 32)

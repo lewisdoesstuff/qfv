@@ -65,7 +65,9 @@ const GEN_LAST: u16 = (1 << victory_shader::emit::RECORD_GEN_BITS) - 1;
 /// What entries are keyed by: the whole record, or with [`records_on`]
 /// its dwords 0-2 (the rest zero: dword 3 is ours, 4-7 unused).
 fn keyed(record: &[u8; RECORD]) -> [u8; RECORD] {
-    if !records_on() {
+    // `VICTORY_RECORD_VIEWS`: the card reads dwords 0-2 alone, so records
+    // equal in them share an entry (and a bucket of the map).
+    if !records_on() && !super::record_views::on() {
         return *record;
     }
     let mut r = [0u8; RECORD];
@@ -237,6 +239,11 @@ pub(crate) static TABLE_COUNTS: [std::sync::atomic::AtomicU64; 10] =
 /// R2.4: whether tables with constants are read at their title slots
 /// (`VICTORY_RECORD_TABLES`, toggled!, off; with entries).
 pub(crate) fn record_tables() -> bool {
+    // R2.4 and `VICTORY_RECORD_VIEWS` both bind tables at their title slots;
+    // the map's way wins.
+    if super::record_views::on() {
+        return false;
+    }
     crate::toggled!("VICTORY_RECORD_TABLES")
 }
 
@@ -455,6 +462,10 @@ pub(super) struct Entries {
     /// freed, and where the card's table of them is mapped (0: none).
     gens: Vec<u16>,
     gen_table: usize,
+    /// `VICTORY_RECORD_VIEWS=1`: the record map, and its keys by host
+    /// index (the map's buffer from `RECORD_MAP_KEYS_AT`; 0: none).
+    map: Option<super::record_map::RecordMap>,
+    map_keys: usize,
 }
 
 impl Entries {
@@ -484,7 +495,59 @@ impl Entries {
             nulls: HashMap::new(),
             gens: vec![1; if gen_table != 0 { count as usize } else { 0 }],
             gen_table,
+            map: None,
+            map_keys: 0,
         }
+    }
+
+    /// `VICTORY_RECORD_VIEWS=1`: the record map is in `words` (cleared).
+    ///
+    /// # Safety
+    /// `words` is the record map's buffer
+    /// (`RECORD_MAP_BUFFER_BYTES`, 64-byte aligned), living as long as
+    /// these entries.
+    pub(super) unsafe fn set_map(&mut self, words: *mut u32) {
+        // SAFETY: as the caller says; the map is its first part.
+        self.map = Some(unsafe {
+            super::record_map::RecordMap::new(
+                words,
+                victory_shader::emit::RECORD_MAP_GROUPS_LOG2,
+                self.records.len() as u32,
+            )
+        });
+        self.map_keys = words as usize + victory_shader::emit::RECORD_MAP_KEYS_AT as usize;
+    }
+
+    /// The record map (tests).
+    #[cfg(test)]
+    pub(crate) fn map_for_tests(&self) -> Option<&super::record_map::RecordMap> {
+        self.map.as_ref()
+    }
+
+    /// Entry `e` (made for draws from `record`) into the record map: its
+    /// key written (verify's table), then the map's bucket. Nothing for a
+    /// record not of ours.
+    fn put_in_map(&mut self, e: u32, record: &[u8; RECORD]) {
+        let Some(map) = self.map.as_mut() else {
+            return;
+        };
+        let Some((i, g)) = super::record_views::key_of(record) else {
+            return;
+        };
+        if map.has(e) && map.find(i, g) == Some(e) {
+            return;
+        }
+        if e < 1 << 21 {
+            // SAFETY: inside the keys (two dwords per host index below
+            // 2^21); only the entries' owner writes them.
+            unsafe {
+                let at = (self.map_keys as *mut u32).add(2 * e as usize);
+                at.write_volatile(i);
+                at.add(1).write_volatile(g);
+            }
+        }
+        let put = map.insert(i, g, e, crate::host::finished());
+        super::record_views::note_put(!put);
     }
 
     /// The dword 3 that names entry `e` ([`records_on`]); 0 for none.
@@ -644,9 +707,12 @@ impl HostHeap {
         // place as `mirror` reads it.
         let record = unsafe { (handle as *const [u8; RECORD]).read_unaligned() };
         let records = records_on();
+        // `VICTORY_RECORD_VIEWS`: entries are made for draws by the sync,
+        // when first named (draws make none).
+        let all = super::record_views::on();
         // The card reads the record where it is: its page goes up with the
         // next push (`crate::c4push`; a stamp below lands before it too).
-        if records {
+        if records || all {
             crate::c4push::mark(handle, RECORD as u64);
         }
         let mut null_new = None;
@@ -690,7 +756,8 @@ impl HostHeap {
             // slot was when the title wrote the record again.
             let remake = !fresh && self.take_unmade(e);
             COUNTS[5].fetch_add(u64::from(remake), Relaxed);
-            if !fresh && !for_draw && null_new.is_none() && !remake {
+            let unready = all && e != 0 && !bit(&self.ready, e);
+            if !fresh && !for_draw && null_new.is_none() && !remake && !unready {
                 COUNTS[0].fetch_add(u64::from(e != 0), Relaxed);
                 let store = self.entry_named(&mut en, title, e, None);
                 drop(en);
@@ -718,10 +785,14 @@ impl HostHeap {
         }
         // A new entry is made; an existing one again only for a draw (one
         // left to draws is made by the first draw that reads it).
+        let for_draw = for_draw || all;
         let view = match e_handle {
             Some(h) if fresh || for_draw => self.mirror(e, h, for_draw),
             _ => None,
         };
+        if all && view.is_some() && e != 0 {
+            self.set_ready(e, true);
+        }
         // R2.4: a new constant entry is made viewing its copy now, before
         // any list can read it, so no draw has to make it over later.
         if fresh
@@ -733,6 +804,9 @@ impl HostHeap {
             TABLE_COUNTS[5].fetch_add(1, Relaxed);
         }
         let mut en = entries.lock().unwrap_or_else(|e| e.into_inner());
+        if all && view.is_some() && e != 0 {
+            en.put_in_map(e, &record);
+        }
         let store = self.entry_named(&mut en, title, e, e_handle);
         drop(en);
         if store {
@@ -1092,6 +1166,11 @@ impl HostHeap {
                 // Named again meanwhile (the same record came back).
                 if en.refs[e as usize] == 0 {
                     en.records[e as usize] = [0; RECORD];
+                    // Out of the record map before its slot is made null:
+                    // a submission begun from here on reads the tomb.
+                    if let Some(map) = en.map.as_mut() {
+                        map.remove(e, crate::host::started());
+                    }
                     done.push(e);
                 }
             }
@@ -1148,6 +1227,7 @@ pub(crate) fn line(frames: f64) {
     if !on() || frames <= 0.0 {
         return;
     }
+    super::record_views::line(frames);
     let [hit, made, none, freed, held, remade] =
         [0, 1, 2, 3, 4, 5].map(|i| COUNTS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     // Loud when the entries run out for long (run 680: none was freed, and

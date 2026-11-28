@@ -2066,6 +2066,23 @@ impl State {
                         }
                         continue;
                     }
+                    if srv && slot == victory_shader::emit::SLOT_RECORD_MAP {
+                        // Ours (`VICTORY_RECORD_VIEWS=1`): the bound view
+                        // heap's record map.
+                        match self.heap_record_map(list) {
+                            // SAFETY: an open list; the list holds the map's
+                            // buffer.
+                            Some(gpu) => unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, gpu);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, gpu);
+                                }
+                            },
+                            None => once!("a shader reads a record map with no view heap set"),
+                        }
+                        continue;
+                    }
                     if srv && slot == victory_shader::emit::SLOT_STRIDES {
                         // Ours, not the title's: the shader picks buffers
                         // from the view heap by an index it computes.
@@ -2131,6 +2148,21 @@ impl State {
                 }
             }
             for &(slot, param) in &stage.root_uavs {
+                if slot == victory_shader::emit::SLOT_RECORD_VERIFY {
+                    // Ours (`VICTORY_RECORD_VIEWS_VERIFY=1`): the counters.
+                    if let Some(gpu) = crate::descriptor::host::record_views::verify_gpu() {
+                        // SAFETY: an open list; the buffer lives as long as
+                        // the process.
+                        unsafe {
+                            if compute {
+                                l.SetComputeRootUnorderedAccessView(param, gpu);
+                            } else {
+                                l.SetGraphicsRootUnorderedAccessView(param, gpu);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if slot == victory_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty.
                     if let Some(m) = &memory {
@@ -2414,6 +2446,23 @@ impl State {
             Some(gpu) => Some(gpu),
             None => crate::descriptor::host::entries::records_standin(),
         }
+    }
+
+    /// `VICTORY_RECORD_VIEWS=1`: the bound view heap's record map, held by
+    /// the list (it may outlive the title's heap object).
+    fn heap_record_map(&self, list: &HostList) -> Option<u64> {
+        let heap = self
+            .heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .map(|&h| crate::descriptor::heap(h as This))
+            .find(|h| !h.samplers())?;
+        let (gpu, buffer) = heap.host()?.record_map()?;
+        const ONCE: usize = usize::MAX - 0x5f;
+        if list.first_use(ONCE) {
+            list.keep(buffer);
+        }
+        Some(gpu)
     }
 
     fn heap_buffers(&self, list: &HostList) -> Option<u64> {
@@ -3707,6 +3756,13 @@ impl State {
         let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
             return;
         };
+        // `VICTORY_RECORD_VIEWS`: the card finds the view by its record; the
+        // sync made its entry. Only readable here.
+        if host.has_entries() && crate::descriptor::host::record_views::on() {
+            budget!(TabEntryViews);
+            record_view_readable(list, host, index, handle, u.kind);
+            return;
+        }
         let made = if host.has_entries() && crate::descriptor::host::entries::readonly() {
             host.draw_slot(index, handle)
         } else {
@@ -5033,6 +5089,28 @@ fn table_again(list: &HostList, table: u64, n: u32, entries: &[&UsedResource], s
             && let Some(kind) = view_kind(&view)
         {
             readable(list, kind, &view);
+        }
+    }
+}
+
+/// `VICTORY_RECORD_VIEWS` ([`State::tables`]' table at its title slots):
+/// what a draw does for the view at title slot `index` (record at
+/// `handle`): the view made readable, its data brought up to date for this
+/// draw as before. The card finds the view's entry by the record; the heap
+/// sync made it.
+pub(crate) fn record_view_readable(
+    list: &HostList,
+    host: &crate::descriptor::host::HostHeap,
+    index: u32,
+    handle: u64,
+    kind: ResourceType,
+) {
+    if let Some(view) = crate::descriptor::view(handle) {
+        readable(list, kind, &view);
+        if crate::descriptor::host::is_texture_view(&view) {
+            host.texture_slot_tabled(index, true);
+        } else {
+            host.buffer_slot_tabled(index);
         }
     }
 }

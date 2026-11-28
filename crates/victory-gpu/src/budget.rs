@@ -151,6 +151,7 @@ pub(crate) enum K {
     TabRecordReadable,
     TabRecordKey,
     TabRecordHit,
+    TabEntryViews,
     Kinds,
 }
 
@@ -257,6 +258,7 @@ const NAMES: [&str; KINDS] = [
     "tables, R2.4: views made readable",
     "tables, R2.4: records read and hashed for the list's cache",
     "tables, R2.4: a list-cache hit's tail (constants again, views readable)",
+    "tables: read at title slots through the record map (readable only)",
 ];
 
 /// Whether the measurement is on (`VICTORY_FRAME_BUDGET`, not `0`).
