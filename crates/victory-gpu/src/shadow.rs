@@ -6857,9 +6857,9 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     // (The count again: a copy the sweep is taking out of its table at
     // this moment can still be alive for the weak handle.)
     if let Some(shadow) = found.filter(|_| TABLES_CHANGED.load(Ordering::SeqCst) == changes) {
-        LOOKUPS[0].fetch_add(1, Ordering::Relaxed);
+        crate::hot_count::add(&LOOKUPS[0], 1);
         if from_front {
-            FRONT_HITS.fetch_add(1, Ordering::Relaxed);
+            crate::hot_count::add(&FRONT_HITS, 1);
         } else if front {
             FRONT.with(|f| f.borrow_mut().put(changes, key, &shadow));
         }
@@ -6874,7 +6874,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         }
         return Some(shadow);
     }
-    LOOKUPS[1].fetch_add(1, Ordering::Relaxed);
+    crate::hot_count::add(&LOOKUPS[1], 1);
     let shadow = lookup_tables(address, len, any)?;
     FOUND.with(|f| {
         let f = &mut *f.borrow_mut();

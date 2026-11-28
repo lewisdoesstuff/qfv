@@ -243,7 +243,7 @@ pub(crate) fn copy(to: *mut u8, from: *const u8, len: usize) -> bool {
         return false;
     }
     if len < LEAST {
-        COUNT[4].fetch_add(1, Relaxed);
+        crate::hot_count::add(&COUNT[4], 1);
         return false;
     }
     if faulted_lately(from as usize, len) {
@@ -252,10 +252,10 @@ pub(crate) fn copy(to: *mut u8, from: *const u8, len: usize) -> bool {
     }
     let whole = in_place(to, from, len, split());
     if whole {
-        COUNT[0].fetch_add(1, Relaxed);
-        COUNT[1].fetch_add(len as u64, Relaxed);
+        crate::hot_count::add(&COUNT[0], 1);
+        crate::hot_count::add(&COUNT[1], len as u64);
     } else {
-        COUNT[2].fetch_add(1, Relaxed);
+        crate::hot_count::add(&COUNT[2], 1);
         note_fault(from as usize, len);
     }
     whole

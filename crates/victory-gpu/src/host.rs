@@ -258,11 +258,11 @@ fn sweep() {
 pub(crate) fn retire<T: 'static>(object: T) {
     let started = STARTED.load(Ordering::Acquire);
     if started <= FINISHED.load(Ordering::Acquire) {
-        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
+        crate::hot_count::add(&RETIREMENTS[0], 1);
         drop(object);
         return;
     }
-    RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+    crate::hot_count::add(&RETIREMENTS[1], 1);
     if crate::record_locks::on() {
         RETIRED_PARTS[crate::record_locks::part(RETIRED_PARTS.len())]
             .lock()
