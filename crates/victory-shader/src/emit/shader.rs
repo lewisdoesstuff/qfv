@@ -45,7 +45,7 @@ pub const RECORD_GEN_AT: u32 = SLOT_STRIDES_COUNT * 16;
 /// The root SRV `t<SLOT_RECORDS>` in [`ROOT_CBV_SPACE`] (`VICTORY_RECORD_INDEX=1`): a card copy
 /// of the bound view heap's 32-byte records, by title slot, whose dwords 3 and 4 are the host
 /// index and generation of the view the record names (`lower/record_index.rs`).
-pub const SLOT_RECORDS: u8 = 252;
+pub const SLOT_RECORDS: u8 = 251;
 
 /// Title memory by address (`resource::MEMORY`): console code reads and
 /// writes through raw 40-bit addresses it takes from root constants,
