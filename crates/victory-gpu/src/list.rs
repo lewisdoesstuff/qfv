@@ -336,14 +336,17 @@ fn fresh_list_as() -> (Option<crate::host::HostList>, bool) {
 
 /// Whether title lists that record their calls (`VICTORY_DEFER_LISTS`)
 /// hold a host list only from their close until their submission takes it
-/// (`VICTORY_LIST_LAZY=1`; off by default). Without it every title list
+/// (`VICTORY_LIST_LAZY`; on by default since run 636, `=0` off; latched
+/// per list at its making). Run 636 against 635: host lists alive
+/// 1,141-1,185 -> 770-824, system commit -1.4 to -1.9 GB, game private
+/// -1.1 GB, wall not worse (frame log 63 -> 61). Without it every title list
 /// holds one at all times: at its making, and a fresh one handed back at
 /// each submission, idle until its next close. The title keeps ~1.1k
 /// lists, so ~1.1k host lists (each two allocators, which keep their peak
 /// memory) against ~170 in the air (run 635; cpath/C6-LIST-POOL.md).
 #[cfg(windows)]
 pub(crate) fn lazy_lists() -> bool {
-    crate::toggled!("VICTORY_LIST_LAZY")
+    crate::toggled!("VICTORY_LIST_LAZY", on)
 }
 
 /// [`lazy_lists`] per frame: host lists taken at a close, of them made new
