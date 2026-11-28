@@ -9900,6 +9900,7 @@ impl Batch {
         if !refresh_once() || from >= to {
             return;
         }
+        budget!(BatchBrought);
         let (_, ranges) = current
             .entry(std::sync::Arc::as_ptr(shadow) as usize)
             .or_insert_with(|| (shadow.clone(), Vec::new()));

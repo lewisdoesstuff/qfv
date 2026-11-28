@@ -4611,14 +4611,16 @@ impl Shadow {
         } else {
             (from, to)
         };
-        let mut busy: Vec<(usize, usize)> = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .copied()
-            .filter(|&(a, e)| a < to && e > from)
-            .collect();
+        let mut busy: Vec<(usize, usize)> = {
+            budget!(ShadowPending);
+            self.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .copied()
+                .filter(|&(a, e)| a < to && e > from)
+                .collect()
+        };
         if !busy.is_empty() {
             // Around ranges shaders are writing: the gaps, each as below
             // (in the world most submissions have such ranges; copying the
@@ -4646,8 +4648,15 @@ impl Shadow {
             // The light refresh (`VICTORY_LIGHT_REFRESH`): nothing of the
             // range was written that the copy does not hold, and the
             // journal says so with nothing asked.
-            if crate::watch::light() && self.nothing_new(from, to) {
-                self.refresh_check(from, to);
+            let light = {
+                budget!(ShadowLight);
+                crate::watch::light() && self.nothing_new(from, to)
+            };
+            if light {
+                {
+                    budget!(ShadowLight);
+                    self.refresh_check(from, to);
+                }
                 #[cfg(feature = "diagnostics")]
                 {
                     use crate::copystat::{C, add};
@@ -4656,7 +4665,11 @@ impl Shadow {
                 }
                 return 0;
             }
-            if crate::watch::fast() && self.current(from, to) {
+            let memo_hit = {
+                budget!(ShadowMemo);
+                crate::watch::fast() && self.current(from, to)
+            };
+            if memo_hit {
                 #[cfg(feature = "diagnostics")]
                 {
                     use crate::copystat::{C, add};
@@ -4667,9 +4680,16 @@ impl Shadow {
                 }
                 return 0;
             }
-            if let Some((now, written, memo)) = crate::watch::writes_memo(from, to, true) {
+            let asked = {
+                budget!(ShadowAsk);
+                crate::watch::writes_memo(from, to, true)
+            };
+            if let Some((now, written, memo)) = asked {
                 self.watched.store(1, Ordering::Relaxed);
-                let copied = self.copy_stale(from, to, now, &written);
+                let copied = {
+                    budget!(ShadowStale);
+                    self.copy_stale(from, to, now, &written)
+                };
                 // Every stale page of the range is taken (in the range):
                 // the bytes are current as of the asking.
                 if let Some(memo) = memo.filter(|_| crate::watch::fast()) {
@@ -4690,7 +4710,10 @@ impl Shadow {
         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
-        self.copy(from, to);
+        {
+            budget!(ShadowWhole);
+            self.copy(from, to);
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
         to - from
