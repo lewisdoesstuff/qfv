@@ -282,18 +282,40 @@ pub(crate) fn after_reset(this: This) {
 /// The pool: closed recordings in the order given, run by its threads.
 struct Pool {
     queue: Mutex<VecDeque<(Vec<Rec>, Arc<Job>)>>,
+    /// Waited on by the first [`workers`] threads, which always take work.
     ready: Condvar,
+    /// Waited on (with a timeout) by the wide half, which takes work only
+    /// while [`wide`] is on.
+    wide_ready: Condvar,
 }
 
 impl Pool {
+    fn new() -> Pool {
+        Pool {
+            queue: Mutex::new(VecDeque::new()),
+            ready: Condvar::new(),
+            wide_ready: Condvar::new(),
+        }
+    }
+
     fn give(&self, recs: Vec<Rec>, job: Arc<Job>) {
         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         q.push_back((recs, job));
         COUNTS[5].fetch_max(q.len() as u64, Relaxed);
         drop(q);
-        // All: a thread of the wide half may be shut ([`wide`]) and go
-        // back to sleep without it.
-        self.ready.notify_all();
+        // One recording, one thread: one of the first half, which always
+        // takes work, and with the wide half on one of it too (whichever
+        // comes first takes it; the other finds nothing and sleeps again).
+        // No wake is lost: a thread of a half not asleep is running and
+        // looks at the queue, under its lock, before it sleeps again. The
+        // wide half while shut is not woken at all: it looks every 100 ms
+        // for a live flip on. Review3 §8 (run 688): `notify_all` here woke
+        // every pool thread ~247 times a frame for nothing, 3.5 thread-ms
+        // and the wake calls on the title's threads.
+        self.ready.notify_one();
+        if wide() {
+            self.wide_ready.notify_one();
+        }
     }
 
     fn work(&self, i: usize) {
@@ -312,11 +334,14 @@ impl Pool {
                     q = if i < workers() {
                         self.ready.wait(q).unwrap_or_else(|e| e.into_inner())
                     } else {
-                        self.ready
+                        self.wide_ready
                             .wait_timeout(q, std::time::Duration::from_millis(100))
                             .unwrap_or_else(|e| e.into_inner())
                             .0
                     };
+                    if q.is_empty() {
+                        EMPTY_WAKES.fetch_add(1, Relaxed);
+                    }
                 }
             };
             crate::gating_priority::apply();
@@ -333,10 +358,7 @@ impl Pool {
 fn pool() -> &'static Pool {
     static POOL: OnceLock<&'static Pool> = OnceLock::new();
     POOL.get_or_init(|| {
-        let pool: &'static Pool = Box::leak(Box::new(Pool {
-            queue: Mutex::new(VecDeque::new()),
-            ready: Condvar::new(),
-        }));
+        let pool: &'static Pool = Box::leak(Box::new(Pool::new()));
         for i in 0..2 * workers() {
             // Normal priority (the do-not list: no starving our own work).
             let spawned = std::thread::Builder::new()
@@ -356,17 +378,22 @@ fn pool() -> &'static Pool {
 /// recordings waiting for a thread at once.
 static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
+/// Since the last frame line: pool threads that woke (a wake, a timeout of
+/// the wide half, or spuriously) to an empty queue.
+static EMPTY_WAKES: AtomicU64 = AtomicU64::new(0);
+
 /// With the frame line: [`COUNTS`] per frame over `frames`. Nothing while
 /// no list recorded.
 pub(crate) fn line(frames: f64) {
     cpu_line(frames);
     let [lists, calls, waits, wait_us, run_us, most] =
         [0, 1, 2, 3, 4, 5].map(|i| COUNTS[i].swap(0, Relaxed));
+    let empty = EMPTY_WAKES.swap(0, Relaxed);
     if lists == 0 && calls == 0 {
         return;
     }
     tracing::info!(
-        "lists recorded and run on our threads (VICTORY_DEFER_LISTS={}, {} threads) per frame: {:.1} lists, {:.0} calls, run in {:.1} ms; submissions waited for {:.1} recordings still running, {:.2} ms (on the title's submitting thread); at most {most} waiting for a thread",
+        "lists recorded and run on our threads (VICTORY_DEFER_LISTS={}, {} threads) per frame: {:.1} lists, {:.0} calls, run in {:.1} ms; submissions waited for {:.1} recordings still running, {:.2} ms (on the title's submitting thread); at most {most} waiting for a thread; {:.1} pool wakes to an empty queue",
         u8::from(on()),
         active(),
         lists as f64 / frames,
@@ -374,6 +401,7 @@ pub(crate) fn line(frames: f64) {
         run_us as f64 / 1000.0 / frames,
         waits as f64 / frames,
         wait_us as f64 / 1000.0 / frames,
+        empty as f64 / frames,
     );
 }
 
@@ -447,6 +475,52 @@ fn cpu_line(frames: f64) {
             process.saturating_sub(p) as f64 / 1000.0 / frames,
             process.saturating_sub(p) as f64 / wall_us,
         );
+    }
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+
+    /// Every recording given runs, from several giving threads at once,
+    /// with each wake going to one thread: none is lost (a fresh pool of
+    /// the same threads as the process's).
+    #[test]
+    fn every_recording_given_runs_with_one_wake_each() {
+        let pool: &'static Pool = Box::leak(Box::new(Pool::new()));
+        for i in 0..2 * workers() {
+            std::thread::spawn(move || pool.work(i));
+        }
+        let ran: &'static AtomicU64 = Box::leak(Box::new(AtomicU64::new(0)));
+        let givers: Vec<_> = (0..4)
+            .map(|_| {
+                std::thread::spawn(move || {
+                    let mut jobs = Vec::new();
+                    for n in 0..500u64 {
+                        let job = Arc::new(Job {
+                            done: Mutex::new(false),
+                            ran: Condvar::new(),
+                        });
+                        let rec: Rec = Box::new(move || {
+                            ran.fetch_add(1, Relaxed);
+                        });
+                        pool.give(vec![rec], job.clone());
+                        jobs.push(job);
+                        // Now and then all threads asleep before the next.
+                        if n % 50 == 0 {
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                        }
+                    }
+                    for job in jobs {
+                        job.wait();
+                    }
+                })
+            })
+            .collect();
+        for g in givers {
+            g.join().unwrap();
+        }
+        assert_eq!(ran.load(Relaxed), 2000);
     }
 }
 

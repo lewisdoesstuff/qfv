@@ -1711,11 +1711,19 @@ mod tests {
                 "the GPU's write is at the title's address"
             );
             drop(placed);
-            // Half of it decommitted: turned down, the host not asked.
-            assert_ne!(
-                mem::VirtualFree(base.add(2 * K64).cast(), K64, mem::MEM_DECOMMIT),
-                0
-            );
+            // Half of it decommitted: turned down, the host not asked. (The
+            // pages stay locked until the runtime has let the heap go, which
+            // can lag behind the drop when the machine is busy: the suite
+            // in parallel failed it 1 in 6.)
+            let mut decommitted = false;
+            for _ in 0..200 {
+                if mem::VirtualFree(base.add(2 * K64).cast(), K64, mem::MEM_DECOMMIT) != 0 {
+                    decommitted = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(decommitted, "the pages are let go once the heap is");
             assert!(matches!(place_part(&device, start, len), Err(None)));
             mem::VirtualFree(base.cast(), 0, mem::MEM_RELEASE);
         }
