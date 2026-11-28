@@ -154,13 +154,13 @@ pub use bitcode::census;
 pub use lower::set_host_max_wave;
 pub use rect::rect_list_gs;
 pub use sampler::StaticSampler;
+pub use shader::{CBV_ROWS_MISSED, SLOT_CBV_ROWS, SLOT_CBV_ROWS_COUNT, constants_aligned};
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_ADDRESSES_AT, SLOT_FAULTS,
     SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_GROUP_BASE,
     USER_MEMORY_BASE, USER_VIEW_ADDRESS, USER_VIEW_BIAS, constants_raw, set_view_heap_limit,
     view_heap_limit,
 };
-pub use shader::{SLOT_CBV_ROWS, SLOT_CBV_ROWS_COUNT, constants_aligned};
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;

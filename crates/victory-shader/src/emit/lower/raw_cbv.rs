@@ -32,6 +32,37 @@ impl Lower<'_> {
             })
     }
 
+    /// Whether each descriptor `src` can be has a view-heap index: loaded
+    /// from a table, or picked from the heap by index. The rows table holds 0
+    /// for every slot the host did not make on 256 bytes below, so adding its
+    /// rows is right for both: `VICTORY_PORT_CBV=aligned` reads them for
+    /// every such constant buffer, not only those the analysis proves are a
+    /// table's (run 350: "some readers skip the row offset").
+    fn heap_sourced(&self, src: &Source) -> bool {
+        let leaves = src.leaves();
+        !leaves.is_empty()
+            && leaves.iter().all(|leaf| match leaf {
+                Source::Loaded { load, .. } | Source::Fetched { load, .. } => self
+                    .scalar
+                    .get(load)
+                    .and_then(|a| self.x.native.layout.get(a.param))
+                    .is_some_and(|p| matches!(p.root, RootType::Table | RootType::ResourceHeap)),
+                _ => false,
+            })
+    }
+
+    /// Whether some descriptor `src` can be is a table's.
+    fn any_table_leaf(&self, src: &Source) -> bool {
+        src.leaves().iter().any(|leaf| match leaf {
+            Source::Loaded { load, .. } | Source::Fetched { load, .. } => self
+                .scalar
+                .get(load)
+                .and_then(|a| self.x.native.layout.get(a.param))
+                .is_some_and(|p| p.root == RootType::Table),
+            _ => false,
+        })
+    }
+
     /// Whether the constant buffer `src` is read as raw bytes
     /// (`VICTORY_PORT_CBV=1`, a table's).
     pub(super) fn table_constants_raw(&self, src: &Source) -> bool {
@@ -43,7 +74,17 @@ impl Lower<'_> {
     /// `t<SLOT_CBV_ROWS>` at its heap index), or `None` (not a table's, or
     /// the switch off).
     pub(super) fn constant_rows(&mut self, src: &Source) -> Result<Option<V>, Why> {
-        if !crate::emit::constants_aligned() || !self.table_sourced(src) {
+        if !crate::emit::constants_aligned() {
+            return Ok(None);
+        }
+        if !self.heap_sourced(src) {
+            // A table's constant buffer the rows cannot reach (a leaf with
+            // no heap index): the host may have made its view early, and
+            // this read would be off by its rows. Counted, to say whether it
+            // happens ([`crate::emit::CBV_ROWS_MISSED`]).
+            if self.any_table_leaf(src) {
+                crate::emit::CBV_ROWS_MISSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             return Ok(None);
         }
         let slot = match src {

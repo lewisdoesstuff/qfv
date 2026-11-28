@@ -152,7 +152,9 @@ pub(crate) fn line(frames: f64) {
     }
     if crate::port_cbv::aligned() {
         tracing::info!(
-            "renderer port 5 (VICTORY_PORT_CBV=aligned) per frame: tables' constant buffers filled because:              {unaligned:.0} not on 16 bytes, {over:.0} the view padded down to 256 bytes over 64 KiB,              {before:.0} the padded view's start before its copy's buffer, {short:.0} past the copy's end (or of no bytes)"
+            "renderer port 5 (VICTORY_PORT_CBV=aligned) per frame: tables' constant buffers filled because:              {unaligned:.0} not on 16 bytes, {over:.0} the view padded down to 256 bytes over 64 KiB,              {before:.0} the padded view's start before its copy's buffer, {short:.0} past the copy's end (or of no bytes); \
+             constant buffer reads translated without the rows (a table's descriptor with no heap index), since the start: {}",
+            victory_shader::emit::CBV_ROWS_MISSED.load(Relaxed)
         );
     }
     #[cfg(feature = "diagnostics")]

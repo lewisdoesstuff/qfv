@@ -218,6 +218,11 @@ pub fn constants_mode() -> u8 {
 /// rows the constant buffer view in view-heap slot `i` starts before the title's bytes (0 for
 /// every other slot).
 pub const SLOT_CBV_ROWS: u8 = 252;
+/// `VICTORY_PORT_CBV=aligned`: constant buffer reads translated since the start whose
+/// descriptor may be a table's but has a source with no view-heap index, so they read without
+/// the rows ([`constants_aligned`]; the host's port line says it).
+pub static CBV_ROWS_MISSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Dwords of the [`SLOT_CBV_ROWS`] buffer: heap indices are clamped to it.
 pub const SLOT_CBV_ROWS_COUNT: u32 = 1 << 21;
 
