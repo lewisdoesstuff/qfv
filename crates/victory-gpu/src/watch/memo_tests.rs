@@ -312,3 +312,22 @@ fn guarded_views_skip_the_kernel_asking() {
     assert!(memo.is_some());
     title_memory_remapped(v, 2 * BLOCK);
 }
+
+/// [`known_views`] (`VICTORY_VIEWS_ONCE`) answers as [`known_view`] does,
+/// range by range: a guarded view and plain watched memory.
+#[test]
+fn known_views_answer_as_known_view() {
+    let v = view(2);
+    let _ = writes_memo(v, v + 2 * BLOCK, true).unwrap();
+    let plain = watched(2);
+    let ranges = [
+        (v, v + BLOCK),
+        (plain, plain + PAGE),
+        (v + BLOCK, v + 2 * BLOCK),
+        (plain + PAGE, plain + 2 * PAGE),
+    ];
+    let one_by_one: Vec<bool> = ranges.iter().map(|&(s, _)| known_view(s)).collect();
+    assert_eq!(known_views(&ranges), one_by_one);
+    assert!(one_by_one[0] && !one_by_one[1]);
+    title_memory_remapped(v, 2 * BLOCK);
+}

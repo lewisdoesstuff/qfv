@@ -422,17 +422,81 @@ pub(crate) fn ahead_line(frames: f64) {
 /// 456 ms, in run 14). Ranges that are not write-watched, or lie alone, are
 /// left to `writes`.
 pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
-    lock_site!(AHEAD);
-    // View memory we guard is not write-watched: the asking would fail.
-    let mut pieces: Vec<(usize, usize)> = ranges
+    let known = views_once().then(|| known_views(ranges));
+    ask_ahead_known(ranges, known.as_deref());
+}
+
+/// Whether a submission's ranges are looked up in the guards once each,
+/// all under one taking of their lock and before the journal's
+/// ([`known_views`]), by [`ask_ahead`] and [`ask_once`]
+/// (`VICTORY_VIEWS_ONCE=1`; off by default; flips with the in-run A/B).
+/// Run 666: [`known_view`] took the guards' lock ~15,400 times a frame on
+/// the submitting thread (2.8 ms held), up to four times per range a
+/// submission, two of them holding the journal alone: most of
+/// `ask_ahead`'s 2.6 ms and `ask_once`'s 1.1 ms of the journal a frame.
+/// The answer is a hint (a range taken for view memory is left to
+/// [`writes`], one that is not is asked of the kernel, which fails on view
+/// memory): read a moment earlier it changes what is asked, not what is
+/// answered.
+fn views_once() -> bool {
+    crate::toggled!("VICTORY_VIEWS_ONCE")
+}
+
+/// [`known_view`] of each range's start, the guards' lock taken once (and
+/// not at all if the light refresh's bits answer every range).
+fn known_views(ranges: &[(usize, usize)]) -> Vec<bool> {
+    lock_site!(LOOKUPS);
+    if view_ask() {
+        return vec![false; ranges.len()];
+    }
+    let light = light();
+    let mut known: Vec<Option<bool>> = ranges
         .iter()
-        .filter(|r| r.0 < r.1 && !(fast() && known_view(r.0)))
-        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .map(|&(start, _)| {
+            let first = start / BLOCK;
+            (light && PUBLISHED.all(first, first + 1)).then_some(true)
+        })
         .collect();
-    if pieces.len() < 2 {
+    if known.iter().any(Option::is_none) {
+        let g = guards();
+        let viewed = view_known();
+        for (k, &(start, _)) in known.iter_mut().zip(ranges) {
+            if k.is_none() {
+                let first = start / BLOCK;
+                *k = Some(
+                    g.protected.contains(&first)
+                        || g.absent.contains(&first)
+                        || (viewed && g.viewed.contains(&first)),
+                );
+            }
+        }
+    }
+    known.into_iter().map(|k| k == Some(true)).collect()
+}
+
+/// [`ask_ahead`], with the ranges' [`known_view`] answers already found
+/// (`known`, [`views_once`]) or asked range by range (`None`).
+fn ask_ahead_known(ranges: &[(usize, usize)], known: Option<&[bool]>) {
+    lock_site!(AHEAD);
+    let is_view = |i: usize, start: usize| known.map_or_else(|| known_view(start), |k| k[i]);
+    // View memory we guard is not write-watched: the asking would fail.
+    let mut tagged: Vec<(usize, usize, bool)> = ranges
+        .iter()
+        .enumerate()
+        .filter(|&(i, r)| r.0 < r.1 && !(fast() && is_view(i, r.0)))
+        .map(|(i, &(start, end))| {
+            (
+                start / PAGE,
+                end.div_ceil(PAGE),
+                known.is_some_and(|k| k[i]),
+            )
+        })
+        .collect();
+    if tagged.len() < 2 {
         return;
     }
-    pieces.sort_unstable();
+    tagged.sort_unstable();
+    let mut pieces: Vec<(usize, usize)> = tagged.iter().map(|&(a, b, _)| (a, b)).collect();
     let mut j = journal();
     let j = &mut *j;
     // The submission's one asking stands ([`ask_once`]): what it does not
@@ -448,7 +512,15 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     // triippywhale d0581a55). `VICTORY_VIEW_ASK=1` asks as before.
     #[cfg(feature = "diagnostics")]
     let all = pieces.len();
-    pieces.retain(|&(first, _)| !known_view(first * PAGE));
+    if known.is_some() {
+        pieces = tagged
+            .iter()
+            .filter(|t| !t.2)
+            .map(|&(a, b, _)| (a, b))
+            .collect();
+    } else {
+        pieces.retain(|&(first, _)| !known_view(first * PAGE));
+    }
     #[cfg(feature = "diagnostics")]
     AHEAD_VIEWS.fetch_add(
         (all - pieces.len()) as u64,
@@ -571,8 +643,13 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     if light_kept() {
         look_at_holes(HOLES_A_LOOK);
     }
+    // With [`views_once`]: every range looked up once, here (after the
+    // holes' look, which can change what the guards know).
+    let known = views_once().then(|| known_views(ranges));
+    let is_view =
+        |i: usize, start: usize| known.as_ref().map_or_else(|| known_view(start), |k| k[i]);
     ask_once_end();
-    ask_ahead(ranges);
+    ask_ahead_known(ranges, known.as_deref());
     let mut j = journal();
     let j = &mut *j;
     if j.ahead.is_empty() {
@@ -585,7 +662,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     // such range asked again at each of its 70 flushes (run 76: 2,300
     // askings a frame with the switch on, as without it). They are asked
     // here, once; what is not write-watched stays with `writes`.
-    for &(start, end) in ranges {
+    for (i, &(start, end)) in ranges.iter().enumerate() {
         if start >= end {
             continue;
         }
@@ -593,14 +670,14 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         // only fail there, one failed kernel call for each such copy at
         // every submission, and `writes` answers it from the guards
         // (after triippywhale cc368c7c).
-        if known_view(start) {
+        if is_view(i, start) {
             #[cfg(feature = "diagnostics")]
             AHEAD_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             continue;
         }
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
         if !j.ahead.iter().any(|&(a, b)| a <= first && last <= b)
-            && !(fast() && known_view(start))
+            && !(fast() && is_view(i, start))
             && ask_kernel(j, first, last)
         {
             j.ahead.push((first, last));
@@ -1156,19 +1233,24 @@ fn changed_after(
 /// Guarded blocks of view memory.
 const BLOCK: usize = PAGE;
 
+/// `VICTORY_VIEW_ASK=1` (or `VICTORY_GUARD_ASK=1`): view memory is asked
+/// of the kernel as other memory ([`known_view`] says no).
+fn view_ask() -> bool {
+    static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASK.get_or_init(|| {
+        ["VICTORY_VIEW_ASK", "VICTORY_GUARD_ASK"]
+            .iter()
+            .any(|n| std::env::var_os(n).is_some_and(|v| v == "1"))
+    })
+}
+
 /// Whether the block holding `start` is view memory the guards already
 /// hold (read-only by our hand, or noted absent): asking the kernel's write
 /// watch about it can only fail. `VICTORY_VIEW_ASK=1` (or
 /// `VICTORY_GUARD_ASK=1`) asks the kernel anyway, as before.
 fn known_view(start: usize) -> bool {
     lock_site!(LOOKUPS);
-    static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let ask = *ASK.get_or_init(|| {
-        ["VICTORY_VIEW_ASK", "VICTORY_GUARD_ASK"]
-            .iter()
-            .any(|n| std::env::var_os(n).is_some_and(|v| v == "1"))
-    });
-    if ask {
+    if view_ask() {
         return false;
     }
     let first = start / BLOCK;
