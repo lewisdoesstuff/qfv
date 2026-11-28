@@ -1,4 +1,4 @@
-//! C4-2a (`inplace/C4-2.md`): one reserved buffer of 2^39 bytes kept in step
+//! C4-2a (`inplace/C4-2.md`): one reserved buffer of 2^37 bytes kept in step
 //! with the title's mappings, its tile `a >> 16` the title's 64 KiB page at
 //! address `a`. Nothing reads it yet: every tracked tile is mapped to one
 //! shared 64 KiB dummy tile (aliasing is legal, and costs no VRAM), so the
@@ -26,7 +26,13 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
 /// The table's bytes, and the title addresses it can stand for.
-pub(crate) const SPAN: u64 = 1 << 39;
+pub(crate) const SPAN: u64 = 1 << BITS;
+/// The table's size in bits: 2^37 (128 GiB). The title's highest address in
+/// run 632 is 2^36.0. Not 2^39: once mapped, the driver's private bytes
+/// follow the table's size, not the tiles (`c4_per_copy_cost`: 2^35 +15 MB,
+/// 2^37 +58 MB, 2^39 +202 MB for the same 49k tiles; C4-2.md). xmem caps
+/// GPU-visible reservations below it while the table is on.
+pub const BITS: u32 = 37;
 const TILE: u64 = 64 << 10;
 /// Regions in one `UpdateTileMappings`.
 const PER_CALL: usize = 4096;
@@ -42,7 +48,7 @@ pub fn on() -> bool {
         let on = std::env::var_os("VICTORY_C4_TABLE").is_some_and(|v| v == "1");
         if on {
             tracing::info!(
-                "C4-2a page table on (VICTORY_C4_TABLE=1): one reserved buffer of 2^39 bytes kept in step with title mappings, dummy-backed"
+                "C4-2a page table on (VICTORY_C4_TABLE=1): one reserved buffer of 2^37 bytes kept in step with title mappings, dummy-backed"
             );
         }
         on
@@ -84,7 +90,7 @@ fn table(device: &ID3D12Device) -> Option<&'static Table> {
             };
             let started = std::time::Instant::now();
             let mut buffer: Option<ID3D12Resource> = None;
-            // SAFETY: plain creation, 2^39 (never more: see the module).
+            // SAFETY: plain creation, 2^37 (never more than 2^39: see the module).
             let made = unsafe {
                 device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
             };
@@ -106,7 +112,7 @@ fn table(device: &ID3D12Device) -> Option<&'static Table> {
             };
             match (made, heap, buffer, dummy) {
                 (Ok(()), Ok(()), Some(buffer), Some(dummy)) => {
-                    crate::host::name(&buffer, || "C4 page table (2^39)".into());
+                    crate::host::name(&buffer, || "C4 page table (2^37)".into());
                     tracing::info!(
                         us = started.elapsed().as_micros() as u64,
                         "C4-2a page table made"
@@ -132,6 +138,26 @@ static PENDING: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
 /// regions, changes from page changes ignored as untracked, tiles above
 /// the table.
 static STATS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+/// Since the start: GPU-visible reservations that found no room under the
+/// cap and were made above it (out of the table), their bytes, and those
+/// that failed above it too.
+static OVER_CAP: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// xmem: a reservation found no room under [`BITS`] and was asked again
+/// uncapped (`made`: whether that worked). Its range stays out of the table.
+pub fn over_cap(size: usize, made: bool) {
+    OVER_CAP[0].fetch_add(1, Relaxed);
+    OVER_CAP[1].fetch_add(size as u64, Relaxed);
+    if !made {
+        OVER_CAP[2].fetch_add(1, Relaxed);
+    }
+    tracing::warn!(
+        size,
+        made,
+        "C4 page table: a GPU-visible reservation found no room under 2^{BITS}; asked again uncapped, it stays out of the table"
+    );
+}
 
 fn tiles(start: u64, len: u64) -> Option<std::ops::Range<u32>> {
     let end = start.checked_add(len.max(1))?;
@@ -318,7 +344,7 @@ pub(crate) fn line(frames: f64) {
     let s = STATS.each_ref().map(|s| s.swap(0, Relaxed));
     let tracked = TRACKED.lock().unwrap_or_else(|e| e.into_inner()).len() as u64;
     tracing::info!(
-        "C4-2a page table per frame: {:.1} flushes, {:.0} changes queued, {:.0} applied, {:.1} UpdateTileMappings calls, {:.0} regions, {:.3} ms of calls; the largest flush {} regions; untracked page changes left {:.0}; above 2^39 {}; tracked now {} tiles ({:.0} MB C4 would hold)",
+        "C4-2a page table per frame: {:.1} flushes, {:.0} changes queued, {:.0} applied, {:.1} UpdateTileMappings calls, {:.0} regions, {:.3} ms of calls; the largest flush {} regions; untracked page changes left {:.0}; above the table {}; reservations over the cap {} ({} MB, {} failed); tracked now {} tiles ({:.0} MB C4 would hold)",
         s[5] as f64 / frames,
         s[0] as f64 / frames,
         s[1] as f64 / frames,
@@ -328,6 +354,9 @@ pub(crate) fn line(frames: f64) {
         s[6],
         s[7] as f64 / frames,
         s[8],
+        OVER_CAP[0].load(Relaxed),
+        OVER_CAP[1].load(Relaxed) >> 20,
+        OVER_CAP[2].load(Relaxed),
         tracked,
         (tracked * TILE) as f64 / 1048576.0
     );
@@ -384,7 +413,7 @@ mod tests {
         FORCE.store(true, Relaxed);
         let device = gpu.device.clone();
         let queue = gpu.queue().clone();
-        let table = table(&device).expect("a 2^39 table");
+        let table = table(&device).expect("the table");
         // A marker in the dummy tile, through a buffer placed over it.
         let mut over: Option<ID3D12Resource> = None;
         // SAFETY: a buffer over the dummy heap, ours.
@@ -491,7 +520,10 @@ mod tests {
         flush(&device, &queue);
         assert_eq!(read(&mut gpu), [0; 3], "a copy that went: null");
         track(SPAN - TILE, 2 * TILE);
-        assert!(PENDING.lock().unwrap().is_empty(), "nothing above 2^39");
+        assert!(
+            PENDING.lock().unwrap().is_empty(),
+            "nothing above the table"
+        );
         // SAFETY: a plain query.
         assert!(unsafe { device.GetDeviceRemovedReason() }.is_ok());
         FORCE.store(false, Relaxed);

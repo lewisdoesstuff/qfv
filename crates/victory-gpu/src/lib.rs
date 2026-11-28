@@ -253,7 +253,7 @@ mod watch;
 mod write_sites;
 
 #[cfg(windows)]
-pub use c4table::on as c4_table_on;
+pub use c4table::{BITS as C4_TABLE_BITS, on as c4_table_on, over_cap as c4_table_over_cap};
 #[cfg(windows)]
 pub use host::on_failure;
 #[cfg(windows)]

@@ -81,14 +81,18 @@ fn address_range(flags: u64) -> (usize, usize) {
         (0, field) => 47 - field,
         _ => return (0, u32::MAX as usize),
     };
-    // C4-2a's page table stands for title addresses under 2^39 only
-    // (`victory_gpu::c4_table_on`; inplace/C4-2.md).
-    let bits = if victory_gpu::c4_table_on() {
-        bits.min(39)
-    } else {
-        bits
-    };
     (1 << 32, (1 << bits) - 1)
+}
+
+/// [`address_range`]'s highest address under C4's page table, which
+/// stands for title addresses under `victory_gpu::C4_TABLE_BITS` only
+/// (`victory_gpu::c4_table_on`; inplace/C4-2.md): the same without it.
+fn table_capped(highest: usize) -> usize {
+    if victory_gpu::c4_table_on() {
+        highest.min((1 << victory_gpu::C4_TABLE_BITS) - 1)
+    } else {
+        highest
+    }
 }
 
 pub extern "system" fn XMemVirtualAlloc(
@@ -123,7 +127,8 @@ fn virtual_alloc(
     // As the title asked, for the GPU side (lazy copy-back takes
     // write-combined placeholders only).
     let (asked_kind, asked_protect) = (kind, protect);
-    let (lowest, highest) = address_range(flags);
+    let (lowest, uncapped) = address_range(flags);
+    let highest = table_capped(uncapped);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
         HighestEndingAddress: highest as *mut c_void,
@@ -170,7 +175,7 @@ fn virtual_alloc(
     }
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
-    let at = unsafe {
+    let allocate = |parameter: &mut MEM_EXTENDED_PARAMETER| unsafe {
         VirtualAlloc2(
             GetCurrentProcess(),
             base,
@@ -178,13 +183,22 @@ fn virtual_alloc(
             kind,
             protect,
             if constrained {
-                &mut parameter
+                parameter
             } else {
                 std::ptr::null_mut()
             },
             constrained.into(),
         )
     };
+    let mut at = allocate(&mut parameter);
+    // No room under C4's cap: as asked, and the range stays out of the
+    // table (counted by it, as any above its span).
+    if at.is_null() && constrained && highest != uncapped {
+        requirements.HighestEndingAddress = uncapped as *mut c_void;
+        parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+        at = allocate(&mut parameter);
+        victory_gpu::c4_table_over_cap(size, !at.is_null());
+    }
     if base.is_null() && !at.is_null() {
         victory_gpu::title_memory_reserved(at as usize, size, asked_protect, asked_kind);
     }
