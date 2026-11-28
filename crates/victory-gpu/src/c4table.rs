@@ -346,8 +346,40 @@ mod tests {
     /// zeros; nothing above 2^39 is taken.
     #[test]
     fn the_table_follows_copies_and_page_changes() {
+        // The runtime's word on the calls (with the SDK layers installed).
+        if std::env::var_os("C4_TABLE_DEBUG").is_some() {
+            let mut debug: Option<ID3D12Debug> = None;
+            // SAFETY: plain query; before the device is made.
+            unsafe {
+                if D3D12GetDebugInterface(&mut debug).is_ok()
+                    && let Some(d) = debug
+                {
+                    d.EnableDebugLayer();
+                }
+            }
+        }
         let Some(mut gpu) = Gpu::new() else {
             return;
+        };
+        let messages = |device: &ID3D12Device| {
+            use windows::core::Interface;
+            let Ok(q) = device.cast::<ID3D12InfoQueue>() else {
+                return;
+            };
+            // SAFETY: the queue's own messages, read into buffers we size.
+            unsafe {
+                for i in 0..q.GetNumStoredMessages() {
+                    let mut len = 0usize;
+                    let _ = q.GetMessage(i, None, &mut len);
+                    let mut buf = vec![0u8; len];
+                    let m = buf.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                    if q.GetMessage(i, Some(m), &mut len).is_ok() {
+                        let text = std::ffi::CStr::from_ptr((*m).pDescription.cast());
+                        println!("c4 debug: {}", text.to_string_lossy());
+                    }
+                }
+                q.ClearStoredMessages();
+            }
         };
         FORCE.store(true, Relaxed);
         let device = gpu.device.clone();
@@ -392,22 +424,56 @@ mod tests {
         gpu.run(move |l| unsafe { l.CopyBufferRegion(&o, 0, &u, 0, TILE) });
 
         let base = 1u64 << 38;
-        let back = gpu.buffer(D3D12_HEAP_TYPE_READBACK, 3 * TILE);
+        // Read through a shader: CopyBufferRegion reads zeros from a
+        // source offset of 4 GiB or more on this driver (c4_map_variants),
+        // while shaders reach the tiles there.
+        let shader = super::variants::shader_reader(&gpu);
+        let sink = gpu.buffer(D3D12_HEAP_TYPE_DEFAULT, 256);
+        let sink_back = gpu.buffer(D3D12_HEAP_TYPE_READBACK, 256);
         let read = |gpu: &mut Gpu| -> [u8; 3] {
-            let (b, t) = (back.clone(), table.buffer.clone());
-            gpu.run(move |l| unsafe { l.CopyBufferRegion(&b, 0, &t, base, 3 * TILE) });
-            let mut r = std::ptr::null_mut();
-            // SAFETY: the read-back's mapping of three tiles.
-            unsafe {
-                back.Map(0, None, Some(&mut r)).unwrap();
-                let s = std::slice::from_raw_parts(r.cast::<u8>(), (3 * TILE) as usize);
-                let firsts = [s[0], s[TILE as usize + 7], s[2 * TILE as usize + 99]];
-                back.Unmap(0, None);
-                firsts
+            let mut firsts = [0u8; 3];
+            for (k, f) in firsts.iter_mut().enumerate() {
+                let (root, pso) = (shader.0.clone(), shader.1.clone());
+                let (s, sb) = (sink.clone(), sink_back.clone());
+                // SAFETY: a plain query.
+                let va = unsafe { table.buffer.GetGPUVirtualAddress() } + base + k as u64 * TILE;
+                gpu.run(move |l| unsafe {
+                    l.SetComputeRootSignature(&root);
+                    l.SetPipelineState(&pso);
+                    l.SetComputeRootShaderResourceView(0, va);
+                    l.SetComputeRootUnorderedAccessView(1, s.GetGPUVirtualAddress());
+                    l.Dispatch(1, 1, 1);
+                    super::variants::to_copy_source(l, &s);
+                    l.CopyBufferRegion(&sb, 0, &s, 0, 256);
+                });
+                let mut m = std::ptr::null_mut();
+                // SAFETY: the read-back's mapping.
+                unsafe {
+                    sink_back.Map(0, None, Some(&mut m)).unwrap();
+                    *f = *m.cast::<u8>();
+                    sink_back.Unmap(0, None);
+                }
             }
+            firsts
         };
+        // The marker is in the dummy tile.
+        {
+            let b1 = gpu.buffer(D3D12_HEAP_TYPE_READBACK, TILE);
+            let (b, o) = (b1.clone(), over.clone());
+            gpu.run(move |l| unsafe { l.CopyBufferRegion(&b, 0, &o, 0, TILE) });
+            let mut r = std::ptr::null_mut();
+            // SAFETY: the read-back's mapping.
+            let first = unsafe {
+                b1.Map(0, None, Some(&mut r)).unwrap();
+                *r.cast::<u8>()
+            };
+            assert_eq!(first, 0xA5, "the dummy tile holds the marker");
+        }
         track(base, 3 * TILE);
+        let calls = STATS[2].load(Relaxed);
         flush(&device, &queue);
+        assert!(STATS[2].load(Relaxed) > calls, "the flush made a call");
+        messages(&device);
         assert_eq!(read(&mut gpu), [0xA5; 3], "a copy's tiles are mapped");
         remapped((base + TILE) as usize, 1, false);
         flush(&device, &queue);
@@ -429,5 +495,302 @@ mod tests {
         // SAFETY: a plain query.
         assert!(unsafe { device.GetDeviceRemovedReason() }.is_ok());
         FORCE.store(false, Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod variants {
+    use super::*;
+    use crate::card_compare_tests::Gpu;
+
+    fn reserved(device: &ID3D12Device, width: u64) -> ID3D12Resource {
+        let mut b: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation.
+        unsafe {
+            device
+                .CreateReservedResource(
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: width,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut b,
+                )
+                .unwrap();
+        }
+        b.unwrap()
+    }
+
+    const READ1: &str = r#"
+#define RS "SRV(t0), UAV(u0)"
+ByteAddressBuffer src : register(t0);
+RWByteAddressBuffer dst : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() { dst.Store(0, src.Load(0)); }
+"#;
+
+    /// The sink the read shader wrote (unordered access) made a copy
+    /// source; without it the copy may read the previous dispatch's value.
+    pub(super) fn to_copy_source(l: &ID3D12GraphicsCommandList, sink: &ID3D12Resource) {
+        let barrier = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    // SAFETY: borrowed for the call; not released by us.
+                    pResource: unsafe { std::mem::transmute_copy(sink) },
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                }),
+            },
+        };
+        // SAFETY: a recording list; the barrier's resource lives.
+        unsafe { l.ResourceBarrier(&[barrier]) };
+    }
+
+    pub(super) fn shader_reader(gpu: &Gpu) -> (ID3D12RootSignature, ID3D12PipelineState) {
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+        use windows::Win32::Graphics::Direct3D::ID3DBlob;
+        let mut code: Option<ID3DBlob> = None;
+        // SAFETY: the source lives through the call; the blob's own bytes.
+        unsafe {
+            D3DCompile(
+                READ1.as_ptr().cast(),
+                READ1.len(),
+                windows::core::s!("c4 read1"),
+                None,
+                None,
+                windows::core::s!("main"),
+                windows::core::s!("cs_5_1"),
+                0,
+                0,
+                &mut code,
+                None,
+            )
+            .unwrap();
+            let code = code.unwrap();
+            let bytes = std::slice::from_raw_parts(
+                code.GetBufferPointer().cast::<u8>(),
+                code.GetBufferSize(),
+            );
+            let root: ID3D12RootSignature = gpu.device.CreateRootSignature(0, bytes).unwrap();
+            let pso: ID3D12PipelineState = gpu
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.GetBufferPointer(),
+                        BytecodeLength: code.GetBufferSize(),
+                    },
+                    ..Default::default()
+                })
+                .unwrap();
+            (root, pso)
+        }
+    }
+
+    /// Which way of mapping shows a heap tile's bytes through a reserved
+    /// buffer (prints; for the table test's failure).
+    #[test]
+    #[ignore]
+    fn c4_map_variants() {
+        let Some(mut gpu) = Gpu::new() else {
+            return;
+        };
+        let device = gpu.device.clone();
+        let queue = gpu.queue().clone();
+        // A heap of 2 tiles with a marker in tile 0 (through a placed buffer).
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation.
+        unsafe {
+            device
+                .CreateHeap(
+                    &D3D12_HEAP_DESC {
+                        SizeInBytes: 2 * TILE,
+                        Properties: D3D12_HEAP_PROPERTIES {
+                            Type: D3D12_HEAP_TYPE_DEFAULT,
+                            ..Default::default()
+                        },
+                        Alignment: 0,
+                        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+                    },
+                    &mut heap,
+                )
+                .unwrap();
+        }
+        let heap = heap.unwrap();
+        let mut over: Option<ID3D12Resource> = None;
+        // SAFETY: a buffer over the heap.
+        unsafe {
+            device
+                .CreatePlacedResource(
+                    &heap,
+                    0,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: 2 * TILE,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut over,
+                )
+                .unwrap();
+        }
+        let over = over.unwrap();
+        let upload = gpu.buffer(D3D12_HEAP_TYPE_UPLOAD, 2 * TILE);
+        let mut p = std::ptr::null_mut();
+        // SAFETY: the upload mapping.
+        unsafe {
+            upload.Map(0, None, Some(&mut p)).unwrap();
+            std::ptr::write_bytes(p.cast::<u8>(), 0xA5, TILE as usize);
+            std::ptr::write_bytes(p.cast::<u8>().add(TILE as usize), 0x5A, TILE as usize);
+        }
+        let (o, u) = (over.clone(), upload.clone());
+        gpu.run(move |l| unsafe { l.CopyBufferRegion(&o, 0, &u, 0, 2 * TILE) });
+        let back = gpu.buffer(D3D12_HEAP_TYPE_READBACK, TILE);
+        let first = |gpu: &mut Gpu, res: &ID3D12Resource, at: u64| -> u8 {
+            let (b, r) = (back.clone(), res.clone());
+            gpu.run(move |l| unsafe { l.CopyBufferRegion(&b, 0, &r, at, TILE) });
+            let mut m = std::ptr::null_mut();
+            // SAFETY: the read-back's mapping.
+            unsafe {
+                back.Map(0, None, Some(&mut m)).unwrap();
+                let v = *m.cast::<u8>();
+                back.Unmap(0, None);
+                v
+            }
+        };
+        let shader = shader_reader(&gpu);
+        let sink = gpu.buffer(D3D12_HEAP_TYPE_DEFAULT, 256);
+        let sink_back = gpu.buffer(D3D12_HEAP_TYPE_READBACK, 256);
+        let by_shader = |gpu: &mut Gpu, res: &ID3D12Resource, at: u64| -> u8 {
+            let (root, pso) = (shader.0.clone(), shader.1.clone());
+            let (s, sb) = (sink.clone(), sink_back.clone());
+            // SAFETY: a plain query.
+            let va = unsafe { res.GetGPUVirtualAddress() } + at;
+            gpu.run(move |l| unsafe {
+                l.SetComputeRootSignature(&root);
+                l.SetPipelineState(&pso);
+                l.SetComputeRootShaderResourceView(0, va);
+                l.SetComputeRootUnorderedAccessView(1, s.GetGPUVirtualAddress());
+                l.Dispatch(1, 1, 1);
+                to_copy_source(l, &s);
+                l.CopyBufferRegion(&sb, 0, &s, 0, 256);
+            });
+            let mut m = std::ptr::null_mut();
+            // SAFETY: the read-back's mapping.
+            unsafe {
+                sink_back.Map(0, None, Some(&mut m)).unwrap();
+                let v = *m.cast::<u8>();
+                sink_back.Unmap(0, None);
+                v
+            }
+        };
+        for (bits, at_tile) in [
+            (39u32, 3u32),
+            (39, (1 << 14) - 1),
+            (39, 1 << 14),
+            (39, (1 << 15) - 1),
+            (39, 1 << 15),
+            (39, (1 << 16) - 1),
+            (39, 1 << 16),
+            (39, 1 << 17),
+            (39, 1 << 20),
+            (39, 1 << 22),
+            (36, (1 << 16) - 1),
+            (36, 1 << 16),
+        ] {
+            let res = reserved(&device, 1u64 << bits);
+            for (name, flag, count) in [
+                ("NONE 1 tile", D3D12_TILE_RANGE_FLAG_NONE, 1u32),
+                (
+                    "REUSE_SINGLE 1 tile",
+                    D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE,
+                    1,
+                ),
+                (
+                    "REUSE_SINGLE 3 tiles",
+                    D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE,
+                    3,
+                ),
+            ] {
+                let coord = D3D12_TILED_RESOURCE_COORDINATE {
+                    X: at_tile,
+                    Y: 0,
+                    Z: 0,
+                    Subresource: 0,
+                };
+                let size = D3D12_TILE_REGION_SIZE {
+                    NumTiles: count,
+                    UseBox: false.into(),
+                    Width: 0,
+                    Height: 0,
+                    Depth: 0,
+                };
+                let start = 0u32;
+                // SAFETY: one region and one range, alive through the call.
+                unsafe {
+                    queue.UpdateTileMappings(
+                        &res,
+                        1,
+                        Some(&raw const coord),
+                        Some(&raw const size),
+                        &heap,
+                        1,
+                        Some(&raw const flag),
+                        Some(&raw const start),
+                        Some(&raw const count),
+                        D3D12_TILE_MAPPING_FLAG_NONE,
+                    );
+                }
+                let at = u64::from(at_tile) * TILE;
+                let v: Vec<u8> = (0..count)
+                    .map(|k| first(&mut gpu, &res, at + u64::from(k) * TILE))
+                    .collect();
+                let sh = by_shader(&mut gpu, &res, at);
+                println!(
+                    "c4 variant: 2^{bits} at tile {at_tile:#x}, {name}: copy read {v:02x?}, shader read {sh:02x} (want a5)"
+                );
+                // Null again.
+                let null = D3D12_TILE_RANGE_FLAG_NULL;
+                // SAFETY: as above.
+                unsafe {
+                    queue.UpdateTileMappings(
+                        &res,
+                        1,
+                        Some(&raw const coord),
+                        Some(&raw const size),
+                        None,
+                        1,
+                        Some(&raw const null),
+                        Some(&raw const start),
+                        Some(&raw const count),
+                        D3D12_TILE_MAPPING_FLAG_NONE,
+                    );
+                }
+            }
+        }
     }
 }
