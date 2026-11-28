@@ -197,6 +197,18 @@ pub(crate) fn pool_free() -> u64 {
 /// Title tiles held in the table: first tile, count.
 static OWNED: Mutex<BTreeMap<u32, u32>> = Mutex::new(BTreeMap::new());
 
+/// Diagnostics (`crate::r1probe`): the title tiles held in the table now
+/// (first tile = title address / 64 KiB, count).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn owned_tiles() -> Vec<(u32, u32)> {
+    OWNED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(&f, &c)| (f, c))
+        .collect()
+}
+
 /// Whether `[first, first + n)` is free in the table; if so it is taken.
 fn own(first: u32, n: u32) -> bool {
     let mut owned = OWNED.lock().unwrap_or_else(|e| e.into_inner());
@@ -625,6 +637,8 @@ static STATS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
 /// The frame line.
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn line(frames: f64) {
+    #[cfg(feature = "diagnostics")]
+    crate::r1probe::line(frames);
     if !on() || frames <= 0.0 {
         return;
     }

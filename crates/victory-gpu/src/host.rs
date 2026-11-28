@@ -7336,6 +7336,19 @@ impl Host {
             let ranges: Vec<(usize, usize)> = spans.into_values().collect();
             #[cfg(feature = "diagnostics")]
             drop(gathering);
+            // R1's probe (P1, diagnostics): what the submission reads.
+            #[cfg(feature = "diagnostics")]
+            {
+                let mut reads = Vec::new();
+                for list in runs {
+                    for step in &list.deferred().copies {
+                        if let Step::Refresh(shadow, address, len) = step {
+                            reads.push((*address, *address + *len, shadow.writes_pending()));
+                        }
+                    }
+                }
+                crate::r1probe::submission(&reads);
+            }
             {
                 budget!(AskOnce);
                 crate::watch::ask_once(&ranges);

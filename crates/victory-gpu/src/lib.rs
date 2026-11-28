@@ -132,6 +132,8 @@ mod copy_queue;
 mod copystat;
 #[cfg(feature = "mimalloc")]
 mod heap;
+#[cfg(feature = "diagnostics")]
+mod r1probe;
 /// Builds with the `mimalloc` feature and without diagnostics: the Rust side
 /// allocates through mimalloc (per-thread caches) instead of the process
 /// heap it shares with the title and the drivers, unless `VICTORY_ALLOC=system`.
