@@ -4137,7 +4137,23 @@ impl State {
                             if crate::descriptor::host::is_texture_view(&view) {
                                 host.texture_slot_tabled(title + k, kind.is_some());
                                 if kind.is_some() {
-                                    host.mirror_title(title + k, table + u64::from(k) * 32, true);
+                                    let handle = table + u64::from(k) * 32;
+                                    // `VICTORY_FILL_READONLY` (re-audit
+                                    // 11-29, off): with entries and the
+                                    // read-only slot words, the title slot
+                                    // is made for the draw as `table_entry`
+                                    // makes it (one atomic load when its
+                                    // entry is ready), not by `entry_write`
+                                    // and the heap-wide `Entries` lock on
+                                    // every fill (683/691: +4 us a table).
+                                    if host.has_entries()
+                                        && crate::descriptor::host::entries::readonly()
+                                        && fill_readonly()
+                                    {
+                                        let _ = host.draw_slot(title + k, handle);
+                                    } else {
+                                        host.mirror_title(title + k, handle, true);
+                                    }
                                 }
                             } else {
                                 host.buffer_slot_tabled(title + k);
@@ -5114,6 +5130,14 @@ pub(crate) fn record_view_readable(
             host.buffer_slot_tabled(index);
         }
     }
+}
+
+/// `VICTORY_FILL_READONLY` (off; flips in a run): tables made in dynamic
+/// slots make their title slots for the draw through the read-only slot
+/// words ([`crate::descriptor::host::HostHeap::draw_slot`]), as
+/// `table_entry` does, instead of `mirror_title` (re-audit 11-29).
+fn fill_readonly() -> bool {
+    crate::toggled!("VICTORY_FILL_READONLY")
 }
 
 fn view_kind(view: &View) -> Option<ResourceType> {
