@@ -883,15 +883,15 @@ impl HostHeap {
         // SAFETY: a descriptor record (title memory or an entry's own copy).
         let [_, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
         {
-            let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
             if crate::port_cbv::aligned() {
                 self.constant_aligned(e, gpu, size, buffer);
             } else {
                 self.constant_in(e, gpu, size, buffer);
             }
-            if let Some(m) = made.get_mut(e as usize) {
-                *m = u64::from(generation) << 32 | u64::from(i);
-            }
+            // Its key once it is made (the keys are atomic words since the
+            // lock audit; `keys` takes the heap lock only without slot words).
+            self.keys()
+                .set(e as usize, u64::from(generation) << 32 | u64::from(i));
         }
         at.store(gpu, std::sync::atomic::Ordering::Relaxed);
     }
@@ -1097,8 +1097,7 @@ impl HostHeap {
 
     /// The key host slot `e` was last made from (0: unmade).
     fn key_at(&self, e: u32) -> u64 {
-        let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-        made.get(e as usize).copied().unwrap_or(0)
+        self.keys().get(e as usize).unwrap_or(0)
     }
 
     /// Stores entry `e` in the table's dword of title slot `title`.
