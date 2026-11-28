@@ -9562,7 +9562,7 @@ impl HostList {
 /// through the kernel one by one; run 627, plain copies: the flushes went
 /// wide but each copy ran ~2x slower four at a time, preparing unchanged;
 /// `crate::watch::lockmeter` says where they wait).
-fn wide_refresh() -> bool {
+pub(crate) fn wide_refresh() -> bool {
     crate::toggled!("VICTORY_WIDE_REFRESH", on)
 }
 

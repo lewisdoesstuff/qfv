@@ -7164,7 +7164,7 @@ pub(crate) mod lockmeter {
         }
         tracing::info!(
             "the watch's locks and kernel calls per frame (VICTORY_WIDE_REFRESH={}, VICTORY_JOURNAL_RW={}), by thread: {}",
-            u8::from(crate::toggled!("VICTORY_WIDE_REFRESH")),
+            u8::from(crate::host::wide_refresh()),
             u8::from(super::journal_rw()),
             parts.join(" | ")
         );
