@@ -1487,8 +1487,8 @@ extern "system" fn present(
         crate::framelog::frame();
         #[cfg(feature = "diagnostics")]
         crate::fence::pace::frame();
-        // `VICTORY_AB`: the next phase may begin (switches flip here).
-        #[cfg(feature = "diagnostics")]
+        // `VICTORY_AB`: the next phase may begin (switches flip here); in
+        // release builds too (run 712: release A/Bs never began).
         crate::ab::presented(|switch, was, will| {
             if switch == "VICTORY_HEAP_WORKER" && was && !will {
                 let (ready, busy) = crate::heap_worker::backlog();

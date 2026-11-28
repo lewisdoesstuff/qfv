@@ -57,7 +57,7 @@ macro_rules! toggled {
                 Some(v) => v != "0",
             }
         }
-        #[cfg(feature = "diagnostics")]
+        #[cfg(windows)]
         {
             static BIT: std::sync::OnceLock<Result<bool, u32>> = std::sync::OnceLock::new();
             match BIT.get_or_init(|| match $crate::ab::bit($name) {
@@ -68,7 +68,7 @@ macro_rules! toggled {
                 Err(bit) => $crate::ab::on(*bit),
             }
         }
-        #[cfg(not(feature = "diagnostics"))]
+        #[cfg(not(windows))]
         {
             static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             *ON.get_or_init(from_env)
@@ -76,7 +76,7 @@ macro_rules! toggled {
     }};
 }
 
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 mod ab;
 
 /// Whether `switch` is one of those `VICTORY_AB` flips, and if so whether it
