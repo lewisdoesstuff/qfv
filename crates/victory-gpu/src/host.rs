@@ -7148,7 +7148,10 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
-        crate::copystat::submission_begins();
+        {
+            budget!(SubDiag);
+            crate::copystat::submission_begins();
+        }
         budget!(Submit);
         #[cfg(feature = "diagnostics")]
         crate::profile::seen(crate::profile::Seen::Submit);
@@ -7322,6 +7325,7 @@ impl Host {
                 });
             }
             firsts.push(lists.len());
+            budget!(SubPrelude);
             if let Some(clamps) = crate::indirect_hoist::prelude(list) {
                 lists.push(Some(clamps));
             }
@@ -7367,6 +7371,8 @@ impl Host {
             settled += settling.elapsed();
         }
         let card = self.card_before(runs, flown, *submitted, late);
+        #[cfg(feature = "diagnostics")]
+        let queue_ordering = crate::budget::span(crate::budget::K::SubQueueOrder);
         // The sends so far go to the queue ahead of these lists.
         let queue_order = if relay() {
             *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner())
@@ -7376,6 +7382,8 @@ impl Host {
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
+        #[cfg(feature = "diagnostics")]
+        drop(queue_ordering);
         let prepared = std::time::Instant::now();
         if late {
             *submitted += 1;
@@ -7419,7 +7427,10 @@ impl Host {
             );
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
-            crate::copystat::submission_ends(lock);
+            {
+                budget!(SubDiag);
+                crate::copystat::submission_ends(lock);
+            }
             let sent = Sent {
                 number: this_submission,
                 card,
@@ -7430,6 +7441,11 @@ impl Host {
                 queue_order,
                 own,
             };
+            {
+                budget!(SubDrop);
+                drop(batch);
+                drop(lists);
+            }
             working(was_working);
             return Some((submitted, sent));
         }
@@ -9364,16 +9380,28 @@ impl HostList {
                     batch.title_wrote(dst, len);
                     // Behind the submission's shaders: after the copy-back
                     // (upstream #2810).
-                    if batch.hold(dst, src, len, true) {
+                    let held = {
+                        budget!(CopyHold);
+                        batch.hold(dst, src, len, true)
+                    };
+                    if held {
                         continue;
                     }
                     #[cfg(feature = "diagnostics")]
-                    fill_check::copy_runs(dst, src, len);
-                    #[cfg(feature = "diagnostics")]
-                    let _reads_as = crate::backreads::reading_as(crate::backreads::TITLE_COPY, 0);
-                    copy_mapped(dst as *mut u8, src as *const u8, len, true);
+                    let _reads_as = {
+                        budget!(CopyDiag);
+                        fill_check::copy_runs(dst, src, len);
+                        crate::backreads::reading_as(crate::backreads::TITLE_COPY, 0)
+                    };
+                    {
+                        budget!(CopyMove);
+                        copy_mapped(dst as *mut u8, src as *const u8, len, true);
+                    }
                     // With the submission's one asking: the journal learns it.
-                    crate::watch::wrote(dst, len);
+                    {
+                        budget!(CopyWrote);
+                        crate::watch::wrote(dst, len);
+                    }
                     len
                 }
                 &Step::Fill(dst, src, len) => {
@@ -9382,14 +9410,25 @@ impl HostList {
                     {
                         add(C::Copies, 1);
                         add(C::CopyBytes, len as u64);
+                        budget!(CopyDiag);
                         fill_check::runs(src, len);
                     }
-                    if batch.hold(dst, src, len, false) {
+                    let held = {
+                        budget!(CopyHold);
+                        batch.hold(dst, src, len, false)
+                    };
+                    if held {
                         continue;
                     }
                     #[cfg(feature = "diagnostics")]
-                    let _reads_as = crate::backreads::reading_as(crate::backreads::TITLE_COPY, 0);
-                    copy_fill(dst as *mut u8, src as *const u8, len);
+                    let _reads_as = {
+                        budget!(CopyDiag);
+                        crate::backreads::reading_as(crate::backreads::TITLE_COPY, 0)
+                    };
+                    {
+                        budget!(FillMove);
+                        copy_fill(dst as *mut u8, src as *const u8, len);
+                    }
                     len
                 }
                 Step::Refresh(shadow, address, len) => {
@@ -10003,7 +10042,13 @@ impl Batch {
     /// so (with [`refresh_disjoint`], exactly; else the larger part beside
     /// them).
     fn title_wrote(&mut self, at: usize, len: usize) {
-        self.flush();
+        {
+            budget!(CopyFlush);
+            self.flush();
+        }
+        budget!(CopyCurrent);
+        #[cfg(feature = "diagnostics")]
+        CURRENT_VISITED.fetch_add(self.current.len() as u64, Ordering::Relaxed);
         self.textures.clear();
         let end = at + len;
         // A big copy written into: refreshed whole again at its next ask.
@@ -11598,3 +11643,10 @@ mod batch {
 #[cfg(test)]
 #[path = "host_card_tests.rs"]
 mod card_tests;
+
+/// Diagnostics, since the last frame line: entries of a batch's `current`
+/// (copies up to date in the submission) that title copies looked at
+/// (`Batch::title_wrote`'s retain).
+#[cfg(feature = "diagnostics")]
+pub(crate) static CURRENT_VISITED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);

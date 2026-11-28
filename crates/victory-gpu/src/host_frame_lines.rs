@@ -85,6 +85,17 @@ impl Meter {
         crate::shadow::exact_line(frames);
         crate::descriptor::sync_line(frames);
         crate::list_defer::line(frames);
+        #[cfg(feature = "diagnostics")]
+        {
+            let visited =
+                crate::host::CURRENT_VISITED.swap(0, std::sync::atomic::Ordering::Relaxed);
+            if visited > 0 {
+                tracing::info!(
+                    "title copies per frame: {:.0} entries of the copies kept current looked at by their cuts (Batch::title_wrote's retain)",
+                    visited as f64 / frames
+                );
+            }
+        }
         late_line(frames);
         #[cfg(feature = "diagnostics")]
         crate::stale_diag::line(frames);
