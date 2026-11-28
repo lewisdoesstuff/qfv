@@ -516,6 +516,127 @@ mod tests {
         assert_eq!(got, want);
     }
 
+    /// What asking Windows about home memory costs (ignored, as above):
+    /// `VirtualQuery`, the working-set query and a failed write-watch asking
+    /// at spread places of a 2.2 GB arena.
+    #[test]
+    #[ignore]
+    fn asking_windows_about_home_memory() {
+        use windows_sys::Win32::System::Memory::{
+            GetWriteWatch, MEMORY_BASIC_INFORMATION, VirtualQuery,
+        };
+        use windows_sys::Win32::System::ProcessStatus::{
+            K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let Some(gpu) = crate::card_compare_tests::Gpu::new() else {
+            return;
+        };
+        let len = 2304usize << 20;
+        let at = place_on(&gpu.device, len, 4 << 30, (1 << 37) - 1).expect("placed");
+        let n = 200;
+        let spots: Vec<usize> = (0..n)
+            .map(|i| at + (i * 7919 % (len >> 16)) * 65536)
+            .collect();
+        let t = std::time::Instant::now();
+        let mut ws_valid = 0;
+        for &p in &spots {
+            // SAFETY: plain data filled in by the query.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: a valid out pointer of the right size.
+            unsafe { VirtualQuery(p as *const _, &mut info, size_of_val(&info)) };
+        }
+        let vq = t.elapsed().as_secs_f64() * 1e6 / n as f64;
+        let t = std::time::Instant::now();
+        for &p in &spots {
+            // SAFETY: plain data.
+            let mut e: [PSAPI_WORKING_SET_EX_INFORMATION; 16] = unsafe { std::mem::zeroed() };
+            for (i, x) in e.iter_mut().enumerate() {
+                x.VirtualAddress = (p + i * 4096) as *mut _;
+            }
+            // SAFETY: our entries, our process.
+            unsafe {
+                K32QueryWorkingSetEx(
+                    GetCurrentProcess(),
+                    e.as_mut_ptr().cast(),
+                    size_of_val(&e) as u32,
+                )
+            };
+            // SAFETY: the union's flags.
+            ws_valid += e
+                .iter()
+                .filter(|x| unsafe { x.VirtualAttributes.Flags } & 1 != 0)
+                .count();
+        }
+        let ws = t.elapsed().as_secs_f64() * 1e6 / n as f64;
+        let t = std::time::Instant::now();
+        let mut ok = 0;
+        for &p in &spots {
+            let mut found = vec![std::ptr::null_mut(); 16];
+            let mut count = 16usize;
+            let mut gran = 0u32;
+            // SAFETY: our arrays.
+            ok += unsafe {
+                GetWriteWatch(
+                    0,
+                    p as *const _,
+                    65536,
+                    found.as_mut_ptr(),
+                    &mut count,
+                    &mut gran,
+                ) == 0
+            } as usize;
+        }
+        let ww = t.elapsed().as_secs_f64() * 1e6 / n as f64;
+        println!(
+            "home asking: VirtualQuery {vq:.0} us, working-set query of 16 pages {ws:.0} us ({ws_valid} of {} valid), GetWriteWatch {ww:.0} us ({ok} of {n} answered)",
+            n * 16
+        );
+    }
+
+    /// The watch on home memory (ignored, as above): the kernel's write
+    /// watch says nothing (none is asked), the guards take it read-only, a
+    /// CPU write to it faults and is noted, and the next asking finds it;
+    /// each asking quick (no question to Windows about the arena's 2.2 GB
+    /// run of pages: 4.4 ms each, run 700).
+    #[test]
+    #[ignore]
+    fn the_watch_guards_home_memory() {
+        let _turn = crate::watch::journal_turn();
+        let Some(gpu) = crate::card_compare_tests::Gpu::new() else {
+            return;
+        };
+        let len = 2304usize << 20;
+        let at = place_on(&gpu.device, len, 4 << 30, (1 << 37) - 1).expect("placed");
+        let (from, to) = (at + (64 << 20), at + (64 << 20) + (256 << 10));
+        let t = std::time::Instant::now();
+        assert!(crate::watch::writes(from, to, false).is_none());
+        let first = crate::watch::writes(from, to, true).expect("guarded");
+        let again = crate::watch::writes(from, to, true).expect("guarded");
+        let asked = t.elapsed().as_secs_f64() * 1e3;
+        assert!(
+            again.1.iter().all(|&(_, w)| w <= first.0),
+            "nothing written yet: {:?}",
+            again.1
+        );
+        // SAFETY: inside the arena: a write the guard takes and lets through.
+        unsafe { ((from + 70_000) as *mut u32).write_volatile(0x5a5a_5a5a) };
+        // SAFETY: as above.
+        assert_eq!(
+            unsafe { ((from + 70_000) as *const u32).read_volatile() },
+            0x5a5a_5a5a
+        );
+        let after = crate::watch::writes(from, to, true).expect("guarded");
+        let page = (from + 70_000) / crate::watch::PAGE;
+        assert!(
+            after.1.iter().any(|&(p, w)| p == page && w > again.0),
+            "the write is found: {:?}",
+            after.1
+        );
+        println!("home watch: three askings in {asked:.2} ms");
+        assert!(asked < 10.0, "{asked} ms");
+    }
+
     #[test]
     fn class_c_is_the_watchs_class_c_committed() {
         assert!(class_c(0x2404, 0x2000_3000));

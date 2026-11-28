@@ -187,6 +187,12 @@ pub(super) fn guard(chunk: usize) -> bool {
         VirtualQuery,
     };
     let at = chunk << SHIFT;
+    // Home memory (`crate::vram_home`): a question to Windows there takes
+    // 4.4 ms (the run of its pages is 2.2 GB long), and it is never
+    // plain read-write memory.
+    if crate::vram_home::touches(at, CHUNK) {
+        return false;
+    }
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.

@@ -1158,8 +1158,12 @@ fn writes_memo_as(
     #[cfg(feature = "diagnostics")]
     let walking = std::time::Instant::now();
     let known_view = guarded && fast() && known_view(first * PAGE);
+    // Home memory (`crate::vram_home`): a driver's mapping, never
+    // write-watched; asking (and asking Windows about the 2.2 GB run of its
+    // pages) is only slow (run 700: 643 ms a frame of texture refreshes).
+    let home = crate::vram_home::inside(first * PAGE, (last - first) * PAGE);
     // A view the write watch refused before (`VICTORY_WATCH_SKIP_VIEWS`).
-    let skipped = !known_view && notwatched::skip(first * PAGE);
+    let skipped = home || (!known_view && notwatched::skip(first * PAGE));
     let failed = known_view
         || skipped
         || match walk(j, first, last) {
@@ -3640,7 +3644,7 @@ fn guard_at(start: usize, end: usize, now: u64, keep: u64) -> Option<Guarded> {
                     || (view_known() && g.viewed.contains(&first))
             }
         };
-    if !known && !is_view(start, end) {
+    if !known && !crate::vram_home::inside(start, end - start) && !is_view(start, end) {
         return None;
     }
     install();
@@ -5555,7 +5559,7 @@ fn writable(at: usize) -> bool {
 /// refresh's counts, take turns (`memo_tests`, `tests`' light tests): an
 /// asking one test stands is ended by another's.
 #[cfg(test)]
-fn journal_turn() -> std::sync::MutexGuard<'static, ()> {
+pub(crate) fn journal_turn() -> std::sync::MutexGuard<'static, ()> {
     static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
     TURN.lock().unwrap_or_else(|e| e.into_inner())
 }
