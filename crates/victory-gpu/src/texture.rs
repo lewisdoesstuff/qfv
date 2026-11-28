@@ -1807,7 +1807,10 @@ impl Staging {
         // Committed memory of the texture's layout size, and it stays
         // committed while `_mapped` is held; read in place, or (home memory,
         // `crate::vram_home`) by streaming loads into a bounce buffer.
-        crate::vram_home::with(
+        let home = crate::vram_home::inside(start, size);
+        let began = std::time::Instant::now();
+        let mut detile_us = None;
+        let read = crate::vram_home::with(
             self.memory,
             size,
             crate::vram_home::Site::Texture,
@@ -1822,12 +1825,23 @@ impl Staging {
                     turn_changed(size);
                 }
                 last.hash = Some(hash);
+                let detiling = std::time::Instant::now();
                 self.detile(tiled);
+                detile_us = Some(detiling.elapsed().as_micros() as u64);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
                 size
             },
-        )
+        );
+        if home {
+            crate::vram_home::texture(
+                size,
+                began.elapsed().as_micros() as u64,
+                detile_us.is_some(),
+                detile_us.unwrap_or(0),
+            );
+        }
+        read
     }
 
     /// Detiles the texture memory into the staging buffer ahead of the

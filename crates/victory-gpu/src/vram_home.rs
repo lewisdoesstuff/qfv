@@ -89,9 +89,77 @@ pub(crate) enum Ask {
     Query,
     WorkingSet,
     WriteWatch,
+    /// VirtualProtect: refused on home memory (its pages are
+    /// READWRITE|WRITECOMBINE, and READONLY is error 87), ~3 ms a call.
+    Protect,
+    /// Anything else over its pages (VirtualAlloc, VirtualUnlock).
+    Other,
 }
 
-static ASKED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static ASKED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Home textures (`crate::texture`, read by streaming loads and hashed at
+/// every refresh, since home memory cannot be watched): refreshes, bytes,
+/// microseconds reading and hashing, re-detiles (the hash changed) and
+/// microseconds detiling.
+static TEXTURES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// A home texture's refresh: `bytes` read and hashed in `us` µs, and
+/// detiled in `detile_us` µs if its hash changed (`detiled`).
+pub(crate) fn texture(bytes: usize, us: u64, detiled: bool, detile_us: u64) {
+    TEXTURES[0].fetch_add(1, Relaxed);
+    TEXTURES[1].fetch_add(bytes as u64, Relaxed);
+    TEXTURES[2].fetch_add(us.saturating_sub(detile_us), Relaxed);
+    TEXTURES[3].fetch_add(detiled as u64, Relaxed);
+    TEXTURES[4].fetch_add(detile_us, Relaxed);
+}
+
+/// What VirtualQuery says of the arena's first page, asked once when it is
+/// placed: its pages are all alike, so any address in it is answered from
+/// this without the 4.4 ms walk (`victory-hle`'s `XMemVirtualQuery`).
+/// Fields: allocation base, allocation protect, state, protect, type.
+static FIRST_PAGE: RwLock<Vec<(usize, usize, [usize; 5])>> = RwLock::new(Vec::new());
+
+/// VirtualQuery's answer for `at` in home memory, without asking: (base
+/// address, allocation base, allocation protect, region size, state,
+/// protect, type); `None` outside it.
+pub fn query(at: usize) -> Option<[usize; 7]> {
+    if at < LO.load(Relaxed) || at >= HI.load(Relaxed) {
+        return None;
+    }
+    let pages = FIRST_PAGE.read().unwrap_or_else(|e| e.into_inner());
+    let &(from, to, [base, protect0, state, protect, kind]) =
+        pages.iter().find(|&&(from, to, _)| from <= at && at < to)?;
+    let page = at & !0xfff;
+    let _ = from;
+    Some([page, base, protect0, to - page, state, protect, kind])
+}
+
+/// Notes the arena `[at, at + len)`'s first page as Windows answers it.
+fn note_first_page(at: usize, len: usize) {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    // SAFETY: plain data, a valid out pointer.
+    let mut i: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { VirtualQuery(at as *const _, &mut i, size_of_val(&i)) } == 0 {
+        return;
+    }
+    if i.RegionSize < len {
+        // Not alike all through: leave it to Windows.
+        tracing::warn!(at, len, run = i.RegionSize, "VRAM home: the arena's pages are not all alike; VirtualQuery is asked");
+        return;
+    }
+    FIRST_PAGE.write().unwrap_or_else(|e| e.into_inner()).push((
+        at,
+        at + len,
+        [
+            i.AllocationBase as usize,
+            i.AllocationProtect as usize,
+            i.State as usize,
+            i.Protect as usize,
+            i.Type as usize,
+        ],
+    ));
+}
 
 /// An address in our own memory, as the query sites hold it.
 pub(crate) trait Addr: Copy {
@@ -119,6 +187,15 @@ impl<T> Addr for *mut T {
 pub(crate) fn asked(at: impl Addr, how: Ask) {
     let at = at.addr();
     if at >= LO.load(Relaxed) && at < HI.load(Relaxed) {
+        ASKED[how as usize].fetch_add(1, Relaxed);
+    }
+}
+
+/// [`asked`] for a range: counted if any of `[at, at + len)` is home memory.
+#[inline]
+pub(crate) fn asked_range(at: impl Addr, len: usize, how: Ask) {
+    let at = at.addr();
+    if touches(at, len) {
         ASKED[how as usize].fetch_add(1, Relaxed);
     }
 }
@@ -280,6 +357,8 @@ fn place_on(device: &ID3D12Device, size: usize, lowest: usize, highest: usize) -
             buffer,
             gpu,
         });
+    // Before LO/HI let anyone take it for home memory: its one question.
+    note_first_page(at, len);
     LO.fetch_min(at, Relaxed);
     HI.fetch_max(at + len, Relaxed);
     STATS[S_PLACED].fetch_add(1, Relaxed);
@@ -451,7 +530,7 @@ pub(crate) fn line(frames: f64) {
     if !on() {
         return;
     }
-    static FRAMES: std::sync::Mutex<(f64, [u64; 3])> = std::sync::Mutex::new((0.0, [0; 3]));
+    static FRAMES: std::sync::Mutex<(f64, [u64; 10])> = std::sync::Mutex::new((0.0, [0; 10]));
     FRAMES.lock().unwrap_or_else(|e| e.into_inner()).0 += frames;
     let mb = |v: u64| v >> 20;
     let memory = crate::host::host().and_then(|h| h.video_memory());
@@ -475,22 +554,44 @@ pub(crate) fn line(frames: f64) {
     if !LINES.fetch_add(1, Relaxed).is_multiple_of(5) {
         return;
     }
-    let asked: [u64; 3] = std::array::from_fn(|i| ASKED[i].load(Relaxed));
+    let now: [u64; 10] = std::array::from_fn(|i| {
+        if i < 5 {
+            ASKED[i].load(Relaxed)
+        } else {
+            TEXTURES[i - 5].load(Relaxed)
+        }
+    });
     let (span, since) = {
         let mut g = FRAMES.lock().unwrap_or_else(|e| e.into_inner());
-        let since: [u64; 3] = std::array::from_fn(|i| asked[i] - g.1[i]);
+        let since: [u64; 10] = std::array::from_fn(|i| now[i] - g.1[i]);
         let span = std::mem::take(&mut g.0);
-        g.1 = asked;
+        g.1 = now;
         (span.max(1.0), since)
     };
+    let f = |i: usize| since[i] as f64 / span;
     tracing::info!(
-        "VRAM home: questions to Windows about home memory a frame (should be 0): VirtualQuery {:.2}, working set {:.2}, write watch {:.2}; since the start {} / {} / {}",
-        since[0] as f64 / span,
-        since[1] as f64 / span,
-        since[2] as f64 / span,
-        asked[0],
-        asked[1],
-        asked[2]
+        "VRAM home: questions to Windows about home memory a frame (should be 0): VirtualQuery {:.2}, working set {:.2}, write watch {:.2}, VirtualProtect {:.2}, other {:.2}; since the start {} / {} / {} / {} / {}",
+        f(0),
+        f(1),
+        f(2),
+        f(3),
+        f(4),
+        now[0],
+        now[1],
+        now[2],
+        now[3],
+        now[4]
+    );
+    tracing::info!(
+        "VRAM home: home textures a frame (not watched: read by streaming loads and hashed at every refresh): {:.1} refreshes, {:.1} MB read and hashed in {:.2} ms, {:.2} re-detiled (hash changed) in {:.2} ms; since the start {} refreshes, {} MB, {} re-detiled",
+        f(5),
+        f(6) / (1 << 20) as f64,
+        f(7) / 1e3,
+        f(8),
+        f(9) / 1e3,
+        now[5],
+        now[6] >> 20,
+        now[8]
     );
     let s: Vec<u64> = STATS.iter().map(|x| x.load(Relaxed)).collect();
     let streamed: Vec<String> = (0..4)
@@ -654,11 +755,55 @@ mod tests {
         );
     }
 
-    /// The watch on home memory (ignored, as above): the kernel's write
-    /// watch says nothing (none is asked), the guards take it read-only, a
-    /// CPU write to it faults and is noted, and the next asking finds it;
-    /// each asking quick (no question to Windows about the arena's 2.2 GB
-    /// run of pages: 4.4 ms each, run 700).
+    /// The watch on home memory (ignored, as above): not watched at all.
+    /// The watch answers "not watched" (`None`) at once, guarded or not,
+    /// and puts no question to Windows and makes no protection change
+    /// there; `query` answers as VirtualQuery does.
+    #[test]
+    #[ignore]
+    fn the_watch_leaves_home_memory_alone() {
+        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+        let _turn = crate::watch::journal_turn();
+        let Some(gpu) = crate::card_compare_tests::Gpu::new() else {
+            return;
+        };
+        let len = 2304usize << 20;
+        let at = place_on(&gpu.device, len, 4 << 30, (1 << 37) - 1).expect("placed");
+        let (from, to) = (at + (64 << 20), at + (64 << 20) + (256 << 10));
+        let before: [u64; 5] = std::array::from_fn(|i| ASKED[i].load(Relaxed));
+        let t = std::time::Instant::now();
+        assert!(crate::watch::writes(from, to, false).is_none());
+        assert!(crate::watch::writes(from, to, true).is_none());
+        assert!(crate::watch::writes(at + len - 4096, at + len + 4096, true).is_none(), "an end");
+        crate::watch::ask_ahead(&[(from, to), (from + (1 << 20), to + (1 << 20)), (0x1000, 0x2000)]);
+        crate::watch::ask_ahead_done();
+        let asked = t.elapsed().as_secs_f64() * 1e3;
+        let questions: [u64; 5] = std::array::from_fn(|i| ASKED[i].load(Relaxed) - before[i]);
+        // SAFETY: inside the arena, plain read-write memory.
+        unsafe { ((from + 70_000) as *mut u32).write_volatile(0x5a5a_5a5a) };
+        let p = from + 70_000;
+        let ours = query(p).expect("home");
+        // SAFETY: plain data, a valid out pointer.
+        let mut i: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        assert!(unsafe { VirtualQuery(p as *const _, &mut i, size_of_val(&i)) } != 0);
+        let windows = [
+            i.BaseAddress as usize,
+            i.AllocationBase as usize,
+            i.AllocationProtect as usize,
+            i.RegionSize,
+            i.State as usize,
+            i.Protect as usize,
+            i.Type as usize,
+        ];
+        println!(
+            "home watch: askings in {asked:.2} ms; questions to Windows about home memory {questions:?}; query {ours:x?}, Windows {windows:x?}"
+        );
+        assert_eq!(questions, [0; 5], "VirtualQuery, working set, write watch, VirtualProtect, other");
+        assert_eq!(ours, windows);
+        assert!(query(at - 1).is_none() && query(at + len).is_none());
+        assert!(asked < 5.0, "{asked} ms");
+    }
+
     /// Run 701's suspect: the card reading home memory while the CPU guards
     /// it (VirtualProtect read-only and back, on the driver's mapping) and
     /// the title writes through the guards' faults. The device must stay.
@@ -780,47 +925,6 @@ mod tests {
             "card reads under guards: {copies} copies of 64 MB, {cycles:?} guard-and-write rounds (ms asking, ms writing), {raw:?} (rounds of 512 VirtualProtects, refused, last error); device: {removed:?}"
         );
         assert!(removed.is_ok(), "{removed:?}");
-    }
-
-    #[test]
-    #[ignore]
-    fn the_watch_guards_home_memory() {
-        let _turn = crate::watch::journal_turn();
-        let Some(gpu) = crate::card_compare_tests::Gpu::new() else {
-            return;
-        };
-        let len = 2304usize << 20;
-        let at = place_on(&gpu.device, len, 4 << 30, (1 << 37) - 1).expect("placed");
-        let (from, to) = (at + (64 << 20), at + (64 << 20) + (256 << 10));
-        let before: [u64; 3] = std::array::from_fn(|i| ASKED[i].load(Relaxed));
-        let t = std::time::Instant::now();
-        assert!(crate::watch::writes(from, to, false).is_none());
-        let first = crate::watch::writes(from, to, true).expect("guarded");
-        let again = crate::watch::writes(from, to, true).expect("guarded");
-        let asked = t.elapsed().as_secs_f64() * 1e3;
-        assert!(
-            again.1.iter().all(|&(_, w)| w <= first.0),
-            "nothing written yet: {:?}",
-            again.1
-        );
-        // SAFETY: inside the arena: a write the guard takes and lets through.
-        unsafe { ((from + 70_000) as *mut u32).write_volatile(0x5a5a_5a5a) };
-        // SAFETY: as above.
-        assert_eq!(
-            unsafe { ((from + 70_000) as *const u32).read_volatile() },
-            0x5a5a_5a5a
-        );
-        let after = crate::watch::writes(from, to, true).expect("guarded");
-        let page = (from + 70_000) / crate::watch::PAGE;
-        assert!(
-            after.1.iter().any(|&(p, w)| p == page && w > again.0),
-            "the write is found: {:?}",
-            after.1
-        );
-        let questions: [u64; 3] = std::array::from_fn(|i| ASKED[i].load(Relaxed) - before[i]);
-        println!("home watch: three askings in {asked:.2} ms; questions to Windows about home memory {questions:?}");
-        assert_eq!(questions, [0; 3], "VirtualQuery, working set, write watch");
-        assert!(asked < 10.0, "{asked} ms");
     }
 
     #[test]

@@ -317,6 +317,7 @@ fn trim(shown: &[usize], from: usize, to: usize) -> bool {
         return false;
     };
     for &base in shown {
+        crate::vram_home::asked_range(base + from, to - from, crate::vram_home::Ask::Other);
         // SAFETY: only the working set changes. Unlocking pages that are
         // not locked fails, as expected, and takes them out of it; an
         // address with nothing mapped fails and does nothing. Each range

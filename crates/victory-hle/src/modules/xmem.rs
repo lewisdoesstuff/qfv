@@ -264,7 +264,21 @@ pub extern "system" fn XMemVirtualQuery(
     // SAFETY: the title passes room for the whole structure; the host
     // fails on a null one.
     unsafe {
-        if VirtualQueryEx(process, address, out.cast(), size) == 0 {
+        // Home memory (`victory_gpu::vram_home_query`): answered as Windows
+        // would, without its 4.4 ms walk of the arena's 2.2 GB of pages.
+        if let Some([base, allocation, allocation_protect, region, state, protect, kind]) =
+            victory_gpu::vram_home_query(address as usize)
+        {
+            let info = &mut (*out).host;
+            info.BaseAddress = base as *mut c_void;
+            info.AllocationBase = allocation as *mut c_void;
+            info.AllocationProtect = allocation_protect as u32;
+            info.RegionSize = region;
+            info.State = state as u32;
+            info.Protect = protect as u32;
+            info.Type = kind as u32;
+            info.PartitionId = 0;
+        } else if VirtualQueryEx(process, address, out.cast(), size) == 0 {
             return 0;
         }
         let info = &mut *out;

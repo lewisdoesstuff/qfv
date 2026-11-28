@@ -613,7 +613,11 @@ fn ask_ahead_known(ranges: &[(usize, usize)], known: Option<&[bool]>) {
     let mut tagged: Vec<(usize, usize, bool)> = ranges
         .iter()
         .enumerate()
-        .filter(|&(i, r)| r.0 < r.1 && !(fast() && is_view(i, r.0)))
+        .filter(|&(i, r)| {
+            r.0 < r.1
+                && !(fast() && is_view(i, r.0))
+                && !crate::vram_home::touches(r.0, r.1 - r.0)
+        })
         .map(|(i, &(start, end))| {
             (
                 start / PAGE,
@@ -1108,6 +1112,13 @@ fn writes_memo_as(
     guarded: bool,
     light: u8,
 ) -> Option<(u64, Vec<(usize, u64)>, Option<Memo>)> {
+    // Home memory (`crate::vram_home`) cannot be watched: the kernel's
+    // write watch is not kept there, its pages refuse READONLY (error 87),
+    // and every question or protection change walks the arena's 2.2 GB run
+    // of pages (3-4 ms each). Not watched: the caller reads it.
+    if crate::vram_home::touches(start, end - start) {
+        return None;
+    }
     lock_site!(WRITES);
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let mut j = journal();
@@ -1160,12 +1171,8 @@ fn writes_memo_as(
     #[cfg(feature = "diagnostics")]
     let walking = std::time::Instant::now();
     let known_view = guarded && fast() && known_view(first * PAGE);
-    // Home memory (`crate::vram_home`): a driver's mapping, never
-    // write-watched; asking (and asking Windows about the 2.2 GB run of its
-    // pages) is only slow (run 700: 643 ms a frame of texture refreshes).
-    let home = crate::vram_home::inside(first * PAGE, (last - first) * PAGE);
     // A view the write watch refused before (`VICTORY_WATCH_SKIP_VIEWS`).
-    let skipped = home || (!known_view && notwatched::skip(first * PAGE));
+    let skipped = !known_view && notwatched::skip(first * PAGE);
     let failed = known_view
         || skipped
         || match walk(j, first, last) {
@@ -2359,6 +2366,7 @@ fn guard_aliases(g: &mut Guards, written: &[usize]) {
 unsafe fn vp(at: *const std::ffi::c_void, len: usize, protect: u32, old: *mut u32) -> i32 {
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
+    crate::vram_home::asked_range(at, len, crate::vram_home::Ask::Protect);
     // SAFETY: the caller's.
     let done = unsafe { windows_sys::Win32::System::Memory::VirtualProtect(at, len, protect, old) };
     #[cfg(feature = "diagnostics")]
@@ -3594,6 +3602,10 @@ pub(crate) mod guardmeter {
 /// before the caller copies them. `None` if the memory is not a view.
 fn guard(start: usize, end: usize) -> Option<Guarded> {
     budget!(GuardAll);
+    // Home memory cannot be guarded (see `writes_memo_as`).
+    if crate::vram_home::touches(start, end - start) {
+        return None;
+    }
     let keep = if absent_once() { absent_keep_ms() } else { 0 };
     let guarded = guard_at(start, end, if keep != 0 { guard_ms() } else { 0 }, keep);
     // Always on: the counts every 65,536 askings (in turn they are said
@@ -3649,7 +3661,7 @@ fn guard_at(start: usize, end: usize, now: u64, keep: u64) -> Option<Guarded> {
                     || (view_known() && g.viewed.contains(&first))
             }
         };
-    if !known && !crate::vram_home::inside(start, end - start) && !is_view(start, end) {
+    if !known && !is_view(start, end) {
         return None;
     }
     install();

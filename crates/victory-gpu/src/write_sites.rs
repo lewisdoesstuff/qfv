@@ -316,7 +316,10 @@ fn protect(at: usize, len: usize, to: u32) -> bool {
     let mut old = 0;
     // SAFETY: title memory a sample holds; only its protection changes.
     unsafe {
-        windows_sys::Win32::System::Memory::VirtualProtect(at as *const _, len, to, &mut old) != 0
+        {
+            crate::vram_home::asked_range(at, len, crate::vram_home::Ask::Protect);
+            windows_sys::Win32::System::Memory::VirtualProtect(at as *const _, len, to, &mut old) != 0
+        }
     }
 }
 
@@ -478,6 +481,9 @@ fn begin_sample(ranges: &[(usize, usize)], frame: u64) {
     let mut bytes = 0;
     for (a, e) in wanted {
         let mut old = 0;
+        if crate::vram_home::touches(a, e - a) {
+            continue;
+        }
         // SAFETY: title memory; only its protection changes.
         let done = unsafe { VirtualProtect(a as *const _, e - a, PAGE_READONLY, &mut old) } != 0;
         if !done {

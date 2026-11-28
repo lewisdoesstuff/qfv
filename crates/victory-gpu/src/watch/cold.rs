@@ -216,7 +216,10 @@ pub(super) fn guard(chunk: usize) -> bool {
         let mut old = 0;
         // SAFETY: committed read-write title memory, made read-only; a write
         // faults into [`on_fault`].
-        unsafe { VirtualProtect(at as *const _, CHUNK, PAGE_READONLY, &mut old) != 0 }
+        unsafe {
+            crate::vram_home::asked_range(at, CHUNK, crate::vram_home::Ask::Protect);
+            VirtualProtect(at as *const _, CHUNK, PAGE_READONLY, &mut old) != 0
+        }
     };
     if guarded {
         set.insert(chunk);
