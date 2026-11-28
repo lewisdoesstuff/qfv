@@ -255,6 +255,9 @@ pub(crate) fn flush(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
     // C4-3's copies on real tiles: not gated by C4-2a's bit (their table
     // tiles must be there before shaders read through them).
     crate::c4read::flush(device, queue);
+    // R1's registered ranges (`crate::c4push`), onto their tiles once the
+    // table holds them.
+    crate::c4push::push(device, queue);
     if !on() || !live() {
         return;
     }
@@ -375,7 +378,7 @@ pub(crate) fn line(frames: f64) {
 }
 
 #[cfg(test)]
-static FORCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) static FORCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(test)]
 mod tests {
@@ -628,6 +631,8 @@ mod tests {
         );
         assert_eq!(crate::c4read::pool_free(), free, "the same tiles again");
         drop((b_backing, b, c_backing, c));
+        // R1's first slice (`crate::c4push`), on this device.
+        crate::c4push::tests::registered_ranges_are_pushed_into_the_table(&mut gpu);
         crate::c4read::FORCE.store(0, Relaxed);
 
         // SAFETY: a plain query.
@@ -637,7 +642,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod variants {
+pub(crate) mod variants {
     use super::*;
     use crate::card_compare_tests::Gpu;
 
@@ -681,7 +686,7 @@ void main() { dst.Store(0, src.Load(0)); }
 
     /// The sink the read shader wrote (unordered access) made a copy
     /// source; without it the copy may read the previous dispatch's value.
-    pub(super) fn to_copy_source(l: &ID3D12GraphicsCommandList, sink: &ID3D12Resource) {
+    pub(crate) fn to_copy_source(l: &ID3D12GraphicsCommandList, sink: &ID3D12Resource) {
         let barrier = D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -699,7 +704,7 @@ void main() { dst.Store(0, src.Load(0)); }
         unsafe { l.ResourceBarrier(&[barrier]) };
     }
 
-    pub(super) fn shader_reader(gpu: &Gpu) -> (ID3D12RootSignature, ID3D12PipelineState) {
+    pub(crate) fn shader_reader(gpu: &Gpu) -> (ID3D12RootSignature, ID3D12PipelineState) {
         use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
         use windows::Win32::Graphics::Direct3D::ID3DBlob;
         let mut code: Option<ID3DBlob> = None;
@@ -930,6 +935,408 @@ void main() { dst.Store(0, src.Load(0)); }
                 }
             }
         }
+    }
+
+    const PUSH_COPY: &str = r#"
+#define RS "SRV(t0), SRV(t1), UAV(u0), RootConstants(num32BitConstants=2, b0)"
+ByteAddressBuffer src : register(t0);
+ByteAddressBuffer jobs : register(t1);
+RWByteAddressBuffer dst : register(u0);
+cbuffer C : register(b0) { uint first; uint piece; };
+[RootSignature(RS)]
+[numthreads(256, 1, 1)]
+void main(uint3 g : SV_GroupID, uint t : SV_GroupIndex) {
+    uint2 j = jobs.Load2((first + g.x) * 8);
+    for (uint o = t * 16; o < piece; o += 4096) {
+        dst.Store4(j.y + o, src.Load4(j.x + o));
+    }
+}
+"#;
+
+    const PUSH_MERGE: &str = r#"
+#define RS "SRV(t0), SRV(t1), UAV(u0)"
+ByteAddressBuffer fresh : register(t0);
+ByteAddressBuffer before : register(t1);
+RWByteAddressBuffer dst : register(u0);
+[RootSignature(RS)]
+[numthreads(256, 1, 1)]
+void main(uint3 g : SV_GroupID, uint t : SV_GroupIndex) {
+    uint base = g.x * 65536;
+    for (uint o = t * 16; o < 65536; o += 4096) {
+        uint4 n = fresh.Load4(base + o);
+        uint4 b = before.Load4(base + o);
+        uint4 d = dst.Load4(base + o);
+        dst.Store4(base + o, n != b ? n : d);
+    }
+}
+"#;
+
+    fn compile(gpu: &Gpu, source: &str) -> (ID3D12RootSignature, ID3D12PipelineState) {
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+        use windows::Win32::Graphics::Direct3D::ID3DBlob;
+        let mut code: Option<ID3DBlob> = None;
+        let mut errors: Option<ID3DBlob> = None;
+        // SAFETY: the source lives through the call; the blobs' own bytes.
+        unsafe {
+            let r = D3DCompile(
+                source.as_ptr().cast(),
+                source.len(),
+                windows::core::s!("r1 bench"),
+                None,
+                None,
+                windows::core::s!("main"),
+                windows::core::s!("cs_5_1"),
+                0,
+                0,
+                &mut code,
+                Some(&mut errors),
+            );
+            if r.is_err() {
+                let e = errors.unwrap();
+                let t = std::slice::from_raw_parts(
+                    e.GetBufferPointer().cast::<u8>(),
+                    e.GetBufferSize(),
+                );
+                panic!("compile: {}", String::from_utf8_lossy(t));
+            }
+            let code = code.unwrap();
+            let bytes = std::slice::from_raw_parts(
+                code.GetBufferPointer().cast::<u8>(),
+                code.GetBufferSize(),
+            );
+            let root: ID3D12RootSignature = gpu.device.CreateRootSignature(0, bytes).unwrap();
+            let pso: ID3D12PipelineState = gpu
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.GetBufferPointer(),
+                        BytecodeLength: code.GetBufferSize(),
+                    },
+                    ..Default::default()
+                })
+                .unwrap();
+            (root, pso)
+        }
+    }
+
+    /// A mapped ring of `size` bytes on `kind` (UPLOAD or GPU_UPLOAD);
+    /// `None` where the device turns it down.
+    fn ring(
+        device: &ID3D12Device,
+        kind: D3D12_HEAP_TYPE,
+        size: u64,
+    ) -> Option<(ID3D12Resource, *mut u8)> {
+        let state = if kind == D3D12_HEAP_TYPE_UPLOAD {
+            D3D12_RESOURCE_STATE_GENERIC_READ
+        } else {
+            D3D12_RESOURCE_STATE_COMMON
+        };
+        let mut made: Option<ID3D12Resource> = None;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: plain creation and mapping of a CPU-visible buffer.
+        unsafe {
+            device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES {
+                        Type: kind,
+                        ..Default::default()
+                    },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: size,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        ..Default::default()
+                    },
+                    state,
+                    None,
+                    &mut made,
+                )
+                .ok()?;
+            let made = made?;
+            made.Map(0, None, Some(&mut data)).ok()?;
+            Some((made, data.cast()))
+        }
+    }
+
+    /// R1's P2 (`inplace/R1.md`): what the push costs on the card and on
+    /// the CPU. Pages spread over table tiles at 4 GiB and up (a 2^37
+    /// reserved buffer on tiles of a heap of ours) are copied by a compute
+    /// pass from a ring the CPU filled (UPLOAD against GPU_UPLOAD), as
+    /// whole 64 KiB pages and as 4 KiB parts, 1k to 16k of them. Then the
+    /// merge pass over 64 pages: new title bytes, the bytes they replace,
+    /// and the table's; where the title changed a dword, the title's wins.
+    /// Prints; run with the game not running.
+    #[test]
+    #[ignore]
+    fn r1_push_bench() {
+        let Some(mut gpu) = Gpu::new() else {
+            return;
+        };
+        let device = gpu.device.clone();
+        let queue = gpu.queue().clone();
+        const MAX: u64 = 16 << 10;
+        const STRIDE: u64 = 7;
+        const FIRST_TILE: u64 = 1 << 16; // 4 GiB
+        let table = reserved(&device, 1u64 << 37);
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation.
+        unsafe {
+            device
+                .CreateHeap(
+                    &D3D12_HEAP_DESC {
+                        SizeInBytes: MAX * TILE,
+                        Properties: D3D12_HEAP_PROPERTIES {
+                            Type: D3D12_HEAP_TYPE_DEFAULT,
+                            ..Default::default()
+                        },
+                        Alignment: 0,
+                        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+                    },
+                    &mut heap,
+                )
+                .unwrap();
+        }
+        let heap = heap.unwrap();
+        let dst_tile = |i: u64| FIRST_TILE + i * STRIDE;
+        {
+            let coords: Vec<D3D12_TILED_RESOURCE_COORDINATE> = (0..MAX)
+                .map(|i| D3D12_TILED_RESOURCE_COORDINATE {
+                    X: dst_tile(i) as u32,
+                    Y: 0,
+                    Z: 0,
+                    Subresource: 0,
+                })
+                .collect();
+            let sizes = vec![
+                D3D12_TILE_REGION_SIZE {
+                    NumTiles: 1,
+                    UseBox: false.into(),
+                    Width: 0,
+                    Height: 0,
+                    Depth: 0,
+                };
+                MAX as usize
+            ];
+            let starts: Vec<u32> = (0..MAX as u32).collect();
+            let counts = vec![1u32; MAX as usize];
+            let t = std::time::Instant::now();
+            // SAFETY: arrays of MAX entries, alive through the call.
+            unsafe {
+                queue.UpdateTileMappings(
+                    &table,
+                    MAX as u32,
+                    Some(coords.as_ptr()),
+                    Some(sizes.as_ptr()),
+                    &heap,
+                    MAX as u32,
+                    None,
+                    Some(starts.as_ptr()),
+                    Some(counts.as_ptr()),
+                    D3D12_TILE_MAPPING_FLAG_NONE,
+                );
+            }
+            gpu.run(|_| {});
+            println!(
+                "r1 bench: {MAX} tiles mapped at 4 GiB+ (stride {STRIDE}) in {:.1} ms",
+                t.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        // SAFETY: plain queries.
+        let table_va = unsafe { table.GetGPUVirtualAddress() };
+        // SAFETY: as above.
+        let frequency = unsafe { queue.GetTimestampFrequency().unwrap() } as f64;
+        let mut stamps: Option<ID3D12QueryHeap> = None;
+        // SAFETY: plain creation.
+        unsafe {
+            device
+                .CreateQueryHeap(
+                    &D3D12_QUERY_HEAP_DESC {
+                        Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+                        Count: 2,
+                        NodeMask: 0,
+                    },
+                    &mut stamps,
+                )
+                .unwrap();
+        }
+        let stamps = stamps.unwrap();
+        let stamp_back = gpu.buffer(D3D12_HEAP_TYPE_READBACK, 16);
+        let gpu_ms = |gpu: &mut Gpu, record: &dyn Fn(&ID3D12GraphicsCommandList)| -> f64 {
+            let (q, b) = (stamps.clone(), stamp_back.clone());
+            // SAFETY: a recording list; the query heap and read-back live.
+            gpu.run(|l| unsafe {
+                l.EndQuery(&q, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                record(l);
+                l.EndQuery(&q, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                l.ResolveQueryData(&q, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &b, 0);
+            });
+            let mut m = std::ptr::null_mut();
+            // SAFETY: the read-back's mapping.
+            unsafe {
+                stamp_back.Map(0, None, Some(&mut m)).unwrap();
+                let t = std::slice::from_raw_parts(m.cast::<u64>(), 2);
+                let ms = (t[1] - t[0]) as f64 / frequency * 1e3;
+                stamp_back.Unmap(0, None);
+                ms
+            }
+        };
+        let median = |mut v: Vec<f64>| {
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            v[v.len() / 2]
+        };
+        let copy = compile(&gpu, PUSH_COPY);
+        let merge = compile(&gpu, PUSH_MERGE);
+        let reader = shader_reader(&gpu);
+        let sink = gpu.buffer(D3D12_HEAP_TYPE_DEFAULT, 256);
+        let sink_back = gpu.buffer(D3D12_HEAP_TYPE_READBACK, 256);
+        let read_dword = |gpu: &mut Gpu, va: u64| -> u32 {
+            let (root, pso) = (reader.0.clone(), reader.1.clone());
+            let (s, sb) = (sink.clone(), sink_back.clone());
+            // SAFETY: a recording list; everything it names lives.
+            gpu.run(move |l| unsafe {
+                l.SetComputeRootSignature(&root);
+                l.SetPipelineState(&pso);
+                l.SetComputeRootShaderResourceView(0, va);
+                l.SetComputeRootUnorderedAccessView(1, s.GetGPUVirtualAddress());
+                l.Dispatch(1, 1, 1);
+                to_copy_source(l, &s);
+                l.CopyBufferRegion(&sb, 0, &s, 0, 256);
+            });
+            let mut m = std::ptr::null_mut();
+            // SAFETY: the read-back's mapping.
+            unsafe {
+                sink_back.Map(0, None, Some(&mut m)).unwrap();
+                let v = *m.cast::<u32>();
+                sink_back.Unmap(0, None);
+                v
+            }
+        };
+        // Title-like bytes to send: each dword carries its page and place.
+        let source: Vec<u32> = (0..MAX * TILE / 4)
+            .map(|k| (k / (TILE / 4)) as u32 ^ 0x5000_0000 ^ ((k as u32) << 20))
+            .collect();
+        let source_bytes = source.as_ptr().cast::<u8>();
+        let jobs = ring(&device, D3D12_HEAP_TYPE_UPLOAD, MAX * 16 * 8).unwrap();
+        // SAFETY: a plain query.
+        let jobs_va = unsafe { jobs.0.GetGPUVirtualAddress() };
+        for (kind_name, kind) in [
+            ("UPLOAD", D3D12_HEAP_TYPE_UPLOAD),
+            ("GPU_UPLOAD", D3D12_HEAP_TYPE_GPU_UPLOAD),
+        ] {
+            let Some((ring_buf, ring_ptr)) = ring(&device, kind, MAX * TILE) else {
+                println!("r1 bench: {kind_name} ring not made; skipped");
+                continue;
+            };
+            // SAFETY: a plain query.
+            let ring_va = unsafe { ring_buf.GetGPUVirtualAddress() };
+            for parts in [false, true] {
+                let piece: u64 = if parts { 4096 } else { TILE };
+                let part_of = |i: u64| if parts { (i * 5) % 16 } else { 0 };
+                for n in [1024u64, 2048, 4096, 8192, 16384] {
+                    // The CPU's side: memcpy each piece into the ring.
+                    let mut cpu = Vec::new();
+                    for _ in 0..5 {
+                        let t = std::time::Instant::now();
+                        for i in 0..n {
+                            let from = (i * TILE + part_of(i) * 4096) as usize;
+                            // SAFETY: inside the source and the ring (n <= MAX).
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    source_bytes.add(from),
+                                    ring_ptr.add((i * piece) as usize),
+                                    piece as usize,
+                                );
+                            }
+                        }
+                        cpu.push(t.elapsed().as_secs_f64() * 1e3);
+                    }
+                    // The jobs: ring offset, table offset in its 4 GiB window.
+                    let mut windows: Vec<(u64, u32, u32)> = Vec::new();
+                    let j = jobs.1.cast::<u32>();
+                    for i in 0..n {
+                        let at = dst_tile(i) * TILE + part_of(i) * 4096;
+                        let window = at >> 32;
+                        // SAFETY: inside the jobs ring.
+                        unsafe {
+                            *j.add((i * 2) as usize) = (i * piece) as u32;
+                            *j.add((i * 2 + 1) as usize) = (at & 0xffff_ffff) as u32;
+                        }
+                        match windows.last_mut() {
+                            Some(w) if w.0 == window => w.2 += 1,
+                            _ => windows.push((window, i as u32, 1)),
+                        }
+                    }
+                    let (root, pso) = (copy.0.clone(), copy.1.clone());
+                    // SAFETY: a recording list; everything it names lives.
+                    let record = |l: &ID3D12GraphicsCommandList| unsafe {
+                        l.SetComputeRootSignature(&root);
+                        l.SetPipelineState(&pso);
+                        l.SetComputeRootShaderResourceView(0, ring_va);
+                        l.SetComputeRootShaderResourceView(1, jobs_va);
+                        for &(w, first, count) in &windows {
+                            l.SetComputeRootUnorderedAccessView(2, table_va + (w << 32));
+                            let c = [first, piece as u32];
+                            l.SetComputeRoot32BitConstants(3, 2, c.as_ptr().cast(), 0);
+                            l.Dispatch(count, 1, 1);
+                        }
+                    };
+                    let card: Vec<f64> = (0..5).map(|_| gpu_ms(&mut gpu, &record)).collect();
+                    // Spot check: the last piece's first dword, through the table.
+                    let i = n - 1;
+                    let got =
+                        read_dword(&mut gpu, table_va + dst_tile(i) * TILE + part_of(i) * 4096);
+                    let want = source[((i * TILE + part_of(i) * 4096) / 4) as usize];
+                    assert_eq!(
+                        got, want,
+                        "{kind_name} n {n} parts {parts}: the table has the piece"
+                    );
+                    let (c, g) = (median(cpu), median(card));
+                    let mb = (n * piece) as f64 / 1048576.0;
+                    println!(
+                        "r1 bench: {kind_name:10} {} x{n:6} ({mb:7.1} MB, {} windows): CPU memcpy {c:6.2} ms ({:5.1} GB/s), card {g:6.3} ms ({:5.1} GB/s)",
+                        if parts {
+                            "4 KiB parts "
+                        } else {
+                            "64 KiB pages"
+                        },
+                        windows.len(),
+                        mb / 1024.0 / (c / 1e3),
+                        mb / 1024.0 / (g / 1e3),
+                    );
+                }
+            }
+            // The merge over 64 pages: the fresh bytes at the ring's start,
+            // the bytes they replace after them; into 64 contiguous table
+            // pages at 4 GiB.
+            let (root, pso) = (merge.0.clone(), merge.1.clone());
+            let before_va = ring_va + 64 * TILE;
+            let dst = table_va + FIRST_TILE * TILE;
+            // SAFETY: a recording list; everything it names lives.
+            let record = |l: &ID3D12GraphicsCommandList| unsafe {
+                l.SetComputeRootSignature(&root);
+                l.SetPipelineState(&pso);
+                l.SetComputeRootShaderResourceView(0, ring_va);
+                l.SetComputeRootShaderResourceView(1, before_va);
+                l.SetComputeRootUnorderedAccessView(2, dst);
+                l.Dispatch(64, 1, 1);
+            };
+            let card: Vec<f64> = (0..5).map(|_| gpu_ms(&mut gpu, &record)).collect();
+            println!(
+                "r1 bench: {kind_name:10} merge over 64 pages (4 MB; 3 reads, 1 write): card {:.3} ms",
+                median(card)
+            );
+        }
+        // SAFETY: a plain query.
+        assert!(unsafe { device.GetDeviceRemovedReason() }.is_ok());
     }
 
     /// The process's private bytes.

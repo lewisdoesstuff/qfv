@@ -197,6 +197,30 @@ pub(crate) fn pool_free() -> u64 {
 /// Title tiles held in the table: first tile, count.
 static OWNED: Mutex<BTreeMap<u32, u32>> = Mutex::new(BTreeMap::new());
 
+/// The table's GPU address of title memory `[address, address + len)` if
+/// every page of it is held in the table by a copy on tiles of ours
+/// (`crate::c4push::gpu_va`), whatever `VICTORY_C4_READ_VA` says.
+pub(crate) fn table_covers(address: u64, len: u64) -> Option<u64> {
+    let base = TABLE_VA.load(Relaxed);
+    if base == 0 || !on() {
+        return None;
+    }
+    let end = address.checked_add(len.max(1))?;
+    if end > SPAN {
+        return None;
+    }
+    let (mut t, last) = ((address / TILE) as u32, end.div_ceil(TILE) as u32);
+    let owned = OWNED.lock().unwrap_or_else(|e| e.into_inner());
+    while t < last {
+        let (&first, &n) = owned.range(..=t).next_back()?;
+        if first + n <= t {
+            return None;
+        }
+        t = first + n;
+    }
+    Some(base + address)
+}
+
 /// Diagnostics (`crate::r1probe`): the title tiles held in the table now
 /// (first tile = title address / 64 KiB, count).
 #[cfg(feature = "diagnostics")]
@@ -298,6 +322,11 @@ unsafe impl Send for Backing {}
 unsafe impl Sync for Backing {}
 
 impl Backing {
+    /// Whether the copy holds its title pages in the table.
+    pub(crate) fn in_table(&self) -> bool {
+        self.table_at.is_some()
+    }
+
     /// The table's address of title address `address` in the copy, while
     /// shaders read through the table (`VICTORY_C4_READ_VA`).
     pub(crate) fn table_va(&self, address: u64) -> Option<u64> {
@@ -639,6 +668,7 @@ static STATS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
 pub(crate) fn line(frames: f64) {
     #[cfg(feature = "diagnostics")]
     crate::r1probe::line(frames);
+    crate::c4push::line(frames);
     if !on() || frames <= 0.0 {
         return;
     }
