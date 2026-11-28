@@ -49,7 +49,7 @@ pub(crate) fn sync_makes() -> bool {
 /// `VICTORY_D1_LITE_VERIFY` (toggled!, off; diagnostics): at each
 /// submission, after its catch-up, every title slot its lists' tables read
 /// is checked: does SLOT_VIEW's table name an entry made from the record
-/// there now, made for draws?
+/// there now, made for draws? Reads are noted one frame in 16.
 pub(crate) fn lite_verify() -> bool {
     lite() && crate::toggled!("VICTORY_D1_LITE_VERIFY")
 }
@@ -99,11 +99,17 @@ static CHECKED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// A draw of `list` reads the title slot at `handle` through a table.
 pub(crate) fn note_read(list: &crate::host::HostList, handle: u64) {
-    if !lite_verify() {
+    // One frame in 16 (a lock a read: what it costs falls in D1-lite's
+    // phase of an A/B, spread over the phase's frames).
+    if !lite_verify() || !crate::frame::current().is_multiple_of(16) {
         return;
     }
     let at = std::ptr::from_ref(list) as usize;
     let mut reads = READS.lock().unwrap_or_else(|e| e.into_inner());
+    // Lists recorded and never submitted: let go of.
+    if reads.len() > 4096 {
+        reads.clear();
+    }
     match reads.iter_mut().find(|(l, _)| *l == at) {
         Some((_, v)) => {
             if v.len() < 1 << 18 {
@@ -211,7 +217,7 @@ pub(crate) fn line(frames: f64) {
             );
         }
         tracing::info!(
-            "D1-lite verify per frame (VICTORY_D1_LITE_VERIFY=1): {:.0} tables' title slots checked at their \
+            "D1-lite verify per frame (VICTORY_D1_LITE_VERIFY=1, reads noted 1 frame in 16): {:.0} tables' title slots checked at their \
              submission, {:.1} wrong (SLOT_VIEW's entry made from another record), {:.1} right but not made for draws",
             checked as f64 / frames,
             wrong as f64 / frames,
