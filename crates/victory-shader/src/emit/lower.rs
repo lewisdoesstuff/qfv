@@ -54,6 +54,8 @@ mod sampler_choice;
 mod dpp_rev;
 // `VICTORY_SLOT_VIEW`: heap-picked views through the host's table (structural item 2b-1).
 pub(crate) mod slot_view;
+// `VICTORY_RECORD_INDEX`: heap-picked views by their record's host index (C2).
+pub(crate) mod record_index;
 use sampler_choice::constant_samplers;
 
 type Why = &'static str;
@@ -7008,6 +7010,11 @@ impl<'a> Lower<'a> {
         at = self.s.m.bin(c, Bin::Add, at, k);
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
         let slot = self.s.m.bin(c, Bin::LShr, at, shift);
+        // `VICTORY_RECORD_INDEX`: by the record's own index, as
+        // [`Self::heap_index`] (heap-picked views only; tables as before).
+        if root == Some(RootType::ResourceHeap) && !sampler && record_index::on() {
+            return Ok(self.record_index(slot));
+        }
         // `VICTORY_SLOT_VIEW`: through the host's table, as
         // [`Self::heap_index`] (a per-lane index is clamped to the table
         // like any other).
@@ -7059,6 +7066,11 @@ impl<'a> Lower<'a> {
         }
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
         let slot = self.s.m.bin(c, Bin::LShr, addr, shift);
+        // `VICTORY_RECORD_INDEX` (C2): a view picked from the heap is found
+        // by the host index its record carries (tables as before).
+        if root == Some(RootType::ResourceHeap) && !sampler && record_index::on() {
+            return Ok(self.record_index(slot));
+        }
         // `VICTORY_SLOT_VIEW`: a view picked from the heap, or read through
         // a table, is found by the host index the host's table holds for its
         // slot (a table's slots are the title's, or the host's own dynamic

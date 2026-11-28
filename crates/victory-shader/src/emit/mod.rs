@@ -156,10 +156,10 @@ pub use rect::rect_list_gs;
 pub use sampler::StaticSampler;
 pub use shader::{CBV_ROWS_MISSED, SLOT_CBV_ROWS, SLOT_CBV_ROWS_COUNT, constants_aligned};
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_ADDRESSES_AT, SLOT_FAULTS,
-    SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_VIEW_AT, USER_DATA_SPACE, USER_GROUP_BASE,
-    USER_MEMORY_BASE, USER_VIEW_ADDRESS, USER_VIEW_BIAS, constants_raw, set_view_heap_limit,
-    view_heap_limit,
+    MEMORY_FAULTS, MEMORY_PAGES, RECORD_GEN_AT, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_ADDRESSES_AT,
+    SLOT_FAULTS, SLOT_MEMORY, SLOT_RECORDS, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_VIEW_AT,
+    USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    constants_raw, set_view_heap_limit, view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -268,6 +268,8 @@ const TRANSLATION_SWITCHES: &[&str] = &[
     "VICTORY_SLOT_VIEW_KEEP",
     "VICTORY_SLOT_VIEW_VERIFY",
     "VICTORY_SLOT_VIEW_NONUNIFORM",
+    // Clean-slate review C2 (`lower/record_index.rs`): heap-picked views by their record's index.
+    "VICTORY_RECORD_INDEX",
 ];
 
 /// For a cube sample with gradients: whether its level is log2 of the
@@ -297,6 +299,13 @@ pub(crate) fn cube_lod_fix() -> (bool, bool) {
 /// (`lower/slot_view.rs`). The host reads it too, to keep that table.
 pub fn slot_view_on() -> bool {
     lower::slot_view::on()
+}
+
+/// Whether `VICTORY_RECORD_INDEX=1`: views the code picks from the view heap
+/// are found by the host index their record carries (`lower/record_index.rs`).
+/// The host reads it too, to write records' indices and keep their copy.
+pub fn record_index_on() -> bool {
+    lower::record_index::on()
 }
 
 pub fn translation_settings() -> String {
