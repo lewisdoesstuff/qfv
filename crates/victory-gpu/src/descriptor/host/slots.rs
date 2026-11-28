@@ -28,6 +28,26 @@ use super::{
 };
 use std::sync::{Mutex, MutexGuard};
 
+/// A "sync mirror:" span (`budget`) while this thread mirrors the heap
+/// sync's records (`super::IN_SYNC`); nothing for other callers.
+macro_rules! sync_budget {
+    ($k:ident) => {
+        #[cfg(feature = "diagnostics")]
+        let _sync_budget = super::IN_SYNC
+            .get()
+            .then(|| crate::budget::span(crate::budget::K::$k));
+    };
+}
+
+/// Diagnostics: counts a path of the heap sync's mirroring
+/// (`super::MIRROR_PATHS`).
+macro_rules! sync_path {
+    ($i:expr) => {
+        #[cfg(feature = "diagnostics")]
+        super::sync_path($i);
+    };
+}
+
 /// Slot locks per heap: slot `i` takes lock `i % STRIPES`.
 pub(super) const STRIPES: usize = 4096;
 
@@ -161,10 +181,21 @@ impl HostHeap {
         let key = u64::from(generation) << 32 | u64::from(i);
         let mut stale_keys: Vec<(u32, u64)> = Vec::new();
         let shown = {
-            let _slot = self.slot_lock(index);
-            let current = self.key_of(index);
-            match (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten() {
+            let _slot = {
+                sync_budget!(MirSlotLock);
+                self.slot_lock(index)
+            };
+            let (current, found) = {
+                sync_budget!(MirViewAt);
+                (
+                    self.key_of(index),
+                    (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten(),
+                )
+            };
+            match found {
                 None => {
+                    sync_budget!(MirNull);
+                    sync_path!(0);
                     // Not a view of ours: nothing to read; a null of the
                     // kind the slot held (`null_kind`).
                     if current != 0 {
@@ -179,26 +210,37 @@ impl HostHeap {
                     }
                     None
                 }
-                Some(view) if current == key => Some(view),
+                Some(view) if current == key => {
+                    sync_path!(1);
+                    Some(view)
+                }
                 Some(view) => {
-                    let stale = self.note_buffer(index, Some(&view), for_draw);
-                    if !stale.is_empty() {
-                        let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-                        stale_keys = stale
-                            .into_iter()
-                            .filter(|&s| s != index)
-                            .filter_map(|s| Some((s, *made.get(s as usize)?)))
-                            .filter(|&(_, k)| k != 0)
-                            .collect();
+                    {
+                        sync_budget!(MirNoteBuffer);
+                        let stale = self.note_buffer(index, Some(&view), for_draw);
+                        if !stale.is_empty() {
+                            let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+                            stale_keys = stale
+                                .into_iter()
+                                .filter(|&s| s != index)
+                                .filter_map(|s| Some((s, *made.get(s as usize)?)))
+                                .filter(|&(_, k)| k != 0)
+                                .collect();
+                        }
                     }
-                    let waiting = if for_draw {
-                        None
-                    } else {
-                        view.waiting_texture()
+                    let waiting = {
+                        sync_budget!(MirWaiting);
+                        let waiting = if for_draw {
+                            None
+                        } else {
+                            view.waiting_texture()
+                        };
+                        if let Some(texture) = waiting {
+                            sync_path!(2);
+                            super::super::wait_for(texture, handle);
+                        }
+                        waiting
                     };
-                    if let Some(texture) = waiting {
-                        super::super::wait_for(texture, handle);
-                    }
                     let later = !for_draw && (left_to_draws(&view) || waiting.is_some());
                     if !later
                         && !self.sampler
@@ -211,6 +253,7 @@ impl HostHeap {
                         let first = flips.insert(index, (handle, key, after)).is_none();
                         drop(flips);
                         if first {
+                            sync_path!(7);
                             NEW_LATER[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
                         let old = view_at(current as u32, (current >> 32) as u32);
@@ -226,16 +269,30 @@ impl HostHeap {
                         && view_at(current as u32, (current >> 32) as u32)
                             .is_some_and(|old| same_placed_texture(&old, &view))
                     {
+                        sync_path!(4);
                         KEPT_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     } else {
-                        let kept = if later {
-                            None
-                        } else {
-                            make(&view, self.cpu(index))
+                        let kept = {
+                            sync_budget!(MirMake);
+                            let kept = if later {
+                                sync_path!(3);
+                                None
+                            } else {
+                                make(&view, self.cpu(index))
+                            };
+                            if !later {
+                                if kept.is_some() {
+                                    sync_path!(5);
+                                } else {
+                                    sync_path!(6);
+                                }
+                            }
+                            if kept.is_none() && !self.sampler {
+                                null_for(&view, self.cpu(index));
+                            }
+                            kept
                         };
-                        if kept.is_none() && !self.sampler {
-                            null_for(&view, self.cpu(index));
-                        }
+                        sync_budget!(MirKeep);
                         self.note_kind(index, &view);
                         // With `VICTORY_PLACED_NOW`, a placed texture made
                         // too early (its memory not mapped yet: run 403's cyan
@@ -258,7 +315,9 @@ impl HostHeap {
                 flips.remove(&index);
             }
         }
+        sync_budget!(MirUnmake);
         for (slot, key) in stale_keys {
+            sync_path!(8);
             let _slot = self.slot_lock(slot);
             let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
             if made.get(slot as usize) == Some(&key) {

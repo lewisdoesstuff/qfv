@@ -305,6 +305,27 @@ pub(crate) static SYNCED: [std::sync::atomic::AtomicU64; 4] =
 #[cfg(windows)]
 pub(crate) fn sync_line(frames: f64) {
     sync_thread::line(frames);
+    #[cfg(feature = "diagnostics")]
+    {
+        let p: Vec<f64> = host::MIRROR_PATHS
+            .iter()
+            .map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames)
+            .collect();
+        if p.iter().any(|&n| n > 0.0) {
+            tracing::info!(
+                "the heap sync's records mirrored, by way per frame: {:.0} not a view (null), {:.0} made already, {:.0} a texture waiting, {:.0} left to draws (not made), {:.0} an older view of the same texture kept, {:.0} made, {:.0} made and failed (null), {:.0} held to show later; {:.0} stale slots made null",
+                p[0],
+                p[1],
+                p[2],
+                p[3],
+                p[4],
+                p[5],
+                p[6],
+                p[7],
+                p[8]
+            );
+        }
+    }
     host::table_views::line(frames);
     host::bits::line(frames);
     let [pages, looked, mirrored, micros] =

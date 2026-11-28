@@ -2575,9 +2575,13 @@ impl HostHeap {
         }
         {
             budget!(SyncMirror);
+            #[cfg(feature = "diagnostics")]
+            IN_SYNC.set(true);
             for &(index, handle) in &due {
                 self.mirror(index, handle, false);
             }
+            #[cfg(feature = "diagnostics")]
+            IN_SYNC.set(false);
         }
         (looked, due.len() as u64)
     }
@@ -3863,6 +3867,30 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
 /// Writes of a slot with another view of the placed texture it showed,
 /// since the start: the slot kept showing the old view.
 pub(crate) static KEPT_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+// Diagnostics: whether this thread mirrors the heap sync's records now
+// (`mirror_copied_page`), for the "sync mirror:" spans and [`MIRROR_PATHS`].
+#[cfg(feature = "diagnostics")]
+thread_local! {
+    pub(super) static IN_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Diagnostics, since the last sync line: of the heap sync's records
+/// mirrored, by the way `mirror_locked` went: not a view (null), the key
+/// made already, a texture waiting (wait_for), left to draws (later, not
+/// made), an older view of the same placed texture kept, made, made and
+/// failed (null for it), held to show later; and the stale slots unmade.
+#[cfg(feature = "diagnostics")]
+pub(crate) static MIRROR_PATHS: [std::sync::atomic::AtomicU64; 9] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+
+/// [`MIRROR_PATHS`]: counts path `i` if this thread mirrors for the sync.
+#[cfg(feature = "diagnostics")]
+pub(super) fn sync_path(i: usize) {
+    if IN_SYNC.get() {
+        MIRROR_PATHS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 
 /// Whether a slot written with another view of the placed texture it
 /// shows keeps showing the old one until the new is made;
