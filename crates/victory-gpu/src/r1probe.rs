@@ -299,16 +299,11 @@ pub(crate) fn line(frames: f64) {
     let ww = |i: usize| c[i] as f64 / asked;
     let ww_mb_parts = c[WW_PARTS] as f64 / asked * KERNEL_PAGE as f64 / (1 << 20) as f64;
     let spf = subs / frames;
-    let cost: Vec<u64> = crate::shadow::R1_COST
-        .iter()
-        .map(|c| c.swap(0, Relaxed))
-        .collect();
     let r1_ww = |i: usize| c[i] as f64 / c[R1_WW_ASKED].max(1) as f64;
     tracing::info!(
         "R1 slice 2 sizing per submission ({:.1} a frame): R1 copies' read pages, merged: {:.0} guarded, {:.0} write-watched ({:.1} MB to walk once, option i), \
          as today asks them {:.0} write-watched ({:.1} MB); a drain re-guards {:.0} faulted blocks of table copies in {:.0} runs; \
-         write-watched R1 read pages written {:.0} ({:.0} 4 KiB parts; faults a submission under option ii); \
-         today, per frame, for copies in R1: update {:.2} ms in {:.0} calls, per-draw refresh noting {:.2} ms in {:.0} calls (diagnostics)",
+         write-watched R1 read pages written {:.0} ({:.0} 4 KiB parts; faults a submission under option ii) (diagnostics)",
         spf,
         per(R1_READ_GUARDED),
         per(R1_READ_WW),
@@ -319,10 +314,6 @@ pub(crate) fn line(frames: f64) {
         per(R1_REGUARD_RUNS),
         r1_ww(R1_WW_WRITTEN),
         r1_ww(R1_WW_WRITTEN_PARTS),
-        cost[0] as f64 / 1e6 / frames,
-        cost[1] as f64 / frames,
-        cost[2] as f64 / 1e6 / frames,
-        cost[3] as f64 / frames,
     );
     tracing::info!(
         "R1 probe (P1) per submission ({:.1} a frame): table pages {:.0} ({:.0} MB), read by the submission {:.0}; \

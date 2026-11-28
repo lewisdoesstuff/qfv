@@ -310,14 +310,17 @@ fn hooks() -> [usize; 2] {
 /// The title's general allocator, for middleware too: its hook if it has
 /// one, else [`XMemAllocDefault`].
 pub extern "system" fn XMemAlloc(size: usize, attributes: u64) -> *mut c_void {
-    match hooks()[0] {
+    let at = match hooks()[0] {
         0 => XMemAllocDefault(size, attributes),
         hook => {
             // SAFETY: the title's own routine of this type.
             let alloc: AllocRoutine = unsafe { std::mem::transmute(hook) };
             alloc(size, attributes)
         }
-    }
+    };
+    // The hint census (diagnostics): the attributes as asked.
+    victory_gpu::title_memory_alloc_hint(at as usize, size, attributes);
+    at
 }
 
 /// See [`XMemAlloc`].

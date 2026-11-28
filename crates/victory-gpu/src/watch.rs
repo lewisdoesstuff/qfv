@@ -464,6 +464,8 @@ mod states;
 
 /// Notes page `page` written at asking `now`.
 fn note(j: &mut Journal, page: usize, now: u64) {
+    crate::r1dirty::mark(page);
+    crate::hints::marked(page);
     quiet_moved(page);
     j.written.insert(page, now);
     states::STAMPS.raise(page, now);
@@ -974,6 +976,16 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
         note(j, page, now);
     }
     true
+}
+
+/// Whether `[start, end)` lies in a range asked ahead ([`ask_ahead`],
+/// [`ask_once`]) that stands now: its write-watched pages were walked and
+/// what was found noted (R1 slice 2, `crate::r1dirty`, relies on it).
+pub(crate) fn ahead_covers(start: usize, end: usize) -> bool {
+    lock_site!(LOOKUPS);
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let j = journal_read();
+    j.ahead.iter().any(|&(a, b)| a <= first && last <= b)
 }
 
 /// What [`writes`] would say of `[start, end)` from the journal alone, if
@@ -1544,6 +1556,9 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
 
 /// Block `block` is no longer clean (opened, or remapped): a change.
 fn unclean(g: &mut Guards, block: usize, why: u8) {
+    // R1: a look at this page is due (`crate::r1dirty`), whatever opened it.
+    crate::r1dirty::mark(block);
+    crate::hints::marked(block);
     // The light refresh: not known by its bit from now on ([`PUBLISHED`];
     // nothing to do where no bit was ever set). Before the caller gives
     // write access back.
@@ -1565,10 +1580,9 @@ fn unclean(g: &mut Guards, block: usize, why: u8) {
     *b = (*b).max(seq);
 }
 
-/// Diagnostics (`crate::r1probe`): for guarded view memory, whether
-/// `block` is open (written since it was last guarded) by its state byte,
-/// with no lock; `None` for memory the guards don't know (write-watched).
-#[cfg(feature = "diagnostics")]
+/// For guarded view memory, whether `block` is open (written since it was
+/// last guarded) by its state byte, with no lock; `None` for memory the
+/// guards don't know (write-watched). (`crate::r1probe`; R1 slice 2.)
 pub(crate) fn block_open(block: usize) -> Option<bool> {
     let b = states::STATES.get(block);
     if b & states::ABSENT != 0 {
@@ -2870,9 +2884,14 @@ fn fast_open(at: usize) -> (Fast, u64) {
             waited += lock_waits()[1] - before;
             for other in aliases {
                 unpublish(other);
+                crate::r1dirty::mark(other);
             }
         }
         unpublish(block);
+        // R1 (`crate::r1dirty`): marked now, before the write lands. The
+        // queued fault reaches `unclean` only at the next drain, after a
+        // copy in R1 may already have taken its marks.
+        crate::r1dirty::mark(block);
         {
             let mut f = FAULTS.lock().unwrap_or_else(|e| e.into_inner());
             f.push(block);
@@ -4308,6 +4327,7 @@ pub fn title_memory_reserved(at: usize, len: usize, protect: u32, kind: u32) {
     if len == 0 {
         return;
     }
+    crate::hints::reserved(at, len, protect, kind);
     // Views the write watch refused there are gone, and cold guards.
     notwatched::changed(at, len);
     cold::changed(at, len);
@@ -5240,6 +5260,7 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// this and [`title_memory_remapped`] are the only ways a block noted
 /// uncommitted is asked about again.
 pub fn title_memory_committed(at: usize, len: usize) {
+    crate::hints::committed(at, len);
     lock_site!(TITLE);
     if len == 0 || absent_mode() == 0 {
         return;
@@ -5266,6 +5287,10 @@ pub fn title_memory_committed(at: usize, len: usize) {
 /// shows is new and read-write, so it is no longer guarded (nor known
 /// unmapped).
 pub fn title_memory_remapped(at: usize, len: usize) {
+    // R1 (`crate::r1dirty`): what the whole range shows is new, written or
+    // not (the title maps streamed pages into its tiled heap): looked at by
+    // every copy in R1 there.
+    crate::r1dirty::remapped(at / PAGE, at.saturating_add(len).div_ceil(PAGE));
     lock_site!(TITLE);
     #[cfg(feature = "diagnostics")]
     let _site = titlemeter::enter(titlemeter::REMAPPED);

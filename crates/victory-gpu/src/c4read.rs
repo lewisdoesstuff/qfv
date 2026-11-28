@@ -668,6 +668,10 @@ static STATS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
 pub(crate) fn line(frames: f64) {
     #[cfg(feature = "diagnostics")]
     crate::r1probe::line(frames);
+    #[cfg(feature = "diagnostics")]
+    crate::shadow::class_line(frames);
+    #[cfg(feature = "diagnostics")]
+    crate::hints::line(frames);
     crate::c4push::line(frames);
     if !on() || frames <= 0.0 {
         return;
