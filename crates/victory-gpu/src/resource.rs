@@ -2403,6 +2403,45 @@ pub(crate) fn host_resource<'a>(
 }
 
 /// [`host_resource`] with the description its record keeps.
+/// A title buffer of `bytes`, committed (tests).
+#[cfg(all(test, windows))]
+pub(crate) fn test_buffer(bytes: u64) -> This {
+    let desc = ResourceDesc {
+        dimension: 1,
+        alignment: 0,
+        width: bytes,
+        height: 1,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: 0,
+        sample_count: 1,
+        sample_quality: 0,
+        layout: 1,
+        flags: 0,
+    };
+    let properties = HeapProperties {
+        kind: 1,
+        cpu_pages: 0,
+        pool: 0,
+        creation_nodes: 0,
+        visible_nodes: 0,
+    };
+    let null = std::ptr::null();
+    let mut out = null;
+    let hr = create_committed(
+        null,
+        &properties,
+        0,
+        &desc,
+        0,
+        null.cast(),
+        &RESOURCE_IIDS[0],
+        &mut out,
+    );
+    assert_eq!(hr, 0);
+    out
+}
+
 /// A title texture of `width` x `height` RGBA8 texels, committed (tests).
 #[cfg(all(test, windows))]
 pub(crate) fn test_texture(width: u64, height: u32) -> This {

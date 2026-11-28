@@ -1412,4 +1412,189 @@ mod tests {
         );
         crate::host::set_submissions(saved.0, saved.1);
     }
+
+    /// R2's walk, per record (main 11-28, after run 685: the R2.4 walk took
+    /// ~94 ms a frame summed, as much as the slots it saved). Ignored: run by
+    /// hand, `VICTORY_SLOT_VIEW=1 VICTORY_RECORD_TABLES=1
+    /// VICTORY_PORT_CBV=aligned ... walk_bench --ignored --nocapture`.
+    /// Tables of 8 records as mission1 has them (a constant, two textures,
+    /// five buffer views), views live in this process; each step of the
+    /// walk timed per record once the entries exist, on one thread and on
+    /// six at once (the recorders share the heap's locks), against one
+    /// atomic load per record (a read-only draw path).
+    #[test]
+    #[ignore]
+    fn walk_bench() {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !on() {
+            return;
+        }
+        const TABLES: usize = 1024;
+        const N: usize = 8;
+        const SLOTS: usize = TABLES * N;
+        let Some(heap) = HostHeap::new(false, SLOTS as u32 + 64) else {
+            return; // no host GPU
+        };
+        let Some((upload, _)) = crate::host::host().and_then(|h| h.upload_buffer(1 << 22)) else {
+            return;
+        };
+        // SAFETY: a live buffer.
+        let upload_gpu = unsafe { upload.GetGPUVirtualAddress() };
+        let mut memory: Vec<Slots> = (0..SLOTS / 4).map(|_| Slots([[0; RECORD]; 4])).collect();
+        let base = memory.as_mut_ptr() as u64;
+        let at = |s: usize| base + s as u64 * 32;
+        let textures: Vec<crate::descriptor::This> = (0..64)
+            .map(|i| crate::resource::test_texture(4 + (i % 4) as u64, 4))
+            .collect();
+        let buffers: Vec<crate::descriptor::This> = (0..256)
+            .map(|_| crate::resource::test_buffer(65536))
+            .collect();
+        let null = std::ptr::null();
+        for s in 0..SLOTS {
+            match s % N {
+                0 => {
+                    let address = 0x7_0000_0000u64 + s as u64 * 256;
+                    let desc = [address as u32, (address >> 32) as u32, 256, 0];
+                    crate::descriptor::create_cbv(null, &desc, at(s));
+                }
+                1 | 2 => {
+                    crate::descriptor::create_srv(null, textures[s % 64], std::ptr::null(), at(s))
+                }
+                _ => crate::descriptor::create_srv(null, buffers[s % 256], std::ptr::null(), at(s)),
+            }
+        }
+        let gpu_of = |s: usize| upload_gpu + (s as u64 % 16384) * 256;
+        // The entries made, the constants made (as the first draws would).
+        for s in 0..SLOTS {
+            heap.mirror_title(s as u32, at(s), s % N != 0);
+            if s % N == 0 {
+                heap.table_constant(s as u32, at(s), gpu_of(s), 256, upload.clone());
+            }
+        }
+        let read_only: Vec<std::sync::atomic::AtomicU32> = (0..SLOTS)
+            .map(|s| std::sync::atomic::AtomicU32::new(heap.entry_of(s as u32)))
+            .collect();
+        type Step<'a> = (&'a str, Box<dyn Fn(usize) -> u64 + Sync + 'a>);
+        let steps: Vec<Step> = vec![
+            (
+                "one atomic load (read-only path)",
+                Box::new(|s: usize| u64::from(read_only[s].load(Relaxed))),
+            ),
+            (
+                "descriptor::view",
+                Box::new(|s: usize| u64::from(crate::descriptor::view(at(s)).is_some())),
+            ),
+            (
+                "entry_of (Entries lock)",
+                Box::new(|s: usize| u64::from(heap.entry_of(s as u32))),
+            ),
+            (
+                "mirror_title, not for a draw",
+                Box::new(|s: usize| u64::from(heap.mirror_title(s as u32, at(s), false).is_some())),
+            ),
+            (
+                "mirror_title for a draw (non-constants)",
+                Box::new(|s: usize| {
+                    if s % N != 0 {
+                        return u64::from(heap.mirror_title(s as u32, at(s), true).is_some());
+                    }
+                    0
+                }),
+            ),
+            (
+                "table_constant, found (constants)",
+                Box::new(|s: usize| {
+                    if s % N == 0 {
+                        return u64::from(heap.table_constant(
+                            s as u32,
+                            at(s),
+                            gpu_of(s),
+                            256,
+                            upload.clone(),
+                        ));
+                    }
+                    0
+                }),
+            ),
+            (
+                "tabled marks",
+                Box::new(|s: usize| {
+                    if s % N == 1 || s % N == 2 {
+                        heap.texture_slot_tabled(s as u32, true);
+                    } else {
+                        heap.buffer_slot_tabled(s as u32);
+                    }
+                    0
+                }),
+            ),
+            (
+                "the walk as record_table does it (no place, no readable)",
+                Box::new(|s: usize| {
+                    // Per table: three passes over its records, as record_table.
+                    if s % N != 0 {
+                        return 0;
+                    }
+                    let views: Vec<_> =
+                        (s..s + N).map(|r| crate::descriptor::view(at(r))).collect();
+                    for r in s..s + N {
+                        if matches!(views[r - s], Some(crate::descriptor::View::Constant(..))) {
+                            heap.mirror_title(r as u32, at(r), false);
+                            heap.table_constant(r as u32, at(r), gpu_of(r), 256, upload.clone());
+                            heap.buffer_slot_tabled(r as u32);
+                        }
+                    }
+                    for r in s..s + N {
+                        match &views[r - s] {
+                            Some(crate::descriptor::View::Constant(..)) => {}
+                            Some(view) => {
+                                if heap.mirror_title(r as u32, at(r), true).is_some() {
+                                    if super::super::is_texture_view(view) {
+                                        heap.texture_slot_tabled(r as u32, true);
+                                    } else {
+                                        heap.buffer_slot_tabled(r as u32);
+                                    }
+                                }
+                            }
+                            None => {
+                                heap.mirror_title(r as u32, at(r), false);
+                            }
+                        }
+                    }
+                    u64::from(views.len() as u32)
+                }),
+            ),
+        ];
+        let rounds = 20;
+        let time = |step: &(dyn Fn(usize) -> u64 + Sync), threads: usize| -> f64 {
+            let total = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..threads)
+                    .map(|t| {
+                        scope.spawn(move || {
+                            let mut sum = 0u64;
+                            let began = std::time::Instant::now();
+                            for round in 0..rounds {
+                                // Each thread from its own place in the heap.
+                                let first = (t * SLOTS / threads.max(1) + round * N) % SLOTS;
+                                for i in 0..SLOTS {
+                                    sum = sum.wrapping_add(step((first + i) % SLOTS));
+                                }
+                            }
+                            let ns = began.elapsed().as_nanos() as f64;
+                            std::hint::black_box(sum);
+                            ns
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).sum::<f64>()
+            });
+            total / (threads * rounds * SLOTS) as f64
+        };
+        println!("walk_bench: ns per record ({SLOTS} records in tables of {N}; per thread)");
+        for (name, step) in &steps {
+            let one = time(step.as_ref(), 1);
+            let six = time(step.as_ref(), 6);
+            println!("  {name:58} 1 thread {one:8.1}   6 threads {six:8.1}");
+        }
+        drop(memory);
+    }
 }
