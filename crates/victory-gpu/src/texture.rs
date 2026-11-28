@@ -2671,15 +2671,16 @@ fn absent_base_ms() -> u64 {
 }
 
 /// Whether a page found absent is taken as absent for [`ABSENT_LONG_MS`]
-/// instead of [`absent_base_ms`] (`VICTORY_MAPPED_ABSENT_LONG=1`; off by
-/// default; in-run A/B). The runtime's maps, unmaps and kernel writes still
+/// instead of [`absent_base_ms`] (on by default since runs 612 and 615:
+/// failed one-byte reads -27% and -29%, none wrong, wall within noise;
+/// `VICTORY_MAPPED_ABSENT_LONG=0` turns it off; in-run A/B). The runtime's maps, unmaps and kernel writes still
 /// forget it at once ([`absent_forget`]). Run 594: ~470-520 one-byte reads
 /// a frame still failed (5.9 ms of the recording threads in
 /// `mapped_bytes`), the same blocks read again each second. One in
 /// [`ABSENT_LONG_TURN`] of the pages left out only for the longer time is
 /// read anyway, and one found there is counted (missed).
 fn absent_long() -> bool {
-    crate::toggled!("VICTORY_MAPPED_ABSENT_LONG")
+    crate::toggled!("VICTORY_MAPPED_ABSENT_LONG", on)
 }
 
 const ABSENT_LONG_MS: u64 = 8000;
