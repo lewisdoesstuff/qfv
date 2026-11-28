@@ -614,9 +614,7 @@ fn ask_ahead_known(ranges: &[(usize, usize)], known: Option<&[bool]>) {
         .iter()
         .enumerate()
         .filter(|&(i, r)| {
-            r.0 < r.1
-                && !(fast() && is_view(i, r.0))
-                && !crate::vram_home::touches(r.0, r.1 - r.0)
+            r.0 < r.1 && !(fast() && is_view(i, r.0)) && !crate::vram_home::touches(r.0, r.1 - r.0)
         })
         .map(|(i, &(start, end))| {
             (

@@ -2779,11 +2779,18 @@ fn pages_there(at: &[usize], out: &mut Vec<bool>) {
     // are the card's and never in the working set (which would send each
     // to the one-byte read below).
     if at.iter().any(|&a| crate::vram_home::inside(a, 1)) {
-        let rest: Vec<usize> = at.iter().copied().filter(|&a| !crate::vram_home::inside(a, 1)).collect();
+        let rest: Vec<usize> = at
+            .iter()
+            .copied()
+            .filter(|&a| !crate::vram_home::inside(a, 1))
+            .collect();
         let mut answered = Vec::with_capacity(rest.len());
         pages_there_asked(&rest, &mut answered);
         let mut answered = answered.into_iter();
-        out.extend(at.iter().map(|&a| crate::vram_home::inside(a, 1) || answered.next().unwrap_or(false)));
+        out.extend(
+            at.iter()
+                .map(|&a| crate::vram_home::inside(a, 1) || answered.next().unwrap_or(false)),
+        );
         return;
     }
     pages_there_asked(at, out);
@@ -2808,7 +2815,10 @@ fn pages_there_asked(at: &[usize], out: &mut Vec<bool>) {
             entry.VirtualAddress = (a & !(KERNEL_PAGE - 1)) as *mut _;
         }
         MAPPED[2].fetch_add(1, Relaxed);
-        crate::vram_home::asked(part.first().copied().unwrap_or(0), crate::vram_home::Ask::WorkingSet);
+        crate::vram_home::asked(
+            part.first().copied().unwrap_or(0),
+            crate::vram_home::Ask::WorkingSet,
+        );
         // SAFETY: `part.len()` entries of the size given; our own process.
         let asked = unsafe {
             K32QueryWorkingSetEx(

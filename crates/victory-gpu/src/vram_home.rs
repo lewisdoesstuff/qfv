@@ -167,7 +167,12 @@ fn note_first_page(at: usize, len: usize) {
     }
     if i.RegionSize < len {
         // Not alike all through: leave it to Windows.
-        tracing::warn!(at, len, run = i.RegionSize, "VRAM home: the arena's pages are not all alike; VirtualQuery is asked");
+        tracing::warn!(
+            at,
+            len,
+            run = i.RegionSize,
+            "VRAM home: the arena's pages are not all alike; VirtualQuery is asked"
+        );
         return;
     }
     FIRST_PAGE.write().unwrap_or_else(|e| e.into_inner()).push((
@@ -224,7 +229,11 @@ fn said_where(at: &'static std::panic::Location<'static>) {
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if !said.contains(&key) && said.len() < 64 {
         said.push(key);
-        tracing::info!("VRAM home: a question to Windows about home memory from {}:{} (said once)", at.file(), at.line());
+        tracing::info!(
+            "VRAM home: a question to Windows about home memory from {}:{} (said once)",
+            at.file(),
+            at.line()
+        );
     }
 }
 
@@ -266,7 +275,13 @@ pub(crate) enum Site {
     /// fills of upload memory).
     ReadInto = 4,
 }
-const SITE_NAMES: [&str; 5] = ["the kernel's copy", "textures", "draws", "other", "read_into"];
+const SITE_NAMES: [&str; 5] = [
+    "the kernel's copy",
+    "textures",
+    "draws",
+    "other",
+    "read_into",
+];
 
 /// A GPU_UPLOAD heap of `len` bytes, a buffer over all of it, mapped: the
 /// heap, the buffer, and where the mapping is.
@@ -367,7 +382,9 @@ pub(crate) fn reader(at: usize, len: usize) -> Option<(ID3D12Resource, u64)> {
         return None;
     }
     let arenas = ARENAS.read().unwrap_or_else(|e| e.into_inner());
-    let a = arenas.iter().find(|a| a.at <= at && at + len <= a.at + a.len)?;
+    let a = arenas
+        .iter()
+        .find(|a| a.at <= at && at + len <= a.at + a.len)?;
     Some((a.reader.clone()?, (at - a.at) as u64))
 }
 
@@ -449,7 +466,13 @@ fn place_on(device: &ID3D12Device, size: usize, lowest: usize, highest: usize) -
         let set = device.cast::<ID3D12Device1>().and_then(|d| {
             let pageable: [Option<ID3D12Pageable>; 1] = [Some(heap.cast()?)];
             // SAFETY: our heap, one entry each.
-            unsafe { d.SetResidencyPriority(1, pageable.as_ptr(), [D3D12_RESIDENCY_PRIORITY_MAXIMUM].as_ptr()) }
+            unsafe {
+                d.SetResidencyPriority(
+                    1,
+                    pageable.as_ptr(),
+                    [D3D12_RESIDENCY_PRIORITY_MAXIMUM].as_ptr(),
+                )
+            }
         });
         STATS[S_PRIORITY].store(set.is_ok() as u64 + 1, Relaxed);
         if let Err(e) = set {
@@ -893,8 +916,15 @@ mod tests {
         let t = std::time::Instant::now();
         assert!(crate::watch::writes(from, to, false).is_none());
         assert!(crate::watch::writes(from, to, true).is_none());
-        assert!(crate::watch::writes(at + len - 4096, at + len + 4096, true).is_none(), "an end");
-        crate::watch::ask_ahead(&[(from, to), (from + (1 << 20), to + (1 << 20)), (0x1000, 0x2000)]);
+        assert!(
+            crate::watch::writes(at + len - 4096, at + len + 4096, true).is_none(),
+            "an end"
+        );
+        crate::watch::ask_ahead(&[
+            (from, to),
+            (from + (1 << 20), to + (1 << 20)),
+            (0x1000, 0x2000),
+        ]);
         crate::watch::ask_ahead_done();
         let asked = t.elapsed().as_secs_f64() * 1e3;
         let questions: [u64; 5] = std::array::from_fn(|i| ASKED[i].load(Relaxed) - before[i]);
@@ -917,7 +947,10 @@ mod tests {
         println!(
             "home watch: askings in {asked:.2} ms; questions to Windows about home memory {questions:?}; query {ours:x?}, Windows {windows:x?}"
         );
-        assert_eq!(questions, [0; 5], "VirtualQuery, working set, write watch, VirtualProtect, other");
+        assert_eq!(
+            questions, [0; 5],
+            "VirtualQuery, working set, write watch, VirtualProtect, other"
+        );
         assert_eq!(ours, windows);
         assert!(query(at - 1).is_none() && query(at + len).is_none());
         assert!(asked < 5.0, "{asked} ms");
@@ -966,7 +999,11 @@ mod tests {
                 let e = unsafe { windows_sys::Win32::Foundation::GetLastError() };
                 tried.push(format!(
                     "{how:#x}: {} (old {old:#x}, now {:#x})",
-                    if ok { "ok".to_string() } else { format!("refused {e}") },
+                    if ok {
+                        "ok".to_string()
+                    } else {
+                        format!("refused {e}")
+                    },
                     protect()
                 ));
             }
@@ -1029,7 +1066,13 @@ mod tests {
                     // SAFETY: both buffers are ours and alive.
                     unsafe {
                         for k in 0..2u64 {
-                            list.CopyBufferRegion(&dst, 0, &placed.buffer, placed.bias + k * SPAN as u64, SPAN as u64);
+                            list.CopyBufferRegion(
+                                &dst,
+                                0,
+                                &placed.buffer,
+                                placed.bias + k * SPAN as u64,
+                                SPAN as u64,
+                            );
                         }
                     }
                 });
@@ -1065,17 +1108,27 @@ mod tests {
         // SAFETY: plain creation and queries.
         let adapter: IDXGIAdapter3 = unsafe {
             let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
-            factory.EnumAdapterByLuid(gpu.device.GetAdapterLuid()).unwrap()
+            factory
+                .EnumAdapterByLuid(gpu.device.GetAdapterLuid())
+                .unwrap()
         };
         let memory = || {
             let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
             let mut shared = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
             // SAFETY: plain queries into our structures.
             unsafe {
-                adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut own).unwrap();
-                adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared).unwrap();
+                adapter
+                    .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut own)
+                    .unwrap();
+                adapter
+                    .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared)
+                    .unwrap();
             }
-            (own.CurrentUsage as i64 >> 20, own.Budget as i64 >> 20, shared.CurrentUsage as i64 >> 20)
+            (
+                own.CurrentUsage as i64 >> 20,
+                own.Budget as i64 >> 20,
+                shared.CurrentUsage as i64 >> 20,
+            )
         };
         let device1: ID3D12Device1 = gpu.device.cast().unwrap();
         const TOTAL: u64 = 2304 << 20;
@@ -1089,12 +1142,20 @@ mod tests {
                     .map(|_| make(&gpu.device, TOTAL / heaps).expect("arena"))
                     .collect();
                 if maximum {
-                    let pageable: Vec<Option<ID3D12Pageable>> =
-                        arena.iter().map(|((h, _), _)| Some(h.cast().unwrap())).collect();
+                    let pageable: Vec<Option<ID3D12Pageable>> = arena
+                        .iter()
+                        .map(|((h, _), _)| Some(h.cast().unwrap()))
+                        .collect();
                     let priorities = vec![D3D12_RESIDENCY_PRIORITY_MAXIMUM; pageable.len()];
                     // SAFETY: our heaps.
-                    unsafe { device1.SetResidencyPriority(pageable.len() as u32, pageable.as_ptr(), priorities.as_ptr()) }
-                        .unwrap();
+                    unsafe {
+                        device1.SetResidencyPriority(
+                            pageable.len() as u32,
+                            pageable.as_ptr(),
+                            priorities.as_ptr(),
+                        )
+                    }
+                    .unwrap();
                 }
                 let mut fill: Vec<ID3D12Resource> = Vec::new();
                 let source = vec![0x3cu8; 4 << 20];
@@ -1127,11 +1188,18 @@ mod tests {
                             unsafe {
                                 for k in 0..8u64 {
                                     let at = (k * 13 + i * 5) % 64 * (TOTAL / 64);
-                                    let (h, o) = ((at / (TOTAL / heaps)) as usize, at % (TOTAL / heaps));
+                                    let (h, o) =
+                                        ((at / (TOTAL / heaps)) as usize, at % (TOTAL / heaps));
                                     list.CopyBufferRegion(&dst, 0, &arena[h].0.1, o, PIECE);
                                 }
                                 for f in &fill {
-                                    list.CopyBufferRegion(&small, 0, f, (i % 4) * (64 << 20), 64 << 10);
+                                    list.CopyBufferRegion(
+                                        &small,
+                                        0,
+                                        f,
+                                        (i % 4) * (64 << 20),
+                                        64 << 10,
+                                    );
                                 }
                             }
                         });
@@ -1181,12 +1249,18 @@ mod tests {
         // SAFETY: plain creation and queries.
         let adapter: IDXGIAdapter3 = unsafe {
             let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
-            factory.EnumAdapterByLuid(gpu.device.GetAdapterLuid()).unwrap()
+            factory
+                .EnumAdapterByLuid(gpu.device.GetAdapterLuid())
+                .unwrap()
         };
         let used = || {
             let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
             // SAFETY: a plain query into our structure.
-            unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut own).unwrap() };
+            unsafe {
+                adapter
+                    .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut own)
+                    .unwrap()
+            };
             (own.CurrentUsage as i64 >> 20, own.Budget as i64 >> 20)
         };
         const TOTAL: u64 = 2304 << 20;
@@ -1196,7 +1270,11 @@ mod tests {
         let pageable: [Option<ID3D12Pageable>; 1] = [Some(heap.cast().unwrap())];
         // SAFETY: our heap.
         unsafe {
-            device1.SetResidencyPriority(1, pageable.as_ptr(), [D3D12_RESIDENCY_PRIORITY_MAXIMUM].as_ptr())
+            device1.SetResidencyPriority(
+                1,
+                pageable.as_ptr(),
+                [D3D12_RESIDENCY_PRIORITY_MAXIMUM].as_ptr(),
+            )
         }
         .unwrap();
         let dst = gpu.buffer(D3D12_HEAP_TYPE_DEFAULT, PIECE);
@@ -1227,7 +1305,12 @@ mod tests {
         // SAFETY: a plain query.
         let hz = unsafe { gpu.queue().GetTimestampFrequency() }.unwrap() as f64;
         let mut back = vec![0u8; 16 << 20];
-        for case in ["0 reads alone", "a CPU writes", "b card writes + read-back", "c both + resident"] {
+        for case in [
+            "0 reads alone",
+            "a CPU writes",
+            "b card writes + read-back",
+            "c both + resident",
+        ] {
             let (writes, card_writes, resident) = match case.as_bytes()[0] {
                 b'0' => (false, false, false),
                 b'a' => (true, false, false),
@@ -1253,7 +1336,11 @@ mod tests {
                                 let o = (x % (TOTAL / (64 << 10))) as usize * (64 << 10);
                                 // SAFETY: inside the arena's mapping.
                                 unsafe {
-                                    std::ptr::copy_nonoverlapping(piece.as_ptr(), (mapped + o) as *mut u8, piece.len())
+                                    std::ptr::copy_nonoverlapping(
+                                        piece.as_ptr(),
+                                        (mapped + o) as *mut u8,
+                                        piece.len(),
+                                    )
                                 };
                                 written.fetch_add(64 << 10, Relaxed);
                             }
@@ -1284,7 +1371,14 @@ mod tests {
                                 list.CopyBufferRegion(&small, 0, f, (i % 4) * (64 << 20), 64 << 10);
                             }
                             list.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 1);
-                            list.ResolveQueryData(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &stamps, 0);
+                            list.ResolveQueryData(
+                                &queries,
+                                D3D12_QUERY_TYPE_TIMESTAMP,
+                                0,
+                                2,
+                                &stamps,
+                                0,
+                            );
                         }
                     });
                     fence_ms.push(t.elapsed().as_secs_f64() * 1e3);
@@ -1301,7 +1395,12 @@ mod tests {
                             let at = (k * 17 + i * 3) % 64 * (TOTAL / 64);
                             // SAFETY: inside `back` and the arena's mapping.
                             let to = unsafe { back.as_mut_ptr().add(k as usize * (4 << 20)) };
-                            copy_from(to, (mapped + at as usize) as *const u8, 4 << 20, Site::Other);
+                            copy_from(
+                                to,
+                                (mapped + at as usize) as *const u8,
+                                4 << 20,
+                                Site::Other,
+                            );
                         }
                     }
                 }
@@ -1326,7 +1425,12 @@ mod tests {
                 seq.join(" ")
             );
         }
-        println!("card filled: {} fill buffers, in use {} of {} MB", fill.len(), used().0, used().1);
+        println!(
+            "card filled: {} fill buffers, in use {} of {} MB",
+            fill.len(),
+            used().0,
+            used().1
+        );
         // SAFETY: a plain question.
         let removed = unsafe { gpu.device.GetDeviceRemovedReason() };
         assert!(removed.is_ok(), "{removed:?}");
@@ -1396,7 +1500,9 @@ mod tests {
             }
             reader.join().unwrap()
         });
-        println!("read_into of home memory: idle {idle:.1} ms, card writing {busy:.1} ms for 34 reads");
+        println!(
+            "read_into of home memory: idle {idle:.1} ms, card writing {busy:.1} ms for 34 reads"
+        );
     }
 
     /// Why streaming loads read the placed arena at ~150 MB/s in
@@ -1413,7 +1519,10 @@ mod tests {
         let ((_h, _b), plain) = make(&gpu.device, 256 << 20).expect("made");
         let at = place_on(&gpu.device, len, 4 << 30, (1 << 37) - 1).expect("placed");
         let mut out = vec![0u8; 64 << 20];
-        for (name, base) in [("made, driver's address", plain), ("placed arena", at + (256 << 20))] {
+        for (name, base) in [
+            ("made, driver's address", plain),
+            ("placed arena", at + (256 << 20)),
+        ] {
             for n in [512usize << 10, 8 << 20, 64 << 20] {
                 let mut line = format!("{name}, {} KiB:", n >> 10);
                 for round in 0..3 {
@@ -1422,7 +1531,13 @@ mod tests {
                     let s1 = t.elapsed().as_secs_f64();
                     let t = std::time::Instant::now();
                     // SAFETY: inside the mapping.
-                    unsafe { std::ptr::copy_nonoverlapping(base as *const u8, out.as_mut_ptr(), n.min(8 << 20)) };
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            base as *const u8,
+                            out.as_mut_ptr(),
+                            n.min(8 << 20),
+                        )
+                    };
                     let s2 = t.elapsed().as_secs_f64();
                     line += &format!(
                         " [{round}] streaming {:.0} MB/s, plain {:.0} MB/s;",
@@ -1467,7 +1582,13 @@ mod tests {
         let cpu_at = 300u64 << 20;
         let cpu: Vec<u8> = (0..N as usize).map(|i| (i * 13 + 1) as u8).collect();
         // SAFETY: inside the arena.
-        unsafe { std::ptr::copy_nonoverlapping(cpu.as_ptr(), (at + cpu_at as usize) as *mut u8, N as usize) };
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                cpu.as_ptr(),
+                (at + cpu_at as usize) as *mut u8,
+                N as usize,
+            )
+        };
         let card_at = 100u64 << 20;
         let all = D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -1495,8 +1616,14 @@ mod tests {
             std::ptr::copy_nonoverlapping(p.cast::<u8>(), got.as_mut_ptr(), got.len());
             back.Unmap(0, None);
         }
-        assert!(got[..N as usize] == pattern[..], "the card's bytes through the reader");
-        assert!(got[N as usize..] == cpu[..], "the CPU's bytes through the reader");
+        assert!(
+            got[..N as usize] == pattern[..],
+            "the card's bytes through the reader"
+        );
+        assert!(
+            got[N as usize..] == cpu[..],
+            "the CPU's bytes through the reader"
+        );
         // 17 landings: one list of 17 copies and the read of RAM, against
         // streaming loads of the same.
         let t = std::time::Instant::now();
@@ -1508,7 +1635,13 @@ mod tests {
                     list.ResourceBarrier(std::slice::from_ref(&all));
                     for k in 0..17u64 {
                         let n = if k % 2 == 0 { 256 << 10 } else { N };
-                        list.CopyBufferRegion(&back, (k % 3) * N, &reader, ((k * 37 + r) % 2000) * N, n);
+                        list.CopyBufferRegion(
+                            &back,
+                            (k % 3) * N,
+                            &reader,
+                            ((k * 37 + r) % 2000) * N,
+                            n,
+                        );
                     }
                 }
             });
@@ -1519,7 +1652,12 @@ mod tests {
         for r in 0..rounds {
             for k in 0..17u64 {
                 let n = if k % 2 == 0 { 256 << 10 } else { N as usize };
-                copy_from(out.as_mut_ptr(), (at + (((k * 37 + r) % 2000) * N) as usize) as *const u8, n, Site::Other);
+                copy_from(
+                    out.as_mut_ptr(),
+                    (at + (((k * 37 + r) % 2000) * N) as usize) as *const u8,
+                    n,
+                    Site::Other,
+                );
             }
         }
         let streamed = t.elapsed().as_secs_f64() * 1e3 / rounds as f64;

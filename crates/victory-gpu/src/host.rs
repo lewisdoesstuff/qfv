@@ -10427,7 +10427,12 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
     // load of it crosses the bus at 34-42 MB/s (streaming loads 450-590;
     // run 705: the texture read-backs' landings, ~5 MB a frame, 100+ ms).
     if crate::vram_home::inside(src as usize, dst.len()) {
-        crate::vram_home::copy_from(dst.as_mut_ptr(), src, dst.len(), crate::vram_home::Site::ReadInto);
+        crate::vram_home::copy_from(
+            dst.as_mut_ptr(),
+            src,
+            dst.len(),
+            crate::vram_home::Site::ReadInto,
+        );
         return true;
     }
     // In place first, if asked for (`crate::plaincopy`): the destination is

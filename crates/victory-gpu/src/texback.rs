@@ -303,7 +303,11 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
     // Home memory: the title's bytes of the range too, after the texels.
     let (at, end) = (target.ticket.at, target.ticket.end);
     #[cfg(windows)]
-    let reader = if card_landing() { crate::vram_home::reader(at, end - at) } else { None };
+    let reader = if card_landing() {
+        crate::vram_home::reader(at, end - at)
+    } else {
+        None
+    };
     #[cfg(not(windows))]
     let reader: Option<(ID3D12Resource, u64)> = None;
     let title = reader.as_ref().map(|_| total.next_multiple_of(512));
@@ -351,7 +355,9 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
             Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
             Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(None),
+                }),
             },
         };
         // SAFETY: an open list; our read-back buffer, the arena's reader.
@@ -401,7 +407,11 @@ pub(crate) fn land(back: &Back) {
             if back.buffer.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
                 return;
             }
-            std::ptr::copy_nonoverlapping(data.cast::<u8>().add(t as usize), tiled.as_mut_ptr(), size);
+            std::ptr::copy_nonoverlapping(
+                data.cast::<u8>().add(t as usize),
+                tiled.as_mut_ptr(),
+                size,
+            );
             back.buffer.Unmap(0, None);
         }
         LANDED[0].fetch_add(1, Ordering::Relaxed);

@@ -684,7 +684,10 @@ fn in_memory(asked: &mut Vec<[usize; 2]>, stands: &mut Vec<(usize, u64)>, presen
             a[0] = 0;
         }
     }
-    crate::vram_home::asked(asked.first().map_or(0, |a| a[0]), crate::vram_home::Ask::WorkingSet);
+    crate::vram_home::asked(
+        asked.first().map_or(0, |a| a[0]),
+        crate::vram_home::Ask::WorkingSet,
+    );
     // SAFETY: our own process; `asked` holds that many entries of two
     // words each, as the call fills them in.
     let ok = unsafe {
@@ -751,8 +754,17 @@ fn log_memory_map() {
         let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // Home memory (`crate::vram_home`): answered without the walk of
         // its 2.2 GB of pages.
-        if let Some([base, allocation, allocation_protect, region, state, protect, kind]) =
-            crate::vram_home::query(at)
+        if let Some(
+            [
+                base,
+                allocation,
+                allocation_protect,
+                region,
+                state,
+                protect,
+                kind,
+            ],
+        ) = crate::vram_home::query(at)
         {
             m.BaseAddress = base as *mut _;
             m.AllocationBase = allocation as *mut _;

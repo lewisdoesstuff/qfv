@@ -318,7 +318,8 @@ fn protect(at: usize, len: usize, to: u32) -> bool {
     unsafe {
         {
             crate::vram_home::asked_range(at, len, crate::vram_home::Ask::Protect);
-            windows_sys::Win32::System::Memory::VirtualProtect(at as *const _, len, to, &mut old) != 0
+            windows_sys::Win32::System::Memory::VirtualProtect(at as *const _, len, to, &mut old)
+                != 0
         }
     }
 }
