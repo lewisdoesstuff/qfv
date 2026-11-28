@@ -2064,17 +2064,21 @@ fn wide(jobs: Vec<Job>) {
         }
     }
     workers.more.notify_all();
-    loop {
-        let job = workers
-            .jobs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pop_front();
-        match job {
-            Some(job) => job(),
-            None => break,
+    {
+        budget!(WideOwn);
+        loop {
+            let job = workers
+                .jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_front();
+            match job {
+                Some(job) => job(),
+                None => break,
+            }
         }
     }
+    budget!(WideTail);
     let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
     while *n > 0 {
         n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
@@ -2127,13 +2131,17 @@ pub(crate) fn wide_run_own(jobs: Vec<Job>) {
         }
     }
     workers.more.notify_all();
-    loop {
-        let job = mine.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
-        match job {
-            Some(job) => job(),
-            None => break,
+    {
+        budget!(WideOwn);
+        loop {
+            let job = mine.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+            match job {
+                Some(job) => job(),
+                None => break,
+            }
         }
     }
+    budget!(WideTail);
     let mut left_now = left.0.lock().unwrap_or_else(|e| e.into_inner());
     while *left_now > 0 {
         left_now = left.1.wait(left_now).unwrap_or_else(|e| e.into_inner());

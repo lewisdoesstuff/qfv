@@ -112,6 +112,8 @@ pub(crate) enum K {
     // Anywhere.
     TexRefresh,
     WideJob,
+    WideOwn,
+    WideTail,
     // `card_before` and the relay's main-queue fetch, apart.
     CardOrderLock,
     CardWorkLock,
@@ -203,6 +205,8 @@ const NAMES: [&str; KINDS] = [
     "submit: the batch and lists let go",
     "texture refresh (detiling)",
     "wide job (helper threads)",
+    "wide: the caller's own share of the jobs (wide_run_own)",
+    "wide: the caller waiting for the helpers' last jobs (wide_run_own)",
     "card_before: waiting for the queue order lock",
     "card_before: waiting for the card work lock",
     "card_before: ExecuteCommandLists of the sends",
