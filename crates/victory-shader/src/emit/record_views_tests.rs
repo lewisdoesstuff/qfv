@@ -223,14 +223,16 @@ fn record_views_cost_on_a_sample() {
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|x| x == "cdxil"))
         .collect();
-    // (name, record views, verify, slot view)
+    // (name, record views, verify, slot view); "index": review3 step 4's
+    // slice 0 (tables by the record's host index, `TEST_INDEX`).
     let modes = [
         ("off", false, false, false),
         ("slotview", false, false, true),
         ("on", true, false, true),
         ("verify", true, true, true),
+        ("index", true, false, true),
     ];
-    let mut sums = [(0usize, 0f64, 0f64, 0usize, 0usize); 4];
+    let mut sums = [(0usize, 0f64, 0f64, 0usize, 0usize); 5];
     for f in &files {
         let bytes = std::fs::read(f).unwrap();
         let mut line = format!("{:>60}", f.file_name().unwrap().to_string_lossy());
@@ -238,6 +240,7 @@ fn record_views_cost_on_a_sample() {
             super::lower::record_views::TEST_ON.with(|c| c.set(views));
             super::lower::record_views::TEST_VERIFY.with(|c| c.set(verify));
             super::lower::slot_view::TEST_ON.with(|c| c.set(slots));
+            super::lower::record_views::TEST_INDEX.with(|c| c.set(name == "index"));
             super::lower::record_views::LOOKUPS.with(|n| n.set([0; 3]));
             let t = std::time::Instant::now();
             let s = super::translate(&bytes);
@@ -246,6 +249,7 @@ fn record_views_cost_on_a_sample() {
             super::lower::record_views::TEST_ON.with(|c| c.set(false));
             super::lower::record_views::TEST_VERIFY.with(|c| c.set(false));
             super::lower::slot_view::TEST_ON.with(|c| c.set(false));
+            super::lower::record_views::TEST_INDEX.with(|c| c.set(false));
             let Ok(s) = s else {
                 line += &format!(" | {name}: fails");
                 continue;
@@ -285,5 +289,143 @@ fn record_views_cost_on_a_sample() {
         eprintln!(
             "{name:>7}: {n} programs, DXIL {bytes} B, translation {tr:.0} ms, pipelines {pipe:.0} ms ({timed} timed)"
         );
+    }
+}
+
+/// Review3 step 4, slice 0 (ignored; GPU, one at a time): a table read by its record's host
+/// index (`TEST_INDEX`: dword 3 and the generation table, no SLOT_VIEW table, no map).
+/// Checked on WARP and the card (the CBV's record names host slot 2, the UAV's slot 3), then
+/// timed on the card per mode over 1M one-wave groups (the lookups are hoisted per wave):
+/// the time a wave's two table lookups add, against `off`.
+#[test]
+#[ignore]
+fn index_mode_reads_and_its_card_cost() {
+    use super::{RECORD_GEN_AT, RECORD_INDEX_BITS};
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let lower = |name: &str| {
+        let (views, slots) = match name {
+            "off" => (false, false),
+            "slotview" => (false, true),
+            _ => (true, true),
+        };
+        super::lower::record_views::TEST_ON.with(|c| c.set(views));
+        super::lower::slot_view::TEST_ON.with(|c| c.set(slots));
+        super::lower::record_views::TEST_INDEX.with(|c| c.set(name == "index"));
+        let s = lowered(&program(), 0);
+        super::lower::record_views::TEST_ON.with(|c| c.set(false));
+        super::lower::slot_view::TEST_ON.with(|c| c.set(false));
+        super::lower::record_views::TEST_INDEX.with(|c| c.set(false));
+        s
+    };
+    let a: Vec<u32> = (0..64u32).map(|i| 0xa000_0000 | i).collect();
+    let b: Vec<u32> = (0..64u32).map(|i| 0xb000_0000 | i).collect();
+    let want: Vec<u32> = LOADS
+        .iter()
+        .flat_map(|&(dwords, _, offset)| (0..dwords).map(move |k| (offset / 4 + k) as usize))
+        .map(|k| b[k])
+        .collect();
+    let n = want.len() as u32;
+    let (uav_key, cbv_key) = (key_from(100, 1), key_from(5000, 3));
+    let generation = 7u32;
+    let mut records = vec![0u32; 8 * (TITLE as usize + 2)];
+    let at = |s: u32| 8 * s as usize;
+    records[at(TITLE)..at(TITLE) + 4].copy_from_slice(&[
+        RECORD_VIEW_TAG,
+        uav_key.0,
+        uav_key.1,
+        3 | generation << RECORD_INDEX_BITS,
+    ]);
+    records[at(TITLE + 1)..at(TITLE + 1) + 4].copy_from_slice(&[
+        RECORD_VIEW_TAG,
+        cbv_key.0,
+        cbv_key.1,
+        2 | generation << RECORD_INDEX_BITS,
+    ]);
+    // The strides SRV: SLOT_VIEW's table (UAV 3, CBV B) and the generation table.
+    let mut strides = vec![0u32; (RECORD_GEN_AT / 4) as usize + 8];
+    strides[(SLOT_VIEW_AT / 4 + TITLE) as usize] = 3;
+    strides[(SLOT_VIEW_AT / 4 + TITLE + 1) as usize] = 2;
+    strides[(RECORD_GEN_AT / 4) as usize] = u32::MAX;
+    for h in [2, 3] {
+        strides[(RECORD_GEN_AT / 4 + h) as usize] = generation;
+    }
+    let map = vec![0u32; 16 * 16];
+    // `off` binds the table as a descriptor table (another harness): SLOT_VIEW is the
+    // baseline here, the shipping way.
+    let modes = ["slotview", "index"];
+    for (label, warp) in [("warp", true), ("hardware", false)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        for name in modes {
+            eprintln!("{label} {name}: lowering");
+            let shader = lower(name);
+            eprintln!("{label} {name}: pipeline");
+            let (root, pso) = host
+                .compute_pipeline(&shader)
+                .unwrap_or_else(|e| panic!("{name}: compute_pipeline: {e}"));
+            let ud = vec![TITLE * 32; shader.user_data_dwords().max(4) as usize];
+            // Root views follow the user data by slot, only those declared.
+            let mut slots = shader.root_srvs.clone();
+            slots.sort_unstable();
+            let roots = || {
+                let mut r = vec![(0, Root::Constants(ud.clone()))];
+                for (k, &slot) in slots.iter().enumerate() {
+                    let data = match slot {
+                        s if s == SLOT_RECORD_MAP => map.clone(),
+                        s if s == SLOT_RECORDS => records.clone(),
+                        s if s == SLOT_STRIDES => strides.clone(),
+                        s => panic!("{name}: an unexpected root view {s}"),
+                    };
+                    r.push((k as u32 + 1, Root::View { srv: true, data }));
+                }
+                r
+            };
+            let run = |groups: [u32; 3]| {
+                let t = std::time::Instant::now();
+                let got = host
+                    .dispatch(
+                        &root,
+                        &pso,
+                        &Dispatch {
+                            roots: roots(),
+                            views: &[
+                                View::RawUav(n),
+                                View::Cbv(&a),
+                                View::Cbv(&b),
+                                View::RawUav(n),
+                                View::Cbv(&b),
+                            ],
+                            samplers: &[],
+                            groups,
+                        },
+                    )
+                    .unwrap_or_else(|e| panic!("{name}: dispatch failed: {e}"));
+                (got, t.elapsed().as_secs_f64() * 1e3)
+            };
+            eprintln!("{label} {name}: one group");
+            let (got, _) = run([1, 1, 1]);
+            if name == "index" || name == "slotview" {
+                // Both name UAV 3 (the second UAV) and constant buffer B.
+                assert_eq!(&got[1], &want, "{label}: {name}");
+            }
+            if warp {
+                continue;
+            }
+            // Fixed cost (pipeline state, uploads, read-back) once, then the
+            // work: the best of five.
+            let base = (0..5).map(|_| run([1, 1, 1]).1).fold(f64::MAX, f64::min);
+            let big = (0..5)
+                .map(|_| run([65535, 256, 1]).1)
+                .fold(f64::MAX, f64::min);
+            eprintln!(
+                "{name:>8}: 16,776,960 waves in {:.2} ms past the fixed {base:.2} ms ({:.2} ns a wave)",
+                big - base,
+                (big - base) * 1e6 / 16_776_960.0
+            );
+        }
     }
 }

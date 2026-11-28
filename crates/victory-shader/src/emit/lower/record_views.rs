@@ -69,6 +69,11 @@ thread_local! {
     /// The switches in this test thread (off unless a test sets them).
     pub(crate) static TEST_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static TEST_VERIFY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Slice 0 of review3 step 4 (cost only, tests): a table's title slot
+    /// is read by its record's host index (`record_index`: dword 3, the
+    /// generation checked, else the null slot), with no SLOT_VIEW table and
+    /// no record map.
+    pub(crate) static TEST_INDEX: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -136,6 +141,13 @@ impl Lower<'_> {
         // (not one past the ends of either).
         let zero = k(self, 0);
         let slot = self.s.m.select(c, dynamic, zero, slot);
+        #[cfg(test)]
+        if TEST_INDEX.with(std::cell::Cell::get) {
+            let found = self.record_index(slot);
+            let v = self.s.m.select(c, dynamic, host_dynamic, found);
+            self.s.slot_viewed.insert(v);
+            return v;
+        }
         // SLOT_VIEW's index, for records the map does not hold.
         let fallback = self.slot_view(slot, site);
         // The title slot's record (clamped to the records the copy holds).
