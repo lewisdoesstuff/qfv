@@ -184,7 +184,6 @@ pub(crate) fn words() -> bool {
     crate::toggled!("VICTORY_SLOT_WORDS", on)
 }
 
-
 impl HostHeap {
     /// Slot `index`'s lock.
     pub(super) fn slot_lock(&self, index: u32) -> MutexGuard<'_, ()> {

@@ -543,12 +543,16 @@ fn write_watched_ranges_join_the_standing_asking() {
     assert!(ahead_covers(q, qend));
     let runs = crate::r1dirty::take(q / PAGE, qend / PAGE);
     assert!(
-        runs.iter().any(|&(a, b)| a <= written_page && written_page < b),
+        runs.iter()
+            .any(|&(a, b)| a <= written_page && written_page < b),
         "the write was marked: {runs:?}"
     );
     let (_, written) = asked(q, qend).expect("the journal answers it");
     assert!(written.iter().any(|w| w.0 == written_page));
     assert_eq!(ahead_join(q, qend), 0, "covered: nothing asked again");
     ask_once_end();
-    assert!(!ahead_covers(q, qend), "the joined range ends with the asking");
+    assert!(
+        !ahead_covers(q, qend),
+        "the joined range ends with the asking"
+    );
 }

@@ -1796,7 +1796,9 @@ impl HostHeap {
         made.get(index as usize)
             .is_some_and(|made| made != 0 && made == key)
             && self
-                .kept_in(index, |k| !k.load(std::sync::atomic::Ordering::Acquire).is_null())
+                .kept_in(index, |k| {
+                    !k.load(std::sync::atomic::Ordering::Acquire).is_null()
+                })
                 .unwrap_or(false)
     }
 
@@ -4204,7 +4206,10 @@ mod tests {
             table * N + k % N
         };
         let steps: Vec<Step> = vec![
-            ("a slot's key (key_of)", Box::new(|k, t| heap.keys().get(slot(k, t)).unwrap_or(0))),
+            (
+                "a slot's key (key_of)",
+                Box::new(|k, t| heap.keys().get(slot(k, t)).unwrap_or(0)),
+            ),
             (
                 "mirror for a draw, slot made already (the hit path)",
                 Box::new(|k, t| {
@@ -4229,13 +4234,17 @@ mod tests {
             (
                 "resource::host_resource (hosted)",
                 Box::new(|k, t| {
-                    u64::from(crate::resource::host_resource(textures[slot(k, t) % 256] as _).is_some())
+                    u64::from(
+                        crate::resource::host_resource(textures[slot(k, t) % 256] as _).is_some(),
+                    )
                 }),
             ),
             (
                 "resource::host_described (hosted)",
                 Box::new(|k, t| {
-                    u64::from(crate::resource::host_described(textures[slot(k, t) % 256] as _).is_some())
+                    u64::from(
+                        crate::resource::host_described(textures[slot(k, t) % 256] as _).is_some(),
+                    )
                 }),
             ),
         ];
@@ -4279,7 +4288,10 @@ mod tests {
                 runs.sort_by(f64::total_cmp);
                 row.push(runs[1]);
             }
-            println!("  {name:<72} {:>8.1} {:>8.1} {:>8.1}", row[0], row[1], row[2]);
+            println!(
+                "  {name:<72} {:>8.1} {:>8.1} {:>8.1}",
+                row[0], row[1], row[2]
+            );
         }
         // What the slots keep goes before the heap does.
         for s in 0..SLOTS {
