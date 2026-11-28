@@ -111,6 +111,7 @@ pub(super) fn failed(at: usize) {
     use windows_sys::Win32::System::Memory::{MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery};
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    crate::vram_home::asked(at, crate::vram_home::Ask::Query);
     // SAFETY: a valid out pointer of the right size.
     let answered = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) } != 0;
     if !answered || info.Type != MEM_MAPPED || info.AllocationBase.is_null() {
@@ -181,6 +182,7 @@ fn write_combined(chunk: usize) -> bool {
     *map.entry(chunk).or_insert_with(|| {
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        crate::vram_home::asked(chunk << CHUNK_SHIFT, crate::vram_home::Ask::Query);
         // SAFETY: a valid out pointer of the right size.
         let answered = unsafe {
             VirtualQuery(

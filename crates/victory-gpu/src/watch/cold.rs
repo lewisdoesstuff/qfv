@@ -195,6 +195,7 @@ pub(super) fn guard(chunk: usize) -> bool {
     }
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    crate::vram_home::asked(at, crate::vram_home::Ask::Query);
     // SAFETY: a valid out pointer of the right size.
     let answered = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) } != 0;
     let whole = answered

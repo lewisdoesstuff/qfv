@@ -675,6 +675,7 @@ fn memory_map() -> bool {
 fn in_memory(asked: &mut Vec<[usize; 2]>, stands: &mut Vec<(usize, u64)>, present: &mut [u64; 10]) {
     use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    crate::vram_home::asked(asked.first().map_or(0, |a| a[0]), crate::vram_home::Ask::WorkingSet);
     // SAFETY: our own process; `asked` holds that many entries of two
     // words each, as the call fills them in.
     let ok = unsafe {
@@ -739,6 +740,7 @@ fn log_memory_map() {
     loop {
         // SAFETY: plain data filled in by the query.
         let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        crate::vram_home::asked(at, crate::vram_home::Ask::Query);
         // SAFETY: a valid out pointer of the right size.
         if unsafe { VirtualQuery(at as *const _, &mut m, size_of_val(&m)) } == 0 {
             break;
@@ -1769,6 +1771,7 @@ pub(crate) fn log(frames: f64) {
         use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        crate::vram_home::asked(src, crate::vram_home::Ask::Query);
         // SAFETY: a valid out pointer of the right size.
         unsafe { VirtualQuery(src as *const _, &mut info, size_of_val(&info)) };
         let kind = info.Type;

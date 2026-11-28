@@ -82,6 +82,47 @@ static HI: AtomicUsize = AtomicUsize::new(0);
 /// Counts since the start: arenas placed, refused; their bytes; the warm
 /// heap's milliseconds; placement milliseconds; copies made in place;
 /// streaming bytes by site ([`Site`]).
+/// What we ask Windows about memory (`Ask`), at an address in home memory:
+/// each would walk the arena's 2.2 GB run of pages (4.4 ms a VirtualQuery,
+/// run 700). Should stay 0 in the world.
+pub(crate) enum Ask {
+    Query,
+    WorkingSet,
+    WriteWatch,
+}
+
+static ASKED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// An address in our own memory, as the query sites hold it.
+pub(crate) trait Addr: Copy {
+    fn addr(self) -> usize;
+}
+impl Addr for usize {
+    fn addr(self) -> usize {
+        self
+    }
+}
+impl<T> Addr for *const T {
+    fn addr(self) -> usize {
+        self as usize
+    }
+}
+impl<T> Addr for *mut T {
+    fn addr(self) -> usize {
+        self as usize
+    }
+}
+
+/// Counts a question to Windows about the memory at `at` if it is home
+/// memory (between the lowest and highest arena; one arena in practice).
+#[inline]
+pub(crate) fn asked(at: impl Addr, how: Ask) {
+    let at = at.addr();
+    if at >= LO.load(Relaxed) && at < HI.load(Relaxed) {
+        ASKED[how as usize].fetch_add(1, Relaxed);
+    }
+}
+
 static STATS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 const S_PLACED: usize = 0;
 const S_REFUSED: usize = 1;
@@ -406,10 +447,12 @@ const W_LAST_SHARED: usize = 3;
 const W_JUMPS: usize = 4;
 
 /// With the frame lines.
-pub(crate) fn line() {
+pub(crate) fn line(frames: f64) {
     if !on() {
         return;
     }
+    static FRAMES: std::sync::Mutex<(f64, [u64; 3])> = std::sync::Mutex::new((0.0, [0; 3]));
+    FRAMES.lock().unwrap_or_else(|e| e.into_inner()).0 += frames;
     let mb = |v: u64| v >> 20;
     let memory = crate::host::host().and_then(|h| h.video_memory());
     if let Some([budget, used, _, shared]) = memory {
@@ -432,6 +475,23 @@ pub(crate) fn line() {
     if !LINES.fetch_add(1, Relaxed).is_multiple_of(5) {
         return;
     }
+    let asked: [u64; 3] = std::array::from_fn(|i| ASKED[i].load(Relaxed));
+    let (span, since) = {
+        let mut g = FRAMES.lock().unwrap_or_else(|e| e.into_inner());
+        let since: [u64; 3] = std::array::from_fn(|i| asked[i] - g.1[i]);
+        let span = std::mem::take(&mut g.0);
+        g.1 = asked;
+        (span.max(1.0), since)
+    };
+    tracing::info!(
+        "VRAM home: questions to Windows about home memory a frame (should be 0): VirtualQuery {:.2}, working set {:.2}, write watch {:.2}; since the start {} / {} / {}",
+        since[0] as f64 / span,
+        since[1] as f64 / span,
+        since[2] as f64 / span,
+        asked[0],
+        asked[1],
+        asked[2]
+    );
     let s: Vec<u64> = STATS.iter().map(|x| x.load(Relaxed)).collect();
     let streamed: Vec<String> = (0..4)
         .map(|i| format!("{} {} MB", SITE_NAMES[i], mb(s[S_STREAMED + i])))
@@ -609,6 +669,7 @@ mod tests {
         let len = 2304usize << 20;
         let at = place_on(&gpu.device, len, 4 << 30, (1 << 37) - 1).expect("placed");
         let (from, to) = (at + (64 << 20), at + (64 << 20) + (256 << 10));
+        let before: [u64; 3] = std::array::from_fn(|i| ASKED[i].load(Relaxed));
         let t = std::time::Instant::now();
         assert!(crate::watch::writes(from, to, false).is_none());
         let first = crate::watch::writes(from, to, true).expect("guarded");
@@ -633,7 +694,9 @@ mod tests {
             "the write is found: {:?}",
             after.1
         );
-        println!("home watch: three askings in {asked:.2} ms");
+        let questions: [u64; 3] = std::array::from_fn(|i| ASKED[i].load(Relaxed) - before[i]);
+        println!("home watch: three askings in {asked:.2} ms; questions to Windows about home memory {questions:?}");
+        assert_eq!(questions, [0; 3], "VirtualQuery, working set, write watch");
         assert!(asked < 10.0, "{asked} ms");
     }
 

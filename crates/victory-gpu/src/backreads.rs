@@ -280,6 +280,7 @@ fn valid(seen: &Seen) -> Option<(u32, u32)> {
         for (i, entry) in info[..pages].iter_mut().enumerate() {
             entry.VirtualAddress = (base + seen.from + i * KERNEL_PAGE) as *mut _;
         }
+        crate::vram_home::asked(base + seen.from, crate::vram_home::Ask::WorkingSet);
         // SAFETY: `pages` entries of the size given; our own process. The
         // call reads page table state and touches no page.
         let asked = unsafe {

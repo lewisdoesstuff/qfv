@@ -147,6 +147,7 @@ fn walk(j: &mut Journal, first: usize, last: usize) -> Option<usize> {
     for &(a, b) in &parts {
         let mut count = (b - a) * PAGE / KERNEL_PAGE;
         let mut granularity = 0;
+        crate::vram_home::asked(a * PAGE, crate::vram_home::Ask::WriteWatch);
         // SAFETY: the answer buffer holds `count` entries past `total`
         // (the parts add up to at most `need`).
         let failed = unsafe {
@@ -207,6 +208,7 @@ fn walk(j: &mut Journal, first: usize, last: usize) -> Option<usize> {
             let mut found = vec![0usize; cold::CHUNK / KERNEL_PAGE];
             let mut count = found.len();
             let mut granularity = 0;
+            crate::vram_home::asked(at, crate::vram_home::Ask::WriteWatch);
             // SAFETY: the answer buffer holds `count` entries.
             let ok = unsafe {
                 kernel_timed!(
@@ -1275,6 +1277,7 @@ fn failed_asking(start: usize, end: usize) {
     }
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    crate::vram_home::asked(start, crate::vram_home::Ask::Query);
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { VirtualQuery(start as *const _, &mut info, size_of_val(&info)) };
     let (protected, clean, absent, viewed) = {
@@ -2951,6 +2954,7 @@ fn fast_open(at: usize) -> (Fast, u64) {
         // not ours. Asked of Windows, rarely.
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        crate::vram_home::asked(at, crate::vram_home::Ask::Query);
         // SAFETY: a valid out pointer of the right size.
         let asked = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) } != 0
             && info.State == MEM_COMMIT;
@@ -3079,6 +3083,7 @@ fn placeholder(block: usize) -> bool {
     const MEMORY_REGION_INFORMATION_EX: u32 = 7;
     const PLACEHOLDER_RESERVATION: u32 = 1 << 8;
     let mut region = Region::default();
+    crate::vram_home::asked(block * BLOCK, crate::vram_home::Ask::Query);
     // SAFETY: the answer's room and its size; the kernel checks the address.
     let status = unsafe {
         NtQueryVirtualMemory(
@@ -3930,6 +3935,7 @@ fn is_view(start: usize, end: usize) -> bool {
     loop {
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        crate::vram_home::asked(at, crate::vram_home::Ask::Query);
         // SAFETY: a valid out pointer of the right size.
         let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
         if n == 0 {
@@ -4045,6 +4051,7 @@ fn uncommitted_end(block: usize) -> usize {
     };
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    crate::vram_home::asked(block * BLOCK, crate::vram_home::Ask::Query);
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { VirtualQuery((block * BLOCK) as *const _, &mut info, size_of_val(&info)) };
     if n != 0 && matches!(info.State, MEM_RESERVE | MEM_FREE) {
@@ -4594,7 +4601,7 @@ pub(crate) fn lazy_line(frames: f64) {
     titlemeter::line(frames);
     remap_line(frames);
     crate::c4table::line(frames);
-    crate::vram_home::line();
+    crate::vram_home::line(frames);
     notwatched::line(frames);
     cold::line(frames);
     skip_owned_line(frames);
@@ -5550,6 +5557,7 @@ fn writable(at: usize) -> bool {
     };
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    crate::vram_home::asked(at, crate::vram_home::Ask::Query);
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
     n != 0 && info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE

@@ -2100,6 +2100,7 @@ mod stale {
         use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        crate::vram_home::asked(memory, crate::vram_home::Ask::Query);
         // SAFETY: a valid out pointer of the right size.
         let n = unsafe { VirtualQuery(memory as *const _, &mut info, size_of_val(&info)) };
         let mapping = if n == 0 {
@@ -2121,6 +2122,7 @@ mod stale {
                         let (p, c, _) = crate::watch::guard_state(at);
                         // SAFETY: as above.
                         let mut i: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+                        crate::vram_home::asked(at, crate::vram_home::Ask::Query);
                         // SAFETY: as above.
                         unsafe { VirtualQuery(at as *const _, &mut i, size_of_val(&i)) };
                         format!("{at:#x} (protect {:#x}, guarded {p}, clean {c})", i.Protect)
@@ -2586,6 +2588,7 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
         for (i, entry) in info[..n].iter_mut().enumerate() {
             entry.VirtualAddress = ((page + i) * KERNEL_PAGE) as *mut _;
         }
+        crate::vram_home::asked(page * KERNEL_PAGE, crate::vram_home::Ask::WorkingSet);
         // SAFETY: `n` entries of the size given; our own process.
         let asked = unsafe {
             K32QueryWorkingSetEx(
@@ -2775,6 +2778,7 @@ fn pages_there(at: &[usize], out: &mut Vec<bool>) {
             entry.VirtualAddress = (a & !(KERNEL_PAGE - 1)) as *mut _;
         }
         MAPPED[2].fetch_add(1, Relaxed);
+        crate::vram_home::asked(part.first().copied().unwrap_or(0), crate::vram_home::Ask::WorkingSet);
         // SAFETY: `part.len()` entries of the size given; our own process.
         let asked = unsafe {
             K32QueryWorkingSetEx(
@@ -3000,6 +3004,7 @@ fn committed_by_query(at: *const u8, len: usize) -> bool {
     while p < end {
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        crate::vram_home::asked(p, crate::vram_home::Ask::Query);
         // SAFETY: a valid out pointer of the right size.
         let n = unsafe { VirtualQuery(p as *const _, &mut info, size_of_val(&info)) };
         if n == 0 || info.State != MEM_COMMIT {
@@ -3066,6 +3071,7 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     while p < end {
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        crate::vram_home::asked(p, crate::vram_home::Ask::Query);
         // SAFETY: a valid out pointer of the right size.
         let n = unsafe { VirtualQuery(p as *const _, &mut info, size_of_val(&info)) };
         let next = (info.BaseAddress as usize)

@@ -26,6 +26,7 @@ pub(crate) fn free_ranges(from: usize, to: usize) -> Vec<(usize, usize)> {
     while at < to {
         // SAFETY: a plain query into a structure of ours.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        crate::vram_home::asked(at, crate::vram_home::Ask::Query);
         // SAFETY: as above.
         let got = unsafe {
             VirtualQuery(
