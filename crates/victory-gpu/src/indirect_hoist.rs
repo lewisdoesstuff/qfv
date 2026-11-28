@@ -313,8 +313,10 @@ fn mode() -> u8 {
     })
 }
 
-/// `VICTORY_HOIST_BATCH=1`: hoisted clamps go in batches, and draws read
-/// their counts from the clamp (above). Off by default until measured.
+/// `VICTORY_HOIST_BATCH` (on by default; `=0` off): hoisted clamps go in
+/// batches, and draws read their counts from the clamp (above). In-run A/Bs
+/// 616 and 622 leaned better twice (wall -1.8 +-2.7, -1.3 +-1.6; ~45 batched
+/// clamp dispatches a frame, GPU queued -1.3 in 616), no picture change.
 ///
 /// Live-flippable (`crate::toggled!`), read per draw: a prelude may hold
 /// batched rows and clamps recorded one by one side by side (dispatches
@@ -324,7 +326,7 @@ fn mode() -> u8 {
 /// `record_clamp_into` with its pipeline, root and dispatch calls ~7 ms a
 /// frame summed), on the frame's narrow stretches in run 610.
 fn batch() -> bool {
-    crate::toggled!("VICTORY_HOIST_BATCH") && crate::indirect::batch_ready()
+    crate::toggled!("VICTORY_HOIST_BATCH", on) && crate::indirect::batch_ready()
 }
 
 /// `VICTORY_HOIST_DISPATCH` (on by default since base30; `=0` off;
