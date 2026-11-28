@@ -319,6 +319,7 @@ static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// With the frame line: [`COUNTS`] per frame over `frames`. Nothing while
 /// no list recorded.
 pub(crate) fn line(frames: f64) {
+    cpu_line(frames);
     let [lists, calls, waits, wait_us, run_us, most] =
         [0, 1, 2, 3, 4, 5].map(|i| COUNTS[i].swap(0, Relaxed));
     if lists == 0 && calls == 0 {
@@ -334,6 +335,79 @@ pub(crate) fn line(frames: f64) {
         waits as f64 / frames,
         wait_us as f64 / 1000.0 / frames,
     );
+}
+
+/// victory-submit's thread handle ([`note_submit_thread`]).
+static SUBMIT_THREAD: OnceLock<usize> = OnceLock::new();
+
+/// On victory-submit at its start: its handle, for [`cpu_line`].
+pub(crate) fn note_submit_thread() {
+    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread};
+    let mut handle = std::ptr::null_mut();
+    // SAFETY: a real handle to this thread, kept for the process's life.
+    let ok = unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            GetCurrentThread(),
+            GetCurrentProcess(),
+            &mut handle,
+            0,
+            0,
+            DUPLICATE_SAME_ACCESS,
+        )
+    };
+    if ok != 0 {
+        let _ = SUBMIT_THREAD.set(handle as usize);
+    }
+}
+
+/// Processor microseconds (user + kernel) of a thread, or of the process.
+fn spent(thread: Option<usize>) -> u64 {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetProcessTimes, GetThreadTimes,
+    };
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: a handle kept by `note_submit_thread`, or our own process;
+    // four valid out pointers.
+    let ok = unsafe {
+        match thread {
+            Some(h) => GetThreadTimes(h as _, &mut created, &mut exited, &mut kernel, &mut user),
+            None => GetProcessTimes(
+                GetCurrentProcess(),
+                &mut created,
+                &mut exited,
+                &mut kernel,
+                &mut user,
+            ),
+        }
+    };
+    let us = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime)) / 10;
+    if ok == 0 { 0 } else { us(user) + us(kernel) }
+}
+
+/// With the frame line, whatever the switch (both phases of an A/B):
+/// victory-submit's processor ms a frame and the process's cores busy.
+fn cpu_line(frames: f64) {
+    static LAST: Mutex<Option<(std::time::Instant, u64, u64)>> = Mutex::new(None);
+    let now = std::time::Instant::now();
+    let submit = SUBMIT_THREAD.get().map_or(0, |&h| spent(Some(h)));
+    let process = spent(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, s, p)) = last.replace((now, submit, process)) {
+        let wall_us = now.duration_since(at).as_micros().max(1) as f64;
+        tracing::info!(
+            "the processor per frame: victory-submit busy {:.1} ms (user + kernel), the process {:.1} ms ({:.2} cores busy)",
+            submit.saturating_sub(s) as f64 / 1000.0 / frames,
+            process.saturating_sub(p) as f64 / 1000.0 / frames,
+            process.saturating_sub(p) as f64 / wall_us,
+        );
+    }
 }
 
 /// Tests: what each list call received when it ran (its name, its
