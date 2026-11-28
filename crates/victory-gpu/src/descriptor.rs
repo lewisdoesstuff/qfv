@@ -194,6 +194,10 @@ pub(crate) fn sync_heaps() {
         sync_thread::catch_up();
         return;
     }
+    // Off after its thread ran (the switch flips with `VICTORY_AB`): under
+    // its lock, so no page is looked at twice at once, and what it took and
+    // has not looked at is looked at here first.
+    let _thread = sync_thread::hold_if_started();
     let started = std::time::Instant::now();
     let (mut pages, mut looked, mut mirrored) = (0u64, 0u64, 0u64);
     let mut page_bytes: Vec<u8> = Vec::new();
@@ -254,7 +258,11 @@ fn look_at_page(
     // the title unmaps meanwhile fails the read where 2,048 reads in place
     // would fault.
     page_bytes.resize(to - from, 0);
-    if !crate::host::read_into(from as *const u8, page_bytes) {
+    let read = {
+        budget!(SyncRead);
+        crate::host::read_into(from as *const u8, page_bytes)
+    };
+    if !read {
         return None;
     }
     let slots = changed_slots(from, to, start as usize, step, mirrored_count);
@@ -1864,6 +1872,81 @@ mod tests {
             assert!(!host.made(7));
             sync_thread::catch_up();
             assert!(host.made(7));
+        }
+        slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+        // SAFETY: this allocation belongs to the test.
+        unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
+    }
+
+    /// `VICTORY_SYNC_THREAD` flipped off (the in-run A/B) after its thread
+    /// took a page and before it looked at it: the worker's sync makes the
+    /// record (the page is not lost). A page the thread looked at and the
+    /// worker's catch-up looks at again for the same submission is counted.
+    #[cfg(windows)]
+    #[test]
+    fn the_worker_makes_what_the_sync_thread_took_after_a_flip() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        if sync_thread::on() {
+            eprintln!("sync thread flip: the switch is on in this process; not looked at");
+            return;
+        }
+        let memory = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                crate::watch::PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!memory.is_null());
+        let desc = HeapDesc {
+            kind: SAMPLERS,
+            count: 64,
+            flags: SHADER_VISIBLE,
+            nodes: 1,
+        };
+        let placement = Placement {
+            address: memory as u64,
+            size: 64 * 16,
+        };
+        let mut h: This = std::ptr::null();
+        assert_eq!(create(desc, placement, &mut h), S_OK);
+        if let Some(host) = heap(h).host() {
+            let mut elsewhere = [0u64; 2];
+            let source = elsewhere.as_mut_ptr() as u64;
+            let sampler = [21, 3, 3, 3, 0, 1, 0, 0, 0, 0, 0, 0x7f7f_ffff, 0];
+            create_sampler(std::ptr::null(), &sampler, source);
+            let write = |slot: usize| {
+                // SAFETY: the heap slot and source both hold 16 descriptor bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        source as *const u8,
+                        memory.cast::<u8>().add(slot * 16),
+                        16,
+                    )
+                }
+            };
+            // Taken by the thread, then the switch is off: the worker's
+            // own sync makes it.
+            write(9);
+            sync_thread::take_now();
+            assert!(!host.made(9));
+            sync_heaps();
+            assert!(host.made(9));
+            // Looked at by a pass, written again, looked at by the
+            // catch-up for the same submission: counted once.
+            sync_thread::catch_up();
+            write(10);
+            sync_thread::pass_now();
+            assert!(host.made(10));
+            let before = sync_thread::again_now();
+            write(11);
+            sync_thread::catch_up();
+            assert!(host.made(11));
+            assert_eq!(sync_thread::again_now(), before + 1);
         }
         slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
         // SAFETY: this allocation belongs to the test.

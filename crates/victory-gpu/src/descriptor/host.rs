@@ -2533,6 +2533,7 @@ impl HostHeap {
         let mut looked = 0u64;
         let mut due: Vec<(u32, u64)> = Vec::new();
         {
+            budget!(SyncCompare);
             let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
             if copied.is_empty() {
                 copied.resize(self.count as usize, 0);
@@ -2572,8 +2573,11 @@ impl HostHeap {
                 due.push((index as u32, handle));
             }
         }
-        for &(index, handle) in &due {
-            self.mirror(index, handle, false);
+        {
+            budget!(SyncMirror);
+            for &(index, handle) in &due {
+                self.mirror(index, handle, false);
+            }
         }
         (looked, due.len() as u64)
     }

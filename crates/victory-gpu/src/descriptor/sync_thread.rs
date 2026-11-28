@@ -38,11 +38,44 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-/// Whether the heap sync has a thread of its own (`VICTORY_SYNC_THREAD=1`).
+/// Whether the heap sync has a thread of its own (`VICTORY_SYNC_THREAD=1`;
+/// flips with the in-run A/B: the thread rests while it is off, and the
+/// worker's whole sync then runs under [`WORK`], what the thread took first,
+/// [`hold_if_started`]).
 pub(super) fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SYNC_THREAD").is_some_and(|v| v == "1"))
+    crate::toggled!("VICTORY_SYNC_THREAD")
 }
+
+/// Whether the thread was ever started ([`start`]).
+static RUNS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The worker's sync with the switch off: if the thread was ever started,
+/// [`WORK`] held for the sync (so the thread, finishing a pass begun before
+/// the flip, looks at no page at the same time) and the pages it took and
+/// has not looked at looked at first. `None` if it never ran: the sync as
+/// without the switch.
+pub(super) fn hold_if_started() -> Option<std::sync::MutexGuard<'static, ()>> {
+    if !RUNS.load(Relaxed) {
+        return None;
+    }
+    let work = WORK.lock().unwrap_or_else(|e| e.into_inner());
+    let pages: Vec<Page> = PENDING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .drain(..)
+        .collect();
+    if !pages.is_empty() {
+        let (read, looked, mirrored) = look(&pages, &mut Vec::new());
+        count(read, looked, mirrored, 0);
+    }
+    Some(work)
+}
+
+/// The submission the worker catches up for next ([`catch_up`]), and the
+/// one each page was last looked at for (heap, page): a page looked at
+/// twice for one submission is work the worker alone would have done once.
+static EPOCH: AtomicU64 = AtomicU64::new(0);
+static LAST_LOOK: Mutex<Option<std::collections::HashMap<(usize, usize), u64>>> = Mutex::new(None);
 
 /// Milliseconds the thread rests between its passes
 /// (`VICTORY_SYNC_THREAD_MS`, 4 if not given).
@@ -72,8 +105,9 @@ static WORK: Mutex<()> = Mutex::new(());
 
 /// Since the last line: the thread's passes, pages, records mirrored, and
 /// nanoseconds at work and waiting for [`WORK`]; the worker's catch-ups,
-/// pages, records mirrored, and nanoseconds in all and waiting for `WORK`.
-static STATS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+/// pages, records mirrored, and nanoseconds in all and waiting for `WORK`;
+/// pages looked at again for the same submission ([`EPOCH`]).
+static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 
 fn since(began: Instant) -> u64 {
     began.elapsed().as_nanos() as u64
@@ -122,6 +156,18 @@ fn take_all() {
 fn look(pages: &[Page], page_bytes: &mut Vec<u8>) -> (u64, u64, u64) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     let (mut read, mut looked, mut mirrored) = (0, 0, 0);
+    let epoch = EPOCH.load(Relaxed);
+    let mut again = 0;
+    {
+        let mut last = LAST_LOOK.lock().unwrap_or_else(|e| e.into_inner());
+        let last = last.get_or_insert_with(Default::default);
+        for &(at, _, from, _) in pages {
+            if last.insert((at, from & !(crate::watch::PAGE - 1)), epoch) == Some(epoch) {
+                again += 1;
+            }
+        }
+    }
+    STATS[10].fetch_add(again, Relaxed);
     for &(at, start, from, to) in pages {
         if !heaps.iter().any(|&(s, _, h)| h == at && s == start) {
             continue;
@@ -154,6 +200,7 @@ fn count(pages: u64, looked: u64, mirrored: u64, micros: u64) {
 /// One pass of the thread: what changed taken, then looked at a chunk at a
 /// time.
 fn pass(page_bytes: &mut Vec<u8>) {
+    budget!(SyncPass);
     let began = Instant::now();
     let mut waited = 0;
     {
@@ -202,9 +249,15 @@ fn start() {
                 let mut page_bytes: Vec<u8> = Vec::new();
                 loop {
                     std::thread::sleep(rest());
-                    pass(&mut page_bytes);
+                    // Off (an A/B phase): the worker does all of it.
+                    if on() {
+                        pass(&mut page_bytes);
+                    }
                 }
             });
+        if spawned.is_ok() {
+            RUNS.store(true, Relaxed);
+        }
         match spawned {
             Ok(_) => tracing::info!(
                 "the heap sync has a thread of its own (VICTORY_SYNC_THREAD=1): changed heap pages are looked at every {} ms while the lists record, the rest before each submission",
@@ -221,19 +274,29 @@ fn start() {
 /// looks at anything.
 #[cfg(test)]
 pub(super) fn take_now() {
+    RUNS.store(true, Relaxed);
     let _work = WORK.lock().unwrap_or_else(|e| e.into_inner());
     take_all();
+}
+
+/// Tests: pages looked at again for the same submission, since the start
+/// of the count (not taken).
+#[cfg(test)]
+pub(super) fn again_now() -> u64 {
+    STATS[10].load(Relaxed)
 }
 
 /// Tests: one pass of the thread.
 #[cfg(test)]
 pub(super) fn pass_now() {
+    RUNS.store(true, Relaxed);
     pass(&mut Vec::new());
 }
 
 /// Before a submission (the worker): what changed since the thread's last
 /// taking, and what it took and has not looked at, looked at now.
 pub(super) fn catch_up() {
+    budget!(SyncCatchUp);
     start();
     let began = Instant::now();
     let _work = WORK.lock().unwrap_or_else(|e| e.into_inner());
@@ -251,12 +314,14 @@ pub(super) fn catch_up() {
     for (i, n) in [1, read, mirrored, took, waited].into_iter().enumerate() {
         STATS[5 + i].fetch_add(n, Relaxed);
     }
+    // The next submission's looks.
+    EPOCH.fetch_add(1, Relaxed);
 }
 
 /// With the frame line: what the thread and the worker's catch-ups did per
 /// frame over `frames`.
 pub(super) fn line(frames: f64) {
-    if !on() {
+    if !RUNS.load(Relaxed) {
         return;
     }
     let s: Vec<f64> = STATS
@@ -264,7 +329,8 @@ pub(super) fn line(frames: f64) {
         .map(|c| c.swap(0, Relaxed) as f64 / frames)
         .collect();
     tracing::info!(
-        "the heap sync's thread (VICTORY_SYNC_THREAD=1) per frame: {:.1} passes, {:.1} pages, {:.0} records mirrored, {:.2} ms at work, {:.2} ms waiting for the worker; the worker's catch-ups: {:.1}, {:.1} pages, {:.0} records mirrored, {:.2} ms in all, {:.2} ms of it waiting for the thread",
+        "the heap sync's thread (VICTORY_SYNC_THREAD={}) per frame: {:.1} passes, {:.1} pages, {:.0} records mirrored, {:.2} ms at work, {:.2} ms waiting for the worker; the worker's catch-ups: {:.1}, {:.1} pages, {:.0} records mirrored, {:.2} ms in all, {:.2} ms of it waiting for the thread; {:.1} pages looked at again for the same submission; the sync in all (thread at work + catch-ups) {:.2} ms",
+        u8::from(on()),
         s[0],
         s[1],
         s[2],
@@ -275,5 +341,7 @@ pub(super) fn line(frames: f64) {
         s[7],
         s[8] / 1e6,
         s[9] / 1e6,
+        s[10],
+        (s[3] + s[8]) / 1e6,
     );
 }
