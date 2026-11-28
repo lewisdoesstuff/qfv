@@ -183,12 +183,21 @@ pub(crate) fn made_over(id: u64, e: u32) {
 }
 
 /// R2.4, since the last line: tables bound at their title slots, their
-/// constant entries found made, constant entries made (or made again: the
-/// copy moved), tables left to the dynamic slots (a constant not read in
-/// place), and (diagnostics, one table in 64) constant records in such a
-/// table that the draw's shaders do not name.
-pub(crate) static TABLE_COUNTS: [std::sync::atomic::AtomicU64; 5] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+/// constant entries found made, constant entries made by a draw (unmade
+/// till then), tables left to the dynamic slots (a constant not read in
+/// place), (diagnostics, one table in 64) constant records in such a table
+/// that the draw's shaders do not name, constant entries made when the
+/// entry was, and tables left to the dynamic slots because a constant's
+/// entry views another place (its copy moved: never made over, as lists
+/// already recorded may read it).
+pub(crate) static TABLE_COUNTS: [std::sync::atomic::AtomicU64; 7] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
+/// R2.4: whether tables with constants are read at their title slots
+/// (`VICTORY_RECORD_TABLES`, toggled!, off; with entries).
+pub(crate) fn record_tables() -> bool {
+    crate::toggled!("VICTORY_RECORD_TABLES")
+}
 
 /// `VICTORY_RECORD_INDEX=1`: records of zeros to bind when the card has
 /// no view heap's records (the push off or not holding them): every view
@@ -541,6 +550,16 @@ impl HostHeap {
             Some(h) if fresh || for_draw => self.mirror(e, h, for_draw),
             _ => None,
         };
+        // R2.4: a new constant entry is made viewing its copy now, before
+        // any list can read it, so no draw has to make it over later.
+        if fresh
+            && record_tables()
+            && let (Some(super::View::Constant(address, size)), Some(h)) = (&view, e_handle)
+            && let Some((gpu, buffer)) = crate::cbv_in_place::placed_at(*address, *size)
+        {
+            self.make_constant(e, h, gpu, *size, buffer);
+            TABLE_COUNTS[5].fetch_add(1, Relaxed);
+        }
         let mut en = entries.lock().unwrap_or_else(|e| e.into_inner());
         let store = self.entry_named(&mut en, title, e, e_handle);
         drop(en);
@@ -561,6 +580,12 @@ impl HostHeap {
     /// unless it does already (aligned down with its rows, `aligned`). The
     /// entry is then made as its record (at `handle`) says, so the passes
     /// over buffer views leave it as it is.
+    ///
+    /// An entry made viewing another place is never made over: lists
+    /// recorded already may read it, and a descriptor written while the card
+    /// reads it can be read torn (smoke run 679: 2,000 such rewrites a
+    /// frame, then a fault on the card and a TDR). False then, or with no
+    /// entry: the caller makes the table in dynamic slots.
     pub(crate) fn table_constant(
         &self,
         title: u32,
@@ -568,25 +593,52 @@ impl HostHeap {
         gpu: u64,
         size: u32,
         buffer: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
-        aligned: bool,
-    ) {
+    ) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         let e = self.entry_of(title);
         let Some(at) = made_of(self.id, self.count)
             .get(e as usize)
             .filter(|_| e != 0)
         else {
+            return false;
+        };
+        match at.load(Relaxed) {
+            made if made == gpu => {
+                TABLE_COUNTS[1].fetch_add(1, Relaxed);
+                true
+            }
+            0 => {
+                self.make_constant(e, handle, gpu, size, buffer);
+                TABLE_COUNTS[2].fetch_add(1, Relaxed);
+                true
+            }
+            _ => {
+                TABLE_COUNTS[6].fetch_add(1, Relaxed);
+                false
+            }
+        }
+    }
+
+    /// Makes entry `e` the constant buffer view of `size` bytes at `gpu` in
+    /// `buffer` (aligned down with its rows under `VICTORY_PORT_CBV=aligned`),
+    /// made as its record at `handle` says, so that the passes over buffer
+    /// views leave it as it is; noted in [`MADE`].
+    fn make_constant(
+        &self,
+        e: u32,
+        handle: u64,
+        gpu: u64,
+        size: u32,
+        buffer: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    ) {
+        let Some(at) = made_of(self.id, self.count).get(e as usize) else {
             return;
         };
-        if at.load(Relaxed) == gpu {
-            TABLE_COUNTS[1].fetch_add(1, Relaxed);
-            return;
-        }
-        // SAFETY: a descriptor slot in title memory, as `mirror` reads it.
+        // SAFETY: a descriptor record (title memory or an entry's own copy).
         let [_, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
         {
             let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-            if aligned {
+            if crate::port_cbv::aligned() {
                 self.constant_aligned(e, gpu, size, buffer);
             } else {
                 self.constant_in(e, gpu, size, buffer);
@@ -595,8 +647,7 @@ impl HostHeap {
                 *m = u64::from(generation) << 32 | u64::from(i);
             }
         }
-        at.store(gpu, Relaxed);
-        TABLE_COUNTS[2].fetch_add(1, Relaxed);
+        at.store(gpu, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Entry `index` was made null by [`HostHeap::unmake`] (with entries).
@@ -781,17 +832,20 @@ pub(crate) fn line(frames: f64) {
         held as f64 / frames,
         remade as f64 / frames
     );
-    let [tables, found, made, left, unnamed] =
-        [0, 1, 2, 3, 4].map(|i| TABLE_COUNTS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    let [tables, found, made, left, unnamed, created, moved] = [0, 1, 2, 3, 4, 5, 6]
+        .map(|i| TABLE_COUNTS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if tables + left > 0 {
         tracing::info!(
             "tables at their title slots per frame (VICTORY_RECORD_TABLES): {:.0} tables, {:.0} constant entries found made, \
-             {:.1} made, {:.0} tables left to dynamic slots (a constant not read in place), {:.1} constants no shader names \
-             (one table in 64)",
+             {:.1} made by a draw, {:.1} made with their entry, {:.0} tables left to dynamic slots (a constant not read in \
+             place), {:.1} left because a constant's entry views another place (not made over), {:.1} constants no shader \
+             names (one table in 64)",
             tables as f64 / frames,
             found as f64 / frames,
             made as f64 / frames,
+            created as f64 / frames,
             left as f64 / frames,
+            moved as f64 / frames,
             unnamed as f64 / frames
         );
     }

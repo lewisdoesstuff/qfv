@@ -78,6 +78,23 @@ pub(crate) fn place(list: &HostList, address: u64, size: u32) -> Option<(u64, ID
     Some((gpu, shadow.buffer.clone()))
 }
 
+/// Where the constant buffer of `size` bytes at `address` would be read in
+/// place, without refreshing it ([`place`] refreshes it for a draw): its GPU
+/// address and buffer. R2.4 makes a constant's entry once, when the entry
+/// is made (`descriptor::host::entries`).
+pub(crate) fn placed_at(address: u64, size: u32) -> Option<(u64, ID3D12Resource)> {
+    let mode = mode();
+    if mode == 0 {
+        return None;
+    }
+    let shadow = crate::shadow::find(address, u64::from(size).max(1))?;
+    if mode == 1 && !shadow.carded() {
+        return None;
+    }
+    fits(&shadow, address, size).ok()?;
+    Some((shadow.gpu(address), shadow.buffer.clone()))
+}
+
 /// Whether the constant buffer of `size` bytes at `address` can be read in
 /// place from `shadow`, else which count says why not: 3 not aligned (256
 /// bytes; 16 for renderer port 5), 4 past the copy's end; with

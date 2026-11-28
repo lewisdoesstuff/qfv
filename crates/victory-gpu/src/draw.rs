@@ -3818,7 +3818,7 @@ impl State {
             // afresh in dynamic slots. A table with a constant that cannot
             // be read in place is made as before.
             if host.has_entries()
-                && crate::toggled!("VICTORY_RECORD_TABLES")
+                && crate::descriptor::host::entries::record_tables()
                 && let Some(title) = heap.index(table).filter(|first| first + n <= host.count())
                 && record_table(list, host, table, title, n, &entries, &selected)
             {
@@ -4908,16 +4908,21 @@ fn record_table(
         };
         looked.push((k, kind, handle, view, placed));
     }
-    let aligned = crate::port_cbv::aligned();
+    // The constants' entries: each must view its copy where the draw put
+    // it (made now if its entry is unmade), else the table is made as
+    // before, nothing else done yet.
+    for (k, _, handle, view, placed) in &looked {
+        if let (Some(View::Constant(_, size)), Some((gpu, buffer))) = (view, placed) {
+            host.mirror_title(title + k, *handle, false);
+            if !host.table_constant(title + k, *handle, *gpu, *size, buffer.clone()) {
+                return false;
+            }
+            host.buffer_slot_tabled(title + k);
+        }
+    }
     for (k, kind, handle, view, placed) in looked {
         match (view, placed) {
-            (Some(View::Constant(_, size)), Some((gpu, buffer))) => {
-                // The slot names its entry (made null if new: a buffer view
-                // is made for draws), which then views the host copy.
-                host.mirror_title(title + k, handle, false);
-                host.table_constant(title + k, handle, gpu, size, buffer, aligned);
-                host.buffer_slot_tabled(title + k);
-            }
+            (Some(View::Constant(..)), Some(_)) => {}
             (Some(view), _) => {
                 let kind = kind.or_else(|| view_kind(&view));
                 if let Some(view) = host.mirror_title(title + k, handle, true) {
