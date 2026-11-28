@@ -66,6 +66,21 @@ macro_rules! toggled {
 
 #[cfg(all(windows, feature = "diagnostics"))]
 mod ab;
+
+/// Whether `switch` is one of those `VICTORY_AB` flips, and if so whether it
+/// is on now (for crates that poll it instead of `toggled!`). `None` outside
+/// diagnostics builds.
+pub fn ab_switched(switch: &str) -> Option<bool> {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    {
+        ab::pick(switch)
+    }
+    #[cfg(not(all(windows, feature = "diagnostics")))]
+    {
+        let _ = switch;
+        None
+    }
+}
 #[cfg(all(windows, feature = "diagnostics"))]
 mod aftermath_hash;
 #[cfg(windows)]

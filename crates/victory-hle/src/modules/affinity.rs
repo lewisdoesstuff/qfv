@@ -14,6 +14,15 @@
 //! for its own answer. What a thread asked for is kept by its id and not
 //! forgotten when it exits.
 //!
+//! In-run A/B (diagnostics builds): when `VICTORY_AB` names
+//! `VICTORY_TITLE_AFFINITY` and/or `VICTORY_TITLE_AFFINITY_REMAP`, the module
+//! is registered and every ask is remembered *and* given to the host as the
+//! switches say now; a thread polls them every 200 ms and, on a change, gives
+//! every remembered thread its placement again:
+//! - `VICTORY_TITLE_AFFINITY` on: every processor of the process (as `ignore`);
+//! - else `VICTORY_TITLE_AFFINITY_REMAP` on: [`remap`] of what it asked;
+//! - both off: what it asked (mask and ideal processor), as without the module.
+//!
 //! The ignore mode follows maren-halv/VIctory-Fast eb37550c (GPL-3.0).
 //!
 //! Ported from Marvisak/VIctory PR #3635 (TG0000, GPL-3.0-or-later, head
@@ -27,6 +36,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use crate::{HleModule, hle_export};
@@ -78,6 +88,13 @@ fn ignore_from(value: Option<&str>) -> bool {
 /// Whether this module takes the title's placement calls
 /// (`VICTORY_TITLE_AFFINITY=ignore`).
 pub(crate) fn serving() -> bool {
+    if flipping() {
+        tracing::info!(
+            "VICTORY_TITLE_AFFINITY(_REMAP) in VICTORY_AB: the title's thread placement follows the A/B phase"
+        );
+        start_poll();
+        return true;
+    }
     let value = std::env::var("VICTORY_TITLE_AFFINITY").ok();
     let ignore = ignore_from(value.as_deref());
     if ignore {
@@ -91,6 +108,125 @@ pub(crate) fn serving() -> bool {
         );
     }
     ignore
+}
+
+/// The A/B switches.
+const ALL: &str = "VICTORY_TITLE_AFFINITY";
+const REMAP: &str = "VICTORY_TITLE_AFFINITY_REMAP";
+
+/// Whether `VICTORY_AB` flips either switch (then asks go to the host as
+/// the placement says, instead of being ignored).
+fn flipping() -> bool {
+    static FLIPPING: OnceLock<bool> = OnceLock::new();
+    *FLIPPING.get_or_init(|| {
+        victory_gpu::ab_switched(ALL).is_some() || victory_gpu::ab_switched(REMAP).is_some()
+    })
+}
+
+/// The placement now: 0 the title's own, 1 remapped, 2 every processor.
+fn placement() -> u8 {
+    if victory_gpu::ab_switched(ALL) == Some(true) {
+        2
+    } else if victory_gpu::ab_switched(REMAP) == Some(true) {
+        1
+    } else {
+        0
+    }
+}
+
+/// The placement last given to the host.
+static GIVEN: AtomicU8 = AtomicU8::new(0);
+
+/// Keeps the title's grouping but spreads it over host cores (two logical
+/// processors a core on the host, numbered in pairs): a mask of up to half
+/// the process's processors gets the first processor of that many cores, so
+/// 0xf (two host cores) becomes 0x55 (four); a wider mask gets every
+/// processor of the process.
+fn remap(mask: usize, process: usize) -> usize {
+    if mask.count_ones() * 2 > process.count_ones() {
+        return process;
+    }
+    let mut out = 0usize;
+    let mut core = 0u32;
+    for i in 0..usize::BITS {
+        if mask >> i & 1 == 1 {
+            out |= 1 << (core * 2);
+            core += 1;
+        }
+    }
+    out & process
+}
+
+/// The mask the host gets for an asked mask under `placement`.
+fn mask_for(asked: usize, placement: u8, process: usize) -> usize {
+    let mask = match placement {
+        2 => process,
+        1 => remap(asked, process),
+        _ => asked & process,
+    };
+    if mask == 0 { process } else { mask }
+}
+
+/// Gives the host the thread's placement for `now` (A/B mode only).
+fn give(thread: *mut c_void, now: GroupAffinity) {
+    if !flipping() {
+        return;
+    }
+    let wanted = GroupAffinity {
+        mask: mask_for(now.mask, GIVEN.load(Ordering::Relaxed), sys::process_mask()),
+        ..now
+    };
+    sys::set_group_affinity(thread, &wanted, std::ptr::null_mut());
+}
+
+/// Polls the switches; on a change, every remembered thread is placed again.
+fn start_poll() {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        let _ = std::thread::Builder::new()
+            .name("victory-affinity-ab".into())
+            .spawn(|| {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    let now = placement();
+                    if GIVEN.swap(now, Ordering::Relaxed) != now {
+                        let (moved, gone) = place_all(now);
+                        tracing::info!(
+                            placement = now,
+                            moved,
+                            gone,
+                            "title affinity A/B: placed again"
+                        );
+                    }
+                }
+            });
+    });
+}
+
+/// Every remembered thread to `placement`: (placed, gone).
+fn place_all(placement: u8) -> (usize, usize) {
+    let all: Vec<(u32, Asked)> = asked().iter().map(|(&id, &a)| (id, a)).collect();
+    let process = sys::process_mask();
+    let (mut moved, mut gone) = (0, 0);
+    for (id, a) in all {
+        let Some(thread) = sys::open_thread(id) else {
+            gone += 1;
+            continue;
+        };
+        if let Some(mine) = a.affinity {
+            let wanted = GroupAffinity {
+                mask: mask_for(mine.mask, placement, process),
+                ..mine
+            };
+            sys::set_group_affinity(thread, &wanted, std::ptr::null_mut());
+        }
+        if let (0, Some(ideal)) = (placement, a.ideal) {
+            sys::set_ideal(thread, u32::from(ideal));
+        }
+        sys::close(thread);
+        moved += 1;
+    }
+    (moved, gone)
 }
 
 pub(crate) fn module() -> HleModule {
@@ -142,7 +278,9 @@ pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -
         group: host.unwrap_or_default().group,
         reserved: [0; 3],
     };
-    swap_affinity(id, now, host).mask
+    let before = swap_affinity(id, now, host).mask;
+    give(thread, now);
+    before
 }
 
 pub extern "system" fn SetThreadGroupAffinity(
@@ -162,6 +300,7 @@ pub extern "system" fn SetThreadGroupAffinity(
         "title SetThreadGroupAffinity (ignored)"
     );
     let before = swap_affinity(id, now, sys::group_affinity(thread));
+    give(thread, now);
     if !previous.is_null() {
         // SAFETY: the title's own output, checked.
         unsafe { previous.write(before) };
@@ -194,7 +333,11 @@ pub extern "system" fn SetThreadIdealProcessor(thread: *mut c_void, ideal: u32) 
         return told.map_or_else(|| sys::set_ideal(thread, ideal), u32::from);
     }
     tracing::debug!(ideal, "title SetThreadIdealProcessor (ignored)");
-    u32::from(swap_ideal(id, ideal as u8, sys::ideal(thread)))
+    let before = swap_ideal(id, ideal as u8, sys::ideal(thread));
+    if flipping() && GIVEN.load(Ordering::Relaxed) == 0 {
+        sys::set_ideal(thread, ideal);
+    }
+    u32::from(before)
 }
 
 pub extern "system" fn SetThreadIdealProcessorEx(
@@ -214,6 +357,9 @@ pub extern "system" fn SetThreadIdealProcessorEx(
         "title SetThreadIdealProcessorEx (ignored)"
     );
     let before = swap_ideal(id, now.number, sys::ideal(thread));
+    if flipping() && GIVEN.load(Ordering::Relaxed) == 0 {
+        sys::set_ideal(thread, u32::from(now.number));
+    }
     if !previous.is_null() {
         // SAFETY: the title's own output, checked.
         unsafe {
@@ -260,6 +406,8 @@ mod sys {
                 out: *mut ProcessorNumber,
             ) -> i32;
             pub(super) fn GetThreadId(thread: *mut c_void) -> u32;
+            pub(super) fn OpenThread(access: u32, inherit: i32, id: u32) -> *mut c_void;
+            pub(super) fn CloseHandle(handle: *mut c_void) -> i32;
             pub(super) fn GetCurrentProcess() -> *mut c_void;
             pub(super) fn GetProcessAffinityMask(
                 process: *mut c_void,
@@ -325,6 +473,21 @@ mod sys {
         Some(unsafe { raw::GetThreadId(thread) }).filter(|&id| id != 0)
     }
 
+    /// A handle to thread `id` that may place it, if it still runs.
+    pub(super) fn open_thread(id: u32) -> Option<*mut c_void> {
+        const THREAD_SET_INFORMATION: u32 = 0x0020;
+        const THREAD_QUERY_INFORMATION: u32 = 0x0040;
+        // SAFETY: a plain open by id; null when refused.
+        let h =
+            unsafe { raw::OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, 0, id) };
+        (!h.is_null()).then_some(h)
+    }
+
+    pub(super) fn close(handle: *mut c_void) {
+        // SAFETY: a handle from `open_thread`, closed once.
+        unsafe { raw::CloseHandle(handle) };
+    }
+
     /// The processors this process may use (every one, if the host does not
     /// say).
     pub(super) fn process_mask() -> usize {
@@ -348,6 +511,18 @@ mod tests {
     /// This thread's pseudo handle.
     fn me() -> *mut c_void {
         -2isize as *mut c_void
+    }
+
+    #[test]
+    fn remap_spreads_the_grouping_over_cores() {
+        let all = 0xfff;
+        assert_eq!(remap(0xf, all), 0x55);
+        assert_eq!(remap(0x3, all), 0x5);
+        assert_eq!(remap(0xf0, all), 0x55);
+        assert_eq!(remap(0xff, all), all);
+        assert_eq!(mask_for(0xf, 0, all), 0xf);
+        assert_eq!(mask_for(0xf, 2, all), all);
+        assert_eq!(mask_for(0, 0, all), all);
     }
 
     #[test]
