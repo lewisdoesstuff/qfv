@@ -115,6 +115,24 @@ static TEXTURES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// `plaincopy`). Should stay 0.
 static PLAIN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Streaming reads of home memory through `host::read_into` and `plaincopy`,
+/// by their caller: (file, line) -> (reads, bytes) since the last line.
+static CALLERS: std::sync::Mutex<Vec<((&'static str, u32), u64, u64)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Notes a streaming read of `len` bytes of home memory for `at`'s caller.
+#[cold]
+pub(crate) fn read_by(at: &'static std::panic::Location<'static>, len: usize) {
+    let key = (at.file(), at.line());
+    let mut callers = CALLERS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(c) = callers.iter_mut().find(|c| c.0 == key) {
+        c.1 += 1;
+        c.2 += len as u64;
+    } else if callers.len() < 256 {
+        callers.push((key, 1, len as u64));
+    }
+}
+
 /// Counts a plain read of `[at, at + len)` if any of it is home memory.
 #[inline]
 #[track_caller]
@@ -727,6 +745,29 @@ pub(crate) fn line(frames: f64) {
         now[6] >> 20,
         now[8]
     );
+    {
+        let mut callers = std::mem::take(&mut *CALLERS.lock().unwrap_or_else(|e| e.into_inner()));
+        callers.sort_by_key(|c| std::cmp::Reverse(c.2));
+        let top: Vec<String> = callers
+            .iter()
+            .take(8)
+            .map(|((file, line), n, bytes)| {
+                format!(
+                    "{file}:{line} {:.1} reads {:.2} MB",
+                    *n as f64 / span,
+                    *bytes as f64 / span / (1 << 20) as f64
+                )
+            })
+            .collect();
+        tracing::info!(
+            "VRAM home: streaming reads of home memory through read_into and plaincopy a frame, by caller: {}",
+            if top.is_empty() {
+                "none".to_string()
+            } else {
+                top.join("; ")
+            }
+        );
+    }
     tracing::info!(
         "VRAM home: plain reads of home memory a frame (should be 0; a plain load of the card's memory runs at 34-42 MB/s): {:.2} reads, {:.2} MB; since the start {} reads, {} MB",
         f(10),

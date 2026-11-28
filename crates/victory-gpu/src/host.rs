@@ -10419,6 +10419,7 @@ fn read_pieces(src: *const u8, dst: *mut u8, len: usize, title_dst: bool) {
 
 /// Reads title memory at `src` into `dst`; false if a page of it is not
 /// readable.
+#[track_caller]
 pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
     crate::owner::before_our_read(src as usize, dst.len());
     #[cfg(feature = "diagnostics")]
@@ -10427,6 +10428,7 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
     // load of it crosses the bus at 34-42 MB/s (streaming loads 450-590;
     // run 705: the texture read-backs' landings, ~5 MB a frame, 100+ ms).
     if crate::vram_home::inside(src as usize, dst.len()) {
+        crate::vram_home::read_by(std::panic::Location::caller(), dst.len());
         crate::vram_home::copy_from(
             dst.as_mut_ptr(),
             src,
