@@ -241,3 +241,65 @@ fn tally(slot: usize, len: usize) {
         "texture by write (VICTORY_TEX_BY_WRITE) refreshes{line}; known writes:{noted}; texture path by state{spent}"
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The skip path's parts, one at a time, at the house's scale: ~100k
+    /// pages noted, ~5,000 textures of ~22 pages. ns a call. CPU only;
+    /// run behind wait-quiet.
+    #[test]
+    #[ignore = "benchmark: CPU only, behind wait-quiet"]
+    fn skip_path_cost() {
+        const PAGE: usize = 64 << 10;
+        TEST_MODE.with(|m| m.set(Some(1)));
+        let base = 0x7_0000_0000usize;
+        for k in 0..100_000 {
+            crate::known_writes::note(base + k * PAGE, PAGE, crate::known_writes::Kind::Kernel);
+        }
+        let seen = crate::known_writes::now();
+        let textures: Vec<(usize, std::sync::Mutex<Option<Vec<(usize, usize, usize)>>>)> = (0
+            ..5000)
+            .map(|k| {
+                (
+                    base + (k * 19 % 100_000) * PAGE,
+                    std::sync::Mutex::new(None),
+                )
+            })
+            .collect();
+        let n = 200_000;
+        let time = |name: &str, f: &dyn Fn(usize)| {
+            let t = std::time::Instant::now();
+            for i in 0..n {
+                f(i);
+            }
+            eprintln!(
+                "{name:>28}: {:.0} ns a call",
+                t.elapsed().as_nanos() as f64 / n as f64
+            );
+        };
+        time("written_since_cached", &|i| {
+            let (at, runs) = &textures[i % 5000];
+            std::hint::black_box(crate::known_writes::written_since_cached(
+                *at,
+                22 * PAGE,
+                seen,
+                runs,
+            ));
+        });
+        time("learned", &|i| {
+            std::hint::black_box(learned(textures[i % 5000].0));
+        });
+        time("trusted", &|_| {
+            std::hint::black_box(trusted());
+        });
+        time("tally", &|_| tally(4, 1 << 20));
+        time("spent", &|_| spent(0, 7));
+        time("before (all of it)", &|i| {
+            let (at, runs) = &textures[i % 5000];
+            std::hint::black_box(before(*at, 22 * PAGE, seen, true, runs));
+        });
+        TEST_MODE.with(|m| m.set(None));
+    }
+}
