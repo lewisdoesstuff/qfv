@@ -123,6 +123,32 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
+        // The title's write-back helper (VICTORY_CLWB_HOOK=1, a counter).
+        if victory_gpu::writeback::on() {
+            let site = victory_loader::resolution::Site {
+                at: victory_gpu::writeback::HELPER,
+                what: "the title's write-back helper (clwb by line)",
+                bytes: &victory_gpu::writeback::HELPER_BYTES,
+            };
+            let code = victory_gpu::writeback::entry_code();
+            // SAFETY: as above.
+            let done =
+                unsafe { victory_loader::resolution::write(image.base(), size, &site, &code) };
+            victory_gpu::writeback::said_hooked(&format!("{done:?}"));
+            // Its loops inlined in one function, five.
+            for (i, &(at, _, bytes)) in victory_gpu::writeback::INLINED.iter().enumerate() {
+                let site = victory_loader::resolution::Site {
+                    at,
+                    what: "a write-back loop inlined (clwb by line)",
+                    bytes,
+                };
+                let code = victory_gpu::writeback::inlined_code(i);
+                // SAFETY: as above.
+                let done =
+                    unsafe { victory_loader::resolution::write(image.base(), size, &site, &code) };
+                victory_gpu::writeback::said_hooked(&format!("inlined {i} at {at:#x}: {done:?}"));
+            }
+        }
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");

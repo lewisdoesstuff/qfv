@@ -299,6 +299,10 @@ pub fn title_memory_alloc_hint(at: usize, len: usize, attributes: u64) {
 /// victory-hle's xmem: a call into a reservation (`base` given) with what
 /// was asked. Diagnostics only.
 pub fn title_memory_within_hint(at: usize, len: usize, protect: u32, kind: u32) {
+    // The protection of a part split off a reservation (step 3's GPU-bits
+    // rule, `crate::writeback`), in every build.
+    #[cfg(windows)]
+    crate::writeback::part(at, len, protect);
     #[cfg(feature = "diagnostics")]
     on::within(at, len, protect, kind);
     #[cfg(not(feature = "diagnostics"))]
