@@ -5715,6 +5715,21 @@ fn keep_count(dynamic: bool, some: bool) {
     crate::hot_count::add(&KEEPS[usize::from(dynamic) * 2 + usize::from(!some)], 1);
 }
 
+/// Table fills' entries by kind (constant, texture, buffer, other) and what
+/// their title slot's entry was ([`HostHeap::entry_readiness`]: made for
+/// draws, stale, not ready, unmade), since the last line (diagnostics).
+#[cfg(feature = "diagnostics")]
+static FILL_READY: [std::sync::atomic::AtomicU64; 16] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+
+/// One table fill's entry of `kind` whose entry was `readiness`.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn note_fill_ready(kind: usize, readiness: usize) {
+    if let Some(c) = FILL_READY.get(kind * 4 + readiness.min(3)) {
+        crate::hot_count::add(c, 1);
+    }
+}
+
 /// With the frame line (diagnostics): slot keeps and retirements per frame.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn keep_line(frames: f64) {
@@ -5729,6 +5744,27 @@ pub(crate) fn keep_line(frames: f64) {
         let now = crate::host::RETIREMENTS[i].load(Relaxed);
         now.saturating_sub(LAST[i].swap(now, Relaxed)) as f64 / frames
     });
+    let f: [f64; 16] = std::array::from_fn(|i| FILL_READY[i].swap(0, Relaxed) as f64 / frames);
+    tracing::info!(
+        "table fills' entries per frame by their title slot's entry (made for draws / stale / not ready / unmade): \
+         constant {:.0}/{:.0}/{:.0}/{:.0}, texture {:.0}/{:.0}/{:.0}/{:.0}, buffer {:.0}/{:.0}/{:.0}/{:.0}, other {:.0}/{:.0}/{:.0}/{:.0}",
+        f[0],
+        f[1],
+        f[2],
+        f[3],
+        f[4],
+        f[5],
+        f[6],
+        f[7],
+        f[8],
+        f[9],
+        f[10],
+        f[11],
+        f[12],
+        f[13],
+        f[14],
+        f[15],
+    );
     tracing::info!(
         "slot keeps per frame: title slots {:.0} with a resource, {:.0} none; dynamic slots {:.0} with a resource, {:.0} none; kept by their list (VICTORY_KEEP_BY_LIST={}) {:.0}, {:.0} of them the list's first; retired: {:.0} dropped at once, {:.0} waiting for submissions",
         k[0],

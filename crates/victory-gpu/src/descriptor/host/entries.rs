@@ -1054,6 +1054,18 @@ impl HostHeap {
         }
     }
 
+    /// Diagnostics (cpath 11-29, an entry-copy fill's go/no-go): what a
+    /// table fill would find at title slot `title` (record at `handle`),
+    /// with no side effect: 0 its entry made for draws from the record, 1
+    /// stale, 2 not made for draws yet, 3 unmade.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn entry_readiness(&self, title: u32, handle: u64) -> usize {
+        match self.slot_ready(title, handle) {
+            Ok(_) => 0,
+            Err(miss) => miss as usize,
+        }
+    }
+
     /// Entry `e` is made for draws from its record (or not any more).
     fn set_ready(&self, e: u32, ready: bool) {
         use std::sync::atomic::Ordering::Relaxed;

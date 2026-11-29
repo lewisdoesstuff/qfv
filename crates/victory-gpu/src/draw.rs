@@ -443,6 +443,14 @@ pub(crate) struct State {
     /// contents) → first dynamic slot, and with
     /// `crate::once_per_list::table_hash` the records, compared on a hit.
     fresh_tables: std::collections::HashMap<(u64, u32, u128), (u32, Vec<[u32; 3]>)>,
+    /// `fresh_tables` with `VICTORY_TABLES_TIGHT` ([`tables_tight`]): the
+    /// same, hashed by a mix of the key's words (its third is a content
+    /// hash already) rather than SipHash.
+    fresh_tight: std::collections::HashMap<
+        (u64, u32, u128),
+        (u32, Vec<[u32; 3]>),
+        std::hash::BuildHasherDefault<TightHash>,
+    >,
     /// Of them, large ones by table (`VICTORY_LARGE_TABLES=1`): the records
     /// each was made from and its first dynamic slot. A shader that reads
     /// fewer of the same records takes the same slots.
@@ -497,6 +505,7 @@ impl State {
             crate::descriptor::release_dynamic(heap, id, first, n);
         }
         self.fresh_tables.clear();
+        self.fresh_tight.clear();
         self.large_tables.clear();
         self.title_tables.clear();
         self.root_srv_slots.clear();
@@ -4104,9 +4113,13 @@ impl State {
                 };
                 crate::reuse_count::Timed::new(class, seen)
             });
-            let hit = self
-                .fresh_tables
-                .get(&key)
+            let tight = tables_tight();
+            let found = if tight {
+                self.fresh_tight.get(&key)
+            } else {
+                self.fresh_tables.get(&key)
+            };
+            let hit = found
                 .filter(|(_, was)| !quick || *was == records)
                 .map(|&(first, _)| first)
                 .or_else(|| {
@@ -4128,17 +4141,23 @@ impl State {
                 continue;
             };
             if large {
-                self.fresh_tables.insert(
-                    key,
-                    (first, if quick { records.clone() } else { Vec::new() }),
-                );
+                let value = (first, if quick { records.clone() } else { Vec::new() });
+                if tight {
+                    self.fresh_tight.insert(key, value);
+                } else {
+                    self.fresh_tables.insert(key, value);
+                }
                 self.large_tables
                     .entry(table)
                     .or_default()
                     .push((records, first));
             } else {
-                self.fresh_tables
-                    .insert(key, (first, if quick { records } else { Vec::new() }));
+                let value = (first, if quick { records } else { Vec::new() });
+                if tight {
+                    self.fresh_tight.insert(key, value);
+                } else {
+                    self.fresh_tables.insert(key, value);
+                }
             }
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, host.id, first, n));
@@ -4154,9 +4173,29 @@ impl State {
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             let aligned = crate::port_cbv::aligned();
+            // `VICTORY_TABLES_TIGHT`: each slot's used resource placed once
+            // (the first that names it, as `find` takes), not looked for
+            // among the table's entries at every slot.
+            let by_k: Option<Vec<Option<&UsedResource>>> = tight.then(|| {
+                let mut v: Vec<Option<&UsedResource>> = vec![None; n as usize];
+                for &u in &entries {
+                    if let Some(at) = v.get_mut((u.table_offset_dwords / 8) as usize)
+                        && at.is_none()
+                    {
+                        *at = Some(u);
+                    }
+                }
+                v
+            });
             for k in 0..n {
                 let index = first + k;
-                let used = entries.iter().find(|u| u.table_offset_dwords / 8 == k);
+                let used = match &by_k {
+                    Some(v) => v[k as usize],
+                    None => entries
+                        .iter()
+                        .find(|u| u.table_offset_dwords / 8 == k)
+                        .copied(),
+                };
                 if aligned {
                     // Renderer port 5, aligned: no rows early unless an
                     // aligned view is made below.
@@ -4164,6 +4203,27 @@ impl State {
                 }
                 #[cfg(feature = "diagnostics")]
                 metered.entry(crate::descriptor::view(table + u64::from(k) * 32).as_ref());
+                // Whether the title slot's entry could have been copied
+                // instead (an entry-copy fill's go/no-go; diagnostics).
+                #[cfg(feature = "diagnostics")]
+                if let Some(title) = title_first
+                    && host.has_entries()
+                {
+                    let handle = table + u64::from(k) * 32;
+                    let kind = match crate::descriptor::view(handle) {
+                        Some(View::Constant(..)) => Some(0),
+                        Some(v) if crate::descriptor::host::is_texture_view(&v) => Some(1),
+                        Some(v) if v.is_buffer() => Some(2),
+                        Some(_) => Some(3),
+                        None => None,
+                    };
+                    if let Some(kind) = kind {
+                        crate::descriptor::host::note_fill_ready(
+                            kind,
+                            host.entry_readiness(title + k, handle),
+                        );
+                    }
+                }
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
                         // Read where it is, in the queue's order
@@ -5651,5 +5711,49 @@ mod tests {
         assert_eq!(jump_window(remembered, (7, 0, 12), 1 << 20), None);
         assert_eq!(jump_window(remembered, (7, 10, 16), 1 << 20), None);
         assert_eq!(jump_window(None, (7, 10, 12), 1 << 20), None);
+    }
+}
+
+/// `VICTORY_TABLES_TIGHT` (toggled!, off; cpath 11-29, from the house WPR
+/// profile 721: `State::tables`' own code 41 ms a frame on the defer
+/// threads, its hottest instructions the SipHash-keyed `fresh_tables`
+/// probe and a scan of the table's entries at every slot): the list's
+/// table cache hashed by a mix of its key's words, and each slot's used
+/// resource placed once per table.
+fn tables_tight() -> bool {
+    crate::toggled!("VICTORY_TABLES_TIGHT")
+}
+
+/// [`State::fresh_tight`]'s hash: the key's words mixed (the table's
+/// address, its slot count, and a content hash of its records).
+#[derive(Default)]
+struct TightHash(u64);
+
+impl std::hash::Hasher for TightHash {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut b = [0u8; 8];
+            b[..chunk.len()].copy_from_slice(chunk);
+            self.write_u64(u64::from_le_bytes(b));
+        }
+    }
+
+    fn write_u32(&mut self, v: u32) {
+        self.write_u64(u64::from(v));
+    }
+
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (self.0 ^ v)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .rotate_left(29);
+    }
+
+    fn write_u128(&mut self, v: u128) {
+        self.write_u64(v as u64);
+        self.write_u64((v >> 64) as u64);
     }
 }
