@@ -90,6 +90,11 @@ pub(crate) struct Staging {
     pooled: u64,
     /// The levels a detiling wrote (`crate::lod_staging`, levels on demand).
     written: crate::lod_staging::Written,
+    /// `VICTORY_TEX_BY_WRITE` (`crate::tex_by_write`): the known-write
+    /// number taken at the last refresh (0: none yet), and detilings since
+    /// the start.
+    by_write: std::sync::atomic::AtomicU64,
+    detiles: std::sync::atomic::AtomicU64,
 }
 
 /// A staging buffer nothing holds: the buffer and where it is mapped.
@@ -1609,10 +1614,48 @@ impl Staging {
         budget!(TexRefresh);
         use std::sync::atomic::Ordering::Relaxed;
         let started = std::time::Instant::now();
-        let read = self.refresh_now();
+        let read = if crate::tex_by_write::mode() == 0 {
+            self.refresh_now()
+        } else {
+            self.refresh_by_write()
+        };
         let preparing = &crate::host::PREPARING;
         preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
         preparing[3].fetch_add(read as u64, Relaxed);
+    }
+
+    /// [`Self::refresh`] under `VICTORY_TEX_BY_WRITE` (`crate::tex_by_write`):
+    /// the known-write feed asked first; under `1` a texture detiled before
+    /// and not written since is left as it is, and one written is read
+    /// anew whatever the asking would say.
+    fn refresh_by_write(&self) -> usize {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (at, len) = self.memory();
+        let now = crate::known_writes::now();
+        let seen = if self.detiles.load(Relaxed) == 0 {
+            0
+        } else {
+            self.by_write.load(Relaxed)
+        };
+        let (written, skip) = crate::tex_by_write::before(at, len, seen);
+        if skip {
+            #[cfg(feature = "diagnostics")]
+            self.kept("by write");
+            return 0;
+        }
+        if crate::tex_by_write::mode() == 2 && seen != 0 {
+            self.forget();
+        }
+        let detiles = self.detiles.load(Relaxed);
+        let read = self.refresh_now();
+        let detiled = self.detiles.load(Relaxed) != detiles;
+        // Taken before the refresh: a write during it is seen next time.
+        self.by_write.store(now, Relaxed);
+        // The first detiling is no one's write.
+        if seen != 0 {
+            crate::tex_by_write::after(at, len, written, detiled);
+        }
+        read
     }
 
     /// Returns the bytes of title memory read.
@@ -1909,6 +1952,8 @@ impl Staging {
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.detiles
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Levels on demand: which levels are the title's is judged here,
         // once, for what the staging buffer holds from now on. The step
         // that gives levels their memory goes by this answer.
@@ -3207,6 +3252,8 @@ fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
         waiting: std::sync::atomic::AtomicU64::new(0),
         pooled,
         written: crate::lod_staging::Written::default(),
+        by_write: std::sync::atomic::AtomicU64::new(0),
+        detiles: std::sync::atomic::AtomicU64::new(0),
     });
     map.insert(resource as usize, s.clone());
     Some(s)
