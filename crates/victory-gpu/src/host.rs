@@ -4735,6 +4735,60 @@ fn continues(last: (usize, usize, usize), next: (usize, usize, usize)) -> bool {
 /// lazy ([`crate::watch::lazy_candidates`]) are claimed by the copy for
 /// `submission` ([`crate::owner::claim`]); what a claim leaves eager, and
 /// everything else, stays declared.
+/// S3.1: [`claim_lazy`] for copies on the C4 table (`crate::s31`): whole
+/// lazy-kind blocks of the declared ranges are claimed, fetched later from
+/// the pages' tiles; the rest is counted, not copied back (build 2).
+fn claim_table(
+    declared: &[(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)],
+    submission: u64,
+    claim: bool,
+) {
+    use crate::owner::PAGE;
+    if claim {
+        crate::lazy_back::install();
+    }
+    let (mut claimed, mut left) = (0u64, 0u64);
+    for (shadow, ranges) in declared {
+        let (start, len) = shadow.span();
+        let (start, end) = (start as usize, (start + len) as usize);
+        let mut registered = false;
+        for &(from, to) in ranges {
+            let (from, to) = (from.max(start), to.min(end));
+            if from >= to {
+                continue;
+            }
+            let all = (to - from) as u64;
+            let (a, b) = (from.div_ceil(PAGE) * PAGE, to / PAGE * PAGE);
+            if !claim || a >= b {
+                left += all;
+                continue;
+            }
+            let mut took = 0u64;
+            for (ca, cb) in crate::watch::lazy_candidates(a, b) {
+                if !registered {
+                    crate::lazy_back::register_table(
+                        shadow.id(),
+                        &shadow.buffer,
+                        start,
+                        end - start,
+                    );
+                    registered = true;
+                }
+                let owner = crate::owner::Owner {
+                    copy: shadow.id(),
+                    submission,
+                };
+                let c = crate::owner::claim(ca, cb - ca, owner);
+                let eager: u64 = c.eager.iter().map(|&(x, y)| (y - x) as u64).sum();
+                took += (cb - ca) as u64 - eager;
+            }
+            claimed += took;
+            left += all - took.min(all);
+        }
+    }
+    crate::s31::back(claimed, left);
+}
+
 fn claim_lazy(
     declared: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)>,
     submission: u64,
@@ -5544,6 +5598,15 @@ impl Host {
         // the caller signals as `sent + 1` right behind its lists (`claim`:
         // sent ahead, one signal). They leave the plan: no snapshot, compare,
         // fetch or landing; the first CPU touch fetches them.
+        // S3.1: copies on the C4 table go back lazily from their tiles, or
+        // not at all (counted); never the eager way, which reads `buffer`.
+        if declared.iter().any(|(s, _)| s.is_table()) {
+            let (tabled, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut declared)
+                .into_iter()
+                .partition(|(s, _)| s.is_table());
+            declared = rest;
+            claim_table(&tabled, sent + 1, claim && crate::owner::on());
+        }
         if claim && crate::owner::on() {
             claim_lazy(&mut declared, sent + 1);
         }

@@ -4260,7 +4260,12 @@ impl Shadow {
             // S3.1: pushes leave those bytes out (mixed pages).
             #[cfg(windows)]
             if self.is_table() {
-                crate::s31::gpu_wrote(address, len.min(self.left(address)));
+                let len = len.min(self.left(address));
+                crate::s31::gpu_wrote(address, len);
+                // Declared, for lazy copy-back from the tiles
+                // (`crate::host`'s `claim_table`); never the eager way.
+                list.defer_gpu_write(self, address as usize, len as usize);
+                return;
             }
             // Home memory (`crate::vram_home::declare`): the flight's writes
             // all the same, for the CPU's reads of it to wait for.

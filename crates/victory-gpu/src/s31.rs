@@ -31,8 +31,14 @@
 //! [`flush`] (the registry), and the hooks from the watch take only the
 //! event and dirty queues.
 //!
-//! shortcut (build 1): copy-back of shader writes on table pages to the
-//! title (lazy copy-back re-pointed at the tile) is not here yet: build 2.
+//! - **Copy-back** (build 2): a submission's declared shader writes on
+//!   table copies are claimed for lazy copy-back (`crate::owner`) by whole
+//!   pages, as card copies' are; the first CPU touch fetches the page from
+//!   its tile ([`tile_at`]). A page the card owns is not pushed.
+//!
+//! shortcut: declared writes lazy copy-back cannot take (part pages, pages
+//! not of a lazy kind, pages the CPU wrote too) are counted, not copied
+//! back ([`back`]): the title does not see them yet (S3.4's job).
 //! shortcut: a name with no length (a root view, the raw-address
 //! directory) names up to 4 MiB from the address, counted.
 
@@ -300,6 +306,29 @@ pub(crate) fn stamps(key: Key) -> Option<(u64, u64)> {
         .and_then(|r| r.pages.get(&key).map(|p| (p.current, p.pushed)))
 }
 
+/// Copy-back (`crate::lazy_back`): the buffer placed over the pool heap of
+/// the tile of the page title address `at` shows, and `at`'s offset in it.
+pub(crate) fn tile_at(at: usize) -> Option<(ID3D12Resource, u64)> {
+    let key = key_of(at)?;
+    let (heap, tile) = {
+        let g = registry();
+        let p = g.as_ref()?.pages.get(&key)?;
+        (p.heap, p.tile)
+    };
+    let host = crate::host::host()?;
+    let buffer = crate::c4read::heap_buffer(&host.device, heap)?;
+    Some((buffer, u64::from(tile) * TILE + (at as u64 % TILE)))
+}
+
+/// Copy-back of a submission's declared writes on table copies
+/// (`crate::host`'s claims): `claimed` bytes left to lazy copy-back, `left`
+/// bytes it could not take (not whole pages, not lazy kinds, or written by
+/// the CPU too): those the title does not see in build 2.
+pub(crate) fn back(claimed: u64, left: u64) {
+    STATS[S_BACK_CLAIMED].fetch_add(claimed, Relaxed);
+    STATS[S_BACK_LEFT].fetch_add(left, Relaxed);
+}
+
 /// Maps title page `t` to `page`'s tile, if no card copy holds it.
 fn map_alias(page: &mut Page, t: u32) {
     if page.mapped.contains(&t) {
@@ -426,6 +455,12 @@ pub(crate) fn flush(device: &ID3D12Device) {
             continue;
         };
         let at = t as usize * TILE as usize;
+        // Owned by the card (lazy copy-back): the tile is current, and the
+        // title's bytes are not; a fault on the read would fetch them.
+        if crate::owner::on() && crate::owner::owned(t as usize) {
+            STATS[S_OWNED_SKIPPED].fetch_add(1, Relaxed);
+            continue;
+        }
         // The guard first, then the read: a write after it is seen.
         let Some((now, _)) = crate::watch::writes(at, at + TILE as usize, true) else {
             STATS[S_UNGUARDED].fetch_add(1, Relaxed);
@@ -508,7 +543,10 @@ const S_UNGUARDED: usize = 13;
 const S_FLUSH_US: usize = 14;
 const S_LIVE: usize = 15;
 const S_PLACED: usize = 16;
-static STATS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
+const S_BACK_CLAIMED: usize = 17;
+const S_BACK_LEFT: usize = 18;
+const S_OWNED_SKIPPED: usize = 19;
+static STATS: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
 
 /// A host copy was placed on the table (`Shadow::tabled`).
 pub(crate) fn placed() {
@@ -528,7 +566,7 @@ pub(crate) fn line(frames: f64) {
         .collect();
     let f = |i: usize| s[i] / frames;
     tracing::info!(
-        "S3.1 per frame: {:.1} copies placed on the table, {:.1} pages named ({:.1} asks with no length), {:.1} not views; tiles {:.1} made, {:.1} gone, {} live ({:.0} MB), {:.1} with no tile; aliases {:.1} mapped, {:.1} held by card copies; pushes {:.1} ({:.2} MB, {:.1} mixed, {:.1} declared ranges kept out, {:.1} failed, {:.1} unguarded); {:.3} ms of flush",
+        "S3.1 per frame: {:.1} copies placed on the table, {:.1} pages named ({:.1} asks with no length), {:.1} not views; tiles {:.1} made, {:.1} gone, {} live ({:.0} MB), {:.1} with no tile; aliases {:.1} mapped, {:.1} held by card copies; pushes {:.1} ({:.2} MB, {:.1} mixed, {:.1} declared ranges kept out, {:.1} failed, {:.1} unguarded, {:.1} skipped as owned by the card); copy-back: {:.2} MB claimed for lazy, {:.2} MB of declared writes it could not take; {:.3} ms of flush",
         f(S_PLACED),
         f(S_NAMED),
         f(S_UNSIZED),
@@ -546,6 +584,9 @@ pub(crate) fn line(frames: f64) {
         f(S_GPU_RANGES),
         f(S_PUSH_FAILED),
         f(S_UNGUARDED),
+        f(S_OWNED_SKIPPED),
+        f(S_BACK_CLAIMED) / 1e6,
+        f(S_BACK_LEFT) / 1e6,
         f(S_FLUSH_US) / 1e3,
     );
 }
