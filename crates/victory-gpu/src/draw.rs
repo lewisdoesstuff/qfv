@@ -1972,6 +1972,9 @@ impl State {
             // the list keeps it and its root signature.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
         }
+        if victory_shader::emit::record_buffers_verify_on() {
+            crate::record_windows::verify::at_pipeline(&p.name);
+        }
         for stage in &p.stages {
             let t = stage.translated();
             STORES.set(t.stores);
@@ -3866,9 +3869,12 @@ impl State {
                 shadow.refresh(list, address, len);
             }
             crate::record_windows::note_seen(handle, words);
-            // Verifying, the slot the shader compares the window with.
-            if victory_shader::emit::record_buffers_verify_on() && index < host.count() {
-                self.table_entry(list, u, compute);
+            // Verifying, the slot the shader compares the window with, and
+            // its mark: the shader reads it only where the host made it for
+            // this record (else the null slot).
+            if victory_shader::emit::record_buffers_verify_on() {
+                let made = index < host.count() && self.table_entry(list, u, compute);
+                crate::record_windows::verify::slot(index, &words, made);
             }
             return;
         }
@@ -3902,24 +3908,26 @@ impl State {
         )
     }
 
-    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
+    /// Makes the table entry `u` reads at its slot; whether a view was made
+    /// (or found up to date) there.
+    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) -> bool {
         budget!(TabEntry);
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
-            return;
+            return false;
         };
         let handle = table + u64::from(u.table_offset_dwords) * 4;
         let Some(heap) = self.heap_of(handle) else {
-            return;
+            return false;
         };
         let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
-            return;
+            return false;
         };
         // `VICTORY_RECORD_VIEWS`: the card finds the view by its record; the
         // sync made its entry. Only readable here.
         if host.has_entries() && crate::descriptor::host::record_views::sync_makes() {
             budget!(TabEntryViews);
             record_view_readable(list, host, index, handle, u.kind);
-            return;
+            return false;
         }
         let made = if host.has_entries() && crate::descriptor::host::entries::readonly() {
             host.draw_slot(index, handle)
@@ -3936,7 +3944,9 @@ impl State {
             } else {
                 host.buffer_slot_tabled(index);
             }
+            return true;
         }
+        false
     }
 
     /// The descriptors a shader reads through tables. Tables holding a
@@ -4005,8 +4015,7 @@ impl State {
         // One with a buffer read at its slot (not held in the C4 table, its
         // check failed, ...) is made as before: afresh past the cap.
         let card_table = |slot: u8| {
-            // Verifying, every slot is made (`record_entry`).
-            if rec_rooted.is_empty() || victory_shader::emit::record_buffers_verify_on() {
+            if rec_rooted.is_empty() {
                 return false;
             }
             used.iter()
@@ -4070,11 +4079,7 @@ impl State {
             };
             // With entries and R2.4 a table past the host's cap is read at
             // its title slots as any other (`HostHeap::slots`).
-            // Verifying, every slot is made, so past the cap afresh.
-            let limit = if host.has_entries()
-                && crate::descriptor::host::entries::record_tables()
-                && !victory_shader::emit::record_buffers_verify_on()
-            {
+            let limit = if host.has_entries() && crate::descriptor::host::entries::record_tables() {
                 host.slots()
             } else {
                 host.count()
@@ -5153,12 +5158,14 @@ impl State {
         {
             self.last_indirect = (args.id(), offset);
         }
+        crate::record_windows::verify::indirect(true);
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
             MESH => self.prepare_for(list, false, true),
             DISPATCH => self.bind(list, p, true),
             _ => false,
         };
+        crate::record_windows::verify::indirect(false);
         if !ran {
             why("prepare failed");
             return false;

@@ -313,6 +313,73 @@ pub(crate) mod verify {
     static DRAWN: Mutex<Option<HashMap<u64, u8>>> = Mutex::new(None);
     const DRAWN_MAX: usize = 1 << 18;
 
+    thread_local! {
+        /// The pipeline being bound on this thread, and whether for an
+        /// indirect execution.
+        static AT: std::cell::RefCell<(String, bool)> =
+            const { std::cell::RefCell::new((String::new(), false)) };
+    }
+
+    /// Records read through windows whose slot the walk did not make (past
+    /// the host's cap, or no view made), by pipeline and whether at an
+    /// indirect execution, since the last line; and those made.
+    static UNMADE: Mutex<Option<HashMap<(String, bool), u64>>> = Mutex::new(None);
+    static SLOTS: [std::sync::atomic::AtomicU64; 4] =
+        [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+    /// `bind` is binding pipeline `name` on this thread.
+    pub(crate) fn at_pipeline(name: &str) {
+        AT.with(|a| {
+            let mut a = a.borrow_mut();
+            if a.0 != name {
+                a.0.clear();
+                a.0.push_str(name);
+            }
+        });
+    }
+
+    /// An indirect execution's bind starts (`true`) or ends.
+    pub(crate) fn indirect(on: bool) {
+        AT.with(|a| a.borrow_mut().1 = on);
+    }
+
+    /// The pipeline that last drew each record address through a window
+    /// since the last line (what the logged addresses are told by).
+    static DREW: Mutex<Option<HashMap<u64, (String, bool)>>> = Mutex::new(None);
+
+    /// The walk routed a record (`words`) through a window, at title slot
+    /// `index`; `made`: its slot was made for it. The mark the shaders
+    /// compare (`RECORD_BUFFERS_MARKS_AT`): its check where made, else not.
+    pub(crate) fn slot(index: u32, words: &[u32; 8], made: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if index >= 1 << 21 {
+            return;
+        }
+        let check = words[7];
+        let at = victory_shader::emit::RECORD_BUFFERS_MARKS_AT + index;
+        let store = crate::descriptor::host::record_views::verify_store;
+        let key = AT.with(|a| a.borrow().clone());
+        SLOTS[usize::from(made) * 2 + usize::from(key.1)].fetch_add(1, Relaxed);
+        {
+            let address = u64::from(words[5] & 0xFF) << 32 | u64::from(words[4]);
+            let mut d = DREW.lock().unwrap_or_else(|e| e.into_inner());
+            let d = d.get_or_insert_with(HashMap::new);
+            if d.len() < 1 << 18 || d.contains_key(&address) {
+                d.insert(address, key.clone());
+            }
+        }
+        if made {
+            store(at, check);
+            return;
+        }
+        store(at, !check);
+        let mut m = UNMADE.lock().unwrap_or_else(|e| e.into_inner());
+        let m = m.get_or_insert_with(HashMap::new);
+        if m.len() < 4096 || m.contains_key(&key) {
+            *m.entry(key).or_default() += 1;
+        }
+    }
+
     /// A refresh brought `[from, to)` of a copy up to date (`copied` bytes).
     pub(crate) fn note_uploaded(from: usize, to: usize, copied: usize) {
         if copied == 0 || !victory_shader::emit::record_buffers_verify_on() {
@@ -372,7 +439,7 @@ pub(crate) mod verify {
 
     /// Where the log was read to.
     static READ_TO: Mutex<Option<u32>> = Mutex::new(None);
-    static LAST: Mutex<[u32; 3]> = Mutex::new([0; 3]);
+    static LAST: Mutex<[u32; 4]> = Mutex::new([0; 4]);
 
     /// The frame line over `frames`.
     pub(crate) fn line(frames: f64) {
@@ -383,7 +450,10 @@ pub(crate) mod verify {
             return;
         }
         let word = crate::descriptor::host::record_views::verify_word;
-        let Some(now) = (0..3)
+        // Compared, differing through a table window, through an arena's,
+        // and read through a window with the slot not made for it.
+        let Some(now) = [0, 1, 2, 6]
+            .into_iter()
             .map(|k| word(RECORD_BUFFERS_VERIFY_AT + k))
             .collect::<Option<Vec<u32>>>()
         else {
@@ -392,7 +462,7 @@ pub(crate) mod verify {
         let Some(index) = word(RECORD_BUFFERS_VERIFY_AT + 3) else {
             return;
         };
-        let d: [u32; 3] = {
+        let d: [u32; 4] = {
             let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
             let d = std::array::from_fn(|k| now[k].wrapping_sub(last[k]));
             last.copy_from_slice(&now);
@@ -425,9 +495,19 @@ pub(crate) mod verify {
         }
         addresses.sort_unstable();
         addresses.dedup();
+        let drew = DREW
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or_default();
+        // Differing records by the pipeline that drew them (and whether at
+        // an indirect execution).
+        let mut by_pipeline: HashMap<(String, bool), u64> = HashMap::new();
         let mut class = [0u64; 4];
         let mut samples = Vec::new();
         for &(address, arena) in &addresses {
+            let who = drew.get(&address).cloned().unwrap_or_default();
+            *by_pipeline.entry(who.clone()).or_default() += 1;
             let bits = drawn.get(&address).copied().unwrap_or(0);
             let k = if bits & 1 != 0 {
                 0
@@ -441,8 +521,10 @@ pub(crate) mod verify {
             class[k] += 1;
             if samples.len() < 8 {
                 samples.push(format!(
-                    "{address:#x} {} {}",
+                    "{address:#x} {} {}{} {}",
                     if arena { "arena" } else { "table" },
+                    who.0,
+                    if who.1 { " (indirect)" } else { "" },
                     [
                         "refreshed same",
                         "refreshed previous",
@@ -453,12 +535,44 @@ pub(crate) mod verify {
             }
         }
         let same_drawn = drawn.values().filter(|&&b| b & 1 != 0).count();
+        let top = |m: HashMap<(String, bool), u64>| -> String {
+            let mut v: Vec<_> = m.into_iter().collect();
+            v.sort_by(|a, b| b.1.cmp(&a.1));
+            v.iter()
+                .take(8)
+                .map(|((p, ei), n)| format!("{n} {p}{}", if *ei { " (indirect)" } else { "" }))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         if d[1] + d[2] > 0 {
             tracing::warn!(
                 samples = samples.join(", "),
+                by_pipeline = top(by_pipeline),
                 "VICTORY_RECORD_BUFFERS_VERIFY: reads through windows differ from the views' own slots"
             );
         }
+        // The walk's slots for windowed records: made / not, direct / at an
+        // indirect execution; the pipelines of those not made.
+        use std::sync::atomic::Ordering::Relaxed;
+        let [unmade_direct, unmade_indirect, made_direct, made_indirect] =
+            [0, 1, 2, 3].map(|k| SLOTS[k].swap(0, Relaxed) as f64 / frames);
+        let unmade = UNMADE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or_default();
+        tracing::info!(
+            "table buffers verify slots per frame (VICTORY_RECORD_BUFFERS_VERIFY=1): {:.0} windowed records' slots made at \
+             direct draws, {:.0} at indirect executions; not made (the shader reads the null slot beside the window): \
+             {:.1} direct, {:.1} indirect; the card read {:.0} through windows with the slot not made for the record; \
+             not made by pipeline since the last line: {}",
+            made_direct,
+            made_indirect,
+            unmade_direct,
+            unmade_indirect,
+            f64::from(d[3]) / frames,
+            top(unmade),
+        );
         tracing::info!(
             "table buffers verify per frame (VICTORY_RECORD_BUFFERS_VERIFY=1): {:.0} reads through windows compared with \
              the views' slots, {:.1} differ through a table window, {:.1} through an arena's; of {} distinct records \

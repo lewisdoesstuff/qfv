@@ -1059,7 +1059,7 @@ pub(crate) struct HostList {
     /// when the list first has such transitions ([`lazy_prelude`]).
     prelude: OnceLock<Option<Prelude>>,
     /// The pipelines the list binds, for reports of slow submissions.
-    pipelines: Mutex<std::collections::BTreeSet<String>>,
+    pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
     /// it what the clamp notes about mesh records. In memory the CPU maps.
@@ -1094,7 +1094,7 @@ pub(crate) struct HostList {
     /// The texts of the markers `note_op` set, in order (for device-removed
     /// data without marker texts), with the host GPU range a copy reads.
     #[cfg(feature = "diagnostics")]
-    notes: Mutex<Vec<Note>>,
+    notes: std::sync::Arc<Mutex<Vec<Note>>>,
     /// With `VICTORY_GPU_TIMING`: a GPU timestamp before each noted command
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
@@ -1149,6 +1149,43 @@ const STAMPS: u32 = 4096;
 /// A marker's text and the host range its command reads (diagnostics).
 #[cfg(feature = "diagnostics")]
 type Note = (String, Option<(u64, u64)>);
+
+/// Diagnostics with device-removed data in its full form: every list that
+/// set a marker, by its raw D3D12 list, with its notes and pipelines, so a
+/// removal report finds a stopped list that is in none of the submissions
+/// the reporting thread holds (run 831: the relay's landing thread reports
+/// with the flights it has landed; the list the card stopped in was in the
+/// flight still in the air, and its markers read "no marker").
+#[cfg(feature = "diagnostics")]
+type ListNotes = (
+    std::sync::Arc<Mutex<Vec<Note>>>,
+    std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
+);
+#[cfg(feature = "diagnostics")]
+static LIST_NOTES: Mutex<Option<std::collections::HashMap<usize, ListNotes>>> = Mutex::new(None);
+
+/// `list` set its first marker since it was opened.
+#[cfg(feature = "diagnostics")]
+fn note_list(list: &HostList) {
+    let mut m = LIST_NOTES.lock().unwrap_or_else(|e| e.into_inner());
+    // Replaced each time: a list made later may have the raw address of
+    // one let go.
+    m.get_or_insert_with(std::collections::HashMap::new).insert(
+        list.list.as_raw() as usize,
+        (list.notes.clone(), list.pipelines.clone()),
+    );
+}
+
+/// The notes and pipelines of the list whose raw D3D12 list is `raw`.
+#[cfg(feature = "diagnostics")]
+fn list_notes(raw: usize) -> Option<ListNotes> {
+    LIST_NOTES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()?
+        .get(&raw)
+        .cloned()
+}
 
 type States =
     crate::readable_once::Map<usize, (u32, u32, std::sync::Arc<crate::resource::HostTexture>)>;
@@ -5117,7 +5154,7 @@ impl Host {
                 readable_gen: std::sync::atomic::AtomicU64::new(next_gen()),
                 twins: Mutex::default(),
                 prelude,
-                pipelines: Mutex::default(),
+                pipelines: std::sync::Arc::default(),
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
@@ -5128,7 +5165,7 @@ impl Host {
                 mark: std::sync::atomic::AtomicU64::new(mark),
                 gather: Mutex::default(),
                 #[cfg(feature = "diagnostics")]
-                notes: Mutex::default(),
+                notes: std::sync::Arc::default(),
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
                 #[cfg(feature = "diagnostics")]
@@ -8764,6 +8801,9 @@ impl HostList {
                 unsafe { self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
             }
             let what = what();
+            if at == 0 {
+                note_list(self);
+            }
             crate::capture::op(std::ptr::from_ref(self) as usize, || what.clone());
             let text: Vec<u16> = what.encode_utf16().chain([0]).collect();
             const UNICODE: u32 = 0;

@@ -255,13 +255,17 @@ pub(crate) struct Split {
     pub(crate) window_only: V,
     /// The view's own slot where not `ok`, else the null slot.
     pub(crate) slot_only: V,
-    /// The view's own slot (SLOT_VIEW's), always.
-    pub(crate) fallback: V,
     /// The record's address, bits 0-31 and 32-39.
     pub(crate) lo: V,
     pub(crate) hi: V,
     /// Its window is the home arena's (else the table's).
     pub(crate) home: V,
+    /// Verifying: the host made the view's slot for this record at the
+    /// draw (else true).
+    pub(crate) made: V,
+    /// Verifying: the slot read beside the window's, the view's own where
+    /// `made`, else the null slot.
+    pub(crate) verify_slot: V,
 }
 
 /// `VICTORY_RECORD_BUFFERS_VERIFY=1` (part of the cache's key; main, after
@@ -437,11 +441,11 @@ impl<'a> Lower<'a> {
                 ok,
                 window_only,
                 slot_only,
-                fallback,
+                verify_slot,
                 ..
             }) => {
                 let w = self.s.heap_handle(c, window_only, false, false, (11, 0));
-                let slot = if verify { fallback } else { slot_only };
+                let slot = if verify { verify_slot } else { slot_only };
                 let s = self.s.heap_handle(c, slot, false, false, (12, stride));
                 let r2 = self.s.op(
                     c,
@@ -481,7 +485,11 @@ impl<'a> Lower<'a> {
         let x = self.as_int(x);
         let y = self.s.m.extract(c, b, 0);
         let y = self.as_int(y);
-        let compared = self.s.m.bin(c, Bin::And, s.ok, valid);
+        let windowed = self.s.m.bin(c, Bin::And, s.ok, valid);
+        let compared = self.s.m.bin(c, Bin::And, windowed, s.made);
+        let t = self.s.m.bool(true);
+        let unmade = self.s.m.bin(c, Bin::Xor, s.made, t);
+        let unmade = self.s.m.bin(c, Bin::And, windowed, unmade);
         let differ = self.s.m.cmp(c, pred::NE, x, y);
         let differ = self.s.m.bin(c, Bin::And, differ, compared);
         let uav = self.s.root_uav_handle(crate::emit::SLOT_RECORD_VERIFY);
@@ -504,6 +512,10 @@ impl<'a> Lower<'a> {
         let at = k(self, RECORD_BUFFERS_VERIFY_AT);
         let n = self.s.m.select(c, compared, one, zero);
         add(self, at, n);
+        // Read through a window, the slot not made for it (not compared).
+        let unmade_at = k(self, RECORD_BUFFERS_VERIFY_AT + 6);
+        let u = self.s.m.select(c, unmade, one, zero);
+        add(self, unmade_at, u);
         let table_at = k(self, RECORD_BUFFERS_VERIFY_AT + 1);
         let arena_at = k(self, RECORD_BUFFERS_VERIFY_AT + 2);
         let which = self.s.m.select(c, s.home, arena_at, table_at);
@@ -862,6 +874,25 @@ impl<'a> Lower<'a> {
         let null = k(self, if limit == 0 { u32::MAX } else { limit });
         let window_only = self.s.m.select(c, ok, window, null);
         let slot_only = self.s.m.select(c, ok, null, fallback);
+        // Verifying (main, after run 831): whether the host made the view's
+        // slot for this record at the draw (its check at the title slot's
+        // mark, `record_windows::verify::mark`); where not, the slot read
+        // beside the window's is the null slot's (a slot never made, or
+        // made for another record, may hold anything: 827 and 831 hung).
+        let (made, verify_slot) = if record_buffers_verify() {
+            let uav = self.s.root_uav_handle(crate::emit::SLOT_RECORD_VERIFY);
+            let marks = k(self, crate::emit::RECORD_BUFFERS_MARKS_AT);
+            let at = self.s.m.bin(c, Bin::Add, marks, title_slot);
+            let two = k(self, 2);
+            let at = self.s.m.bin(c, Bin::Shl, at, two);
+            let mark = self.load_dword(uav, at);
+            let made = self.s.m.cmp(c, pred::EQ, mark, check);
+            // Not read by record: the slot as without verifying.
+            let gated = self.s.m.select(c, made, fallback, null);
+            (made, self.s.m.select(c, ok, gated, fallback))
+        } else {
+            (t, fallback)
+        };
         Ok(PView {
             h,
             base,
@@ -870,10 +901,11 @@ impl<'a> Lower<'a> {
                 ok,
                 window_only,
                 slot_only,
-                fallback,
                 lo,
                 hi,
                 home,
+                made,
+                verify_slot,
             }),
         })
     }

@@ -1322,7 +1322,7 @@ impl<'a> Lower<'a> {
                     // Verifying: the view's own slot (the host made it) at
                     // the same byte of the view.
                     if let Some((s, valid)) = verify {
-                        let h2 = self.s.heap_handle(c, s.fallback, false, false, (11, 0));
+                        let h2 = self.s.heap_handle(c, s.verify_slot, false, false, (11, 0));
                         let r2 = self.s.op(
                             c,
                             "rawBufferLoad.f32",

@@ -84,6 +84,14 @@ fn say_removal_context() {
         "the clamp preludes' last notes, by their list's hang mark: {}",
         crate::indirect_hoist::report()
     );
+    // `VICTORY_RECORD_BUFFERS_VERIFY`: the counts so far (827 and 831 hung
+    // before the world, where the frame line starts), as one "frame".
+    if victory_shader::emit::record_buffers_verify_on() {
+        tracing::error!(
+            "VICTORY_RECORD_BUFFERS_VERIFY counts since the last line follow (totals: 'per frame' is over 1)"
+        );
+        crate::record_windows::verify::line(1.0);
+    }
     if let Some(host) = host() {
         match host.video_memory_groups() {
             Some(_) => host.log_video_memory("where the removal was found"),
@@ -285,21 +293,29 @@ impl Host {
                     ));
                     let list = p.pCommandList.as_ref().map(|l| l.as_raw());
                     let run = runs.iter().find(|r| Some(r.list.as_raw()) == list);
+                    // Not among `runs` (a flight still in the air): the
+                    // notes every marked list leaves (`note_list`).
+                    #[cfg(feature = "diagnostics")]
+                    let elsewhere = match run {
+                        Some(r) => Some((r.notes.clone(), r.pipelines.clone())),
+                        None => list.and_then(|l| list_notes(l as usize)),
+                    };
                     // The k-th marker command is the k-th note.
                     #[cfg(feature = "diagnostics")]
-                    let markers: Vec<(u32, String)> = run.map_or_else(Vec::new, |r| {
-                        let notes = r.notes.lock().unwrap_or_else(|e| e.into_inner());
-                        history
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, op)| **op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
-                            .zip(notes.iter())
-                            .map(|((at, _), (note, range))| {
-                                let place = fault_va.zip(*range).map(|(va, r)| fault_in(va, r));
-                                (at as u32, format!("{note}{}", place.unwrap_or_default()))
-                            })
-                            .collect()
-                    });
+                    let markers: Vec<(u32, String)> =
+                        elsewhere.as_ref().map_or_else(Vec::new, |(notes, _)| {
+                            let notes = notes.lock().unwrap_or_else(|e| e.into_inner());
+                            history
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, op)| **op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
+                                .zip(notes.iter())
+                                .map(|((at, _), (note, range))| {
+                                    let place = fault_va.zip(*range).map(|(va, r)| fault_in(va, r));
+                                    (at as u32, format!("{note}{}", place.unwrap_or_default()))
+                                })
+                                .collect()
+                        });
                     #[cfg(not(feature = "diagnostics"))]
                     let markers: Vec<(u32, String)> = Vec::new();
                     #[cfg(not(feature = "diagnostics"))]
@@ -314,6 +330,18 @@ impl Host {
                     {
                         let pipelines = r.pipelines.lock().unwrap_or_else(|e| e.into_inner());
                         text.push_str(&format!(", its pipelines {pipelines:?}"));
+                    }
+                    // A stopped list found only by its notes: its pipelines
+                    // too (a marker may be missing for its command).
+                    #[cfg(feature = "diagnostics")]
+                    if done > 0
+                        && run.is_none()
+                        && let Some((_, pipelines)) = &elsewhere
+                    {
+                        let pipelines = pipelines.lock().unwrap_or_else(|e| e.into_inner());
+                        text.push_str(&format!(
+                            " (a list in no submission at hand, found by its notes), its pipelines {pipelines:?}"
+                        ));
                     }
                 }
                 plain = p.pNext;

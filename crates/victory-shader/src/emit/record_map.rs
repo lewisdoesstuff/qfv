@@ -44,7 +44,13 @@ pub const RECORD_VIEW_TAG: u32 = 0x4549_5676;
 /// made for another key (stale: what the map fixes), live records the map missed.
 pub const SLOT_RECORD_VERIFY: u8 = 249;
 /// Dwords of the [`SLOT_RECORD_VERIFY`] buffer.
-pub const RECORD_VERIFY_DWORDS: u32 = 1024;
+pub const RECORD_VERIFY_DWORDS: u32 = RECORD_BUFFERS_MARKS_AT + (1 << 21);
+/// `VICTORY_RECORD_BUFFERS_VERIFY`: from this dword of the [`SLOT_RECORD_VERIFY`] buffer, a mark
+/// per title slot (2^21, `SLOT_STRIDES_COUNT`): the record check (dword 7) of the record the host
+/// last made the slot's view for at a draw; the shaders read the slot beside a window only where
+/// it is the record's (main, after run 831). Dword 70 counts reads through windows whose slot
+/// was not.
+pub const RECORD_BUFFERS_MARKS_AT: u32 = 1024;
 /// `VICTORY_RECORD_BUFFERS_VERIFY` (stage 2a): its dwords in the [`SLOT_RECORD_VERIFY`] buffer:
 /// reads compared, differing through a table window, differing through an arena window, records
 /// logged; from dword [`RECORD_BUFFERS_LOG_AT`] a ring of [`RECORD_BUFFERS_LOG`] differing
