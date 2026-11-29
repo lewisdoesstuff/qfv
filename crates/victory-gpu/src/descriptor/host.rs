@@ -4330,13 +4330,14 @@ pub(super) fn sync_path(i: usize) {
     }
 }
 
-/// `VICTORY_KEEP_QUIET` (off; flips in a run; re-audit 11-29,
+/// `VICTORY_KEEP_QUIET` (on by default, `=0` off; flips in a run; run 713:
+/// wait for recordings −4.9 ±2.9, run in −17 ±12 summed; re-audit 11-29,
 /// `fill_bench`): a slot write ([`HostHeap::keep`]) takes no shared lock
 /// when R2.4 made no constant in its heap (`entries::made_over`), and
 /// writes the PORT_CBV=aligned rows dword to the upload mapping only when
 /// it changes. Run 710 against 692: +3.5 us a table fill from these two.
 pub(crate) fn keep_quiet() -> bool {
-    crate::toggled!("VICTORY_KEEP_QUIET")
+    crate::toggled!("VICTORY_KEEP_QUIET", on)
 }
 
 /// Whether a slot written with another view of the placed texture it
