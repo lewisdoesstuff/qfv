@@ -82,6 +82,34 @@ mod ab;
 /// Whether `switch` is one of those `VICTORY_AB` flips, and if so whether it
 /// is on now (for crates that poll it instead of `toggled!`). `None` outside
 /// diagnostics builds.
+/// U4's pool census (`VICTORY_POOL_CENSUS=1`, diagnostics builds): whether
+/// it is on; the class of the title's reservation bits at `at` (0x801,
+/// 0x8404, 0x2404, other); our own write of `len` bytes at `at` (0
+/// DirectStorage, 1 copy-back). Off and 3 without diagnostics.
+pub fn pool_census_on() -> bool {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    return poolcensus::on();
+    #[cfg(not(all(windows, feature = "diagnostics")))]
+    false
+}
+
+pub fn pool_census_class(at: usize) -> usize {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    return poolcensus::class_of(writeback::protection_of(at));
+    #[cfg(not(all(windows, feature = "diagnostics")))]
+    {
+        let _ = at;
+        3
+    }
+}
+
+pub fn pool_census_ours(kind: usize, at: usize, len: usize) {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    poolcensus::ours(kind, at, len);
+    #[cfg(not(all(windows, feature = "diagnostics")))]
+    let _ = (kind, at, len);
+}
+
 pub fn ab_switched(switch: &str) -> Option<bool> {
     #[cfg(all(windows, feature = "diagnostics"))]
     {
@@ -228,6 +256,8 @@ mod owner;
 pub mod pipeline;
 #[cfg(windows)]
 mod plaincopy;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod poolcensus;
 #[cfg(windows)]
 mod primitive;
 #[cfg(all(windows, feature = "diagnostics"))]

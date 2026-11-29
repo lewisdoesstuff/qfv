@@ -4207,6 +4207,8 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        #[cfg(all(windows, feature = "diagnostics"))]
+        crate::poolcensus::gpu_wrote(address as usize, len.min(self.left(address)) as usize);
         // (in place too: a clamp hoisted before the list would not see it)
         crate::indirect_hoist::written(list);
         // In place the shaders write title memory itself: no snapshot, no
@@ -5713,6 +5715,8 @@ impl Shadow {
         let start = self.start as usize;
         #[cfg(windows)]
         crate::writeback::changed_back(start + at, bytes.len());
+        #[cfg(all(windows, feature = "diagnostics"))]
+        crate::poolcensus::ours(1, start + at, bytes.len());
         let base = start / PAGE;
         let pages = (start + at) / PAGE..(start + at + bytes.len()).div_ceil(PAGE);
         #[cfg(feature = "diagnostics")]

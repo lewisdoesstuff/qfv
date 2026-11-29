@@ -543,6 +543,7 @@ impl Drop for Section {
 /// stays written; the caller writes the whole range again its own way).
 /// Under the physical-page lock, so no view changes meanwhile.
 fn write_alias(at: usize, data: &[u8]) -> bool {
+    victory_gpu::pool_census_ours(0, at, data.len());
     let physical = physical();
     let _held = Held(std::time::Instant::now(), data.len());
     let mut done = 0;
@@ -1296,16 +1297,90 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
             (slice.index * PAGE) as u64,
         );
     });
+    let census = victory_gpu::pool_census_on();
+    let class = if census {
+        victory_gpu::pool_census_class(base)
+    } else {
+        0
+    };
+    if census {
+        MAPS[class][0].fetch_add(1, Ordering::Relaxed);
+        MAPS[class][1].fetch_add(len.div_ceil(PAGE), Ordering::Relaxed);
+    }
     for k in 0..len.div_ceil(PAGE) {
-        physical
-            .shown
-            .entry(slice.key(k))
-            .or_default()
-            .push(base + k * PAGE);
+        let at = physical.shown.entry(slice.key(k)).or_default();
+        if census && !at.is_empty() {
+            MAPS[class][4].fetch_add(1, Ordering::Relaxed);
+        }
+        at.push(base + k * PAGE);
     }
     physical.views.insert(base, (len, slice));
     super::dstorage::prof::VIEWS.store(physical.views.len(), Ordering::Relaxed);
+    alias_census(physical);
     true
+}
+
+/// `VICTORY_POOL_CENSUS=1` (U4 of the CPU redesign): every ~10 s, how many
+/// of the title's physical pages show at more than one address now, and at
+/// how many in all.
+/// U4's mappings since the last line, by class (0x801, 0x8404, 0x2404,
+/// other): map calls, pages mapped, unmap calls, pages unmapped, pages
+/// mapped that showed somewhere already.
+static MAPS: [[AtomicUsize; 5]; 4] = [const { [const { AtomicUsize::new(0) }; 5] }; 4];
+
+fn alias_census(physical: &Physical) {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    if !victory_gpu::pool_census_on() {
+        return;
+    }
+    let secs = {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(t) = *last else {
+            *last = Some(std::time::Instant::now());
+            return;
+        };
+        if t.elapsed().as_secs_f64() < 5.0 {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+        t.elapsed().as_secs_f64().max(1e-3)
+    };
+    // By class of the page's first address: pages, aliased pages, the most
+    // addresses for one page.
+    let mut by = [[0usize; 3]; 4];
+    for at in physical.shown.values() {
+        let Some(&first) = at.first() else { continue };
+        let c = victory_gpu::pool_census_class(first);
+        by[c][0] += 1;
+        if at.len() > 1 {
+            by[c][1] += 1;
+        }
+        by[c][2] = by[c][2].max(at.len());
+    }
+    let names = ["0x801 pool", "0x8404 ring", "0x2404 views", "other"];
+    let rows: Vec<String> = (0..4)
+        .map(|c| {
+            let m = MAPS[c].each_ref().map(|a| a.swap(0, Ordering::Relaxed) as f64 / secs);
+            format!(
+                "{}: {} pages shown ({} MB), {} at more than one address (at most {}); a second: {:.1} maps ({:.1} pages a call), {:.1} unmaps ({:.1} pages a call), {:.1} pages mapped that showed elsewhere already",
+                names[c],
+                by[c][0],
+                by[c][0] * PAGE >> 20,
+                by[c][1],
+                by[c][2],
+                m[0],
+                m[1] / m[0].max(1e-9),
+                m[2],
+                m[3] / m[2].max(1e-9),
+                m[4]
+            )
+        })
+        .collect();
+    tracing::info!(
+        "pool census mappings ({} views): {}",
+        physical.views.len(),
+        rows.join("; ")
+    );
 }
 
 /// Commits the section pages a view shows (once per page, whichever view).
@@ -1364,6 +1439,11 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
     // starting inside would run backwards (which `BTreeMap` panics on).
     if len == 0 {
         return;
+    }
+    if victory_gpu::pool_census_on() {
+        let class = victory_gpu::pool_census_class(base);
+        MAPS[class][2].fetch_add(1, Ordering::Relaxed);
+        MAPS[class][3].fetch_add(len.div_ceil(PAGE), Ordering::Relaxed);
     }
     let end = base + len;
     // Views do not overlap: the one holding `base`, then those starting

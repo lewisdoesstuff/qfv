@@ -863,6 +863,27 @@ impl Modules {
     }
 }
 
+/// The modules seen so far, for [`in_title_image`] and [`code_name`].
+static NAMES: Mutex<Option<Modules>> = Mutex::new(None);
+
+/// Whether `address` is in a title image.
+pub(crate) fn in_title_image(address: usize) -> bool {
+    NAMES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Modules::default)
+        .in_title(address)
+}
+
+/// `module+rva` of a code address.
+pub(crate) fn code_name(address: usize) -> String {
+    NAMES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Modules::default)
+        .name(address)
+}
+
 fn module_at(address: usize) -> Option<Module> {
     use windows_sys::Win32::System::LibraryLoader::{
         GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,

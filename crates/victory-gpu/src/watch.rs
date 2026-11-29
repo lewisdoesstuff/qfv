@@ -5884,6 +5884,11 @@ unsafe extern "system" fn on_write_timed(
                 rec.ExceptionInformation[1],
                 began.elapsed().as_nanos() as u64,
             );
+            // SAFETY: the exception being dispatched.
+            #[cfg(all(windows, feature = "diagnostics"))]
+            crate::poolcensus::fault(rec.ExceptionInformation[1], unsafe {
+                &*(*info).ContextRecord
+            });
         }
     }
     r
