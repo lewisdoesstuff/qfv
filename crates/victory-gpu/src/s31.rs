@@ -299,7 +299,7 @@ pub(crate) fn gpu_wrote(at: u64, len: u64) {
 }
 
 /// The guards opened the block at `at` (`crate::watch`'s `unclean`).
-pub(crate) fn dirtied(at: usize) {
+pub(crate) fn dirtied(at: usize, why: u8) {
     if !on() {
         return;
     }
@@ -307,6 +307,9 @@ pub(crate) fn dirtied(at: usize) {
     if p >= PAGES || keys()[p].load(Relaxed) == 0 {
         return;
     }
+    // Why, for the line: `crate::watch::opened`'s reason (low 4 bits), and
+    // whether through another address of the page.
+    WHY[usize::from(why & 0xf)][usize::from(why & 0x10 != 0)].fetch_add(1, Relaxed);
     DIRTY
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -325,7 +328,29 @@ struct Page {
     current: u64,
     /// Declared shader writes: offset, bytes, flush.
     gpu: Vec<(u32, u32, u64)>,
+    /// S3.3: the flushes of its last three pushes, newest first.
+    recent: [u64; 3],
+    /// S3.3: the flush it became hot at (0: not hot).
+    hot_since: u64,
 }
+
+/// S3.3 (`VICTORY_S33=1`, with S3.1; off by default): the hot set. A page
+/// pushed in at least 3 of the last 4 flushes loses its guard and is pushed
+/// whole at every flush without asking; every 64 flushes it is guarded
+/// again and leaves the set, to come back only if it is still written.
+pub(crate) fn s33() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = on() && std::env::var_os("VICTORY_S33").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("S3.3 on (VICTORY_S33=1): pages pushed in 3 of the last 4 flushes are pushed every flush unguarded, guarded again every 64");
+        }
+        on
+    })
+}
+
+/// Flushes a hot page stays hot before it is guarded again.
+const HOT_FOR: u64 = 64;
 
 #[derive(Default)]
 struct Registry {
@@ -334,6 +359,8 @@ struct Registry {
     pages: HashMap<Key, Page>,
     /// Keys to push at the next flush.
     due: HashSet<Key>,
+    /// S3.3: the hot set.
+    hot: HashSet<Key>,
     flushes: u64,
     /// Copies on the table: (first title tile, id) -> (tiles, own buffer).
     copies: std::collections::BTreeMap<(u32, u64), (u32, Res)>,
@@ -487,6 +514,7 @@ pub(crate) fn flush(device: &ID3D12Device) {
                         }
                         crate::c4read::give_tile_later(page.heap, page.tile);
                         r.due.remove(&key);
+                        r.hot.remove(&key);
                         STATS[S_TILES_GONE].fetch_add(1, Relaxed);
                     }
                 }
@@ -510,6 +538,8 @@ pub(crate) fn flush(device: &ID3D12Device) {
                     pushed: 0,
                     current: 0,
                     gpu: Vec::new(),
+                    recent: [0; 3],
+                    hot_since: 0,
                 };
                 let shown: Vec<u32> = r
                     .shown
@@ -559,6 +589,11 @@ pub(crate) fn flush(device: &ID3D12Device) {
             r.due.insert(key);
         }
     }
+    // S3.3: the hot set goes every flush.
+    if s33() {
+        let hot: Vec<Key> = r.hot.iter().copied().collect();
+        r.due.extend(hot);
+    }
     let due: Vec<Key> = r.due.drain().collect();
     for key in due {
         let Some(page) = r.pages.get_mut(&key) else {
@@ -581,10 +616,26 @@ pub(crate) fn flush(device: &ID3D12Device) {
             STATS[S_OWNED_SKIPPED].fetch_add(1, Relaxed);
             continue;
         }
-        // The guard first, then the read: a write after it is seen.
-        let Some((now, _)) = crate::watch::writes(at, at + TILE as usize, true) else {
-            STATS[S_UNGUARDED].fetch_add(1, Relaxed);
-            continue;
+        // S3.3: a hot page is pushed without asking, but for every 64th
+        // flush, when it is guarded again and leaves the set.
+        let hot = page.hot_since != 0;
+        let leaves = hot && (flushes - page.hot_since).is_multiple_of(HOT_FOR);
+        if leaves {
+            page.hot_since = 0;
+            page.recent = [0; 3];
+            r.hot.remove(&key);
+            STATS[S_HOT_LEFT].fetch_add(1, Relaxed);
+        }
+        let now = if hot && !leaves {
+            STATS[S_HOT_PUSHED].fetch_add(1, Relaxed);
+            page.pushed
+        } else {
+            // The guard first, then the read: a write after it is seen.
+            let Some((now, _)) = crate::watch::writes(at, at + TILE as usize, true) else {
+                STATS[S_UNGUARDED].fetch_add(1, Relaxed);
+                continue;
+            };
+            now
         };
         let Some(dst) = crate::c4read::heap_buffer(device, page.heap) else {
             STATS[S_NO_TILE].fetch_add(1, Relaxed);
@@ -601,11 +652,20 @@ pub(crate) fn flush(device: &ID3D12Device) {
         if ok {
             page.pushed = now;
             STATS[S_PUSHED].fetch_add(1, Relaxed);
+            if !hot || leaves {
+                page.recent = [flushes, page.recent[0], page.recent[1]];
+                if s33() && page.recent[2] != 0 && page.recent[2] + 3 >= flushes && !leaves {
+                    page.hot_since = flushes;
+                    r.hot.insert(key);
+                    STATS[S_HOT_ENTERED].fetch_add(1, Relaxed);
+                }
+            }
         } else {
             STATS[S_PUSH_FAILED].fetch_add(1, Relaxed);
         }
     }
     STATS[S_LIVE].store(r.pages.len() as u64, Relaxed);
+    STATS[S_HOT_LIVE].store(r.hot.len() as u64, Relaxed);
     STATS[S_FLUSH_US].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
 }
 
@@ -669,7 +729,31 @@ const S_OWNED_SKIPPED: usize = 19;
 const S_COPY_TILES: usize = 20;
 const S_LET_GO: usize = 21;
 const S_REFUSED: usize = 22;
-static STATS: [AtomicU64; 23] = [const { AtomicU64::new(0) }; 23];
+const S_HOT_ENTERED: usize = 23;
+const S_HOT_LEFT: usize = 24;
+const S_HOT_PUSHED: usize = 25;
+const S_HOT_LIVE: usize = 26;
+static STATS: [AtomicU64; 27] = [const { AtomicU64::new(0) }; 27];
+/// Pages on tiles the guards saw opened, by reason and alias.
+static WHY: [[AtomicU64; 2]; 16] = [const { [const { AtomicU64::new(0) }; 2] }; 16];
+const WHY_NAMES: [&str; 16] = [
+    "never-clean",
+    "title-fault",
+    "kernel-write",
+    "ours",
+    "section-write",
+    "kernel-write-done",
+    "write-back",
+    "remap-absent",
+    "remap",
+    "unguarded",
+    "?",
+    "?",
+    "?",
+    "?",
+    "?",
+    "?",
+];
 
 /// A host copy was placed on the table (`Shadow::tabled`).
 pub(crate) fn placed() {
@@ -688,8 +772,26 @@ pub(crate) fn line(frames: f64) {
         .map(|(i, v)| if i == S_LIVE { v.load(Relaxed) } else { v.swap(0, Relaxed) } as f64)
         .collect();
     let f = |i: usize| s[i] / frames;
+    let why: Vec<String> = (0..16)
+        .flat_map(|w| [0, 1].map(|a| (w, a)))
+        .filter_map(|(w, a)| {
+            let n = WHY[w][a].swap(0, Relaxed);
+            (n > 0).then(|| {
+                format!(
+                    "{}{} {:.1}",
+                    if a == 1 { "alias:" } else { "" },
+                    WHY_NAMES[w],
+                    n as f64 / frames
+                )
+            })
+        })
+        .collect();
     tracing::info!(
-        "S3.1 per frame: {:.1} copies placed on the table, {:.2} let go as shader-written, {:.1} refused (written pages), {:.1} pages named ({:.1} asks with no length), {:.1} not views; tiles {:.1} made, {:.1} gone, {} live ({:.0} MB), {:.1} with no tile; aliases {:.1} mapped, {:.1} held by card copies, {:.1} copies' own tiles mapped; pushes {:.1} ({:.2} MB, {:.1} mixed, {:.1} declared ranges kept out, {:.1} failed, {:.1} unguarded, {:.1} skipped as owned by the card); copy-back: {:.2} MB claimed for lazy, {:.2} MB of declared writes it could not take; {:.3} ms of flush",
+        "S3.1 pages on tiles opened by the guards per frame, by why: {}",
+        why.join(", ")
+    );
+    tracing::info!(
+        "S3.1 per frame: {:.1} copies placed on the table, {:.2} let go as shader-written, {:.1} refused (written pages), {:.1} pages named ({:.1} asks with no length), {:.1} not views; tiles {:.1} made, {:.1} gone, {} live ({:.0} MB), {:.1} with no tile; aliases {:.1} mapped, {:.1} held by card copies, {:.1} copies' own tiles mapped; pushes {:.1} ({:.2} MB, {:.1} mixed, {:.1} declared ranges kept out, {:.1} failed, {:.1} unguarded, {:.1} skipped as owned by the card); copy-back: {:.2} MB claimed for lazy, {:.2} MB of declared writes it could not take; hot set (S3.3): {} pages, {:.1} entered, {:.1} left, {:.1} pushed unasked; {:.3} ms of flush",
         f(S_PLACED),
         f(S_LET_GO),
         f(S_REFUSED),
@@ -713,6 +815,10 @@ pub(crate) fn line(frames: f64) {
         f(S_OWNED_SKIPPED),
         f(S_BACK_CLAIMED) / 1e6,
         f(S_BACK_LEFT) / 1e6,
+        s[S_HOT_LIVE],
+        f(S_HOT_ENTERED),
+        f(S_HOT_LEFT),
+        f(S_HOT_PUSHED),
         f(S_FLUSH_US) / 1e3,
     );
 }

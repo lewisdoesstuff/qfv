@@ -1645,7 +1645,7 @@ fn unclean(g: &mut Guards, block: usize, why: u8) {
     crate::poolcensus::opened(block * BLOCK, why);
     // S3.1: a page on a tile is pushed again.
     #[cfg(windows)]
-    crate::s31::dirtied(block * BLOCK);
+    crate::s31::dirtied(block * BLOCK, why);
     // The light refresh: not known by its bit from now on ([`PUBLISHED`];
     // nothing to do where no bit was ever set). Before the caller gives
     // write access back.
