@@ -3923,6 +3923,10 @@ impl Shadow {
         if !crate::s31::on() || start.checked_add(len)? > crate::c4table::SPAN {
             return None;
         }
+        // Pages shaders were declared to write stay on today's path.
+        if crate::s31::refused(start, len) {
+            return None;
+        }
         if matches!(
             crate::inplace::cover(start as usize, len as usize),
             crate::inplace::Cover::None | crate::inplace::Cover::Holes
@@ -4013,6 +4017,11 @@ impl Shadow {
         #[cfg(feature = "diagnostics")]
         let _cost = ClassCost::new(self, K_NOTE);
         let len = self.refresh_len(address, len);
+        // S3.1: what a list binds is named to the card, with its length.
+        #[cfg(windows)]
+        if self.is_table() {
+            crate::s31::name(address, len.max(2));
+        }
         list.defer_refresh(self, address as usize, len as usize);
     }
 
@@ -4280,6 +4289,10 @@ impl Shadow {
             if self.is_table() {
                 let len = len.min(self.left(address));
                 crate::s31::gpu_wrote(address, len);
+                // S3.1 is for copies shaders only read: this one leaves the
+                // table at the next flush, and its pages stay off it.
+                let (start, all) = self.span();
+                crate::s31::written_off(start, all);
                 // Declared, for lazy copy-back from the tiles
                 // (`crate::host`'s `claim_table`); never the eager way.
                 list.defer_gpu_write(self, address as usize, len as usize);
@@ -6658,6 +6671,49 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
             tables_changed(Changed::InPlaceLetGo);
             for (_, entry) in map.range_mut(..(end, 0)).rev().take(256) {
                 if placed(entry) {
+                    gone.extend(entry.shadow.take());
+                }
+            }
+        }
+    }
+    let n = gone.len() as u64;
+    for shadow in gone {
+        crate::host::retire(shadow);
+    }
+    n
+}
+
+/// S3.1: the copies on the C4 table over `[at, at + len)` leave the lookup
+/// tables (asks make copies the old way from now on); how many.
+#[cfg(windows)]
+pub(crate) fn table_let_go(at: u64, len: u64) -> u64 {
+    let end = at.saturating_add(len);
+    let mut gone: Vec<Arc<Shadow>> = Vec::new();
+    {
+        let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<(u64, u64)> = map
+            .range((at.saturating_sub(WINDOW), 0)..(end, 0))
+            .filter(|(key, shadow)| shadow.is_table() && key.0 + key.1 > at)
+            .map(|(key, _)| *key)
+            .collect();
+        if !keys.is_empty() {
+            tables_changed(Changed::InPlaceLetGo);
+        }
+        gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
+    }
+    {
+        let mut map = buffers();
+        let tabled =
+            |entry: &Entry| entry.end > at && entry.shadow.as_ref().is_some_and(|s| s.is_table());
+        if map
+            .range(..(end, 0))
+            .rev()
+            .take(256)
+            .any(|(_, entry)| tabled(entry))
+        {
+            tables_changed(Changed::InPlaceLetGo);
+            for (_, entry) in map.range_mut(..(end, 0)).rev().take(256) {
+                if tabled(entry) {
                     gone.extend(entry.shadow.take());
                 }
             }

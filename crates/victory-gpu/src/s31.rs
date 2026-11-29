@@ -55,8 +55,9 @@ pub(crate) type Key = (usize, u64);
 
 /// Title pages the table can stand for.
 const PAGES: usize = (SPAN / TILE) as usize;
-/// How far an ask with no length names.
-const UNSIZED: u64 = 4 << 20;
+/// How far an ask with no length names: one page (what is bound is named
+/// again with its length by the refresh, `Shadow::refresh`).
+const UNSIZED: u64 = TILE;
 /// Flushes a declared shader write keeps its bytes out of pushes.
 const GPU_KEEP: u64 = 2;
 
@@ -88,6 +89,52 @@ fn keys() -> &'static [AtomicU64] {
 fn named_bits() -> &'static [AtomicU64] {
     static NAMED: OnceLock<Box<[AtomicU64]>> = OnceLock::new();
     NAMED.get_or_init(|| (0..PAGES.div_ceil(64)).map(|_| AtomicU64::new(0)).collect())
+}
+
+/// A bit per title page: shaders were declared to write it, so no copy of
+/// it goes on the table (S3.1 is for copies shaders only read; written
+/// pages are S3.4's).
+fn written_bits() -> &'static [AtomicU64] {
+    static WRITTEN: OnceLock<Box<[AtomicU64]>> = OnceLock::new();
+    WRITTEN.get_or_init(|| (0..PAGES.div_ceil(64)).map(|_| AtomicU64::new(0)).collect())
+}
+
+/// Ranges whose table copies leave at the next flush.
+static LET_GO: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+/// A copy on the table over `[at, at + len)` is written by shaders: its
+/// pages are refused from now on and it leaves the table at the next flush.
+pub(crate) fn written_off(at: u64, len: u64) {
+    if !on() || len == 0 {
+        return;
+    }
+    let bits = written_bits();
+    let mut new = false;
+    for p in (at / TILE) as usize..(at.saturating_add(len).min(SPAN)).div_ceil(TILE) as usize {
+        let bit = 1u64 << (p % 64);
+        new |= bits[p / 64].fetch_or(bit, Relaxed) & bit == 0;
+    }
+    if new {
+        LET_GO
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((at, len));
+    }
+}
+
+/// Whether `[at, at + len)` holds a page shaders were declared to write.
+pub(crate) fn refused(at: u64, len: u64) -> bool {
+    if !on() {
+        return false;
+    }
+    let bits = written_bits();
+    let refused = ((at / TILE) as usize
+        ..(at.saturating_add(len).min(SPAN)).div_ceil(TILE) as usize)
+        .any(|p| bits[p / 64].load(Relaxed) & (1 << (p % 64)) != 0);
+    if refused {
+        STATS[S_REFUSED].fetch_add(1, Relaxed);
+    }
+    refused
 }
 
 /// Section handles by small number, and back.
@@ -400,6 +447,11 @@ pub(crate) fn flush(device: &ID3D12Device) {
         return;
     }
     let started = std::time::Instant::now();
+    // Copies shaders write leave the table first (no lock of ours held).
+    let let_go = std::mem::take(&mut *LET_GO.lock().unwrap_or_else(|e| e.into_inner()));
+    for (at, len) in let_go {
+        STATS[S_LET_GO].fetch_add(crate::shadow::table_let_go(at, len), Relaxed);
+    }
     let events = std::mem::take(&mut *EVENTS.lock().unwrap_or_else(|e| e.into_inner()));
     let dirty = DIRTY.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut g = registry();
@@ -615,7 +667,9 @@ const S_BACK_CLAIMED: usize = 17;
 const S_BACK_LEFT: usize = 18;
 const S_OWNED_SKIPPED: usize = 19;
 const S_COPY_TILES: usize = 20;
-static STATS: [AtomicU64; 21] = [const { AtomicU64::new(0) }; 21];
+const S_LET_GO: usize = 21;
+const S_REFUSED: usize = 22;
+static STATS: [AtomicU64; 23] = [const { AtomicU64::new(0) }; 23];
 
 /// A host copy was placed on the table (`Shadow::tabled`).
 pub(crate) fn placed() {
@@ -635,8 +689,10 @@ pub(crate) fn line(frames: f64) {
         .collect();
     let f = |i: usize| s[i] / frames;
     tracing::info!(
-        "S3.1 per frame: {:.1} copies placed on the table, {:.1} pages named ({:.1} asks with no length), {:.1} not views; tiles {:.1} made, {:.1} gone, {} live ({:.0} MB), {:.1} with no tile; aliases {:.1} mapped, {:.1} held by card copies, {:.1} copies' own tiles mapped; pushes {:.1} ({:.2} MB, {:.1} mixed, {:.1} declared ranges kept out, {:.1} failed, {:.1} unguarded, {:.1} skipped as owned by the card); copy-back: {:.2} MB claimed for lazy, {:.2} MB of declared writes it could not take; {:.3} ms of flush",
+        "S3.1 per frame: {:.1} copies placed on the table, {:.2} let go as shader-written, {:.1} refused (written pages), {:.1} pages named ({:.1} asks with no length), {:.1} not views; tiles {:.1} made, {:.1} gone, {} live ({:.0} MB), {:.1} with no tile; aliases {:.1} mapped, {:.1} held by card copies, {:.1} copies' own tiles mapped; pushes {:.1} ({:.2} MB, {:.1} mixed, {:.1} declared ranges kept out, {:.1} failed, {:.1} unguarded, {:.1} skipped as owned by the card); copy-back: {:.2} MB claimed for lazy, {:.2} MB of declared writes it could not take; {:.3} ms of flush",
         f(S_PLACED),
+        f(S_LET_GO),
+        f(S_REFUSED),
         f(S_NAMED),
         f(S_UNSIZED),
         f(S_NOT_VIEW),
