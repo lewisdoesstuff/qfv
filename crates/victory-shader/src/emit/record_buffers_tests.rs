@@ -218,7 +218,7 @@ fn a_table_buffer_reads_the_window_its_record_names() {
     let fallback: Vec<u32> = AT.iter().map(|&at| f[(at / 4) as usize]).collect();
     let home = 0x10u64 << 16;
     // (case, records, first dynamic slot, read through a window, what it reads)
-    let cases: [(&str, Vec<u32>, u32, bool, Vec<u32>); 18] = [
+    let cases: [(&str, Vec<u32>, u32, bool, Vec<u32>); 20] = [
         (
             "an upper half another record's: its slot",
             records_with(u64::from(table_at), 256, other),
@@ -229,6 +229,40 @@ fn a_table_buffer_reads_the_window_its_record_names() {
         (
             "the C4 table's window",
             records_with(u64::from(table_at), 256, good),
+            0,
+            true,
+            want(256),
+        ),
+        (
+            "another index and generation (0xABCDEF, 0x7F31): the window",
+            {
+                let (i, g) = (0x00AB_CDEF, 0x0000_7F31);
+                let mut r = records_with(
+                    u64::from(table_at),
+                    256,
+                    record_buffer_check(RECORD_VIEW_TAG, i, g),
+                );
+                r[8 * (TITLE as usize + 1) + 1] = i;
+                r[8 * (TITLE as usize + 1) + 2] = g;
+                r
+            },
+            0,
+            true,
+            want(256),
+        ),
+        (
+            "index 999,999, generation 0xFFFF_FFFF: the window",
+            {
+                let (i, g) = (999_999, u32::MAX);
+                let mut r = records_with(
+                    u64::from(table_at),
+                    256,
+                    record_buffer_check(RECORD_VIEW_TAG, i, g),
+                );
+                r[8 * (TITLE as usize + 1) + 1] = i;
+                r[8 * (TITLE as usize + 1) + 2] = g;
+                r
+            },
             0,
             true,
             want(256),

@@ -154,9 +154,21 @@ pub(crate) fn held_change(first: u32, n: u32, mapped: bool) {
     WALK[W_HELD_CHANGES].fetch_add(u64::from(end - first), Relaxed);
 }
 
+/// `VICTORY_RECORD_BUFFERS_TABLE=0` (on by default; main, after run 820):
+/// no windows over the C4 table and nothing held (the shader's bitmap view
+/// is null), so its buffers are read at their slots. Read once: the host's
+/// rule and the windows made must agree for the run.
+fn table_windows() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RECORD_BUFFERS_TABLE").is_none_or(|v| v != "0"))
+}
+
 /// Whether the table holds title pages `first` and `last` (the bitmap as
 /// the next flush leaves it).
 pub(crate) fn held(first: u32, last: u32) -> bool {
+    if !table_windows() {
+        return false;
+    }
     let g = HELD.lock().unwrap_or_else(|e| e.into_inner());
     let Some(h) = g.as_ref() else {
         return false;
@@ -382,7 +394,7 @@ fn make(heap: &HostHeap) -> [u32; 8] {
     // Until there are windows, every record is read at its slot.
     let none = [0, 0, 0, 0, 0, 0, 0, 1];
     let table = crate::host::host()
-        .filter(|_| crate::c4table::on())
+        .filter(|_| crate::c4table::on() && table_windows())
         .and_then(|h| crate::c4table::table_buffers(&h.device));
     // `VICTORY_RECORD_BUFFERS_HOME=0` (toggled!, on; main, after runs
     // 810/816): no windows over the home arena, so its buffers are read at
