@@ -160,10 +160,12 @@ pub(crate) fn with_view_limits<R>(limits: (u32, u32), f: impl FnOnce() -> R) -> 
     f()
 }
 
-/// `VICTORY_RECORD_ROOTS_ONLY` (part of the cache's key; cpath 11-29, mission
-/// 1's tiled-shadow hang with `VICTORY_VRAM_HOME`): `k` translates only slice
-/// K's root views (constant buffers), `p` only slice P's (buffers); unset or
-/// anything else, both. Slice A is as without it. Whether (K, P) may be made.
+/// `VICTORY_RECORD_ROOTS_ONLY` (part of the cache's key; cpath 11-29): which
+/// of slices K (constant buffers) and P (buffers) become root views. Unset or
+/// `k`, K alone: slice P's root SRVs over home memory hang mission 1 with
+/// `VICTORY_VRAM_HOME` (run 763; K alone ran clean, 761), so they wait for a
+/// fix. `kp` both, `p` P alone. Slice A is as without it. Whether (K, P) may
+/// be made.
 fn slices() -> (bool, bool) {
     #[cfg(test)]
     {
@@ -174,9 +176,9 @@ fn slices() -> (bool, bool) {
         static ON: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
         *ON.get_or_init(
             || match std::env::var("VICTORY_RECORD_ROOTS_ONLY").as_deref() {
-                Ok("k") => (true, false),
+                Ok("kp") => (true, true),
                 Ok("p") => (false, true),
-                _ => (true, true),
+                _ => (true, false),
             },
         )
     }
