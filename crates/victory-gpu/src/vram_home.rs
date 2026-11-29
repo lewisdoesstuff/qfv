@@ -546,6 +546,22 @@ pub(crate) fn touches(at: usize, len: usize) -> bool {
 
 /// Whether all of `[at, at + len)` is home memory (one arena).
 #[inline]
+/// `VICTORY_HOME_DECLARE` (toggled!, on; `=0` off): shader writes into
+/// placed copies (`Shadow::gpu_writes`) go with their submission as
+/// flights' writes, as texture readbacks' do. Before, they were not
+/// declared at all: the card writes home memory itself, so there is
+/// nothing to snapshot, compare or copy back, but a CPU read of those bytes
+/// in a later submission (a fill of upload memory, a title buffer copy, a
+/// texture upload) did not wait for, nor check against, the flight that
+/// writes them, and read the bytes from before. Nothing is snapshotted,
+/// compared or copied back with it either.
+pub(crate) fn declare() -> bool {
+    crate::toggled!("VICTORY_HOME_DECLARE", on)
+}
+
+/// [`declare`] since the start: ranges declared, and their bytes.
+pub(crate) static DECLARED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 pub(crate) fn inside(at: usize, len: usize) -> bool {
     let end = at.saturating_add(len.max(1));
     if at < LO.load(Relaxed) || end > HI.load(Relaxed) {

@@ -2426,6 +2426,9 @@ struct Deferred {
     indirect_readable: usize,
     /// `VICTORY_CLAMP_RING`'s place in the scratch buffer this recording.
     clamp_ring: crate::clamp_ring::Ring,
+    /// Home memory this recording's shaders write (`crate::vram_home::declare`),
+    /// sent with its submission as flights' writes.
+    home_writes: Vec<(usize, usize)>,
 }
 
 impl Deferred {
@@ -4575,6 +4578,55 @@ fn late_line(frames: f64) {
             w[3],
             w[5],
         );
+    }
+}
+
+/// Title memory a submission of `runs` writes other than by its copies'
+/// copy-backs: its texture readbacks, and the home memory its shaders write
+/// (`crate::vram_home::declare`). The CPU's reads of it wait for the flight.
+fn flight_back_ranges(runs: &[&HostList]) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    for list in runs {
+        let d = list.deferred();
+        ranges.extend(d.texture_backs.iter().map(crate::texback::Back::range));
+        ranges.extend(d.home_writes.iter().copied());
+    }
+    ranges
+}
+
+#[cfg(test)]
+mod home_tests {
+    /// What a list's shaders write of home memory goes with its submission
+    /// as the flight's writes, and a read of those bytes on the CPU (a
+    /// title buffer copy) is then blocked until the flight lands.
+    #[test]
+    fn home_memory_written_by_shaders_is_a_flights_write() {
+        let Some(host) = super::host() else {
+            return;
+        };
+        let list = host.new_list().expect("a host list");
+        let at = 0x5_4000_0040usize;
+        list.home_written(at, 256);
+        list.home_written(at + 4096, 0);
+        let ranges = super::flight_back_ranges(&[&list]);
+        assert_eq!(ranges, vec![(at, at + 256)]);
+        let mut written = Vec::new();
+        super::join_ranges(&mut written, ranges);
+        assert!(super::touches(&written, at + 128, at + 144));
+        assert!(!super::touches(&written, at + 256, at + 512));
+        // A title buffer copy into them, in a later submission, waits (one
+        // that only reads them is checked when the flight lands instead).
+        let reader = host.new_list().expect("a host list");
+        reader
+            .deferred()
+            .copies
+            .push(super::Step::Copy(at + 128, 0x7000_0000, 16));
+        assert_eq!(
+            super::blocked_by(&written, &[&reader], false),
+            Some(super::WHY_READ)
+        );
+        list.close();
+        reader.close();
     }
 }
 
@@ -7564,15 +7616,7 @@ impl Host {
             // (To the return.)
             budget!(AfterExecute);
             let back = declared_writes(runs);
-            let mut texture_back_ranges = Vec::new();
-            for list in runs {
-                texture_back_ranges.extend(
-                    list.deferred()
-                        .texture_backs
-                        .iter()
-                        .map(crate::texback::Back::range),
-                );
-            }
+            let texture_back_ranges = flight_back_ranges(runs);
             let writes = runs
                 .iter()
                 .flat_map(|l| l.deferred().writes.clone())
@@ -8930,6 +8974,17 @@ impl HostList {
     }
 
     /// This recording's clamp ring (`crate::clamp_ring`).
+    /// Shaders of this list write home memory `[at, at + len)` (a placed
+    /// copy's `Shadow::gpu_writes`, `crate::vram_home::declare`).
+    pub(crate) fn home_written(&self, at: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        self.deferred().home_writes.push((at, at + len));
+        crate::vram_home::DECLARED[0].fetch_add(1, Ordering::Relaxed);
+        crate::vram_home::DECLARED[1].fetch_add(len as u64, Ordering::Relaxed);
+    }
+
     pub(crate) fn with_ring<R>(&self, f: impl FnOnce(&mut crate::clamp_ring::Ring) -> R) -> R {
         f(&mut self.deferred().clamp_ring)
     }

@@ -4194,6 +4194,13 @@ impl Shadow {
         // inside this one with a copy of its own, a texture in it) is not
         // told: the card's writes are not seen by write watching.
         if self.place.is_some() {
+            // Home memory (`crate::vram_home::declare`): the flight's writes
+            // all the same, for the CPU's reads of it to wait for.
+            #[cfg(windows)]
+            if crate::vram_home::declare() && crate::vram_home::inside(address as usize, 1) {
+                let len = len.min(self.left(address));
+                list.home_written(address as usize, len as usize);
+            }
             return;
         }
         #[cfg(windows)]
