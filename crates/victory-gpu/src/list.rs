@@ -114,7 +114,7 @@ struct List {
     /// Ours, after the console layout: memory handed out by
     /// [`allocate_upload`], kept until the list is reset; the host list the
     /// calls record into (decision 0007), and the draw state the title set.
-    uploads: std::sync::Mutex<Vec<Vec<u8>>>,
+    uploads: std::sync::Mutex<Vec<Upload>>,
     #[cfg(windows)]
     host: Option<crate::host::HostList>,
     #[cfg(windows)]
@@ -159,6 +159,18 @@ pub(crate) fn begin_as_for_test(this: This, recording: bool) {
     list.lazy.store(lazy, std::sync::atomic::Ordering::Relaxed);
     if !lazy && list.host.is_none() {
         list.host = fresh_list();
+    }
+}
+
+/// A block of upload memory (`allocate_upload`), kept by its list until
+/// its submission has run or its reset.
+pub(crate) struct Upload(#[allow(dead_code)] Vec<u8>);
+
+/// Diagnostics: the block is gone (`crate::upload_watch`).
+#[cfg(all(windows, feature = "diagnostics"))]
+impl Drop for Upload {
+    fn drop(&mut self) {
+        crate::upload_watch::freed(self.0.as_ptr() as usize);
     }
 }
 
@@ -251,7 +263,7 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
 #[cfg(windows)]
 pub(crate) struct Detached {
     host: crate::host::HostList,
-    _uploads: Vec<Vec<u8>>,
+    _uploads: Vec<Upload>,
     _state: crate::draw::State,
 }
 
@@ -600,7 +612,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
 /// before (`crate::ecl_async`, [`take_uploads`]): that goes with the last
 /// part instead, and what the lists hold now stays theirs.
 #[cfg(windows)]
-pub(crate) fn detach_parts_with(lists: &[This], given: Option<Vec<Vec<u8>>>) -> Parts {
+pub(crate) fn detach_parts_with(lists: &[This], given: Option<Vec<Upload>>) -> Parts {
     let keep_uploads = given.is_some();
     let mut parts: Parts = vec![(Vec::new(), Vec::new(), Vec::new())];
     // The lists taken: where its one host list is (entry, place), or none
@@ -686,7 +698,7 @@ pub(crate) fn detach_parts_with(lists: &[This], given: Option<Vec<Vec<u8>>>) -> 
 /// at the submission (the list is closed: the title allocates no more in
 /// it until its reset).
 #[cfg(windows)]
-pub(crate) fn take_uploads(this: This) -> Vec<Vec<u8>> {
+pub(crate) fn take_uploads(this: This) -> Vec<Upload> {
     if this.is_null() {
         return Vec::new();
     }
@@ -1991,6 +2003,8 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
     }
     let mut block = vec![0u8; len];
     let start = block.as_mut_ptr();
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::upload_watch::made(start as usize, start as usize + len, this as usize);
     // SAFETY: the offset is below `align`, so `size` bytes fit after it.
     let at = unsafe { start.add(start.align_offset(align)) };
     // SAFETY: the title passes one of our lists.
@@ -1999,7 +2013,7 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
     uploads
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push(block);
+        .push(Upload(block));
     at
 }
 
@@ -3284,3 +3298,7 @@ mod tests {
         assert_eq!(release(allocator), 0);
     }
 }
+
+#[cfg(all(test, windows))]
+#[path = "flip_run_tests.rs"]
+mod flip_run_tests;

@@ -430,6 +430,53 @@ fn waterfall_loops_over_per_lane_descriptors_sample_with_each_lanes_own() {
     }
 }
 
+/// `VICTORY_SLOT_VIEW`: a descriptor each lane fetches from a table (a
+/// global load, not a scalar one) is found through the host's table too:
+/// its title slot otherwise names a host slot that is an entry of another
+/// record (run 544/548: no clouds, no waves).
+#[test]
+fn slot_view_finds_per_lane_fetched_views_through_the_table() {
+    use crate::resource::tests::WATERFALL_FETCHED_WAVE32;
+    let lowered = |on: bool| {
+        super::slot_view::TEST_ON.with(|c| c.set(on));
+        let (layout, used) = texture_tables();
+        let l = lower_wave(WATERFALL_FETCHED_WAVE32, layout, used, false).unwrap();
+        super::slot_view::TEST_ON.with(|c| c.set(false));
+        l
+    };
+    let (off, on) = (lowered(false), lowered(true));
+    assert_eq!(on.nonuniform_handles, 1);
+    assert!(
+        !off.root_srvs.contains(&crate::emit::shader::SLOT_STRIDES),
+        "off, nothing reads the table: {:?}",
+        off.root_srvs
+    );
+    assert!(
+        on.root_srvs.contains(&crate::emit::shader::SLOT_STRIDES),
+        "the per-lane view reads the table: {:?}",
+        on.root_srvs
+    );
+}
+
+/// `VICTORY_SLOT_VIEW_KEEP`: the table is still read (its view declared),
+/// but the code differs from the lookup's.
+#[test]
+fn slot_view_keep_reads_the_table_and_uses_the_slot() {
+    use crate::resource::tests::WATERFALL_FETCHED_WAVE32;
+    let lowered = |keep: bool| {
+        super::slot_view::TEST_ON.with(|c| c.set(true));
+        super::slot_view::TEST_KEEP.with(|c| c.set(keep));
+        let (layout, used) = texture_tables();
+        let l = lower_wave(WATERFALL_FETCHED_WAVE32, layout, used, false).unwrap();
+        super::slot_view::TEST_ON.with(|c| c.set(false));
+        super::slot_view::TEST_KEEP.with(|c| c.set(false));
+        l
+    };
+    let (on, keep) = (lowered(false), lowered(true));
+    assert_ne!(on.dxil, keep.dxil);
+    assert!(keep.root_srvs.contains(&crate::emit::shader::SLOT_STRIDES));
+}
+
 /// [`texture_tables`] with a raw buffer UAV at dword 16 of the first.
 pub(crate) fn texture_and_uav_tables() -> (Vec<RootParam>, Vec<UsedResource>) {
     let (layout, mut used) = texture_tables();
@@ -608,4 +655,129 @@ fn small_floats_widen_as_halves() {
     assert!(f10(0x3FF).is_nan());
     // A 16-bit float is a half already, sign included.
     assert_eq!(half(0xBC00 << half_shift(16)), -1.0);
+}
+
+/// `VICTORY_RECORD_INDEX` (`record_index.rs`, C2): a buffer the code picks
+/// from the view heap is found by the host index its record carries (dword
+/// 3 from the records SRV, the generation checked in the strides SRV); a
+/// table's views are as before.
+#[test]
+fn record_index_finds_heap_views_by_their_record() {
+    // A buffer descriptor loaded from the heap (or a table) at s0, loaded
+    // through by index and stored to LDS so the load is needed.
+    let words = [
+        0xBE84_0300, // s_mov_b32 s4, s0
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], null
+        0xE030_2000,
+        0x8002_0100, // buffer_load_dword v1, v0, s[8:11], 0 idxen
+        0xD834_0000,
+        0x0000_0100, // ds_write_b32 v0, v1
+        S_ENDPGM,
+    ];
+    let table_used = || {
+        vec![UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 4,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        }]
+    };
+    let lowered = |root_type: RootType, on: bool| {
+        super::record_index::TEST_ON.with(|c| c.set(on));
+        let used = if root_type == RootType::Table {
+            table_used()
+        } else {
+            vec![]
+        };
+        let l = lower_with(&words, vec![root(root_type, 0, 0)], used).unwrap();
+        super::record_index::TEST_ON.with(|c| c.set(false));
+        l
+    };
+    let (off, on) = (
+        lowered(RootType::ResourceHeap, false),
+        lowered(RootType::ResourceHeap, true),
+    );
+    assert_ne!(off.dxil, on.dxil, "the heap-picked view reads its record");
+    assert!(
+        on.root_srvs.contains(&crate::emit::shader::SLOT_RECORDS),
+        "the record is read from the records SRV: {:?}",
+        on.root_srvs
+    );
+    assert!(
+        on.root_srvs.contains(&crate::emit::shader::SLOT_STRIDES),
+        "the generation is checked in the strides SRV: {:?}",
+        on.root_srvs
+    );
+    assert!(!off.root_srvs.contains(&crate::emit::shader::SLOT_RECORDS));
+    // Tables are C2's step 2: as before.
+    let (off, on) = (
+        lowered(RootType::Table, false),
+        lowered(RootType::Table, true),
+    );
+    assert_eq!(off.dxil, on.dxil, "a table's view is as before");
+}
+
+/// `VICTORY_SLOT_VIEW` (`slot_view.rs`): a buffer the code picks from the
+/// view heap, or reads through a table, is found through the host's table
+/// (one more raw load from the strides SRV).
+#[test]
+fn slot_view_finds_heap_and_table_views_through_the_table() {
+    // A buffer descriptor loaded from the heap (or a table) at s0, loaded
+    // through by index and stored to LDS so the load is needed.
+    let words = [
+        0xBE84_0300, // s_mov_b32 s4, s0
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], null
+        0xE030_2000,
+        0x8002_0100, // buffer_load_dword v1, v0, s[8:11], 0 idxen
+        0xD834_0000,
+        0x0000_0100, // ds_write_b32 v0, v1
+        S_ENDPGM,
+    ];
+    let table_used = || {
+        vec![UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 4,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        }]
+    };
+    let lowered = |root_type: RootType, on: bool| {
+        super::slot_view::TEST_ON.with(|c| c.set(on));
+        let used = if root_type == RootType::Table {
+            table_used()
+        } else {
+            vec![]
+        };
+        let l = lower_with(&words, vec![root(root_type, 0, 0)], used).unwrap();
+        super::slot_view::TEST_ON.with(|c| c.set(false));
+        l
+    };
+    let (off, on) = (
+        lowered(RootType::ResourceHeap, false),
+        lowered(RootType::ResourceHeap, true),
+    );
+    assert_ne!(off.dxil, on.dxil, "the heap-picked view reads the table");
+    assert!(
+        on.root_srvs.contains(&crate::emit::shader::SLOT_STRIDES),
+        "the table is in the strides SRV: {:?}",
+        on.root_srvs
+    );
+    let (off, on) = (
+        lowered(RootType::Table, false),
+        lowered(RootType::Table, true),
+    );
+    assert_ne!(off.dxil, on.dxil, "a table's view reads the table too");
+    assert!(on.root_srvs.contains(&crate::emit::shader::SLOT_STRIDES));
 }

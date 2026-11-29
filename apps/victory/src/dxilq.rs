@@ -382,7 +382,7 @@ pub fn run(o: Options) -> Result<()> {
     };
     writeln!(
         out,
-        "hash\tstage\tbytes\tinsts\tblocks\tphis\tcalls\tselects\tcmps\tbranches\tallocas\tlds\tmem\ttranslate_ms\tcompile_ms\tcompile_all\tvalid\tlabel\tnote\ttop_ops"
+        "hash\tstage\tbytes\tinsts\tblocks\tphis\tcalls\tselects\tcmps\tbranches\tallocas\tlds\tmem\ttranslate_ms\tcompile_ms\tcompile_all\tvalid\tlabel\tnote\ttop_ops\troot_dwords\tk_views\tp_views"
     )?;
     let mut compile = Vec::new();
     let (mut bytes, mut insts, mut failed) = (0usize, 0usize, 0usize);
@@ -402,9 +402,10 @@ pub fn run(o: Options) -> Result<()> {
                     .take(6)
                     .map(|(k, n)| format!("{k}:{n}"))
                     .collect();
+                let (root_dwords, k_views, p_views) = root_cost(sh);
                 writeln!(
                     out,
-                    "{}\t{:?}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.1}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    "{}	{:?}	{}	{}	{}	{}	{}	{}	{}	{}	{}	{}	{}	{:.1}	{}	{}	{}	{}	{}	{}	{}	{}	{}",
                     r.hash,
                     r.stage,
                     sh.dxil.len(),
@@ -439,7 +440,10 @@ pub fn run(o: Options) -> Result<()> {
                     },
                     r.label,
                     r.note,
-                    ops.join(" ")
+                    ops.join(" "),
+                    root_dwords,
+                    k_views,
+                    p_views
                 )?;
             }
             Err(e) => {
@@ -474,4 +478,18 @@ pub fn run(o: Options) -> Result<()> {
         compile.len()
     );
     Ok(())
+}
+
+/// The root dwords the host's root signature gives this stage
+/// (`HostShader::root_dwords`, the host's default of bounded title views), and
+/// how many of its root CBVs and SRVs are `VICTORY_RECORD_ROOTS`' K and P views.
+fn root_cost(sh: &HostShader) -> (u32, usize, usize) {
+    use victory_shader::emit as e;
+    let k = (sh.root_cbvs.iter())
+        .filter(|&&s| (e::ROOT_CBV0..e::ROOT_CBV0 + 16).contains(&s))
+        .count();
+    let p = (sh.root_srvs.iter())
+        .filter(|&&s| (e::ROOT_SRV0..e::ROOT_SRV0 + 16).contains(&s))
+        .count();
+    (sh.root_dwords(true), k, p)
 }

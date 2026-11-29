@@ -24,10 +24,22 @@ pub(crate) struct Gpu {
 
 impl Gpu {
     pub(crate) fn new() -> Option<Gpu> {
+        Self::on(None)
+    }
+
+    /// On WARP (software), when DXGI has it.
+    pub(crate) fn warp() -> Option<Gpu> {
+        Self::on(Some(crate::host::warp_adapter().ok()?))
+    }
+
+    fn on(adapter: Option<windows::Win32::Graphics::Dxgi::IDXGIAdapter>) -> Option<Gpu> {
         // SAFETY: objects of our own.
         unsafe {
             let mut device: Option<ID3D12Device> = None;
-            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
+            match &adapter {
+                Some(a) => D3D12CreateDevice(a, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?,
+                None => D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?,
+            }
             let device = device?;
             let queue: ID3D12CommandQueue = device
                 .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
@@ -54,6 +66,38 @@ impl Gpu {
                 event,
             })
         }
+    }
+
+    /// Records with `record` and runs it, without waiting: the fence value
+    /// it signals ([`Gpu::wait`]).
+    pub(crate) fn start(&mut self, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> u64 {
+        // SAFETY: our list, allocator, queue, fence; the last run was waited for.
+        unsafe {
+            self.allocator.Reset().unwrap();
+            self.list.Reset(&self.allocator, None).unwrap();
+            record(&self.list);
+            self.list.Close().unwrap();
+            self.queue
+                .ExecuteCommandLists(&[Some(self.list.cast().unwrap())]);
+            self.value += 1;
+            self.queue.Signal(&self.fence, self.value).unwrap();
+        }
+        self.value
+    }
+
+    /// Waits for the run [`Gpu::start`] gave `value` for.
+    pub(crate) fn wait(&self, value: u64) {
+        // SAFETY: our fence and event.
+        unsafe {
+            self.fence.SetEventOnCompletion(value, self.event).unwrap();
+            WaitForSingleObject(self.event, INFINITE);
+        }
+    }
+
+    /// Whether the run [`Gpu::start`] gave `value` for is done (no wait).
+    pub(crate) fn reached(&self, value: u64) -> bool {
+        // SAFETY: our fence.
+        unsafe { self.fence.GetCompletedValue() >= value }
     }
 
     pub(crate) fn queue(&self) -> &ID3D12CommandQueue {

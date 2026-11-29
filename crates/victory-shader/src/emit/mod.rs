@@ -124,6 +124,13 @@ mod own_bits;
 mod quad_helpers;
 #[cfg(all(test, windows))]
 mod quad_tests;
+#[cfg(all(test, windows))]
+mod raw_cbv_tests;
+#[cfg(all(test, windows))]
+mod record_buffers_tests;
+mod record_map;
+#[cfg(all(test, windows))]
+mod record_views_tests;
 mod rect;
 mod review;
 #[cfg(all(test, windows))]
@@ -150,12 +157,23 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use lower::set_host_max_wave;
+pub use record_map::{
+    RECORD_DYNAMIC_BASE, RECORD_MAP_BUCKET, RECORD_MAP_BUFFER_BYTES, RECORD_MAP_BYTES,
+    RECORD_MAP_GROUP_HLSL, RECORD_MAP_GROUPS, RECORD_MAP_GROUPS_LOG2, RECORD_MAP_KEYS_AT,
+    RECORD_MAP_TOMB, RECORD_MAP_WAYS, RECORD_VERIFY_DWORDS, RECORD_VIEW_TAG, SLOT_RECORD_MAP,
+    SLOT_RECORD_VERIFY, record_map_group, record_map_group_in, record_map_word,
+};
 pub use rect::rect_list_gs;
 pub use sampler::StaticSampler;
+pub use shader::{CBV_ROWS_MISSED, SLOT_CBV_ROWS, SLOT_CBV_ROWS_COUNT, constants_aligned};
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_ADDRESSES_AT, SLOT_FAULTS,
-    SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_GROUP_BASE,
-    USER_MEMORY_BASE, USER_VIEW_ADDRESS, USER_VIEW_BIAS, set_view_heap_limit, view_heap_limit,
+    MEMORY_FAULTS, MEMORY_PAGES, RECORD_BUFFER_TAG, RECORD_GEN_AT, RECORD_GEN_BITS,
+    RECORD_INDEX_BITS, RECORD_VIEW_BASE_AT, RECORD_VIEW_SLOTS, RECORD_WINDOW_BYTES,
+    RECORD_WINDOW_STEP_LOG2, RECORD_WINDOWS_AT, RECORD_WINDOWS_TABLE, ROOT_CBV_SPACE, ROOT_CBV0,
+    ROOT_PARAMS_DWORDS, ROOT_SRV0, SAMPLER_SPACE, SLOT_ADDRESSES_AT, SLOT_FAULTS, SLOT_MEMORY,
+    SLOT_RECORDS, SLOT_ROOT_PARAMS, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_VIEW_AT,
+    USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    constants_raw, record_buffer_check, set_view_heap_limit, view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -256,6 +274,23 @@ const TRANSLATION_SWITCHES: &[&str] = &[
     "VICTORY_OPSEL_VOP3",
     // Upstream #3398 (`intersect.rs`): every ray-node test misses.
     "VICTORY_BVH_MISS",
+    // Renderer port 5: tables' constant buffers read as raw bytes (`lower/raw_cbv.rs`).
+    "VICTORY_PORT_CBV",
+    // Structural review item 2b-1 (`lower/slot_view.rs`): heap-picked views by host index.
+    "VICTORY_SLOT_VIEW",
+    // Diagnostic: the table read kept, its value unused (`lower/slot_view.rs`).
+    "VICTORY_SLOT_VIEW_KEEP",
+    "VICTORY_SLOT_VIEW_VERIFY",
+    "VICTORY_SLOT_VIEW_NONUNIFORM",
+    // Clean-slate review C2 (`lower/record_index.rs`): heap-picked views by their record's index.
+    "VICTORY_RECORD_INDEX",
+    // R2 option (d) D1 (`lower/record_views.rs`): views by their record, through the record map.
+    "VICTORY_RECORD_VIEWS",
+    // Review3 step 4 (`lower/record_views.rs`, `lower/raw_cbv.rs`): slices A, K and P's shaders.
+    "VICTORY_RECORD_ROOTS",
+    "VICTORY_RECORD_ROOTS_ONLY",
+    "VICTORY_RECORD_VIEWS_VERIFY",
+    "VICTORY_RECORD_BUFFERS",
 ];
 
 /// For a cube sample with gradients: whether its level is log2 of the
@@ -280,6 +315,50 @@ pub(crate) fn cube_lod_fix() -> (bool, bool) {
 /// [`TRANSLATION_SWITCHES`] that are set. A cache of translations keys on
 /// it with the fingerprint. Cheap enough to ask per translation: the two
 /// host values can be set after the first one.
+/// Whether `VICTORY_SLOT_VIEW=1`: views the code picks from the view heap are
+/// read at the host index the host's table holds for their title slot
+/// (`lower/slot_view.rs`). The host reads it too, to keep that table.
+pub fn slot_view_on() -> bool {
+    lower::slot_view::on()
+}
+
+/// Whether `VICTORY_RECORD_INDEX=1`: views the code picks from the view heap
+/// are found by the host index their record carries (`lower/record_index.rs`).
+/// The host reads it too, to write records' indices and keep their copy.
+pub fn record_index_on() -> bool {
+    lower::record_index::on()
+}
+
+/// Whether `VICTORY_RECORD_ROOTS=1` (with `VICTORY_SLOT_VIEW=1`): review3 step 4's shaders
+/// (`lower/record_views.rs`'s `roots`). The host reads it too: its root views, the
+/// generation table, the per-draw parameters.
+pub fn record_roots_on() -> bool {
+    lower::record_views::roots()
+}
+
+/// Whether `VICTORY_RECORD_BUFFERS=1` (with `VICTORY_RECORD_ROOTS=1`; stage 2a,
+/// cpath/stage2a-design.md): a table's buffers read untyped (slice P's) are read
+/// by their record on the card, through windows of title memory picked by the
+/// address the record holds, not through root SRVs the host binds per draw
+/// (`lower/raw_cbv.rs`'s `record_buffer`). The host reads it too: it writes the
+/// records' inline address, size and stride, and the windows.
+pub fn record_buffers_on() -> bool {
+    lower::raw_cbv::record_buffers()
+}
+
+/// Whether `VICTORY_RECORD_VIEWS=1` (with `VICTORY_SLOT_VIEW=1`): views read through a table
+/// or picked from the heap are found by their record's key in the record map
+/// (`lower/record_views.rs`). The host reads it too, to keep the map.
+pub fn record_views_on() -> bool {
+    lower::record_views::on()
+}
+
+/// Whether `VICTORY_RECORD_VIEWS_VERIFY=1`: with [`record_views_on`], shaders use SLOT_VIEW's
+/// index and count what the record map would have given (`SLOT_RECORD_VERIFY`).
+pub fn record_views_verify() -> bool {
+    lower::record_views::verify()
+}
+
 pub fn translation_settings() -> String {
     static SWITCHES: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let switches = SWITCHES.get_or_init(|| {
@@ -374,7 +453,59 @@ pub struct HostShader {
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
 }
 
+/// Root SRVs that are the host's own (not a title view): root descriptors in
+/// the host's root signature, 2 dwords each, whatever `VICTORY_ROOT_SRV_DIRECT`.
+pub fn host_owned_srv(slot: u8) -> bool {
+    [
+        SLOT_STRIDES,
+        SLOT_RECORD_MAP,
+        SLOT_MEMORY,
+        SLOT_CBV_ROWS,
+        SLOT_RECORDS,
+        SLOT_ROOT_PARAMS,
+    ]
+    .contains(&slot)
+        || (ROOT_SRV0..ROOT_SRV0 + 16).contains(&slot)
+}
+
+/// Root UAVs that are the host's own (see [`host_owned_srv`]).
+pub fn host_owned_uav(slot: u8) -> bool {
+    slot == SLOT_FAULTS || slot == SLOT_RECORD_VERIFY
+}
+
+/// The root dwords one root signature holds (D3D12's limit): the stages of a
+/// pipeline share them.
+pub const ROOT_SIGNATURE_DWORDS: u32 = 64;
+
+/// The root dwords a graphics stage keeps to with `VICTORY_RECORD_ROOTS`
+/// (half of [`ROOT_SIGNATURE_DWORDS`]: a vertex or mesh stage and a pixel
+/// stage fit together whatever their pairing). Run 714: 165 pipelines of
+/// such pairs had 65-79 dwords and were refused; without root views of
+/// tables they had 32-41.
+pub const STAGE_ROOT_DWORDS: u32 = ROOT_SIGNATURE_DWORDS / 2;
+
 impl HostShader {
+    /// The root dwords the host's root signature gives this stage
+    /// (`victory_gpu::pipeline::host`, which checks this against the
+    /// parameters it makes): the user data as root constants, each root CBV
+    /// and each of the host's own root SRVs and UAVs a root descriptor of 2,
+    /// and each of the title's a one-view table of 1 (`bounded`, the host's
+    /// default) or a root descriptor of 2.
+    pub fn root_dwords(&self, bounded: bool) -> u32 {
+        let title = if bounded { 1 } else { 2 };
+        let srvs: u32 = self
+            .root_srvs
+            .iter()
+            .map(|&s| if host_owned_srv(s) { 2 } else { title })
+            .sum();
+        let uavs: u32 = self
+            .root_uavs
+            .iter()
+            .map(|&s| if host_owned_uav(s) { 2 } else { title })
+            .sum();
+        self.user_data_dwords() + 2 * self.root_cbvs.len() as u32 + srvs + uavs
+    }
+
     /// Size of the user-data buffer the shader declares, in dwords (a
     /// multiple of 4; 0 when it reads none). Root constants must cover it.
     pub fn user_data_dwords(&self) -> u32 {
@@ -411,6 +542,60 @@ pub struct UserData {
 /// already translated came out changed (an extra evaluation in each), for
 /// the sake of 9 that did not translate.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    within_root_budget(translate_unbudgeted(container)?, || {
+        translate_unbudgeted(container)
+    })
+}
+
+/// `VICTORY_RECORD_ROOTS`: a translation whose root dwords pass its stage's
+/// budget ([`STAGE_ROOT_DWORDS`] for a graphics stage, all of
+/// [`ROOT_SIGNATURE_DWORDS`] for compute) is made again with fewer root views
+/// of tables: P's last first, then K's (`lower::raw_cbv::with_view_limits`;
+/// a view left out is read from its table as without the switch). The same
+/// program always comes out the same.
+fn within_root_budget(
+    mut sh: HostShader,
+    again: impl Fn() -> Result<HostShader, ShaderError>,
+) -> Result<HostShader, ShaderError> {
+    if !record_roots_on() {
+        return Ok(sh);
+    }
+    let budget = if sh.stage == HwStage::Cs {
+        ROOT_SIGNATURE_DWORDS
+    } else {
+        STAGE_ROOT_DWORDS
+    };
+    let places = |slots: &[u8], first: u8| -> Vec<u32> {
+        let mut v: Vec<u32> = slots
+            .iter()
+            .filter(|&&s| (first..first + 16).contains(&s))
+            .map(|&s| u32::from(s - first))
+            .collect();
+        v.sort_unstable();
+        v
+    };
+    while sh.root_dwords(true) > budget {
+        let mut k = places(&sh.root_cbvs, ROOT_CBV0);
+        let mut p = places(&sh.root_srvs, ROOT_SRV0);
+        if k.is_empty() && p.is_empty() {
+            break;
+        }
+        // Each view left out saves its 2 dwords (the last one the
+        // parameters' 2 too; a constant buffer back in its table may need
+        // the rows' 2, which the next turn sees).
+        let over = sh.root_dwords(true) - budget;
+        for _ in 0..over.div_ceil(2) {
+            if p.pop().is_none() {
+                k.pop();
+            }
+        }
+        let limit = |v: &[u32]| v.last().map_or(0, |&last| last + 1);
+        sh = lower::raw_cbv::with_view_limits((limit(&k), limit(&p)), &again)?;
+    }
+    Ok(sh)
+}
+
+fn translate_unbudgeted(container: &[u8]) -> Result<HostShader, ShaderError> {
     match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))

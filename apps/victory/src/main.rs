@@ -190,6 +190,11 @@ enum Command {
         /// Show what would be made, and stop.
         #[arg(long)]
         dry_run: bool,
+        /// Translate what would be made and check each pipeline's root
+        /// signature fits D3D12's 64 dwords (fails if one does not); compile
+        /// nothing.
+        #[arg(long)]
+        check_roots: bool,
         /// Save the library this often while compiling, in minutes (and
         /// at the end).
         #[arg(long, default_value_t = 5)]
@@ -386,6 +391,7 @@ fn main() -> Result<()> {
             limit,
             compute_only,
             dry_run,
+            check_roots,
             save_minutes,
             force,
         } => warm::run(warm::Options {
@@ -396,6 +402,7 @@ fn main() -> Result<()> {
             limit,
             compute_only,
             dry_run,
+            check_roots,
             save_minutes,
             force,
             promote_only: false,

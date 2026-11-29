@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
-const PIPELINE_IIDS: [Iid; 4] = [
+pub(crate) const PIPELINE_IIDS: [Iid; 4] = [
     guid(
         0x765a30f3,
         0xf624,
@@ -978,6 +978,10 @@ pub(crate) fn save_at_world() {
 pub fn save_pipeline_cache() {
     library::save(true);
 }
+
+#[cfg(all(test, windows))]
+#[path = "flip_tests.rs"]
+mod flip_tests;
 
 #[cfg(test)]
 mod tests {

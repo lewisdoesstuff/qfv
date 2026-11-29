@@ -17,6 +17,11 @@ pub struct Host {
     pub device: ID3D12Device,
 }
 
+/// Tests: nonzero, the register of an unread root constant every root
+/// signature gets (a driver-time test's own pipelines).
+#[cfg(test)]
+pub static ROOT_SALT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// What the stage declares that a pipeline must match.
 fn sig(dxil: &[u8], fourcc: FourCC) -> Result<Vec<SigElement>, String> {
     let c = Container::parse(dxil).map_err(|e| e.to_string())?;
@@ -201,6 +206,26 @@ impl Host {
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             });
+        }
+        // Tests that time the driver: a root constant no shader reads, at
+        // a register of the run's own, so the driver's cache of an earlier
+        // run's pipelines does not answer.
+        #[cfg(test)]
+        {
+            let salt = ROOT_SALT.load(std::sync::atomic::Ordering::Relaxed);
+            if salt != 0 {
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Constants: D3D12_ROOT_CONSTANTS {
+                            ShaderRegister: salt,
+                            RegisterSpace: 999,
+                            Num32BitValues: 1,
+                        },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                });
+            }
         }
         let mut samplers = Vec::new();
         for &(s, vis) in stages {

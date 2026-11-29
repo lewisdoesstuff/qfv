@@ -90,6 +90,8 @@ impl Meter {
         crate::ecl_async::line(frames);
         crate::watch::free_line(frames);
         #[cfg(feature = "diagnostics")]
+        crate::upload_watch::line(frames);
+        #[cfg(feature = "diagnostics")]
         {
             let visited =
                 crate::host::CURRENT_VISITED.swap(0, std::sync::atomic::Ordering::Relaxed);

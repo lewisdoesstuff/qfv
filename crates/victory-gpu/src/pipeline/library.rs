@@ -435,7 +435,28 @@ static SHARDS: [OnceLock<Option<Shard>>; disk::SHARDS] = [const { OnceLock::new(
 /// Shard `index`, opened from its newest generation the host accepts at
 /// its first use. `None`: no host device, or its file cannot be read (its
 /// pipelines are then compiled and not kept, rather than saved over it).
+/// `VICTORY_PIPELINE_LIBRARY=0` (diagnostic): no host pipeline library is
+/// read or written; every pipeline is made with `Create*PipelineState`, as
+/// with RenderDoc loaded. For the NVIDIA library fault (pipelines loaded
+/// with state not theirs: 3f13e9221, hzqst/NvD3D12NativePSOCache_BugRepro),
+/// which runs 580/582 showed changes what a run draws with the same DXIL.
+pub(crate) fn library_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_PIPELINE_LIBRARY").is_none_or(|v| v != "0");
+        if !on {
+            tracing::warn!(
+                "VICTORY_PIPELINE_LIBRARY=0: no host pipeline library is read or written; every pipeline is made"
+            );
+        }
+        on
+    })
+}
+
 fn shard(index: usize) -> Option<&'static Shard> {
+    if !library_on() {
+        return None;
+    }
     SHARDS[index]
         .get_or_init(|| {
             // With RenderDoc loaded the device is RenderDoc's: the card's
@@ -567,7 +588,7 @@ fn make(device: &ID3D12Device1, bytes: &[u8]) -> windows::core::Result<ID3D12Pip
 /// `None` when there is none, the host rejects it, or it is turned off.
 fn legacy() -> Option<&'static Library> {
     static LEGACY: OnceLock<Option<Library>> = OnceLock::new();
-    if !legacy_on() {
+    if !legacy_on() || !library_on() {
         return None;
     }
     LEGACY

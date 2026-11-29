@@ -754,6 +754,19 @@ pub(crate) struct HostPipeline {
 static REFUSALS: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
+/// The root dwords of one root parameter (D3D12: constants one each, a
+/// table 1, a root descriptor 2).
+fn param_dwords(p: &D3D12_ROOT_PARAMETER1) -> u32 {
+    match p.ParameterType {
+        // SAFETY: the union member the type names.
+        D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => unsafe {
+            p.Anonymous.Constants.Num32BitValues
+        },
+        D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => 1,
+        _ => 2,
+    }
+}
+
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
     let mut seen = REFUSALS.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.contains(&reason) {
@@ -893,11 +906,11 @@ impl HostPipeline {
                     // Ours, not the title's, stay root descriptors: the
                     // table of strides, the directory of title memory by
                     // address and its fault notes.
+                    // (`HostShader::root_dwords` counts by the same rule.)
                     let ours = if uav {
-                        slot == victory_shader::emit::SLOT_FAULTS
+                        victory_shader::emit::host_owned_uav(slot)
                     } else {
-                        slot == victory_shader::emit::SLOT_STRIDES
-                            || slot == victory_shader::emit::SLOT_MEMORY
+                        victory_shader::emit::host_owned_srv(slot)
                     };
                     if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV)
                         && !ours
@@ -966,6 +979,33 @@ impl HostPipeline {
                 });
             }
             bound.push(stage);
+        }
+        // The root dwords: as the translations count them (the warm's
+        // `--check-roots` and the translator's budget go by that count), and
+        // past D3D12's limit a pipeline that cannot be made, said as such.
+        let dwords: u32 = params.iter().map(param_dwords).sum();
+        let counted: u32 = translations
+            .iter()
+            .map(|t| t.host.root_dwords(bounded_root_srvs()))
+            .sum();
+        if dwords != counted {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!(
+                    dwords,
+                    counted,
+                    ?shaders,
+                    "a host root signature's dwords differ from its translations' count (HostShader::root_dwords is out of date; logged once)"
+                );
+            });
+        }
+        if dwords > victory_shader::emit::ROOT_SIGNATURE_DWORDS {
+            tracing::warn!(
+                dwords,
+                ?shaders,
+                "no host pipeline: its stages' root parameters pass D3D12's 64 dwords"
+            );
+            return None;
         }
         // Its static samplers have their places in the driver's table first
         // (`sampler_order`, fxceless 9e907466c): the same in every run.

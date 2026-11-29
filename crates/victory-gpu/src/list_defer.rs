@@ -74,6 +74,15 @@ fn active() -> usize {
 thread_local! {
     /// This thread runs recorded calls (a pool thread, or a test's).
     static RUNNING: Cell<bool> = const { Cell::new(false) };
+    /// The title list whose recording this thread runs (0: none).
+    static FOR: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The title list whose recording this thread runs now (0: none, or not
+/// a pool thread).
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn recording_for() -> usize {
+    FOR.get()
 }
 
 /// A recorded call.
@@ -116,6 +125,8 @@ pub(crate) fn ptr<T>(copied: &Option<Box<[T]>>) -> *const T {
 struct Job {
     done: Mutex<bool>,
     ran: Condvar,
+    /// The title list recorded (0: none).
+    list: usize,
 }
 
 impl Job {
@@ -335,6 +346,7 @@ pub(crate) fn close(this: This, close: impl FnOnce() + Send + 'static) -> bool {
     let job = Arc::new(Job {
         done: Mutex::new(false),
         ran: Condvar::new(),
+        list: this as usize,
     });
     inner.1 = Some(job.clone());
     drop(inner);
@@ -542,6 +554,7 @@ impl Pool {
             // its close: the job is done, and its host list closed, so
             // nothing waits for it for ever (a submission, a reset,
             // `crate::ecl_async`) and nothing submits a list left open.
+            let was_for = FOR.replace(job.list);
             for r in recs {
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(r)).is_err() {
                     FAILED.fetch_add(1, Relaxed);
@@ -553,6 +566,7 @@ impl Pool {
                     });
                 }
             }
+            FOR.set(was_for);
             COUNTS[4].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
             job.finish();
             self.recheck();
@@ -728,6 +742,7 @@ mod pool_tests {
                         let job = Arc::new(Job {
                             done: Mutex::new(false),
                             ran: Condvar::new(),
+                            list: 0,
                         });
                         let rec: Rec = Box::new(move || {
                             ran.fetch_add(1, Relaxed);

@@ -31,6 +31,89 @@ pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 /// that picks a buffer descriptor at an index it computes and reads only its address out of
 /// it, as a pointer to walk (the shadow-mask trace programs' structures), takes it from here.
 pub const SLOT_ADDRESSES_AT: u32 = SLOT_STRIDES_COUNT * 4;
+/// Byte offset in the [`SLOT_STRIDES`] buffer of a third table (`VICTORY_SLOT_VIEW=1`,
+/// `lower/slot_view.rs`): a dword per title heap slot, the host index of the view there (the
+/// host keeps one descriptor per distinct view). Code that picks a view from the heap at an
+/// index it computes reads its host index here and uses it for the heap, the strides and the
+/// addresses.
+pub const SLOT_VIEW_AT: u32 = SLOT_STRIDES_COUNT * 12;
+/// Byte offset in the [`SLOT_STRIDES`] buffer of a fifth table (`VICTORY_RECORD_INDEX=1`,
+/// `lower/record_index.rs`): a dword per host view index, the generation of the entry it holds
+/// now (dword 0 is `u32::MAX`, which no record carries). A record whose generation differs
+/// names an entry let go of since. The buffer is [`RECORD_GEN_AT`] + 4 x [`SLOT_STRIDES_COUNT`]
+/// bytes with it.
+pub const RECORD_GEN_AT: u32 = SLOT_STRIDES_COUNT * 16;
+/// Bits of a record's dword 3 that hold the host index (`VICTORY_RECORD_INDEX=1`); the
+/// [`RECORD_GEN_BITS`] above them hold the entry's generation. 2^20 is past NVIDIA's cap of
+/// 1,000,000 slots in a view heap.
+pub const RECORD_INDEX_BITS: u32 = 20;
+/// `VICTORY_RECORD_BUFFERS=1` (stage 2a; the format agreed with stage 2b,
+/// gpu/stage2b-design.md §6a): a buffer view's record holds the view inline
+/// in its upper half: dword 4 the title address of its first byte, bits
+/// 0-31; dword 5 bits 32-39, its structure stride above them (bits 8-31, 0
+/// for none); dword 6 its bytes; dword 7 [`record_buffer_check`] of dwords
+/// 0-2 (dword 3 is the view's host index, stage 2b's). The upper half 16
+/// bits of dword 7: this tag.
+pub const RECORD_BUFFER_TAG: u32 = u16::from_le_bytes(*b"vB") as u32;
+
+/// Dword 7 of a buffer view's record ([`RECORD_BUFFER_TAG`]) for the lower
+/// half `d0`-`d2`: the tag above a 16-bit hash of them, so that an upper
+/// half the title's byte copies did not move with its lower half (run 784:
+/// ~1.7% of our records a frame) reads as no bytes, not as another view's.
+/// The translator emits the same arithmetic (`lower/raw_cbv.rs`).
+pub fn record_buffer_check(d0: u32, d1: u32, d2: u32) -> u32 {
+    let h = d0
+        .wrapping_add(d1.wrapping_mul(0x9E37_79B1))
+        .wrapping_add(d2.wrapping_mul(0x85EB_CA77));
+    let h = h ^ (h >> 16);
+    RECORD_BUFFER_TAG << 16 | (h & 0xFFFF)
+}
+/// `VICTORY_RECORD_BUFFERS=1`: windows of title memory start every
+/// 2^this bytes of their buffer (the C4 table's, or VRAM home's arena's) and
+/// are [`RECORD_WINDOW_BYTES`] long, so a view of at most 2^this bytes lies
+/// whole in the window it starts in.
+pub const RECORD_WINDOW_STEP_LOG2: u32 = 28;
+/// The bytes of a window: a raw view holds at most 2^27 dwords.
+pub const RECORD_WINDOW_BYTES: u32 = 1 << 29;
+/// The windows over the C4 table (2^37 bytes, one every 2^28).
+pub const RECORD_WINDOWS_TABLE: u32 = 1 << (37 - RECORD_WINDOW_STEP_LOG2);
+/// Byte offset in the [`SLOT_STRIDES`] buffer of four dwords
+/// (`VICTORY_RECORD_BUFFERS=1`): the view heap slot of the C4 table's first
+/// window, that of the home arena's first window, and the arena's first and
+/// end 64 KiB title pages. Four dwords of the generation table below its
+/// last, which no view index reaches.
+pub const RECORD_WINDOWS_AT: u32 = RECORD_VIEW_BASE_AT - 16;
+/// `VICTORY_RECORD_ROOTS=1` (review3 step 4, slice A's shaders): views of the
+/// view list (record kind 0) below this index have a host slot of their own,
+/// at [`RECORD_VIEW_BASE_AT`]'s base plus the index, live while the dword at
+/// [`RECORD_GEN_AT`] + 4 x index equals the record's dword 2.
+pub const RECORD_VIEW_SLOTS: u32 = 1 << 16;
+/// Byte offset in the [`SLOT_STRIDES`] buffer of the dword holding the host
+/// slot of view list index 0 (`VICTORY_RECORD_ROOTS=1`): the last dword of the
+/// generation table, which the view list never reaches.
+pub const RECORD_VIEW_BASE_AT: u32 = RECORD_GEN_AT + 4 * ((1 << 21) - 1);
+/// `VICTORY_RECORD_ROOTS=1`: the per-draw parameters of the root views a table
+/// becomes (root SRV `t248`): dword k the 16-byte rows root CBV
+/// [`ROOT_CBV0`] + k starts early by, dword 16 + j the bytes of root SRV
+/// [`ROOT_SRV0`] + j (reads at or past them give 0), dword 32 + k the bytes
+/// of root CBV k's view (from where the view starts, not the root CBV's
+/// aligned address; reads at or past them give 0, as the console's
+/// descriptor bounds them and a sized host view does).
+pub const SLOT_ROOT_PARAMS: u8 = 248;
+/// The first of the 16 root CBVs a table's constant buffers become (slice K).
+pub const ROOT_CBV0: u8 = 224;
+/// The first of the 16 root SRVs a table's buffers read untyped become
+/// (slice P).
+pub const ROOT_SRV0: u8 = 224;
+/// The dwords of [`SLOT_ROOT_PARAMS`].
+pub const ROOT_PARAMS_DWORDS: u32 = 48;
+/// Bits of a record's generation: generations go 1..2^12 and round (0 is never given).
+pub const RECORD_GEN_BITS: u32 = 32 - RECORD_INDEX_BITS;
+/// The root SRV `t<SLOT_RECORDS>` in [`ROOT_CBV_SPACE`] (`VICTORY_RECORD_INDEX=1`): a card copy
+/// of the bound view heap's 32-byte records, by title slot, whose dword 3 holds the host index
+/// and generation of the entry the record names ([`RECORD_INDEX_BITS`];
+/// `lower/record_index.rs`): the heap's title memory on the card (`c4push::gpu_va`).
+pub const SLOT_RECORDS: u8 = 251;
 
 /// Title memory by address (`resource::MEMORY`): console code reads and
 /// writes through raw 40-bit addresses it takes from root constants,
@@ -171,6 +254,61 @@ pub fn view_heap_limit() -> u32 {
     VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: [`constants_mode`].
+    pub(crate) static CONSTANTS_RAW_HERE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// Renderer port 5 (`VICTORY_PORT_CBV=1`; off by default; from upstream 3920dc26, made for
+/// this tree's fresh tables): a constant buffer a descriptor table names is read as raw bytes,
+/// through a raw view the host makes in that table's slot in place of a constant buffer view.
+/// A raw view starts on 16 bytes, a constant buffer view on 256, so the host can give the card
+/// the title's bytes where they lie in its copy instead of filling a copy of them at every
+/// submission. Root constant buffers and those picked from the heap stay constant buffers.
+/// Part of the translation (`TRANSLATION_SWITCHES`).
+pub fn constants_raw() -> bool {
+    constants_mode() == 1
+}
+
+/// `VICTORY_PORT_CBV=aligned`: a table's constant buffer stays a constant buffer read (NVIDIA's
+/// constant cache; run 339 had the raw reads cost ~9 ms of card time a frame), and the host
+/// makes its view on 256 bytes below the title's address. The shader adds the 16-byte rows it
+/// starts early by, from the root SRV `t<SLOT_CBV_ROWS>` ([`SLOT_CBV_ROWS`]) at the slot's
+/// heap index. Part of the translation (`TRANSLATION_SWITCHES`).
+pub fn constants_aligned() -> bool {
+    constants_mode() == 2
+}
+
+/// `VICTORY_PORT_CBV`: 0 off, 1 (`1`) raw, 2 (`aligned`).
+pub fn constants_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = CONSTANTS_RAW_HERE.get() {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("VICTORY_PORT_CBV").as_deref().map(str::trim) {
+            Ok("1") => 1,
+            Ok("aligned") => 2,
+            _ => 0,
+        },
+    )
+}
+
+/// The root SRV `t<SLOT_CBV_ROWS>` in [`ROOT_CBV_SPACE`] (`VICTORY_PORT_CBV=aligned`,
+/// [`constants_aligned`]): [`SLOT_CBV_ROWS_COUNT`] dwords the host keeps, dword `i` the 16-byte
+/// rows the constant buffer view in view-heap slot `i` starts before the title's bytes (0 for
+/// every other slot).
+pub const SLOT_CBV_ROWS: u8 = 252;
+/// `VICTORY_PORT_CBV=aligned`: constant buffer reads translated since the start whose
+/// descriptor may be a table's but has a source with no view-heap index, so they read without
+/// the rows ([`constants_aligned`]; the host's port line says it).
+pub static CBV_ROWS_MISSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Dwords of the [`SLOT_CBV_ROWS`] buffer: heap indices are clamped to it.
+pub const SLOT_CBV_ROWS_COUNT: u32 = 1 << 21;
+
 pub(crate) struct Shader {
     pub m: Module,
     pub t: Types,
@@ -199,6 +337,9 @@ pub(crate) struct Shader {
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
+    /// Heap indices read from the host's slot table (`lower/slot_view.rs`),
+    /// for `VICTORY_SLOT_VIEW_NONUNIFORM`.
+    pub slot_viewed: std::collections::HashSet<V>,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
@@ -264,6 +405,7 @@ impl Shader {
             root_uavs: Vec::new(),
             flags: 0,
             nonuniform_handles: 0,
+            slot_viewed: std::collections::HashSet::new(),
             threads: None,
             wave_size: None,
             lds_dwords: 0,
@@ -456,6 +598,12 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
+        // `VICTORY_SLOT_VIEW_NONUNIFORM`: an index read from the host's
+        // slot table is the lane's own (`NonUniformResourceIndex`).
+        let nonuniform = nonuniform
+            || (!sampler
+                && super::lower::slot_view_nonuniform()
+                && self.slot_viewed.contains(&index));
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
