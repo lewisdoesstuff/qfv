@@ -383,6 +383,26 @@ pub(crate) fn section_of(at: usize) -> Option<(usize, u64)> {
     (base + len > at).then(|| (section, offset + (at - base) as u64))
 }
 
+/// The parts of `[at, at + len)` that lie in views of sections: (section,
+/// offset in it, bytes), in address order (`crate::known_writes`).
+pub(crate) fn physical_runs(at: usize, len: usize) -> Vec<(usize, usize, usize)> {
+    let end = at.saturating_add(len);
+    let v = views();
+    let first = v
+        .views
+        .range(..=at)
+        .next_back()
+        .filter(|(base, view)| **base + view.0 > at)
+        .map_or(at, |(base, _)| *base);
+    v.views
+        .range(first..end)
+        .filter_map(|(&base, &(n, section, offset))| {
+            let (from, to) = (base.max(at), (base + n).min(end));
+            (from < to).then(|| (section, offset as usize + (from - base), to - from))
+        })
+        .collect()
+}
+
 /// For diagnostics: the section and offset `at` shows, and the other
 /// addresses that show the same byte of it (a scan of every view).
 #[cfg(feature = "diagnostics")]

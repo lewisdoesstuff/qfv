@@ -226,6 +226,8 @@ mod indirect_split;
 #[cfg(windows)]
 mod inplace;
 #[cfg(windows)]
+mod known_writes;
+#[cfg(windows)]
 mod large_tables;
 pub mod list;
 #[cfg(windows)]
@@ -305,6 +307,8 @@ mod spread;
 mod stale_diag;
 mod switches;
 #[cfg(windows)]
+mod tex_by_write;
+#[cfg(windows)]
 mod texback;
 #[cfg(windows)]
 mod texheap;
@@ -331,6 +335,8 @@ pub use c4table::{BITS as C4_TABLE_BITS, on as c4_table_on, over_cap as c4_table
 pub use host::on_failure;
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_view};
+#[cfg(windows)]
+pub use known_writes::layout_copy as texture_layout_copied;
 #[cfg(windows)]
 pub use watch::{
     Remapping, Writing as KernelWrite, lock_waits, set_title_alias_writer, title_memory_committed,

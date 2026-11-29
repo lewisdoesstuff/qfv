@@ -4484,6 +4484,12 @@ impl Drop for Writing {
         let Some((first, last)) = self.blocks else {
             return;
         };
+        // A saturated `fread` length: at most 1 GiB is taken as written.
+        crate::known_writes::note(
+            first * BLOCK,
+            (last - first).min((1 << 30) / BLOCK) * BLOCK,
+            crate::known_writes::Kind::Kernel,
+        );
         #[cfg(feature = "diagnostics")]
         let _site = titlemeter::enter(titlemeter::WRITING_DONE);
         // What shows the written blocks elsewhere (a long range, as a
@@ -5320,6 +5326,7 @@ pub(crate) fn owner_write(at: usize, data: &[u8]) {
 /// Lazy copy-back's delivery after a release: a placed texture there
 /// changes (the journal was told in [`owner_write`]).
 pub(crate) fn owner_written(at: usize, len: usize) {
+    crate::known_writes::note(at, len, crate::known_writes::Kind::CopyBack);
     crate::descriptor::host::remapped(at, len);
 }
 
@@ -5391,6 +5398,15 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     }
     #[cfg(feature = "diagnostics")]
     let _site = titlemeter::enter(titlemeter::WRITTEN);
+    crate::known_writes::note(
+        at,
+        len,
+        if pages {
+            crate::known_writes::Kind::StoragePages
+        } else {
+            crate::known_writes::Kind::Storage
+        },
+    );
     let mode = page_writes();
     let end = at.saturating_add(len);
     if pages {
@@ -5668,6 +5684,7 @@ pub fn title_memory_committed(at: usize, len: usize) {
 /// shows is new and read-write, so it is no longer guarded (nor known
 /// unmapped).
 pub fn title_memory_remapped(at: usize, len: usize) {
+    crate::known_writes::note(at, len, crate::known_writes::Kind::Remap);
     // R1 (`crate::r1dirty`): what the whole range shows is new, written or
     // not (the title maps streamed pages into its tiled heap): looked at by
     // every copy in R1 there.
