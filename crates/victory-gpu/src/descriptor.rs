@@ -1349,75 +1349,6 @@ pub(crate) fn view(handle: u64) -> Option<View> {
     view_at(i, generation)
 }
 
-/// `VICTORY_VIEW_REF` (toggled!, off by default): the binding threads look
-/// at a view where it is kept, by reference ([`with_view`]), instead of
-/// taking a copy ([`view`]). Run 713: 655k lookups a frame (275k entries
-/// kept by the thread, 340k placed views, 41k constant buffer views); the
-/// 688 trace has `view_at` at 15.7 thread-ms of the workers, mostly copying
-/// the ~128-byte [`View`] through the stack (a copy out of the thread's
-/// table, then each return) with a load that straddles two stores. With
-/// the switch an entry is read in place in the thread's table and a placed
-/// or constant view is made once, on the caller's side; with
-/// `crate::texture`'s `mapped_bytes` the answer for one range is kept for
-/// the frame. Also in-run A/B.
-pub(crate) fn view_ref() -> bool {
-    crate::toggled!("VICTORY_VIEW_REF")
-}
-
-/// The view recorded at `handle`, if one is (and its resource is alive),
-/// given to `f` by reference ([`view_ref`]; a copy without it).
-#[inline]
-pub(crate) fn with_view<R>(handle: u64, f: impl FnOnce(&View) -> R) -> Option<R> {
-    if handle == 0 {
-        return None;
-    }
-    // SAFETY: the handle is a descriptor slot the title passes back.
-    let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-    if tag != VIEW_TAG {
-        return None;
-    }
-    if !view_ref() {
-        return view_at(i, generation).map(|v| f(&v));
-    }
-    with_view_at(i, generation, f)
-}
-
-/// [`view_at`] by reference: an entry kept by this thread is given to `f`
-/// where it is kept; anything else is made here once.
-fn with_view_at<R>(i: u32, generation: u32, f: impl FnOnce(&View) -> R) -> Option<R> {
-    match generation >> KIND_SHIFT {
-        0 if views_quick() && view_tags() && live(i) == Some(generation) => {
-            let slot = i as usize % TAG_SLOTS;
-            let tag = u64::from(generation) << 32 | u64::from(i);
-            let mut f = Some(f);
-            // `f` runs with the table borrowed to read: it may look views
-            // up (reads), and what it would keep is not kept (`try_borrow_mut`).
-            let found = QUICK
-                .try_with(|q| {
-                    let q = q.try_borrow().ok()?;
-                    if q.entry_tags.get(slot) != Some(&tag) {
-                        return None;
-                    }
-                    let f = f.take()?;
-                    Some(f(&q.entry_views[slot]))
-                })
-                .ok()
-                .flatten();
-            if found.is_some() {
-                count_view_at(At::EntryKept);
-                return found;
-            }
-            let f = f?;
-            entry_tagged(i, generation).map(|v| f(&v))
-        }
-        CONSTANT => {
-            count_view_at(At::Constant);
-            Some(f(&constant_of(i, generation)))
-        }
-        _ => view_at(i, generation).map(|v| f(&v)),
-    }
-}
-
 /// The view recorded at `handle`, and what says which record that is
 /// (`host::HostHeap::publish`).
 #[cfg(windows)]
@@ -2522,12 +2453,6 @@ mod tests {
         quick_lookups_by(entry_tagged, 0x7798_0000);
     }
 
-    /// The same by reference (`VICTORY_VIEW_REF`, called directly here).
-    #[test]
-    fn lookups_by_reference_see_views_rewritten_and_released() {
-        quick_lookups_by(|i, g| with_view_at(i, g, View::clone), 0x77a8_0000);
-    }
-
     fn quick_lookups_by(find: fn(u32, u32) -> Option<View>, base: usize) {
         let null = std::ptr::null();
         let slots = [0u64; 3 * 4];
@@ -2596,11 +2521,7 @@ mod tests {
             return; // `VICTORY_VIEW_INLINE=0`: an entry
         }
         let locked = views_read().placed_of(i, generation);
-        for find in [
-            placed_quick as fn(u32, u32) -> Option<View>,
-            placed_tagged,
-            |i, g| with_view_at(i, g, View::clone),
-        ] {
+        for find in [placed_quick as fn(u32, u32) -> Option<View>, placed_tagged] {
             assert_eq!(find(i, generation), locked);
             assert_eq!(find(i, generation), locked, "from the thread's shapes");
         }

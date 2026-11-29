@@ -1865,8 +1865,6 @@ extern "system" fn copy_page_mappings(
     // have read through the old mappings.
     #[cfg(windows)]
     crate::ecl_async::drain(RELEASING_HERE.get());
-    #[cfg(windows)]
-    crate::texture::mappings_moved();
     if batches.is_null() && count > 0 {
         return E_INVALIDARG;
     }

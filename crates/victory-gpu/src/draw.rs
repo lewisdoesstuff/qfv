@@ -3783,11 +3783,12 @@ impl State {
                 );
                 let (mut cbv, mut texture) = (false, false);
                 for k in 0..n {
-                    crate::descriptor::with_view(table + u64::from(k) * 32, |v| match v {
-                        View::Constant(..) => cbv = true,
-                        v if v.is_buffer() => {}
-                        _ => texture = true,
-                    });
+                    match crate::descriptor::view(table + u64::from(k) * 32) {
+                        Some(View::Constant(..)) => cbv = true,
+                        Some(v) if v.is_buffer() => {}
+                        Some(_) => texture = true,
+                        None => {}
+                    }
                 }
                 let class = if texture {
                     crate::reuse_count::Class::WithTexture
@@ -3811,26 +3812,28 @@ impl State {
                 // Constant buffers read in place: refreshed for this draw
                 // too (a copy step may have come between).
                 for k in 0..n {
-                    crate::descriptor::with_view(table + u64::from(k) * 32, |v| {
-                        if let View::Constant(address, size) = *v {
-                            crate::cbv_in_place::again(list, address, size);
-                        }
-                    });
+                    if let Some(View::Constant(address, size)) =
+                        crate::descriptor::view(table + u64::from(k) * 32)
+                    {
+                        crate::cbv_in_place::again(list, address, size);
+                    }
                 }
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
-                    crate::descriptor::with_view(handle, |view| readable(list, u.kind, view));
+                    if let Some(view) = crate::descriptor::view(handle) {
+                        readable(list, u.kind, &view);
+                    }
                 }
                 for k in selected {
                     if entries.iter().any(|u| u.table_offset_dwords / 8 == k) {
                         continue;
                     }
                     let handle = table + u64::from(k) * 32;
-                    crate::descriptor::with_view(handle, |view| {
-                        if let Some(kind) = view_kind(view) {
-                            readable(list, kind, view);
-                        }
-                    });
+                    if let Some(view) = crate::descriptor::view(handle)
+                        && let Some(kind) = view_kind(&view)
+                    {
+                        readable(list, kind, &view);
+                    }
                 }
                 made.push((slot, first * 32));
                 continue;
@@ -3867,45 +3870,8 @@ impl State {
             for k in 0..n {
                 let index = first + k;
                 let used = entries.iter().find(|u| u.table_offset_dwords / 8 == k);
-                // `VICTORY_VIEW_REF`: the view looked at where it is kept.
-                let looked = crate::descriptor::with_view(table + u64::from(k) * 32, |view| {
-                    if let View::Constant(address, size) = *view {
-                        return Some((address, size));
-                    }
-                    let kept = batch.as_mut().is_some_and(|b| {
-                        host.table_view(b, list, index, view, table + u64::from(k) * 32)
-                    });
-                    if !kept {
-                        host.make_at(index, view);
-                    }
-                    let kind = used.map(|u| u.kind).or_else(|| {
-                        selected
-                            .binary_search(&k)
-                            .ok()
-                            .and_then(|_| view_kind(view))
-                    });
-                    if let Some(kind) = kind {
-                        readable(list, kind, view);
-                    }
-                    // The title's slot is a table's: out of the queue
-                    // of textures picked by index if the draw read it
-                    // (its texture is up to date now), and made in
-                    // place as the texture pass would have made it,
-                    // for a shader that picks it by index all the same.
-                    if let Some(title) = title_first {
-                        if crate::descriptor::host::is_texture_view(view) {
-                            host.texture_slot_tabled(title + k, kind.is_some());
-                            if kind.is_some() {
-                                host.mirror(title + k, table + u64::from(k) * 32, true);
-                            }
-                        } else {
-                            host.buffer_slot_tabled(title + k);
-                        }
-                    }
-                    None
-                });
-                match looked {
-                    Some(Some((address, size))) => {
+                match crate::descriptor::view(table + u64::from(k) * 32) {
+                    Some(View::Constant(address, size)) => {
                         // Read where it is, in the queue's order
                         // (`crate::cbv_in_place`); else filled.
                         if let Some(title) = title_first {
@@ -3923,7 +3889,38 @@ impl State {
                         };
                         host.constant_at(index, gpu, size);
                     }
-                    Some(None) => {}
+                    Some(view) => {
+                        let kept = batch.as_mut().is_some_and(|b| {
+                            host.table_view(b, list, index, &view, table + u64::from(k) * 32)
+                        });
+                        if !kept {
+                            host.make_at(index, &view);
+                        }
+                        let kind = used.map(|u| u.kind).or_else(|| {
+                            selected
+                                .binary_search(&k)
+                                .ok()
+                                .and_then(|_| view_kind(&view))
+                        });
+                        if let Some(kind) = kind {
+                            readable(list, kind, &view);
+                        }
+                        // The title's slot is a table's: out of the queue
+                        // of textures picked by index if the draw read it
+                        // (its texture is up to date now), and made in
+                        // place as the texture pass would have made it,
+                        // for a shader that picks it by index all the same.
+                        if let Some(title) = title_first {
+                            if crate::descriptor::host::is_texture_view(&view) {
+                                host.texture_slot_tabled(title + k, kind.is_some());
+                                if kind.is_some() {
+                                    host.mirror(title + k, table + u64::from(k) * 32, true);
+                                }
+                            } else {
+                                host.buffer_slot_tabled(title + k);
+                            }
+                        }
+                    }
                     None => {
                         host.make_null(index);
                         if used.is_some() {
