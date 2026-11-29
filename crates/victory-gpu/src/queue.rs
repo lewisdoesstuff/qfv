@@ -76,6 +76,45 @@ enum Held {
 #[cfg(windows)]
 static PRESENTS_HELD: AtomicU64 = AtomicU64::new(0);
 
+/// Notified when a present held in a line has been shown.
+#[cfg(windows)]
+static PRESENT_SHOWN: (std::sync::Mutex<()>, std::sync::Condvar) =
+    (std::sync::Mutex::new(()), std::sync::Condvar::new());
+
+/// Since the start: presents that waited for the last to be shown, their
+/// µs, and those that waited the most (250 ms) and ran the old way.
+#[cfg(windows)]
+pub(crate) static PRESENT_WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// `VICTORY_ECL_ASYNC`: waits (at most 250 ms) until no present is held in
+/// a line. The most: a line standing at a wait the title meets only after
+/// this present would never show the last; then this present runs the old
+/// way, as before.
+#[cfg(windows)]
+fn await_presents_shown() {
+    if PRESENTS_HELD.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let began = std::time::Instant::now();
+    let most = std::time::Duration::from_millis(250);
+    let mut guard = lock(&PRESENT_SHOWN.0);
+    while PRESENTS_HELD.load(Ordering::Acquire) != 0 {
+        let left = most.saturating_sub(began.elapsed());
+        if left.is_zero() {
+            PRESENT_WAITS[2].fetch_add(1, Ordering::Relaxed);
+            break;
+        }
+        // A short slice too: the count may fall between the look and the wait.
+        guard = PRESENT_SHOWN
+            .1
+            .wait_timeout(guard, left.min(std::time::Duration::from_millis(2)))
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+    }
+    PRESENT_WAITS[0].fetch_add(1, Ordering::Relaxed);
+    PRESENT_WAITS[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+}
+
 /// Whether a present goes behind the queue's line and returns at once
 /// (`VICTORY_ASYNC_PRESENT`, on by default since base29, `0` off; needs [`behind`] and presents that do not
 /// settle the flights, `crate::host::late_free_present`).
@@ -1137,7 +1176,9 @@ fn release_held_now(all: bool) {
                                 held.remove(0);
                             }
                         }
-                        PRESENTS_HELD.fetch_sub(1, Ordering::Relaxed);
+                        PRESENTS_HELD.fetch_sub(1, Ordering::Release);
+                        drop(lock(&PRESENT_SHOWN.0));
+                        PRESENT_SHOWN.1.notify_all();
                     }
                     // Behind what was sent to the card and not waited
                     // for, if anything was.
@@ -1629,6 +1670,16 @@ fn present_now(this: This, planes: u32, plane_parameters: *const Plane) -> HRESU
     crate::copystat::present_begins();
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::profile::frame();
+    // `VICTORY_ECL_ASYNC`: the title is not held back by its recordings, so
+    // it reaches its next present while the last is still in a line; that
+    // present waits for the last to be shown and then goes behind too,
+    // instead of running the old way, which drains every submission made
+    // and runs the lines by force (run 723: 30-60 ms a frame in drains,
+    // the pool empty behind them, frames long and short in turn).
+    #[cfg(windows)]
+    if present_behind() && crate::ecl_async::on() {
+        await_presents_shown();
+    }
     // With `present_behind`: the frame is shown by our thread, behind what
     // the queue holds, and nothing is run or waited for here.
     #[cfg(windows)]

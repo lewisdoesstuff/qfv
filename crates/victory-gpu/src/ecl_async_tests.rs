@@ -484,6 +484,62 @@ fn a_deferred_reset_rerecords_while_the_last_recording_runs() {
     assert_eq!(release(f), 0);
 }
 
+/// A submission whose recordings are done is taken apart before an
+/// earlier one still recording (another list, another queue): its signal
+/// is reached first. With `VICTORY_RESET_DEFER`, its list's next recording
+/// is not held for the other list's submission.
+#[test]
+fn submissions_are_taken_apart_when_their_own_recordings_are_done() {
+    let Some(_on) = On::new("out of order") else {
+        return;
+    };
+    let _deferred = Deferred::set(true);
+    let (q1, q2, f1, f2, a) = (
+        new_queue(),
+        new_queue(),
+        new_fence(),
+        new_fence(),
+        new_allocator(),
+    );
+    let (slow_list, quick_list) = (new_list(a), new_list(a));
+    let (s1, q1ran, q2ran, order) = (
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU64::new(0)),
+    );
+    slow(slow_list, 300, &s1, &order);
+    close(slow_list);
+    submit(q1, &[slow_list]);
+    assert_eq!(signal(q1, f1, 1), S_OK);
+    slow(quick_list, 1, &q1ran, &order);
+    close(quick_list);
+    submit(q2, &[quick_list]);
+    assert_eq!(signal(q2, f2, 1), S_OK);
+    // The quick list is reset and recorded again while the slow one runs.
+    reset(quick_list, a);
+    slow(quick_list, 1, &q2ran, &order);
+    close(quick_list);
+    submit(q2, &[quick_list]);
+    assert_eq!(signal(q2, f2, 2), S_OK);
+    assert!(reaches(f2, 2), "the quick list's submissions ran");
+    assert_eq!(
+        s1.load(SeqCst),
+        0,
+        "before the slow recording ended (not behind it)"
+    );
+    assert_ne!(q2ran.load(SeqCst), 0, "the next recording was not held");
+    assert!(reaches(f1, 1));
+    for l in [slow_list, quick_list] {
+        reset(l, a);
+        assert_eq!(release(l), 0);
+    }
+    assert_eq!(release(a), 0);
+    for o in [q1, q2, f1, f2] {
+        assert_eq!(release(o), 0);
+    }
+}
+
 /// `VICTORY_RESET_DEFER`: a list released after a deferred reset, before
 /// its next close, waits for the list to be free and runs the reset there;
 /// one closed and released waits for its held recording.

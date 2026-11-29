@@ -142,11 +142,15 @@ pub(crate) struct Deferred {
 }
 
 /// When a recording whose reset was deferred may run (`VICTORY_RESET_DEFER`):
-/// the list's previous recording has run, and every submission made before
-/// the reset (`crate::ecl_async`, numbers below `upto`) has been taken
-/// apart, so that its parts were taken from the list before the reset.
+/// the list's previous recording has run, and every submission naming the
+/// list made before the reset (`crate::ecl_async`, numbers below `upto`)
+/// has been taken apart, so that its parts were taken from the list before
+/// the reset. Only this list's: run 723 held each recording for every
+/// earlier submission, a barrier of a frame in the pool (~42 ms a
+/// recording, the pool idle 10.5 -> 15.4 ms a frame).
 pub(crate) struct Gate {
     prev: Option<Arc<Job>>,
+    list: usize,
     upto: u64,
 }
 
@@ -155,7 +159,7 @@ impl Gate {
         self.prev
             .as_ref()
             .is_none_or(|j| *j.done.lock().unwrap_or_else(|e| e.into_inner()))
-            && crate::ecl_async::taken_apart_below(self.upto)
+            && crate::ecl_async::list_clear_below(self.list as This, self.upto)
     }
     /// Waits for it on this thread (a title's thread: a release, or a
     /// reset run at once).
@@ -163,7 +167,7 @@ impl Gate {
         if let Some(j) = &self.prev {
             j.wait();
         }
-        crate::ecl_async::wait_taken_apart_below(self.upto);
+        crate::ecl_async::wait_list_clear_below(self.list as This, self.upto);
     }
 }
 
@@ -224,7 +228,11 @@ pub(crate) fn defer_reset(this: This, upto: u64, body: impl FnOnce() + Send + 's
     let mut recs: Vec<Rec> = Vec::with_capacity(256);
     recs.push(Box::new(body));
     inner.0 = Some(recs);
-    *d.gate.lock().unwrap_or_else(|e| e.into_inner()) = Some(Gate { prev, upto });
+    *d.gate.lock().unwrap_or_else(|e| e.into_inner()) = Some(Gate {
+        prev,
+        list: this as usize,
+        upto,
+    });
     COUNTS_RESET[0].fetch_add(1, Relaxed);
     true
 }
@@ -362,10 +370,6 @@ impl Recorded {
     /// Whether it has run.
     pub(crate) fn done(&self) -> bool {
         *self.0.done.lock().unwrap_or_else(|e| e.into_inner())
-    }
-    /// Waits for it to have run.
-    pub(crate) fn wait(&self) {
-        self.0.wait();
     }
 }
 
@@ -552,6 +556,7 @@ impl Pool {
             COUNTS[4].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
             job.finish();
             self.recheck();
+            crate::ecl_async::recording_done();
         }
     }
 }

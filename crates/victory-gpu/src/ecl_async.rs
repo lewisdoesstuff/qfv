@@ -44,7 +44,7 @@
 //! A live flip (A/B) off sends the next submissions the old way; they go
 //! behind any mark still in their queue's line.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
@@ -82,14 +82,32 @@ struct Item {
 
 #[derive(Default)]
 struct State {
-    /// In the order made.
+    /// In the order made, not yet taken up by `victory-ecl`.
     fifo: VecDeque<Item>,
-    /// Per list: submissions naming it not taken apart yet.
-    pending: HashMap<usize, u32>,
+    /// Per list: the submissions naming it not taken apart yet (taken up
+    /// or not).
+    pending: HashMap<usize, BTreeSet<u64>>,
+    /// Every submission not taken apart yet.
+    open: BTreeSet<u64>,
     /// The next submission's number.
     next: u64,
-    /// Every submission numbered below this is taken apart.
-    done: u64,
+}
+
+impl State {
+    /// Whether item `i` of the fifo may be taken apart now: its
+    /// recordings have run and no earlier submission naming one of its
+    /// lists is still open (a list's submissions are taken apart in order;
+    /// others in any order: each is spliced where its own mark is).
+    fn ready(&self, i: usize) -> bool {
+        let item = &self.fifo[i];
+        item.recorded.iter().all(Recorded::done)
+            && item.lists.iter().all(|l| {
+                self.pending
+                    .get(l)
+                    .and_then(|ids| ids.first())
+                    .is_none_or(|&first| first == item.id)
+            })
+    }
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -134,8 +152,9 @@ pub(crate) fn submit(queue: This, lists: &[This], put: impl FnOnce(u64)) {
     let id = s.next;
     s.next += 1;
     for &l in lists {
-        *s.pending.entry(l as usize).or_default() += 1;
+        s.pending.entry(l as usize).or_default().insert(id);
     }
+    s.open.insert(id);
     let n = PENDING.fetch_add(1, Relaxed) + 1;
     // The mark first: `victory-ecl` looks for it in the line.
     put(id);
@@ -158,7 +177,7 @@ fn start() {
     static STARTED: OnceLock<()> = OnceLock::new();
     STARTED.get_or_init(|| {
         tracing::info!(
-            "submissions return at once; our thread waits for their recordings and gives them to their queues' lines in order (VICTORY_ECL_ASYNC=1)"
+            "submissions return at once; our thread gives each to its queue's line once its recordings have run (VICTORY_ECL_ASYNC=1)"
         );
         let spawned = std::thread::Builder::new()
             .name("victory-ecl".into())
@@ -169,40 +188,52 @@ fn start() {
     });
 }
 
-/// `victory-ecl`: takes the submissions apart in the order made.
+/// `victory-ecl`: takes each submission apart once its recordings have run
+/// (a list's submissions in the order made).
 fn expander() {
     EXPANDER.set(true);
     crate::framelog::keep_on_fast_cores("victory-ecl");
     loop {
         let item = {
             let mut s = state();
-            loop {
-                if let Some(item) = s.as_mut().and_then(|s| s.fifo.pop_front()) {
+            let mut idle: Option<Instant> = None;
+            let item = loop {
+                if let Some(st) = s.as_mut()
+                    && let Some(i) = (0..st.fifo.len()).find(|&i| st.ready(i))
+                    && let Some(item) = st.fifo.remove(i)
+                {
                     break item;
                 }
-                s = WORK.wait(s).unwrap_or_else(|e| e.into_inner());
+                if s.as_ref().is_some_and(|st| !st.fifo.is_empty()) {
+                    idle.get_or_insert_with(Instant::now);
+                }
+                // Woken when a submission is made and when a recording
+                // ends (`recording_done`); the timeout is a safety net.
+                s = WORK
+                    .wait_timeout(s, std::time::Duration::from_millis(5))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            };
+            if let Some(idle) = idle {
+                COUNTS[4].fetch_add(idle.elapsed().as_micros() as u64, Relaxed);
             }
+            item
         };
         crate::gating_priority::apply();
-        let waited = Instant::now();
-        for r in &item.recorded {
-            r.wait();
-        }
-        COUNTS[4].fetch_add(waited.elapsed().as_micros() as u64, Relaxed);
         let lists: Vec<This> = item.lists.iter().map(|&l| l as This).collect();
         crate::queue::expand(item.queue as This, item.id, &lists, item.uploads);
         {
             let mut s = state();
             if let Some(s) = s.as_mut() {
                 for l in &item.lists {
-                    if let Some(n) = s.pending.get_mut(l) {
-                        *n -= 1;
-                        if *n == 0 {
+                    if let Some(ids) = s.pending.get_mut(l) {
+                        ids.remove(&item.id);
+                        if ids.is_empty() {
                             s.pending.remove(l);
                         }
                     }
                 }
-                s.done = item.id + 1;
+                s.open.remove(&item.id);
             }
             PENDING.fetch_sub(1, Relaxed);
         }
@@ -225,15 +256,36 @@ pub(crate) fn next() -> u64 {
     state().as_ref().map_or(0, |s| s.next)
 }
 
-/// Whether every submission numbered below `upto` is taken apart.
-pub(crate) fn taken_apart_below(upto: u64) -> bool {
-    upto == 0 || state().as_ref().is_none_or(|s| s.done >= upto)
+/// A recording ended (`crate::list_defer`'s pool): a submission may be
+/// ready to take apart. The lock first, so that `victory-ecl`, which looks
+/// and then waits under it, cannot miss the wake.
+pub(crate) fn recording_done() {
+    if pending() {
+        drop(state());
+        WORK.notify_one();
+    }
 }
 
-/// Waits until every submission numbered below `upto` is taken apart.
-pub(crate) fn wait_taken_apart_below(upto: u64) {
+/// Whether every submission naming `list` numbered below `upto` is taken
+/// apart.
+pub(crate) fn list_clear_below(list: This, upto: u64) -> bool {
+    state().as_ref().is_none_or(|s| {
+        s.pending
+            .get(&(list as usize))
+            .and_then(|ids| ids.first())
+            .is_none_or(|&first| first >= upto)
+    })
+}
+
+/// Waits until [`list_clear_below`].
+pub(crate) fn wait_list_clear_below(list: This, upto: u64) {
     let mut s = state();
-    while s.as_ref().is_some_and(|s| s.done < upto) {
+    while s.as_ref().is_some_and(|s| {
+        s.pending
+            .get(&(list as usize))
+            .and_then(|ids| ids.first())
+            .is_some_and(|&first| first < upto)
+    }) {
         s = DONE.wait(s).unwrap_or_else(|e| e.into_inner());
     }
 }
@@ -287,7 +339,10 @@ pub(crate) fn drain(inside: bool) {
         return;
     };
     let mut waited = false;
-    while s.as_ref().is_some_and(|s| s.done < upto) {
+    while s
+        .as_ref()
+        .is_some_and(|s| s.open.first().is_some_and(|&first| first < upto))
+    {
         waited = true;
         s = DONE.wait(s).unwrap_or_else(|e| e.into_inner());
     }
@@ -303,12 +358,21 @@ pub(crate) fn line(frames: f64) {
     #[cfg(feature = "diagnostics")]
     hash::line(frames);
     let c: [u64; 10] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
+    let [presents, present_us, old_way] =
+        [0, 1, 2].map(|i| crate::queue::PRESENT_WAITS[i].swap(0, Relaxed));
+    if presents > 0 {
+        tracing::info!(
+            "presents that waited for the last to be shown (VICTORY_ECL_ASYNC) per frame: {:.2}, {:.2} ms; {old_way} waited 250 ms and ran the old way",
+            presents as f64 / frames,
+            present_us as f64 / 1000.0 / frames,
+        );
+    }
     if c[0] == 0 {
         return;
     }
     let ms = |us: u64| us as f64 / 1000.0 / frames;
     tracing::info!(
-        "submissions returned at once (VICTORY_ECL_ASYNC) per frame: {:.1}, {:.1} lists, {:.1} with a recording still running; at most {} not taken apart; victory-ecl waited {:.2} ms for recordings; made to taken apart {:.2} ms summed ({:.2} ms each); {:.2} resets or releases waited {:.2} ms; {:.2} drains waited {:.2} ms",
+        "submissions returned at once (VICTORY_ECL_ASYNC) per frame: {:.1}, {:.1} lists, {:.1} with a recording still running; at most {} not taken apart; victory-ecl stood {:.2} ms with submissions not ready; made to taken apart {:.2} ms summed ({:.2} ms each); {:.2} resets or releases waited {:.2} ms; {:.2} drains waited {:.2} ms",
         c[0] as f64 / frames,
         c[1] as f64 / frames,
         c[2] as f64 / frames,
