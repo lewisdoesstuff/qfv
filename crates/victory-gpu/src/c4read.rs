@@ -330,6 +330,138 @@ pub(crate) fn heap_buffer(device: &ID3D12Device, heap: u32) -> Option<ID3D12Reso
     Some(made)
 }
 
+/// S3.1: a reserved buffer of `tiles` tiles, none mapped: a copy's own
+/// buffer for views and barriers (views on the table itself are refused
+/// past 2^32 elements; and one resource for all copies would be one state).
+pub(crate) fn reserved_buffer(device: &ID3D12Device, tiles: u32) -> Option<ID3D12Resource> {
+    let mut buffer: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation.
+    unsafe {
+        device
+            .CreateReservedResource(
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: u64::from(tiles) * TILE,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut buffer,
+            )
+            .ok()?;
+    }
+    buffer
+}
+
+/// S3.1: changes of copies' own buffers not yet applied: the buffer, its
+/// tile, and the pool's tile (heap index, tile) or nothing.
+type CopyChange = (ID3D12Resource, u32, Option<(u32, u32)>);
+struct CopyChanges(Vec<CopyChange>);
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for CopyChanges {}
+static COPY_PENDING: Mutex<CopyChanges> = Mutex::new(CopyChanges(Vec::new()));
+
+/// S3.1: tile `at` of copy buffer `buffer` maps to the pool's tile, or to
+/// nothing, at the next flush (ahead of the table's changes).
+pub(crate) fn queue_map_on(buffer: &ID3D12Resource, at: u32, to: Option<(u32, u32)>) {
+    COPY_PENDING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .0
+        .push((buffer.clone(), at, to));
+}
+
+/// Applies [`queue_map_on`]'s changes: one call per run of one buffer.
+fn on_copies(queue: &ID3D12CommandQueue) {
+    let changes = std::mem::take(&mut COPY_PENDING.lock().unwrap_or_else(|e| e.into_inner()).0);
+    if changes.is_empty() {
+        return;
+    }
+    let heaps: Vec<ID3D12Heap> = POOL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|h| h.heap.clone())
+        .collect();
+    use windows::core::Interface;
+    // Runs of one buffer and one kind (null, or one heap), in order.
+    let mut i = 0;
+    while i < changes.len() {
+        let raw = changes[i].0.as_raw();
+        let kind = changes[i].2.map(|t| t.0);
+        let mut j = i;
+        while j < changes.len()
+            && changes[j].0.as_raw() == raw
+            && changes[j].2.map(|t| t.0) == kind
+            && j - i < crate::c4table::PER_CALL
+        {
+            j += 1;
+        }
+        let batch = &changes[i..j];
+        i = j;
+        let heap = match kind {
+            Some(h) => match heaps.get(h as usize) {
+                Some(heap) => Some(heap),
+                None => continue,
+            },
+            None => None,
+        };
+        let coords: Vec<D3D12_TILED_RESOURCE_COORDINATE> = batch
+            .iter()
+            .map(|c| D3D12_TILED_RESOURCE_COORDINATE {
+                X: c.1,
+                Y: 0,
+                Z: 0,
+                Subresource: 0,
+            })
+            .collect();
+        let sizes = vec![
+            D3D12_TILE_REGION_SIZE {
+                NumTiles: 1,
+                UseBox: false.into(),
+                Width: 1,
+                Height: 1,
+                Depth: 1,
+            };
+            batch.len()
+        ];
+        let flag = if kind.is_some() {
+            D3D12_TILE_RANGE_FLAG_NONE
+        } else {
+            D3D12_TILE_RANGE_FLAG_NULL
+        };
+        let flags = vec![flag; batch.len()];
+        let starts: Vec<u32> = batch.iter().map(|c| c.2.map_or(0, |t| t.1)).collect();
+        let counts = vec![1u32; batch.len()];
+        // SAFETY: arrays of `batch.len()` entries, alive through the call;
+        // our buffer and heap.
+        unsafe {
+            queue.UpdateTileMappings(
+                &batch[0].0,
+                batch.len() as u32,
+                Some(coords.as_ptr()),
+                Some(sizes.as_ptr()),
+                heap,
+                batch.len() as u32,
+                Some(flags.as_ptr()),
+                Some(starts.as_ptr()),
+                Some(counts.as_ptr()),
+                D3D12_TILE_MAPPING_FLAG_NONE,
+            );
+        }
+        STATS[S_CALLS].fetch_add(1, Relaxed);
+    }
+}
+
 /// S3.1: the table's buffer and GPU address.
 pub(crate) fn table(device: &ID3D12Device) -> Option<(ID3D12Resource, u64)> {
     let table = crate::c4table::table_buffer(device)?;
@@ -627,6 +759,7 @@ pub(crate) fn flush(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
         drop(pool);
         reap(gone);
     }
+    on_copies(queue);
     let changes = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()));
     if changes.is_empty() {
         STATS[S_FLUSH_US].fetch_add(started.elapsed().as_micros() as u64, Relaxed);

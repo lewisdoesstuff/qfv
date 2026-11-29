@@ -3401,6 +3401,10 @@ impl Drop for Shadow {
             crate::lazy_back::dropped(self.id);
         }
         if self.place.is_some() {
+            #[cfg(windows)]
+            if self.is_table() {
+                crate::s31::copy_gone(self.id, (self.start / crate::c4table::TILE) as u32);
+            }
             // Never counted with the copies (`Shadow::placed`).
             if !self.is_table() {
                 crate::inplace::gone(self.window, self.len);
@@ -3819,6 +3823,10 @@ impl Shadow {
         if let Some(va) = self.table_va(self.start) {
             return va - self.bias;
         }
+        // S3.1: addresses are the table's, offsets the own buffer's.
+        if let Some((None, bias)) = &self.place {
+            return self.gpu - bias;
+        }
         // SAFETY: a live buffer.
         unsafe { self.buffer.GetGPUVirtualAddress() }
     }
@@ -3922,13 +3930,23 @@ impl Shadow {
             return None;
         }
         let host = host()?;
-        let (table, va) = crate::c4read::table(&host.device)?;
-        let mut shadow = Shadow::new(table, start as *mut u8, va + start, start, len);
+        let (_, va) = crate::c4read::table(&host.device)?;
+        // Its own buffer on the same tiles, from the 64 KiB line below: views
+        // and barriers go on it; GPU addresses are the table's.
+        let bias = start % crate::c4table::TILE;
+        let first = (start / crate::c4table::TILE) as u32;
+        let tiles = (bias + len).div_ceil(crate::c4table::TILE) as u32;
+        let own = crate::c4read::reserved_buffer(&host.device, tiles)?;
+        crate::host::name(&own, || {
+            format!("title memory {start:#x}+{len:#x} on the C4 table (S3.1)")
+        });
+        let mut shadow = Shadow::new(own.clone(), start as *mut u8, va + start, start, len);
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(len, Ordering::Relaxed);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
-        shadow.place = Some((None, start));
+        shadow.place = Some((None, bias));
+        crate::s31::copy_made(shadow.id, first, tiles, &own);
         crate::s31::placed();
         Some(shadow)
     }

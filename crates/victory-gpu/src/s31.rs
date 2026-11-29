@@ -122,11 +122,36 @@ pub(crate) fn key_of(at: usize) -> Option<Key> {
     decode(keys().get(p)?.load(Relaxed))
 }
 
+/// A copy's own buffer (`crate::c4read::reserved_buffer`).
+struct Res(ID3D12Resource);
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Res {}
+
 enum Event {
     Mapped(u32, Key),
     Unmapped(u32, Key),
     Named(u32),
     Gpu(Key, u32, u32),
+    /// A copy on the table (id, first title tile, tiles, its own buffer).
+    CopyMade(u64, u32, u32, Res),
+    CopyGone(u64, u32),
+}
+
+/// A host copy on the table (`Shadow::tabled`), copy `id`, has its own
+/// buffer of `tiles` tiles from title tile `first`: views and barriers go on
+/// it (views on the table are refused past 2^32 elements, and one resource
+/// for all copies would be one state, §2a). Its tiles follow the pages'.
+pub(crate) fn copy_made(id: u64, first: u32, tiles: u32, buffer: &ID3D12Resource) {
+    if on() {
+        events([Event::CopyMade(id, first, tiles, Res(buffer.clone()))]);
+    }
+}
+
+/// That copy goes.
+pub(crate) fn copy_gone(id: u64, first: u32) {
+    if on() {
+        events([Event::CopyGone(id, first)]);
+    }
 }
 
 /// What happened since the last flush, in order.
@@ -263,6 +288,24 @@ struct Registry {
     /// Keys to push at the next flush.
     due: HashSet<Key>,
     flushes: u64,
+    /// Copies on the table: (first title tile, id) -> (tiles, own buffer).
+    copies: std::collections::BTreeMap<(u32, u64), (u32, Res)>,
+    /// The most tiles of any copy (how far back a lookup by tile looks).
+    longest: u32,
+}
+
+impl Registry {
+    /// Title tile `t` shows the pool's tile `to` (or nothing): every copy
+    /// that holds `t` maps its own tile there too.
+    fn copies_follow(&self, t: u32, to: Option<(u32, u32)>) {
+        let low = t.saturating_sub(self.longest);
+        for (&(first, _), (tiles, buffer)) in self.copies.range((low, 0)..=(t, u64::MAX)) {
+            if first + tiles > t {
+                crate::c4read::queue_map_on(&buffer.0, t - first, to);
+                STATS[S_COPY_TILES].fetch_add(1, Relaxed);
+            }
+        }
+    }
 }
 
 static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
@@ -369,6 +412,8 @@ pub(crate) fn flush(device: &ID3D12Device) {
                 r.shown.entry(key).or_default().insert(t);
                 if let Some(page) = r.pages.get_mut(&key) {
                     map_alias(page, t);
+                    let to = (page.heap, page.tile);
+                    r.copies_follow(t, Some(to));
                 }
             }
             Event::Unmapped(t, key) => {
@@ -378,6 +423,7 @@ pub(crate) fn flush(device: &ID3D12Device) {
                 });
                 if let Some(page) = r.pages.get_mut(&key) {
                     unmap_alias(page, t);
+                    r.copies_follow(t, None);
                 }
                 if empty {
                     r.shown.remove(&key);
@@ -385,6 +431,7 @@ pub(crate) fn flush(device: &ID3D12Device) {
                         for t in std::mem::take(&mut page.mapped) {
                             crate::c4read::disown_tile(t);
                             crate::c4read::queue_map(t, None);
+                            r.copies_follow(t, None);
                         }
                         crate::c4read::give_tile_later(page.heap, page.tile);
                         r.due.remove(&key);
@@ -419,6 +466,7 @@ pub(crate) fn flush(device: &ID3D12Device) {
                     .unwrap_or_default();
                 for a in shown {
                     map_alias(&mut page, a);
+                    r.copies_follow(a, Some((heap, tile)));
                 }
                 r.pages.insert(key, page);
                 r.due.insert(key);
@@ -429,6 +477,26 @@ pub(crate) fn flush(device: &ID3D12Device) {
                     page.gpu.push((off, len, flushes));
                     STATS[S_GPU_RANGES].fetch_add(1, Relaxed);
                 }
+            }
+            Event::CopyMade(id, first, tiles, buffer) => {
+                // The pages it holds that have tiles already.
+                for t in first..first.saturating_add(tiles).min(PAGES as u32) {
+                    if let Some(key) = decode(keys()[t as usize].load(Relaxed))
+                        && let Some(page) = r.pages.get(&key)
+                    {
+                        crate::c4read::queue_map_on(
+                            &buffer.0,
+                            t - first,
+                            Some((page.heap, page.tile)),
+                        );
+                        STATS[S_COPY_TILES].fetch_add(1, Relaxed);
+                    }
+                }
+                r.longest = r.longest.max(tiles);
+                r.copies.insert((first, id), (tiles, buffer));
+            }
+            Event::CopyGone(id, first) => {
+                r.copies.remove(&(first, id));
             }
         }
     }
@@ -546,7 +614,8 @@ const S_PLACED: usize = 16;
 const S_BACK_CLAIMED: usize = 17;
 const S_BACK_LEFT: usize = 18;
 const S_OWNED_SKIPPED: usize = 19;
-static STATS: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
+const S_COPY_TILES: usize = 20;
+static STATS: [AtomicU64; 21] = [const { AtomicU64::new(0) }; 21];
 
 /// A host copy was placed on the table (`Shadow::tabled`).
 pub(crate) fn placed() {
@@ -566,7 +635,7 @@ pub(crate) fn line(frames: f64) {
         .collect();
     let f = |i: usize| s[i] / frames;
     tracing::info!(
-        "S3.1 per frame: {:.1} copies placed on the table, {:.1} pages named ({:.1} asks with no length), {:.1} not views; tiles {:.1} made, {:.1} gone, {} live ({:.0} MB), {:.1} with no tile; aliases {:.1} mapped, {:.1} held by card copies; pushes {:.1} ({:.2} MB, {:.1} mixed, {:.1} declared ranges kept out, {:.1} failed, {:.1} unguarded, {:.1} skipped as owned by the card); copy-back: {:.2} MB claimed for lazy, {:.2} MB of declared writes it could not take; {:.3} ms of flush",
+        "S3.1 per frame: {:.1} copies placed on the table, {:.1} pages named ({:.1} asks with no length), {:.1} not views; tiles {:.1} made, {:.1} gone, {} live ({:.0} MB), {:.1} with no tile; aliases {:.1} mapped, {:.1} held by card copies, {:.1} copies' own tiles mapped; pushes {:.1} ({:.2} MB, {:.1} mixed, {:.1} declared ranges kept out, {:.1} failed, {:.1} unguarded, {:.1} skipped as owned by the card); copy-back: {:.2} MB claimed for lazy, {:.2} MB of declared writes it could not take; {:.3} ms of flush",
         f(S_PLACED),
         f(S_NAMED),
         f(S_UNSIZED),
@@ -578,6 +647,7 @@ pub(crate) fn line(frames: f64) {
         f(S_NO_TILE),
         f(S_ALIASES_MAPPED),
         f(S_HELD),
+        f(S_COPY_TILES),
         f(S_PUSHED),
         f(S_PUSHED_BYTES) / 1e6,
         f(S_MIXED),
