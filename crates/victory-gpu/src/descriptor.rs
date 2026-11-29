@@ -176,6 +176,24 @@ pub(crate) fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
     Some((heap, heap.index(handle)?))
 }
 
+/// `f` on the host heap of every shader-visible view heap that has one
+/// (`crate::record_textures`: an entry is written in each). `f` must not
+/// make or drop a heap.
+#[cfg(windows)]
+pub(crate) fn each_host_view_heap(mut f: impl FnMut(&host::HostHeap)) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped).
+        let heap = unsafe { &*(at as *const Heap) };
+        if heap.samplers() {
+            continue;
+        }
+        if let Some(Some(host)) = heap.host.get() {
+            f(host);
+        }
+    }
+}
+
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap.
 #[cfg(windows)]
@@ -1379,6 +1397,16 @@ fn record(handle: u64, view: View) {
     let inline = (victory_shader::emit::record_buffers_on() && !sampler)
         .then(|| host::buffer_range(&view).map(|r| (r, host::buffer_stride(&view).unwrap_or(0))))
         .flatten();
+    // `VICTORY_RECORD_TEXTURES=1` (stage 2b): a texture view's host heap
+    // entry, its index in dword 3 (0: none, null).
+    #[cfg(windows)]
+    let texture = if sampler {
+        0
+    } else {
+        crate::record_textures::index_for(&view)
+    };
+    #[cfg(not(windows))]
+    let texture = 0u32;
     let [i, generation] = words_for(view);
     // `VICTORY_RECORD_INDEX=1`: a view's record is written whole, dwords
     // 3-7 zero, so a record made over another never carries the old one's
@@ -1394,7 +1422,7 @@ fn record(handle: u64, view: View) {
         // translated shaders read on the card; any other view's dwords 3-7
         // are zero. Written whole here, inside the title's own call, and
         // never later.
-        let mut words = [VIEW_TAG, i, generation, 0, 0, 0, 0, 0];
+        let mut words = [VIEW_TAG, i, generation, texture, 0, 0, 0, 0];
         if let Some(((address, len), stride)) = inline {
             words[4] = address as u32;
             words[5] = (address >> 32) as u32 & 0xFF | stride << 8;
@@ -1406,7 +1434,8 @@ fn record(handle: u64, view: View) {
     } else if victory_shader::emit::record_index_on() && !sampler {
         // SAFETY: as below; a view descriptor is 32 bytes.
         unsafe {
-            (handle as *mut [u32; 8]).write_unaligned([VIEW_TAG, i, generation, 0, 0, 0, 0, 0])
+            (handle as *mut [u32; 8])
+                .write_unaligned([VIEW_TAG, i, generation, texture, 0, 0, 0, 0])
         };
     } else {
         // SAFETY: the handle is a descriptor slot, at least 16 bytes.
@@ -1426,6 +1455,8 @@ fn record(handle: u64, view: View) {
 
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
+    #[cfg(windows)]
+    crate::record_textures::released(resource);
     #[cfg(windows)]
     WAITING
         .lock()

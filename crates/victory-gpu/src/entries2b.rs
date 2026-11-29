@@ -9,13 +9,20 @@
 //! - **by content:** the same key returns the same index;
 //! - **by resource:** the title releases a resource of the host's, and
 //!   its entries retire;
-//! - **by start:** a newer placed texture view at the same start retires
-//!   the older one with another shape;
+//! - **by start:** a newer placed view at the same start, of another
+//!   texture (another resource description), retires the views of the
+//!   older one there; views of the same texture with other view words
+//!   (another format or mip range) stand beside each other;
+//! - **by freeing:** placed entries starting in memory the title frees
+//!   retire. A remap does not retire: the view names the address, and
+//!   what is mapped there is the contents' business (the known-write
+//!   feed), as on the console;
 //! - **retiring is a null first:** the slot is made a null view of its
 //!   kind at once, and its index is free for reuse only after the fence of
 //!   the submission current at retirement has passed, plus [`HOLD`]
 //!   frames;
-//! - **index 0 is null**, never given out.
+//! - **the first indices are null**, never given out: [`Entries::new`]'s
+//!   `first` (the caller's nulls by dimension).
 //!
 //! Typed views of buffers are not entries (run 784: ring typed views are
 //! 300-600 new a frame, never seen again): they are one view per (buffer,
@@ -30,9 +37,10 @@ pub(crate) const HOLD: u64 = 4;
 /// the hash of the view's words.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub(crate) enum Key {
-    /// A view of placed memory: its start address and the hash of its
-    /// shape (resource description and view words but the address).
-    Placed(u64, u64),
+    /// A view of placed memory: its start address, the hash of its
+    /// resource description, and the hash of the view's words but the
+    /// address.
+    Placed(u64, u64, u64),
     /// A view of a resource the host made: the resource and the hash of
     /// the view's words.
     Resource(usize, u64),
@@ -66,10 +74,10 @@ pub(crate) struct Entries {
 }
 
 impl Entries {
-    /// A table of `cap` indices (1..cap; 0 is null).
-    pub(crate) fn new(cap: u32) -> Self {
+    /// A table of indices `first..cap` (those below `first` are null).
+    pub(crate) fn new(first: u32, cap: u32) -> Self {
         Self {
-            next: 1,
+            next: first.max(1),
             cap,
             ..Default::default()
         }
@@ -83,11 +91,15 @@ impl Entries {
             self.counts[1] += 1;
             return Some(i);
         }
-        // A newer placed view at the same start, of another shape, retires
-        // the older ones there.
-        if let Key::Placed(start, _) = key
-            && let Some(old) = self.by_start.remove(&start)
+        // A newer placed view at the same start, of another texture,
+        // retires the older texture's views there.
+        if let Key::Placed(start, texture, _) = key
+            && let Some(there) = self.by_start.get_mut(&start)
         {
+            let (old, same): (Vec<_>, Vec<_>) = there
+                .drain(..)
+                .partition(|(k, _)| !matches!(k, Key::Placed(_, t, _) if *t == texture));
+            *there = same;
             for (k, i) in old {
                 self.retire(k, i, slots);
             }
@@ -110,7 +122,7 @@ impl Entries {
         }
         self.by_key.insert(key, index);
         match key {
-            Key::Placed(start, _) => self.by_start.entry(start).or_default().push((key, index)),
+            Key::Placed(start, ..) => self.by_start.entry(start).or_default().push((key, index)),
             Key::Resource(r, _) => self.by_resource.entry(r).or_default().push((key, index)),
         }
         self.counts[0] += 1;
@@ -124,9 +136,9 @@ impl Entries {
         }
     }
 
-    /// `[at, at + len)` shows other memory now: placed entries starting
-    /// there retire.
-    pub(crate) fn remapped(&mut self, at: u64, len: u64, slots: &mut impl Slots) {
+    /// The title freed `[at, at + len)`: placed entries starting there
+    /// retire.
+    pub(crate) fn freed(&mut self, at: u64, len: u64, slots: &mut impl Slots) {
         let starts: Vec<u64> = self
             .by_start
             .range(at..at.saturating_add(len))
@@ -189,29 +201,40 @@ mod tests {
 
     #[test]
     fn the_same_view_is_found_again_and_zero_is_never_given() {
-        let mut e = Entries::new(16);
+        let mut e = Entries::new(1, 16);
         let mut s = Fake::default();
-        let a = e.index(Key::Placed(0x1000, 7), &mut s).unwrap();
+        let a = e.index(Key::Placed(0x1000, 7, 1), &mut s).unwrap();
         assert_ne!(a, 0);
-        assert_eq!(e.index(Key::Placed(0x1000, 7), &mut s), Some(a));
+        assert_eq!(e.index(Key::Placed(0x1000, 7, 1), &mut s), Some(a));
         assert_eq!(s.made, vec![a]);
         assert_eq!(e.counts[..2], [1, 1]);
     }
 
     #[test]
-    fn a_new_shape_at_the_same_start_retires_the_old_null_first() {
-        let mut e = Entries::new(16);
+    fn a_new_texture_at_the_same_start_retires_the_old_null_first() {
+        let mut e = Entries::new(1, 16);
         let mut s = Fake::default();
-        let a = e.index(Key::Placed(0x1000, 7), &mut s).unwrap();
-        let b = e.index(Key::Placed(0x1000, 8), &mut s).unwrap();
-        assert_ne!(a, b);
-        assert_eq!(s.nulled, vec![a]);
+        let a = e.index(Key::Placed(0x1000, 7, 1), &mut s).unwrap();
+        // Another view of the same texture (another format): both stand.
+        let a2 = e.index(Key::Placed(0x1000, 7, 2), &mut s).unwrap();
+        let b = e.index(Key::Placed(0x1000, 8, 1), &mut s).unwrap();
+        assert!(a != b && a2 != b && a != a2);
+        assert_eq!(s.nulled, vec![a, a2]);
         assert_eq!(e.live(), 1);
     }
 
     #[test]
+    fn the_first_indices_are_never_given() {
+        let mut e = Entries::new(16, 18);
+        let mut s = Fake::default();
+        assert_eq!(e.index(Key::Resource(1, 0), &mut s), Some(16));
+        assert_eq!(e.index(Key::Resource(2, 0), &mut s), Some(17));
+        assert_eq!(e.index(Key::Resource(3, 0), &mut s), None);
+    }
+
+    #[test]
     fn a_retired_index_waits_for_its_fence_and_hold() {
-        let mut e = Entries::new(3); // indices 1 and 2
+        let mut e = Entries::new(1, 3); // indices 1 and 2
         let mut s = Fake::default();
         e.advance(10, 9, 100);
         let a = e.index(Key::Resource(1, 0), &mut s).unwrap();
@@ -231,26 +254,26 @@ mod tests {
     }
 
     #[test]
-    fn a_remap_retires_placed_entries_that_start_in_it() {
-        let mut e = Entries::new(16);
+    fn freeing_retires_placed_entries_that_start_in_it() {
+        let mut e = Entries::new(1, 16);
         let mut s = Fake::default();
-        e.index(Key::Placed(0x10000, 1), &mut s);
-        e.index(Key::Placed(0x30000, 1), &mut s);
-        e.remapped(0x10000, 0x10000, &mut s);
+        e.index(Key::Placed(0x10000, 1, 1), &mut s);
+        e.index(Key::Placed(0x30000, 1, 1), &mut s);
+        e.freed(0x10000, 0x10000, &mut s);
         assert_eq!(e.live(), 1);
         assert_eq!(s.nulled.len(), 1);
     }
 
     #[test]
     fn a_descriptor_that_cannot_be_made_gives_no_index() {
-        let mut e = Entries::new(16);
+        let mut e = Entries::new(1, 16);
         let mut s = Fake {
             refuse: true,
             ..Default::default()
         };
-        assert_eq!(e.index(Key::Placed(0x1000, 1), &mut s), None);
+        assert_eq!(e.index(Key::Placed(0x1000, 1, 1), &mut s), None);
         assert_eq!(e.counts[3], 1);
         s.refuse = false;
-        assert!(e.index(Key::Placed(0x1000, 1), &mut s).is_some());
+        assert!(e.index(Key::Placed(0x1000, 1, 1), &mut s).is_some());
     }
 }

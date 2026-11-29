@@ -2737,6 +2737,38 @@ impl HostHeap {
         self.keep(index, buffer.cloned());
     }
 
+    /// Makes slot `index` (a dynamic one) the host descriptor of `view`
+    /// (`crate::record_textures`' entries): whether it could.
+    pub(crate) fn view_at(&self, index: u32, view: &View) -> bool {
+        match make(view, self.cpu(index)) {
+            Some(kept) => {
+                self.keep(index, kept);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Makes slot `index` (a dynamic one) a null view of `view`'s kind.
+    pub(crate) fn null_view_at(&self, index: u32, view: &View) {
+        null_for(view, self.cpu(index));
+        self.keep(index, None);
+    }
+
+    /// Makes slot `index` (a dynamic one) a null shader resource view of
+    /// D3D12 SRV dimension `dimension` (1 a buffer, 2-10 textures).
+    pub(crate) fn null_srv_at(&self, index: u32, dimension: u32) {
+        let at = self.cpu(index);
+        if dimension == 1 {
+            null_buffer_view(at);
+        } else {
+            let mut words = [0u32; 10];
+            words[1] = dimension;
+            null_like(&words, at);
+        }
+        self.keep(index, None);
+    }
+
     /// Writes `words` at byte `at` of this heap's strides buffer (the
     /// shaders' `SLOT_STRIDES`), if it has one.
     pub(crate) fn strides_write(&self, at: u32, words: &[u32]) -> bool {

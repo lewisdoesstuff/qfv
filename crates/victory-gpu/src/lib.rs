@@ -151,6 +151,8 @@ pub use vram_home::{
 #[cfg(feature = "diagnostics")]
 mod r1probe;
 mod record_roots;
+#[cfg(windows)]
+mod record_textures;
 mod record_windows;
 #[cfg(all(windows, test))]
 mod slot_rewrite_tests;

@@ -2500,6 +2500,8 @@ impl State {
         // (made once per heap).
         if let Some(host) = heap.host() {
             crate::record_windows::ready(host);
+            // `VICTORY_RECORD_TEXTURES`: its run of texture entries.
+            crate::record_textures::ready(host);
         }
         // Tests: a heap in plain process memory (no push holds it) has its
         // records copied into the list's upload memory at each bind, as

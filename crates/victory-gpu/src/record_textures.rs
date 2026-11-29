@@ -1,0 +1,408 @@
+//! Stage 2b-1 (`VICTORY_RECORD_TEXTURES=1`, with `VICTORY_RECORD_BUFFERS=1`
+//! and without `VICTORY_SLOT_VIEW`; gpu/stage2b-design.md §3, §12): shader
+//! views of textures are host heap entries by content ([`crate::entries2b`]),
+//! and the record the title's create call gets holds the entry's index in
+//! dword 3. Translated shaders read the view at
+//! `ResourceDescriptorHeap[base + dw3]`, `base` the dword at
+//! [`RECORD_TEXTURES_AT`] of the heap's strides buffer.
+//!
+//! - Each shader-visible host view heap gets a run of [`RANGE`] dynamic
+//!   slots once ([`ready`], beside `crate::record_windows`'), its first
+//!   [`RECORD_TEXTURE_NULLS`] null views by SRV dimension, and the run's
+//!   first slot at [`RECORD_TEXTURES_AT`].
+//! - An entry's descriptor is written once, when the entry is made, in
+//!   every ready heap; a heap made ready later gets every live entry.
+//! - Retiring makes the slot a null view of its kind at once; the index
+//!   waits out the submission current then plus `entries2b::HOLD` frames.
+//! - Views of buffers, typed or not, unordered views and samplers are not
+//!   entries (dword 3 zero): 2a reads buffers by the inline fields, typed
+//!   buffers are a later piece, and tables that hold a write stay filled.
+//! - A placed texture view whose descriptor cannot be made yet (its memory
+//!   not mapped, say) still gets its index, a null slot, and is made again
+//!   when memory at its start is remapped ([`remapped`]): the title writes
+//!   no descriptor when it maps pages, and its record holds the index for
+//!   good. A remap retires nothing: the view names the address, and what
+//!   is mapped there is the contents' business (the known-write feed), as
+//!   on the console.
+//!
+//! shortcut: nothing tells the host that the title freed memory a placed
+//! texture lay in (`inplace::title_memory_freeing` is the remap's), so
+//! placed entries retire only when another texture's view is made at
+//! their start; the table's counts say whether that holds.
+//! shortcut: what a texture view shows is fixed when its entry is made; a
+//! texture whose levels on demand (`crate::tiles::show_from`) later start
+//! elsewhere keeps the old first level until piece 2 remakes it.
+//! shortcut: the draw walk does not yet see which entries a draw reads, so
+//! nothing uploads or makes resident by them (piece 3's draw log). Not for
+//! runs before that.
+
+use std::collections::{BTreeMap, HashMap};
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
+
+use victory_shader::emit::{RECORD_TEXTURE_NULLS, RECORD_TEXTURES_AT};
+
+use crate::descriptor::View;
+use crate::descriptor::host::HostHeap;
+use crate::entries2b::{Entries, Key, Slots};
+
+/// The dynamic slots each host view heap gives the entries (run 786: ~39k
+/// live viewed textures at the house).
+pub(crate) const RANGE: u32 = 1 << 16;
+
+/// Whether texture views are entries (read once; needs 2a's 32-byte
+/// records and no slot view table).
+pub(crate) fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var_os("VICTORY_RECORD_TEXTURES").is_some_and(|v| v != "0");
+        if !asked {
+            return false;
+        }
+        let buffers = victory_shader::emit::record_buffers_on();
+        let slot_view = victory_shader::emit::slot_view_on();
+        if !buffers || slot_view {
+            tracing::warn!(
+                buffers,
+                slot_view,
+                "VICTORY_RECORD_TEXTURES needs VICTORY_RECORD_BUFFERS=1 and no VICTORY_SLOT_VIEW: off"
+            );
+            return false;
+        }
+        true
+    })
+}
+
+struct State {
+    entries: Entries,
+    /// Per index, the view it holds: for heaps made ready later, and for
+    /// the null of its kind when it retires.
+    views: Vec<Option<View>>,
+    /// The ready heaps (by id) and their run's first slot.
+    bases: HashMap<u64, u32>,
+    /// Placed entries whose descriptor could not be made, by start.
+    pending: BTreeMap<u64, Vec<u32>>,
+}
+
+static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+/// Since the start, for the line: views given no index (not a texture
+/// view, refused), placed entries left null to make later, and of those
+/// made by a remap.
+static PASSED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn state() -> std::sync::MutexGuard<'static, Option<State>> {
+    STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `f` on the state, made at first use, with the submission and frame
+/// current now.
+fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
+    let mut guard = state();
+    let state = guard.get_or_insert_with(|| State {
+        entries: Entries::new(RECORD_TEXTURE_NULLS, RANGE),
+        views: Vec::new(),
+        bases: HashMap::new(),
+        pending: BTreeMap::new(),
+    });
+    state.entries.advance(
+        crate::host::started(),
+        crate::host::finished(),
+        crate::queue::frames_presented(),
+    );
+    let r = f(state);
+    ANY_PENDING.store(!state.pending.is_empty(), Relaxed);
+    r
+}
+
+/// Whether any entry waits for a remap ([`remapped`] takes no lock without).
+static ANY_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// The words of a view hashed, for its key.
+fn hash(words: &[u32]) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    words.hash(&mut h);
+    h.finish()
+}
+
+/// `view`'s key if it is a shader view of a texture.
+fn key(view: &View) -> Option<Key> {
+    const BUFFER: u32 = 1;
+    match view {
+        View::Shader(resource, desc) => {
+            let r = *resource as crate::object::This;
+            if crate::resource::buffer_bytes(r).is_some() || desc.is_some_and(|d| d[1] == BUFFER) {
+                return None;
+            }
+            Some(Key::Resource(*resource, desc.map_or(0, |d| hash(&d) | 1)))
+        }
+        View::Placed(false, resource, desc) if resource[0] != BUFFER => {
+            let start = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            // As `resource::texture_at`'s key: words 1 and 13 are the
+            // layout's filler, not part of the texture.
+            let mut texture = *resource;
+            texture[1] = 0;
+            texture[13] = 0;
+            let mut words = [0u32; 14];
+            words[..10].copy_from_slice(&desc[..10]);
+            words[10..].copy_from_slice(&desc[12..]);
+            Some(Key::Placed(start, hash(&texture), hash(&words)))
+        }
+        _ => None,
+    }
+}
+
+/// The caller's side of the table: descriptors in every ready heap.
+struct Made<'a> {
+    /// The view an index is made for (none when only retiring).
+    view: Option<&'a View>,
+    views: &'a mut Vec<Option<View>>,
+    bases: &'a HashMap<u64, u32>,
+    pending: &'a mut BTreeMap<u64, Vec<u32>>,
+}
+
+impl Made<'_> {
+    fn each(&self, mut f: impl FnMut(&HostHeap, u32)) {
+        crate::descriptor::each_host_view_heap(|heap| {
+            if let Some(&base) = self.bases.get(&heap.heap_id()) {
+                f(heap, base);
+            }
+        });
+    }
+}
+
+impl Slots for Made<'_> {
+    fn make(&mut self, index: u32, key: &Key) -> bool {
+        let Some(view) = self.view else {
+            return false;
+        };
+        // No heap ready yet: made in each as it becomes ready.
+        let mut made = true;
+        self.each(|heap, base| made &= heap.view_at(base + index, view));
+        if !made {
+            self.each(|heap, base| heap.null_view_at(base + index, view));
+            // A placed texture: null until a remap there makes it.
+            let &Key::Placed(start, ..) = key else {
+                return false;
+            };
+            self.pending.entry(start).or_default().push(index);
+            PASSED[2].fetch_add(1, Relaxed);
+        }
+        let at = index as usize;
+        if self.views.len() <= at {
+            self.views.resize(at + 1, None);
+        }
+        self.views[at] = Some(view.clone());
+        true
+    }
+
+    fn null(&mut self, index: u32, key: &Key) {
+        if let &Key::Placed(start, ..) = key
+            && let Some(there) = self.pending.get_mut(&start)
+        {
+            there.retain(|&i| i != index);
+            if there.is_empty() {
+                self.pending.remove(&start);
+            }
+        }
+        let Some(view) = self.views.get_mut(index as usize).and_then(Option::take) else {
+            return;
+        };
+        self.each(|heap, base| heap.null_view_at(base + index, &view));
+    }
+}
+
+/// The index for `view`'s record (dword 3): its entry's, made if new; 0
+/// (null) for views that are not entries or could not be made.
+pub(crate) fn index_for(view: &View) -> u32 {
+    if !on() {
+        return 0;
+    }
+    let Some(key) = key(view) else {
+        PASSED[0].fetch_add(1, Relaxed);
+        return 0;
+    };
+    let index = with(|s| {
+        let mut slots = Made {
+            view: Some(view),
+            views: &mut s.views,
+            bases: &s.bases,
+            pending: &mut s.pending,
+        };
+        s.entries.index(key, &mut slots)
+    });
+    index.unwrap_or_else(|| {
+        PASSED[1].fetch_add(1, Relaxed);
+        0
+    })
+}
+
+/// The title released `resource`: its views' entries retire.
+pub(crate) fn released(resource: usize) {
+    if !on() {
+        return;
+    }
+    with(|s| {
+        let mut slots = Made {
+            view: None,
+            views: &mut s.views,
+            bases: &s.bases,
+            pending: &mut s.pending,
+        };
+        s.entries.released(resource, &mut slots);
+    });
+}
+
+/// `[at, at + len)` shows other memory now: placed entries starting there
+/// that were left null are made again.
+pub(crate) fn remapped(at: u64, len: u64) {
+    if !on() || !ANY_PENDING.load(Relaxed) {
+        return;
+    }
+    with(|s| {
+        let starts: Vec<u64> = s
+            .pending
+            .range(at..at.saturating_add(len))
+            .map(|(&start, _)| start)
+            .collect();
+        for start in starts {
+            let Some(indices) = s.pending.remove(&start) else {
+                continue;
+            };
+            let mut still = Vec::new();
+            for index in indices {
+                let Some(view) = s.views.get(index as usize).and_then(Option::as_ref) else {
+                    continue;
+                };
+                let mut made = true;
+                crate::descriptor::each_host_view_heap(|heap| {
+                    if let Some(&base) = s.bases.get(&heap.heap_id()) {
+                        made &= heap.view_at(base + index, view);
+                    }
+                });
+                if made {
+                    PASSED[3].fetch_add(1, Relaxed);
+                } else {
+                    crate::descriptor::each_host_view_heap(|heap| {
+                        if let Some(&base) = s.bases.get(&heap.heap_id()) {
+                            heap.null_view_at(base + index, view);
+                        }
+                    });
+                    still.push(index);
+                }
+            }
+            if !still.is_empty() {
+                s.pending.insert(start, still);
+            }
+        }
+    });
+}
+
+/// Makes `heap`'s run if it is not yet (once per heap): the nulls, every
+/// live entry, and the base in its strides buffer.
+pub(crate) fn ready(heap: &HostHeap) {
+    if !on() {
+        return;
+    }
+    with(|s| {
+        if s.bases.contains_key(&heap.heap_id()) {
+            return;
+        }
+        let Some(base) = heap.dynamic(RANGE) else {
+            tracing::warn!(
+                "VICTORY_RECORD_TEXTURES: no dynamic slots for the entries; this heap's textures read null"
+            );
+            return;
+        };
+        for d in 0..RECORD_TEXTURE_NULLS {
+            // 0 and the dimensions past 10 read as 2D.
+            heap.null_srv_at(base + d, if (1..=10).contains(&d) { d } else { 4 });
+        }
+        let mut live = 0u32;
+        for (i, view) in s.views.iter().enumerate() {
+            if let Some(view) = view {
+                if !heap.view_at(base + i as u32, view) {
+                    heap.null_view_at(base + i as u32, view);
+                }
+                live += 1;
+            }
+        }
+        // (Kept even without a strides buffer, so the run is not reserved
+        // again at the next bind.)
+        s.bases.insert(heap.heap_id(), base);
+        if !heap.strides_write(RECORD_TEXTURES_AT, &[base]) {
+            tracing::warn!("VICTORY_RECORD_TEXTURES: a view heap without a strides buffer");
+            return;
+        }
+        tracing::info!(
+            base,
+            live,
+            "VICTORY_RECORD_TEXTURES: a view heap's entries made"
+        );
+    });
+}
+
+/// For the frame line: live entries and those null waiting for a remap,
+/// then since the start made, found again, retired, refused (full or not
+/// made), views that were not texture views, placed entries left null,
+/// and of those made by a remap.
+#[allow(dead_code)]
+pub(crate) fn counts() -> [u64; 9] {
+    let guard = state();
+    let Some(s) = guard.as_ref() else {
+        return [0; 9];
+    };
+    let c = s.entries.counts;
+    let waiting = s.pending.values().map(Vec::len).sum::<usize>() as u64;
+    [
+        s.entries.live() as u64,
+        waiting,
+        c[0],
+        c[1],
+        c[2],
+        c[3],
+        PASSED[0].load(Relaxed),
+        PASSED[2].load(Relaxed),
+        PASSED[3].load(Relaxed),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn texture_views_of_one_placed_texture_share_the_texture_hash() {
+        let mut resource = [0u32; 14];
+        resource[0] = 3; // 2D
+        resource[4] = 256;
+        let mut a = [0u32; 16];
+        a[1] = 4;
+        a[10] = 0x1_0000;
+        let mut b = a;
+        b[0] = 28; // another format
+        let mut filler = resource;
+        filler[1] = 0xDEAD;
+        let ka = key(&View::Placed(false, resource, a)).unwrap();
+        let kb = key(&View::Placed(false, filler, b)).unwrap();
+        match (ka, kb) {
+            (Key::Placed(sa, ta, va), Key::Placed(sb, tb, vb)) => {
+                assert_eq!((sa, ta), (sb, tb), "same start and texture");
+                assert_ne!(va, vb, "other view words");
+            }
+            _ => panic!("placed keys"),
+        }
+    }
+
+    #[test]
+    fn buffers_and_unordered_views_are_not_entries() {
+        let mut buffer = [0u32; 14];
+        buffer[0] = 1;
+        assert!(key(&View::Placed(false, buffer, [0; 16])).is_none());
+        let mut texture = [0u32; 14];
+        texture[0] = 3;
+        assert!(key(&View::Placed(true, texture, [0; 16])).is_none());
+        assert!(key(&View::Constant(0x1000, 256)).is_none());
+    }
+}
