@@ -206,10 +206,36 @@ pub(crate) fn explain(at: usize, len: usize) -> String {
 }
 
 /// Whether `[at, at + len)` was written after `seen` ([`now`]), at its
-/// addresses or in the physical pages they show.
+/// addresses or in the physical pages they show. (For consumers without a
+/// cache of their own, as S3.2's.)
+#[allow(dead_code)]
 pub(crate) fn written_since(at: usize, len: usize, seen: u64) -> bool {
-    let end = at.saturating_add(len);
     let runs = crate::inplace::physical_runs(at, len);
+    written_in(at, len, &runs, seen)
+}
+
+/// [`written_since`] for a consumer that keeps the range's physical runs
+/// (`cache`; `None`: not taken yet): taken once, and again after its
+/// addresses were written or remapped (a remap notes the addresses, and
+/// what they show is asked anew). No lock of the views map otherwise
+/// (run 773: ~7.5 µs a texture refresh with it, ~5,000 a second).
+pub(crate) fn written_since_cached(
+    at: usize,
+    len: usize,
+    seen: u64,
+    cache: &Mutex<Option<Vec<(usize, usize, usize)>>>,
+) -> bool {
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let runs = cache.get_or_insert_with(|| crate::inplace::physical_runs(at, len));
+    let written = written_in(at, len, runs, seen);
+    if written {
+        *cache = None;
+    }
+    written
+}
+
+fn written_in(at: usize, len: usize, runs: &[(usize, usize, usize)], seen: u64) -> bool {
+    let end = at.saturating_add(len);
     let pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
     if pages
         .range((0, at / PAGE)..(0, end.div_ceil(PAGE)))
@@ -217,12 +243,41 @@ pub(crate) fn written_since(at: usize, len: usize, seen: u64) -> bool {
     {
         return true;
     }
-    runs.into_iter().any(|(section, byte, n)| {
+    runs.iter().any(|&(section, byte, n)| {
         pages
             .range((section, byte / PAGE)..(section, (byte + n).div_ceil(PAGE)))
             .any(|(_, &s)| s > seen)
     })
 }
+
+/// Whether the feed is taking notes (for the runtime's callers).
+pub fn known_writes_on() -> bool {
+    on()
+}
+
+/// The title unmapped a page from one address, and `[at, at + len)` is
+/// another address that shows the same page (from the runtime's own page
+/// table): what the title wrote through the address it unmapped is here
+/// too (U4: the title maps existing pages for a moment, ~21 a frame, and
+/// unmaps them; run 773's BC textures changed with no other writer).
+/// Noted by address only.
+pub fn title_alias_unmapped(at: usize, len: usize) {
+    if len == 0 || !on() {
+        return;
+    }
+    ALIAS_UNMAPS[0].fetch_add(1, Relaxed);
+    ALIAS_UNMAPS[1].fetch_add(len as u64, Relaxed);
+    let seq = SEQ.fetch_add(1, Relaxed) + 1;
+    let len = len.min(MOST * PAGE);
+    let end = at.saturating_add(len);
+    let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+    for page in at / PAGE..end.div_ceil(PAGE) {
+        pages.insert((0, page), seq);
+    }
+}
+
+/// [`title_alias_unmapped`]'s calls and bytes, since the last line.
+pub(crate) static ALIAS_UNMAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// The layout library (`xg_xs.dll`'s copy into a subresource) wrote
 /// `[at, at + len)` of a texture.

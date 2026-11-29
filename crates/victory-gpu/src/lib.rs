@@ -315,7 +315,9 @@ pub use host::on_failure;
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_view};
 #[cfg(windows)]
-pub use known_writes::layout_copy as texture_layout_copied;
+pub use known_writes::{
+    known_writes_on, layout_copy as texture_layout_copied, title_alias_unmapped,
+};
 #[cfg(windows)]
 pub use watch::{
     Remapping, Writing as KernelWrite, lock_waits, set_title_alias_writer, title_memory_committed,

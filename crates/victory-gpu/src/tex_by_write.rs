@@ -85,8 +85,16 @@ pub(crate) fn learned(at: usize) -> bool {
 /// Before a refresh of a texture at `[at, at + len)` that last took the
 /// feed at `seen` (0: never detiled): whether the feed says written, and
 /// whether the refresh is skipped (`trust`, detiled before, not written).
-pub(crate) fn before(at: usize, len: usize, seen: u64, trust: bool) -> (bool, bool) {
-    let written = seen == 0 || crate::known_writes::written_since(at, len, seen);
+/// `runs`: the texture's own cache of its physical runs
+/// ([`crate::known_writes::written_since_cached`]).
+pub(crate) fn before(
+    at: usize,
+    len: usize,
+    seen: u64,
+    trust: bool,
+    runs: &std::sync::Mutex<Option<Vec<(usize, usize, usize)>>>,
+) -> (bool, bool) {
+    let written = seen == 0 || crate::known_writes::written_since_cached(at, len, seen, runs);
     let skip = trust && !written;
     if skip {
         tally(4, len);
@@ -215,6 +223,13 @@ fn tally(slot: usize, len: usize) {
             );
         }
     }
+    let vn = crate::known_writes::ALIAS_UNMAPS[0].swap(0, Relaxed);
+    let vb = crate::known_writes::ALIAS_UNMAPS[1].swap(0, Relaxed);
+    noted += &format!(
+        " aliases of unmapped pages {:.0}/s {:.1} MB/s",
+        vn as f64 / secs,
+        vb as f64 / secs / 1e6
+    );
     let spent = spent_line();
     tracing::info!(
         "texture by write (VICTORY_TEX_BY_WRITE) refreshes{line}; known writes:{noted}; texture path by state{spent}"

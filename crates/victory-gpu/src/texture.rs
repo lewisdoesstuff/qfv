@@ -97,6 +97,8 @@ pub(crate) struct Staging {
     detiles: std::sync::atomic::AtomicU64,
     /// A writer we do not know of changed it: it stays on the asking.
     asks: std::sync::atomic::AtomicBool,
+    /// Its memory's physical runs, for the feed (taken on first ask).
+    runs: Mutex<Option<Vec<(usize, usize, usize)>>>,
     /// The console description's width, height and format (words 4, 6,
     /// 8), for the lines that name such textures.
     shape: [u32; 3],
@@ -1659,7 +1661,7 @@ impl Staging {
         let trust = crate::tex_by_write::trusted()
             && !self.asks.load(Relaxed)
             && !crate::tex_by_write::learned(at);
-        let (written, skip) = crate::tex_by_write::before(at, len, seen, trust);
+        let (written, skip) = crate::tex_by_write::before(at, len, seen, trust, &self.runs);
         if skip {
             #[cfg(feature = "diagnostics")]
             self.kept("by write");
@@ -3284,6 +3286,7 @@ fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
         by_write: std::sync::atomic::AtomicU64::new(0),
         detiles: std::sync::atomic::AtomicU64::new(0),
         asks: std::sync::atomic::AtomicBool::new(false),
+        runs: Mutex::new(None),
         shape,
     });
     map.insert(resource as usize, s.clone());
