@@ -73,9 +73,6 @@ fn read_va() -> bool {
     crate::toggled!("VICTORY_C4_READ_VA", on)
 }
 
-/// The table's GPU address (0 until it is made).
-static TABLE_VA: AtomicU64 = AtomicU64::new(0);
-
 struct PoolHeap {
     /// None once let go (all its tiles free, the card done with them): the
     /// slot is reused by the next heap made.
@@ -234,14 +231,20 @@ static OWNED: Mutex<BTreeMap<u32, u32>> = Mutex::new(BTreeMap::new());
 
 /// The table's GPU address of title memory `[address, address + len)` if
 /// every page of it is held in the table by a copy on tiles of ours
-/// (`crate::c4push::gpu_va`), whatever `VICTORY_C4_READ_VA` says.
+/// (`crate::c4push::gpu_va`), whatever `VICTORY_C4_READ_VA` says. A range
+/// across a 4 GiB line (two of the table's parts) has no one address: none
+/// (counted).
 pub(crate) fn table_covers(address: u64, len: u64) -> Option<u64> {
-    let base = TABLE_VA.load(Relaxed);
-    if base == 0 || !on() {
+    if !on() {
         return None;
     }
     let end = address.checked_add(len.max(1))?;
     if end > SPAN {
+        return None;
+    }
+    let va = crate::c4table::part_va(address)?;
+    if !crate::c4table::one_part(address, len) {
+        STATS[S_COVERS_ACROSS].fetch_add(1, Relaxed);
         return None;
     }
     let (mut t, last) = ((address / TILE) as u32, end.div_ceil(TILE) as u32);
@@ -253,7 +256,7 @@ pub(crate) fn table_covers(address: u64, len: u64) -> Option<u64> {
         }
         t = first + n;
     }
-    Some(base + address)
+    Some(va)
 }
 
 /// Diagnostics (`crate::r1probe`): the title tiles held in the table now
@@ -299,11 +302,45 @@ pub(crate) fn disown_tile(t: u32) {
 /// S3.1: title tile `t` maps to the pool's tile (heap index, tile) at the
 /// next flush, or to nothing.
 pub(crate) fn queue_map(t: u32, to: Option<(u32, u32)>) {
-    PENDING.lock().unwrap_or_else(|e| e.into_inner()).push((
-        t,
-        1,
-        to.map(|(heap, tile)| (heap, vec![(tile, 1)])),
-    ));
+    queue_change(t, 1, to.map(|(heap, tile)| (heap, vec![(tile, 1)])));
+}
+
+/// Title tiles `[first, first + n)` map to heap `to.0`'s runs `to.1` (`n`
+/// tiles in all, in order), or to nothing, at the next flush: queued cut
+/// at the table's parts, so that each change is of one part.
+fn queue_change(first: u32, n: u32, to: Option<(u32, Vec<(u32, u32)>)>) {
+    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::c4table::one_part(u64::from(first) * TILE, u64::from(n) * TILE) {
+        pending.push((first, n, to));
+        return;
+    }
+    for (_, _, count, before) in crate::c4table::pieces(first, n) {
+        let runs = to
+            .as_ref()
+            .map(|(heap, runs)| (*heap, runs_slice(runs, before, count)));
+        pending.push((first + before, count, runs));
+    }
+}
+
+/// Tiles `[skip, skip + n)` of `runs` (runs of a heap's tiles, in order) as
+/// runs.
+fn runs_slice(runs: &[(u32, u32)], skip: u32, n: u32) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    let (mut skip, mut left) = (skip, n);
+    for &(first, count) in runs {
+        if left == 0 {
+            break;
+        }
+        if skip >= count {
+            skip -= count;
+            continue;
+        }
+        let take = (count - skip).min(left);
+        out.push((first + skip, take));
+        left -= take;
+        skip = 0;
+    }
+    out
 }
 
 /// S3.1: one tile of the pool: the heap's index and the tile in it.
@@ -493,14 +530,17 @@ fn on_copies(queue: &ID3D12CommandQueue) {
     }
 }
 
-/// S3.1: the table's buffer and GPU address.
-pub(crate) fn table(device: &ID3D12Device) -> Option<(ID3D12Resource, u64)> {
-    let table = crate::c4table::table_buffer(device)?;
-    if TABLE_VA.load(Relaxed) == 0 {
-        // SAFETY: a plain query.
-        TABLE_VA.store(unsafe { table.GetGPUVirtualAddress() }, Relaxed);
-    }
-    Some((table.clone(), TABLE_VA.load(Relaxed)))
+/// S3.1: the table's GPU address of title address `address` (in its part;
+/// the table made on first use).
+pub(crate) fn table_va_of(device: &ID3D12Device, address: u64) -> Option<u64> {
+    crate::c4table::table_buffers(device)?;
+    crate::c4table::part_va(address)
+}
+
+/// S3.1: a copy of title memory `[start, start + len)` refused a place on
+/// the table because it crosses a 4 GiB line (no one table address).
+pub(crate) fn tabled_across() {
+    STATS[S_TABLED_ACROSS].fetch_add(1, Relaxed);
 }
 
 /// A table change not yet applied: first title tile, count, and the heap's
@@ -567,6 +607,10 @@ pub(crate) struct Backing {
     runs: Vec<(u32, u32)>,
     /// First title tile, if the copy is in the table.
     table_at: Option<u32>,
+    /// Whether its tiles lie in one of the table's parts: one table
+    /// address for all of it. A copy across a 4 GiB line is in the table
+    /// (each tile in its own part) but its addresses stay its own buffer's.
+    one_part: bool,
     tiles: u32,
     buffer: ID3D12Resource,
 }
@@ -582,10 +626,14 @@ impl Backing {
         self.table_at.is_some()
     }
 
-    /// The table's address of title address `address` in the copy, while
-    /// shaders read through the table (`VICTORY_C4_READ_VA`).
+    /// The table's address of title address `address` in the copy (in the
+    /// part the copy lies in), while shaders read through the table
+    /// (`VICTORY_C4_READ_VA`). None for a copy across a 4 GiB line.
     pub(crate) fn table_va(&self, address: u64) -> Option<u64> {
-        (self.table_at.is_some() && read_va()).then(|| TABLE_VA.load(Relaxed) + address)
+        if self.table_at.is_none() || !self.one_part || !read_va() {
+            return None;
+        }
+        crate::c4table::part_va(address)
     }
 }
 
@@ -596,10 +644,7 @@ impl Drop for Backing {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&first);
-            PENDING
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push((first, self.tiles, None));
+            queue_change(first, self.tiles, None);
         }
         STATS[S_GONE].fetch_add(1, Relaxed);
         RETIRED
@@ -641,11 +686,7 @@ pub(crate) fn card_buffer_on(
         return None;
     }
     let started = std::time::Instant::now();
-    let table = crate::c4table::table_buffer(device)?;
-    if TABLE_VA.load(Relaxed) == 0 {
-        // SAFETY: a plain query.
-        TABLE_VA.store(unsafe { table.GetGPUVirtualAddress() }, Relaxed);
-    }
+    crate::c4table::table_buffers(device)?;
     let n = (size / TILE) as u32;
     let (heap_index, heap, runs) = allocate(device, n)?;
     let mut buffer: Option<ID3D12Resource> = None;
@@ -718,16 +759,16 @@ pub(crate) fn card_buffer_on(
         STATS[S_ABOVE].fetch_add(1, Relaxed);
         None
     } else if own(first, n) {
-        PENDING.lock().unwrap_or_else(|e| e.into_inner()).push((
-            first,
-            n,
-            Some((heap_index, runs.clone())),
-        ));
+        queue_change(first, n, Some((heap_index, runs.clone())));
         Some(first)
     } else {
         STATS[S_OVERLAP].fetch_add(1, Relaxed);
         None
     };
+    let one_part = crate::c4table::one_part(start, size);
+    if table_at.is_some() && !one_part {
+        STATS[S_COPY_ACROSS].fetch_add(1, Relaxed);
+    }
     STATS[S_MADE].fetch_add(1, Relaxed);
     STATS[S_MADE_TILES].fetch_add(u64::from(n), Relaxed);
     STATS[S_MAKE_US].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
@@ -735,6 +776,7 @@ pub(crate) fn card_buffer_on(
         heap: heap_index,
         runs,
         table_at,
+        one_part,
         tiles: n,
         buffer: buffer.clone(),
     };
@@ -797,22 +839,26 @@ pub(crate) fn flush(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
         STATS[S_FLUSH_US].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
         return;
     }
-    let Some(table) = crate::c4table::table_buffer(device) else {
+    let Some(parts) = crate::c4table::table_buffers(device) else {
         return;
     };
-    // In order: neighbours of one kind (null, or one heap) go in one call.
+    // In order: neighbours of one kind (null, or one heap) in one part go
+    // in one call (each change is of one part: `queue_change`).
     let heaps: Vec<Option<ID3D12Heap>> = POOL
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .map(|h| h.heap.clone())
         .collect();
+    let part = |c: &Change| crate::c4table::part_of(c.0).0;
     let mut i = 0;
     while i < changes.len() {
         let kind = changes[i].2.as_ref().map(|m| m.0);
+        let k = part(&changes[i]);
         let mut j = i;
         while j < changes.len()
             && changes[j].2.as_ref().map(|m| m.0) == kind
+            && part(&changes[j]) == k
             && j - i < crate::c4table::PER_CALL
         {
             j += 1;
@@ -821,7 +867,7 @@ pub(crate) fn flush(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
         let coords: Vec<D3D12_TILED_RESOURCE_COORDINATE> = batch
             .iter()
             .map(|c| D3D12_TILED_RESOURCE_COORDINATE {
-                X: c.0,
+                X: crate::c4table::part_of(c.0).1,
                 Y: 0,
                 Z: 0,
                 Subresource: 0,
@@ -858,10 +904,10 @@ pub(crate) fn flush(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
         };
         let heap = kind.and_then(|h| heaps.get(h as usize).and_then(Option::as_ref));
         // SAFETY: arrays alive through the call (regions: `batch.len()`;
-        // ranges: `flags.len()`); our table and heap.
+        // ranges: `flags.len()`); our table's part and heap.
         unsafe {
             queue.UpdateTileMappings(
-                table,
+                &parts[k],
                 batch.len() as u32,
                 Some(coords.as_ptr()),
                 Some(sizes.as_ptr()),
@@ -920,7 +966,14 @@ const S_WAITING: usize = 13;
 const S_HEAP_TILES: usize = 14;
 /// Empty heaps let go.
 const S_HEAPS_GONE: usize = 15;
-static STATS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+/// Copies in the table across a 4 GiB line (their addresses their own
+/// buffer's: no one table address).
+const S_COPY_ACROSS: usize = 16;
+/// `table_covers` asked of a range across a 4 GiB line (none given).
+const S_COVERS_ACROSS: usize = 17;
+/// S3.1 copies across a 4 GiB line kept off the table ([`tabled_across`]).
+const S_TABLED_ACROSS: usize = 18;
+static STATS: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
 
 /// The frame line.
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -960,7 +1013,7 @@ pub(crate) fn line(frames: f64) {
     };
     let mb = |tiles: u64| (tiles * TILE) >> 20;
     tracing::info!(
-        "C4-3 first reader per frame: {:.2} copies made ({:.0} tiles, {:.1} us each on the making threads), {:.2} let go ({:.0} tiles back to the pool; {:.2} buffers let go on the reaper, {:.0} us each); not in the table: {:.2} unaligned, {:.2} overlapping, {:.2} above it; table flush {:.1} calls, {:.0} regions, {:.3} ms; now: {} MB in the table, {} heaps of {} MB with {} MB free, {} copies waiting for the card",
+        "C4-3 first reader per frame: {:.2} copies made ({:.0} tiles, {:.1} us each on the making threads), {:.2} let go ({:.0} tiles back to the pool; {:.2} buffers let go on the reaper, {:.0} us each); not in the table: {:.2} unaligned, {:.2} overlapping, {:.2} above it; across a 4 GiB line: {:.2} copies in the table at their own addresses, {:.1} table ranges refused, {:.2} S3.1 copies kept off; table flush {:.1} calls, {:.0} regions, {:.3} ms; now: {} MB in the table, {} heaps of {} MB with {} MB free, {} copies waiting for the card",
         per(S_MADE),
         per(S_MADE_TILES),
         if s[S_MADE] != 0 {
@@ -979,6 +1032,9 @@ pub(crate) fn line(frames: f64) {
         per(S_UNALIGNED),
         per(S_OVERLAP),
         per(S_ABOVE),
+        per(S_COPY_ACROSS),
+        per(S_COVERS_ACROSS),
+        per(S_TABLED_ACROSS),
         per(S_CALLS),
         per(S_REGIONS),
         s[S_FLUSH_US] as f64 / 1000.0 / frames,

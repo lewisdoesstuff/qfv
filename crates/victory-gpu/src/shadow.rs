@@ -3949,10 +3949,16 @@ impl Shadow {
         ) {
             return None;
         }
+        // Across a 4 GiB line (two of the table's parts): no one table
+        // address, so it stays on today's path (counted).
+        if !crate::c4table::one_part(start, len) {
+            crate::c4read::tabled_across();
+            return None;
+        }
         let host = host()?;
-        let (_, va) = crate::c4read::table(&host.device)?;
+        let va = crate::c4read::table_va_of(&host.device, start)?;
         // Its own buffer on the same tiles, from the 64 KiB line below: views
-        // and barriers go on it; GPU addresses are the table's.
+        // and barriers go on it; GPU addresses are the table's (its part's).
         let bias = start % crate::c4table::TILE;
         let first = (start / crate::c4table::TILE) as u32;
         let tiles = (bias + len).div_ceil(crate::c4table::TILE) as u32;
@@ -3960,7 +3966,7 @@ impl Shadow {
         crate::host::name(&own, || {
             format!("title memory {start:#x}+{len:#x} on the C4 table (S3.1)")
         });
-        let mut shadow = Shadow::new(own.clone(), start as *mut u8, va + start, start, len);
+        let mut shadow = Shadow::new(own.clone(), start as *mut u8, va, start, len);
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(len, Ordering::Relaxed);
         *shadow.watched.get_mut() = NOT_WATCHED;

@@ -502,7 +502,8 @@ impl<'a> Lower<'a> {
     fn record_buffer_here(&mut self, load: Site, first: u8) -> Result<PView, Why> {
         use crate::emit::shader::{
             RECORD_BUFFER_TAG, RECORD_WINDOW_BYTES, RECORD_WINDOW_STEP_LOG2, RECORD_WINDOWS_AT,
-            RECORD_WINDOWS_TABLE, SLOT_RECORDS, SLOT_STRIDES, SLOT_STRIDES_COUNT,
+            RECORD_WINDOWS_PER_PART, RECORD_WINDOWS_TABLE, SLOT_RECORDS, SLOT_STRIDES,
+            SLOT_STRIDES_COUNT, record_window_bytes,
         };
         let (addr, root) = self.descriptor_byte(load, first)?;
         if root != Some(RootType::Table) {
@@ -567,9 +568,19 @@ impl<'a> Lower<'a> {
         let low = k(self, 0xFFFF);
         let b = self.s.m.bin(c, Bin::And, lo, low);
         let base = self.s.m.bin(c, Bin::Or, p, b);
-        // Whole in the window: base + size <= the window's bytes (base is
-        // below 2^28, so a size of at most 2^28 always is).
-        let room = k(self, RECORD_WINDOW_BYTES);
+        // Whole in the window: base + size <= the window's bytes
+        // (`record_window_bytes`: 2^29, but a C4 part's last two end 64
+        // bytes short of its 4 GiB; base is below 2^28).
+        let per_part = k(self, RECORD_WINDOWS_PER_PART - 1);
+        let i = self.s.m.bin(c, Bin::And, w, per_part);
+        let is_last = self.s.m.cmp(c, pred::EQ, i, per_part);
+        let second = k(self, RECORD_WINDOWS_PER_PART - 2);
+        let is_second = self.s.m.cmp(c, pred::EQ, i, second);
+        let full = k(self, RECORD_WINDOW_BYTES);
+        let last_bytes = k(self, record_window_bytes(RECORD_WINDOWS_PER_PART - 1));
+        let second_bytes = k(self, record_window_bytes(RECORD_WINDOWS_PER_PART - 2));
+        let room = self.s.m.select(c, is_second, second_bytes, full);
+        let room = self.s.m.select(c, is_last, last_bytes, room);
         let room = self.s.m.bin(c, Bin::Sub, room, base);
         let whole = self.s.m.cmp(c, pred::IULE, size, room);
         let ours = self.s.m.cmp(c, pred::EQ, tag, check);

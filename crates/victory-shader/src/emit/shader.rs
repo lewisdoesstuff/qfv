@@ -77,6 +77,29 @@ pub const RECORD_WINDOW_STEP_LOG2: u32 = 28;
 pub const RECORD_WINDOW_BYTES: u32 = 1 << 29;
 /// The windows over the C4 table (2^37 bytes, one every 2^28).
 pub const RECORD_WINDOWS_TABLE: u32 = 1 << (37 - RECORD_WINDOW_STEP_LOG2);
+/// The C4 table's windows in each of its parts (reserved buffers of 4 GiB:
+/// window `w` is in part `w / this`).
+pub const RECORD_WINDOWS_PER_PART: u32 = 1 << (32 - RECORD_WINDOW_STEP_LOG2);
+/// Bytes short of its part's byte 2^32 that a part's last windows end: a
+/// buffer view cannot end past byte 2^32 of its resource (the debug layer
+/// refuses CreateShaderResourceView, and the device is removed).
+pub const RECORD_WINDOW_END_SLACK: u32 = 64;
+/// The bytes of window `w` (of the C4 table's, or VRAM home's): 2^29, but
+/// for a part's last two, which end [`RECORD_WINDOW_END_SLACK`] short of the
+/// part's 4 GiB (2^29 - 64 and 2^28 - 64). A view is whole in its window
+/// when its first byte's place there plus its bytes is at most this. Home's
+/// windows are taken as short at the same places (home's arena is below
+/// 3.5 GiB: none are).
+pub const fn record_window_bytes(w: u32) -> u32 {
+    let i = w % RECORD_WINDOWS_PER_PART;
+    let to_end = ((RECORD_WINDOWS_PER_PART - i) as u64) << RECORD_WINDOW_STEP_LOG2;
+    let short = to_end - RECORD_WINDOW_END_SLACK as u64;
+    if short < RECORD_WINDOW_BYTES as u64 {
+        short as u32
+    } else {
+        RECORD_WINDOW_BYTES
+    }
+}
 /// Byte offset in the [`SLOT_STRIDES`] buffer of four dwords
 /// (`VICTORY_RECORD_BUFFERS=1`): the view heap slot of the C4 table's first
 /// window, that of the home arena's first window, and the arena's first and
