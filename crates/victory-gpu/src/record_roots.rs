@@ -41,6 +41,17 @@ pub(crate) fn p_on() -> bool {
     on() && crate::toggled!("VICTORY_ROOTS_P")
 }
 
+/// `VICTORY_ROOTS_K_BOUND` (toggled!, on; cpath 11-29): root CBV k's view
+/// bytes go in dword 32 + k of the per-draw parameters, and the shaders read
+/// 0 at or past them, as the console's descriptor (and a sized host view)
+/// bounds the reads. Off: no bound (`u32::MAX`), as before, where a read
+/// past the view gives the memory after it; the same exe and translation
+/// (mission 1's tiled-shadow hang with `VICTORY_VRAM_HOME`, whose arena
+/// holds live title memory after a view, is the A/B).
+pub(crate) fn k_bound() -> bool {
+    crate::toggled!("VICTORY_ROOTS_K_BOUND", on)
+}
+
 /// `VICTORY_ROOTS_VERIFY` (toggled!, off; diagnostics): one frame in 16, each
 /// root view bound is checked against its record (module note of `line`).
 pub(crate) fn verify() -> bool {
@@ -199,6 +210,7 @@ pub(crate) fn bind(
                 if let Some((gpu, rows)) = constant(list, address, size) {
                     b.cbv[k] = gpu;
                     params[k] = rows;
+                    params[32 + k] = if k_bound() { size } else { u32::MAX };
                     if checking {
                         // The bytes the shader reads first are the record's.
                         count(8);

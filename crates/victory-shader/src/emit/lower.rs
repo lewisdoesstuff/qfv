@@ -6028,7 +6028,8 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         // (`VICTORY_PORT_CBV=aligned`: the rows the host's view starts early by.)
-        let (h, early) = match self.k_root(kind) {
+        let rooted = self.k_root(kind);
+        let (h, early) = match rooted {
             Some(k) => (
                 self.s
                     .root_cbv_handle(crate::emit::shader::ROOT_CBV0 + k as u8),
@@ -6071,15 +6072,27 @@ impl<'a> Lower<'a> {
                             r
                         }
                     };
-                    self.s.m.extract(c, row, (byte >> 2) & 3)
+                    let x = self.s.m.extract(c, row, (byte >> 2) & 3);
+                    match rooted {
+                        Some(root) => {
+                            let at = self.s.m.i32(byte);
+                            self.k_bounded(root, at, x)
+                        }
+                        None => x,
+                    }
                 }
                 None => {
                     let off = self.s.m.i32(4 * k);
-                    let mut a = self.s.m.bin(c, Bin::Add, addr, off);
+                    let in_view = self.s.m.bin(c, Bin::Add, addr, off);
+                    let mut a = in_view;
                     if let Some(early) = early {
                         a = self.row_bytes(a, early);
                     }
-                    self.cbuffer_dword(h, a)
+                    let x = self.cbuffer_dword(h, a);
+                    match rooted {
+                        Some(root) => self.k_bounded(root, in_view, x),
+                        None => x,
+                    }
                 }
             };
             self.write(inst, Reg::S(code + k as u8), x, None);

@@ -250,6 +250,26 @@ impl<'a> Lower<'a> {
         self.root_param(k)
     }
 
+    /// Slice K: dword `x` read from root CBV `k` at byte `byte` of its view
+    /// (before the rows it starts early by), or 0 at or past the view's
+    /// bytes (dword 32 + k of the parameters). A root CBV has no size of its
+    /// own: unbounded, a read past the view gave the memory after it (with
+    /// `VICTORY_VRAM_HOME`, live title memory; cpath 11-29, mission 1's
+    /// tiled-shadow hang), where the console's descriptor and a sized host
+    /// view give 0.
+    pub(super) fn k_bounded(&mut self, k: u32, byte: V, x: V) -> V {
+        let c = self.cur;
+        let bytes = self.root_param(32 + k);
+        let four = self.s.m.i32(4);
+        let end = self.s.m.bin(c, Bin::Add, byte, four);
+        // `end` wraps below `byte` for a byte within 4 of 2^32: outside too.
+        let inside = self.s.m.cmp(c, pred::IULE, end, bytes);
+        let after = self.s.m.cmp(c, pred::IUGT, end, byte);
+        let inside = self.s.m.bin(c, Bin::And, inside, after);
+        let zero = self.s.m.i32(0);
+        self.s.m.select(c, inside, x, zero)
+    }
+
     /// Slice P, a read by index: every site of a buffer `p_root` roots reads
     /// its root SRV, by index too, or the title slot the host leaves unmade
     /// would be read (11-29: 2,129 programs, 13,858 sites; run 717 drew a

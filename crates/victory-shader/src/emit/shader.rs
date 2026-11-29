@@ -59,7 +59,10 @@ pub const RECORD_VIEW_BASE_AT: u32 = RECORD_GEN_AT + 4 * ((1 << 21) - 1);
 /// `VICTORY_RECORD_ROOTS=1`: the per-draw parameters of the root views a table
 /// becomes (root SRV `t248`): dword k the 16-byte rows root CBV
 /// [`ROOT_CBV0`] + k starts early by, dword 16 + j the bytes of root SRV
-/// [`ROOT_SRV0`] + j (reads at or past them give 0).
+/// [`ROOT_SRV0`] + j (reads at or past them give 0), dword 32 + k the bytes
+/// of root CBV k's view (from where the view starts, not the root CBV's
+/// aligned address; reads at or past them give 0, as the console's
+/// descriptor bounds them and a sized host view does).
 pub const SLOT_ROOT_PARAMS: u8 = 248;
 /// The first of the 16 root CBVs a table's constant buffers become (slice K).
 pub const ROOT_CBV0: u8 = 224;
@@ -67,7 +70,7 @@ pub const ROOT_CBV0: u8 = 224;
 /// (slice P).
 pub const ROOT_SRV0: u8 = 224;
 /// The dwords of [`SLOT_ROOT_PARAMS`].
-pub const ROOT_PARAMS_DWORDS: u32 = 32;
+pub const ROOT_PARAMS_DWORDS: u32 = 48;
 /// Bits of a record's generation: generations go 1..2^12 and round (0 is never given).
 pub const RECORD_GEN_BITS: u32 = 32 - RECORD_INDEX_BITS;
 /// The root SRV `t<SLOT_RECORDS>` in [`ROOT_CBV_SPACE`] (`VICTORY_RECORD_INDEX=1`): a card copy

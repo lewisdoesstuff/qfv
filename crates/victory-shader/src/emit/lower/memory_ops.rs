@@ -935,7 +935,8 @@ impl<'a> Lower<'a> {
             // stride, as the vector loads of whole rows suggest.
             let raw = self.table_constants_raw(src);
             let props = if raw { (11, 0) } else { (13, 0x1_0000) };
-            let (h, early) = match self.k_root(used).filter(|_| !raw) {
+            let rooted = self.k_root(used).filter(|_| !raw);
+            let (h, early) = match rooted {
                 Some(k) => (
                     self.s
                         .root_cbv_handle(crate::emit::shader::ROOT_CBV0 + k as u8),
@@ -954,6 +955,9 @@ impl<'a> Lower<'a> {
                 }
                 None => off,
             };
+            // The byte in the view, before the rows the root CBV starts
+            // early by (what slice K's bound is of).
+            let in_view = byte;
             if let Some(early) = early {
                 byte = self.row_bytes(byte, early);
             }
@@ -963,11 +967,15 @@ impl<'a> Lower<'a> {
             for k in 0..count {
                 let four = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, byte, four);
-                let x = if raw {
+                let mut x = if raw {
                     self.raw_dwords(c, h, a, 1)[0]
                 } else {
                     self.cbuffer_dword(h, a)
                 };
+                if let Some(root) = rooted {
+                    let v = self.s.m.bin(c, Bin::Add, in_view, four);
+                    x = self.k_bounded(root, v, x);
+                }
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());

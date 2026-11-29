@@ -456,7 +456,9 @@ fn index_mode_reads_and_its_card_cost() {
 /// view list (record kind 0, index 1): live in the generation table it is read at the base
 /// (2) plus its index, host slot 3 (the second UAV); dead it is read at SLOT_VIEW's slot 0
 /// (the first). The table's constant buffer is root CBV 224 (slice K), its bytes 16 past the
-/// view's start, the per-draw parameters giving that one row.
+/// view's start, the per-draw parameters giving that one row, and the view's bytes: all 256
+/// of B, or 0x5C (cpath 11-29), past which the reads give 0 (the load of two dwords at 0x58
+/// split by it) as the console's descriptor bounds them.
 #[test]
 fn record_roots_read_by_view_index_and_root_cbv() {
     use super::{RECORD_GEN_AT, RECORD_VIEW_BASE_AT};
@@ -480,12 +482,15 @@ fn record_roots_read_by_view_index_and_root_cbv() {
     );
     let a: Vec<u32> = (0..64u32).map(|i| 0xa000_0000 | i).collect();
     let b: Vec<u32> = (0..64u32).map(|i| 0xb000_0000 | i).collect();
-    let want: Vec<u32> = LOADS
-        .iter()
-        .flat_map(|&(dwords, _, offset)| (0..dwords).map(move |k| (offset / 4 + k) as usize))
-        .map(|k| b[k])
-        .collect();
-    let n = want.len() as u32;
+    let want_for = |bound: u32| -> Vec<u32> {
+        LOADS
+            .iter()
+            .flat_map(|&(dwords, _, offset)| (0..dwords).map(move |k| offset / 4 + k))
+            .map(|k| if 4 * k + 4 <= bound { b[k as usize] } else { 0 })
+            .collect()
+    };
+    let n = want_for(256).len() as u32;
+    assert!(want_for(0x5C).contains(&0) && want_for(0x5C).contains(&b[0x58 / 4]));
     let generation = 5u32;
     let mut records = vec![0u32; 8 * (TITLE as usize + 2)];
     let at = |s: u32| 8 * s as usize;
@@ -502,8 +507,12 @@ fn record_roots_read_by_view_index_and_root_cbv() {
     // Root CBV 224: a row of padding, then B; the parameters: one row.
     let mut cbv = vec![0u32; 4];
     cbv.extend(&b);
-    let mut params = vec![0u32; super::ROOT_PARAMS_DWORDS as usize];
-    params[0] = 1;
+    let params_for = |bound: u32| {
+        let mut params = vec![0u32; super::ROOT_PARAMS_DWORDS as usize];
+        params[0] = 1;
+        params[32] = bound;
+        params
+    };
     let mut slots: Vec<(u8, u8)> = shader
         .root_cbvs
         .iter()
@@ -520,10 +529,13 @@ fn record_roots_read_by_view_index_and_root_cbv() {
         let (root, pso) = host
             .compute_pipeline(&shader)
             .unwrap_or_else(|e| panic!("compute_pipeline: {e}"));
-        for (case, live, out) in [
-            ("live: its own slot", true, 1),
-            ("dead: SLOT_VIEW's", false, 0),
+        for (case, live, out, bound) in [
+            ("live: its own slot", true, 1, 256),
+            ("dead: SLOT_VIEW's", false, 0, 256),
+            ("live, the view's bytes 0x5C", true, 1, 0x5C),
         ] {
+            let params = params_for(bound);
+            let want = want_for(bound);
             let ud = vec![TITLE * 32; shader.user_data_dwords().max(4) as usize];
             let mut roots = vec![(0, Root::Constants(ud))];
             for (k, &(slot, kind)) in slots.iter().enumerate() {
