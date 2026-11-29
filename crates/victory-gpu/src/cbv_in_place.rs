@@ -49,7 +49,7 @@ pub(crate) fn mode() -> u8 {
 /// Since the last report: placed in place; filled because there is no
 /// copy, the copy is in the PC's memory (`card`), the address is not
 /// aligned, the view runs past the copy.
-static COUNT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static COUNT: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// If the card can read `[address, address + size)` in place: refreshes it
 /// for `list` and returns the GPU address and the buffer that holds it.
@@ -66,16 +66,11 @@ pub(crate) fn place(list: &HostList, address: u64, size: u32) -> Option<(u64, ID
         COUNT[2].fetch_add(1, Relaxed);
         return None;
     }
+    if let Err(why) = fits(&shadow, address, size) {
+        COUNT[why].fetch_add(1, Relaxed);
+        return None;
+    }
     let gpu = shadow.gpu(address);
-    if !gpu.is_multiple_of(256) {
-        COUNT[3].fetch_add(1, Relaxed);
-        return None;
-    }
-    // The view is 256-byte multiples long: all of it must lie in the copy.
-    if shadow.left(address) < u64::from(size).next_multiple_of(256).max(256) {
-        COUNT[4].fetch_add(1, Relaxed);
-        return None;
-    }
     shadow.refresh(list, address, u64::from(size));
     #[cfg(feature = "diagnostics")]
     crate::ecl_async::hash::read(list, crate::ecl_async::hash::Kind::Place, address, size);
@@ -83,6 +78,73 @@ pub(crate) fn place(list: &HostList, address: u64, size: u32) -> Option<(u64, ID
     #[cfg(feature = "diagnostics")]
     order::placed(list, address as usize, size as usize);
     Some((gpu, shadow.buffer.clone()))
+}
+
+/// Where the constant buffer of `size` bytes at `address` would be read in
+/// place, without refreshing it ([`place`] refreshes it for a draw): its GPU
+/// address and buffer. R2.4 makes a constant's entry once, when the entry
+/// is made (`descriptor::host::entries`).
+pub(crate) fn placed_at(address: u64, size: u32) -> Option<(u64, ID3D12Resource)> {
+    let mode = mode();
+    if mode == 0 {
+        return None;
+    }
+    let shadow = crate::shadow::find(address, u64::from(size).max(1))?;
+    if mode == 1 && !shadow.carded() {
+        return None;
+    }
+    fits(&shadow, address, size).ok()?;
+    Some((shadow.gpu(address), shadow.buffer.clone()))
+}
+
+/// Whether the constant buffer of `size` bytes at `address` can be read in
+/// place from `shadow`, else which count says why not: 3 not aligned (256
+/// bytes; 16 for renderer port 5), 4 past the copy's end; with
+/// `VICTORY_PORT_CBV=aligned` (a view on 256 bytes below, the shader adding
+/// the rows): 5 the padded view over 64 KiB, 6 its start before the copy's
+/// buffer.
+fn fits(shadow: &crate::shadow::Shadow, address: u64, size: u32) -> Result<(), usize> {
+    let gpu = shadow.gpu(address);
+    if crate::port_cbv::aligned() {
+        if !gpu.is_multiple_of(16) {
+            return Err(3);
+        }
+        let early = gpu & 255;
+        let Some(padded) = crate::port_cbv::padded(early, size) else {
+            return Err(5);
+        };
+        // The view, from `early` bytes before, must lie in the copy, and
+        // that start in its buffer.
+        if size == 0 || shadow.left(address) + early < padded {
+            return Err(4);
+        }
+        // SAFETY: a live buffer.
+        let base = unsafe { shadow.buffer.GetGPUVirtualAddress() };
+        if gpu - early < base {
+            return Err(6);
+        }
+        return Ok(());
+    }
+    if !gpu.is_multiple_of(crate::port_cbv::align()) {
+        return Err(3);
+    }
+    // The view is 256-byte multiples long: all of it must lie in the copy
+    // (renderer port 5's raw view ends with the copy: the bytes named must).
+    if shadow.left(address) < needed(size) {
+        return Err(4);
+    }
+    Ok(())
+}
+
+/// The bytes from a constant buffer of `size` bytes on that its copy must
+/// hold for it to be read in place: a constant buffer view's 256-byte steps,
+/// or (renderer port 5's raw view, which ends with the copy) the bytes named.
+fn needed(size: u32) -> u64 {
+    if crate::port_cbv::on() {
+        u64::from(size).next_multiple_of(4)
+    } else {
+        u64::from(size).next_multiple_of(256).max(256)
+    }
 }
 
 /// A table made earlier in the list is used again: its constant buffers
@@ -94,8 +156,7 @@ pub(crate) fn again(list: &HostList, address: u64, size: u32) {
     }
     if let Some(shadow) = crate::shadow::find(address, u64::from(size).max(1))
         && (mode() == 2 || shadow.carded())
-        && shadow.gpu(address).is_multiple_of(256)
-        && shadow.left(address) >= u64::from(size).next_multiple_of(256).max(256)
+        && fits(&shadow, address, size).is_ok()
     {
         shadow.refresh(list, address, u64::from(size));
     }
@@ -103,10 +164,17 @@ pub(crate) fn again(list: &HostList, address: u64, size: u32) {
 
 /// The report's line.
 pub(crate) fn line(frames: f64) {
-    let [placed, none, pc, unaligned, short] =
-        [0, 1, 2, 3, 4].map(|i| COUNT[i].swap(0, Relaxed) as f64 / frames);
+    let [placed, none, pc, unaligned, short, over, before] =
+        [0, 1, 2, 3, 4, 5, 6].map(|i| COUNT[i].swap(0, Relaxed) as f64 / frames);
     if placed + none + pc + unaligned + short == 0.0 {
         return;
+    }
+    if crate::port_cbv::aligned() {
+        tracing::info!(
+            "renderer port 5 (VICTORY_PORT_CBV=aligned) per frame: tables' constant buffers filled because:              {unaligned:.0} not on 16 bytes, {over:.0} the view padded down to 256 bytes over 64 KiB,              {before:.0} the padded view's start before its copy's buffer, {short:.0} past the copy's end (or of no bytes); \
+             constant buffer reads translated without the rows (a table's descriptor with no heap index), since the start: {}",
+            victory_shader::emit::CBV_ROWS_MISSED.load(Relaxed)
+        );
     }
     #[cfg(feature = "diagnostics")]
     let later = order::LATER_COPIES.load(Relaxed);
@@ -114,9 +182,10 @@ pub(crate) fn line(frames: f64) {
     let later = 0;
     tracing::info!(
         "table constant buffers per frame (VICTORY_TABLE_CBV_IN_PLACE: {}): {placed:.0} read in place; filled: {none:.0} with no copy, \
-         {pc:.0} in a copy in the PC's memory, {unaligned:.0} not 256-byte aligned in the copy, {short:.0} past the copy's end; \
+         {pc:.0} in a copy in the PC's memory, {unaligned:.0} not {}-byte aligned in the copy, {short:.0} past the copy's end; \
          title copies after a draw that read their bytes in place, since the start: {later}",
         ["off", "card", "all"][mode() as usize],
+        crate::port_cbv::align(),
     );
 }
 

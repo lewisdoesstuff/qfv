@@ -33,6 +33,7 @@ pub fn run(what: LibraryCommand) -> Result<()> {
             limit: None,
             compute_only: false,
             dry_run: false,
+            check_roots: false,
             save_minutes: 5,
             force,
             promote_only: true,

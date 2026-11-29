@@ -406,6 +406,7 @@ fn start() {
         let spawned = std::thread::Builder::new()
             .name("victory-heap-sync".into())
             .spawn(|| {
+                super::host::record_views::note_sync_thread();
                 let mut page_bytes: Vec<u8> = Vec::new();
                 loop {
                     std::thread::sleep(rest());

@@ -150,6 +150,9 @@ pub use vram_home::{
 };
 #[cfg(feature = "diagnostics")]
 mod r1probe;
+mod record_roots;
+#[cfg(all(windows, test))]
+mod slot_rewrite_tests;
 /// Builds with the `mimalloc` feature and without diagnostics: the Rust side
 /// allocates through mimalloc (per-thread caches) instead of the process
 /// heap it shares with the title and the drivers, unless `VICTORY_ALLOC=system`.
@@ -206,11 +209,15 @@ mod lod_staging;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]
+mod port_cbv;
+#[cfg(windows)]
 mod staging_prefill;
 #[cfg(windows)]
 mod stats;
 #[cfg(windows)]
 mod stats_draw;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod upload_watch;
 // S4's card side: the owners' card buffers, the fetch, the hooks.
 #[cfg(windows)]
 mod lazy_back;

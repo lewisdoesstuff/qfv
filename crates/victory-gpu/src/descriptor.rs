@@ -15,7 +15,7 @@ pub(crate) mod host;
 #[cfg(windows)]
 mod sync_thread;
 
-const HEAP_IIDS: [Iid; 4] = [
+pub(crate) const HEAP_IIDS: [Iid; 4] = [
     guid(
         0x8efb471d,
         0x616c,
@@ -97,8 +97,18 @@ impl Heap {
             .get_or_init(|| {
                 let step = u64::from(increment(self.desc.kind)?);
                 let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
+                // C2 (cpath/C2-RECORD-INDEX.md §1a): how many shader-visible
+                // heaps get a host heap, and how big each is.
+                static MADE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                tracing::info!(
+                    samplers = self.samplers(),
+                    count = self.desc.count,
+                    start = format_args!("{:#x}", self.start),
+                    made = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
+                    "a shader-visible heap gets its host heap"
+                );
                 for i in pending.drain(..) {
-                    h.mirror(i, self.start + u64::from(i) * step, false);
+                    h.mirror_title(i, self.start + u64::from(i) * step, false);
                 }
                 Some(h)
             })
@@ -110,6 +120,19 @@ impl Heap {
     pub(crate) fn handle(&self, index: u32) -> Option<u64> {
         let step = u64::from(increment(self.desc.kind)?);
         (index < self.desc.count).then(|| self.start + u64::from(index) * step)
+    }
+
+    /// Where the record host slot `index` is made from is read: the title
+    /// slot's handle, or with entries (`VICTORY_SLOT_VIEW=1`) the entry's
+    /// own copy of its record. For the passes over host slots.
+    #[cfg(windows)]
+    pub(crate) fn record(&self, index: u32) -> Option<u64> {
+        if let Some(Some(host)) = self.host.get()
+            && host.has_entries()
+        {
+            return host.record_handle(index);
+        }
+        self.handle(index)
     }
 
     /// The descriptor index of `handle` in this heap, if it lies in it.
@@ -143,7 +166,7 @@ static SYNCING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// The shader-visible heap holding `handle`, and the descriptor's index.
 #[cfg(windows)]
-fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
+pub(crate) fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     let &(_, _, at) = heaps
         .iter()
@@ -166,7 +189,7 @@ fn mirror(handle: u64) {
         Some(host) => {
             drop(pending);
             if let Some(host) = host {
-                host.mirror(index, handle, false);
+                host.mirror_title(index, handle, false);
             }
         }
     }
@@ -184,6 +207,8 @@ fn mirror(handle: u64) {
 #[cfg(windows)]
 pub(crate) fn sync_heaps() {
     use std::sync::atomic::Ordering::Relaxed;
+    #[cfg(feature = "diagnostics")]
+    dump_heaps();
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SYNC").is_none_or(|v| v != "0")) {
         return;
@@ -192,6 +217,7 @@ pub(crate) fn sync_heaps() {
     // changed pages while the lists record; here, the ones it has not.
     if sync_thread::on() {
         sync_thread::catch_up();
+        entries_ready_all(&SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner()));
         return;
     }
     // Off after its thread ran (the switch flips with `VICTORY_AB`): under
@@ -228,6 +254,7 @@ pub(crate) fn sync_heaps() {
             }
         }
     }
+    entries_ready_all(&heaps);
     drop(heaps);
     for (count, n) in SYNCED.iter().zip([
         pages,
@@ -252,8 +279,9 @@ fn look_at_page(
     page_bytes: &mut Vec<u8>,
 ) -> Option<(u64, u64)> {
     // Capped host heaps have no counterparts for the title slots reserved
-    // for per-draw tables; raw writes there must not be mirrored.
-    let mirrored_count = heap.desc.count.min(host.count());
+    // for per-draw tables; raw writes there must not be mirrored. With
+    // entries every title slot is (`HostHeap::slots`).
+    let mirrored_count = heap.desc.count.min(host.slots());
     // The page's records are read through the kernel, into a copy: a page
     // the title unmaps meanwhile fails the read where 2,048 reads in place
     // would fault.
@@ -300,6 +328,105 @@ fn look_at_page(
 pub(crate) static SYNCED: [std::sync::atomic::AtomicU64; 4] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// With entries, once a submission (both ways [`sync_heaps`] runs, the
+/// heap sync's own thread among them): slots waiting for a new entry shown
+/// it, entries let go of made null and freed once their submissions ran.
+/// Run 680: with `VICTORY_SYNC_THREAD` (on by default since 2b-1 was
+/// written) this was skipped, no entry was ever freed, the entries ran out
+/// a minute and a half into play, and 10-15k slots a frame showed the null:
+/// black characters, bodies and boats missing.
+#[cfg(windows)]
+fn entries_ready_all(heaps: &[(u64, u64, usize)]) {
+    if !host::entries::on() {
+        return;
+    }
+    for &(_, _, at) in heaps {
+        // SAFETY: registered heaps are live (removed when dropped).
+        if let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() {
+            host.entries_ready();
+        }
+    }
+}
+
+/// `VICTORY_HEAP_DUMP=<frame>` (diagnostics): at the first heap sync of
+/// that frame, each shader-visible view heap's records as bytes, to
+/// `F:/victory-dumps/heap-<slots>-f<frame>.bin` (or `VICTORY_HEAP_DUMP_DIR`):
+/// real records for the entries' offline tests (`host::entries`). Read
+/// through the kernel: a page the title unmapped reads as zeros.
+#[cfg(feature = "diagnostics")]
+fn dump_heaps() {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    static AT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(at) = *AT.get_or_init(|| {
+        std::env::var("VICTORY_HEAP_DUMP")
+            .ok()
+            .and_then(|v| v.parse().ok())
+    }) else {
+        return;
+    };
+    let frame = crate::frame::current();
+    if frame < at || DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let dir = std::env::var("VICTORY_HEAP_DUMP_DIR").unwrap_or_else(|_| "F:/victory-dumps".into());
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(start, end, at) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped).
+        let heap = unsafe { &*(at as *const Heap) };
+        if heap.desc.kind != VIEWS_KIND {
+            continue;
+        }
+        let len = (end - start) as usize;
+        let mut bytes = vec![0u8; len];
+        const PAGE: usize = 4096;
+        for off in (0..len).step_by(PAGE) {
+            let n = PAGE.min(len - off);
+            let mut done = 0;
+            // SAFETY: the destination is ours; the kernel checks the source.
+            unsafe {
+                ReadProcessMemory(
+                    GetCurrentProcess(),
+                    (start as usize + off) as *const _,
+                    bytes[off..].as_mut_ptr().cast(),
+                    n,
+                    &mut done,
+                )
+            };
+        }
+        let path = format!("{dir}/heap-{}-f{frame}.bin", len / 32);
+        match std::fs::write(&path, &bytes) {
+            Ok(()) => tracing::warn!(
+                path,
+                mb = len >> 20,
+                "VICTORY_HEAP_DUMP: a view heap's records written"
+            ),
+            Err(error) => tracing::warn!(path, %error, "VICTORY_HEAP_DUMP: not written"),
+        }
+    }
+    // The shapes of placed views (their records hold only a shape number
+    // and an address): per shape, 1 dword (unordered access), then the
+    // resource's 14 dwords and the view's 14, little-endian.
+    let shapes: Vec<Shape> = views_read().shapes.clone();
+    let mut bytes = Vec::with_capacity(shapes.len() * 29 * 4);
+    for (unordered, resource, view) in &shapes {
+        bytes.extend(u32::from(*unordered).to_le_bytes());
+        for w in resource.iter().chain(view.iter()) {
+            bytes.extend(w.to_le_bytes());
+        }
+    }
+    let path = format!("{dir}/shapes-{}-f{frame}.bin", shapes.len());
+    match std::fs::write(&path, &bytes) {
+        Ok(()) => tracing::warn!(
+            path,
+            shapes = shapes.len(),
+            "VICTORY_HEAP_DUMP: placed views' shapes written"
+        ),
+        Err(error) => tracing::warn!(path, %error, "VICTORY_HEAP_DUMP: shapes not written"),
+    }
+}
+
 /// With the frame line: what [`sync_heaps`] did per frame over `frames`.
 /// Nothing while no heap page changed.
 #[cfg(windows)]
@@ -330,6 +457,11 @@ pub(crate) fn sync_line(frames: f64) {
     }
     host::table_views::line(frames);
     host::bits::line(frames);
+    host::entries::line(frames);
+    #[cfg(feature = "diagnostics")]
+    host::mirror_meter::line(frames);
+    #[cfg(feature = "diagnostics")]
+    host::mirror_meter::table_line(frames);
     let [pages, looked, mirrored, micros] =
         [0, 1, 2, 3].map(|i| SYNCED[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if pages == 0 {
@@ -392,6 +524,27 @@ impl Drop for Heap {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         heaps.retain(|&(_, _, h)| h != at);
+        if let Some(len) = self.records_len() {
+            crate::c4push::unregister(self.start, len);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Heap {
+    /// `VICTORY_RECORD_INDEX=1`, a shader-visible view heap: the bytes of
+    /// its records, which the card reads in place (`c4push`).
+    fn records_len(&self) -> Option<u64> {
+        ((victory_shader::emit::record_index_on() || host::record_views::on())
+            && self.desc.kind == VIEWS_KIND
+            && self.desc.flags & SHADER_VISIBLE != 0)
+            .then(|| u64::from(self.desc.count) * 32)
+    }
+
+    /// `VICTORY_RECORD_INDEX=1`: the GPU address of this heap's records in
+    /// title memory on the card, if the push holds them (`c4push::gpu_va`).
+    pub(crate) fn records_gpu(&self) -> Option<u64> {
+        crate::c4push::gpu_va(self.start, self.records_len()?)
     }
 }
 
@@ -1167,6 +1320,7 @@ pub(crate) fn make_waiting() {
             // (Looked up first: the handle is read only while its heap is
             // there.)
             let Some((heap, index)) = shader_slot(handle) else {
+                entry_waited(handle, resource);
                 continue;
             };
             let same = match view(handle) {
@@ -1174,9 +1328,43 @@ pub(crate) fn make_waiting() {
                 _ => false,
             };
             if same && let Some(Some(host)) = heap.host.get() {
-                host.mirror(index, handle, true);
+                host.mirror_title(index, handle, true);
             }
         }
+    }
+}
+
+/// [`make_waiting`] for a handle in no title heap: with entries
+/// (`VICTORY_SLOT_VIEW=1`) a host slot is an entry, made from the entry's
+/// own copy of its record, so that copy is what waited. Made as the title
+/// slot was, if it is an entry's still and still views `resource`.
+#[cfg(windows)]
+fn entry_waited(handle: u64, resource: usize) {
+    let hosts: Vec<usize> = SHADER_HEAPS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|&(_, _, at)| at)
+        .collect();
+    for at in hosts {
+        // SAFETY: registered heaps are live (removed when dropped), as
+        // `shader_slot` has it.
+        let heap = unsafe { &*(at as *const Heap) };
+        let Some(Some(host)) = heap.host.get() else {
+            continue;
+        };
+        // The handle is read only once it is known to be this heap's.
+        let Some(e) = host.entry_at(handle) else {
+            continue;
+        };
+        let same = match view(handle) {
+            Some(View::Shader(r, _) | View::Unordered(r, _, _)) => r == resource,
+            _ => false,
+        };
+        if same {
+            host.mirror(e, handle, true);
+        }
+        return;
     }
 }
 
@@ -1184,9 +1372,23 @@ fn record(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
+    let sampler = matches!(view, View::Sampler(_) | View::ConsoleSampler(_));
     let [i, generation] = words_for(view);
-    // SAFETY: the handle is a descriptor slot, at least 16 bytes.
-    unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+    // `VICTORY_RECORD_INDEX=1`: a view's record is written whole, dwords
+    // 3-7 zero, so a record made over another never carries the old one's
+    // host index, and the heap sync stamps dword 3 only into bytes that are
+    // all a record of ours (`host::entries::stamp_guard`: the title reuses
+    // heap memory for its own data, a stale tag left in front of it, run
+    // 677). Sampler records are 16 bytes: as before.
+    if victory_shader::emit::record_index_on() && !sampler {
+        // SAFETY: as below; a view descriptor is 32 bytes.
+        unsafe {
+            (handle as *mut [u32; 8]).write_unaligned([VIEW_TAG, i, generation, 0, 0, 0, 0, 0])
+        };
+    } else {
+        // SAFETY: the handle is a descriptor slot, at least 16 bytes.
+        unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+    }
     #[cfg(windows)]
     mirror(handle);
 }
@@ -1646,6 +1848,10 @@ pub(crate) extern "system" fn create_heap(
         let at = std::ptr::from_ref::<Heap>(&heap) as usize;
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         heaps.push((start, start + size, at));
+        drop(heaps);
+        if let Some(len) = heap.records_len() {
+            crate::c4push::register(start, len, crate::c4push::Class::Descriptors);
+        }
     }
     #[cfg(not(windows))]
     let _ = visible;
@@ -1986,6 +2192,150 @@ mod tests {
         unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
     }
 
+    /// With entries (`VICTORY_SLOT_VIEW=1`), through `sync_heaps` itself
+    /// and its own thread (`VICTORY_SYNC_THREAD`, as in a run): an entry a
+    /// title slot let go of (the slot written over as bytes) is made null
+    /// and freed once the submissions begun while it was named have run.
+    /// Run 680: `sync_heaps` returned after the thread's catch-up before
+    /// the pass that frees them, no entry was ever freed, and the entries ran
+    /// out; the tests of the entries called that pass themselves.
+    #[cfg(windows)]
+    #[test]
+    fn entries_let_go_of_are_freed_by_the_heap_sync() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        if !host::entries::on() {
+            return;
+        }
+        let memory = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                crate::watch::PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!memory.is_null());
+        let desc = HeapDesc {
+            kind: VIEWS_KIND,
+            count: 64,
+            flags: SHADER_VISIBLE,
+            nodes: 1,
+        };
+        let placement = Placement {
+            address: memory as u64,
+            size: 64 * 32,
+        };
+        let mut h: This = std::ptr::null();
+        assert_eq!(create(desc, placement, &mut h), S_OK);
+        if let Some(host) = heap(h).host().filter(|host| host.has_entries()) {
+            let saved = crate::host::set_submissions(20, 20);
+            // A constant buffer view copied into slot 5 as bytes (as the
+            // title copies records), seen by the heap sync: its entry.
+            let mut elsewhere = [0u64; 4];
+            let source = elsewhere.as_mut_ptr() as u64;
+            create_cbv(std::ptr::null(), &[0x1000, 0x7, 256, 0], source);
+            let slot5 = memory as u64 + 5 * 32;
+            // SAFETY: the heap slot and source both hold 32 descriptor bytes.
+            unsafe { std::ptr::copy_nonoverlapping(source as *const u8, slot5 as *mut u8, 32) };
+            sync_heaps();
+            let e = host.entry_of(5);
+            assert_ne!(e, 0, "slot 5 names an entry");
+            let freed = host::entries::COUNTS[3].load(std::sync::atomic::Ordering::Relaxed);
+            // The title copies an empty record over it as bytes while
+            // submission 21 runs: the entry is let go of, not yet freed.
+            crate::host::set_submissions(21, 20);
+            // SAFETY: the slot is the test's memory.
+            unsafe { std::ptr::write_bytes(slot5 as *mut u8, 0, 32) };
+            sync_heaps();
+            assert_ne!(host.entry_of(5), e, "slot 5 lets its entry go");
+            assert_eq!(
+                host::entries::COUNTS[3].load(std::sync::atomic::Ordering::Relaxed),
+                freed,
+                "not freed while submission 21 may read it"
+            );
+            // Submission 21 has run, and 22, begun after the let-go (a
+            // list recorded before it may be submitted then): the next sync
+            // frees it.
+            crate::host::set_submissions(22, 22);
+            sync_heaps();
+            assert!(
+                host::entries::COUNTS[3].load(std::sync::atomic::Ordering::Relaxed) > freed,
+                "the heap sync freed the entry let go of (VICTORY_SYNC_THREAD on: {})",
+                sync_thread::on()
+            );
+            crate::host::set_submissions(saved.0, saved.1);
+        }
+        slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+        // SAFETY: this allocation belongs to the test.
+        unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
+    }
+
+    /// With entries (`VICTORY_SLOT_VIEW=1`) and `VICTORY_SLOT_VIEW_PAST_CAP=1`,
+    /// a heap the size of the title's (1,245,184 views) on a host that caps view heaps (NVIDIA:
+    /// 1,000,000): a record copied as bytes into a title slot past the host
+    /// heap's own slots is mirrored by `sync_heaps` all the same, its entry
+    /// a host slot below the cap and the host's table naming it there. Run
+    /// 683: 4,700 tables a frame lay past the cap and were made afresh.
+    #[cfg(windows)]
+    #[test]
+    fn title_slots_past_the_hosts_cap_are_mirrored_with_entries() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        const TITLE: u32 = 1_245_184;
+        if !host::entries::on() {
+            return;
+        }
+        let bytes = (u64::from(TITLE) * 32).next_multiple_of(crate::watch::PAGE as u64);
+        let memory = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                bytes as usize,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!memory.is_null());
+        let desc = HeapDesc {
+            kind: VIEWS_KIND,
+            count: TITLE,
+            flags: SHADER_VISIBLE,
+            nodes: 1,
+        };
+        let placement = Placement {
+            address: memory as u64,
+            size: u64::from(TITLE) * 32,
+        };
+        let mut h: This = std::ptr::null();
+        assert_eq!(create(desc, placement, &mut h), S_OK);
+        if let Some(host) = heap(h).host().filter(|host| host.has_entries())
+            && host::entries::past_cap()
+        {
+            assert_eq!(host.slots(), TITLE, "every title slot is mirrored");
+            // Past the host heap's own slots where it has fewer (a capped
+            // host), else near the end.
+            let past = (host.count() + 5).min(TITLE - 1);
+            let mut elsewhere = [0u64; 4];
+            let source = elsewhere.as_mut_ptr() as u64;
+            create_cbv(std::ptr::null(), &[0x1000, 0x7, 256, 0], source);
+            let at = memory as u64 + u64::from(past) * 32;
+            // SAFETY: the heap slot and source both hold 32 descriptor bytes.
+            unsafe { std::ptr::copy_nonoverlapping(source as *const u8, at as *mut u8, 32) };
+            sync_heaps();
+            let e = host.entry_of(past);
+            assert_ne!(e, 0, "title slot {past} names an entry");
+            assert!(e < host.count(), "its entry is a host slot");
+            assert_eq!(host.slot_view_dword(past), e, "the host's table names it");
+        }
+        slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+        // SAFETY: this allocation belongs to the test.
+        unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
+    }
+
     /// A descriptor copied into a placed heap as bytes is mirrored before
     /// the next submission, even though no descriptor method saw the copy.
     #[cfg(windows)]
@@ -2229,6 +2579,11 @@ mod tests {
         };
         if crate::host::host().is_none() {
             return; // no host GPU here
+        }
+        // `VICTORY_SHOW_NEW_LATER` (off by default) is not kept under D1 or
+        // D1-lite: the sync makes a new texture's entry for draws at once.
+        if host::record_views::sync_makes() {
+            return;
         }
         let memory = unsafe {
             VirtualAlloc(

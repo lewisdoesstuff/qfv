@@ -50,6 +50,10 @@ pub(crate) enum K {
     StepRun,
     StepGpuWrite,
     StepTexture,
+    // Inside run_deferred's umbrella (cpath 11-28, 704: ~6 ms a frame had no
+    // span): refreshes noted into the batch, and the final flush.
+    StepRefresh,
+    DeferredFlush,
     AskAhead,
     Refresh,
     Snapshots,
@@ -139,6 +143,19 @@ pub(crate) enum K {
     GuardWalk,
     GuardProtect,
     GuardAliases,
+    // Inside `State::tables` (R2.4b sizing, cpath 11-28).
+    TabKey,
+    TabHit,
+    TabFill,
+    TabFillPlace,
+    TabFillReadable,
+    TabEntry,
+    TabRecord,
+    TabRecordPlace,
+    TabRecordReadable,
+    TabRecordKey,
+    TabRecordHit,
+    TabEntryViews,
     Kinds,
 }
 
@@ -157,6 +174,8 @@ const NAMES: [&str; KINDS] = [
     "step: work run on title memory",
     "step: ranges shaders write (snapshots)",
     "step: texture staging refresh",
+    "step: refresh noted into the batch (batch.add)",
+    "submit: the lists' steps' final refresh flush (batch.flush, wide)",
     "refresh: write-watch asking ahead",
     "refresh: buffer copies brought up to date",
     "submit: snapshots taken (take_snapshots)",
@@ -234,6 +253,18 @@ const NAMES: [&str; KINDS] = [
     "guards: the walk over the range's blocks (protect included)",
     "guards: made read-only again (VirtualProtect)",
     "guards: aliases of the blocks taken",
+    "tables: records read, hashed and looked up in the list's cache (fresh_tables)",
+    "tables: a list-cache hit's tail (constants again, views readable)",
+    "tables: made in dynamic slots (all of it)",
+    "tables, made: constants placed (cbv_in_place::place)",
+    "tables, made: views made readable",
+    "tables: read at title slots without R2.4 (table_entry)",
+    "tables, R2.4: bound at title slots (record_table, all of it)",
+    "tables, R2.4: constants placed (cbv_in_place::place)",
+    "tables, R2.4: views made readable",
+    "tables, R2.4: records read and hashed for the list's cache",
+    "tables, R2.4: a list-cache hit's tail (constants again, views readable)",
+    "tables: read at title slots through the record map (readable only)",
 ];
 
 /// Whether the measurement is on (`VICTORY_FRAME_BUDGET`, not `0`).

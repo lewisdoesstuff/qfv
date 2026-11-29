@@ -189,7 +189,55 @@ pub struct Plan {
     pub broken: Vec<String>,
 }
 
+/// What [`Plan::check_roots`] found.
+#[derive(Debug, Default)]
+pub struct RootCheck {
+    /// Pipelines whose shaders all translated.
+    pub checked: usize,
+    /// Pipelines with a shader that does not translate.
+    pub untranslated: usize,
+    /// The most root dwords of a pipeline.
+    pub most: u32,
+    /// Pipelines past D3D12's 64 root dwords: their shaders and dwords.
+    pub over: Vec<(String, u32)>,
+}
+
 impl Plan {
+    /// Translates every planned pipeline's shaders (into the shader cache,
+    /// as the warm-up would) and counts the root dwords its host root
+    /// signature would have (`HostShader::root_dwords`, which the host
+    /// checks against the parameters it makes): no card, nothing compiled.
+    pub fn check_roots(&self, jobs: usize) -> RootCheck {
+        let bounded = super::host::bounded_root_srvs();
+        let next = AtomicUsize::new(0);
+        let out = Mutex::new(RootCheck::default());
+        std::thread::scope(|s| {
+            for _ in 0..jobs.clamp(1, self.jobs.len().max(1)) {
+                s.spawn(|| {
+                    while let Some(p) = self.jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let dwords: Option<u32> = p
+                            .shaders
+                            .iter()
+                            .map(|sh| sh.translated().map(|t| t.host.root_dwords(bounded)))
+                            .sum();
+                        let mut o = out.lock().unwrap_or_else(|e| e.into_inner());
+                        match dwords {
+                            None => o.untranslated += 1,
+                            Some(d) => {
+                                o.checked += 1;
+                                o.most = o.most.max(d);
+                                if d > victory_shader::emit::ROOT_SIGNATURE_DWORDS {
+                                    o.over.push((format!("{:?}", p.shaders), d));
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        out.into_inner().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Pipelines to make: compute and graphics.
     pub fn counts(&self) -> (usize, usize) {
         let compute = self.jobs.iter().filter(|p| p.graphics.is_none()).count();

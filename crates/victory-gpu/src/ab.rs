@@ -136,6 +136,12 @@ pub(crate) fn status() -> Option<Status> {
     ))
 }
 
+/// Sets the switches' bits (tests: `flip_run_tests` flips them itself).
+#[cfg(test)]
+pub(crate) fn set_bits_for_test(bits: u32) {
+    BITS.store(bits, Relaxed);
+}
+
 /// Whether the switch of that number is on now.
 pub(crate) fn on(bit: u32) -> bool {
     BITS.load(Relaxed) >> bit & 1 != 0

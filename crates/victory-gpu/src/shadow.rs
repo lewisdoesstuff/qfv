@@ -3816,6 +3816,22 @@ impl Shadow {
         self.watched.load(Ordering::Relaxed) == NOT_WATCHED
     }
 
+    /// Diagnostics (`record_roots`' copy check): 0 the title's memory in
+    /// place (with `VICTORY_VRAM_HOME`, the card's), 1 a card copy held in
+    /// the C4 table, 2 a card copy out of it, 3 a copy in the PC's memory.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    pub(crate) fn kind(&self) -> usize {
+        if self.place.is_some() {
+            0
+        } else if self.table_va(self.start).is_some() {
+            1
+        } else if self.card.is_some() {
+            2
+        } else {
+            3
+        }
+    }
+
     /// The copy's own number (see the field).
     pub(crate) fn id(&self) -> u64 {
         self.id
@@ -6915,6 +6931,8 @@ thread_local! {
 pub(crate) static FRONT_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::upload_watch::at_record(address);
     if !lookup_cache() {
         return lookup_tables(address, len, any);
     }

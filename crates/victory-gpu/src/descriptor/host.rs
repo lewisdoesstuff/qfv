@@ -13,7 +13,18 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{VIEW_TAG, View, view_alive, view_at};
 
 pub(crate) mod bits;
+pub(crate) mod entries;
+#[cfg(all(windows, test))]
+mod fill_bench;
+#[cfg(feature = "diagnostics")]
+pub(crate) mod mirror_meter;
 pub(crate) mod null_kind;
+pub(crate) mod record_map;
+#[cfg(all(windows, test))]
+mod record_map_card_tests;
+pub(crate) mod record_views;
+#[cfg(all(windows, test))]
+mod record_views_tests;
 mod slots;
 pub(crate) mod table_views;
 
@@ -111,6 +122,10 @@ pub(crate) struct HostHeap {
     step: u32,
     /// Slots mirroring the title's; view heaps have `dynamic` more.
     count: u32,
+    /// The title slots mirrored: `count`, or with entries every title slot
+    /// (past the host's cap too, NVIDIA's 1,000,000 views: their entries
+    /// are host slots below `count`, the table names them by title slot).
+    slots: u32,
     /// Dynamic slots past `count`: [`dynamic_reserve`] in view heaps (at
     /// least [`DYNAMIC`]), none in sampler heaps. (Upstream falls back to 2^16 on a capped host heap;
     /// ours keeps 2^18 there: 2^16 and 2^17 both ran out in this title.)
@@ -183,6 +198,41 @@ pub(crate) struct HostHeap {
     /// them (`SLOT_ADDRESSES_AT`), two dwords per slot: the title address of
     /// the buffer view there.
     strides: Option<(ID3D12Resource, u64, usize)>,
+    /// `VICTORY_PORT_CBV=aligned` (`crate::port_cbv::aligned`), view heaps:
+    /// a dword per slot, the 16-byte rows the constant buffer view there
+    /// starts before the title's bytes (`t<SLOT_CBV_ROWS>`), in upload
+    /// memory: the buffer, its GPU address and its mapping.
+    cbv_rows: Option<(ID3D12Resource, u64, usize)>,
+    /// [`HostHeap::cbv_rows`]' dwords as last written, in cached memory:
+    /// with `VICTORY_KEEP_QUIET` a dword is written to the upload mapping
+    /// only when it changes (re-audit 11-29: a write-combined store
+    /// followed by `keep`'s locked instruction costs ~210 ns a slot).
+    cbv_rows_seen: Vec<std::sync::atomic::AtomicU8>,
+    /// `VICTORY_SLOT_VIEW=1` (view heaps): the host slots below `count`
+    /// are entries, one per distinct record ([`entries`]).
+    entries: Option<Mutex<entries::Entries>>,
+    /// `VICTORY_RECORD_VIEWS=1` (with entries): the record map's upload
+    /// buffer (`t<SLOT_RECORD_MAP>`: the map, then the keys by host index)
+    /// and its GPU address.
+    record_map: Option<(ID3D12Resource, u64)>,
+    /// With entries: per title slot, the entry the heap sync named there and
+    /// the record it named it for, for draws to read without a lock
+    /// (`VICTORY_SLOT_READONLY`, [`entries::SlotWord`]); empty without.
+    slot_words: Box<[entries::SlotWord]>,
+    /// With entries: per entry, a bit: made for draws from its record
+    /// (`VICTORY_SLOT_READONLY`), cleared when the entry takes another
+    /// record or is freed.
+    ready: Box<[std::sync::atomic::AtomicU64]>,
+    /// With entries: where the table's region naming the dynamic slots as
+    /// they are starts (dynamic slot `count + j` at `ident + j`); a table
+    /// made in dynamic slots is given its offset there ([`HostHeap::table_offset`]).
+    ident: u32,
+    /// With entries: per entry, whether it was made null since it was last
+    /// made ([`HostHeap::unmake`]: a view of other memory written over
+    /// it), so the next write of its record makes it again, as that write
+    /// made the title slot again before entries. Atomic: set under the
+    /// `made` lock, which the entries' lock is never taken inside.
+    unmade: Box<[std::sync::atomic::AtomicU64]>,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
@@ -1217,6 +1267,8 @@ pub(crate) static DYNAMIC_HELD: [std::sync::atomic::AtomicU32; 2] =
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;
+        // The title's slot count (`count` becomes the host's below).
+        let title_count = count;
         let kind = if sampler {
             D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
         } else {
@@ -1304,8 +1356,17 @@ impl HostHeap {
         ));
         let strides = (!sampler)
             .then(|| {
-                // strides, then address pairs (`SLOT_ADDRESSES_AT`)
-                let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * 12;
+                // strides, then address pairs (`SLOT_ADDRESSES_AT`), then
+                // with entries the entry of each title slot (`SLOT_VIEW_AT`)
+                // and with C2's records the generation of each entry
+                // (`RECORD_GEN_AT`)
+                let records = entries::records_on() || crate::record_roots::on();
+                let dwords = match (entries::on(), records) {
+                    (true, true) => 20,
+                    (true, false) => 16,
+                    _ => 12,
+                };
+                let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * dwords;
                 let (buffer, data) = host.upload_buffer(bytes)?;
                 // SAFETY: the buffer's whole mapping; a live buffer.
                 let gpu = unsafe {
@@ -1316,9 +1377,75 @@ impl HostHeap {
                 Some((buffer, gpu, data as usize))
             })
             .flatten();
+        let cbv_rows = (!sampler && crate::port_cbv::aligned())
+            .then(|| {
+                let bytes = u64::from(victory_shader::emit::SLOT_CBV_ROWS_COUNT) * 4;
+                let (buffer, data) = host.upload_buffer(bytes)?;
+                // SAFETY: the buffer's whole mapping; a live buffer.
+                let gpu = unsafe {
+                    std::ptr::write_bytes(data, 0, bytes as usize);
+                    buffer.GetGPUVirtualAddress()
+                };
+                crate::host::name(&buffer, || {
+                    "constant buffer rows by view heap slot".to_owned()
+                });
+                Some((buffer, gpu, data as usize))
+            })
+            .flatten();
         // The queue of textures' slots, a bit each (`TextureQueue::put`).
         let queued: std::sync::Arc<[std::sync::atomic::AtomicU64]> =
             bits::bits(if sampler { 0 } else { count + extra }).into();
+        // With entries, the dynamic slots are named as they are at the end
+        // of the table, past every title slot.
+        let ident = victory_shader::emit::SLOT_STRIDES_COUNT.saturating_sub(extra);
+        let identity = !sampler && entries::on() && entries::identity();
+        if identity && let Some((_, _, data)) = &strides {
+            let at = victory_shader::emit::SLOT_VIEW_AT as usize / 4;
+            for j in 0..victory_shader::emit::SLOT_STRIDES_COUNT {
+                // SAFETY: inside the mapping (4 x SLOT_STRIDES_COUNT dwords).
+                unsafe { (*data as *mut u32).add(at + j as usize).write(j) };
+            }
+        }
+        let entries_here = !sampler
+            && !identity
+            && entries::on()
+            && strides.is_some()
+            && if ident >= title_count {
+                true
+            } else {
+                tracing::warn!(
+                    title_count,
+                    extra,
+                    "VICTORY_SLOT_VIEW: no room in the table for the dynamic slots; this heap goes without entries"
+                );
+                false
+            };
+        if entries_here && let Some((_, _, data)) = &strides {
+            let at = victory_shader::emit::SLOT_VIEW_AT as usize / 4 + ident as usize;
+            for j in 0..extra {
+                // SAFETY: inside the mapping (4 x SLOT_STRIDES_COUNT dwords).
+                unsafe { (*data as *mut u32).add(at + j as usize).write(count + j) };
+            }
+        }
+        let gen_table = strides
+            .as_ref()
+            .filter(|_| entries_here && entries::records_on())
+            .map_or(0, |s| s.2 + victory_shader::emit::RECORD_GEN_AT as usize);
+        // `VICTORY_RECORD_VIEWS=1`: the record map, cleared (the entries
+        // keep it from here on).
+        let record_map = (entries_here && record_views::on())
+            .then(|| {
+                let bytes = u64::from(victory_shader::emit::RECORD_MAP_BUFFER_BYTES);
+                let (buffer, data) = host.upload_buffer(bytes)?;
+                crate::host::name(&buffer, || "record map (VICTORY_RECORD_VIEWS)".to_owned());
+                // SAFETY: the buffer's whole mapping; a live buffer.
+                let gpu = unsafe {
+                    std::ptr::write_bytes(data, 0, bytes as usize);
+                    buffer.GetGPUVirtualAddress()
+                };
+                Some((buffer, gpu, data as usize))
+            })
+            .flatten();
         static IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let h = HostHeap {
             heap,
@@ -1326,6 +1453,11 @@ impl HostHeap {
             cpu,
             step,
             count,
+            slots: if entries_here && entries::past_cap() {
+                title_count
+            } else {
+                count
+            },
             dynamic: extra,
             sampler,
             made: (0..count)
@@ -1350,17 +1482,62 @@ impl HostHeap {
             },
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
+            cbv_rows_seen: (0..if cbv_rows.is_some() {
+                victory_shader::emit::SLOT_CBV_ROWS_COUNT
+            } else {
+                0
+            })
+                .map(|_| std::sync::atomic::AtomicU8::new(0))
+                .collect(),
+            cbv_rows,
+            slot_words: entries::slot_words(if !entries_here {
+                0
+            } else if entries::past_cap() {
+                title_count
+            } else {
+                count
+            }),
+            ready: (0..if entries_here { count.div_ceil(64) } else { 0 })
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
+            entries: entries_here.then(|| {
+                let mut en = entries::Entries::new(
+                    count,
+                    victory_shader::emit::SLOT_STRIDES_COUNT,
+                    gen_table,
+                );
+                if let Some((_, _, data)) = &record_map {
+                    // SAFETY: the record map's mapping, which the heap holds
+                    // as long as its entries (RECORD_MAP_BUFFER_BYTES).
+                    unsafe { en.set_map(*data as *mut u32) };
+                }
+                Mutex::new(en)
+            }),
+            record_map: record_map.map(|(buffer, gpu, _)| (buffer, gpu)),
+            ident,
+            unmade: (0..if entries_here { count.div_ceil(64) } else { 0 })
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
             buffers: (0..PARTS).map(|_| Mutex::default()).collect(),
             buffer_bits: bits::bits(if sampler { 0 } else { count + extra }),
             buffers_stale: std::sync::atomic::AtomicBool::new(false),
             changed: (0..PARTS).map(|_| Mutex::default()).collect(),
             textures: Mutex::new(TextureQueue::with_bits(queued.clone())),
             queued,
-            tabled: (0..if sampler { 0 } else { count })
+            // By title slot.
+            tabled: (0..if sampler {
+                0
+            } else if entries_here && entries::past_cap() {
+                title_count
+            } else {
+                count
+            })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
             tabled_buffers: (0..if sampler || !table_buffers() {
                 0
+            } else if entries_here && entries::past_cap() {
+                title_count
             } else {
                 count
             })
@@ -1550,6 +1727,12 @@ impl HostHeap {
         self.count
     }
 
+    /// The title slots this heap mirrors: [`HostHeap::count`], or with
+    /// entries all of the title's (past the host's cap too).
+    pub(crate) fn slots(&self) -> u32 {
+        self.slots
+    }
+
     /// The dynamic slots this heap has (none in sampler heaps).
     pub(crate) fn dynamic_slots(&self) -> u32 {
         self.dynamic
@@ -1561,9 +1744,42 @@ impl HostHeap {
         self.strides.as_ref().map(|s| s.1)
     }
 
+    /// `VICTORY_RECORD_VIEWS=1`: the record map's GPU address and buffer.
+    pub(crate) fn record_map(&self) -> Option<(u64, &ID3D12Resource)> {
+        self.record_map.as_ref().map(|m| (m.1, &m.0))
+    }
+
     /// The table's buffer, for a list to hold.
     pub(crate) fn strides_buffer(&self) -> Option<&ID3D12Resource> {
         self.strides.as_ref().map(|s| &s.0)
+    }
+
+    /// `VICTORY_PORT_CBV=aligned`: the table of constant buffer rows by slot
+    /// (`t<SLOT_CBV_ROWS>`), its GPU address and buffer.
+    pub(crate) fn cbv_rows(&self) -> Option<(u64, &ID3D12Resource)> {
+        self.cbv_rows.as_ref().map(|r| (r.1, &r.0))
+    }
+
+    /// `VICTORY_PORT_CBV=aligned`: slot `index`'s constant buffer view starts
+    /// `rows` 16-byte rows before the bytes the title named (0: none, or not
+    /// a constant buffer).
+    pub(crate) fn set_cbv_rows(&self, index: u32, rows: u32) {
+        if let Some((_, _, data)) = &self.cbv_rows
+            && index < victory_shader::emit::SLOT_CBV_ROWS_COUNT
+        {
+            // `VICTORY_KEEP_QUIET`: the mapping holds the value already
+            // (rows are 0-15; the mapping starts zeroed, as this does).
+            if let Some(seen) = self.cbv_rows_seen.get(index as usize) {
+                let rows8 = rows as u8;
+                if keep_quiet() && seen.load(std::sync::atomic::Ordering::Relaxed) == rows8 {
+                    return;
+                }
+                seen.store(rows8, std::sync::atomic::Ordering::Relaxed);
+            }
+            // SAFETY: inside the mapping. Dynamic slots are taken again only
+            // once the lists that read them have run, as their views are.
+            unsafe { (*data as *mut u32).add(index as usize).write_volatile(rows) };
+        }
     }
 
     /// Up to `max` title slots whose texture view is due at `frame`, each
@@ -1946,6 +2162,7 @@ impl HostHeap {
         if key == 0 {
             return;
         }
+        self.note_unmade(index);
         match view_at(key as u32, (key >> 32) as u32) {
             Some(view) => null_for(&view, self.cpu(index)),
             None => return self.null_gone(index, null_kind::Path::Unmake),
@@ -2020,8 +2237,14 @@ impl HostHeap {
         if old != now | TABLED_READ {
             stamp.store(now | TABLED_READ, Relaxed);
             if tabled_out() {
+                // With entries, the queue holds the slot's entry.
+                let queued = if self.entries.is_some() {
+                    self.entry_of(index)
+                } else {
+                    index
+                };
                 let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-                if textures.take(index).is_some() {
+                if textures.take(queued).is_some() {
                     TABLED_WRITES[1].fetch_add(1, Relaxed);
                 }
             }
@@ -2037,8 +2260,25 @@ impl HostHeap {
         tabled_out() && stamp != 0 && u64::from(now.wrapping_sub(stamp)) <= TABLED_FRAMES
     }
 
-    /// What `tabled` holds for title slot `index`; 0: never a table's.
+    /// [`HostHeap::tabled_lately`] of a title slot also with entries (where
+    /// `index` elsewhere names an entry, which no table has).
+    fn tabled_lately_title(&self, index: u32, frame: u64) -> bool {
+        let stamp = self.tabled_stamp_title(index) & !TABLED_READ;
+        let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
+        tabled_out() && stamp != 0 && u64::from(now.wrapping_sub(stamp)) <= TABLED_FRAMES
+    }
+
+    /// What `tabled` holds for host slot `index` (0: never a table's, and
+    /// always with entries: an entry is no title slot).
     fn tabled_stamp(&self, index: u32) -> u32 {
+        if self.entries.is_some() {
+            return 0;
+        }
+        self.tabled_stamp_title(index)
+    }
+
+    /// What `tabled` holds for title slot `index`; 0: never a table's.
+    fn tabled_stamp_title(&self, index: u32) -> u32 {
         self.tabled
             .get(index as usize)
             .map_or(0, |s| s.load(std::sync::atomic::Ordering::Relaxed))
@@ -2343,6 +2583,20 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+        if self.entries.is_some() {
+            entries::made_over(self.id, index);
+        }
+        // Whatever the slot was made as, its rows are 0 until a constant
+        // view on 256 bytes below says otherwise (`constant_aligned`, after
+        // this): an entry reused kept its last constant's rows (run 680).
+        if self.cbv_rows.is_some() {
+            self.set_cbv_rows(index, 0);
+        }
+        #[cfg(feature = "diagnostics")]
+        keep_count(index >= self.count, resource.is_some());
+        if index >= self.count && keep_by_list::kept(resource.as_ref()) {
+            return;
+        }
         let old = self
             .kept_in(index, |slot| {
                 let new = resource.map_or(std::ptr::null_mut(), windows::core::Interface::into_raw);
@@ -2519,6 +2773,74 @@ impl HostHeap {
         };
     }
 
+    /// Renderer port 5 (`crate::port_cbv`): makes slot `index` (a dynamic
+    /// one) a raw view of the constant buffer of `size` bytes at GPU address
+    /// `gpu` of `buffer` (on 16 bytes), which translated shaders read as raw
+    /// bytes. `kept`: the slot keeps the buffer (a host copy read in place;
+    /// a list's own upload memory is held by the list). A null raw view if
+    /// the buffer has no bytes there.
+    pub(crate) fn constant_raw(
+        &self,
+        index: u32,
+        buffer: &ID3D12Resource,
+        gpu: u64,
+        size: u32,
+        kept: bool,
+    ) {
+        self.keep(index, kept.then(|| buffer.clone()));
+        let at = self.cpu(index);
+        let Some(host) = host() else { return };
+        let Some((offset, room)) = crate::port_cbv::offset_in(buffer, gpu) else {
+            return null_buffer_view(at);
+        };
+        let bytes = crate::port_cbv::view_bytes(size, room);
+        if bytes == 0 || !offset.is_multiple_of(16) {
+            return null_buffer_view(at);
+        }
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: offset / 4,
+                    NumElements: (bytes / 4) as u32,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                },
+            },
+        };
+        // SAFETY: a slot of our heap; the range lies in the live buffer.
+        unsafe {
+            host.device
+                .CreateShaderResourceView(buffer, Some(&desc), at)
+        };
+    }
+
+    /// `VICTORY_PORT_CBV=aligned` (`crate::port_cbv`): makes slot `index` (a
+    /// dynamic one) a constant buffer view of the `size` bytes at `gpu` of
+    /// `buffer` (a host copy read in place, which the slot keeps) that starts
+    /// on 256 bytes below them, padded to take them all, and notes the rows it
+    /// starts early by for the shader (`cbv_in_place::place` checked that the
+    /// view fits).
+    pub(crate) fn constant_aligned(&self, index: u32, gpu: u64, size: u32, buffer: ID3D12Resource) {
+        let early = gpu & 255;
+        let padded = crate::port_cbv::padded(early, size).unwrap_or(256);
+        self.keep(index, Some(buffer));
+        self.set_cbv_rows(index, (early / 16) as u32);
+        let Some(host) = host() else { return };
+        let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+            BufferLocation: gpu - early,
+            SizeInBytes: padded as u32,
+        };
+        // SAFETY: a slot of our heap; the view lies in the buffer, which the
+        // slot keeps.
+        unsafe {
+            host.device
+                .CreateConstantBufferView(Some(&desc), self.cpu(index))
+        };
+    }
+
     fn cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: self.cpu + index as usize * self.step as usize,
@@ -2540,7 +2862,7 @@ impl HostHeap {
     /// kernel, which fails on a page the title unmapped meanwhile where a
     /// read in place would fault: the title unmaps heap pages too).
     pub(crate) fn mirror_copied(&self, index: u32, handle: u64, record: &[u8]) -> bool {
-        if index >= self.count {
+        if index >= self.slots {
             return false;
         }
         // A slot draws read through a table lately is left to its draws,
@@ -2553,11 +2875,14 @@ impl HostHeap {
         // made and brought up to date once more by the pass over buffer
         // views (some 50 ms a frame). `VICTORY_HEAP_SYNC_TABLES=1`: they
         // are mirrored too, as in run 200.
-        if !sync_tables() && self.tabled_lately(index, crate::frame::current()) {
+        // `VICTORY_RECORD_VIEWS` or `VICTORY_D1_LITE`: every record is made
+        // by the sync (draws make none).
+        let all = record_views::sync_makes();
+        if !sync_tables() && !all && self.tabled_lately_title(index, crate::frame::current()) {
             COPIED_TABLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return false;
         }
-        if self.buffer_left_to_draws(index, record, crate::frame::current()) {
+        if !all && self.buffer_left_to_draws(index, record, crate::frame::current()) {
             return false;
         }
         let n = record.len();
@@ -2569,7 +2894,7 @@ impl HostHeap {
         {
             let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
             if copied.is_empty() {
-                copied.resize(self.count as usize, 0);
+                copied.resize(self.slots as usize, 0);
             }
             let Some(last) = copied.get_mut(index as usize) else {
                 return false;
@@ -2580,7 +2905,7 @@ impl HostHeap {
             }
             *last = print;
         }
-        self.mirror(index, handle, false);
+        self.mirror_title(index, handle, false);
         true
     }
 
@@ -2606,14 +2931,18 @@ impl HostHeap {
         from: usize,
         page: &[u8],
     ) -> (u64, u64) {
-        let (frame, tables) = (crate::frame::current(), sync_tables());
+        let all = record_views::sync_makes();
+        let (frame, tables) = (crate::frame::current(), sync_tables() || all);
+        // The card reads the records in place (RECORD_INDEX or
+        // RECORD_VIEWS): changed ones go up with the next push.
+        let records = entries::records_on() || record_views::on();
         let mut looked = 0u64;
         let mut due: Vec<(u32, u64)> = Vec::new();
         {
             budget!(SyncCompare);
             let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
             if copied.is_empty() {
-                copied.resize(self.count as usize, 0);
+                copied.resize(self.slots as usize, 0);
             }
             for index in slots {
                 let handle = start + index * step;
@@ -2637,13 +2966,19 @@ impl HostHeap {
                 if *last == print || (*last == 0 && record.iter().all(|&b| b == 0)) {
                     continue;
                 }
+                // `VICTORY_RECORD_INDEX=1`: the card reads the record where
+                // it is; its page goes up with the next push, whatever this
+                // pass does with it (`crate::c4push`).
+                if records {
+                    crate::c4push::mark(handle, step);
+                }
                 // A table's slot lately: left to its draws, and looked at
                 // again next time.
-                if !tables && self.tabled_lately(index as u32, frame) {
+                if !tables && self.tabled_lately_title(index as u32, frame) {
                     COPIED_TABLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     continue;
                 }
-                if self.buffer_left_to_draws(index as u32, record, frame) {
+                if !all && self.buffer_left_to_draws(index as u32, record, frame) {
                     continue;
                 }
                 *last = print;
@@ -2654,8 +2989,22 @@ impl HostHeap {
             budget!(SyncMirror);
             #[cfg(feature = "diagnostics")]
             IN_SYNC.set(true);
+            #[cfg(feature = "diagnostics")]
+            let metered = mirror_meter::on();
             for &(index, handle) in &due {
-                self.mirror(index, handle, false);
+                #[cfg(feature = "diagnostics")]
+                if metered {
+                    let (kind, began) = (mirror_meter::kind(handle), std::time::Instant::now());
+                    self.mirror_title(index, handle, false);
+                    mirror_meter::add(
+                        index,
+                        kind,
+                        began.elapsed().as_nanos() as u64,
+                        kind.1 != 0 && self.made_key(index) == kind.1,
+                    );
+                    continue;
+                }
+                self.mirror_title(index, handle, false);
             }
             #[cfg(feature = "diagnostics")]
             IN_SYNC.set(false);
@@ -2678,6 +3027,30 @@ impl HostHeap {
         let shown = self.mirror(index, handle, true).is_some();
         PUBLISHING.set(false);
         shown
+    }
+
+    /// The byte offset a table made in dynamic slots from `first` is given
+    /// as its shaders' user data: of the slot itself, or with entries of
+    /// the table's region naming the dynamic slots.
+    pub(crate) fn table_offset(&self, first: u32) -> u32 {
+        // `VICTORY_RECORD_VIEWS`: the shader takes a slot past the base as
+        // the host slot it is.
+        if self.entries.is_some() && record_views::on() {
+            (victory_shader::emit::RECORD_DYNAMIC_BASE + first) * 32
+        } else if self.entries.is_some() {
+            (self.ident + first.saturating_sub(self.count)) * 32
+        } else {
+            first * 32
+        }
+    }
+
+    /// [`HostHeap::mirror`] for title slot `index`: with entries
+    /// ([`entries`]), its entry found or made and the host's table told.
+    pub(crate) fn mirror_title(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
+        if self.entries.is_some() {
+            return self.entry_write(index, handle, for_draw);
+        }
+        self.mirror(index, handle, for_draw)
     }
 
     /// Makes host slot `index` from the record the title has at `handle`
@@ -3962,6 +4335,16 @@ pub(super) fn sync_path(i: usize) {
     }
 }
 
+/// `VICTORY_KEEP_QUIET` (on by default, `=0` off; flips in a run; run 713:
+/// wait for recordings −4.9 ±2.9, run in −17 ±12 summed; re-audit 11-29,
+/// `fill_bench`): a slot write ([`HostHeap::keep`]) takes no shared lock
+/// when R2.4 made no constant in its heap (`entries::made_over`), and
+/// writes the PORT_CBV=aligned rows dword to the upload mapping only when
+/// it changes. Run 710 against 692: +3.5 us a table fill from these two.
+pub(crate) fn keep_quiet() -> bool {
+    crate::toggled!("VICTORY_KEEP_QUIET", on)
+}
+
 /// Whether a slot written with another view of the placed texture it
 /// shows keeps showing the old one until the new is made;
 /// `VICTORY_KEEP_VIEWS=0` makes it null at once, as before.
@@ -5046,6 +5429,10 @@ mod tests {
     /// frames if none reads it.
     #[test]
     fn slots_read_through_tables_leave_the_texture_queue() {
+        // With entries the queue holds entries, not title slots.
+        if entries::on() {
+            return;
+        }
         let Some(heap) = HostHeap::new(false, 8) else {
             return; // no host GPU
         };
@@ -5232,4 +5619,162 @@ mod own_copy_tests {
         assert_eq!(own_bytes_if(true, 8, base, 2, 4, 0, 0, false), None);
         assert_eq!(own_bytes_if(false, 8, base, 2, 4, 32, 32, true), None);
     }
+}
+
+/// `VICTORY_KEEP_BY_LIST` (toggled!, on; rezon 1641cb65, GPL-3.0, ported):
+/// what a dynamic descriptor slot views is kept by the list that took the
+/// slot, not by the slot.
+///
+/// A dynamic slot is a list's from when the list takes it until the list's
+/// submissions have run, and a list keeps what its commands name until its
+/// reset, which comes after its slots are given back. Each slot kept its
+/// resource itself instead: a reference taken, the slot's pointer swapped,
+/// and the old resource retired (a `Box` and a lock on the recording thread,
+/// a `Release` in `bury` on the submitting one), for every slot of every
+/// table made afresh: 65.6k slots a frame in run 713 (mission1), 111k in
+/// 718 (the house), a few resources each list over and over. Now a list
+/// keeps each once (`HostList::keep_once`), asked in the thread's own memory
+/// by list and epoch (asking the list per slot cost rezon as much as it
+/// saved). Only while a list binds on the thread ([`keep_by_list::keeping`]);
+/// a dynamic slot made elsewhere keeps its resource itself, as before. The
+/// slot's own pointer is left as it was (what a slot holds is read for title
+/// slots only, which are not dynamic).
+pub(crate) mod keep_by_list {
+    use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+
+    pub(crate) fn on() -> bool {
+        crate::toggled!("VICTORY_KEEP_BY_LIST", on)
+    }
+
+    thread_local! {
+        /// The list that binds on this thread now ([`keeping`]); null: none.
+        static KEEPER: std::cell::Cell<*const crate::host::HostList> =
+            const { std::cell::Cell::new(std::ptr::null()) };
+        /// The resources this thread had a list keep, for one list and epoch
+        /// of its: ((the list, its epoch), their addresses).
+        static SEEN: std::cell::RefCell<((usize, u64), std::collections::HashSet<usize>)> =
+            std::cell::RefCell::new(((0, 0), std::collections::HashSet::new()));
+    }
+
+    /// While it lives, dynamic slots made on this thread have what they view
+    /// kept by its list.
+    pub(crate) struct Keeping(*const crate::host::HostList);
+
+    /// See [`Keeping`]: `list` is the one whose tables are being made, the
+    /// one that takes the dynamic slots.
+    pub(crate) fn keeping(list: &crate::host::HostList) -> Keeping {
+        Keeping(KEEPER.replace(std::ptr::from_ref(list)))
+    }
+
+    impl Drop for Keeping {
+        fn drop(&mut self) {
+            KEEPER.set(self.0);
+        }
+    }
+
+    /// Whether a dynamic slot's `resource` is kept by the list binding on
+    /// this thread (then the slot keeps nothing of its own).
+    pub(super) fn kept(resource: Option<&ID3D12Resource>) -> bool {
+        let list = KEEPER.get();
+        if list.is_null() || !on() {
+            return false;
+        }
+        if let Some(resource) = resource {
+            // SAFETY: set by `keeping` from a list borrowed for as long as
+            // its guard lives, on this thread; the guard takes it back.
+            let list = unsafe { &*list };
+            let key = (std::ptr::from_ref(list) as usize, list.epoch());
+            let raw = windows::core::Interface::as_raw(resource) as usize;
+            let fresh = SEEN.with(|seen| {
+                let mut seen = seen.borrow_mut();
+                if seen.0 != key {
+                    seen.0 = key;
+                    seen.1.clear();
+                }
+                seen.1.insert(raw)
+            });
+            let first = fresh && list.keep_once(resource);
+            #[cfg(feature = "diagnostics")]
+            super::KEEPS[4 + usize::from(first)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = first;
+        }
+        true
+    }
+}
+
+/// Slot keeps since the last line (diagnostics): into title slots with a
+/// resource (0) or none (1), into dynamic slots with one (2) or none (3);
+/// kept by their list (4), the list's first of it (5).
+#[cfg(feature = "diagnostics")]
+static KEEPS: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+#[cfg(feature = "diagnostics")]
+fn keep_count(dynamic: bool, some: bool) {
+    crate::hot_count::add(&KEEPS[usize::from(dynamic) * 2 + usize::from(!some)], 1);
+}
+
+/// Table fills' entries by kind (constant, texture, buffer, other) and what
+/// their title slot's entry was ([`HostHeap::entry_readiness`]: made for
+/// draws, stale, not ready, unmade), since the last line (diagnostics).
+#[cfg(feature = "diagnostics")]
+static FILL_READY: [std::sync::atomic::AtomicU64; 16] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+
+/// One table fill's entry of `kind` whose entry was `readiness`.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn note_fill_ready(kind: usize, readiness: usize) {
+    if let Some(c) = FILL_READY.get(kind * 4 + readiness.min(3)) {
+        crate::hot_count::add(c, 1);
+    }
+}
+
+/// With the frame line (diagnostics): slot keeps and retirements per frame.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn keep_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if frames <= 0.0 {
+        return;
+    }
+    static LAST: [std::sync::atomic::AtomicU64; 2] =
+        [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+    let k: [f64; 6] = std::array::from_fn(|i| KEEPS[i].swap(0, Relaxed) as f64 / frames);
+    let r: [f64; 2] = std::array::from_fn(|i| {
+        let now = crate::host::RETIREMENTS[i].load(Relaxed);
+        now.saturating_sub(LAST[i].swap(now, Relaxed)) as f64 / frames
+    });
+    let f: [f64; 16] = std::array::from_fn(|i| FILL_READY[i].swap(0, Relaxed) as f64 / frames);
+    tracing::info!(
+        "table fills' entries per frame by their title slot's entry (made for draws / stale / not ready / unmade): \
+         constant {:.0}/{:.0}/{:.0}/{:.0}, texture {:.0}/{:.0}/{:.0}/{:.0}, buffer {:.0}/{:.0}/{:.0}/{:.0}, other {:.0}/{:.0}/{:.0}/{:.0}",
+        f[0],
+        f[1],
+        f[2],
+        f[3],
+        f[4],
+        f[5],
+        f[6],
+        f[7],
+        f[8],
+        f[9],
+        f[10],
+        f[11],
+        f[12],
+        f[13],
+        f[14],
+        f[15],
+    );
+    tracing::info!(
+        "slot keeps per frame: title slots {:.0} with a resource, {:.0} none; dynamic slots {:.0} with a resource, {:.0} none; kept by their list (VICTORY_KEEP_BY_LIST={}) {:.0}, {:.0} of them the list's first; retired: {:.0} dropped at once, {:.0} waiting for submissions",
+        k[0],
+        k[1],
+        k[2],
+        k[3],
+        u8::from(keep_by_list::on()),
+        k[4],
+        k[5],
+        r[0],
+        r[1],
+    );
 }
