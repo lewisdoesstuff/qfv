@@ -444,6 +444,14 @@ pub fn reserve(size: usize, lowest: usize, highest: usize) -> Option<usize> {
     place_on(&device, size, lowest, highest)
 }
 
+/// Tests: an arena of `len` bytes on the host device, as [`reserve`]
+/// places one for class C (cpath 11-29, the flip harness over home memory).
+#[cfg(test)]
+pub(crate) fn place_for_tests(len: usize) -> Option<usize> {
+    let device = crate::host::host()?.device.clone();
+    place_on(&device, len, 4 << 30, (1 << 37) - 1)
+}
+
 /// [`reserve`] on `device`, switch or not.
 fn place_on(device: &ID3D12Device, size: usize, lowest: usize, highest: usize) -> Option<usize> {
     let len = size.next_multiple_of(2 << 20);

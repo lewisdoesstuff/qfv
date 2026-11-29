@@ -367,3 +367,334 @@ fn flip_k_and_p_with_lists_in_flight_and_every_dispatch_writes_the_same() {
         wrong.len()
     );
 }
+
+/// The arena the home test's title buffers are made in: the next free byte
+/// of it, and its end ([`home_alloc`]).
+static HOME: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static HOME_END: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The title's allocator for the home test: committed resources' memory
+/// from the arena, 64 KiB apart, never given back.
+extern "system" fn home_alloc(size: usize, _attributes: u64) -> *mut std::ffi::c_void {
+    use std::sync::atomic::Ordering::Relaxed;
+    let size = size.next_multiple_of(64 << 10);
+    let at = HOME.fetch_add(size, Relaxed);
+    assert!(
+        at + size <= HOME_END.load(Relaxed),
+        "the test's arena is full"
+    );
+    at as *mut std::ffi::c_void
+}
+
+extern "system" fn home_free(_at: *mut std::ffi::c_void, _attributes: u64) {}
+
+/// U1 (cpath 11-29, mission 1's tiled-shadow hang: the roots translation and
+/// VRAM home together; slice K alone clean, run 761): what a dispatch writes
+/// through an unordered view, read by the next dispatch through its shader
+/// view (slice P's root SRV with `VICTORY_RECORD_ROOTS=1`), checked against
+/// what the program computes on the CPU.
+///
+/// `VICTORY_FLIP_HOME=1` makes the title buffers in a placed arena, as
+/// `VICTORY_VRAM_HOME` places class C (one shared host buffer, GPU_UPLOAD);
+/// else ordinary title memory with host copies. `VICTORY_FLIP_QUEUE=2` runs
+/// on a compute queue (mission 1's list is async compute), else direct.
+/// `VICTORY_FLIP_SPLIT=1` puts the reader in the next list, not after a
+/// barrier in the same one. Four processes give the matrix (roots x home).
+///
+/// The fixture: thread t below the count (constants row 0, word 2) stores
+/// its element's second word at the element its first word names. Dispatch
+/// A writes, with element e = (e, v_e), word e of W: words 2k = a place
+/// p_k, 2k + 1 = a value m_k. Dispatch B reads W as its elements and, for
+/// thread k below 32, stores m_k at p_k of its output.
+#[test]
+fn a_dispatch_reads_what_the_one_before_it_wrote_through_its_shader_view() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(bytes) =
+        std::env::var_os("VICTORY_FLIP_CONTAINER").and_then(|p| std::fs::read(p).ok())
+    else {
+        eprintln!("home flip: skipped, VICTORY_FLIP_CONTAINER is unset or unreadable");
+        return;
+    };
+    if crate::host::host().is_none() {
+        eprintln!("home flip: skipped, no host device");
+        return;
+    }
+    let home = std::env::var_os("VICTORY_FLIP_HOME").is_some_and(|v| v == "1");
+    // `VICTORY_FLIP_HOME=c4`: ordinary memory, on 64 KiB lines, so that the
+    // buffers' host copies may take C4 tiles (`crate::c4read`: shaders read
+    // a card copy through the C4 table's address, write it through its own).
+    let c4 = std::env::var_os("VICTORY_FLIP_HOME").is_some_and(|v| v == "c4");
+    let kind: u32 = std::env::var("VICTORY_FLIP_QUEUE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let split = std::env::var_os("VICTORY_FLIP_SPLIT").is_some_and(|v| v == "1");
+    const PAIRS: usize = 32;
+    const ROUNDS: usize = 64;
+    const READERS: u32 = 32;
+    if home {
+        assert!(
+            crate::vram_home::on(),
+            "VICTORY_FLIP_HOME=1 wants VICTORY_VRAM_HOME on"
+        );
+        let len = 64usize << 20;
+        let at = crate::vram_home::place_for_tests(len).expect("an arena placed");
+        HOME.store(at, Relaxed);
+        HOME_END.store(at + len, Relaxed);
+        crate::resource::use_allocator(home_alloc, home_free);
+    }
+    if c4 {
+        let len = 64usize << 20;
+        let layout = std::alloc::Layout::from_size_align(len, 64 << 10).expect("a layout");
+        // SAFETY: a non-zero size; the memory is the test's, never freed.
+        let at = unsafe { std::alloc::alloc_zeroed(layout) } as usize;
+        assert!(at != 0);
+        HOME.store(at, Relaxed);
+        HOME_END.store(at + len, Relaxed);
+        crate::resource::use_allocator(home_alloc, home_free);
+    }
+    eprintln!(
+        "home flip: roots {}, home {home}, c4 {c4}, queue {kind}, split {split}",
+        crate::record_roots::on()
+    );
+    let null = std::ptr::null();
+    let head = ComputeHead {
+        root: null,
+        stage: Bytecode {
+            code: bytes.as_ptr(),
+            size: bytes.len(),
+        },
+    };
+    let mut pso = null;
+    assert_eq!(
+        crate::pipeline::create_compute(
+            null,
+            std::ptr::from_ref(&head).cast(),
+            &crate::pipeline::PIPELINE_IIDS[0],
+            &mut pso
+        ),
+        S_OK
+    );
+    // The host pipeline is made on a worker and dispatches are dropped
+    // until it is there: wait for it first.
+    let began = std::time::Instant::now();
+    while crate::pipeline::host_pipeline(pso).is_none() {
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(60),
+            "the fixture's host pipeline not made in 60 s"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let desc = HeapDesc {
+        kind: 0,
+        count: (PAIRS * 6) as u32 + 8,
+        flags: 1,
+        nodes: 0,
+        after: [0; 4],
+    };
+    let mut heap = null;
+    assert_eq!(
+        crate::descriptor::create_heap(
+            null,
+            std::ptr::from_ref(&desc).cast(),
+            &crate::descriptor::HEAP_IIDS[0],
+            &mut heap
+        ),
+        S_OK
+    );
+    let start = slot::<extern "system" fn(This) -> u64>(heap, 0x48)(heap);
+    let table = |srv_of: This, uav_of: This, constants: This, at: u64| {
+        let srv: [u32; 10] = [0, 1, 0x1688, 0, 0, 0, READ_ELEMENTS, 8, 0, 0];
+        crate::descriptor::create_srv(null, srv_of, &srv, at);
+        let uav: [u32; 10] = [0, 1, 0, 0, WRITE_ELEMENTS, 4, 0, 0, 0, 0];
+        crate::descriptor::create_uav(null, uav_of, null, &uav, at + 32);
+        let address = gpu_address(constants);
+        let cbv: [u32; 4] = [address as u32, (address >> 32) as u32, CONSTANT_BYTES, 0];
+        crate::descriptor::create_cbv(null, &cbv, at + 64);
+    };
+    let count = |c: *mut u8, n: u32| {
+        // SAFETY: the test's constants buffer.
+        unsafe {
+            let w = c.cast::<u32>();
+            for k in 0..(CONSTANT_BYTES / 4) as usize {
+                w.add(k).write_volatile(if k == 2 { n } else { 0 });
+            }
+        }
+    };
+    struct Pair {
+        a_in: *mut u8,
+        w: *mut u8,
+        out: *mut u8,
+        a_table: u64,
+        b_table: u64,
+    }
+    let mut pairs = Vec::new();
+    let mut keep = Vec::new();
+    for i in 0..PAIRS {
+        let (a_in, a_in_at) = buffer(u64::from(READ_ELEMENTS) * 8);
+        let (a_cb, a_cb_at) = buffer(u64::from(CONSTANT_BYTES));
+        let (w, w_at) = buffer(u64::from(WRITE_ELEMENTS) * 4);
+        let (b_cb, b_cb_at) = buffer(u64::from(CONSTANT_BYTES));
+        let (out, out_at) = buffer(u64::from(WRITE_ELEMENTS) * 4);
+        if i == 0 {
+            eprintln!(
+                "home flip: first buffers at {:#x}, {:#x}; home memory: {}",
+                a_in_at as usize,
+                w_at as usize,
+                crate::vram_home::inside(w_at as usize, 1024)
+            );
+        }
+        assert_eq!(crate::vram_home::inside(w_at as usize, 1024), home);
+        count(a_cb_at, READ_ELEMENTS);
+        count(b_cb_at, READERS);
+        let a_table = start + (i as u64) * 6 * 32;
+        table(a_in, w, a_cb, a_table);
+        table(w, out, b_cb, a_table + 96);
+        pairs.push(Pair {
+            a_in: a_in_at,
+            w: w_at,
+            out: out_at,
+            a_table,
+            b_table: a_table + 96,
+        });
+        keep.push((a_in, a_cb, w, b_cb, out));
+    }
+    // Round r of pair i: A's elements e = (e, v): v = p_k for e = 2k, m_k
+    // for e = 2k + 1. The expected output of B: m_k at p_k for k < 32.
+    let place = |i: usize, r: usize, k: usize| ((k * 7 + i * 3 + r * 11) % 256) as u32;
+    let value = |i: usize, r: usize, k: usize| {
+        0x4000_0000 | ((r as u32) << 16) | ((i as u32) << 8) | k as u32
+    };
+    let prepare = |i: usize, r: usize| {
+        let p = &pairs[i];
+        // SAFETY: the test's buffers.
+        unsafe {
+            let a = p.a_in.cast::<u32>();
+            for e in 0..READ_ELEMENTS as usize {
+                let v = if e % 2 == 0 {
+                    place(i, r, e / 2)
+                } else {
+                    value(i, r, e / 2)
+                };
+                a.add(2 * e).write_volatile(e as u32);
+                a.add(2 * e + 1).write_volatile(v);
+            }
+        }
+        clear(p.w);
+        clear(p.out);
+    };
+    let expected = |i: usize, r: usize| {
+        let mut o = vec![0u32; WRITE_ELEMENTS as usize];
+        for k in 0..READERS as usize {
+            o[place(i, r, k) as usize] = value(i, r, k);
+        }
+        o
+    };
+
+    let mut allocator = null;
+    assert_eq!(
+        create_allocator(null, kind, &ALLOCATOR_IIDS[0], &mut allocator),
+        S_OK
+    );
+    let queue = crate::queue::for_tests::queue(kind);
+    let mut fence = null;
+    assert_eq!(
+        crate::fence::create(null, 0, 0, &crate::fence::FENCE_IIDS[0], &mut fence),
+        S_OK
+    );
+    let mut signalled = 0u64;
+    let wait = |value: u64| {
+        let began = std::time::Instant::now();
+        while crate::fence::completed(fence) < value {
+            assert!(
+                began.elapsed() < std::time::Duration::from_secs(30),
+                "submission {value} not done in 30 s (a hang)"
+            );
+            std::thread::yield_now();
+        }
+    };
+    let list_of = |dispatches: &[(u64, Option<This>)]| -> This {
+        let mut list = null;
+        assert_eq!(
+            create_list(null, 0, kind, allocator, null, &LIST_IIDS[1], &mut list),
+            S_OK
+        );
+        state::heaps(list, 1, &heap);
+        set_pipeline(list, pso);
+        for &(t, barrier_on) in dispatches {
+            if let Some(r) = barrier_on {
+                // As the title orders a write before a read: a barrier on
+                // the buffer written.
+                let b = Barrier {
+                    kind: 2,
+                    flags: 0,
+                    first: r,
+                    second: 0,
+                    last: 0,
+                };
+                barrier(list, 1, &b);
+            }
+            state::compute_table(list, 0, t);
+            state::dispatch(list, 1, 1, 1);
+        }
+        assert_eq!(close(list), S_OK);
+        list
+    };
+    let mut wrong = Vec::new();
+    let mut checked = 0;
+    for r in 0..ROUNDS {
+        for i in 0..PAIRS {
+            prepare(i, r);
+        }
+        let mut lists = Vec::new();
+        for (i, p) in pairs.iter().enumerate() {
+            let w = keep[i].2;
+            if split {
+                lists.push(list_of(&[(p.a_table, None)]));
+                lists.push(list_of(&[(p.b_table, Some(w))]));
+            } else {
+                lists.push(list_of(&[(p.a_table, None), (p.b_table, Some(w))]));
+            }
+        }
+        crate::queue::for_tests::execute_lists(queue, &lists);
+        signalled += 1;
+        assert_eq!(
+            crate::queue::for_tests::signal_fence(queue, fence, signalled),
+            S_OK
+        );
+        wait(signalled);
+        #[cfg(feature = "diagnostics")]
+        if r == 0 {
+            // The copies' kinds (`Shadow::kind`: 0 in place, 1 C4 table, 2
+            // card, 3 PC) of pair 0's input, W and output.
+            let k = |at: *mut u8| crate::shadow::find(at as u64, 4).map(|s| s.kind());
+            eprintln!(
+                "home flip: copies' kinds: A's input {:?}, W {:?}, output {:?}",
+                k(pairs[0].a_in),
+                k(pairs[0].w),
+                k(pairs[0].out)
+            );
+        }
+        for (i, p) in pairs.iter().enumerate() {
+            let got = output(p.out);
+            let want = expected(i, r);
+            checked += 1;
+            if got != want {
+                let at = got.iter().zip(&want).position(|(a, b)| a != b).unwrap_or(0);
+                let w = output(p.w);
+                wrong.push(format!(
+                    "round {r} pair {i}: out word {at} {:#x}, want {:#x}; W words 0..4 {:x?}",
+                    got[at],
+                    want[at],
+                    &w[..4]
+                ));
+            }
+        }
+    }
+    eprintln!("home flip: {checked} pairs checked, {} wrong", wrong.len());
+    for w in wrong.iter().take(20) {
+        eprintln!("  {w}");
+    }
+    drop(keep);
+    assert!(wrong.is_empty(), "{} pairs read otherwise", wrong.len());
+}
