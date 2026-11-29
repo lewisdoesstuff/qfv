@@ -122,6 +122,8 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 static WORK: Condvar = Condvar::new();
 /// A submission was taken apart.
 static DONE: Condvar = Condvar::new();
+/// A recording has run ([`wait_recorded`]).
+static RECORDED: Condvar = Condvar::new();
 /// Submissions made and not taken apart yet (looked at without the lock).
 static PENDING: AtomicUsize = AtomicUsize::new(0);
 
@@ -270,6 +272,75 @@ pub(crate) fn recording_done() {
     if pending() {
         drop(state());
         WORK.notify_one();
+        RECORDED.notify_all();
+    }
+}
+
+/// `VICTORY_PAGES_NARROW` (toggled!, on by default; `=0` off):
+/// CopyPageMappings waits only until the recordings of every submission
+/// made before have run (they read title memory through the old mappings),
+/// not until each submission is taken apart as well ([`drain`]): what is
+/// left of taking apart reads no title memory. Run 745 (house, release,
+/// in-run A/B, 9 clean cycles): wall -1.6 +-1.0 ms (t -3.1, 8 of 9), median
+/// -1.5, the recording pool's run -3.7 thread-ms.
+pub(crate) fn pages_narrow() -> bool {
+    crate::toggled!("VICTORY_PAGES_NARROW", on)
+}
+
+/// [`drain`] for a page mapping: [`wait_recorded`] with
+/// [`pages_narrow`], counted by the calling thread ([`PAGE_THREADS`]).
+pub(crate) fn page_drain(inside: bool) {
+    #[cfg(windows)]
+    let began = Instant::now();
+    if pages_narrow() {
+        wait_recorded(inside);
+    } else {
+        drain(inside);
+    }
+    #[cfg(windows)]
+    {
+        let us = began.elapsed().as_micros() as u64;
+        // SAFETY: a plain query.
+        let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        let mut t = PAGE_THREADS.lock().unwrap_or_else(|e| e.into_inner());
+        let e = t.get_or_insert_with(HashMap::new).entry(tid).or_default();
+        e[0] += 1;
+        e[1] += u64::from(us > 50);
+        e[2] += us;
+    }
+}
+
+/// Since the last frame line, by thread: page mappings, those that waited
+/// (over 50 µs), their µs.
+static PAGE_THREADS: Mutex<Option<HashMap<u32, [u64; 3]>>> = Mutex::new(None);
+
+/// Every recording of the submissions made so far has run (`inside`: the
+/// caller is inside a run of the lines, and does not wait). Counted with
+/// the drains.
+pub(crate) fn wait_recorded(inside: bool) {
+    if !pending() || !may_wait(inside) {
+        return;
+    }
+    let began = Instant::now();
+    let mut s = state();
+    let Some(upto) = s.as_ref().map(|s| s.next) else {
+        return;
+    };
+    let mut waited = false;
+    while s.as_ref().is_some_and(|s| {
+        s.fifo
+            .iter()
+            .any(|i| i.id < upto && i.recorded.iter().any(|r| !r.done()))
+    }) {
+        waited = true;
+        s = RECORDED
+            .wait_timeout(s, std::time::Duration::from_millis(5))
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+    }
+    if waited {
+        COUNTS[8].fetch_add(1, Relaxed);
+        COUNTS[9].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     }
 }
 
@@ -393,6 +464,37 @@ pub(crate) fn line(frames: f64) {
         c[8] as f64 / frames,
         ms(c[9]),
     );
+    // Page mappings by thread: the four that waited longest, and whether
+    // each presents (`crate::queue::present_thread`).
+    if let Some(t) = PAGE_THREADS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        && !t.is_empty()
+    {
+        let presents = crate::queue::present_thread();
+        let mut v: Vec<(u32, [u64; 3])> = t.into_iter().collect();
+        v.sort_by(|a, b| b.1[2].cmp(&a.1[2]));
+        let text: Vec<String> = v
+            .iter()
+            .take(4)
+            .map(|(tid, c)| {
+                format!(
+                    "thread {tid}{}: {:.1} calls, {:.1} waited, {:.2} ms",
+                    if *tid == presents { " (presents)" } else { "" },
+                    c[0] as f64 / frames,
+                    c[1] as f64 / frames,
+                    c[2] as f64 / 1000.0 / frames
+                )
+            })
+            .collect();
+        tracing::info!(
+            "page mappings per frame by thread (VICTORY_PAGES_NARROW={}), of {} threads: {}",
+            u8::from(pages_narrow()),
+            v.len(),
+            text.join("; ")
+        );
+    }
 }
 
 /// Diagnostics (`VICTORY_ECL_HASH=1`): what the recordings read of title

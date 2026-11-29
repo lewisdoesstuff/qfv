@@ -162,6 +162,36 @@ fn a_signal_stays_behind_a_submission_that_returned_at_once() {
     assert_eq!(release(f), 0);
 }
 
+/// `VICTORY_PAGES_NARROW`: a page mapping waits for the recordings of the
+/// submissions made before it (they read through the old mappings), and
+/// for nothing made after.
+#[test]
+fn a_page_mapping_waits_for_the_recordings_made_before() {
+    let Some(_on) = On::new("pages narrow") else {
+        return;
+    };
+    let (q, f, a) = (new_queue(), new_fence(), new_allocator());
+    let l = new_list(a);
+    let (ran, order) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    slow(l, 150, &ran, &order);
+    close(l);
+    submit(q, &[l]);
+    assert_eq!(ran.load(SeqCst), 0, "still recording");
+    crate::ecl_async::wait_recorded(false);
+    assert_ne!(ran.load(SeqCst), 0, "the recording ran first");
+    // Nothing made since: no wait.
+    let began = Instant::now();
+    crate::ecl_async::wait_recorded(false);
+    assert!(began.elapsed() < Duration::from_millis(20));
+    assert_eq!(signal(q, f, 1), S_OK);
+    assert!(reaches(f, 1));
+    reset(l, a);
+    assert_eq!(release(l), 0);
+    assert_eq!(release(a), 0);
+    assert_eq!(release(q), 0);
+    assert_eq!(release(f), 0);
+}
+
 /// A title reset of a list right after its submission waits until the
 /// submission has taken the list's host side; the list records and is
 /// submitted again.

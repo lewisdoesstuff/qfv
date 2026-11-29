@@ -1627,6 +1627,13 @@ fn system_timestamp() -> u64 {
 /// Frames presented so far.
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
+/// The thread that presented last (its id), for lines that name threads.
+static PRESENT_THREAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub(crate) fn present_thread() -> u32 {
+    PRESENT_THREAD.load(Ordering::Relaxed)
+}
+
 /// Frames presented so far (the runtime's DirectStorage summary gives its
 /// rates per frame).
 pub fn frames_presented() -> u64 {
@@ -1677,6 +1684,12 @@ extern "system" fn present(
 fn present_now(this: This, planes: u32, plane_parameters: *const Plane) -> HRESULT {
     #[cfg(windows)]
     let presenting = std::time::Instant::now();
+    #[cfg(windows)]
+    // SAFETY: a plain query.
+    PRESENT_THREAD.store(
+        unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() },
+        Ordering::Relaxed,
+    );
     planes_seen(planes, plane_parameters);
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::copystat::present_begins();
@@ -1893,9 +1906,10 @@ extern "system" fn copy_page_mappings(
         return E_INVALIDARG;
     };
     // `VICTORY_ECL_ASYNC`: the recordings of every submission made before
-    // have read through the old mappings.
+    // have read through the old mappings (`VICTORY_PAGES_NARROW`: those
+    // only, not their taking apart).
     #[cfg(windows)]
-    crate::ecl_async::drain(RELEASING_HERE.get());
+    crate::ecl_async::page_drain(RELEASING_HERE.get());
     if batches.is_null() && count > 0 {
         return E_INVALIDARG;
     }
