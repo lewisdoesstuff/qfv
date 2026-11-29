@@ -106,6 +106,17 @@ fn zeros() -> Option<u64> {
         .map(|z| z.1)
 }
 
+/// `VICTORY_ROOTS_K_BASE` (toggled!, off; cpath 11-29): a root CBV whose
+/// 256-byte line starts before its copy's title range but inside the copy's
+/// buffer is bound in place, not filled. Mission 1 with `VICTORY_VRAM_HOME`
+/// (run 741): ~1.5k such fills a frame, every one of a copy in place in the
+/// home arena, whose bytes a fill reads on the CPU at submission while the
+/// card's writes to them earlier in the queue are not declared (a stale
+/// snapshot); in place, the card reads them in the queue's order.
+fn base() -> bool {
+    crate::toggled!("VICTORY_ROOTS_K_BASE")
+}
+
 /// What a stage's root views are bound to: each root CBV's and SRV's GPU
 /// address, and the per-draw parameters'.
 pub(crate) struct Bound {
@@ -121,11 +132,16 @@ fn constant(list: &crate::host::HostList, address: u64, size: u32) -> Option<(u6
         let gpu = shadow.gpu(address);
         let early = gpu % 256;
         let (start, len) = shadow.span();
-        if early.is_multiple_of(16) && address - early >= start {
+        // `VICTORY_ROOTS_K_BASE`: bound in place whenever the 256-byte line
+        // the bytes start in is inside the copy's buffer, as PORT_CBV=aligned
+        // binds tables' constant buffers (the shader reads from the rows
+        // after it, the record's own bytes, never the line's earlier ones).
+        let inside = address - early >= start || (base() && gpu - early >= shadow.buffer_va());
+        if early.is_multiple_of(16) && inside {
             #[cfg(all(windows, feature = "diagnostics"))]
             copy_check::note(false, Some(&*shadow), address, size, gpu);
-            let from = address - early;
-            let bytes = (size + early).min(start + len - from);
+            let from = (address - early).max(start);
+            let bytes = (address + size).min(start + len) - from;
             shadow.refresh(list, from, bytes);
             count(0);
             #[cfg(windows)]
