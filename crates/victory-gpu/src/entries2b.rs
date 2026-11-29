@@ -173,6 +173,11 @@ impl Entries {
         }
     }
 
+    /// The live entry of `key`, if any (nothing made).
+    pub(crate) fn find(&self, key: &Key) -> Option<u32> {
+        self.by_key.get(key).copied()
+    }
+
     /// Live entries.
     pub(crate) fn live(&self) -> usize {
         self.by_key.len()

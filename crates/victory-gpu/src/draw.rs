@@ -66,6 +66,9 @@ thread_local! {
     /// While a stage's tables are walked (`State::tables`): whether that
     /// stage's shader can store to buffers (`Translated::stores`).
     static STORES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// While an indirect execution's draw is prepared (`crate::draw_log`
+    /// counts them).
+    static INDIRECT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// While `State::early_textures` runs the texture pass: the
     /// milliseconds and the bytes that run may take, in place of the
     /// pass's own per frame.
@@ -1972,6 +1975,10 @@ impl State {
             // the list keeps it and its root signature.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
         }
+        // `VICTORY_DRAW_LOG`: the records the draw's tables give its shaders.
+        if crate::draw_log::on() {
+            self.log_draw(list, p, compute);
+        }
         for stage in &p.stages {
             let t = stage.translated();
             STORES.set(t.stores);
@@ -3813,6 +3820,53 @@ impl State {
         }
     }
 
+    /// `VICTORY_DRAW_LOG` (`crate::draw_log`): appends to `list`'s log the
+    /// title heap indices of the records `p`'s shaders read through
+    /// tables (shader and unordered views; constants carry no entry), all
+    /// of one heap, keyed by the pipeline and those records.
+    fn log_draw(&self, list: &HostList, p: &HostPipeline, compute: bool) {
+        let mut indices: Vec<u32> = Vec::with_capacity(16);
+        let mut key = (p.pso.as_raw() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut records = 0u64;
+        let mut heap_start = 0u64;
+        let mut picked = false;
+        for stage in &p.stages {
+            let t = stage.translated();
+            picked |= !t.host.root_indexed_views.is_empty();
+            for u in t.used.iter().filter(|u| {
+                u.root == RootType::Table && matches!(u.kind, ResourceType::Srv | ResourceType::Uav)
+            }) {
+                let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot))
+                else {
+                    continue;
+                };
+                let handle = table + u64::from(u.table_offset_dwords) * 4;
+                let Some(heap) = self.heap_of(handle) else {
+                    continue;
+                };
+                if heap.start != heap_start {
+                    // One heap image a draw (the title binds one view heap).
+                    if heap_start != 0 {
+                        continue;
+                    }
+                    let Some(va) = heap.records_gpu() else {
+                        continue;
+                    };
+                    (heap_start, records) = (heap.start, va);
+                }
+                let Some(index) = heap.index(handle) else {
+                    continue;
+                };
+                key = (key ^ handle).wrapping_mul(0x100_0000_01B3);
+                indices.push(index);
+            }
+        }
+        let mut log = list.draw_log();
+        log.counts[2] += u32::from(INDIRECT.get());
+        log.counts[3] += u32::from(picked);
+        log.draw(key, records, &indices);
+    }
+
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {
         if compute {
             &self.compute
@@ -3849,6 +3903,8 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let _site = crate::readable_once::at_site(4);
             readable(list, u.kind, &view);
+            // `VICTORY_DRAW_LOG_CHECK`: the walk's read, for the card's marks.
+            crate::record_textures::walked(&view);
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(&view) {
                 host.texture_slot_tabled(index, true);
@@ -5024,12 +5080,14 @@ impl State {
         {
             self.last_indirect = (args.id(), offset);
         }
+        INDIRECT.set(true);
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
             MESH => self.prepare_for(list, false, true),
             DISPATCH => self.bind(list, p, true),
             _ => false,
         };
+        INDIRECT.set(false);
         if !ran {
             why("prepare failed");
             return false;

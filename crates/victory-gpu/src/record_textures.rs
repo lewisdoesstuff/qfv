@@ -343,6 +343,124 @@ pub(crate) fn ready(heap: &HostHeap) {
     });
 }
 
+/// Per entry, the frame the card last marked it used
+/// (`crate::draw_log`'s pass), and with `VICTORY_DRAW_LOG_CHECK=1` the
+/// frame the walk last made its texture readable.
+struct Frames {
+    used: Vec<u64>,
+    walked: Vec<u64>,
+    /// The frame the check last looked up to, and when (ms).
+    checked: u64,
+    at_ms: u64,
+}
+
+static FRAMES: Mutex<Frames> = Mutex::new(Frames {
+    used: Vec::new(),
+    walked: Vec::new(),
+    checked: 0,
+    at_ms: 0,
+});
+
+/// Since the start: entries marked used; with the check, entries the walk
+/// made readable, and of those, ones the card had not marked within
+/// [`CHECK_LAG`] frames (the log missed a read: 0 before the walk can go).
+pub(crate) static USE_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Frames a mark may come after the walk (the pass's read-back is taken
+/// at a later submission).
+const CHECK_LAG: u64 = 3;
+
+fn frames() -> std::sync::MutexGuard<'static, Frames> {
+    FRAMES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether the walk's reads are checked against the card's marks.
+pub(crate) fn check_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| on() && std::env::var_os("VICTORY_DRAW_LOG_CHECK").is_some_and(|v| v != "0"))
+}
+
+/// The card marked `entries` used in submission `_submission` (its fence
+/// passed now).
+pub(crate) fn used(entries: &[u32], _submission: u64) {
+    if entries.is_empty() {
+        return;
+    }
+    USE_COUNTS[0].fetch_add(entries.len() as u64, Relaxed);
+    let frame = crate::queue::frames_presented();
+    let mut f = frames();
+    for &e in entries {
+        let at = e as usize;
+        if f.used.len() <= at {
+            f.used.resize(at + 1, 0);
+        }
+        f.used[at] = frame;
+    }
+    if check_on() {
+        check(&mut f, frame);
+    }
+}
+
+/// `VICTORY_DRAW_LOG_CHECK`: the walk made `view` readable for a draw.
+pub(crate) fn walked(view: &View) {
+    if !check_on() {
+        return;
+    }
+    let Some(key) = key(view) else {
+        return;
+    };
+    let Some(index) = state().as_ref().and_then(|s| s.entries.find(&key)) else {
+        return;
+    };
+    USE_COUNTS[1].fetch_add(1, Relaxed);
+    let frame = crate::queue::frames_presented();
+    let mut f = frames();
+    let at = index as usize;
+    if f.walked.len() <= at {
+        f.walked.resize(at + 1, 0);
+    }
+    f.walked[at] = frame;
+}
+
+/// Every two seconds: entries the walk read in frames up to `now -
+/// CHECK_LAG` that the card has not marked since, counted and the first
+/// few logged.
+fn check(f: &mut Frames, now: u64) {
+    let ms = crate::host::now_ms();
+    if ms < f.at_ms + 2000 || now <= CHECK_LAG {
+        return;
+    }
+    f.at_ms = ms;
+    let upto = now - CHECK_LAG;
+    let from = f.checked;
+    f.checked = upto;
+    let mut missed = 0u64;
+    let mut first = Vec::new();
+    for (i, &w) in f.walked.iter().enumerate() {
+        if w <= from || w > upto {
+            continue;
+        }
+        if f.used.get(i).copied().unwrap_or(0) < w {
+            missed += 1;
+            if first.len() < 8 {
+                first.push(i);
+            }
+        }
+    }
+    USE_COUNTS[2].fetch_add(missed, Relaxed);
+    let d = &crate::draw_log::COUNTS;
+    tracing::info!(
+        frames = ?(from, upto),
+        missed,
+        first = ?first,
+        marked = USE_COUNTS[0].load(Relaxed),
+        walked = USE_COUNTS[1].load(Relaxed),
+        missed_total = USE_COUNTS[2].load(Relaxed),
+        log = ?d.iter().map(|c| c.load(Relaxed)).collect::<Vec<_>>(),
+        "VICTORY_DRAW_LOG_CHECK: walk reads the card did not mark"
+    );
+}
+
 /// For the frame line: live entries and those null waiting for a remap,
 /// then since the start made, found again, retired, refused (full or not
 /// made), views that were not texture views, placed entries left null,

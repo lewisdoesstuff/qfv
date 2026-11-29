@@ -171,6 +171,10 @@ pub mod device;
 #[cfg(windows)]
 mod draw;
 #[cfg(windows)]
+mod draw_log;
+#[cfg(all(windows, test))]
+mod draw_log_tests;
+#[cfg(windows)]
 mod drvwatch;
 pub mod dxgi;
 #[cfg(windows)]
