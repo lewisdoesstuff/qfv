@@ -644,7 +644,8 @@ fn heap_pass(
     // With `same_records`, per slot the record it held at its last look.
     // (The quick hasher: with SipHash its inserts were 5.4 % of the
     // recording threads' `bind`, profile s4d-prof, run 283.)
-    type Seen = crate::heap_spans::Map<u32, [u32; 3]>;
+    // (`VICTORY_HEAP_DENSE`: both indexed by slot number.)
+    type Seen = crate::heap_spans::Records;
     type Kept = (u64, Ranges, Seen);
     static RANGES: std::sync::Mutex<Option<std::collections::HashMap<usize, Kept>>> =
         std::sync::Mutex::new(None);
@@ -653,6 +654,11 @@ fn heap_pass(
         .get_or_insert_with(Default::default)
         .entry(std::ptr::from_ref(host) as usize)
         .or_insert_with(|| (0, Ranges::new(crate::heap_spans::on()), Seen::default()));
+    {
+        let dense = crate::heap_spans::dense();
+        ranges.set_dense(dense);
+        seen.set_dense(dense);
+    }
     let changed = host.buffer_changes();
     let phase = *passes % 16;
     let slots = if spread_sweep() {
@@ -802,7 +808,7 @@ fn heap_pass(
                     seen.insert(index, record);
                 }
                 None => {
-                    seen.remove(&index);
+                    seen.remove(index);
                 }
             }
         }
@@ -1010,15 +1016,18 @@ fn heap_wide() -> bool {
 
 /// Whether the pass over the heap's buffer views leaves a slot's kept
 /// range alone while it makes the slot, and then drops it, replaces it, or
-/// leaves it if it is the same copy and range (`VICTORY_HEAP_FIND_QUICK=1`;
-/// off: dropped while the slots to make are found, put back once made).
+/// leaves it if it is the same copy and range (`VICTORY_HEAP_FIND_QUICK`,
+/// toggled!, live, off: dropped while the slots to make are found, put
+/// back once made; read once a pass, and either way leaves the same ranges
+/// kept, so a flip between passes changes nothing kept). The pass-shape
+/// bench (heap_spans): the drop and the put 2.1 + 1.2 ms a pass with warm
+/// maps for ~7,400 slots made again, `set` 0.1 where the range is the same.
 /// The same ranges are kept either way; with span tallies
 /// (`VICTORY_HEAP_SPANS`) each drop and put is four ordered-map steps, and
 /// most slots made again show what they showed (run 317: finding the slots
 /// 10.4 ms, keeping their ranges 2.2 ms of the pass).
 fn heap_find_quick() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_FIND_QUICK").is_some_and(|v| v == "1"))
+    crate::toggled!("VICTORY_HEAP_FIND_QUICK")
 }
 
 /// Whether the pass over the heap's buffer views does its per-slot
