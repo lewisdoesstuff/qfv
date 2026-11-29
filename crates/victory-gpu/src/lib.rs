@@ -173,6 +173,10 @@ mod drvwatch;
 pub mod dxgi;
 #[cfg(windows)]
 mod ecl_async;
+/// Stage 2b's entries by content (logic only; not wired yet).
+#[cfg(windows)]
+#[allow(dead_code)]
+mod entries2b;
 pub mod fence;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod fetch_rate;
