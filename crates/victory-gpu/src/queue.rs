@@ -84,16 +84,16 @@ static PRESENT_SHOWN: (std::sync::Mutex<()>, std::sync::Condvar) =
 /// Since the start: presents that waited for the last to be shown, their
 /// µs, and those that waited the most (250 ms) and ran the old way.
 #[cfg(windows)]
-pub(crate) static PRESENT_WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+pub(crate) static PRESENT_WAITS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// `VICTORY_ECL_ASYNC`: waits (at most 250 ms) until no present is held in
 /// a line. The most: a line standing at a wait the title meets only after
 /// this present would never show the last; then this present runs the old
 /// way, as before.
 #[cfg(windows)]
-fn await_presents_shown() {
+fn await_presents_shown() -> bool {
     if PRESENTS_HELD.load(Ordering::Acquire) == 0 {
-        return;
+        return true;
     }
     let began = std::time::Instant::now();
     let most = std::time::Duration::from_millis(250);
@@ -102,7 +102,9 @@ fn await_presents_shown() {
         let left = most.saturating_sub(began.elapsed());
         if left.is_zero() {
             PRESENT_WAITS[2].fetch_add(1, Ordering::Relaxed);
-            break;
+            PRESENT_WAITS[0].fetch_add(1, Ordering::Relaxed);
+            PRESENT_WAITS[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+            return false;
         }
         // A short slice too: the count may fall between the look and the wait.
         guard = PRESENT_SHOWN
@@ -113,7 +115,17 @@ fn await_presents_shown() {
     }
     PRESENT_WAITS[0].fetch_add(1, Ordering::Relaxed);
     PRESENT_WAITS[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    true
 }
+
+/// `VICTORY_ECL_ASYNC`: presents in a row that waited the most for the
+/// last to be shown and went behind it anyway ([`present_now`]).
+static PRESENTS_BEHIND_ANYWAY: AtomicU64 = AtomicU64::new(0);
+
+/// How many presents in a row may go behind a last one not shown (each
+/// after 250 ms) before one runs the old way, by force: a line held for
+/// good (a wait never met) is not kept across frames.
+const BEHIND_ANYWAY_MOST: u64 = 4;
 
 /// Whether a present goes behind the queue's line and returns at once
 /// (`VICTORY_ASYNC_PRESENT`, on by default since base29, `0` off; needs [`behind`] and presents that do not
@@ -185,8 +197,8 @@ fn present_behind() -> bool {
 /// With [`present_behind`]: puts the present of the next frame behind what
 /// the queue `this` holds. False if it has to run the old way.
 #[cfg(windows)]
-fn send_behind(this: This, planes: u32, plane_parameters: *const Plane) -> bool {
-    if this.is_null() || planes == 0 || PRESENTS_HELD.load(Ordering::Relaxed) != 0 {
+fn send_behind(this: This, planes: u32, plane_parameters: *const Plane, anyway: bool) -> bool {
+    if this.is_null() || planes == 0 || (!anyway && PRESENTS_HELD.load(Ordering::Relaxed) != 0) {
         return false;
     }
     let frame = FRAMES.load(Ordering::Relaxed) + 1;
@@ -1676,14 +1688,33 @@ fn present_now(this: This, planes: u32, plane_parameters: *const Plane) -> HRESU
     // instead of running the old way, which drains every submission made
     // and runs the lines by force (run 723: 30-60 ms a frame in drains,
     // the pool empty behind them, frames long and short in turn).
+    //
+    // A last present still not shown after 250 ms: this one goes behind it
+    // anyway, in order, and nothing is forced (the old way passes the
+    // queues' waits for fences and memory values unmet, and shows this
+    // frame before the one still held). Run 732 (cpath, mission1's
+    // cinematic at ~6 fps): 34 presents ran the old way. Only after
+    // `BEHIND_ANYWAY_MOST` in a row does one run the old way.
     #[cfg(windows)]
-    if present_behind() && crate::ecl_async::on() {
-        await_presents_shown();
+    let anyway = present_behind()
+        && crate::ecl_async::on()
+        && !await_presents_shown()
+        && (PRESENTS_BEHIND_ANYWAY.fetch_add(1, Ordering::Relaxed) < BEHIND_ANYWAY_MOST || {
+            PRESENTS_BEHIND_ANYWAY.store(0, Ordering::Relaxed);
+            false
+        });
+    #[cfg(windows)]
+    if !anyway {
+        PRESENTS_BEHIND_ANYWAY.store(0, Ordering::Relaxed);
     }
     // With `present_behind`: the frame is shown by our thread, behind what
     // the queue holds, and nothing is run or waited for here.
     #[cfg(windows)]
-    let sent_behind = present_behind() && send_behind(this, planes, plane_parameters);
+    let sent_behind = present_behind() && send_behind(this, planes, plane_parameters, anyway);
+    #[cfg(windows)]
+    if anyway && sent_behind {
+        PRESENT_WAITS[3].fetch_add(1, Ordering::Relaxed);
+    }
     #[cfg(not(windows))]
     let _ = this;
     // Submissions sent to the card and not waited for are settled first,

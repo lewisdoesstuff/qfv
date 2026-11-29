@@ -365,13 +365,14 @@ pub(crate) fn line(frames: f64) {
     #[cfg(feature = "diagnostics")]
     hash::line(frames);
     let c: [u64; 10] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
-    let [presents, present_us, old_way] =
-        [0, 1, 2].map(|i| crate::queue::PRESENT_WAITS[i].swap(0, Relaxed));
+    let [presents, present_us, timed_out, anyway] =
+        [0, 1, 2, 3].map(|i| crate::queue::PRESENT_WAITS[i].swap(0, Relaxed));
     if presents > 0 {
         tracing::info!(
-            "presents that waited for the last to be shown (VICTORY_ECL_ASYNC) per frame: {:.2}, {:.2} ms; {old_way} waited 250 ms and ran the old way",
+            "presents that waited for the last to be shown (VICTORY_ECL_ASYNC) per frame: {:.2}, {:.2} ms; {timed_out} waited 250 ms: {anyway} went behind the last anyway, {} ran the old way",
             presents as f64 / frames,
             present_us as f64 / 1000.0 / frames,
+            timed_out.saturating_sub(anyway),
         );
     }
     if c[0] == 0 {
