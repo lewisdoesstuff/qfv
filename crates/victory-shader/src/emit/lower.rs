@@ -11262,7 +11262,8 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
-        let mut p_clamp: Option<u32> = None;
+        // Slice P (`raw_cbv::p_bound`).
+        let mut p_clamp: Option<(u32, V, Option<(V, u32)>)> = None;
         let r = if typed {
             if *offen || matches!(off, V::Inst(_)) || *offset != 0 {
                 return Err("a typed buffer load at an offset");
@@ -11302,15 +11303,25 @@ impl<'a> Lower<'a> {
                     if stride < 4 || !stride.is_multiple_of(4) {
                         return Err("a structured buffer of unknown stride");
                     }
-                    let h = self.handle(site, src, false, (12 | u, stride))?;
-                    self.s.op(
-                        c,
-                        "rawBufferLoad.f32",
-                        Attr::ReadOnly,
-                        self.s.t.res_ret,
-                        139,
-                        &[h, index, off, mask, align],
-                    )
+                    // Slice P by index too (`raw_cbv::p_indexed`).
+                    if let Some(j) = self
+                        .p_root(used)
+                        .filter(|_| !uav && !d16 && narrow.is_none())
+                    {
+                        let (r, byte) = self.p_indexed(j, index, stride, off, mask);
+                        p_clamp = Some((j, byte, Some((index, stride))));
+                        r
+                    } else {
+                        let h = self.handle(site, src, false, (12 | u, stride))?;
+                        self.s.op(
+                            c,
+                            "rawBufferLoad.f32",
+                            Attr::ReadOnly,
+                            self.s.t.res_ret,
+                            139,
+                            &[h, index, off, mask, align],
+                        )
+                    }
                 }
                 None => {
                     // Slice P: a table's buffer read untyped, through its
@@ -11320,7 +11331,7 @@ impl<'a> Lower<'a> {
                         .filter(|_| !uav && !d16 && narrow.is_none());
                     let h = match p {
                         Some(j) => {
-                            p_clamp = Some(j);
+                            p_clamp = Some((j, off, None));
                             self.s
                                 .root_srv_handle(crate::emit::shader::ROOT_SRV0 + j as u8)
                         }
@@ -11337,17 +11348,7 @@ impl<'a> Lower<'a> {
                 }
             }
         };
-        // Slice P: reads at or past the root SRV's bytes give 0, as the
-        // console's buffer bounds do.
-        let p_valid = match p_clamp {
-            Some(j) => {
-                let bytes = self.root_param(16 + j);
-                let n = self.s.m.i32(4 * count);
-                let end = self.s.m.bin(c, Bin::Add, off, n);
-                Some(self.s.m.cmp(c, pred::IULE, end, bytes))
-            }
-            None => None,
-        };
+        let p_valid = p_clamp.map(|(j, byte, by_index)| self.p_bound(j, byte, by_index, count));
         let Some(Operand::Vector { reg, .. }) = *data else {
             return Err("a buffer result");
         };

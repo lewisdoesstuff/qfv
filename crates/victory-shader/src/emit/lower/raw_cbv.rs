@@ -250,6 +250,53 @@ impl<'a> Lower<'a> {
         self.root_param(k)
     }
 
+    /// Slice P, a read by index: every site of a buffer `p_root` roots reads
+    /// its root SRV, by index too, or the title slot the host leaves unmade
+    /// would be read (11-29: 2,129 programs, 13,858 sites; run 717 drew a
+    /// hi-vis vest black). The element's byte is index * stride + `off`.
+    /// The load (of the dwords in `mask`) and that byte.
+    pub(super) fn p_indexed(&mut self, j: u32, index: V, stride: u32, off: V, mask: V) -> (V, V) {
+        let c = self.cur;
+        let size = self.s.m.i32(stride);
+        let at = self.s.m.bin(c, Bin::Mul, index, size);
+        let byte = self.s.m.bin(c, Bin::Add, at, off);
+        let h = self
+            .s
+            .root_srv_handle(crate::emit::shader::ROOT_SRV0 + j as u8);
+        let iu = self.s.m.undef(self.s.t.i32);
+        let align = self.s.m.i32(4);
+        let r = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, byte, iu, mask, align],
+        );
+        (r, byte)
+    }
+
+    /// Slice P: whether a read of `count` dwords at `byte` of root SRV `j` is
+    /// inside its bytes (dword 16 + j of the parameters), and for a read by
+    /// (index, stride) the index below its elements, as the console bounds
+    /// it: past them it reads 0, whatever the byte wraps to.
+    pub(super) fn p_bound(&mut self, j: u32, byte: V, by_index: Option<(V, u32)>, count: u32) -> V {
+        let c = self.cur;
+        let bytes = self.root_param(16 + j);
+        let n = self.s.m.i32(4 * count);
+        let end = self.s.m.bin(c, Bin::Add, byte, n);
+        let inside = self.s.m.cmp(c, pred::IULE, end, bytes);
+        match by_index {
+            Some((index, stride)) => {
+                let size = self.s.m.i32(stride);
+                let elements = self.s.m.bin(c, Bin::UDiv, bytes, size);
+                let below = self.s.m.cmp(c, pred::IULT, index, elements);
+                self.s.m.bin(c, Bin::And, inside, below)
+            }
+            None => inside,
+        }
+    }
+
     /// Dword `k` of the per-draw parameters (`t<SLOT_ROOT_PARAMS>`).
     pub(super) fn root_param(&mut self, k: u32) -> V {
         let c = self.cur;
