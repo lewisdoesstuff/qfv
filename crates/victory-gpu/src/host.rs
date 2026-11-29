@@ -1043,6 +1043,10 @@ pub(crate) struct HostList {
     window_check: OnceLock<Option<crate::indirect::WindowCheck>>,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
+    /// Diagnostics (`VICTORY_ECL_HASH`): title memory its recording read,
+    /// hashed then (`crate::ecl_async::hash`).
+    #[cfg(feature = "diagnostics")]
+    ecl_reads: Mutex<Vec<crate::ecl_async::hash::Read>>,
     /// The pair of timestamps its run is timed with since its last reset
     /// (`crate::cardmeter`), or none.
     meter: AtomicU32,
@@ -5182,6 +5186,8 @@ impl Host {
                 shot_block: Mutex::default(),
                 #[cfg(feature = "diagnostics")]
                 shot_mark: Mutex::default(),
+                #[cfg(feature = "diagnostics")]
+                ecl_reads: Mutex::default(),
             })
         }
     }
@@ -7288,6 +7294,9 @@ impl Host {
         for list in runs {
             list.join_heap_pass();
         }
+        // `VICTORY_ECL_HASH`: what the recordings read, hashed again.
+        #[cfg(feature = "diagnostics")]
+        crate::ecl_async::hash::check(runs);
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut submitted = {
@@ -8105,6 +8114,13 @@ impl HostList {
         &self.hoist
     }
 
+    /// Diagnostics: what its recording read of title memory
+    /// (`crate::ecl_async::hash`).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn ecl_reads(&self) -> std::sync::MutexGuard<'_, Vec<crate::ecl_async::hash::Read>> {
+        self.ecl_reads.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
@@ -8112,6 +8128,8 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         self._alive.used();
+        #[cfg(feature = "diagnostics")]
+        self.ecl_reads().clear();
         // What the list kept goes, here or on a thread of its own
         // (`VICTORY_STAGING_RELEASE`).
         crate::release_later::release(std::mem::take(&mut *self.deferred()));
@@ -8962,6 +8980,13 @@ impl HostList {
             return Some(gpu);
         }
         let (gpu, to) = self.scratch(len)?;
+        #[cfg(feature = "diagnostics")]
+        crate::ecl_async::hash::read(
+            self,
+            crate::ecl_async::hash::Kind::Fill,
+            src as u64,
+            u32::try_from(len).unwrap_or(u32::MAX),
+        );
         let mut deferred = self.deferred();
         deferred
             .copies

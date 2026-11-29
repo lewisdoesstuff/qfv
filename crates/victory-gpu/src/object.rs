@@ -141,6 +141,13 @@ pub(crate) fn hand_out<T>(
 }
 
 /// Release for objects made by [`hand_out`]: the last reference frees it.
+/// Whether the next release of `this` is its last (another thread may
+/// still take a reference meanwhile: a hint).
+pub(crate) fn last_reference(this: This) -> bool {
+    // SAFETY: `this` is the header of one of our objects.
+    unsafe { &*this }.refs.load(Ordering::Acquire) == 1
+}
+
 pub(crate) fn release_boxed<T>(this: This) -> u32 {
     // SAFETY: `this` is the header of a boxed `T`.
     let refs = &unsafe { &*this }.refs;

@@ -66,6 +66,10 @@ enum Held {
         u32,
         u64,
     ),
+    /// With `VICTORY_ECL_ASYNC` (`crate::ecl_async`): a submission made
+    /// and not taken apart yet (its number). `victory-ecl` puts its parts
+    /// here when its recordings have run; the line stops at it until then.
+    Pending(u64),
 }
 
 /// Presents that are in a queue's line and have not run ([`Held::Present`]).
@@ -864,10 +868,98 @@ pub(crate) fn before_sync() {
     }
 }
 
+/// Before the title's blocking fence wait (`crate::fence`): with
+/// `VICTORY_ECL_ASYNC`, the submissions made so far are taken apart and
+/// what is free to run runs, so the signal it waits for is where settling
+/// the flights sets it.
+#[cfg(windows)]
+pub(crate) fn before_cpu_wait() {
+    if !crate::ecl_async::pending() {
+        return;
+    }
+    crate::ecl_async::drain(RELEASING_HERE.get());
+    if behind() && !RELEASING_HERE.get() {
+        release_held_now(false);
+    }
+}
+
+/// `victory-ecl` (`crate::ecl_async`): submission `id` of `lists` to queue
+/// `this`, whose recordings have run, is taken apart into parts, as
+/// [`submit_cut`] does with [`behind`], in the place of its mark.
+#[cfg(windows)]
+pub(crate) fn expand(this: This, id: u64, lists: &[This]) {
+    // A frame shot learns that its frame's lists are being submitted.
+    #[cfg(feature = "diagnostics")]
+    if crate::shot::recording() {
+        for &l in lists {
+            if let Some(h) = crate::list::host_list(l) {
+                crate::shot::submitted(h);
+            }
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    crate::capture::op(this as usize, || {
+        let named: Vec<String> = lists
+            .iter()
+            .map(|&l| match crate::list::host_list(l) {
+                Some(h) => format!("{:#x}", std::ptr::from_ref(h) as usize),
+                None => format!("title {l:?}"),
+            })
+            .collect();
+        format!(
+            "SUBMIT queue kind {:?} lists {named:?} (made earlier, taken apart now: VICTORY_ECL_ASYNC)",
+            Some(queue(this).kind),
+        )
+    });
+    let parts = crate::list::detach_parts(lists);
+    let mut pieces = Vec::with_capacity(2 * parts.len());
+    for (waits, taken, order) in parts {
+        pieces.extend(waits.into_iter().map(Held::Value));
+        pieces.push(Held::Run(taken, order));
+    }
+    let mut held = lock(&queue(this).held);
+    match held
+        .iter()
+        .position(|h| matches!(h, Held::Pending(p) if *p == id))
+    {
+        Some(at) => {
+            held.splice(at..=at, pieces);
+        }
+        None => {
+            static ONCE: AtomicBool = AtomicBool::new(false);
+            if !ONCE.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    id,
+                    "a submission's mark is not in its queue's line (VICTORY_ECL_ASYNC); its parts go at the end"
+                );
+            }
+            held.extend(pieces);
+        }
+    }
+    let empty = held.is_empty();
+    drop(held);
+    if !empty {
+        let mut waiting = lock(&WAITING);
+        if !waiting.contains(&(this as usize)) {
+            waiting.push(this as usize);
+        }
+    }
+}
+
+#[cfg(windows)]
+/// Held by [`release_held_now`]: one caller at a time, so a queue's
+/// submissions keep their order.
+#[cfg(windows)]
+static RELEASING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(windows)]
 fn release_held_now(all: bool) {
-    // One caller at a time, so a queue's submissions keep their order.
-    static RELEASING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // Forced: the submissions made so far are taken apart first, before
+    // the lock (`victory-ecl` waits for recordings, which may want it). A
+    // mark still found behind them was made since: the line stops there.
+    if all {
+        crate::ecl_async::drain(RELEASING_HERE.get());
+    }
     if lock(&WAITING).is_empty() {
         return;
     }
@@ -897,7 +989,7 @@ fn release_held_now(all: bool) {
                 // of its line: what is looked at is behind the mark.
                 let base = usize::from(joined.marked.contains(&q));
                 match held.get(base) {
-                    None | Some(Held::Running) => break,
+                    None | Some(Held::Running | Held::Pending(_)) => break,
                     Some(&Held::Wait(fence, value))
                         if !all && crate::fence::completed(fence as This) < value =>
                     {
@@ -921,7 +1013,7 @@ fn release_held_now(all: bool) {
                     Some(_) => {}
                 }
                 match held.remove(base) {
-                    Held::Wait(..) | Held::Running => {}
+                    Held::Wait(..) | Held::Running | Held::Pending(_) => {}
                     Held::Value(wait) => {
                         // Passed at a present without being met: what the
                         // queue stood at.
@@ -1155,6 +1247,20 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     )
 }
 extern "system" fn release(this: This) -> u32 {
+    // The last reference: submissions made on the queue are in its line
+    // (`VICTORY_ECL_ASYNC`), what the line holds runs, and the queue leaves
+    // the waiting list; then a run of the lines that took the list before
+    // that is waited for (the lock), so that none looks at the queue once
+    // it is gone.
+    #[cfg(windows)]
+    if object::last_reference(this) && !RELEASING_HERE.get() {
+        crate::ecl_async::drain(false);
+        if !lock(&queue(this).held).is_empty() {
+            release_held_now(true);
+        }
+        lock(&WAITING).retain(|&q| q != this as usize);
+        drop(lock(&RELEASING));
+    }
     let left = object::release_boxed::<Queue>(this);
     #[cfg(windows)]
     if left == 0 {
@@ -1179,6 +1285,20 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
 
 fn execute_now(this: This, count: u32, lists: *const This) {
     if lists.is_null() {
+        return;
+    }
+    // `VICTORY_ECL_ASYNC`: a mark in the line now, the parts later.
+    #[cfg(windows)]
+    if !this.is_null() && crate::host::host().is_some() && crate::ecl_async::on() {
+        // SAFETY: the title passes `count` lists.
+        let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        crate::ecl_async::submit(this, lists, |id| {
+            lock(&queue(this).held).push(Held::Pending(id));
+            let mut waiting = lock(&WAITING);
+            if !waiting.contains(&(this as usize)) {
+                waiting.push(this as usize);
+            }
+        });
         return;
     }
     // `VICTORY_DEFER_LISTS`: the lists' recorded calls have run.
@@ -1690,6 +1810,12 @@ extern "system" fn copy_page_mappings(
     let Some(map) = crate::resource::page_mapper() else {
         return E_INVALIDARG;
     };
+    // `VICTORY_ECL_ASYNC`: the recordings of every submission made before
+    // have read through the old mappings.
+    #[cfg(windows)]
+    crate::ecl_async::drain(RELEASING_HERE.get());
+    #[cfg(windows)]
+    crate::texture::mappings_moved();
     if batches.is_null() && count > 0 {
         return E_INVALIDARG;
     }
@@ -1780,6 +1906,10 @@ const fn queue_table(newer: bool) -> [*const (); 36] {
 
 static FUNCTIONS: Table<36> = Table(queue_table(false));
 static NEWER_FUNCTIONS: Table<36> = Table(queue_table(true));
+
+#[cfg(all(windows, test))]
+#[path = "ecl_async_tests.rs"]
+mod ecl_async_tests;
 
 #[cfg(test)]
 mod tests {

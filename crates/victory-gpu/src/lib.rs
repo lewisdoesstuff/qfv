@@ -165,6 +165,8 @@ mod draw;
 #[cfg(windows)]
 mod drvwatch;
 pub mod dxgi;
+#[cfg(windows)]
+mod ecl_async;
 pub mod fence;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod fetch_rate;

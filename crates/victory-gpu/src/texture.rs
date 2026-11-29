@@ -2738,6 +2738,8 @@ const ABSENT_MOST: usize = 1 << 20;
 /// lock of its own, a leaf.
 pub(crate) fn absent_forget(at: usize, len: usize) {
     use std::sync::atomic::Ordering::{Acquire, Release};
+    // Kept answers of `mapped_bytes` (`VICTORY_VIEW_REF`) go too.
+    mappings_moved();
     if !ABSENT_ANY.load(Acquire) {
         return;
     }
@@ -2906,6 +2908,12 @@ pub(crate) fn mapped_line(frames: f64) {
         return;
     }
     let c = [0, 1, 2, 3, 4, 5, 6].map(|i| MAPPED[i].swap(0, Relaxed) as f64 / frames);
+    if crate::descriptor::view_ref() {
+        tracing::info!(
+            "mapped_bytes answers kept for the frame (VICTORY_VIEW_REF) per frame: {:.0}",
+            MAPPED_KEPT_HITS.swap(0, Relaxed) as f64 / frames
+        );
+    }
     tracing::info!(
         "texture memory questions per frame (VICTORY_MAPPED_BATCH={}, VICTORY_MAPPED_ABSENT={}, VICTORY_MAPPED_ABSENT_LONG={}{}): {:.0} mapped_bytes calls, \
          {:.0} pages asked about, {:.0} working-set questions, {:.0} one-byte reads, {:.0} of them failed; {:.0} pages known absent \
@@ -3061,11 +3069,68 @@ fn committed_by_query(at: *const u8, len: usize) -> bool {
 /// one not there. With neither the first nor the last page committed the
 /// answer is none without a look at the pages between (two queries for the
 /// slots whose texture is away, which are asked again and again).
+///
+/// With `VICTORY_VIEW_REF` (`crate::descriptor::view_ref`) one thread's
+/// answer for a range is kept for the rest of the frame, until the runtime
+/// says it mapped or unmapped memory ([`absent_forget`]) or the title copies
+/// page mappings ([`mappings_moved`]).
 pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
     if len == 0 {
         return 0;
     }
+    if !crate::descriptor::view_ref() {
+        return mapped_bytes_now(at, len);
+    }
+    let when = (
+        crate::frame::current(),
+        MAPPINGS_MOVED.load(std::sync::atomic::Ordering::Relaxed),
+    );
+    let key = (at as usize, len);
+    if let Ok(Some(bytes)) = MAPPED_KEPT.try_with(|k| {
+        let mut k = k.borrow_mut();
+        if k.0 != when {
+            k.0 = when;
+            k.1.clear();
+        }
+        k.1.get(&key).copied()
+    }) {
+        MAPPED_KEPT_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return bytes;
+    }
+    let bytes = mapped_bytes_now(at, len);
+    let _ = MAPPED_KEPT.try_with(|k| {
+        let mut k = k.borrow_mut();
+        if k.0 == when && k.1.len() < 4096 {
+            k.1.insert(key, bytes);
+        }
+    });
+    bytes
+}
+
+/// Page mapping copies so far ([`mappings_moved`]).
+static MAPPINGS_MOVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// [`mapped_bytes`] answered from what the thread kept, since the start.
+pub(crate) static MAPPED_KEPT_HITS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// The answers [`mapped_bytes`] gave this thread in this frame (with
+/// `VICTORY_VIEW_REF`): (frame, mapping copies) they hold for, by range.
+type MappedKept = ((u64, u64), std::collections::HashMap<(usize, usize), u64>);
+
+std::thread_local! {
+    static MAPPED_KEPT: std::cell::RefCell<MappedKept> =
+        std::cell::RefCell::new(((u64::MAX, 0), std::collections::HashMap::new()));
+}
+
+/// The title copied page mappings (`crate::queue`): kept answers of
+/// [`mapped_bytes`] go.
+pub(crate) fn mappings_moved() {
+    MAPPINGS_MOVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// [`mapped_bytes`], asked now.
+fn mapped_bytes_now(at: *const u8, len: usize) -> u64 {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
     let start = at as usize;
     let end = start.saturating_add(len);
     MAPPED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);

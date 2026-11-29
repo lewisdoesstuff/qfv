@@ -253,12 +253,47 @@ pub(crate) fn wait(this: This) {
     }
 }
 
+/// A closed recording a submission named, taken to be waited for later,
+/// off the title's thread (`crate::ecl_async`).
+pub(crate) struct Recorded(Arc<Job>);
+
+impl Recorded {
+    /// Whether it has run.
+    pub(crate) fn done(&self) -> bool {
+        *self.0.done.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// Waits for it to have run.
+    pub(crate) fn wait(&self) {
+        self.0.wait();
+    }
+}
+
+/// Takes `this`'s last closed recording to be waited for later (as
+/// [`wait`] takes it): `None` if there is none or it was taken.
+pub(crate) fn take_recorded(this: This) -> Option<Recorded> {
+    of(this)?
+        .inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .1
+        .take()
+        .map(Recorded)
+}
+
+/// Whether this thread runs recorded calls (a pool thread).
+pub(crate) fn running_here() -> bool {
+    RUNNING.get()
+}
+
 /// Before a reset or release: the last recording has run, and one that was
-/// left open (never closed) is run now.
+/// left open (never closed) is run now. With `VICTORY_ECL_ASYNC`, a
+/// submission that names the list and was not yet taken apart has been
+/// first (its host side is taken from the list then).
 pub(crate) fn before_reset(this: This) {
     if RUNNING.get() {
         return;
     }
+    crate::ecl_async::wait_list(this);
     wait(this);
     let Some(d) = of(this) else {
         return;

@@ -108,6 +108,9 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         #[cfg(windows)]
         if crate::host::late() {
             drop(waiters);
+            // `VICTORY_ECL_ASYNC`: the signal may be behind submissions
+            // not given to their queues' lines yet.
+            crate::queue::before_cpu_wait();
             crate::host::settle_for_fence();
             if fence.value.load(Ordering::Acquire) >= value {
                 return S_OK;

@@ -1,0 +1,421 @@
+//! `VICTORY_ECL_ASYNC` (`crate::ecl_async`) with the queues' lines: what
+//! the title does right after a submission that returned at once sees it
+//! as made, in order. Each list records a call that sleeps, so its
+//! recording is still running when the submission returns.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+use std::time::{Duration, Instant};
+
+use super::*;
+use crate::object::slot;
+
+/// The switch on for one test (and back as it was after).
+struct On;
+
+impl On {
+    fn new(name: &str) -> Option<On> {
+        if crate::host::host().is_none() || !behind() {
+            eprintln!(
+                "{name}: no host device, or submissions not behind our thread (tests: VICTORY_RELAY=2)"
+            );
+            return None;
+        }
+        crate::ecl_async::FORCE.store(2, SeqCst);
+        Some(On)
+    }
+}
+
+impl Drop for On {
+    fn drop(&mut self) {
+        crate::ecl_async::drain(false);
+        crate::ecl_async::FORCE.store(0, SeqCst);
+    }
+}
+
+fn new_queue() -> This {
+    let null = std::ptr::null();
+    let desc = QueueDesc {
+        kind: 0,
+        priority: 0,
+        flags: 0,
+        nodes: 0,
+    };
+    let mut q = null;
+    assert_eq!(create(null, &desc, &QUEUE_IIDS[0], &mut q), S_OK);
+    q
+}
+
+fn new_fence() -> This {
+    let null = std::ptr::null();
+    let mut fence = null;
+    assert_eq!(
+        crate::fence::create(null, 0, 0, &crate::fence::FENCE_IIDS[0], &mut fence),
+        S_OK
+    );
+    fence
+}
+
+fn new_allocator() -> This {
+    let null = std::ptr::null();
+    let mut allocator = null;
+    assert_eq!(
+        crate::list::create_allocator(null, 0, &crate::list::ALLOCATOR_IIDS[0], &mut allocator),
+        S_OK
+    );
+    allocator
+}
+
+/// A list that records its calls.
+fn new_list(allocator: This) -> This {
+    let null = std::ptr::null();
+    let mut list = null;
+    assert_eq!(
+        crate::list::create_list(
+            null,
+            0,
+            0,
+            allocator,
+            null,
+            &crate::list::LIST_IIDS[1],
+            &mut list
+        ),
+        S_OK
+    );
+    crate::list::begin_as_for_test(list, true);
+    list
+}
+
+fn close(list: This) {
+    assert_eq!(
+        slot::<extern "system" fn(This) -> HRESULT>(list, 0x48)(list),
+        S_OK
+    );
+}
+
+fn reset(list: This, allocator: This) {
+    let reset = slot::<extern "system" fn(This, This, This) -> HRESULT>(list, 0x50);
+    assert_eq!(reset(list, allocator, std::ptr::null()), S_OK);
+}
+
+fn release(o: This) -> u32 {
+    slot::<extern "system" fn(This) -> u32>(o, 0x10)(o)
+}
+
+/// Records a call that sleeps `ms`, then notes that it ran (at `n`, the
+/// order it ran in, from 1).
+fn slow(list: This, ms: u64, ran: &Arc<AtomicU64>, order: &Arc<AtomicU64>) {
+    let (ran, order) = (ran.clone(), order.clone());
+    crate::list_defer::push(list, move || {
+        std::thread::sleep(Duration::from_millis(ms));
+        ran.store(order.fetch_add(1, SeqCst) + 1, SeqCst);
+    });
+}
+
+fn submit(q: This, lists: &[This]) -> Duration {
+    let began = Instant::now();
+    execute(q, lists.len() as u32, lists.as_ptr());
+    began.elapsed()
+}
+
+/// Whether `fence` reaches `value` within five seconds.
+fn reaches(fence: This, value: u64) -> bool {
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_secs(5) {
+        if crate::fence::completed(fence) >= value {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    false
+}
+
+/// A signal right after the submission goes behind it: the fence is
+/// reached only once the list's recording has run and the list has run.
+#[test]
+fn a_signal_stays_behind_a_submission_that_returned_at_once() {
+    let Some(_on) = On::new("signal behind") else {
+        return;
+    };
+    let (q, f, a) = (new_queue(), new_fence(), new_allocator());
+    let l = new_list(a);
+    let (ran, order) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    slow(l, 150, &ran, &order);
+    close(l);
+    let took = submit(q, &[l]);
+    assert!(
+        took < Duration::from_millis(100),
+        "returned at once: {took:?}"
+    );
+    assert_eq!(signal(q, f, 1), S_OK);
+    assert_eq!(
+        crate::fence::completed(f),
+        0,
+        "the signal is behind the submission"
+    );
+    assert!(reaches(f, 1), "the fence is reached");
+    assert_ne!(ran.load(SeqCst), 0, "after the recording ran");
+    reset(l, a);
+    assert_eq!(release(l), 0);
+    assert_eq!(release(a), 0);
+    assert_eq!(release(q), 0);
+    assert_eq!(release(f), 0);
+}
+
+/// A title reset of a list right after its submission waits until the
+/// submission has taken the list's host side; the list records and is
+/// submitted again.
+#[test]
+fn a_reset_right_after_the_submission_waits_for_it() {
+    let Some(_on) = On::new("reset after") else {
+        return;
+    };
+    let (q, f, a) = (new_queue(), new_fence(), new_allocator());
+    let l = new_list(a);
+    let (first, second, order) = (
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU64::new(0)),
+    );
+    slow(l, 150, &first, &order);
+    close(l);
+    submit(q, &[l]);
+    let began = Instant::now();
+    reset(l, a);
+    assert_ne!(first.load(SeqCst), 0, "the recording ran before the reset");
+    assert!(
+        began.elapsed() >= Duration::from_millis(50),
+        "the reset waited"
+    );
+    // Recorded again (the reset latches recording) and submitted again.
+    crate::list::begin_as_for_test(l, true);
+    slow(l, 20, &second, &order);
+    close(l);
+    submit(q, &[l]);
+    assert_eq!(signal(q, f, 1), S_OK);
+    assert!(reaches(f, 1));
+    assert_eq!(
+        (first.load(SeqCst), second.load(SeqCst)),
+        (1, 2),
+        "both recordings, in order"
+    );
+    reset(l, a);
+    assert_eq!(release(l), 0);
+    assert_eq!(release(a), 0);
+    assert_eq!(release(q), 0);
+    assert_eq!(release(f), 0);
+}
+
+/// Another queue that waits for a fence the first signals behind its
+/// submission runs its own work only after it: its signal comes after.
+#[test]
+fn another_queue_waiting_for_the_signal_runs_after_it() {
+    let Some(_on) = On::new("other queue") else {
+        return;
+    };
+    let (q1, q2, f, f2, a) = (
+        new_queue(),
+        new_queue(),
+        new_fence(),
+        new_fence(),
+        new_allocator(),
+    );
+    let (l1, l2) = (new_list(a), new_list(a));
+    let (r1, r2, order) = (
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU64::new(0)),
+    );
+    slow(l1, 150, &r1, &order);
+    close(l1);
+    slow(l2, 1, &r2, &order);
+    close(l2);
+    submit(q1, &[l1]);
+    assert_eq!(signal(q1, f, 1), S_OK);
+    assert_eq!(wait(q2, f, 1), S_OK);
+    submit(q2, &[l2]);
+    assert_eq!(signal(q2, f2, 1), S_OK);
+    assert_eq!(crate::fence::completed(f2), 0, "behind the wait");
+    assert!(reaches(f2, 1));
+    assert!(
+        crate::fence::completed(f) >= 1,
+        "the second queue's signal came after the first's"
+    );
+    for l in [l1, l2] {
+        reset(l, a);
+        assert_eq!(release(l), 0);
+    }
+    assert_eq!(release(a), 0);
+    for o in [q1, q2, f, f2] {
+        assert_eq!(release(o), 0);
+    }
+}
+
+/// The title's blocking fence wait (no event) for a signal behind a
+/// submission that returned at once sees the signal.
+#[test]
+fn a_blocking_fence_wait_sees_the_signal() {
+    let Some(_on) = On::new("blocking wait") else {
+        return;
+    };
+    if !crate::host::late() {
+        eprintln!("blocking wait: submissions are waited for");
+        return;
+    }
+    let (q, f, a) = (new_queue(), new_fence(), new_allocator());
+    let l = new_list(a);
+    let (ran, order) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    slow(l, 100, &ran, &order);
+    close(l);
+    submit(q, &[l]);
+    assert_eq!(signal(q, f, 1), S_OK);
+    let wait_on = slot::<extern "system" fn(This, u64, *mut std::ffi::c_void) -> HRESULT>(f, 0x48);
+    assert_eq!(wait_on(f, 1, std::ptr::null_mut()), S_OK);
+    assert!(crate::fence::completed(f) >= 1);
+    assert_ne!(ran.load(SeqCst), 0);
+    reset(l, a);
+    assert_eq!(release(l), 0);
+    assert_eq!(release(a), 0);
+    assert_eq!(release(q), 0);
+    assert_eq!(release(f), 0);
+}
+
+/// Flipped off with a submission not taken apart yet: the next one, made
+/// the old way, goes behind it, and the signal behind both.
+#[test]
+fn a_flip_off_keeps_the_order() {
+    let Some(_on) = On::new("flip off") else {
+        return;
+    };
+    let (q, f, a) = (new_queue(), new_fence(), new_allocator());
+    let (l1, l2) = (new_list(a), new_list(a));
+    let (r1, r2, order) = (
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU64::new(0)),
+    );
+    slow(l1, 150, &r1, &order);
+    close(l1);
+    slow(l2, 1, &r2, &order);
+    close(l2);
+    submit(q, &[l1]);
+    crate::ecl_async::FORCE.store(1, SeqCst);
+    // The old way: waits for its own recording only.
+    submit(q, &[l2]);
+    assert_eq!(signal(q, f, 1), S_OK);
+    crate::ecl_async::FORCE.store(2, SeqCst);
+    assert!(reaches(f, 1));
+    assert_ne!(r1.load(SeqCst), 0);
+    for l in [l1, l2] {
+        reset(l, a);
+        assert_eq!(release(l), 0);
+    }
+    assert_eq!(release(a), 0);
+    assert_eq!(release(q), 0);
+    assert_eq!(release(f), 0);
+}
+
+/// A queue released with a submission not taken apart yet: the release
+/// waits for it first.
+#[test]
+fn a_queue_released_right_after_waits() {
+    let Some(_on) = On::new("queue release") else {
+        return;
+    };
+    let (q, a) = (new_queue(), new_allocator());
+    let l = new_list(a);
+    let (ran, order) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    slow(l, 100, &ran, &order);
+    close(l);
+    submit(q, &[l]);
+    assert_eq!(release(q), 0);
+    assert_ne!(ran.load(SeqCst), 0, "taken apart before the queue went");
+    assert!(!crate::ecl_async::pending());
+    reset(l, a);
+    assert_eq!(release(l), 0);
+    assert_eq!(release(a), 0);
+}
+
+/// Many submissions on two queues, each list reset and submitted again at
+/// once, fences in between: every signal is reached, in order on each.
+#[test]
+fn many_submissions_with_resets_between() {
+    let Some(_on) = On::new("many") else {
+        return;
+    };
+    let (q1, q2, f1, f2, a) = (
+        new_queue(),
+        new_queue(),
+        new_fence(),
+        new_fence(),
+        new_allocator(),
+    );
+    let lists: Vec<This> = (0..4).map(|_| new_list(a)).collect();
+    let order = Arc::new(AtomicU64::new(0));
+    let ran: Vec<Arc<AtomicU64>> = (0..4).map(|_| Arc::new(AtomicU64::new(0))).collect();
+    let seen_out_of_order = Arc::new(AtomicBool::new(false));
+    for round in 1..=12u64 {
+        for (i, &l) in lists.iter().enumerate() {
+            if round > 1 {
+                reset(l, a);
+                crate::list::begin_as_for_test(l, true);
+            }
+            slow(l, 2 + (i as u64 * 3) % 7, &ran[i], &order);
+            close(l);
+        }
+        submit(q1, &lists[..2]);
+        assert_eq!(signal(q1, f1, round), S_OK);
+        assert_eq!(wait(q2, f1, round), S_OK);
+        submit(q2, &lists[2..]);
+        assert_eq!(signal(q2, f2, round), S_OK);
+        if crate::fence::completed(f2) > crate::fence::completed(f1) {
+            seen_out_of_order.store(true, SeqCst);
+        }
+    }
+    assert!(reaches(f1, 12) && reaches(f2, 12));
+    assert!(!seen_out_of_order.load(SeqCst), "q2 never ahead of q1");
+    for &l in &lists {
+        reset(l, a);
+        assert_eq!(release(l), 0);
+    }
+    assert_eq!(release(a), 0);
+    for o in [q1, q2, f1, f2] {
+        assert_eq!(release(o), 0);
+    }
+}
+
+/// Diagnostics: a byte a recording read and the title rewrote before the
+/// submission is counted; one left alone is not.
+#[cfg(feature = "diagnostics")]
+#[test]
+fn the_hash_check_counts_rewritten_memory() {
+    use crate::ecl_async::hash::{self, Kind};
+    if crate::host::host().is_none() {
+        eprintln!("hash check: no host device");
+        return;
+    }
+    let a = new_allocator();
+    let l = new_list(a);
+    crate::list::begin_as_for_test(l, false);
+    let host = crate::list::host_list(l).expect("a list running its calls holds a host list");
+    hash::FORCE.store(true, SeqCst);
+    let mut memory = vec![7u8; 4096];
+    hash::read(host, Kind::Fill, memory.as_ptr() as u64, 256);
+    assert_eq!(hash::check(&[host]), 0, "left alone");
+    hash::read(host, Kind::Fill, memory.as_ptr() as u64, 256);
+    memory[10] = 8;
+    assert_eq!(hash::check(&[host]), 1, "rewritten");
+    assert_eq!(hash::check(&[host]), 0, "each read is checked once");
+    // Records: 12 bytes of each 32 count.
+    hash::read(host, Kind::Records, memory.as_ptr() as u64, 4);
+    memory[32 + 20] = 9;
+    assert_eq!(hash::check(&[host]), 0, "past a record's words");
+    hash::read(host, Kind::Records, memory.as_ptr() as u64, 4);
+    memory[64 + 4] = 9;
+    assert_eq!(hash::check(&[host]), 1, "a record's words");
+    hash::FORCE.store(false, SeqCst);
+    close(l);
+    reset(l, a);
+    assert_eq!(release(l), 0);
+    assert_eq!(release(a), 0);
+}
