@@ -285,6 +285,7 @@ const TRANSLATION_SWITCHES: &[&str] = &[
     "VICTORY_RECORD_VIEWS",
     // Review3 step 4 (`lower/record_views.rs`, `lower/raw_cbv.rs`): slices A, K and P's shaders.
     "VICTORY_RECORD_ROOTS",
+    "VICTORY_RECORD_ROOTS_ONLY",
     "VICTORY_RECORD_VIEWS_VERIFY",
 ];
 

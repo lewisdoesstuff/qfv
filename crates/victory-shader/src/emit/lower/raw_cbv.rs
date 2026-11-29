@@ -160,6 +160,28 @@ pub(crate) fn with_view_limits<R>(limits: (u32, u32), f: impl FnOnce() -> R) -> 
     f()
 }
 
+/// `VICTORY_RECORD_ROOTS_ONLY` (part of the cache's key; cpath 11-29, mission
+/// 1's tiled-shadow hang with `VICTORY_VRAM_HOME`): `k` translates only slice
+/// K's root views (constant buffers), `p` only slice P's (buffers); unset or
+/// anything else, both. Slice A is as without it. Whether (K, P) may be made.
+fn slices() -> (bool, bool) {
+    #[cfg(test)]
+    {
+        (true, true)
+    }
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+        *ON.get_or_init(
+            || match std::env::var("VICTORY_RECORD_ROOTS_ONLY").as_deref() {
+                Ok("k") => (true, false),
+                Ok("p") => (false, true),
+                _ => (true, true),
+            },
+        )
+    }
+}
+
 /// Whether a table's constant buffers and untyped buffers become root views.
 pub(crate) fn roots_k() -> bool {
     #[cfg(test)]
@@ -192,6 +214,9 @@ impl<'a> Lower<'a> {
         if !roots_k() {
             return None;
         }
+        if !slices().0 {
+            return None;
+        }
         let limit = VIEW_LIMITS.with(|l| l.get().0);
         self.table_place(u?, ResourceType::Cbv)
             .filter(|&k| k < limit)
@@ -203,7 +228,7 @@ impl<'a> Lower<'a> {
     /// leave the table's slot unmade exactly when the shader declares the
     /// root SRV.
     pub(super) fn p_root(&self, u: Option<&UsedResource>) -> Option<u32> {
-        if !roots_k() {
+        if !roots_k() || !slices().1 {
             return None;
         }
         let u = u?;
