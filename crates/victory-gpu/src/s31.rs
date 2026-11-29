@@ -295,6 +295,26 @@ fn stamps_of_pages() -> &'static [std::sync::atomic::AtomicU32] {
     })
 }
 
+/// Stage 2b's draw log (the gpu agent's pass, after a submission's fence):
+/// the 64 KiB title pages (address >> 16) the card read through buffer
+/// records in `submission`. They count as named now, for the eviction of
+/// tiles (`sweep`), never to make a tile.
+#[allow(dead_code)] // Called by 2b-1's pass once it lands.
+pub(crate) fn card_used(pages: &[u32], submission: u64) {
+    let _ = submission;
+    if !on() {
+        return;
+    }
+    let stamps = stamps_of_pages();
+    let now = FLUSH.load(Relaxed) as u32;
+    for &p in pages {
+        if let Some(s) = stamps.get(p as usize) {
+            s.store(now, Relaxed);
+        }
+    }
+    STATS[S_CARD_USED].fetch_add(pages.len() as u64, Relaxed);
+}
+
 /// The flush number now (for the stamps).
 static FLUSH: AtomicU64 = AtomicU64::new(0);
 
@@ -883,7 +903,8 @@ const S_WIDE: usize = 27;
 const S_FREED_COLD: usize = 28;
 const S_FREED_CAP: usize = 29;
 const S_FULL: usize = 30;
-static STATS: [AtomicU64; 31] = [const { AtomicU64::new(0) }; 31];
+const S_CARD_USED: usize = 31;
+static STATS: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
 /// Pages on tiles the guards saw opened, by reason and alias.
 static WHY: [[AtomicU64; 2]; 16] = [const { [const { AtomicU64::new(0) }; 2] }; 16];
 const WHY_NAMES: [&str; 16] = [
