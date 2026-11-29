@@ -135,6 +135,19 @@ pub fn run(
             let done =
                 unsafe { victory_loader::resolution::write(image.base(), size, &site, &code) };
             victory_gpu::writeback::said_hooked(&format!("{done:?}"));
+            // Its loops inlined in one function, five.
+            for (i, &(at, _, bytes)) in victory_gpu::writeback::INLINED.iter().enumerate() {
+                let site = victory_loader::resolution::Site {
+                    at,
+                    what: "a write-back loop inlined (clwb by line)",
+                    bytes,
+                };
+                let code = victory_gpu::writeback::inlined_code(i);
+                // SAFETY: as above.
+                let done =
+                    unsafe { victory_loader::resolution::write(image.base(), size, &site, &code) };
+                victory_gpu::writeback::said_hooked(&format!("inlined {i} at {at:#x}: {done:?}"));
+            }
         }
     }
     if !execute {

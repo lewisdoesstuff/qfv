@@ -34,6 +34,91 @@ pub const HELPER_BYTES: [u8; 16] = [
     0x48, 0x8D, 0x44, 0x0A, 0xFF, 0x48, 0x83, 0xE1, 0xC0, 0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00,
 ];
 
+/// The title's write-back loops inlined in one function (+0x532f140, five:
+/// the image holds six clwb, the helper's and these): each from its
+/// `mov ecx, eax` (the length, from the call before) through its loop's
+/// `jbe`, the start at `[rdi + offset]`. Run 733 saw 0x2004 faults not on
+/// pages the helper wrote back (99.9% in one span): these.
+pub const INLINED: [(usize, u8, &[u8]); 5] = [
+    (
+        0x532f197,
+        0x00,
+        &[
+            0x89, 0xc1, 0x48, 0x8b, 0x07, 0x48, 0x8d, 0x4c, 0x01, 0xff, 0x48, 0x83, 0xe0, 0xc0,
+            0x66, 0x66, 0x2e, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00, 0x66, 0x0f, 0xae,
+            0x30, 0x48, 0x83, 0xc0, 0x40, 0x48, 0x39, 0xc8, 0x76, 0xf3,
+        ],
+    ),
+    (
+        0x532f1df,
+        0x10,
+        &[
+            0x89, 0xc1, 0x48, 0x8b, 0x47, 0x10, 0x48, 0x8d, 0x4c, 0x01, 0xff, 0x48, 0x83, 0xe0,
+            0xc0, 0x66, 0x90, 0x66, 0x0f, 0xae, 0x30, 0x48, 0x83, 0xc0, 0x40, 0x48, 0x39, 0xc8,
+            0x76, 0xf3,
+        ],
+    ),
+    (
+        0x532f21f,
+        0x20,
+        &[
+            0x89, 0xc1, 0x48, 0x8b, 0x47, 0x20, 0x48, 0x8d, 0x4c, 0x01, 0xff, 0x48, 0x83, 0xe0,
+            0xc0, 0x66, 0x90, 0x66, 0x0f, 0xae, 0x30, 0x48, 0x83, 0xc0, 0x40, 0x48, 0x39, 0xc8,
+            0x76, 0xf3,
+        ],
+    ),
+    (
+        0x532f26d,
+        0x30,
+        &[
+            0x89, 0xc1, 0x48, 0x8b, 0x47, 0x30, 0x48, 0x8d, 0x4c, 0x01, 0xff, 0x48, 0x83, 0xe0,
+            0xc0, 0x0f, 0x1f, 0x40, 0x00, 0x66, 0x0f, 0xae, 0x30, 0x48, 0x83, 0xc0, 0x40, 0x48,
+            0x39, 0xc8, 0x76, 0xf3,
+        ],
+    ),
+    (
+        0x532f2ab,
+        0x40,
+        &[
+            0x89, 0xc1, 0x48, 0x8b, 0x47, 0x40, 0x48, 0x8d, 0x4c, 0x01, 0xff, 0x48, 0x83, 0xe0,
+            0xc0, 0x66, 0x0f, 0xae, 0x30, 0x48, 0x83, 0xc0, 0x40, 0x48, 0x39, 0xc8, 0x76, 0xf3,
+        ],
+    ),
+];
+
+/// The code for [`INLINED`]`[i]`: `mov r11, stub; call r11` (r11 and rdx are
+/// dead after the call before each site), then nops to the site's end. The
+/// stub gives [`thunk`] the start and length, which notes them and returns;
+/// as at the helper, no clwb runs (the PC's memory is coherent).
+pub fn inlined_code(i: usize) -> Vec<u8> {
+    let stubs: [unsafe extern "C" fn(); 5] = [stub0, stub1, stub2, stub3, stub4];
+    let mut code = vec![0x49, 0xBB];
+    code.extend_from_slice(&(stubs[i] as usize as u64).to_le_bytes());
+    code.extend_from_slice(&[0x41, 0xFF, 0xD3]);
+    code.resize(INLINED[i].2.len(), 0x90);
+    code
+}
+
+macro_rules! stub {
+    ($name:ident, $off:literal) => {
+        /// An [`INLINED`] site's: rcx the start, rdx the length, then [`thunk`].
+        #[unsafe(naked)]
+        unsafe extern "C" fn $name() {
+            core::arch::naked_asm!(
+                "mov edx, eax",
+                concat!("mov rcx, [rdi + ", $off, "]"),
+                "jmp {thunk}",
+                thunk = sym thunk,
+            );
+        }
+    };
+}
+stub!(stub0, "0x00");
+stub!(stub1, "0x10");
+stub!(stub2, "0x20");
+stub!(stub3, "0x30");
+stub!(stub4, "0x40");
+
 /// Whether the hook is asked for (`VICTORY_CLWB_HOOK=1`).
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -723,6 +808,48 @@ mod tests {
     }
 
     /// The thunk keeps the registers a call to the helper leaves, and the
+    /// Each inlined site's code, run as the title runs it (eax the length,
+    /// rdi the struct whose `[rdi + offset]` is the start), notes that range
+    /// and comes back to the site's end.
+    #[test]
+    fn the_inlined_sites_note_their_ranges() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        let mut fields = [0u64; 9];
+        for (i, &(_, off, bytes)) in super::INLINED.iter().enumerate() {
+            let start = 0x6100_0000 + i * 0x1000 + 0x24;
+            let len = 300 + i as u32;
+            fields[usize::from(off) / 8] = start as u64;
+            let code = super::inlined_code(i);
+            assert_eq!(code.len(), bytes.len());
+            // push rdi; mov rdi, fields; mov eax, len; <site>; pop rdi; ret
+            let mut f = vec![0x57, 0x48, 0xBF];
+            f.extend_from_slice(&(fields.as_ptr() as u64).to_le_bytes());
+            f.push(0xB8);
+            f.extend_from_slice(&len.to_le_bytes());
+            f.extend_from_slice(&code);
+            f.extend_from_slice(&[0x5F, 0xC3]);
+            // SAFETY: a fresh executable allocation, freed below.
+            unsafe {
+                let at = VirtualAlloc(
+                    std::ptr::null(),
+                    4096,
+                    MEM_RESERVE | MEM_COMMIT,
+                    PAGE_EXECUTE_READWRITE,
+                );
+                assert!(!at.is_null());
+                std::ptr::copy_nonoverlapping(f.as_ptr(), at as *mut u8, f.len());
+                let run: unsafe extern "C" fn() = std::mem::transmute(at);
+                run();
+                VirtualFree(at, 0, MEM_RELEASE);
+            }
+            let noted =
+                super::MINE.with(|b| b.backs.lock().unwrap().contains(&(start, len as usize)));
+            assert!(noted, "site {i}");
+        }
+    }
+
     /// range it notes is the one passed.
     #[test]
     fn the_thunk_notes_the_range_and_keeps_the_registers() {
