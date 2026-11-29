@@ -815,6 +815,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
             && ask_kernel(j, first, last)
         {
             j.ahead.push((first, last));
+            AHEAD_GREW.store(true, std::sync::atomic::Ordering::SeqCst);
         }
     }
     j.kept = !j.ahead.is_empty();
@@ -946,6 +947,7 @@ fn ask_run(j: &mut Journal, pieces: &[(usize, usize)]) {
     if ask_kernel(j, first, last) {
         AHEAD_COUNTS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         j.ahead.push((first, last));
+        AHEAD_GREW.store(true, std::sync::atomic::Ordering::SeqCst);
         return;
     }
     AHEAD_COUNTS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1014,6 +1016,7 @@ pub(crate) fn ahead_join(start: usize, end: usize) -> u8 {
     }
     if ask_kernel(j, first, last) {
         j.ahead.push((first, last));
+        AHEAD_GREW.store(true, std::sync::atomic::Ordering::SeqCst);
         0
     } else {
         2
@@ -1691,15 +1694,135 @@ struct Guarded {
 
 /// The journal's lock, to write (metered in diagnostics, [`lockmeter`]).
 #[cfg(not(feature = "diagnostics"))]
-fn journal() -> std::sync::RwLockWriteGuard<'static, Journal> {
-    JOURNAL.write().unwrap_or_else(|e| e.into_inner())
+fn journal() -> JournalWrite<std::sync::RwLockWriteGuard<'static, Journal>> {
+    JournalWrite(JOURNAL.write().unwrap_or_else(|e| e.into_inner()))
 }
 
 #[cfg(feature = "diagnostics")]
-fn journal() -> lockmeter::Metered<std::sync::RwLockWriteGuard<'static, Journal>> {
+fn journal() -> JournalWrite<lockmeter::Metered<std::sync::RwLockWriteGuard<'static, Journal>>> {
     let began = std::time::Instant::now();
     let guard = JOURNAL.write().unwrap_or_else(|e| e.into_inner());
-    lockmeter::metered(guard, 0, began.elapsed().as_nanos() as u64)
+    JournalWrite(lockmeter::metered(
+        guard,
+        0,
+        began.elapsed().as_nanos() as u64,
+    ))
+}
+
+/// The journal held to write: as it is let go, ranges asked ahead in the
+/// meantime are shown to [`nothing_noted_free`] ([`AHEAD_SEEN`]).
+struct JournalWrite<G: std::ops::DerefMut<Target = Journal>>(G);
+
+impl<G: std::ops::DerefMut<Target = Journal>> std::ops::Deref for JournalWrite<G> {
+    type Target = Journal;
+    fn deref(&self) -> &Journal {
+        &self.0
+    }
+}
+
+impl<G: std::ops::DerefMut<Target = Journal>> std::ops::DerefMut for JournalWrite<G> {
+    fn deref_mut(&mut self) -> &mut Journal {
+        &mut self.0
+    }
+}
+
+impl<G: std::ops::DerefMut<Target = Journal>> Drop for JournalWrite<G> {
+    fn drop(&mut self) {
+        // (Still held: what it shows is what was noted under it.)
+        if AHEAD_GREW.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            *AHEAD_SEEN.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(std::sync::Arc::from(self.0.ahead.as_slice()));
+        }
+    }
+}
+
+/// `VICTORY_JOURNAL_FREE` (toggled!, on by default; `=0` off):
+/// [`nothing_noted`] answers without the journal's lock
+/// ([`nothing_noted_free`]). Run 748 (house, release, in-run A/B, 8 clean
+/// cycles): victory-submit busy -0.6 +-0.3 ms a frame, at work -0.6 +-0.5,
+/// wall -0.5 +-0.6 (within noise); all ~1,750 light checks a frame
+/// answered without the lock. Run 726's lock
+/// meter (house, diag): the submitting thread waited 3.6 ms a frame for
+/// the journal's shared lock in 1,689 takings, 1,495 of them this light
+/// check, and the helpers 13.7 ms; the waits are for its holders alone,
+/// whose takings hold it across kernel calls (`guard()` 2.2 ms a frame on
+/// the submitting thread, 3.2 on the helpers, 2.8 on ours).
+fn journal_free() -> bool {
+    #[cfg(test)]
+    if LOCKED_ONLY.get() {
+        return false;
+    }
+    crate::toggled!("VICTORY_JOURNAL_FREE", on)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test asks [`nothing_noted`] under the lock, to compare.
+    static LOCKED_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The ranges asked ahead as of the journal's last holder to grow them
+/// (`None`: none, or let go since: [`quiet_ahead_moved`]).
+static AHEAD_SEEN: std::sync::Mutex<Option<std::sync::Arc<[(usize, usize)]>>> =
+    std::sync::Mutex::new(None);
+/// A range was asked ahead under the journal's present holder.
+static AHEAD_GREW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Since the last line: light checks answered without the lock, and those
+/// that went to it after all.
+static FREE_COUNTS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// [`nothing_noted`] with no lock, for pages `[first, last)` taken at
+/// `taken` (`None`: ask under the lock). Sound because the answer only
+/// ever moves towards "something new" while it is read, except where it
+/// is shown to have not moved:
+/// - a page's stamp only grows ([`states::STAMPS`]), so stamps read one by
+///   one are each at least what a holder before the read had noted;
+/// - a block's bit ([`PUBLISHED`]) is set only by [`publish`], under the
+///   journal, after the same asking raised the stamps of the pages it found
+///   written (a SeqCst bit read after a Release stamp sees the stamp); a
+///   bit cleared meanwhile only answers "something" or nothing new later;
+/// - a range asked ahead is shown only when its holder lets the journal go,
+///   all its notes made ([`JournalWrite`]); ranges are let go behind the
+///   mark of [`quiet_ahead_moved`], which also takes them from the reader
+///   first; an answer that leaned on a range is dropped if the mark moved
+///   while it was read.
+fn nothing_noted_free(first: usize, last: usize, taken: &[u64]) -> Option<bool> {
+    use std::sync::atomic::Ordering::SeqCst;
+    if !journal_flat() {
+        return None;
+    }
+    let mark = QUIET_AHEAD.load(SeqCst);
+    let ahead = AHEAD_SEEN.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let covered = ahead
+        .as_ref()
+        .is_some_and(|a| a.iter().any(|&(a, b)| a <= first && last <= b));
+    if !covered && !PUBLISHED.all(first * PAGE / BLOCK, (last * PAGE).div_ceil(BLOCK)) {
+        return Some(false);
+    }
+    let same = states::STAMPS.none_after(first, taken);
+    if covered && QUIET_AHEAD.load(SeqCst) != mark {
+        return None;
+    }
+    if same && !covered {
+        LIGHT_ASKS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    Some(same)
+}
+
+/// With the frame line: [`FREE_COUNTS`] per frame. Nothing while off.
+pub(crate) fn free_line(frames: f64) {
+    let [free, locked] =
+        [0, 1].map(|i| FREE_COUNTS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    if free + locked == 0 {
+        return;
+    }
+    tracing::info!(
+        "light checks per frame without the journal's lock (VICTORY_JOURNAL_FREE): {:.0}, {:.1} went to the lock",
+        free as f64 / frames,
+        locked as f64 / frames,
+    );
 }
 
 /// Whether the journal's askings that only read it share its lock
@@ -3391,6 +3514,11 @@ fn quiet_moved(page: usize) {
 
 /// The ranges asked ahead are about to be let go.
 fn quiet_ahead_moved() {
+    // (`VICTORY_JOURNAL_FREE`: taken from the lock-free reader first.
+    // Every caller holds the journal to write, as `AHEAD_GREW`'s setters
+    // do: inplace's review, 2026-11-29.)
+    *AHEAD_SEEN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    AHEAD_GREW.store(false, std::sync::atomic::Ordering::SeqCst);
     QUIET_AHEAD.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
@@ -3447,6 +3575,13 @@ fn nothing_noted(start: usize, end: usize, base: usize, copied: &[u64]) -> bool 
     // refresh, a page the copy's refreshes only ever hold in part).
     if taken.contains(&0) {
         return false;
+    }
+    if journal_free() {
+        if let Some(same) = nothing_noted_free(first, last, taken) {
+            FREE_COUNTS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return same;
+        }
+        FREE_COUNTS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let j = journal_read();
     // The bits first, then the journal, both under its lock ([`published`]).
@@ -8051,6 +8186,75 @@ mod light_tests {
             "the journal has the write"
         );
         assert!(nothing_noted(one, one + SIZE, base, &[first, second]));
+        drop_views(section, &[one, two], SIZE);
+    }
+
+    /// `VICTORY_JOURNAL_FREE`: the light check without the journal's lock
+    /// answers as the one under it, by the bits and by a range asked ahead
+    /// (shown once its holder lets the journal go, and taken back when
+    /// the ranges asked ahead are let go), or leaves it to the lock.
+    #[test]
+    fn the_light_check_without_the_lock_answers_as_with_it() {
+        let _turn = light_turn();
+        const SIZE: usize = 2 * BLOCK;
+        let (section, one, two) = two_views(SIZE);
+        let base = one / PAGE;
+        let both = |start: usize, end: usize, base: usize, copied: &[u64]| {
+            LOCKED_ONLY.set(true);
+            let locked = nothing_noted(start, end, base, copied);
+            LOCKED_ONLY.set(false);
+            let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+            if start < end
+                && let Some(taken) = first
+                    .checked_sub(base)
+                    .and_then(|from| copied.get(from..last - base))
+                && !taken.contains(&0)
+                && let Some(free) = nothing_noted_free(first, last, taken)
+            {
+                assert_eq!(free, locked, "{start:#x}..{end:#x} {copied:?}");
+            }
+            locked
+        };
+        assert!(!both(one, one + SIZE, base, &[1, 1]));
+        let (first, _) = writes_as(one, one + SIZE, true, 2).expect("a view");
+        assert!(both(one, one + SIZE, base, &[first, first]));
+        assert!(!both(one, one + SIZE, base, &[first, first - 1]));
+        // SAFETY: the first view, read-write once the handler has opened it.
+        unsafe { ((one + BLOCK + 8) as *mut u8).write_volatile(1) };
+        assert!(!both(one, one + SIZE, base, &[first, first]));
+        assert!(both(one, one + BLOCK, base, &[first, first]));
+        let (second, _) = writes_as(one, one + SIZE, true, 2).expect("a view");
+        assert!(!both(one, one + SIZE, base, &[first, first]));
+        assert!(both(one, one + SIZE, base, &[first, second]));
+        // Asked ahead: shown once the holder lets the journal go.
+        let (a, b) = (one / PAGE, (one + SIZE) / PAGE);
+        {
+            let mut j = journal();
+            j.ahead.push((a, b));
+            AHEAD_GREW.store(true, std::sync::atomic::Ordering::SeqCst);
+            j.kept = true;
+            assert!(
+                AHEAD_SEEN
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_none_or(|r| !r.iter().any(|&(x, y)| x <= a && b <= y)),
+                "not shown while held"
+            );
+        }
+        assert!(
+            AHEAD_SEEN
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|r| r.contains(&(a, b))),
+            "shown once let go"
+        );
+        assert!(both(one, one + SIZE, base, &[first, second]));
+        assert!(!both(one, one + SIZE, base, &[first, second - 1]));
+        ask_once_end();
+        assert!(AHEAD_SEEN.lock().unwrap().is_none(), "taken back");
+        assert!(both(one, one + SIZE, base, &[first, second]));
         drop_views(section, &[one, two], SIZE);
     }
 
