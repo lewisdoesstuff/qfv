@@ -39,7 +39,7 @@ struct Signature {
 pub(crate) extern "system" fn create(
     _: This,
     desc: *const Desc,
-    _root: This,
+    root: This,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
@@ -57,12 +57,72 @@ pub(crate) extern "system" fn create(
         unsafe { std::slice::from_raw_parts(desc.arguments, desc.count as usize) }.to_vec()
     };
     tracing::debug!(stride = desc.stride, ?arguments, "command signature");
+    census(desc.stride, &arguments, !root.is_null());
     let signature = Box::new(Signature {
         object: Object::new(&FUNCTIONS),
         stride: desc.stride,
         arguments,
     });
     object::hand_out(COMMAND_SIGNATURE, signature, iid, &SIGNATURE_IIDS, out)
+}
+
+/// The D3D12 name of an indirect argument type; `None` for one D3D12 has
+/// not (a console-only kind).
+fn kind_name(kind: u32) -> Option<&'static str> {
+    Some(match kind {
+        0 => "draw",
+        1 => "draw indexed",
+        2 => "dispatch",
+        3 => "vertex buffer view",
+        4 => "index buffer view",
+        5 => "constants",
+        6 => "constant buffer view",
+        7 => "shader resource view",
+        8 => "unordered access view",
+        9 => "dispatch rays",
+        10 => "dispatch mesh",
+        _ => return None,
+    })
+}
+
+/// U7 (redesign-cpu-2026-11-30 §5): each distinct layout the title makes,
+/// once, at info: its stride, whether it names a root signature, and each
+/// argument by type with its fields, any type D3D12 has not (a descriptor
+/// table or pipeline per record, say) marked. Decides whether
+/// ExecuteIndirect can pass through one to one.
+fn census(stride: u32, arguments: &[[u32; 4]], rooted: bool) {
+    static SEEN: std::sync::Mutex<Vec<(u32, Vec<[u32; 4]>, bool)>> =
+        std::sync::Mutex::new(Vec::new());
+    {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if seen
+            .iter()
+            .any(|(s, a, r)| *s == stride && a == arguments && *r == rooted)
+        {
+            return;
+        }
+        seen.push((stride, arguments.to_vec(), rooted));
+    }
+    let console_only = arguments
+        .iter()
+        .filter(|a| kind_name(a[0]).is_none())
+        .count();
+    let text: Vec<String> = arguments
+        .iter()
+        .map(|a| match kind_name(a[0]) {
+            Some(name) => format!("{name} [{}, {}, {}]", a[1], a[2], a[3]),
+            None => format!(
+                "CONSOLE-ONLY type {:#x} [{:#x}, {:#x}, {:#x}]",
+                a[0], a[1], a[2], a[3]
+            ),
+        })
+        .collect();
+    tracing::info!(
+        "command signature made (U7): stride {stride}, {} root signature, {} arguments, {console_only} of a type D3D12 has not: {}",
+        if rooted { "with a" } else { "no" },
+        arguments.len(),
+        text.join("; ")
+    );
 }
 
 /// A signature's record stride and arguments (type, then up to three
