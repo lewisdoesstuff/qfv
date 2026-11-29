@@ -108,7 +108,12 @@ pub(crate) struct Shadow {
     /// the title's own bytes and nothing is copied either way. The heap,
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
-    place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// No heap: S3.1's placement on the C4 table (`crate::s31`): `buffer`
+    /// is the table, the offset of title address `a` in it is `a` itself.
+    place: Option<(
+        Option<windows::Win32::Graphics::Direct3D12::ID3D12Heap>,
+        u64,
+    )>,
     /// With [`unaligned_on_tiles`]: the bytes from the first byte of the
     /// copy's buffers (card side and CPU side alike) to `start`. A card copy
     /// of a title buffer that starts off a 64 KiB line is made from the line
@@ -647,6 +652,27 @@ pub(crate) fn card_stats() -> [u64; 10] {
     out[8] = CARD_BYTES[0].load(Ordering::Relaxed) + WINDOW_CARD_BYTES.load(Ordering::Relaxed);
     out[9] = CARD_BYTES[1].load(Ordering::Relaxed);
     out
+}
+
+/// The title ranges the copies in the card's memory hold (J2's census:
+/// what is carded already, by pattern).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn carded_spans() -> Vec<(usize, usize)> {
+    // Taken out first: a copy whose last holder this is drops (and takes
+    // the lock) after it is let go.
+    let alive: Vec<std::sync::Arc<Shadow>> = CARDED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter_map(|w| w.upgrade())
+        .collect();
+    alive
+        .iter()
+        .map(|s| {
+            let (at, len) = s.span();
+            (at as usize, len as usize)
+        })
+        .collect()
 }
 
 /// The bytes of the hashes kept on the card for a copy of `size` bytes: 16
@@ -3375,8 +3401,14 @@ impl Drop for Shadow {
             crate::lazy_back::dropped(self.id);
         }
         if self.place.is_some() {
+            #[cfg(windows)]
+            if self.is_table() {
+                crate::s31::copy_gone(self.id, (self.start / crate::c4table::TILE) as u32);
+            }
             // Never counted with the copies (`Shadow::placed`).
-            crate::inplace::gone(self.window, self.len);
+            if !self.is_table() {
+                crate::inplace::gone(self.window, self.len);
+            }
             return;
         }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
@@ -3791,6 +3823,10 @@ impl Shadow {
         if let Some(va) = self.table_va(self.start) {
             return va - self.bias;
         }
+        // S3.1: addresses are the table's, offsets the own buffer's.
+        if let Some((None, bias)) = &self.place {
+            return self.gpu - bias;
+        }
         // SAFETY: a live buffer.
         unsafe { self.buffer.GetGPUVirtualAddress() }
     }
@@ -3889,8 +3925,61 @@ impl Shadow {
         LIVE[1].fetch_sub(len, Ordering::Relaxed);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
-        shadow.place = Some((placed.heap, placed.bias));
+        shadow.place = Some((Some(placed.heap), placed.bias));
         shadow
+    }
+
+    /// S3.1 (`crate::s31`): title memory `[start, start + len)`, all of it
+    /// section views, on the C4 table: shaders reach a title address at the
+    /// table's address plus it, on the tile of the physical page it shows.
+    /// Nothing is copied by the copy; pages are named to the card as they
+    /// are asked for ([`find`]) and pushed by `crate::s31`.
+    #[cfg(windows)]
+    fn tabled(start: u64, len: u64, window: bool) -> Option<Shadow> {
+        if !crate::s31::on() || start.checked_add(len)? > crate::c4table::SPAN {
+            return None;
+        }
+        // Pages shaders were declared to write stay on today's path.
+        if crate::s31::refused(start, len) || crate::s31::full() {
+            return None;
+        }
+        if matches!(
+            crate::inplace::cover(start as usize, len as usize),
+            crate::inplace::Cover::None | crate::inplace::Cover::Holes
+        ) {
+            return None;
+        }
+        // Across a 4 GiB line (two of the table's parts): no one table
+        // address, so it stays on today's path (counted).
+        if !crate::c4table::one_part(start, len) {
+            crate::c4read::tabled_across();
+            return None;
+        }
+        let host = host()?;
+        let va = crate::c4read::table_va_of(&host.device, start)?;
+        // Its own buffer on the same tiles, from the 64 KiB line below: views
+        // and barriers go on it; GPU addresses are the table's (its part's).
+        let bias = start % crate::c4table::TILE;
+        let first = (start / crate::c4table::TILE) as u32;
+        let tiles = (bias + len).div_ceil(crate::c4table::TILE) as u32;
+        let own = crate::c4read::reserved_buffer(&host.device, tiles)?;
+        crate::host::name(&own, || {
+            format!("title memory {start:#x}+{len:#x} on the C4 table (S3.1)")
+        });
+        let mut shadow = Shadow::new(own.clone(), start as *mut u8, va, start, len);
+        LIVE[0].fetch_sub(1, Ordering::Relaxed);
+        LIVE[1].fetch_sub(len, Ordering::Relaxed);
+        *shadow.watched.get_mut() = NOT_WATCHED;
+        shadow.window = window;
+        shadow.place = Some((None, bias));
+        crate::s31::copy_made(shadow.id, first, tiles, &own);
+        crate::s31::placed();
+        Some(shadow)
+    }
+
+    /// Whether the copy is S3.1's placement on the table.
+    pub(crate) fn is_table(&self) -> bool {
+        self.place.as_ref().is_some_and(|p| p.0.is_none())
     }
 
     /// Notes the card side's staging buffer made (`crate::hang_ring`).
@@ -3950,6 +4039,11 @@ impl Shadow {
         #[cfg(feature = "diagnostics")]
         let _cost = ClassCost::new(self, K_NOTE);
         let len = self.refresh_len(address, len);
+        // S3.1: what a list binds is named to the card, with its length.
+        #[cfg(windows)]
+        if self.is_table() {
+            crate::s31::refreshed(self.start, self.len, address, len);
+        }
         list.defer_refresh(self, address as usize, len as usize);
     }
 
@@ -4202,6 +4296,8 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        #[cfg(all(windows, feature = "diagnostics"))]
+        crate::poolcensus::gpu_wrote(address as usize, len.min(self.left(address)) as usize);
         // (in place too: a clamp hoisted before the list would not see it)
         crate::indirect_hoist::written(list);
         // In place the shaders write title memory itself: no snapshot, no
@@ -4210,6 +4306,20 @@ impl Shadow {
         // inside this one with a copy of its own, a texture in it) is not
         // told: the card's writes are not seen by write watching.
         if self.place.is_some() {
+            // S3.1: pushes leave those bytes out (mixed pages).
+            #[cfg(windows)]
+            if self.is_table() {
+                let len = len.min(self.left(address));
+                crate::s31::gpu_wrote(address, len);
+                // S3.1 is for copies shaders only read: this one leaves the
+                // table at the next flush, and its pages stay off it.
+                let (start, all) = self.span();
+                crate::s31::written_off(start, all);
+                // Declared, for lazy copy-back from the tiles
+                // (`crate::host`'s `claim_table`); never the eager way.
+                list.defer_gpu_write(self, address as usize, len as usize);
+                return;
+            }
             // Home memory (`crate::vram_home::declare`): the flight's writes
             // all the same, for the CPU's reads of it to wait for.
             #[cfg(windows)]
@@ -4599,10 +4709,17 @@ impl Shadow {
         if !crate::inplace::back_own() {
             return false;
         }
+        #[cfg(feature = "diagnostics")]
+        crate::readback_probe::overwriting(at, bytes.len());
         let Some(shown) = crate::inplace::write_own(at, bytes) else {
             OWN_WRITES[3].fetch_add(1, Ordering::Relaxed);
             return false;
         };
+        #[cfg(feature = "diagnostics")]
+        {
+            crate::readback_probe::copied_back(at, bytes.len(), self.len);
+            crate::hints::changed(at, bytes.len());
+        }
         if check {
             // The title's own address must show what went in through ours.
             let mut back = vec![0u8; bytes.len()];
@@ -5154,6 +5271,8 @@ impl Shadow {
         if from < to {
             crate::hints::refreshed(from, to - from, self.cost_class());
         }
+        #[cfg(all(windows, feature = "diagnostics"))]
+        crate::poolcensus::referenced(from, to.saturating_sub(from));
         #[cfg(windows)]
         if from < to
             && self.r1_on()
@@ -5376,6 +5495,17 @@ impl Shadow {
                     budget!(ShadowStale);
                     self.copy_stale(from, to, now, &written)
                 };
+                // The read probe's second source: pages the CPU wrote that
+                // this refresh took (`VICTORY_READBACK_PROBE=2`).
+                #[cfg(feature = "diagnostics")]
+                if crate::readback_probe::on() {
+                    for &(page, _) in &written {
+                        let (a, b) = ((page * PAGE).max(from), ((page + 1) * PAGE).min(to));
+                        if a < b {
+                            crate::readback_probe::refreshed(a, b - a, self.len);
+                        }
+                    }
+                }
                 // Every stale page of the range is taken (in the range):
                 // the bytes are current as of the asking.
                 if let Some(memo) = memo.filter(|_| crate::watch::fast()) {
@@ -5690,8 +5820,12 @@ impl Shadow {
         let start = self.start as usize;
         #[cfg(windows)]
         crate::writeback::changed_back(start + at, bytes.len());
+        #[cfg(all(windows, feature = "diagnostics"))]
+        crate::poolcensus::ours(1, start + at, bytes.len());
         let base = start / PAGE;
         let pages = (start + at) / PAGE..(start + at + bytes.len()).div_ceil(PAGE);
+        #[cfg(feature = "diagnostics")]
+        crate::readback_probe::overwriting(start + at, bytes.len());
         let outcome = if holds {
             crate::watch::write_back(start + at, bytes)
         } else {
@@ -5699,6 +5833,11 @@ impl Shadow {
             crate::host::write_mapped((start + at) as *mut u8, bytes.as_ptr(), bytes.len());
             crate::watch::WriteBack::Plain
         };
+        #[cfg(feature = "diagnostics")]
+        {
+            crate::readback_probe::copied_back(start + at, bytes.len(), self.len);
+            crate::hints::changed(start + at, bytes.len());
+        }
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let mut stale = Vec::new();
         match outcome {
@@ -6566,6 +6705,49 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     n
 }
 
+/// S3.1: the copies on the C4 table over `[at, at + len)` leave the lookup
+/// tables (asks make copies the old way from now on); how many.
+#[cfg(windows)]
+pub(crate) fn table_let_go(at: u64, len: u64) -> u64 {
+    let end = at.saturating_add(len);
+    let mut gone: Vec<Arc<Shadow>> = Vec::new();
+    {
+        let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<(u64, u64)> = map
+            .range((at.saturating_sub(WINDOW), 0)..(end, 0))
+            .filter(|(key, shadow)| shadow.is_table() && key.0 + key.1 > at)
+            .map(|(key, _)| *key)
+            .collect();
+        if !keys.is_empty() {
+            tables_changed(Changed::InPlaceLetGo);
+        }
+        gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
+    }
+    {
+        let mut map = buffers();
+        let tabled =
+            |entry: &Entry| entry.end > at && entry.shadow.as_ref().is_some_and(|s| s.is_table());
+        if map
+            .range(..(end, 0))
+            .rev()
+            .take(256)
+            .any(|(_, entry)| tabled(entry))
+        {
+            tables_changed(Changed::InPlaceLetGo);
+            for (_, entry) in map.range_mut(..(end, 0)).rev().take(256) {
+                if tabled(entry) {
+                    gone.extend(entry.shadow.take());
+                }
+            }
+        }
+    }
+    let n = gone.len() as u64;
+    for shadow in gone {
+        crate::host::retire(shadow);
+    }
+    n
+}
+
 /// For the in-place census (`crate::inplace`): the title buffers (start,
 /// bytes, false) and the windows outside buffers that have a copy (start,
 /// bytes, true).
@@ -6583,7 +6765,26 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
 /// len)`, made on first use. A `len` of 0 or 1 is an ask without a length
 /// (a root view: the caller reads on to the copy's end).
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    lookup(address, len, false)
+    named(lookup(address, len, false), address, len)
+}
+
+/// S3.1: what the card is handed in a copy on the table is named to it
+/// (`crate::s31::name`), up to the copy's end.
+fn named(found: Option<Arc<Shadow>>, address: u64, len: u64) -> Option<Arc<Shadow>> {
+    #[cfg(windows)]
+    if let Some(s) = &found
+        && s.is_table()
+    {
+        let len = if len <= 1 {
+            len
+        } else {
+            len.min(s.left(address))
+        };
+        crate::s31::name(address, len);
+    }
+    #[cfg(not(windows))]
+    let _ = (address, len);
+    found
 }
 
 /// As [`find`], for an ask that is done with the copy when its list has
@@ -6608,7 +6809,7 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
     if !fine() {
         return find(address, len);
     }
-    lookup(address, len, true)
+    named(lookup(address, len, true), address, len)
 }
 
 /// Counts the changes of the tables [`lookup`] reads that can change what an
@@ -7060,6 +7261,12 @@ fn lookup_tables(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
+        // S3.1: section views on the C4 table.
+        #[cfg(windows)]
+        if let Some(tabled) = Shadow::tabled(key.0, len, false) {
+            entry.shadow = Some(Arc::new(tabled));
+            return entry.shadow.clone();
+        }
         if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
@@ -7349,6 +7556,15 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     let home = None;
     if let Some(placed) = home.or_else(|| crate::inplace::place_for(start, len, true)) {
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
+        note(&shadow);
+        map.insert((start, len), shadow.clone());
+        tables_changed(Changed::LooseInPlace);
+        return Some(shadow);
+    }
+    // S3.1: section views on the C4 table.
+    #[cfg(windows)]
+    if let Some(tabled) = Shadow::tabled(start, len, true) {
+        let shadow = Arc::new(tabled);
         note(&shadow);
         map.insert((start, len), shadow.clone());
         tables_changed(Changed::LooseInPlace);

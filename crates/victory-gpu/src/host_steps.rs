@@ -143,7 +143,7 @@ pub(super) fn given_to_shaders<'a>(
     for list in runs {
         for step in &list.deferred().copies {
             if let Step::GpuWrite(shadow, address, len) = step
-                && (!carded || shadow.carded())
+                && (!carded || shadow.carded() || shadow.is_table())
             {
                 given.push((shadow.clone(), (*address, *address + *len)));
             }

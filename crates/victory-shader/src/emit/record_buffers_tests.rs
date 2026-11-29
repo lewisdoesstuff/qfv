@@ -7,8 +7,9 @@
 use super::host::{Dispatch, Host, Root, Stride, View};
 use super::raw_cbv_tests::lowered;
 use super::{
-    RECORD_BUFFER_TAG, RECORD_VIEW_TAG, RECORD_WINDOWS_AT, SLOT_RECORDS, SLOT_STRIDES,
-    SLOT_VIEW_AT, record_buffer_check, record_buffer_windowed,
+    RECORD_BUFFER_TAG, RECORD_VIEW_TAG, RECORD_WINDOW_STEP_LOG2, RECORD_WINDOWS_AT,
+    RECORD_WINDOWS_PER_PART, SLOT_RECORDS, SLOT_STRIDES, SLOT_VIEW_AT, record_buffer_check,
+    record_buffer_windowed, record_window_bytes,
 };
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
@@ -120,35 +121,49 @@ fn the_switch_reads_records_and_windows_not_a_root_srv() {
     }
 }
 
-/// The heap: the output UAV (0), the C4 table's first window (1), the home arena's first
-/// window (2). The arena is title pages [0x10, 0x20).
+/// The C4 table's windows the heap holds: parts 0 and 1 (32).
+const TABLE_WINDOWS: u32 = 2 * RECORD_WINDOWS_PER_PART;
+
+/// The heap: the output UAV (0), the C4 table's first [`TABLE_WINDOWS`] windows (1-32, each
+/// with bytes of its own), the home arena's first window (33), and F (34), the view the host
+/// made at the buffer's slot. The arena is title pages [0x10, 0x20).
 #[test]
 fn a_table_buffer_reads_the_window_its_record_names() {
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let shader = with(true);
-    let b: Vec<u32> = (0..64u32).map(|i| 0xb000_0000 | i).collect();
-    // A window's bytes with B from byte `at`.
-    let window = |at: u32| -> Vec<u32> {
-        let mut w = vec![0x5555_5555u32; 0x400];
-        w[(at / 4) as usize..(at / 4) as usize + b.len()].copy_from_slice(&b);
-        w
+    // Window w's B (the home arena's: w = 0xff).
+    let b = |w: u32| -> Vec<u32> { (0..64u32).map(|i| 0xb000_0000 | w << 16 | i).collect() };
+    // A window's bytes with its B from byte `at`.
+    let window = |w: u32, at: u32| -> Vec<u32> {
+        let mut v = vec![0x5555_5555u32; 0x400];
+        v[(at / 4) as usize..(at / 4) as usize + 64].copy_from_slice(&b(w));
+        v
     };
     let (table_at, home_at) = (0x100u32, 0x40u32);
-    let (table_w, home_w) = (window(table_at), window(home_at));
-    let want = |bytes: u32| -> Vec<u32> {
+    let table_w: Vec<Vec<u32>> = (0..TABLE_WINDOWS).map(|w| window(w, table_at)).collect();
+    let home_w = window(0xff, home_at);
+    let want_in = |w: u32, bytes: u32| -> Vec<u32> {
         AT.iter()
             .map(|&at| {
                 if at + 4 <= bytes {
-                    b[(at / 4) as usize]
+                    b(w)[(at / 4) as usize]
                 } else {
                     0
                 }
             })
             .collect()
     };
-    let zeros = vec![0u32; AT.len()];
+    let want = |bytes: u32| want_in(0, bytes);
+    let step = 1u64 << RECORD_WINDOW_STEP_LOG2;
+    // Title address `table_at` of window w (title address = table byte).
+    let in_window = |w: u32| u64::from(w) * step + u64::from(table_at);
+    let (last, second) = (RECORD_WINDOWS_PER_PART - 1, RECORD_WINDOWS_PER_PART - 2);
+    let room = |w: u32| record_window_bytes(w) - table_at;
+    assert_eq!(record_window_bytes(last), (1 << 28) - 64);
+    assert_eq!(record_window_bytes(second), (1 << 29) - 64);
+    assert_eq!(record_window_bytes(0), 1 << 29);
     // The table's records: the UAV's (any of ours; SLOT_VIEW names it), the buffer's inline.
     let records_with = |address: u64, bytes: u32, tag: u32| -> Vec<u32> {
         let mut r = vec![0u32; 8 * (TITLE as usize + 2)];
@@ -170,13 +185,15 @@ fn a_table_buffer_reads_the_window_its_record_names() {
     let good = record_buffer_check(RECORD_VIEW_TAG, 1, 1);
     let other = record_buffer_check(RECORD_VIEW_TAG, 2, 1);
     assert_eq!(good >> 16, RECORD_BUFFER_TAG);
-    // The strides: SLOT_VIEW names the UAV's slot (0) and the buffer's (3, the view the host
-    // made there: F); the windows' dwords, with `dynamic_from` the first dynamic slot.
-    let cfg_with = |dynamic_from: u32| [1, 2, 0x10, 0x20, 0, 0, 0, dynamic_from];
+    // F's heap slot: past the windows.
+    let f_slot = 2 + TABLE_WINDOWS;
+    // The strides: SLOT_VIEW names the UAV's slot (0) and the buffer's (F); the windows'
+    // dwords, with `dynamic_from` the first dynamic slot.
+    let cfg_with = |dynamic_from: u32| [1, 1 + TABLE_WINDOWS, 0x10, 0x20, 0, 0, 0, dynamic_from];
     let strides_with = |dynamic_from: u32| {
         let mut s = vec![0u32; (RECORD_WINDOWS_AT / 4) as usize + 4];
         s[(SLOT_VIEW_AT / 4 + TITLE) as usize] = 0;
-        s[(SLOT_VIEW_AT / 4 + TITLE + 1) as usize] = 3;
+        s[(SLOT_VIEW_AT / 4 + TITLE + 1) as usize] = f_slot;
         let cfg = cfg_with(dynamic_from);
         s[(RECORD_WINDOWS_AT / 4) as usize..][..4].copy_from_slice(&cfg[..4]);
         s[(RECORD_WINDOWS_AT / 4 - 8) as usize..][..4].copy_from_slice(&cfg[4..]);
@@ -185,8 +202,8 @@ fn a_table_buffer_reads_the_window_its_record_names() {
     let f: Vec<u32> = (0..64u32).map(|i| 0xf000_0000 | i).collect();
     let fallback: Vec<u32> = AT.iter().map(|&at| f[(at / 4) as usize]).collect();
     let home = 0x10u64 << 16;
-    // (case, records, first dynamic slot, read through a window)
-    let cases: [(&str, Vec<u32>, u32, bool, Vec<u32>); 8] = [
+    // (case, records, first dynamic slot, read through a window, what it reads)
+    let cases: [(&str, Vec<u32>, u32, bool, Vec<u32>); 15] = [
         (
             "an upper half another record's: its slot",
             records_with(u64::from(table_at), 256, other),
@@ -206,7 +223,7 @@ fn a_table_buffer_reads_the_window_its_record_names() {
             records_with(home + u64::from(home_at), 256, good),
             0,
             true,
-            want(256),
+            want_in(0xff, 256),
         ),
         (
             "the record's bytes, 0x5C, bound the reads",
@@ -241,6 +258,55 @@ fn a_table_buffer_reads_the_window_its_record_names() {
             records_with(u64::from(table_at), 256, good),
             TITLE + 1,
             false,
+            fallback.clone(),
+        ),
+        (
+            "window 3 of part 0",
+            records_with(in_window(3), 256, good),
+            0,
+            true,
+            want_in(3, 256),
+        ),
+        (
+            "a part's last window (15), to its end 64 bytes short of 4 GiB",
+            records_with(in_window(last), room(last), good),
+            0,
+            true,
+            want_in(last, room(last)),
+        ),
+        (
+            "a part's last window, 4 bytes past its end: its slot",
+            records_with(in_window(last), room(last) + 4, good),
+            0,
+            false,
+            fallback.clone(),
+        ),
+        (
+            "a part's last but one (14), to its end",
+            records_with(in_window(second), room(second), good),
+            0,
+            true,
+            want_in(second, room(second)),
+        ),
+        (
+            "a part's last but one, 4 bytes past its end: its slot",
+            records_with(in_window(second), room(second) + 4, good),
+            0,
+            false,
+            fallback.clone(),
+        ),
+        (
+            "part 1's first window (16)",
+            records_with(in_window(RECORD_WINDOWS_PER_PART), 256, good),
+            0,
+            true,
+            want_in(RECORD_WINDOWS_PER_PART, 256),
+        ),
+        (
+            "part 1's last window (31), 4 bytes past its end: its slot",
+            records_with(in_window(TABLE_WINDOWS - 1), room(last) + 4, good),
+            0,
+            false,
             fallback,
         ),
     ];
@@ -252,7 +318,11 @@ fn a_table_buffer_reads_the_window_its_record_names() {
             "the host's rule: {case}"
         );
     }
-    let _ = zeros;
+    // A base in a part's last 64 bytes is in no window (the host's rule; the shader's too).
+    let words: [u32; 8] = records_with((1 << 32) - 32, 16, good)[8 * (TITLE as usize + 1)..][..8]
+        .try_into()
+        .unwrap();
+    assert!(!record_buffer_windowed(words, TITLE + 1, cfg_with(0)));
     let mut slots: Vec<u8> = shader.root_srvs.clone();
     slots.sort_unstable();
     let mut ran = Vec::new();
@@ -276,27 +346,26 @@ fn a_table_buffer_reads_the_window_its_record_names() {
                 };
                 roots.push((k as u32 + 1, Root::View { srv: true, data }));
             }
+            let mut views = vec![View::RawUav(AT.len() as u32)];
+            views.extend(table_w.iter().map(|data| View::Buffer {
+                data,
+                stride: Stride::Raw,
+            }));
+            views.push(View::Buffer {
+                data: &home_w,
+                stride: Stride::Raw,
+            });
+            views.push(View::Buffer {
+                data: &f,
+                stride: Stride::Raw,
+            });
             let got = host
                 .dispatch(
                     &root,
                     &pso,
                     &Dispatch {
                         roots,
-                        views: &[
-                            View::RawUav(AT.len() as u32),
-                            View::Buffer {
-                                data: &table_w,
-                                stride: Stride::Raw,
-                            },
-                            View::Buffer {
-                                data: &home_w,
-                                stride: Stride::Raw,
-                            },
-                            View::Buffer {
-                                data: &f,
-                                stride: Stride::Raw,
-                            },
-                        ],
+                        views: &views,
                         samplers: &[],
                         groups: [1, 1, 1],
                     },

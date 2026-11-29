@@ -1641,6 +1641,11 @@ fn unclean(g: &mut Guards, block: usize, why: u8) {
     // R1: a look at this page is due (`crate::r1dirty`), whatever opened it.
     crate::r1dirty::mark(block);
     crate::hints::marked(block);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::poolcensus::opened(block * BLOCK, why);
+    // S3.1: a page on a tile is pushed again.
+    #[cfg(windows)]
+    crate::s31::dirtied(block * BLOCK, why);
     // The light refresh: not known by its bit from now on ([`PUBLISHED`];
     // nothing to do where no bit was ever set). Before the caller gives
     // write access back.
@@ -1891,6 +1896,15 @@ type GuardsHeld = std::sync::MutexGuard<'static, Guards>;
 type GuardsHeld = lockmeter::Metered<std::sync::MutexGuard<'static, Guards>>;
 
 #[cfg_attr(feature = "diagnostics", track_caller)]
+/// Runs `f` with the guards' lock held: the read probe
+/// (`crate::readback_probe`) changes title pages' protection by the guard
+/// bit, and must not do so between a guard's query and its change here.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn guards_held<R>(f: impl FnOnce() -> R) -> R {
+    let _g = guards();
+    f()
+}
+
 fn guards() -> GuardsHeld {
     #[cfg(feature = "diagnostics")]
     let before = WAITED.with(|w| w.get()[0]);
@@ -2532,6 +2546,11 @@ unsafe fn vp(at: *const std::ffi::c_void, len: usize, protect: u32, old: *mut u3
     {
         titlemeter::vp(began);
         lockmeter::kernel(0, began);
+        // A protection set again takes the read probe's guard bit off: it
+        // puts it back on its samples there.
+        if done != 0 {
+            crate::readback_probe::reprotected(at as usize, len);
+        }
     }
     done
 }
@@ -4448,6 +4467,8 @@ pub fn writing(at: usize, len: usize) -> Writing {
     };
     #[cfg(feature = "diagnostics")]
     crate::write_sites::kernel_writing(at, len, _opened * BLOCK);
+    #[cfg(feature = "diagnostics")]
+    crate::readback_probe::kernel_writing(at, len);
     // A placed texture there changes with no descriptor written.
     crate::descriptor::host::remapped(at, len);
     Writing {
@@ -4466,6 +4487,12 @@ impl Drop for Writing {
         let Some((first, last)) = self.blocks else {
             return;
         };
+        // A saturated `fread` length: at most 1 GiB is taken as written.
+        crate::known_writes::note(
+            first * BLOCK,
+            (last - first).min((1 << 30) / BLOCK) * BLOCK,
+            crate::known_writes::Kind::Kernel,
+        );
         #[cfg(feature = "diagnostics")]
         let _site = titlemeter::enter(titlemeter::WRITING_DONE);
         // What shows the written blocks elsewhere (a long range, as a
@@ -4908,6 +4935,7 @@ pub(crate) fn lazy_line(frames: f64) {
     titlemeter::line(frames);
     remap_line(frames);
     crate::c4table::line(frames);
+    crate::s31::line(frames);
     crate::vram_home::line(frames);
     notwatched::line(frames);
     cold::line(frames);
@@ -5302,6 +5330,7 @@ pub(crate) fn owner_write(at: usize, data: &[u8]) {
 /// Lazy copy-back's delivery after a release: a placed texture there
 /// changes (the journal was told in [`owner_write`]).
 pub(crate) fn owner_written(at: usize, len: usize) {
+    crate::known_writes::note(at, len, crate::known_writes::Kind::CopyBack);
     crate::descriptor::host::remapped(at, len);
 }
 
@@ -5373,6 +5402,15 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     }
     #[cfg(feature = "diagnostics")]
     let _site = titlemeter::enter(titlemeter::WRITTEN);
+    crate::known_writes::note(
+        at,
+        len,
+        if pages {
+            crate::known_writes::Kind::StoragePages
+        } else {
+            crate::known_writes::Kind::Storage
+        },
+    );
     let mode = page_writes();
     let end = at.saturating_add(len);
     if pages {
@@ -5650,6 +5688,7 @@ pub fn title_memory_committed(at: usize, len: usize) {
 /// shows is new and read-write, so it is no longer guarded (nor known
 /// unmapped).
 pub fn title_memory_remapped(at: usize, len: usize) {
+    crate::known_writes::note(at, len, crate::known_writes::Kind::Remap);
     // R1 (`crate::r1dirty`): what the whole range shows is new, written or
     // not (the title maps streamed pages into its tiled heap): looked at by
     // every copy in R1 there.
@@ -5674,6 +5713,8 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     crate::texture_present::remapped(at, len);
     #[cfg(feature = "diagnostics")]
     crate::write_sites::remapped(at, len);
+    #[cfg(feature = "diagnostics")]
+    crate::readback_probe::remapped(at, len);
     // Stored pages followed there end (`VICTORY_BACK_READS`): counted only.
     #[cfg(feature = "diagnostics")]
     crate::backreads::remapped(at, len);
@@ -5763,6 +5804,13 @@ pub(crate) unsafe extern "system" fn on_write(
         && crate::owner::on()
         && crate::owner::on_fault(r.ExceptionInformation[1])
     {
+        #[cfg(feature = "diagnostics")]
+        crate::hints::fetched(
+            r.ExceptionInformation[1] / PAGE * PAGE,
+            PAGE,
+            r.ExceptionInformation[0] == WRITE,
+            false,
+        );
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS
@@ -5859,6 +5907,11 @@ unsafe extern "system" fn on_write_timed(
                 rec.ExceptionInformation[1],
                 began.elapsed().as_nanos() as u64,
             );
+            // SAFETY: the exception being dispatched.
+            #[cfg(all(windows, feature = "diagnostics"))]
+            crate::poolcensus::fault(rec.ExceptionInformation[1], unsafe {
+                &*(*info).ContextRecord
+            });
         }
     }
     r

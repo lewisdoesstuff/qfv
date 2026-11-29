@@ -73,11 +73,13 @@ fn read_va() -> bool {
     crate::toggled!("VICTORY_C4_READ_VA", on)
 }
 
-/// The table's GPU address (0 until it is made).
-static TABLE_VA: AtomicU64 = AtomicU64::new(0);
-
 struct PoolHeap {
-    heap: ID3D12Heap,
+    /// None once let go (all its tiles free, the card done with them): the
+    /// slot is reused by the next heap made.
+    heap: Option<ID3D12Heap>,
+    /// A buffer placed over all of the heap (S3.1's pushes), made on first
+    /// use.
+    whole: Option<ID3D12Resource>,
     tiles: u32,
     /// Free runs of tiles (first, count), in order and apart.
     free: Vec<(u32, u32)>,
@@ -142,10 +144,10 @@ fn allocate(device: &ID3D12Device, n: u32) -> Option<(u32, ID3D12Heap, Vec<(u32,
     if n <= HEAP_TILES
         && let Some(i) = pool
             .iter()
-            .position(|h| h.tiles == HEAP_TILES && h.free_tiles() >= n)
+            .position(|h| h.heap.is_some() && h.tiles == HEAP_TILES && h.free_tiles() >= n)
     {
         let runs = pool[i].take(n);
-        return Some((i as u32, pool[i].heap.clone(), runs));
+        return Some((i as u32, pool[i].heap.clone()?, runs));
     }
     let tiles = n.max(HEAP_TILES);
     let mut heap: Option<ID3D12Heap> = None;
@@ -174,14 +176,44 @@ fn allocate(device: &ID3D12Device, n: u32) -> Option<(u32, ID3D12Heap, Vec<(u32,
     crate::host::name(&heap, || format!("C4-3 tiles ({tiles})"));
     STATS[S_HEAP_TILES].fetch_add(u64::from(tiles), Relaxed);
     let mut h = PoolHeap {
-        heap,
+        heap: Some(heap.clone()),
+        whole: None,
         tiles,
         free: vec![(0, tiles)],
     };
     let runs = h.take(n);
-    let made = h.heap.clone();
-    pool.push(h);
-    Some(((pool.len() - 1) as u32, made, runs))
+    let at = match pool.iter().position(|h| h.heap.is_none()) {
+        Some(i) => {
+            pool[i] = h;
+            i
+        }
+        None => {
+            pool.push(h);
+            pool.len() - 1
+        }
+    };
+    Some((at as u32, heap, runs))
+}
+
+/// Lets go of heaps whose tiles are all free (the card is done with them:
+/// tiles come back only after it is), keeping one empty heap of the usual
+/// size for the next tiles.
+fn let_go_empty(pool: &mut [PoolHeap]) {
+    let mut kept_one = false;
+    for h in pool.iter_mut() {
+        if h.heap.is_none() || h.free_tiles() != h.tiles {
+            continue;
+        }
+        if !kept_one && h.tiles == HEAP_TILES {
+            kept_one = true;
+            continue;
+        }
+        h.heap = None;
+        h.whole = None;
+        h.free.clear();
+        STATS[S_HEAP_TILES].fetch_sub(u64::from(h.tiles), Relaxed);
+        STATS[S_HEAPS_GONE].fetch_add(1, Relaxed);
+    }
 }
 
 /// The pool's free tiles (tests).
@@ -199,14 +231,20 @@ static OWNED: Mutex<BTreeMap<u32, u32>> = Mutex::new(BTreeMap::new());
 
 /// The table's GPU address of title memory `[address, address + len)` if
 /// every page of it is held in the table by a copy on tiles of ours
-/// (`crate::c4push::gpu_va`), whatever `VICTORY_C4_READ_VA` says.
+/// (`crate::c4push::gpu_va`), whatever `VICTORY_C4_READ_VA` says. A range
+/// across a 4 GiB line (two of the table's parts) has no one address: none
+/// (counted).
 pub(crate) fn table_covers(address: u64, len: u64) -> Option<u64> {
-    let base = TABLE_VA.load(Relaxed);
-    if base == 0 || !on() {
+    if !on() {
         return None;
     }
     let end = address.checked_add(len.max(1))?;
     if end > SPAN {
+        return None;
+    }
+    let va = crate::c4table::part_va(address)?;
+    if !crate::c4table::one_part(address, len) {
+        STATS[S_COVERS_ACROSS].fetch_add(1, Relaxed);
         return None;
     }
     let (mut t, last) = ((address / TILE) as u32, end.div_ceil(TILE) as u32);
@@ -218,7 +256,7 @@ pub(crate) fn table_covers(address: u64, len: u64) -> Option<u64> {
         }
         t = first + n;
     }
-    Some(base + address)
+    Some(va)
 }
 
 /// Diagnostics (`crate::r1probe`): the title tiles held in the table now
@@ -248,6 +286,263 @@ fn own(first: u32, n: u32) -> bool {
     true
 }
 
+/// S3.1 (`crate::s31`): title tile `t` alone, if no copy holds it.
+pub(crate) fn own_tile(t: u32) -> bool {
+    own(t, 1)
+}
+
+/// S3.1: title tile `t`, taken with [`own_tile`], is let go.
+pub(crate) fn disown_tile(t: u32) {
+    let mut owned = OWNED.lock().unwrap_or_else(|e| e.into_inner());
+    if owned.get(&t) == Some(&1) {
+        owned.remove(&t);
+    }
+}
+
+/// S3.1: title tile `t` maps to the pool's tile (heap index, tile) at the
+/// next flush, or to nothing.
+pub(crate) fn queue_map(t: u32, to: Option<(u32, u32)>) {
+    queue_change(t, 1, to.map(|(heap, tile)| (heap, vec![(tile, 1)])));
+}
+
+/// Title tiles `[first, first + n)` map to heap `to.0`'s runs `to.1` (`n`
+/// tiles in all, in order), or to nothing, at the next flush: queued cut
+/// at the table's parts, so that each change is of one part.
+fn queue_change(first: u32, n: u32, to: Option<(u32, Vec<(u32, u32)>)>) {
+    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::c4table::one_part(u64::from(first) * TILE, u64::from(n) * TILE) {
+        pending.push((first, n, to));
+        return;
+    }
+    for (_, _, count, before) in crate::c4table::pieces(first, n) {
+        let runs = to
+            .as_ref()
+            .map(|(heap, runs)| (*heap, runs_slice(runs, before, count)));
+        pending.push((first + before, count, runs));
+    }
+}
+
+/// Tiles `[skip, skip + n)` of `runs` (runs of a heap's tiles, in order) as
+/// runs.
+fn runs_slice(runs: &[(u32, u32)], skip: u32, n: u32) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    let (mut skip, mut left) = (skip, n);
+    for &(first, count) in runs {
+        if left == 0 {
+            break;
+        }
+        if skip >= count {
+            skip -= count;
+            continue;
+        }
+        let take = (count - skip).min(left);
+        out.push((first + skip, take));
+        left -= take;
+        skip = 0;
+    }
+    out
+}
+
+/// S3.1: one tile of the pool: the heap's index and the tile in it.
+pub(crate) fn one_tile(device: &ID3D12Device) -> Option<(u32, u32)> {
+    let (heap, _, runs) = allocate(device, 1)?;
+    Some((heap, runs.first()?.0))
+}
+
+/// S3.1: a tile from [`one_tile`] goes back once the card is done with it.
+pub(crate) fn give_tile_later(heap: u32, tile: u32) {
+    RETIRED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(Retired(FLUSHES.load(Relaxed), heap, vec![(tile, 1)], None));
+}
+
+/// S3.1: a buffer placed over all of pool heap `heap` (its offset: tile ×
+/// 64 KiB), made on first use.
+pub(crate) fn heap_buffer(device: &ID3D12Device, heap: u32) -> Option<ID3D12Resource> {
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let h = pool.get_mut(heap as usize)?;
+    if let Some(b) = &h.whole {
+        return Some(b.clone());
+    }
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation over all of our heap.
+    unsafe {
+        device
+            .CreatePlacedResource(
+                h.heap.as_ref()?,
+                0,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: u64::from(h.tiles) * TILE,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut made,
+            )
+            .ok()?;
+    }
+    let made = made?;
+    crate::host::name(&made, || format!("S3.1 push target over C4-3 heap {heap}"));
+    h.whole = Some(made.clone());
+    Some(made)
+}
+
+/// S3.1: a reserved buffer of `tiles` tiles, none mapped: a copy's own
+/// buffer for views and barriers (views on the table itself are refused
+/// past 2^32 elements; and one resource for all copies would be one state).
+pub(crate) fn reserved_buffer(device: &ID3D12Device, tiles: u32) -> Option<ID3D12Resource> {
+    let mut buffer: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation.
+    unsafe {
+        device
+            .CreateReservedResource(
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: u64::from(tiles) * TILE,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut buffer,
+            )
+            .ok()?;
+    }
+    buffer
+}
+
+/// S3.1: changes of copies' own buffers not yet applied: the buffer, its
+/// tile, and the pool's tile (heap index, tile) or nothing.
+type CopyChange = (ID3D12Resource, u32, Option<(u32, u32)>);
+struct CopyChanges(Vec<CopyChange>);
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for CopyChanges {}
+static COPY_PENDING: Mutex<CopyChanges> = Mutex::new(CopyChanges(Vec::new()));
+
+/// S3.1: tile `at` of copy buffer `buffer` maps to the pool's tile, or to
+/// nothing, at the next flush (ahead of the table's changes).
+pub(crate) fn queue_map_on(buffer: &ID3D12Resource, at: u32, to: Option<(u32, u32)>) {
+    COPY_PENDING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .0
+        .push((buffer.clone(), at, to));
+}
+
+/// Applies [`queue_map_on`]'s changes: one call per run of one buffer.
+fn on_copies(queue: &ID3D12CommandQueue) {
+    let changes = std::mem::take(&mut COPY_PENDING.lock().unwrap_or_else(|e| e.into_inner()).0);
+    if changes.is_empty() {
+        return;
+    }
+    let heaps: Vec<Option<ID3D12Heap>> = POOL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|h| h.heap.clone())
+        .collect();
+    use windows::core::Interface;
+    // Runs of one buffer and one kind (null, or one heap), in order.
+    let mut i = 0;
+    while i < changes.len() {
+        let raw = changes[i].0.as_raw();
+        let kind = changes[i].2.map(|t| t.0);
+        let mut j = i;
+        while j < changes.len()
+            && changes[j].0.as_raw() == raw
+            && changes[j].2.map(|t| t.0) == kind
+            && j - i < crate::c4table::PER_CALL
+        {
+            j += 1;
+        }
+        let batch = &changes[i..j];
+        i = j;
+        let heap = match kind {
+            Some(h) => match heaps.get(h as usize).and_then(Option::as_ref) {
+                Some(heap) => Some(heap),
+                None => continue,
+            },
+            None => None,
+        };
+        let coords: Vec<D3D12_TILED_RESOURCE_COORDINATE> = batch
+            .iter()
+            .map(|c| D3D12_TILED_RESOURCE_COORDINATE {
+                X: c.1,
+                Y: 0,
+                Z: 0,
+                Subresource: 0,
+            })
+            .collect();
+        let sizes = vec![
+            D3D12_TILE_REGION_SIZE {
+                NumTiles: 1,
+                UseBox: false.into(),
+                Width: 1,
+                Height: 1,
+                Depth: 1,
+            };
+            batch.len()
+        ];
+        let flag = if kind.is_some() {
+            D3D12_TILE_RANGE_FLAG_NONE
+        } else {
+            D3D12_TILE_RANGE_FLAG_NULL
+        };
+        let flags = vec![flag; batch.len()];
+        let starts: Vec<u32> = batch.iter().map(|c| c.2.map_or(0, |t| t.1)).collect();
+        let counts = vec![1u32; batch.len()];
+        // SAFETY: arrays of `batch.len()` entries, alive through the call;
+        // our buffer and heap.
+        unsafe {
+            queue.UpdateTileMappings(
+                &batch[0].0,
+                batch.len() as u32,
+                Some(coords.as_ptr()),
+                Some(sizes.as_ptr()),
+                heap,
+                batch.len() as u32,
+                Some(flags.as_ptr()),
+                Some(starts.as_ptr()),
+                Some(counts.as_ptr()),
+                D3D12_TILE_MAPPING_FLAG_NONE,
+            );
+        }
+        STATS[S_CALLS].fetch_add(1, Relaxed);
+    }
+}
+
+/// S3.1: the table's GPU address of title address `address` (in its part;
+/// the table made on first use).
+pub(crate) fn table_va_of(device: &ID3D12Device, address: u64) -> Option<u64> {
+    crate::c4table::table_buffers(device)?;
+    crate::c4table::part_va(address)
+}
+
+/// S3.1: a copy of title memory `[start, start + len)` refused a place on
+/// the table because it crosses a 4 GiB line (no one table address).
+pub(crate) fn tabled_across() {
+    STATS[S_TABLED_ACROSS].fetch_add(1, Relaxed);
+}
+
 /// A table change not yet applied: first title tile, count, and the heap's
 /// index and tiles to map there (none: null).
 type Change = (u32, u32, Option<(u32, Vec<(u32, u32)>)>);
@@ -255,7 +550,7 @@ static PENDING: Mutex<Vec<Change>> = Mutex::new(Vec::new());
 
 /// A copy's tiles and buffer let go, waiting for the card: the flush number
 /// it was let go after, the heap's index, its runs, and the buffer.
-struct Retired(u64, u32, Vec<(u32, u32)>, ID3D12Resource);
+struct Retired(u64, u32, Vec<(u32, u32)>, Option<ID3D12Resource>);
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Retired {}
 static RETIRED: Mutex<Vec<Retired>> = Mutex::new(Vec::new());
@@ -312,6 +607,10 @@ pub(crate) struct Backing {
     runs: Vec<(u32, u32)>,
     /// First title tile, if the copy is in the table.
     table_at: Option<u32>,
+    /// Whether its tiles lie in one of the table's parts: one table
+    /// address for all of it. A copy across a 4 GiB line is in the table
+    /// (each tile in its own part) but its addresses stay its own buffer's.
+    one_part: bool,
     tiles: u32,
     buffer: ID3D12Resource,
 }
@@ -327,10 +626,14 @@ impl Backing {
         self.table_at.is_some()
     }
 
-    /// The table's address of title address `address` in the copy, while
-    /// shaders read through the table (`VICTORY_C4_READ_VA`).
+    /// The table's address of title address `address` in the copy (in the
+    /// part the copy lies in), while shaders read through the table
+    /// (`VICTORY_C4_READ_VA`). None for a copy across a 4 GiB line.
     pub(crate) fn table_va(&self, address: u64) -> Option<u64> {
-        (self.table_at.is_some() && read_va()).then(|| TABLE_VA.load(Relaxed) + address)
+        if self.table_at.is_none() || !self.one_part || !read_va() {
+            return None;
+        }
+        crate::c4table::part_va(address)
     }
 }
 
@@ -341,10 +644,7 @@ impl Drop for Backing {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&first);
-            PENDING
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push((first, self.tiles, None));
+            queue_change(first, self.tiles, None);
         }
         STATS[S_GONE].fetch_add(1, Relaxed);
         RETIRED
@@ -354,7 +654,7 @@ impl Drop for Backing {
                 FLUSHES.load(Relaxed),
                 self.heap,
                 std::mem::take(&mut self.runs),
-                self.buffer.clone(),
+                Some(self.buffer.clone()),
             ));
     }
 }
@@ -386,11 +686,7 @@ pub(crate) fn card_buffer_on(
         return None;
     }
     let started = std::time::Instant::now();
-    let table = crate::c4table::table_buffer(device)?;
-    if TABLE_VA.load(Relaxed) == 0 {
-        // SAFETY: a plain query.
-        TABLE_VA.store(unsafe { table.GetGPUVirtualAddress() }, Relaxed);
-    }
+    crate::c4table::table_buffers(device)?;
     let n = (size / TILE) as u32;
     let (heap_index, heap, runs) = allocate(device, n)?;
     let mut buffer: Option<ID3D12Resource> = None;
@@ -463,16 +759,16 @@ pub(crate) fn card_buffer_on(
         STATS[S_ABOVE].fetch_add(1, Relaxed);
         None
     } else if own(first, n) {
-        PENDING.lock().unwrap_or_else(|e| e.into_inner()).push((
-            first,
-            n,
-            Some((heap_index, runs.clone())),
-        ));
+        queue_change(first, n, Some((heap_index, runs.clone())));
         Some(first)
     } else {
         STATS[S_OVERLAP].fetch_add(1, Relaxed);
         None
     };
+    let one_part = crate::c4table::one_part(start, size);
+    if table_at.is_some() && !one_part {
+        STATS[S_COPY_ACROSS].fetch_add(1, Relaxed);
+    }
     STATS[S_MADE].fetch_add(1, Relaxed);
     STATS[S_MADE_TILES].fetch_add(u64::from(n), Relaxed);
     STATS[S_MAKE_US].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
@@ -480,6 +776,7 @@ pub(crate) fn card_buffer_on(
         heap: heap_index,
         runs,
         table_at,
+        one_part,
         tiles: n,
         buffer: buffer.clone(),
     };
@@ -530,32 +827,38 @@ pub(crate) fn flush(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
             let freed: u32 = runs.iter().map(|r| r.1).sum();
             STATS[S_GONE_TILES].fetch_add(u64::from(freed), Relaxed);
             pool[heap as usize].give(&runs);
-            gone.push(Gone(buffer));
+            gone.extend(buffer.map(Gone));
         }
+        let_go_empty(&mut pool);
         drop(pool);
         reap(gone);
     }
+    on_copies(queue);
     let changes = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()));
     if changes.is_empty() {
         STATS[S_FLUSH_US].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
         return;
     }
-    let Some(table) = crate::c4table::table_buffer(device) else {
+    let Some(parts) = crate::c4table::table_buffers(device) else {
         return;
     };
-    // In order: neighbours of one kind (null, or one heap) go in one call.
-    let heaps: Vec<ID3D12Heap> = POOL
+    // In order: neighbours of one kind (null, or one heap) in one part go
+    // in one call (each change is of one part: `queue_change`).
+    let heaps: Vec<Option<ID3D12Heap>> = POOL
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .map(|h| h.heap.clone())
         .collect();
+    let part = |c: &Change| crate::c4table::part_of(c.0).0;
     let mut i = 0;
     while i < changes.len() {
         let kind = changes[i].2.as_ref().map(|m| m.0);
+        let k = part(&changes[i]);
         let mut j = i;
         while j < changes.len()
             && changes[j].2.as_ref().map(|m| m.0) == kind
+            && part(&changes[j]) == k
             && j - i < crate::c4table::PER_CALL
         {
             j += 1;
@@ -564,7 +867,7 @@ pub(crate) fn flush(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
         let coords: Vec<D3D12_TILED_RESOURCE_COORDINATE> = batch
             .iter()
             .map(|c| D3D12_TILED_RESOURCE_COORDINATE {
-                X: c.0,
+                X: crate::c4table::part_of(c.0).1,
                 Y: 0,
                 Z: 0,
                 Subresource: 0,
@@ -599,12 +902,12 @@ pub(crate) fn flush(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
                 )
             }
         };
-        let heap = kind.and_then(|h| heaps.get(h as usize));
+        let heap = kind.and_then(|h| heaps.get(h as usize).and_then(Option::as_ref));
         // SAFETY: arrays alive through the call (regions: `batch.len()`;
-        // ranges: `flags.len()`); our table and heap.
+        // ranges: `flags.len()`); our table's part and heap.
         unsafe {
             queue.UpdateTileMappings(
-                table,
+                &parts[k],
                 batch.len() as u32,
                 Some(coords.as_ptr()),
                 Some(sizes.as_ptr()),
@@ -661,7 +964,16 @@ const S_REAP_US: usize = 12;
 const S_WAITING: usize = 13;
 /// Not per frame: since the start.
 const S_HEAP_TILES: usize = 14;
-static STATS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+/// Empty heaps let go.
+const S_HEAPS_GONE: usize = 15;
+/// Copies in the table across a 4 GiB line (their addresses their own
+/// buffer's: no one table address).
+const S_COPY_ACROSS: usize = 16;
+/// `table_covers` asked of a range across a 4 GiB line (none given).
+const S_COVERS_ACROSS: usize = 17;
+/// S3.1 copies across a 4 GiB line kept off the table ([`tabled_across`]).
+const S_TABLED_ACROSS: usize = 18;
+static STATS: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
 
 /// The frame line.
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -695,13 +1007,13 @@ pub(crate) fn line(frames: f64) {
     let (heaps, free): (usize, u64) = {
         let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
         (
-            pool.len(),
+            pool.iter().filter(|h| h.heap.is_some()).count(),
             pool.iter().map(|h| u64::from(h.free_tiles())).sum(),
         )
     };
     let mb = |tiles: u64| (tiles * TILE) >> 20;
     tracing::info!(
-        "C4-3 first reader per frame: {:.2} copies made ({:.0} tiles, {:.1} us each on the making threads), {:.2} let go ({:.0} tiles back to the pool; {:.2} buffers let go on the reaper, {:.0} us each); not in the table: {:.2} unaligned, {:.2} overlapping, {:.2} above it; table flush {:.1} calls, {:.0} regions, {:.3} ms; now: {} MB in the table, {} heaps of {} MB with {} MB free, {} copies waiting for the card",
+        "C4-3 first reader per frame: {:.2} copies made ({:.0} tiles, {:.1} us each on the making threads), {:.2} let go ({:.0} tiles back to the pool; {:.2} buffers let go on the reaper, {:.0} us each); not in the table: {:.2} unaligned, {:.2} overlapping, {:.2} above it; across a 4 GiB line: {:.2} copies in the table at their own addresses, {:.1} table ranges refused, {:.2} S3.1 copies kept off; table flush {:.1} calls, {:.0} regions, {:.3} ms; now: {} MB in the table, {} heaps of {} MB with {} MB free, {} copies waiting for the card",
         per(S_MADE),
         per(S_MADE_TILES),
         if s[S_MADE] != 0 {
@@ -720,6 +1032,9 @@ pub(crate) fn line(frames: f64) {
         per(S_UNALIGNED),
         per(S_OVERLAP),
         per(S_ABOVE),
+        per(S_COPY_ACROSS),
+        per(S_COVERS_ACROSS),
+        per(S_TABLED_ACROSS),
         per(S_CALLS),
         per(S_REGIONS),
         s[S_FLUSH_US] as f64 / 1000.0 / frames,

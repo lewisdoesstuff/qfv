@@ -160,6 +160,18 @@ const SHADER_VISIBLE: u32 = 1;
 #[cfg(windows)]
 static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
 
+/// The title memory of the shader-visible heaps: start, bytes (J2's read
+/// probe samples it).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn shader_heap_ranges() -> Vec<(usize, usize)> {
+    SHADER_HEAPS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|&(start, end, _)| (start as usize, end.saturating_sub(start) as usize))
+        .collect()
+}
+
 /// One [`sync_heaps`] at a time, as when the list above was a mutex.
 #[cfg(windows)]
 static SYNCING: std::sync::Mutex<()> = std::sync::Mutex::new(());

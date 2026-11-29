@@ -691,7 +691,9 @@ fn before_write(at: usize, len: usize, why: Release) -> Released {
 #[inline]
 pub(crate) fn before_our_read(at: usize, len: usize) {
     if on() && owned_in(at, len) {
-        release(at, len, Release::OurCopy);
+        let _r = release(at, len, Release::OurCopy);
+        #[cfg(feature = "diagnostics")]
+        crate::hints::fetched(at, _r.pages * PAGE, false, true);
     }
 }
 
@@ -700,7 +702,9 @@ pub(crate) fn before_our_read(at: usize, len: usize) {
 #[inline]
 pub(crate) fn before_our_write(at: usize, len: usize) {
     if on() && owned_in(at, len) {
-        before_write(at, len, Release::OurCopy);
+        let _r = before_write(at, len, Release::OurCopy);
+        #[cfg(feature = "diagnostics")]
+        crate::hints::fetched(at, _r.pages * PAGE, true, true);
     }
 }
 

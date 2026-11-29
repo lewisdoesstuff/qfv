@@ -1,6 +1,15 @@
-//! C4-2a (`inplace/C4-2.md`): one reserved buffer of 2^37 bytes kept in step
-//! with the title's mappings, its tile `a >> 16` the title's 64 KiB page at
-//! address `a`. Nothing reads it yet: every tracked tile is mapped to one
+//! C4-2a (`inplace/C4-2.md`): 2^37 bytes of reserved buffers kept in step
+//! with the title's mappings, title address `a` at byte `a mod 2^32` of
+//! part `a >> 32` (one of [`PARTS`] reserved buffers): a buffer view cannot
+//! end past byte 2^32 of its resource (the debug layer refuses
+//! CreateShaderResourceView and the device is removed), so one buffer of
+//! 2^37 could be viewed in its first 4 GiB only (cpath/stage2a-design.md
+//! §8). Each title tile is mapped in exactly its own part; a range that
+//! crosses a 4 GiB line has no one table address. Each part is
+//! [`GUARD`] longer than its 4 GiB, the tail never mapped, so a read just
+//! past a part's end (a root view at a copy's last bytes) reads null tiles
+//! as it read the next part's tiles in the one buffer, not unmapped memory.
+//! Nothing reads it yet in C4-2a: every tracked tile is mapped to one
 //! shared 64 KiB dummy tile (aliasing is legal, and costs no VRAM), so the
 //! calls, regions, batching, queue order and the driver's page tables are
 //! those C4 proper will have, without the VRAM.
@@ -30,12 +39,61 @@ pub(crate) const SPAN: u64 = 1 << BITS;
 /// The table's size in bits: 2^37 (128 GiB). The title's highest address in
 /// run 632 is 2^36.0. Not 2^39: once mapped, the driver's private bytes
 /// follow the table's size, not the tiles (`c4_per_copy_cost`: 2^35 +15 MB,
-/// 2^37 +58 MB, 2^39 +202 MB for the same 49k tiles; C4-2.md). xmem caps
+/// 2^37 +58 MB, 2^39 +202 MB for the same 49k tiles; C4-2.md). As 32 parts
+/// of 4 GiB (c4split, `C4_PROBE_TABLE_SPLIT=1`): +3.6 MB with the tiles in
+/// one part, +28.9 MB spread over 16 (one 2^37 buffer: +58.2 / +58.6); the
+/// parts made, nothing mapped, +10.0 MB (one buffer +9.1). xmem caps
 /// GPU-visible reservations below it while the table is on.
 pub const BITS: u32 = 37;
 pub(crate) const TILE: u64 = 64 << 10;
 /// Regions in one `UpdateTileMappings`.
 pub(crate) const PER_CALL: usize = 4096;
+/// Title addresses one part of the table stands for: 2^this.
+pub(crate) const PART_BITS: u32 = 32;
+/// The table's parts (reserved buffers): 32.
+pub(crate) const PARTS: usize = 1 << (BITS - PART_BITS);
+/// Tiles of title memory a part stands for (65,536).
+pub(crate) const PART_TILES: u32 = 1 << (PART_BITS - 16);
+/// Bytes past each part's 2^32 that are never mapped (null): one tile, a
+/// root constant buffer's most.
+pub(crate) const GUARD: u64 = TILE;
+
+/// Title tile `t`'s part and its tile there.
+pub(crate) fn part_of(t: u32) -> (usize, u32) {
+    ((t / PART_TILES) as usize, t % PART_TILES)
+}
+
+/// Title tiles `[first, first + n)` cut at the parts' lines: (part, tile in
+/// it, count, tiles of the run before the piece).
+pub(crate) fn pieces(first: u32, n: u32) -> impl Iterator<Item = (usize, u32, u32, u32)> {
+    let mut done = 0u32;
+    std::iter::from_fn(move || {
+        if done >= n {
+            return None;
+        }
+        let t = first + done;
+        let (part, x) = part_of(t);
+        let count = (PART_TILES - x).min(n - done);
+        let before = done;
+        done += count;
+        Some((part, x, count, before))
+    })
+}
+
+/// Whether title memory `[start, start + len)` lies in one part.
+pub(crate) fn one_part(start: u64, len: u64) -> bool {
+    start >> PART_BITS == (start + len.max(1) - 1) >> PART_BITS
+}
+
+/// The GPU address of title address `address` in its part, once the table
+/// is made.
+pub(crate) fn part_va(address: u64) -> Option<u64> {
+    if address >= SPAN {
+        return None;
+    }
+    let t = TABLE.get()?.as_ref()?;
+    Some(t.vas[(address >> PART_BITS) as usize] + (address & ((1 << PART_BITS) - 1)))
+}
 
 /// `VICTORY_C4_TABLE=1`.
 pub fn on() -> bool {
@@ -48,7 +106,7 @@ pub fn on() -> bool {
         let on = std::env::var_os("VICTORY_C4_TABLE").is_some_and(|v| v == "1");
         if on {
             tracing::info!(
-                "C4-2a page table on (VICTORY_C4_TABLE=1): one reserved buffer of 2^37 bytes kept in step with title mappings, dummy-backed"
+                "C4-2a page table on (VICTORY_C4_TABLE=1): 32 reserved buffers of 4 GiB (2^37 bytes) kept in step with title mappings, dummy-backed"
             );
         }
         on
@@ -60,7 +118,10 @@ fn live() -> bool {
 }
 
 struct Table {
-    buffer: ID3D12Resource,
+    /// Part k: title addresses `[k << 32, (k + 1) << 32)`, plus [`GUARD`].
+    parts: [ID3D12Resource; PARTS],
+    /// The parts' GPU addresses.
+    vas: [u64; PARTS],
     dummy: ID3D12Heap,
 }
 
@@ -74,26 +135,21 @@ static TABLE: std::sync::OnceLock<Option<Table>> = std::sync::OnceLock::new();
 fn table(device: &ID3D12Device) -> Option<&'static Table> {
     TABLE
         .get_or_init(|| {
-            let desc = D3D12_RESOURCE_DESC {
-                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                Width: SPAN,
-                Height: 1,
-                DepthOrArraySize: 1,
-                MipLevels: 1,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                ..Default::default()
-            };
             let started = std::time::Instant::now();
-            let mut buffer: Option<ID3D12Resource> = None;
-            // SAFETY: plain creation, 2^37 (never more than 2^39: see the module).
-            let made = unsafe {
-                device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
-            };
+            let mut parts: Vec<ID3D12Resource> = Vec::with_capacity(PARTS);
+            let mut made = Ok(());
+            for k in 0..PARTS {
+                match part_buffer(device) {
+                    Ok(b) => {
+                        crate::host::name(&b, || format!("C4 page table part {k} (4 GiB)"));
+                        parts.push(b);
+                    }
+                    Err(e) => {
+                        made = Err(e);
+                        break;
+                    }
+                }
+            }
             let mut dummy: Option<ID3D12Heap> = None;
             // SAFETY: plain creation.
             let heap = unsafe {
@@ -110,14 +166,22 @@ fn table(device: &ID3D12Device) -> Option<&'static Table> {
                     &mut dummy,
                 )
             };
-            match (made, heap, buffer, dummy) {
-                (Ok(()), Ok(()), Some(buffer), Some(dummy)) => {
-                    crate::host::name(&buffer, || "C4 page table (2^37)".into());
+            match (
+                made,
+                heap,
+                <[ID3D12Resource; PARTS]>::try_from(parts),
+                dummy,
+            ) {
+                (Ok(()), Ok(()), Ok(parts), Some(dummy)) => {
+                    // SAFETY: plain queries.
+                    let vas = parts
+                        .each_ref()
+                        .map(|p| unsafe { p.GetGPUVirtualAddress() });
                     tracing::info!(
                         us = started.elapsed().as_micros() as u64,
-                        "C4-2a page table made"
+                        "C4-2a page table made: {PARTS} parts of 4 GiB"
                     );
-                    Some(Table { buffer, dummy })
+                    Some(Table { parts, vas, dummy })
                 }
                 (made, heap, _, _) => {
                     tracing::warn!(?made, ?heap, "C4-2a page table not made");
@@ -128,9 +192,35 @@ fn table(device: &ID3D12Device) -> Option<&'static Table> {
         .as_ref()
 }
 
-/// The table's buffer (made on first use), for C4-3 (`crate::c4read`).
-pub(crate) fn table_buffer(device: &ID3D12Device) -> Option<&'static ID3D12Resource> {
-    table(device).map(|t| &t.buffer)
+/// One part: a reserved buffer of 2^32 + [`GUARD`] bytes.
+fn part_buffer(device: &ID3D12Device) -> windows::core::Result<ID3D12Resource> {
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: (1 << PART_BITS) + GUARD,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let mut buffer: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation.
+    unsafe {
+        device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)?;
+    }
+    buffer.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
+}
+
+/// The table's parts (made on first use), for C4-3 (`crate::c4read`) and
+/// stage 2a's windows (`crate::record_windows`): part k holds title
+/// address `a` of `[k << 32, (k + 1) << 32)` at byte `a - (k << 32)`.
+pub(crate) fn table_buffers(device: &ID3D12Device) -> Option<&'static [ID3D12Resource; PARTS]> {
+    table(device).map(|t| &t.parts)
 }
 
 /// Tracked tiles, with how many copies cover each.
@@ -253,7 +343,10 @@ fn queue(changes: Vec<(u32, bool)>) {
 /// there (victory-submit).
 pub(crate) fn flush(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
     // C4-3's copies on real tiles: not gated by C4-2a's bit (their table
-    // tiles must be there before shaders read through them).
+    // tiles must be there before shaders read through them). S3.1's table
+    // changes and pushes first: its changes go in C4-3's flush, its pushes
+    // in R1's below.
+    crate::s31::flush(device);
     crate::c4read::flush(device, queue);
     // R1's registered ranges (`crate::c4push`), onto their tiles once the
     // table holds them.
@@ -269,10 +362,10 @@ pub(crate) fn flush(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
         return;
     };
     // The last change of each tile, in order; then runs of neighbours with
-    // the same state.
+    // the same state, in one part (tiles in the part).
     let last: BTreeMap<u32, bool> = taken.into_iter().collect();
     STATS[1].fetch_add(last.len() as u64, Relaxed);
-    let mut runs: [Vec<(u32, u32)>; 2] = [Vec::new(), Vec::new()];
+    let mut runs: [Vec<(usize, u32, u32)>; 2] = [Vec::new(), Vec::new()];
     let mut it = last.into_iter().peekable();
     while let Some((first, mapped)) = it.next() {
         let mut n = 1u32;
@@ -283,12 +376,18 @@ pub(crate) fn flush(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
             n += 1;
             it.next();
         }
-        runs[usize::from(mapped)].push((first, n));
+        for (part, x, count, _) in pieces(first, n) {
+            runs[usize::from(mapped)].push((part, x, count));
+        }
     }
     let started = std::time::Instant::now();
     let mut regions_total = 0;
     for (mapped, runs) in [(false, &runs[0]), (true, &runs[1])] {
-        for chunk in runs.chunks(PER_CALL) {
+        // Runs are in tile order: those of one part are neighbours.
+        let by_part = runs.chunk_by(|a, b| a.0 == b.0);
+        for chunk in by_part.flat_map(|r| r.chunks(PER_CALL)) {
+            let part = &table.parts[chunk[0].0];
+            let chunk: Vec<(u32, u32)> = chunk.iter().map(|&(_, x, n)| (x, n)).collect();
             let coords: Vec<D3D12_TILED_RESOURCE_COORDINATE> = chunk
                 .iter()
                 .map(|&(t, _)| D3D12_TILED_RESOURCE_COORDINATE {
@@ -324,7 +423,7 @@ pub(crate) fn flush(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
             // our table and heap.
             unsafe {
                 queue.UpdateTileMappings(
-                    &table.buffer,
+                    part,
                     chunk.len() as u32,
                     Some(coords.as_ptr()),
                     Some(sizes.as_ptr()),
@@ -469,7 +568,8 @@ mod tests {
         let (o, u) = (over.clone(), upload.clone());
         gpu.run(move |l| unsafe { l.CopyBufferRegion(&o, 0, &u, 0, TILE) });
 
-        let base = 1u64 << 36;
+        // The three tiles straddle parts 15 and 16 (the 4 GiB line at 2^36).
+        let base = (1u64 << 36) - TILE;
         // Read through a shader: CopyBufferRegion reads zeros from a
         // source offset of 4 GiB or more on this driver (c4_map_variants),
         // while shaders reach the tiles there.
@@ -481,8 +581,7 @@ mod tests {
             for (k, f) in firsts.iter_mut().enumerate() {
                 let (root, pso) = (shader.0.clone(), shader.1.clone());
                 let (s, sb) = (sink.clone(), sink_back.clone());
-                // SAFETY: a plain query.
-                let va = unsafe { table.buffer.GetGPUVirtualAddress() } + base + k as u64 * TILE;
+                let va = part_va(base + k as u64 * TILE).expect("in the table");
                 gpu.run(move |l| unsafe {
                     l.SetComputeRootSignature(&root);
                     l.SetPipelineState(&pso);
@@ -546,7 +645,7 @@ mod tests {
         // table, on the same device (the table is made once).
         crate::c4read::FORCE.store(1, Relaxed);
         let at = 1u64 << 35;
-        let table_at = |x: u64| unsafe { table.buffer.GetGPUVirtualAddress() } + x;
+        let table_at = |x: u64| part_va(x).expect("in the table");
         let read_one = |gpu: &mut Gpu, va: u64| -> u32 {
             let (root, pso) = (shader.0.clone(), shader.1.clone());
             let (s, sb) = (sink.clone(), sink_back.clone());
@@ -630,6 +729,33 @@ mod tests {
             0x00c0_ffee
         );
         assert_eq!(crate::c4read::pool_free(), free, "the same tiles again");
+        // A copy across a 4 GiB line: each tile mapped in its own part, but
+        // no one table address (its addresses stay its own buffer's), and
+        // no range across the line is covered.
+        let line = 3u64 << PART_BITS;
+        let (d, d_backing) = crate::c4read::card_buffer_on(&device, &queue, line - TILE, 2 * TILE)
+            .expect("a copy across a line");
+        assert!(d_backing.in_table(), "its tiles are in the table");
+        assert_eq!(d_backing.table_va(line - TILE), None, "no one address");
+        put(&mut gpu, &d, 4, 0x0000_d0d0);
+        put(&mut gpu, &d, TILE + 8, 0x0000_d1d1);
+        flush(&device, &queue);
+        assert_eq!(read_one(&mut gpu, table_at(line - TILE + 4)), 0xd0d0);
+        assert_eq!(read_one(&mut gpu, table_at(line + 8)), 0xd1d1);
+        assert_eq!(table_at(line), table.vas[3], "part 3 starts at the line");
+        assert_eq!(
+            crate::c4read::table_covers(line - TILE, 2 * TILE),
+            None,
+            "a range across the line is not covered"
+        );
+        assert_eq!(
+            crate::c4read::table_covers(line - TILE + 4, 16),
+            Some(table_at(line - TILE + 4))
+        );
+        assert_eq!(crate::c4read::table_covers(line, TILE), Some(table.vas[3]));
+        // Part 2's guard past its 4 GiB: null, not unmapped memory.
+        assert_eq!(read_one(&mut gpu, table.vas[2] + (1 << PART_BITS) + 8), 0);
+        drop((d_backing, d));
         drop((b_backing, b, c_backing, c));
         // R1's first slice (`crate::c4push`), on this device.
         crate::c4push::tests::registered_ranges_are_pushed_into_the_table(&mut gpu);
@@ -1398,8 +1524,45 @@ void main(uint3 g : SV_GroupID, uint t : SV_GroupIndex) {
             .filter(|b| (35..=39).contains(b))
             .unwrap_or(39);
         let span = 1u64 << bits;
-        println!("c4 per-copy: table of 2^{bits}");
-        let table = reserved(&device, span);
+        // C4_PROBE_TABLE_SPLIT=1: the table as it is made now, 32 parts of
+        // 4 GiB (+ the guard), in place of one buffer of 2^bits.
+        // C4_PROBE_SPREAD=1: copies over 16 parts (4-19) in place of packed
+        // from 2^34 (all in part 4).
+        let split = std::env::var_os("C4_PROBE_TABLE_SPLIT").is_some_and(|v| v == "1");
+        let spread = std::env::var_os("C4_PROBE_SPREAD").is_some_and(|v| v == "1");
+        println!(
+            "c4 per-copy: table {}, copies {}",
+            if split {
+                format!("of {PARTS} parts of 4 GiB")
+            } else {
+                format!("of 2^{bits}")
+            },
+            if spread {
+                "spread over 16 parts"
+            } else {
+                "packed"
+            }
+        );
+        let make_table = || -> Vec<ID3D12Resource> {
+            if split {
+                (0..PARTS)
+                    .map(|_| reserved(&device, (1 << PART_BITS) + GUARD))
+                    .collect()
+            } else {
+                vec![reserved(&device, span)]
+            }
+        };
+        let part_tiles: u64 = if split {
+            u64::from(PART_TILES)
+        } else {
+            span / TILE
+        };
+        let private_t0 = private_now();
+        let table = make_table();
+        println!(
+            "c4 per-copy: the table made (nothing mapped): private +{:.1} MB",
+            (private_now().saturating_sub(private_t0)) as f64 / 1048576.0
+        );
         // Sizes in tiles: 632 has 3,834 card copies of 2,832 MB (~12 tiles
         // on average). 40% of 1 tile, 40% of 2-16, 20% of 17-64.
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
@@ -1418,16 +1581,40 @@ void main(uint3 g : SV_GroupID, uint t : SV_GroupIndex) {
             })
             .collect();
         let total: u64 = sizes.iter().map(|&n| u64::from(n)).sum();
-        // Title addresses: packed from 2^34 with a gap of 0-3 tiles.
-        let mut at = (1u64 << 34) / TILE;
+        // Title addresses: packed from 2^34 with a gap of 0-3 tiles (or
+        // each part's own run from its start, copy i in part 4 + i % 16).
+        let mut at = [0u64; 20];
+        for (k, a) in at.iter_mut().enumerate() {
+            *a = if spread {
+                (k as u64) << 16
+            } else {
+                (1u64 << 34) / TILE
+            };
+        }
         let places: Vec<u32> = sizes
             .iter()
-            .map(|&n| {
-                let here = at as u32;
-                at += u64::from(n) + next() % 4;
+            .enumerate()
+            .map(|(i, &n)| {
+                let k = if spread { 4 + i % 16 } else { 0 };
+                let here = at[k] as u32;
+                at[k] += u64::from(n) + next() % 4;
                 here
             })
             .collect();
+        // The part and tile there of title tile x (one part: the buffer).
+        let part_at = |x: u32| {
+            (
+                (u64::from(x) / part_tiles) as usize,
+                (u64::from(x) % part_tiles) as u32,
+            )
+        };
+        for (i, &x) in places.iter().enumerate() {
+            assert_eq!(
+                part_at(x).0,
+                part_at(x + sizes[i] - 1).0,
+                "a copy across a part"
+            );
+        }
         let private0 = private_now();
         // 1. Make the reserved buffers.
         let t = std::time::Instant::now();
@@ -1490,43 +1677,63 @@ void main(uint3 g : SV_GroupID, uint t : SV_GroupIndex) {
         gpu.run(|_| {});
         let own_queue = t.elapsed();
         let private2 = private_now();
-        // 3. The table: the same tiles at the title pages, in one call.
+        // 3. The table: the same tiles at the title pages, one call a part
+        // (copies in part order).
         let t = std::time::Instant::now();
-        let coords: Vec<D3D12_TILED_RESOURCE_COORDINATE> = places
-            .iter()
-            .map(|&x| D3D12_TILED_RESOURCE_COORDINATE {
-                X: x,
-                Y: 0,
-                Z: 0,
-                Subresource: 0,
-            })
-            .collect();
-        let rsizes: Vec<D3D12_TILE_REGION_SIZE> = sizes
-            .iter()
-            .map(|&n| D3D12_TILE_REGION_SIZE {
-                NumTiles: n,
-                UseBox: false.into(),
-                Width: n,
-                Height: 1,
-                Depth: 1,
-            })
-            .collect();
-        let flags = vec![D3D12_TILE_RANGE_FLAG_NONE; COPIES];
-        // SAFETY: arrays of COPIES entries, alive through the call.
-        unsafe {
-            queue.UpdateTileMappings(
-                &table,
-                COPIES as u32,
-                Some(coords.as_ptr()),
-                Some(rsizes.as_ptr()),
-                &heap,
-                COPIES as u32,
-                Some(flags.as_ptr()),
-                Some(firsts.as_ptr()),
-                Some(sizes.as_ptr()),
-                D3D12_TILE_MAPPING_FLAG_NONE,
-            );
-        }
+        let mut order: Vec<usize> = (0..COPIES).collect();
+        order.sort_by_key(|&i| part_at(places[i]).0);
+        let map_table = |table: &[ID3D12Resource], flag: D3D12_TILE_RANGE_FLAGS| {
+            for run in order.chunk_by(|&a, &b| part_at(places[a]).0 == part_at(places[b]).0) {
+                let part = &table[part_at(places[run[0]]).0];
+                let coords: Vec<D3D12_TILED_RESOURCE_COORDINATE> = run
+                    .iter()
+                    .map(|&i| D3D12_TILED_RESOURCE_COORDINATE {
+                        X: part_at(places[i]).1,
+                        Y: 0,
+                        Z: 0,
+                        Subresource: 0,
+                    })
+                    .collect();
+                let rsizes: Vec<D3D12_TILE_REGION_SIZE> = run
+                    .iter()
+                    .map(|&i| D3D12_TILE_REGION_SIZE {
+                        NumTiles: sizes[i],
+                        UseBox: false.into(),
+                        Width: sizes[i],
+                        Height: 1,
+                        Depth: 1,
+                    })
+                    .collect();
+                let flags = vec![flag; run.len()];
+                let starts: Vec<u32> = run
+                    .iter()
+                    .map(|&i| {
+                        if flag == D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE {
+                            0
+                        } else {
+                            firsts[i]
+                        }
+                    })
+                    .collect();
+                let counts: Vec<u32> = run.iter().map(|&i| sizes[i]).collect();
+                // SAFETY: arrays of `run.len()` entries, alive through the call.
+                unsafe {
+                    queue.UpdateTileMappings(
+                        part,
+                        run.len() as u32,
+                        Some(coords.as_ptr()),
+                        Some(rsizes.as_ptr()),
+                        &heap,
+                        run.len() as u32,
+                        Some(flags.as_ptr()),
+                        Some(starts.as_ptr()),
+                        Some(counts.as_ptr()),
+                        D3D12_TILE_MAPPING_FLAG_NONE,
+                    );
+                }
+            }
+        };
+        map_table(&table, D3D12_TILE_RANGE_FLAG_NONE);
         let table_call = t.elapsed();
         let t = std::time::Instant::now();
         gpu.run(|_| {});
@@ -1557,9 +1764,9 @@ void main(uint3 g : SV_GroupID, uint t : SV_GroupIndex) {
             gpu.run(move |l| unsafe { l.CopyBufferRegion(&b, last_tile * TILE, &u, 0, 4) });
             let (root, pso) = (shader.0.clone(), shader.1.clone());
             let (s, sb) = (sink.clone(), sink_back.clone());
+            let (part, x) = part_at(places[i] + last_tile as u32);
             // SAFETY: a plain query.
-            let va =
-                unsafe { table.GetGPUVirtualAddress() } + (u64::from(places[i]) + last_tile) * TILE;
+            let va = unsafe { table[part].GetGPUVirtualAddress() } + u64::from(x) * TILE;
             gpu.run(move |l| unsafe {
                 l.SetComputeRootSignature(&root);
                 l.SetPipelineState(&pso);
@@ -1698,25 +1905,9 @@ void main(uint3 g : SV_GroupID, uint t : SV_GroupIndex) {
         // beside it fails to be made on the 5070 Ti.
         drop(table);
         let private3z = private_now();
-        let dummy_table = reserved(&device, span);
-        let reuse = vec![D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE; COPIES];
-        let zeros = vec![0u32; COPIES];
+        let dummy_table = make_table();
         let private3a = private_now();
-        // SAFETY: arrays of COPIES entries, alive through the call.
-        unsafe {
-            queue.UpdateTileMappings(
-                &dummy_table,
-                COPIES as u32,
-                Some(coords.as_ptr()),
-                Some(rsizes.as_ptr()),
-                &heap,
-                COPIES as u32,
-                Some(reuse.as_ptr()),
-                Some(zeros.as_ptr()),
-                Some(sizes.as_ptr()),
-                D3D12_TILE_MAPPING_FLAG_NONE,
-            );
-        }
+        map_table(&dummy_table, D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE);
         gpu.run(|_| {});
         let private3b = private_now();
         drop(dummy_table);
@@ -1727,7 +1918,7 @@ void main(uint3 g : SV_GroupID, uint t : SV_GroupIndex) {
             "c4 per-copy cost, {COPIES} copies, {total} tiles ({} MB):\n  \
              reserved buffers made: {:.1} ms ({:.1} us a copy), private +{:.1} MB\n  \
              own mappings: {:.1} ms of calls ({:.1} us a copy), queue {:.1} ms after, private +{:.1} MB\n  \
-             table mapping: {:.2} ms in 1 call of {COPIES} regions ({:.2} us a tile), queue {:.1} ms after, private +{:.1} MB\n  \
+             table mapping: {:.2} ms in one call a part ({COPIES} regions;{:.2} us a tile), queue {:.1} ms after, private +{:.1} MB\n  \
              the table let go (after the copies): private -{:.1} MB\n  \
              C4-2a's dummy table, the same regions: private +{:.1} MB mapped, -{:.1} MB when let go\n  \
              let go: {:.1} ms ({:.1} us a copy)\n  \
