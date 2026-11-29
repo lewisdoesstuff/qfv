@@ -1,4 +1,4 @@
-//! `VICTORY_CLWB_HOOK=1` (off by default; step 3, victory-notes
+//! `VICTORY_CLWB_HOOK` (on by default since run 744, `=0` off; step 3, victory-notes
 //! gdk-survey-2026-11-29.md item 2): the title's own write-backs of
 //! cached-garlic memory, against the guards' faults; and, always, what the
 //! guards cost by the protection of the title's reservations.
@@ -119,10 +119,11 @@ stub!(stub2, "0x20");
 stub!(stub3, "0x30");
 stub!(stub4, "0x40");
 
-/// Whether the hook is asked for (`VICTORY_CLWB_HOOK=1`).
+/// Whether the hook is asked for (`VICTORY_CLWB_HOOK`, on; `=0` off).
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CLWB_HOOK").is_some_and(|v| v == "1"))
+    // On by default since run 744 (CLWB_DIRTY's picture check); `=0` off.
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CLWB_HOOK").is_none_or(|v| v != "0"))
 }
 
 /// `VICTORY_CLWB_RECORD` (toggled!, live, on): with the hook in, whether it
@@ -132,7 +133,19 @@ fn record() -> bool {
 }
 
 /// The loader's word on the patch at [`HELPER`] (`Done`, `Differs`, ...).
+/// Sites patched: the helper and the five inlined loops. [`dirty_on`] needs
+/// all six: a title build whose bytes differ keeps its guards.
+static PATCHED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Whether every write-back site is hooked ([`PATCHED`]).
+pub fn all_hooked() -> bool {
+    PATCHED.load(Relaxed) == 1 + INLINED.len() as u32
+}
+
 pub fn said_hooked(done: &str) {
+    if done.ends_with("Done") {
+        PATCHED.fetch_add(1, Relaxed);
+    }
     tracing::info!(
         done,
         at = format_args!("{HELPER:#x}"),
@@ -206,7 +219,7 @@ fn protection(at: usize) -> u32 {
 /// the reservation from the addresses after it (0, "other"), and a part at
 /// the reservation's start replaces it.
 pub(crate) fn nested() -> bool {
-    crate::toggled!("VICTORY_REGION_NESTED")
+    crate::toggled!("VICTORY_REGION_NESTED", on)
 }
 
 static RESERVATIONS: RwLock<BTreeMap<usize, (usize, u32)>> = RwLock::new(BTreeMap::new());
@@ -325,7 +338,7 @@ pub(crate) fn dirty_on() -> bool {
     if TEST_DIRTY.load(Relaxed) {
         return true;
     }
-    on() && crate::toggled!("VICTORY_CLWB_DIRTY")
+    on() && all_hooked() && crate::toggled!("VICTORY_CLWB_DIRTY", on)
 }
 
 /// Tests: [`dirty_on`] whatever the environment.
