@@ -170,6 +170,7 @@ fn a_reset_right_after_the_submission_waits_for_it() {
     let Some(_on) = On::new("reset after") else {
         return;
     };
+    let _deferred = Deferred::set(false);
     let (q, f, a) = (new_queue(), new_fence(), new_allocator());
     let l = new_list(a);
     let (first, second, order) = (
@@ -340,9 +341,20 @@ fn a_queue_released_right_after_waits() {
 /// once, fences in between: every signal is reached, in order on each.
 #[test]
 fn many_submissions_with_resets_between() {
+    many_rounds(false);
+}
+
+/// The same with the resets deferred (`VICTORY_RESET_DEFER`).
+#[test]
+fn many_submissions_with_deferred_resets_between() {
+    many_rounds(true);
+}
+
+fn many_rounds(deferred: bool) {
     let Some(_on) = On::new("many") else {
         return;
     };
+    let _deferred = Deferred::set(deferred);
     let (q1, q2, f1, f2, a) = (
         new_queue(),
         new_queue(),
@@ -358,7 +370,9 @@ fn many_submissions_with_resets_between() {
         for (i, &l) in lists.iter().enumerate() {
             if round > 1 {
                 reset(l, a);
-                crate::list::begin_as_for_test(l, true);
+                if !deferred {
+                    crate::list::begin_as_for_test(l, true);
+                }
             }
             slow(l, 2 + (i as u64 * 3) % 7, &ran[i], &order);
             close(l);
@@ -381,6 +395,175 @@ fn many_submissions_with_resets_between() {
     assert_eq!(release(a), 0);
     for o in [q1, q2, f1, f2] {
         assert_eq!(release(o), 0);
+    }
+}
+
+/// `VICTORY_RESET_DEFER` on for one test (and as the switch says after).
+struct Deferred;
+
+impl Deferred {
+    fn set(on: bool) -> Deferred {
+        crate::list_defer::RESET_FORCE.store(if on { 2 } else { 1 }, SeqCst);
+        Deferred
+    }
+}
+
+impl Drop for Deferred {
+    fn drop(&mut self) {
+        crate::list_defer::RESET_FORCE.store(0, SeqCst);
+    }
+}
+
+fn allocate_upload(list: This, size: u64) -> *mut u8 {
+    // (Newer lists' 0x4a0: slot 148 of the newer table; called directly.)
+    crate::list::allocate_upload_for_test(list, size, 256)
+}
+
+/// `VICTORY_RESET_DEFER`: the title resets a list right after submitting
+/// it, while its recording still runs, and records and submits it again.
+/// The reset returns at once; the two recordings run in order, each into
+/// its own host list; the second recording's upload memory, written by
+/// the title before the first submission was taken apart, is still the
+/// title's afterwards; both submissions run.
+#[test]
+fn a_deferred_reset_rerecords_while_the_last_recording_runs() {
+    let Some(_on) = On::new("deferred reset") else {
+        return;
+    };
+    let _deferred = Deferred::set(true);
+    let (q, f, a) = (new_queue(), new_fence(), new_allocator());
+    let l = new_list(a);
+    let (first, second, order) = (
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU64::new(0)),
+    );
+    let old = allocate_upload(l, 64);
+    slow(l, 150, &first, &order);
+    close(l);
+    submit(q, &[l]);
+    let began = Instant::now();
+    reset(l, a);
+    let took = began.elapsed();
+    assert!(
+        took < Duration::from_millis(60),
+        "the reset returned at once: {took:?}"
+    );
+    assert_eq!(first.load(SeqCst), 0, "the first recording still runs");
+    assert!(crate::list_defer::recording(l), "the title records at once");
+    let new = allocate_upload(l, 64);
+    assert!(!new.is_null() && new != old);
+    // SAFETY: 64 bytes handed out.
+    unsafe { new.write_bytes(0x5a, 64) };
+    // The first submission runs to its end (and lets its memory go) while
+    // the second recording is open: what the title allocated since the
+    // reset is not the first submission's.
+    assert_eq!(signal(q, f, 1), S_OK);
+    assert!(reaches(f, 1));
+    assert_eq!(first.load(SeqCst), 1);
+    // SAFETY: the open recording's upload memory (it goes with its submission).
+    let kept = unsafe { std::slice::from_raw_parts(new, 64) };
+    assert!(
+        kept.iter().all(|&b| b == 0x5a),
+        "the new upload memory outlives the first submission"
+    );
+    slow(l, 20, &second, &order);
+    close(l);
+    submit(q, &[l]);
+    assert_eq!(signal(q, f, 2), S_OK);
+    assert!(reaches(f, 2));
+    assert_eq!(
+        (first.load(SeqCst), second.load(SeqCst)),
+        (1, 2),
+        "the recordings ran in order"
+    );
+    reset(l, a);
+    assert_eq!(release(l), 0);
+    assert_eq!(release(a), 0);
+    assert_eq!(release(q), 0);
+    assert_eq!(release(f), 0);
+}
+
+/// `VICTORY_RESET_DEFER`: a list released after a deferred reset, before
+/// its next close, waits for the list to be free and runs the reset there;
+/// one closed and released waits for its held recording.
+#[test]
+fn a_release_after_a_deferred_reset_waits() {
+    let Some(_on) = On::new("release after deferred reset") else {
+        return;
+    };
+    let _deferred = Deferred::set(true);
+    let (q, f, a) = (new_queue(), new_fence(), new_allocator());
+    for close_first in [false, true] {
+        let l = new_list(a);
+        let (first, second, order) = (
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+        );
+        slow(l, 100, &first, &order);
+        close(l);
+        submit(q, &[l]);
+        reset(l, a);
+        slow(l, 1, &second, &order);
+        if close_first {
+            close(l);
+        }
+        assert_eq!(release(l), 0, "released (close first: {close_first})");
+        assert_ne!(first.load(SeqCst), 0, "the first recording ran before");
+        if close_first {
+            assert_eq!(second.load(SeqCst), 2, "the held recording ran");
+        }
+    }
+    assert_eq!(signal(q, f, 1), S_OK);
+    assert!(reaches(f, 1));
+    assert_eq!(release(a), 0);
+    assert_eq!(release(q), 0);
+    assert_eq!(release(f), 0);
+}
+
+/// A recording with a call that fails (panics) runs on without it to its
+/// close: its job ends, its submission is taken apart and runs (a list
+/// left open would remove the device at its submission), the signal behind
+/// it is reached, the list is reset (deferred or not) and recorded again.
+/// A removed device itself ends the run (`crate::host::fail`); nothing here
+/// waits on the card.
+#[test]
+fn a_failed_recording_does_not_hold_anything() {
+    let Some(_on) = On::new("failed recording") else {
+        return;
+    };
+    for deferred in [false, true] {
+        let _deferred = Deferred::set(deferred);
+        let (q, f, a) = (new_queue(), new_fence(), new_allocator());
+        let l = new_list(a);
+        let (after, order) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let failed = crate::list_defer::FAILED.load(SeqCst);
+        crate::list_defer::push(l, || {
+            std::thread::sleep(Duration::from_millis(30));
+            panic!("a recorded call fails (test)");
+        });
+        slow(l, 1, &after, &order);
+        close(l);
+        submit(q, &[l]);
+        reset(l, a);
+        if !deferred {
+            crate::list::begin_as_for_test(l, true);
+        }
+        let again = Arc::new(AtomicU64::new(0));
+        slow(l, 1, &again, &order);
+        close(l);
+        submit(q, &[l]);
+        assert_eq!(signal(q, f, 1), S_OK);
+        assert!(reaches(f, 1), "deferred {deferred}");
+        assert_ne!(after.load(SeqCst), 0, "the calls after the failed one ran");
+        assert_ne!(again.load(SeqCst), 0, "the next recording ran");
+        assert!(crate::list_defer::FAILED.load(SeqCst) > failed);
+        reset(l, a);
+        assert_eq!(release(l), 0);
+        assert_eq!(release(a), 0);
+        assert_eq!(release(q), 0);
+        assert_eq!(release(f), 0);
     }
 }
 

@@ -136,6 +136,106 @@ impl Job {
 #[derive(Default)]
 pub(crate) struct Deferred {
     inner: Mutex<(Option<Vec<Rec>>, Option<Arc<Job>>)>,
+    /// `VICTORY_RESET_DEFER`: the open recording begins with a reset that
+    /// runs only once this is met ([`Gate`]); its job is held until then.
+    gate: Mutex<Option<Gate>>,
+}
+
+/// When a recording whose reset was deferred may run (`VICTORY_RESET_DEFER`):
+/// the list's previous recording has run, and every submission made before
+/// the reset (`crate::ecl_async`, numbers below `upto`) has been taken
+/// apart, so that its parts were taken from the list before the reset.
+pub(crate) struct Gate {
+    prev: Option<Arc<Job>>,
+    upto: u64,
+}
+
+impl Gate {
+    fn ready(&self) -> bool {
+        self.prev
+            .as_ref()
+            .is_none_or(|j| *j.done.lock().unwrap_or_else(|e| e.into_inner()))
+            && crate::ecl_async::taken_apart_below(self.upto)
+    }
+    /// Waits for it on this thread (a title's thread: a release, or a
+    /// reset run at once).
+    fn wait(&self) {
+        if let Some(j) = &self.prev {
+            j.wait();
+        }
+        crate::ecl_async::wait_taken_apart_below(self.upto);
+    }
+}
+
+/// `VICTORY_RESET_DEFER` (toggled!, off by default; needs
+/// `VICTORY_ECL_ASYNC`): a title's reset of a list whose last recording has
+/// not run yet, or whose submission is not taken apart yet, does not wait
+/// for them. It is recorded as the first call of the list's next recording,
+/// and that recording's job is held by the pool ([`Gate`]) until the list
+/// is free. Run 716: with `VICTORY_ECL_ASYNC` alone the title's wait inside
+/// ExecuteCommandLists (51 ms a frame) moved to its resets (174 ms a frame
+/// summed over its threads): it resets each list right after submitting it.
+pub(crate) fn reset_defer() -> bool {
+    #[cfg(test)]
+    match RESET_FORCE.load(Relaxed) {
+        1 => return false,
+        2 => return on() && crate::ecl_async::on(),
+        _ => {}
+    }
+    crate::toggled!("VICTORY_RESET_DEFER") && on() && crate::ecl_async::on()
+}
+
+/// Tests: 0 as the switch says, 1 off, 2 on.
+#[cfg(test)]
+pub(crate) static RESET_FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Whether a reset of `this` now would wait: its last recording is closed
+/// and has not run, or a submission naming it is not taken apart.
+pub(crate) fn busy(this: This) -> bool {
+    let Some(d) = of(this) else {
+        return false;
+    };
+    let inner = d.inner.lock().unwrap_or_else(|e| e.into_inner());
+    inner.0.is_none()
+        && (inner
+            .1
+            .as_ref()
+            .is_some_and(|j| !*j.done.lock().unwrap_or_else(|e| e.into_inner()))
+            || crate::ecl_async::names(this))
+}
+
+/// `VICTORY_RESET_DEFER`: the title resets `this` now and records into it at
+/// once; `body` (the reset's own work on the list) runs first in its next
+/// recording, once the list is free ([`Gate`]); `upto` is
+/// `crate::ecl_async::next` at the reset. False if the list is recording
+/// already (then the caller resets the usual way).
+pub(crate) fn defer_reset(this: This, upto: u64, body: impl FnOnce() + Send + 'static) -> bool {
+    if RUNNING.get() {
+        return false;
+    }
+    let Some(d) = of(this) else {
+        return false;
+    };
+    let mut inner = d.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if inner.0.is_some() {
+        return false;
+    }
+    let prev = inner.1.take();
+    let mut recs: Vec<Rec> = Vec::with_capacity(256);
+    recs.push(Box::new(body));
+    inner.0 = Some(recs);
+    *d.gate.lock().unwrap_or_else(|e| e.into_inner()) = Some(Gate { prev, upto });
+    COUNTS_RESET[0].fetch_add(1, Relaxed);
+    true
+}
+
+/// Since the last frame line: resets deferred, recordings held at their
+/// close, µs from held to let go (summed).
+static COUNTS_RESET: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Whether the open recording of `this` began with a deferred reset.
+pub(crate) fn reset_pending(this: This) -> bool {
+    of(this).is_some_and(|d| d.gate.lock().unwrap_or_else(|e| e.into_inner()).is_some())
 }
 
 impl Deferred {
@@ -231,7 +331,8 @@ pub(crate) fn close(this: This, close: impl FnOnce() + Send + 'static) -> bool {
     inner.1 = Some(job.clone());
     drop(inner);
     COUNTS[0].fetch_add(1, Relaxed);
-    pool().give(recs, job);
+    let gate = d.gate.lock().unwrap_or_else(|e| e.into_inner()).take();
+    pool().give_after(recs, job, gate);
     true
 }
 
@@ -298,6 +399,12 @@ pub(crate) fn before_reset(this: This) {
     let Some(d) = of(this) else {
         return;
     };
+    // An open recording that begins with a deferred reset runs here, on
+    // this thread: once the list is free.
+    let gate = d.gate.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(gate) = gate {
+        gate.wait();
+    }
     let open = d.inner.lock().unwrap_or_else(|e| e.into_inner()).0.take();
     if let Some(recs) = open {
         run_now(|| recs.into_iter().for_each(|r| r()));
@@ -317,6 +424,9 @@ pub(crate) fn after_reset(this: This) {
 /// The pool: closed recordings in the order given, run by its threads.
 struct Pool {
     queue: Mutex<VecDeque<(Vec<Rec>, Arc<Job>)>>,
+    /// `VICTORY_RESET_DEFER`: recordings held until their [`Gate`] is met,
+    /// in the order given, with when they were held.
+    held: Mutex<Vec<(Gate, Vec<Rec>, Arc<Job>, std::time::Instant)>>,
     /// Waited on by the first [`workers`] threads, which always take work.
     ready: Condvar,
     /// Waited on (with a timeout) by the wide half, which takes work only
@@ -328,8 +438,51 @@ impl Pool {
     fn new() -> Pool {
         Pool {
             queue: Mutex::new(VecDeque::new()),
+            held: Mutex::new(Vec::new()),
             ready: Condvar::new(),
             wide_ready: Condvar::new(),
+        }
+    }
+
+    /// [`Pool::give`] once `gate` is met (at once without one).
+    fn give_after(&self, recs: Vec<Rec>, job: Arc<Job>, gate: Option<Gate>) {
+        let Some(gate) = gate else {
+            return self.give(recs, job);
+        };
+        {
+            let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+            held.push((gate, recs, job, std::time::Instant::now()));
+            HELD.fetch_add(1, Relaxed);
+            COUNTS_RESET[1].fetch_add(1, Relaxed);
+        }
+        // It may be met already (looked at once it is in the list, so a
+        // job ending meanwhile is not missed).
+        self.recheck();
+    }
+
+    /// Gives the pool the held recordings whose gate is met, in order.
+    fn recheck(&self) {
+        if HELD.load(Relaxed) == 0 {
+            return;
+        }
+        let free: Vec<(Vec<Rec>, Arc<Job>)> = {
+            let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+            let mut free = Vec::new();
+            let mut i = 0;
+            while i < held.len() {
+                if held[i].0.ready() {
+                    let (_, recs, job, since) = held.remove(i);
+                    HELD.fetch_sub(1, Relaxed);
+                    COUNTS_RESET[2].fetch_add(since.elapsed().as_micros() as u64, Relaxed);
+                    free.push((recs, job));
+                } else {
+                    i += 1;
+                }
+            }
+            free
+        };
+        for (recs, job) in free {
+            self.give(recs, job);
         }
     }
 
@@ -381,11 +534,24 @@ impl Pool {
             };
             crate::gating_priority::apply();
             let started = std::time::Instant::now();
+            // A call that panics is left out and the recording runs on, to
+            // its close: the job is done, and its host list closed, so
+            // nothing waits for it for ever (a submission, a reset,
+            // `crate::ecl_async`) and nothing submits a list left open.
             for r in recs {
-                r();
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(r)).is_err() {
+                    FAILED.fetch_add(1, Relaxed);
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| {
+                        tracing::error!(
+                            "a recorded list call failed; the recording ran on without it"
+                        )
+                    });
+                }
             }
             COUNTS[4].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
             job.finish();
+            self.recheck();
         }
     }
 }
@@ -413,6 +579,18 @@ fn pool() -> &'static Pool {
 /// recordings waiting for a thread at once.
 static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
+/// Recordings held in [`Pool::held`].
+static HELD: AtomicU64 = AtomicU64::new(0);
+/// Recordings that ended in a panic, since the start.
+pub(crate) static FAILED: AtomicU64 = AtomicU64::new(0);
+
+/// `crate::ecl_async` took a submission apart: held recordings may be free.
+pub(crate) fn recheck() {
+    if HELD.load(Relaxed) != 0 {
+        pool().recheck();
+    }
+}
+
 /// Since the last frame line: pool threads that woke (a wake, a timeout of
 /// the wide half, or spuriously) to an empty queue.
 static EMPTY_WAKES: AtomicU64 = AtomicU64::new(0);
@@ -424,6 +602,16 @@ pub(crate) fn line(frames: f64) {
     let [lists, calls, waits, wait_us, run_us, most] =
         [0, 1, 2, 3, 4, 5].map(|i| COUNTS[i].swap(0, Relaxed));
     let empty = EMPTY_WAKES.swap(0, Relaxed);
+    let [deferred, held, held_us] = [0, 1, 2].map(|i| COUNTS_RESET[i].swap(0, Relaxed));
+    if deferred > 0 || held > 0 {
+        tracing::info!(
+            "resets deferred (VICTORY_RESET_DEFER) per frame: {:.1}, recordings held at their close {:.1}, held {:.2} ms summed; {} held now",
+            deferred as f64 / frames,
+            held as f64 / frames,
+            held_us as f64 / 1000.0 / frames,
+            HELD.load(Relaxed),
+        );
+    }
     if lists == 0 && calls == 0 {
         return;
     }

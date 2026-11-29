@@ -887,7 +887,7 @@ pub(crate) fn before_cpu_wait() {
 /// `this`, whose recordings have run, is taken apart into parts, as
 /// [`submit_cut`] does with [`behind`], in the place of its mark.
 #[cfg(windows)]
-pub(crate) fn expand(this: This, id: u64, lists: &[This]) {
+pub(crate) fn expand(this: This, id: u64, lists: &[This], uploads: Vec<Vec<u8>>) {
     // A frame shot learns that its frame's lists are being submitted.
     #[cfg(feature = "diagnostics")]
     if crate::shot::recording() {
@@ -911,7 +911,7 @@ pub(crate) fn expand(this: This, id: u64, lists: &[This]) {
             Some(queue(this).kind),
         )
     });
-    let parts = crate::list::detach_parts(lists);
+    let parts = crate::list::detach_parts_with(lists, Some(uploads));
     let mut pieces = Vec::with_capacity(2 * parts.len());
     for (waits, taken, order) in parts {
         pieces.extend(waits.into_iter().map(Held::Value));

@@ -593,6 +593,15 @@ pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 /// the second naming is dropped (logged once).
 #[cfg(windows)]
 pub(crate) fn detach_parts(lists: &[This]) -> Parts {
+    detach_parts_with(lists, None)
+}
+
+/// [`detach_parts`]; with `given`, the lists' upload memory was taken
+/// before (`crate::ecl_async`, [`take_uploads`]): that goes with the last
+/// part instead, and what the lists hold now stays theirs.
+#[cfg(windows)]
+pub(crate) fn detach_parts_with(lists: &[This], given: Option<Vec<Vec<u8>>>) -> Parts {
+    let keep_uploads = given.is_some();
     let mut parts: Parts = vec![(Vec::new(), Vec::new(), Vec::new())];
     // The lists taken: where its one host list is (entry, place), or none
     // for a list of several parts.
@@ -621,7 +630,11 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         };
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
-        let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
+        let uploads = if keep_uploads {
+            Vec::new()
+        } else {
+            std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()))
+        };
         let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
         let single = earlier.is_empty() && gate.is_empty();
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
@@ -661,7 +674,25 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
     }
     // (The first entry is empty if the first list begins with a wait.)
     parts.retain(|(_, taken, _)| !taken.is_empty());
+    if let Some(given) = given
+        && let Some(last) = parts.last_mut().and_then(|(_, taken, _)| taken.last_mut())
+    {
+        last._uploads.extend(given);
+    }
     parts
+}
+
+/// `crate::ecl_async`: the upload memory of submitted list `this`, taken
+/// at the submission (the list is closed: the title allocates no more in
+/// it until its reset).
+#[cfg(windows)]
+pub(crate) fn take_uploads(this: This) -> Vec<Vec<u8>> {
+    if this.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: one of our lists.
+    let uploads = unsafe { &(*this.cast::<List>()).uploads };
+    std::mem::take(&mut *uploads.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// The host list of a submitted list, taken: a lazy list ([`lazy_lists`])
@@ -868,7 +899,12 @@ extern "system" fn close(this: This) -> HRESULT {
             // SAFETY: the title passes one of our lists, and records into
             // it on this thread only.
             let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-            if list.lazy.load(std::sync::atomic::Ordering::Relaxed) {
+            // (`VICTORY_RESET_DEFER`: a recording that begins with a
+            // deferred reset takes its host list there, on our thread: the
+            // list's last recording may still be running.)
+            if list.lazy.load(std::sync::atomic::Ordering::Relaxed)
+                && !crate::list_defer::reset_pending(this)
+            {
                 take_host(list);
             }
         }
@@ -901,9 +937,38 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
             take_host(list);
         }
     }
+    // `VICTORY_RESET_DEFER`: a list still busy (its last recording running,
+    // or its submission not taken apart) is reset on our thread when it is
+    // free, as the first call of its next recording, which the title makes
+    // at once.
+    #[cfg(windows)]
+    if !this.is_null() && crate::list_defer::reset_defer() && crate::list_defer::busy(this) {
+        // Upload memory of a recording never submitted goes when the reset
+        // runs (its recording may still read it); what the title allocates
+        // from now on is the next recording's.
+        // SAFETY: the title passes one of our lists.
+        let stale = take_uploads(this);
+        let me = crate::list_defer::Own::new((this, pipeline));
+        let upto = crate::ecl_async::next();
+        if crate::list_defer::defer_reset(this, upto, move || {
+            let (this, pipeline) = me.take();
+            drop(stale);
+            reset_now(this, pipeline, true);
+        }) {
+            return S_OK;
+        }
+    }
     // `VICTORY_DEFER_LISTS`: what the list recorded has run first.
     #[cfg(windows)]
     crate::list_defer::before_reset(this);
+    reset_now(this, pipeline, false);
+    S_OK
+}
+
+/// The reset's own work on the list, once nothing of ours uses it: at the
+/// title's call, or (`deferred`, `VICTORY_RESET_DEFER`) on our thread as
+/// the first call of its next recording, which then keeps recording.
+fn reset_now(this: This, pipeline: This, deferred: bool) {
     crate::defer_note!(this, "reset", [pipeline as usize], []);
     // A wait recorded and never submitted goes with the recording.
     VALUE_WAITS
@@ -911,9 +976,13 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         .unwrap_or_else(|e| e.into_inner())
         .retain(|&(list, _)| list != this as usize);
     // Every submission of the list has run (submissions are waited for).
-    // SAFETY: the title passes one of our lists.
-    let uploads = unsafe { &(*this.cast::<List>()).uploads };
-    uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    // (Deferred: what the list holds now is the next recording's; the old
+    // was taken at the title's reset.)
+    if !deferred {
+        // SAFETY: the title passes one of our lists.
+        let uploads = unsafe { &(*this.cast::<List>()).uploads };
+        uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
     // The parts of a recording that was cut and never submitted go with it
     // (a submission takes the parts it runs).
     #[cfg(windows)]
@@ -937,23 +1006,30 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .reset(pipeline);
-        crate::list_defer::after_reset(this);
+        // (Deferred: the title records already.)
+        if !deferred {
+            crate::list_defer::after_reset(this);
+        }
         // `VICTORY_LIST_LAZY`, latched again: a lazy list gives back the host
         // list it still holds (closed and never submitted, or held before
         // the latch); another takes one if it holds none.
-        let lazy = list.deferred.is_recording() && lazy_lists();
+        let lazy = (deferred || list.deferred.is_recording()) && lazy_lists();
         list.lazy.store(lazy, std::sync::atomic::Ordering::Relaxed);
         if lazy {
             if let Some(host) = list.host.take() {
                 keep_idle(host);
+            }
+            // Deferred: the recording runs on from here, closed already,
+            // and takes the host list its close would have.
+            if deferred {
+                take_host(list);
             }
         } else if list.host.is_none() {
             list.host = fresh_list();
         }
     }
     #[cfg(not(windows))]
-    let _ = (this, pipeline);
-    S_OK
+    let _ = (this, pipeline, deferred);
 }
 
 /// A host list open for recording, for a title list that is not lazy (as
@@ -1896,6 +1972,12 @@ extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: 
 /// same address; null on failure. The title's BVH builder puts
 /// its instance descriptions there (and wrote through our old
 /// `E_NOTIMPL` as a pointer).
+/// Tests: [`allocate_upload`].
+#[cfg(all(windows, test))]
+pub(crate) fn allocate_upload_for_test(this: This, size: u64, alignment: u64) -> *mut u8 {
+    allocate_upload(this, size, alignment)
+}
+
 extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mut u8 {
     let align = usize::try_from(alignment).unwrap_or(0).max(16);
     let Some(len) = usize::try_from(size)

@@ -73,6 +73,10 @@ struct Item {
     queue: usize,
     lists: Vec<usize>,
     recorded: Vec<Recorded>,
+    /// The lists' upload memory (`allocate_upload`), taken when made: after
+    /// a deferred reset (`VICTORY_RESET_DEFER`) the title fills the lists'
+    /// next uploads before this is taken apart.
+    uploads: Vec<Vec<u8>>,
     made: Instant,
 }
 
@@ -121,6 +125,10 @@ pub(crate) fn submit(queue: This, lists: &[This], put: impl FnOnce(u64)) {
         .filter_map(|&l| crate::list_defer::take_recorded(l))
         .collect();
     let running = recorded.iter().any(|r| !r.done());
+    let uploads: Vec<Vec<u8>> = lists
+        .iter()
+        .flat_map(|&l| crate::list::take_uploads(l))
+        .collect();
     let mut s = state();
     let s = s.get_or_insert_with(State::default);
     let id = s.next;
@@ -136,6 +144,7 @@ pub(crate) fn submit(queue: This, lists: &[This], put: impl FnOnce(u64)) {
         queue: queue as usize,
         lists: lists.iter().map(|&l| l as usize).collect(),
         recorded,
+        uploads,
         made: Instant::now(),
     });
     WORK.notify_one();
@@ -181,7 +190,7 @@ fn expander() {
         }
         COUNTS[4].fetch_add(waited.elapsed().as_micros() as u64, Relaxed);
         let lists: Vec<This> = item.lists.iter().map(|&l| l as This).collect();
-        crate::queue::expand(item.queue as This, item.id, &lists);
+        crate::queue::expand(item.queue as This, item.id, &lists, item.uploads);
         {
             let mut s = state();
             if let Some(s) = s.as_mut() {
@@ -198,6 +207,8 @@ fn expander() {
             PENDING.fetch_sub(1, Relaxed);
         }
         DONE.notify_all();
+        // Recordings held behind a deferred reset of these lists.
+        crate::list_defer::recheck();
         COUNTS[5].fetch_add(item.made.elapsed().as_micros() as u64, Relaxed);
         // Its parts may be free to run.
         crate::queue::release_held(false);
@@ -207,6 +218,32 @@ fn expander() {
 /// Whether submissions made are not taken apart yet.
 pub(crate) fn pending() -> bool {
     PENDING.load(Relaxed) != 0
+}
+
+/// The number the next submission gets.
+pub(crate) fn next() -> u64 {
+    state().as_ref().map_or(0, |s| s.next)
+}
+
+/// Whether every submission numbered below `upto` is taken apart.
+pub(crate) fn taken_apart_below(upto: u64) -> bool {
+    upto == 0 || state().as_ref().is_none_or(|s| s.done >= upto)
+}
+
+/// Waits until every submission numbered below `upto` is taken apart.
+pub(crate) fn wait_taken_apart_below(upto: u64) {
+    let mut s = state();
+    while s.as_ref().is_some_and(|s| s.done < upto) {
+        s = DONE.wait(s).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// Whether a submission naming `list` is not taken apart yet.
+pub(crate) fn names(list: This) -> bool {
+    pending()
+        && state()
+            .as_ref()
+            .is_some_and(|s| s.pending.contains_key(&(list as usize)))
 }
 
 /// Whether this thread may wait for `victory-ecl`: not `victory-ecl`, not
