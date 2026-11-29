@@ -218,6 +218,15 @@ pub(crate) unsafe fn guard_fault(info: *mut EXCEPTION_POINTERS, at: usize, len: 
     }
     // SAFETY: the caller's.
     let frames = frames_of(unsafe { &*(*info).ContextRecord });
+    // `VICTORY_TEX_BY_WRITE`: a texture changed by no known writer, in
+    // guarded (mapped) memory, which the sampler does not take (run 779:
+    // it holds private memory only); kept to be named at the next present.
+    if let Ok(mut p) = PREFERRED.try_lock()
+        && p.0.contains(&(at / PAGE))
+        && p.1.len() < 400
+    {
+        p.1.push((at, frames));
+    }
     push(Rec {
         frames,
         at,
