@@ -64,9 +64,62 @@ pub fn class_c(protect: u32, kind: u32) -> bool {
     protect & WRITECOMBINE != 0 && kind & PAGES_64K == 0x2000_0000 && kind & MEM_COMMIT != 0
 }
 
+/// What an arena is the home of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// Class C, at an address of our choosing ([`reserve`]).
+    ClassC,
+    /// Stage 1's P-C (`VICTORY_RING_HOME`): the title's 0x8404 ring, at the
+    /// title's own address, carved from its placeholder ([`ring_place`]).
+    Ring,
+}
+
+/// `VICTORY_RING_HOME` (launch time, on; `=0` off): the 0x8404 ring split
+/// off a placeholder, with the rest of its reservation, is an arena in the
+/// PC's memory at its own address, shared with the card ([`make_system`];
+/// stage 1, P-C; `stage3-section-views-2026-11-30.md` §4). xmem carves the
+/// placeholder and asks [`ring_place`]; every reader of home memory covers
+/// it as it covers class C. Runs 811-814 (house, release): 3.5 ms a frame
+/// less, the card 2.6 ms more.
+pub fn ring_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RING_HOME").is_none_or(|v| v != "0"))
+}
+
+/// Bumped at every arena placed: what was built over the arenas
+/// ([`arenas_for_windows`]) is built again when it moves.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Our streaming reads of the ring's arena ([`copy_from`]), bytes since the
+/// last line (U3 is the title's own).
+static RING_READ: AtomicU64 = AtomicU64::new(0);
+
+/// Host copies asked over part of the ring's arena, not inside it, since the
+/// start ([`placed`]): should stay 0.
+static RING_STRADDLED: AtomicU64 = AtomicU64::new(0);
+
+#[allow(dead_code)] // 2a's `record_windows` (cpath) takes it.
+pub(crate) fn arenas_generation() -> u64 {
+    GENERATION.load(Relaxed)
+}
+
+/// Every arena's buffer, title address, bytes and kind, class C first (for
+/// stage 2a's windows: buffer byte = title address - `at`).
+#[allow(dead_code)] // 2a's `record_windows` (cpath) takes it.
+pub(crate) fn arenas_for_windows() -> Vec<(ID3D12Resource, usize, usize, Kind)> {
+    let arenas = ARENAS.read().unwrap_or_else(|e| e.into_inner());
+    let mut out: Vec<_> = arenas
+        .iter()
+        .map(|a| (a.buffer.clone(), a.at, a.len, a.kind))
+        .collect();
+    out.sort_by_key(|a| (a.3 == Kind::Ring, a.1));
+    out
+}
+
 struct Arena {
     at: usize,
     len: usize,
+    kind: Kind,
     heap: ID3D12Heap,
     buffer: ID3D12Resource,
     gpu: u64,
@@ -83,13 +136,20 @@ unsafe impl Sync for Arena {}
 
 static ARENAS: RwLock<Vec<Arena>> = RwLock::new(Vec::new());
 
-/// `VICTORY_RECORD_BUFFERS` (`crate::record_windows`): the first arena's
-/// buffer, title address and bytes, and how many arenas there are (the
-/// shaders' windows cover one).
+/// `VICTORY_RECORD_BUFFERS` (`crate::record_windows`): the first class C
+/// arena's buffer, title address and bytes, and how many class C arenas
+/// there are (the shaders' windows cover one). The ring's arena (S1,
+/// system memory) is not windowed: its buffers are read at their slots.
 pub(crate) fn arena_for_windows() -> Option<(ID3D12Resource, u64, u64, usize)> {
     let arenas = ARENAS.read().unwrap_or_else(|e| e.into_inner());
-    let a = arenas.first()?;
-    Some((a.buffer.clone(), a.at as u64, a.len as u64, arenas.len()))
+    let class_c = || arenas.iter().filter(|a| a.kind == Kind::ClassC);
+    let a = class_c().min_by_key(|a| a.at)?;
+    Some((
+        a.buffer.clone(),
+        a.at as u64,
+        a.len as u64,
+        class_c().count(),
+    ))
 }
 /// The lowest start and highest end of the arenas (a quick no).
 static LO: AtomicUsize = AtomicUsize::new(usize::MAX);
@@ -316,6 +376,39 @@ const SITE_NAMES: [&str; 5] = [
 /// A GPU_UPLOAD heap of `len` bytes, a buffer over all of it, mapped: the
 /// heap, the buffer, and where the mapping is.
 fn make(device: &ID3D12Device, len: u64) -> Option<((ID3D12Heap, ID3D12Resource), usize)> {
+    make_in(
+        device,
+        len,
+        D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+            ..Default::default()
+        },
+    )
+}
+
+/// [`make`] in the PC's memory, write-back (shaders read and write it, as
+/// `Host::shared_buffer`'s): the ring's arena. The title's reads of it run
+/// at the speed of cached memory (run 805: in the card's memory, uncached,
+/// they doubled the frame), the card reading it across the bus. As the
+/// console's one memory, from the other side.
+fn make_system(device: &ID3D12Device, len: u64) -> Option<((ID3D12Heap, ID3D12Resource), usize)> {
+    make_in(
+        device,
+        len,
+        D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        },
+    )
+}
+
+fn make_in(
+    device: &ID3D12Device,
+    len: u64,
+    properties: D3D12_HEAP_PROPERTIES,
+) -> Option<((ID3D12Heap, ID3D12Resource), usize)> {
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation; zeroed (no CREATE_NOT_ZEROED).
     unsafe {
@@ -323,10 +416,7 @@ fn make(device: &ID3D12Device, len: u64) -> Option<((ID3D12Heap, ID3D12Resource)
             .CreateHeap(
                 &D3D12_HEAP_DESC {
                     SizeInBytes: len,
-                    Properties: D3D12_HEAP_PROPERTIES {
-                        Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
-                        ..Default::default()
-                    },
+                    Properties: properties,
                     Alignment: 0,
                     Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
                 },
@@ -422,7 +512,7 @@ pub(crate) fn reader(at: usize, len: usize) -> Option<(ID3D12Resource, u64)> {
 /// inside a squeeze, paid now with a throwaway heap (J4: 11-20 s once per
 /// process; every placement after it 0.1-0.4 s).
 pub(crate) fn warm(device: &ID3D12Device) {
-    if !on() {
+    if !on() && !ring_on() {
         return;
     }
     let started = std::time::Instant::now();
@@ -475,8 +565,76 @@ fn place_on(device: &ID3D12Device, size: usize, lowest: usize, highest: usize) -
         );
         return None;
     };
-    let (got, tries, reservations) =
-        crate::squeeze::placed(at, len, 4, || make(device, len as u64));
+    place_at(device, at, len, Kind::ClassC, started).then_some(at)
+}
+
+/// stage 1's P-C, for xmem: the title's 0x8404 ring `[at, at + size)`, a hole
+/// xmem has just carved out of the title's placeholder, made an arena at
+/// exactly that address. False if not placed (xmem then puts the
+/// placeholder back).
+pub fn ring_place(at: usize, size: usize) -> bool {
+    if !ring_on() || size == 0 || at % (64 << 10) != 0 || size % (64 << 10) != 0 {
+        return false;
+    }
+    let Some(device) = crate::host::host().map(|h| h.device.clone()) else {
+        tracing::warn!("ring home: no device yet at the ring's split; as before");
+        return false;
+    };
+    if at + size > 1 << 40 {
+        // Stage 2a's records carry 40-bit addresses (cpath).
+        tracing::warn!(
+            at = format_args!("{at:#x}"),
+            size,
+            "ring home: the ring lies above 2^40; 2a's windows cannot reach it"
+        );
+    }
+    place_at(&device, at, size, Kind::Ring, std::time::Instant::now())
+}
+
+/// Tests of the runtime's side (`victory-hle`'s xmem): plain memory
+/// `[at, at + len)` stands for the ring's arena ([`ring_inside`] says so);
+/// `len` 0 ends it.
+#[doc(hidden)]
+pub fn ring_home_pretend(at: usize, len: usize) {
+    PRETEND[0].store(at, Relaxed);
+    PRETEND[1].store(len, Relaxed);
+}
+
+static PRETEND: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+
+/// Whether any of `[at, at + len)` is the ring's arena.
+pub fn ring_inside(at: usize, len: usize) -> bool {
+    let p = PRETEND[1].load(Relaxed);
+    if p != 0 {
+        let from = PRETEND[0].load(Relaxed);
+        if at < from + p && from < at.saturating_add(len) {
+            return true;
+        }
+    }
+    if at >= HI.load(Relaxed) || at.saturating_add(len) <= LO.load(Relaxed) {
+        return false;
+    }
+    ARENAS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|a| a.kind == Kind::Ring && at < a.at + a.len && a.at < at.saturating_add(len))
+}
+
+/// An arena of `len` bytes made at exactly `at` (inside the squeeze), and
+/// registered as home memory of `kind`.
+fn place_at(
+    device: &ID3D12Device,
+    at: usize,
+    len: usize,
+    kind: Kind,
+    started: std::time::Instant,
+) -> bool {
+    let size = len;
+    let (got, tries, reservations) = crate::squeeze::placed(at, len, 4, || match kind {
+        Kind::Ring => make_system(device, len as u64),
+        Kind::ClassC => make(device, len as u64),
+    });
     let ms = started.elapsed().as_millis() as u64;
     STATS[S_PLACE_MS].fetch_add(ms, Relaxed);
     let Some((heap, buffer)) = got else {
@@ -487,9 +645,10 @@ fn place_on(device: &ID3D12Device, size: usize, lowest: usize, highest: usize) -
             tries,
             reservations,
             ms,
-            "VRAM home: class C's heap not placed; reserved as before"
+            ?kind,
+            "VRAM home: the heap not placed; reserved as before"
         );
-        return None;
+        return false;
     };
     // Kept in the card's memory first (`VICTORY_VRAM_HOME_PRIORITY=0`: the
     // normal priority, as run 703). Offline, `home_memory_under_card_
@@ -526,6 +685,7 @@ fn place_on(device: &ID3D12Device, size: usize, lowest: usize, highest: usize) -
         .push(Arena {
             at,
             len,
+            kind,
             heap,
             buffer,
             gpu,
@@ -535,6 +695,7 @@ fn place_on(device: &ID3D12Device, size: usize, lowest: usize, highest: usize) -
     note_first_page(at, len);
     LO.fetch_min(at, Relaxed);
     HI.fetch_max(at + len, Relaxed);
+    GENERATION.fetch_add(1, Relaxed);
     STATS[S_PLACED].fetch_add(1, Relaxed);
     STATS[S_BYTES].fetch_add(len as u64, Relaxed);
     tracing::info!(
@@ -543,9 +704,10 @@ fn place_on(device: &ID3D12Device, size: usize, lowest: usize, highest: usize) -
         tries,
         reservations,
         ms,
-        "VRAM home: class C placed in the card's memory (a GPU_UPLOAD heap mapped at the title's address)"
+        ?kind,
+        "VRAM home: placed at the title's address (class C: a GPU_UPLOAD heap; the ring: the PC's memory)"
     );
-    Some(at)
+    true
 }
 
 /// Whether any of `[at, at + len)` is home memory.
@@ -599,7 +761,27 @@ pub(crate) fn placed(start: u64, len: u64) -> Option<crate::inplace::Placed> {
         return None;
     }
     let arenas = ARENAS.read().unwrap_or_else(|e| e.into_inner());
-    let a = arenas.iter().find(|a| a.at <= s && e <= a.at + a.len)?;
+    let Some(a) = arenas.iter().find(|a| a.at <= s && e <= a.at + a.len) else {
+        // A copy over part of the ring's arena: it would be refreshed from
+        // card memory, across the bus, whole (run 796: 182 MB a frame at
+        // 36 MB/s). Should never happen.
+        if let Some(r) = arenas
+            .iter()
+            .find(|a| a.kind == Kind::Ring && s < a.at + a.len && a.at < e)
+        {
+            let n = RING_STRADDLED.fetch_add(1, Relaxed) + 1;
+            if n <= 16 || n.is_power_of_two() {
+                tracing::error!(
+                    start = format_args!("{s:#x}"),
+                    len,
+                    arena = format_args!("{:#x}+{:#x}", r.at, r.len),
+                    n,
+                    "ring home: a host copy straddles the ring's arena and is not placed on it (read from card memory every refresh)"
+                );
+            }
+        }
+        return None;
+    };
     STATS[S_IN_PLACE].fetch_add(1, Relaxed);
     Some(crate::inplace::Placed {
         buffer: a.buffer.clone(),
@@ -617,6 +799,9 @@ pub(crate) fn copy_from(dst: *mut u8, src: *const u8, len: usize, site: Site) {
         return;
     }
     STATS[S_STREAMED + site as usize].fetch_add(len as u64, Relaxed);
+    if ring_on() && ring_inside(src as usize, len) {
+        RING_READ.fetch_add(len as u64, Relaxed);
+    }
     let head = ((16 - (src as usize & 15)) & 15).min(len);
     // SAFETY: the caller's: `len` bytes readable at `src`, writable at `dst`.
     unsafe { std::ptr::copy_nonoverlapping(src, dst, head) };
@@ -717,6 +902,17 @@ const W_JUMPS: usize = 4;
 
 /// With the frame lines.
 pub(crate) fn line(frames: f64) {
+    let ring = RING_READ.swap(0, Relaxed);
+    if ring_on() && frames > 0.0 {
+        let straddled = RING_STRADDLED.load(Relaxed);
+        if ring != 0 || straddled != 0 {
+            tracing::info!(
+                "ring home: our streaming reads of the ring's arena {:.3} MB a frame; host copies straddling it since the start {} (should be 0)",
+                ring as f64 / 1048576.0 / frames,
+                straddled
+            );
+        }
+    }
     if !on() {
         return;
     }
@@ -894,6 +1090,167 @@ mod tests {
         });
         let want: Vec<u8> = (3..60003usize).map(|i| (i * 7) as u8).collect();
         assert_eq!(got, want);
+    }
+
+    /// On the card (ignored, as above): stage 1's P-C as xmem does it. A
+    /// 174 MiB hole is carved out of a 1 GiB placeholder, and the ring's
+    /// arena is placed in it exactly; it is home memory of kind Ring, zeroed
+    /// and writable, and the pieces either side are still placeholders a
+    /// section view can replace.
+    #[test]
+    #[ignore]
+    fn the_ring_is_placed_in_a_hole_of_its_placeholder() {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER,
+            MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
+            PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT, UnmapViewOfFile2, VirtualAlloc2,
+            VirtualFree,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let Some(gpu) = crate::card_compare_tests::Gpu::new() else {
+            return;
+        };
+        const K64: usize = 64 << 10;
+        let (whole, len) = (1usize << 30, 174usize << 20);
+        // SAFETY (the whole test): the placeholder, hole, section and views
+        // made here, and the arena's mapping.
+        unsafe {
+            let process = GetCurrentProcess();
+            let parent = VirtualAlloc2(
+                process,
+                std::ptr::null(),
+                whole,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            ) as usize;
+            assert_ne!(parent, 0);
+            let at = parent + (256 << 20);
+            assert_ne!(
+                VirtualFree(at as _, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER),
+                0
+            );
+            assert_ne!(VirtualFree(at as _, 0, MEM_RELEASE), 0);
+            let before = arenas_generation();
+            assert!(
+                place_at(&gpu.device, at, len, Kind::Ring, std::time::Instant::now()),
+                "placed at the hole"
+            );
+            assert!(ring_inside(at, 1) && ring_inside(at + len - 1, 1));
+            assert!(!ring_inside(at + len, 1) && !ring_inside(at - 1, 1));
+            assert!(inside(at, len) && touches(at, 1));
+            assert!(arenas_generation() > before);
+            assert!(
+                arenas_for_windows()
+                    .iter()
+                    .any(|a| a.1 == at && a.2 == len && a.3 == Kind::Ring)
+            );
+            let head = std::slice::from_raw_parts(at as *const u8, 4096);
+            assert!(head.iter().all(|&b| b == 0), "zeroed");
+            ((at + len - 1) as *mut u8).write_volatile(9);
+            let got = with((at + len - 16) as *const u8, 16, Site::Other, |b| b[15]);
+            assert_eq!(got, 9);
+            // The pieces before and after: still placeholders.
+            let section = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE | SEC_COMMIT,
+                0,
+                K64 as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            for piece in [parent, at + len] {
+                VirtualFree(piece as _, K64, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+                let view = MapViewOfFile3(
+                    section,
+                    process,
+                    piece as _,
+                    0,
+                    K64,
+                    MEM_REPLACE_PLACEHOLDER,
+                    PAGE_READWRITE,
+                    std::ptr::null_mut(),
+                    0,
+                );
+                assert_eq!(view.Value as usize, piece, "a placeholder still");
+                (piece as *mut u8).write_volatile(1);
+                UnmapViewOfFile2(
+                    process,
+                    MEMORY_MAPPED_VIEW_ADDRESS { Value: piece as _ },
+                    MEM_PRESERVE_PLACEHOLDER,
+                );
+            }
+            windows_sys::Win32::Foundation::CloseHandle(section);
+            // shortcut: the arena lives as long as the process.
+        }
+    }
+
+    /// On the card (ignored, as above): the ring's arena, in the PC's memory
+    /// (write-back), placed at a hole carved out of a placeholder; the card
+    /// reads what the CPU wrote and the CPU reads what the card wrote.
+    #[test]
+    #[ignore]
+    fn the_ring_in_system_memory_is_placed_and_shared_with_the_card() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER,
+            PAGE_NOACCESS, VirtualAlloc2, VirtualFree,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let Some(mut gpu) = crate::card_compare_tests::Gpu::new() else {
+            return;
+        };
+        let (whole, len) = (1usize << 30, 174usize << 20);
+        // SAFETY (the whole test): the placeholder and hole made here, and the
+        // arena's mapping, ours.
+        unsafe {
+            let parent = VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                whole,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            ) as usize;
+            assert_ne!(parent, 0);
+            let at = parent + (256 << 20);
+            assert_ne!(
+                VirtualFree(at as _, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER),
+                0
+            );
+            assert_ne!(VirtualFree(at as _, 0, MEM_RELEASE), 0);
+            let device = gpu.device.clone();
+            let (got, tries, _) =
+                crate::squeeze::placed(at, len, 4, || make_system(&device, len as u64));
+            let (_heap, arena) = got.expect("placed at the hole");
+            eprintln!("system-memory arena placed at the hole in {tries} tries");
+            // The CPU writes, the card copies it out and back in further on.
+            let p = at as *mut u8;
+            for i in 0..4096usize {
+                p.add(i).write((i * 13) as u8);
+            }
+            let readback = gpu.buffer(D3D12_HEAP_TYPE_READBACK, 4096);
+            gpu.run(|list| {
+                list.CopyBufferRegion(&readback, 0, &arena, 0, 4096);
+                list.CopyBufferRegion(&arena, (len - 4096) as u64, &arena, 0, 4096);
+            });
+            let mut r = std::ptr::null_mut();
+            readback.Map(0, None, Some(&mut r)).unwrap();
+            let got = std::slice::from_raw_parts(r as *const u8, 4096);
+            assert!(
+                got.iter().enumerate().all(|(i, &b)| b == (i * 13) as u8),
+                "the card read the CPU's bytes"
+            );
+            let tail = std::slice::from_raw_parts(p.add(len - 4096), 4096);
+            assert!(
+                tail.iter().enumerate().all(|(i, &b)| b == (i * 13) as u8),
+                "the CPU reads the card's write"
+            );
+            // shortcut: the arena lives as long as the process.
+        }
     }
 
     /// What asking Windows about home memory costs (ignored, as above):
