@@ -4629,6 +4629,11 @@ pub(crate) fn write_back(at: usize, data: &[u8]) -> WriteBack {
         // A placed texture there changes with no descriptor written (as
         // `writing` says).
         crate::descriptor::host::remapped(at, len);
+        // A known write (`crate::known_writes`): our copy-back through the
+        // section's alias, which no guard sees (runs 777-781: textures
+        // changed with no fault and no other note).
+        #[cfg(windows)]
+        crate::known_writes::note(at, len, crate::known_writes::Kind::CopyBack);
         let mut j = journal();
         let mut g = guards();
         let clean = shut(&g);
