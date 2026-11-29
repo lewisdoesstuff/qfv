@@ -966,15 +966,26 @@ impl<'a> Lower<'a> {
             };
             for k in 0..count {
                 let four = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(c, Bin::Add, byte, four);
+                let mut a = self.s.m.bin(c, Bin::Add, byte, four);
+                // Slice K: read where inside, at the view's start where not
+                // (`raw_cbv::inside_or_zero`), and give 0 there.
+                let inside = rooted.map(|root| {
+                    let v = self.s.m.bin(c, Bin::Add, in_view, four);
+                    self.k_inside(root, v)
+                });
+                if let (Some(inside), Some(early)) = (inside, early) {
+                    let zero = self.s.m.i32(0);
+                    let start = self.row_bytes(zero, early);
+                    a = self.s.m.select(c, inside, a, start);
+                }
                 let mut x = if raw {
                     self.raw_dwords(c, h, a, 1)[0]
                 } else {
                     self.cbuffer_dword(h, a)
                 };
-                if let Some(root) = rooted {
-                    let v = self.s.m.bin(c, Bin::Add, in_view, four);
-                    x = self.k_bounded(root, v, x);
+                if let Some(inside) = inside {
+                    let zero = self.s.m.i32(0);
+                    x = self.s.m.select(c, inside, x, zero);
                 }
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
@@ -1213,8 +1224,9 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
-        // Slice P (`raw_cbv::p_bound`).
-        let mut p_clamp: Option<(u32, V, Option<(V, u32)>)> = None;
+        // Slice P (`raw_cbv::p_bound`): whether the read is inside the root
+        // SRV's bytes (it is read at 0 where not, and gives 0).
+        let mut p_valid: Option<V> = None;
         let r = if typed {
             if *offen || matches!(off, V::Inst(_)) || *offset != 0 {
                 return Err("a typed buffer load at an offset");
@@ -1259,8 +1271,8 @@ impl<'a> Lower<'a> {
                         .p_root(used)
                         .filter(|_| !uav && !d16 && narrow.is_none())
                     {
-                        let (r, byte) = self.p_indexed(j, index, stride, off, mask);
-                        p_clamp = Some((j, byte, Some((index, stride))));
+                        let (r, valid) = self.p_indexed(j, index, stride, off, mask, count);
+                        p_valid = Some(valid);
                         r
                     } else {
                         let h = self.handle(site, src, false, (12 | u, stride))?;
@@ -1280,13 +1292,17 @@ impl<'a> Lower<'a> {
                     let p = self
                         .p_root(used)
                         .filter(|_| !uav && !d16 && narrow.is_none());
-                    let h = match p {
+                    let (h, at) = match p {
                         Some(j) => {
-                            p_clamp = Some((j, off, None));
-                            self.s
-                                .root_srv_handle(crate::emit::shader::ROOT_SRV0 + j as u8)
+                            let valid = self.p_bound(j, off, None, count);
+                            p_valid = Some(valid);
+                            (
+                                self.s
+                                    .root_srv_handle(crate::emit::shader::ROOT_SRV0 + j as u8),
+                                self.inside_or_zero(valid, off),
+                            )
                         }
-                        None => self.handle(site, src, false, (11 | u, 0))?,
+                        None => (self.handle(site, src, false, (11 | u, 0))?, off),
                     };
                     self.s.op(
                         c,
@@ -1294,12 +1310,11 @@ impl<'a> Lower<'a> {
                         Attr::ReadOnly,
                         self.s.t.res_ret,
                         139,
-                        &[h, off, iu, mask, align],
+                        &[h, at, iu, mask, align],
                     )
                 }
             }
         };
-        let p_valid = p_clamp.map(|(j, byte, by_index)| self.p_bound(j, byte, by_index, count));
         let Some(Operand::Vector { reg, .. }) = *data else {
             return Err("a buffer result");
         };

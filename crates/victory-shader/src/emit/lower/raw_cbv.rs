@@ -285,6 +285,14 @@ impl<'a> Lower<'a> {
     /// tiled-shadow hang), where the console's descriptor and a sized host
     /// view give 0.
     pub(super) fn k_bounded(&mut self, k: u32, byte: V, x: V) -> V {
+        let inside = self.k_inside(k, byte);
+        let zero = self.s.m.i32(0);
+        self.s.m.select(self.cur, inside, x, zero)
+    }
+
+    /// Slice K: whether the dword at `byte` of root CBV `k`'s view lies in
+    /// its bytes ([`Lower::k_bounded`]).
+    pub(super) fn k_inside(&mut self, k: u32, byte: V) -> V {
         let c = self.cur;
         let bytes = self.root_param(32 + k);
         let four = self.s.m.i32(4);
@@ -292,9 +300,7 @@ impl<'a> Lower<'a> {
         // `end` wraps below `byte` for a byte within 4 of 2^32: outside too.
         let inside = self.s.m.cmp(c, pred::IULE, end, bytes);
         let after = self.s.m.cmp(c, pred::IUGT, end, byte);
-        let inside = self.s.m.bin(c, Bin::And, inside, after);
-        let zero = self.s.m.i32(0);
-        self.s.m.select(c, inside, x, zero)
+        self.s.m.bin(c, Bin::And, inside, after)
     }
 
     /// Slice P, a read by index: every site of a buffer `p_root` roots reads
@@ -302,11 +308,21 @@ impl<'a> Lower<'a> {
     /// would be read (11-29: 2,129 programs, 13,858 sites; run 717 drew a
     /// hi-vis vest black). The element's byte is index * stride + `off`.
     /// The load (of the dwords in `mask`) and that byte.
-    pub(super) fn p_indexed(&mut self, j: u32, index: V, stride: u32, off: V, mask: V) -> (V, V) {
+    pub(super) fn p_indexed(
+        &mut self,
+        j: u32,
+        index: V,
+        stride: u32,
+        off: V,
+        mask: V,
+        count: u32,
+    ) -> (V, V) {
         let c = self.cur;
         let size = self.s.m.i32(stride);
         let at = self.s.m.bin(c, Bin::Mul, index, size);
         let byte = self.s.m.bin(c, Bin::Add, at, off);
+        let valid = self.p_bound(j, byte, Some((index, stride)), count);
+        let byte = self.inside_or_zero(valid, byte);
         let h = self
             .s
             .root_srv_handle(crate::emit::shader::ROOT_SRV0 + j as u8);
@@ -320,7 +336,18 @@ impl<'a> Lower<'a> {
             139,
             &[h, byte, iu, mask, align],
         );
-        (r, byte)
+        (r, valid)
+    }
+
+    /// `byte` where `valid`, else 0: the address a root view is read at.
+    /// A root view has no bounds of its own, so a read past its bytes is
+    /// not given 0 by the card as a sized view's is: it reads the memory
+    /// after them, and past the resource it faults the device (cpath 11-29,
+    /// U1: mission 1's tiled-shadow hang, slice P over home memory and card
+    /// copies). The result is still made 0 where not `valid`.
+    pub(super) fn inside_or_zero(&mut self, valid: V, byte: V) -> V {
+        let zero = self.s.m.i32(0);
+        self.s.m.select(self.cur, valid, byte, zero)
     }
 
     /// Slice P: whether a read of `count` dwords at `byte` of root SRV `j` is

@@ -6059,6 +6059,15 @@ impl<'a> Lower<'a> {
                             let mut ri = self.s.m.i32(byte >> 4);
                             if let Some(early) = early {
                                 ri = self.s.m.bin(c, Bin::Add, ri, early);
+                                // Slice K: a row whose start lies past the
+                                // view is read at the view's first row
+                                // instead (`raw_cbv::inside_or_zero`); its
+                                // dwords are made 0 below.
+                                if let Some(root) = rooted {
+                                    let start = self.s.m.i32(byte & !15);
+                                    let inside = self.k_inside(root, start);
+                                    ri = self.s.m.select(c, inside, ri, early);
+                                }
                             }
                             let r = self.s.op(
                                 c,
@@ -6084,13 +6093,23 @@ impl<'a> Lower<'a> {
                 None => {
                     let off = self.s.m.i32(4 * k);
                     let in_view = self.s.m.bin(c, Bin::Add, addr, off);
-                    let mut a = in_view;
+                    // Slice K: read where inside, at the view's start where
+                    // not (`raw_cbv::inside_or_zero`), and give 0 there.
+                    let inside = rooted.map(|root| self.k_inside(root, in_view));
+                    let mut at = in_view;
+                    if let Some(inside) = inside {
+                        at = self.inside_or_zero(inside, in_view);
+                    }
+                    let mut a = at;
                     if let Some(early) = early {
                         a = self.row_bytes(a, early);
                     }
                     let x = self.cbuffer_dword(h, a);
-                    match rooted {
-                        Some(root) => self.k_bounded(root, in_view, x),
+                    match inside {
+                        Some(inside) => {
+                            let zero = self.s.m.i32(0);
+                            self.s.m.select(c, inside, x, zero)
+                        }
                         None => x,
                     }
                 }
