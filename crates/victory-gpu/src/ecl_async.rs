@@ -1,5 +1,10 @@
-//! `VICTORY_ECL_ASYNC` (toggled!, off by default): ExecuteCommandLists
-//! returns at once, as on the console. Without it the title's submitting
+//! `VICTORY_ECL_ASYNC` (toggled!, on by default, only together with
+//! `VICTORY_RESET_DEFER`: either `=0` turns both off): ExecuteCommandLists
+//! returns at once, as on the console. Run 728 (house, release, in-run A/B
+//! at matched draws): the bundle against neither, wall 68.7 against 68.6,
+//! p90 80.8 against 93.2 (-12), frames over 125 ms 0.1% against 0.2%, the
+//! title's waits in ExecuteCommandLists 51 -> 0.7 ms and in resets 48 -> 0
+//! a frame; ECL_ASYNC alone was +3 wall (its wait moved to the resets). Without it the title's submitting
 //! thread waits inside the call, list by list, for our threads to finish
 //! recording the lists (`crate::list_defer::wait`); only then are the lists
 //! taken apart into the parts the queue's line holds (`crate::queue`'s
@@ -60,7 +65,9 @@ pub(crate) fn on() -> bool {
         2 => return crate::queue::behind(),
         _ => {}
     }
-    crate::toggled!("VICTORY_ECL_ASYNC") && crate::queue::behind()
+    crate::toggled!("VICTORY_ECL_ASYNC", on)
+        && crate::toggled!("VICTORY_RESET_DEFER", on)
+        && crate::queue::behind()
 }
 
 /// Tests: 0 as the switch says, 1 off, 2 on.

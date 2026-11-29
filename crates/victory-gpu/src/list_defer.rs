@@ -171,8 +171,8 @@ impl Gate {
     }
 }
 
-/// `VICTORY_RESET_DEFER` (toggled!, off by default; needs
-/// `VICTORY_ECL_ASYNC`): a title's reset of a list whose last recording has
+/// `VICTORY_RESET_DEFER` (toggled!, on by default, with and only with
+/// `VICTORY_ECL_ASYNC`, see `crate::ecl_async`): a title's reset of a list whose last recording has
 /// not run yet, or whose submission is not taken apart yet, does not wait
 /// for them. It is recorded as the first call of the list's next recording,
 /// and that recording's job is held by the pool ([`Gate`]) until the list
@@ -186,7 +186,7 @@ pub(crate) fn reset_defer() -> bool {
         2 => return on() && crate::ecl_async::on(),
         _ => {}
     }
-    crate::toggled!("VICTORY_RESET_DEFER") && on() && crate::ecl_async::on()
+    on() && crate::ecl_async::on()
 }
 
 /// Tests: 0 as the switch says, 1 off, 2 on.
