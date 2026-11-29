@@ -204,6 +204,12 @@ fn protection(at: usize) -> u32 {
     if nested() {
         return nested_protection(at);
     }
+    flat_protection(at)
+}
+
+/// [`protection`] from the one map reservations and parts share (without
+/// [`nested`]).
+fn flat_protection(at: usize) -> u32 {
     let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
     regions
         .range(..=at)
@@ -304,7 +310,7 @@ mod nested_tests {
         assert_eq!(p(base + 0x80_0000), 0x2004);
         assert_eq!(p(base + 0x100_0000), 0);
         // The one map: past a part, nothing.
-        assert_eq!(super::protection(base + 0x20_0000), 0);
+        assert_eq!(super::flat_protection(base + 0x20_0000), 0);
         // A new reservation drops the parts inside it.
         super::reservation(base, 0x100_0000, 0x2404);
         assert_eq!(p(base), 0x2404);
@@ -814,7 +820,7 @@ mod tests {
         .enumerate()
         {
             let at = base + i * 0x10_0000;
-            super::reserved(at, 0x10_0000, protect);
+            super::reservation(at, 0x10_0000, protect);
             assert_eq!(super::no_gpu_write(at + 0x1000), none, "{protect:#x}");
         }
         assert!(!super::no_gpu_write(base - 0x1000));

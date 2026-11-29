@@ -5869,8 +5869,16 @@ mod tests {
         assert_ne!(view, 0);
         assert!(view + N * BLOCK < 1 << 37);
         let end = view + N * BLOCK;
-        crate::writeback::reserved(view, N * BLOCK, 0x2004);
+        crate::writeback::reservation(view, N * BLOCK, 0x2004);
         crate::writeback::TEST_DIRTY.store(true, Relaxed);
+        // Off again whatever happens: later tests must not run with it.
+        struct Off;
+        impl Drop for Off {
+            fn drop(&mut self) {
+                crate::writeback::TEST_DIRTY.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let _off = Off;
         let written = |g: Option<Vec<usize>>| g.unwrap_or_default();
         // The first asking takes every block, and leaves them clean.
         assert!(!written(guard(view, end)).is_empty());
@@ -5939,9 +5947,16 @@ mod tests {
         assert_ne!(view, 0);
         let end = view + N * BLOCK;
         // The first half WC execute-read, the second cached garlic.
-        crate::writeback::reserved(view, 8 * BLOCK, 0x8404);
-        crate::writeback::reserved(view + 8 * BLOCK, 8 * BLOCK, 0x2004);
+        crate::writeback::reservation(view, 8 * BLOCK, 0x8404);
+        crate::writeback::reservation(view + 8 * BLOCK, 8 * BLOCK, 0x2004);
         TEST_RUN_OPEN.store(true, Relaxed);
+        struct Off;
+        impl Drop for Off {
+            fn drop(&mut self) {
+                TEST_RUN_OPEN.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let _off = Off;
         assert!(guard(view, end).is_some());
         assert_eq!(guard(view, end), Some(vec![]));
         let page = view / PAGE;
