@@ -15,7 +15,7 @@ pub(crate) mod host;
 #[cfg(windows)]
 mod sync_thread;
 
-const HEAP_IIDS: [Iid; 4] = [
+pub(crate) const HEAP_IIDS: [Iid; 4] = [
     guid(
         0x8efb471d,
         0x616c,

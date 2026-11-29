@@ -3284,3 +3284,7 @@ mod tests {
         assert_eq!(release(allocator), 0);
     }
 }
+
+#[cfg(all(test, windows))]
+#[path = "flip_run_tests.rs"]
+mod flip_run_tests;

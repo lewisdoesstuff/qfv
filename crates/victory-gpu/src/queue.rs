@@ -1960,6 +1960,36 @@ static NEWER_FUNCTIONS: Table<36> = Table(queue_table(true));
 #[path = "ecl_async_tests.rs"]
 mod ecl_async_tests;
 
+/// The title's queue calls, for other modules' tests.
+#[cfg(all(test, windows))]
+pub(crate) mod for_tests {
+    use super::*;
+
+    /// A queue of `kind` (0 direct, 2 compute).
+    pub(crate) fn queue(kind: u32) -> This {
+        let desc = QueueDesc {
+            kind,
+            priority: 0,
+            flags: 0,
+            nodes: 0,
+        };
+        let mut q = std::ptr::null();
+        assert_eq!(
+            create(std::ptr::null(), &desc, &QUEUE_IIDS[0], &mut q),
+            S_OK
+        );
+        q
+    }
+
+    pub(crate) fn execute_lists(q: This, lists: &[This]) {
+        execute(q, lists.len() as u32, lists.as_ptr());
+    }
+
+    pub(crate) fn signal_fence(q: This, fence: This, value: u64) -> HRESULT {
+        signal(q, fence, value)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
