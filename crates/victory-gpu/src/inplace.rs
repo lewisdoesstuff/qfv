@@ -375,6 +375,14 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     crate::watch::view_mapped(at, len, section, offset);
 }
 
+/// The section and the byte offset in it that `at` shows, if it is view
+/// memory (one lookup, no scan).
+pub(crate) fn section_of(at: usize) -> Option<(usize, u64)> {
+    let v = views();
+    let (&base, &(len, section, offset)) = v.views.range(..=at).next_back()?;
+    (base + len > at).then(|| (section, offset + (at - base) as u64))
+}
+
 /// For diagnostics: the section and offset `at` shows, and the other
 /// addresses that show the same byte of it (a scan of every view).
 #[cfg(feature = "diagnostics")]

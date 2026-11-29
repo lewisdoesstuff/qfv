@@ -57,6 +57,14 @@ struct State {
     /// This frame: CPU-faulted pages (faults each), shader-declared pages.
     cpu: HashMap<usize, u32>,
     gpu: HashSet<usize>,
+    /// This frame: pages a refresh or a declared shader write named (what
+    /// the card reads or writes), and the first faulting instruction of
+    /// each CPU-written page.
+    named: HashSet<usize>,
+    first: HashMap<usize, usize>,
+    /// In the span, by (class, instruction): first-written pages, and of
+    /// them those the card named the same frame.
+    named_by_site: HashMap<(usize, usize), (u64, u64)>,
     /// Per page: the frames it faulted in (bit 0 the last), and its faults
     /// in the span.
     history: HashMap<usize, (u8, u32, u8)>,
@@ -65,6 +73,16 @@ struct State {
     /// Per-frame sums in the span, by class: faults, pages, refaults, hot,
     /// declared, mixed.
     sums: [[u64; 6]; CLASSES],
+    /// Of those, descriptor-heap pages: faults, pages, hot.
+    heap: [[u64; 3]; CLASSES],
+    /// "other": faults by the reservation's exact bits.
+    bits: HashMap<u32, u64>,
+    /// Blocks opened, by class, by `watch::opened` reason (low 4 bits) and
+    /// whether through another address of the page.
+    opened: [[[u64; 2]; 16]; CLASSES],
+    /// Per instruction: the last address written, and the distances to the
+    /// next by size (<= 32, <= 256, <= 4 KiB, <= 64 KiB, more).
+    deltas: HashMap<usize, (usize, [u64; 5])>,
     frames: u64,
     since: Option<std::time::Instant>,
 }
@@ -93,10 +111,46 @@ pub(crate) fn fault(at: usize, context: &windows_sys::Win32::System::Diagnostics
         .copied()
         .find(|&f| f != 0 && crate::write_sites::in_title_image(f))
         .unwrap_or(frames[1]);
+    let bits = if c == 3 {
+        crate::writeback::protection_of(at)
+    } else {
+        0
+    };
     with(|s| {
         *s.cpu.entry(at / PAGE).or_insert(0) += 1;
+        s.first.entry(at / PAGE).or_insert(pc);
         *s.sites.entry((c, pc, caller)).or_insert(0) += 1;
+        if c == 3 {
+            *s.bits.entry(bits).or_insert(0) += 1;
+        }
+        let d = s.deltas.entry(pc).or_insert((at, [0; 5]));
+        let gap = at.abs_diff(d.0);
+        if gap != 0 || d.1.iter().sum::<u64>() > 0 {
+            let k = match gap {
+                0..=32 => 0,
+                33..=256 => 1,
+                257..=4096 => 2,
+                4097..=65536 => 3,
+                _ => 4,
+            };
+            d.1[k] += 1;
+        }
+        d.0 = at;
     });
+}
+
+/// `watch` opened the block at `at` for `why` (`watch::opened`).
+pub(crate) fn opened(at: usize, why: u8) {
+    if !on() {
+        return;
+    }
+    let c = class(at);
+    with(|s| s.opened[c][usize::from(why & 0xf)][usize::from(why & 0x10 != 0)] += 1);
+}
+
+fn in_heaps(heaps: &[(usize, usize)], p: usize) -> bool {
+    let at = p * PAGE;
+    heaps.iter().any(|&(a, n)| at + PAGE > a && at < a + n)
 }
 
 /// Shaders are declared to write `[at, at + len)`.
@@ -107,6 +161,19 @@ pub(crate) fn gpu_wrote(at: usize, len: usize) {
     with(|s| {
         for p in at / PAGE..(at + len).div_ceil(PAGE) {
             s.gpu.insert(p);
+            s.named.insert(p);
+        }
+    });
+}
+
+/// A refresh asked for `[at, at + len)`: the card reads it.
+pub(crate) fn referenced(at: usize, len: usize) {
+    if !on() || len == 0 {
+        return;
+    }
+    with(|s| {
+        for p in at / PAGE..(at + len).div_ceil(PAGE) {
+            s.named.insert(p);
         }
     });
 }
@@ -125,9 +192,12 @@ pub(crate) fn presented() {
     if !on() {
         return;
     }
+    let heaps = crate::descriptor::shader_heap_ranges();
     let line = with(|s| {
         let cpu = std::mem::take(&mut s.cpu);
         let gpu = std::mem::take(&mut s.gpu);
+        let named = std::mem::take(&mut s.named);
+        let first = std::mem::take(&mut s.first);
         s.frames += 1;
         let classes: HashMap<usize, usize> = cpu
             .keys()
@@ -141,6 +211,16 @@ pub(crate) fn presented() {
             s.sums[c][2] += u64::from(n - 1);
             if gpu.contains(&p) {
                 s.sums[c][5] += 1;
+            }
+            if in_heaps(&heaps, p) {
+                s.heap[c][0] += u64::from(n);
+                s.heap[c][1] += 1;
+            }
+            let site = first.get(&p).copied().unwrap_or(0);
+            let e = s.named_by_site.entry((c, site)).or_insert((0, 0));
+            e.0 += 1;
+            if named.contains(&p) {
+                e.1 += 1;
             }
         }
         for p in &gpu {
@@ -158,9 +238,12 @@ pub(crate) fn presented() {
             s.history.entry(p).or_insert((1, n, classes[&p] as u8));
         }
         s.history.retain(|_, h| h.0 != 0 || h.1 != 0);
-        for h in s.history.values() {
+        for (&p, h) in &s.history {
             if (h.0 & 0xf).count_ones() >= 3 {
                 s.sums[usize::from(h.2)][3] += 1;
+                if in_heaps(&heaps, p) {
+                    s.heap[usize::from(h.2)][2] += 1;
+                }
             }
         }
         let since = *s.since.get_or_insert_with(std::time::Instant::now);
@@ -169,6 +252,15 @@ pub(crate) fn presented() {
         }
         s.since = Some(std::time::Instant::now());
         let frames = s.frames.max(1) as f64;
+        // Hot pages grouped by their 64 MiB section, now.
+        let mut sections: [HashSet<(usize, u64)>; CLASSES] = Default::default();
+        for (&p, h) in &s.history {
+            if (h.0 & 0xf).count_ones() >= 3
+                && let Some((section, offset)) = crate::inplace::section_of(p * PAGE)
+            {
+                sections[usize::from(h.2)].insert((section, offset >> 26));
+            }
+        }
         let mut once = [0u64; CLASSES];
         for h in s.history.values() {
             if h.1 == 1 {
@@ -214,6 +306,96 @@ pub(crate) fn presented() {
                 })
                 .collect();
             let [ds, back] = [0, 1].map(|k| OURS[k][c].swap(0, Relaxed) as f64 / frames / 1e6);
+            let h = s.heap[c];
+            let reasons: [&str; 16] = [
+                "never-clean",
+                "title-fault",
+                "kernel-write",
+                "ours",
+                "section-write",
+                "kernel-write-done",
+                "write-back",
+                "remap-absent",
+                "remap",
+                "unguarded",
+                "?",
+                "?",
+                "?",
+                "?",
+                "?",
+                "?",
+            ];
+            let opened: Vec<String> = (0..16)
+                .flat_map(|w| [0, 1].map(|a| (w, a)))
+                .filter(|&(w, a)| s.opened[c][w][a] > 0)
+                .map(|(w, a)| {
+                    format!(
+                        "{}{} {:.1}",
+                        if a == 1 { "alias:" } else { "" },
+                        reasons[w],
+                        s.opened[c][w][a] as f64 / frames
+                    )
+                })
+                .collect();
+            let mut bits: Vec<(u32, u64)> = if c == 3 {
+                s.bits.iter().map(|(k, v)| (*k, *v)).collect()
+            } else {
+                Vec::new()
+            };
+            bits.sort_by(|a, b| b.1.cmp(&a.1));
+            let deltas: Vec<String> = sites
+                .iter()
+                .take(4)
+                .filter_map(|((pc, _), _)| {
+                    s.deltas
+                        .get(pc)
+                        .map(|d| format!("{} {:?}", crate::write_sites::code_name(*pc), d.1))
+                })
+                .collect();
+            let bits_text = if bits.is_empty() {
+                String::new()
+            } else {
+                let b: Vec<String> = bits
+                    .iter()
+                    .take(8)
+                    .map(|(b, n)| format!("{b:#x} {n}"))
+                    .collect();
+                format!("; faults by the reservation's exact bits: {}", b.join(", "))
+            };
+            let mut by_site: Vec<(usize, (u64, u64))> = s
+                .named_by_site
+                .iter()
+                .filter(|(k, _)| k.0 == c)
+                .map(|(k, v)| (k.1, *v))
+                .collect();
+            by_site.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+            let (pages_all, named_all) = by_site
+                .iter()
+                .fold((0, 0), |acc, (_, v)| (acc.0 + v.0, acc.1 + v.1));
+            let named_text: Vec<String> = by_site
+                .iter()
+                .take(8)
+                .map(|(pc, (n, k))| {
+                    format!(
+                        "{} {n} pages, {k} named",
+                        crate::write_sites::code_name(*pc)
+                    )
+                })
+                .collect();
+            let named_line = format!(
+                "; first-written pages the card named the same frame (refreshed or declared): {named_all} of {pages_all}; by site: {}",
+                named_text.join("; ")
+            );
+            let extra = format!(
+                "; descriptor heap: {:.1} faults, {:.1} pages, hot {:.1}; hot pages in {} sections of 64 MiB; blocks opened a frame by why: {}{}; next-fault distance at the top sites (<=32, <=256, <=4K, <=64K, more): {}",
+                h[0] as f64 / frames,
+                h[1] as f64 / frames,
+                h[2] as f64 / frames,
+                sections[c].len(),
+                opened.join(", "),
+                bits_text,
+                deltas.join("; ")
+            ) + &named_line;
             rows.push(format!(
                 "{}: {:.1} faults, {:.1} pages ({:.1} faults past a page's first), hot set {:.1} pages ({:.1} MB), {:.0} pages faulted once in the span, {:.1} pages declared written by shaders, {:.1} mixed (both in one frame); ours: DirectStorage {:.2} MB, copy-back {:.2} MB; sites {} ({} faults), {} cover 90%, {} cover 99%; top: {}",
                 NAMES[c],
@@ -232,10 +414,15 @@ pub(crate) fn presented() {
                 cover(0.9),
                 cover(0.99),
                 top.join("; ")
-            ));
+            ) + &extra);
         }
         let frames_n = s.frames;
         s.sums = [[0; 6]; CLASSES];
+        s.heap = [[0; 3]; CLASSES];
+        s.opened = [[[0; 2]; 16]; CLASSES];
+        s.bits.clear();
+        s.deltas.clear();
+        s.named_by_site.clear();
         s.sites.clear();
         s.frames = 0;
         Some((frames_n, rows))

@@ -1641,6 +1641,8 @@ fn unclean(g: &mut Guards, block: usize, why: u8) {
     // R1: a look at this page is due (`crate::r1dirty`), whatever opened it.
     crate::r1dirty::mark(block);
     crate::hints::marked(block);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::poolcensus::opened(block * BLOCK, why);
     // The light refresh: not known by its bit from now on ([`PUBLISHED`];
     // nothing to do where no bit was ever set). Before the caller gives
     // write access back.

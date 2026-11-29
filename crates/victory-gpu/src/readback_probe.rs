@@ -684,7 +684,9 @@ pub(crate) fn frame() {
     let mut heap = false;
     let line = crate::watch::guards_held(|| {
         let mut g = probe();
-        let p = g.as_mut()?;
+        // Made here too: at level 3 nothing else makes it (no copy-back is
+        // sampled), and the heaps are sampled only after a present counted.
+        let p = g.get_or_insert_with(Probe::default);
         p.present += 1;
         let old: Vec<usize> = p
             .pending

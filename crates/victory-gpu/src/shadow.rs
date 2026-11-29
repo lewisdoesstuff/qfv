@@ -5168,6 +5168,8 @@ impl Shadow {
         if from < to {
             crate::hints::refreshed(from, to - from, self.cost_class());
         }
+        #[cfg(all(windows, feature = "diagnostics"))]
+        crate::poolcensus::referenced(from, to.saturating_sub(from));
         #[cfg(windows)]
         if from < to
             && self.r1_on()
