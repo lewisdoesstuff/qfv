@@ -83,7 +83,7 @@ struct Item {
     /// The lists' upload memory (`allocate_upload`), taken when made: after
     /// a deferred reset (`VICTORY_RESET_DEFER`) the title fills the lists'
     /// next uploads before this is taken apart.
-    uploads: Vec<Vec<u8>>,
+    uploads: Vec<crate::list::Upload>,
     made: Instant,
 }
 
@@ -150,7 +150,7 @@ pub(crate) fn submit(queue: This, lists: &[This], put: impl FnOnce(u64)) {
         .filter_map(|&l| crate::list_defer::take_recorded(l))
         .collect();
     let running = recorded.iter().any(|r| !r.done());
-    let uploads: Vec<Vec<u8>> = lists
+    let uploads: Vec<crate::list::Upload> = lists
         .iter()
         .flat_map(|&l| crate::list::take_uploads(l))
         .collect();

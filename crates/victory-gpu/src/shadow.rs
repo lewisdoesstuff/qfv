@@ -6900,6 +6900,8 @@ thread_local! {
 pub(crate) static FRONT_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::upload_watch::at_record(address);
     if !lookup_cache() {
         return lookup_tables(address, len, any);
     }

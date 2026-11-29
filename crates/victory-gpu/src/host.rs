@@ -9011,6 +9011,8 @@ impl HostList {
         }
         let (gpu, to) = self.scratch(len)?;
         #[cfg(feature = "diagnostics")]
+        crate::upload_watch::at_record(src as u64);
+        #[cfg(feature = "diagnostics")]
         crate::ecl_async::hash::read(
             self,
             crate::ecl_async::hash::Kind::Fill,
@@ -9679,6 +9681,8 @@ impl HostList {
                 &Step::Fill(dst, src, len) => {
                     budget!(StepCopy);
                     #[cfg(feature = "diagnostics")]
+                    crate::upload_watch::at_submit(src as u64);
+                    #[cfg(feature = "diagnostics")]
                     {
                         add(C::Copies, 1);
                         add(C::CopyBytes, len as u64);
@@ -9720,6 +9724,8 @@ impl HostList {
                             add(C::HeldReadLater, 1);
                         }
                     }
+                    #[cfg(feature = "diagnostics")]
+                    crate::upload_watch::at_submit(*address as u64);
                     batch.add(shadow, *address, *len);
                     continue;
                 }

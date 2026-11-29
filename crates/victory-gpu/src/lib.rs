@@ -214,6 +214,8 @@ mod staging_prefill;
 mod stats;
 #[cfg(windows)]
 mod stats_draw;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod upload_watch;
 // S4's card side: the owners' card buffers, the fetch, the hooks.
 #[cfg(windows)]
 mod lazy_back;
