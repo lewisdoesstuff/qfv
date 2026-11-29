@@ -173,6 +173,14 @@ impl Entries {
         }
     }
 
+    /// The live entries of placed views starting at `start`.
+    pub(crate) fn at_start(&self, start: u64) -> Vec<u32> {
+        self.by_start
+            .get(&start)
+            .map(|there| there.iter().map(|&(_, i)| i).collect())
+            .unwrap_or_default()
+    }
+
     /// The live entry of `key`, if any (nothing made).
     pub(crate) fn find(&self, key: &Key) -> Option<u32> {
         self.by_key.get(key).copied()

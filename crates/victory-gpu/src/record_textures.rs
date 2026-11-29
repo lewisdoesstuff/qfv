@@ -24,17 +24,20 @@
 //!   good. A remap retires nothing: the view names the address, and what
 //!   is mapped there is the contents' business (the known-write feed), as
 //!   on the console.
+//! - Host copies stay made on use (piece 2): a texture without its copy
+//!   gets a null entry, made when the copy is ([`at_submission`], before
+//!   the next submission runs). The copy is made by the walk's read today,
+//!   and by the card's mark ([`used`], `crate::draw_log`) once the walk's
+//!   texture part goes: the first read of such a texture is then null for
+//!   a submission or two. Entries of placed textures whose first level
+//!   with memory moved (levels on demand) are made again there too.
 //!
 //! shortcut: nothing tells the host that the title freed memory a placed
 //! texture lay in (`inplace::title_memory_freeing` is the remap's), so
 //! placed entries retire only when another texture's view is made at
 //! their start; the table's counts say whether that holds.
-//! shortcut: what a texture view shows is fixed when its entry is made; a
-//! texture whose levels on demand (`crate::tiles::show_from`) later start
-//! elsewhere keeps the old first level until piece 2 remakes it.
-//! shortcut: the draw walk does not yet see which entries a draw reads, so
-//! nothing uploads or makes resident by them (piece 3's draw log). Not for
-//! runs before that.
+//! shortcut: a moved first level is followed for placed textures only, as
+//! the old path's slots (`descriptor::host::levels_changed`).
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
@@ -83,14 +86,61 @@ struct State {
     bases: HashMap<u64, u32>,
     /// Placed entries whose descriptor could not be made, by start.
     pending: BTreeMap<u64, Vec<u32>>,
+    waiting: Waiting,
+}
+
+/// Entries of textures whose host copy is not made yet (made on use, as
+/// the walk does: run 786 has ~29k small viewed textures, 1.1 GB, that
+/// making every host copy at its first view would place on a nearly full
+/// card): null until the copy is made ([`at_submission`]).
+#[derive(Default)]
+struct Waiting {
+    by_resource: HashMap<usize, Vec<u32>>,
+    of: HashMap<u32, usize>,
+}
+
+impl Waiting {
+    fn add(&mut self, resource: usize, index: u32) {
+        self.by_resource.entry(resource).or_default().push(index);
+        self.of.insert(index, resource);
+    }
+
+    fn drop_index(&mut self, index: u32) {
+        let Some(r) = self.of.remove(&index) else {
+            return;
+        };
+        if let Some(there) = self.by_resource.get_mut(&r) {
+            there.retain(|&i| i != index);
+            if there.is_empty() {
+                self.by_resource.remove(&r);
+            }
+        }
+    }
+}
+
+/// The title texture `view` shows (a placed one's made now if it is not).
+fn title_texture(view: &View) -> Option<usize> {
+    match view {
+        View::Shader(r, _) => Some(*r),
+        View::Placed(false, ..) => match crate::descriptor::host::placed_texture(view)? {
+            View::Shader(r, _) => Some(r),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 /// Since the start, for the line: views given no index (not a texture
-/// view, refused), placed entries left null to make later, and of those
-/// made by a remap.
-static PASSED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// view, refused), placed entries left null to make later, of those made
+/// by a remap, entries left null for their host copy, of those made when
+/// it was, and entries made again for a moved first level.
+static PASSED: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// Since the last submission: textures whose first level with memory
+/// moved, by placed start (`descriptor::host::levels_changed`).
+static RESHOWN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -105,6 +155,7 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
         views: Vec::new(),
         bases: HashMap::new(),
         pending: BTreeMap::new(),
+        waiting: Waiting::default(),
     });
     state.entries.advance(
         crate::host::started(),
@@ -160,6 +211,7 @@ struct Made<'a> {
     views: &'a mut Vec<Option<View>>,
     bases: &'a HashMap<u64, u32>,
     pending: &'a mut BTreeMap<u64, Vec<u32>>,
+    waiting: &'a mut Waiting,
 }
 
 impl Made<'_> {
@@ -177,6 +229,21 @@ impl Slots for Made<'_> {
         let Some(view) = self.view else {
             return false;
         };
+        let at = index as usize;
+        if self.views.len() <= at {
+            self.views.resize(at + 1, None);
+        }
+        // A texture without its host copy: null until the copy is made
+        // (on use; making the descriptor would make the copy).
+        if let Some(r) = title_texture(view)
+            && crate::resource::host_waits(r as crate::object::This)
+        {
+            self.each(|heap, base| heap.null_view_at(base + index, view));
+            self.waiting.add(r, index);
+            self.views[at] = Some(view.clone());
+            PASSED[4].fetch_add(1, Relaxed);
+            return true;
+        }
         // No heap ready yet: made in each as it becomes ready.
         let mut made = true;
         self.each(|heap, base| made &= heap.view_at(base + index, view));
@@ -189,15 +256,12 @@ impl Slots for Made<'_> {
             self.pending.entry(start).or_default().push(index);
             PASSED[2].fetch_add(1, Relaxed);
         }
-        let at = index as usize;
-        if self.views.len() <= at {
-            self.views.resize(at + 1, None);
-        }
         self.views[at] = Some(view.clone());
         true
     }
 
     fn null(&mut self, index: u32, key: &Key) {
+        self.waiting.drop_index(index);
         if let &Key::Placed(start, ..) = key
             && let Some(there) = self.pending.get_mut(&start)
         {
@@ -229,6 +293,7 @@ pub(crate) fn index_for(view: &View) -> u32 {
             views: &mut s.views,
             bases: &s.bases,
             pending: &mut s.pending,
+            waiting: &mut s.waiting,
         };
         s.entries.index(key, &mut slots)
     });
@@ -249,6 +314,7 @@ pub(crate) fn released(resource: usize) {
             views: &mut s.views,
             bases: &s.bases,
             pending: &mut s.pending,
+            waiting: &mut s.waiting,
         };
         s.entries.released(resource, &mut slots);
     });
@@ -299,6 +365,80 @@ pub(crate) fn remapped(at: u64, len: u64) {
     });
 }
 
+/// The first level with memory of the placed texture at `start` moved
+/// (`crate::tiles`): its entries are made again at the next submission.
+pub(crate) fn reshown(start: u64) {
+    if on() {
+        RESHOWN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(start);
+    }
+}
+
+/// Before a submission runs, on the thread that submits
+/// (`descriptor::make_waiting`): entries of textures whose host copy was
+/// made since (`made`), and of placed textures whose first shown level
+/// moved, get their descriptor.
+///
+/// shortcut: a moved level rewrites a live entry's descriptor in place,
+/// which earlier submissions still in flight may read (the old path's
+/// slots did the same).
+pub(crate) fn at_submission(made: &[usize]) {
+    if !on() {
+        return;
+    }
+    let starts = std::mem::take(&mut *RESHOWN.lock().unwrap_or_else(|e| e.into_inner()));
+    if made.is_empty() && starts.is_empty() {
+        return;
+    }
+    with(|s| {
+        let make = |s: &State, index: u32, view: &View| {
+            let mut ok = true;
+            crate::descriptor::each_host_view_heap(|heap| {
+                if let Some(&base) = s.bases.get(&heap.heap_id()) {
+                    ok &= heap.view_at(base + index, view);
+                }
+            });
+            if !ok {
+                crate::descriptor::each_host_view_heap(|heap| {
+                    if let Some(&base) = s.bases.get(&heap.heap_id()) {
+                        heap.null_view_at(base + index, view);
+                    }
+                });
+            }
+        };
+        for &r in made {
+            let Some(indices) = s.waiting.by_resource.remove(&r) else {
+                continue;
+            };
+            for index in indices {
+                s.waiting.of.remove(&index);
+                let Some(view) = s.views.get(index as usize).cloned().flatten() else {
+                    continue;
+                };
+                // Only if the index still shows that texture.
+                if title_texture(&view) == Some(r) {
+                    make(s, index, &view);
+                    PASSED[5].fetch_add(1, Relaxed);
+                }
+            }
+        }
+        for start in starts {
+            for index in s.entries.at_start(start) {
+                if s.waiting.of.contains_key(&index) {
+                    continue;
+                }
+                let Some(view) = s.views.get(index as usize).cloned().flatten() else {
+                    continue;
+                };
+                make(s, index, &view);
+                PASSED[6].fetch_add(1, Relaxed);
+            }
+        }
+    });
+}
+
 /// Makes `heap`'s run if it is not yet (once per heap): the nulls, every
 /// live entry, and the base in its strides buffer.
 pub(crate) fn ready(heap: &HostHeap) {
@@ -322,7 +462,9 @@ pub(crate) fn ready(heap: &HostHeap) {
         let mut live = 0u32;
         for (i, view) in s.views.iter().enumerate() {
             if let Some(view) = view {
-                if !heap.view_at(base + i as u32, view) {
+                // (A waiting entry stays null: its descriptor would make
+                // the copy.)
+                if s.waiting.of.contains_key(&(i as u32)) || !heap.view_at(base + i as u32, view) {
                     heap.null_view_at(base + i as u32, view);
                 }
                 live += 1;
@@ -363,8 +505,9 @@ static FRAMES: Mutex<Frames> = Mutex::new(Frames {
 
 /// Since the start: entries marked used; with the check, entries the walk
 /// made readable, and of those, ones the card had not marked within
-/// [`CHECK_LAG`] frames (the log missed a read: 0 before the walk can go).
-pub(crate) static USE_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// [`CHECK_LAG`] frames (the log missed a read: 0 before the walk can go);
+/// host copies made because the card read a waiting entry.
+pub(crate) static USE_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Frames a mark may come after the walk (the pass's read-back is taken
 /// at a later submission).
@@ -387,6 +530,18 @@ pub(crate) fn used(entries: &[u32], _submission: u64) {
         return;
     }
     USE_COUNTS[0].fetch_add(entries.len() as u64, Relaxed);
+    // Entries the card read null for want of a host copy: their copies are
+    // made now, and their descriptors at the next submission.
+    let wanted: Vec<usize> = state().as_ref().map_or_else(Vec::new, |s| {
+        entries
+            .iter()
+            .filter_map(|e| s.waiting.of.get(e).copied())
+            .collect()
+    });
+    for r in wanted {
+        USE_COUNTS[3].fetch_add(1, Relaxed);
+        let _ = crate::resource::host_copy(r as crate::object::This);
+    }
     let frame = crate::queue::frames_presented();
     let mut f = frames();
     for &e in entries {
@@ -511,6 +666,21 @@ mod tests {
             }
             _ => panic!("placed keys"),
         }
+    }
+
+    #[test]
+    fn a_waiting_entry_leaves_both_maps_when_it_retires() {
+        let mut w = Waiting::default();
+        w.add(7, 20);
+        w.add(7, 21);
+        w.add(8, 22);
+        w.drop_index(20);
+        assert_eq!(w.by_resource[&7], [21]);
+        w.drop_index(21);
+        assert!(!w.by_resource.contains_key(&7));
+        assert_eq!(w.of.len(), 1);
+        w.drop_index(99);
+        assert_eq!(w.of[&22], 8);
     }
 
     #[test]

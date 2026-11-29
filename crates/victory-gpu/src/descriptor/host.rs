@@ -332,6 +332,8 @@ static RESHOWN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 /// The first level with memory of the placed texture at `start` changed:
 /// its slots are made again at the next texture pass.
 pub(crate) fn levels_changed(start: u64) {
+    // `VICTORY_RECORD_TEXTURES`: its entries too.
+    crate::record_textures::reshown(start);
     RESHOWN
         .lock()
         .unwrap_or_else(|e| e.into_inner())

@@ -1328,6 +1328,9 @@ fn wait_for(resource: usize, handle: u64) {
 pub(crate) fn make_waiting() {
     budget!(MakeWaiting);
     let made = std::mem::take(&mut *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()));
+    // `VICTORY_RECORD_TEXTURES`: entries that waited for these copies, and
+    // those of textures whose first shown level moved.
+    crate::record_textures::at_submission(&made);
     for resource in made {
         let handles = WAITING
             .lock()
