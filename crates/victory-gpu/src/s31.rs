@@ -1,0 +1,567 @@
+//! Stage 3, slice S3.1 (`stage3-section-views-2026-11-30.md` §5a): the C4
+//! table as the home of the title's section views (`VICTORY_S31=1`, launch
+//! time, off by default; needs `VICTORY_C4_TABLE=1` and `VICTORY_C4_READ=1`).
+//!
+//! - **Tiles by physical page.** A page of a section (key: section handle,
+//!   64 KiB page in it) gets one tile of C4-3's pool, and every title
+//!   address that shows the page is mapped to that tile in the table. xmem's
+//!   maps and unmaps arrive per page ([`mapped`], [`unmapped`]); a
+//!   lock-free map from title page to key ([`key_of`]) is kept beside them.
+//! - **Only pages named to the card.** A page gets its tile the first time
+//!   the card is handed an address in it ([`name`]: a bit per title page,
+//!   no lock once set). Pages never named are CPU memory: no tile, guard or
+//!   push.
+//! - **Host copies over section views are placed on the table**
+//!   (`crate::shadow::Shadow::tabled`): the GPU address of title address
+//!   `a` is the table's address plus `a`, and nothing is copied or
+//!   refreshed by the copy itself.
+//! - **Pushes.** A named page is pushed whole when it gets its tile, and
+//!   again whenever today's guards see the title write it ([`dirtied`]),
+//!   through C4's upload chunks (`crate::c4push::stage`) into a buffer
+//!   placed over the tile's 64 MiB pool heap (offsets under 64 MiB). Bytes
+//!   shaders were declared to write in the last two flushes are left out
+//!   (mixed pages: [`gpu_wrote`]). The guard is armed again before the
+//!   bytes are read, so a write that races the read is seen next time.
+//! - **For S3.2** (`push::Backend`): [`push_page`] and [`mark_current`].
+//!
+//! Everything that changes the table is queued and applied in
+//! [`flush`], at victory-submit ahead of C4-3's flush, so the table and the
+//! pushes are in queue order ahead of the lists that read them; nothing
+//! here takes a lock of `crate::watch` while holding one of its own but in
+//! [`flush`] (the registry), and the hooks from the watch take only the
+//! event and dirty queues.
+//!
+//! shortcut (build 1): copy-back of shader writes on table pages to the
+//! title (lazy copy-back re-pointed at the tile) is not here yet: build 2.
+//! shortcut: a name with no length (a root view, the raw-address
+//! directory) names up to 4 MiB from the address, counted.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
+
+use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Resource};
+
+use crate::c4table::{SPAN, TILE};
+
+/// A section's page: the section's handle and the 64 KiB page in it.
+pub(crate) type Key = (usize, u64);
+
+/// Title pages the table can stand for.
+const PAGES: usize = (SPAN / TILE) as usize;
+/// How far an ask with no length names.
+const UNSIZED: u64 = 4 << 20;
+/// Flushes a declared shader write keeps its bytes out of pushes.
+const GPU_KEEP: u64 = 2;
+
+/// `VICTORY_S31=1` with C4-3.
+pub(crate) fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var_os("VICTORY_S31").is_some_and(|v| v == "1");
+        let on = asked && crate::c4read::on();
+        if asked && !on {
+            tracing::warn!("S3.1 (VICTORY_S31=1) needs VICTORY_C4_TABLE=1 and VICTORY_C4_READ=1: off");
+        } else if on {
+            tracing::info!(
+                "S3.1 on (VICTORY_S31=1): section views at home in the C4 table, a tile per physical page named to the card"
+            );
+        }
+        on
+    })
+}
+
+/// Per title page: the key it shows, as `(section id + 1) << 40 | page`
+/// (0: none).
+fn keys() -> &'static [AtomicU64] {
+    static KEYS: OnceLock<Box<[AtomicU64]>> = OnceLock::new();
+    KEYS.get_or_init(|| (0..PAGES).map(|_| AtomicU64::new(0)).collect())
+}
+
+/// A bit per title page: named to the card since it was last mapped.
+fn named_bits() -> &'static [AtomicU64] {
+    static NAMED: OnceLock<Box<[AtomicU64]>> = OnceLock::new();
+    NAMED.get_or_init(|| (0..PAGES.div_ceil(64)).map(|_| AtomicU64::new(0)).collect())
+}
+
+/// Section handles by small number, and back.
+static SECTIONS: Mutex<(Vec<usize>, Option<HashMap<usize, u64>>)> = Mutex::new((Vec::new(), None));
+
+fn encode(key: Key) -> u64 {
+    let mut s = SECTIONS.lock().unwrap_or_else(|e| e.into_inner());
+    let (list, ids) = &mut *s;
+    let id = *ids
+        .get_or_insert_with(HashMap::new)
+        .entry(key.0)
+        .or_insert_with(|| {
+            list.push(key.0);
+            list.len() as u64 - 1
+        });
+    (id + 1) << 40 | (key.1 & ((1 << 40) - 1))
+}
+
+fn decode(v: u64) -> Option<Key> {
+    let id = (v >> 40).checked_sub(1)?;
+    let s = SECTIONS.lock().unwrap_or_else(|e| e.into_inner());
+    Some((*s.0.get(id as usize)?, v & ((1 << 40) - 1)))
+}
+
+/// The section page title address `at` shows, if it is a section view the
+/// table can stand for. No lock but the section number's.
+pub(crate) fn key_of(at: usize) -> Option<Key> {
+    if !on() {
+        return None;
+    }
+    let p = at / TILE as usize;
+    decode(keys().get(p)?.load(Relaxed))
+}
+
+enum Event {
+    Mapped(u32, Key),
+    Unmapped(u32, Key),
+    Named(u32),
+    Gpu(Key, u32, u32),
+}
+
+/// What happened since the last flush, in order.
+static EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
+/// Title pages the guards saw opened since the last flush.
+static DIRTY: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
+
+fn events(e: impl IntoIterator<Item = Event>) {
+    EVENTS.lock().unwrap_or_else(|x| x.into_inner()).extend(e);
+}
+
+/// xmem mapped `[at, at + len)` to `section` from `offset` (after the
+/// remap notice of the range).
+pub(crate) fn mapped(at: usize, len: usize, section: usize, offset: u64) {
+    if !on() || len == 0 {
+        return;
+    }
+    let tile = TILE as usize;
+    let mut out = Vec::new();
+    let mut p = at.div_ceil(tile);
+    while (p + 1) * tile <= at + len && p < PAGES {
+        let byte = offset + (p * tile - at) as u64;
+        if byte.is_multiple_of(TILE) {
+            let key = (section, byte / TILE);
+            keys()[p].store(encode(key), Relaxed);
+            out.push(Event::Mapped(p as u32, key));
+        }
+        p += 1;
+    }
+    events(out);
+}
+
+/// What `[at, at + len)` showed is gone.
+pub(crate) fn unmapped(at: usize, len: usize) {
+    if !on() || len == 0 {
+        return;
+    }
+    let tile = TILE as usize;
+    let mut out = Vec::new();
+    let named = named_bits();
+    for p in at / tile..(at + len).div_ceil(tile).min(PAGES) {
+        named[p / 64].fetch_and(!(1 << (p % 64)), Relaxed);
+        let v = keys()[p].swap(0, Relaxed);
+        if let Some(key) = decode(v) {
+            out.push(Event::Unmapped(p as u32, key));
+        }
+    }
+    events(out);
+}
+
+/// The card is handed `[at, at + len)` (a length of 0 or 1: no length).
+pub(crate) fn name(at: u64, len: u64) {
+    if !on() {
+        return;
+    }
+    let len = if len <= 1 {
+        STATS[S_UNSIZED].fetch_add(1, Relaxed);
+        UNSIZED
+    } else {
+        len
+    };
+    let end = at.saturating_add(len).min(SPAN);
+    let named = named_bits();
+    let mut new = Vec::new();
+    for p in (at / TILE) as usize..end.div_ceil(TILE) as usize {
+        let bit = 1u64 << (p % 64);
+        if named[p / 64].load(Relaxed) & bit != 0 {
+            continue;
+        }
+        if named[p / 64].fetch_or(bit, Relaxed) & bit == 0 {
+            new.push(Event::Named(p as u32));
+        }
+    }
+    if !new.is_empty() {
+        STATS[S_NAMED].fetch_add(new.len() as u64, Relaxed);
+        events(new);
+    }
+}
+
+/// Shaders are declared to write `[at, at + len)`: left out of pushes of
+/// those pages for a while (mixed pages).
+pub(crate) fn gpu_wrote(at: u64, len: u64) {
+    if !on() || len == 0 {
+        return;
+    }
+    let mut out = Vec::new();
+    let end = at.saturating_add(len);
+    let mut a = at;
+    while a < end {
+        let page_end = (a / TILE + 1) * TILE;
+        let to = end.min(page_end);
+        if let Some(key) = key_of(a as usize) {
+            out.push(Event::Gpu(key, (a % TILE) as u32, (to - a) as u32));
+        }
+        a = to;
+    }
+    events(out);
+}
+
+/// The guards opened the block at `at` (`crate::watch`'s `unclean`).
+pub(crate) fn dirtied(at: usize) {
+    if !on() {
+        return;
+    }
+    let p = at / TILE as usize;
+    if p >= PAGES || keys()[p].load(Relaxed) == 0 {
+        return;
+    }
+    DIRTY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashSet::new)
+        .insert(p as u32);
+}
+
+struct Page {
+    heap: u32,
+    tile: u32,
+    /// Title pages mapped to the tile in the table.
+    mapped: BTreeSet<u32>,
+    /// The guards' asking number when last pushed.
+    pushed: u64,
+    /// The flush S3.2 last said it current at.
+    current: u64,
+    /// Declared shader writes: offset, bytes, flush.
+    gpu: Vec<(u32, u32, u64)>,
+}
+
+#[derive(Default)]
+struct Registry {
+    /// Every title page showing each key.
+    shown: HashMap<Key, BTreeSet<u32>>,
+    pages: HashMap<Key, Page>,
+    /// Keys to push at the next flush.
+    due: HashSet<Key>,
+    flushes: u64,
+}
+
+static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
+
+fn registry() -> std::sync::MutexGuard<'static, Option<Registry>> {
+    REGISTRY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// S3.2: push `key`'s page at the next flush. False if it has no tile.
+#[allow(dead_code)] // S3.2's `push::install` calls it.
+pub(crate) fn push_page(key: Key) -> bool {
+    let mut g = registry();
+    let Some(r) = g.as_mut() else {
+        return false;
+    };
+    if !r.pages.contains_key(&key) {
+        return false;
+    }
+    r.due.insert(key);
+    true
+}
+
+/// S3.2: `key`'s tile holds what the title has (nothing to push).
+#[allow(dead_code)] // S3.2's `push::install` calls it.
+pub(crate) fn mark_current(key: Key) {
+    let mut g = registry();
+    if let Some(r) = g.as_mut() {
+        let f = r.flushes;
+        if let Some(p) = r.pages.get_mut(&key) {
+            p.current = f;
+        }
+    }
+}
+
+/// The flush number at which S3.2 last marked `key` current, and the
+/// guards' asking at its last push.
+#[allow(dead_code)] // For S3.2.
+pub(crate) fn stamps(key: Key) -> Option<(u64, u64)> {
+    registry()
+        .as_ref()
+        .and_then(|r| r.pages.get(&key).map(|p| (p.current, p.pushed)))
+}
+
+/// Maps title page `t` to `page`'s tile, if no card copy holds it.
+fn map_alias(page: &mut Page, t: u32) {
+    if page.mapped.contains(&t) {
+        return;
+    }
+    if crate::c4read::own_tile(t) {
+        crate::c4read::queue_map(t, Some((page.heap, page.tile)));
+        page.mapped.insert(t);
+        STATS[S_ALIASES_MAPPED].fetch_add(1, Relaxed);
+    } else {
+        STATS[S_HELD].fetch_add(1, Relaxed);
+    }
+}
+
+fn unmap_alias(page: &mut Page, t: u32) {
+    if page.mapped.remove(&t) {
+        crate::c4read::disown_tile(t);
+        crate::c4read::queue_map(t, None);
+    }
+}
+
+/// victory-submit, ahead of C4-3's flush: the events since the last one
+/// change the table; new and changed pages are staged for the push.
+pub(crate) fn flush(device: &ID3D12Device) {
+    if !on() {
+        return;
+    }
+    let started = std::time::Instant::now();
+    let events = std::mem::take(&mut *EVENTS.lock().unwrap_or_else(|e| e.into_inner()));
+    let dirty = DIRTY.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let mut g = registry();
+    let r = g.get_or_insert_with(Registry::default);
+    r.flushes += 1;
+    let flushes = r.flushes;
+    for e in events {
+        match e {
+            Event::Mapped(t, key) => {
+                r.shown.entry(key).or_default().insert(t);
+                if let Some(page) = r.pages.get_mut(&key) {
+                    map_alias(page, t);
+                }
+            }
+            Event::Unmapped(t, key) => {
+                let empty = r.shown.get_mut(&key).is_some_and(|s| {
+                    s.remove(&t);
+                    s.is_empty()
+                });
+                if let Some(page) = r.pages.get_mut(&key) {
+                    unmap_alias(page, t);
+                }
+                if empty {
+                    r.shown.remove(&key);
+                    if let Some(mut page) = r.pages.remove(&key) {
+                        for t in std::mem::take(&mut page.mapped) {
+                            crate::c4read::disown_tile(t);
+                            crate::c4read::queue_map(t, None);
+                        }
+                        crate::c4read::give_tile_later(page.heap, page.tile);
+                        r.due.remove(&key);
+                        STATS[S_TILES_GONE].fetch_add(1, Relaxed);
+                    }
+                }
+            }
+            Event::Named(t) => {
+                let Some(key) = decode(keys()[t as usize].load(Relaxed)) else {
+                    STATS[S_NOT_VIEW].fetch_add(1, Relaxed);
+                    continue;
+                };
+                if r.pages.contains_key(&key) {
+                    continue;
+                }
+                let Some((heap, tile)) = crate::c4read::one_tile(device) else {
+                    STATS[S_NO_TILE].fetch_add(1, Relaxed);
+                    continue;
+                };
+                let mut page = Page {
+                    heap,
+                    tile,
+                    mapped: BTreeSet::new(),
+                    pushed: 0,
+                    current: 0,
+                    gpu: Vec::new(),
+                };
+                let shown: Vec<u32> = r
+                    .shown
+                    .get(&key)
+                    .map(|s| s.iter().copied().collect())
+                    .unwrap_or_default();
+                for a in shown {
+                    map_alias(&mut page, a);
+                }
+                r.pages.insert(key, page);
+                r.due.insert(key);
+                STATS[S_TILES_MADE].fetch_add(1, Relaxed);
+            }
+            Event::Gpu(key, off, len) => {
+                if let Some(page) = r.pages.get_mut(&key) {
+                    page.gpu.push((off, len, flushes));
+                    STATS[S_GPU_RANGES].fetch_add(1, Relaxed);
+                }
+            }
+        }
+    }
+    for t in dirty.into_iter().flatten() {
+        if let Some(key) = decode(keys()[t as usize].load(Relaxed))
+            && r.pages.contains_key(&key)
+        {
+            r.due.insert(key);
+        }
+    }
+    let due: Vec<Key> = r.due.drain().collect();
+    for key in due {
+        let Some(page) = r.pages.get_mut(&key) else {
+            continue;
+        };
+        page.gpu.retain(|g| g.2 + GPU_KEEP > flushes);
+        // The title address to read: any that shows the page.
+        let Some(&t) = page
+            .mapped
+            .iter()
+            .next()
+            .or_else(|| r.shown.get(&key).and_then(|s| s.iter().next()))
+        else {
+            continue;
+        };
+        let at = t as usize * TILE as usize;
+        // The guard first, then the read: a write after it is seen.
+        let Some((now, _)) = crate::watch::writes(at, at + TILE as usize, true) else {
+            STATS[S_UNGUARDED].fetch_add(1, Relaxed);
+            continue;
+        };
+        let Some(dst) = crate::c4read::heap_buffer(device, page.heap) else {
+            STATS[S_NO_TILE].fetch_add(1, Relaxed);
+            continue;
+        };
+        let pieces = around(&page.gpu);
+        if pieces.len() != 1 {
+            STATS[S_MIXED].fetch_add(1, Relaxed);
+        }
+        let mut ok = true;
+        for (off, len) in pieces {
+            ok &= stage(device, &dst, page.tile, at, off, len);
+        }
+        if ok {
+            page.pushed = now;
+            STATS[S_PUSHED].fetch_add(1, Relaxed);
+        } else {
+            STATS[S_PUSH_FAILED].fetch_add(1, Relaxed);
+        }
+    }
+    STATS[S_LIVE].store(r.pages.len() as u64, Relaxed);
+    STATS[S_FLUSH_US].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+}
+
+fn stage(
+    device: &ID3D12Device,
+    dst: &ID3D12Resource,
+    tile: u32,
+    at: usize,
+    off: u32,
+    len: u32,
+) -> bool {
+    STATS[S_PUSHED_BYTES].fetch_add(u64::from(len), Relaxed);
+    crate::c4push::stage(
+        device,
+        dst,
+        u64::from(tile) * TILE + u64::from(off),
+        at + off as usize,
+        len as usize,
+    )
+}
+
+/// The parts of a page outside the declared shader writes: (offset, bytes).
+fn around(gpu: &[(u32, u32, u64)]) -> Vec<(u32, u32)> {
+    let mut cut: Vec<(u32, u32)> = gpu.iter().map(|g| (g.0, g.0 + g.1)).collect();
+    cut.sort_unstable();
+    let mut out = Vec::new();
+    let mut at = 0u32;
+    for (from, to) in cut {
+        if from > at {
+            out.push((at, from - at));
+        }
+        at = at.max(to);
+    }
+    let page = TILE as u32;
+    if at < page {
+        out.push((at, page - at));
+    }
+    out
+}
+
+const S_NAMED: usize = 0;
+const S_UNSIZED: usize = 1;
+const S_NOT_VIEW: usize = 2;
+const S_NO_TILE: usize = 3;
+const S_TILES_MADE: usize = 4;
+const S_TILES_GONE: usize = 5;
+const S_ALIASES_MAPPED: usize = 6;
+const S_HELD: usize = 7;
+const S_GPU_RANGES: usize = 8;
+const S_MIXED: usize = 9;
+const S_PUSHED: usize = 10;
+const S_PUSHED_BYTES: usize = 11;
+const S_PUSH_FAILED: usize = 12;
+const S_UNGUARDED: usize = 13;
+const S_FLUSH_US: usize = 14;
+const S_LIVE: usize = 15;
+const S_PLACED: usize = 16;
+static STATS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
+
+/// A host copy was placed on the table (`Shadow::tabled`).
+pub(crate) fn placed() {
+    STATS[S_PLACED].fetch_add(1, Relaxed);
+}
+
+/// The frame line.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn line(frames: f64) {
+    if !on() || frames <= 0.0 {
+        return;
+    }
+    let s: Vec<f64> = STATS
+        .iter()
+        .enumerate()
+        .map(|(i, v)| if i == S_LIVE { v.load(Relaxed) } else { v.swap(0, Relaxed) } as f64)
+        .collect();
+    let f = |i: usize| s[i] / frames;
+    tracing::info!(
+        "S3.1 per frame: {:.1} copies placed on the table, {:.1} pages named ({:.1} asks with no length), {:.1} not views; tiles {:.1} made, {:.1} gone, {} live ({:.0} MB), {:.1} with no tile; aliases {:.1} mapped, {:.1} held by card copies; pushes {:.1} ({:.2} MB, {:.1} mixed, {:.1} declared ranges kept out, {:.1} failed, {:.1} unguarded); {:.3} ms of flush",
+        f(S_PLACED),
+        f(S_NAMED),
+        f(S_UNSIZED),
+        f(S_NOT_VIEW),
+        f(S_TILES_MADE),
+        f(S_TILES_GONE),
+        s[S_LIVE],
+        s[S_LIVE] * TILE as f64 / 1e6,
+        f(S_NO_TILE),
+        f(S_ALIASES_MAPPED),
+        f(S_HELD),
+        f(S_PUSHED),
+        f(S_PUSHED_BYTES) / 1e6,
+        f(S_MIXED),
+        f(S_GPU_RANGES),
+        f(S_PUSH_FAILED),
+        f(S_UNGUARDED),
+        f(S_FLUSH_US) / 1e3,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::around;
+
+    #[test]
+    fn pushes_go_around_declared_writes() {
+        assert_eq!(around(&[]), vec![(0, 65536)]);
+        assert_eq!(around(&[(0, 100, 1)]), vec![(100, 65436)]);
+        assert_eq!(
+            around(&[(200, 100, 1), (250, 100, 1), (1000, 24, 2)]),
+            vec![(0, 200), (350, 650), (1024, 64512)]
+        );
+        assert_eq!(around(&[(0, 65536, 1)]), vec![]);
+    }
+}

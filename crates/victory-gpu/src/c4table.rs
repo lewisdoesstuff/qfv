@@ -253,7 +253,10 @@ fn queue(changes: Vec<(u32, bool)>) {
 /// there (victory-submit).
 pub(crate) fn flush(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
     // C4-3's copies on real tiles: not gated by C4-2a's bit (their table
-    // tiles must be there before shaders read through them).
+    // tiles must be there before shaders read through them). S3.1's table
+    // changes and pushes first: its changes go in C4-3's flush, its pushes
+    // in R1's below.
+    crate::s31::flush(device);
     crate::c4read::flush(device, queue);
     // R1's registered ranges (`crate::c4push`), onto their tiles once the
     // table holds them.

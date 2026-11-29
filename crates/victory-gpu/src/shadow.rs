@@ -108,7 +108,12 @@ pub(crate) struct Shadow {
     /// the title's own bytes and nothing is copied either way. The heap,
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
-    place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// No heap: S3.1's placement on the C4 table (`crate::s31`): `buffer`
+    /// is the table, the offset of title address `a` in it is `a` itself.
+    place: Option<(
+        Option<windows::Win32::Graphics::Direct3D12::ID3D12Heap>,
+        u64,
+    )>,
     /// With [`unaligned_on_tiles`]: the bytes from the first byte of the
     /// copy's buffers (card side and CPU side alike) to `start`. A card copy
     /// of a title buffer that starts off a 64 KiB line is made from the line
@@ -3397,7 +3402,9 @@ impl Drop for Shadow {
         }
         if self.place.is_some() {
             // Never counted with the copies (`Shadow::placed`).
-            crate::inplace::gone(self.window, self.len);
+            if !self.is_table() {
+                crate::inplace::gone(self.window, self.len);
+            }
             return;
         }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
@@ -3894,8 +3901,41 @@ impl Shadow {
         LIVE[1].fetch_sub(len, Ordering::Relaxed);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
-        shadow.place = Some((placed.heap, placed.bias));
+        shadow.place = Some((Some(placed.heap), placed.bias));
         shadow
+    }
+
+    /// S3.1 (`crate::s31`): title memory `[start, start + len)`, all of it
+    /// section views, on the C4 table: shaders reach a title address at the
+    /// table's address plus it, on the tile of the physical page it shows.
+    /// Nothing is copied by the copy; pages are named to the card as they
+    /// are asked for ([`find`]) and pushed by `crate::s31`.
+    #[cfg(windows)]
+    fn tabled(start: u64, len: u64, window: bool) -> Option<Shadow> {
+        if !crate::s31::on() || start.checked_add(len)? > crate::c4table::SPAN {
+            return None;
+        }
+        if matches!(
+            crate::inplace::cover(start as usize, len as usize),
+            crate::inplace::Cover::None | crate::inplace::Cover::Holes
+        ) {
+            return None;
+        }
+        let host = host()?;
+        let (table, va) = crate::c4read::table(&host.device)?;
+        let mut shadow = Shadow::new(table, start as *mut u8, va + start, start, len);
+        LIVE[0].fetch_sub(1, Ordering::Relaxed);
+        LIVE[1].fetch_sub(len, Ordering::Relaxed);
+        *shadow.watched.get_mut() = NOT_WATCHED;
+        shadow.window = window;
+        shadow.place = Some((None, start));
+        crate::s31::placed();
+        Some(shadow)
+    }
+
+    /// Whether the copy is S3.1's placement on the table.
+    pub(crate) fn is_table(&self) -> bool {
+        self.place.as_ref().is_some_and(|p| p.0.is_none())
     }
 
     /// Notes the card side's staging buffer made (`crate::hang_ring`).
@@ -4217,6 +4257,11 @@ impl Shadow {
         // inside this one with a copy of its own, a texture in it) is not
         // told: the card's writes are not seen by write watching.
         if self.place.is_some() {
+            // S3.1: pushes leave those bytes out (mixed pages).
+            #[cfg(windows)]
+            if self.is_table() {
+                crate::s31::gpu_wrote(address, len.min(self.left(address)));
+            }
             // Home memory (`crate::vram_home::declare`): the flight's writes
             // all the same, for the CPU's reads of it to wait for.
             #[cfg(windows)]
@@ -6619,7 +6664,26 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
 /// len)`, made on first use. A `len` of 0 or 1 is an ask without a length
 /// (a root view: the caller reads on to the copy's end).
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    lookup(address, len, false)
+    named(lookup(address, len, false), address, len)
+}
+
+/// S3.1: what the card is handed in a copy on the table is named to it
+/// (`crate::s31::name`), up to the copy's end.
+fn named(found: Option<Arc<Shadow>>, address: u64, len: u64) -> Option<Arc<Shadow>> {
+    #[cfg(windows)]
+    if let Some(s) = &found
+        && s.is_table()
+    {
+        let len = if len <= 1 {
+            len
+        } else {
+            len.min(s.left(address))
+        };
+        crate::s31::name(address, len);
+    }
+    #[cfg(not(windows))]
+    let _ = (address, len);
+    found
 }
 
 /// As [`find`], for an ask that is done with the copy when its list has
@@ -6644,7 +6708,7 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
     if !fine() {
         return find(address, len);
     }
-    lookup(address, len, true)
+    named(lookup(address, len, true), address, len)
 }
 
 /// Counts the changes of the tables [`lookup`] reads that can change what an
@@ -7094,6 +7158,12 @@ fn lookup_tables(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
+        // S3.1: section views on the C4 table.
+        #[cfg(windows)]
+        if let Some(tabled) = Shadow::tabled(key.0, len, false) {
+            entry.shadow = Some(Arc::new(tabled));
+            return entry.shadow.clone();
+        }
         if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
@@ -7383,6 +7453,15 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     let home = None;
     if let Some(placed) = home.or_else(|| crate::inplace::place_for(start, len, true)) {
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
+        note(&shadow);
+        map.insert((start, len), shadow.clone());
+        tables_changed(Changed::LooseInPlace);
+        return Some(shadow);
+    }
+    // S3.1: section views on the C4 table.
+    #[cfg(windows)]
+    if let Some(tabled) = Shadow::tabled(start, len, true) {
+        let shadow = Arc::new(tabled);
         note(&shadow);
         map.insert((start, len), shadow.clone());
         tables_changed(Changed::LooseInPlace);

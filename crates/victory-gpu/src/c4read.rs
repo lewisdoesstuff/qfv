@@ -78,6 +78,9 @@ static TABLE_VA: AtomicU64 = AtomicU64::new(0);
 
 struct PoolHeap {
     heap: ID3D12Heap,
+    /// A buffer placed over all of the heap (S3.1's pushes), made on first
+    /// use.
+    whole: Option<ID3D12Resource>,
     tiles: u32,
     /// Free runs of tiles (first, count), in order and apart.
     free: Vec<(u32, u32)>,
@@ -175,6 +178,7 @@ fn allocate(device: &ID3D12Device, n: u32) -> Option<(u32, ID3D12Heap, Vec<(u32,
     STATS[S_HEAP_TILES].fetch_add(u64::from(tiles), Relaxed);
     let mut h = PoolHeap {
         heap,
+        whole: None,
         tiles,
         free: vec![(0, tiles)],
     };
@@ -248,6 +252,94 @@ fn own(first: u32, n: u32) -> bool {
     true
 }
 
+/// S3.1 (`crate::s31`): title tile `t` alone, if no copy holds it.
+pub(crate) fn own_tile(t: u32) -> bool {
+    own(t, 1)
+}
+
+/// S3.1: title tile `t`, taken with [`own_tile`], is let go.
+pub(crate) fn disown_tile(t: u32) {
+    let mut owned = OWNED.lock().unwrap_or_else(|e| e.into_inner());
+    if owned.get(&t) == Some(&1) {
+        owned.remove(&t);
+    }
+}
+
+/// S3.1: title tile `t` maps to the pool's tile (heap index, tile) at the
+/// next flush, or to nothing.
+pub(crate) fn queue_map(t: u32, to: Option<(u32, u32)>) {
+    PENDING.lock().unwrap_or_else(|e| e.into_inner()).push((
+        t,
+        1,
+        to.map(|(heap, tile)| (heap, vec![(tile, 1)])),
+    ));
+}
+
+/// S3.1: one tile of the pool: the heap's index and the tile in it.
+pub(crate) fn one_tile(device: &ID3D12Device) -> Option<(u32, u32)> {
+    let (heap, _, runs) = allocate(device, 1)?;
+    Some((heap, runs.first()?.0))
+}
+
+/// S3.1: a tile from [`one_tile`] goes back once the card is done with it.
+pub(crate) fn give_tile_later(heap: u32, tile: u32) {
+    RETIRED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(Retired(FLUSHES.load(Relaxed), heap, vec![(tile, 1)], None));
+}
+
+/// S3.1: a buffer placed over all of pool heap `heap` (its offset: tile ×
+/// 64 KiB), made on first use.
+pub(crate) fn heap_buffer(device: &ID3D12Device, heap: u32) -> Option<ID3D12Resource> {
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let h = pool.get_mut(heap as usize)?;
+    if let Some(b) = &h.whole {
+        return Some(b.clone());
+    }
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation over all of our heap.
+    unsafe {
+        device
+            .CreatePlacedResource(
+                &h.heap,
+                0,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: u64::from(h.tiles) * TILE,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut made,
+            )
+            .ok()?;
+    }
+    let made = made?;
+    crate::host::name(&made, || format!("S3.1 push target over C4-3 heap {heap}"));
+    h.whole = Some(made.clone());
+    Some(made)
+}
+
+/// S3.1: the table's buffer and GPU address.
+pub(crate) fn table(device: &ID3D12Device) -> Option<(ID3D12Resource, u64)> {
+    let table = crate::c4table::table_buffer(device)?;
+    if TABLE_VA.load(Relaxed) == 0 {
+        // SAFETY: a plain query.
+        TABLE_VA.store(unsafe { table.GetGPUVirtualAddress() }, Relaxed);
+    }
+    Some((table.clone(), TABLE_VA.load(Relaxed)))
+}
+
 /// A table change not yet applied: first title tile, count, and the heap's
 /// index and tiles to map there (none: null).
 type Change = (u32, u32, Option<(u32, Vec<(u32, u32)>)>);
@@ -255,7 +347,7 @@ static PENDING: Mutex<Vec<Change>> = Mutex::new(Vec::new());
 
 /// A copy's tiles and buffer let go, waiting for the card: the flush number
 /// it was let go after, the heap's index, its runs, and the buffer.
-struct Retired(u64, u32, Vec<(u32, u32)>, ID3D12Resource);
+struct Retired(u64, u32, Vec<(u32, u32)>, Option<ID3D12Resource>);
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Retired {}
 static RETIRED: Mutex<Vec<Retired>> = Mutex::new(Vec::new());
@@ -354,7 +446,7 @@ impl Drop for Backing {
                 FLUSHES.load(Relaxed),
                 self.heap,
                 std::mem::take(&mut self.runs),
-                self.buffer.clone(),
+                Some(self.buffer.clone()),
             ));
     }
 }
@@ -530,7 +622,7 @@ pub(crate) fn flush(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
             let freed: u32 = runs.iter().map(|r| r.1).sum();
             STATS[S_GONE_TILES].fetch_add(u64::from(freed), Relaxed);
             pool[heap as usize].give(&runs);
-            gone.push(Gone(buffer));
+            gone.extend(buffer.map(Gone));
         }
         drop(pool);
         reap(gone);

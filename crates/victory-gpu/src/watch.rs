@@ -1643,6 +1643,9 @@ fn unclean(g: &mut Guards, block: usize, why: u8) {
     crate::hints::marked(block);
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::poolcensus::opened(block * BLOCK, why);
+    // S3.1: a page on a tile is pushed again.
+    #[cfg(windows)]
+    crate::s31::dirtied(block * BLOCK);
     // The light refresh: not known by its bit from now on ([`PUBLISHED`];
     // nothing to do where no bit was ever set). Before the caller gives
     // write access back.
@@ -4932,6 +4935,7 @@ pub(crate) fn lazy_line(frames: f64) {
     titlemeter::line(frames);
     remap_line(frames);
     crate::c4table::line(frames);
+    crate::s31::line(frames);
     crate::vram_home::line(frames);
     notwatched::line(frames);
     cold::line(frames);

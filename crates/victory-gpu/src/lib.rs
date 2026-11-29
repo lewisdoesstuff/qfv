@@ -287,6 +287,8 @@ pub mod resource;
 mod reuse_count;
 pub mod root;
 #[cfg(windows)]
+mod s31;
+#[cfg(windows)]
 mod safe_copy;
 #[cfg(windows)]
 mod sampler;
