@@ -103,12 +103,79 @@ fn ours() -> bool {
 static REGIONS: RwLock<BTreeMap<usize, (usize, u32)>> = RwLock::new(BTreeMap::new());
 
 fn protection(at: usize) -> u32 {
+    if nested() {
+        return nested_protection(at);
+    }
     let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
     regions
         .range(..=at)
         .next_back()
         .filter(|(_, (end, _))| at < *end)
         .map_or(0, |(_, (_, protect))| *protect)
+}
+
+/// `VICTORY_REGION_NESTED` (toggled!, live, off): [`protection`] from
+/// reservations and the parts xmem allocated into them kept apart: an
+/// address in a part has the part's protection, any other address in a
+/// reservation the reservation's. In the one map both share, a part hides
+/// the reservation from the addresses after it (0, "other"), and a part at
+/// the reservation's start replaces it.
+pub(crate) fn nested() -> bool {
+    crate::toggled!("VICTORY_REGION_NESTED")
+}
+
+static RESERVATIONS: RwLock<BTreeMap<usize, (usize, u32)>> = RwLock::new(BTreeMap::new());
+static PARTS: RwLock<BTreeMap<usize, (usize, u32)>> = RwLock::new(BTreeMap::new());
+
+fn containing(map: &RwLock<BTreeMap<usize, (usize, u32)>>, at: usize) -> Option<u32> {
+    let m = map.read().unwrap_or_else(|e| e.into_inner());
+    m.range(..=at)
+        .next_back()
+        .filter(|(_, (end, _))| at < *end)
+        .map(|(_, (_, protect))| *protect)
+}
+
+fn nested_protection(at: usize) -> u32 {
+    containing(&PARTS, at)
+        .or_else(|| containing(&RESERVATIONS, at))
+        .unwrap_or(0)
+}
+
+fn insert(map: &RwLock<BTreeMap<usize, (usize, u32)>>, at: usize, len: usize, protect: u32) {
+    let end = at.saturating_add(len);
+    let mut m = map.write().unwrap_or_else(|e| e.into_inner());
+    // What it covers is gone (a new reservation, a new part there).
+    let gone: Vec<usize> = m.range(at..end).map(|(&k, _)| k).collect();
+    for k in gone {
+        m.remove(&k);
+    }
+    m.insert(at, (end, protect));
+}
+
+/// A title reservation (`watch::title_memory_reserved`): as [`reserved`],
+/// and for [`nested`], kept apart from parts, whose inside it drops.
+pub(crate) fn reservation(at: usize, len: usize, protect: u32) {
+    reserved(at, len, protect);
+    if len == 0 {
+        return;
+    }
+    insert(&RESERVATIONS, at, len, protect);
+    let end = at.saturating_add(len);
+    let mut parts = PARTS.write().unwrap_or_else(|e| e.into_inner());
+    let gone: Vec<usize> = parts.range(at..end).map(|(&k, _)| k).collect();
+    for k in gone {
+        parts.remove(&k);
+    }
+}
+
+/// A part xmem allocated into a reservation (`hints::title_memory_within_hint`):
+/// as [`reserved`], and for [`nested`], kept apart.
+pub(crate) fn part(at: usize, len: usize, protect: u32) {
+    reserved(at, len, protect);
+    if len == 0 {
+        return;
+    }
+    insert(&PARTS, at, len, protect);
 }
 
 /// A title reservation (`watch::title_memory_reserved`), or a part xmem
@@ -121,6 +188,29 @@ pub(crate) fn reserved(at: usize, len: usize, protect: u32) {
     }
     let mut regions = REGIONS.write().unwrap_or_else(|e| e.into_inner());
     regions.insert(at, (at.saturating_add(len), protect));
+}
+
+#[cfg(test)]
+mod nested_tests {
+    /// A part hides its reservation only inside itself.
+    #[test]
+    fn a_part_hides_its_reservation_only_inside_it() {
+        let base = 0x7f00_0000_0000;
+        super::reservation(base, 0x100_0000, 0x2004);
+        super::part(base, 0x10_0000, 0x8404);
+        super::part(base + 0x40_0000, 0x10_0000, 0x4);
+        let p = super::nested_protection;
+        assert_eq!(p(base), 0x8404);
+        assert_eq!(p(base + 0x20_0000), 0x2004);
+        assert_eq!(p(base + 0x40_0000), 0x4);
+        assert_eq!(p(base + 0x80_0000), 0x2004);
+        assert_eq!(p(base + 0x100_0000), 0);
+        // The one map: past a part, nothing.
+        assert_eq!(super::protection(base + 0x20_0000), 0);
+        // A new reservation drops the parts inside it.
+        super::reservation(base, 0x100_0000, 0x2404);
+        assert_eq!(p(base), 0x2404);
+    }
 }
 
 /// The title wrote back `[start, start + len)`.
@@ -531,7 +621,8 @@ fn guard_line(secs: f64) {
         })
         .collect();
     tracing::info!(
-        "the guards, a second, by the title reservations' protection (our handler's time; the system's dispatch is more): {}",
+        "the guards, a second, by the title reservations' protection (VICTORY_REGION_NESTED={}; our handler's time; the system's dispatch is more): {}",
+        u8::from(nested()),
         text.join("; ")
     );
 }

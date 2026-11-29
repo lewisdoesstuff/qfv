@@ -302,7 +302,7 @@ pub fn title_memory_within_hint(at: usize, len: usize, protect: u32, kind: u32) 
     // The protection of a part split off a reservation (step 3's GPU-bits
     // rule, `crate::writeback`), in every build.
     #[cfg(windows)]
-    crate::writeback::reserved(at, len, protect);
+    crate::writeback::part(at, len, protect);
     #[cfg(feature = "diagnostics")]
     on::within(at, len, protect, kind);
     #[cfg(not(feature = "diagnostics"))]
