@@ -1,27 +1,30 @@
-//! `VICTORY_CLWB_HOOK=1` (off by default; a counter passenger, step 3,
-//! victory-notes gdk-survey-2026-11-29.md item 2): the title's own
-//! write-backs of cached-garlic memory, against the write watch.
+//! `VICTORY_CLWB_HOOK=1` (off by default; step 3, victory-notes
+//! gdk-survey-2026-11-29.md item 2): the title's own write-backs of
+//! cached-garlic memory, against the guards' faults; and, always, what the
+//! guards cost by the protection of the title's reservations.
 //!
 //! Protection 0x2004 is cached garlic on the console: CPU-cached, GPU
 //! read-write, not coherent. The title writes its CPU lines back before the
 //! GPU reads them, through a helper (image offset 0x4e4b670, `start` in rcx,
 //! `length` in rdx, `clwb` per 64-byte line; 33 callers) and one inlined
 //! loop (+0x532f1b0, not hooked). The exe has no `clflush`. If those
-//! write-backs cover what the write watch finds written, they are an exact
-//! dirty signal: no write watch, guards or hashing for that memory, and no
-//! copy-back of shader writes there.
+//! write-backs cover what the guards find written, they are an exact dirty
+//! signal: no guards, faults or hashing for that memory.
 //!
-//! With the switch on, the loader points the helper's entry at [`thunk`],
-//! which notes the range ([`note`]) and returns: the PC needs no write-back.
-//! The write watch's walks ([`walked`]) count, per protection of the title's
-//! reservation, the pages found written and how many of them a write-back
-//! named since the line before last. The line ([`line`], every 5 s): the
-//! calls and bytes a second, and per protection the pages found written, the
-//! share covered, and the pages written back.
+//! Run 727: 46-55k write-back calls a second, all into 0x2004 memory, which
+//! the write watch does not track (its pages are guarded); the first hook
+//! took locks on every call and cost about 30 ms of wall. Now the thunk
+//! ([`note`]) and the guard fault handler ([`faulted`]) only push onto a
+//! buffer of their thread's own; the line ([`line`], every 5 s) drains them
+//! and does the matching. A guard fault in one span counts as covered when
+//! a write-back named its page in that span or the next (the title writes,
+//! then writes back). `VICTORY_CLWB_RECORD` (toggled!, on) turns the
+//! recording off live, leaving a hook that returns at once: an in-run A/B
+//! of the hook's own cost.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 /// Image offset of the title's write-back helper (game_scarlett_master.exe
 /// 1.0.2.1), and its first 16 bytes (`lea rax, [rdx+rcx-1]; and rcx, -64;
@@ -35,6 +38,12 @@ pub const HELPER_BYTES: [u8; 16] = [
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_CLWB_HOOK").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_CLWB_RECORD` (toggled!, live, on): with the hook in, whether it
+/// records what it is given.
+fn record() -> bool {
+    crate::toggled!("VICTORY_CLWB_RECORD", on)
 }
 
 /// The loader's word on the patch at [`HELPER`] (`Done`, `Differs`, ...).
@@ -57,18 +66,41 @@ pub fn entry_code() -> Vec<u8> {
 
 const PAGE: usize = 4096;
 
-/// Pages written back: since the last line (0) and in the span before (1).
-static PAGES: Mutex<[Option<HashSet<usize>>; 2]> = Mutex::new([None, None]);
+/// A thread's own buffers, drained by [`line`]: ranges written back, and
+/// addresses of guard faults.
+#[derive(Default)]
+struct Buf {
+    backs: Mutex<Vec<(usize, usize)>>,
+    faults: Mutex<Vec<usize>>,
+}
+
+static BUFS: Mutex<Vec<Arc<Buf>>> = Mutex::new(Vec::new());
+
+thread_local! {
+    static MINE: Arc<Buf> = {
+        let b = Arc::new(Buf::default());
+        BUFS.lock().unwrap_or_else(|e| e.into_inner()).push(b.clone());
+        b
+    };
+    /// This thread is one of ours (named victory-...): 0 not asked yet, 1
+    /// no, 2 yes.
+    static OURS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+fn ours() -> bool {
+    OURS.with(|o| {
+        if o.get() == 0 {
+            let mine = std::thread::current()
+                .name()
+                .is_some_and(|n| n.starts_with("victory"));
+            o.set(1 + u8::from(mine));
+        }
+        o.get() == 2
+    })
+}
 
 /// The title's reservations: start -> (end, protection).
 static REGIONS: RwLock<BTreeMap<usize, (usize, u32)>> = RwLock::new(BTreeMap::new());
-
-/// Since the last line: calls, bytes written back.
-static CALLS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-
-/// Since the last line, by protection: pages the write watch found
-/// written, of them written back, and pages written back.
-static BY_PROTECT: Mutex<Option<HashMap<u32, [u64; 3]>>> = Mutex::new(None);
 
 fn protection(at: usize) -> u32 {
     let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
@@ -79,15 +111,10 @@ fn protection(at: usize) -> u32 {
         .map_or(0, |(_, (_, protect))| *protect)
 }
 
-fn count(protect: u32, field: usize, n: u64) {
-    let mut by = BY_PROTECT.lock().unwrap_or_else(|e| e.into_inner());
-    by.get_or_insert_with(HashMap::new)
-        .entry(protect)
-        .or_default()[field] += n;
-}
-
-/// A title reservation (`watch::title_memory_reserved`). Kept whatever
-/// the switches: [`skip_declared`] and [`changed_back`] read it too.
+/// A title reservation (`watch::title_memory_reserved`), or a part xmem
+/// allocated into one (`hints::title_memory_within_hint`). Kept whatever
+/// the switches: [`skip_declared`], [`changed_back`] and the guard costs
+/// read it.
 pub(crate) fn reserved(at: usize, len: usize, protect: u32) {
     if len == 0 {
         return;
@@ -98,20 +125,58 @@ pub(crate) fn reserved(at: usize, len: usize, protect: u32) {
 
 /// The title wrote back `[start, start + len)`.
 pub extern "C" fn note(start: usize, len: usize) {
-    CALLS[0].fetch_add(1, Relaxed);
-    CALLS[1].fetch_add(len as u64, Relaxed);
-    if len == 0 {
+    if !record() {
         return;
     }
-    let (first, last) = (start / PAGE, (start + len - 1) / PAGE);
-    {
-        let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
-        let set = pages[0].get_or_insert_with(HashSet::new);
-        for page in first..=last {
-            set.insert(page);
-        }
+    MINE.with(|b| {
+        b.backs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((start, len))
+    });
+}
+
+/// The guards' costs by the protection of the title's reservation: 0x2004,
+/// 0x2404, 0x22004, the rest. Since the last line, each: faults on the
+/// title's threads, on ours, their handler's ns; `VirtualProtect` calls
+/// that guard (read-only or no access), their ns and bytes; calls that open,
+/// their ns.
+static GUARD: [[AtomicU64; 8]; 4] = [const { [const { AtomicU64::new(0) }; 8] }; 4];
+
+fn bucket(protect: u32) -> usize {
+    match protect {
+        0x2004 => 0,
+        0x2404 => 1,
+        0x22004 => 2,
+        _ => 3,
     }
-    count(protection(start), 2, (last - first + 1) as u64);
+}
+
+/// `watch`'s fault handler took a write to a guarded page at `at`, in `ns`
+/// (our handler's own time; the system's dispatch of the exception, some
+/// microseconds more, is not in it).
+pub(crate) fn faulted(at: usize, ns: u64) {
+    let g = &GUARD[bucket(protection(at))];
+    g[usize::from(ours())].fetch_add(1, Relaxed);
+    g[2].fetch_add(ns, Relaxed);
+    if on() && record() {
+        MINE.with(|b| b.faults.lock().unwrap_or_else(|e| e.into_inner()).push(at));
+    }
+}
+
+/// `watch`'s `VirtualProtect` of `len` bytes at `at` to `protect`, in `ns`.
+pub(crate) fn protected(at: usize, len: usize, protect: u32, ns: u64) {
+    const PAGE_NOACCESS: u32 = 1;
+    const PAGE_READONLY: u32 = 2;
+    let g = &GUARD[bucket(protection(at))];
+    if protect & 0xff == PAGE_READONLY || protect & 0xff == PAGE_NOACCESS {
+        g[3].fetch_add(1, Relaxed);
+        g[4].fetch_add(ns, Relaxed);
+        g[5].fetch_add(len as u64, Relaxed);
+    } else {
+        g[6].fetch_add(1, Relaxed);
+        g[7].fetch_add(ns, Relaxed);
+    }
 }
 
 /// The helper's replacement: the title's registers as a call leaves them
@@ -150,33 +215,6 @@ pub unsafe extern "C" fn thunk() {
         "ret",
         note = sym note,
     );
-}
-
-/// The write watch found the 4 KiB pages at `found` written (addresses).
-pub(crate) fn walked(found: &[usize]) {
-    if !on() || found.is_empty() {
-        return;
-    }
-    let mut tally: HashMap<u32, [u64; 2]> = HashMap::new();
-    {
-        let pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
-        for &at in found {
-            let page = at / PAGE;
-            let covered = pages
-                .iter()
-                .any(|set| set.as_ref().is_some_and(|s| s.contains(&page)));
-            let t = tally.entry(protection(at)).or_default();
-            t[0] += 1;
-            t[1] += u64::from(covered);
-        }
-    }
-    let mut by = BY_PROTECT.lock().unwrap_or_else(|e| e.into_inner());
-    let by = by.get_or_insert_with(HashMap::new);
-    for (protect, [dirty, covered]) in tally {
-        let e = by.entry(protect).or_default();
-        e[0] += dirty;
-        e[1] += covered;
-    }
 }
 
 /// Whether the title's reservation at `at` gives the GPU no write: read-only
@@ -249,39 +287,105 @@ pub(crate) fn line(secs: f64) {
             writes as f64 / secs,
         );
     }
-    if !on() {
-        return;
+    guard_line(secs);
+    if on() {
+        hook_line(secs);
     }
-    let [calls, bytes] = [0, 1].map(|i| CALLS[i].swap(0, Relaxed));
-    let by = BY_PROTECT
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-        .unwrap_or_default();
-    {
-        let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
-        pages[1] = pages[0].take();
+}
+
+fn guard_line(secs: f64) {
+    const NAMES: [&str; 4] = ["0x2004", "0x2404", "0x22004", "other"];
+    let text: Vec<String> = GUARD
+        .iter()
+        .zip(NAMES)
+        .filter_map(|(g, name)| {
+            let c = g.each_ref().map(|a| a.swap(0, Relaxed));
+            c.iter().any(|&n| n > 0).then(|| {
+                let per = |n: u64| n as f64 / secs;
+                let ms = |ns: u64| ns as f64 / 1e6 / secs;
+                format!(
+                    "{name}: faults {:.0} (title {:.0}, ours {:.0}) in {:.2} ms, guarding {:.0} calls {:.2} ms {:.1} MB, opening {:.0} calls {:.2} ms",
+                    per(c[0] + c[1]),
+                    per(c[0]),
+                    per(c[1]),
+                    ms(c[2]),
+                    per(c[3]),
+                    ms(c[4]),
+                    c[5] as f64 / secs / f64::from(1u32 << 20),
+                    per(c[6]),
+                    ms(c[7])
+                )
+            })
+        })
+        .collect();
+    tracing::info!(
+        "the guards, a second, by the title reservations' protection (our handler's time; the system's dispatch is more): {}",
+        text.join("; ")
+    );
+}
+
+/// The spans' matching: guard faults of the span before, and the pages
+/// written back in it.
+type Span = (Vec<usize>, HashSet<usize>);
+static SPANS: Mutex<Option<Span>> = Mutex::new(None);
+
+fn hook_line(secs: f64) {
+    let bufs: Vec<Arc<Buf>> = BUFS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let (mut backs, mut faults) = (Vec::new(), Vec::new());
+    for b in &bufs {
+        backs.append(&mut b.backs.lock().unwrap_or_else(|e| e.into_inner()));
+        faults.append(&mut b.faults.lock().unwrap_or_else(|e| e.into_inner()));
     }
-    let mut rows: Vec<(u32, [u64; 3])> = by.into_iter().collect();
-    rows.sort_by_key(|(_, c)| std::cmp::Reverse(c[0].max(c[2])));
+    let calls = backs.len() as u64;
+    let bytes: u64 = backs.iter().map(|&(_, n)| n as u64).sum();
+    let mut pages: HashSet<usize> = HashSet::new();
+    let mut back_by: HashMap<u32, u64> = HashMap::new();
+    for &(start, len) in &backs {
+        if len == 0 {
+            continue;
+        }
+        let (first, last) = (start / PAGE, (start + len - 1) / PAGE);
+        *back_by.entry(protection(start)).or_default() += (last - first + 1) as u64;
+        pages.extend(first..=last);
+    }
+    let mut spans = SPANS.lock().unwrap_or_else(|e| e.into_inner());
+    let (before, before_pages) = spans.take().unwrap_or_default();
+    // By protection: guard faults of the span before, of them covered.
+    let mut cover: HashMap<u32, [u64; 2]> = HashMap::new();
+    for &at in &before {
+        let page = at / PAGE;
+        let c = cover.entry(protection(at)).or_default();
+        c[0] += 1;
+        c[1] += u64::from(pages.contains(&page) || before_pages.contains(&page));
+    }
+    *spans = Some((faults, pages));
+    drop(spans);
+    let mut rows: Vec<(u32, [u64; 2], u64)> = cover
+        .iter()
+        .map(|(&p, &c)| (p, c, back_by.get(&p).copied().unwrap_or(0)))
+        .chain(
+            back_by
+                .iter()
+                .filter(|(p, _)| !cover.contains_key(p))
+                .map(|(&p, &n)| (p, [0, 0], n)),
+        )
+        .collect();
+    rows.sort_by_key(|(_, c, n)| std::cmp::Reverse(c[0].max(*n)));
     let text: Vec<String> = rows
         .iter()
         .take(8)
-        .map(|(protect, [dirty, covered, back])| {
+        .map(|(p, [f, c], n)| {
             format!(
-                "{protect:#x}: {:.0} pages a second written, {:.1}% of them written back, {:.0} pages written back",
-                *dirty as f64 / secs,
-                if *dirty > 0 {
-                    100.0 * *covered as f64 / *dirty as f64
-                } else {
-                    0.0
-                },
-                *back as f64 / secs
+                "{p:#x}: {:.0} guard faults a second, {:.1}% of them on pages written back, {:.0} pages written back a second",
+                *f as f64 / secs,
+                if *f > 0 { 100.0 * *c as f64 / *f as f64 } else { 0.0 },
+                *n as f64 / secs
             )
         })
         .collect();
     tracing::info!(
-        "the title's write-backs (VICTORY_CLWB_HOOK=1): {:.0} calls a second, {:.1} MB a second; by its reservations' protection: {}",
+        "the title's write-backs (VICTORY_CLWB_HOOK=1, VICTORY_CLWB_RECORD={}): {:.0} calls a second, {:.1} MB a second; by its reservations' protection: {}",
+        u8::from(record()),
         calls as f64 / secs,
         bytes as f64 / secs / f64::from(1u32 << 20),
         text.join("; ")
@@ -319,7 +423,6 @@ mod tests {
     /// range it notes is the one passed.
     #[test]
     fn the_thunk_notes_the_range_and_keeps_the_registers() {
-        let before = super::CALLS[0].load(std::sync::atomic::Ordering::Relaxed);
         let (r8, r9, r10, r11): (u64, u64, u64, u64);
         // SAFETY: the thunk follows the helper's convention (rcx, rdx in;
         // rax the only register it may change).
@@ -342,12 +445,7 @@ mod tests {
             );
         }
         assert_eq!((r8, r9, r10, r11), (8, 9, 10, 11));
-        assert!(super::CALLS[0].load(std::sync::atomic::Ordering::Relaxed) > before);
-        let pages = super::PAGES.lock().unwrap();
-        assert!(
-            pages[0]
-                .as_ref()
-                .is_some_and(|s| s.contains(&(0x7000_0000 / 4096)))
-        );
+        let noted = super::MINE.with(|b| b.backs.lock().unwrap().contains(&(0x7000_0000, 100)));
+        assert!(noted);
     }
 }

@@ -192,7 +192,6 @@ fn walk(j: &mut Journal, first: usize, last: usize) -> Option<usize> {
             }
         }
     }
-    crate::writeback::walked(&j.found[..total]);
     #[cfg(feature = "diagnostics")]
     notwatched::cold_note(first * PAGE, last * PAGE, &j.found[..total]);
     let turned = cold::walked(first * PAGE, last * PAGE, &j.found[..total], &anyway);
@@ -2363,11 +2362,11 @@ fn guard_aliases(g: &mut Guards, written: &[usize]) {
 /// As `VirtualProtect`.
 #[inline]
 unsafe fn vp(at: *const std::ffi::c_void, len: usize, protect: u32, old: *mut u32) -> i32 {
-    #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
     crate::vram_home::asked_range(at, len, crate::vram_home::Ask::Protect);
     // SAFETY: the caller's.
     let done = unsafe { windows_sys::Win32::System::Memory::VirtualProtect(at, len, protect, old) };
+    crate::writeback::protected(at as usize, len, protect, began.elapsed().as_nanos() as u64);
     #[cfg(feature = "diagnostics")]
     {
         titlemeter::vp(began);
@@ -5544,6 +5543,31 @@ pub(crate) unsafe extern "system" fn on_write(
     }
 }
 
+/// [`on_write`], its time and the guard faults it took counted by the
+/// protection of the title's reservation (`crate::writeback::faulted`).
+///
+/// # Safety
+/// As [`on_write`].
+unsafe extern "system" fn on_write_timed(
+    info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
+) -> i32 {
+    use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_CONTINUE_EXECUTION;
+    let began = std::time::Instant::now();
+    // SAFETY: the caller's.
+    let r = unsafe { on_write(info) };
+    if r == EXCEPTION_CONTINUE_EXECUTION {
+        // SAFETY: the exception being dispatched.
+        let rec = unsafe { &*(*info).ExceptionRecord };
+        if rec.NumberParameters >= 2 {
+            crate::writeback::faulted(
+                rec.ExceptionInformation[1],
+                began.elapsed().as_nanos() as u64,
+            );
+        }
+    }
+    r
+}
+
 /// Registers the handler that takes writes to guarded blocks ([`on_write`]),
 /// once, ahead of the crash reporter's.
 pub(crate) fn install() {
@@ -5558,7 +5582,7 @@ pub(crate) fn install() {
     port_guard();
     // SAFETY: the handler only touches our guard state and protections.
     ONCE.call_once(|| unsafe {
-        AddVectoredExceptionHandler(1, Some(on_write));
+        AddVectoredExceptionHandler(1, Some(on_write_timed));
     });
 }
 
