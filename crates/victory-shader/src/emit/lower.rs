@@ -6331,19 +6331,30 @@ impl<'a> Lower<'a> {
         ((props, image, uav), unused): (((u32, u32), Option<u32>, bool), bool),
     ) -> Result<(), Why> {
         const OTHER: Why = "a descriptor's address or format read as data";
-        let h = self.handle(site, src, false, props)?;
+        // Slice P: a rooted buffer's count from its root SRV's bytes, not its
+        // title slot (`raw_cbv::p_records`).
+        let p = (image.is_none() && !uav)
+            .then(|| self.p_root(used))
+            .flatten();
         let c = self.cur;
         let i32t = self.s.t.i32;
-        let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
-        let mip = if image.is_some() && !uav {
-            self.s.m.i32(0)
-        } else {
-            self.s.m.undef(i32t)
+        let d = match p {
+            Some(_) => None,
+            None => {
+                let h = self.handle(site, src, false, props)?;
+                let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+                let mip = if image.is_some() && !uav {
+                    self.s.m.i32(0)
+                } else {
+                    self.s.m.undef(i32t)
+                };
+                Some(
+                    self.s
+                        .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]),
+                )
+            }
         };
-        let d = self
-            .s
-            .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
-        let field = |l: &mut Self, k: u32| l.s.m.extract(c, d, k);
+        let field = |l: &mut Self, k: u32| l.s.m.extract(c, d.expect("dimensions"), k);
         let words: Vec<(u32, V)> = match image {
             Some(kind) => {
                 let one = self.s.m.i32(1);
@@ -6383,9 +6394,12 @@ impl<'a> Lower<'a> {
             }
             None => {
                 // A raw view counts bytes; the descriptor's record count is in elements.
-                let n = field(self, 0);
                 let stride = used.map_or(0, |u| u.stride);
-                let n = if props.0 & 0xFF == 11 && stride > 1 {
+                let n = match p {
+                    Some(j) => self.p_records(j, stride),
+                    None => field(self, 0),
+                };
+                let n = if p.is_none() && props.0 & 0xFF == 11 && stride > 1 {
                     let k = self.s.m.i32(stride);
                     self.s.m.bin(c, Bin::UDiv, n, k)
                 } else {

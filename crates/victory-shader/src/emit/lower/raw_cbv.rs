@@ -297,6 +297,21 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Slice P: the record count a rooted buffer's descriptor holds, read as
+    /// data (elements of `stride` bytes, or bytes), from its root SRV's
+    /// bytes (dword 16 + j of the parameters): its title slot, which a
+    /// `getDimensions` would read, the host leaves unmade (11-29: every
+    /// program with P views read one so, 13,858 sites).
+    pub(super) fn p_records(&mut self, j: u32, stride: u32) -> V {
+        let bytes = self.root_param(16 + j);
+        if stride > 1 {
+            let size = self.s.m.i32(stride);
+            self.s.m.bin(self.cur, Bin::UDiv, bytes, size)
+        } else {
+            bytes
+        }
+    }
+
     /// Dword `k` of the per-draw parameters (`t<SLOT_ROOT_PARAMS>`).
     pub(super) fn root_param(&mut self, k: u32) -> V {
         let c = self.cur;
