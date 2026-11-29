@@ -235,6 +235,10 @@ pub(crate) struct PView {
     pub(crate) h: V,
     pub(crate) base: V,
     pub(crate) bytes: V,
+    /// `VICTORY_RECORD_BUFFERS`: whether the record is read through its
+    /// window, the window's slot (else the null slot) and the view's own
+    /// slot (else the null slot).
+    pub(crate) split: Option<(V, V, V)>,
 }
 
 /// Whether a table's constant buffers and untyped buffers become root views.
@@ -369,7 +373,7 @@ impl<'a> Lower<'a> {
         off: V,
         mask: V,
         count: u32,
-    ) -> (V, V) {
+    ) -> (V, V, Option<(V, V)>) {
         let c = self.cur;
         let size = self.s.m.i32(stride);
         let at = self.s.m.bin(c, Bin::Mul, index, size);
@@ -377,9 +381,27 @@ impl<'a> Lower<'a> {
         let valid = self.p_bound(v.bytes, byte, Some((index, stride)), count);
         let byte = self.s.m.bin(c, Bin::Add, v.base, byte);
         let byte = self.inside_or_zero(valid, byte);
-        let h = v.h;
         let iu = self.s.m.undef(self.s.t.i32);
         let align = self.s.m.i32(4);
+        // By record: the window read raw, and the view's slot read as the
+        // structured view the host made there (as the program's own
+        // lowering reads it); each the null slot where the other is read.
+        let (h, alt) = match v.split {
+            Some((ok, window_only, slot_only)) => {
+                let w = self.s.heap_handle(c, window_only, false, false, (11, 0));
+                let s = self.s.heap_handle(c, slot_only, false, false, (12, stride));
+                let r2 = self.s.op(
+                    c,
+                    "rawBufferLoad.f32",
+                    Attr::ReadOnly,
+                    self.s.t.res_ret,
+                    139,
+                    &[s, index, off, mask, align],
+                );
+                (w, Some((ok, r2)))
+            }
+            None => (v.h, None),
+        };
         let r = self.s.op(
             c,
             "rawBufferLoad.f32",
@@ -388,7 +410,7 @@ impl<'a> Lower<'a> {
             139,
             &[h, byte, iu, mask, align],
         );
-        (r, valid)
+        (r, valid, alt)
     }
 
     /// `byte` where `valid`, else 0: the address a root view is read at.
@@ -462,7 +484,12 @@ impl<'a> Lower<'a> {
             .root_srv_handle(crate::emit::shader::ROOT_SRV0 + j as u8);
         let base = self.s.m.i32(0);
         let bytes = self.root_param(16 + j);
-        Ok(PView { h, base, bytes })
+        Ok(PView {
+            h,
+            base,
+            bytes,
+            split: None,
+        })
     }
 
     /// `VICTORY_RECORD_BUFFERS`: the window, first byte and bytes of the
@@ -699,7 +726,21 @@ impl<'a> Lower<'a> {
         let bytes = self.s.m.select(c, ok, size, all);
         let base = self.s.m.select(c, ok, base, zero);
         let h = self.s.heap_handle(c, slot, false, false, (11, 0));
-        Ok(PView { h, base, bytes })
+        // For reads by index of a structured view: the window alone (the
+        // null slot where not read by record) and the slot alone (the null
+        // slot where read by record), each read with its own kind
+        // (`p_indexed`): the host's slot view is structured there, and a raw
+        // read of it is not the read the program's own lowering makes.
+        let limit = crate::emit::shader::view_heap_limit();
+        let null = k(self, if limit == 0 { u32::MAX } else { limit });
+        let window_only = self.s.m.select(c, ok, window, null);
+        let slot_only = self.s.m.select(c, ok, null, fallback);
+        Ok(PView {
+            h,
+            base,
+            bytes,
+            split: Some((ok, window_only, slot_only)),
+        })
     }
 
     /// Dword 0 of raw buffer `h` at byte `at`.
