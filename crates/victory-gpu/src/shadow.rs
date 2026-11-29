@@ -4199,6 +4199,10 @@ impl Shadow {
             self.r1_leave(R1_NEVER, true);
         }
         let len = len.min(self.left(address));
+        #[cfg(windows)]
+        if crate::writeback::skip_declared(address as usize, len as usize) {
+            return;
+        }
         crate::hints::declared(address as usize, len as usize);
         list.defer_gpu_write(self, address as usize, len as usize);
     }
@@ -5659,6 +5663,8 @@ impl Shadow {
     /// whole, as before.
     fn write_back(&self, at: usize, bytes: &[u8], holds: bool) {
         let start = self.start as usize;
+        #[cfg(windows)]
+        crate::writeback::changed_back(start + at, bytes.len());
         let base = start / PAGE;
         let pages = (start + at) / PAGE..(start + at + bytes.len()).div_ceil(PAGE);
         let outcome = if holds {

@@ -77,9 +77,10 @@ fn count(protect: u32, field: usize, n: u64) {
         .or_default()[field] += n;
 }
 
-/// A title reservation (`watch::title_memory_reserved`).
+/// A title reservation (`watch::title_memory_reserved`). Kept whatever
+/// the switches: [`skip_declared`] and [`changed_back`] read it too.
 pub(crate) fn reserved(at: usize, len: usize, protect: u32) {
-    if !on() || len == 0 {
+    if len == 0 {
         return;
     }
     let mut regions = REGIONS.write().unwrap_or_else(|e| e.into_inner());
@@ -169,12 +170,79 @@ pub(crate) fn walked(found: &[usize]) {
     }
 }
 
-/// Every five seconds, `secs` since the last: the line.
+/// Whether the title's reservation at `at` gives the GPU no write: read-only
+/// (0x1000), execute (0x4000) or execute-read (0x8000), and neither
+/// read-write (0x2000), execute-read-write (0x10000) nor "no access"
+/// (0x800, which placeholders carry whatever their pages' real bits are:
+/// the pool takes them from its physical mapping). The console's GPU page
+/// tables enforce these bits (gdk-survey-2026-11-29.md item 4).
+pub(crate) fn no_gpu_write(at: usize) -> bool {
+    let p = protection(at);
+    p & (0x1000 | 0x4000 | 0x8000) != 0 && p & (0x800 | 0x2000 | 0x10000) == 0
+}
+
+/// `VICTORY_GPU_BITS_RULE` (toggled!, live, off): shader writes declared
+/// into memory whose reservation gives the GPU no write ([`no_gpu_write`])
+/// are not declared: no snapshot, no copy-back fetch and compare. Region
+/// [11] (0x8404, GPU execute-read) declared 125-350 MB a frame of shader
+/// writes and changed 0.00 (runs 686, 697). Every 16th frame they are
+/// declared as before, a canary: [`changed_back`] counts the bytes a
+/// copy-back then finds changed there, which must stay 0.
+pub(crate) fn gpu_bits_rule() -> bool {
+    crate::toggled!("VICTORY_GPU_BITS_RULE")
+}
+
+/// Since the last line: shader-write declarations [`skip_declared`] left
+/// out and their bytes; bytes a copy-back found changed in memory without
+/// GPU write ([`changed_back`]), and in how many write-backs.
+static GPU_BITS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// `Shadow::gpu_writes`: whether to leave out a declaration of `len`
+/// bytes at `at` ([`gpu_bits_rule`]).
+pub(crate) fn skip_declared(at: usize, len: usize) -> bool {
+    if !gpu_bits_rule() || crate::frame::current().is_multiple_of(16) || !no_gpu_write(at) {
+        return false;
+    }
+    GPU_BITS[0].fetch_add(1, Relaxed);
+    GPU_BITS[1].fetch_add(len as u64, Relaxed);
+    true
+}
+
+/// `Shadow::write_back`: a copy-back found `len` bytes at `at` changed and
+/// writes them into title memory. Counted when the GPU may not write there.
+pub(crate) fn changed_back(at: usize, len: usize) {
+    if no_gpu_write(at) {
+        GPU_BITS[2].fetch_add(len as u64, Relaxed);
+        GPU_BITS[3].fetch_add(1, Relaxed);
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(
+                at = format_args!("{at:#x}"),
+                len,
+                "a copy-back found bytes changed in memory whose reservation gives the GPU no write"
+            );
+        }
+    }
+}
+
+/// Every five seconds, `secs` since the last: the lines.
 pub(crate) fn line(secs: f64) {
+    let secs = secs.max(0.001);
+    let [skipped, skipped_bytes, changed, writes] =
+        [0, 1, 2, 3].map(|i| GPU_BITS[i].swap(0, Relaxed));
+    if gpu_bits_rule() || changed > 0 {
+        tracing::info!(
+            "memory without GPU write, a second (VICTORY_GPU_BITS_RULE={}): {:.1} shader-write declarations left out ({:.1} MB); {:.0} bytes found changed by copy-backs there, in {:.1} write-backs (the canary: 0)",
+            u8::from(gpu_bits_rule()),
+            skipped as f64 / secs,
+            skipped_bytes as f64 / secs / f64::from(1u32 << 20),
+            changed as f64 / secs,
+            writes as f64 / secs,
+        );
+    }
     if !on() {
         return;
     }
-    let secs = secs.max(0.001);
     let [calls, bytes] = [0, 1].map(|i| CALLS[i].swap(0, Relaxed));
     let by = BY_PROTECT
         .lock()
@@ -213,6 +281,31 @@ pub(crate) fn line(secs: f64) {
 
 #[cfg(test)]
 mod tests {
+    /// Read-only, execute and execute-read reservations give the GPU no
+    /// write; read-write, execute-read-write and placeholders' "no access"
+    /// do not count as such, nor does memory no reservation holds.
+    #[test]
+    fn the_gpu_bits_say_which_memory_shaders_cannot_write() {
+        let base = 0x3000_0000_0000usize;
+        for (i, (protect, none)) in [
+            (0x8404u32, true),
+            (0x1004, true),
+            (0x4004, true),
+            (0x2404, false),
+            (0x2004, false),
+            (0x10004, false),
+            (0x801, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let at = base + i * 0x10_0000;
+            super::reserved(at, 0x10_0000, protect);
+            assert_eq!(super::no_gpu_write(at + 0x1000), none, "{protect:#x}");
+        }
+        assert!(!super::no_gpu_write(base - 0x1000));
+    }
+
     /// The thunk keeps the registers a call to the helper leaves, and the
     /// range it notes is the one passed.
     #[test]
