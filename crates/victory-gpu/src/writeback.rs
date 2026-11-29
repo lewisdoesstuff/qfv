@@ -37,6 +37,15 @@ pub fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_CLWB_HOOK").is_some_and(|v| v == "1"))
 }
 
+/// The loader's word on the patch at [`HELPER`] (`Done`, `Differs`, ...).
+pub fn said_hooked(done: &str) {
+    tracing::info!(
+        done,
+        at = format_args!("{HELPER:#x}"),
+        "the title's write-back helper hooked (VICTORY_CLWB_HOOK=1)"
+    );
+}
+
 /// The bytes the loader writes at the helper's entry: `mov rax, thunk;
 /// jmp rax` (12 bytes).
 pub fn entry_code() -> Vec<u8> {

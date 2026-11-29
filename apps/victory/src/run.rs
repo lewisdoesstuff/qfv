@@ -134,11 +134,7 @@ pub fn run(
             // SAFETY: as above.
             let done =
                 unsafe { victory_loader::resolution::write(image.base(), size, &site, &code) };
-            tracing::info!(
-                ?done,
-                at = format_args!("{:#x}", site.at),
-                "the title's write-back helper hooked (VICTORY_CLWB_HOOK=1)"
-            );
+            victory_gpu::writeback::said_hooked(&format!("{done:?}"));
         }
     }
     if !execute {
