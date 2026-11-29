@@ -14,6 +14,8 @@ use super::{VIEW_TAG, View, view_alive, view_at};
 
 pub(crate) mod bits;
 pub(crate) mod entries;
+#[cfg(all(windows, test))]
+mod fill_bench;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod mirror_meter;
 pub(crate) mod null_kind;
@@ -201,6 +203,11 @@ pub(crate) struct HostHeap {
     /// starts before the title's bytes (`t<SLOT_CBV_ROWS>`), in upload
     /// memory: the buffer, its GPU address and its mapping.
     cbv_rows: Option<(ID3D12Resource, u64, usize)>,
+    /// [`HostHeap::cbv_rows`]' dwords as last written, in cached memory:
+    /// with `VICTORY_KEEP_QUIET` a dword is written to the upload mapping
+    /// only when it changes (re-audit 11-29: a write-combined store
+    /// followed by `keep`'s locked instruction costs ~210 ns a slot).
+    cbv_rows_seen: Vec<std::sync::atomic::AtomicU8>,
     /// `VICTORY_SLOT_VIEW=1` (view heaps): the host slots below `count`
     /// are entries, one per distinct record ([`entries`]).
     entries: Option<Mutex<entries::Entries>>,
@@ -1475,6 +1482,13 @@ impl HostHeap {
             },
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
+            cbv_rows_seen: (0..if cbv_rows.is_some() {
+                victory_shader::emit::SLOT_CBV_ROWS_COUNT
+            } else {
+                0
+            })
+                .map(|_| std::sync::atomic::AtomicU8::new(0))
+                .collect(),
             cbv_rows,
             slot_words: entries::slot_words(if !entries_here {
                 0
@@ -1753,6 +1767,15 @@ impl HostHeap {
         if let Some((_, _, data)) = &self.cbv_rows
             && index < victory_shader::emit::SLOT_CBV_ROWS_COUNT
         {
+            // `VICTORY_KEEP_QUIET`: the mapping holds the value already
+            // (rows are 0-15; the mapping starts zeroed, as this does).
+            if let Some(seen) = self.cbv_rows_seen.get(index as usize) {
+                let rows8 = rows as u8;
+                if keep_quiet() && seen.load(std::sync::atomic::Ordering::Relaxed) == rows8 {
+                    return;
+                }
+                seen.store(rows8, std::sync::atomic::Ordering::Relaxed);
+            }
             // SAFETY: inside the mapping. Dynamic slots are taken again only
             // once the lists that read them have run, as their views are.
             unsafe { (*data as *mut u32).add(index as usize).write_volatile(rows) };
@@ -4305,6 +4328,16 @@ pub(super) fn sync_path(i: usize) {
     if IN_SYNC.get() {
         MIRROR_PATHS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// `VICTORY_KEEP_QUIET` (on by default, `=0` off; flips in a run; run 713:
+/// wait for recordings −4.9 ±2.9, run in −17 ±12 summed; re-audit 11-29,
+/// `fill_bench`): a slot write ([`HostHeap::keep`]) takes no shared lock
+/// when R2.4 made no constant in its heap (`entries::made_over`), and
+/// writes the PORT_CBV=aligned rows dword to the upload mapping only when
+/// it changes. Run 710 against 692: +3.5 us a table fill from these two.
+pub(crate) fn keep_quiet() -> bool {
+    crate::toggled!("VICTORY_KEEP_QUIET", on)
 }
 
 /// Whether a slot written with another view of the placed texture it
