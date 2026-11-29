@@ -122,6 +122,8 @@ fn constant(list: &crate::host::HostList, address: u64, size: u32) -> Option<(u6
         let early = gpu % 256;
         let (start, len) = shadow.span();
         if early.is_multiple_of(16) && address - early >= start {
+            #[cfg(all(windows, feature = "diagnostics"))]
+            copy_check::note(false, Some(&*shadow), address, size, gpu);
             let from = address - early;
             let bytes = (size + early).min(start + len - from);
             shadow.refresh(list, from, bytes);
@@ -134,6 +136,8 @@ fn constant(list: &crate::host::HostList, address: u64, size: u32) -> Option<(u6
         }
     }
     count(2);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    copy_check::note(false, None, address, size, 0);
     Some((list.fill_scratch(address as *const u8, size)?, 0))
 }
 
@@ -199,6 +203,8 @@ pub(crate) fn bind(
         match copy {
             Some((shadow, address, len)) => {
                 let gpu = shadow.gpu(address);
+                #[cfg(all(windows, feature = "diagnostics"))]
+                copy_check::note(true, Some(&*shadow), address, len, gpu);
                 shadow.refresh(list, address, len);
                 b.srv[j] = gpu;
                 params[16 + j] = len.min(u64::from(u32::MAX)) as u32;
@@ -255,4 +261,89 @@ pub(crate) fn line(frames: f64) {
         c[8] as f64 / frames,
         c[9] as f64 / frames,
     );
+    #[cfg(all(windows, feature = "diagnostics"))]
+    copy_check::line(frames);
+}
+
+/// Diagnostics (cpath 11-29, mission 1's tiled-shadow hang with
+/// `VICTORY_VRAM_HOME` and K/P): each root view's copy against the other
+/// ways the same title bytes are found. Per K (constant buffers) and P
+/// (buffers), by the copy's kind ([`crate::shadow::Shadow::kind`]; 4: no
+/// copy, a fill): views bound; the copy a lookup of the whole range finds
+/// is another one (or none); the C4 table answers otherwise for the range
+/// (it holds pages of a copy in place or in the PC's memory, or not all of a
+/// table copy's range, or another address); the range runs past the copy.
+#[cfg(all(windows, feature = "diagnostics"))]
+mod copy_check {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    static C: [AtomicU64; 40] = [const { AtomicU64::new(0) }; 40];
+
+    fn add(p: bool, kind: usize, what: usize) {
+        C[usize::from(p) * 20 + kind * 4 + what].fetch_add(1, Relaxed);
+    }
+
+    pub(super) fn note(
+        p: bool,
+        shadow: Option<&crate::shadow::Shadow>,
+        address: u64,
+        len: u64,
+        gpu: u64,
+    ) {
+        let len = len.max(1);
+        let table = crate::c4read::table_covers(address, len);
+        let Some(s) = shadow else {
+            add(p, 4, 0);
+            if table.is_some() {
+                add(p, 4, 2);
+            }
+            return;
+        };
+        let kind = s.kind();
+        add(p, kind, 0);
+        let whole = crate::shadow::find(address, len);
+        if whole.as_deref().is_none_or(|w| !std::ptr::eq(w, s)) {
+            add(p, kind, 1);
+        }
+        let table_off = match kind {
+            1 => table != Some(gpu),
+            _ => table.is_some(),
+        };
+        if table_off {
+            add(p, kind, 2);
+        }
+        let (start, size) = s.span();
+        if address + len > start + size {
+            add(p, kind, 3);
+        }
+    }
+
+    pub(super) fn line(frames: f64) {
+        let c: [f64; 40] = std::array::from_fn(|i| C[i].swap(0, Relaxed) as f64 / frames);
+        if c.iter().all(|&v| v == 0.0) {
+            return;
+        }
+        let part = |p: usize| {
+            ["in place", "C4 table", "card", "pc", "none"]
+                .iter()
+                .enumerate()
+                .map(|(k, name)| {
+                    let b = p * 20 + k * 4;
+                    format!(
+                        "{name} {:.0}/{:.1}/{:.1}/{:.1}",
+                        c[b],
+                        c[b + 1],
+                        c[b + 2],
+                        c[b + 3]
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        tracing::info!(
+            "root views' copies per frame (bound / another copy for the whole range / the C4 table says otherwise / past the copy's end): K {}; P {}",
+            part(0),
+            part(1),
+        );
+    }
 }
