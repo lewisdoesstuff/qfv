@@ -218,18 +218,22 @@ pub(crate) fn dirty_block(block: usize) -> bool {
 }
 
 /// The guards' costs by the protection of the title's reservation: 0x2004,
-/// 0x2404, 0x22004, the rest. Since the last line, each: faults on the
+/// 0x2404, 0x22004, 0x8404, 0x4, 0x1004 or 0x1404, the rest (run 729's
+/// "other", 4,382 faults a second, split). Since the last line, each: faults on the
 /// title's threads, on ours, their handler's ns; `VirtualProtect` calls
 /// that guard (read-only or no access), their ns and bytes; calls that open,
 /// their ns.
-static GUARD: [[AtomicU64; 8]; 4] = [const { [const { AtomicU64::new(0) }; 8] }; 4];
+static GUARD: [[AtomicU64; 8]; 7] = [const { [const { AtomicU64::new(0) }; 8] }; 7];
 
 fn bucket(protect: u32) -> usize {
     match protect {
         0x2004 => 0,
         0x2404 => 1,
         0x22004 => 2,
-        _ => 3,
+        0x8404 => 3,
+        0x4 => 4,
+        0x1004 | 0x1404 => 5,
+        _ => 6,
     }
 }
 
@@ -388,7 +392,9 @@ pub(crate) fn line(secs: f64) {
 }
 
 fn guard_line(secs: f64) {
-    const NAMES: [&str; 4] = ["0x2004", "0x2404", "0x22004", "other"];
+    const NAMES: [&str; 7] = [
+        "0x2004", "0x2404", "0x22004", "0x8404", "0x4", "0x1x04", "other",
+    ];
     let text: Vec<String> = GUARD
         .iter()
         .zip(NAMES)
