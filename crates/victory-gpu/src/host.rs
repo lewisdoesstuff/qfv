@@ -750,6 +750,11 @@ fn create() -> windows::core::Result<Host> {
             D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        #[cfg(feature = "diagnostics")]
+        crate::vram_meter::install(&device);
+        // Step 2: the driver's stall at the first placed heap, paid now
+        // (`crate::vram_home::warm`).
+        crate::vram_home::warm(&device);
         // The runtime's background work (the driver compiling shaders again
         // on the "D3D Background Thread"s, for minutes after pipelines were
         // made or loaded) is switched off by default since base30;
@@ -1041,6 +1046,10 @@ pub(crate) struct HostList {
     window_check: OnceLock<Option<crate::indirect::WindowCheck>>,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
+    /// Diagnostics (`VICTORY_ECL_HASH`): title memory its recording read,
+    /// hashed then (`crate::ecl_async::hash`).
+    #[cfg(feature = "diagnostics")]
+    ecl_reads: Mutex<Vec<crate::ecl_async::hash::Read>>,
     /// The pair of timestamps its run is timed with since its last reset
     /// (`crate::cardmeter`), or none.
     meter: AtomicU32,
@@ -4710,7 +4719,13 @@ fn claim_lazy(
                 continue;
             }
             if !registered {
-                crate::lazy_back::register(shadow.id(), &shadow.buffer, start, end - start);
+                crate::lazy_back::register(
+                    shadow.id(),
+                    &shadow.buffer,
+                    start,
+                    end - start,
+                    shadow.res(0),
+                );
                 registered = true;
             }
             let mut cursor = from;
@@ -5182,6 +5197,8 @@ impl Host {
                 shot_block: Mutex::default(),
                 #[cfg(feature = "diagnostics")]
                 shot_mark: Mutex::default(),
+                #[cfg(feature = "diagnostics")]
+                ecl_reads: Mutex::default(),
             })
         }
     }
@@ -5574,7 +5591,7 @@ impl Host {
                                     &landing,
                                     at,
                                     staging,
-                                    a as u64,
+                                    shadow.res(a as u64),
                                     (b - a) as u64,
                                 );
                                 at += (b - a) as u64;
@@ -5619,7 +5636,10 @@ impl Host {
                         for (shadow, ranges, masked) in &dirty {
                             // Masked pages (`crate::merge_mask`) go only
                             // through the pass.
+                            // (Not a copy with a bias, `Shadow::res`: the
+                            // pass takes offsets from the buffers' start.)
                             if (ranges.len() >= crate::card_scatter::LEAST || !masked.is_empty())
+                                && shadow.res(0) == 0
                                 && let Some((staging, _, _)) = shadow.card_sides()
                             {
                                 copies.push((
@@ -5677,16 +5697,16 @@ impl Host {
                                 match &landed {
                                     Some(landing) => list.CopyBufferRegion(
                                         &shadow.buffer,
-                                        a as u64,
+                                        shadow.res(a as u64),
                                         landing,
                                         at,
                                         (b - a) as u64,
                                     ),
                                     None => list.CopyBufferRegion(
                                         &shadow.buffer,
-                                        a as u64,
+                                        shadow.res(a as u64),
                                         staging,
-                                        a as u64,
+                                        shadow.res(a as u64),
                                         (b - a) as u64,
                                     ),
                                 }
@@ -5716,10 +5736,7 @@ impl Host {
                         }
                         list.SetComputeRootSignature(&work.root);
                         list.SetPipelineState(&work.pso);
-                        list.SetComputeRootShaderResourceView(
-                            1,
-                            shadow.buffer.GetGPUVirtualAddress(),
-                        );
+                        list.SetComputeRootShaderResourceView(1, shadow.res_va());
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(
                             3,
@@ -5889,10 +5906,7 @@ impl Host {
                             if flown { 2 } else { 1 },
                         ];
                         list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
-                        list.SetComputeRootShaderResourceView(
-                            1,
-                            r.shadow.buffer.GetGPUVirtualAddress(),
-                        );
+                        list.SetComputeRootShaderResourceView(1, r.shadow.res_va());
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
                         let (x, y, z) = card_compare_groups(r.span.pieces);
                         list.Dispatch(x, y, z);
@@ -5943,10 +5957,7 @@ impl Host {
                                 groups,
                             ];
                             list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
-                            list.SetComputeRootShaderResourceView(
-                                1,
-                                r.shadow.buffer.GetGPUVirtualAddress(),
-                            );
+                            list.SetComputeRootShaderResourceView(1, r.shadow.res_va());
                             list.Dispatch(groups, 1, 1);
                         }
                         plan.inflight = every;
@@ -6227,7 +6238,12 @@ impl Host {
                 copy.run(
                     &buffer,
                     pieces.iter().map(|(shadow, lo, hi, at)| {
-                        (*at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64)
+                        (
+                            *at,
+                            &shadow.buffer,
+                            shadow.res(*lo as u64),
+                            (*hi - *lo) as u64,
+                        )
                     }),
                     &fence,
                     sent,
@@ -6273,7 +6289,7 @@ impl Host {
                             &buffer,
                             *at,
                             &shadow.buffer,
-                            *lo as u64,
+                            shadow.res(*lo as u64),
                             (*hi - *lo) as u64,
                         );
                     }
@@ -6308,7 +6324,7 @@ impl Host {
                         &buffer,
                         *at,
                         &shadow.buffer,
-                        *lo as u64,
+                        shadow.res(*lo as u64),
                         (*hi - *lo) as u64,
                     );
                 }
@@ -6793,7 +6809,7 @@ impl Host {
                                 fetched,
                                 at,
                                 &plan.ranges[i].shadow.buffer,
-                                lo as u64,
+                                plan.ranges[i].shadow.res(lo as u64),
                                 (hi - lo) as u64,
                             );
                         }
@@ -6818,7 +6834,7 @@ impl Host {
                             fetched,
                             at,
                             &plan.ranges[i].shadow.buffer,
-                            lo as u64,
+                            plan.ranges[i].shadow.res(lo as u64),
                             (hi - lo) as u64,
                         );
                     }
@@ -7289,6 +7305,9 @@ impl Host {
         for list in runs {
             list.join_heap_pass();
         }
+        // `VICTORY_ECL_HASH`: what the recordings read, hashed again.
+        #[cfg(feature = "diagnostics")]
+        crate::ecl_async::hash::check(runs);
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut submitted = {
@@ -8110,6 +8129,13 @@ impl HostList {
         &self.hoist
     }
 
+    /// Diagnostics: what its recording read of title memory
+    /// (`crate::ecl_async::hash`).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn ecl_reads(&self) -> std::sync::MutexGuard<'_, Vec<crate::ecl_async::hash::Read>> {
+        self.ecl_reads.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
@@ -8117,6 +8143,8 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         self._alive.used();
+        #[cfg(feature = "diagnostics")]
+        self.ecl_reads().clear();
         // What the list kept goes, here or on a thread of its own
         // (`VICTORY_STAGING_RELEASE`).
         crate::release_later::release(std::mem::take(&mut *self.deferred()));
@@ -8969,6 +8997,13 @@ impl HostList {
             return Some(gpu);
         }
         let (gpu, to) = self.scratch(len)?;
+        #[cfg(feature = "diagnostics")]
+        crate::ecl_async::hash::read(
+            self,
+            crate::ecl_async::hash::Kind::Fill,
+            src as u64,
+            u32::try_from(len).unwrap_or(u32::MAX),
+        );
         let mut deferred = self.deferred();
         deferred
             .copies
@@ -10384,6 +10419,12 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     // The kernel writes the destination: it must not be guarded until it
     // is done.
     let _writing = title_dst.then(|| crate::watch::writing(dst as usize, len));
+    // Home memory (`crate::vram_home`): the kernel's copy reads the card's
+    // memory at 11 MB/s (G7), streaming loads at 6.5 GB/s a thread (G6).
+    if crate::vram_home::inside(src as usize, len) {
+        crate::vram_home::copy_from(dst, src, len, crate::vram_home::Site::CopyMapped);
+        return;
+    }
     #[cfg(feature = "diagnostics")]
     let moved = std::time::Instant::now();
     // Into host memory: in place first, if asked for (`crate::plaincopy`);
@@ -10422,6 +10463,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
 /// After a failed bulk read into host memory, skip contiguous holes. Never
 /// cache the query across copies: the title may remap the same address.
 fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
+    crate::vram_home::plain_read(src as usize, len);
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualQuery,
     };
@@ -10432,6 +10474,7 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
         let remaining = len - offset;
         // SAFETY: the query inspects an address and fills a local structure.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        crate::vram_home::asked(at, crate::vram_home::Ask::Query);
         let size = unsafe { VirtualQuery(at.cast(), &mut info, size_of_val(&info)) };
         let n = (info.BaseAddress as usize)
             .saturating_add(info.RegionSize)
@@ -10483,10 +10526,24 @@ fn read_pieces(src: *const u8, dst: *mut u8, len: usize, title_dst: bool) {
 
 /// Reads title memory at `src` into `dst`; false if a page of it is not
 /// readable.
+#[track_caller]
 pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
     crate::owner::before_our_read(src as usize, dst.len());
     #[cfg(feature = "diagnostics")]
     crate::backreads::touched(src as usize, dst.len(), false);
+    // Home memory (`crate::vram_home`): mapped whole for good, and a plain
+    // load of it crosses the bus at 34-42 MB/s (streaming loads 450-590;
+    // run 705: the texture read-backs' landings, ~5 MB a frame, 100+ ms).
+    if crate::vram_home::inside(src as usize, dst.len()) {
+        crate::vram_home::read_by(std::panic::Location::caller(), dst.len());
+        crate::vram_home::copy_from(
+            dst.as_mut_ptr(),
+            src,
+            dst.len(),
+            crate::vram_home::Site::ReadInto,
+        );
+        return true;
+    }
     // In place first, if asked for (`crate::plaincopy`): the destination is
     // memory of ours, as in `copy_mapped`.
     crate::plaincopy::copy(dst.as_mut_ptr(), src, dst.len())
@@ -10496,6 +10553,7 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
 /// Copies `len` bytes from `src` to `dst` unless a source page is not
 /// readable.
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    crate::vram_home::plain_read(src as usize, len);
     // In user mode (`crate::safe_copy`) up to its size: a page that faults
     // comes back as a failure, and the caller's fallback reads around what
     // is missing through the kernel, as after a failed kernel copy. The
@@ -10515,6 +10573,7 @@ fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
 /// again. A fault costs an exception dispatch, several microseconds; run 86
 /// took 6,126 a frame in such retries, for 312 copies that failed.
 fn read_kernel(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    crate::vram_home::plain_read(src as usize, len);
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut done = 0;

@@ -24,6 +24,8 @@ struct Entry {
     buffer: ID3D12Resource,
     start: usize,
     len: usize,
+    /// The buffer's offset of `start` (`Shadow::res`).
+    bias: u64,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -33,7 +35,13 @@ static COPIES: Mutex<Option<HashMap<ConsumerId, Entry>>> = Mutex::new(None);
 
 /// Card copy `id` of title memory `[start, start + len)`, whose shaders
 /// write `buffer`, may own pages from now on.
-pub(crate) fn register(id: ConsumerId, buffer: &ID3D12Resource, start: usize, len: usize) {
+pub(crate) fn register(
+    id: ConsumerId,
+    buffer: &ID3D12Resource,
+    start: usize,
+    len: usize,
+    bias: u64,
+) {
     let mut copies = COPIES.lock().unwrap_or_else(|e| e.into_inner());
     copies
         .get_or_insert_with(HashMap::new)
@@ -42,6 +50,7 @@ pub(crate) fn register(id: ConsumerId, buffer: &ID3D12Resource, start: usize, le
             buffer: buffer.clone(),
             start,
             len,
+            bias,
         });
 }
 
@@ -106,7 +115,7 @@ fn fetch(owner: Owner, at: usize, out: &mut [u8]) -> bool {
         if at < e.start || at + out.len() > e.start + e.len {
             return false;
         }
-        (e.buffer.clone(), (at - e.start) as u64)
+        (e.buffer.clone(), (at - e.start) as u64 + e.bias)
     };
     let Some(host) = crate::host::host() else {
         return false;

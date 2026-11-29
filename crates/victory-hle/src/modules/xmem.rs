@@ -195,7 +195,21 @@ fn virtual_alloc(
             constrained.into(),
         )
     };
-    let mut at = allocate(&mut parameter);
+    // Step 2 (`victory_gpu::vram_home_reserve`, `VICTORY_VRAM_HOME`): class
+    // C, reserved and committed at once at an address of our choosing, is
+    // a GPU_UPLOAD heap mapped there (the card's memory); if it is not
+    // placed, as before.
+    let mut at =
+        if constrained && !placeholder && victory_gpu::vram_home_class_c(asked_protect, asked_kind)
+        {
+            victory_gpu::vram_home_reserve(size, lowest, highest)
+                .map_or(std::ptr::null_mut(), |a| a as *mut c_void)
+        } else {
+            std::ptr::null_mut()
+        };
+    if at.is_null() {
+        at = allocate(&mut parameter);
+    }
     // No room under C4's cap: as asked, and the range stays out of the
     // table (counted by it, as any above its span).
     if at.is_null() && constrained && highest != uncapped {
@@ -250,7 +264,30 @@ pub extern "system" fn XMemVirtualQuery(
     // SAFETY: the title passes room for the whole structure; the host
     // fails on a null one.
     unsafe {
-        if VirtualQueryEx(process, address, out.cast(), size) == 0 {
+        // Home memory (`victory_gpu::vram_home_query`): answered as Windows
+        // would, without its 4.4 ms walk of the arena's 2.2 GB of pages.
+        if let Some(
+            [
+                base,
+                allocation,
+                allocation_protect,
+                region,
+                state,
+                protect,
+                kind,
+            ],
+        ) = victory_gpu::vram_home_query(address as usize)
+        {
+            let info = &mut (*out).host;
+            info.BaseAddress = base as *mut c_void;
+            info.AllocationBase = allocation as *mut c_void;
+            info.AllocationProtect = allocation_protect as u32;
+            info.RegionSize = region;
+            info.State = state as u32;
+            info.Protect = protect as u32;
+            info.Type = kind as u32;
+            info.PartitionId = 0;
+        } else if VirtualQueryEx(process, address, out.cast(), size) == 0 {
             return 0;
         }
         let info = &mut *out;

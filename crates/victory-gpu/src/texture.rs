@@ -1804,23 +1804,44 @@ impl Staging {
                 size
             });
         }
-        // SAFETY: committed memory of the texture's layout size, and it
-        // stays committed while `_mapped` is held.
-        let tiled = unsafe { std::slice::from_raw_parts(self.memory, size) };
-        let hash = self::hash(tiled);
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
-        if last.hash == Some(hash) {
-            return size;
+        // Committed memory of the texture's layout size, and it stays
+        // committed while `_mapped` is held; read in place, or (home memory,
+        // `crate::vram_home`) by streaming loads into a bounce buffer.
+        let home = crate::vram_home::inside(start, size);
+        let began = std::time::Instant::now();
+        let mut detile_us = None;
+        let read = crate::vram_home::with(
+            self.memory,
+            size,
+            crate::vram_home::Site::Texture,
+            |tiled| {
+                let hash = self::hash(tiled);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
+                if last.hash == Some(hash) {
+                    return size;
+                }
+                if turn_only {
+                    turn_changed(size);
+                }
+                last.hash = Some(hash);
+                let detiling = std::time::Instant::now();
+                self.detile(tiled);
+                detile_us = Some(detiling.elapsed().as_micros() as u64);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
+                size
+            },
+        );
+        if home {
+            crate::vram_home::texture(
+                size,
+                began.elapsed().as_micros() as u64,
+                detile_us.is_some(),
+                detile_us.unwrap_or(0),
+            );
         }
-        if turn_only {
-            turn_changed(size);
-        }
-        last.hash = Some(hash);
-        self.detile(tiled);
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
-        size
+        read
     }
 
     /// Detiles the texture memory into the staging buffer ahead of the
@@ -2093,6 +2114,7 @@ mod stale {
         use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        crate::vram_home::asked(memory, crate::vram_home::Ask::Query);
         // SAFETY: a valid out pointer of the right size.
         let n = unsafe { VirtualQuery(memory as *const _, &mut info, size_of_val(&info)) };
         let mapping = if n == 0 {
@@ -2114,6 +2136,7 @@ mod stale {
                         let (p, c, _) = crate::watch::guard_state(at);
                         // SAFETY: as above.
                         let mut i: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+                        crate::vram_home::asked(at, crate::vram_home::Ask::Query);
                         // SAFETY: as above.
                         unsafe { VirtualQuery(at as *const _, &mut i, size_of_val(&i)) };
                         format!("{at:#x} (protect {:#x}, guarded {p}, clean {c})", i.Protect)
@@ -2563,6 +2586,11 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
     const KERNEL_PAGE: usize = 4096;
     let (first, last) = (at / KERNEL_PAGE, at.saturating_add(len - 1) / KERNEL_PAGE);
     let of = last - first + 1;
+    // Home memory (`crate::vram_home`) is mapped whole for good, and the
+    // card's pages are never in the working set.
+    if crate::vram_home::inside(at, len) {
+        return (of, of);
+    }
     let mut there = 0;
     // SAFETY: plain data.
     let mut info: [PSAPI_WORKING_SET_EX_INFORMATION; 256] = unsafe { std::mem::zeroed() };
@@ -2574,6 +2602,7 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
         for (i, entry) in info[..n].iter_mut().enumerate() {
             entry.VirtualAddress = ((page + i) * KERNEL_PAGE) as *mut _;
         }
+        crate::vram_home::asked(page * KERNEL_PAGE, crate::vram_home::Ask::WorkingSet);
         // SAFETY: `n` entries of the size given; our own process.
         let asked = unsafe {
             K32QueryWorkingSetEx(
@@ -2746,6 +2775,29 @@ fn absent_with<R>(f: impl FnOnce(&mut HashMap<usize, u64>) -> R) -> R {
 /// ([`mapped_batch`]; else one each); a page not in the working set is
 /// read one byte, unless it is known absent ([`mapped_absent`]).
 fn pages_there(at: &[usize], out: &mut Vec<bool>) {
+    // Home memory (`crate::vram_home`) is mapped whole for good; its pages
+    // are the card's and never in the working set (which would send each
+    // to the one-byte read below).
+    if at.iter().any(|&a| crate::vram_home::inside(a, 1)) {
+        let rest: Vec<usize> = at
+            .iter()
+            .copied()
+            .filter(|&a| !crate::vram_home::inside(a, 1))
+            .collect();
+        let mut answered = Vec::with_capacity(rest.len());
+        pages_there_asked(&rest, &mut answered);
+        let mut answered = answered.into_iter();
+        out.extend(
+            at.iter()
+                .map(|&a| crate::vram_home::inside(a, 1) || answered.next().unwrap_or(false)),
+        );
+        return;
+    }
+    pages_there_asked(at, out);
+}
+
+/// [`pages_there`] of memory not home memory.
+fn pages_there_asked(at: &[usize], out: &mut Vec<bool>) {
     use std::sync::atomic::Ordering::{Relaxed, Release};
     use windows_sys::Win32::System::ProcessStatus::{
         K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION,
@@ -2763,6 +2815,10 @@ fn pages_there(at: &[usize], out: &mut Vec<bool>) {
             entry.VirtualAddress = (a & !(KERNEL_PAGE - 1)) as *mut _;
         }
         MAPPED[2].fetch_add(1, Relaxed);
+        crate::vram_home::asked(
+            part.first().copied().unwrap_or(0),
+            crate::vram_home::Ask::WorkingSet,
+        );
         // SAFETY: `part.len()` entries of the size given; our own process.
         let asked = unsafe {
             K32QueryWorkingSetEx(
@@ -2988,6 +3044,7 @@ fn committed_by_query(at: *const u8, len: usize) -> bool {
     while p < end {
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        crate::vram_home::asked(p, crate::vram_home::Ask::Query);
         // SAFETY: a valid out pointer of the right size.
         let n = unsafe { VirtualQuery(p as *const _, &mut info, size_of_val(&info)) };
         if n == 0 || info.State != MEM_COMMIT {
@@ -3054,6 +3111,7 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     while p < end {
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        crate::vram_home::asked(p, crate::vram_home::Ask::Query);
         // SAFETY: a valid out pointer of the right size.
         let n = unsafe { VirtualQuery(p as *const _, &mut info, size_of_val(&info)) };
         let next = (info.BaseAddress as usize)

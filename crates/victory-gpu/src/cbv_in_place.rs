@@ -72,6 +72,8 @@ pub(crate) fn place(list: &HostList, address: u64, size: u32) -> Option<(u64, ID
     }
     let gpu = shadow.gpu(address);
     shadow.refresh(list, address, u64::from(size));
+    #[cfg(feature = "diagnostics")]
+    crate::ecl_async::hash::read(list, crate::ecl_async::hash::Kind::Place, address, size);
     COUNT[0].fetch_add(1, Relaxed);
     #[cfg(feature = "diagnostics")]
     order::placed(list, address as usize, size as usize);

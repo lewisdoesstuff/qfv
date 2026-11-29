@@ -57,7 +57,7 @@ macro_rules! toggled {
                 Some(v) => v != "0",
             }
         }
-        #[cfg(feature = "diagnostics")]
+        #[cfg(windows)]
         {
             static BIT: std::sync::OnceLock<Result<bool, u32>> = std::sync::OnceLock::new();
             match BIT.get_or_init(|| match $crate::ab::bit($name) {
@@ -68,7 +68,7 @@ macro_rules! toggled {
                 Err(bit) => $crate::ab::on(*bit),
             }
         }
-        #[cfg(not(feature = "diagnostics"))]
+        #[cfg(not(windows))]
         {
             static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             *ON.get_or_init(from_env)
@@ -76,7 +76,7 @@ macro_rules! toggled {
     }};
 }
 
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 mod ab;
 
 /// Whether `switch` is one of those `VICTORY_AB` flips, and if so whether it
@@ -137,6 +137,15 @@ mod copystat;
 #[cfg(feature = "mimalloc")]
 mod heap;
 mod r1dirty;
+#[cfg(windows)]
+#[allow(dead_code)]
+mod squeeze;
+#[cfg(windows)]
+mod vram_home;
+#[cfg(windows)]
+pub use vram_home::{
+    class_c as vram_home_class_c, query as vram_home_query, reserve as vram_home_reserve,
+};
 #[cfg(feature = "diagnostics")]
 mod r1probe;
 mod record_roots;
@@ -159,6 +168,8 @@ mod draw;
 #[cfg(windows)]
 mod drvwatch;
 pub mod dxgi;
+#[cfg(windows)]
+mod ecl_async;
 pub mod fence;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod fetch_rate;
@@ -278,6 +289,8 @@ mod texture_survey;
 mod tiles;
 #[cfg(windows)]
 mod under_wide;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod vram_meter;
 #[cfg(windows)]
 mod watch;
 #[cfg(all(windows, feature = "diagnostics"))]

@@ -193,6 +193,14 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     }
 }
 
+/// Title memory in place that [`place_for`] did not give (`crate::vram_home`):
+/// counted as if it had, so that [`gone`] evens it out.
+pub(crate) fn taken(window: bool, bytes: u64) {
+    let at = if window { 0 } else { 2 };
+    STATS[at].fetch_add(1, Ordering::Relaxed);
+    STATS[at + 1].fetch_add(bytes, Ordering::Relaxed);
+}
+
 /// What [`place_for`] gave is gone.
 pub(crate) fn gone(window: bool, bytes: u64) {
     let at = if window { 0 } else { 2 };
@@ -647,6 +655,7 @@ pub(crate) fn cover(at: usize, len: usize) -> Cover {
 pub(crate) fn private_whole(at: usize, len: usize) -> bool {
     // SAFETY: plain data filled in by the query.
     let mut info: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    crate::vram_home::asked(at, crate::vram_home::Ask::Query);
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { mem::VirtualQuery(at as *const c_void, &mut info, size_of_val(&info)) };
     n != 0
@@ -1064,6 +1073,7 @@ unsafe fn private(p: &mut Probe, rig: &mut Rig) {
                 let new: Vec<u8> = (0..K64).map(|i| (i as u8) ^ 0x5a).collect();
                 let copied = rig.store(buffer, 4096, &new).is_ok() && same(memory.add(4096), &new);
                 let (mut found, mut count, mut granularity) = ([0usize; 64], 64usize, 0u32);
+                crate::vram_home::asked(base, crate::vram_home::Ask::WriteWatch);
                 let watched = mem::GetWriteWatch(
                     0,
                     base.cast(),
@@ -1351,6 +1361,7 @@ fn kind_of(at: usize, len: usize, known: &mut Vec<(usize, usize)>) -> usize {
     }
     // SAFETY: plain data filled in by the query.
     let mut info: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    crate::vram_home::asked(at, crate::vram_home::Ask::Query);
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { mem::VirtualQuery(at as *const c_void, &mut info, size_of_val(&info)) };
     if n == 0 {

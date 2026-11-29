@@ -262,6 +262,7 @@ fn ww_written(a: usize, b: usize) -> Option<Vec<usize>> {
     let mut found = vec![0usize; (b - a) * PAGE / KERNEL_PAGE];
     let mut count = found.len();
     let mut granularity = 0;
+    crate::vram_home::asked(a * PAGE, crate::vram_home::Ask::WriteWatch);
     // SAFETY: the answer buffer holds `count` entries; no reset.
     let failed = unsafe {
         GetWriteWatch(

@@ -4050,6 +4050,8 @@ impl State {
                     ((table + u64::from(k) * 32) as *const [u32; 3]).read_unaligned()
                 })
                 .collect();
+            #[cfg(feature = "diagnostics")]
+            crate::ecl_async::hash::read(list, crate::ecl_async::hash::Kind::Records, table, n);
             // The table and what its entries hold (record words).
             // XXH3 and then the words compared (Belobug b41f3f3f), or as before
             // a SipHash alone.
@@ -4425,13 +4427,13 @@ impl State {
                 let _mapped = crate::watch::title_memory_reading();
                 // SAFETY: the vertices lie in a title buffer (checked when
                 // recorded) and the scratch memory is the list's.
-                let (src, dst) = unsafe {
-                    (
-                        std::slice::from_raw_parts(from as *const u8, n * 3 * stride),
-                        std::slice::from_raw_parts_mut(to as *mut u8, n * 6 * stride),
-                    )
-                };
-                crate::primitive::expand_rects(src, dst, stride, &elements);
+                let dst = unsafe { std::slice::from_raw_parts_mut(to as *mut u8, n * 6 * stride) };
+                crate::vram_home::with(
+                    from as *const u8,
+                    n * 3 * stride,
+                    crate::vram_home::Site::Draw,
+                    |src| crate::primitive::expand_rects(src, dst, stride, &elements),
+                );
             });
             let view = D3D12_VERTEX_BUFFER_VIEW {
                 BufferLocation: gpu,

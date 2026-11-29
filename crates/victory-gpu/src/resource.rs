@@ -2308,7 +2308,12 @@ impl HostTexture {
     ) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         let desc = crate::desc_cache::resource_desc!(&texture);
-        let bytes = host_bytes(&desc);
+        // A reserved texture (levels on demand, `crate::tiles`) holds no
+        // memory of its own: its tiles' heaps are the pool's, counted there
+        // (main 11-28: 686's "host textures alive" counted them whole).
+        // SAFETY: a plain query; reserved resources have no heap to say.
+        let reserved = unsafe { texture.GetHeapProperties(None, None) }.is_err();
+        let bytes = if reserved { 0 } else { host_bytes(&desc) };
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         crate::hang_ring::note(

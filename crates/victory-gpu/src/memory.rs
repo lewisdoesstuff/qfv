@@ -315,7 +315,7 @@ pub(crate) fn ready(
     let (base, made) = m.run(heap)?;
     for (n, shadow) in m.copies.iter().enumerate().skip(made as usize) {
         let (_, len) = shadow.span();
-        heap.raw_uav_at(base + 1 + n as u32, &shadow.buffer, 0, len);
+        heap.raw_uav_at(base + 1 + n as u32, &shadow.buffer, shadow.res(0), len);
     }
     m.heaps.insert(heap.id, (base, m.copies.len() as u32));
     // Once per list, and for copies numbered since: the builder alone

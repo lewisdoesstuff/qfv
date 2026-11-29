@@ -675,6 +675,19 @@ fn memory_map() -> bool {
 fn in_memory(asked: &mut Vec<[usize; 2]>, stands: &mut Vec<(usize, u64)>, present: &mut [u64; 10]) {
     use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // Home memory (`crate::vram_home`) is the card's: counted as there,
+    // and not asked (address 0 answers not there).
+    let mut home = vec![false; asked.len()];
+    for (a, h) in asked.iter_mut().zip(home.iter_mut()) {
+        if crate::vram_home::inside(a[0], 1) {
+            *h = true;
+            a[0] = 0;
+        }
+    }
+    crate::vram_home::asked(
+        asked.first().map_or(0, |a| a[0]),
+        crate::vram_home::Ask::WorkingSet,
+    );
     // SAFETY: our own process; `asked` holds that many entries of two
     // words each, as the call fills them in.
     let ok = unsafe {
@@ -685,9 +698,9 @@ fn in_memory(asked: &mut Vec<[usize; 2]>, stands: &mut Vec<(usize, u64)>, presen
         )
     } != 0;
     if ok {
-        for (a, &(kind, bytes)) in asked.iter().zip(stands.iter()) {
+        for ((a, &(kind, bytes)), &h) in asked.iter().zip(stands.iter()).zip(home.iter()) {
             // Bit 0 of the answer: the page is in the process's memory.
-            if a[1] & 1 != 0 {
+            if h || a[1] & 1 != 0 {
                 present[kind] += bytes;
             }
         }
@@ -739,9 +752,33 @@ fn log_memory_map() {
     loop {
         // SAFETY: plain data filled in by the query.
         let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: a valid out pointer of the right size.
-        if unsafe { VirtualQuery(at as *const _, &mut m, size_of_val(&m)) } == 0 {
-            break;
+        // Home memory (`crate::vram_home`): answered without the walk of
+        // its 2.2 GB of pages.
+        if let Some(
+            [
+                base,
+                allocation,
+                allocation_protect,
+                region,
+                state,
+                protect,
+                kind,
+            ],
+        ) = crate::vram_home::query(at)
+        {
+            m.BaseAddress = base as *mut _;
+            m.AllocationBase = allocation as *mut _;
+            m.AllocationProtect = allocation_protect as u32;
+            m.RegionSize = region;
+            m.State = state as u32;
+            m.Protect = protect as u32;
+            m.Type = kind as u32;
+        } else {
+            crate::vram_home::asked(at, crate::vram_home::Ask::Query);
+            // SAFETY: a valid out pointer of the right size.
+            if unsafe { VirtualQuery(at as *const _, &mut m, size_of_val(&m)) } == 0 {
+                break;
+            }
         }
         if m.State != MEM_FREE {
             regions.push((
@@ -889,6 +926,7 @@ fn log_memory() {
     let card = crate::host::host()
         .and_then(|h| h.video_memory())
         .unwrap_or_default();
+    crate::vram_meter::line(card[1], card[3]);
     // Everything the system says of the two memory groups, beside the
     // budget and use the lines below print.
     if let Some(h) = crate::host::host() {
@@ -1768,9 +1806,16 @@ pub(crate) fn log(frames: f64) {
         use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: a valid out pointer of the right size.
-        unsafe { VirtualQuery(src as *const _, &mut info, size_of_val(&info)) };
-        let kind = info.Type;
+        // Home memory (`crate::vram_home`): its kind, unasked (a question
+        // there walks the arena's 2.2 GB of pages).
+        let kind = if let Some(q) = crate::vram_home::query(src as usize) {
+            q[6] as u32
+        } else {
+            crate::vram_home::asked(src, crate::vram_home::Ask::Query);
+            // SAFETY: a valid out pointer of the right size.
+            unsafe { VirtualQuery(src as *const _, &mut info, size_of_val(&info)) };
+            info.Type
+        };
         tracing::info!(
             "  copied from {src:#x}+{len:#x} (memory {kind:#x}): {:.1}x/frame, {:.2} MB/frame, {:.2} ms/frame",
             n as f64 / frames,

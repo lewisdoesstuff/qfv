@@ -306,6 +306,7 @@ fn query(at: usize) -> Option<windows_sys::Win32::System::Memory::MEMORY_BASIC_I
     use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    crate::vram_home::asked(at, crate::vram_home::Ask::Query);
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
     (n != 0).then_some(info)
@@ -315,7 +316,11 @@ fn protect(at: usize, len: usize, to: u32) -> bool {
     let mut old = 0;
     // SAFETY: title memory a sample holds; only its protection changes.
     unsafe {
-        windows_sys::Win32::System::Memory::VirtualProtect(at as *const _, len, to, &mut old) != 0
+        {
+            crate::vram_home::asked_range(at, len, crate::vram_home::Ask::Protect);
+            windows_sys::Win32::System::Memory::VirtualProtect(at as *const _, len, to, &mut old)
+                != 0
+        }
     }
 }
 
@@ -477,6 +482,9 @@ fn begin_sample(ranges: &[(usize, usize)], frame: u64) {
     let mut bytes = 0;
     for (a, e) in wanted {
         let mut old = 0;
+        if crate::vram_home::touches(a, e - a) {
+            continue;
+        }
         // SAFETY: title memory; only its protection changes.
         let done = unsafe { VirtualProtect(a as *const _, e - a, PAGE_READONLY, &mut old) } != 0;
         if !done {

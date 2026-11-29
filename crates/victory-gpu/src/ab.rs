@@ -14,7 +14,9 @@
 //!
 //! `A/B phase <k> bits <b> on [<sw> ..]: <n> frames, wall <ms> ms/frame, median <ms>, p90 <ms>, p99 <ms>, over125 <pct>%, <d> draws a frame`
 //!
-//! Only the diagnostics build reads it; with `VICTORY_AB` unset nothing changes.
+//! Diagnostics and release builds both read it (release since run 712, whose
+//! A/B never began); with `VICTORY_AB` unset nothing changes: one read of a
+//! `OnceLock` a present, and a switch reads its own variable once.
 
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};

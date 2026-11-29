@@ -85,6 +85,7 @@ impl Meter {
         crate::shadow::exact_line(frames);
         crate::descriptor::sync_line(frames);
         crate::list_defer::line(frames);
+        crate::ecl_async::line(frames);
         #[cfg(feature = "diagnostics")]
         {
             let visited =
