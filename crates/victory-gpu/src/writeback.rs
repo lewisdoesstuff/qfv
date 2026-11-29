@@ -125,6 +125,9 @@ pub(crate) fn reserved(at: usize, len: usize, protect: u32) {
 
 /// The title wrote back `[start, start + len)`.
 pub extern "C" fn note(start: usize, len: usize) {
+    if dirty_on() && len > 0 {
+        mark_dirty(start, len);
+    }
     if !record() {
         return;
     }
@@ -134,6 +137,84 @@ pub extern "C" fn note(start: usize, len: usize) {
             .unwrap_or_else(|e| e.into_inner())
             .push((start, len))
     });
+}
+
+/// `VICTORY_CLWB_DIRTY` (toggled!, live, off; step 3): blocks of cached
+/// garlic (0x2004) are not guarded; the title's write-backs say which are
+/// written (run 729: 100.0% of the 0x2004 guard faults fell on pages it
+/// wrote back; those faults cost 194 ms a second on the title's threads).
+/// One block in 16 stays guarded, a verify: its faults must all be on
+/// pages written back (the write-backs line's coverage for 0x2004).
+pub(crate) fn dirty_on() -> bool {
+    #[cfg(test)]
+    if TEST_DIRTY.load(Relaxed) {
+        return true;
+    }
+    on() && crate::toggled!("VICTORY_CLWB_DIRTY")
+}
+
+/// Tests: [`dirty_on`] whatever the environment.
+#[cfg(test)]
+pub(crate) static TEST_DIRTY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Blocks of the guards' unit (64 KiB) under the title-VA table's span
+/// (2^37): one bit each, and one summary bit per word of them.
+const BLOCKS: usize = 1 << 21;
+static DIRTY: [AtomicU64; BLOCKS / 64] = [const { AtomicU64::new(0) }; BLOCKS / 64];
+static DIRTY_SUMMARY: [AtomicU64; BLOCKS / 64 / 64] =
+    [const { AtomicU64::new(0) }; BLOCKS / 64 / 64];
+static DIRTY_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Since the last line: write-backs above the span (not marked), blocks
+/// taken as written.
+static DIRTY_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn mark_dirty(start: usize, len: usize) {
+    const BLOCK: usize = 64 << 10;
+    let (first, last) = (start / BLOCK, (start + len - 1) / BLOCK);
+    if last >= BLOCKS {
+        DIRTY_COUNTS[0].fetch_add(1, Relaxed);
+        return;
+    }
+    for block in first..=last {
+        let word = block / 64;
+        let bit = 1u64 << (block % 64);
+        if DIRTY[word].load(Relaxed) & bit == 0 {
+            DIRTY[word].fetch_or(bit, Relaxed);
+            DIRTY_SUMMARY[word / 64].fetch_or(1 << (word % 64), Relaxed);
+        }
+    }
+    DIRTY_PENDING.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether write-backs wait to be taken ([`take_dirty`]).
+pub(crate) fn dirty_pending() -> bool {
+    DIRTY_PENDING.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Takes the blocks written back since the last call, each once.
+pub(crate) fn take_dirty(mut f: impl FnMut(usize)) {
+    DIRTY_PENDING.store(false, std::sync::atomic::Ordering::Release);
+    for (s, summary) in DIRTY_SUMMARY.iter().enumerate() {
+        let mut words = summary.swap(0, std::sync::atomic::Ordering::AcqRel);
+        while words != 0 {
+            let w = s * 64 + words.trailing_zeros() as usize;
+            words &= words - 1;
+            let mut bits = DIRTY[w].swap(0, std::sync::atomic::Ordering::AcqRel);
+            while bits != 0 {
+                let block = w * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                DIRTY_COUNTS[1].fetch_add(1, Relaxed);
+                f(block);
+            }
+        }
+    }
+}
+
+/// Whether guard block `block` (64 KiB) is cached garlic left to the
+/// write-backs ([`dirty_on`]), not one of the verify's (1 in 16).
+pub(crate) fn dirty_block(block: usize) -> bool {
+    block % 16 != 0 && protection(block * (64 << 10)) == 0x2004
 }
 
 /// The guards' costs by the protection of the title's reservation: 0x2004,
@@ -289,7 +370,20 @@ pub(crate) fn line(secs: f64) {
     }
     guard_line(secs);
     if on() {
-        hook_line(secs);
+        let [above, taken] = [0, 1].map(|i| DIRTY_COUNTS[i].swap(0, Relaxed));
+        if dirty_on() || taken > 0 {
+            tracing::info!(
+                "cached garlic left to the title's write-backs (VICTORY_CLWB_DIRTY={}), a second: {:.0} blocks taken as written, {:.1} write-backs above the table's span (not marked)",
+                u8::from(dirty_on()),
+                taken as f64 / secs,
+                above as f64 / secs
+            );
+        }
+        // The matching on a thread of its own, not the submitting one (run
+        // 729: +2.5 ms of victory-submit busy).
+        let _ = std::thread::Builder::new()
+            .name("victory-clwb-line".into())
+            .spawn(move || hook_line(secs));
     }
 }
 

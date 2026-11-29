@@ -1464,6 +1464,10 @@ struct Guards {
     /// Counts changes that leave a block not clean (a write opened it, the
     /// runtime remapped it): [`Memo`]s of view memory are against it.
     seq: u64,
+    /// `crate::writeback::dirty_on`: blocks of cached garlic made clean with
+    /// no guard; the title's write-backs make them not clean again
+    /// ([`drain_clwb`]).
+    clwb: BTreeSet<usize>,
     /// Block -> the change ([`Guards::seq`]) that last left it not clean.
     changed_at: BTreeMap<usize, u64>,
     /// Per [`BUCKET`] blocks: the highest of `changed_at` there.
@@ -1596,9 +1600,38 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     why: BTreeMap::new(),
     viewed: states::Mirrored::new(),
     written_open: BTreeSet::new(),
+    clwb: BTreeSet::new(),
     verified: BTreeMap::new(),
     holes: BTreeSet::new(),
 });
+
+/// `crate::writeback::dirty_on`: the blocks the title wrote back since the
+/// last drain are not clean any more, with every address that shows them;
+/// switched off, so is every block left unguarded.
+fn drain_clwb(g: &mut Guards) {
+    let mut written = Vec::new();
+    crate::writeback::take_dirty(|block| written.push(block));
+    if !crate::writeback::dirty_on() {
+        written.extend(g.clwb.iter().copied());
+    }
+    for block in written {
+        // Only blocks left to the write-backs: a guarded one says it by its
+        // fault.
+        if !g.clwb.remove(&block) {
+            continue;
+        }
+        if g.clean.remove(&block) {
+            unclean(g, block, opened::FAULT);
+            if aliases_on() {
+                for other in shown().aliases(block) {
+                    if g.clean.remove(&other) {
+                        unclean(g, other, opened::FAULT | opened::ALIAS);
+                    }
+                }
+            }
+        }
+    }
+}
 
 /// Block `block` is no longer clean (opened, or remapped): a change.
 fn unclean(g: &mut Guards, block: usize, why: u8) {
@@ -1749,6 +1782,11 @@ fn guards() -> GuardsHeld {
     // `VICTORY_WRITING_QUEUE`).
     if WRITTEN_QN.load(std::sync::atomic::Ordering::SeqCst) != 0 {
         drain_written(&mut g);
+    }
+    // The title's write-backs meanwhile (`VICTORY_CLWB_DIRTY`), and with it
+    // turned off, every block it left unguarded.
+    if crate::writeback::dirty_pending() || (!g.clwb.is_empty() && !crate::writeback::dirty_on()) {
+        drain_clwb(&mut g);
     }
     #[cfg(feature = "diagnostics")]
     held::took(&held::GUARDS);
@@ -2992,8 +3030,9 @@ fn publish(_noted: &Journal, written: &[usize], start: usize, end: usize, holes:
     for &page in written {
         let block = page * PAGE / BLOCK;
         // (Not one that a write has opened since the guards were asked,
-        // nor one that could not be made read-only.)
-        if g.clean.contains(&block) {
+        // nor one that could not be made read-only, nor one left to the
+        // title's write-backs: those are asked of the guards each time.)
+        if g.clean.contains(&block) && !g.clwb.contains(&block) {
             if port_guard() {
                 // A fault may have opened it since the lock was taken.
                 let _claim = Claims::of([block]);
@@ -3995,9 +4034,6 @@ fn protect(g: &mut Guards, from: usize, to: usize) {
             ) != 0
         }
     };
-    // With the guard port (`VICTORY_PORT_GUARD`, [`port_guard`]): the blocks are claimed while their
-    // protection changes, and armed with it.
-    let _claims = Claims::of(from..to);
     let note = |g: &mut Guards, from: usize, to: usize| {
         if port_guard() {
             for block in from..to {
@@ -4014,6 +4050,38 @@ fn protect(g: &mut Guards, from: usize, to: usize) {
             g.viewed.extend(from..to);
         }
     };
+    // `crate::writeback::dirty_on`: cached garlic is made clean with no
+    // guard (but one block in 16, the verify); the title's write-backs make
+    // it not clean again ([`drain_clwb`]). The rest of the run as below.
+    if crate::writeback::dirty_on() && !g.busy.iter().any(|&(a, b, _)| a < to && from < b) {
+        let mut rest: Vec<(usize, usize)> = Vec::new();
+        for block in from..to {
+            if crate::writeback::dirty_block(block)
+                && !(crate::owner::on() && crate::owner::owned(block))
+            {
+                g.written_open.remove(&block);
+                g.clean.insert(block);
+                if view_known() {
+                    g.viewed.insert(block);
+                }
+                g.clwb.insert(block);
+            } else {
+                match rest.last_mut() {
+                    Some(r) if r.1 == block => r.1 = block + 1,
+                    _ => rest.push((block, block + 1)),
+                }
+            }
+        }
+        if rest.len() != 1 || rest[0] != (from, to) {
+            for (a, b) in rest {
+                protect(g, a, b);
+            }
+            return;
+        }
+    }
+    // With the guard port (`VICTORY_PORT_GUARD`, [`port_guard`]): the blocks are claimed while their
+    // protection changes (after the split above: its parts claim their own), and armed with it.
+    let _claims = Claims::of(from..to);
     // Blocks the kernel is writing ([`writing`]) stay open (and not clean:
     // they are taken again at the next asking).
     let busy = g.busy.iter().any(|&(a, b, _)| a < to && from < b);
@@ -5664,6 +5732,92 @@ mod tests {
         );
         // SAFETY: our allocation.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// `VICTORY_CLWB_DIRTY`: blocks of cached garlic (0x2004) are made
+    /// clean with no guard but one in 16; a write is seen only once the
+    /// title writes it back (or, in a verify block, by its fault); switched
+    /// off, every block left unguarded is taken as written.
+    #[test]
+    fn cached_garlic_is_written_when_the_title_writes_it_back() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFileEx,
+        };
+        const N: usize = 32;
+        // SAFETY: a pagefile section of N blocks, mapped read-write.
+        let view = unsafe {
+            let section = CreateFileMappingW(
+                -1isize as _,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                (N * BLOCK) as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            // Under the write-backs' table's span (2^37), as the title's
+            // memory is.
+            (1..64usize)
+                .map(|i| {
+                    MapViewOfFileEx(
+                        section,
+                        FILE_MAP_WRITE,
+                        0,
+                        0,
+                        N * BLOCK,
+                        (i << 31) as *const _,
+                    )
+                    .Value as usize
+                })
+                .find(|&v| v != 0)
+                .unwrap_or(0)
+        };
+        assert_ne!(view, 0);
+        assert!(view + N * BLOCK < 1 << 37);
+        let end = view + N * BLOCK;
+        crate::writeback::reserved(view, N * BLOCK, 0x2004);
+        crate::writeback::TEST_DIRTY.store(true, Relaxed);
+        let written = |g: Option<Vec<usize>>| g.unwrap_or_default();
+        // The first asking takes every block, and leaves them clean.
+        assert!(!written(guard(view, end)).is_empty());
+        assert!(written(guard(view, end)).is_empty());
+        let block = |i: usize| view / BLOCK + i;
+        let plain = (0..N).find(|&i| block(i) % 16 != 0).unwrap();
+        let verify = (0..N).find(|&i| block(i) % 16 == 0).unwrap();
+        let at = |i: usize| view + i * BLOCK + 256;
+        // A write to a block left to the write-backs takes no fault, and is
+        // not seen until it is written back.
+        // SAFETY: inside our view.
+        unsafe { (at(plain) as *mut u8).write_volatile(7) };
+        assert!(written(guard(view, end)).is_empty());
+        crate::writeback::note(at(plain), 64);
+        assert_eq!(
+            written(guard(view, end)),
+            (block(plain) * BLOCK / PAGE..(block(plain) + 1) * BLOCK / PAGE).collect::<Vec<_>>()
+        );
+        // A verify block stays guarded: its write faults and is seen.
+        // SAFETY: inside our view.
+        unsafe { (at(verify) as *mut u8).write_volatile(9) };
+        assert_eq!(
+            written(guard(view, end)),
+            (block(verify) * BLOCK / PAGE..(block(verify) + 1) * BLOCK / PAGE).collect::<Vec<_>>()
+        );
+        // Switched off: every block left unguarded is taken as written.
+        crate::writeback::TEST_DIRTY.store(false, Relaxed);
+        let all = written(guard(view, end));
+        assert!(all.contains(&(block(plain) * BLOCK / PAGE)));
+        assert!(!all.contains(&(block(verify) * BLOCK / PAGE)));
+        assert!(written(guard(view, end)).is_empty());
+        // SAFETY: our view.
+        unsafe {
+            windows_sys::Win32::System::Memory::UnmapViewOfFile(
+                windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: view as *mut _,
+                },
+            )
+        };
+        title_memory_remapped(view, N * BLOCK);
     }
 
     /// A kernel read into a guarded view block fails; opened first, it
