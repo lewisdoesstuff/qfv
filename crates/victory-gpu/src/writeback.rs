@@ -225,6 +225,102 @@ pub(crate) fn dirty_block(block: usize) -> bool {
 /// their ns.
 static GUARD: [[AtomicU64; 8]; 7] = [const { [const { AtomicU64::new(0) }; 8] }; 7];
 
+/// The names of [`bucket`]'s buckets, as the lines give them.
+const NAMES: [&str; 7] = [
+    "0x2004", "0x2404", "0x22004", "0x8404", "0x4", "0x1x04", "other",
+];
+
+/// The bucket of title address `at`'s protection (the guard line's).
+pub(crate) fn bucket_at(at: usize) -> usize {
+    bucket(protection(at))
+}
+
+/// `VICTORY_REFRESH_SITES=1` (read once, off; a counter): each refresh of a
+/// GPU copy of title memory (`Shadow::refresh`) is counted by the bucket of
+/// its address's protection and by the code that asked it, with its bytes.
+/// What reads the GPU copies of the guarded regions outside cached garlic
+/// (run 729's "other" row: 4,382 faults a second), and so whether their
+/// guards can go by contract.
+pub(crate) fn refresh_sites() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_SITES").is_some_and(|v| v == "1"))
+}
+
+type Sites = HashMap<(u8, &'static str, u32), [u64; 2]>;
+static SITE_BUFS: Mutex<Vec<Arc<Mutex<Sites>>>> = Mutex::new(Vec::new());
+thread_local! {
+    static MY_SITES: Arc<Mutex<Sites>> = {
+        let b = Arc::new(Mutex::new(HashMap::new()));
+        SITE_BUFS.lock().unwrap_or_else(|e| e.into_inner()).push(b.clone());
+        b
+    };
+}
+
+/// [`refresh_sites`]: `site` asked a refresh of `len` bytes at `at`.
+pub(crate) fn refreshed(at: u64, len: u64, site: &'static std::panic::Location<'static>) {
+    if !refresh_sites() {
+        return;
+    }
+    let b = bucket_at(at as usize) as u8;
+    MY_SITES.with(|m| {
+        let mut m = m.lock().unwrap_or_else(|e| e.into_inner());
+        let e = m.entry((b, site.file(), site.line())).or_default();
+        e[0] += 1;
+        e[1] += len;
+    });
+}
+
+fn sites_line(secs: f64) {
+    let mut all: Sites = HashMap::new();
+    for b in SITE_BUFS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        let taken = std::mem::take(&mut *b.lock().unwrap_or_else(|e| e.into_inner()));
+        for (k, v) in taken {
+            let e = all.entry(k).or_default();
+            e[0] += v[0];
+            e[1] += v[1];
+        }
+    }
+    let mut text = Vec::new();
+    for (i, name) in NAMES.iter().enumerate() {
+        let mut rows: Vec<_> = all
+            .iter()
+            .filter(|((b, _, _), _)| usize::from(*b) == i)
+            .collect();
+        if rows.is_empty() {
+            continue;
+        }
+        rows.sort_by_key(|(_, v)| std::cmp::Reverse(v[1]));
+        let [n, bytes] = rows
+            .iter()
+            .fold([0u64; 2], |a, (_, v)| [a[0] + v[0], a[1] + v[1]]);
+        let top: Vec<String> = rows
+            .iter()
+            .take(6)
+            .map(|((_, file, line), v)| {
+                format!(
+                    "{}:{} {:.0} ({:.1} MB)",
+                    file.rsplit(['/', '\\']).next().unwrap_or(file),
+                    line,
+                    v[0] as f64 / secs,
+                    v[1] as f64 / secs / f64::from(1u32 << 20)
+                )
+            })
+            .collect();
+        text.push(format!(
+            "{name}: {:.0} ({:.1} MB) by {}",
+            n as f64 / secs,
+            bytes as f64 / secs / f64::from(1u32 << 20),
+            top.join(", ")
+        ));
+    }
+    if !text.is_empty() {
+        tracing::info!(
+            "refreshes of GPU copies of title memory by the protection of its reservation and by who asked (VICTORY_REFRESH_SITES=1), a second: {}",
+            text.join("; ")
+        );
+    }
+}
+
 fn bucket(protect: u32) -> usize {
     match protect {
         0x2004 => 0,
@@ -240,6 +336,10 @@ fn bucket(protect: u32) -> usize {
 /// `watch`'s fault handler took a write to a guarded page at `at`, in `ns`
 /// (our handler's own time; the system's dispatch of the exception, some
 /// microseconds more, is not in it).
+/// `watch`'s `VICTORY_GUARD_RUN_OPEN` since the last line: faults that
+/// opened blocks ahead of their own, and those blocks.
+pub(crate) static RUN_OPEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 pub(crate) fn faulted(at: usize, ns: u64) {
     let g = &GUARD[bucket(protection(at))];
     g[usize::from(ours())].fetch_add(1, Relaxed);
@@ -373,6 +473,21 @@ pub(crate) fn line(secs: f64) {
         );
     }
     guard_line(secs);
+    if crate::watch::run_open() || RUN_OPEN.iter().any(|a| a.load(Relaxed) > 0) {
+        let [faults, ahead] = [0, 1].map(|i| RUN_OPEN[i].swap(0, Relaxed));
+        tracing::info!(
+            "guarded runs opened at a fault (VICTORY_GUARD_RUN_OPEN={}, {} blocks), a second: {:.0} faults opened more than their block, {:.0} blocks opened ahead",
+            u8::from(crate::watch::run_open()),
+            crate::watch::run_open_blocks(),
+            faults as f64 / secs,
+            ahead as f64 / secs
+        );
+    }
+    if refresh_sites() {
+        let _ = std::thread::Builder::new()
+            .name("victory-sites-line".into())
+            .spawn(move || sites_line(secs));
+    }
     if on() {
         let [above, taken] = [0, 1].map(|i| DIRTY_COUNTS[i].swap(0, Relaxed));
         if dirty_on() || taken > 0 {
@@ -392,9 +507,6 @@ pub(crate) fn line(secs: f64) {
 }
 
 fn guard_line(secs: f64) {
-    const NAMES: [&str; 7] = [
-        "0x2004", "0x2404", "0x22004", "0x8404", "0x4", "0x1x04", "other",
-    ];
     let text: Vec<String> = GUARD
         .iter()
         .zip(NAMES)

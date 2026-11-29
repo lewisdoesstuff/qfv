@@ -2858,6 +2858,39 @@ static FAULTED: Bits = Bits::new();
 static FAULTS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 static FAULTS_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// `VICTORY_GUARD_RUN_OPEN` (toggled!, live, off; run 729's "other" row): a
+/// fault in a guarded block outside cached garlic also opens the armed
+/// blocks just after it, up to [`run_open_blocks`], of the same protection,
+/// with the same one `VirtualProtect`. The title writes such memory (WC,
+/// 0x8404 and 0x4: 1,538 and 1,910 faults a second at the house)
+/// front to back, so the next fault is likely the next block. The cost: a
+/// block opened ahead that is not written counts as written (its copy
+/// refreshes). Counted on the write-backs line.
+pub(crate) fn run_open() -> bool {
+    #[cfg(test)]
+    if TEST_RUN_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    crate::toggled!("VICTORY_GUARD_RUN_OPEN")
+}
+
+/// Tests: [`run_open`] whatever the environment.
+#[cfg(test)]
+static TEST_RUN_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// How many blocks [`run_open`] opens ahead at most:
+/// `VICTORY_GUARD_RUN_OPEN_BLOCKS` (read once), 4 by default.
+pub(crate) fn run_open_blocks() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_GUARD_RUN_OPEN_BLOCKS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4)
+            .min(64)
+    })
+}
+
 /// Claims `block`; the nanoseconds waited for it.
 fn claim(block: usize) -> u64 {
     if !CLAIMS.test_and_set(block) {
@@ -2983,15 +3016,75 @@ fn fast_open(at: usize) -> (Fast, u64) {
         // queued fault reaches `unclean` only at the next drain, after a
         // copy in R1 may already have taken its marks.
         crate::r1dirty::mark(block);
+        // `run_open`: the armed blocks just after, of the same protection,
+        // each claimed (in block order, after this one: a claim held by
+        // another ends the run) and taken as this one is.
+        let mut ahead: Vec<usize> = Vec::new();
+        if run_open() {
+            let bucket = crate::writeback::bucket_at(at);
+            if bucket != 0 {
+                for next in block + 1..=block + run_open_blocks() {
+                    if CLAIMS.test_and_set(next) {
+                        break;
+                    }
+                    let take = ARMED.get(next)
+                        && !(crate::owner::on() && crate::owner::owned(next))
+                        && crate::writeback::bucket_at(next * BLOCK) == bucket;
+                    if !take {
+                        CLAIMS.clear(next);
+                        break;
+                    }
+                    ARMED.clear(next);
+                    if aliases_on() {
+                        let before = lock_waits()[1];
+                        let aliases = shown().aliases(next);
+                        waited += lock_waits()[1] - before;
+                        for other in aliases {
+                            unpublish(other);
+                            crate::r1dirty::mark(other);
+                        }
+                    }
+                    unpublish(next);
+                    crate::r1dirty::mark(next);
+                    ahead.push(next);
+                }
+            }
+        }
         {
             let mut f = FAULTS.lock().unwrap_or_else(|e| e.into_inner());
             f.push(block);
             FAULTED.set(block);
+            for &next in &ahead {
+                f.push(next);
+                FAULTED.set(next);
+            }
             FAULTS_N.store(f.len(), std::sync::atomic::Ordering::SeqCst);
         }
         let mut old = 0;
-        // SAFETY: a block we made read-only.
-        unsafe { vp((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) };
+        // SAFETY: blocks we made read-only (this one and the run after it).
+        // One call fails if the run crosses views; then one a block.
+        let done = unsafe {
+            vp(
+                (block * BLOCK) as *const _,
+                (1 + ahead.len()) * BLOCK,
+                PAGE_READWRITE,
+                &mut old,
+            )
+        };
+        if done == 0 && !ahead.is_empty() {
+            for b in std::iter::once(block).chain(ahead.iter().copied()) {
+                // SAFETY: as above, one block.
+                unsafe { vp((b * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) };
+            }
+        }
+        if !ahead.is_empty() {
+            use std::sync::atomic::Ordering::Relaxed;
+            crate::writeback::RUN_OPEN[0].fetch_add(1, Relaxed);
+            crate::writeback::RUN_OPEN[1].fetch_add(ahead.len() as u64, Relaxed);
+            for &next in &ahead {
+                CLAIMS.clear(next);
+            }
+        }
         Fast::Opened
     } else {
         // Not armed: opened by another fault already (writable now), or
@@ -5812,6 +5905,71 @@ mod tests {
         // SAFETY: our view.
         unsafe {
             windows_sys::Win32::System::Memory::UnmapViewOfFile(
+                windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: view as *mut _,
+                },
+            )
+        };
+        title_memory_remapped(view, N * BLOCK);
+    }
+
+    /// `VICTORY_GUARD_RUN_OPEN`: a write to a guarded block of 0x8404
+    /// memory opens the armed blocks after it too (up to 4), and they all
+    /// count as written; cached garlic opens its block alone.
+    #[test]
+    fn a_fault_opens_the_guarded_run_after_it() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile,
+        };
+        const N: usize = 16;
+        // SAFETY: a pagefile section of N blocks, mapped read-write.
+        let view = unsafe {
+            let section = CreateFileMappingW(
+                -1isize as _,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                (N * BLOCK) as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, N * BLOCK).Value as usize
+        };
+        assert_ne!(view, 0);
+        let end = view + N * BLOCK;
+        // The first half WC execute-read, the second cached garlic.
+        crate::writeback::reserved(view, 8 * BLOCK, 0x8404);
+        crate::writeback::reserved(view + 8 * BLOCK, 8 * BLOCK, 0x2004);
+        TEST_RUN_OPEN.store(true, Relaxed);
+        assert!(guard(view, end).is_some());
+        assert_eq!(guard(view, end), Some(vec![]));
+        let page = view / PAGE;
+        // SAFETY: inside our view.
+        unsafe { ((view + BLOCK + 8) as *mut u8).write_volatile(1) };
+        // Blocks 2-5 were opened with block 1: written to with no fault.
+        for i in 2..=5 {
+            assert!(writable(view + i * BLOCK), "block {i}");
+        }
+        assert!(!writable(view + 6 * BLOCK));
+        // SAFETY: inside our view.
+        unsafe { ((view + 9 * BLOCK) as *mut u8).write_volatile(1) };
+        assert!(!writable(view + 10 * BLOCK));
+        assert_eq!(
+            guard(view, end),
+            Some(vec![
+                page + 1,
+                page + 2,
+                page + 3,
+                page + 4,
+                page + 5,
+                page + 9
+            ])
+        );
+        TEST_RUN_OPEN.store(false, Relaxed);
+        // SAFETY: our view.
+        unsafe {
+            UnmapViewOfFile(
                 windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS {
                     Value: view as *mut _,
                 },

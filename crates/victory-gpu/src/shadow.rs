@@ -3927,8 +3927,10 @@ impl Shadow {
 
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset.
+    #[track_caller]
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         budget!(RecordRefresh);
+        crate::writeback::refreshed(address, len, std::panic::Location::caller());
         #[cfg(feature = "diagnostics")]
         let _cost = ClassCost::new(self, K_NOTE);
         let len = self.refresh_len(address, len);
