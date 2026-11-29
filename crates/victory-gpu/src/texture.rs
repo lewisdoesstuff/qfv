@@ -95,6 +95,11 @@ pub(crate) struct Staging {
     /// the start.
     by_write: std::sync::atomic::AtomicU64,
     detiles: std::sync::atomic::AtomicU64,
+    /// A writer we do not know of changed it: it stays on the asking.
+    asks: std::sync::atomic::AtomicBool,
+    /// The console description's width, height and format (words 4, 6,
+    /// 8), for the lines that name such textures.
+    shape: [u32; 3],
 }
 
 /// A staging buffer nothing holds: the buffer and where it is mapped.
@@ -1637,13 +1642,18 @@ impl Staging {
         } else {
             self.by_write.load(Relaxed)
         };
-        let (written, skip) = crate::tex_by_write::before(at, len, seen);
+        // Trusted unless a writer we do not know of was seen here (the
+        // title's own video decode): such a texture stays on the asking.
+        let trust = crate::tex_by_write::trusted()
+            && !self.asks.load(Relaxed)
+            && !crate::tex_by_write::learned(at);
+        let (written, skip) = crate::tex_by_write::before(at, len, seen, trust);
         if skip {
             #[cfg(feature = "diagnostics")]
             self.kept("by write");
             return 0;
         }
-        if crate::tex_by_write::mode() == 2 && seen != 0 {
+        if trust && seen != 0 {
             self.forget();
         }
         let detiles = self.detiles.load(Relaxed);
@@ -1652,8 +1662,8 @@ impl Staging {
         // Taken before the refresh: a write during it is seen next time.
         self.by_write.store(now, Relaxed);
         // The first detiling is no one's write.
-        if seen != 0 {
-            crate::tex_by_write::after(at, len, written, detiled);
+        if seen != 0 && crate::tex_by_write::after(at, len, written, detiled, self.shape) {
+            self.asks.store(true, Relaxed);
         }
         read
     }
@@ -3184,6 +3194,13 @@ fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
         return Some(s.clone());
     }
     let (memory, desc) = crate::resource::texture_memory(resource)?;
+    // SAFETY: 56 bytes in the description's layout (as `host_written`).
+    let shape = unsafe {
+        let words = std::ptr::from_ref(&desc)
+            .cast::<[u32; 14]>()
+            .read_unaligned();
+        [words[4], words[6], words[8]]
+    };
     let Some(layout) = crate::resource::texture_layout(&desc).map(|t| t.planes[0].layout.clone())
     else {
         once!(
@@ -3254,6 +3271,8 @@ fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
         written: crate::lod_staging::Written::default(),
         by_write: std::sync::atomic::AtomicU64::new(0),
         detiles: std::sync::atomic::AtomicU64::new(0),
+        asks: std::sync::atomic::AtomicBool::new(false),
+        shape,
     });
     map.insert(resource as usize, s.clone());
     Some(s)

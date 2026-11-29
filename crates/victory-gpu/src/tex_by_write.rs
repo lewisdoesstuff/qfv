@@ -57,12 +57,37 @@ const NAMES: [&str; 5] = [
 static LINE_AT: AtomicU64 = AtomicU64::new(0);
 static NAMED: AtomicU64 = AtomicU64::new(0);
 
+/// Whether the feed is trusted now: `1`, or under `count` the switch
+/// `VICTORY_TEX_BY_WRITE_SKIP` (`toggled!`, off: an in-run A/B bit). A flip
+/// back is safe: the asking then answers from its own last stamp.
+pub(crate) fn trusted() -> bool {
+    match mode() {
+        2 => true,
+        1 => crate::toggled!("VICTORY_TEX_BY_WRITE_SKIP"),
+        _ => false,
+    }
+}
+
+/// Memory where a texture changed with no known writer (by address): a
+/// texture made again there stays on the asking too.
+static LEARNED: std::sync::Mutex<Option<std::collections::HashSet<usize>>> =
+    std::sync::Mutex::new(None);
+
+/// Whether a texture at `at` changed with no known writer before.
+pub(crate) fn learned(at: usize) -> bool {
+    LEARNED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|s| s.contains(&at))
+}
+
 /// Before a refresh of a texture at `[at, at + len)` that last took the
 /// feed at `seen` (0: never detiled): whether the feed says written, and
-/// whether the refresh is skipped (`1`, detiled before, not written).
-pub(crate) fn before(at: usize, len: usize, seen: u64) -> (bool, bool) {
+/// whether the refresh is skipped (`trust`, detiled before, not written).
+pub(crate) fn before(at: usize, len: usize, seen: u64, trust: bool) -> (bool, bool) {
     let written = seen == 0 || crate::known_writes::written_since(at, len, seen);
-    let skip = mode() == 2 && !written;
+    let skip = trust && !written;
     if skip {
         tally(4, len);
     }
@@ -70,8 +95,9 @@ pub(crate) fn before(at: usize, len: usize, seen: u64) -> (bool, bool) {
 }
 
 /// After a refresh that ran: `written` as [`before`] said, `detiled`
-/// whether it detiled.
-pub(crate) fn after(at: usize, len: usize, written: bool, detiled: bool) {
+/// whether it detiled, `shape` the texture's width, height and format.
+/// True if it changed with no known writer (it is then learned).
+pub(crate) fn after(at: usize, len: usize, written: bool, detiled: bool, shape: [u32; 3]) -> bool {
     let slot = match (written, detiled) {
         (true, true) => 0,
         (false, true) => 1,
@@ -79,13 +105,25 @@ pub(crate) fn after(at: usize, len: usize, written: bool, detiled: bool) {
         (false, false) => 3,
     };
     tally(slot, len);
-    if slot == 1 && NAMED.fetch_add(1, Relaxed) < 40 {
+    if slot != 1 {
+        return false;
+    }
+    let new = LEARNED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert(at);
+    if new && NAMED.fetch_add(1, Relaxed) < 100 {
         tracing::info!(
             at = format_args!("{at:#x}"),
             bytes = len,
-            "texture by write (VICTORY_TEX_BY_WRITE): changed with no known writer"
+            width = shape[0],
+            height = shape[1],
+            format = shape[2],
+            "texture by write (VICTORY_TEX_BY_WRITE): changed with no known writer; kept on the asking"
         );
     }
+    true
 }
 
 fn tally(slot: usize, len: usize) {
