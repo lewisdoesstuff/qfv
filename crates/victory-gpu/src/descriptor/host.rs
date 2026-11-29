@@ -2592,6 +2592,11 @@ impl HostHeap {
         if self.cbv_rows.is_some() {
             self.set_cbv_rows(index, 0);
         }
+        #[cfg(feature = "diagnostics")]
+        keep_count(index >= self.count, resource.is_some());
+        if index >= self.count && keep_by_list::kept(resource.as_ref()) {
+            return;
+        }
         let old = self
             .kept_in(index, |slot| {
                 let new = resource.map_or(std::ptr::null_mut(), windows::core::Interface::into_raw);
@@ -5614,4 +5619,126 @@ mod own_copy_tests {
         assert_eq!(own_bytes_if(true, 8, base, 2, 4, 0, 0, false), None);
         assert_eq!(own_bytes_if(false, 8, base, 2, 4, 32, 32, true), None);
     }
+}
+
+/// `VICTORY_KEEP_BY_LIST` (toggled!, on; rezon 1641cb65, GPL-3.0, ported):
+/// what a dynamic descriptor slot views is kept by the list that took the
+/// slot, not by the slot.
+///
+/// A dynamic slot is a list's from when the list takes it until the list's
+/// submissions have run, and a list keeps what its commands name until its
+/// reset, which comes after its slots are given back. Each slot kept its
+/// resource itself instead: a reference taken, the slot's pointer swapped,
+/// and the old resource retired (a `Box` and a lock on the recording thread,
+/// a `Release` in `bury` on the submitting one), for every slot of every
+/// table made afresh: 65.6k slots a frame in run 713 (mission1), 111k in
+/// 718 (the house), a few resources each list over and over. Now a list
+/// keeps each once (`HostList::keep_once`), asked in the thread's own memory
+/// by list and epoch (asking the list per slot cost rezon as much as it
+/// saved). Only while a list binds on the thread ([`keep_by_list::keeping`]);
+/// a dynamic slot made elsewhere keeps its resource itself, as before. The
+/// slot's own pointer is left as it was (what a slot holds is read for title
+/// slots only, which are not dynamic).
+pub(crate) mod keep_by_list {
+    use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+
+    pub(crate) fn on() -> bool {
+        crate::toggled!("VICTORY_KEEP_BY_LIST", on)
+    }
+
+    thread_local! {
+        /// The list that binds on this thread now ([`keeping`]); null: none.
+        static KEEPER: std::cell::Cell<*const crate::host::HostList> =
+            const { std::cell::Cell::new(std::ptr::null()) };
+        /// The resources this thread had a list keep, for one list and epoch
+        /// of its: ((the list, its epoch), their addresses).
+        static SEEN: std::cell::RefCell<((usize, u64), std::collections::HashSet<usize>)> =
+            std::cell::RefCell::new(((0, 0), std::collections::HashSet::new()));
+    }
+
+    /// While it lives, dynamic slots made on this thread have what they view
+    /// kept by its list.
+    pub(crate) struct Keeping(*const crate::host::HostList);
+
+    /// See [`Keeping`]: `list` is the one whose tables are being made, the
+    /// one that takes the dynamic slots.
+    pub(crate) fn keeping(list: &crate::host::HostList) -> Keeping {
+        Keeping(KEEPER.replace(std::ptr::from_ref(list)))
+    }
+
+    impl Drop for Keeping {
+        fn drop(&mut self) {
+            KEEPER.set(self.0);
+        }
+    }
+
+    /// Whether a dynamic slot's `resource` is kept by the list binding on
+    /// this thread (then the slot keeps nothing of its own).
+    pub(super) fn kept(resource: Option<&ID3D12Resource>) -> bool {
+        let list = KEEPER.get();
+        if list.is_null() || !on() {
+            return false;
+        }
+        if let Some(resource) = resource {
+            // SAFETY: set by `keeping` from a list borrowed for as long as
+            // its guard lives, on this thread; the guard takes it back.
+            let list = unsafe { &*list };
+            let key = (std::ptr::from_ref(list) as usize, list.epoch());
+            let raw = windows::core::Interface::as_raw(resource) as usize;
+            let fresh = SEEN.with(|seen| {
+                let mut seen = seen.borrow_mut();
+                if seen.0 != key {
+                    seen.0 = key;
+                    seen.1.clear();
+                }
+                seen.1.insert(raw)
+            });
+            let first = fresh && list.keep_once(resource);
+            #[cfg(feature = "diagnostics")]
+            super::KEEPS[4 + usize::from(first)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = first;
+        }
+        true
+    }
+}
+
+/// Slot keeps since the last line (diagnostics): into title slots with a
+/// resource (0) or none (1), into dynamic slots with one (2) or none (3);
+/// kept by their list (4), the list's first of it (5).
+#[cfg(feature = "diagnostics")]
+static KEEPS: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+#[cfg(feature = "diagnostics")]
+fn keep_count(dynamic: bool, some: bool) {
+    crate::hot_count::add(&KEEPS[usize::from(dynamic) * 2 + usize::from(!some)], 1);
+}
+
+/// With the frame line (diagnostics): slot keeps and retirements per frame.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn keep_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if frames <= 0.0 {
+        return;
+    }
+    static LAST: [std::sync::atomic::AtomicU64; 2] =
+        [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+    let k: [f64; 6] = std::array::from_fn(|i| KEEPS[i].swap(0, Relaxed) as f64 / frames);
+    let r: [f64; 2] = std::array::from_fn(|i| {
+        let now = crate::host::RETIREMENTS[i].load(Relaxed);
+        now.saturating_sub(LAST[i].swap(now, Relaxed)) as f64 / frames
+    });
+    tracing::info!(
+        "slot keeps per frame: title slots {:.0} with a resource, {:.0} none; dynamic slots {:.0} with a resource, {:.0} none; kept by their list (VICTORY_KEEP_BY_LIST={}) {:.0}, {:.0} of them the list's first; retired: {:.0} dropped at once, {:.0} waiting for submissions",
+        k[0],
+        k[1],
+        k[2],
+        k[3],
+        u8::from(keep_by_list::on()),
+        k[4],
+        k[5],
+        r[0],
+        r[1],
+    );
 }

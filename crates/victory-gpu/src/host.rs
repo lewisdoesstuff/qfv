@@ -310,7 +310,7 @@ fn bury(finished: u64) {
 
 /// Objects [`retire`] dropped at once (no submission was running) and
 /// kept until a running submission finished, since the start.
-static RETIREMENTS: [std::sync::atomic::AtomicU64; 2] =
+pub(crate) static RETIREMENTS: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// What the layer did to the host's objects lately, newest last (sweeps
@@ -1015,6 +1015,9 @@ pub(crate) struct HostList {
     /// noted under a count that moved since is read the whole way again
     /// (`crate::readable_once::texture_on`).
     state_moves: std::sync::atomic::AtomicU64,
+    /// Resets since the list was made: what a thread remembers the list
+    /// keeping (`descriptor::host::keep_by_list`) holds for one epoch.
+    epoch: std::sync::atomic::AtomicU64,
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
@@ -2370,6 +2373,9 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// The resources [`HostList::keep_once`] kept, by address (the standard
+    /// hash: an address hash spreads COM addresses badly, rezon 1641cb65).
+    kept_once: std::collections::HashSet<usize>,
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: crate::readable_once::Set<(usize, usize, usize)>,
@@ -5155,6 +5161,7 @@ impl Host {
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 state_moves: std::sync::atomic::AtomicU64::new(0),
+                epoch: std::sync::atomic::AtomicU64::new(0),
                 twins: Mutex::default(),
                 prelude,
                 pipelines: Mutex::default(),
@@ -8113,6 +8120,7 @@ impl HostList {
         // What the list kept goes, here or on a thread of its own
         // (`VICTORY_STAGING_RELEASE`).
         crate::release_later::release(std::mem::take(&mut *self.deferred()));
+        self.epoch.fetch_add(1, Ordering::Release);
         crate::indirect_hoist::reset(self);
         self.states
             .lock()
@@ -9412,6 +9420,26 @@ impl HostList {
         self.window_check
             .get_or_init(crate::indirect::WindowCheck::new)
             .as_ref()
+    }
+
+    /// [`HostList::keep`] of a resource the list may be asked to keep many
+    /// times (what its dynamic descriptor slots view,
+    /// `crate::descriptor::host::keep_by_list`): kept the first time.
+    /// Whether this was the first.
+    pub(crate) fn keep_once(&self, resource: &ID3D12Resource) -> bool {
+        let mut deferred = self.deferred();
+        if !deferred.kept_once.insert(resource.as_raw() as usize) {
+            return false;
+        }
+        deferred
+            .kept
+            .push(windows::core::IUnknown::from(resource.clone()));
+        true
+    }
+
+    /// The list's resets since it was made.
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
     }
 
     /// Keeps `object` alive until the list is reset.

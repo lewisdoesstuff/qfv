@@ -1907,6 +1907,9 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        // What the dynamic slots made from here on view is this list's to
+        // keep (`descriptor::host::keep_by_list`).
+        let _keeping = crate::descriptor::host::keep_by_list::keeping(list);
         budget!(Bind);
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
