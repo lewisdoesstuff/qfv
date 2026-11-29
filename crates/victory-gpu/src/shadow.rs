@@ -4020,7 +4020,7 @@ impl Shadow {
         // S3.1: what a list binds is named to the card, with its length.
         #[cfg(windows)]
         if self.is_table() {
-            crate::s31::name(address, len.max(2));
+            crate::s31::refreshed(self.start, self.len, address, len);
         }
         list.defer_refresh(self, address as usize, len as usize);
     }
