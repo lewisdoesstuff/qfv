@@ -419,3 +419,47 @@ fn the_hash_check_counts_rewritten_memory() {
     assert_eq!(release(l), 0);
     assert_eq!(release(a), 0);
 }
+
+/// Diagnostics, a bench (`--ignored`): ns a read noted and a read checked
+/// by `VICTORY_ECL_HASH`, by kind and size, on one thread.
+#[cfg(feature = "diagnostics")]
+#[test]
+#[ignore]
+fn hash_cost_bench() {
+    use crate::ecl_async::hash::{self, Kind};
+    if crate::host::host().is_none() {
+        eprintln!("hash bench: no host device");
+        return;
+    }
+    let a = new_allocator();
+    let l = new_list(a);
+    crate::list::begin_as_for_test(l, false);
+    let host = crate::list::host_list(l).expect("a host list");
+    hash::FORCE.store(true, SeqCst);
+    let memory = vec![7u8; 1 << 16];
+    const N: usize = 20_000;
+    for (kind, len) in [
+        (Kind::Records, 1u32),
+        (Kind::Records, 8),
+        (Kind::Records, 32),
+        (Kind::Fill, 256),
+        (Kind::Fill, 4096),
+        (Kind::Place, 256),
+    ] {
+        let began = Instant::now();
+        for k in 0..N {
+            let at = memory.as_ptr() as u64 + (k as u64 * 64) % (1 << 15);
+            hash::read(host, kind, at, len);
+        }
+        let noted = began.elapsed().as_nanos() as f64 / N as f64;
+        let began = Instant::now();
+        hash::check(&[host]);
+        let checked = began.elapsed().as_nanos() as f64 / N as f64;
+        eprintln!("hash bench: {kind:?} {len}: {noted:.0} ns noted, {checked:.0} ns checked");
+    }
+    hash::FORCE.store(false, SeqCst);
+    close(l);
+    reset(l, a);
+    assert_eq!(release(l), 0);
+    assert_eq!(release(a), 0);
+}
