@@ -138,6 +138,9 @@ fn constant(list: &crate::host::HostList, address: u64, size: u32) -> Option<(u6
     count(2);
     #[cfg(all(windows, feature = "diagnostics"))]
     copy_check::note(false, None, address, size, 0);
+    // The copy there, if any, is one whose start this view is not aligned in.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    copy_check::note_fill(crate::shadow::find(address, 1).as_deref());
     Some((list.fill_scratch(address as *const u8, size)?, 0))
 }
 
@@ -318,11 +321,27 @@ mod copy_check {
         }
     }
 
+    /// K's fills by the kind of copy at the address (4: none).
+    static FILLS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+    pub(super) fn note_fill(shadow: Option<&crate::shadow::Shadow>) {
+        FILLS[shadow.map_or(4, crate::shadow::Shadow::kind)].fetch_add(1, Relaxed);
+    }
+
     pub(super) fn line(frames: f64) {
         let c: [f64; 40] = std::array::from_fn(|i| C[i].swap(0, Relaxed) as f64 / frames);
+        let f: [f64; 5] = std::array::from_fn(|i| FILLS[i].swap(0, Relaxed) as f64 / frames);
         if c.iter().all(|&v| v == 0.0) {
             return;
         }
+        tracing::info!(
+            "K's fills per frame by the copy at the address (a view not aligned in it, or none): in place {:.1}, C4 table {:.1}, card {:.1}, pc {:.1}, none {:.1}",
+            f[0],
+            f[1],
+            f[2],
+            f[3],
+            f[4]
+        );
         let part = |p: usize| {
             ["in place", "C4 table", "card", "pc", "none"]
                 .iter()
