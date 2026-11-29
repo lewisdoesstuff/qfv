@@ -331,6 +331,22 @@ fn most_tiles() -> usize {
     })
 }
 
+/// `VICTORY_S31_AGE_FREE=1` (off): [`sweep`] by the stamps.
+fn age_free() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_S31_AGE_FREE").is_some_and(|v| v == "1"))
+}
+
+/// Whether the table holds [`most_tiles`]: no new copy goes on it (it stays
+/// on today's path); copies on it still get tiles for what they name.
+pub(crate) fn full() -> bool {
+    let full = STATS[S_LIVE].load(Relaxed) as usize >= most_tiles();
+    if full {
+        STATS[S_FULL].fetch_add(1, Relaxed);
+    }
+    full
+}
+
 /// Flushes a page may go unnamed before its tile goes.
 const FREE_AFTER: u32 = 256;
 /// Flushes between sweeps.
@@ -712,7 +728,11 @@ pub(crate) fn flush(device: &ID3D12Device) {
             r.due.insert(key);
         }
     }
-    if flushes.is_multiple_of(SWEEP_EVERY) {
+    // Tiles go on unmap only: freeing by age (`VICTORY_S31_AGE_FREE=1`,
+    // off) took pages descriptor records named once and the card kept
+    // reading (run 788: a body gone). The card's own marks of the pages it
+    // used (stage 2b's draw log) are to feed the stamps before it is on.
+    if age_free() && flushes.is_multiple_of(SWEEP_EVERY) {
         sweep(r, flushes);
     }
     // S3.3: the hot set goes every flush.
@@ -862,7 +882,8 @@ const S_HOT_LIVE: usize = 26;
 const S_WIDE: usize = 27;
 const S_FREED_COLD: usize = 28;
 const S_FREED_CAP: usize = 29;
-static STATS: [AtomicU64; 30] = [const { AtomicU64::new(0) }; 30];
+const S_FULL: usize = 30;
+static STATS: [AtomicU64; 31] = [const { AtomicU64::new(0) }; 31];
 /// Pages on tiles the guards saw opened, by reason and alias.
 static WHY: [[AtomicU64; 2]; 16] = [const { [const { AtomicU64::new(0) }; 2] }; 16];
 const WHY_NAMES: [&str; 16] = [
@@ -920,7 +941,7 @@ pub(crate) fn line(frames: f64) {
         why.join(", ")
     );
     tracing::info!(
-        "S3.1 per frame: {:.1} copies placed on the table, {:.2} let go as shader-written, {:.1} refused (written pages), {:.1} pages named ({:.1} asks with no length), {:.1} not views; tiles {:.1} made, {:.1} gone, {} live ({:.0} MB), {:.1} with no tile; aliases {:.1} mapped, {:.1} held by card copies, {:.1} copies' own tiles mapped; pushes {:.1} ({:.2} MB, {:.1} mixed, {:.1} declared ranges kept out, {:.1} failed, {:.1} unguarded, {:.1} skipped as owned by the card); copy-back: {:.2} MB claimed for lazy, {:.2} MB of declared writes it could not take; hot set (S3.3): {} pages, {:.1} entered, {:.1} left, {:.1} pushed unasked; tiles freed {:.1} unnamed, {:.1} over the cap; {:.2} copies off the table for a refresh too wide to name; {:.3} ms of flush",
+        "S3.1 per frame: {:.1} copies placed on the table, {:.2} let go as shader-written, {:.1} refused (written pages), {:.1} pages named ({:.1} asks with no length), {:.1} not views; tiles {:.1} made, {:.1} gone, {} live ({:.0} MB), {:.1} with no tile; aliases {:.1} mapped, {:.1} held by card copies, {:.1} copies' own tiles mapped; pushes {:.1} ({:.2} MB, {:.1} mixed, {:.1} declared ranges kept out, {:.1} failed, {:.1} unguarded, {:.1} skipped as owned by the card); copy-back: {:.2} MB claimed for lazy, {:.2} MB of declared writes it could not take; hot set (S3.3): {} pages, {:.1} entered, {:.1} left, {:.1} pushed unasked; tiles freed {:.1} unnamed, {:.1} over the cap; {:.2} copies kept off a full table;{:.2} copies off the table for a refresh too wide to name; {:.3} ms of flush",
         f(S_PLACED),
         f(S_LET_GO),
         f(S_REFUSED),
@@ -950,6 +971,7 @@ pub(crate) fn line(frames: f64) {
         f(S_HOT_PUSHED),
         f(S_FREED_COLD),
         f(S_FREED_CAP),
+        f(S_FULL),
         f(S_WIDE),
         f(S_FLUSH_US) / 1e3,
     );

@@ -3924,7 +3924,7 @@ impl Shadow {
             return None;
         }
         // Pages shaders were declared to write stay on today's path.
-        if crate::s31::refused(start, len) {
+        if crate::s31::refused(start, len) || crate::s31::full() {
             return None;
         }
         if matches!(

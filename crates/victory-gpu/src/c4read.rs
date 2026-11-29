@@ -77,7 +77,9 @@ fn read_va() -> bool {
 static TABLE_VA: AtomicU64 = AtomicU64::new(0);
 
 struct PoolHeap {
-    heap: ID3D12Heap,
+    /// None once let go (all its tiles free, the card done with them): the
+    /// slot is reused by the next heap made.
+    heap: Option<ID3D12Heap>,
     /// A buffer placed over all of the heap (S3.1's pushes), made on first
     /// use.
     whole: Option<ID3D12Resource>,
@@ -145,10 +147,10 @@ fn allocate(device: &ID3D12Device, n: u32) -> Option<(u32, ID3D12Heap, Vec<(u32,
     if n <= HEAP_TILES
         && let Some(i) = pool
             .iter()
-            .position(|h| h.tiles == HEAP_TILES && h.free_tiles() >= n)
+            .position(|h| h.heap.is_some() && h.tiles == HEAP_TILES && h.free_tiles() >= n)
     {
         let runs = pool[i].take(n);
-        return Some((i as u32, pool[i].heap.clone(), runs));
+        return Some((i as u32, pool[i].heap.clone()?, runs));
     }
     let tiles = n.max(HEAP_TILES);
     let mut heap: Option<ID3D12Heap> = None;
@@ -177,15 +179,44 @@ fn allocate(device: &ID3D12Device, n: u32) -> Option<(u32, ID3D12Heap, Vec<(u32,
     crate::host::name(&heap, || format!("C4-3 tiles ({tiles})"));
     STATS[S_HEAP_TILES].fetch_add(u64::from(tiles), Relaxed);
     let mut h = PoolHeap {
-        heap,
+        heap: Some(heap.clone()),
         whole: None,
         tiles,
         free: vec![(0, tiles)],
     };
     let runs = h.take(n);
-    let made = h.heap.clone();
-    pool.push(h);
-    Some(((pool.len() - 1) as u32, made, runs))
+    let at = match pool.iter().position(|h| h.heap.is_none()) {
+        Some(i) => {
+            pool[i] = h;
+            i
+        }
+        None => {
+            pool.push(h);
+            pool.len() - 1
+        }
+    };
+    Some((at as u32, heap, runs))
+}
+
+/// Lets go of heaps whose tiles are all free (the card is done with them:
+/// tiles come back only after it is), keeping one empty heap of the usual
+/// size for the next tiles.
+fn let_go_empty(pool: &mut [PoolHeap]) {
+    let mut kept_one = false;
+    for h in pool.iter_mut() {
+        if h.heap.is_none() || h.free_tiles() != h.tiles {
+            continue;
+        }
+        if !kept_one && h.tiles == HEAP_TILES {
+            kept_one = true;
+            continue;
+        }
+        h.heap = None;
+        h.whole = None;
+        h.free.clear();
+        STATS[S_HEAP_TILES].fetch_sub(u64::from(h.tiles), Relaxed);
+        STATS[S_HEAPS_GONE].fetch_add(1, Relaxed);
+    }
 }
 
 /// The pool's free tiles (tests).
@@ -302,7 +333,7 @@ pub(crate) fn heap_buffer(device: &ID3D12Device, heap: u32) -> Option<ID3D12Reso
     unsafe {
         device
             .CreatePlacedResource(
-                &h.heap,
+                h.heap.as_ref()?,
                 0,
                 &D3D12_RESOURCE_DESC {
                     Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -386,7 +417,7 @@ fn on_copies(queue: &ID3D12CommandQueue) {
     if changes.is_empty() {
         return;
     }
-    let heaps: Vec<ID3D12Heap> = POOL
+    let heaps: Vec<Option<ID3D12Heap>> = POOL
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
@@ -409,7 +440,7 @@ fn on_copies(queue: &ID3D12CommandQueue) {
         let batch = &changes[i..j];
         i = j;
         let heap = match kind {
-            Some(h) => match heaps.get(h as usize) {
+            Some(h) => match heaps.get(h as usize).and_then(Option::as_ref) {
                 Some(heap) => Some(heap),
                 None => continue,
             },
@@ -756,6 +787,7 @@ pub(crate) fn flush(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
             pool[heap as usize].give(&runs);
             gone.extend(buffer.map(Gone));
         }
+        let_go_empty(&mut pool);
         drop(pool);
         reap(gone);
     }
@@ -769,7 +801,7 @@ pub(crate) fn flush(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
         return;
     };
     // In order: neighbours of one kind (null, or one heap) go in one call.
-    let heaps: Vec<ID3D12Heap> = POOL
+    let heaps: Vec<Option<ID3D12Heap>> = POOL
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
@@ -824,7 +856,7 @@ pub(crate) fn flush(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
                 )
             }
         };
-        let heap = kind.and_then(|h| heaps.get(h as usize));
+        let heap = kind.and_then(|h| heaps.get(h as usize).and_then(Option::as_ref));
         // SAFETY: arrays alive through the call (regions: `batch.len()`;
         // ranges: `flags.len()`); our table and heap.
         unsafe {
@@ -886,7 +918,9 @@ const S_REAP_US: usize = 12;
 const S_WAITING: usize = 13;
 /// Not per frame: since the start.
 const S_HEAP_TILES: usize = 14;
-static STATS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+/// Empty heaps let go.
+const S_HEAPS_GONE: usize = 15;
+static STATS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 
 /// The frame line.
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -920,7 +954,7 @@ pub(crate) fn line(frames: f64) {
     let (heaps, free): (usize, u64) = {
         let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
         (
-            pool.len(),
+            pool.iter().filter(|h| h.heap.is_some()).count(),
             pool.iter().map(|h| u64::from(h.free_tiles())).sum(),
         )
     };
