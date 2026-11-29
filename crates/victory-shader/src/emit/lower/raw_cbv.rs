@@ -184,6 +184,39 @@ fn slices() -> (bool, bool) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// `VICTORY_RECORD_BUFFERS` in this test thread.
+    pub(crate) static TEST_RECORD_BUFFERS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// `VICTORY_RECORD_BUFFERS=1` (part of the cache's key; stage 2a,
+/// cpath/stage2a-design.md): slice P's buffers are read by their record on
+/// the card ([`Lower::record_buffer`]), not through root SRVs.
+pub(crate) fn record_buffers() -> bool {
+    #[cfg(test)]
+    {
+        TEST_RECORD_BUFFERS.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            roots_k() && std::env::var_os("VICTORY_RECORD_BUFFERS").is_some_and(|v| v == "1")
+        })
+    }
+}
+
+/// Where slice P reads a table buffer: the handle, the byte of the view's
+/// first byte in it, and the view's bytes (reads at or past them give 0).
+#[derive(Clone, Copy)]
+pub(crate) struct PView {
+    pub(crate) h: V,
+    pub(crate) base: V,
+    pub(crate) bytes: V,
+}
+
 /// Whether a table's constant buffers and untyped buffers become root views.
 pub(crate) fn roots_k() -> bool {
     #[cfg(test)]
@@ -230,7 +263,7 @@ impl<'a> Lower<'a> {
     /// leave the table's slot unmade exactly when the shader declares the
     /// root SRV.
     pub(super) fn p_root(&self, u: Option<&UsedResource>) -> Option<u32> {
-        if !roots_k() || !slices().1 {
+        if !roots_k() || !(slices().1 || record_buffers()) {
             return None;
         }
         let u = u?;
@@ -310,7 +343,7 @@ impl<'a> Lower<'a> {
     /// The load (of the dwords in `mask`) and that byte.
     pub(super) fn p_indexed(
         &mut self,
-        j: u32,
+        v: PView,
         index: V,
         stride: u32,
         off: V,
@@ -321,11 +354,10 @@ impl<'a> Lower<'a> {
         let size = self.s.m.i32(stride);
         let at = self.s.m.bin(c, Bin::Mul, index, size);
         let byte = self.s.m.bin(c, Bin::Add, at, off);
-        let valid = self.p_bound(j, byte, Some((index, stride)), count);
+        let valid = self.p_bound(v.bytes, byte, Some((index, stride)), count);
+        let byte = self.s.m.bin(c, Bin::Add, v.base, byte);
         let byte = self.inside_or_zero(valid, byte);
-        let h = self
-            .s
-            .root_srv_handle(crate::emit::shader::ROOT_SRV0 + j as u8);
+        let h = v.h;
         let iu = self.s.m.undef(self.s.t.i32);
         let align = self.s.m.i32(4);
         let r = self.s.op(
@@ -354,9 +386,14 @@ impl<'a> Lower<'a> {
     /// inside its bytes (dword 16 + j of the parameters), and for a read by
     /// (index, stride) the index below its elements, as the console bounds
     /// it: past them it reads 0, whatever the byte wraps to.
-    pub(super) fn p_bound(&mut self, j: u32, byte: V, by_index: Option<(V, u32)>, count: u32) -> V {
+    pub(super) fn p_bound(
+        &mut self,
+        bytes: V,
+        byte: V,
+        by_index: Option<(V, u32)>,
+        count: u32,
+    ) -> V {
         let c = self.cur;
-        let bytes = self.root_param(16 + j);
         let n = self.s.m.i32(4 * count);
         let end = self.s.m.bin(c, Bin::Add, byte, n);
         let inside = self.s.m.cmp(c, pred::IULE, end, bytes);
@@ -376,14 +413,175 @@ impl<'a> Lower<'a> {
     /// bytes (dword 16 + j of the parameters): its title slot, which a
     /// `getDimensions` would read, the host leaves unmade (11-29: every
     /// program with P views read one so, 13,858 sites).
-    pub(super) fn p_records(&mut self, j: u32, stride: u32) -> V {
-        let bytes = self.root_param(16 + j);
+    pub(super) fn p_records(&mut self, bytes: V, stride: u32) -> V {
         if stride > 1 {
             let size = self.s.m.i32(stride);
             self.s.m.bin(self.cur, Bin::UDiv, bytes, size)
         } else {
             bytes
         }
+    }
+
+    /// Slice P: where table buffer `j` (its place), read through the
+    /// descriptor `src`, is read: its root SRV and the bytes the host gives
+    /// in dword 16 + j of the parameters, or with [`record_buffers`] the
+    /// window its record names ([`Lower::record_buffer`]).
+    pub(super) fn p_view(&mut self, j: u32, src: &Source) -> Result<PView, Why> {
+        if record_buffers() {
+            let Source::Loaded { load, first } = *src else {
+                return Err("a table buffer read by record not loaded from its table");
+            };
+            return self.record_buffer(load, first);
+        }
+        let h = self
+            .s
+            .root_srv_handle(crate::emit::shader::ROOT_SRV0 + j as u8);
+        let base = self.s.m.i32(0);
+        let bytes = self.root_param(16 + j);
+        Ok(PView { h, base, bytes })
+    }
+
+    /// `VICTORY_RECORD_BUFFERS`: the window, first byte and bytes of the
+    /// buffer view whose record is at dword `first` of what the scalar load
+    /// at `load` reads, from the record itself on the card: dwords 3-4 the
+    /// title address of the view's first byte, 5 its bytes, 7
+    /// [`crate::emit::shader::RECORD_BUFFER_TAG`] (the bound view heap's
+    /// title memory, root SRV `SLOT_RECORDS`; the table is given at its
+    /// title slots). The address picks a window: one of VICTORY_VRAM_HOME's
+    /// arena if it lies in its pages, else one of the C4 table's, title
+    /// address = table byte (the four dwords at `RECORD_WINDOWS_AT` of the
+    /// strides SRV give both runs' first view heap slots and the arena's
+    /// pages). A record not of this form, or a view not whole in its window,
+    /// reads as no bytes: 0 everywhere, as a null view does. Made once per
+    /// load and dword, in the entry block when the table is at a user-data
+    /// address and a constant offset, else in the load's block.
+    pub(super) fn record_buffer(&mut self, load: Site, first: u8) -> Result<PView, Why> {
+        let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
+        let entry_key = match &li.fields {
+            Fields::Smem {
+                base: Operand::Scalar { code, .. },
+                offset,
+                soffset: Operand::Scalar { code: NULL, .. },
+                ..
+            } => li
+                .read(Reg::S(*code))
+                .and_then(|b| self.params.get(&b).copied())
+                .map(|(param, dword)| {
+                    (
+                        param,
+                        dword,
+                        (*offset as u32).wrapping_add(4 * u32::from(first)),
+                    )
+                }),
+            _ => None,
+        };
+        if let Some(key) = entry_key
+            && let Some(&v) = self.record_buffer_entry.get(&key)
+        {
+            return Ok(v);
+        }
+        if let Some(&v) = self.record_buffer_at.get(&(load, first)) {
+            return Ok(v);
+        }
+        let at = if entry_key.is_some() {
+            self.s.entry
+        } else {
+            self.tail.get(load.0).copied().flatten().unwrap_or(self.cur)
+        };
+        let here = std::mem::replace(&mut self.cur, at);
+        let v = self.record_buffer_here(load, first);
+        self.cur = if at == here { self.cur } else { here };
+        let v = v?;
+        self.record_buffer_at.insert((load, first), v);
+        if let Some(key) = entry_key {
+            self.record_buffer_entry.insert(key, v);
+        }
+        Ok(v)
+    }
+
+    fn record_buffer_here(&mut self, load: Site, first: u8) -> Result<PView, Why> {
+        use crate::emit::shader::{
+            RECORD_BUFFER_TAG, RECORD_WINDOW_BYTES, RECORD_WINDOW_STEP_LOG2, RECORD_WINDOWS_AT,
+            RECORD_WINDOWS_TABLE, SLOT_RECORDS, SLOT_STRIDES,
+        };
+        let (addr, root) = self.descriptor_byte(load, first)?;
+        if root != Some(RootType::Table) {
+            return Err("a buffer read by record outside a table");
+        }
+        let c = self.cur;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let records = self.s.root_srv_handle(SLOT_RECORDS);
+        let k12 = k(self, 12);
+        let at = self.s.m.bin(c, Bin::Add, addr, k12);
+        let [lo, hi, size, _stride] = self.load_dwords(records, at);
+        // (Both reads inside the record: a root SRV has no bounds.)
+        let k16 = k(self, 16);
+        let at = self.s.m.bin(c, Bin::Add, addr, k16);
+        let [.., tag] = self.load_dwords(records, at);
+        let strides = self.s.root_srv_handle(SLOT_STRIDES);
+        let windows = k(self, RECORD_WINDOWS_AT);
+        let [table0, home0, home_lo, home_end] = self.load_dwords(strides, windows);
+        // The 64 KiB title page of the first byte (title memory is below
+        // 2^48), whether it is the arena's, and the page in the run.
+        let page_hi = self.s.m.bin(c, Bin::Shl, hi, k16);
+        let page_lo = self.s.m.bin(c, Bin::LShr, lo, k16);
+        let page = self.s.m.bin(c, Bin::Or, page_hi, page_lo);
+        let at_or_past = self.s.m.cmp(c, pred::IUGE, page, home_lo);
+        let before_end = self.s.m.cmp(c, pred::IULT, page, home_end);
+        let home = self.s.m.bin(c, Bin::And, at_or_past, before_end);
+        let into = self.s.m.bin(c, Bin::Sub, page, home_lo);
+        let page = self.s.m.select(c, home, into, page);
+        // Window w of the run (one every 2^28 bytes: 2^12 pages), and the
+        // first byte's place in it.
+        let page_bits = k(self, RECORD_WINDOW_STEP_LOG2 - 16);
+        let w = self.s.m.bin(c, Bin::LShr, page, page_bits);
+        let in_pages = k(self, (1 << (RECORD_WINDOW_STEP_LOG2 - 16)) - 1);
+        let p = self.s.m.bin(c, Bin::And, page, in_pages);
+        let p = self.s.m.bin(c, Bin::Shl, p, k16);
+        let low = k(self, 0xFFFF);
+        let b = self.s.m.bin(c, Bin::And, lo, low);
+        let base = self.s.m.bin(c, Bin::Or, p, b);
+        // Whole in the window: base + size <= the window's bytes (base is
+        // below 2^28, so a size of at most 2^28 always is).
+        let room = k(self, RECORD_WINDOW_BYTES);
+        let room = self.s.m.bin(c, Bin::Sub, room, base);
+        let whole = self.s.m.cmp(c, pred::IULE, size, room);
+        let ours_tag = k(self, RECORD_BUFFER_TAG);
+        let ours = self.s.m.cmp(c, pred::EQ, tag, ours_tag);
+        // Inside the table's 2^37 bytes when not the arena's.
+        let windows = k(self, RECORD_WINDOWS_TABLE);
+        let in_table = self.s.m.cmp(c, pred::IULT, w, windows);
+        let placed = self.s.m.bin(c, Bin::Or, home, in_table);
+        let ok = self.s.m.bin(c, Bin::And, ours, whole);
+        let ok = self.s.m.bin(c, Bin::And, ok, placed);
+        let first_slot = self.s.m.select(c, home, home0, table0);
+        let slot = self.s.m.bin(c, Bin::Add, first_slot, w);
+        let slot = self.s.m.select(c, ok, slot, table0);
+        let zero = k(self, 0);
+        let bytes = self.s.m.select(c, ok, size, zero);
+        let base = self.s.m.select(c, ok, base, zero);
+        let h = self.s.heap_handle(c, slot, false, false, (11, 0));
+        Ok(PView { h, base, bytes })
+    }
+
+    /// Dwords 0-3 of raw buffer `h` at byte `at` (a uniform read).
+    fn load_dwords(&mut self, h: V, at: V) -> [V; 4] {
+        let c = self.cur;
+        let iu = self.s.m.undef(self.s.t.i32);
+        let mask = self.s.m.i8(0xF);
+        let align = self.s.m.i32(4);
+        let r = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, at, iu, mask, align],
+        );
+        [0, 1, 2, 3].map(|k| {
+            let x = self.s.m.extract(c, r, k);
+            self.as_int(x)
+        })
     }
 
     /// Dword `k` of the per-draw parameters (`t<SLOT_ROOT_PARAMS>`).

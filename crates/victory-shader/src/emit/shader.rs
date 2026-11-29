@@ -47,6 +47,25 @@ pub const RECORD_GEN_AT: u32 = SLOT_STRIDES_COUNT * 16;
 /// [`RECORD_GEN_BITS`] above them hold the entry's generation. 2^20 is past NVIDIA's cap of
 /// 1,000,000 slots in a view heap.
 pub const RECORD_INDEX_BITS: u32 = 20;
+/// `VICTORY_RECORD_BUFFERS=1` (stage 2a): dword 7 of a buffer view's record
+/// when dwords 3-6 hold the view inline: the title address of its first byte
+/// (3-4), its bytes (5) and its structure stride (6, 0 for none).
+pub const RECORD_BUFFER_TAG: u32 = u32::from_le_bytes(*b"vBUF");
+/// `VICTORY_RECORD_BUFFERS=1`: windows of title memory start every
+/// 2^this bytes of their buffer (the C4 table's, or VRAM home's arena's) and
+/// are [`RECORD_WINDOW_BYTES`] long, so a view of at most 2^this bytes lies
+/// whole in the window it starts in.
+pub const RECORD_WINDOW_STEP_LOG2: u32 = 28;
+/// The bytes of a window: a raw view holds at most 2^27 dwords.
+pub const RECORD_WINDOW_BYTES: u32 = 1 << 29;
+/// The windows over the C4 table (2^37 bytes, one every 2^28).
+pub const RECORD_WINDOWS_TABLE: u32 = 1 << (37 - RECORD_WINDOW_STEP_LOG2);
+/// Byte offset in the [`SLOT_STRIDES`] buffer of four dwords
+/// (`VICTORY_RECORD_BUFFERS=1`): the view heap slot of the C4 table's first
+/// window, that of the home arena's first window, and the arena's first and
+/// end 64 KiB title pages. Four dwords of the generation table below its
+/// last, which no view index reaches.
+pub const RECORD_WINDOWS_AT: u32 = RECORD_VIEW_BASE_AT - 16;
 /// `VICTORY_RECORD_ROOTS=1` (review3 step 4, slice A's shaders): views of the
 /// view list (record kind 0) below this index have a host slot of their own,
 /// at [`RECORD_VIEW_BASE_AT`]'s base plus the index, live while the dword at

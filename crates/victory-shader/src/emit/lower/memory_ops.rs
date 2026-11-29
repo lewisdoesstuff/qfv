@@ -1271,7 +1271,8 @@ impl<'a> Lower<'a> {
                         .p_root(used)
                         .filter(|_| !uav && !d16 && narrow.is_none())
                     {
-                        let (r, valid) = self.p_indexed(j, index, stride, off, mask, count);
+                        let v = self.p_view(j, src)?;
+                        let (r, valid) = self.p_indexed(v, index, stride, off, mask, count);
                         p_valid = Some(valid);
                         r
                     } else {
@@ -1294,13 +1295,11 @@ impl<'a> Lower<'a> {
                         .filter(|_| !uav && !d16 && narrow.is_none());
                     let (h, at) = match p {
                         Some(j) => {
-                            let valid = self.p_bound(j, off, None, count);
+                            let v = self.p_view(j, src)?;
+                            let valid = self.p_bound(v.bytes, off, None, count);
                             p_valid = Some(valid);
-                            (
-                                self.s
-                                    .root_srv_handle(crate::emit::shader::ROOT_SRV0 + j as u8),
-                                self.inside_or_zero(valid, off),
-                            )
+                            let byte = self.s.m.bin(c, Bin::Add, v.base, off);
+                            (v.h, self.inside_or_zero(valid, byte))
                         }
                         None => (self.handle(site, src, false, (11 | u, 0))?, off),
                     };

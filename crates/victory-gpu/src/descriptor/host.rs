@@ -2703,6 +2703,59 @@ impl HostHeap {
         self.keep(index, Some(buffer.clone()));
     }
 
+    /// Makes slot `index` (a dynamic one) a raw shader resource view of
+    /// `len` bytes of `buffer` from byte `offset` (a multiple of 16), or of
+    /// nothing (reads give zeros) without a buffer (`crate::record_windows`).
+    pub(crate) fn raw_srv_at(
+        &self,
+        index: u32,
+        buffer: Option<&ID3D12Resource>,
+        offset: u64,
+        len: u64,
+    ) {
+        let Some(host) = host() else { return };
+        let elements = (len / 4).clamp(1, 1 << 27) as u32;
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: offset / 4,
+                    NumElements: elements,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                },
+            },
+        };
+        // SAFETY: a slot of our heap and a live buffer covering the range
+        // (or none, which a description allows).
+        unsafe {
+            host.device
+                .CreateShaderResourceView(buffer, Some(&desc), self.cpu(index))
+        };
+        self.keep(index, buffer.cloned());
+    }
+
+    /// Writes `words` at byte `at` of this heap's strides buffer (the
+    /// shaders' `SLOT_STRIDES`), if it has one.
+    pub(crate) fn strides_write(&self, at: u32, words: &[u32]) -> bool {
+        let Some((_, _, data)) = &self.strides else {
+            return false;
+        };
+        for (k, &w) in words.iter().enumerate() {
+            // SAFETY: inside the mapping (the strides buffer's tables reach
+            // past every fixed dword `victory_shader::emit` names).
+            unsafe { (*data as *mut u32).add(at as usize / 4 + k).write(w) };
+        }
+        true
+    }
+
+    /// The heap's id ([`HostHeap::id`]), for per-heap state elsewhere.
+    pub(crate) fn heap_id(&self) -> u64 {
+        self.id
+    }
+
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
     /// nothing: reads give zeros, writes are dropped.
     pub(crate) fn null_raw_uav_at(&self, index: u32) {
@@ -3553,6 +3606,12 @@ fn own_bytes_if(
 /// Of a buffer view: its first element, its elements, the bytes of one (a
 /// raw view's: 4), its structure's stride, and whether it has no format.
 /// As [`buffer_srv`] and [`buffer_uav`] read them from the same words.
+/// A buffer view's structure stride (0 for none), or `None` for a view of
+/// no buffer (`VICTORY_RECORD_BUFFERS`' inline records).
+pub(crate) fn buffer_stride(view: &View) -> Option<u32> {
+    buffer_fields(view).map(|f| f.3)
+}
+
 fn buffer_fields(view: &View) -> Option<(u64, u32, u64, u32, bool)> {
     const BUFFER: u32 = 1;
     let (words, unordered): (&[u32; 10], bool) = match view {

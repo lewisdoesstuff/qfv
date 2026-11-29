@@ -151,6 +151,7 @@ pub use vram_home::{
 #[cfg(feature = "diagnostics")]
 mod r1probe;
 mod record_roots;
+mod record_windows;
 #[cfg(all(windows, test))]
 mod slot_rewrite_tests;
 /// Builds with the `mimalloc` feature and without diagnostics: the Rust side

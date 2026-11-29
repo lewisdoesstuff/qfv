@@ -82,6 +82,15 @@ unsafe impl Send for Arena {}
 unsafe impl Sync for Arena {}
 
 static ARENAS: RwLock<Vec<Arena>> = RwLock::new(Vec::new());
+
+/// `VICTORY_RECORD_BUFFERS` (`crate::record_windows`): the first arena's
+/// buffer, title address and bytes, and how many arenas there are (the
+/// shaders' windows cover one).
+pub(crate) fn arena_for_windows() -> Option<(ID3D12Resource, u64, u64, usize)> {
+    let arenas = ARENAS.read().unwrap_or_else(|e| e.into_inner());
+    let a = arenas.first()?;
+    Some((a.buffer.clone(), a.at as u64, a.len as u64, arenas.len()))
+}
 /// The lowest start and highest end of the arenas (a quick no).
 static LO: AtomicUsize = AtomicUsize::new(usize::MAX);
 static HI: AtomicUsize = AtomicUsize::new(0);

@@ -535,7 +535,9 @@ impl Heap {
     /// `VICTORY_RECORD_INDEX=1`, a shader-visible view heap: the bytes of
     /// its records, which the card reads in place (`c4push`).
     fn records_len(&self) -> Option<u64> {
-        ((victory_shader::emit::record_index_on() || host::record_views::on())
+        ((victory_shader::emit::record_index_on()
+            || host::record_views::on()
+            || victory_shader::emit::record_buffers_on())
             && self.desc.kind == VIEWS_KIND
             && self.desc.flags & SHADER_VISIBLE != 0)
             .then(|| u64::from(self.desc.count) * 32)
@@ -1373,6 +1375,10 @@ fn record(handle: u64, view: View) {
         return;
     }
     let sampler = matches!(view, View::Sampler(_) | View::ConsoleSampler(_));
+    // `VICTORY_RECORD_BUFFERS=1`: a buffer view's bytes and stride, inline.
+    let inline = (victory_shader::emit::record_buffers_on() && !sampler)
+        .then(|| host::buffer_range(&view).map(|r| (r, host::buffer_stride(&view).unwrap_or(0))))
+        .flatten();
     let [i, generation] = words_for(view);
     // `VICTORY_RECORD_INDEX=1`: a view's record is written whole, dwords
     // 3-7 zero, so a record made over another never carries the old one's
@@ -1380,7 +1386,24 @@ fn record(handle: u64, view: View) {
     // all a record of ours (`host::entries::stamp_guard`: the title reuses
     // heap memory for its own data, a stale tag left in front of it, run
     // 677). Sampler records are 16 bytes: as before.
-    if victory_shader::emit::record_index_on() && !sampler {
+    if victory_shader::emit::record_buffers_on() && !sampler {
+        // `VICTORY_RECORD_BUFFERS=1` (stage 2a): a buffer view's record
+        // holds the view inline (dwords 3-4 the title address of its first
+        // byte, 5 its bytes, 6 its structure stride, 7 `RECORD_BUFFER_TAG`),
+        // which translated shaders read on the card; any other view's
+        // dwords 3-7 are zero. Written whole here, inside the title's own
+        // call, and never later (copies move all 32 bytes).
+        let mut words = [VIEW_TAG, i, generation, 0, 0, 0, 0, 0];
+        if let Some(((address, len), stride)) = inline {
+            words[3] = address as u32;
+            words[4] = (address >> 32) as u32;
+            words[5] = len.min(u64::from(u32::MAX)) as u32;
+            words[6] = stride;
+            words[7] = victory_shader::emit::RECORD_BUFFER_TAG;
+        }
+        // SAFETY: as below; a view descriptor is 32 bytes.
+        unsafe { (handle as *mut [u32; 8]).write_unaligned(words) };
+    } else if victory_shader::emit::record_index_on() && !sampler {
         // SAFETY: as below; a view descriptor is 32 bytes.
         unsafe {
             (handle as *mut [u32; 8]).write_unaligned([VIEW_TAG, i, generation, 0, 0, 0, 0, 0])

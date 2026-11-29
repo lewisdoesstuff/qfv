@@ -165,12 +165,13 @@ pub use rect::rect_list_gs;
 pub use sampler::StaticSampler;
 pub use shader::{CBV_ROWS_MISSED, SLOT_CBV_ROWS, SLOT_CBV_ROWS_COUNT, constants_aligned};
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, RECORD_GEN_AT, RECORD_GEN_BITS, RECORD_INDEX_BITS,
-    RECORD_VIEW_BASE_AT, RECORD_VIEW_SLOTS, ROOT_CBV_SPACE, ROOT_CBV0, ROOT_PARAMS_DWORDS,
-    ROOT_SRV0, SAMPLER_SPACE, SLOT_ADDRESSES_AT, SLOT_FAULTS, SLOT_MEMORY, SLOT_RECORDS,
-    SLOT_ROOT_PARAMS, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_VIEW_AT, USER_DATA_SPACE,
-    USER_GROUP_BASE, USER_MEMORY_BASE, USER_VIEW_ADDRESS, USER_VIEW_BIAS, constants_raw,
-    set_view_heap_limit, view_heap_limit,
+    MEMORY_FAULTS, MEMORY_PAGES, RECORD_BUFFER_TAG, RECORD_GEN_AT, RECORD_GEN_BITS,
+    RECORD_INDEX_BITS, RECORD_VIEW_BASE_AT, RECORD_VIEW_SLOTS, RECORD_WINDOW_BYTES,
+    RECORD_WINDOW_STEP_LOG2, RECORD_WINDOWS_AT, RECORD_WINDOWS_TABLE, ROOT_CBV_SPACE, ROOT_CBV0,
+    ROOT_PARAMS_DWORDS, ROOT_SRV0, SAMPLER_SPACE, SLOT_ADDRESSES_AT, SLOT_FAULTS, SLOT_MEMORY,
+    SLOT_RECORDS, SLOT_ROOT_PARAMS, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_VIEW_AT,
+    USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    constants_raw, set_view_heap_limit, view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -287,6 +288,7 @@ const TRANSLATION_SWITCHES: &[&str] = &[
     "VICTORY_RECORD_ROOTS",
     "VICTORY_RECORD_ROOTS_ONLY",
     "VICTORY_RECORD_VIEWS_VERIFY",
+    "VICTORY_RECORD_BUFFERS",
 ];
 
 /// For a cube sample with gradients: whether its level is log2 of the
@@ -330,6 +332,16 @@ pub fn record_index_on() -> bool {
 /// generation table, the per-draw parameters.
 pub fn record_roots_on() -> bool {
     lower::record_views::roots()
+}
+
+/// Whether `VICTORY_RECORD_BUFFERS=1` (with `VICTORY_RECORD_ROOTS=1`; stage 2a,
+/// cpath/stage2a-design.md): a table's buffers read untyped (slice P's) are read
+/// by their record on the card, through windows of title memory picked by the
+/// address the record holds, not through root SRVs the host binds per draw
+/// (`lower/raw_cbv.rs`'s `record_buffer`). The host reads it too: it writes the
+/// records' inline address, size and stride, and the windows.
+pub fn record_buffers_on() -> bool {
+    lower::raw_cbv::record_buffers()
 }
 
 /// Whether `VICTORY_RECORD_VIEWS=1` (with `VICTORY_SLOT_VIEW=1`): views read through a table

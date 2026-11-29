@@ -2496,6 +2496,11 @@ impl State {
             .filter(|&&h| h != 0)
             .map(|&h| crate::descriptor::heap(h as This))
             .find(|h| !h.samplers())?;
+        // `VICTORY_RECORD_BUFFERS`: the heap's windows of title memory
+        // (made once per heap).
+        if let Some(host) = heap.host() {
+            crate::record_windows::ready(host);
+        }
         match heap.records_gpu() {
             Some(gpu) => Some(gpu),
             None => crate::descriptor::host::entries::records_standin(),

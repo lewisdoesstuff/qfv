@@ -261,6 +261,11 @@ struct Lower<'a> {
     /// The same for views at a user-data address (parameter, dword) and a
     /// constant byte offset, made in the entry block.
     record_view_entry: HashMap<(usize, u32, u32), V>,
+    /// `VICTORY_RECORD_BUFFERS`: each table buffer's window, first byte and
+    /// bytes from its record, made once per descriptor load and dword
+    /// ([`Lower::record_buffer`]), or once per user-data address and offset.
+    record_buffer_at: HashMap<(Site, u8), raw_cbv::PView>,
+    record_buffer_entry: HashMap<(usize, u32, u32), raw_cbv::PView>,
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
     strides: HashMap<(usize, Site, u8), V>,
@@ -1834,6 +1839,8 @@ impl<'a> Lower<'a> {
             strides: HashMap::new(),
             record_view_at: HashMap::new(),
             record_view_entry: HashMap::new(),
+            record_buffer_at: HashMap::new(),
+            record_buffer_entry: HashMap::new(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
@@ -6429,7 +6436,10 @@ impl<'a> Lower<'a> {
                 // A raw view counts bytes; the descriptor's record count is in elements.
                 let stride = used.map_or(0, |u| u.stride);
                 let n = match p {
-                    Some(j) => self.p_records(j, stride),
+                    Some(j) => {
+                        let bytes = self.p_view(j, src)?.bytes;
+                        self.p_records(bytes, stride)
+                    }
                     None => field(self, 0),
                 };
                 let n = if p.is_none() && props.0 & 0xFF == 11 && stride > 1 {
@@ -7181,6 +7191,46 @@ impl<'a> Lower<'a> {
     }
 
     fn heap_index_here(&mut self, load: Site, first: u8, sampler: bool) -> Result<V, Why> {
+        let (addr, root) = self.descriptor_byte(load, first)?;
+        let c = self.cur;
+        let shift = self.s.m.i32(if sampler { 4 } else { 5 });
+        let slot = self.s.m.bin(c, Bin::LShr, addr, shift);
+        // `VICTORY_RECORD_VIEWS` (R2 option (d), D1): a view read through a
+        // table is found by its record's key in the record map; a table the
+        // host made in dynamic slots is given as such; a record the map does
+        // not hold reads SLOT_VIEW's table. Views picked from the heap stay
+        // SLOT_VIEW's (their slots are not the per-draw tables that go
+        // stale, and a lookup at each such load doubled the shaders' code).
+        if root == Some(RootType::Table) && !sampler && record_views::hooked() {
+            return Ok(self.record_view(slot, slot_view::TABLE));
+        }
+        // `VICTORY_RECORD_INDEX` (C2): a view picked from the heap is found
+        // by the host index its record carries (tables as before).
+        if root == Some(RootType::ResourceHeap) && !sampler && record_index::on() {
+            return Ok(self.record_index(slot));
+        }
+        // `VICTORY_SLOT_VIEW`: a view picked from the heap, or read through
+        // a table, is found by the host index the host's table holds for its
+        // slot (a table's slots are the title's, or the host's own dynamic
+        // ones through a region of the table that names them as they are).
+        if matches!(root, Some(RootType::ResourceHeap | RootType::Table))
+            && !sampler
+            && slot_view::on()
+        {
+            let site = if root == Some(RootType::Table) {
+                slot_view::TABLE
+            } else {
+                slot_view::HEAP
+            };
+            return Ok(self.slot_view(slot, site));
+        }
+        Ok(slot)
+    }
+
+    /// The byte, in its heap, of the descriptor at dword `first` of what
+    /// the scalar load at `load` reads (computed in the current block), and
+    /// the root type the load's address comes from.
+    fn descriptor_byte(&mut self, load: Site, first: u8) -> Result<(V, Option<RootType>), Why> {
         let a = *self
             .scalar
             .get(&load)
@@ -7215,38 +7265,7 @@ impl<'a> Lower<'a> {
             let so = self.operand(li, soffset)?;
             addr = self.s.m.bin(c, Bin::Add, addr, so);
         }
-        let shift = self.s.m.i32(if sampler { 4 } else { 5 });
-        let slot = self.s.m.bin(c, Bin::LShr, addr, shift);
-        // `VICTORY_RECORD_VIEWS` (R2 option (d), D1): a view read through a
-        // table is found by its record's key in the record map; a table the
-        // host made in dynamic slots is given as such; a record the map does
-        // not hold reads SLOT_VIEW's table. Views picked from the heap stay
-        // SLOT_VIEW's (their slots are not the per-draw tables that go
-        // stale, and a lookup at each such load doubled the shaders' code).
-        if root == Some(RootType::Table) && !sampler && record_views::hooked() {
-            return Ok(self.record_view(slot, slot_view::TABLE));
-        }
-        // `VICTORY_RECORD_INDEX` (C2): a view picked from the heap is found
-        // by the host index its record carries (tables as before).
-        if root == Some(RootType::ResourceHeap) && !sampler && record_index::on() {
-            return Ok(self.record_index(slot));
-        }
-        // `VICTORY_SLOT_VIEW`: a view picked from the heap, or read through
-        // a table, is found by the host index the host's table holds for its
-        // slot (a table's slots are the title's, or the host's own dynamic
-        // ones through a region of the table that names them as they are).
-        if matches!(root, Some(RootType::ResourceHeap | RootType::Table))
-            && !sampler
-            && slot_view::on()
-        {
-            let site = if root == Some(RootType::Table) {
-                slot_view::TABLE
-            } else {
-                slot_view::HEAP
-            };
-            return Ok(self.slot_view(slot, site));
-        }
-        Ok(slot)
+        Ok((addr, root))
     }
 
     fn valu(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
