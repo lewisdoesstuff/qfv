@@ -32,6 +32,8 @@ use windows_sys::core::BOOL;
 
 use crate::{HleModule, hle_export};
 
+mod ring;
+
 const MIB: usize = 1 << 20;
 
 /// Whether we run under Wine (its ntdll exports `wine_get_version`).
@@ -155,6 +157,12 @@ fn virtual_alloc(
     let placeholder = kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
+            // Stage 1's P-C (`VICTORY_RING_HOME`): the title's 0x8404 ring,
+            // split off a placeholder, becomes an arena shared with the card
+            // at its address.
+            if ring::ring_split(asked_protect, size) {
+                ring::carve_ring(base as usize, size, asked_protect);
+            }
             // Part of a placeholder the title split: it stays one.
             return base;
         }
@@ -220,6 +228,11 @@ fn virtual_alloc(
     }
     if base.is_null() && !at.is_null() {
         victory_gpu::title_memory_reserved(at as usize, size, asked_protect, asked_kind);
+        // Its extent, for the ring's home (`ring`): the rest of it after the
+        // ring's split.
+        if kind & MEM_RESERVE_PLACEHOLDER != 0 {
+            ring::reserved(at as usize, size);
+        }
     }
     if base.is_null() {
         tracing::debug!(
@@ -613,6 +626,9 @@ struct Physical {
     /// card reads them and has them filled afterwards by DirectStorage,
     /// which writes through views of our own.
     shown: HashMap<(usize, usize), Vec<usize>>,
+    /// Pages the ring's arena shows (`ring`, `VICTORY_RING_HOME`): by
+    /// address, the page. Not views: the arena holds a copy of each.
+    homed: BTreeMap<usize, Slice>,
 }
 
 static PHYSICAL: LazyLock<Mutex<Physical>> = LazyLock::new(|| {
@@ -1064,6 +1080,8 @@ pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize
 /// the bytes are there, and without the page table's lock ([`shown_at`]
 /// takes and leaves it).
 pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
+    // The ring's arena holds copies of its pages (`ring`): the bytes there.
+    ring::storage_written(pages, offset, len);
     for (at, bytes) in shown_at(pages, offset, len) {
         victory_gpu::title_memory_written(at, bytes, true);
     }
@@ -1202,6 +1220,9 @@ fn map_alias_now(to: u64, from: u64, len: u64) -> bool {
     let (to, from, len) = (to as usize, from as usize, len as usize);
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
     let mut physical = Changing::new();
+    if victory_gpu::ring_home_inside(to, len) {
+        ring::queue_remap(to);
+    }
     unmap(&mut physical, to, len);
     for k in (0..len).step_by(PAGE) {
         if from == 0 {
@@ -1217,6 +1238,7 @@ fn map_alias_now(to: u64, from: u64, len: u64) -> bool {
                 index: s.index + (at - base) / PAGE,
                 section: s.section.clone(),
             })
+            .or_else(|| ring::slice_at(&physical, at))
         else {
             return false;
         };
@@ -1232,6 +1254,10 @@ fn map_alias_now(to: u64, from: u64, len: u64) -> bool {
 fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     use super::dstorage::prof::Phase;
     use super::dstorage::prof::timed;
+    // The ring's arena holds no placeholder: its pages are copies (`ring`).
+    if victory_gpu::ring_home_inside(base, len) {
+        return ring::map_into(physical, base, len, slice);
+    }
     let kernel = std::time::Instant::now();
     // SAFETY: splits the placeholder around the range (failing harmlessly
     // when the range is the whole placeholder), then maps the section
@@ -1297,11 +1323,14 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
         );
     });
     for k in 0..len.div_ceil(PAGE) {
-        physical
-            .shown
-            .entry(slice.key(k))
-            .or_default()
-            .push(base + k * PAGE);
+        let at = physical.shown.entry(slice.key(k)).or_default();
+        // A page the ring's arena shows too: its bytes are the arena's.
+        if !physical.homed.is_empty()
+            && let Some(&homed) = at.iter().find(|a| physical.homed.contains_key(a))
+        {
+            ring::aliased(homed, base + k * PAGE);
+        }
+        at.push(base + k * PAGE);
     }
     physical.views.insert(base, (len, slice));
     super::dstorage::prof::VIEWS.store(physical.views.len(), Ordering::Relaxed);
@@ -1366,6 +1395,10 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         return;
     }
     let end = base + len;
+    // The ring's pages there (`ring`): copies, not views.
+    if !physical.homed.is_empty() {
+        ring::unmap_in(physical, base, end);
+    }
     // Views do not overlap: the one holding `base`, then those starting
     // inside (the GPU's page mappings make one view per page).
     let first = physical
