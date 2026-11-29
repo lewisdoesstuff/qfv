@@ -10139,6 +10139,7 @@ impl Batch {
         budget!(Refresh);
         let started = std::time::Instant::now();
         let copied = shadow.update(from, to - from);
+        crate::record_windows::verify::note_uploaded(from, to, copied);
         #[cfg(feature = "diagnostics")]
         crate::watch::lockmeter::update(started);
         let us = started.elapsed().as_micros() as u64;

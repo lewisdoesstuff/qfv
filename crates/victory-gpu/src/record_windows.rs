@@ -272,6 +272,9 @@ pub(crate) fn seen_flush() {
         return;
     }
     let seen = std::mem::take(&mut *SEEN.lock().unwrap_or_else(|e| e.into_inner()));
+    if victory_shader::emit::record_buffers_verify_on() {
+        verify::classify(&seen);
+    }
     for (handle, then) in seen {
         WALK[W_SEEN].fetch_add(1, Relaxed);
         let mut now = [0u8; 32];
@@ -286,6 +289,193 @@ pub(crate) fn seen_flush() {
                 WALK[W_MOVED].fetch_add(1, Relaxed);
             }
         }
+    }
+}
+
+/// `VICTORY_RECORD_BUFFERS_VERIFY=1` (main, after run 822): the card
+/// compares each read through a window with the view's own slot
+/// (`victory_shader::emit::RECORD_BUFFERS_VERIFY_AT`) and logs the records
+/// that differ; the host splits them by whether a refresh uploaded into the
+/// record's bytes through its copy's own buffer in the submission that drew
+/// it (no aliasing barrier lies between that and the window's reads).
+pub(crate) mod verify {
+    use super::Mutex;
+    use std::collections::HashMap;
+
+    /// Title ranges refreshes uploaded since the last flush (`[from, to)`).
+    static UPLOADED: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+    const UPLOADED_MAX: usize = 1 << 16;
+    /// The previous submission's, merged.
+    static PREVIOUS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+    /// Per record address drawn through a window since the last line:
+    /// bit 0, in a submission that uploaded into its bytes; bit 1, in one
+    /// whose previous did (and it not); bit 2, neither.
+    static DRAWN: Mutex<Option<HashMap<u64, u8>>> = Mutex::new(None);
+    const DRAWN_MAX: usize = 1 << 18;
+
+    /// A refresh brought `[from, to)` of a copy up to date (`copied` bytes).
+    pub(crate) fn note_uploaded(from: usize, to: usize, copied: usize) {
+        if copied == 0 || !victory_shader::emit::record_buffers_verify_on() {
+            return;
+        }
+        let mut u = UPLOADED.lock().unwrap_or_else(|e| e.into_inner());
+        if u.len() < UPLOADED_MAX {
+            u.push((from, to));
+        }
+    }
+
+    fn merged(mut v: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+        v.sort_unstable();
+        let mut out: Vec<(usize, usize)> = Vec::with_capacity(v.len());
+        for (a, b) in v {
+            match out.last_mut() {
+                Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                _ => out.push((a, b)),
+            }
+        }
+        out
+    }
+
+    fn overlaps(ranges: &[(usize, usize)], a: usize, b: usize) -> bool {
+        // The last range starting below `b`.
+        let k = ranges.partition_point(|r| r.0 < b);
+        k > 0 && ranges[k - 1].1 > a
+    }
+
+    /// At the flush: the records drawn through windows since the last,
+    /// each by whether this submission (or the one before) uploaded into it.
+    pub(super) fn classify(seen: &[(u64, [u32; 8])]) {
+        let now = merged(std::mem::take(
+            &mut *UPLOADED.lock().unwrap_or_else(|e| e.into_inner()),
+        ));
+        let before = std::mem::replace(
+            &mut *PREVIOUS.lock().unwrap_or_else(|e| e.into_inner()),
+            now.clone(),
+        );
+        let mut drawn = DRAWN.lock().unwrap_or_else(|e| e.into_inner());
+        let drawn = drawn.get_or_insert_with(HashMap::new);
+        for (_, w) in seen {
+            let address = u64::from(w[5] & 0xFF) << 32 | u64::from(w[4]);
+            let (a, b) = (address as usize, address as usize + w[6] as usize);
+            let bit = if overlaps(&now, a, b) {
+                1
+            } else if overlaps(&before, a, b) {
+                2
+            } else {
+                4
+            };
+            if drawn.len() < DRAWN_MAX || drawn.contains_key(&address) {
+                *drawn.entry(address).or_default() |= bit;
+            }
+        }
+    }
+
+    /// Where the log was read to.
+    static READ_TO: Mutex<Option<u32>> = Mutex::new(None);
+    static LAST: Mutex<[u32; 3]> = Mutex::new([0; 3]);
+
+    /// The frame line over `frames`.
+    pub(crate) fn line(frames: f64) {
+        use victory_shader::emit::{
+            RECORD_BUFFERS_LOG, RECORD_BUFFERS_LOG_AT, RECORD_BUFFERS_VERIFY_AT,
+        };
+        if !victory_shader::emit::record_buffers_verify_on() || frames <= 0.0 {
+            return;
+        }
+        let word = crate::descriptor::host::record_views::verify_word;
+        let Some(now) = (0..3)
+            .map(|k| word(RECORD_BUFFERS_VERIFY_AT + k))
+            .collect::<Option<Vec<u32>>>()
+        else {
+            return;
+        };
+        let Some(index) = word(RECORD_BUFFERS_VERIFY_AT + 3) else {
+            return;
+        };
+        let d: [u32; 3] = {
+            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            let d = std::array::from_fn(|k| now[k].wrapping_sub(last[k]));
+            last.copy_from_slice(&now);
+            d
+        };
+        // The log entries since the last line (the ring's latest when the
+        // card wrote more than it holds).
+        let from = {
+            let mut r = READ_TO.lock().unwrap_or_else(|e| e.into_inner());
+            let from = r.unwrap_or(0);
+            *r = Some(index);
+            from.max(index.saturating_sub(RECORD_BUFFERS_LOG))
+        };
+        let drawn = DRAWN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or_default();
+        // Distinct records logged, by class: refreshed in the submission
+        // that drew them (ever, since the last line), else in the one before,
+        // else not refreshed then, else not noted at the flush.
+        let mut addresses: Vec<(u64, bool)> = Vec::new();
+        for i in from..index {
+            let at = RECORD_BUFFERS_LOG_AT + 2 * (i % RECORD_BUFFERS_LOG);
+            let (Some(lo), Some(hi)) = (word(at), word(at + 1)) else {
+                continue;
+            };
+            let address = u64::from(hi & 0xFF) << 32 | u64::from(lo);
+            addresses.push((address, hi & 1 << 8 != 0));
+        }
+        addresses.sort_unstable();
+        addresses.dedup();
+        let mut class = [0u64; 4];
+        let mut samples = Vec::new();
+        for &(address, arena) in &addresses {
+            let bits = drawn.get(&address).copied().unwrap_or(0);
+            let k = if bits & 1 != 0 {
+                0
+            } else if bits & 2 != 0 {
+                1
+            } else if bits & 4 != 0 {
+                2
+            } else {
+                3
+            };
+            class[k] += 1;
+            if samples.len() < 8 {
+                samples.push(format!(
+                    "{address:#x} {} {}",
+                    if arena { "arena" } else { "table" },
+                    [
+                        "refreshed same",
+                        "refreshed previous",
+                        "not refreshed",
+                        "not noted"
+                    ][k]
+                ));
+            }
+        }
+        let same_drawn = drawn.values().filter(|&&b| b & 1 != 0).count();
+        if d[1] + d[2] > 0 {
+            tracing::warn!(
+                samples = samples.join(", "),
+                "VICTORY_RECORD_BUFFERS_VERIFY: reads through windows differ from the views' own slots"
+            );
+        }
+        tracing::info!(
+            "table buffers verify per frame (VICTORY_RECORD_BUFFERS_VERIFY=1): {:.0} reads through windows compared with \
+             the views' slots, {:.1} differ through a table window, {:.1} through an arena's; of {} distinct records \
+             logged differing since the last line: {} refreshed (uploaded through the copy's own buffer) in the \
+             submission that drew them, {} in the one before, {} not refreshed then, {} not noted at the flush; \
+             {} of {} records drawn through windows since the last line were refreshed in their submission",
+            f64::from(d[0]) / frames,
+            f64::from(d[1]) / frames,
+            f64::from(d[2]) / frames,
+            addresses.len(),
+            class[0],
+            class[1],
+            class[2],
+            class[3],
+            same_drawn,
+            drawn.len(),
+        );
     }
 }
 

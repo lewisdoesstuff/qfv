@@ -1297,24 +1297,43 @@ impl<'a> Lower<'a> {
                     let p = self
                         .p_root(used)
                         .filter(|_| !uav && !d16 && narrow.is_none());
+                    let mut verify = None;
                     let (h, at) = match p {
                         Some(j) => {
                             let v = self.p_view(j, src)?;
                             let valid = self.p_bound(v.bytes, off, None, count);
                             p_valid = Some(valid);
+                            if let Some(s) = v.split.filter(|_| raw_cbv::record_buffers_verify()) {
+                                verify = Some((s, valid));
+                            }
                             let byte = self.s.m.bin(c, Bin::Add, v.base, off);
                             (v.h, self.inside_or_zero(valid, byte))
                         }
                         None => (self.handle(site, src, false, (11 | u, 0))?, off),
                     };
-                    self.s.op(
+                    let r = self.s.op(
                         c,
                         "rawBufferLoad.f32",
                         Attr::ReadOnly,
                         self.s.t.res_ret,
                         139,
                         &[h, at, iu, mask, align],
-                    )
+                    );
+                    // Verifying: the view's own slot (the host made it) at
+                    // the same byte of the view.
+                    if let Some((s, valid)) = verify {
+                        let h2 = self.s.heap_handle(c, s.fallback, false, false, (11, 0));
+                        let r2 = self.s.op(
+                            c,
+                            "rawBufferLoad.f32",
+                            Attr::ReadOnly,
+                            self.s.t.res_ret,
+                            139,
+                            &[h2, off, iu, mask, align],
+                        );
+                        self.p_verify(s, r, r2, valid);
+                    }
+                    r
                 }
             }
         };

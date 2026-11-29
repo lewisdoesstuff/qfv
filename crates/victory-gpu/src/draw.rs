@@ -3866,6 +3866,10 @@ impl State {
                 shadow.refresh(list, address, len);
             }
             crate::record_windows::note_seen(handle, words);
+            // Verifying, the slot the shader compares the window with.
+            if victory_shader::emit::record_buffers_verify_on() && index < host.count() {
+                self.table_entry(list, u, compute);
+            }
             return;
         }
         // At its slot: made as before (with the buffer's copy, if it has
@@ -4001,7 +4005,8 @@ impl State {
         // One with a buffer read at its slot (not held in the C4 table, its
         // check failed, ...) is made as before: afresh past the cap.
         let card_table = |slot: u8| {
-            if rec_rooted.is_empty() {
+            // Verifying, every slot is made (`record_entry`).
+            if rec_rooted.is_empty() || victory_shader::emit::record_buffers_verify_on() {
                 return false;
             }
             used.iter()
@@ -4065,7 +4070,11 @@ impl State {
             };
             // With entries and R2.4 a table past the host's cap is read at
             // its title slots as any other (`HostHeap::slots`).
-            let limit = if host.has_entries() && crate::descriptor::host::entries::record_tables() {
+            // Verifying, every slot is made, so past the cap afresh.
+            let limit = if host.has_entries()
+                && crate::descriptor::host::entries::record_tables()
+                && !victory_shader::emit::record_buffers_verify_on()
+            {
                 host.slots()
             } else {
                 host.count()

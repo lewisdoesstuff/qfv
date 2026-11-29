@@ -158,10 +158,11 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use lower::set_host_max_wave;
 pub use record_map::{
-    RECORD_DYNAMIC_BASE, RECORD_MAP_BUCKET, RECORD_MAP_BUFFER_BYTES, RECORD_MAP_BYTES,
-    RECORD_MAP_GROUP_HLSL, RECORD_MAP_GROUPS, RECORD_MAP_GROUPS_LOG2, RECORD_MAP_KEYS_AT,
-    RECORD_MAP_TOMB, RECORD_MAP_WAYS, RECORD_VERIFY_DWORDS, RECORD_VIEW_TAG, SLOT_RECORD_MAP,
-    SLOT_RECORD_VERIFY, record_map_group, record_map_group_in, record_map_word,
+    RECORD_BUFFERS_LOG, RECORD_BUFFERS_LOG_AT, RECORD_BUFFERS_VERIFY_AT, RECORD_DYNAMIC_BASE,
+    RECORD_MAP_BUCKET, RECORD_MAP_BUFFER_BYTES, RECORD_MAP_BYTES, RECORD_MAP_GROUP_HLSL,
+    RECORD_MAP_GROUPS, RECORD_MAP_GROUPS_LOG2, RECORD_MAP_KEYS_AT, RECORD_MAP_TOMB,
+    RECORD_MAP_WAYS, RECORD_VERIFY_DWORDS, RECORD_VIEW_TAG, SLOT_RECORD_MAP, SLOT_RECORD_VERIFY,
+    record_map_group, record_map_group_in, record_map_word,
 };
 pub use rect::rect_list_gs;
 pub use sampler::StaticSampler;
@@ -293,6 +294,7 @@ const TRANSLATION_SWITCHES: &[&str] = &[
     "VICTORY_RECORD_ROOTS_ONLY",
     "VICTORY_RECORD_VIEWS_VERIFY",
     "VICTORY_RECORD_BUFFERS",
+    "VICTORY_RECORD_BUFFERS_VERIFY",
 ];
 
 /// For a cube sample with gradients: whether its level is log2 of the
@@ -346,6 +348,13 @@ pub fn record_roots_on() -> bool {
 /// records' inline address, size and stride, and the windows.
 pub fn record_buffers_on() -> bool {
     lower::raw_cbv::record_buffers()
+}
+
+/// `VICTORY_RECORD_BUFFERS_VERIFY=1` (with [`record_buffers_on`]): reads
+/// through windows are compared with the views' own slots on the card
+/// (`RECORD_BUFFERS_VERIFY_AT`); the host makes every slot.
+pub fn record_buffers_verify_on() -> bool {
+    lower::raw_cbv::record_buffers_verify()
 }
 
 /// [`translate`] with `VICTORY_RECORD_BUFFERS` left out of this program

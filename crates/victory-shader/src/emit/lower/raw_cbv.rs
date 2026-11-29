@@ -209,6 +209,11 @@ pub(crate) fn record_buffers() -> bool {
 }
 
 thread_local! {
+    /// `VICTORY_RECORD_BUFFERS_VERIFY` in this test thread.
+    pub(crate) static TEST_VERIFY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
     /// This thread's translation leaves stage 2a out
     /// (`VICTORY_RECORD_BUFFERS_SKIP`: [`crate::emit::translate_without_record_buffers`]).
     static SKIP_RECORD_BUFFERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -238,7 +243,46 @@ pub(crate) struct PView {
     /// `VICTORY_RECORD_BUFFERS`: whether the record is read through its
     /// window, the window's slot (else the null slot) and the view's own
     /// slot (else the null slot).
-    pub(crate) split: Option<(V, V, V)>,
+    pub(crate) split: Option<Split>,
+}
+
+/// A table buffer read by record ([`PView::split`]).
+#[derive(Clone, Copy)]
+pub(crate) struct Split {
+    /// Read through its window.
+    pub(crate) ok: V,
+    /// The window's slot where `ok`, else the null slot.
+    pub(crate) window_only: V,
+    /// The view's own slot where not `ok`, else the null slot.
+    pub(crate) slot_only: V,
+    /// The view's own slot (SLOT_VIEW's), always.
+    pub(crate) fallback: V,
+    /// The record's address, bits 0-31 and 32-39.
+    pub(crate) lo: V,
+    pub(crate) hi: V,
+    /// Its window is the home arena's (else the table's).
+    pub(crate) home: V,
+}
+
+/// `VICTORY_RECORD_BUFFERS_VERIFY=1` (part of the cache's key; main, after
+/// run 822): a read through a window also reads the view's own slot (made
+/// by the host for every record then) and counts where the two differ, by
+/// window, into the root UAV `SLOT_RECORD_VERIFY` from
+/// [`crate::emit::RECORD_BUFFERS_VERIFY_AT`], logging the first records'
+/// addresses.
+pub(crate) fn record_buffers_verify() -> bool {
+    #[cfg(test)]
+    {
+        TEST_VERIFY.with(std::cell::Cell::get) && record_buffers()
+    }
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            record_buffers()
+                && std::env::var_os("VICTORY_RECORD_BUFFERS_VERIFY").is_some_and(|v| v == "1")
+        })
+    }
 }
 
 /// Whether a table's constant buffers and untyped buffers become root views.
@@ -386,10 +430,19 @@ impl<'a> Lower<'a> {
         // By record: the window read raw, and the view's slot read as the
         // structured view the host made there (as the program's own
         // lowering reads it); each the null slot where the other is read.
+        // Verifying, the view's slot is read always (the host made it).
+        let verify = record_buffers_verify();
         let (h, alt) = match v.split {
-            Some((ok, window_only, slot_only)) => {
+            Some(Split {
+                ok,
+                window_only,
+                slot_only,
+                fallback,
+                ..
+            }) => {
                 let w = self.s.heap_handle(c, window_only, false, false, (11, 0));
-                let s = self.s.heap_handle(c, slot_only, false, false, (12, stride));
+                let slot = if verify { fallback } else { slot_only };
+                let s = self.s.heap_handle(c, slot, false, false, (12, stride));
                 let r2 = self.s.op(
                     c,
                     "rawBufferLoad.f32",
@@ -410,7 +463,81 @@ impl<'a> Lower<'a> {
             139,
             &[h, byte, iu, mask, align],
         );
+        if let (true, Some(s), Some((_, r2))) = (verify, v.split, alt) {
+            self.p_verify(s, r, r2, valid);
+        }
         (r, valid, alt)
+    }
+
+    /// `VICTORY_RECORD_BUFFERS_VERIFY`: the first dword of the window's
+    /// read `a` against the view's own slot's `b` (both `ResRet`s), where
+    /// read through the window and inside the record's bytes: counted, and
+    /// where they differ counted by window and the record's address logged.
+    pub(super) fn p_verify(&mut self, s: Split, a: V, b: V, valid: V) {
+        use crate::emit::{RECORD_BUFFERS_LOG, RECORD_BUFFERS_LOG_AT, RECORD_BUFFERS_VERIFY_AT};
+        let c = self.cur;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let x = self.s.m.extract(c, a, 0);
+        let x = self.as_int(x);
+        let y = self.s.m.extract(c, b, 0);
+        let y = self.as_int(y);
+        let compared = self.s.m.bin(c, Bin::And, s.ok, valid);
+        let differ = self.s.m.cmp(c, pred::NE, x, y);
+        let differ = self.s.m.bin(c, Bin::And, differ, compared);
+        let uav = self.s.root_uav_handle(crate::emit::SLOT_RECORD_VERIFY);
+        let iu = self.s.m.undef(self.s.t.i32);
+        let i32t = self.s.t.i32;
+        let (one, zero) = (k(self, 1), k(self, 0));
+        let add = |l: &mut Self, dword: V, value: V| -> V {
+            let two = k(l, 2);
+            let byte = l.s.m.bin(c, Bin::Shl, dword, two);
+            let op = k(l, 0);
+            l.s.op(
+                c,
+                "atomicBinOp.i32",
+                Attr::NoUnwind,
+                i32t,
+                78,
+                &[uav, op, byte, iu, iu, value],
+            )
+        };
+        let at = k(self, RECORD_BUFFERS_VERIFY_AT);
+        let n = self.s.m.select(c, compared, one, zero);
+        add(self, at, n);
+        let table_at = k(self, RECORD_BUFFERS_VERIFY_AT + 1);
+        let arena_at = k(self, RECORD_BUFFERS_VERIFY_AT + 2);
+        let which = self.s.m.select(c, s.home, arena_at, table_at);
+        let d = self.s.m.select(c, differ, one, zero);
+        add(self, which, d);
+        let log_at = k(self, RECORD_BUFFERS_VERIFY_AT + 3);
+        let i = add(self, log_at, d);
+        // The address into log entry `i` (a ring the host reads behind),
+        // where they differ, else into a scratch pair (dwords 4-5 of the
+        // counters).
+        let ring = k(self, RECORD_BUFFERS_LOG - 1);
+        let i = self.s.m.bin(c, Bin::And, i, ring);
+        let logged = differ;
+        let i2 = self.s.m.bin(c, Bin::Shl, i, one);
+        let first = k(self, RECORD_BUFFERS_LOG_AT);
+        let entry = self.s.m.bin(c, Bin::Add, first, i2);
+        let scratch = k(self, RECORD_BUFFERS_VERIFY_AT + 4);
+        let dword = self.s.m.select(c, logged, entry, scratch);
+        let two = k(self, 2);
+        let byte = self.s.m.bin(c, Bin::Shl, dword, two);
+        let arena_bit = k(self, 1 << 8);
+        let tagged = self.s.m.bin(c, Bin::Or, s.hi, arena_bit);
+        let hi = self.s.m.select(c, s.home, tagged, s.hi);
+        let void = self.s.t.void;
+        let mask = self.s.m.i8(3);
+        let align = k(self, 4);
+        self.s.op(
+            c,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            void,
+            140,
+            &[uav, byte, iu, s.lo, hi, iu, iu, mask, align],
+        );
     }
 
     /// `byte` where `valid`, else 0: the address a root view is read at.
@@ -739,7 +866,15 @@ impl<'a> Lower<'a> {
             h,
             base,
             bytes,
-            split: Some((ok, window_only, slot_only)),
+            split: Some(Split {
+                ok,
+                window_only,
+                slot_only,
+                fallback,
+                lo,
+                hi,
+                home,
+            }),
         })
     }
 

@@ -23,6 +23,13 @@ const AT: [u32; 4] = [0x0, 0x4, 0x40, 0x5C];
 /// One thread: a dword at each of [`AT`] from the buffer at table slot 1 (untyped,
 /// `buffer_load_dword` at an immediate offset), stored to the raw UAV at slot 0 in turn.
 fn program() -> NativeProgram {
+    program_with(false)
+}
+
+/// [`program`], or with `indexed` each load by index (`idxen`, index v0 = 0) of a structured
+/// buffer of stride 16.
+fn program_with(indexed: bool) -> NativeProgram {
+    let idxen = if indexed { 1 << 13 } else { 0 };
     let mut words = vec![
         0xBE85_0380, // s_mov_b32 s5, 0
         0x3D << 26 | 0x02 << 18 | 8 << 6 | 2,
@@ -35,7 +42,7 @@ fn program() -> NativeProgram {
     for (n, &at) in AT.iter().enumerate() {
         // buffer_load_dword v(1 + n), off, s[12:15], 0 offset:at
         words.extend([
-            0x38 << 26 | 0x0C << 18 | at,
+            0x38 << 26 | 0x0C << 18 | idxen | at,
             0x80 << 24 | 3 << 16 | (1 + n as u32) << 8,
         ]);
     }
@@ -80,7 +87,13 @@ fn program() -> NativeProgram {
                 slot: 1,
             },
         ],
-        used: vec![entry(ResourceType::Uav, 0), entry(ResourceType::Srv, 8)],
+        used: vec![
+            entry(ResourceType::Uav, 0),
+            UsedResource {
+                stride: if indexed { 16 } else { 0 },
+                ..entry(ResourceType::Srv, 8)
+            },
+        ],
         io: StageIo::Cs(ComputeIo {
             rsrc2: 5 << 1,
             threads: [1, 1, 1],
@@ -91,14 +104,44 @@ fn program() -> NativeProgram {
 
 /// The lowering with slot views, root views and record buffers on (`on`) or root views alone.
 fn with(on: bool) -> super::HostShader {
+    with_program(&program(), on, false)
+}
+
+/// [`with`] of `p`, verifying too (`VICTORY_RECORD_BUFFERS_VERIFY`) if `verify`.
+fn with_program(p: &NativeProgram, on: bool, verify: bool) -> super::HostShader {
     super::lower::slot_view::TEST_ON.with(|c| c.set(true));
     super::lower::record_views::TEST_ROOTS.with(|c| c.set(true));
     super::lower::raw_cbv::TEST_RECORD_BUFFERS.with(|c| c.set(on));
-    let s = lowered(&program(), 0);
+    super::lower::raw_cbv::TEST_VERIFY.with(|c| c.set(verify));
+    let s = lowered(p, 0);
     super::lower::slot_view::TEST_ON.with(|c| c.set(false));
     super::lower::record_views::TEST_ROOTS.with(|c| c.set(false));
     super::lower::raw_cbv::TEST_RECORD_BUFFERS.with(|c| c.set(false));
+    super::lower::raw_cbv::TEST_VERIFY.with(|c| c.set(false));
     s
+}
+
+/// `VICTORY_RECORD_BUFFERS_VERIFY` (main, after run 822): reads raw and by index of a
+/// structured buffer also read the view's own slot and add to the verify counters, and the
+/// program validates.
+#[test]
+fn verifying_reads_the_slot_too_and_counts() {
+    for indexed in [false, true] {
+        let p = program_with(indexed);
+        let plain = with_program(&p, true, false);
+        let verify = with_program(&p, true, true);
+        assert_ne!(plain.dxil, verify.dxil, "indexed {indexed}");
+        assert!(
+            !plain.root_uavs.contains(&super::SLOT_RECORD_VERIFY),
+            "indexed {indexed}: {:?}",
+            plain.root_uavs
+        );
+        assert!(
+            verify.root_uavs.contains(&super::SLOT_RECORD_VERIFY),
+            "indexed {indexed}: {:?}",
+            verify.root_uavs
+        );
+    }
 }
 
 #[test]
