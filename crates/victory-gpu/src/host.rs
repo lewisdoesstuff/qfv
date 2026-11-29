@@ -4925,6 +4925,9 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
             }
         }
     }
+    // S3.1: copies on the table go back lazily from their tiles
+    // (`claim_table`), never this way.
+    back.retain(|(shadow, _)| !shadow.is_table());
     back
 }
 
@@ -5575,7 +5578,7 @@ impl Host {
         for list in if indexed { &[][..] } else { runs } {
             for step in &list.deferred().copies {
                 if let Step::GpuWrite(shadow, address, len) = step
-                    && shadow.carded()
+                    && (shadow.carded() || shadow.is_table())
                 {
                     let range = (*address, *address + *len);
                     if once && !seen.insert((Arc::as_ptr(shadow) as usize, range)) {
