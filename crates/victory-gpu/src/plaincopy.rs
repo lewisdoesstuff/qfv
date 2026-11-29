@@ -194,6 +194,13 @@ fn install() {
             && crate::owner::on()
             && crate::owner::on_fault(r.ExceptionInformation[1])
         {
+            #[cfg(feature = "diagnostics")]
+            crate::hints::fetched(
+                r.ExceptionInformation[1] / crate::watch::PAGE * crate::watch::PAGE,
+                crate::watch::PAGE,
+                r.ExceptionInformation[0] == 1,
+                true,
+            );
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         const READ: usize = 0;

@@ -2242,6 +2242,9 @@ pub(crate) fn census() -> [u64; 10] {
     const EVERY: u64 = 16;
     let mut count = [0u64; 10];
     let mut placed_filled = 0u64;
+    // J2's census: their title memory by pattern.
+    let mut with_host: Vec<(usize, usize, u64)> = Vec::new();
+    let mut without: Vec<(usize, usize)> = Vec::new();
     let all = textures();
     for &at in all.iter() {
         // SAFETY: as in `let_go_idle`.
@@ -2253,6 +2256,9 @@ pub(crate) fn census() -> [u64; 10] {
                 count[kind] += 1;
                 count[kind + 1] += host.bytes + twin.as_ref().map_or(0, |t| t.colour.bytes);
                 count[7] += twin.as_ref().map_or(0, |t| t.colour.bytes);
+                if let Some(f) = footprint(&r.desc) {
+                    with_host.push((r.data() as usize, f.size as usize, host.bytes));
+                }
                 let placed = r.host.placed.load(std::sync::atomic::Ordering::Relaxed);
                 if placed {
                     count[6] += 1;
@@ -2273,10 +2279,14 @@ pub(crate) fn census() -> [u64; 10] {
             }
             None => {
                 count[2] += 1;
-                count[3] += footprint(&r.desc).map_or(0, |f| f.size);
+                let size = footprint(&r.desc).map_or(0, |f| f.size);
+                count[3] += size;
+                without.push((r.data() as usize, size as usize));
             }
         }
     }
+    crate::hints::gauge_textures(&with_host, &without);
+    crate::hints::take_gauges();
     count
 }
 

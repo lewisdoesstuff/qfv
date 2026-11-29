@@ -160,6 +160,18 @@ const SHADER_VISIBLE: u32 = 1;
 #[cfg(windows)]
 static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
 
+/// The title memory of the shader-visible heaps: start, bytes (J2's read
+/// probe samples it).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn shader_heap_ranges() -> Vec<(usize, usize)> {
+    SHADER_HEAPS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|&(start, end, _)| (start as usize, end.saturating_sub(start) as usize))
+        .collect()
+}
+
 /// One [`sync_heaps`] at a time, as when the list above was a mutex.
 #[cfg(windows)]
 static SYNCING: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -1380,7 +1392,8 @@ fn record(handle: u64, view: View) {
     // all a record of ours (`host::entries::stamp_guard`: the title reuses
     // heap memory for its own data, a stale tag left in front of it, run
     // 677). Sampler records are 16 bytes: as before.
-    if victory_shader::emit::record_index_on() && !sampler {
+    let whole = victory_shader::emit::record_index_on() && !sampler;
+    if whole {
         // SAFETY: as below; a view descriptor is 32 bytes.
         unsafe {
             (handle as *mut [u32; 8]).write_unaligned([VIEW_TAG, i, generation, 0, 0, 0, 0, 0])
@@ -1389,6 +1402,14 @@ fn record(handle: u64, view: View) {
         // SAFETY: the handle is a descriptor slot, at least 16 bytes.
         unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
     }
+    // A known write of ours (`crate::known_writes`; `VICTORY_S32` pushes
+    // its page).
+    #[cfg(windows)]
+    crate::known_writes::note(
+        handle as usize,
+        if whole { 32 } else { 12 },
+        crate::known_writes::Kind::Record,
+    );
     #[cfg(windows)]
     mirror(handle);
 }

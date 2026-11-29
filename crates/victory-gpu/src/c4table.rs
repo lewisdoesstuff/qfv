@@ -45,10 +45,11 @@ pub fn on() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_C4_TABLE").is_some_and(|v| v == "1");
+        // On by default (stage 3's landing, runs 824-830); `=0` turns it off.
+        let on = !std::env::var_os("VICTORY_C4_TABLE").is_some_and(|v| v == "0");
         if on {
             tracing::info!(
-                "C4-2a page table on (VICTORY_C4_TABLE=1): one reserved buffer of 2^37 bytes kept in step with title mappings, dummy-backed"
+                "C4-2a page table on (VICTORY_C4_TABLE, =0 off): one reserved buffer of 2^37 bytes kept in step with title mappings, dummy-backed"
             );
         }
         on
@@ -253,7 +254,10 @@ fn queue(changes: Vec<(u32, bool)>) {
 /// there (victory-submit).
 pub(crate) fn flush(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
     // C4-3's copies on real tiles: not gated by C4-2a's bit (their table
-    // tiles must be there before shaders read through them).
+    // tiles must be there before shaders read through them). S3.1's table
+    // changes and pushes first: its changes go in C4-3's flush, its pushes
+    // in R1's below.
+    crate::s31::flush(device);
     crate::c4read::flush(device, queue);
     // R1's registered ranges (`crate::c4push`), onto their tiles once the
     // table holds them.

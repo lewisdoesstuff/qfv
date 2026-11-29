@@ -528,8 +528,27 @@ fn claim_inner(at: usize, len: usize, owner: Owner, hold: bool, mut done: Claime
     // Pages to arm, in runs; reverted to the CPU if arming is refused.
     let mut new: Vec<usize> = Vec::new();
     for page in first..last {
+        // Stage 3's moved class (`crate::s31::in_class`): one owner for all
+        // its copies (the tile), no demotion (there is no eager way back);
+        // another address of a page this owner holds is its own.
+        #[cfg(windows)]
+        let class = crate::s31::in_class((page * PAGE) as u64);
+        #[cfg(not(windows))]
+        let class = false;
+        if class && let Some(other) = alias_of(page) {
+            let same = word(other, false).is_some_and(|w| {
+                let cur = w.load(Ordering::Acquire);
+                cur & RELEASING == 0 && cur >> SLOT_SHIFT & SLOT_MASK == slot
+            });
+            if same {
+                done.reclaimed += 1;
+            } else {
+                eager(&mut done, page);
+            }
+            continue;
+        }
         // Demoted, or another address of a page owned already.
-        if demoted(page) || alias_of(page).is_some() {
+        if !class && (demoted(page) || alias_of(page).is_some()) {
             eager(&mut done, page);
             continue;
         }
@@ -689,18 +708,28 @@ fn before_write(at: usize, len: usize, why: Release) -> Released {
 /// fills, refreshes, read-backs): its pages that are not CPU-current are
 /// released. One load per page when nothing is owned.
 #[inline]
+#[track_caller]
 pub(crate) fn before_our_read(at: usize, len: usize) {
     if on() && owned_in(at, len) {
-        release(at, len, Release::OurCopy);
+        CALLER.set(Some(std::panic::Location::caller()));
+        let _r = release(at, len, Release::OurCopy);
+        CALLER.set(None);
+        #[cfg(feature = "diagnostics")]
+        crate::hints::fetched(at, _r.pages * PAGE, false, true);
     }
 }
 
 /// Before our own CPU write into title memory `[at, at + len)` (R4): pages
 /// it writes whole are given back with nothing fetched, the rest released.
 #[inline]
+#[track_caller]
 pub(crate) fn before_our_write(at: usize, len: usize) {
     if on() && owned_in(at, len) {
-        before_write(at, len, Release::OurCopy);
+        CALLER.set(Some(std::panic::Location::caller()));
+        let _r = before_write(at, len, Release::OurCopy);
+        CALLER.set(None);
+        #[cfg(feature = "diagnostics")]
+        crate::hints::fetched(at, _r.pages * PAGE, true, true);
     }
 }
 
@@ -751,11 +780,80 @@ pub(crate) fn release_all_of(copy: ConsumerId, why: Release) -> Released {
     r
 }
 
+thread_local! {
+    /// The call site of ours behind an [`Release::OurCopy`] release
+    /// ([`before_our_read`], [`before_our_write`]), for [`crate::s31::reader`].
+    static CALLER: std::cell::Cell<Option<&'static std::panic::Location<'static>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Microseconds in releases by why, since the last line (release builds
+/// too): waiting (for the claiming flight or another thread's fetch), and
+/// fetching and writing back.
+static WAIT_US: [AtomicU64; RELEASES] = [const { AtomicU64::new(0) }; RELEASES];
+static FETCH_US: [AtomicU64; RELEASES] = [const { AtomicU64::new(0) }; RELEASES];
+
 fn release_pages(at: usize, len: usize, why: Release, whole: bool) -> Released {
-    let mut r = Released::default();
     if len == 0 {
-        return r;
+        return Released::default();
     }
+    let began = std::time::Instant::now();
+    let mut fetch_us = 0u64;
+    let r = release_timed(at, len, why, whole, &mut fetch_us);
+    if r.pages > 0 {
+        let all = began.elapsed().as_micros() as u64;
+        let wait = all.saturating_sub(fetch_us);
+        WAIT_US[why as usize].fetch_add(wait, Ordering::Relaxed);
+        FETCH_US[why as usize].fetch_add(fetch_us, Ordering::Relaxed);
+        if let Some(site) = CALLER.get() {
+            crate::s31::reader(
+                site,
+                crate::s31::in_class(at as u64),
+                r.pages,
+                wait,
+                fetch_us,
+            );
+        }
+    }
+    r
+}
+
+/// The per-why release times and pages per frame (release builds too).
+pub(crate) fn stall_line(frames: f64) {
+    if !on() || frames <= 0.0 {
+        return;
+    }
+    const NAMES: [&str; RELEASES] = [
+        "title fault",
+        "other consumer",
+        "kernel",
+        "our copy",
+        "held copy",
+        "remap",
+        "copy let go",
+        "new copy",
+        "shutdown",
+        "stale private",
+    ];
+    let t = |a: &AtomicU64| a.swap(0, Ordering::Relaxed) as f64 / frames / 1000.0;
+    let parts: Vec<String> = (0..RELEASES)
+        .filter_map(|i| {
+            let (w, f) = (t(&WAIT_US[i]), t(&FETCH_US[i]));
+            (w + f > 0.0).then(|| format!("{} {w:.2} waiting + {f:.2} fetching", NAMES[i]))
+        })
+        .collect();
+    tracing::info!(
+        "lazy copy-back stalls per frame, ms of the releasing threads: {}",
+        if parts.is_empty() {
+            "none".to_string()
+        } else {
+            parts.join(", ")
+        }
+    );
+}
+
+fn release_timed(at: usize, len: usize, why: Release, whole: bool, fetch_us: &mut u64) -> Released {
+    let mut r = Released::default();
     let end = at.saturating_add(len);
     // Pages asked for at another address of theirs: their owned page.
     let mut pages: Vec<usize> = (at / PAGE..end.div_ceil(PAGE))
@@ -814,9 +912,14 @@ fn release_pages(at: usize, len: usize, why: Release, whole: bool) -> Released {
                     .title_wait_us
                     .fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
+            let fetching = std::time::Instant::now();
             let mut buf = vec![0u8; n];
-            if (h.fetch)(owner, a, &mut buf) {
+            let got = (h.fetch)(owner, a, &mut buf);
+            if got {
                 (h.write)(a, &buf);
+            }
+            *fetch_us += fetching.elapsed().as_micros() as u64;
+            if got {
                 r.fetched += n;
             } else {
                 COUNTS

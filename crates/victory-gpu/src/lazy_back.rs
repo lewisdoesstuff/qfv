@@ -26,10 +26,30 @@ struct Entry {
     len: usize,
     /// The buffer's offset of `start` (`Shadow::res`).
     bias: u64,
+    /// S3.1: a copy on the C4 table. Its bytes are fetched from the tiles of
+    /// the pages (`crate::s31::tile_at`), not through `buffer` (the table:
+    /// copies from it at 4 GiB and up read zeros, C4-PROBE.md).
+    table: bool,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Entry {}
+
+/// S3.1: copy `id` on the table, of title memory `[start, start + len)`,
+/// may own pages from now on.
+pub(crate) fn register_table(id: ConsumerId, table: &ID3D12Resource, start: usize, len: usize) {
+    let mut copies = COPIES.lock().unwrap_or_else(|e| e.into_inner());
+    copies
+        .get_or_insert_with(HashMap::new)
+        .entry(id)
+        .or_insert_with(|| Entry {
+            buffer: table.clone(),
+            start,
+            len,
+            bias: 0,
+            table: true,
+        });
+}
 
 static COPIES: Mutex<Option<HashMap<ConsumerId, Entry>>> = Mutex::new(None);
 
@@ -51,6 +71,7 @@ pub(crate) fn register(
             start,
             len,
             bias,
+            table: false,
         });
 }
 
@@ -107,7 +128,7 @@ fn wait(submission: u64) {
 /// Fetches `out.len()` bytes of title memory at `at` from `owner`'s card
 /// copy.
 fn fetch(owner: Owner, at: usize, out: &mut [u8]) -> bool {
-    let (buffer, offset) = {
+    let (buffer, offset, table) = {
         let copies = COPIES.lock().unwrap_or_else(|e| e.into_inner());
         let Some(e) = copies.as_ref().and_then(|c| c.get(&owner.copy)) else {
             return false;
@@ -115,12 +136,29 @@ fn fetch(owner: Owner, at: usize, out: &mut [u8]) -> bool {
         if at < e.start || at + out.len() > e.start + e.len {
             return false;
         }
-        (e.buffer.clone(), (at - e.start) as u64 + e.bias)
+        (e.buffer.clone(), (at - e.start) as u64 + e.bias, e.table)
+    };
+    let n = out.len() as u64;
+    // The pieces to copy: (offset in the read-back, buffer, offset, bytes).
+    let pieces: Vec<(u64, ID3D12Resource, u64, u64)> = if table {
+        let page = crate::owner::PAGE;
+        let mut v = Vec::new();
+        let mut a = at;
+        while a < at + out.len() {
+            let to = (at + out.len()).min((a / page + 1) * page);
+            let Some((tile_buffer, tile_at)) = crate::s31::tile_at(a) else {
+                return false;
+            };
+            v.push(((a - at) as u64, tile_buffer, tile_at, (to - a) as u64));
+            a = to;
+        }
+        v
+    } else {
+        vec![(0, buffer, offset, n)]
     };
     let Some(host) = crate::host::host() else {
         return false;
     };
-    let n = out.len() as u64;
     let mut f = FETCHER.lock().unwrap_or_else(|e| e.into_inner());
     if f.is_none() {
         let Some(queue) = crate::copy_queue::CopyQueue::new(&host.device) else {
@@ -161,7 +199,9 @@ fn fetch(owner: Owner, at: usize, out: &mut [u8]) -> bool {
     let ran = unsafe {
         f.queue.run(
             back,
-            std::iter::once((0, &buffer, offset, n)),
+            pieces
+                .iter()
+                .map(|(to, from, offset, bytes)| (*to, from, *offset, *bytes)),
             &f.fence,
             f.value,
             f.event,

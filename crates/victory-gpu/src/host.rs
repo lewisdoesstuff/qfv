@@ -4396,6 +4396,15 @@ fn late_line(frames: f64) {
             w[5],
         );
     }
+    crate::s31::stall_line(frames);
+    // Release builds: the lines the class is judged on (diagnostics builds
+    // print them with the copy line).
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        crate::owner::line(frames);
+        crate::c4table::line(frames);
+        crate::s31::line(frames);
+    }
 }
 
 /// Title memory a submission of `runs` writes other than by its copies'
@@ -4552,6 +4561,108 @@ fn continues(last: (usize, usize, usize), next: (usize, usize, usize)) -> bool {
 /// lazy ([`crate::watch::lazy_candidates`]) are claimed by the copy for
 /// `submission` ([`crate::owner::claim`]); what a claim leaves eager, and
 /// everything else, stays declared.
+/// S3.1: [`claim_lazy`] for copies on the C4 table (`crate::s31`): whole
+/// lazy-kind blocks of the declared ranges are claimed, fetched later from
+/// the pages' tiles; the rest is counted, not copied back (build 2).
+fn claim_table(
+    declared: &[(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)],
+    submission: u64,
+    claim: bool,
+) {
+    use crate::owner::PAGE;
+    if claim {
+        crate::lazy_back::install();
+    }
+    let (mut claimed, mut left) = (0u64, 0u64);
+    // Stage 3's moved class: the CPU's writes reach the tiles (and their
+    // pages are guarded clean again) before the shaders' claim them.
+    let class = |s: &crate::shadow::Shadow| crate::s31::in_class(s.span().0);
+    let began = std::time::Instant::now();
+    if claim
+        && declared.iter().any(|(s, _)| class(s))
+        && let Some(host) = crate::host::host()
+    {
+        crate::s31::flush(&host.device);
+        crate::s31::CLAIM_FLUSH_US.fetch_add(
+            began.elapsed().as_micros() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+    let _timed = TimedClaim(began);
+    for (shadow, ranges) in declared {
+        let whole = class(shadow);
+        let (start, len) = shadow.span();
+        crate::s31::home_class_seen(start);
+        let (start, end) = if whole {
+            // Whole pages: a range over part of a page claims all of it.
+            (
+                start as usize / PAGE * PAGE,
+                (start + len).div_ceil(PAGE as u64) as usize * PAGE,
+            )
+        } else {
+            (start as usize, (start + len) as usize)
+        };
+        let mut registered = false;
+        let left_before = left;
+        for &(from, to) in ranges {
+            let (from, to) = (from.max(start), to.min(end));
+            if from >= to {
+                continue;
+            }
+            let all = (to - from) as u64;
+            let (a, b) = if whole {
+                (from / PAGE * PAGE, to.div_ceil(PAGE) * PAGE)
+            } else {
+                (from.div_ceil(PAGE) * PAGE, to / PAGE * PAGE)
+            };
+            if !claim || a >= b {
+                left += all;
+                continue;
+            }
+            let mut took = 0u64;
+            // The moved class has one owner, the tiles (`s31::CLASS_OWNER`):
+            // its copies and aliases share pages.
+            let copy = if whole {
+                crate::s31::CLASS_OWNER
+            } else {
+                shadow.id()
+            };
+            for (ca, cb) in crate::watch::lazy_candidates(a, b) {
+                if !registered {
+                    if whole {
+                        crate::lazy_back::register_table(copy, &shadow.buffer, 0, usize::MAX / 2);
+                    } else {
+                        crate::lazy_back::register_table(copy, &shadow.buffer, start, end - start);
+                    }
+                    registered = true;
+                }
+                let owner = crate::owner::Owner { copy, submission };
+                let c = crate::owner::claim(ca, cb - ca, owner);
+                let eager: u64 = c.eager.iter().map(|&(x, y)| (y - x) as u64).sum();
+                took += (cb - ca) as u64 - eager;
+            }
+            claimed += took;
+            left += all - took.min(all);
+        }
+        if whole {
+            crate::s31::class_off(2, left - left_before);
+        }
+    }
+    crate::s31::back(claimed, left);
+}
+
+/// Adds [`claim_table`]'s time to `s31::CLAIM_US` when it ends.
+struct TimedClaim(std::time::Instant);
+
+impl Drop for TimedClaim {
+    fn drop(&mut self) {
+        crate::s31::CLAIM_US.fetch_add(
+            self.0.elapsed().as_micros() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+}
+
 fn claim_lazy(
     declared: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)>,
     submission: u64,
@@ -4687,6 +4798,19 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
                 }
             }
         }
+    }
+    // S3.1: copies on the table go back lazily from their tiles
+    // (`claim_table`), never this way.
+    back.retain(|(shadow, _)| !shadow.is_table());
+    // Stage 3's moved class: declared writes still on the old path.
+    #[cfg(windows)]
+    if crate::s31::class_on() {
+        let n: usize = back
+            .iter()
+            .filter(|(s, _)| crate::s31::in_class(s.span().0))
+            .map(|(_, r)| r.len())
+            .sum();
+        crate::s31::class_off(1, n as u64);
     }
     back
 }
@@ -5340,7 +5464,7 @@ impl Host {
         for list in if indexed { &[][..] } else { runs } {
             for step in &list.deferred().copies {
                 if let Step::GpuWrite(shadow, address, len) = step
-                    && shadow.carded()
+                    && (shadow.carded() || shadow.is_table())
                 {
                     let range = (*address, *address + *len);
                     if once && !seen.insert((Arc::as_ptr(shadow) as usize, range)) {
@@ -5363,6 +5487,15 @@ impl Host {
         // the caller signals as `sent + 1` right behind its lists (`claim`:
         // sent ahead, one signal). They leave the plan: no snapshot, compare,
         // fetch or landing; the first CPU touch fetches them.
+        // S3.1: copies on the C4 table go back lazily from their tiles, or
+        // not at all (counted); never the eager way, which reads `buffer`.
+        if declared.iter().any(|(s, _)| s.is_table()) {
+            let (tabled, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut declared)
+                .into_iter()
+                .partition(|(s, _)| s.is_table());
+            declared = rest;
+            claim_table(&tabled, sent + 1, claim && crate::owner::on());
+        }
         if claim && crate::owner::on() {
             claim_lazy(&mut declared, sent + 1);
         }
@@ -7165,6 +7298,9 @@ impl Host {
         for list in runs {
             list.join_heap_pass();
         }
+        // `VICTORY_S32`: the known writers' pages pushed, before anything
+        // below asks the watch about them.
+        crate::push::drain();
         // `VICTORY_ECL_HASH`: what the recordings read, hashed again.
         #[cfg(feature = "diagnostics")]
         crate::ecl_async::hash::check(runs);
@@ -10255,6 +10391,7 @@ impl Batch {
 /// reports an unmapped page instead of faulting. Asking `VirtualQuery` first
 /// cost about 2 ms per copy in the title's big pools (it walks the page
 /// tables to the region's end), which made copies run at 100-200 MB/s.
+#[track_caller]
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
     #[cfg(feature = "diagnostics")]
     match crate::copystat::mode() {
