@@ -1412,6 +1412,14 @@ fn record(handle: u64, view: View) {
         // SAFETY: the handle is a descriptor slot, at least 16 bytes.
         unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
     }
+    // A known write of ours (`crate::known_writes`; `VICTORY_S32` pushes
+    // its page).
+    #[cfg(windows)]
+    crate::known_writes::note(
+        handle as usize,
+        if sampler { 12 } else { 32 },
+        crate::known_writes::Kind::Record,
+    );
     #[cfg(windows)]
     mirror(handle);
 }

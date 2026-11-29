@@ -42,19 +42,34 @@ pub(crate) enum Kind {
     CopyBack = 4,
     /// The layout library copied into a texture.
     Layout = 5,
+    /// Our descriptor record written into a title slot (`crate::descriptor`).
+    Record = 6,
+    /// The runtime wrote physical pages through a momentary view of its own
+    /// (`crate::watch::title_pages_written`).
+    View = 7,
 }
 
-pub(crate) const KINDS: [&str; 6] = [
+pub(crate) const KINDS: [&str; 8] = [
     "storage",
     "storage pages",
     "kernel",
     "remap",
     "copy-back",
     "layout",
+    "descriptor records",
+    "momentary views",
 ];
 
 /// Calls and bytes noted, by [`Kind`].
-pub(crate) static NOTED: [[AtomicU64; 2]; 6] = [const { [const { AtomicU64::new(0) }; 2] }; 6];
+pub(crate) static NOTED: [[AtomicU64; 2]; KINDS.len()] =
+    [const { [const { AtomicU64::new(0) }; 2] }; KINDS.len()];
+
+/// The most pages one write notes by address (1 GiB; a saturated `fread`
+/// length is not walked page by page): past it, the write notes its first
+/// GiB and counts as long ([`LONG`]).
+const MOST: usize = (1 << 30) / PAGE;
+/// Writes cut at [`MOST`] pages, since the start.
+pub(crate) static LONG: AtomicU64 = AtomicU64::new(0);
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -64,7 +79,7 @@ static PAGES: Mutex<BTreeMap<(usize, usize), u64>> = Mutex::new(BTreeMap::new())
 
 /// Whether writes are noted at all.
 pub(crate) fn on() -> bool {
-    crate::tex_by_write::mode() != 0
+    crate::tex_by_write::mode() != 0 || crate::push::on()
 }
 
 /// The current number: what was written after this has a larger one.
@@ -80,20 +95,62 @@ pub(crate) fn note(at: usize, len: usize, kind: Kind) {
     NOTED[kind as usize][0].fetch_add(1, Relaxed);
     NOTED[kind as usize][1].fetch_add(len as u64, Relaxed);
     let seq = SEQ.fetch_add(1, Relaxed) + 1;
+    let len = if len.div_ceil(PAGE) > MOST {
+        LONG.fetch_add(1, Relaxed);
+        MOST * PAGE
+    } else {
+        len
+    };
     let end = at.saturating_add(len);
     let runs = crate::inplace::physical_runs(at, len);
-    let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
-    for page in at / PAGE..end.div_ceil(PAGE) {
-        pages.insert((0, page), seq);
+    {
+        let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        for page in at / PAGE..end.div_ceil(PAGE) {
+            pages.insert((0, page), seq);
+        }
+        // A remap changes what an address shows, not the pages' bytes.
+        if matches!(kind, Kind::Remap) {
+            return;
+        }
+        for &(section, byte, n) in &runs {
+            for page in byte / PAGE..byte.saturating_add(n).div_ceil(PAGE) {
+                pages.insert((section, page), seq);
+            }
+        }
     }
-    // A remap changes what an address shows, not the pages' bytes.
+    // `VICTORY_S32`: the physical pages, for the submission's push.
+    if crate::push::on() {
+        if runs.is_empty() {
+            crate::push::outside(kind);
+        }
+        for (section, byte, n) in runs {
+            crate::push::queued(section, byte, n, kind);
+        }
+    }
+}
+
+/// Bytes `[byte, byte + len)` of section `section` were written by `kind`
+/// through a view of our own or the runtime's (no title address is
+/// involved): the physical pages only. Every address that shows them
+/// answers through [`written_since`]'s physical runs.
+pub(crate) fn note_pages(section: usize, byte: usize, len: usize, kind: Kind) {
+    if len == 0 || !on() {
+        return;
+    }
+    NOTED[kind as usize][0].fetch_add(1, Relaxed);
+    NOTED[kind as usize][1].fetch_add(len as u64, Relaxed);
     if matches!(kind, Kind::Remap) {
         return;
     }
-    for (section, byte, n) in runs {
-        for page in byte / PAGE..(byte + n).div_ceil(PAGE) {
+    let seq = SEQ.fetch_add(1, Relaxed) + 1;
+    {
+        let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        for page in byte / PAGE..byte.saturating_add(len).div_ceil(PAGE) {
             pages.insert((section, page), seq);
         }
+    }
+    if crate::push::on() {
+        crate::push::queued(section, byte, len, kind);
     }
 }
 

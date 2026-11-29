@@ -87,6 +87,7 @@ impl Meter {
         crate::list_defer::line(frames);
         crate::ecl_async::line(frames);
         crate::watch::free_line(frames);
+        crate::push::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::upload_watch::line(frames);
         #[cfg(feature = "diagnostics")]

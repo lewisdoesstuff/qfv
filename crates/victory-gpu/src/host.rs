@@ -7165,6 +7165,9 @@ impl Host {
         for list in runs {
             list.join_heap_pass();
         }
+        // `VICTORY_S32`: the known writers' pages pushed, before anything
+        // below asks the watch about them.
+        crate::push::drain();
         // `VICTORY_ECL_HASH`: what the recordings read, hashed again.
         #[cfg(feature = "diagnostics")]
         crate::ecl_async::hash::check(runs);

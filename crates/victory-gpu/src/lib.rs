@@ -203,6 +203,7 @@ mod indirect_split;
 mod inplace;
 #[cfg(windows)]
 mod known_writes;
+// Stage 3's S3.2: known writers push (off; needs S3.1's side).
 #[cfg(windows)]
 mod large_tables;
 pub mod list;
@@ -213,6 +214,8 @@ mod lod_staging;
 mod memory;
 #[cfg(windows)]
 mod port_cbv;
+#[cfg(windows)]
+mod push;
 #[cfg(windows)]
 mod staging_prefill;
 #[cfg(windows)]

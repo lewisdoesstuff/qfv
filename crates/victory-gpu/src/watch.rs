@@ -2273,6 +2273,14 @@ pub(crate) fn view_mapped(at: usize, len: usize, section: usize, offset: u64) {
 /// addresses that show those pages count as written.
 pub fn title_pages_written(section: usize, offset: u64, len: usize) {
     lock_site!(TITLE);
+    // A known write (`crate::known_writes`): the physical pages.
+    #[cfg(windows)]
+    crate::known_writes::note_pages(
+        section,
+        offset as usize,
+        len,
+        crate::known_writes::Kind::View,
+    );
     if len == 0 || !aliases_on() {
         return;
     }
