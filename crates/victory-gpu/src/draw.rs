@@ -3860,8 +3860,9 @@ impl State {
         crate::record_windows::note_route(&words, route);
         let copy =
             crate::descriptor::view(handle).and_then(|v| crate::descriptor::host::buffer_copy(&v));
-        if matches!(route, victory_shader::emit::RecordRoute::Window { .. }) {
+        if let victory_shader::emit::RecordRoute::Window { table } = route {
             if let Some((shadow, address, len)) = copy {
+                crate::record_windows::note_copy(&words, table, shadow.gpu(address));
                 shadow.refresh(list, address, len);
             }
             return;

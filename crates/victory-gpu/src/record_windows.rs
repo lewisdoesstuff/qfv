@@ -197,7 +197,7 @@ pub(crate) fn held_flush(device: &ID3D12Device) {
 }
 
 /// The slim walk's records since the last line, by [`WALK`]'s places.
-static WALK: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+static WALK: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
 const W_TABLE: usize = 0;
 const W_TABLE_PAST: usize = 1;
 const W_ARENA: usize = 2;
@@ -211,6 +211,7 @@ const W_FILLED: usize = 9;
 const W_PAST_CAP: usize = 10;
 const W_HELD_CHANGES: usize = 11;
 const W_HELD_BYTES: usize = 12;
+const W_OTHER_COPY: usize = 13;
 
 /// A record the slim walk saw, read as `route` says.
 pub(crate) fn note_route(words: &[u32; 8], route: RecordRoute) {
@@ -230,6 +231,36 @@ pub(crate) fn note_route(words: &[u32; 8], route: RecordRoute) {
         RecordRoute::Dynamic => W_DYNAMIC,
     };
     WALK[i].fetch_add(1, Relaxed);
+}
+
+/// The GPU address a window reads title address `address` at: the C4
+/// table's (`table`), else the first home arena's.
+fn window_va(address: u64, table: bool) -> Option<u64> {
+    if table {
+        return crate::c4table::part_va(address);
+    }
+    static ARENA: std::sync::OnceLock<(u64, u64, u64)> = std::sync::OnceLock::new();
+    let (at, len, va) = match ARENA.get() {
+        Some(a) => *a,
+        None => {
+            let (buffer, at, len, _) = crate::vram_home::arena_for_windows()?;
+            // SAFETY: a plain query of a live buffer.
+            let va = unsafe { buffer.GetGPUVirtualAddress() };
+            *ARENA.get_or_init(|| (at, len, va))
+        }
+    };
+    (address >= at && address < at + len).then(|| va + (address - at))
+}
+
+/// A record read through a window whose buffer's copy (the one its slot
+/// would show, and shaders write through) is at `copy_va`: counted when
+/// that is not the memory the window reads (two copies of the same title
+/// bytes: what the card wrote to one, the window does not see).
+pub(crate) fn note_copy(words: &[u32; 8], table: bool, copy_va: u64) {
+    let address = u64::from(words[5] & 0xFF) << 32 | u64::from(words[4]);
+    if window_va(address, table) != Some(copy_va) {
+        WALK[W_OTHER_COPY].fetch_add(1, Relaxed);
+    }
 }
 
 /// Of the records read at their slot: no copy of the buffer yet (the walk
@@ -259,6 +290,7 @@ pub(crate) fn walk_counts() -> Vec<(&'static str, u64)> {
         "past cap",
         "held pages changed",
         "bitmap bytes sent",
+        "windowed, copy elsewhere",
     ];
     names
         .iter()
@@ -278,10 +310,11 @@ pub(crate) fn line(frames: f64) {
         .map(|a| a.swap(0, Relaxed) as f64 / frames)
         .collect();
     tracing::info!(
-        "table buffers read by record per frame (VICTORY_RECORD_BUFFERS): {:.0} through a table window ({:.0} of them past its first 4 GiB part), {:.0} through an arena's; at their slot: {:.1} the check failed, {:.1} no window (above 2^37, not home), {:.1} not whole in a window, {:.1} not held in the table, {:.1} in a dynamic table; of those at their slot, {:.1} with no copy yet (made), {:.1} slots made (the table work the fallback keeps), {:.1} past the host's cap (read null); held pages {:.0} changed, {:.0} bitmap bytes sent",
+        "table buffers read by record per frame (VICTORY_RECORD_BUFFERS): {:.0} through a table window ({:.0} of them past its first 4 GiB part), {:.0} through an arena's ({:.1} of the windowed with their copy elsewhere: the window may read bytes the card wrote to another copy); at their slot: {:.1} the check failed, {:.1} no window (above 2^37, not home), {:.1} not whole in a window, {:.1} not held in the table, {:.1} in a dynamic table; of those at their slot, {:.1} with no copy yet (made), {:.1} slots made (the table work the fallback keeps), {:.1} past the host's cap (read null); held pages {:.0} changed, {:.0} bitmap bytes sent",
         v[W_TABLE],
         v[W_TABLE_PAST],
         v[W_ARENA],
+        v[W_OTHER_COPY],
         v[W_CHECK],
         v[W_NO_WINDOW],
         v[W_NOT_WHOLE],

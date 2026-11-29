@@ -52,21 +52,25 @@ pub const RECORD_INDEX_BITS: u32 = 20;
 /// in its upper half: dword 4 the title address of its first byte, bits
 /// 0-31; dword 5 bits 32-39, its structure stride above them (bits 8-31, 0
 /// for none); dword 6 its bytes; dword 7 [`record_buffer_check`] of dwords
-/// 0-2 (dword 3 is the view's host index, stage 2b's). The upper half 16
-/// bits of dword 7: this tag.
-pub const RECORD_BUFFER_TAG: u32 = u16::from_le_bytes(*b"vB") as u32;
-
-/// Dword 7 of a buffer view's record ([`RECORD_BUFFER_TAG`]) for the lower
-/// half `d0`-`d2`: the tag above a 16-bit hash of them, so that an upper
-/// half the title's byte copies did not move with its lower half (run 784:
-/// ~1.7% of our records a frame) reads as no bytes, not as another view's.
-/// The translator emits the same arithmetic (`lower/raw_cbv.rs`).
+/// 0-2 (dword 3 is the view's host index, stage 2b's). A record is read
+/// inline only when dword 0 is ours (`RECORD_VIEW_TAG`) and dword 7 checks.
+///
+/// Dword 7 of a buffer view's record for the lower half `d0`-`d2`: a 32-bit
+/// hash of them (murmur3's finalizer), so that an upper half the title's
+/// 16-byte copies did not move with its lower half (run 784: ~4.7k records
+/// a frame), or a console descriptor the title placed over one of ours,
+/// reads at its slot, not as another view's bytes. (It was a 16-bit hash
+/// under a "vB" tag until runs 798/803/806: with ~40 such records a frame,
+/// one passed every couple of minutes and a compute program read a stale
+/// view's bytes and hung, ef154ebc9e03d1b1.) The translator emits the same
+/// arithmetic (`lower/raw_cbv.rs`).
 pub fn record_buffer_check(d0: u32, d1: u32, d2: u32) -> u32 {
     let h = d0
         .wrapping_add(d1.wrapping_mul(0x9E37_79B1))
         .wrapping_add(d2.wrapping_mul(0x85EB_CA77));
-    let h = h ^ (h >> 16);
-    RECORD_BUFFER_TAG << 16 | (h & 0xFFFF)
+    let h = (h ^ (h >> 16)).wrapping_mul(0x85EB_CA6B);
+    let h = (h ^ (h >> 13)).wrapping_mul(0xC2B2_AE35);
+    h ^ (h >> 16)
 }
 /// `VICTORY_RECORD_BUFFERS=1`: windows of title memory start every
 /// 2^this bytes of their buffer (the C4 table's, or VRAM home's arena's) and
@@ -134,7 +138,9 @@ pub fn record_buffer_route(
     if dynamic_from != 0 && slot >= dynamic_from {
         return RecordRoute::Dynamic;
     }
-    if words[7] != record_buffer_check(words[0], words[1], words[2]) {
+    if words[0] != super::RECORD_VIEW_TAG
+        || words[7] != record_buffer_check(words[0], words[1], words[2])
+    {
         return RecordRoute::CheckFailed;
     }
     let (lo, hi, size) = (words[4], words[5] & 0xFF, words[6]);

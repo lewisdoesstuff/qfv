@@ -7,9 +7,9 @@
 use super::host::{Dispatch, Host, Root, Stride, View};
 use super::raw_cbv_tests::lowered;
 use super::{
-    RECORD_BUFFER_TAG, RECORD_VIEW_TAG, RECORD_WINDOW_STEP_LOG2, RECORD_WINDOWS_AT,
-    RECORD_WINDOWS_PER_PART, SLOT_RECORDS, SLOT_STRIDES, SLOT_VIEW_AT, record_buffer_check,
-    record_buffer_windowed, record_window_bytes,
+    RECORD_VIEW_TAG, RECORD_WINDOW_STEP_LOG2, RECORD_WINDOWS_AT, RECORD_WINDOWS_PER_PART,
+    SLOT_RECORDS, SLOT_STRIDES, SLOT_VIEW_AT, record_buffer_check, record_buffer_windowed,
+    record_window_bytes,
 };
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
@@ -185,7 +185,7 @@ fn a_table_buffer_reads_the_window_its_record_names() {
     // Dword 7 for the buffer's lower half, and for another record's.
     let good = record_buffer_check(RECORD_VIEW_TAG, 1, 1);
     let other = record_buffer_check(RECORD_VIEW_TAG, 2, 1);
-    assert_eq!(good >> 16, RECORD_BUFFER_TAG);
+    assert_ne!(good, other);
     // F's heap slot: past the windows.
     let f_slot = 3 + TABLE_WINDOWS;
     // The held pages: all of parts 0 and 1 but window 5's first.
@@ -218,7 +218,7 @@ fn a_table_buffer_reads_the_window_its_record_names() {
     let fallback: Vec<u32> = AT.iter().map(|&at| f[(at / 4) as usize]).collect();
     let home = 0x10u64 << 16;
     // (case, records, first dynamic slot, read through a window, what it reads)
-    let cases: [(&str, Vec<u32>, u32, bool, Vec<u32>); 17] = [
+    let cases: [(&str, Vec<u32>, u32, bool, Vec<u32>); 18] = [
         (
             "an upper half another record's: its slot",
             records_with(u64::from(table_at), 256, other),
@@ -336,6 +336,19 @@ fn a_table_buffer_reads_the_window_its_record_names() {
             records_with(in_window(5) - 0x200, 0x400, good),
             0,
             false,
+            fallback.clone(),
+        ),
+        (
+            "a console descriptor placed over ours (dword 0 not our tag, dword 7 its hash): its slot",
+            {
+                let placed = 0x1234_5678;
+                let mut r =
+                    records_with(u64::from(table_at), 256, record_buffer_check(placed, 1, 1));
+                r[8 * (TITLE as usize + 1)] = placed;
+                r
+            },
+            0,
+            false,
             fallback,
         ),
     ];
@@ -416,4 +429,65 @@ fn a_table_buffer_reads_the_window_its_record_names() {
         ran.push(label);
     }
     assert!(!ran.is_empty(), "no SM 6.6 device");
+}
+
+/// Runs 798/803 (ignored; no GPU): the title's programs named in `VICTORY_RB_DUMP_IN`
+/// (`.cdxil` paths, `;`-separated) translated as the runs had them (SLOT_VIEW, RECORD_ROOTS,
+/// K), with `VICTORY_RECORD_BUFFERS` off and on: their table resources, and both DXILs as
+/// text into `VICTORY_RB_DUMP_OUT` (`<stem>.off.ll`, `<stem>.on.ll`).
+#[test]
+#[ignore]
+fn dump_programs_with_and_without_record_buffers() {
+    let (Ok(inputs), Ok(out)) = (
+        std::env::var("VICTORY_RB_DUMP_IN"),
+        std::env::var("VICTORY_RB_DUMP_OUT"),
+    ) else {
+        return;
+    };
+    let mut dxc = super::dxc::Dxc::load(super::dxc::Dxc::default_path().as_deref())
+        .expect("dxcompiler for the text");
+    for path in inputs.split(';').filter(|p| !p.is_empty()) {
+        let bytes = std::fs::read(path).unwrap();
+        let stem = std::path::Path::new(path)
+            .file_stem()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let c = crate::dxbc::Container::parse(&bytes).unwrap();
+        let part = c.part(crate::dxbc::FourCC::DXIL).unwrap();
+        let mut text = String::new();
+        for p in crate::native_programs(part.data).unwrap() {
+            text += &format!("program {:?} wave64 {}\n", p.stage, p.wave64);
+            for u in &p.used {
+                text += &format!("  used {u:?}\n");
+            }
+        }
+        for (name, on) in [("off", false), ("on", true)] {
+            super::lower::slot_view::TEST_ON.with(|c| c.set(true));
+            super::lower::record_views::TEST_ROOTS.with(|c| c.set(true));
+            super::lower::raw_cbv::TEST_K.with(|c| c.set(true));
+            super::lower::raw_cbv::TEST_RECORD_BUFFERS.with(|c| c.set(on));
+            let s = super::translate(&bytes);
+            super::lower::slot_view::TEST_ON.with(|c| c.set(false));
+            super::lower::record_views::TEST_ROOTS.with(|c| c.set(false));
+            super::lower::raw_cbv::TEST_K.with(|c| c.set(false));
+            super::lower::raw_cbv::TEST_RECORD_BUFFERS.with(|c| c.set(false));
+            match s {
+                Ok(s) => {
+                    text += &format!(
+                        "{name}: {} B, root srvs {:?}, root cbvs {:?}, record srvs {:?}\n",
+                        s.dxil.len(),
+                        s.root_srvs,
+                        s.root_cbvs,
+                        s.record_srvs
+                    );
+                    let ll = dxc.disassemble(&s.dxil).unwrap_or_else(|e| e);
+                    std::fs::write(format!("{out}/{stem}.{name}.ll"), ll).unwrap();
+                }
+                Err(e) => text += &format!("{name}: fails: {e:?}\n"),
+            }
+        }
+        std::fs::write(format!("{out}/{stem}.txt"), &text).unwrap();
+        eprintln!("{stem}:\n{text}");
+    }
 }

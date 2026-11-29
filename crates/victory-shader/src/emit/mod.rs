@@ -167,15 +167,15 @@ pub use rect::rect_list_gs;
 pub use sampler::StaticSampler;
 pub use shader::{CBV_ROWS_MISSED, SLOT_CBV_ROWS, SLOT_CBV_ROWS_COUNT, constants_aligned};
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, RECORD_BUFFER_TAG, RECORD_GEN_AT, RECORD_GEN_BITS,
-    RECORD_INDEX_BITS, RECORD_VIEW_BASE_AT, RECORD_VIEW_SLOTS, RECORD_WINDOW_BYTES,
-    RECORD_WINDOW_END_SLACK, RECORD_WINDOW_STEP_LOG2, RECORD_WINDOWS_AT, RECORD_WINDOWS_PER_PART,
-    RECORD_WINDOWS_TABLE, ROOT_CBV_SPACE, ROOT_CBV0, ROOT_PARAMS_DWORDS, ROOT_SRV0, RecordRoute,
-    SAMPLER_SPACE, SLOT_ADDRESSES_AT, SLOT_FAULTS, SLOT_MEMORY, SLOT_RECORDS, SLOT_ROOT_PARAMS,
-    SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_VIEW_AT, USER_DATA_SPACE, USER_GROUP_BASE,
-    USER_MEMORY_BASE, USER_VIEW_ADDRESS, USER_VIEW_BIAS, constants_raw, record_buffer_check,
-    record_buffer_pages, record_buffer_route, record_buffer_windowed, record_window_bytes,
-    set_view_heap_limit, view_heap_limit,
+    MEMORY_FAULTS, MEMORY_PAGES, RECORD_GEN_AT, RECORD_GEN_BITS, RECORD_INDEX_BITS,
+    RECORD_VIEW_BASE_AT, RECORD_VIEW_SLOTS, RECORD_WINDOW_BYTES, RECORD_WINDOW_END_SLACK,
+    RECORD_WINDOW_STEP_LOG2, RECORD_WINDOWS_AT, RECORD_WINDOWS_PER_PART, RECORD_WINDOWS_TABLE,
+    ROOT_CBV_SPACE, ROOT_CBV0, ROOT_PARAMS_DWORDS, ROOT_SRV0, RecordRoute, SAMPLER_SPACE,
+    SLOT_ADDRESSES_AT, SLOT_FAULTS, SLOT_MEMORY, SLOT_RECORDS, SLOT_ROOT_PARAMS, SLOT_STRIDES,
+    SLOT_STRIDES_COUNT, SLOT_VIEW_AT, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE,
+    USER_VIEW_ADDRESS, USER_VIEW_BIAS, constants_raw, record_buffer_check, record_buffer_pages,
+    record_buffer_route, record_buffer_windowed, record_window_bytes, set_view_heap_limit,
+    view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -346,6 +346,13 @@ pub fn record_roots_on() -> bool {
 /// records' inline address, size and stride, and the windows.
 pub fn record_buffers_on() -> bool {
     lower::raw_cbv::record_buffers()
+}
+
+/// [`translate`] with `VICTORY_RECORD_BUFFERS` left out of this program
+/// alone (`VICTORY_RECORD_BUFFERS_SKIP`: the host keys its cache entry
+/// apart): its table buffers are read as without the switch.
+pub fn translate_without_record_buffers(container: &[u8]) -> Result<HostShader, ShaderError> {
+    lower::raw_cbv::without_record_buffers(|| translate(container))
 }
 
 /// Whether `VICTORY_RECORD_VIEWS=1` (with `VICTORY_SLOT_VIEW=1`): views read through a table

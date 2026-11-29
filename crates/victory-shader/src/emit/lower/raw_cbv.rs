@@ -208,6 +208,26 @@ pub(crate) fn record_buffers() -> bool {
     }
 }
 
+thread_local! {
+    /// This thread's translation leaves stage 2a out
+    /// (`VICTORY_RECORD_BUFFERS_SKIP`: [`crate::emit::translate_without_record_buffers`]).
+    static SKIP_RECORD_BUFFERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`record_buffers`] for the program being translated now: off for one
+/// translated with [`crate::emit::translate_without_record_buffers`].
+pub(crate) fn record_buffers_here() -> bool {
+    record_buffers() && !SKIP_RECORD_BUFFERS.with(std::cell::Cell::get)
+}
+
+/// Runs `f` with stage 2a left out of this thread's translations.
+pub(crate) fn without_record_buffers<R>(f: impl FnOnce() -> R) -> R {
+    let was = SKIP_RECORD_BUFFERS.with(|c| c.replace(true));
+    let r = f();
+    SKIP_RECORD_BUFFERS.with(|c| c.set(was));
+    r
+}
+
 /// Where slice P reads a table buffer: the handle, the byte of the view's
 /// first byte in it, and the view's bytes (reads at or past them give 0).
 #[derive(Clone, Copy)]
@@ -263,7 +283,7 @@ impl<'a> Lower<'a> {
     /// leave the table's slot unmade exactly when the shader declares the
     /// root SRV.
     pub(super) fn p_root(&self, u: Option<&UsedResource>) -> Option<u32> {
-        if !roots_k() || !(slices().1 || record_buffers()) {
+        if !roots_k() || !(slices().1 || record_buffers_here()) {
             return None;
         }
         let u = u?;
@@ -427,7 +447,7 @@ impl<'a> Lower<'a> {
     /// in dword 16 + j of the parameters, or with [`record_buffers`] the
     /// window its record names ([`Lower::record_buffer`]).
     pub(super) fn p_view(&mut self, j: u32, src: &Source) -> Result<PView, Why> {
-        if record_buffers() {
+        if record_buffers_here() {
             let Source::Loaded { load, first } = *src else {
                 return Err("a table buffer read by record not loaded from its table");
             };
@@ -448,7 +468,7 @@ impl<'a> Lower<'a> {
     /// `VICTORY_RECORD_BUFFERS`: the window, first byte and bytes of the
     /// buffer view whose record is at dword `first` of what the scalar load
     /// at `load` reads, from the record itself on the card: its upper half
-    /// as [`crate::emit::shader::RECORD_BUFFER_TAG`] says, checked against
+    /// as `crate::emit::shader::record_buffer_check` says, checked against
     /// its lower half (the bound view heap's
     /// title memory, root SRV `SLOT_RECORDS`; the table is given at its
     /// title slots). The address picks a window: one of VICTORY_VRAM_HOME's
@@ -505,7 +525,7 @@ impl<'a> Lower<'a> {
 
     fn record_buffer_here(&mut self, load: Site, first: u8) -> Result<PView, Why> {
         use crate::emit::shader::{
-            RECORD_BUFFER_TAG, RECORD_WINDOW_BYTES, RECORD_WINDOW_STEP_LOG2, RECORD_WINDOWS_AT,
+            RECORD_WINDOW_BYTES, RECORD_WINDOW_STEP_LOG2, RECORD_WINDOWS_AT,
             RECORD_WINDOWS_PER_PART, RECORD_WINDOWS_TABLE, SLOT_RECORDS, SLOT_STRIDES,
             SLOT_STRIDES_COUNT, record_window_bytes,
         };
@@ -559,12 +579,24 @@ impl<'a> Lower<'a> {
         let x2 = self.s.m.bin(c, Bin::Mul, d2, m2);
         let h = self.s.m.bin(c, Bin::Add, d0, x1);
         let h = self.s.m.bin(c, Bin::Add, h, x2);
-        let hs = self.s.m.bin(c, Bin::LShr, h, k16);
-        let h = self.s.m.bin(c, Bin::Xor, h, hs);
-        let low = k(self, 0xFFFF);
-        let h = self.s.m.bin(c, Bin::And, h, low);
-        let tagged = k(self, RECORD_BUFFER_TAG << 16);
-        let check = self.s.m.bin(c, Bin::Or, h, tagged);
+        let mix = |l: &mut Self, h: V, shift: u32, by: Option<u32>| {
+            let s = k(l, shift);
+            let hs = l.s.m.bin(c, Bin::LShr, h, s);
+            let h = l.s.m.bin(c, Bin::Xor, h, hs);
+            match by {
+                Some(m) => {
+                    let m = k(l, m);
+                    l.s.m.bin(c, Bin::Mul, h, m)
+                }
+                None => h,
+            }
+        };
+        let h = mix(self, h, 16, Some(0x85EB_CA6B));
+        let h = mix(self, h, 13, Some(0xC2B2_AE35));
+        let check = mix(self, h, 16, None);
+        // Dword 0 ours too (a console descriptor the title placed has no tag).
+        let view_tag = k(self, crate::emit::RECORD_VIEW_TAG);
+        let tagged = self.s.m.cmp(c, pred::EQ, d0, view_tag);
         // The 64 KiB title page of the first byte (title memory is below
         // 2^40), whether it is VRAM home's class C arena's or the ring's
         // (`VICTORY_RING_HOME`), and the page in its run.
@@ -643,6 +675,7 @@ impl<'a> Lower<'a> {
         let whole = self.s.m.cmp(c, pred::IULE, size, room);
         let whole = self.s.m.bin(c, Bin::And, whole, inside);
         let ours = self.s.m.cmp(c, pred::EQ, tag, check);
+        let ours = self.s.m.bin(c, Bin::And, ours, tagged);
         // Inside the table's 2^37 bytes when neither arena's.
         let windows = k(self, RECORD_WINDOWS_TABLE);
         let in_table = self.s.m.cmp(c, pred::IULT, w, windows);
