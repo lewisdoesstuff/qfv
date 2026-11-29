@@ -1205,6 +1205,16 @@ pub(crate) fn title_written(
 /// submission if the memory changed. Leaves the texture in the copy
 /// destination state.
 pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) {
+    // `VICTORY_TEX_BY_WRITE`: this call's thread-µs, by the feed's trust.
+    struct Timed(Option<std::time::Instant>);
+    impl Drop for Timed {
+        fn drop(&mut self) {
+            if let Some(t) = self.0 {
+                crate::tex_by_write::spent(1, t.elapsed().as_micros() as u64);
+            }
+        }
+    }
+    let _timed = Timed((crate::tex_by_write::mode() != 0).then(std::time::Instant::now));
     let host_written = HOST_WRITTEN
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1622,7 +1632,9 @@ impl Staging {
         let read = if crate::tex_by_write::mode() == 0 {
             self.refresh_now()
         } else {
-            self.refresh_by_write()
+            let read = self.refresh_by_write();
+            crate::tex_by_write::spent(0, started.elapsed().as_micros() as u64);
+            read
         };
         let preparing = &crate::host::PREPARING;
         preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);

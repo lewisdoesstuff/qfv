@@ -92,6 +92,11 @@ pub(crate) fn note(at: usize, len: usize, kind: Kind) {
     if len == 0 || !on() {
         return;
     }
+    // Descriptor records are not texture bytes, and come ~290k a second
+    // (run 772): noted for the push only.
+    if matches!(kind, Kind::Record) && !crate::push::on() {
+        return;
+    }
     NOTED[kind as usize][0].fetch_add(1, Relaxed);
     NOTED[kind as usize][1].fetch_add(len as u64, Relaxed);
     let seq = SEQ.fetch_add(1, Relaxed) + 1;
@@ -149,9 +154,55 @@ pub(crate) fn note_pages(section: usize, byte: usize, len: usize, kind: Kind) {
             pages.insert((section, page), seq);
         }
     }
+    {
+        let mut r = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+        if r.len() == 512 {
+            r.pop_front();
+        }
+        r.push_back((section, byte, len, kind as u8));
+    }
     if crate::push::on() {
         crate::push::queued(section, byte, len, kind);
     }
+}
+
+/// The last 512 writes by physical page alone ([`note_pages`]): section,
+/// offset, bytes, kind. For naming the writer of a texture that changed
+/// with no known writer ([`explain`]).
+static RECENT: Mutex<std::collections::VecDeque<(usize, usize, usize, u8)>> =
+    Mutex::new(std::collections::VecDeque::new());
+
+/// For a texture at `[at, at + len)` that changed with no known writer: the
+/// physical runs it shows (as `physical_runs` finds them), and the recent
+/// physical-page writes that land in its sections (and in its bytes), as
+/// one line.
+pub(crate) fn explain(at: usize, len: usize) -> String {
+    let runs = crate::inplace::physical_runs(at, len);
+    let recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+    let same_section = recent
+        .iter()
+        .filter(|w| runs.iter().any(|r| r.0 == w.0))
+        .count();
+    let overlapping = recent
+        .iter()
+        .filter(|w| {
+            runs.iter()
+                .any(|r| r.0 == w.0 && w.1 < r.1 + r.2 && r.1 < w.1 + w.2)
+        })
+        .count();
+    let sections: std::collections::BTreeSet<usize> = recent.iter().map(|w| w.0).collect();
+    format!(
+        "physical runs {} ({} bytes, sections {:?}); of the last {} page writes: {} in its sections, {} on its bytes; their sections {:?}",
+        runs.len(),
+        runs.iter().map(|r| r.2).sum::<usize>(),
+        runs.iter()
+            .map(|r| r.0)
+            .collect::<std::collections::BTreeSet<_>>(),
+        recent.len(),
+        same_section,
+        overlapping,
+        sections
+    )
 }
 
 /// Whether `[at, at + len)` was written after `seen` ([`now`]), at its

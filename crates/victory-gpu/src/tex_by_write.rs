@@ -120,10 +120,60 @@ pub(crate) fn after(at: usize, len: usize, written: bool, detiled: bool, shape: 
             width = shape[0],
             height = shape[1],
             format = shape[2],
+            pages = %crate::known_writes::explain(at, len),
             "texture by write (VICTORY_TEX_BY_WRITE): changed with no known writer; kept on the asking"
         );
     }
     true
+}
+
+/// Thread-µs on the texture path by the feed's trust at the time (0 off,
+/// 1 on) and by part (0: the submission's refresh, 1: the list's upload
+/// recording), and the µs of wall spent in each state.
+static SPENT: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
+static IN_STATE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static STATE_AT: AtomicU64 = AtomicU64::new(0);
+
+fn clock_us() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_micros() as u64
+}
+
+/// `us` of a thread spent on `part` (0: refresh, 1: upload recording).
+pub(crate) fn spent(part: usize, us: u64) {
+    let state = usize::from(trusted());
+    SPENT[state][part].fetch_add(us, Relaxed);
+    // The wall since the last call is the current state's (calls come
+    // thousands of times a second; a flip is placed within a few ms).
+    let now = clock_us();
+    let last = STATE_AT.swap(now, Relaxed);
+    if last != 0 && now > last {
+        IN_STATE[state].fetch_add(now - last, Relaxed);
+    }
+}
+
+/// The per-state line part: thread-ms a second of each state's wall.
+fn spent_line() -> String {
+    let mut s = String::new();
+    for (state, name) in ["off", "on"].iter().enumerate() {
+        let wall = IN_STATE[state].swap(0, Relaxed);
+        let refresh = SPENT[state][0].swap(0, Relaxed);
+        let upload = SPENT[state][1].swap(0, Relaxed);
+        if wall == 0 {
+            continue;
+        }
+        let per = |us: u64| us as f64 / (wall as f64 / 1e6) / 1e3;
+        s += &format!(
+            "; {name} ({:.1} s): refresh {:.1} thread-ms/s, upload recording {:.1} thread-ms/s",
+            wall as f64 / 1e6,
+            per(refresh),
+            per(upload)
+        );
+    }
+    s
 }
 
 fn tally(slot: usize, len: usize) {
@@ -165,5 +215,8 @@ fn tally(slot: usize, len: usize) {
             );
         }
     }
-    tracing::info!("texture by write (VICTORY_TEX_BY_WRITE) refreshes{line}; known writes:{noted}");
+    let spent = spent_line();
+    tracing::info!(
+        "texture by write (VICTORY_TEX_BY_WRITE) refreshes{line}; known writes:{noted}; texture path by state{spent}"
+    );
 }
