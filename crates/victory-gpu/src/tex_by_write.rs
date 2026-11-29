@@ -121,6 +121,12 @@ pub(crate) fn after(at: usize, len: usize, written: bool, detiled: bool, shape: 
         .unwrap_or_else(|e| e.into_inner())
         .get_or_insert_with(Default::default)
         .insert(at);
+    // Diagnostics (`VICTORY_WRITE_SITES=sample`): its pages are sampled
+    // first, and the code that writes them is logged.
+    #[cfg(feature = "diagnostics")]
+    if new {
+        crate::write_sites::prefer(at, at + len);
+    }
     if new && NAMED.fetch_add(1, Relaxed) < 100 {
         tracing::info!(
             at = format_args!("{at:#x}"),
