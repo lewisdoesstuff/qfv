@@ -309,6 +309,8 @@ pub(crate) fn queue_map(t: u32, to: Option<(u32, u32)>) {
 /// tiles in all, in order), or to nothing, at the next flush: queued cut
 /// at the table's parts, so that each change is of one part.
 fn queue_change(first: u32, n: u32, to: Option<(u32, Vec<(u32, u32)>)>) {
+    // Stage 2a's held pages: as the table will be after this flush.
+    crate::record_windows::held_change(first, n, to.is_some());
     let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
     if crate::c4table::one_part(u64::from(first) * TILE, u64::from(n) * TILE) {
         pending.push((first, n, to));

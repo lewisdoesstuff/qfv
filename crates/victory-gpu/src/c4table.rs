@@ -348,6 +348,9 @@ pub(crate) fn flush(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
     // in R1's below.
     crate::s31::flush(device);
     crate::c4read::flush(device, queue);
+    // Stage 2a's held-pages bitmap, staged for R1's push below (in order
+    // with the table's changes above).
+    crate::record_windows::held_flush(device);
     // R1's registered ranges (`crate::c4push`), onto their tiles once the
     // table holds them.
     crate::c4push::push(device, queue);

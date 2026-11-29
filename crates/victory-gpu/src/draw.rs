@@ -3839,7 +3839,7 @@ impl State {
 
     /// `VICTORY_RECORD_BUFFERS` (stage 2a's slim walk): a table buffer the
     /// shader reads by its record. Read through a window
-    /// (`record_windows::windowed`), its bytes are brought up to date where
+    /// (`record_windows::route`), its bytes are brought up to date where
     /// they are a copy and nothing is made; else the shader reads the view
     /// at its slot, which is made here as any table entry's.
     fn record_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
@@ -3856,20 +3856,44 @@ impl State {
         };
         // SAFETY: a descriptor slot in title memory (32 bytes, in the heap).
         let words = unsafe { (handle as *const [u32; 8]).read_unaligned() };
-        if crate::record_windows::windowed(host, words, index) {
-            crate::record_windows::note_walk(&words, None, host);
-            let copy = crate::descriptor::view(handle)
-                .and_then(|v| crate::descriptor::host::buffer_copy(&v));
+        let route = crate::record_windows::route(host, words, index);
+        crate::record_windows::note_route(&words, route);
+        let copy =
+            crate::descriptor::view(handle).and_then(|v| crate::descriptor::host::buffer_copy(&v));
+        if matches!(route, victory_shader::emit::RecordRoute::Window { .. }) {
             if let Some((shadow, address, len)) = copy {
                 shadow.refresh(list, address, len);
             }
             return;
         }
+        // At its slot: made as before (with the buffer's copy, if it has
+        // none yet: C4-3 may then hold it in the table for later draws).
         let past_cap = index >= host.count();
-        crate::record_windows::note_walk(&words, Some(past_cap), host);
+        crate::record_windows::note_slot(copy.is_none(), !past_cap);
         if !past_cap {
             self.table_entry(list, u, compute);
         }
+    }
+
+    /// `VICTORY_RECORD_BUFFERS`: whether the table buffer `u` is read
+    /// through a window (else at its slot).
+    fn record_windowed(&self, u: &UsedResource, compute: bool) -> bool {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
+            return false;
+        };
+        let handle = table + u64::from(u.table_offset_dwords) * 4;
+        let Some(heap) = self.heap_of(handle) else {
+            return false;
+        };
+        let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
+            return false;
+        };
+        // SAFETY: a descriptor slot in title memory (32 bytes, in the heap).
+        let words = unsafe { (handle as *const [u32; 8]).read_unaligned() };
+        matches!(
+            crate::record_windows::route(host, words, index),
+            victory_shader::emit::RecordRoute::Window { .. }
+        )
     }
 
     fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
@@ -3970,18 +3994,22 @@ impl State {
             roots.2,
         );
         // A table every entry of which is a rooted constant buffer or a
-        // buffer read by record needs no host slot of its own: it is read
-        // at its title slots wherever they are, past the host's cap too.
+        // buffer read through a window needs no host slot of its own: it is
+        // read at its title slots wherever they are, past the host's cap too.
+        // One with a buffer read at its slot (not held in the C4 table, its
+        // check failed, ...) is made as before: afresh past the cap.
         let card_table = |slot: u8| {
-            !rec_rooted.is_empty()
-                && used
-                    .iter()
-                    .filter(tables)
-                    .filter(|u| u.slot == slot)
-                    .all(|u| {
-                        let at = std::ptr::from_ref(u);
-                        k_rooted.contains(&at) || rec_rooted.contains(&at)
-                    })
+            if rec_rooted.is_empty() {
+                return false;
+            }
+            used.iter()
+                .filter(tables)
+                .filter(|u| u.slot == slot)
+                .all(|u| {
+                    let at = std::ptr::from_ref(u);
+                    k_rooted.contains(&at)
+                        || (rec_rooted.contains(&at) && self.record_windowed(u, compute))
+                })
         };
         let mut fresh: Vec<u8> = used
             .iter()
@@ -4006,8 +4034,21 @@ impl State {
         // Tables reaching past a host heap smaller than the title's (the
         // host's limit, 1,000,000 views on NVIDIA) are made afresh too: the
         // title's slots there have no host slot of their own.
+        // Each table once (the walk reads each record's words).
+        let mut card: Vec<(u8, bool)> = Vec::new();
         for u in used.iter().filter(tables) {
-            if fresh.contains(&u.slot) || card_table(u.slot) {
+            if fresh.contains(&u.slot) {
+                continue;
+            }
+            let is_card = match card.iter().find(|c| c.0 == u.slot) {
+                Some(c) => c.1,
+                None => {
+                    let c = card_table(u.slot);
+                    card.push((u.slot, c));
+                    c
+                }
+            };
+            if is_card {
                 continue;
             }
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {

@@ -571,6 +571,36 @@ impl<'a> Lower<'a> {
         let page_hi = self.s.m.bin(c, Bin::Shl, hi, k16);
         let page_lo = self.s.m.bin(c, Bin::LShr, lo, k16);
         let page = self.s.m.bin(c, Bin::Or, page_hi, page_lo);
+        // Held in the C4 table: the view's first and last pages' bits in the
+        // host's bitmap, the raw view at the slot before the table's run
+        // (`record_buffer_pages`; a page past the bitmap reads 0: not held).
+        let low = k(self, 0xFFFF);
+        let in_page = self.s.m.bin(c, Bin::And, lo, low);
+        let span = self.s.m.bin(c, Bin::Add, in_page, size);
+        let one = k(self, 1);
+        let span = self
+            .s
+            .op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[span, one]);
+        let span = self.s.m.bin(c, Bin::Sub, span, one);
+        let span = self.s.m.bin(c, Bin::LShr, span, k16);
+        let last_page = self.s.m.bin(c, Bin::Add, page, span);
+        let bitmap_slot = self.s.m.bin(c, Bin::Sub, table0, one);
+        let bitmap = self.s.heap_handle(c, bitmap_slot, false, false, (11, 0));
+        let bit = |l: &mut Self, p: V| {
+            let three = k(l, 3);
+            let at = l.s.m.bin(c, Bin::LShr, p, three);
+            let dword = k(l, !3);
+            let at = l.s.m.bin(c, Bin::And, at, dword);
+            let word = l.load_dword(bitmap, at);
+            let thirty_one = k(l, 31);
+            let shift = l.s.m.bin(c, Bin::And, p, thirty_one);
+            l.s.m.bin(c, Bin::LShr, word, shift)
+        };
+        let first_bit = bit(self, page);
+        let last_bit = bit(self, last_page);
+        let both = self.s.m.bin(c, Bin::And, first_bit, last_bit);
+        let both = self.s.m.bin(c, Bin::And, both, one);
+        let held = self.s.m.cmp(c, pred::NE, both, zero);
         let inside = |l: &mut Self, from: V, end: V| {
             let a = l.s.m.cmp(c, pred::IUGE, page, from);
             let b = l.s.m.cmp(c, pred::IULT, page, end);
@@ -616,6 +646,7 @@ impl<'a> Lower<'a> {
         // Inside the table's 2^37 bytes when neither arena's.
         let windows = k(self, RECORD_WINDOWS_TABLE);
         let in_table = self.s.m.cmp(c, pred::IULT, w, windows);
+        let in_table = self.s.m.bin(c, Bin::And, in_table, held);
         let placed = self.s.m.bin(c, Bin::Or, home, ring);
         let placed = self.s.m.bin(c, Bin::Or, placed, in_table);
         let ok = self.s.m.bin(c, Bin::And, ours, whole);
@@ -627,7 +658,7 @@ impl<'a> Lower<'a> {
         let window = self.s.m.bin(c, Bin::Add, first_slot, w);
         // Not read by record (no record, not whole in a window, no window,
         // or a dynamic table): the view at its slot, which the host makes
-        // for exactly these (`record_windows::windowed`, the same rules),
+        // for exactly these (`record_windows::route`, the same rules),
         // bounded by its own descriptor.
         let fallback = self.heap_index(load, first, false)?;
         let slot = self.s.m.select(c, ok, window, fallback);
@@ -636,6 +667,24 @@ impl<'a> Lower<'a> {
         let base = self.s.m.select(c, ok, base, zero);
         let h = self.s.heap_handle(c, slot, false, false, (11, 0));
         Ok(PView { h, base, bytes })
+    }
+
+    /// Dword 0 of raw buffer `h` at byte `at`.
+    fn load_dword(&mut self, h: V, at: V) -> V {
+        let c = self.cur;
+        let iu = self.s.m.undef(self.s.t.i32);
+        let mask = self.s.m.i8(1);
+        let align = self.s.m.i32(4);
+        let r = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, at, iu, mask, align],
+        );
+        let x = self.s.m.extract(c, r, 0);
+        self.as_int(x)
     }
 
     /// Dwords 0-3 of raw buffer `h` at byte `at` (a uniform read).

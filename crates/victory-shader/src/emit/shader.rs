@@ -78,17 +78,67 @@ pub const RECORD_WINDOW_STEP_LOG2: u32 = 28;
 /// with the windows' eight strides dwords `cfg` (`RECORD_WINDOWS_AT`: table
 /// run, home run, home first and end page; `RECORD_WINDOWS_AT - 32`: ring
 /// run, ring first and end page, first dynamic slot). Where not, they read
-/// the view at its slot, which the host then makes. The same rules as
-/// `lower/raw_cbv.rs`'s `record_buffer_here`; keep them together.
-pub fn record_buffer_windowed(words: [u32; 8], slot: u32, cfg: [u32; 8]) -> bool {
+/// the view at its slot, which the host then makes. A table window also
+/// needs the view's first and last 64 KiB pages held in the C4 table
+/// (`held(first, last)`: the bitmap the shader reads at the slot before
+/// the table's run). The same rules as `lower/raw_cbv.rs`'s
+/// `record_buffer_here`; keep them together.
+pub fn record_buffer_windowed(
+    words: [u32; 8],
+    slot: u32,
+    cfg: [u32; 8],
+    held: &dyn Fn(u32, u32) -> bool,
+) -> bool {
+    matches!(
+        record_buffer_route(words, slot, cfg, held),
+        RecordRoute::Window { .. }
+    )
+}
+
+/// How a translated shader reads a table buffer by its record
+/// ([`record_buffer_windowed`]): through a window (of the C4 table, or of
+/// an arena), or at its slot, for this reason.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordRoute {
+    /// Through a window; `table`: one of the C4 table's.
+    Window { table: bool },
+    /// A table in the host's dynamic slots.
+    Dynamic,
+    /// The upper half fails its check.
+    CheckFailed,
+    /// No window holds the address (above 2^37, not an arena's).
+    NoWindow,
+    /// Not whole in the window it starts in.
+    NotWhole,
+    /// In the C4 table's range, but its first or last page is not held there.
+    NotHeld,
+}
+
+/// The first and last 64 KiB title pages of the buffer view a record names
+/// (its first page for no bytes).
+pub fn record_buffer_pages(words: [u32; 8]) -> (u32, u32) {
+    let (lo, hi, size) = (words[4], words[5] & 0xFF, words[6]);
+    let page = hi << 16 | lo >> 16;
+    let span = (lo & 0xFFFF).wrapping_add(size).max(1);
+    (page, page.wrapping_add((span - 1) >> 16))
+}
+
+/// See [`record_buffer_windowed`].
+pub fn record_buffer_route(
+    words: [u32; 8],
+    slot: u32,
+    cfg: [u32; 8],
+    held: &dyn Fn(u32, u32) -> bool,
+) -> RecordRoute {
     let [_, _, home_lo, home_end, _, ring_lo, ring_end, dynamic_from] = cfg;
     if dynamic_from != 0 && slot >= dynamic_from {
-        return false;
+        return RecordRoute::Dynamic;
     }
     if words[7] != record_buffer_check(words[0], words[1], words[2]) {
-        return false;
+        return RecordRoute::CheckFailed;
     }
     let (lo, hi, size) = (words[4], words[5] & 0xFF, words[6]);
+    let (title_page, last_page) = record_buffer_pages(words);
     let page = hi << 16 | lo >> 16;
     let home = (home_lo..home_end).contains(&page);
     let ring = !home && (ring_lo..ring_end).contains(&page);
@@ -107,7 +157,17 @@ pub fn record_buffer_windowed(words: [u32; 8], slot: u32, cfg: [u32; 8]) -> bool
     let whole = record_window_bytes(w)
         .checked_sub(base)
         .is_some_and(|room| size <= room);
-    whole && (home || ring || w < RECORD_WINDOWS_TABLE)
+    if !home && !ring && w >= RECORD_WINDOWS_TABLE {
+        RecordRoute::NoWindow
+    } else if !whole {
+        RecordRoute::NotWhole
+    } else if home || ring {
+        RecordRoute::Window { table: false }
+    } else if !held(title_page, last_page) {
+        RecordRoute::NotHeld
+    } else {
+        RecordRoute::Window { table: true }
+    }
 }
 
 /// The bytes of a window: a raw view holds at most 2^27 dwords.

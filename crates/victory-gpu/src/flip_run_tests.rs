@@ -692,6 +692,9 @@ fn a_dispatch_reads_what_the_one_before_it_wrote_through_its_shader_view() {
         }
     }
     eprintln!("home flip: {checked} pairs checked, {} wrong", wrong.len());
+    if crate::record_windows::on() {
+        eprintln!("home flip: walk {:?}", crate::record_windows::walk_counts());
+    }
     for w in wrong.iter().take(20) {
         eprintln!("  {w}");
     }

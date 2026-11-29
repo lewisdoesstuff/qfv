@@ -44,51 +44,228 @@ pub(crate) fn ready(heap: &HostHeap) -> [u32; 8] {
     *heap.record_windows.get_or_init(|| make(heap))
 }
 
-/// Whether shaders read the buffer view whose record at title slot `slot`
-/// of `heap` is `words` through a window (else at its slot, which the host
-/// must make).
-pub(crate) fn windowed(heap: &HostHeap, words: [u32; 8], slot: u32) -> bool {
-    victory_shader::emit::record_buffer_windowed(words, slot, ready(heap))
+/// How shaders read the buffer view whose record at title slot `slot` of
+/// `heap` is `words`: through a window, or at its slot (which the host must
+/// then make), and why. A table window needs the view's first and last
+/// pages held in the C4 table ([`held`]).
+pub(crate) fn route(heap: &HostHeap, words: [u32; 8], slot: u32) -> RecordRoute {
+    victory_shader::emit::record_buffer_route(words, slot, ready(heap), &held)
 }
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use victory_shader::emit::RecordRoute;
 
-/// The slim walk's records since the last line: read through a window; of
-/// those, through a table window past its first part (4 GiB); read at their
-/// slot because the check failed (an
-/// upper half the title's copies left behind), because no window holds
-/// their address (above the table's 2^37 and not home: the ring's bytes),
-/// because the view is not whole in its window; and of those at their
-/// slot, how many lie past the host's cap (no slot: read null).
-static WALK: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// The held-pages bitmap (main, after run 798): a bit per 64 KiB title page
+/// of the C4 table's 2^37 bytes, set while C4-3 (or S3.1) maps the page in
+/// the table, the way the table will be at the next flush (the bits change
+/// when C4-3 queues a change). The flush stages the changed dwords to the
+/// card's copy (`crate::c4push::stage`), copied ahead of the submission,
+/// after the table's own changes. Shaders read it before a table window: a
+/// view whose first or last page the table does not hold (a copy C4-3 kept
+/// off the table, memory with no copy on the card) is read at its slot,
+/// which the walk then makes, not as the table's null tiles.
+const HELD_DWORDS: usize = 1 << (37 - 16 - 5);
 
-/// A record the slim walk saw: through a window (`at_slot` `None`), or at
-/// its slot (`Some(past the host's cap)`).
-pub(crate) fn note_walk(words: &[u32; 8], at_slot: Option<bool>, heap: &HostHeap) {
-    let cfg = ready(heap);
-    let address = u64::from(words[5] & 0xFF) << 32 | u64::from(words[4]);
-    let page = (address >> 16) as u32;
-    let home = (cfg[2]..cfg[3]).contains(&page) || (cfg[5]..cfg[6]).contains(&page);
-    let i = match at_slot {
-        None if !home && address + u64::from(words[6]) >= 1 << 32 => {
-            WALK[0].fetch_add(1, Relaxed);
-            1
-        }
-        None => 0,
-        Some(past) => {
-            if past {
-                WALK[6].fetch_add(1, Relaxed);
+struct Held {
+    bits: Vec<u32>,
+    /// Dwords changed since the last flush: first, end.
+    dirty: Option<(usize, usize)>,
+}
+
+static HELD: Mutex<Option<Held>> = Mutex::new(None);
+
+/// The card's copy of the bitmap (zeros at first: nothing held).
+struct HeldBuffer(ID3D12Resource);
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for HeldBuffer {}
+// SAFETY: as above.
+unsafe impl Sync for HeldBuffer {}
+static HELD_BUFFER: std::sync::OnceLock<Option<HeldBuffer>> = std::sync::OnceLock::new();
+
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+
+fn held_buffer() -> Option<&'static ID3D12Resource> {
+    HELD_BUFFER
+        .get_or_init(|| {
+            let host = crate::host::host()?;
+            let mut made: Option<ID3D12Resource> = None;
+            // SAFETY: plain creation of a buffer the card reads.
+            let ok = unsafe {
+                host.device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_DEFAULT,
+                        ..Default::default()
+                    },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: (HELD_DWORDS * 4) as u64,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut made,
+                )
+            };
+            if let Err(e) = ok {
+                tracing::warn!(%e, "VICTORY_RECORD_BUFFERS: no held-pages bitmap; table buffers are read at their slots");
             }
-            if words[7] != victory_shader::emit::record_buffer_check(words[0], words[1], words[2]) {
-                2
-            } else if !home && address >> 37 != 0 {
-                3
-            } else {
-                4
-            }
+            made.map(HeldBuffer)
+        })
+        .as_ref()
+        .map(|b| &b.0)
+}
+
+/// C4-3 queued title tiles `[first, first + n)` to map (`mapped`) or to
+/// null in the table.
+pub(crate) fn held_change(first: u32, n: u32, mapped: bool) {
+    if !on() {
+        return;
+    }
+    let end = (u64::from(first) + u64::from(n)).min((HELD_DWORDS * 32) as u64) as u32;
+    if first >= end {
+        return;
+    }
+    let mut g = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    let h = g.get_or_insert_with(|| Held {
+        bits: vec![0; HELD_DWORDS],
+        dirty: None,
+    });
+    for t in first..end {
+        let (w, b) = ((t >> 5) as usize, t & 31);
+        if mapped {
+            h.bits[w] |= 1 << b;
+        } else {
+            h.bits[w] &= !(1 << b);
         }
+    }
+    let (lo, hi) = ((first >> 5) as usize, ((end - 1) >> 5) as usize + 1);
+    h.dirty = Some(h.dirty.map_or((lo, hi), |(a, z)| (a.min(lo), z.max(hi))));
+    WALK[W_HELD_CHANGES].fetch_add(u64::from(end - first), Relaxed);
+}
+
+/// Whether the table holds title pages `first` and `last` (the bitmap as
+/// the next flush leaves it).
+pub(crate) fn held(first: u32, last: u32) -> bool {
+    let g = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(h) = g.as_ref() else {
+        return false;
+    };
+    let bit = |p: u32| {
+        h.bits
+            .get((p >> 5) as usize)
+            .is_some_and(|w| w >> (p & 31) & 1 != 0)
+    };
+    bit(first) && bit(last)
+}
+
+/// victory-submit, after C4-3's flush and before R1's push (which copies
+/// what this stages): the bitmap's changed dwords go to the card's copy.
+pub(crate) fn held_flush(device: &ID3D12Device) {
+    if !on() {
+        return;
+    }
+    let Some(buffer) = held_buffer() else {
+        return;
+    };
+    let mut g = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(h) = g.as_mut() else {
+        return;
+    };
+    let Some((lo, hi)) = h.dirty.take() else {
+        return;
+    };
+    let src = h.bits[lo..hi].as_ptr() as usize;
+    let len = (hi - lo) * 4;
+    if crate::c4push::stage(device, buffer, (lo * 4) as u64, src, len) {
+        WALK[W_HELD_BYTES].fetch_add(len as u64, Relaxed);
+    } else {
+        // Not staged: again at the next flush.
+        h.dirty = Some((lo, hi));
+        tracing::warn!("VICTORY_RECORD_BUFFERS: the held-pages bitmap could not be staged");
+    }
+}
+
+/// The slim walk's records since the last line, by [`WALK`]'s places.
+static WALK: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+const W_TABLE: usize = 0;
+const W_TABLE_PAST: usize = 1;
+const W_ARENA: usize = 2;
+const W_CHECK: usize = 3;
+const W_NO_WINDOW: usize = 4;
+const W_NOT_WHOLE: usize = 5;
+const W_NOT_HELD: usize = 6;
+const W_DYNAMIC: usize = 7;
+const W_MADE: usize = 8;
+const W_FILLED: usize = 9;
+const W_PAST_CAP: usize = 10;
+const W_HELD_CHANGES: usize = 11;
+const W_HELD_BYTES: usize = 12;
+
+/// A record the slim walk saw, read as `route` says.
+pub(crate) fn note_route(words: &[u32; 8], route: RecordRoute) {
+    let i = match route {
+        RecordRoute::Window { table: true } => {
+            let address = u64::from(words[5] & 0xFF) << 32 | u64::from(words[4]);
+            if address >> 32 != 0 {
+                WALK[W_TABLE_PAST].fetch_add(1, Relaxed);
+            }
+            W_TABLE
+        }
+        RecordRoute::Window { table: false } => W_ARENA,
+        RecordRoute::CheckFailed => W_CHECK,
+        RecordRoute::NoWindow => W_NO_WINDOW,
+        RecordRoute::NotWhole => W_NOT_WHOLE,
+        RecordRoute::NotHeld => W_NOT_HELD,
+        RecordRoute::Dynamic => W_DYNAMIC,
     };
     WALK[i].fetch_add(1, Relaxed);
+}
+
+/// Of the records read at their slot: no copy of the buffer yet (the walk
+/// makes it: `made`), the slot made (`filled`), or past the host's cap
+/// (read null).
+pub(crate) fn note_slot(made: bool, filled: bool) {
+    if made {
+        WALK[W_MADE].fetch_add(1, Relaxed);
+    }
+    WALK[if filled { W_FILLED } else { W_PAST_CAP }].fetch_add(1, Relaxed);
+}
+
+/// Tests: the walk's counts so far, by name (not cleared).
+#[cfg(test)]
+pub(crate) fn walk_counts() -> Vec<(&'static str, u64)> {
+    let names = [
+        "table window",
+        "of them past part 0",
+        "arena window",
+        "check failed",
+        "no window",
+        "not whole",
+        "not held",
+        "dynamic",
+        "made",
+        "slot filled",
+        "past cap",
+        "held pages changed",
+        "bitmap bytes sent",
+    ];
+    names
+        .iter()
+        .zip(WALK.iter())
+        .map(|(&n, a)| (n, a.load(Relaxed)))
+        .filter(|&(_, v)| v != 0)
+        .collect()
 }
 
 /// The frame line over `frames` (with the entries' line).
@@ -101,13 +278,20 @@ pub(crate) fn line(frames: f64) {
         .map(|a| a.swap(0, Relaxed) as f64 / frames)
         .collect();
     tracing::info!(
-        "table buffers read by record per frame (VICTORY_RECORD_BUFFERS): {:.0} through a window ({:.0} of them past the table's first 4 GiB part); at their slot: {:.1} the check failed, {:.1} no window (above 2^37, not home), {:.1} not whole in a window; {:.1} of those past the host's cap (read null)",
-        v[0],
-        v[1],
-        v[2],
-        v[3],
-        v[4],
-        v[6],
+        "table buffers read by record per frame (VICTORY_RECORD_BUFFERS): {:.0} through a table window ({:.0} of them past its first 4 GiB part), {:.0} through an arena's; at their slot: {:.1} the check failed, {:.1} no window (above 2^37, not home), {:.1} not whole in a window, {:.1} not held in the table, {:.1} in a dynamic table; of those at their slot, {:.1} with no copy yet (made), {:.1} slots made (the table work the fallback keeps), {:.1} past the host's cap (read null); held pages {:.0} changed, {:.0} bitmap bytes sent",
+        v[W_TABLE],
+        v[W_TABLE_PAST],
+        v[W_ARENA],
+        v[W_CHECK],
+        v[W_NO_WINDOW],
+        v[W_NOT_WHOLE],
+        v[W_NOT_HELD],
+        v[W_DYNAMIC],
+        v[W_MADE],
+        v[W_FILLED],
+        v[W_PAST_CAP],
+        v[W_HELD_CHANGES],
+        v[W_HELD_BYTES],
     );
 }
 
@@ -119,13 +303,22 @@ fn make(heap: &HostHeap) -> [u32; 8] {
         .and_then(|h| crate::c4table::table_buffers(&h.device));
     let arena = crate::vram_home::arena_for_windows();
     let home_windows = arena.as_ref().map_or(1, |a| windows(a.2).max(1));
-    let Some(run) = heap.dynamic(RECORD_WINDOWS_TABLE + home_windows) else {
+    // The bitmap's view first, then the table's windows: the shader reads
+    // the bitmap at the slot before the table's run.
+    let Some(bitmap_slot) = heap.dynamic(1 + RECORD_WINDOWS_TABLE + home_windows) else {
         tracing::warn!(
             "VICTORY_RECORD_BUFFERS: no dynamic slots for the windows; table buffers are read at their slots"
         );
         heap.strides_write(RECORD_WINDOWS_AT - 32, &none[4..]);
         return none;
     };
+    heap.raw_srv_at(
+        bitmap_slot,
+        held_buffer().filter(|_| table.is_some()),
+        0,
+        (HELD_DWORDS * 4) as u64,
+    );
+    let run = bitmap_slot + 1;
     let step = 1u64 << RECORD_WINDOW_STEP_LOG2;
     // Window w is part w / 16's window w % 16 (the table is 32 reserved
     // buffers of 4 GiB): a buffer view must end below its resource's byte
