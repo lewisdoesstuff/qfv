@@ -3865,6 +3865,7 @@ impl State {
                 crate::record_windows::note_copy(&words, table, shadow.gpu(address));
                 shadow.refresh(list, address, len);
             }
+            crate::record_windows::note_seen(handle, words);
             return;
         }
         // At its slot: made as before (with the buffer's copy, if it has

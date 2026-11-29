@@ -197,7 +197,7 @@ pub(crate) fn held_flush(device: &ID3D12Device) {
 }
 
 /// The slim walk's records since the last line, by [`WALK`]'s places.
-static WALK: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+static WALK: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
 const W_TABLE: usize = 0;
 const W_TABLE_PAST: usize = 1;
 const W_ARENA: usize = 2;
@@ -212,6 +212,9 @@ const W_PAST_CAP: usize = 10;
 const W_HELD_CHANGES: usize = 11;
 const W_HELD_BYTES: usize = 12;
 const W_OTHER_COPY: usize = 13;
+const W_SEEN: usize = 14;
+const W_CHANGED: usize = 15;
+const W_MOVED: usize = 16;
 
 /// A record the slim walk saw, read as `route` says.
 pub(crate) fn note_route(words: &[u32; 8], route: RecordRoute) {
@@ -231,6 +234,47 @@ pub(crate) fn note_route(words: &[u32; 8], route: RecordRoute) {
         RecordRoute::Dynamic => W_DYNAMIC,
     };
     WALK[i].fetch_add(1, Relaxed);
+}
+
+/// Records the walk routed through a window since the last flush (their
+/// title slot's address and words), up to [`SEEN_MAX`]: the card reads a
+/// record as the title heap is at the submission, the walk as it was at
+/// the draw. Diagnostics (main, after run 816).
+static SEEN: Mutex<Vec<(u64, [u32; 8])>> = Mutex::new(Vec::new());
+const SEEN_MAX: usize = 1 << 14;
+
+/// The walk routed the record at `handle` (`words`) through a window.
+pub(crate) fn note_seen(handle: u64, words: [u32; 8]) {
+    let mut s = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if s.len() < SEEN_MAX {
+        s.push((handle, words));
+    }
+}
+
+/// victory-submit, at the flush: of the records noted since the last,
+/// those whose words are not what the walk read (the title wrote the slot
+/// between the draw and the submission): counted, and of those, the ones
+/// whose address or bytes changed.
+pub(crate) fn seen_flush() {
+    if !on() {
+        return;
+    }
+    let seen = std::mem::take(&mut *SEEN.lock().unwrap_or_else(|e| e.into_inner()));
+    for (handle, then) in seen {
+        WALK[W_SEEN].fetch_add(1, Relaxed);
+        let mut now = [0u8; 32];
+        if !crate::host::read_into(handle as *const u8, &mut now) {
+            continue;
+        }
+        let now: [u32; 8] =
+            std::array::from_fn(|k| u32::from_le_bytes(now[4 * k..4 * k + 4].try_into().unwrap()));
+        if now != then {
+            WALK[W_CHANGED].fetch_add(1, Relaxed);
+            if now[4..7] != then[4..7] {
+                WALK[W_MOVED].fetch_add(1, Relaxed);
+            }
+        }
+    }
 }
 
 /// The GPU address a window reads title address `address` at: the C4
@@ -291,6 +335,9 @@ pub(crate) fn walk_counts() -> Vec<(&'static str, u64)> {
         "held pages changed",
         "bitmap bytes sent",
         "windowed, copy elsewhere",
+        "seen at the flush",
+        "changed by the flush",
+        "address or bytes changed",
     ];
     names
         .iter()
@@ -310,7 +357,7 @@ pub(crate) fn line(frames: f64) {
         .map(|a| a.swap(0, Relaxed) as f64 / frames)
         .collect();
     tracing::info!(
-        "table buffers read by record per frame (VICTORY_RECORD_BUFFERS): {:.0} through a table window ({:.0} of them past its first 4 GiB part), {:.0} through an arena's ({:.1} of the windowed with their copy elsewhere: the window may read bytes the card wrote to another copy); at their slot: {:.1} the check failed, {:.1} no window (above 2^37, not home), {:.1} not whole in a window, {:.1} not held in the table, {:.1} in a dynamic table; of those at their slot, {:.1} with no copy yet (made), {:.1} slots made (the table work the fallback keeps), {:.1} past the host's cap (read null); held pages {:.0} changed, {:.0} bitmap bytes sent",
+        "table buffers read by record per frame (VICTORY_RECORD_BUFFERS): {:.0} through a table window ({:.0} of them past its first 4 GiB part), {:.0} through an arena's ({:.1} of the windowed with their copy elsewhere: the window may read bytes the card wrote to another copy); at their slot: {:.1} the check failed, {:.1} no window (above 2^37, not home), {:.1} not whole in a window, {:.1} not held in the table, {:.1} in a dynamic table; of those at their slot, {:.1} with no copy yet (made), {:.1} slots made (the table work the fallback keeps), {:.1} past the host's cap (read null); held pages {:.0} changed, {:.0} bitmap bytes sent; of {:.0} windowed records looked at again at the submission, {:.1} the title had rewritten since the draw, {:.1} with another address or bytes",
         v[W_TABLE],
         v[W_TABLE_PAST],
         v[W_ARENA],
@@ -325,6 +372,9 @@ pub(crate) fn line(frames: f64) {
         v[W_PAST_CAP],
         v[W_HELD_CHANGES],
         v[W_HELD_BYTES],
+        v[W_SEEN],
+        v[W_CHANGED],
+        v[W_MOVED],
     );
 }
 
@@ -334,7 +384,12 @@ fn make(heap: &HostHeap) -> [u32; 8] {
     let table = crate::host::host()
         .filter(|_| crate::c4table::on())
         .and_then(|h| crate::c4table::table_buffers(&h.device));
-    let arena = crate::vram_home::arena_for_windows();
+    // `VICTORY_RECORD_BUFFERS_HOME=0` (toggled!, on; main, after runs
+    // 810/816): no windows over the home arena, so its buffers are read at
+    // their slots (not held in the table) as without the switch: whether
+    // the hangs are the arena windows'.
+    let arena = crate::vram_home::arena_for_windows()
+        .filter(|_| crate::toggled!("VICTORY_RECORD_BUFFERS_HOME", on));
     let home_windows = arena.as_ref().map_or(1, |a| windows(a.2).max(1));
     // The bitmap's view first, then the table's windows: the shader reads
     // the bitmap at the slot before the table's run.
