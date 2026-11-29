@@ -143,6 +143,8 @@ mod squeeze;
 #[cfg(windows)]
 mod vram_home;
 #[cfg(windows)]
+pub mod writeback;
+#[cfg(windows)]
 pub use vram_home::{
     class_c as vram_home_class_c, query as vram_home_query, reserve as vram_home_reserve,
 };

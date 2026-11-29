@@ -123,6 +123,23 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
+        // The title's write-back helper (VICTORY_CLWB_HOOK=1, a counter).
+        if victory_gpu::writeback::on() {
+            let site = victory_loader::resolution::Site {
+                at: victory_gpu::writeback::HELPER,
+                what: "the title's write-back helper (clwb by line)",
+                bytes: &victory_gpu::writeback::HELPER_BYTES,
+            };
+            let code = victory_gpu::writeback::entry_code();
+            // SAFETY: as above.
+            let done =
+                unsafe { victory_loader::resolution::write(image.base(), size, &site, &code) };
+            tracing::info!(
+                ?done,
+                at = format_args!("{:#x}", site.at),
+                "the title's write-back helper hooked (VICTORY_CLWB_HOOK=1)"
+            );
+        }
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");

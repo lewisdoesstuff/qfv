@@ -192,6 +192,7 @@ fn walk(j: &mut Journal, first: usize, last: usize) -> Option<usize> {
             }
         }
     }
+    crate::writeback::walked(&j.found[..total]);
     #[cfg(feature = "diagnostics")]
     notwatched::cold_note(first * PAGE, last * PAGE, &j.found[..total]);
     let turned = cold::walked(first * PAGE, last * PAGE, &j.found[..total], &anyway);
@@ -4389,6 +4390,7 @@ pub fn title_memory_reserved(at: usize, len: usize, protect: u32, kind: u32) {
         return;
     }
     crate::hints::reserved(at, len, protect, kind);
+    crate::writeback::reserved(at, len, protect);
     // Views the write watch refused there are gone, and cold guards.
     notwatched::changed(at, len);
     cold::changed(at, len);
