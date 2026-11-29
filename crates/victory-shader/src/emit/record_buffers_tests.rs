@@ -1,0 +1,263 @@
+//! `VICTORY_RECORD_BUFFERS=1` (stage 2a, `lower/raw_cbv.rs`'s `record_buffer`), run on WARP
+//! and on the hardware adapter: a table buffer read untyped is read through the window its
+//! record's inline address picks (the C4 table's, or the home arena's), from the address's
+//! place in it, bounded by the record's bytes; a record without the inline form, or a view not
+//! whole in its window, reads 0.
+
+use super::host::{Dispatch, Host, Root, Stride, View};
+use super::raw_cbv_tests::lowered;
+use super::{
+    RECORD_BUFFER_TAG, RECORD_VIEW_TAG, RECORD_WINDOWS_AT, SLOT_RECORDS, SLOT_STRIDES,
+    SLOT_VIEW_AT, record_buffer_check,
+};
+use crate::native::{
+    ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+};
+
+/// The title slot of the table under test (the UAV there, the buffer after it).
+const TITLE: u32 = 5;
+/// The byte offsets the program loads a dword at.
+const AT: [u32; 4] = [0x0, 0x4, 0x40, 0x5C];
+
+/// One thread: a dword at each of [`AT`] from the buffer at table slot 1 (untyped,
+/// `buffer_load_dword` at an immediate offset), stored to the raw UAV at slot 0 in turn.
+fn program() -> NativeProgram {
+    let mut words = vec![
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0x3D << 26 | 0x02 << 18 | 8 << 6 | 2,
+        125 << 25, // s_load_dwordx4 s[8:11], s[4:5], 0 (the UAV)
+        0x3D << 26 | 0x02 << 18 | 12 << 6 | 2,
+        125 << 25 | 0x20, // s_load_dwordx4 s[12:15], s[4:5], 0x20 (the buffer)
+        0xBF8C_C07F,      // s_waitcnt lgkmcnt(0)
+        0x7E00_0280,      // v_mov_b32 v0, 0
+    ];
+    for (n, &at) in AT.iter().enumerate() {
+        // buffer_load_dword v(1 + n), off, s[12:15], 0 offset:at
+        words.extend([
+            0x38 << 26 | 0x0C << 18 | at,
+            0x80 << 24 | 3 << 16 | (1 + n as u32) << 8,
+        ]);
+    }
+    words.push(0xBF8C_0000); // s_waitcnt 0
+    for n in 0..AT.len() as u32 {
+        // buffer_store_dword v(1 + n), off, s[8:11], 0 offset:4n
+        words.extend([
+            0x38 << 26 | 0x1C << 18 | 4 * n,
+            0x80 << 24 | 2 << 16 | (1 + n) << 8,
+        ]);
+    }
+    words.push(0xBF81_0000); // s_endpgm
+    let entry = |kind, offset| UsedResource {
+        kind,
+        root: RootType::Table,
+        table_offset_dwords: offset,
+        lower_bound: 0,
+        stride: 0,
+        dwords: 4,
+        user_data: 4,
+        slot: 1,
+    };
+    NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![
+            RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 4,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 1,
+            },
+        ],
+        used: vec![entry(ResourceType::Uav, 0), entry(ResourceType::Srv, 8)],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 5 << 1,
+            threads: [1, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    }
+}
+
+/// The lowering with slot views, root views and record buffers on (`on`) or root views alone.
+fn with(on: bool) -> super::HostShader {
+    super::lower::slot_view::TEST_ON.with(|c| c.set(true));
+    super::lower::record_views::TEST_ROOTS.with(|c| c.set(true));
+    super::lower::raw_cbv::TEST_RECORD_BUFFERS.with(|c| c.set(on));
+    let s = lowered(&program(), 0);
+    super::lower::slot_view::TEST_ON.with(|c| c.set(false));
+    super::lower::record_views::TEST_ROOTS.with(|c| c.set(false));
+    super::lower::raw_cbv::TEST_RECORD_BUFFERS.with(|c| c.set(false));
+    s
+}
+
+#[test]
+fn the_switch_reads_records_and_windows_not_a_root_srv() {
+    let off = with(false);
+    let on = with(true);
+    assert_ne!(off.dxil, on.dxil);
+    assert!(
+        off.root_srvs.contains(&super::ROOT_SRV0),
+        "{:?}",
+        off.root_srvs
+    );
+    assert!(
+        !on.root_srvs.contains(&super::ROOT_SRV0),
+        "{:?}",
+        on.root_srvs
+    );
+    for slot in [SLOT_RECORDS, SLOT_STRIDES] {
+        assert!(on.root_srvs.contains(&slot), "{slot}: {:?}", on.root_srvs);
+    }
+}
+
+/// The heap: the output UAV (0), the C4 table's first window (1), the home arena's first
+/// window (2). The arena is title pages [0x10, 0x20).
+#[test]
+fn a_table_buffer_reads_the_window_its_record_names() {
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let shader = with(true);
+    let b: Vec<u32> = (0..64u32).map(|i| 0xb000_0000 | i).collect();
+    // A window's bytes with B from byte `at`.
+    let window = |at: u32| -> Vec<u32> {
+        let mut w = vec![0x5555_5555u32; 0x400];
+        w[(at / 4) as usize..(at / 4) as usize + b.len()].copy_from_slice(&b);
+        w
+    };
+    let (table_at, home_at) = (0x100u32, 0x40u32);
+    let (table_w, home_w) = (window(table_at), window(home_at));
+    let want = |bytes: u32| -> Vec<u32> {
+        AT.iter()
+            .map(|&at| {
+                if at + 4 <= bytes {
+                    b[(at / 4) as usize]
+                } else {
+                    0
+                }
+            })
+            .collect()
+    };
+    let zeros = vec![0u32; AT.len()];
+    // The table's records: the UAV's (any of ours; SLOT_VIEW names it), the buffer's inline.
+    let records_with = |address: u64, bytes: u32, tag: u32| -> Vec<u32> {
+        let mut r = vec![0u32; 8 * (TITLE as usize + 2)];
+        let at = |s: u32| 8 * s as usize;
+        r[at(TITLE)..at(TITLE) + 3].copy_from_slice(&[RECORD_VIEW_TAG, 0, 1]);
+        r[at(TITLE + 1)..at(TITLE + 2)].copy_from_slice(&[
+            RECORD_VIEW_TAG,
+            1,
+            1,
+            0x1234,
+            address as u32,
+            (address >> 32) as u32 & 0xFF,
+            bytes,
+            tag,
+        ]);
+        r
+    };
+    // Dword 7 for the buffer's lower half, and for another record's.
+    let good = record_buffer_check(RECORD_VIEW_TAG, 1, 1);
+    let other = record_buffer_check(RECORD_VIEW_TAG, 2, 1);
+    assert_eq!(good >> 16, RECORD_BUFFER_TAG);
+    let mut strides = vec![0u32; (RECORD_WINDOWS_AT / 4) as usize + 4];
+    strides[(SLOT_VIEW_AT / 4 + TITLE) as usize] = 0;
+    strides[(RECORD_WINDOWS_AT / 4) as usize..][..4].copy_from_slice(&[1, 2, 0x10, 0x20]);
+    let home = 0x10u64 << 16;
+    let cases: [(&str, Vec<u32>, Vec<u32>); 7] = [
+        (
+            "an upper half another record's: 0",
+            records_with(u64::from(table_at), 256, other),
+            zeros.clone(),
+        ),
+        (
+            "the C4 table's window",
+            records_with(u64::from(table_at), 256, good),
+            want(256),
+        ),
+        (
+            "the arena's window",
+            records_with(home + u64::from(home_at), 256, good),
+            want(256),
+        ),
+        (
+            "the record's bytes, 0x5C, bound the reads",
+            records_with(u64::from(table_at), 0x5C, good),
+            want(0x5C),
+        ),
+        (
+            "no inline form: 0",
+            records_with(u64::from(table_at), 256, 0),
+            zeros.clone(),
+        ),
+        (
+            "not whole in its window: 0",
+            records_with(u64::from(table_at), (1 << 29) - 0x80, good),
+            zeros.clone(),
+        ),
+        (
+            "past the table's 2^37 bytes: 0",
+            records_with((1u64 << 37) + u64::from(table_at), 256, good),
+            zeros,
+        ),
+    ];
+    let mut slots: Vec<u8> = shader.root_srvs.clone();
+    slots.sort_unstable();
+    let mut ran = Vec::new();
+    for (label, warp) in [("warp", true), ("hardware", false)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        let (root, pso) = host
+            .compute_pipeline(&shader)
+            .unwrap_or_else(|e| panic!("compute_pipeline: {e}"));
+        for (case, records, want) in &cases {
+            let ud = vec![TITLE * 32; shader.user_data_dwords().max(4) as usize];
+            let mut roots = vec![(0, Root::Constants(ud))];
+            for (k, &slot) in slots.iter().enumerate() {
+                let data = match slot {
+                    s if s == SLOT_RECORDS => records.clone(),
+                    s if s == SLOT_STRIDES => strides.clone(),
+                    other => panic!("an unexpected root view {other}"),
+                };
+                roots.push((k as u32 + 1, Root::View { srv: true, data }));
+            }
+            let got = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots,
+                        views: &[
+                            View::RawUav(AT.len() as u32),
+                            View::Buffer {
+                                data: &table_w,
+                                stride: Stride::Raw,
+                            },
+                            View::Buffer {
+                                data: &home_w,
+                                stride: Stride::Raw,
+                            },
+                        ],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
+            assert_eq!(&got[0], want, "{label}: {case}");
+        }
+        ran.push(label);
+    }
+    assert!(!ran.is_empty(), "no SM 6.6 device");
+}

@@ -425,7 +425,9 @@ pub(crate) fn records_standin() -> Option<u64> {
                 "VICTORY_RECORD_INDEX=1 without the view heap's records on the card (VICTORY_R1_PUSH=1 with \
                  VICTORY_C4_TABLE=1 VICTORY_C4_READ=1): heap-picked views read null"
             );
-            let bytes = u64::from(INDEX_MASK + 1) * RECORD as u64;
+            // As long as every record a shader reads at (the record index's
+            // 2^20, `VICTORY_RECORD_BUFFERS`' 2^21 clamp).
+            let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * RECORD as u64;
             let (buffer, data) = crate::host::host()?.upload_buffer(bytes)?;
             // SAFETY: the buffer's whole mapping; kept for the run.
             let gpu = unsafe {

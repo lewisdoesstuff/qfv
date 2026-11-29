@@ -2501,6 +2501,20 @@ impl State {
         if let Some(host) = heap.host() {
             crate::record_windows::ready(host);
         }
+        // Tests: a heap in plain process memory (no push holds it) has its
+        // records copied into the list's upload memory at each bind, as
+        // they are then (the title keeps them so until the list has run).
+        #[cfg(test)]
+        if heap.records_gpu().is_none()
+            && crate::record_windows::on()
+            && let Some(len) = heap.records_len()
+            && let Some((gpu, to)) = _list.scratch(len)
+        {
+            // SAFETY: `len` bytes of the heap's slots, and as many of the
+            // list's mapped upload memory.
+            unsafe { std::ptr::copy_nonoverlapping(heap.start as *const u8, to, len as usize) };
+            return Some(gpu);
+        }
         match heap.records_gpu() {
             Some(gpu) => Some(gpu),
             None => crate::descriptor::host::entries::records_standin(),

@@ -126,6 +126,8 @@ mod quad_helpers;
 mod quad_tests;
 #[cfg(all(test, windows))]
 mod raw_cbv_tests;
+#[cfg(all(test, windows))]
+mod record_buffers_tests;
 mod record_map;
 #[cfg(all(test, windows))]
 mod record_views_tests;
@@ -171,7 +173,7 @@ pub use shader::{
     ROOT_PARAMS_DWORDS, ROOT_SRV0, SAMPLER_SPACE, SLOT_ADDRESSES_AT, SLOT_FAULTS, SLOT_MEMORY,
     SLOT_RECORDS, SLOT_ROOT_PARAMS, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_VIEW_AT,
     USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    constants_raw, set_view_heap_limit, view_heap_limit,
+    constants_raw, record_buffer_check, set_view_heap_limit, view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.

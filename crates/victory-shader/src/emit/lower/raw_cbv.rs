@@ -443,9 +443,9 @@ impl<'a> Lower<'a> {
 
     /// `VICTORY_RECORD_BUFFERS`: the window, first byte and bytes of the
     /// buffer view whose record is at dword `first` of what the scalar load
-    /// at `load` reads, from the record itself on the card: dwords 3-4 the
-    /// title address of the view's first byte, 5 its bytes, 7
-    /// [`crate::emit::shader::RECORD_BUFFER_TAG`] (the bound view heap's
+    /// at `load` reads, from the record itself on the card: its upper half
+    /// as [`crate::emit::shader::RECORD_BUFFER_TAG`] says, checked against
+    /// its lower half (the bound view heap's
     /// title memory, root SRV `SLOT_RECORDS`; the table is given at its
     /// title slots). The address picks a window: one of VICTORY_VRAM_HOME's
     /// arena if it lies in its pages, else one of the C4 table's, title
@@ -502,7 +502,7 @@ impl<'a> Lower<'a> {
     fn record_buffer_here(&mut self, load: Site, first: u8) -> Result<PView, Why> {
         use crate::emit::shader::{
             RECORD_BUFFER_TAG, RECORD_WINDOW_BYTES, RECORD_WINDOW_STEP_LOG2, RECORD_WINDOWS_AT,
-            RECORD_WINDOWS_TABLE, SLOT_RECORDS, SLOT_STRIDES,
+            RECORD_WINDOWS_TABLE, SLOT_RECORDS, SLOT_STRIDES, SLOT_STRIDES_COUNT,
         };
         let (addr, root) = self.descriptor_byte(load, first)?;
         if root != Some(RootType::Table) {
@@ -511,13 +511,39 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let records = self.s.root_srv_handle(SLOT_RECORDS);
-        let k12 = k(self, 12);
-        let at = self.s.m.bin(c, Bin::Add, addr, k12);
-        let [lo, hi, size, _stride] = self.load_dwords(records, at);
-        // (Both reads inside the record: a root SRV has no bounds.)
+        // A root SRV has no bounds: the record's byte stays below 2^21
+        // records (the title's heap and the slot table's dynamic run; the
+        // host's stand-in of zeros is that long), whatever the table's
+        // value is (a table the host made in dynamic slots).
+        let i32t = self.s.t.i32;
+        let last = k(self, (SLOT_STRIDES_COUNT - 1) * 32);
+        let addr = self
+            .s
+            .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[addr, last]);
+        self.s.m.tag(addr, Tag::Clamp);
+        // The record's two halves (each read inside it): dwords 0-2, and
+        // 4-7, the first byte's address bits 0-31, bits 32-39 (with the
+        // stride above them), the bytes, the check (dword 3 is the view's
+        // host index, stage 2b's).
+        let [d0, d1, d2, _] = self.load_dwords(records, addr);
         let k16 = k(self, 16);
         let at = self.s.m.bin(c, Bin::Add, addr, k16);
-        let [.., tag] = self.load_dwords(records, at);
+        let [lo, hi_stride, size, tag] = self.load_dwords(records, at);
+        let mask = k(self, 0xFF);
+        let hi = self.s.m.bin(c, Bin::And, hi_stride, mask);
+        // `record_buffer_check` of dwords 0-2, as the host wrote it.
+        let m1 = k(self, 0x9E37_79B1);
+        let m2 = k(self, 0x85EB_CA77);
+        let x1 = self.s.m.bin(c, Bin::Mul, d1, m1);
+        let x2 = self.s.m.bin(c, Bin::Mul, d2, m2);
+        let h = self.s.m.bin(c, Bin::Add, d0, x1);
+        let h = self.s.m.bin(c, Bin::Add, h, x2);
+        let hs = self.s.m.bin(c, Bin::LShr, h, k16);
+        let h = self.s.m.bin(c, Bin::Xor, h, hs);
+        let low = k(self, 0xFFFF);
+        let h = self.s.m.bin(c, Bin::And, h, low);
+        let tagged = k(self, RECORD_BUFFER_TAG << 16);
+        let check = self.s.m.bin(c, Bin::Or, h, tagged);
         let strides = self.s.root_srv_handle(SLOT_STRIDES);
         let windows = k(self, RECORD_WINDOWS_AT);
         let [table0, home0, home_lo, home_end] = self.load_dwords(strides, windows);
@@ -546,8 +572,7 @@ impl<'a> Lower<'a> {
         let room = k(self, RECORD_WINDOW_BYTES);
         let room = self.s.m.bin(c, Bin::Sub, room, base);
         let whole = self.s.m.cmp(c, pred::IULE, size, room);
-        let ours_tag = k(self, RECORD_BUFFER_TAG);
-        let ours = self.s.m.cmp(c, pred::EQ, tag, ours_tag);
+        let ours = self.s.m.cmp(c, pred::EQ, tag, check);
         // Inside the table's 2^37 bytes when not the arena's.
         let windows = k(self, RECORD_WINDOWS_TABLE);
         let in_table = self.s.m.cmp(c, pred::IULT, w, windows);

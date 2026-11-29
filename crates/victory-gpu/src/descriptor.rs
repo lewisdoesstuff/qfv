@@ -534,7 +534,7 @@ impl Drop for Heap {
 impl Heap {
     /// `VICTORY_RECORD_INDEX=1`, a shader-visible view heap: the bytes of
     /// its records, which the card reads in place (`c4push`).
-    fn records_len(&self) -> Option<u64> {
+    pub(crate) fn records_len(&self) -> Option<u64> {
         ((victory_shader::emit::record_index_on()
             || host::record_views::on()
             || victory_shader::emit::record_buffers_on())
@@ -1388,18 +1388,18 @@ fn record(handle: u64, view: View) {
     // 677). Sampler records are 16 bytes: as before.
     if victory_shader::emit::record_buffers_on() && !sampler {
         // `VICTORY_RECORD_BUFFERS=1` (stage 2a): a buffer view's record
-        // holds the view inline (dwords 3-4 the title address of its first
-        // byte, 5 its bytes, 6 its structure stride, 7 `RECORD_BUFFER_TAG`),
-        // which translated shaders read on the card; any other view's
-        // dwords 3-7 are zero. Written whole here, inside the title's own
-        // call, and never later (copies move all 32 bytes).
+        // holds the view inline in its upper half (`RECORD_BUFFER_TAG`'s
+        // layout: dwords 4-5 the title address of its first byte and its
+        // structure stride, 6 its bytes, 7 the check of dwords 0-2), which
+        // translated shaders read on the card; any other view's dwords 3-7
+        // are zero. Written whole here, inside the title's own call, and
+        // never later.
         let mut words = [VIEW_TAG, i, generation, 0, 0, 0, 0, 0];
         if let Some(((address, len), stride)) = inline {
-            words[3] = address as u32;
-            words[4] = (address >> 32) as u32;
-            words[5] = len.min(u64::from(u32::MAX)) as u32;
-            words[6] = stride;
-            words[7] = victory_shader::emit::RECORD_BUFFER_TAG;
+            words[4] = address as u32;
+            words[5] = (address >> 32) as u32 & 0xFF | stride << 8;
+            words[6] = len.min(u64::from(u32::MAX)) as u32;
+            words[7] = victory_shader::emit::record_buffer_check(VIEW_TAG, i, generation);
         }
         // SAFETY: as below; a view descriptor is 32 bytes.
         unsafe { (handle as *mut [u32; 8]).write_unaligned(words) };

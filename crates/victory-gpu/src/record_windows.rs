@@ -60,10 +60,16 @@ pub(crate) fn ready(heap: &HostHeap) {
     };
     let step = 1u64 << RECORD_WINDOW_STEP_LOG2;
     let span = crate::c4table::SPAN;
+    // A buffer view must end below its resource's byte 2^32 (the debug
+    // layer refuses CreateShaderResourceView past it, and the device is
+    // removed): windows of the table beyond its first 4 GiB are views of
+    // nothing until the table is cut into resources of at most 4 GiB.
+    // shortcut: title buffers above 4 GiB that live in card copies read 0.
     for w in 0..RECORD_WINDOWS_TABLE {
         let start = u64::from(w) * step;
         let len = u64::from(RECORD_WINDOW_BYTES).min(span - start);
-        heap.raw_srv_at(run + w, table, start, len);
+        let fits = start + len < 1 << 32;
+        heap.raw_srv_at(run + w, table.filter(|_| fits), start, len);
     }
     let home0 = run + RECORD_WINDOWS_TABLE;
     let (lo, end) = match &arena {
@@ -89,6 +95,11 @@ pub(crate) fn ready(heap: &HostHeap) {
     if !heap.strides_write(RECORD_WINDOWS_AT, &[run, home0, lo, end]) {
         tracing::warn!("VICTORY_RECORD_BUFFERS: a view heap without a strides buffer");
     }
+    #[cfg(test)]
+    eprintln!(
+        "record windows: run {run}, table {}, home windows {home_windows}, home pages {lo:#x}..{end:#x}",
+        table.is_some()
+    );
     tracing::info!(
         run,
         table = table.is_some(),

@@ -7759,6 +7759,12 @@ impl Host {
                     let text = String::from_utf8_lossy(text);
                     let text = text.trim_end_matches('\0');
                     tracing::warn!(id = m.ID.0, severity = m.Severity.0, "D3D12: {text}");
+                    // Tests have no log: every message to their output.
+                    #[cfg(test)]
+                    eprintln!(
+                        "D3D12 message {} (severity {}): {text}",
+                        m.ID.0, m.Severity.0
+                    );
                     if m.Severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0 && first_error.is_none() {
                         first_error = Some(text.to_owned());
                     }

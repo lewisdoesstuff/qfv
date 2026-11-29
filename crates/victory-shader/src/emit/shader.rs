@@ -47,10 +47,27 @@ pub const RECORD_GEN_AT: u32 = SLOT_STRIDES_COUNT * 16;
 /// [`RECORD_GEN_BITS`] above them hold the entry's generation. 2^20 is past NVIDIA's cap of
 /// 1,000,000 slots in a view heap.
 pub const RECORD_INDEX_BITS: u32 = 20;
-/// `VICTORY_RECORD_BUFFERS=1` (stage 2a): dword 7 of a buffer view's record
-/// when dwords 3-6 hold the view inline: the title address of its first byte
-/// (3-4), its bytes (5) and its structure stride (6, 0 for none).
-pub const RECORD_BUFFER_TAG: u32 = u32::from_le_bytes(*b"vBUF");
+/// `VICTORY_RECORD_BUFFERS=1` (stage 2a; the format agreed with stage 2b,
+/// gpu/stage2b-design.md §6a): a buffer view's record holds the view inline
+/// in its upper half: dword 4 the title address of its first byte, bits
+/// 0-31; dword 5 bits 32-39, its structure stride above them (bits 8-31, 0
+/// for none); dword 6 its bytes; dword 7 [`record_buffer_check`] of dwords
+/// 0-2 (dword 3 is the view's host index, stage 2b's). The upper half 16
+/// bits of dword 7: this tag.
+pub const RECORD_BUFFER_TAG: u32 = u16::from_le_bytes(*b"vB") as u32;
+
+/// Dword 7 of a buffer view's record ([`RECORD_BUFFER_TAG`]) for the lower
+/// half `d0`-`d2`: the tag above a 16-bit hash of them, so that an upper
+/// half the title's byte copies did not move with its lower half (run 784:
+/// ~1.7% of our records a frame) reads as no bytes, not as another view's.
+/// The translator emits the same arithmetic (`lower/raw_cbv.rs`).
+pub fn record_buffer_check(d0: u32, d1: u32, d2: u32) -> u32 {
+    let h = d0
+        .wrapping_add(d1.wrapping_mul(0x9E37_79B1))
+        .wrapping_add(d2.wrapping_mul(0x85EB_CA77));
+    let h = h ^ (h >> 16);
+    RECORD_BUFFER_TAG << 16 | (h & 0xFFFF)
+}
 /// `VICTORY_RECORD_BUFFERS=1`: windows of title memory start every
 /// 2^this bytes of their buffer (the C4 table's, or VRAM home's arena's) and
 /// are [`RECORD_WINDOW_BYTES`] long, so a view of at most 2^this bytes lies
