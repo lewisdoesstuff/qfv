@@ -78,21 +78,28 @@ struct Dispatch {
 
 /// Its inputs, different for each dispatch `i` and each pass `pass`.
 fn fill(i: usize, read: *mut u8, constants: *mut u8) {
+    // What the fixture does (its DXIL): thread t of group 0 stores element
+    // t's second word at the element its first word names, for t below
+    // the third word of the constants' row the parameters name (row 0
+    // here). So element e is (where, what): a place of its own in the
+    // written buffer, shifted per dispatch, and a value of its own.
     // SAFETY: the test's own buffers of these sizes.
     unsafe {
         let r = read.cast::<u32>();
-        for e in 0..(READ_ELEMENTS * 2) as usize {
-            r.add(e)
-                .write_volatile((0x1000_0000 + (i as u32) * 0x1_0000 + e as u32) | 1);
+        for e in 0..READ_ELEMENTS as usize {
+            let at = ((e * 3 + i * 5) % WRITE_ELEMENTS as usize) as u32;
+            r.add(2 * e).write_volatile(at);
+            r.add(2 * e + 1)
+                .write_volatile(0x1000_0000 + (i as u32) * 0x1_0000 + e as u32);
         }
         let c = constants.cast::<u32>();
         for w in 0..(CONSTANT_BYTES / 4) as usize {
-            // Small values in the first words (an index, a count), a pattern
-            // after.
-            let v = if w < 8 {
-                ((i + w) % 7 + 1) as u32
-            } else {
-                0x2000_0000 + (i as u32) * 0x100 + w as u32
+            // Row 0's third word the count of threads that store (16 to 64,
+            // per dispatch); the rest a pattern.
+            let v = match w {
+                2 => 16 + (i as u32 % 4) * 16,
+                0 | 1 | 3 => 0,
+                _ => 0x2000_0000 + (i as u32) * 0x100 + w as u32,
             };
             c.add(w).write_volatile(v);
         }
@@ -296,6 +303,10 @@ fn flip_k_and_p_with_lists_in_flight_and_every_dispatch_writes_the_same() {
     );
     let distinct: std::collections::HashSet<&Vec<u32>> = reference.iter().collect();
     eprintln!("flip: {} distinct outputs", distinct.len());
+    assert_eq!(
+        written, DISPATCHES,
+        "the fixture wrote nothing for some dispatches with every switch off: the inputs do not drive it"
+    );
 
     // The flips: a submission per step, the bits set right after it is
     // sent (it runs under the earlier ones), at most IN_FLIGHT unfinished.
