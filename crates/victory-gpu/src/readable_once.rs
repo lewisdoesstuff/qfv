@@ -373,6 +373,198 @@ pub(crate) fn texture_line(frames: f64) {
         u8::from(texture_on()),
         if texture_verify() { ", verify" } else { "" }
     );
+    #[cfg(feature = "diagnostics")]
+    site_line(frames);
+}
+
+/// `VICTORY_READABLE_TL` (toggled!, off; cpath 11-29; in-run A/B): the
+/// list's memos of the views it made readable ([`Seen`], and its textures'
+/// `HostList::texture_read_seen`), asked first of the recording thread's own
+/// copy of them, without the list's lock.
+///
+/// The house (run 726's counters, 721's profile): about 190k calls of
+/// `draw::readable` a frame, 87 % of them passed over as done already in
+/// their list; deciding that (the list's lock twice, the view's hash, the
+/// sets' probes) is about 17 of its 30 ms a frame on the defer threads.
+///
+/// The thread's copy holds only what the list's memo holds, under the same
+/// forgetting: views by the list's memo generation
+/// (`HostList::readable_gen`, a new one, unique among lists, at each reset,
+/// forgetting and hand-over of the memo) and the copy tables' count;
+/// textures by the list's epoch (unique likewise; their memo is emptied at
+/// reset only) and the list's state moves as the memo compares them. What the
+/// copy has not, the list is asked as before (and the copy learns it).
+pub(crate) fn thread_local_on() -> bool {
+    crate::toggled!("VICTORY_READABLE_TL")
+}
+
+#[derive(Default)]
+struct Local {
+    /// The list memo generation and tables' count `views` are for.
+    views_for: (u64, u64),
+    views: [HashSet<View, BuildHasherDefault<Quick>>; 2],
+    /// The list epoch `textures` is for.
+    textures_for: u64,
+    textures: HashMap<(u64, u32), u64, BuildHasherDefault<Quick>>,
+}
+
+impl Local {
+    fn views_of(&mut self, key: (u64, u64)) -> &mut [HashSet<View, BuildHasherDefault<Quick>>; 2] {
+        if self.views_for != key {
+            self.views_for = key;
+            for v in &mut self.views {
+                v.clear();
+            }
+        }
+        &mut self.views
+    }
+
+    fn textures_of(
+        &mut self,
+        epoch: u64,
+    ) -> &mut HashMap<(u64, u32), u64, BuildHasherDefault<Quick>> {
+        if self.textures_for != epoch {
+            self.textures_for = epoch;
+            self.textures.clear();
+        }
+        &mut self.textures
+    }
+}
+
+thread_local! {
+    static LOCAL: std::cell::RefCell<Local> = std::cell::RefCell::new(Local::default());
+}
+
+/// `HostList::readable_seen`, through the thread's copy ([`thread_local_on`]).
+pub(crate) fn buffer_seen(
+    list: &crate::host::HostList,
+    unordered: bool,
+    view: &View,
+    tables: u64,
+) -> bool {
+    if !thread_local_on() {
+        return list.readable_seen(unordered, view, tables);
+    }
+    let key = (list.readable_gen(), tables);
+    let u = usize::from(unordered);
+    if LOCAL.with_borrow_mut(|l| l.views_of(key)[u].contains(view)) {
+        crate::hot_count::add(&COUNTS[0], 1);
+        return true;
+    }
+    let seen = list.readable_seen(unordered, view, tables);
+    if seen {
+        LOCAL.with_borrow_mut(|l| l.views_of(key)[u].insert(view.clone()));
+    }
+    seen
+}
+
+/// `HostList::readable_note`, the thread's copy told too.
+pub(crate) fn buffer_note(list: &crate::host::HostList, unordered: bool, view: &View, tables: u64) {
+    list.readable_note(unordered, view, tables);
+    if thread_local_on() {
+        let key = (list.readable_gen(), tables);
+        LOCAL.with_borrow_mut(|l| l.views_of(key)[usize::from(unordered)].insert(view.clone()));
+    }
+}
+
+/// `HostList::texture_read_seen`, through the thread's copy.
+pub(crate) fn texture_seen(list: &crate::host::HostList, serial: u64, state: u32) -> bool {
+    if !thread_local_on() {
+        return list.texture_read_seen(serial, state);
+    }
+    let (epoch, moves) = (list.epoch(), list.state_moves());
+    if LOCAL.with_borrow_mut(|l| l.textures_of(epoch).get(&(serial, state)) == Some(&moves)) {
+        return true;
+    }
+    let seen = list.texture_read_seen(serial, state);
+    if seen {
+        LOCAL.with_borrow_mut(|l| l.textures_of(epoch).insert((serial, state), moves));
+    }
+    seen
+}
+
+/// `HostList::texture_read_note`, the thread's copy told too.
+pub(crate) fn texture_note(list: &crate::host::HostList, serial: u64, state: u32) {
+    list.texture_read_note(serial, state);
+    if thread_local_on() {
+        let (epoch, moves) = (list.epoch(), list.state_moves());
+        LOCAL.with_borrow_mut(|l| l.textures_of(epoch).insert((serial, state), moves));
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+thread_local! {
+    static SITE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Diagnostics: `draw::readable`'s calls by where they come from, while the
+/// guard lives (0 elsewhere, 1 heap textures, 2 a table filled, 3 a
+/// list-cache hit's tail, 4 a title slot, 5 R2.4's record table).
+#[cfg(feature = "diagnostics")]
+pub(crate) struct AtSite(u8);
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn at_site(site: u8) -> AtSite {
+    AtSite(SITE.replace(site))
+}
+
+#[cfg(feature = "diagnostics")]
+impl Drop for AtSite {
+    fn drop(&mut self) {
+        SITE.set(self.0);
+    }
+}
+
+/// Per site: calls, buffer views passed over, textures passed over.
+#[cfg(feature = "diagnostics")]
+static SITES: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
+
+/// A call of `draw::readable` at the thread's site; `passed`: its buffer
+/// view was done already in the list.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn note_site(passed: bool) {
+    let at = usize::from(SITE.get().min(5)) * 3;
+    crate::hot_count::add(&SITES[at], 1);
+    if passed {
+        crate::hot_count::add(&SITES[at + 1], 1);
+    }
+}
+
+/// Its texture view was passed over as done already in the list.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn note_texture_pass(passed: bool) {
+    if passed {
+        crate::hot_count::add(&SITES[usize::from(SITE.get().min(5)) * 3 + 2], 1);
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+fn site_line(frames: f64) {
+    let c: [f64; 18] = std::array::from_fn(|i| SITES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    tracing::info!(
+        "draw::readable per frame by site (calls / buffers passed over / textures passed over; VICTORY_READABLE_TL={}): \
+         other {:.0}/{:.0}/{:.0}, heap textures {:.0}/{:.0}/{:.0}, table filled {:.0}/{:.0}/{:.0}, \
+         list-cache hit {:.0}/{:.0}/{:.0}, title slot {:.0}/{:.0}/{:.0}, record table {:.0}/{:.0}/{:.0}",
+        u8::from(thread_local_on()),
+        c[0],
+        c[1],
+        c[2],
+        c[3],
+        c[4],
+        c[5],
+        c[6],
+        c[7],
+        c[8],
+        c[9],
+        c[10],
+        c[11],
+        c[12],
+        c[13],
+        c[14],
+        c[15],
+        c[16],
+        c[17],
+    );
 }
 
 #[cfg(test)]

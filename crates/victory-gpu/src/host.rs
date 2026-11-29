@@ -310,6 +310,12 @@ fn bury(finished: u64) {
 
 /// Objects [`retire`] dropped at once (no submission was running) and
 /// kept until a running submission finished, since the start.
+/// A number no list's epoch or memo generation had (from 1).
+fn next_gen() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 pub(crate) static RETIREMENTS: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
@@ -1023,6 +1029,8 @@ pub(crate) struct HostList {
     /// Resets since the list was made: what a thread remembers the list
     /// keeping (`descriptor::host::keep_by_list`) holds for one epoch.
     epoch: std::sync::atomic::AtomicU64,
+    /// Its readable memo's generation (`readable_once::thread_local_on`).
+    readable_gen: std::sync::atomic::AtomicU64,
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
@@ -5176,7 +5184,8 @@ impl Host {
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 state_moves: std::sync::atomic::AtomicU64::new(0),
-                epoch: std::sync::atomic::AtomicU64::new(0),
+                epoch: std::sync::atomic::AtomicU64::new(next_gen()),
+                readable_gen: std::sync::atomic::AtomicU64::new(next_gen()),
                 twins: Mutex::default(),
                 prelude,
                 pipelines: Mutex::default(),
@@ -8148,7 +8157,8 @@ impl HostList {
         // What the list kept goes, here or on a thread of its own
         // (`VICTORY_STAGING_RELEASE`).
         crate::release_later::release(std::mem::take(&mut *self.deferred()));
-        self.epoch.fetch_add(1, Ordering::Release);
+        self.epoch.store(next_gen(), Ordering::Release);
+        self.readable_gen.store(next_gen(), Ordering::Release);
         crate::indirect_hoist::reset(self);
         self.states
             .lock()
@@ -8939,6 +8949,8 @@ impl HostList {
         std::mem::swap(&mut from.gpu_written, &mut into.gpu_written);
         std::mem::swap(&mut from.readable, &mut into.readable);
         std::mem::swap(&mut from.filled, &mut into.filled);
+        self.readable_gen.store(next_gen(), Ordering::Release);
+        to.readable_gen.store(next_gen(), Ordering::Release);
     }
 
     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
@@ -8972,6 +8984,7 @@ impl HostList {
         deferred.refreshed.clear();
         deferred.gpu_written.clear();
         deferred.readable.forget();
+        self.readable_gen.store(next_gen(), Ordering::Release);
         deferred.filled.clear();
         deferred.filled_raw.clear();
     }
@@ -9472,9 +9485,14 @@ impl HostList {
         true
     }
 
-    /// The list's resets since it was made.
+    /// The list's epoch: unique among all lists', a new one at each reset.
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Acquire)
+    }
+
+    /// Unique like the epoch, new also when its readable memo is forgotten.
+    pub(crate) fn readable_gen(&self) -> u64 {
+        self.readable_gen.load(Ordering::Acquire)
     }
 
     /// Keeps `object` alive until the list is reset.
@@ -9559,6 +9577,7 @@ impl HostList {
         deferred.refreshed.clear();
         deferred.gpu_written.clear();
         deferred.readable.forget();
+        self.readable_gen.store(next_gen(), Ordering::Release);
         deferred.filled.clear();
         deferred.filled_raw.clear();
     }

@@ -3111,6 +3111,8 @@ impl State {
             // submission that samples it.
             let tabled = crate::texture::is_staged(resource);
             if let Some(view) = &view {
+                #[cfg(feature = "diagnostics")]
+                let _site = crate::readable_once::at_site(1);
                 match &mut into {
                     Into::List(list) => readable(list, sampled.kind, view),
                     Into::Ahead(batch) => {
@@ -3823,6 +3825,8 @@ impl State {
             host.mirror_title(index, handle, true)
         };
         if let Some(view) = made {
+            #[cfg(feature = "diagnostics")]
+            let _site = crate::readable_once::at_site(4);
             readable(list, u.kind, &view);
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(&view) {
@@ -4284,6 +4288,8 @@ impl State {
                         });
                         if let Some(kind) = kind {
                             budget!(TabFillReadable);
+                            #[cfg(feature = "diagnostics")]
+                            let _site = crate::readable_once::at_site(2);
                             readable(list, kind, &view);
                         }
                         // The title's slot is a table's: out of the queue
@@ -5216,6 +5222,8 @@ fn record_table(
                 if let Some(view) = made {
                     if let Some(Some(kind)) = kind {
                         budget!(TabRecordReadable);
+                        #[cfg(feature = "diagnostics")]
+                        let _site = crate::readable_once::at_site(5);
                         readable(list, kind, &view);
                     }
                     if crate::descriptor::host::is_texture_view(&view) {
@@ -5241,6 +5249,8 @@ fn record_table(
 /// come between), and the views this draw's shaders name (`entries`, or
 /// picked by root index, `selected`) made readable.
 fn table_again(list: &HostList, table: u64, n: u32, entries: &[&UsedResource], selected: &[u32]) {
+    #[cfg(feature = "diagnostics")]
+    let _site = crate::readable_once::at_site(3);
     for k in 0..n {
         if let Some(View::Constant(address, size)) =
             crate::descriptor::view(table + u64::from(k) * 32)
@@ -5281,6 +5291,8 @@ pub(crate) fn record_view_readable(
 ) {
     crate::descriptor::host::record_views::note_read(list, handle);
     if let Some(view) = crate::descriptor::view(handle) {
+        #[cfg(feature = "diagnostics")]
+        let _site = crate::readable_once::at_site(4);
         readable(list, kind, &view);
         if crate::descriptor::host::is_texture_view(&view) {
             host.texture_slot_tabled(index, true);
@@ -5353,7 +5365,10 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
     let unordered = kind == ResourceType::Uav;
     let once = (crate::readable_once::on() && crate::readable_once::buffer_view(view))
         .then(crate::shadow::tables_count);
-    let seen = once.is_some_and(|tables| list.readable_seen(unordered, view, tables));
+    let seen =
+        once.is_some_and(|tables| crate::readable_once::buffer_seen(list, unordered, view, tables));
+    #[cfg(feature = "diagnostics")]
+    crate::readable_once::note_site(seen);
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
     if !seen && let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
@@ -5377,7 +5392,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             }
         }
         if let Some(tables) = once.filter(|_| done) {
-            list.readable_note(unordered, view, tables);
+            crate::readable_once::buffer_note(list, unordered, view, tables);
         }
     }
     match (view, kind) {
@@ -5399,7 +5414,9 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             } else {
                 0
             };
-            let passed = once && list.texture_read_seen(serial, state);
+            let passed = once && crate::readable_once::texture_seen(list, serial, state);
+            #[cfg(feature = "diagnostics")]
+            crate::readable_once::note_texture_pass(passed);
             if passed {
                 crate::hot_count::add(&crate::readable_once::TEXTURE_COUNTS[0], 1);
                 if !crate::readable_once::texture_verify() {
@@ -5436,7 +5453,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
                 && described.is_some()
                 && crate::resource::twin(*resource as This).is_none()
             {
-                list.texture_read_note(serial, state);
+                crate::readable_once::texture_note(list, serial, state);
                 crate::hot_count::add(&crate::readable_once::TEXTURE_COUNTS[1], 1);
             }
             #[cfg(feature = "diagnostics")]
