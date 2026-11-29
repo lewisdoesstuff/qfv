@@ -5369,6 +5369,14 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
         once.is_some_and(|tables| crate::readable_once::buffer_seen(list, unordered, view, tables));
     #[cfg(feature = "diagnostics")]
     crate::readable_once::note_site(seen);
+    // Passed over, a view stored through is written all the same: from here
+    // on the list's clamp prelude takes no indirect clamps. (A hoist cut
+    // hands a part's memo to the next part, whose prelude would otherwise
+    // run the clamps of indirect dispatches after this writer ahead of it,
+    // on the arguments an earlier writer left: run 732's hang.)
+    if seen && unordered && (STORES.get() || !write_skip()) {
+        crate::indirect_hoist::written(list);
+    }
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
     if !seen && let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
@@ -5709,6 +5717,55 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Run 732 (cpath 11-29): a host list cut for hoisted clamps
+    /// (`VICTORY_HOIST_CLAMPS=2`) hands its readable memo to the next part
+    /// (`VICTORY_CUT_MEMOS`), whose clamp prelude takes indirect clamps until
+    /// a shader write to title buffers is declared in it. A writer there of
+    /// an unordered buffer view the memo holds (per cascade: set the
+    /// arguments, then the indirect dispatch, on one buffer) is passed over
+    /// as done already: its write must still stop the hoisting, or the next
+    /// indirect dispatch's clamp runs in the prelude, ahead of the writer,
+    /// on the arguments an earlier writer left. GPU test (a host device).
+    #[test]
+    fn a_writer_passed_over_after_a_hoist_cut_still_keeps_clamps_behind_it() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        if !crate::indirect_hoist::on() || !crate::readable_once::on() {
+            return;
+        }
+        let null = std::ptr::null();
+        let slots = Box::new([[0u8; 32]; 2]);
+        let at = slots[0].as_ptr() as u64;
+        let buffer = crate::resource::test_buffer(65536);
+        // A raw unordered view of the whole buffer (R32_TYPELESS, BUFFER,
+        // 16,384 dwords, RAW): the indirect arguments the writers store.
+        let desc: [u32; 10] = [27, 1, 0, 0, 16384, 0, 0, 0, 1, 0];
+        crate::descriptor::create_uav(null, buffer, null, &desc, at);
+        let view = crate::descriptor::view(at).expect("the view");
+        STORES.set(true);
+        // W1 in the first part: its write declared, nothing hoisted after it.
+        let first = host.new_list().expect("a host list");
+        readable(&first, ResourceType::Uav, &view);
+        assert!(
+            !crate::indirect_hoist::hoists(&first),
+            "W1's write stops the first part's hoisting"
+        );
+        // The cut before EI1: a fresh part, the memo handed over.
+        let second = host.new_list().expect("a host list");
+        first.hand_memos(&second);
+        assert!(
+            crate::indirect_hoist::hoists(&second),
+            "a fresh part hoists until a write"
+        );
+        // W2 in the second part, through the same view, then EI2.
+        readable(&second, ResourceType::Uav, &view);
+        assert!(
+            !crate::indirect_hoist::hoists(&second),
+            "W2's write must stop the second part's hoisting (EI2's clamp after W2)"
+        );
+    }
 
     #[test]
     fn a_lone_record_opens_a_window_at_the_remembered_step() {
