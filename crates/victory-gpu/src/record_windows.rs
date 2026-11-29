@@ -8,16 +8,18 @@
 //!   bytes, each [`RECORD_WINDOW_BYTES`] long, so a view of at most 2^28
 //!   bytes lies whole in the window it starts in;
 //! - as many over VICTORY_VRAM_HOME's arena (its own buffer, title address
-//!   minus the arena's = buffer byte): home memory is not in the table.
+//!   minus the arena's = buffer byte): home memory is not in the table;
+//! - the ring's (`VICTORY_RING_HOME`, reaudit's S1), when it exists.
 //!
 //! Each shader-visible view heap gets the run once, in dynamic slots it
-//! keeps for its life (as `crate::memory`'s copies), and the four dwords
-//! at `RECORD_WINDOWS_AT` of its strides buffer: the two runs' first slots
-//! and the arena's first and end 64 KiB pages. Without the table (or the
-//! arena) those windows are views of nothing: reads give 0.
-
-use std::collections::BTreeSet;
-use std::sync::Mutex;
+//! keeps for its life (as `crate::memory`'s copies), and eight dwords of its
+//! strides buffer: at `RECORD_WINDOWS_AT` the table's and the home arena's
+//! first slots and the arena's first and end 64 KiB pages; 32 bytes before
+//! it the ring's first slot and pages and the first dynamic slot (a table
+//! at or past it is no title table). A record the windows do not serve
+//! ([`windowed`]: the same rules as the shaders') is read at its slot,
+//! which the host then makes. Without the table (or the arena) those
+//! windows are views of nothing: reads give 0.
 
 use victory_shader::emit::{
     RECORD_WINDOW_BYTES, RECORD_WINDOW_STEP_LOG2, RECORD_WINDOWS_AT, RECORD_WINDOWS_TABLE,
@@ -30,23 +32,86 @@ pub(crate) fn on() -> bool {
     victory_shader::emit::record_buffers_on()
 }
 
-/// The heaps (by id) whose run is made.
-static MADE: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
-
 /// The windows over `len` bytes of a buffer: their count.
 fn windows(len: u64) -> u32 {
     len.div_ceil(1 << RECORD_WINDOW_STEP_LOG2) as u32
 }
 
-/// Makes `heap`'s windows if they are not yet (once per heap).
-pub(crate) fn ready(heap: &HostHeap) {
-    if !on() {
+/// `heap`'s eight window dwords, its windows made the first time.
+pub(crate) fn ready(heap: &HostHeap) -> [u32; 8] {
+    *heap.record_windows.get_or_init(|| make(heap))
+}
+
+/// Whether shaders read the buffer view whose record at title slot `slot`
+/// of `heap` is `words` through a window (else at its slot, which the host
+/// must make).
+pub(crate) fn windowed(heap: &HostHeap, words: [u32; 8], slot: u32) -> bool {
+    victory_shader::emit::record_buffer_windowed(words, slot, ready(heap))
+}
+
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+/// The slim walk's records since the last line: read through a window; of
+/// those, through a table window past 4 GiB (a view of nothing until the
+/// table is cut, read 0); read at their slot because the check failed (an
+/// upper half the title's copies left behind), because no window holds
+/// their address (above the table's 2^37 and not home: the ring's bytes),
+/// because the view is not whole in its window; and of those at their
+/// slot, how many lie past the host's cap (no slot: read null).
+static WALK: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// A record the slim walk saw: through a window (`at_slot` `None`), or at
+/// its slot (`Some(past the host's cap)`).
+pub(crate) fn note_walk(words: &[u32; 8], at_slot: Option<bool>, heap: &HostHeap) {
+    let cfg = ready(heap);
+    let address = u64::from(words[5] & 0xFF) << 32 | u64::from(words[4]);
+    let page = (address >> 16) as u32;
+    let home = (cfg[2]..cfg[3]).contains(&page) || (cfg[5]..cfg[6]).contains(&page);
+    let i = match at_slot {
+        None if !home && address + u64::from(words[6]) >= 1 << 32 => {
+            WALK[0].fetch_add(1, Relaxed);
+            1
+        }
+        None => 0,
+        Some(past) => {
+            if past {
+                WALK[6].fetch_add(1, Relaxed);
+            }
+            if words[7] != victory_shader::emit::record_buffer_check(words[0], words[1], words[2]) {
+                2
+            } else if !home && address >> 37 != 0 {
+                3
+            } else {
+                4
+            }
+        }
+    };
+    WALK[i].fetch_add(1, Relaxed);
+}
+
+/// The frame line over `frames` (with the entries' line).
+pub(crate) fn line(frames: f64) {
+    if !on() || frames <= 0.0 {
         return;
     }
-    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
-    if !made.insert(heap.heap_id()) {
-        return;
-    }
+    let v: Vec<f64> = WALK
+        .iter()
+        .map(|a| a.swap(0, Relaxed) as f64 / frames)
+        .collect();
+    tracing::info!(
+        "table buffers read by record per frame (VICTORY_RECORD_BUFFERS): {:.0} through a window ({:.0} of them past the table's first 4 GiB: read 0 until it is cut); at their slot: {:.1} the check failed, {:.1} no window (above 2^37, not home), {:.1} not whole in a window; {:.1} of those past the host's cap (read null)",
+        v[0],
+        v[1],
+        v[2],
+        v[3],
+        v[4],
+        v[6],
+    );
+}
+
+fn make(heap: &HostHeap) -> [u32; 8] {
+    // Until there are windows, every record is read at its slot.
+    let none = [0, 0, 0, 0, 0, 0, 0, 1];
     let table = crate::host::host()
         .and_then(|h| crate::c4table::table_buffer(&h.device))
         .filter(|_| crate::c4table::on());
@@ -54,9 +119,10 @@ pub(crate) fn ready(heap: &HostHeap) {
     let home_windows = arena.as_ref().map_or(1, |a| windows(a.2).max(1));
     let Some(run) = heap.dynamic(RECORD_WINDOWS_TABLE + home_windows) else {
         tracing::warn!(
-            "VICTORY_RECORD_BUFFERS: no dynamic slots for the windows; table buffers read 0"
+            "VICTORY_RECORD_BUFFERS: no dynamic slots for the windows; table buffers are read at their slots"
         );
-        return;
+        heap.strides_write(RECORD_WINDOWS_AT - 32, &none[4..]);
+        return none;
     };
     let step = 1u64 << RECORD_WINDOW_STEP_LOG2;
     let span = crate::c4table::SPAN;
@@ -92,19 +158,21 @@ pub(crate) fn ready(heap: &HostHeap) {
             (0, 0)
         }
     };
-    if !heap.strides_write(RECORD_WINDOWS_AT, &[run, home0, lo, end]) {
+    // shortcut: no ring arena yet (reaudit's S1 adds its run).
+    let cfg = [run, home0, lo, end, 0, 0, 0, heap.dynamic_from()];
+    let written = heap.strides_write(RECORD_WINDOWS_AT, &cfg[..4])
+        && heap.strides_write(RECORD_WINDOWS_AT - 32, &cfg[4..]);
+    if !written {
         tracing::warn!("VICTORY_RECORD_BUFFERS: a view heap without a strides buffer");
+        return none;
     }
-    #[cfg(test)]
-    eprintln!(
-        "record windows: run {run}, table {}, home windows {home_windows}, home pages {lo:#x}..{end:#x}",
-        table.is_some()
-    );
     tracing::info!(
         run,
         table = table.is_some(),
         home_windows,
         home_pages = ?(lo, end),
+        dynamic_from = cfg[7],
         "VICTORY_RECORD_BUFFERS: a view heap's windows made"
     );
+    cfg
 }

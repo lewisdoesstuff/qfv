@@ -73,6 +73,39 @@ pub fn record_buffer_check(d0: u32, d1: u32, d2: u32) -> u32 {
 /// are [`RECORD_WINDOW_BYTES`] long, so a view of at most 2^this bytes lies
 /// whole in the window it starts in.
 pub const RECORD_WINDOW_STEP_LOG2: u32 = 28;
+/// `VICTORY_RECORD_BUFFERS=1`: whether translated shaders read the buffer
+/// view whose record (at title slot `slot`) is `words` through a window,
+/// with the windows' eight strides dwords `cfg` (`RECORD_WINDOWS_AT`: table
+/// run, home run, home first and end page; `RECORD_WINDOWS_AT - 32`: ring
+/// run, ring first and end page, first dynamic slot). Where not, they read
+/// the view at its slot, which the host then makes. The same rules as
+/// `lower/raw_cbv.rs`'s `record_buffer_here`; keep them together.
+pub fn record_buffer_windowed(words: [u32; 8], slot: u32, cfg: [u32; 8]) -> bool {
+    let [_, _, home_lo, home_end, _, ring_lo, ring_end, dynamic_from] = cfg;
+    if dynamic_from != 0 && slot >= dynamic_from {
+        return false;
+    }
+    if words[7] != record_buffer_check(words[0], words[1], words[2]) {
+        return false;
+    }
+    let (lo, hi, size) = (words[4], words[5] & 0xFF, words[6]);
+    let page = hi << 16 | lo >> 16;
+    let home = (home_lo..home_end).contains(&page);
+    let ring = !home && (ring_lo..ring_end).contains(&page);
+    let from = if home {
+        home_lo
+    } else if ring {
+        ring_lo
+    } else {
+        0
+    };
+    let page = page - from;
+    let w = page >> (RECORD_WINDOW_STEP_LOG2 - 16);
+    let base = (page & ((1 << (RECORD_WINDOW_STEP_LOG2 - 16)) - 1)) << 16 | (lo & 0xFFFF);
+    let whole = size <= RECORD_WINDOW_BYTES - base;
+    whole && (home || ring || w < RECORD_WINDOWS_TABLE)
+}
+
 /// The bytes of a window: a raw view holds at most 2^27 dwords.
 pub const RECORD_WINDOW_BYTES: u32 = 1 << 29;
 /// The windows over the C4 table (2^37 bytes, one every 2^28).
@@ -334,6 +367,8 @@ pub(crate) struct Shader {
     pub root_srvs: Vec<(u8, V)>,
     /// Root UAVs (raw buffers) read or written, likewise.
     pub root_uavs: Vec<(u8, V)>,
+    /// Table buffers read by record (`HostShader::record_srvs`), by place.
+    pub record_srvs: Vec<u8>,
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
@@ -403,6 +438,7 @@ impl Shader {
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
+            record_srvs: Vec::new(),
             flags: 0,
             nonuniform_handles: 0,
             slot_viewed: std::collections::HashSet::new(),

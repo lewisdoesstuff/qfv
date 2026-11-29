@@ -431,7 +431,11 @@ impl<'a> Lower<'a> {
             let Source::Loaded { load, first } = *src else {
                 return Err("a table buffer read by record not loaded from its table");
             };
-            return self.record_buffer(load, first);
+            let v = self.record_buffer(load, first)?;
+            // The host leaves its title slot unmade (all or nothing per
+            // buffer: `p_root`).
+            self.s.record_srvs.push(j as u8);
+            return Ok(v);
         }
         let h = self
             .s
@@ -521,6 +525,22 @@ impl<'a> Lower<'a> {
             .s
             .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[addr, last]);
         self.s.m.tag(addr, Tag::Clamp);
+        let strides = self.s.root_srv_handle(SLOT_STRIDES);
+        let windows = k(self, RECORD_WINDOWS_AT);
+        let [table0, home0, home_lo, home_end] = self.load_dwords(strides, windows);
+        let more = k(self, RECORD_WINDOWS_AT - 16 * 2);
+        let [ring0, ring_lo, ring_end, dynamic_from] = self.load_dwords(strides, more);
+        // A table the host made in dynamic slots (its slot at or past the
+        // first of them) holds no title records: SLOT_VIEW's slots, and the
+        // record read is record 0's (a root SRV has no bounds: the records'
+        // buffer need not reach the dynamic run).
+        let five = k(self, 5);
+        let title_slot = self.s.m.bin(c, Bin::LShr, addr, five);
+        let dynamic = self.s.m.cmp(c, pred::IUGE, title_slot, dynamic_from);
+        let zero = k(self, 0);
+        let any_dynamic = self.s.m.cmp(c, pred::NE, dynamic_from, zero);
+        let dynamic = self.s.m.bin(c, Bin::And, dynamic, any_dynamic);
+        let addr = self.s.m.select(c, dynamic, zero, addr);
         // The record's two halves (each read inside it): dwords 0-2, and
         // 4-7, the first byte's address bits 0-31, bits 32-39 (with the
         // stride above them), the bytes, the check (dword 3 is the view's
@@ -544,19 +564,25 @@ impl<'a> Lower<'a> {
         let h = self.s.m.bin(c, Bin::And, h, low);
         let tagged = k(self, RECORD_BUFFER_TAG << 16);
         let check = self.s.m.bin(c, Bin::Or, h, tagged);
-        let strides = self.s.root_srv_handle(SLOT_STRIDES);
-        let windows = k(self, RECORD_WINDOWS_AT);
-        let [table0, home0, home_lo, home_end] = self.load_dwords(strides, windows);
         // The 64 KiB title page of the first byte (title memory is below
-        // 2^48), whether it is the arena's, and the page in the run.
+        // 2^40), whether it is VRAM home's class C arena's or the ring's
+        // (`VICTORY_RING_HOME`), and the page in its run.
         let page_hi = self.s.m.bin(c, Bin::Shl, hi, k16);
         let page_lo = self.s.m.bin(c, Bin::LShr, lo, k16);
         let page = self.s.m.bin(c, Bin::Or, page_hi, page_lo);
-        let at_or_past = self.s.m.cmp(c, pred::IUGE, page, home_lo);
-        let before_end = self.s.m.cmp(c, pred::IULT, page, home_end);
-        let home = self.s.m.bin(c, Bin::And, at_or_past, before_end);
-        let into = self.s.m.bin(c, Bin::Sub, page, home_lo);
-        let page = self.s.m.select(c, home, into, page);
+        let inside = |l: &mut Self, from: V, end: V| {
+            let a = l.s.m.cmp(c, pred::IUGE, page, from);
+            let b = l.s.m.cmp(c, pred::IULT, page, end);
+            l.s.m.bin(c, Bin::And, a, b)
+        };
+        let home = inside(self, home_lo, home_end);
+        let ring = inside(self, ring_lo, ring_end);
+        let t = self.s.m.bool(true);
+        let not_home = self.s.m.bin(c, Bin::Xor, home, t);
+        let ring = self.s.m.bin(c, Bin::And, ring, not_home);
+        let from = self.s.m.select(c, ring, ring_lo, zero);
+        let from = self.s.m.select(c, home, home_lo, from);
+        let page = self.s.m.bin(c, Bin::Sub, page, from);
         // Window w of the run (one every 2^28 bytes: 2^12 pages), and the
         // first byte's place in it.
         let page_bits = k(self, RECORD_WINDOW_STEP_LOG2 - 16);
@@ -573,17 +599,26 @@ impl<'a> Lower<'a> {
         let room = self.s.m.bin(c, Bin::Sub, room, base);
         let whole = self.s.m.cmp(c, pred::IULE, size, room);
         let ours = self.s.m.cmp(c, pred::EQ, tag, check);
-        // Inside the table's 2^37 bytes when not the arena's.
+        // Inside the table's 2^37 bytes when neither arena's.
         let windows = k(self, RECORD_WINDOWS_TABLE);
         let in_table = self.s.m.cmp(c, pred::IULT, w, windows);
-        let placed = self.s.m.bin(c, Bin::Or, home, in_table);
+        let placed = self.s.m.bin(c, Bin::Or, home, ring);
+        let placed = self.s.m.bin(c, Bin::Or, placed, in_table);
         let ok = self.s.m.bin(c, Bin::And, ours, whole);
         let ok = self.s.m.bin(c, Bin::And, ok, placed);
-        let first_slot = self.s.m.select(c, home, home0, table0);
-        let slot = self.s.m.bin(c, Bin::Add, first_slot, w);
-        let slot = self.s.m.select(c, ok, slot, table0);
-        let zero = k(self, 0);
-        let bytes = self.s.m.select(c, ok, size, zero);
+        let not_dynamic = self.s.m.bin(c, Bin::Xor, dynamic, t);
+        let ok = self.s.m.bin(c, Bin::And, ok, not_dynamic);
+        let first_slot = self.s.m.select(c, ring, ring0, table0);
+        let first_slot = self.s.m.select(c, home, home0, first_slot);
+        let window = self.s.m.bin(c, Bin::Add, first_slot, w);
+        // Not read by record (no record, not whole in a window, no window,
+        // or a dynamic table): the view at its slot, which the host makes
+        // for exactly these (`record_windows::windowed`, the same rules),
+        // bounded by its own descriptor.
+        let fallback = self.heap_index(load, first, false)?;
+        let slot = self.s.m.select(c, ok, window, fallback);
+        let all = k(self, u32::MAX);
+        let bytes = self.s.m.select(c, ok, size, all);
         let base = self.s.m.select(c, ok, base, zero);
         let h = self.s.heap_handle(c, slot, false, false, (11, 0));
         Ok(PView { h, base, bytes })

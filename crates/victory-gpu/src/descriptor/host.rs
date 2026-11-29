@@ -198,6 +198,9 @@ pub(crate) struct HostHeap {
     /// them (`SLOT_ADDRESSES_AT`), two dwords per slot: the title address of
     /// the buffer view there.
     strides: Option<(ID3D12Resource, u64, usize)>,
+    /// `VICTORY_RECORD_BUFFERS`: the windows' eight strides dwords, once
+    /// made (`crate::record_windows`).
+    pub(crate) record_windows: std::sync::OnceLock<[u32; 8]>,
     /// `VICTORY_PORT_CBV=aligned` (`crate::port_cbv::aligned`), view heaps:
     /// a dword per slot, the 16-byte rows the constant buffer view there
     /// starts before the title's bytes (`t<SLOT_CBV_ROWS>`), in upload
@@ -1459,6 +1462,7 @@ impl HostHeap {
                 count
             },
             dynamic: extra,
+            record_windows: std::sync::OnceLock::new(),
             sampler,
             made: (0..count)
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
@@ -2751,11 +2755,6 @@ impl HostHeap {
         true
     }
 
-    /// The heap's id ([`HostHeap::id`]), for per-heap state elsewhere.
-    pub(crate) fn heap_id(&self) -> u64 {
-        self.id
-    }
-
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
     /// nothing: reads give zeros, writes are dropped.
     pub(crate) fn null_raw_uav_at(&self, index: u32) {
@@ -3095,6 +3094,13 @@ impl HostHeap {
         } else {
             first * 32
         }
+    }
+
+    /// The first slot shaders are given for a table made in dynamic slots
+    /// ([`HostHeap::table_offset`] of the first dynamic slot, by 32): every
+    /// table at or past it is no title table (`VICTORY_RECORD_BUFFERS`).
+    pub(crate) fn dynamic_from(&self) -> u32 {
+        self.table_offset(self.count) / 32
     }
 
     /// [`HostHeap::mirror`] for title slot `index`: with entries

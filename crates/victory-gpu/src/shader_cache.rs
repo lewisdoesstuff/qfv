@@ -223,6 +223,7 @@ mod tests {
                 byte_offset: 32,
                 shift: 5,
             }],
+            record_srvs: vec![1],
         }
     }
 
