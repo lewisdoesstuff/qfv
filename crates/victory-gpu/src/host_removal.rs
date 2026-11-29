@@ -93,19 +93,26 @@ fn say_removal_context() {
         }
     }
     // With device-removed data on (any form of `VICTORY_D3D12_DRED`): the
-    // runtime's data too, unless a submission's own report has just asked
-    // for it. Such a report came only from the three places that wait for
+    // runtime's data too, unless a submission's own report is in the log
+    // already. Such a report came only from the three places that wait for
     // a submission; a removal found anywhere else (a view being made, a
-    // tile mapped) printed none of it. Without the lookups in our own
-    // tables: whoever calls may hold their locks.
+    // tile mapped) printed none of it, and one still being made when the
+    // run ended never reached the log (run 827). Without the lookups in our
+    // own tables: whoever calls may hold their locks.
+    // (Not when this thread's own report follows, in `fail`'s text.)
     if dred_any()
-        && !DATA_SAID.load(Ordering::Relaxed)
+        && !DATA_DONE.load(Ordering::Relaxed)
+        && !DATA_OWED.with(std::cell::Cell::get)
         && let Some(host) = host()
     {
         tracing::error!(
             "device-removed data, asked where the removal was found{}",
             host.removal_data_of(&[], false)
         );
+        if DATA_OWED.with(|o| o.replace(false)) {
+            DATA_DONE.store(true, Ordering::Relaxed);
+            DATA_MAKING.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -130,7 +137,9 @@ impl Host {
     /// failed). Run 277's report had neither a fault nor a breadcrumb, and
     /// nothing in it said whether the runtime had been asked in vain.
     pub(super) fn removal_data_of(&self, runs: &[&HostList], tables: bool) -> String {
-        DATA_SAID.store(true, Ordering::Relaxed);
+        if !DATA_OWED.with(|o| o.replace(true)) {
+            DATA_MAKING.fetch_add(1, Ordering::Relaxed);
+        }
         let said = dred_any();
         let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
             return if said {

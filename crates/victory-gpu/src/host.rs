@@ -392,9 +392,18 @@ pub(crate) use removal::log_removal_context;
 #[cfg(test)]
 use removal::removal_context;
 
-/// Whether [`Host::removal_data`] was asked for (once is enough for
-/// [`log_removal_context`]).
-static DATA_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether a [`Host::removal_data`] report has reached the log (in
+/// [`fail`]'s text), and how many threads are still making one: [`fail`]
+/// waits for them before the run ends (run 827: a thread waiting on a
+/// submission took the report, the submitting thread failed and exited
+/// first, and the DRED op never reached the log; as run 377's context).
+static DATA_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static DATA_MAKING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+thread_local! {
+    /// This thread is making a [`Host::removal_data`] report not yet in the log.
+    static DATA_OWED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// Time spent in submissions since the last frame-rate line, in
 /// microseconds: preparing them on the CPU (title memory copies, texture
@@ -653,6 +662,18 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         }
     }
     tracing::error!("{text}");
+    if DATA_OWED.with(|o| o.replace(false)) {
+        DATA_DONE.store(true, Ordering::Relaxed);
+        DATA_MAKING.fetch_sub(1, Ordering::Relaxed);
+    }
+    // Another thread's device-removed report, still being made: waited for
+    // (at most 10 s: it may wait on a lock this thread holds).
+    let waiting = std::time::Instant::now();
+    while DATA_MAKING.load(Ordering::Relaxed) > 0
+        && waiting.elapsed() < std::time::Duration::from_secs(10)
+    {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     // Tests have no log: the reason goes to their output.
     #[cfg(test)]
     eprintln!("host GPU failure: {text}");
