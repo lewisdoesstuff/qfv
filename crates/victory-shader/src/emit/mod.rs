@@ -438,7 +438,59 @@ pub struct HostShader {
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
 }
 
+/// Root SRVs that are the host's own (not a title view): root descriptors in
+/// the host's root signature, 2 dwords each, whatever `VICTORY_ROOT_SRV_DIRECT`.
+pub fn host_owned_srv(slot: u8) -> bool {
+    [
+        SLOT_STRIDES,
+        SLOT_RECORD_MAP,
+        SLOT_MEMORY,
+        SLOT_CBV_ROWS,
+        SLOT_RECORDS,
+        SLOT_ROOT_PARAMS,
+    ]
+    .contains(&slot)
+        || (ROOT_SRV0..ROOT_SRV0 + 16).contains(&slot)
+}
+
+/// Root UAVs that are the host's own (see [`host_owned_srv`]).
+pub fn host_owned_uav(slot: u8) -> bool {
+    slot == SLOT_FAULTS || slot == SLOT_RECORD_VERIFY
+}
+
+/// The root dwords one root signature holds (D3D12's limit): the stages of a
+/// pipeline share them.
+pub const ROOT_SIGNATURE_DWORDS: u32 = 64;
+
+/// The root dwords a graphics stage keeps to with `VICTORY_RECORD_ROOTS`
+/// (half of [`ROOT_SIGNATURE_DWORDS`]: a vertex or mesh stage and a pixel
+/// stage fit together whatever their pairing). Run 714: 165 pipelines of
+/// such pairs had 65-79 dwords and were refused; without root views of
+/// tables they had 32-41.
+pub const STAGE_ROOT_DWORDS: u32 = ROOT_SIGNATURE_DWORDS / 2;
+
 impl HostShader {
+    /// The root dwords the host's root signature gives this stage
+    /// (`victory_gpu::pipeline::host`, which checks this against the
+    /// parameters it makes): the user data as root constants, each root CBV
+    /// and each of the host's own root SRVs and UAVs a root descriptor of 2,
+    /// and each of the title's a one-view table of 1 (`bounded`, the host's
+    /// default) or a root descriptor of 2.
+    pub fn root_dwords(&self, bounded: bool) -> u32 {
+        let title = if bounded { 1 } else { 2 };
+        let srvs: u32 = self
+            .root_srvs
+            .iter()
+            .map(|&s| if host_owned_srv(s) { 2 } else { title })
+            .sum();
+        let uavs: u32 = self
+            .root_uavs
+            .iter()
+            .map(|&s| if host_owned_uav(s) { 2 } else { title })
+            .sum();
+        self.user_data_dwords() + 2 * self.root_cbvs.len() as u32 + srvs + uavs
+    }
+
     /// Size of the user-data buffer the shader declares, in dwords (a
     /// multiple of 4; 0 when it reads none). Root constants must cover it.
     pub fn user_data_dwords(&self) -> u32 {
@@ -475,6 +527,60 @@ pub struct UserData {
 /// already translated came out changed (an extra evaluation in each), for
 /// the sake of 9 that did not translate.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    within_root_budget(translate_unbudgeted(container)?, || {
+        translate_unbudgeted(container)
+    })
+}
+
+/// `VICTORY_RECORD_ROOTS`: a translation whose root dwords pass its stage's
+/// budget ([`STAGE_ROOT_DWORDS`] for a graphics stage, all of
+/// [`ROOT_SIGNATURE_DWORDS`] for compute) is made again with fewer root views
+/// of tables: P's last first, then K's (`lower::raw_cbv::with_view_limits`;
+/// a view left out is read from its table as without the switch). The same
+/// program always comes out the same.
+fn within_root_budget(
+    mut sh: HostShader,
+    again: impl Fn() -> Result<HostShader, ShaderError>,
+) -> Result<HostShader, ShaderError> {
+    if !record_roots_on() {
+        return Ok(sh);
+    }
+    let budget = if sh.stage == HwStage::Cs {
+        ROOT_SIGNATURE_DWORDS
+    } else {
+        STAGE_ROOT_DWORDS
+    };
+    let places = |slots: &[u8], first: u8| -> Vec<u32> {
+        let mut v: Vec<u32> = slots
+            .iter()
+            .filter(|&&s| (first..first + 16).contains(&s))
+            .map(|&s| u32::from(s - first))
+            .collect();
+        v.sort_unstable();
+        v
+    };
+    while sh.root_dwords(true) > budget {
+        let mut k = places(&sh.root_cbvs, ROOT_CBV0);
+        let mut p = places(&sh.root_srvs, ROOT_SRV0);
+        if k.is_empty() && p.is_empty() {
+            break;
+        }
+        // Each view left out saves its 2 dwords (the last one the
+        // parameters' 2 too; a constant buffer back in its table may need
+        // the rows' 2, which the next turn sees).
+        let over = sh.root_dwords(true) - budget;
+        for _ in 0..over.div_ceil(2) {
+            if p.pop().is_none() {
+                k.pop();
+            }
+        }
+        let limit = |v: &[u32]| v.last().map_or(0, |&last| last + 1);
+        sh = lower::raw_cbv::with_view_limits((limit(&k), limit(&p)), &again)?;
+    }
+    Ok(sh)
+}
+
+fn translate_unbudgeted(container: &[u8]) -> Result<HostShader, ShaderError> {
     match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))

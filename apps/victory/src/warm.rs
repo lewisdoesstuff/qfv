@@ -18,6 +18,9 @@ pub struct Options {
     pub limit: Option<usize>,
     pub compute_only: bool,
     pub dry_run: bool,
+    /// Translate the plan's shaders and count each pipeline's root dwords
+    /// (`--check-roots`); compile nothing.
+    pub check_roots: bool,
     pub save_minutes: u64,
     /// Skip the running-game refusal (the caller checked).
     pub force: bool,
@@ -99,6 +102,29 @@ pub fn run(o: Options) -> Result<()> {
     let (compute, graphics) = plan.counts();
     let jobs = o.jobs.unwrap_or_else(cores);
     println!("to make      {compute} compute, {graphics} graphics on {jobs} threads");
+    if o.check_roots {
+        let started = std::time::Instant::now();
+        let c = plan.check_roots(jobs);
+        println!(
+            "root dwords  {} pipelines checked in {:.1} s ({} with a shader that does not translate): the most {}, {} past {}",
+            c.checked,
+            started.elapsed().as_secs_f64(),
+            c.untranslated,
+            c.most,
+            c.over.len(),
+            victory_shader::emit::ROOT_SIGNATURE_DWORDS
+        );
+        for (shaders, d) in &c.over {
+            println!("  over       {d} dwords: {shaders}");
+        }
+        if !c.over.is_empty() {
+            bail!(
+                "{} pipelines past the root signature's 64 dwords",
+                c.over.len()
+            );
+        }
+        return Ok(());
+    }
     if o.dry_run || compute + graphics == 0 {
         return Ok(());
     }

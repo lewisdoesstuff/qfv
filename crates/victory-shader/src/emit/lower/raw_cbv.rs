@@ -139,6 +139,27 @@ thread_local! {
     pub(crate) static TEST_K: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+thread_local! {
+    /// The places below which a table's constant buffers (K) and buffers (P)
+    /// become root views in this thread's translation: 16 each, unless
+    /// [`with_view_limits`] holds fewer (the root budget,
+    /// `crate::emit::within_root_budget`).
+    static VIEW_LIMITS: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((16, 16)) };
+}
+
+/// Runs `f` (a translation) with root views of tables only below places
+/// `limits` (K, P).
+pub(crate) fn with_view_limits<R>(limits: (u32, u32), f: impl FnOnce() -> R) -> R {
+    struct Restore((u32, u32));
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            VIEW_LIMITS.with(|l| l.set(self.0));
+        }
+    }
+    let _restore = Restore(VIEW_LIMITS.with(|l| l.replace(limits)));
+    f()
+}
+
 /// Whether a table's constant buffers and untyped buffers become root views.
 pub(crate) fn roots_k() -> bool {
     #[cfg(test)]
@@ -171,7 +192,9 @@ impl<'a> Lower<'a> {
         if !roots_k() {
             return None;
         }
+        let limit = VIEW_LIMITS.with(|l| l.get().0);
         self.table_place(u?, ResourceType::Cbv)
+            .filter(|&k| k < limit)
     }
 
     /// Slice P: the root SRV of table buffer `u` read untyped, or `None`.
@@ -184,7 +207,9 @@ impl<'a> Lower<'a> {
             return None;
         }
         let u = u?;
-        let j = self.table_place(u, ResourceType::Srv)?;
+        let j = self
+            .table_place(u, ResourceType::Srv)
+            .filter(|&j| j < VIEW_LIMITS.with(|l| l.get().1))?;
         let p = self.x.p;
         let all = self.descriptors.iter().all(|(&((b, i), sampler), &src)| {
             if sampler || !self.used_kind(src).is_some_and(|v| std::ptr::eq(v, u)) {
