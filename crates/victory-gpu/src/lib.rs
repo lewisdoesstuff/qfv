@@ -234,6 +234,9 @@ pub mod frame;
 #[cfg(windows)]
 pub mod framelog;
 mod front_cache;
+// A list's recorded calls in one buffer (`VICTORY_FRONT_CACHE` P3).
+#[cfg(windows)]
+mod call_arena;
 mod gating_priority;
 #[cfg(windows)]
 mod hang_marks;

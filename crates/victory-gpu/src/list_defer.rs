@@ -85,8 +85,8 @@ pub(crate) fn recording_for() -> usize {
     FOR.get()
 }
 
-/// A recorded call.
-pub(crate) type Rec = Box<dyn FnOnce() + Send>;
+/// Recorded calls (`crate::call_arena`).
+use crate::call_arena::Recs;
 
 /// Arguments that hold raw pointers, moved into a recorded call. Sound
 /// because what they point to is either an owned copy moved along with
@@ -107,18 +107,15 @@ impl<T> Own<T> {
     }
 }
 
-/// `count` values at `ptr` as an owned copy; `None` for a null pointer.
-pub(crate) fn copy<T: Copy>(ptr: *const T, count: usize) -> Option<Box<[T]>> {
-    if ptr.is_null() {
-        return None;
-    }
-    // SAFETY: the title passes `count` values at `ptr`.
-    Some(unsafe { std::slice::from_raw_parts(ptr, count) }.into())
+/// `count` values at `ptr` as a copy the recorded call holds
+/// (`crate::call_arena::copy`).
+pub(crate) fn copy<T: Copy>(ptr: *const T, count: usize) -> crate::call_arena::Args<T> {
+    crate::call_arena::copy(ptr, count)
 }
 
 /// The pointer a recorded call passes for a copy made by [`copy`].
-pub(crate) fn ptr<T>(copied: &Option<Box<[T]>>) -> *const T {
-    copied.as_ref().map_or(std::ptr::null(), |b| b.as_ptr())
+pub(crate) fn ptr<T: Copy>(copied: &crate::call_arena::Args<T>) -> *const T {
+    crate::call_arena::ptr(copied)
 }
 
 /// A list's recorded calls once closed: done when they have run.
@@ -146,7 +143,7 @@ impl Job {
 /// it runs them as they come), and its last closed recording's job.
 #[derive(Default)]
 pub(crate) struct Deferred {
-    inner: Mutex<(Option<Vec<Rec>>, Option<Arc<Job>>)>,
+    inner: Mutex<(Option<Recs>, Option<Arc<Job>>)>,
     /// `VICTORY_RESET_DEFER`: the open recording begins with a reset that
     /// runs only once this is met ([`Gate`]); its job is held until then.
     gate: Mutex<Option<Gate>>,
@@ -236,8 +233,8 @@ pub(crate) fn defer_reset(this: This, upto: u64, body: impl FnOnce() + Send + 's
         return false;
     }
     let prev = inner.1.take();
-    let mut recs: Vec<Rec> = Vec::with_capacity(256);
-    recs.push(Box::new(body));
+    let mut recs = Recs::fresh();
+    recs.push(body);
     inner.0 = Some(recs);
     *d.gate.lock().unwrap_or_else(|e| e.into_inner()) = Some(Gate {
         prev,
@@ -281,7 +278,7 @@ impl Deferred {
     /// Starts a recording (`recording`) or runs calls as they come.
     pub(crate) fn begin_as(&self, recording: bool) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.0 = recording.then(|| Vec::with_capacity(256));
+        inner.0 = recording.then(Recs::fresh);
     }
 }
 
@@ -312,7 +309,7 @@ pub(crate) fn push(this: This, call: impl FnOnce() + Send + 'static) {
     let mut inner = d.inner.lock().unwrap_or_else(|e| e.into_inner());
     match inner.0.as_mut() {
         Some(recs) => {
-            recs.push(Box::new(call));
+            recs.push(call);
             COUNTS[1].fetch_add(1, Relaxed);
         }
         // Not recording after all (a racing reset): run it now.
@@ -342,7 +339,7 @@ pub(crate) fn close(this: This, close: impl FnOnce() + Send + 'static) -> bool {
     let Some(mut recs) = inner.0.take() else {
         return false;
     };
-    recs.push(Box::new(close));
+    recs.push(close);
     let job = Arc::new(Job {
         done: Mutex::new(false),
         ran: Condvar::new(),
@@ -423,7 +420,11 @@ pub(crate) fn before_reset(this: This) {
     }
     let open = d.inner.lock().unwrap_or_else(|e| e.into_inner()).0.take();
     if let Some(recs) = open {
-        run_now(|| recs.into_iter().for_each(|r| r()));
+        run_now(move || {
+            let mut recs = recs;
+            recs.run_all(|r| r());
+            recs.recycle();
+        });
     }
 }
 
@@ -439,10 +440,10 @@ pub(crate) fn after_reset(this: This) {
 
 /// The pool: closed recordings in the order given, run by its threads.
 struct Pool {
-    queue: Mutex<VecDeque<(Vec<Rec>, Arc<Job>)>>,
+    queue: Mutex<VecDeque<(Recs, Arc<Job>)>>,
     /// `VICTORY_RESET_DEFER`: recordings held until their [`Gate`] is met,
     /// in the order given, with when they were held.
-    held: Mutex<Vec<(Gate, Vec<Rec>, Arc<Job>, std::time::Instant)>>,
+    held: Mutex<Vec<(Gate, Recs, Arc<Job>, std::time::Instant)>>,
     /// Waited on by the first [`workers`] threads, which always take work.
     ready: Condvar,
     /// Waited on (with a timeout) by the wide half, which takes work only
@@ -461,7 +462,7 @@ impl Pool {
     }
 
     /// [`Pool::give`] once `gate` is met (at once without one).
-    fn give_after(&self, recs: Vec<Rec>, job: Arc<Job>, gate: Option<Gate>) {
+    fn give_after(&self, recs: Recs, job: Arc<Job>, gate: Option<Gate>) {
         let Some(gate) = gate else {
             return self.give(recs, job);
         };
@@ -481,7 +482,7 @@ impl Pool {
         if HELD.load(Relaxed) == 0 {
             return;
         }
-        let free: Vec<(Vec<Rec>, Arc<Job>)> = {
+        let free: Vec<(Recs, Arc<Job>)> = {
             let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
             let mut free = Vec::new();
             let mut i = 0;
@@ -502,7 +503,7 @@ impl Pool {
         }
     }
 
-    fn give(&self, recs: Vec<Rec>, job: Arc<Job>) {
+    fn give(&self, recs: Recs, job: Arc<Job>) {
         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         q.push_back((recs, job));
         COUNTS[5].fetch_max(q.len() as u64, Relaxed);
@@ -576,7 +577,8 @@ impl Pool {
             // nothing waits for it for ever (a submission, a reset,
             // `crate::ecl_async`) and nothing submits a list left open.
             let was_for = FOR.replace(job.list);
-            for r in recs {
+            let mut recs = recs;
+            recs.run_all(|r| {
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(r)).is_err() {
                     FAILED.fetch_add(1, Relaxed);
                     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -586,7 +588,8 @@ impl Pool {
                         )
                     });
                 }
-            }
+            });
+            recs.recycle();
             FOR.set(was_for);
             if inverted {
                 ORDER[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
@@ -789,10 +792,11 @@ mod pool_tests {
                             ran: Condvar::new(),
                             list: 0,
                         });
-                        let rec: Rec = Box::new(move || {
+                        let mut recs = Recs::fresh();
+                        recs.push(move || {
                             ran.fetch_add(1, Relaxed);
                         });
-                        pool.give(vec![rec], job.clone());
+                        pool.give(recs, job.clone());
                         jobs.push(job);
                         // Now and then all threads asleep before the next.
                         if n % 50 == 0 {
