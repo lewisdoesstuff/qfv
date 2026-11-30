@@ -90,8 +90,56 @@ static COPIES: Mutex<Vec<(u64, u64, u64, bool)>> = Mutex::new(Vec::new());
 /// copy has shader writes pending at recording / at release, 4 unused,
 /// 5 released while a flight was in the air, 6/7 flights in the air summed
 /// at recording / at release, 8 more flights at release than at recording,
-/// 9 left unmatched (dropped).
-static C: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+/// 9 left unmatched (dropped). gpu's join (df72ac518): 10/11 arguments
+/// overlapped / covered by an unordered buffer view of a shader-visible
+/// heap at recording, 12/13 the same for counts; 14-17 arguments by their
+/// host copy's kind (`Shadow::kind`: in place, C4-table card copy, card
+/// copy, PC copy), 18-21 of them those overlapped; 22 the unordered buffer
+/// views at the last look (kept).
+static C: [AtomicU64; 23] = [const { AtomicU64::new(0) }; 23];
+
+/// Unordered-access buffer views in shader-visible heaps (what a shader
+/// storing through a buffer picked by computed index can reach; run 924):
+/// sorted by start, with the most end up to each, made again at most every
+/// 500 ms (gpu, df72ac518).
+struct Uavs {
+    at: Option<std::time::Instant>,
+    starts: Vec<u64>,
+    most_end: Vec<u64>,
+}
+
+static UAVS: Mutex<Uavs> = Mutex::new(Uavs {
+    at: None,
+    starts: Vec::new(),
+    most_end: Vec::new(),
+});
+
+/// Whether [a, b) is overlapped by an unordered view, and covered whole by one.
+fn under_uav(a: u64, b: u64) -> (bool, bool) {
+    let mut u = UAVS.lock().unwrap_or_else(|e| e.into_inner());
+    if u.at.is_none_or(|t| t.elapsed().as_millis() >= 500) {
+        let mut v = crate::descriptor::unordered_buffer_ranges();
+        v.sort_unstable();
+        u.starts = v.iter().map(|r| r.0).collect();
+        let mut most = 0;
+        u.most_end = v
+            .iter()
+            .map(|r| {
+                most = most.max(r.1);
+                most
+            })
+            .collect();
+        u.at = Some(std::time::Instant::now());
+        C[22].store(v.len() as u64, Relaxed);
+    }
+    let most_before = |x: u64, inclusive: bool| {
+        let n = u
+            .starts
+            .partition_point(|&s| if inclusive { s <= x } else { s < x });
+        if n == 0 { 0 } else { u.most_end[n - 1] }
+    };
+    (most_before(b, false) > a, most_before(a, true) >= b)
+}
 static MOST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// An indirect command recorded: its arguments (`args`, at `at`, `len`
@@ -107,6 +155,19 @@ pub(crate) fn recorded(
     C[2].fetch_add(u64::from(args.writes_pending()), Relaxed);
     C[6].fetch_add(f, Relaxed);
     MOST[0].fetch_max(f, Relaxed);
+    let (over, whole) = under_uav(at, at + len.max(1));
+    C[10].fetch_add(u64::from(over), Relaxed);
+    C[11].fetch_add(u64::from(whole), Relaxed);
+    let kind = args.kind().min(3);
+    C[14 + kind].fetch_add(1, Relaxed);
+    if over {
+        C[18 + kind].fetch_add(1, Relaxed);
+    }
+    if let Some((_, count_at)) = count {
+        let (over, whole) = under_uav(count_at, count_at + 4);
+        C[12].fetch_add(u64::from(over), Relaxed);
+        C[13].fetch_add(u64::from(whole), Relaxed);
+    }
     {
         let mut copies = COPIES.lock().unwrap_or_else(|e| e.into_inner());
         let mut note = |s: &Arc<crate::shadow::Shadow>, is_count: bool| {
@@ -206,7 +267,17 @@ fn line() {
         }
         *at = Some(now);
     }
-    let c: Vec<u64> = C.iter().map(|a| a.swap(0, Relaxed)).collect();
+    let c: Vec<u64> = C
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            if i == 22 {
+                a.load(Relaxed)
+            } else {
+                a.swap(0, Relaxed)
+            }
+        })
+        .collect();
     let avg = |sum: u64, n: u64| if n == 0 { 0.0 } else { sum as f64 / n as f64 };
     let copies = {
         let mut copies = COPIES.lock().unwrap_or_else(|e| e.into_inner());
@@ -244,7 +315,7 @@ fn line() {
         })
         .collect();
     tracing::info!(
-        "indirect commands (VICTORY_EI_DIAG), last 2 s: {} recorded, {} ranges released; ranges whose copy has shader writes pending {} at recording, {} at release; released with a flight in the air {}; flights in the air {:.2} at recording (most {}), {:.2} at release (most {}); {} released with more flights in the air than at recording; {} dropped unmatched; by owner (reaudit §3.5): {}; their host copies (title start + bytes, commands): {}",
+        "indirect commands (VICTORY_EI_DIAG), last 2 s: {} recorded, {} ranges released; ranges whose copy has shader writes pending {} at recording, {} at release; released with a flight in the air {}; flights in the air {:.2} at recording (most {}), {:.2} at release (most {}); {} released with more flights in the air than at recording; {} dropped unmatched; under an unordered buffer view of the shader heaps ({} views): arguments overlapped {} (covered {}), counts overlapped {} (covered {}); arguments by host copy: in place {} (overlapped {}), C4-table card copy {} ({}), card copy {} ({}), PC copy {} ({}); by owner (reaudit §3.5): {}; their host copies (title start + bytes, commands): {}",
         c[0],
         c[1],
         c[2],
@@ -256,6 +327,19 @@ fn line() {
         MOST[1].swap(0, Relaxed),
         c[8],
         c[9],
+        c[22],
+        c[10],
+        c[11],
+        c[12],
+        c[13],
+        c[14],
+        c[18],
+        c[15],
+        c[19],
+        c[16],
+        c[20],
+        c[17],
+        c[21],
         owners.join("; "),
         copies,
     );

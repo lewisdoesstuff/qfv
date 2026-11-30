@@ -252,6 +252,23 @@ pub(crate) fn buffer_slots_reaching(ranges: &[(u64, u64)]) -> Vec<u64> {
     all
 }
 
+/// Diagnostics (`crate::ei_diag`): the title memory every unordered-access
+/// buffer view in a shader-visible heap reaches (start, end), unsorted.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn unordered_buffer_ranges() -> Vec<(u64, u64)> {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut all = Vec::new();
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped), and the
+        // registry's lock is held.
+        let heap = unsafe { &*(at as *const Heap) };
+        if let Some(Some(host)) = heap.host.get() {
+            host.unordered_buffer_ranges(&mut all);
+        }
+    }
+    all
+}
+
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap.
 #[cfg(windows)]

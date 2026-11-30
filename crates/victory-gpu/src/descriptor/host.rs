@@ -2390,6 +2390,28 @@ impl HostHeap {
         c
     }
 
+    /// Diagnostics (`crate::ei_diag`): the title memory of every buffer
+    /// slot holding an unordered-access view (start, end): what a shader
+    /// storing through a buffer picked by computed index can reach.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn unordered_buffer_ranges(&self, out: &mut Vec<(u64, u64)>) {
+        let keys = self.keys();
+        for index in self.buffer_slots() {
+            let Some(key) = keys.get(index as usize).filter(|&k| k != 0) else {
+                continue;
+            };
+            let Some(view) = view_at(key as u32, (key >> 32) as u32) else {
+                continue;
+            };
+            if !matches!(view, View::Unordered(..) | View::Placed(true, ..)) {
+                continue;
+            }
+            if let Some((address, len)) = buffer_range(&view) {
+                out.push((address, address + len.max(1)));
+            }
+        }
+    }
+
     pub(crate) fn buffer_slots(&self) -> Vec<u32> {
         if bits::buffer_bits() {
             return bits::listed(&self.buffer_bits, None);
