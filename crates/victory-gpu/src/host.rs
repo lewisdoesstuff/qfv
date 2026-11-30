@@ -9943,6 +9943,7 @@ impl HostList {
         // on the wide workers (and this thread) before the next step that
         // may write title memory, and at the end ([`wide_textures`]).
         let wide_tex = wide_textures();
+        let lean = submit_lean();
         let mut due: Vec<std::sync::Arc<crate::texture::Staging>> = Vec::new();
         let refresh_due = |due: &mut Vec<std::sync::Arc<crate::texture::Staging>>| {
             if due.is_empty() {
@@ -9962,7 +9963,12 @@ impl HostList {
             if wide_tex && !matches!(step, Step::Texture(_) | Step::Refresh(..)) {
                 refresh_due(&mut due);
             }
-            let started = std::time::Instant::now();
+            // `VICTORY_SUBMIT_LEAN`: the clock read only for the steps whose
+            // time is counted (copies and fills; runs with diagnostics).
+            let started = (!lean
+                || matches!(step, Step::Copy(..) | Step::Fill(..))
+                || cfg!(feature = "diagnostics"))
+            .then(std::time::Instant::now);
             let copied = match step {
                 &Step::Copy(dst, src, len) => {
                     budget!(StepCopy);
@@ -10065,7 +10071,10 @@ impl HostList {
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::Runs, 1);
-                        add(C::RunUs, started.elapsed().as_micros() as u64);
+                        add(
+                            C::RunUs,
+                            started.map_or(0, |s| s.elapsed().as_micros() as u64),
+                        );
                     }
                     continue;
                 }
@@ -10104,11 +10113,22 @@ impl HostList {
                     continue;
                 }
             };
-            preparing(0, started.elapsed().as_micros() as u64);
+            preparing(0, started.map_or(0, |s| s.elapsed().as_micros() as u64));
             preparing(1, copied as u64);
         }
         refresh_due(&mut due);
     }
+}
+
+/// `VICTORY_SUBMIT_LEAN` (toggled!, off; flips in-run): cpath, main 11-30,
+/// after run 946's trace of the submitting thread (31 ms a frame on the
+/// processor, `run_deferred` 13.5 of it): a submission's steps read the
+/// clock only where the time is counted (copies and fills, the frame
+/// line's "copies"), not for every refresh, texture, run and shader write
+/// (`Instant::now` and `elapsed` 1.4 ms a frame). (The batch's maps hash by
+/// `crate::heap_spans::Quick` with or without it: SipHash ~0.8.)
+pub(crate) fn submit_lean() -> bool {
+    crate::toggled!("VICTORY_SUBMIT_LEAN")
 }
 
 /// Whether a submission's texture refreshes run together on the wide
@@ -10290,13 +10310,13 @@ struct Batch {
     /// the heap's buffers ready adds some 4,100 copies, and searching them
     /// for every refresh of a submission was tens of millions of
     /// comparisons a frame.
-    index: std::collections::HashMap<usize, usize>,
+    index: crate::heap_spans::Map<usize, usize>,
     /// With [`refresh_once`]: the ranges of title addresses of each copy
     /// brought up to date in this submission that no step of ours has
     /// written since (one, or with [`refresh_disjoint`] the ranges copied).
     current: Ranges,
     /// Staging buffers (by address) refreshed since the last title write.
-    textures: std::collections::HashSet<usize>,
+    textures: crate::heap_spans::Set<usize>,
     /// Title ranges the submission's shaders are declared to write so far
     /// and the places of the copies held for them, sorted and apart: what
     /// the shaders write reaches title memory in the copy-back after the
@@ -10308,7 +10328,7 @@ struct Batch {
     /// With [`a_bulk`]: the big copies (by address) refreshed whole in this
     /// submission since the last step that wrote their title memory, with
     /// their spans.
-    bulk: std::collections::HashMap<usize, (usize, usize)>,
+    bulk: crate::heap_spans::Map<usize, (usize, usize)>,
 }
 
 /// Whether a copy this big (`VICTORY_A_BULK_MB`, 128) in the card's memory
@@ -10369,7 +10389,7 @@ pub(crate) fn a_bulk() -> bool {
 /// (returned as address and bytes, and noted); later ones are done already
 /// (`None`).
 fn bulk_ask(
-    bulk: &mut std::collections::HashMap<usize, (usize, usize)>,
+    bulk: &mut crate::heap_spans::Map<usize, (usize, usize)>,
     key: usize,
     span: (usize, usize),
 ) -> Option<(usize, usize)> {
@@ -10383,7 +10403,7 @@ fn bulk_ask(
 /// [`a_bulk`]: title memory `[at, end)` was written by a step of ours: the
 /// big copies holding any of it are asked whole again. Returns how many.
 fn bulk_written(
-    bulk: &mut std::collections::HashMap<usize, (usize, usize)>,
+    bulk: &mut crate::heap_spans::Map<usize, (usize, usize)>,
     at: usize,
     end: usize,
 ) -> usize {

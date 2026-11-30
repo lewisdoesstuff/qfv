@@ -7,7 +7,7 @@ use std::sync::Arc;
 /// (and only into it) makes the next ask whole again.
 #[test]
 fn a_big_copy_is_refreshed_whole_once_until_written() {
-    let mut bulk = std::collections::HashMap::new();
+    let mut bulk = crate::heap_spans::Map::default();
     let (a, b) = (1usize, 2usize);
     let (span_a, span_b) = ((0x1000_0000, 0x1ae0_0000), (0x4000_0000, 0x4800_0000));
     assert_eq!(
