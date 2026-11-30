@@ -1,4 +1,5 @@
-//! `VICTORY_ALLOC_FREE` (off unless set; flips in-run under `VICTORY_AB`):
+//! `VICTORY_ALLOC_FREE` (on unless `0`, since run 945: wall -1.1 ms, within
+//! noise, 4 of 6 cycles; flips in-run under `VICTORY_AB`):
 //! allocations the house frame made per call, made once and reused
 //! (reaudit, from run 861's allocator stacks; cpath's frame-chain-861
 //! "open for others"):
@@ -16,7 +17,7 @@ pub(crate) fn on() -> bool {
     if let Some(on) = TEST_ON.with(|t| t.get()) {
         return on;
     }
-    crate::toggled!("VICTORY_ALLOC_FREE")
+    crate::toggled!("VICTORY_ALLOC_FREE", on)
 }
 
 #[cfg(test)]
