@@ -2977,6 +2977,12 @@ mod tests {
     }
 
     fn quick_lookups_by(find: fn(u32, u32) -> Option<View>, base: usize) {
+        // Made-up resources: entries (`VICTORY_RECORD_TEXTURES`,
+        // `VICTORY_FILL_INDEX`) look into the resource a view names.
+        #[cfg(windows)]
+        if crate::record_textures::on() {
+            return;
+        }
         let null = std::ptr::null();
         let slots = [0u64; 3 * 4];
         let a = slots.as_ptr() as u64;
