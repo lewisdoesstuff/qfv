@@ -421,6 +421,40 @@ fn readers_line() {
         hp(6),
         LARGEST[1].swap(0, Relaxed),
     );
+    // The buffer-by-index sizing: which shaders, and the memory the heaps'
+    // buffer slots reach.
+    let taken = STRIDES.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some((shaders, pipelines)) = taken {
+        let mut by: Vec<(&String, &(u64, bool))> = shaders.iter().collect();
+        by.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+        let storing = shaders.values().filter(|v| v.1).count();
+        let top: Vec<String> = by
+            .iter()
+            .take(24)
+            .map(|(h, (k, st))| {
+                format!(
+                    "{}{} {:.1}",
+                    &h[..h.len().min(12)],
+                    if *st { " (stores)" } else { "" },
+                    *k as f64 / n
+                )
+            })
+            .collect();
+        let c = crate::descriptor::buffer_slots_classes();
+        tracing::info!(
+            "T2 buffers by computed index (VICTORY_T2_READERS): {} shaders ({} of them store) in {} pipelines this window; stages a frame by shader: {}; the heaps' buffer slots by their memory's host copy: in place {}, C4-table card copy {}, card copy {}, copy in the PC's memory {}, none found {}, not made {}",
+            shaders.len(),
+            storing,
+            pipelines.len(),
+            top.join(", "),
+            c[0],
+            c[2],
+            c[4],
+            c[6],
+            c[8],
+            c[10]
+        );
+    }
 }
 
 /// T2 step 1's question (cpath/t2-design-2026-11-30.md, revision): what
@@ -433,8 +467,19 @@ static H: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 static LARGEST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static HEAP_PIPELINES: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 
-/// A shader stage bound for a draw or dispatch (pipeline `pipeline`).
-pub(crate) fn stage(heap_reads: bool, strides: bool, pipeline: usize) {
+/// The buffer-by-index sizing (gpu/buffer-index-sizing-2026-11-30.md): per
+/// translated shader that picks buffers by a computed index (strides), by
+/// its hash, the stages bound this window and whether it stores (to memory
+/// or through unordered views); and the pipelines they were bound in.
+type Strides = (
+    std::collections::HashMap<String, (u64, bool)>,
+    std::collections::HashSet<usize>,
+);
+static STRIDES: std::sync::Mutex<Option<Strides>> = std::sync::Mutex::new(None);
+
+/// A shader stage bound for a draw or dispatch (pipeline `pipeline`); with
+/// strides, its shader's hash and whether it stores.
+pub(crate) fn stage(heap_reads: bool, strides: bool, pipeline: usize, shader: &str, stores: bool) {
     H[0].fetch_add(1, Relaxed);
     if heap_reads {
         H[1].fetch_add(1, Relaxed);
@@ -445,6 +490,12 @@ pub(crate) fn stage(heap_reads: bool, strides: bool, pipeline: usize) {
     }
     if strides {
         H[2].fetch_add(1, Relaxed);
+        let mut s = STRIDES.lock().unwrap_or_else(|e| e.into_inner());
+        let (shaders, pipelines) = s.get_or_insert_with(Default::default);
+        shaders.entry(shader.to_string()).or_insert((0, stores)).0 += 1;
+        if pipelines.len() < 1 << 16 {
+            pipelines.insert(pipeline);
+        }
     }
     readers_line();
 }

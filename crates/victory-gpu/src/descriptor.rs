@@ -212,6 +212,25 @@ pub(crate) fn each_host_view_heap(mut f: impl FnMut(&host::HostHeap)) {
     }
 }
 
+/// T2 (`crate::t2census`): the title buffer slots of every shader-visible
+/// view heap, by their memory's host copy ([`host::HostHeap::buffer_slots_classes`]).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn buffer_slots_classes() -> [u64; 12] {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut all = [0u64; 12];
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped), and the
+        // registry's lock is held.
+        let heap = unsafe { &*(at as *const Heap) };
+        if let Some(Some(host)) = heap.host.get() {
+            for (a, c) in all.iter_mut().zip(host.buffer_slots_classes()) {
+                *a += c;
+            }
+        }
+    }
+    all
+}
+
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap.
 #[cfg(windows)]

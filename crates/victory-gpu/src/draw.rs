@@ -2011,6 +2011,8 @@ impl State {
                         .root_srvs
                         .contains(&victory_shader::emit::SLOT_STRIDES),
                     std::ptr::from_ref(p) as usize,
+                    &stage.shader.hash,
+                    t.stores,
                 );
             }
             STORES.set(t.stores);

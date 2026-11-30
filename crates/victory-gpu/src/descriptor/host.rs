@@ -2337,6 +2337,34 @@ impl HostHeap {
     }
 
     /// The title slots that hold buffer views.
+    /// T2 (`VICTORY_T2_READERS`, the buffer-by-index sizing,
+    /// gpu/buffer-index-sizing-2026-11-30.md): this heap's title slots that
+    /// hold buffer views, by what their memory's host copy is
+    /// (`Shadow::kind`: 0 the title's memory in place, 1 a card copy in the
+    /// C4 table, 2 a card copy out of it, 3 a copy in the PC's memory; 4 no
+    /// copy found; 5 the slot not made): counts, at even indices.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn buffer_slots_classes(&self) -> [u64; 12] {
+        let mut c = [0u64; 12];
+        let keys = self.keys();
+        for index in self.buffer_slots() {
+            let class = match keys.get(index as usize).filter(|&k| k != 0) {
+                None => 5,
+                Some(key) => match view_at(key as u32, (key >> 32) as u32)
+                    .as_ref()
+                    .and_then(buffer_range)
+                {
+                    None => 4,
+                    Some((address, len)) => {
+                        crate::shadow::find(address, len.max(1)).map_or(4, |s| s.kind())
+                    }
+                },
+            };
+            c[class * 2] += 1;
+        }
+        c
+    }
+
     pub(crate) fn buffer_slots(&self) -> Vec<u32> {
         if bits::buffer_bits() {
             return bits::listed(&self.buffer_bits, None);
