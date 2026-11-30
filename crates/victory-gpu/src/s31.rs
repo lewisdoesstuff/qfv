@@ -221,7 +221,7 @@ pub(crate) fn mapped(at: usize, len: usize, section: usize, offset: u64) {
     let tile = TILE as usize;
     let mut out = Vec::new();
     let mut p = at.div_ceil(tile);
-    while (p + 1) * tile <= at + len && p < PAGES {
+    while p < PAGES && (p + 1) * tile <= at.saturating_add(len) {
         let byte = offset + (p * tile - at) as u64;
         if byte.is_multiple_of(TILE) {
             let key = (section, byte / TILE);
@@ -241,7 +241,8 @@ pub(crate) fn unmapped(at: usize, len: usize) {
     let tile = TILE as usize;
     let mut out = Vec::new();
     let named = named_bits();
-    for p in at / tile..(at + len).div_ceil(tile).min(PAGES) {
+    // (Ranges up to the address space's end: `watch`'s tests.)
+    for p in at / tile..at.saturating_add(len).div_ceil(tile).min(PAGES) {
         named[p / 64].fetch_and(!(1 << (p % 64)), Relaxed);
         let v = keys()[p].swap(0, Relaxed);
         if let Some(key) = decode(v) {
