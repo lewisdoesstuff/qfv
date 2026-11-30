@@ -1111,6 +1111,50 @@ pub fn set_host_max_wave(lanes: u32) {
     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The bits of `VICTORY_HOST_FLOAT` (a TRANSLATION_SWITCHES member): shorter
+/// forms of the console's float operations. From foxhound 03ab73969's
+/// VICTORY_HOST_FLOAT (an idea taken, not merged).
+pub(crate) mod host_float {
+    /// `v_max_f32` and the like: the host's FMax/FMin as they are, without the
+    /// code that orders -0 below +0. DXIL lets either zero come out; NVIDIA
+    /// cards order them as the console does (foxhound's card test; ours:
+    /// `valu_tests::host_float_forms_give_the_spelled_out_bits`). Not exact by
+    /// the spec: a driver may still rewrite an FMax.
+    pub const MAX_MIN: u32 = 1;
+    /// `v_mul_legacy_f32` and the like: one compare of `min(|a|, |b|)` with 0,
+    /// not one of each factor; a value times itself plainly. Exact by DXIL's
+    /// rules.
+    pub const LEGACY: u32 = 2;
+    /// `v_med3_f32` of a value between two ordered constants: a minimum of a
+    /// maximum (rests on the host's zeros as `MAX_MIN` does).
+    pub const MED3: u32 = 4;
+    pub const ALL: u32 = 7;
+    /// Unset: none, as before.
+    pub const DEFAULT: u32 = 0;
+}
+
+/// `VICTORY_HOST_FLOAT`: a set of [`host_float`] bits (a number), unset
+/// [`host_float::DEFAULT`]; bits past [`host_float::ALL`] are ignored.
+pub(crate) fn host_float() -> u32 {
+    #[cfg(test)]
+    if let Some(bits) = TEST_HOST_FLOAT.get() {
+        return bits;
+    }
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| {
+        std::env::var("VICTORY_HOST_FLOAT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map_or(host_float::DEFAULT, |b| b & host_float::ALL)
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: these [`host_float`] bits, whatever the switch says.
+    pub(crate) static TEST_HOST_FLOAT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
 thread_local! {
     /// See [`take_needs`].
     static NEEDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -3583,6 +3627,9 @@ impl<'a> Lower<'a> {
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
+        if host_float() & host_float::MAX_MIN != 0 {
+            return r;
+        }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
         let either = self.s.m.bin(c, Bin::Or, ia, ib);
         let magnitude = self.s.m.i32(0x7FFF_FFFF);
@@ -3716,6 +3763,26 @@ impl<'a> Lower<'a> {
     /// is the smallest number among them).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
         let c = self.cur;
+        // Between two ordered constants: a minimum of a maximum, which gives
+        // the lower one for a NaN as the spelled-out form does.
+        if host_float() & host_float::MED3 != 0 {
+            let k = [a, b, third].map(|x| self.s.m.float_k(x));
+            let ordered = match k {
+                [None, Some(x), Some(y)] => Some((a, b, third, x, y)),
+                [Some(x), None, Some(y)] => Some((b, a, third, x, y)),
+                [Some(x), Some(y), None] => Some((third, a, b, x, y)),
+                _ => None,
+            };
+            if let Some((v, p, q, x, y)) = ordered
+                && !x.is_nan()
+                && !y.is_nan()
+                && x != y
+            {
+                let (low, high) = if x < y { (p, q) } else { (q, p) };
+                let t = self.binary(35, v, low);
+                return self.binary(36, t, high);
+            }
+        }
         let lo = self.binary(36, a, b);
         let hi = self.binary(35, a, b);
         let t = self.binary(36, hi, third);
@@ -3798,6 +3865,26 @@ impl<'a> Lower<'a> {
             return m;
         }
         let zero = self.s.m.f32(0);
+        // Exact by DXIL's own rules: +0 where a factor is 0 (FMin of a NaN
+        // and a 0 is the 0), the product where neither is (an underflow
+        // keeps its sign). A value times itself is never -0, and a constant
+        // factor is left to the form below, whose compare of it folds.
+        // Tests: a plain product, wrong on purpose (a differential must see it).
+        #[cfg(test)]
+        if host_float() & 8 != 0 {
+            return m;
+        }
+        if host_float() & host_float::LEGACY != 0 {
+            if a == b {
+                return m;
+            }
+            if self.s.m.float_k(a).is_none() && self.s.m.float_k(b).is_none() {
+                let (fa, fb) = (self.unary(6, a), self.unary(6, b));
+                let least = self.binary(36, fa, fb);
+                let z = self.s.m.cmp(c, pred::OEQ, least, zero);
+                return self.s.m.select(c, z, zero, m);
+            }
+        }
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
         let z = self.s.m.bin(c, Bin::Or, az, bz);

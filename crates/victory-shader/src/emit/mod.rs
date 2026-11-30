@@ -309,6 +309,8 @@ const TRANSLATION_SWITCHES: &[&str] = &[
     // The water light's tile lists, a slot a lane (`water_tile_slots.rs`; on unless `=0`).
     // It was read without being in the key (found 11-30).
     "VICTORY_WATER_TILE_SLOTS",
+    // Shorter float forms (`lower.rs` `host_float`).
+    "VICTORY_HOST_FLOAT",
 ];
 
 /// For a cube sample with gradients: whether its level is log2 of the

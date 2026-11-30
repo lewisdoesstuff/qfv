@@ -30,6 +30,48 @@ thread_local! {
     pub(crate) static SEEDS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
     /// The runs of the last module finished.
     pub(crate) static LAST: RefCell<Vec<Run>> = const { RefCell::new(Vec::new()) };
+    /// Floats as they are (for checks of float forms, `host_float`): FAbs,
+    /// Saturate, FMax, FMin and FMad are computed (FMax/FMin order -0 below
+    /// +0, as the card does, and give the other operand for one NaN), and
+    /// every other call that gives an f32 gives one of [`EDGES`] for most
+    /// seeds, so that zeros of both signs, infinities and NaN meet.
+    pub(crate) static FLOATS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The inputs [`FLOATS`] draws from (and, for the rest, a hash's bits).
+const EDGES: [f32; 12] = [
+    0.0, -0.0, 1.0, -1.0, 0.5, -3.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 1e-30, -1e-30, 3e38,
+];
+
+/// [`FLOATS`]: `dx.op` float call `name` with arguments `a` (the opcode
+/// first), computed where it is one of the modelled ones.
+fn float_op(name: &str, a: &[u64]) -> Option<u64> {
+    let f = |i: usize| f32::from_bits(a[i] as u32);
+    let bits = |x: f32| Some(u64::from(x.to_bits()));
+    let max_min = |x: f32, y: f32, max: bool| {
+        if x.is_nan() {
+            return y;
+        }
+        if y.is_nan() {
+            return x;
+        }
+        if x == 0.0 && y == 0.0 {
+            let (sx, sy) = (x.is_sign_negative(), y.is_sign_negative());
+            return if max == (sx && !sy) { y } else { x };
+        }
+        if (x > y) == max { x } else { y }
+    };
+    match (name, a.first().copied()?) {
+        (n, 6) if n.starts_with("dx.op.unary.f32") => bits(f32::from_bits(a[1] as u32 & 0x7FFF_FFFF)),
+        (n, 7) if n.starts_with("dx.op.unary.f32") => {
+            let x = f(1);
+            bits(if x.is_nan() { 0.0 } else { x.clamp(0.0, 1.0) + 0.0 })
+        }
+        (n, 35) if n.starts_with("dx.op.binary.f32") => bits(max_min(f(1), f(2), true)),
+        (n, 36) if n.starts_with("dx.op.binary.f32") => bits(max_min(f(1), f(2), false)),
+        (n, 46) if n.starts_with("dx.op.tertiary.f32") => bits(f(1) * f(2) + f(3)),
+        _ => None,
+    }
 }
 
 /// Called by `Shader::clean_up`: runs the module on [`SEEDS`] into [`LAST`].
@@ -269,6 +311,15 @@ pub(crate) fn run(m: &Module, seed: u64, steps: u64) -> Run {
                         // A compare-exchange's pair: (old, equal).
                         Some(&old) if *idx == 0 => old,
                         Some(_) => memory.get(&mix(0xa67, a)).copied().unwrap_or(0),
+                        // A field of a load's or sample's result: an input.
+                        None if FLOATS.get() && k == Kind::F32 => {
+                            let h = mix(a, u64::from(*idx));
+                            if h >> 61 != 0 {
+                                u64::from(EDGES[(h >> 32) as usize % EDGES.len()].to_bits())
+                            } else {
+                                h & 0xFFFF_FFFF
+                            }
+                        }
                         None => mix(a, u64::from(*idx)),
                     }
                 }
@@ -279,13 +330,25 @@ pub(crate) fn run(m: &Module, seed: u64, steps: u64) -> Run {
                     for &x in &a {
                         h = mix(h, x);
                     }
-                    match effects_of[*f as usize] {
+                    let floats = FLOATS.get() && k == Kind::F32;
+                    if floats && let Some(x) = float_op(&func.name, &a) {
+                        x
+                    } else if floats && effects_of[*f as usize] != Effect::Writes {
+                        let h = if effects_of[*f as usize] == Effect::Reads { mix(h, epoch) } else { h };
+                        if h >> 61 != 0 {
+                            u64::from(EDGES[(h >> 32) as usize % EDGES.len()].to_bits())
+                        } else {
+                            h & 0xFFFF_FFFF
+                        }
+                    } else {
+                        match effects_of[*f as usize] {
                         Effect::Pure | Effect::Lanes => h,
                         Effect::Reads => mix(h, epoch),
                         Effect::Writes => {
                             out.effects.push((func.name.clone(), a));
                             epoch = mix(epoch, h);
                             mix(h, epoch)
+                        }
                         }
                     }
                 }

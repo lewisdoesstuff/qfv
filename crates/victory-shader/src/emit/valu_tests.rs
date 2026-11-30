@@ -1788,3 +1788,82 @@ fn host_denormals_probe() {
         });
     }
 }
+
+/// On this machine's card (NVIDIA), each `VICTORY_HOST_FLOAT` form gives, to
+/// the bit, what the spelled-out form gives (NaNs: any NaN), over every pair
+/// of a set of numbers chosen for the edges: both zeros, products that round
+/// to a zero from factors that are not 0, values below the normal range,
+/// infinities and NaN. Adapted from foxhound 03ab73969's test of its forms.
+#[test]
+fn host_float_forms_give_the_spelled_out_bits() {
+    use super::lower::host_float::{LEGACY, MAX_MIN, MED3};
+    const ONE: u16 = 242;
+    const MINUS_ONE: u16 = 243;
+    const ZERO: u16 = 128;
+    let (a, b, c) = (vgpr(1), vgpr(2), vgpr(3));
+    let saturated = vop3_mod(0x110, 5, vgpr(1), vgpr(1), 0, 0, 0, 0, true);
+    let two = |x: [u32; 2], y: [u32; 2]| [x, y].concat();
+    let bodies: [(&str, Vec<u32>, u32); 16] = [
+        ("max", vop3(0x110, 0, a, b, 0).to_vec(), MAX_MIN),
+        ("min", vop3(0x10F, 0, a, b, 0).to_vec(), MAX_MIN),
+        ("max3", vop3(0x154, 0, a, b, c).to_vec(), MAX_MIN),
+        ("min3", vop3(0x151, 0, a, b, c).to_vec(), MAX_MIN),
+        ("max by 0", vop3(0x110, 0, a, ZERO, 0).to_vec(), MAX_MIN),
+        ("min of -a and b", vop3_mod(0x10F, 0, a, b, 0, 0, 1, 0, false).to_vec(), MAX_MIN),
+        ("med3 0 1", vop3(0x157, 0, a, ZERO, ONE).to_vec(), MED3),
+        ("med3 1 0", vop3(0x157, 0, ONE, a, ZERO).to_vec(), MED3),
+        ("med3 1 -1", vop3(0x157, 0, ONE, MINUS_ONE, a).to_vec(), MED3),
+        ("mul_legacy", vop3(0x107, 0, a, b, 0).to_vec(), LEGACY),
+        ("mul_legacy by itself", vop3(0x107, 0, a, a, 0).to_vec(), LEGACY),
+        ("mul_legacy by a constant", vop3(0x107, 0, a, MINUS_ONE, 0).to_vec(), LEGACY),
+        ("mul_legacy of a saturated", two(saturated, vop3(0x107, 0, vgpr(5), b, 0)), LEGACY),
+        ("mad_legacy", vop3(0x140, 0, a, b, c).to_vec(), LEGACY),
+        ("max of a mul_legacy", two(vop3(0x107, 5, a, b, 0), vop3(0x110, 0, vgpr(5), c, 0)), LEGACY | MAX_MIN),
+        ("min3 of a mul_legacy", two(vop3(0x107, 5, a, b, 0), vop3(0x151, 0, vgpr(5), c, a)), LEGACY | MAX_MIN),
+    ];
+    let numbers = [
+        0.0f32, -0.0, 1.0, -1.0, 0.3, -2.5e-7, 3e38, -3e38, 1e-30, -1e-30, 1e-40, -1e-40, 1e-20,
+        f32::INFINITY, f32::NEG_INFINITY, f32::NAN,
+    ];
+    let mut cases = Vec::new();
+    for (i, x) in numbers.iter().enumerate() {
+        for (j, y) in numbers.iter().enumerate() {
+            let z = numbers[(3 * i + j) % numbers.len()];
+            cases.push([x.to_bits(), y.to_bits(), z.to_bits(), 0]);
+        }
+    }
+    let mut wrong = Vec::new();
+    let mut same_dxil = Vec::new();
+    for (name, body, bits) in bodies {
+        let mut got: Vec<Vec<u32>> = Vec::new();
+        let mut written = Vec::new();
+        for bits in [0, bits] {
+            lower::TEST_HOST_FLOAT.set(Some(bits));
+            let shader = build_valu_cs(&body);
+            lower::TEST_HOST_FLOAT.set(None);
+            written.push(shader.dxil.clone());
+            let mut all = Vec::new();
+            run_cases_on(&shader, &cases, &[("hardware", false)], |_, _, _, r| all.push(r));
+            got.push(all);
+        }
+        if got[0].is_empty() {
+            eprintln!("no hardware device; skipped");
+            return;
+        }
+        if written[0] == written[1] {
+            same_dxil.push(name);
+        }
+        for (case, (&was, &is)) in cases.iter().zip(got[0].iter().zip(&got[1])) {
+            let (x, y) = (f32::from_bits(was), f32::from_bits(is));
+            if !(was == is || x.is_nan() && y.is_nan()) {
+                wrong.push(format!(
+                    "{name} (bits {bits}) of {:?}: {x} ({was:#x}), now {y} ({is:#x})",
+                    case.map(f32::from_bits)
+                ));
+            }
+        }
+    }
+    // (A form may be the spelled-out one, as `mul_legacy by a constant`.)
+    eprintln!("written as before: {same_dxil:?}");
+    assert!(wrong.is_empty(), "{} cases differ:\n{}", wrong.len(), wrong.join("\n"));
+}

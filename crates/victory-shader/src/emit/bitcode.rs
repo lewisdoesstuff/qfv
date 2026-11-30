@@ -330,6 +330,24 @@ impl Module {
         }
     }
 
+    /// The value of a float constant, also one written as an integer
+    /// constant's bits; `None` for anything else.
+    pub fn float_k(&self, v: V) -> Option<f32> {
+        let c = match v {
+            V::Const(c) => c,
+            V::Inst(i) => match self.insts[i as usize].op {
+                Op::Cast(Cast::Bitcast, V::Const(c)) => c,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        match &self.consts[c as usize].1 {
+            Const::Float(bits) => Some(f32::from_bits(*bits)),
+            Const::Int(x) => Some(f32::from_bits(*x as u32)),
+            _ => None,
+        }
+    }
+
     /// Gives constant `old` the content of `new` (both stay valid).
     pub fn replace_const(&mut self, old: V, new: V) {
         if let (V::Const(o), V::Const(n)) = (old, new) {

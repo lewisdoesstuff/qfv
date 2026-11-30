@@ -348,10 +348,40 @@ mod tests {
     #[test]
     #[ignore = "needs a folder of the title's containers"]
     fn trim_runs_as_untrimmed() {
-        use super::super::interp::{LAST, SEEDS};
+        differential(false, &|on| {
+            super::TEST_ON.set(on);
+            super::TEST_UNSOUND.set(
+                on == Some(true) && std::env::var_os(concat!("VICTORY", "_TRIM_DIFF_UNSOUND")).is_some(),
+            );
+        });
+    }
+
+    /// As [`trim_runs_as_untrimmed`], for `VICTORY_HOST_FLOAT`'s forms (the
+    /// bits in `VICTORY` + `_TRIM_DIFF_FLOAT`, default all; 8 adds a form
+    /// wrong on purpose) against the spelled-out ones, with the interpreter
+    /// computing floats and feeding zeros of both signs, infinities and NaN
+    /// (`interp::FLOATS`). The trim stays at its default both ways.
+    #[test]
+    #[ignore = "needs a folder of the title's containers"]
+    fn host_float_runs_as_spelled_out() {
+        let bits: u32 = std::env::var(concat!("VICTORY", "_TRIM_DIFF_FLOAT"))
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(crate::emit::lower::host_float::ALL);
+        differential(true, &|on| {
+            crate::emit::lower::TEST_HOST_FLOAT.set(on.map(|on| if on { bits } else { 0 }));
+        });
+    }
+
+    /// Each program of the folder translated twice (`set(Some(false))`, then
+    /// `set(Some(true))`; `set(None)` after) and run on [`interp`]'s seeds;
+    /// `floats`: with [`interp::FLOATS`].
+    fn differential(floats: bool, set: &dyn Fn(Option<bool>)) {
+        use super::super::interp::{FLOATS, LAST, SEEDS};
         let Some(dir) = std::env::var_os(concat!("VICTORY", "_TRIM_DIFF_DIR")) else {
             return;
         };
+        FLOATS.set(floats);
         let seeds: u64 = std::env::var(concat!("VICTORY", "_TRIM_DIFF_SEEDS"))
             .ok()
             .and_then(|s| s.parse().ok())
@@ -381,18 +411,14 @@ mod tests {
             let container = std::fs::read(f).unwrap();
             let mut runs = Vec::new();
             for on in [false, true] {
-                super::TEST_ON.set(Some(on));
-                super::TEST_UNSOUND.set(
-                    on && std::env::var_os(concat!("VICTORY", "_TRIM_DIFF_UNSOUND")).is_some(),
-                );
+                set(Some(on));
                 LAST.with(|l| l.borrow_mut().clear());
                 if crate::emit::translate(&container).is_err() {
                     failed += 1;
                 }
                 runs.push(LAST.with(|l| l.borrow().clone()));
             }
-            super::TEST_ON.set(None);
-            super::TEST_UNSOUND.set(false);
+            set(None);
             let name = f.file_stem().unwrap().to_string_lossy().into_owned();
             let (off, on) = (&runs[0], &runs[1]);
             if off.is_empty() || off.len() != on.len() {
@@ -433,6 +459,7 @@ mod tests {
             }
         }
         SEEDS.with(|s| s.borrow_mut().clear());
+        FLOATS.set(false);
         println!(
             "{} programs, {seeds} seeds each: {same} the same, {} differ, {capped} runs capped, {failed} translations failed",
             files.len(),
