@@ -177,6 +177,21 @@ pub fn run(
                     unsafe { victory_loader::resolution::write(image.base(), size, &site, code) };
                 victory_gpu::limiter::said_buffers(i, &format!("{done:?}"));
             }
+            // reaudit's hang candidates, each by its own switch (off).
+            for &(at, bytes, code, switch) in &victory_gpu::limiter::HANG_SITES {
+                if std::env::var_os(switch).is_none_or(|v| v == "0") {
+                    continue;
+                }
+                let site = victory_loader::resolution::Site {
+                    at,
+                    what: "a 3-frame hang candidate (reaudit §3.4)",
+                    bytes,
+                };
+                // SAFETY: as above.
+                let done =
+                    unsafe { victory_loader::resolution::write(image.base(), size, &site, code) };
+                victory_gpu::limiter::said_hang(switch, at, &format!("{done:?}"));
+            }
             // And its waits of two frames on the frame counter: three.
             for (i, &(at, bytes, code)) in victory_gpu::limiter::AGE_SITES.iter().enumerate() {
                 let site = victory_loader::resolution::Site {

@@ -171,6 +171,74 @@ fn token_fence(token: u64) {
     );
 }
 
+/// Who owns title memory at `address` (reaudit/limiter-slots §3.5;
+/// diagnostics builds): 1 an upload block (its header's index), 2 a slot of
+/// the 2-slot per-frame arena (the slot), 0 neither. With the arena's slot
+/// index now and the title's frame counter.
+#[cfg(all(feature = "diagnostics", not(test)))]
+pub(crate) fn owner_of(address: u64) -> (u8, u32, u32, u32) {
+    const ARENA_BYTES: u64 = 0x1A8000;
+    let index = title_u32(0x75a4824);
+    let counter = title_u32(FRAME_AT);
+    for slot in 0..2u32 {
+        let base = title_u64(0x75a4800 + slot as usize * 8);
+        if base != 0 && (base..base + ARENA_BYTES).contains(&address) {
+            return (2, slot, index, counter);
+        }
+    }
+    let headers = title_u64(0x75df1c0);
+    let count = title_u32(0x75df1c8).min(4096);
+    let bytes = u64::from(title_u32(0x75df1cc));
+    if headers != 0 && bytes != 0 {
+        for i in 0..count {
+            // SAFETY: the title's own header table, read where its code reads it.
+            let block = unsafe {
+                std::ptr::read_volatile((headers as usize + i as usize * 0x58 + 0x10) as *const u64)
+            };
+            if block != 0 && (block..block + bytes).contains(&address) {
+                return (1, i, index, counter);
+            }
+        }
+    }
+    (0, 0, index, counter)
+}
+
+/// The title's frame counter (diagnostics' reads).
+#[cfg(all(feature = "diagnostics", not(test)))]
+pub(crate) fn title_frame() -> u32 {
+    title_u32(FRAME_AT)
+}
+
+/// reaudit's patch candidates for the 3-frame hang (§3.4), each its own
+/// launch-time switch, off by default: H1 (`VICTORY_TITLE_ARENA_OFF=1`) the
+/// 2-slot per-frame arena off (+0x5bbd96d: its flag stored 0; all takes go
+/// to the heap); H3 (`VICTORY_TITLE_POOL48=1`) the upload pool 48 blocks,
+/// not 32 (+0x5c5ff4a `mov r14d, 32`).
+pub const HANG_SITES: [(usize, &[u8], &[u8], &str); 2] = [
+    (
+        0x5bbd96d,
+        &[0xC6, 0x05, 0xAC, 0x6E, 0x9E, 0x01, 0x01],
+        &[0xC6, 0x05, 0xAC, 0x6E, 0x9E, 0x01, 0x00],
+        "VICTORY_TITLE_ARENA_OFF",
+    ),
+    (
+        0x5c5ff4a,
+        &[0x41, 0xBE, 0x20, 0x00, 0x00, 0x00],
+        &[0x41, 0xBE, 0x30, 0x00, 0x00, 0x00],
+        "VICTORY_TITLE_POOL48",
+    ),
+];
+
+/// The loader's word on a [`HANG_SITES`] patch.
+pub fn said_hang(switch: &str, at: usize, done: &str) {
+    tracing::info!(
+        switch,
+        at = format_args!("{at:#x}"),
+        done,
+        "VICTORY_TITLE_FRAMES: a 3-frame hang candidate patched (reaudit §3.4)"
+    );
+}
+
 /// A u32 of the title's at `at` (0 without an image).
 fn title_u32(at: usize) -> u32 {
     let base = BASE.load(Relaxed);

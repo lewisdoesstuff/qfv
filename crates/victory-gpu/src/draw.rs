@@ -4994,9 +4994,10 @@ impl State {
         #[cfg(feature = "diagnostics")]
         if crate::ei_diag::on() {
             crate::ei_diag::recorded(
-                std::ptr::from_ref(list) as usize,
                 &args,
-                counter.as_ref().map(|(s, _)| s),
+                arguments,
+                len,
+                counter.as_ref().map(|(s, at)| (s, *at)),
             );
         }
         let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)

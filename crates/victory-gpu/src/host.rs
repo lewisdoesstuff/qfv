@@ -7071,11 +7071,15 @@ impl Host {
         // `VICTORY_EI_DIAG`: the indirect commands' ranges at release.
         #[cfg(feature = "diagnostics")]
         if crate::ei_diag::on() {
-            let at: Vec<usize> = order
-                .iter()
-                .map(|&i| std::ptr::from_ref(lists[i].host()) as usize)
-                .collect();
-            crate::ei_diag::released(&at);
+            let mut steps = Vec::new();
+            for &i in &order {
+                for step in &lists[i].host().deferred().copies {
+                    if let Step::Refresh(shadow, address, len) = step {
+                        steps.push((shadow.clone(), *address, *len));
+                    }
+                }
+            }
+            crate::ei_diag::released(&steps);
         }
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
