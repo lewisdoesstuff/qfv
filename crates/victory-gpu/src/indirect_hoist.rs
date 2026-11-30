@@ -364,6 +364,10 @@ pub(crate) struct Hoist {
     /// Shader writes to title buffers declared in the host list since its
     /// reset.
     written: bool,
+    /// `VICTORY_HOIST_RANGES`: of those writes, the title ranges (start,
+    /// end) known, and whether any write's range is not known.
+    ranges: Vec<(u64, u64)>,
+    unknown: bool,
     /// The open prelude's clamps bound their signature, pipeline and
     /// budget (`crate::once_per_list::clamp_bind`).
     bound: bool,
@@ -403,8 +407,87 @@ pub(crate) fn written(list: &HostList) {
         lock(list).wrote = (true, true);
     }
     if on() {
-        lock(list).written = true;
+        let mut h = lock(list);
+        h.written = true;
+        h.unknown = true;
     }
+}
+
+/// `VICTORY_HOIST_RANGES` (toggled!, off; an in-run A/B bit): a draw's
+/// clamp is hoisted after shader writes in its host list too, if none of
+/// them can have written its records or count (title ranges). Without it,
+/// any write ends the hoisting (run 753 on, after a2cf4dda0 declared the
+/// writers a hoist cut's memo passes over: ~570 fewer dispatch clamps
+/// hoisted a frame, house diag 759 -> 765; card queued +9.5 ms, 750 ->
+/// 753).
+pub(crate) fn ranges_on() -> bool {
+    crate::toggled!("VICTORY_HOIST_RANGES")
+}
+
+/// Ranges a host list keeps; past them its writes count as unknown.
+const RANGES_MOST: usize = 256;
+
+/// The host list declared a shader write to title `[address, address +
+/// len)`: [`written`], the range kept for [`hoists_reading`].
+pub(crate) fn written_range(list: &HostList, address: u64, len: u64) {
+    #[cfg(feature = "diagnostics")]
+    {
+        lock(list).wrote = (true, true);
+    }
+    if on() {
+        let mut h = lock(list);
+        h.written = true;
+        if h.ranges.len() < RANGES_MOST {
+            h.ranges.push((address, address.saturating_add(len)));
+        } else {
+            h.unknown = true;
+        }
+    }
+}
+
+/// Whether nothing the host list wrote can be in the title ranges `reads`
+/// (start, end): with [`ranges_on`], no write of unknown range and none
+/// overlapping; without, no write at all.
+fn clear_of(h: &Hoist, reads: &[(u64, u64)]) -> bool {
+    if !h.written {
+        return true;
+    }
+    if h.unknown || !ranges_on() {
+        return false;
+    }
+    !overlaps(&h.ranges, reads)
+}
+
+/// Whether any of `written` overlaps any of `reads` (half-open ranges; an
+/// empty one overlaps nothing).
+fn overlaps(written: &[(u64, u64)], reads: &[(u64, u64)]) -> bool {
+    written
+        .iter()
+        .any(|&(a, b)| reads.iter().any(|&(c, d)| a < d && c < b))
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::overlaps;
+
+    #[test]
+    fn a_draw_hoists_past_writes_only_elsewhere() {
+        let written = [(0x1000, 0x2000), (0x5000, 0x5010)];
+        // Records after both, a count before: clear.
+        assert!(!overlaps(&written, &[(0x2000, 0x2100), (0x0ff0, 0x0ff4)]));
+        // Records inside the first write, or the count in the second.
+        assert!(overlaps(&written, &[(0x1ff0, 0x2010), (0, 0)]));
+        assert!(overlaps(&written, &[(0x9000, 0x9100), (0x500c, 0x5010)]));
+        // No count: (0, 0) overlaps nothing.
+        assert!(!overlaps(&[(0, 0x10)], &[(0x20, 0x30), (0, 0)]));
+    }
+}
+
+/// Whether an indirect draw reading its records and count at the title
+/// ranges `reads` has its clamp hoisted now ([`hoists`], by range with
+/// `VICTORY_HOIST_RANGES`).
+pub(crate) fn hoists_reading(list: &HostList, reads: &[(u64, u64)]) -> bool {
+    on() && clear_of(&lock(list), reads)
 }
 
 /// Diagnostics, for hoisting dispatch clamps too (gpu-passes "fewer
@@ -456,6 +539,7 @@ pub(crate) fn bound(
     count: Option<(&ID3D12Resource, u64)>,
     (kind, stride, records): (u32, u32, u32),
     note: Option<(u64, u32)>,
+    reads: &[(u64, u64)],
 ) -> Option<(ID3D12Resource, u64, Option<u64>)> {
     if !on() || records == 0 {
         return None;
@@ -476,7 +560,7 @@ pub(crate) fn bound(
         return None;
     }
     let mut h = lock(list);
-    if h.written {
+    if !clear_of(&h, reads) {
         return None;
     }
     let host = host()?;
@@ -776,6 +860,8 @@ pub(crate) fn reset(list: &HostList) {
     h.used = 0;
     h.at = 0;
     h.written = false;
+    h.ranges.clear();
+    h.unknown = false;
     h.rows.clear();
     #[cfg(feature = "diagnostics")]
     {

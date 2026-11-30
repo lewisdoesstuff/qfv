@@ -9140,7 +9140,7 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
-        crate::indirect_hoist::written(self);
+        crate::indirect_hoist::written_range(self, address as u64, len as u64);
         let mut deferred = self.deferred();
         if crate::once_per_list::gpu_write()
             && !deferred
