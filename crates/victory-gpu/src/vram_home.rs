@@ -125,6 +125,10 @@ struct Arena {
     /// a copy source: it comes to COPY_SOURCE from COMMON in any list,
     /// whatever `buffer` is in there ([`reader`]).
     reader: Option<ID3D12Resource>,
+    /// A third, only ever a copy destination (`crate::home_consts`): the
+    /// title's buffer copies into class C done on the card. COMMON to
+    /// COPY_DEST and back around each copy, whatever the others are in.
+    writer: Option<ID3D12Resource>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the rest is plain data.
@@ -458,7 +462,12 @@ fn make_in(
 }
 
 /// A buffer of `len` bytes over all of `heap`, made in the common state.
-fn buffer_on(device: &ID3D12Device, heap: &ID3D12Heap, len: u64) -> Option<ID3D12Resource> {
+fn buffer_on(
+    device: &ID3D12Device,
+    heap: &ID3D12Heap,
+    len: u64,
+    what: &'static str,
+) -> Option<ID3D12Resource> {
     let mut buffer: Option<ID3D12Resource> = None;
     // SAFETY: a buffer over all of our heap.
     unsafe {
@@ -487,7 +496,7 @@ fn buffer_on(device: &ID3D12Device, heap: &ID3D12Heap, len: u64) -> Option<ID3D1
             .ok()?;
     }
     if let Some(b) = &buffer {
-        crate::host::name(b, || "VRAM home: the arena's reader".to_string());
+        crate::host::name(b, || format!("VRAM home: the arena's {what}"));
     }
     buffer
 }
@@ -504,6 +513,34 @@ pub(crate) fn reader(at: usize, len: usize) -> Option<(ID3D12Resource, u64)> {
         .iter()
         .find(|a| a.at <= at && at + len <= a.at + a.len)?;
     Some((a.reader.clone()?, (at - a.at) as u64))
+}
+
+/// `crate::home_consts`: for a card copy into class C `[at, at + len)` (all
+/// of it in one class C arena): the arena's writer buffer and the offset of
+/// `at` in it.
+pub(crate) fn class_c_writer(at: usize, len: usize) -> Option<(ID3D12Resource, u64)> {
+    if !inside(at, len) {
+        return None;
+    }
+    let arenas = ARENAS.read().unwrap_or_else(|e| e.into_inner());
+    let a = arenas
+        .iter()
+        .find(|a| a.kind == Kind::ClassC && a.at <= at && at + len <= a.at + a.len)?;
+    Some((a.writer.clone()?, (at - a.at) as u64))
+}
+
+/// Whether all of `[at, at + len)` is class C home memory (one arena; not
+/// the ring's).
+pub(crate) fn class_c_inside(at: usize, len: usize) -> bool {
+    let end = at.saturating_add(len.max(1));
+    if at < LO.load(Relaxed) || end > HI.load(Relaxed) {
+        return false;
+    }
+    ARENAS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|a| a.kind == Kind::ClassC && a.at <= at && end <= a.at + a.len)
 }
 
 /// At the host device's making: the driver's stall at the first heap made
@@ -688,7 +725,8 @@ fn place_at(
     }
     // SAFETY: a plain query.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    let reader = buffer_on(device, &heap, len as u64);
+    let reader = buffer_on(device, &heap, len as u64, "reader");
+    let writer = buffer_on(device, &heap, len as u64, "writer");
     ARENAS
         .write()
         .unwrap_or_else(|e| e.into_inner())
@@ -700,6 +738,7 @@ fn place_at(
             buffer,
             gpu,
             reader,
+            writer,
         });
     // Before LO/HI let anyone take it for home memory: its one question.
     note_first_page(at, len);

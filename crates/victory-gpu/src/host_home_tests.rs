@@ -1,0 +1,174 @@
+//! `crate::home_consts` (H1, `VICTORY_HOME_CONSTANTS`): the title's copies
+//! into class C done on the card, and class C constants read in place, on
+//! the software adapter only (`VICTORY_D3D12_WARP=1`, diagnostics builds;
+//! the arena is a class C one of the test's, `vram_home::place_for_tests`).
+
+use super::*;
+use crate::home_consts::{C_FILL_ASKED, C_FILL_OVER, C_STEP_OVER, COUNTS};
+
+/// The host on the software adapter with a class C arena of `len` bytes, or
+/// nothing (the test then does nothing).
+fn warp_arena(len: usize) -> Option<(&'static Host, usize)> {
+    let host = host()?;
+    // SAFETY: a plain query.
+    let software = host
+        .adapter
+        .as_ref()
+        .and_then(|a| unsafe { a.GetDesc1() }.ok())
+        .is_some_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0);
+    if !software || !crate::vram_home::on() {
+        eprintln!("home_consts tests: skipped, not the software adapter or no home memory");
+        return None;
+    }
+    let at = crate::vram_home::place_for_tests(len)?;
+    Some((host, at))
+}
+
+fn put(at: usize, bytes: &[u8]) {
+    // SAFETY: inside the test's arena, mapped for good.
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len()) };
+}
+
+fn get(at: usize, len: usize) -> Vec<u8> {
+    let mut out = vec![0u8; len];
+    crate::vram_home::copy_from(
+        out.as_mut_ptr(),
+        at as *const u8,
+        len,
+        crate::vram_home::Site::Other,
+    );
+    out
+}
+
+/// Two recordings of one submission each copy their own constants into
+/// the same class C block and read the block (a copy out of it, on the
+/// card, where a draw would read it): each reads its own, as the console's
+/// queue would have it. On the CPU the second's copy would have run before
+/// the first list's read.
+#[test]
+fn warp_two_lists_copying_into_one_block_each_read_their_own() {
+    let Some((host, at)) = warp_arena(4 << 20) else {
+        return;
+    };
+    const N: usize = 256;
+    let (one, two, block, read_one, read_two) =
+        (at, at + 0x1000, at + 0x10000, at + 0x20000, at + 0x30000);
+    put(one, &[0x11; N]);
+    put(two, &[0x22; N]);
+    put(block, &[0x55; N]);
+    let a = host.new_list().expect("a host list");
+    let b = host.new_list().expect("a host list");
+    a.set_home_constants(true);
+    b.set_home_constants(true);
+    assert!(crate::home_consts::copy(&a, block, one, N));
+    assert!(crate::home_consts::copy(&a, read_one, block, N));
+    assert!(crate::home_consts::copy(&b, block, two, N));
+    assert!(crate::home_consts::copy(&b, read_two, block, N));
+    // The destinations go with the submission as the flights' writes.
+    assert_eq!(
+        flight_back_ranges(&[&a]),
+        vec![(block, block + N), (read_one, read_one + N)]
+    );
+    a.close();
+    b.close();
+    host.execute(&[&a, &b]);
+    settle_now(WHY_SYNC);
+    assert_eq!(
+        get(read_one, N),
+        vec![0x11; N],
+        "the first list read the second's"
+    );
+    assert_eq!(
+        get(read_two, N),
+        vec![0x22; N],
+        "the second list read the first's"
+    );
+    assert_eq!(
+        get(block, N),
+        vec![0x22; N],
+        "the block holds the last copy"
+    );
+    drop((a, b));
+}
+
+/// Refused, left to the CPU as before: the recording does not take the
+/// switch, the destination is not class C, the source is not home memory.
+#[test]
+fn copies_the_card_cannot_do_are_left_to_the_cpu() {
+    let Some((host, at)) = warp_arena(2 << 20) else {
+        return;
+    };
+    let plain = vec![7u8; 64];
+    let off = host.new_list().expect("a host list");
+    off.set_home_constants(false);
+    assert!(!crate::home_consts::copy(&off, at, at + 4096, 64));
+    let on = host.new_list().expect("a host list");
+    on.set_home_constants(true);
+    assert!(!crate::home_consts::copy(
+        &on,
+        plain.as_ptr() as usize,
+        at,
+        64
+    ));
+    assert!(!crate::home_consts::copy(
+        &on,
+        at,
+        plain.as_ptr() as usize,
+        64
+    ));
+    assert!(on.deferred().home_card_copies.is_empty());
+    assert!(off.deferred().home_card_copies.is_empty());
+    assert!(flight_back_ranges(&[&on, &off]).is_empty());
+}
+
+/// A constant buffer in class C is read in place (no fill) only by a
+/// recording that takes the switch; and what is still asked as a fill over
+/// bytes the recording copied on the card, or as a CPU step of the
+/// submission over them, is counted.
+#[test]
+fn class_c_constants_in_place_and_what_is_out_of_order_counted() {
+    let Some((host, at)) = warp_arena(2 << 20) else {
+        return;
+    };
+    if crate::cbv_in_place::mode() != 1 {
+        return;
+    }
+    let buffer = at + 0x40000;
+    crate::shadow::register(0x4843_0001, buffer as u64, 0x10000);
+    let on = host.new_list().expect("a host list");
+    on.set_home_constants(true);
+    let (gpu, _) = crate::cbv_in_place::place(&on, (buffer + 256) as u64, 256)
+        .expect("read in place with the switch");
+    let shadow = crate::shadow::find((buffer + 256) as u64, 256).expect("its copy");
+    assert_eq!(gpu, shadow.gpu((buffer + 256) as u64));
+    let off = host.new_list().expect("a host list");
+    off.set_home_constants(false);
+    assert!(crate::cbv_in_place::place(&off, (buffer + 256) as u64, 256).is_none());
+
+    let count = |i: usize| COUNTS[i].load(Ordering::Relaxed);
+    let (asked, over, steps) = (count(C_FILL_ASKED), count(C_FILL_OVER), count(C_STEP_OVER));
+    assert!(crate::home_consts::copy(&on, buffer, at, 512));
+    on.fill_scratch((buffer + 128) as *const u8, 64)
+        .expect("a fill");
+    assert!(count(C_FILL_ASKED) > asked);
+    assert!(
+        count(C_FILL_OVER) > over,
+        "a fill over bytes copied on the card"
+    );
+    // A later recording of the submission reading them on the CPU.
+    let later = host.new_list().expect("a host list");
+    later
+        .deferred()
+        .copies
+        .push(Step::Fill(0, buffer + 256, 16));
+    // The recording's own fill and the later one's.
+    home_card_order(&[&on, &later]);
+    assert_eq!(count(C_STEP_OVER) - steps, 2, "CPU steps over them");
+    // An earlier recording reads what was there before, as it should: only
+    // the recording's own fill is counted.
+    let before = count(C_STEP_OVER);
+    home_card_order(&[&later, &on]);
+    assert_eq!(count(C_STEP_OVER) - before, 1);
+    drop(shadow);
+    crate::shadow::unregister(0x4843_0001, buffer as u64);
+}

@@ -2506,6 +2506,12 @@ struct Deferred {
     /// Home memory this recording's shaders write (`crate::vram_home::declare`),
     /// sent with its submission as flights' writes.
     home_writes: Vec<(usize, usize)>,
+    /// `crate::home_consts`' switch as this recording took it: 0 not yet,
+    /// 1 off, 2 on.
+    home_constants: u8,
+    /// The title's buffer copies this recording did on the card
+    /// (`crate::home_consts::copy`): destination, source, bytes.
+    home_card_copies: Vec<(usize, usize, usize)>,
 }
 
 impl Deferred {
@@ -4490,6 +4496,26 @@ fn relay_hand_back(back: &[Declared]) {
     }
 }
 
+/// `crate::home_consts`' timing of a CPU step over class C: when it began,
+/// microseconds of its move.
+struct HomeStep(std::time::Instant, u64);
+
+impl HomeStep {
+    fn done(self, fill: bool, len: usize) {
+        use crate::home_consts::*;
+        let us = self.0.elapsed().as_micros() as u64;
+        if fill {
+            add(C_FILLS, 1);
+            add(C_FILL_BYTES, len as u64);
+            add(C_FILL_US, us);
+        } else {
+            add(C_CPU, 1);
+            add(C_CPU_US, us);
+            add(C_CPU_MOVE_US, self.1);
+        }
+    }
+}
+
 /// For the frame-rate line, with [`late`]: what the line of flights did
 /// per frame since the last one.
 fn late_line(frames: f64) {
@@ -4501,6 +4527,7 @@ fn late_line(frames: f64) {
     fill_check::line();
     fill_ahead::line(frames);
     crate::cbv_in_place::line(frames);
+    crate::home_consts::line(frames);
     crate::port_cbv::line(frames);
     bulk_line(frames);
     crate::readable_once::line(frames);
@@ -4648,6 +4675,47 @@ fn late_line(frames: f64) {
         crate::c4table::line(frames);
         crate::s31::line(frames);
     }
+}
+
+/// `crate::home_consts`: CPU steps of the submission of `runs` over bytes
+/// one of its recordings copied on the card, counted. Every list's CPU steps
+/// run before the submission's lists do on the card, so a step of that
+/// recording or a later one reads (or writes) those bytes out of order.
+fn home_card_order(runs: &[&HostList]) {
+    let copies: Vec<(usize, Vec<(usize, usize, usize)>)> = runs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, list)| {
+            let d = list.deferred();
+            (!d.home_card_copies.is_empty()).then(|| (i, d.home_card_copies.clone()))
+        })
+        .collect();
+    if copies.is_empty() {
+        return;
+    }
+    use crate::home_consts::overlaps;
+    let mut over = 0;
+    for (j, list) in runs.iter().enumerate() {
+        let mine: Vec<&(usize, usize, usize)> = copies
+            .iter()
+            .filter(|(i, _)| *i <= j)
+            .flat_map(|(_, c)| c.iter())
+            .collect();
+        if mine.is_empty() {
+            continue;
+        }
+        for step in list.deferred().copies.iter() {
+            let hit = match *step {
+                Step::Copy(dst, src, len) => mine.iter().any(|&&(d, s, n)| {
+                    overlaps(dst, len, d, n) || overlaps(src, len, d, n) || overlaps(dst, len, s, n)
+                }),
+                Step::Fill(_, src, len) => mine.iter().any(|&&(d, _, n)| overlaps(src, len, d, n)),
+                _ => false,
+            };
+            over += u64::from(hit);
+        }
+    }
+    crate::home_consts::add(crate::home_consts::C_STEP_OVER, over);
 }
 
 /// Title memory a submission of `runs` writes other than by its copies'
@@ -7755,6 +7823,7 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         let preludes_before = [0, 1].map(|i| PRELUDES[i].load(Ordering::Relaxed));
+        home_card_order(runs);
         for list in runs {
             {
                 budget!(Deferred);
@@ -9259,6 +9328,61 @@ impl HostList {
         crate::vram_home::DECLARED[1].fetch_add(len as u64, Ordering::Relaxed);
     }
 
+    /// `crate::home_consts`: whether this recording does the title's copies
+    /// into class C on the card and reads class C constants in place. The
+    /// switch is taken once, at the recording's first question, so a list
+    /// never has one half without the other.
+    pub(crate) fn home_constants(&self) -> bool {
+        let mut d = self.deferred();
+        if d.home_constants == 0 {
+            d.home_constants = 1 + u8::from(crate::home_consts::on());
+        }
+        d.home_constants == 2
+    }
+
+    /// Tests: the switch for this recording.
+    #[cfg(test)]
+    pub(crate) fn set_home_constants(&self, on: bool) {
+        self.deferred().home_constants = 1 + u8::from(on);
+    }
+
+    /// A title buffer copy of this recording done on the card
+    /// (`crate::home_consts::copy`): what the CPU's copy would have made the
+    /// list forget is forgotten ([`HostList::defer_copy`]), and the
+    /// destination goes with the submission as the flight's write.
+    pub(crate) fn card_copied(&self, dst: usize, src: usize, len: usize) {
+        {
+            let mut deferred = self.deferred();
+            deferred.home_card_copies.push((dst, src, len));
+            deferred.refreshed.clear();
+            deferred.gpu_written.clear();
+            deferred.readable.forget();
+            deferred.filled.clear();
+            deferred.filled_raw.clear();
+        }
+        self.readable_gen.store(next_gen(), Ordering::Release);
+        self.home_written(dst, len);
+    }
+
+    /// `crate::home_consts`: a fill of `[src, src + len)` asked for while the
+    /// recording takes the switch and the source is class C: counted, and
+    /// counted again if it is over bytes the recording copied on the card
+    /// (the fill, on the CPU at submission, reads them before the copy).
+    fn home_fill_asked(&self, src: usize, len: usize) {
+        if !crate::vram_home::class_c_inside(src, len) || !self.home_constants() {
+            return;
+        }
+        crate::home_consts::add(crate::home_consts::C_FILL_ASKED, 1);
+        if self
+            .deferred()
+            .home_card_copies
+            .iter()
+            .any(|&(d, _, n)| crate::home_consts::overlaps(d, n, src, len))
+        {
+            crate::home_consts::add(crate::home_consts::C_FILL_OVER, 1);
+        }
+    }
+
     pub(crate) fn with_ring<R>(&self, f: impl FnOnce(&mut crate::clamp_ring::Ring) -> R) -> R {
         f(&mut self.deferred().clamp_ring)
     }
@@ -9311,6 +9435,7 @@ impl HostList {
             return Some(gpu);
         }
         let (gpu, to) = self.scratch(len)?;
+        self.home_fill_asked(src as usize, len as usize);
         #[cfg(feature = "diagnostics")]
         crate::upload_watch::at_record(src as u64);
         #[cfg(feature = "diagnostics")]
@@ -9347,6 +9472,7 @@ impl HostList {
         }
         let (buffer, offset, to) =
             self.scratch_with(len, |buffer, offset, _, to| (buffer.clone(), offset, to))?;
+        self.home_fill_asked(src as usize, len as usize);
         let mut deferred = self.deferred();
         deferred
             .copies
@@ -9977,6 +10103,10 @@ impl HostList {
                         add(C::Copies, 1);
                         add(C::CopyBytes, len as u64);
                     }
+                    // `crate::home_consts`: a title copy into class C on the
+                    // CPU, timed (the step, the move).
+                    let mut home = crate::vram_home::class_c_inside(dst, len)
+                        .then(|| HomeStep(std::time::Instant::now(), 0));
                     batch.title_wrote(dst, len);
                     #[cfg(feature = "diagnostics")]
                     crate::t2census::title_copy(dst, len);
@@ -9995,14 +10125,21 @@ impl HostList {
                         fill_check::copy_runs(dst, src, len);
                         crate::backreads::reading_as(crate::backreads::TITLE_COPY, 0)
                     };
+                    let moved = std::time::Instant::now();
                     {
                         budget!(CopyMove);
                         copy_mapped(dst as *mut u8, src as *const u8, len, true);
+                    }
+                    if let Some(h) = home.as_mut() {
+                        h.1 = moved.elapsed().as_micros() as u64;
                     }
                     // With the submission's one asking: the journal learns it.
                     {
                         budget!(CopyWrote);
                         crate::watch::wrote(dst, len);
+                    }
+                    if let Some(h) = home {
+                        h.done(false, len);
                     }
                     len
                 }
@@ -10029,9 +10166,14 @@ impl HostList {
                         budget!(CopyDiag);
                         crate::backreads::reading_as(crate::backreads::TITLE_COPY, 0)
                     };
+                    let home = crate::vram_home::class_c_inside(src, len)
+                        .then(|| HomeStep(std::time::Instant::now(), 0));
                     {
                         budget!(FillMove);
                         copy_fill(dst as *mut u8, src as *const u8, len);
+                    }
+                    if let Some(h) = home {
+                        h.done(true, len);
                     }
                     len
                 }
@@ -12121,6 +12263,11 @@ mod batch;
 #[cfg(test)]
 #[path = "host_card_tests.rs"]
 mod card_tests;
+
+/// `crate::home_consts`' tests, on the software adapter.
+#[cfg(test)]
+#[path = "host_home_tests.rs"]
+mod home_consts_tests;
 
 /// Diagnostics, since the last frame line: entries of a batch's `current`
 /// (copies up to date in the submission) that title copies looked at

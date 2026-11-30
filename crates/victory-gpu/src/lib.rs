@@ -166,6 +166,8 @@ mod copy_queue;
 mod copystat;
 #[cfg(feature = "mimalloc")]
 mod heap;
+#[cfg(windows)]
+mod home_consts;
 mod r1dirty;
 #[cfg(windows)]
 pub mod samestores;

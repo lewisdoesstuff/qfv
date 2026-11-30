@@ -1249,6 +1249,7 @@ extern "system" fn copy_buffer_region(
     if let Some(list) = host_list(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
+        && !crate::home_consts::copy(list, to as usize, from as usize, len as usize)
     {
         list.defer_copy(to, from, len as usize);
     }
@@ -1340,6 +1341,11 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         } else if let (Some((to, a)), Some((from, b))) = (
             crate::resource::buffer_bytes(dst),
             crate::resource::buffer_bytes(src),
+        ) && !crate::home_consts::copy(
+            list,
+            to as usize,
+            from as usize,
+            a.min(b) as usize,
         ) {
             list.defer_copy(to, from, a.min(b) as usize);
         }

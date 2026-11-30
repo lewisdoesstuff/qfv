@@ -62,13 +62,22 @@ pub(crate) fn place(list: &HostList, address: u64, size: u32) -> Option<(u64, ID
         COUNT[1].fetch_add(1, Relaxed);
         return None;
     };
-    if mode == 1 && !shadow.carded() {
+    // `crate::home_consts`: class C is the card's own memory; with the
+    // recording's switch its constants are read where they are.
+    let home = mode == 1
+        && !shadow.carded()
+        && crate::vram_home::class_c_inside(address as usize, size.max(1) as usize)
+        && list.home_constants();
+    if mode == 1 && !shadow.carded() && !home {
         COUNT[2].fetch_add(1, Relaxed);
         return None;
     }
     if let Err(why) = fits(&shadow, address, size) {
         COUNT[why].fetch_add(1, Relaxed);
         return None;
+    }
+    if home {
+        crate::home_consts::add(crate::home_consts::C_IN_PLACE, 1);
     }
     let gpu = shadow.gpu(address);
     shadow.refresh(list, address, u64::from(size));
