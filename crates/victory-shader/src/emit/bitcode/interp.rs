@@ -133,7 +133,9 @@ pub(crate) fn run(m: &Module, seed: u64, steps: u64) -> Run {
         ended: "ret",
     };
     let mut epoch = mix(seed, 1);
-    let konst = |c: u32| -> u64 {
+    // An aggregate by its parts' values, not their places in the constant
+    // table (which move when a translation makes other constants first).
+    fn konst_of(m: &Module, kind: &dyn Fn(super::Ty) -> Kind, c: u32) -> u64 {
         let (ty, k) = &m.consts[c as usize];
         match (k, kind(*ty)) {
             (Const::Int(x), Kind::Int(b)) => *x as u64 & mask(b),
@@ -142,10 +144,11 @@ pub(crate) fn run(m: &Module, seed: u64, steps: u64) -> Run {
             (Const::Float(bits), _) => u64::from(*bits),
             (Const::Undef, _) => 0,
             (Const::Aggregate(parts), _) => {
-                parts.iter().fold(mix(0, 7), |h, &p| mix(h, u64::from(p)))
+                parts.iter().fold(mix(0, 7), |h, &p| mix(h, konst_of(m, kind, p)))
             }
         }
-    };
+    }
+    let konst = |c: u32| -> u64 { konst_of(m, &kind, c) };
     let eval = |vals: &[u64], v: V| -> u64 {
         match v {
             V::Inst(i) => vals[i as usize],
