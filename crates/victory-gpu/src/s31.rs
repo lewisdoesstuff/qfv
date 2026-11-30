@@ -221,7 +221,7 @@ pub(crate) fn mapped(at: usize, len: usize, section: usize, offset: u64) {
     let tile = TILE as usize;
     let mut out = Vec::new();
     let mut p = at.div_ceil(tile);
-    while (p + 1) * tile <= at + len && p < PAGES {
+    while p < PAGES && (p + 1) * tile <= at.saturating_add(len) {
         let byte = offset + (p * tile - at) as u64;
         if byte.is_multiple_of(TILE) {
             let key = (section, byte / TILE);
@@ -241,7 +241,8 @@ pub(crate) fn unmapped(at: usize, len: usize) {
     let tile = TILE as usize;
     let mut out = Vec::new();
     let named = named_bits();
-    for p in at / tile..(at + len).div_ceil(tile).min(PAGES) {
+    // (Ranges up to the address space's end: `watch`'s tests.)
+    for p in at / tile..at.saturating_add(len).div_ceil(tile).min(PAGES) {
         named[p / 64].fetch_and(!(1 << (p % 64)), Relaxed);
         let v = keys()[p].swap(0, Relaxed);
         if let Some(key) = decode(v) {
@@ -693,11 +694,34 @@ fn unmap_alias(page: &mut Page, t: u32) {
 
 /// victory-submit, ahead of C4-3's flush: the events since the last one
 /// change the table; new and changed pages are staged for the push.
+/// Microseconds in [`flush`]'s parts since the last line: the hooks'
+/// drain, events and the opened pages, the guards' asking, staging.
+static FLUSH_PARTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The flushes so far (the class hooks' clock).
+pub(crate) fn flushes() -> u64 {
+    FLUSH.load(Relaxed)
+}
+
 pub(crate) fn flush(device: &ID3D12Device) {
     if !on() {
         return;
     }
     let started = std::time::Instant::now();
+    // The class hooks' writes reach the guards' "opened" and so `DIRTY`
+    // before it is taken (`crate::classhooks`).
+    #[cfg(windows)]
+    if crate::classhooks::active() {
+        crate::classhooks::flushed(FLUSH.load(Relaxed) + 1);
+        crate::watch::drain_hooked();
+    }
+    let mut mark = started;
+    let mut part = |i: usize| {
+        let now = std::time::Instant::now();
+        FLUSH_PARTS[i].fetch_add((now - mark).as_micros() as u64, Relaxed);
+        mark = now;
+    };
+    part(0);
     // Copies shaders write leave the table first (no lock of ours held).
     let let_go = std::mem::take(&mut *LET_GO.lock().unwrap_or_else(|e| e.into_inner()));
     for (at, len) in let_go {
@@ -839,6 +863,7 @@ pub(crate) fn flush(device: &ID3D12Device) {
         r.due.extend(hot);
     }
     let due: Vec<Key> = r.due.drain().collect();
+    part(1);
     for key in due {
         let Some(page) = r.pages.get_mut(&key) else {
             continue;
@@ -875,12 +900,16 @@ pub(crate) fn flush(device: &ID3D12Device) {
             page.pushed
         } else {
             // The guard first, then the read: a write after it is seen.
-            let Some((now, _)) = crate::watch::writes(at, at + TILE as usize, true) else {
+            let asking = std::time::Instant::now();
+            let asked = crate::watch::writes(at, at + TILE as usize, true);
+            FLUSH_PARTS[2].fetch_add(asking.elapsed().as_micros() as u64, Relaxed);
+            let Some((now, _)) = asked else {
                 STATS[S_UNGUARDED].fetch_add(1, Relaxed);
                 continue;
             };
             now
         };
+        let staging = std::time::Instant::now();
         let Some(dst) = crate::c4read::heap_buffer(device, page.heap) else {
             STATS[S_NO_TILE].fetch_add(1, Relaxed);
             continue;
@@ -899,6 +928,7 @@ pub(crate) fn flush(device: &ID3D12Device) {
         for (off, len) in pieces {
             ok &= stage(device, &dst, page.tile, at, off, len);
         }
+        FLUSH_PARTS[3].fetch_add(staging.elapsed().as_micros() as u64, Relaxed);
         if ok {
             page.pushed = now;
             STATS[S_PUSHED].fetch_add(1, Relaxed);
@@ -1059,6 +1089,16 @@ pub(crate) fn stall_line(frames: f64) {
             )
         })
         .collect();
+    let parts = FLUSH_PARTS
+        .each_ref()
+        .map(|a| a.swap(0, Relaxed) as f64 / frames / 1000.0);
+    tracing::info!(
+        "S3.1 flush parts per frame, ms (all flushes): hooks' drain {:.2}, events and the opened {:.2}, the guards' asking {:.2}, staging {:.2}",
+        parts[0],
+        parts[1],
+        parts[2],
+        parts[3]
+    );
     tracing::info!(
         "stage 3 class stalls per frame: claim {claim:.2} ms (its flush {flush:.2}); our sites releasing owned pages (pages, ms waiting + fetching): {}",
         if named.is_empty() {

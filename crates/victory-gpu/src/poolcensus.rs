@@ -30,8 +30,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 const PAGE: usize = 64 << 10;
-const CLASSES: usize = 4;
-const NAMES: [&str; CLASSES] = ["0x801 pool", "0x8404 ring", "0x2404 views", "other"];
+const CLASSES: usize = 5;
+const NAMES: [&str; CLASSES] = ["0x801 pool", "0x8404 ring", "0x2404 views", "0x4", "other"];
+/// The class of everything else (its line splits it by protection).
+const OTHER: usize = CLASSES - 1;
 
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -44,7 +46,10 @@ pub fn class_of(protect: u32) -> usize {
         0x801 => 0,
         0x8404 => 1,
         0x2404 => 2,
-        _ => 3,
+        // The guards' largest cost after stage 3 (run 837: 2,500-3,700
+        // faults a second at the house).
+        0x4 => 3,
+        _ => 4,
     }
 }
 
@@ -114,7 +119,7 @@ pub(crate) fn fault(at: usize, context: &windows_sys::Win32::System::Diagnostics
         .copied()
         .find(|&f| f != 0 && crate::write_sites::in_title_image(f))
         .unwrap_or(frames[1]);
-    let bits = if c == 3 {
+    let bits = if c == OTHER {
         crate::writeback::protection_of(at)
     } else {
         0
@@ -123,7 +128,7 @@ pub(crate) fn fault(at: usize, context: &windows_sys::Win32::System::Diagnostics
         *s.cpu.entry(at / PAGE).or_insert(0) += 1;
         s.first.entry(at / PAGE).or_insert(pc);
         *s.sites.entry((c, pc, caller)).or_insert(0) += 1;
-        if c == 3 {
+        if c == OTHER {
             *s.bits.entry(bits).or_insert(0) += 1;
         }
         let d = s.deltas.entry(pc).or_insert((at, [0; 5]));
@@ -522,7 +527,7 @@ pub(crate) fn presented() {
                     )
                 })
                 .collect();
-            let mut bits: Vec<(u32, u64)> = if c == 3 {
+            let mut bits: Vec<(u32, u64)> = if c == OTHER {
                 s.bits.iter().map(|(k, v)| (*k, *v)).collect()
             } else {
                 Vec::new()

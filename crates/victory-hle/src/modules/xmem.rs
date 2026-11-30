@@ -1358,7 +1358,7 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
 /// U4's mappings since the last line, by class (0x801, 0x8404, 0x2404,
 /// other): map calls, pages mapped, unmap calls, pages unmapped, pages
 /// mapped that showed somewhere already.
-static MAPS: [[AtomicUsize; 5]; 4] = [const { [const { AtomicUsize::new(0) }; 5] }; 4];
+static MAPS: [[AtomicUsize; 5]; 5] = [const { [const { AtomicUsize::new(0) }; 5] }; 5];
 
 fn alias_census(physical: &Physical) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
@@ -1379,7 +1379,7 @@ fn alias_census(physical: &Physical) {
     };
     // By class of the page's first address: pages, aliased pages, the most
     // addresses for one page.
-    let mut by = [[0usize; 3]; 4];
+    let mut by = [[0usize; 3]; 5];
     for at in physical.shown.values() {
         let Some(&first) = at.first() else { continue };
         let c = victory_gpu::pool_census_class(first);
@@ -1389,8 +1389,8 @@ fn alias_census(physical: &Physical) {
         }
         by[c][2] = by[c][2].max(at.len());
     }
-    let names = ["0x801 pool", "0x8404 ring", "0x2404 views", "other"];
-    let rows: Vec<String> = (0..4)
+    let names = ["0x801 pool", "0x8404 ring", "0x2404 views", "0x4", "other"];
+    let rows: Vec<String> = (0..5)
         .map(|c| {
             let m = MAPS[c].each_ref().map(|a| a.swap(0, Ordering::Relaxed) as f64 / secs);
             format!(

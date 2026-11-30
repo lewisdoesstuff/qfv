@@ -368,7 +368,9 @@ static DIRTY_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 /// taken as written.
 static DIRTY_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-fn mark_dirty(start: usize, len: usize) {
+/// Marks the blocks of `[start, start + len)` written (also stage 3's
+/// class hooks, `crate::classhooks`).
+pub(crate) fn mark_dirty(start: usize, len: usize) {
     const BLOCK: usize = 64 << 10;
     let (first, last) = (start / BLOCK, (start + len - 1) / BLOCK);
     if last >= BLOCKS {

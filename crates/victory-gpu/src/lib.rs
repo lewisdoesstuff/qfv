@@ -157,6 +157,8 @@ mod cardmeter;
 mod cbv_in_place;
 #[cfg(windows)]
 mod clamp_ring;
+#[cfg(windows)]
+pub mod classhooks;
 pub mod console;
 #[cfg(windows)]
 mod copy_queue;
