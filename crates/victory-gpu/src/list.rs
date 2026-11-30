@@ -550,6 +550,7 @@ fn hoist_cut(this: This, site: usize, reads: &[(u64, u64)]) {
     let Some(fresh) = fresh_list() else {
         return;
     };
+    crate::indirect_hoist::cut_made();
     current.close();
     // `VICTORY_CUT_MEMOS` (on; `=0` off): what the part so far noted is not
     // noted again by the part after it (run 542: ~200 cuts a frame cost
@@ -1141,6 +1142,9 @@ const UAV_BARRIER: Barrier = Barrier {
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     defer!(this => 0; [count]; [barriers * count]; barrier(this, count, barriers));
+    // (Counted where it runs, not where a deferred call is queued.)
+    crate::indirect_hoist::barrier_made(2);
+    crate::indirect_hoist::barriers_asked(count);
     crate::defer_note!(this, "barrier", [count], [(barriers, count)]);
     #[cfg(windows)]
     if let Some(list) = host_list(this)

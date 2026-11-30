@@ -424,6 +424,67 @@ pub(crate) fn ranges_on() -> bool {
     crate::toggled!("VICTORY_HOIST_RANGES")
 }
 
+/// Stage C0 (release too): indirect records by where their clamp ran,
+/// draws then dispatches: hoisted to the prelude, a window's hit, gathered
+/// in the prelude, in the list (a clamp between two waits); then hoist cuts.
+static PLACES: [std::sync::atomic::AtomicU64; 9] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+
+/// An indirect record's clamp ran at `place` (0 hoisted, 1 window hit, 2
+/// gathered, 3 in the list).
+pub(crate) fn placed(dispatch: bool, place: usize) {
+    PLACES[usize::from(dispatch) * 4 + place].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Stage C0: barriers made (host transitions, the clamps' UAV barriers),
+/// the title's barrier calls, and the barriers they asked for.
+static BARRIERS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+pub(crate) fn barrier_made(kind: usize) {
+    BARRIERS[kind].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn barriers_asked(n: u32) {
+    BARRIERS[3].fetch_add(u64::from(n), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A hoist cut was made.
+pub(crate) fn cut_made() {
+    PLACES[8].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The frame line of [`PLACES`], its counts taken.
+pub(crate) fn places_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let p = PLACES
+        .each_ref()
+        .map(|c| c.swap(0, Relaxed) as f64 / frames);
+    tracing::info!(
+        "indirect clamps by place per frame (VICTORY_HOIST_RANGES={}): draws hoisted {:.0}, window hits {:.0}, gathered {:.0}, in the list {:.0}; dispatches hoisted {:.0}, window hits {:.0}, gathered {:.0}, in the list {:.0}; hoist cuts {:.0}",
+        u8::from(ranges_on()),
+        p[0],
+        p[1],
+        p[2],
+        p[3],
+        p[4],
+        p[5],
+        p[6],
+        p[7],
+        p[8]
+    );
+    let b = BARRIERS
+        .each_ref()
+        .map(|c| c.swap(0, Relaxed) as f64 / frames);
+    tracing::info!(
+        "barriers per frame: host transitions made {:.0}, clamp UAV barriers {:.0}; the title's barrier calls {:.0} asking {:.0}",
+        b[0],
+        b[1],
+        b[2],
+        b[3]
+    );
+}
+
 /// Ranges a host list keeps; past them its writes count as unknown.
 const RANGES_MOST: usize = 256;
 

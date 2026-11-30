@@ -4790,6 +4790,16 @@ impl State {
         } else {
             None
         };
+        // Stage C0: where this record's clamp runs.
+        crate::indirect_hoist::placed(
+            kind == DISPATCH,
+            match (&hoisted, &hit, &gathered) {
+                (Some(_), _, _) => 0,
+                (None, Some(_), _) => 1,
+                (None, None, Some(_)) => 2,
+                (None, None, None) => 3,
+            },
+        );
         let (bounded, at) = match (hoisted, hit, gathered) {
             (Some((hoisted, at, _)), _, _) => (hoisted, at),
             (None, Some((scratch, at, step)), _) => {
