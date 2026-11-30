@@ -217,6 +217,10 @@ pub mod fence;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod fetch_rate;
 #[cfg(windows)]
+mod fill_marks;
+#[cfg(windows)]
+pub use fill_marks::title_records_filled;
+#[cfg(windows)]
 mod fpsbox;
 pub mod frame;
 #[cfg(windows)]

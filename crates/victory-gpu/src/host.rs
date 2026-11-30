@@ -7610,6 +7610,9 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         drop(queue_ordering);
+        // Stage 2b-2: pages the title's table fillers named since the last
+        // submission, to stage 3 (`crate::fill_marks`).
+        crate::fill_marks::at_submission(*submitted + 1);
         // `VICTORY_DRAW_LOG`: what the lists' draws read, marked by the card
         // after them, on this queue (`crate::draw_log`).
         if crate::draw_log::on() {

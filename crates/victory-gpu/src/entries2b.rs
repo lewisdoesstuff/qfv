@@ -63,6 +63,8 @@ pub(crate) struct Entries {
     free: Vec<u32>,
     /// Retired indices: (fence, frame) after which they are free.
     held: VecDeque<(u64, u64, u32)>,
+    /// Entries to retire at a frame ([`Entries::retire_later`]).
+    later: VecDeque<(u64, Key)>,
     next: u32,
     cap: u32,
     /// The submission fence and frame current now ([`Entries::advance`]):
@@ -173,6 +175,43 @@ impl Entries {
         }
     }
 
+    /// `key` retires [`HOLD`] frames from now, if it is still live then
+    /// ([`Entries::retire_due`]): a view the title replaced, whose copies in
+    /// tables filled this frame may still be read.
+    pub(crate) fn retire_later(&mut self, key: Key) {
+        self.later.push_back((self.frame + HOLD, key));
+    }
+
+    /// Retires the entries [`Entries::retire_later`] named whose frame has
+    /// come (after [`Entries::advance`]).
+    pub(crate) fn retire_due(&mut self, slots: &mut impl Slots) -> usize {
+        let mut n = 0;
+        while let Some(&(at, key)) = self.later.front() {
+            if at > self.frame {
+                break;
+            }
+            self.later.pop_front();
+            let Some(&index) = self.by_key.get(&key) else {
+                continue;
+            };
+            let list = match key {
+                Key::Placed(start, ..) => self.by_start.get_mut(&start),
+                Key::Resource(r, _) => self.by_resource.get_mut(&r),
+            };
+            if let Some(list) = list {
+                list.retain(|&(k, _)| k != key);
+            }
+            self.retire(key, index, slots);
+            n += 1;
+        }
+        n
+    }
+
+    /// Whether anything waits in [`Entries::retire_later`].
+    pub(crate) fn any_later(&self) -> bool {
+        !self.later.is_empty()
+    }
+
     /// The live entries of placed views starting at `start`.
     pub(crate) fn at_start(&self, start: u64) -> Vec<u32> {
         self.by_start
@@ -234,6 +273,27 @@ mod tests {
         assert!(a != b && a2 != b && a != a2);
         assert_eq!(s.nulled, vec![a, a2]);
         assert_eq!(e.live(), 1);
+    }
+
+    #[test]
+    fn a_replaced_view_retires_after_the_hold_unless_already_gone() {
+        let mut e = Entries::new(1, 16);
+        let mut s = Fake::default();
+        e.advance(1, 0, 10);
+        let a = e.index(Key::Placed(0x1000, 7, 1), &mut s).unwrap();
+        let b = e.index(Key::Placed(0x1000, 7, 2), &mut s).unwrap();
+        e.retire_later(Key::Placed(0x1000, 7, 1));
+        e.advance(1, 0, 10 + HOLD - 1);
+        assert_eq!(e.retire_due(&mut s), 0);
+        e.advance(1, 0, 10 + HOLD);
+        assert_eq!(e.retire_due(&mut s), 1);
+        assert_eq!(s.nulled, vec![a]);
+        assert_eq!(e.at_start(0x1000), vec![b]);
+        // Named again and released before its frame: nothing to do then.
+        e.retire_later(Key::Placed(0x1000, 7, 2));
+        e.freed(0x1000, 1, &mut s);
+        e.advance(1, 0, 10 + 3 * HOLD);
+        assert_eq!(e.retire_due(&mut s), 0);
     }
 
     #[test]

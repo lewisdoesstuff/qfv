@@ -85,6 +85,9 @@ fn the_pass_lists_entries_and_pages_once_and_ignores_what_is_not_ours() {
     assert_eq!(got.entries, [20, 21, 22]);
     assert_eq!(got.pages, [0xFFFF, 0x1_0000, 0x1_0001, 0xFF_FFFF]);
     assert_eq!((got.cut, got.over), (0, [0, 0]));
+    // Twelve records read: ten ours (two with a null entry: the null index
+    // and the buffer-only view), two not ours (not zero).
+    assert_eq!(got.read, [10, 0, 4]);
     // The next pass lists them again (another epoch; the page bits were
     // cleared at its start).
     let mut again = pass(&mut gpu, &made, &records, &log[..3], 2);

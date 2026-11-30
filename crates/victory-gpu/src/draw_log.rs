@@ -51,8 +51,10 @@ const PAGES_MOST: u32 = 1 << 18;
 /// A buffer view's pages marked at most (2a's windows are 512 MiB; the
 /// rest of a bigger view is not marked, counted).
 const VIEW_PAGES_MOST: u32 = 4096;
-/// The out buffer: entry count, page count, pages cut, then the lists.
-const OUT_HEAD: u32 = 16;
+/// The out buffer: entry count, page count, pages cut, records of ours,
+/// records with dword 0 zero, ours with no entry (dword 3 a null), then
+/// the lists.
+const OUT_HEAD: u32 = 32;
 pub(crate) const OUT_BYTES: u64 = (OUT_HEAD + 4 * (ENTRIES_MOST + PAGES_MOST)) as u64;
 /// Submissions in flight with a pass of their own; past them a
 /// submission goes without (counted).
@@ -87,8 +89,13 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint at = words.Load((first + id.x) * 4u) * 32u;
     uint4 lo = records.Load4(at);
     uint4 hi = records.Load4(at + 16u);
-    if (lo.x != VIEW) return;
+    if (lo.x != VIEW) {
+        if (lo.x == 0u) outs.InterlockedAdd(16, 1u);
+        return;
+    }
+    outs.InterlockedAdd(12, 1u);
     uint e = lo.w;
+    if (e < NULLS) outs.InterlockedAdd(20, 1u);
     if (e >= NULLS && e < ENTRIES) {
         uint old;
         marks.InterlockedExchange(e * 4u, epoch, old);
@@ -344,6 +351,9 @@ pub(crate) struct Listed {
     pub(crate) pages: Vec<u32>,
     pub(crate) cut: u32,
     pub(crate) over: [u32; 2],
+    /// Records read that were ours, that were zero in dword 0, and ours
+    /// with no entry.
+    pub(crate) read: [u32; 3],
 }
 
 /// The out lists in read-back memory at `data` ([`OUT_BYTES`]).
@@ -370,6 +380,7 @@ pub(crate) unsafe fn listed(data: *const u8) -> Listed {
                 entries.saturating_sub(ENTRIES_MOST),
                 pages.saturating_sub(PAGES_MOST),
             ],
+            read: [3, 4, 5].map(|k| words.add(k).read_unaligned()),
         }
     }
 }
@@ -401,8 +412,9 @@ static RING: Mutex<Option<Option<Ring>>> = Mutex::new(None);
 
 /// Since the start: passes run, submissions without one (no free slot or
 /// no heap image), draws logged, repeats skipped, indirect logged, heap
-/// picked; words logged; entries and pages listed; pages cut, lists full.
-pub(crate) static COUNTS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+/// picked; words logged; entries and pages listed; pages cut, lists full;
+/// records the pass read that were ours, zero, ours with no entry.
+pub(crate) static COUNTS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
 
 fn ring_make(device: &ID3D12Device) -> windows::core::Result<Ring> {
     let pass = Pass::make(device)?;
@@ -462,6 +474,9 @@ fn taken(listed: &Listed, submission: u64) {
     COUNTS[8].fetch_add(listed.pages.len() as u64, Relaxed);
     COUNTS[9].fetch_add(u64::from(listed.cut), Relaxed);
     COUNTS[10].fetch_add(u64::from(listed.over[0] + listed.over[1]), Relaxed);
+    for k in 0..3 {
+        COUNTS[11 + k].fetch_add(u64::from(listed.read[k]), Relaxed);
+    }
     crate::record_textures::used(&listed.entries, submission);
     crate::s31::card_used(&listed.pages, submission);
 }
@@ -568,6 +583,9 @@ fn line() {
         pages_listed = c[8],
         pages_cut = c[9],
         lists_full = c[10],
+        read_ours = c[11],
+        read_zero = c[12],
+        read_ours_no_entry = c[13],
         live = e[0],
         waiting_remap = e[1],
         made = e[2],
@@ -579,7 +597,13 @@ fn line() {
         walked = u[1],
         missed = u[2],
         copies_by_mark = u[3],
+        pass_only = u[4],
+        hook_only = u[5],
+        fill_runs = crate::fill_marks::COUNTS[0].load(Relaxed),
+        fill_records = crate::fill_marks::COUNTS[1].load(Relaxed),
         placed_beside = crate::record_textures::BESIDE.load(Relaxed),
+        replaced = crate::record_textures::replaced_counts()[0],
+        replaced_retired = crate::record_textures::replaced_counts()[1],
         placed_beside_most = crate::record_textures::BESIDE_MOST.load(Relaxed),
         "VICTORY_DRAW_LOG: since the start"
     );

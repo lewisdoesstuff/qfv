@@ -132,8 +132,9 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// Since the start, for the line: views given no index (not a texture
 /// view, refused), placed entries left null to make later, of those made
 /// by a remap, entries left null for their host copy, of those made when
-/// it was, and entries made again for a moved first level.
-static PASSED: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// it was, entries made again for a moved first level, views replaced by
+/// one of another mip range (retired after the hold), and of those retired.
+static PASSED: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
 /// Since the last submission: textures whose first level with memory
 /// moved, by placed start (`descriptor::host::levels_changed`).
@@ -159,6 +160,18 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
         crate::host::finished(),
         crate::queue::frames_presented(),
     );
+    // Views the title replaced with another mip range, due now.
+    if state.entries.any_later() {
+        let mut slots = Made {
+            view: None,
+            views: &mut state.views,
+            bases: &state.bases,
+            pending: &mut state.pending,
+            waiting: &mut state.waiting,
+        };
+        let n = state.entries.retire_due(&mut slots);
+        PASSED[8].fetch_add(n as u64, Relaxed);
+    }
     let r = f(state);
     ANY_PENDING.store(!state.pending.is_empty(), Relaxed);
     r
@@ -288,6 +301,7 @@ pub(crate) fn index_for(view: &View) -> u32 {
         if check_on() {
             beside(s, &key, view);
         }
+        let old = replaced(s, &key, view);
         let mut slots = Made {
             view: Some(view),
             views: &mut s.views,
@@ -295,12 +309,58 @@ pub(crate) fn index_for(view: &View) -> u32 {
             pending: &mut s.pending,
             waiting: &mut s.waiting,
         };
-        s.entries.index(key, &mut slots)
+        let index = s.entries.index(key, &mut slots);
+        if index.is_some() {
+            for k in old {
+                s.entries.retire_later(k);
+                PASSED[7].fetch_add(1, Relaxed);
+            }
+        }
+        index
     });
     index.unwrap_or_else(|| {
         PASSED[1].fetch_add(1, Relaxed);
         0
     })
+}
+
+/// The view words that only say which levels a view of a placed texture
+/// shows: most detailed level, level count, and the LOD clamp (words 4, 5
+/// and 7 of a 2D view; run 838: the title moves them as levels stream in,
+/// 50.7k new views beside live ones of the same texture, up to 4).
+const LEVEL_WORDS: [usize; 3] = [4, 5, 7];
+
+/// The live views at `key`'s start of the same texture that `view` (new)
+/// differs from only in [`LEVEL_WORDS`]: the title replaced them. They
+/// retire [`entries2b::HOLD`](crate::entries2b::HOLD) frames on, not at
+/// once: tables filled this frame may hold their records still.
+fn replaced(s: &State, key: &Key, view: &View) -> Vec<Key> {
+    let &Key::Placed(start, texture, _) = key else {
+        return Vec::new();
+    };
+    let View::Placed(false, _, words) = view else {
+        return Vec::new();
+    };
+    if s.entries.find(key).is_some() {
+        return Vec::new();
+    }
+    s.entries
+        .at_start(start)
+        .into_iter()
+        .filter_map(|i| s.views.get(i as usize)?.as_ref())
+        .filter_map(|v| {
+            let View::Placed(false, _, old) = v else {
+                return None;
+            };
+            let k = key_of(v)?;
+            let Key::Placed(_, t, _) = k else {
+                return None;
+            };
+            let same =
+                t == texture && (0..16).all(|w| LEVEL_WORDS.contains(&w) || old[w] == words[w]);
+            same.then_some(k)
+        })
+        .collect()
 }
 
 /// `VICTORY_DRAW_LOG_CHECK` (run 836: entries grew to the cap): a new
@@ -354,6 +414,11 @@ fn beside(s: &State, key: &Key, view: &View) {
 /// ones of the same texture, and the most live beside one.
 pub(crate) static BESIDE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static BESIDE_MOST: AtomicU64 = AtomicU64::new(0);
+
+/// Views replaced by one of another mip range, and of those retired.
+pub(crate) fn replaced_counts() -> [u64; 2] {
+    [PASSED[7].load(Relaxed), PASSED[8].load(Relaxed)]
+}
 
 fn key_of(view: &View) -> Option<Key> {
     key(view)
@@ -637,8 +702,10 @@ static FRAMES: Mutex<Frames> = Mutex::new(Frames {
 /// Since the start: entries marked used; with the check, entries the walk
 /// made readable, and of those, ones the card had not marked within
 /// [`CHECK_LAG`] frames (the log missed a read: 0 before the walk can go);
-/// host copies made because the card read a waiting entry.
-pub(crate) static USE_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// host copies made because the card read a waiting entry; with the
+/// fillers' hooks, entries the card read that no filler copied, and the
+/// other way round.
+pub(crate) static USE_COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// Frames a mark may come after the walk (the pass's read-back is taken
 /// at a later submission).
@@ -734,6 +801,28 @@ fn check(f: &mut Frames, now: u64) {
         }
     }
     USE_COUNTS[2].fetch_add(missed, Relaxed);
+    // With the fillers' hooks (`crate::fill_marks`): entries the card read
+    // that no filler copied in the frames around (the hooks' gap: tables
+    // filled some other way), and entries copied that the card did not
+    // read (tables never drawn, or culled).
+    let (mut pass_only, mut hook_only) = (0u64, 0u64);
+    if crate::fill_marks::any() {
+        let lo = from.saturating_sub(CHECK_LAG) as u32;
+        for i in 0..RANGE {
+            let hook = crate::fill_marks::stamp(i);
+            let card = f.used.get(i as usize).copied().unwrap_or(0);
+            let card_now = card > from && card <= upto + CHECK_LAG;
+            let hook_now = hook > from as u32 && hook <= upto as u32;
+            if card_now && hook < lo {
+                pass_only += 1;
+            }
+            if hook_now && card < u64::from(hook) {
+                hook_only += 1;
+            }
+        }
+        USE_COUNTS[4].fetch_add(pass_only, Relaxed);
+        USE_COUNTS[5].fetch_add(hook_only, Relaxed);
+    }
     let d = &crate::draw_log::COUNTS;
     tracing::info!(
         frames = ?(from, upto),
@@ -742,6 +831,8 @@ fn check(f: &mut Frames, now: u64) {
         marked = USE_COUNTS[0].load(Relaxed),
         walked = USE_COUNTS[1].load(Relaxed),
         missed_total = USE_COUNTS[2].load(Relaxed),
+        pass_only,
+        hook_only,
         log = ?d.iter().map(|c| c.load(Relaxed)).collect::<Vec<_>>(),
         "VICTORY_DRAW_LOG_CHECK: walk reads the card did not mark"
     );
