@@ -120,12 +120,52 @@ pub fn entry_code(base: usize) -> Vec<u8> {
     code
 }
 
-/// +0x22434a0's `movzx eax, byte [rsi+20Ch]; or eax, 2` (the title's
-/// per-frame copies from its settings' flag), and what it becomes: `mov
-/// eax, 3` and a 5-byte nop.
-pub const BUFFERS_AT: usize = 0x22435f2;
-pub const BUFFERS_BYTES: [u8; 10] = [0x0F, 0xB6, 0x86, 0x0C, 0x02, 0x00, 0x00, 0x83, 0xC8, 0x02];
-pub const BUFFERS_CODE: [u8; 10] = [0xB8, 0x03, 0x00, 0x00, 0x00, 0x0F, 0x1F, 0x44, 0x00, 0x00];
+/// Every read of the title's per-frame copy count `[+0xa94390c]`, and its
+/// one write from the settings (`flag | 2`), made the constant 3: the
+/// bytes there and what they become (run 906: the count read 3 and the
+/// wrap 2, so the arrays and the wrap had been set from a 2 that no write
+/// we patched gave; with every read 3, who wrote what no longer matters).
+/// - +0x22435f2 `movzx eax, byte [rsi+20Ch]; or eax, 2` (the settings):
+///   `mov eax, 3`, 5-byte nop.
+/// - +0x2479373 and +0x248d954 `mov eax, [count]`, each before the wrap's
+///   two writes (renderer init; the re-init after +0x247ad10): `mov eax,
+///   3; nop`.
+/// - +0x247ae5f, +0x247af05 (+0x247ad10's array loops), +0x5eb270d (a loop
+///   of the same shape) and +0x1205a7 `mov eax, [count]`; +0x24823a4 `mov
+///   ecx, [count]`: the constant.
+/// - +0x247adf2 and +0x5eb2660 `cmp dword [count], 0`, each read by a `je`
+///   only: `test rsp, rsp` (ZF clear, as for a count of 3) and a 4-byte
+///   nop.
+pub const BUFFER_SITES: [(usize, &[u8], &[u8]); 10] = [
+    (
+        0x22435f2,
+        &[0x0F, 0xB6, 0x86, 0x0C, 0x02, 0x00, 0x00, 0x83, 0xC8, 0x02],
+        &[0xB8, 0x03, 0x00, 0x00, 0x00, 0x0F, 0x1F, 0x44, 0x00, 0x00],
+    ),
+    (0x2479373, &[0x8B, 0x05, 0x93, 0xA5, 0x4C, 0x08], &MOV_EAX_3),
+    (0x248d954, &[0x8B, 0x05, 0xB2, 0x5F, 0x4B, 0x08], &MOV_EAX_3),
+    (0x247ae5f, &[0x8B, 0x05, 0xA7, 0x8A, 0x4C, 0x08], &MOV_EAX_3),
+    (0x247af05, &[0x8B, 0x05, 0x01, 0x8A, 0x4C, 0x08], &MOV_EAX_3),
+    (0x5eb270d, &[0x8B, 0x05, 0xF9, 0x11, 0xA9, 0x04], &MOV_EAX_3),
+    (0x1205a7, &[0x8B, 0x05, 0x5F, 0x33, 0x82, 0x0A], &MOV_EAX_3),
+    (
+        0x24823a4,
+        &[0x8B, 0x0D, 0x62, 0x15, 0x4C, 0x08],
+        &[0xB9, 0x03, 0x00, 0x00, 0x00, 0x90],
+    ),
+    (
+        0x247adf2,
+        &[0x83, 0x3D, 0x13, 0x8B, 0x4C, 0x08, 0x00],
+        &NONZERO,
+    ),
+    (
+        0x5eb2660,
+        &[0x83, 0x3D, 0xA5, 0x12, 0xA9, 0x04, 0x00],
+        &NONZERO,
+    ),
+];
+const MOV_EAX_3: [u8; 6] = [0xB8, 0x03, 0x00, 0x00, 0x00, 0x90];
+const NONZERO: [u8; 7] = [0x48, 0x85, 0xE4, 0x0F, 0x1F, 0x40, 0x00];
 
 /// Whether the title is made to keep 3 copies of its per-frame data
 /// (with the hook; `VICTORY_TITLE_BUFFERS=0`: not).
@@ -133,11 +173,11 @@ pub fn buffers_wanted() -> bool {
     wanted() && std::env::var_os("VICTORY_TITLE_BUFFERS").is_none_or(|v| v != "0")
 }
 
-/// The loader's word on [`BUFFERS_AT`].
-pub fn said_buffers(done: &str) {
+/// The loader's word on [`BUFFER_SITES`]` [i]`.
+pub fn said_buffers(i: usize, done: &str) {
     tracing::info!(
         done,
-        at = format_args!("{BUFFERS_AT:#x}"),
+        at = format_args!("{:#x}", BUFFER_SITES[i].0),
         // (Before the title runs: both are zero-initialised data.)
         copies_now = title_u32(COPIES_AT),
         wrap_now = title_u32(FRAMES_AT),

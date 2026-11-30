@@ -164,22 +164,19 @@ pub fn run(
             victory_gpu::limiter::said(&format!("{done:?}"));
         }
         // With it, the title's own triple buffering (VICTORY_TITLE_BUFFERS).
+        // Every read of the count, so the arrays and the wrap agree.
         if victory_gpu::limiter::buffers_wanted() {
-            let site = victory_loader::resolution::Site {
-                at: victory_gpu::limiter::BUFFERS_AT,
-                what: "the title's per-frame copies, from its settings",
-                bytes: &victory_gpu::limiter::BUFFERS_BYTES,
-            };
-            // SAFETY: as above.
-            let done = unsafe {
-                victory_loader::resolution::write(
-                    image.base(),
-                    size,
-                    &site,
-                    &victory_gpu::limiter::BUFFERS_CODE,
-                )
-            };
-            victory_gpu::limiter::said_buffers(&format!("{done:?}"));
+            for (i, &(at, bytes, code)) in victory_gpu::limiter::BUFFER_SITES.iter().enumerate() {
+                let site = victory_loader::resolution::Site {
+                    at,
+                    what: "the title's per-frame copy count",
+                    bytes,
+                };
+                // SAFETY: as above.
+                let done =
+                    unsafe { victory_loader::resolution::write(image.base(), size, &site, code) };
+                victory_gpu::limiter::said_buffers(i, &format!("{done:?}"));
+            }
         }
         // Stage 3's class: the title's write sites into its 0x2404 views
         // (VICTORY_CLASS_HOOKS=1).
