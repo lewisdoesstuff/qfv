@@ -76,7 +76,10 @@ fn take(counts: &mut BTreeMap<u64, u32>, at: u64) {
     }
 }
 
-/// `VICTORY_HEAP_DENSE` (toggled!, live, off): the pass's per-slot maps
+/// `VICTORY_HEAP_DENSE` (toggled!, live, on by default since run 950's
+/// in-run A/B at the house: wall -0.6 +-1.3, 3/4 cycles, p99 -2.4, GPU
+/// queued -1.3, the heap pass's slot work ~15 % less, picture clean; lands
+/// under the 11-30 rule; =0 off): the pass's per-slot maps
 /// ([`Ranges`]' slots, the records seen: [`Records`]) are arrays indexed by
 /// slot number, not hash maps. The pass looks at its slots in order, once a
 /// frame, so its maps have left the caches by then: in the house (run 744)
@@ -85,7 +88,7 @@ fn take(counts: &mut BTreeMap<u64, u32>, at: u64) {
 /// maps (bench_the_pass_shape). A flip takes effect at the next pass, which
 /// moves what is kept from one form to the other.
 pub(crate) fn dense() -> bool {
-    crate::toggled!("VICTORY_HEAP_DENSE")
+    crate::toggled!("VICTORY_HEAP_DENSE", on)
 }
 
 /// Per slot number a value: a hash map, or an array indexed by slot
