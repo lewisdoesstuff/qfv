@@ -1,4 +1,4 @@
-//! H1 (`VICTORY_HOME_CONSTANTS`, toggled!, off by default): the title's
+//! H1 (`VICTORY_HOME_CONSTANTS`, toggled!, on by default since run 954): the title's
 //! constants in class C done the console's way, on the card in queue order
 //! (`classc-fills-2026-11-30.md`).
 //!
@@ -43,10 +43,15 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::host::HostList;
 
-/// Whether the switch is on now (`VICTORY_HOME_CONSTANTS`, toggled!; off by
-/// default). A recording takes it once (`HostList::home_constants`).
+/// Whether the switch is on now (`VICTORY_HOME_CONSTANTS`, toggled!; on by
+/// default since run 954, `=0` off: house in-run A/B with H1b, wall -0.3
+/// +-0.9, p99 -4.4, victory-submit busy 30.4 -> 28.8 ms, class C fills on
+/// the CPU 259 -> 65 a frame (2.2 -> 0.13 ms), title copies into class C on
+/// the CPU 27 -> 0 a frame, out-of-order counts 0, captures clean on and
+/// off; replay summed +4.2 ms a frame). A recording takes it once
+/// (`HostList::home_constants`).
 pub(crate) fn on() -> bool {
-    crate::toggled!("VICTORY_HOME_CONSTANTS")
+    crate::toggled!("VICTORY_HOME_CONSTANTS", on)
 }
 
 /// Counts since the last line.
