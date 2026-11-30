@@ -2170,7 +2170,7 @@ impl HostHeap {
         wanted: &std::collections::HashSet<usize>,
         frame: u64,
         idle: u64,
-        found: &mut std::collections::HashMap<usize, (bool, u32)>,
+        found: &mut std::collections::HashMap<usize, (u8, u32)>,
     ) {
         use std::sync::atomic::Ordering::Relaxed;
         if self.sampler {
@@ -2188,10 +2188,20 @@ impl HostHeap {
                 .get(index as usize)
                 .map_or(0, |s| s.load(Relaxed));
             let read = u64::from((stamp & !TABLED_READ).wrapping_sub(1));
-            let ok = stamp & TABLED_READ != 0
-                && (frame as u32 as u64).wrapping_sub(read) & 0xFFFF_FFFF >= idle;
-            let entry = found.entry(held).or_insert((true, 0));
-            entry.0 &= ok;
+            let long = (frame as u32 as u64).wrapping_sub(read) & 0xFFFF_FFFF >= idle;
+            // Why not (the worst of a texture's slots counts): 0 read
+            // through a table, long ago; 1 in a table long ago, not read;
+            // 2 in a table lately, not read; 3 read through a table lately;
+            // 4 never in a table (picked by index only, or never read).
+            let why = match (stamp, stamp & TABLED_READ != 0, long) {
+                (0, ..) => 4,
+                (_, true, true) => 0,
+                (_, false, true) => 1,
+                (_, false, false) => 2,
+                (_, true, false) => 3,
+            };
+            let entry = found.entry(held).or_insert((0, 0));
+            entry.0 = entry.0.max(why);
             entry.1 += 1;
         }
     }
@@ -6087,10 +6097,10 @@ mod budget_tests {
         let frame = crate::frame::current();
         // Slot 2 was never read through a table: not the budget's.
         heap.texture_slot_tabled(1, true);
-        assert_eq!(found(frame + 100), Some((false, 2)));
+        assert_eq!(found(frame + 100), Some((4, 2)));
         heap.texture_slot_tabled(2, true);
         // Both tables' now, read lately: not yet; long unread: taken.
-        assert_eq!(found(frame + 10), Some((false, 2)));
-        assert_eq!(found(frame + 100), Some((true, 2)));
+        assert_eq!(found(frame + 10), Some((3, 2)));
+        assert_eq!(found(frame + 100), Some((0, 2)));
     }
 }
