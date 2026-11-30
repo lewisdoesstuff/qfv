@@ -488,6 +488,7 @@ pub(crate) fn pass(
         })
         .as_mut()?;
     take_done(ring, done);
+    line();
     // The logs, gathered by heap image.
     let mut words: Vec<u32> = Vec::new();
     let mut by_heap: Vec<(u64, u32, u32)> = Vec::new();
@@ -538,6 +539,48 @@ pub(crate) fn pass(
     slot.flight = Some(None);
     COUNTS[0].fetch_add(1, Relaxed);
     slot.list.cast().ok()
+}
+
+/// Every ten seconds: the log's and the entries' counts since the start
+/// ([`COUNTS`], `record_textures::counts`, `record_textures::USE_COUNTS`).
+fn line() {
+    static AT_MS: AtomicU64 = AtomicU64::new(0);
+    let ms = crate::host::now_ms();
+    if ms < AT_MS.load(Relaxed) + 10_000 {
+        return;
+    }
+    AT_MS.store(ms, Relaxed);
+    let c: Vec<u64> = COUNTS.iter().map(|c| c.load(Relaxed)).collect();
+    let e = crate::record_textures::counts();
+    let u: Vec<u64> = crate::record_textures::USE_COUNTS
+        .iter()
+        .map(|c| c.load(Relaxed))
+        .collect();
+    tracing::info!(
+        passes = c[0],
+        without = c[1],
+        draws = c[2],
+        repeats = c[3],
+        indirect = c[4],
+        heap_picked = c[5],
+        words = c[6],
+        entries_listed = c[7],
+        pages_listed = c[8],
+        pages_cut = c[9],
+        lists_full = c[10],
+        live = e[0],
+        waiting_remap = e[1],
+        made = e[2],
+        found = e[3],
+        retired = e[4],
+        refused = e[5],
+        not_texture = e[6],
+        marked = u[0],
+        walked = u[1],
+        missed = u[2],
+        copies_by_mark = u[3],
+        "VICTORY_DRAW_LOG: since the start"
+    );
 }
 
 /// The submission with the pass [`pass`] gave last ends at fence `value`.

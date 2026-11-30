@@ -1940,6 +1940,20 @@ impl State {
                 .map(|h| Some(h.heap.clone()))
                 .collect();
             heaps.iter().flatten().for_each(|h| list.keep(h));
+            // `VICTORY_RECORD_TEXTURES`: a view heap's run of texture
+            // entries, made once, with or without 2a's record shaders
+            // (run 834: without them `heap_records` never ran, and no heap
+            // had its run).
+            if crate::record_textures::on() {
+                for &h in self.heaps.iter().filter(|&&h| h != 0) {
+                    let heap = crate::descriptor::heap(h as This);
+                    if !heap.samplers()
+                        && let Some(host) = heap.host()
+                    {
+                        crate::record_textures::ready(host);
+                    }
+                }
+            }
             // SAFETY: an open list and shader-visible heaps.
             unsafe { l.SetDescriptorHeaps(&heaps) };
             self.host_heaps = self.heaps;
