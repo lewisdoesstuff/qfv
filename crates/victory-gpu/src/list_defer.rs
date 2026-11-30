@@ -41,19 +41,23 @@ use crate::object::This;
 /// on by default since run 621 (solo in-run A/B, mission1: wall -5.3 +-3.5
 /// ms, t=-3.0, 4/4 cycles; GPU queued -10.2); `VICTORY_DEFER_LISTS=0` off.
 /// 627: 8 threads (`VICTORY_DEFER_WIDE`) shortened the wait but not the
-/// wall (the processor is saturated), so 4 stay the default.
+/// wall (the processor is saturated), so 4 stayed the default until run 948
+/// (house, release, in-run A/B, 4 against 6: wall -5.1 +-0.5 ms, t=-22.4,
+/// 6/6 cycles; a submission's wait for its recordings 27.8 -> 17.1 ms;
+/// 9.5 of 12 logical processors busy): 6 now.
 pub(crate) fn on() -> bool {
     crate::toggled!("VICTORY_DEFER_LISTS", on)
 }
 
-/// The pool's threads (`VICTORY_DEFER_WORKERS`, 4 by default, 1 to 16).
+/// The pool's threads (`VICTORY_DEFER_WORKERS`, 6 by default since run
+/// 948, 1 to 16).
 fn workers() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| {
         std::env::var("VICTORY_DEFER_WORKERS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(4usize)
+            .unwrap_or(6usize)
             .clamp(1, 16)
     })
 }
