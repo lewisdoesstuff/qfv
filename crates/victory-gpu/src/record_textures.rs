@@ -51,8 +51,10 @@ use crate::descriptor::host::HostHeap;
 use crate::entries2b::{Entries, Key, Slots};
 
 /// The dynamic slots each host view heap gives the entries (run 786: ~39k
-/// live viewed textures at the house).
-pub(crate) const RANGE: u32 = 1 << 16;
+/// live viewed textures at the house; run 836: 64k full, 118k made and 52k
+/// retired in six minutes: entries are views, not textures). Half the
+/// dynamic reserve of a capped heap (2^18).
+pub(crate) const RANGE: u32 = 1 << 17;
 
 /// Whether texture views are entries (read once; no slot view table,
 /// whose heap sync stamps dword 3 itself). Records are then written whole
@@ -283,6 +285,9 @@ pub(crate) fn index_for(view: &View) -> u32 {
         return 0;
     };
     let index = with(|s| {
+        if check_on() {
+            beside(s, &key, view);
+        }
         let mut slots = Made {
             view: Some(view),
             views: &mut s.views,
@@ -296,6 +301,62 @@ pub(crate) fn index_for(view: &View) -> u32 {
         PASSED[1].fetch_add(1, Relaxed);
         0
     })
+}
+
+/// `VICTORY_DRAW_LOG_CHECK` (run 836: entries grew to the cap): a new
+/// placed entry beside live ones of the same texture at the same start is
+/// counted, and the first few are logged with the view words that differ
+/// (a moving LOD clamp, say, would make one entry per step that nothing
+/// retires).
+fn beside(s: &State, key: &Key, view: &View) {
+    let &Key::Placed(start, texture, _) = key else {
+        return;
+    };
+    if s.entries.find(key).is_some() {
+        return;
+    }
+    let View::Placed(_, _, words) = view else {
+        return;
+    };
+    let others: Vec<&View> = s
+        .entries
+        .at_start(start)
+        .into_iter()
+        .filter_map(|i| s.views.get(i as usize)?.as_ref())
+        .filter(|v| match (key_of(v), texture) {
+            (Some(Key::Placed(_, t, _)), want) => t == want,
+            _ => false,
+        })
+        .collect();
+    if others.is_empty() {
+        return;
+    }
+    let n = BESIDE.fetch_add(1, Relaxed);
+    BESIDE_MOST.fetch_max(others.len() as u64, Relaxed);
+    if n < 24 {
+        let View::Placed(_, _, old) = others[others.len() - 1] else {
+            return;
+        };
+        let differ: Vec<(usize, u32, u32)> = (0..16)
+            .filter(|&k| old[k] != words[k])
+            .map(|k| (k, old[k], words[k]))
+            .collect();
+        tracing::info!(
+            start = format_args!("{start:#x}"),
+            live_beside = others.len(),
+            differ = ?differ,
+            "VICTORY_DRAW_LOG_CHECK: a new view of a placed texture beside live ones (word, old, new)"
+        );
+    }
+}
+
+/// [`beside`]'s counts since the start: new placed entries beside live
+/// ones of the same texture, and the most live beside one.
+pub(crate) static BESIDE: AtomicU64 = AtomicU64::new(0);
+pub(crate) static BESIDE_MOST: AtomicU64 = AtomicU64::new(0);
+
+fn key_of(view: &View) -> Option<Key> {
+    key(view)
 }
 
 /// The title released `resource`: its views' entries retire.

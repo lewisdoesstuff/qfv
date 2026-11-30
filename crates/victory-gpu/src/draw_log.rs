@@ -579,6 +579,8 @@ fn line() {
         walked = u[1],
         missed = u[2],
         copies_by_mark = u[3],
+        placed_beside = crate::record_textures::BESIDE.load(Relaxed),
+        placed_beside_most = crate::record_textures::BESIDE_MOST.load(Relaxed),
         "VICTORY_DRAW_LOG: since the start"
     );
 }

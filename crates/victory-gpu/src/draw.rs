@@ -3897,9 +3897,10 @@ impl State {
             }
         }
         let mut log = list.draw_log();
-        log.counts[2] += u32::from(INDIRECT.get());
-        log.counts[3] += u32::from(picked);
-        log.draw(key, records, &indices);
+        if log.draw(key, records, &indices) {
+            log.counts[2] += u32::from(INDIRECT.get());
+            log.counts[3] += u32::from(picked);
+        }
     }
 
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {
