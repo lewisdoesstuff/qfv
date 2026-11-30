@@ -1151,6 +1151,19 @@ pub(crate) struct HostTexture {
     /// may still run, and read by index slots that come to show it
     /// (`VICTORY_SHOW_NEW_LATER`).
     pub(crate) made_at: u64,
+    /// Its number among host textures made (from 1): what a T1 entry
+    /// holds instead of a reference (`descriptor::host::fill_index`), so a
+    /// copy made later at the same address is not taken for it.
+    pub(crate) generation: u64,
+}
+
+/// Host textures made since the start ([`HostTexture::generation`]).
+#[cfg(windows)]
+static HOST_GENERATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
+fn next_generation() -> u64 {
+    HOST_GENERATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
 }
 
 /// What a title texture has on the host: its host copy and, for a depth
@@ -2342,6 +2355,7 @@ impl HostTexture {
             filled: false,
             tiled: None,
             made_at: crate::host::started(),
+            generation: next_generation(),
         }
     }
 
@@ -2361,6 +2375,7 @@ impl HostTexture {
             filled: false,
             tiled: Some(tiled),
             made_at: crate::host::started(),
+            generation: next_generation(),
         }
     }
 }
@@ -2573,7 +2588,7 @@ pub(crate) fn host_described<'a>(
 /// texture's address and the first level a view shows from, read under its
 /// lock with no reference taken (`descriptor::host::fill_index`'s fill).
 #[cfg(windows)]
-pub(crate) fn host_copy_shown(this: This) -> Option<(usize, Option<u32>)> {
+pub(crate) fn host_copy_shown(this: This) -> Option<(usize, Option<u32>, u64)> {
     if this.is_null() {
         return None;
     }
@@ -2583,6 +2598,7 @@ pub(crate) fn host_copy_shown(this: This) -> Option<(usize, Option<u32>)> {
             host.tiled
                 .as_ref()
                 .and_then(crate::tiles::Tiled::first_shown),
+            host.generation,
         )
     })
 }

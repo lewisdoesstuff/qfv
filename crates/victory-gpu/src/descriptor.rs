@@ -2838,6 +2838,12 @@ mod tests {
         // Made as a first use would make it.
         assert!(crate::resource::host_copy(texture).is_some());
         create_srv(std::ptr::null(), texture, std::ptr::null(), at(1));
+        // The entry holds no reference on the host copy: the sweep can let
+        // it go (run 927: entries kept ~4.6 GB alive).
+        assert_eq!(
+            crate::host::references(&crate::resource::host_copy(texture).expect("made").texture),
+            1
+        );
         // SAFETY: slot 1 of the test's slots.
         let words = unsafe { (at(1) as *const [u32; 4]).read_unaligned() };
         assert_eq!(words[0], VIEW_TAG);

@@ -48,10 +48,7 @@
 //! whole way: their slot bookkeeping wants the view.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{
-    AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed,
-    Ordering::Release,
-};
+use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -175,6 +172,12 @@ static STATE: [AtomicU64; CAP as usize] = [const { AtomicU64::new(0) }; CAP as u
 static OWNER: [AtomicU64; CAP as usize] = [const { AtomicU64::new(0) }; CAP as usize];
 /// Per entry: the title texture it shows (for the tested depth target).
 static TITLE: [AtomicU64; CAP as usize] = [const { AtomicU64::new(0) }; CAP as usize];
+/// Per texture entry: the generation of the host copy its descriptor was
+/// made on (`HostTexture::generation`). Entries hold no reference on what
+/// they show (run 927: the references kept ~4.6 GB of host textures the
+/// sweep could not let go); a fill checks the copy standing now against
+/// this, and the list takes its own reference once.
+static GEN: [AtomicU64; CAP as usize] = [const { AtomicU64::new(0) }; CAP as usize];
 
 /// This thread's stamps: the list (epoch) and state count they are for,
 /// that pair's number, and per entry `number << 32 | the state word's
@@ -184,11 +187,12 @@ struct Stamps {
     number: u32,
     at: Vec<u64>,
     /// The list (epoch) the keeps are for, its number, and per entry the
-    /// number of the list that keeps its texture (`HostList::keep_once`
-    /// once a list, not once a fill).
+    /// number of the list that keeps its host copy with the state word's
+    /// hash it kept it at (`HostList::keep_once` once a list and copy, not
+    /// once a fill).
     kept_key: u64,
     kept_number: u32,
-    kept: Vec<u32>,
+    kept: Vec<u64>,
 }
 
 thread_local! {
@@ -204,9 +208,9 @@ thread_local! {
     };
 }
 
-/// Whether this thread has had `list` keep the resource of entry slot
-/// `slot` (two an entry: one made again is another); noted if not.
-fn kept_by(list: &crate::host::HostList, slot: u32) -> bool {
+/// Whether this thread has had `list` keep the host copy entry `e` shows
+/// at `state` (made again, another); noted if not.
+fn kept_by(list: &crate::host::HostList, e: u32, state: u64) -> bool {
     STAMPS.with_borrow_mut(|s| {
         let epoch = list.epoch();
         if epoch != s.kept_key {
@@ -218,10 +222,10 @@ fn kept_by(list: &crate::host::HostList, slot: u32) -> bool {
             s.kept_number += 1;
         }
         if s.kept.is_empty() {
-            s.kept = vec![0; CAP as usize * 2];
+            s.kept = vec![0; CAP as usize];
         }
-        let n = s.kept_number;
-        match s.kept.get_mut(slot as usize) {
+        let n = u64::from(s.kept_number) << 32 | state_hash(state) & 0xFFFF_FFFF;
+        match s.kept.get_mut(e as usize) {
             Some(k) if *k == n => true,
             Some(k) => {
                 *k = n;
@@ -322,15 +326,6 @@ impl HostHeap {
 /// Per buffer entry: `shadow::tables_count` when the host copy it shows
 /// was last found to be the one its view is made on.
 static STAMP: [AtomicU64; CAP as usize] = [const { AtomicU64::new(0) }; CAP as usize];
-/// Per slot (two an entry): the resource its descriptor shows, a raw COM
-/// pointer this module holds a reference on until the slot is made again.
-///
-/// shortcut: a fill that read an entry's state reads its slot's resource a
-/// moment later; were the entry made again twice in between, the resource
-/// could be released under it (as with the slot's bytes, see the two
-/// slots).
-static KEPT: [AtomicUsize; CAP as usize * 2] = [const { AtomicUsize::new(0) }; CAP as usize * 2];
-
 /// The state's mark of a buffer entry (bits 10-61: the host buffer then).
 const BUFFER: u64 = 1 << 63;
 
@@ -346,24 +341,21 @@ pub(crate) fn buffers_on() -> bool {
                 .get_or_init(|| std::env::var_os("VICTORY_FILL_BUFFERS").is_some_and(|v| v == "1")))
 }
 
-/// Slot `at` keeps `resource` (a reference taken); the one it kept before
-/// is let go.
-fn keep(at: usize, resource: &ID3D12Resource) {
-    let raw = windows::core::Interface::into_raw(resource.clone()) as usize;
-    let old = KEPT[at].swap(raw, AcqRel);
-    if old != 0 {
-        // SAFETY: a reference this module took (`into_raw` above).
-        drop(unsafe {
-            <ID3D12Resource as windows::core::Interface>::from_raw(old as *mut std::ffi::c_void)
-        });
+/// The host copy entry `e` (read at `state`) shows, if it still stands
+/// for the view: a reference of the caller's, for the list to keep before
+/// the slot is copied. Entries keep none themselves; a copy let go since
+/// (another generation, or another host buffer) is not returned.
+fn holder(e: u32, state: u64, view: &View) -> Option<ID3D12Resource> {
+    if state & BUFFER != 0 {
+        let home = super::srv_buffer_home(view)?;
+        let raw = windows::core::Interface::as_raw(&home) as u64;
+        return ((state & !BUFFER) >> 10 == raw).then_some(home);
     }
-}
-
-/// The resource slot `at` keeps, if any (a reference of the caller's).
-fn kept(at: usize) -> Option<ID3D12Resource> {
-    let raw = KEPT[at].load(Acquire) as *mut std::ffi::c_void;
-    // SAFETY: null, or a live reference this module holds (see [`KEPT`]).
-    unsafe { <ID3D12Resource as windows::core::Interface>::from_raw_borrowed(&raw) }.cloned()
+    let texture = TITLE[e as usize].load(Relaxed) as crate::object::This;
+    let host = crate::resource::host_copy_made(texture)?;
+    let raw = windows::core::Interface::as_raw(&host.texture) as u64;
+    (state >> 10 == raw && GEN[e as usize].load(Relaxed) == host.generation)
+        .then(|| host.texture.clone())
 }
 
 const MADE: u64 = 1;
@@ -434,7 +426,6 @@ pub(crate) fn put(index: u32, view: &View) -> bool {
             STAMP[index as usize].store(stamp, Relaxed);
             return refused(old);
         };
-        keep(at as usize, &made);
         TITLE[index as usize].store(0, Relaxed);
         STAMP[index as usize].store(stamp, Relaxed);
         let raw = windows::core::Interface::as_raw(&made) as u64;
@@ -463,7 +454,7 @@ pub(crate) fn put(index: u32, view: &View) -> bool {
         return refused(old);
     }
     TITLE[index as usize].store(texture as u64, Relaxed);
-    keep(index as usize * 2 + slot as usize, &host.texture);
+    GEN[index as usize].store(host.generation, Relaxed);
     state.store(pack(raw, shown(&host), slot), Release);
     count(if old & MADE != 0 { 7 } else { 6 });
     true
@@ -514,11 +505,12 @@ impl HostHeap {
         if !on() {
             return None;
         }
-        let (src, slot, e, state) = source_entry(view, handle)?;
-        // The list keeps the slot's resource once (the descriptor holds no
-        // reference): the first copy from that slot this thread makes for it.
-        if !kept_by(list, slot) {
-            list.keep_once(&kept(slot as usize)?);
+        let (src, _, e, state) = source_entry(view, handle)?;
+        // The list keeps the host copy once (neither the descriptor nor the
+        // entry holds a reference): the first copy of it this thread makes
+        // for the list, before the slot is copied.
+        if !kept_by(list, e, state) {
+            list.keep_once(&holder(e, state, view)?);
         }
         batch.push(self.cpu(index), src);
         Some((e, state))
@@ -533,8 +525,8 @@ pub(crate) fn source(
     view: &View,
     handle: u64,
 ) -> Option<(D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12Resource)> {
-    let (src, slot, _, _) = source_entry(view, handle)?;
-    Some((src, kept(slot as usize)?))
+    let (src, _, e, state) = source_entry(view, handle)?;
+    Some((src, holder(e, state, view)?))
 }
 
 /// [`source`], by the entry's own title texture (no placed lookup, no
@@ -590,13 +582,17 @@ fn source_entry(view: &View, handle: u64) -> Option<(D3D12_CPU_DESCRIPTOR_HANDLE
             count(5);
             return None;
         }
-        let Some((raw, first)) = crate::resource::host_copy_shown(texture as crate::object::This)
+        let Some((raw, first, generation)) =
+            crate::resource::host_copy_shown(texture as crate::object::This)
         else {
             count(4);
             return None;
         };
         let first = first.map_or(NONE_SHOWN, |s| u64::from(s).min(NONE_SHOWN - 1));
-        if state >> 10 != raw as u64 || (state >> 2) & 0xFF != first {
+        if state >> 10 != raw as u64
+            || (state >> 2) & 0xFF != first
+            || GEN[e as usize].load(Relaxed) != generation
+        {
             count(4);
             return None;
         }
