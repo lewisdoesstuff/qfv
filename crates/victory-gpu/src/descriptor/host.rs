@@ -3769,6 +3769,66 @@ fn buffer_view_ok(
             .is_some_and(|end| end <= width)
 }
 
+/// The host copy a buffer shader view of `len` bytes at `address` is made
+/// on, as [`buffer_srv`] chooses it, and the view's offset in it: the copy
+/// the memory's look-up finds, or off the elements of that copy, a copy of
+/// its own bytes from its element 0 (`own_bytes`; the third: the latter).
+fn buffer_home(
+    address: u64,
+    len: u64,
+    desc: &D3D12_SHADER_RESOURCE_VIEW_DESC,
+) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, bool)> {
+    let shadow = crate::shadow::find(address, len)?;
+    let offset = shadow.offset(address);
+    // SAFETY: a buffer view's union member.
+    let b = unsafe { desc.Anonymous.Buffer };
+    let unknown = desc.Format == DXGI_FORMAT_UNKNOWN;
+    match own_bytes(
+        offset,
+        address,
+        b.FirstElement,
+        b.NumElements,
+        element_size(desc),
+        b.StructureByteStride,
+        unknown,
+    )
+    .and_then(|(start, bytes)| crate::shadow::exact(start, bytes))
+    {
+        Some(own) => Some((own, 0, true)),
+        None => Some((shadow, offset, false)),
+    }
+}
+
+/// The host buffer a shader view of a buffer (not unordered) is made on
+/// now, as [`make`] would make it (`fill_index`'s check of a buffer entry
+/// after the copies' tables changed).
+pub(crate) fn srv_buffer_home(view: &View) -> Option<ID3D12Resource> {
+    const BUFFER: u32 = 1;
+    let (address, len, desc) = match view {
+        View::Shader(r, Some(d)) => {
+            if crate::resource::host_described(*r as crate::object::This).is_some() {
+                return None;
+            }
+            let (data, len) = crate::resource::buffer_bytes(*r as crate::object::This)?;
+            (data as u64, len, srv_desc(d))
+        }
+        View::Placed(false, resource, d) if resource[0] == BUFFER => {
+            let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+            if len == 0 {
+                return None;
+            }
+            let words: &[u32; 10] = d[..10].try_into().ok()?;
+            (
+                u64::from(d[10]) | u64::from(d[11]) << 32,
+                len,
+                srv_desc(words),
+            )
+        }
+        _ => return None,
+    };
+    buffer_home(address, len, &desc).map(|(s, ..)| s.buffer.clone())
+}
+
 fn buffer_srv(
     address: u64,
     len: u64,
@@ -3790,32 +3850,10 @@ fn buffer_srv(
             0,
         )
     });
-    let shadow = crate::shadow::find(address, len)?;
-    let offset = shadow.offset(address);
-    // Off the elements of that copy: on a copy of its own bytes, from its
-    // element 0 (`own_bytes`).
-    let (shadow, offset) = {
-        // SAFETY: a buffer view's union member.
-        let b = unsafe { desc.Anonymous.Buffer };
-        let unknown = desc.Format == DXGI_FORMAT_UNKNOWN;
-        match own_bytes(
-            offset,
-            address,
-            b.FirstElement,
-            b.NumElements,
-            element_size(&desc),
-            b.StructureByteStride,
-            unknown,
-        )
-        .and_then(|(start, bytes)| crate::shadow::exact(start, bytes))
-        {
-            Some(own) => {
-                desc.Anonymous.Buffer.FirstElement = 0;
-                (own, 0)
-            }
-            None => (shadow, offset),
-        }
-    };
+    let (shadow, offset, own) = buffer_home(address, len, &desc)?;
+    if own {
+        desc.Anonymous.Buffer.FirstElement = 0;
+    }
     // A structured view as a raw view of the same bytes (see `raw_window`).
     // SAFETY: a buffer view's union member.
     let structured = unsafe { desc.Anonymous.Buffer };

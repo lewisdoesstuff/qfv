@@ -243,6 +243,19 @@ fn hash(words: &[u32]) -> u64 {
 fn key(view: &View) -> Option<Key> {
     const BUFFER: u32 = 1;
     match view {
+        // `VICTORY_FILL_BUFFERS`: shader views of buffers too (T1).
+        View::Shader(resource, Some(desc))
+            if crate::descriptor::host::fill_index::buffers_on()
+                && crate::descriptor::host::fill_index::is_buffer_entry(view) =>
+        {
+            Some(Key::Resource(*resource, hash(desc) | 1))
+        }
+        View::Placed(false, resource, desc)
+            if resource[0] == BUFFER && crate::descriptor::host::fill_index::buffers_on() =>
+        {
+            let start = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            Some(Key::Placed(start, hash(resource), hash(desc)))
+        }
         View::Shader(resource, desc) => {
             let r = *resource as crate::object::This;
             if crate::resource::buffer_bytes(r).is_some() || desc.is_some_and(|d| d[1] == BUFFER) {
@@ -327,6 +340,13 @@ impl Slots for Made<'_> {
         if !made {
             self.each(|heap, base| heap.null_view_at(base + index, view));
             cpu_null(index);
+            // A buffer view whose host copy is not found yet: its index
+            // all the same, made at a fill once the copies' tables changed
+            // (`fill_index`).
+            if crate::descriptor::host::fill_index::is_buffer_entry(view) {
+                self.views[at] = Some(view.clone());
+                return true;
+            }
             // A placed texture: null until a remap there makes it.
             let &Key::Placed(start, ..) = key else {
                 return false;
@@ -412,6 +432,9 @@ const LEVEL_VIEWS_MOST: usize = 6;
 /// [`entries2b::HOLD`](crate::entries2b::HOLD) frames on, not at once:
 /// tables filled this frame may hold their records still.
 fn replaced(s: &State, key: &Key, view: &View) -> Vec<Key> {
+    if crate::descriptor::host::fill_index::is_buffer_entry(view) {
+        return buffers_replaced(s, key);
+    }
     let &Key::Placed(start, texture, _) = key else {
         return Vec::new();
     };
@@ -445,6 +468,47 @@ fn replaced(s: &State, key: &Key, view: &View) -> Vec<Key> {
     let over = same.len().saturating_sub(keep);
     same.truncate(over);
     same
+}
+
+/// Buffer views (`VICTORY_FILL_BUFFERS`) of one buffer, or at one placed
+/// start, kept live at once: the ring's typed views are 300-600 new a
+/// frame (run 784), at other offsets of the same memory, and nothing else
+/// would retire them. Past this many, the oldest go (after the hold).
+const BUFFER_VIEWS_MOST: usize = 64;
+
+/// The live buffer views of `key`'s buffer or start, oldest first, past
+/// [`BUFFER_VIEWS_MOST`] with the new one (none if `key` is live).
+fn buffers_replaced(s: &State, key: &Key) -> Vec<Key> {
+    if s.entries.find(key).is_some() {
+        return Vec::new();
+    }
+    let there = match *key {
+        Key::Placed(start, ..) => s.entries.at_start(start),
+        Key::Resource(resource, _) => s.entries.at_resource(resource),
+    };
+    let mut same: Vec<Key> = there
+        .into_iter()
+        .filter_map(|i| s.views.get(i as usize)?.as_ref())
+        .filter(|v| crate::descriptor::host::fill_index::is_buffer_entry(v))
+        .filter_map(key_of)
+        .collect();
+    let over = same.len().saturating_sub(BUFFER_VIEWS_MOST - 1);
+    same.truncate(over);
+    same
+}
+
+/// A buffer entry's host copy moved (`fill_index`): its descriptor made
+/// again from the view it holds. False if it holds none or could not be.
+pub(crate) fn remake(index: u32) -> bool {
+    if !cpu_mode() {
+        return false;
+    }
+    with(|s| {
+        let Some(view) = s.views.get(index as usize).cloned().flatten() else {
+            return false;
+        };
+        cpu_put(index, &view)
+    })
 }
 
 /// `VICTORY_DRAW_LOG_CHECK` (run 836: entries grew to the cap): a new

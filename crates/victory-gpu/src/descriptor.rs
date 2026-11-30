@@ -2796,7 +2796,7 @@ mod tests {
         let (src2, _) = host::fill_index::source(&view1, at(2)).expect("the copy's entry");
         assert_eq!(src.ptr, src2.ptr);
         assert_eq!(
-            Some(windows::core::Interface::as_raw(&made.texture)),
+            Some(windows::core::Interface::as_raw(&made)),
             crate::resource::host_copy(texture)
                 .map(|h| windows::core::Interface::as_raw(&h.texture))
         );
@@ -2808,6 +2808,67 @@ mod tests {
         // Released: no entry to copy.
         forget(texture as usize);
         assert!(host::fill_index::source(&view1, at(2)).is_none());
+        host::fill_index::FORCE.store(false, Relaxed);
+    }
+
+    /// T1 (`VICTORY_FILL_BUFFERS`): a shader view of a title buffer gets an
+    /// entry in the create call; a fill copies it, keeping the host copy
+    /// the view is made on; the same view names the same entry, another
+    /// range another; the title releasing the buffer leaves it for no fill.
+    #[cfg(windows)]
+    #[test]
+    fn a_buffer_view_fills_from_its_entry() {
+        use std::sync::atomic::Ordering::Relaxed;
+        if crate::host::host().is_none() || victory_shader::emit::slot_view_on() {
+            return; // no host GPU here; or entries of the slot view's
+        }
+        host::fill_index::FORCE.store(true, Relaxed);
+        let mut slots = vec![0u64; 4 * 16];
+        let base = slots.as_mut_ptr() as u64;
+        let at = |i: usize| base + 32 * i as u64;
+        let index = |i: usize| {
+            // SAFETY: a slot of the test's slots.
+            let words = unsafe { (at(i) as *const [u32; 4]).read_unaligned() };
+            words[3]
+        };
+        let buffer = crate::resource::test_buffer(65536);
+        // A structured view of its first 4 KiB (no format, BUFFER, the
+        // default mapping, 1,024 elements of 4 bytes).
+        let desc: [u32; 10] = [0, 1, 0x1688, 0, 0, 0, 1024, 4, 0, 0];
+        create_srv(std::ptr::null(), buffer, &desc, at(1));
+        let view1 = view(at(1)).expect("the view");
+        assert!(
+            index(1) >= victory_shader::emit::RECORD_TEXTURE_NULLS,
+            "index {} of {view1:?}: entry {}, buffers on {}, home {}",
+            index(1),
+            host::fill_index::is_buffer_entry(&view1),
+            host::fill_index::buffers_on(),
+            host::srv_buffer_home(&view1).is_some()
+        );
+        assert!(host::fill_index::is_buffer_entry(&view1));
+        // The host copy, made as a first use makes it: the entry is made at
+        // the next fill (the copies' tables changed).
+        assert!(host::buffer_copy(&view1).is_some());
+        let (src, kept) = host::fill_index::source(&view1, at(1)).expect("an entry to copy");
+        let home = host::srv_buffer_home(&view1).expect("the view's host copy");
+        assert_eq!(
+            windows::core::Interface::as_raw(&kept),
+            windows::core::Interface::as_raw(&home)
+        );
+        // The same view again: the same entry and slot.
+        create_srv(std::ptr::null(), buffer, &desc, at(2));
+        assert_eq!(index(2), index(1));
+        let view2 = view(at(2)).expect("the view");
+        let (src2, _) = host::fill_index::source(&view2, at(2)).expect("the same entry");
+        assert_eq!(src.ptr, src2.ptr);
+        // Another range of the same buffer: another entry.
+        let half: [u32; 10] = [0, 1, 0x1688, 0, 0, 0, 256, 4, 0, 0];
+        create_srv(std::ptr::null(), buffer, &half, at(3));
+        assert_ne!(index(3), index(1));
+        assert!(host::fill_index::source(&view(at(3)).expect("the view"), at(3)).is_some());
+        // Released: no entry to copy.
+        forget(buffer as usize);
+        assert!(host::fill_index::source(&view1, at(1)).is_none());
         host::fill_index::FORCE.store(false, Relaxed);
     }
 
