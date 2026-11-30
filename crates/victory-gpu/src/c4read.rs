@@ -59,10 +59,11 @@ pub(crate) fn on() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_C4_READ").is_some_and(|v| v == "1");
+        // On by default (stage 3's landing, runs 824-830); `=0` turns it off.
+        let on = !std::env::var_os("VICTORY_C4_READ").is_some_and(|v| v == "0");
         if on {
             tracing::info!(
-                "C4-3 first reader on (VICTORY_C4_READ=1): copies in the card's memory on tiles the page table maps; their GPU addresses the table's while VICTORY_C4_READ_VA is on"
+                "C4-3 first reader on (VICTORY_C4_READ, =0 off): copies in the card's memory on tiles the page table maps; their GPU addresses the table's while VICTORY_C4_READ_VA is on"
             );
         }
         on
@@ -615,6 +616,8 @@ pub(crate) struct Backing {
     one_part: bool,
     tiles: u32,
     buffer: ID3D12Resource,
+    /// Who asked for it ([`BY_MAKER`]).
+    maker: u8,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -641,6 +644,7 @@ impl Backing {
 
 impl Drop for Backing {
     fn drop(&mut self) {
+        BY_MAKER[usize::from(self.maker)].fetch_sub(u64::from(self.tiles), Relaxed);
         if let Some(first) = self.table_at {
             OWNED
                 .lock()
@@ -665,13 +669,23 @@ impl Drop for Backing {
 /// from `start`, in the table if its tiles are free there; `None` if C4-3
 /// is off or cannot have it (the caller makes a committed buffer as
 /// before).
-pub(crate) fn card_buffer(start: u64, size: u64) -> Option<(ID3D12Resource, Backing)> {
+pub(crate) fn card_buffer(start: u64, size: u64, maker: u8) -> Option<(ID3D12Resource, Backing)> {
     if !on() {
         return None;
     }
     let host = crate::host::host()?;
-    card_buffer_on(&host.device, host.queue(), start, size)
+    let (buffer, mut backing) = card_buffer_on(&host.device, host.queue(), start, size)?;
+    // Tagged by who asked for it, for the line's split of the pool.
+    BY_MAKER[usize::from(backing.maker)].fetch_sub(u64::from(backing.tiles), Relaxed);
+    backing.maker = maker.min(MAKERS as u8 - 1);
+    BY_MAKER[usize::from(backing.maker)].fetch_add(u64::from(backing.tiles), Relaxed);
+    Some((buffer, backing))
 }
+
+/// Who a card copy's tiles are held for: title buffers' copies, windows
+/// outside buffers, R1's ranges (and tests).
+const MAKERS: usize = 3;
+static BY_MAKER: [AtomicU64; MAKERS] = [const { AtomicU64::new(0) }; MAKERS];
 
 /// [`card_buffer`] on a device and its queue.
 pub(crate) fn card_buffer_on(
@@ -781,7 +795,9 @@ pub(crate) fn card_buffer_on(
         one_part,
         tiles: n,
         buffer: buffer.clone(),
+        maker: 2,
     };
+    BY_MAKER[2].fetch_add(u64::from(n), Relaxed);
     Some((buffer, backing))
 }
 
@@ -1015,7 +1031,7 @@ pub(crate) fn line(frames: f64) {
     };
     let mb = |tiles: u64| (tiles * TILE) >> 20;
     tracing::info!(
-        "C4-3 first reader per frame: {:.2} copies made ({:.0} tiles, {:.1} us each on the making threads), {:.2} let go ({:.0} tiles back to the pool; {:.2} buffers let go on the reaper, {:.0} us each); not in the table: {:.2} unaligned, {:.2} overlapping, {:.2} above it; across a 4 GiB line: {:.2} copies in the table at their own addresses, {:.1} table ranges refused, {:.2} S3.1 copies kept off; table flush {:.1} calls, {:.0} regions, {:.3} ms; now: {} MB in the table, {} heaps of {} MB with {} MB free, {} copies waiting for the card",
+        "C4-3 first reader per frame: {:.2} copies made ({:.0} tiles, {:.1} us each on the making threads), {:.2} let go ({:.0} tiles back to the pool; {:.2} buffers let go on the reaper, {:.0} us each); not in the table: {:.2} unaligned, {:.2} overlapping, {:.2} above it; across a 4 GiB line: {:.2} copies in the table at their own addresses, {:.1} table ranges refused, {:.2} S3.1 copies kept off; table flush {:.1} calls, {:.0} regions, {:.3} ms; now: {} MB in the table, {} heaps of {} MB with {} MB free (held: S3.1 {} MB, card copies of title buffers {} MB, of windows {} MB, R1's {} MB; {} empty heaps let go), {} copies waiting for the card",
         per(S_MADE),
         per(S_MADE_TILES),
         if s[S_MADE] != 0 {
@@ -1044,6 +1060,11 @@ pub(crate) fn line(frames: f64) {
         heaps,
         mb(s[S_HEAP_TILES]),
         mb(free),
+        mb(crate::s31::tiles_live()),
+        mb(BY_MAKER[0].load(Relaxed)),
+        mb(BY_MAKER[1].load(Relaxed)),
+        mb(BY_MAKER[2].load(Relaxed)),
+        s[S_HEAPS_GONE],
         s[S_WAITING],
     );
 }

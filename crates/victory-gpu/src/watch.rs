@@ -2287,6 +2287,14 @@ pub(crate) fn view_mapped(at: usize, len: usize, section: usize, offset: u64) {
 /// addresses that show those pages count as written.
 pub fn title_pages_written(section: usize, offset: u64, len: usize) {
     lock_site!(TITLE);
+    // A known write (`crate::known_writes`): the physical pages.
+    #[cfg(windows)]
+    crate::known_writes::note_pages(
+        section,
+        offset as usize,
+        len,
+        crate::known_writes::Kind::View,
+    );
     if len == 0 || !aliases_on() {
         return;
     }
@@ -4886,7 +4894,7 @@ static LAZY_KIND: std::sync::RwLock<BTreeMap<usize, usize>> =
 
 /// Addresses beyond which a block is not claimed (each is armed and
 /// disarmed with it).
-const LAZY_MANY: usize = 8;
+const LAZY_MANY: usize = 16;
 
 /// Why blocks of the right kind were or were not claimable, since the last
 /// frame line ([`lazy_line`]).
@@ -5030,7 +5038,12 @@ pub(crate) fn lazy_candidates(a: usize, b: usize) -> Vec<(usize, usize)> {
     let g = guards();
     let s = aliases_on().then(shown);
     for block in blocks {
-        if in_kind(block) && !crate::owner::owned(block) && crate::owner::demoted(block) {
+        // (Stage 3's moved class has no eager way to be demoted to.)
+        if in_kind(block)
+            && !crate::owner::owned(block)
+            && crate::owner::demoted(block)
+            && !crate::s31::in_class((block * BLOCK) as u64)
+        {
             lazy_count(Lazy::Demoted);
             continue;
         }
@@ -5896,6 +5909,13 @@ unsafe extern "system" fn on_write_timed(
     info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
 ) -> i32 {
     use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_CONTINUE_EXECUTION;
+    // The census's count of every write to mixed pages (diagnostics): its
+    // single steps and its own read-only pages, ahead of the guards.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    // SAFETY: the exception being dispatched.
+    if let Some(r) = unsafe { crate::poolcensus::rearm::before(info) } {
+        return r;
+    }
     let began = std::time::Instant::now();
     // SAFETY: the caller's.
     let r = unsafe { on_write(info) };
@@ -5912,6 +5932,13 @@ unsafe extern "system" fn on_write_timed(
             crate::poolcensus::fault(rec.ExceptionInformation[1], unsafe {
                 &*(*info).ContextRecord
             });
+            #[cfg(all(windows, feature = "diagnostics"))]
+            if rec.ExceptionInformation[0] == 1 {
+                // SAFETY: the exception being dispatched.
+                crate::poolcensus::rearm::after(rec.ExceptionInformation[1], unsafe {
+                    &mut *(*info).ContextRecord
+                });
+            }
         }
     }
     r

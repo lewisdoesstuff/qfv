@@ -42,19 +42,38 @@ pub(crate) enum Kind {
     CopyBack = 4,
     /// The layout library copied into a texture.
     Layout = 5,
+    /// Our descriptor record written into a title slot (`crate::descriptor`).
+    Record = 6,
+    /// The runtime wrote physical pages through a momentary view of its own
+    /// (`crate::watch::title_pages_written`).
+    View = 7,
+    /// The title unmapped a page it had mapped for a moment, which other
+    /// addresses still show ([`title_page_unmapped`]; the push only).
+    Unmap = 8,
 }
 
-pub(crate) const KINDS: [&str; 6] = [
+pub(crate) const KINDS: [&str; 9] = [
     "storage",
     "storage pages",
     "kernel",
     "remap",
     "copy-back",
     "layout",
+    "descriptor records",
+    "momentary views",
+    "momentary unmaps",
 ];
 
 /// Calls and bytes noted, by [`Kind`].
-pub(crate) static NOTED: [[AtomicU64; 2]; 6] = [const { [const { AtomicU64::new(0) }; 2] }; 6];
+pub(crate) static NOTED: [[AtomicU64; 2]; KINDS.len()] =
+    [const { [const { AtomicU64::new(0) }; 2] }; KINDS.len()];
+
+/// The most pages one write notes by address (1 GiB; a saturated `fread`
+/// length is not walked page by page): past it, the write notes its first
+/// GiB and counts as long ([`LONG`]).
+const MOST: usize = (1 << 30) / PAGE;
+/// Writes cut at [`MOST`] pages, since the start.
+pub(crate) static LONG: AtomicU64 = AtomicU64::new(0);
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -64,7 +83,7 @@ static PAGES: Mutex<BTreeMap<(usize, usize), u64>> = Mutex::new(BTreeMap::new())
 
 /// Whether writes are noted at all.
 pub(crate) fn on() -> bool {
-    crate::tex_by_write::mode() != 0
+    crate::tex_by_write::mode() != 0 || crate::push::on()
 }
 
 /// The current number: what was written after this has a larger one.
@@ -77,31 +96,168 @@ pub(crate) fn note(at: usize, len: usize, kind: Kind) {
     if len == 0 || !on() {
         return;
     }
-    NOTED[kind as usize][0].fetch_add(1, Relaxed);
-    NOTED[kind as usize][1].fetch_add(len as u64, Relaxed);
-    let seq = SEQ.fetch_add(1, Relaxed) + 1;
-    let end = at.saturating_add(len);
-    let runs = crate::inplace::physical_runs(at, len);
-    let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
-    for page in at / PAGE..end.div_ceil(PAGE) {
-        pages.insert((0, page), seq);
-    }
-    // A remap changes what an address shows, not the pages' bytes.
-    if matches!(kind, Kind::Remap) {
+    // Descriptor records are not texture bytes, and come ~290k a second
+    // (run 772): noted for the push only.
+    if matches!(kind, Kind::Record) && !crate::push::on() {
         return;
     }
-    for (section, byte, n) in runs {
-        for page in byte / PAGE..(byte + n).div_ceil(PAGE) {
-            pages.insert((section, page), seq);
+    NOTED[kind as usize][0].fetch_add(1, Relaxed);
+    NOTED[kind as usize][1].fetch_add(len as u64, Relaxed);
+    // Records (12 bytes, ~22,700 a frame outside section views in run 792):
+    // the push's pages through S3.1's lock-free map from title page to
+    // section page, not the views map; nothing kept by address.
+    if matches!(kind, Kind::Record) {
+        let (first, last) = (at / PAGE, at.saturating_add(len - 1) / PAGE);
+        for p in [first, last]
+            .into_iter()
+            .take(if first == last { 1 } else { 2 })
+        {
+            match crate::s31::key_of(p * PAGE) {
+                Some((section, page)) => {
+                    crate::push::queued(section, page as usize * PAGE, 1, kind)
+                }
+                None => crate::push::outside(kind),
+            }
+        }
+        return;
+    }
+    let seq = SEQ.fetch_add(1, Relaxed) + 1;
+    let len = if len.div_ceil(PAGE) > MOST {
+        LONG.fetch_add(1, Relaxed);
+        MOST * PAGE
+    } else {
+        len
+    };
+    let end = at.saturating_add(len);
+    let runs = crate::inplace::physical_runs(at, len);
+    {
+        let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        for page in at / PAGE..end.div_ceil(PAGE) {
+            pages.insert((0, page), seq);
+        }
+        // A remap changes what an address shows, not the pages' bytes.
+        if matches!(kind, Kind::Remap) {
+            return;
+        }
+        for &(section, byte, n) in &runs {
+            for page in byte / PAGE..byte.saturating_add(n).div_ceil(PAGE) {
+                pages.insert((section, page), seq);
+            }
+        }
+    }
+    // `VICTORY_S32`: the physical pages, for the submission's push.
+    if crate::push::on() {
+        if runs.is_empty() {
+            crate::push::outside(kind);
+        }
+        for (section, byte, n) in runs {
+            crate::push::queued(section, byte, n, kind);
         }
     }
 }
 
-/// Whether `[at, at + len)` was written after `seen` ([`now`]), at its
-/// addresses or in the physical pages they show.
-pub(crate) fn written_since(at: usize, len: usize, seen: u64) -> bool {
-    let end = at.saturating_add(len);
+/// Bytes `[byte, byte + len)` of section `section` were written by `kind`
+/// through a view of our own or the runtime's (no title address is
+/// involved): the physical pages only. Every address that shows them
+/// answers through [`written_since`]'s physical runs.
+pub(crate) fn note_pages(section: usize, byte: usize, len: usize, kind: Kind) {
+    if len == 0 || !on() {
+        return;
+    }
+    NOTED[kind as usize][0].fetch_add(1, Relaxed);
+    NOTED[kind as usize][1].fetch_add(len as u64, Relaxed);
+    if matches!(kind, Kind::Remap) {
+        return;
+    }
+    let seq = SEQ.fetch_add(1, Relaxed) + 1;
+    {
+        let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        for page in byte / PAGE..byte.saturating_add(len).div_ceil(PAGE) {
+            pages.insert((section, page), seq);
+        }
+    }
+    {
+        let mut r = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+        if r.len() == 512 {
+            r.pop_front();
+        }
+        r.push_back((section, byte, len, kind as u8));
+    }
+    if crate::push::on() {
+        crate::push::queued(section, byte, len, kind);
+    }
+}
+
+/// The last 512 writes by physical page alone ([`note_pages`]): section,
+/// offset, bytes, kind. For naming the writer of a texture that changed
+/// with no known writer ([`explain`]).
+static RECENT: Mutex<std::collections::VecDeque<(usize, usize, usize, u8)>> =
+    Mutex::new(std::collections::VecDeque::new());
+
+/// For a texture at `[at, at + len)` that changed with no known writer: the
+/// physical runs it shows (as `physical_runs` finds them), and the recent
+/// physical-page writes that land in its sections (and in its bytes), as
+/// one line.
+pub(crate) fn explain(at: usize, len: usize) -> String {
     let runs = crate::inplace::physical_runs(at, len);
+    let recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+    let same_section = recent
+        .iter()
+        .filter(|w| runs.iter().any(|r| r.0 == w.0))
+        .count();
+    let overlapping = recent
+        .iter()
+        .filter(|w| {
+            runs.iter()
+                .any(|r| r.0 == w.0 && w.1 < r.1 + r.2 && r.1 < w.1 + w.2)
+        })
+        .count();
+    let sections: std::collections::BTreeSet<usize> = recent.iter().map(|w| w.0).collect();
+    format!(
+        "physical runs {} ({} bytes, sections {:?}); of the last {} page writes: {} in its sections, {} on its bytes; their sections {:?}",
+        runs.len(),
+        runs.iter().map(|r| r.2).sum::<usize>(),
+        runs.iter()
+            .map(|r| r.0)
+            .collect::<std::collections::BTreeSet<_>>(),
+        recent.len(),
+        same_section,
+        overlapping,
+        sections
+    )
+}
+
+/// Whether `[at, at + len)` was written after `seen` ([`now`]), at its
+/// addresses or in the physical pages they show. (For consumers without a
+/// cache of their own, as S3.2's.)
+#[allow(dead_code)]
+pub(crate) fn written_since(at: usize, len: usize, seen: u64) -> bool {
+    let runs = crate::inplace::physical_runs(at, len);
+    written_in(at, len, &runs, seen)
+}
+
+/// [`written_since`] for a consumer that keeps the range's physical runs
+/// (`cache`; `None`: not taken yet): taken once, and again after its
+/// addresses were written or remapped (a remap notes the addresses, and
+/// what they show is asked anew). No lock of the views map otherwise
+/// (run 773: ~7.5 µs a texture refresh with it, ~5,000 a second).
+pub(crate) fn written_since_cached(
+    at: usize,
+    len: usize,
+    seen: u64,
+    cache: &Mutex<Option<Vec<(usize, usize, usize)>>>,
+) -> bool {
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let runs = cache.get_or_insert_with(|| crate::inplace::physical_runs(at, len));
+    let written = written_in(at, len, runs, seen);
+    if written {
+        *cache = None;
+    }
+    written
+}
+
+fn written_in(at: usize, len: usize, runs: &[(usize, usize, usize)], seen: u64) -> bool {
+    let end = at.saturating_add(len);
     let pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
     if pages
         .range((0, at / PAGE)..(0, end.div_ceil(PAGE)))
@@ -109,11 +265,54 @@ pub(crate) fn written_since(at: usize, len: usize, seen: u64) -> bool {
     {
         return true;
     }
-    runs.into_iter().any(|(section, byte, n)| {
+    runs.iter().any(|&(section, byte, n)| {
         pages
             .range((section, byte / PAGE)..(section, (byte + n).div_ceil(PAGE)))
             .any(|(_, &s)| s > seen)
     })
+}
+
+/// Whether the feed is taking notes (for the runtime's callers).
+pub fn known_writes_on() -> bool {
+    on()
+}
+
+/// The title unmapped a page from one address, and `[at, at + len)` is
+/// another address that shows the same page (from the runtime's own page
+/// table): what the title wrote through the address it unmapped is here
+/// too (U4: the title maps existing pages for a moment, ~21 a frame, and
+/// unmaps them; run 773's BC textures changed with no other writer).
+/// Noted by address only.
+pub fn title_alias_unmapped(at: usize, len: usize) {
+    if len == 0 || !on() {
+        return;
+    }
+    ALIAS_UNMAPS[0].fetch_add(1, Relaxed);
+    ALIAS_UNMAPS[1].fetch_add(len as u64, Relaxed);
+    let seq = SEQ.fetch_add(1, Relaxed) + 1;
+    let len = len.min(MOST * PAGE);
+    let end = at.saturating_add(len);
+    let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+    for page in at / PAGE..end.div_ceil(PAGE) {
+        pages.insert((0, page), seq);
+    }
+}
+
+/// [`title_alias_unmapped`]'s calls and bytes, since the last line.
+pub(crate) static ALIAS_UNMAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`title_alias_unmapped`]'s physical side, for the push (`VICTORY_S32`):
+/// the page at byte `byte` of section `section` (its handle), unmapped from
+/// one address while others show it, may have been written through it. One
+/// call per page, not per other address; nothing while the push is off (the
+/// addresses answer for consumers by title address).
+pub fn title_page_unmapped(section: usize, byte: usize) {
+    if !crate::push::on() {
+        return;
+    }
+    NOTED[Kind::Unmap as usize][0].fetch_add(1, Relaxed);
+    NOTED[Kind::Unmap as usize][1].fetch_add(PAGE as u64, Relaxed);
+    crate::push::queued(section, byte, PAGE, Kind::Unmap);
 }
 
 /// The layout library (`xg_xs.dll`'s copy into a subresource) wrote

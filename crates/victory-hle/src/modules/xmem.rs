@@ -1499,10 +1499,27 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             continue;
         };
         super::dstorage::prof::VIEWS.store(physical.views.len(), Ordering::Relaxed);
+        let note = victory_gpu::known_writes_on();
         for k in 0..size.div_ceil(PAGE) {
             let key = slice.key(k);
             if let Some(addresses) = physical.shown.get_mut(&key) {
                 addresses.retain(|&a| a != at + k * PAGE);
+                // The known-write feed: a page unmapped here (not a part
+                // that stays) may have been written through this address;
+                // every other address that shows it counts as written.
+                let page = at + k * PAGE;
+                if note && page >= base && page < end {
+                    for &other in addresses.iter() {
+                        victory_gpu::title_alias_unmapped(other, PAGE);
+                    }
+                    // The page itself, for the push (`VICTORY_S32`).
+                    if !addresses.is_empty() {
+                        victory_gpu::title_page_unmapped(
+                            slice.section.0 as usize,
+                            (slice.index + k) * PAGE,
+                        );
+                    }
+                }
                 if addresses.is_empty() {
                     physical.shown.remove(&key);
                 }

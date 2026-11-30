@@ -103,10 +103,11 @@ pub fn on() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_C4_TABLE").is_some_and(|v| v == "1");
+        // On by default (stage 3's landing, runs 824-830); `=0` turns it off.
+        let on = !std::env::var_os("VICTORY_C4_TABLE").is_some_and(|v| v == "0");
         if on {
             tracing::info!(
-                "C4-2a page table on (VICTORY_C4_TABLE=1): 32 reserved buffers of 4 GiB (2^37 bytes) kept in step with title mappings, dummy-backed"
+                "C4-2a page table on (VICTORY_C4_TABLE, =0 off): 32 reserved buffers of 4 GiB (2^37 bytes) kept in step with title mappings, dummy-backed"
             );
         }
         on

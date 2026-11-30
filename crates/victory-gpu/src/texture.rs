@@ -95,6 +95,13 @@ pub(crate) struct Staging {
     /// the start.
     by_write: std::sync::atomic::AtomicU64,
     detiles: std::sync::atomic::AtomicU64,
+    /// A writer we do not know of changed it: it stays on the asking.
+    asks: std::sync::atomic::AtomicBool,
+    /// Its memory's physical runs, for the feed (taken on first ask).
+    runs: Mutex<Option<Vec<(usize, usize, usize)>>>,
+    /// The console description's width, height and format (words 4, 6,
+    /// 8), for the lines that name such textures.
+    shape: [u32; 3],
 }
 
 /// A staging buffer nothing holds: the buffer and where it is mapped.
@@ -1200,6 +1207,16 @@ pub(crate) fn title_written(
 /// submission if the memory changed. Leaves the texture in the copy
 /// destination state.
 pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) {
+    // `VICTORY_TEX_BY_WRITE`: this call's thread-µs, by the feed's trust.
+    struct Timed(Option<std::time::Instant>);
+    impl Drop for Timed {
+        fn drop(&mut self) {
+            if let Some(t) = self.0 {
+                crate::tex_by_write::spent(1, t.elapsed().as_micros() as u64);
+            }
+        }
+    }
+    let _timed = Timed((crate::tex_by_write::mode() != 0).then(std::time::Instant::now));
     let host_written = HOST_WRITTEN
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1617,7 +1634,9 @@ impl Staging {
         let read = if crate::tex_by_write::mode() == 0 {
             self.refresh_now()
         } else {
-            self.refresh_by_write()
+            let read = self.refresh_by_write();
+            crate::tex_by_write::spent(0, started.elapsed().as_micros() as u64);
+            read
         };
         let preparing = &crate::host::PREPARING;
         preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
@@ -1637,13 +1656,18 @@ impl Staging {
         } else {
             self.by_write.load(Relaxed)
         };
-        let (written, skip) = crate::tex_by_write::before(at, len, seen);
+        // Trusted unless a writer we do not know of was seen here (the
+        // title's own video decode): such a texture stays on the asking.
+        let trust = crate::tex_by_write::trusted()
+            && !self.asks.load(Relaxed)
+            && !crate::tex_by_write::learned(at);
+        let (written, skip) = crate::tex_by_write::before(at, len, seen, trust, &self.runs);
         if skip {
             #[cfg(feature = "diagnostics")]
             self.kept("by write");
             return 0;
         }
-        if crate::tex_by_write::mode() == 2 && seen != 0 {
+        if trust && seen != 0 {
             self.forget();
         }
         let detiles = self.detiles.load(Relaxed);
@@ -1652,8 +1676,8 @@ impl Staging {
         // Taken before the refresh: a write during it is seen next time.
         self.by_write.store(now, Relaxed);
         // The first detiling is no one's write.
-        if seen != 0 {
-            crate::tex_by_write::after(at, len, written, detiled);
+        if seen != 0 && crate::tex_by_write::after(at, len, written, detiled, self.shape) {
+            self.asks.store(true, Relaxed);
         }
         read
     }
@@ -2764,8 +2788,8 @@ const ABSENT_LONG_TURN: u64 = 8;
 /// by it and by [`readable`]; `QueryWorkingSetEx` questions; one-byte
 /// reads; of them failed; reads left out as known absent (or, switch off,
 /// that would have been); known absent pages read and found there.
-static MAPPED: [std::sync::atomic::AtomicU64; 7] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+static MAPPED: [std::sync::atomic::AtomicU64; 8] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 
 /// Kernel pages (address / 4096) found not readable, with when (ms).
 static ABSENT: Mutex<Option<HashMap<usize, u64>>> = Mutex::new(None);
@@ -2898,6 +2922,16 @@ fn pages_there_asked(at: &[usize], out: &mut Vec<bool>) {
                     continue;
                 }
             }
+            // A page the card owns (`crate::owner`, lazy copy-back) is
+            // mapped view memory with its access taken away: there. The
+            // one-byte read would release it, waiting for its flight and
+            // fetching all 64 KiB (run 817: 185 class pages a frame, 48 ms
+            // of this thread, the stage 3 class's whole stall).
+            if crate::owner::owned_in(page * KERNEL_PAGE, 1) {
+                MAPPED[7].fetch_add(1, Relaxed);
+                out.push(true);
+                continue;
+            }
             MAPPED[3].fetch_add(1, Relaxed);
             let mut byte = [0u8];
             let there = crate::host::read_into((page * KERNEL_PAGE) as *const u8, &mut byte);
@@ -2950,11 +2984,11 @@ pub(crate) fn mapped_line(frames: f64) {
     if frames <= 0.0 {
         return;
     }
-    let c = [0, 1, 2, 3, 4, 5, 6].map(|i| MAPPED[i].swap(0, Relaxed) as f64 / frames);
+    let c = [0, 1, 2, 3, 4, 5, 6, 7].map(|i| MAPPED[i].swap(0, Relaxed) as f64 / frames);
     tracing::info!(
         "texture memory questions per frame (VICTORY_MAPPED_BATCH={}, VICTORY_MAPPED_ABSENT={}, VICTORY_MAPPED_ABSENT_LONG={}{}): {:.0} mapped_bytes calls, \
          {:.0} pages asked about, {:.0} working-set questions, {:.0} one-byte reads, {:.0} of them failed; {:.0} pages known absent \
-         (not read with the switch on), {:.2} of them read and found there",
+         (not read with the switch on), {:.2} of them read and found there; {:.0} owned by the card, there unread",
         u8::from(mapped_batch()),
         u8::from(mapped_absent()),
         u8::from(absent_long()),
@@ -2965,7 +2999,8 @@ pub(crate) fn mapped_line(frames: f64) {
         c[3],
         c[4],
         c[5],
-        c[6]
+        c[6],
+        c[7]
     );
 }
 
@@ -3184,6 +3219,13 @@ fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
         return Some(s.clone());
     }
     let (memory, desc) = crate::resource::texture_memory(resource)?;
+    // SAFETY: 56 bytes in the description's layout (as `host_written`).
+    let shape = unsafe {
+        let words = std::ptr::from_ref(&desc)
+            .cast::<[u32; 14]>()
+            .read_unaligned();
+        [words[4], words[6], words[8]]
+    };
     let Some(layout) = crate::resource::texture_layout(&desc).map(|t| t.planes[0].layout.clone())
     else {
         once!(
@@ -3254,6 +3296,9 @@ fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
         written: crate::lod_staging::Written::default(),
         by_write: std::sync::atomic::AtomicU64::new(0),
         detiles: std::sync::atomic::AtomicU64::new(0),
+        asks: std::sync::atomic::AtomicBool::new(false),
+        runs: Mutex::new(None),
+        shape,
     });
     map.insert(resource as usize, s.clone());
     Some(s)

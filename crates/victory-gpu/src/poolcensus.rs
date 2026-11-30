@@ -84,6 +84,9 @@ struct State {
     /// next by size (<= 32, <= 256, <= 4 KiB, <= 64 KiB, more).
     deltas: HashMap<usize, (usize, [u64; 5])>,
     frames: u64,
+    /// [`rearm`]'s counts in the span: per page-frame, stores and
+    /// instructions.
+    rearm: Vec<(u32, usize)>,
     since: Option<std::time::Instant>,
 }
 
@@ -187,10 +190,192 @@ pub fn ours(kind: usize, at: usize, len: usize) {
     OURS[kind][class(at)].fetch_add(len as u64, Relaxed);
 }
 
+/// CPU writes per mixed page (`VICTORY_POOL_CENSUS_REARM=1`, with the
+/// census; Mythos's ask for the written-pages design): on pages that were
+/// both CPU-faulted and declared shader-written in the last frame, every
+/// write is counted, not only the first. After the guard's fault opens the
+/// page, the writing thread is single-stepped over the store, then the page
+/// (at that address) is made read-only again by our hand; the next write
+/// faults here before the guards' handler and is counted the same way. A
+/// page the guards take back (guarded clean again) leaves our hands. At
+/// each present our pages are given write access back, and per page the
+/// stores and distinct instructions go to the line. After [`REARM_MOST`]
+/// stores a page is left open for the frame (a bulk copy). Writes through
+/// another address of the page are not counted (a floor).
+pub(crate) mod rearm {
+    use std::cell::Cell;
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, EXCEPTION_POINTERS};
+
+    use super::PAGE;
+
+    /// Stores counted on one page in a frame before it is left open.
+    pub(crate) const REARM_MOST: u32 = 256;
+    const TF: u32 = 0x100;
+    const STATUS_SINGLE_STEP: i32 = 0x8000_0004_u32 as i32;
+    const CONTINUE_EXECUTION: i32 = -1;
+
+    pub(crate) fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            super::on() && std::env::var_os("VICTORY_POOL_CENSUS_REARM").is_some_and(|v| v == "1")
+        })
+    }
+
+    #[derive(Default)]
+    pub(crate) struct State {
+        /// Pages to count this frame (mixed last frame).
+        pub(crate) candidates: HashSet<usize>,
+        /// Pages read-only by our hand now.
+        pub(crate) ours: HashSet<usize>,
+        /// This frame, per page: stores, instructions.
+        pub(crate) counts: HashMap<usize, (u32, HashSet<usize>)>,
+    }
+
+    pub(crate) static STATE: Mutex<Option<State>> = Mutex::new(None);
+    /// A quick look before the lock: how many candidates (0: nothing to do).
+    pub(crate) static LIVE: AtomicU64 = AtomicU64::new(0);
+
+    thread_local! {
+        /// The page this thread is stepping over a store to (0: none).
+        static STEPPING: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
+        let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        f(s.get_or_insert_with(State::default))
+    }
+
+    fn protect(page: usize, readonly: bool) {
+        use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+        let mut old = 0;
+        // SAFETY: a title view page we or the guards protect; only its
+        // protection changes.
+        unsafe {
+            VirtualProtect(
+                (page * PAGE) as *const _,
+                PAGE,
+                if readonly {
+                    PAGE_READONLY
+                } else {
+                    PAGE_READWRITE
+                },
+                &mut old,
+            );
+        }
+    }
+
+    /// Counts a store at `at` from `pc`; true if the page is to be stepped
+    /// over and taken back (under the cap).
+    fn count(page: usize, pc: usize) -> bool {
+        with(|s| {
+            let e = s.counts.entry(page).or_default();
+            e.0 += 1;
+            e.1.insert(pc);
+            e.0 < REARM_MOST
+        })
+    }
+
+    /// Ahead of the guards' handler: a single step after a counted store
+    /// (the page is taken back), or a write fault on a page of ours (counted
+    /// and opened for the store). `Some` if handled here.
+    ///
+    /// # Safety
+    /// `info` is the exception being dispatched.
+    pub(crate) unsafe fn before(info: *mut EXCEPTION_POINTERS) -> Option<i32> {
+        if LIVE.load(Relaxed) == 0 {
+            return None;
+        }
+        // SAFETY: the system's exception record and context.
+        let (r, c) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
+        if r.ExceptionCode == STATUS_SINGLE_STEP {
+            let page = STEPPING.with(Cell::take);
+            if page == 0 {
+                return None;
+            }
+            c.EFlags &= !TF;
+            protect(page, true);
+            with(|s| s.ours.insert(page));
+            return Some(CONTINUE_EXECUTION);
+        }
+        if r.NumberParameters < 2 || r.ExceptionInformation[0] != 1 {
+            return None;
+        }
+        let page = r.ExceptionInformation[1] / PAGE;
+        if !with(|s| s.ours.contains(&page)) {
+            return None;
+        }
+        // The guards took it back meanwhile: theirs, not ours.
+        if crate::watch::clean(page) {
+            with(|s| s.ours.remove(&page));
+            return None;
+        }
+        with(|s| s.ours.remove(&page));
+        protect(page, false);
+        step(c, page);
+        Some(CONTINUE_EXECUTION)
+    }
+
+    /// After the guards' handler opened the page at `at` for a write: the
+    /// store is counted, and stepped over if the page is a candidate.
+    pub(crate) fn after(at: usize, c: &mut CONTEXT) {
+        if LIVE.load(Relaxed) == 0 {
+            return;
+        }
+        let page = at / PAGE;
+        if !with(|s| s.candidates.contains(&page)) {
+            return;
+        }
+        step(c, page);
+    }
+
+    fn step(c: &mut CONTEXT, page: usize) {
+        if count(page, c.Rip as usize) {
+            STEPPING.with(|s| s.set(page));
+            c.EFlags |= TF;
+        }
+    }
+
+    /// At a present: our pages get write access back (unless the guards
+    /// took them), the frame's counts out, and next frame's candidates in.
+    pub(crate) fn presented(mixed: impl Iterator<Item = usize>) -> Vec<(u32, usize)> {
+        let (ours, counts) = with(|s| {
+            s.candidates = mixed.collect();
+            LIVE.store(s.candidates.len() as u64, Relaxed);
+            (std::mem::take(&mut s.ours), std::mem::take(&mut s.counts))
+        });
+        for page in ours {
+            if !crate::watch::clean(page) {
+                protect(page, false);
+            }
+        }
+        counts
+            .into_values()
+            .map(|(n, pcs)| (n, pcs.len()))
+            .collect()
+    }
+}
+
 /// A present: the frame is counted; every ~5 s, the line.
 pub(crate) fn presented() {
     if !on() {
         return;
+    }
+    // Every write to mixed pages ([`rearm`]): this frame's counts out, the
+    // pages mixed this frame are counted next frame.
+    if rearm::on() {
+        let mixed: Vec<usize> = with(|s| {
+            s.cpu
+                .keys()
+                .filter(|p| s.gpu.contains(p))
+                .copied()
+                .collect()
+        });
+        let done = rearm::presented(mixed.into_iter());
+        with(|s| s.rearm.extend(done));
     }
     let heaps = crate::descriptor::shader_heap_ranges();
     let line = with(|s| {
@@ -430,6 +615,35 @@ pub(crate) fn presented() {
     if let Some((frames, rows)) = line {
         for r in rows {
             tracing::info!("pool census (VICTORY_POOL_CENSUS) per frame over {frames} frames, {r}");
+        }
+        if rearm::on() {
+            let pages = with(|s| std::mem::take(&mut s.rearm));
+            let n = pages.len().max(1) as f64;
+            let stores: u64 = pages.iter().map(|p| u64::from(p.0)).sum();
+            let pcs: usize = pages.iter().map(|p| p.1).sum();
+            let mut hist = [0u64; 6];
+            for &(k, _) in &pages {
+                hist[match k {
+                    0..=1 => 0,
+                    2..=4 => 1,
+                    5..=16 => 2,
+                    17..=64 => 3,
+                    65..=255 => 4,
+                    _ => 5,
+                }] += 1;
+            }
+            let most = pages.iter().map(|p| p.0).max().unwrap_or(0);
+            let most_pcs = pages.iter().map(|p| p.1).max().unwrap_or(0);
+            tracing::info!(
+                "pool census: CPU writes per mixed page (VICTORY_POOL_CENSUS_REARM) over {frames} frames: {} page-frames counted ({:.1} a frame), stores a page {:.1} on average (most {most}; {} reached the cap of {}), instructions a page {:.1} on average (most {most_pcs}); pages by stores (1, 2-4, 5-16, 17-64, 65-255, 256+): {:?}",
+                pages.len(),
+                pages.len() as f64 / frames.max(1) as f64,
+                stores as f64 / n,
+                hist[5],
+                rearm::REARM_MOST,
+                pcs as f64 / n,
+                hist
+            );
         }
     }
 }

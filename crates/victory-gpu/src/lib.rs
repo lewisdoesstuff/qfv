@@ -233,6 +233,7 @@ mod indirect_split;
 mod inplace;
 #[cfg(windows)]
 mod known_writes;
+// Stage 3's S3.2: known writers push (off; needs S3.1's side).
 #[cfg(windows)]
 mod large_tables;
 pub mod list;
@@ -243,6 +244,8 @@ mod lod_staging;
 mod memory;
 #[cfg(windows)]
 mod port_cbv;
+#[cfg(windows)]
+mod push;
 #[cfg(windows)]
 mod staging_prefill;
 #[cfg(windows)]
@@ -348,7 +351,10 @@ pub use host::on_failure;
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_view};
 #[cfg(windows)]
-pub use known_writes::layout_copy as texture_layout_copied;
+pub use known_writes::{
+    known_writes_on, layout_copy as texture_layout_copied, title_alias_unmapped,
+    title_page_unmapped,
+};
 #[cfg(windows)]
 pub use watch::{
     Remapping, Writing as KernelWrite, lock_waits, set_title_alias_writer, title_memory_committed,

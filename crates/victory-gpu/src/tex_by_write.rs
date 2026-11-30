@@ -57,12 +57,45 @@ const NAMES: [&str; 5] = [
 static LINE_AT: AtomicU64 = AtomicU64::new(0);
 static NAMED: AtomicU64 = AtomicU64::new(0);
 
+/// Whether the feed is trusted now: `1`, or under `count` the switch
+/// `VICTORY_TEX_BY_WRITE_SKIP` (`toggled!`, off: an in-run A/B bit). A flip
+/// back is safe: the asking then answers from its own last stamp.
+pub(crate) fn trusted() -> bool {
+    match mode() {
+        2 => true,
+        1 => crate::toggled!("VICTORY_TEX_BY_WRITE_SKIP"),
+        _ => false,
+    }
+}
+
+/// Memory where a texture changed with no known writer (by address): a
+/// texture made again there stays on the asking too.
+static LEARNED: std::sync::Mutex<Option<std::collections::HashSet<usize>>> =
+    std::sync::Mutex::new(None);
+
+/// Whether a texture at `at` changed with no known writer before.
+pub(crate) fn learned(at: usize) -> bool {
+    LEARNED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|s| s.contains(&at))
+}
+
 /// Before a refresh of a texture at `[at, at + len)` that last took the
 /// feed at `seen` (0: never detiled): whether the feed says written, and
-/// whether the refresh is skipped (`1`, detiled before, not written).
-pub(crate) fn before(at: usize, len: usize, seen: u64) -> (bool, bool) {
-    let written = seen == 0 || crate::known_writes::written_since(at, len, seen);
-    let skip = mode() == 2 && !written;
+/// whether the refresh is skipped (`trust`, detiled before, not written).
+/// `runs`: the texture's own cache of its physical runs
+/// ([`crate::known_writes::written_since_cached`]).
+pub(crate) fn before(
+    at: usize,
+    len: usize,
+    seen: u64,
+    trust: bool,
+    runs: &std::sync::Mutex<Option<Vec<(usize, usize, usize)>>>,
+) -> (bool, bool) {
+    let written = seen == 0 || crate::known_writes::written_since_cached(at, len, seen, runs);
+    let skip = trust && !written;
     if skip {
         tally(4, len);
     }
@@ -70,8 +103,9 @@ pub(crate) fn before(at: usize, len: usize, seen: u64) -> (bool, bool) {
 }
 
 /// After a refresh that ran: `written` as [`before`] said, `detiled`
-/// whether it detiled.
-pub(crate) fn after(at: usize, len: usize, written: bool, detiled: bool) {
+/// whether it detiled, `shape` the texture's width, height and format.
+/// True if it changed with no known writer (it is then learned).
+pub(crate) fn after(at: usize, len: usize, written: bool, detiled: bool, shape: [u32; 3]) -> bool {
     let slot = match (written, detiled) {
         (true, true) => 0,
         (false, true) => 1,
@@ -79,13 +113,75 @@ pub(crate) fn after(at: usize, len: usize, written: bool, detiled: bool) {
         (false, false) => 3,
     };
     tally(slot, len);
-    if slot == 1 && NAMED.fetch_add(1, Relaxed) < 40 {
+    if slot != 1 {
+        return false;
+    }
+    let new = LEARNED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert(at);
+    if new && NAMED.fetch_add(1, Relaxed) < 100 {
         tracing::info!(
             at = format_args!("{at:#x}"),
             bytes = len,
-            "texture by write (VICTORY_TEX_BY_WRITE): changed with no known writer"
+            width = shape[0],
+            height = shape[1],
+            format = shape[2],
+            pages = %crate::known_writes::explain(at, len),
+            "texture by write (VICTORY_TEX_BY_WRITE): changed with no known writer; kept on the asking"
         );
     }
+    true
+}
+
+/// Thread-µs on the texture path by the feed's trust at the time (0 off,
+/// 1 on) and by part (0: the submission's refresh, 1: the list's upload
+/// recording), and the µs of wall spent in each state.
+static SPENT: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
+static IN_STATE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static STATE_AT: AtomicU64 = AtomicU64::new(0);
+
+fn clock_us() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_micros() as u64
+}
+
+/// `us` of a thread spent on `part` (0: refresh, 1: upload recording).
+pub(crate) fn spent(part: usize, us: u64) {
+    let state = usize::from(trusted());
+    SPENT[state][part].fetch_add(us, Relaxed);
+    // The wall since the last call is the current state's (calls come
+    // thousands of times a second; a flip is placed within a few ms).
+    let now = clock_us();
+    let last = STATE_AT.swap(now, Relaxed);
+    if last != 0 && now > last {
+        IN_STATE[state].fetch_add(now - last, Relaxed);
+    }
+}
+
+/// The per-state line part: thread-ms a second of each state's wall.
+fn spent_line() -> String {
+    let mut s = String::new();
+    for (state, name) in ["off", "on"].iter().enumerate() {
+        let wall = IN_STATE[state].swap(0, Relaxed);
+        let refresh = SPENT[state][0].swap(0, Relaxed);
+        let upload = SPENT[state][1].swap(0, Relaxed);
+        if wall == 0 {
+            continue;
+        }
+        let per = |us: u64| us as f64 / (wall as f64 / 1e6) / 1e3;
+        s += &format!(
+            "; {name} ({:.1} s): refresh {:.1} thread-ms/s, upload recording {:.1} thread-ms/s",
+            wall as f64 / 1e6,
+            per(refresh),
+            per(upload)
+        );
+    }
+    s
 }
 
 fn tally(slot: usize, len: usize) {
@@ -127,5 +223,15 @@ fn tally(slot: usize, len: usize) {
             );
         }
     }
-    tracing::info!("texture by write (VICTORY_TEX_BY_WRITE) refreshes{line}; known writes:{noted}");
+    let vn = crate::known_writes::ALIAS_UNMAPS[0].swap(0, Relaxed);
+    let vb = crate::known_writes::ALIAS_UNMAPS[1].swap(0, Relaxed);
+    noted += &format!(
+        " aliases of unmapped pages {:.0}/s {:.1} MB/s",
+        vn as f64 / secs,
+        vb as f64 / secs / 1e6
+    );
+    let spent = spent_line();
+    tracing::info!(
+        "texture by write (VICTORY_TEX_BY_WRITE) refreshes{line}; known writes:{noted}; texture path by state{spent}"
+    );
 }

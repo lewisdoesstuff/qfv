@@ -756,7 +756,7 @@ fn card_for(start: u64, size: u64) -> Option<(ID3D12Resource, Option<CardBacking
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
         return None;
     }
-    let buffer = card_buffer(start, size, || host.uav_buffer(size));
+    let buffer = card_buffer(start, size, false, || host.uav_buffer(size));
     if buffer.is_none() {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
     }
@@ -822,10 +822,11 @@ type CardBacking = ();
 fn card_buffer(
     start: u64,
     size: u64,
+    window: bool,
     committed: impl FnOnce() -> Option<ID3D12Resource>,
 ) -> Option<(ID3D12Resource, Option<CardBacking>)> {
     #[cfg(windows)]
-    if let Some((buffer, backing)) = crate::c4read::card_buffer(start, size) {
+    if let Some((buffer, backing)) = crate::c4read::card_buffer(start, size, u8::from(window)) {
         return Some((buffer, Some(backing)));
     }
     let _ = start;
@@ -938,7 +939,7 @@ fn window_card_for(start: u64, size: u64) -> Option<(ID3D12Resource, Option<Card
         return None;
     }
     let host = host()?;
-    let buffer = card_buffer(start, size, || host.uav_buffer(size));
+    let buffer = card_buffer(start, size, true, || host.uav_buffer(size));
     if buffer.is_none() {
         WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
     }
@@ -3936,24 +3937,43 @@ impl Shadow {
     /// are asked for ([`find`]) and pushed by `crate::s31`.
     #[cfg(windows)]
     fn tabled(start: u64, len: u64, window: bool) -> Option<Shadow> {
-        if !crate::s31::on() || start.checked_add(len)? > crate::c4table::SPAN {
+        if !crate::s31::on() {
             return None;
         }
+        crate::s31::home_class_seen(start);
+        // The moved class (stage 3 §5b): all of it on the table, whatever
+        // writes it; one that cannot be is counted on the old path.
+        let class = crate::s31::in_class(start);
+        let off = |why: &str| {
+            if class {
+                crate::s31::class_off(0, 1);
+                static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+                    tracing::info!(
+                        "stage 3 class 0x2404: a copy left on the old path ({why}): {start:#x}+{len:#x}"
+                    );
+                }
+            }
+            None
+        };
+        if start.checked_add(len)? > crate::c4table::SPAN {
+            return off("above the table");
+        }
         // Pages shaders were declared to write stay on today's path.
-        if crate::s31::refused(start, len) || crate::s31::full() {
+        if !class && (crate::s31::refused(start, len) || crate::s31::full()) {
             return None;
         }
         if matches!(
             crate::inplace::cover(start as usize, len as usize),
             crate::inplace::Cover::None | crate::inplace::Cover::Holes
         ) {
-            return None;
+            return off("not all section views");
         }
         // Across a 4 GiB line (two of the table's parts): no one table
         // address, so it stays on today's path (counted).
         if !crate::c4table::one_part(start, len) {
             crate::c4read::tabled_across();
-            return None;
+            return off("across a 4 GiB line");
         }
         let host = host()?;
         let va = crate::c4read::table_va_of(&host.device, start)?;
@@ -3973,7 +3993,7 @@ impl Shadow {
         shadow.window = window;
         shadow.place = Some((None, bias));
         crate::s31::copy_made(shadow.id, first, tiles, &own);
-        crate::s31::placed();
+        crate::s31::placed(class);
         Some(shadow)
     }
 
@@ -4238,6 +4258,7 @@ impl Shadow {
     /// R1: `[from, to)` (inside the buffer) where pages R1 left are: those
     /// copied whole ([`Shadow::copy_plain`], unmarked where the whole page
     /// is), the rest as usual. False with nothing done if none is marked.
+    #[track_caller]
     fn copy_unsynced(&self, from: usize, to: usize) -> bool {
         let mut unsynced = self.unsynced.lock().unwrap_or_else(|e| e.into_inner());
         let Some((marks, left)) = unsynced.as_mut() else {
@@ -5932,6 +5953,7 @@ impl Shadow {
     }
 
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
+    #[track_caller]
     fn copy(&self, from: usize, to: usize) -> usize {
         #[cfg(feature = "diagnostics")]
         let _reads_as = crate::backreads::reading_as(crate::backreads::REFRESH, self.id);
@@ -5967,6 +5989,7 @@ impl Shadow {
     }
 
     /// [`Shadow::copy`] the old way: into the CPU side.
+    #[track_caller]
     fn copy_old(&self, from: usize, to: usize) -> usize {
         let start = self.start as usize;
         if from < to && copy_merge() && self.copy_merge(from, to) {
@@ -5991,6 +6014,7 @@ impl Shadow {
     /// only the chunks that differ are stored and noted (for snapshots and
     /// the card). False with the chunks done so far noted if title memory
     /// could not be read whole there: the caller copies the range as before.
+    #[track_caller]
     fn copy_merge(&self, from: usize, to: usize) -> bool {
         use crate::safe_copy::MERGE_CHUNK;
         thread_local! {

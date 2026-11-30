@@ -65,13 +65,14 @@ const GPU_KEEP: u64 = 2;
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let asked = std::env::var_os("VICTORY_S31").is_some_and(|v| v == "1");
+        // On by default (stage 3's landing, runs 824-830); `=0` turns it off.
+        let asked = !std::env::var_os("VICTORY_S31").is_some_and(|v| v == "0");
         let on = asked && crate::c4read::on();
         if asked && !on {
-            tracing::warn!("S3.1 (VICTORY_S31=1) needs VICTORY_C4_TABLE=1 and VICTORY_C4_READ=1: off");
+            tracing::warn!("S3.1 (VICTORY_S31) needs VICTORY_C4_TABLE and VICTORY_C4_READ: off");
         } else if on {
             tracing::info!(
-                "S3.1 on (VICTORY_S31=1): section views at home in the C4 table, a tile per physical page named to the card"
+                "S3.1 on (VICTORY_S31, =0 off): section views at home in the C4 table, a tile per physical page named to the card"
             );
         }
         on
@@ -105,7 +106,8 @@ static LET_GO: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 /// A copy on the table over `[at, at + len)` is written by shaders: its
 /// pages are refused from now on and it leaves the table at the next flush.
 pub(crate) fn written_off(at: u64, len: u64) {
-    if !on() || len == 0 {
+    // The moved class stays on the table whatever writes it.
+    if !on() || len == 0 || in_class(at) {
         return;
     }
     let bits = written_bits();
@@ -285,6 +287,71 @@ pub(crate) fn name(at: u64, len: u64) {
     }
 }
 
+/// Stage 3 §5b, the first class moved whole (`VICTORY_S3_VIEWS=1`, with
+/// S3.1; off): the 0x2404 views. Every copy of that memory is on the table
+/// (no cap, no refusal, refreshes named whole); a page is the CPU's or the
+/// card's: shader writes claim whole pages for lazy copy-back from the tile
+/// (after the CPU's writes are pushed, `crate::host`'s `claim_table`), any
+/// CPU touch fetches the page back, and a CPU write is pushed whole.
+pub(crate) fn class_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        // On by default with S3.1 (runs 824-830: -9.7 ms); `=0` turns it off.
+        let on = on() && !std::env::var_os("VICTORY_S3_VIEWS").is_some_and(|v| v == "0");
+        if on {
+            tracing::info!("stage 3, class 0x2404 views moved whole (VICTORY_S3_VIEWS, =0 off)");
+        }
+        on
+    })
+}
+
+/// The owner (`crate::owner`'s consumer) of every claimed page of the
+/// class: the tiles, not a copy (no host copy id reaches it).
+pub(crate) const CLASS_OWNER: u64 = u64::MAX - 0x2404;
+
+/// The title's reservation bits of the class.
+const CLASS_BITS: u32 = 0x2404;
+
+/// Whether title memory at `at` is the moved class's: 0x2404 memory that
+/// is not home memory. A home arena (class C's, and S1's ring arena, which
+/// holds the 0x2404 and 0x2004 parts of the ring's reservation) is the
+/// page's one home already: its copies are placed, never on the table
+/// (`Shadow::placed` is asked first), and the card reads and writes it in
+/// place, so no tile, owner or claim of the class has a part in it.
+pub(crate) fn in_class(at: u64) -> bool {
+    // Home first: `vram_home::inside` rejects the class's bulk (above the
+    // arenas) on two atomics, before `protection_of`'s lock.
+    class_on()
+        && class_of(crate::vram_home::inside(at as usize, 1), || {
+            crate::writeback::protection_of(at as usize)
+        })
+}
+
+/// [`in_class`] without the switch: whether the address is home memory,
+/// and the reservation's bits (asked only when it is not).
+fn class_of(home: bool, protection: impl FnOnce() -> u32) -> bool {
+    !home && protection() == CLASS_BITS
+}
+
+/// A copy over home 0x2404 memory at the table (made there, or claimed
+/// from it): counted, to be 0 (R1: home first, `Shadow::placed` is asked
+/// before `Shadow::tabled`).
+pub(crate) fn home_class_seen(at: u64) {
+    if class_on()
+        && crate::vram_home::inside(at as usize, 1)
+        && crate::writeback::protection_of(at as usize) == CLASS_BITS
+    {
+        STATS[S_CLASS_HOME].fetch_add(1, Relaxed);
+    }
+}
+
+/// Counters for the class's old-path lines (they are to be zero): a copy of
+/// it not on the table, a declared shader write on such a copy, bytes of a
+/// declared write the claim could not take.
+pub(crate) fn class_off(what: usize, n: u64) {
+    STATS[S_CLASS_OFF + what.min(2)].fetch_add(n, Relaxed);
+}
+
 /// Per title page: the flush it was last named at (low 32 bits).
 fn stamps_of_pages() -> &'static [std::sync::atomic::AtomicU32] {
     static STAMPS: OnceLock<Box<[std::sync::atomic::AtomicU32]>> = OnceLock::new();
@@ -330,7 +397,7 @@ pub(crate) fn refreshed(start: u64, all: u64, at: u64, len: u64) {
     if !on() {
         return;
     }
-    if len > NAME_MOST {
+    if len > NAME_MOST && !in_class(start) {
         STATS[S_WIDE].fetch_add(1, Relaxed);
         written_off(start, all);
         return;
@@ -338,15 +405,15 @@ pub(crate) fn refreshed(start: u64, all: u64, at: u64, len: u64) {
     name(at, len.max(2));
 }
 
-/// Tiles the table may hold (`VICTORY_S31_TILES_MB`, 1024): over it, the
-/// longest unnamed go first.
+/// Tiles the table may hold (`VICTORY_S31_TILES_MB`, 256, the interim cap
+/// the house runs were made with): over it, the longest unnamed go first.
 fn most_tiles() -> usize {
     static MOST: OnceLock<usize> = OnceLock::new();
     *MOST.get_or_init(|| {
         let mb = std::env::var("VICTORY_S31_TILES_MB")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(1024);
+            .unwrap_or(256);
         ((mb << 20) / TILE) as usize
     })
 }
@@ -490,6 +557,8 @@ struct Page {
     recent: [u64; 3],
     /// S3.3: the flush it became hot at (0: not hot).
     hot_since: u64,
+    /// The moved class's (`in_class`).
+    class: bool,
 }
 
 /// S3.3 (`VICTORY_S33=1`, with S3.1; off by default): the hot set. A page
@@ -547,7 +616,6 @@ fn registry() -> std::sync::MutexGuard<'static, Option<Registry>> {
 }
 
 /// S3.2: push `key`'s page at the next flush. False if it has no tile.
-#[allow(dead_code)] // S3.2's `push::install` calls it.
 pub(crate) fn push_page(key: Key) -> bool {
     let mut g = registry();
     let Some(r) = g.as_mut() else {
@@ -561,7 +629,6 @@ pub(crate) fn push_page(key: Key) -> bool {
 }
 
 /// S3.2: `key`'s tile holds what the title has (nothing to push).
-#[allow(dead_code)] // S3.2's `push::install` calls it.
 pub(crate) fn mark_current(key: Key) {
     let mut g = registry();
     if let Some(r) = g.as_mut() {
@@ -686,6 +753,14 @@ pub(crate) fn flush(device: &ID3D12Device) {
                 if r.pages.contains_key(&key) {
                     continue;
                 }
+                // The cap covers names into copies already on the table too:
+                // this page still gets its tile (a list recorded now reads
+                // it), but the copies over it leave the table at the next
+                // flush and its page stays off it.
+                if r.pages.len() >= most_tiles() {
+                    STATS[S_OVER_CAP_NAMED].fetch_add(1, Relaxed);
+                    written_off(u64::from(t) * TILE, TILE);
+                }
                 let Some((heap, tile)) = crate::c4read::one_tile(device) else {
                     STATS[S_NO_TILE].fetch_add(1, Relaxed);
                     continue;
@@ -699,6 +774,7 @@ pub(crate) fn flush(device: &ID3D12Device) {
                     gpu: Vec::new(),
                     recent: [0; 3],
                     hot_since: 0,
+                    class: in_class(u64::from(t) * TILE),
                 };
                 let shown: Vec<u32> = r
                     .shown
@@ -745,7 +821,10 @@ pub(crate) fn flush(device: &ID3D12Device) {
         if let Some(key) = decode(keys()[t as usize].load(Relaxed))
             && r.pages.contains_key(&key)
         {
-            r.due.insert(key);
+            // S3.2's line: pages due for the guards' asking alone, and
+            // pages the asking found due already (a known writer's push, a
+            // new tile).
+            ASKED[usize::from(!r.due.insert(key))].fetch_add(1, Relaxed);
         }
     }
     // Tiles go on unmap only: freeing by age (`VICTORY_S31_AGE_FREE=1`,
@@ -807,7 +886,13 @@ pub(crate) fn flush(device: &ID3D12Device) {
             STATS[S_NO_TILE].fetch_add(1, Relaxed);
             continue;
         };
-        let pieces = around(&page.gpu);
+        // The moved class's pages are whole: a CPU write follows a fetch of
+        // the card's bytes, so the CPU's page is complete.
+        let pieces = if page.class {
+            vec![(0, TILE as u32)]
+        } else {
+            around(&page.gpu)
+        };
         if pieces.len() != 1 {
             STATS[S_MIXED].fetch_add(1, Relaxed);
         }
@@ -904,7 +989,91 @@ const S_FREED_COLD: usize = 28;
 const S_FREED_CAP: usize = 29;
 const S_FULL: usize = 30;
 const S_CARD_USED: usize = 31;
-static STATS: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
+const S_OVER_CAP_NAMED: usize = 32;
+/// The moved class (`class_off`): copies not on the table, declared writes
+/// on them, bytes a claim could not take.
+const S_CLASS_OFF: usize = 33;
+const S_CLASS_PLACED: usize = 36;
+/// [`home_class_seen`].
+const S_CLASS_HOME: usize = 37;
+static STATS: [AtomicU64; 38] = [const { AtomicU64::new(0) }; 38];
+
+/// Our call sites whose reads or writes released owned pages
+/// (`crate::owner::before_our_read`): (site, in the class) -> pages,
+/// microseconds waiting, microseconds fetching. Since the last line.
+type Site = (&'static std::panic::Location<'static>, bool);
+static READERS: Mutex<Option<HashMap<Site, [u64; 3]>>> = Mutex::new(None);
+
+pub(crate) fn reader(
+    site: &'static std::panic::Location<'static>,
+    class: bool,
+    pages: usize,
+    wait_us: u64,
+    fetch_us: u64,
+) {
+    let mut r = READERS.lock().unwrap_or_else(|e| e.into_inner());
+    let e = r
+        .get_or_insert_with(HashMap::new)
+        .entry((site, class))
+        .or_insert([0; 3]);
+    e[0] += pages as u64;
+    e[1] += wait_us;
+    e[2] += fetch_us;
+}
+
+/// Microseconds in [`crate::host`]'s class claim (`claim_table`), and of
+/// that in its [`flush`], since the last line.
+pub(crate) static CLAIM_US: AtomicU64 = AtomicU64::new(0);
+pub(crate) static CLAIM_FLUSH_US: AtomicU64 = AtomicU64::new(0);
+
+/// The stall line (release builds too): the class claim's time, the
+/// release times by why, and our sites that released owned pages.
+pub(crate) fn stall_line(frames: f64) {
+    if frames <= 0.0 {
+        return;
+    }
+    crate::owner::stall_line(frames);
+    if !on() {
+        return;
+    }
+    let ms = |a: &AtomicU64| a.swap(0, Relaxed) as f64 / frames / 1000.0;
+    let (claim, flush) = (ms(&CLAIM_US), ms(&CLAIM_FLUSH_US));
+    let mut sites: Vec<(Site, [u64; 3])> = READERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .map(|m| m.into_iter().collect())
+        .unwrap_or_default();
+    sites.sort_by_key(|(_, v)| std::cmp::Reverse(v[1] + v[2]));
+    let named: Vec<String> = sites
+        .iter()
+        .take(10)
+        .map(|((s, class), v)| {
+            format!(
+                "{}:{}{} {:.1} pages {:.2} + {:.2} ms",
+                s.file().rsplit(['/', '\\']).next().unwrap_or(s.file()),
+                s.line(),
+                if *class { " (class)" } else { "" },
+                v[0] as f64 / frames,
+                v[1] as f64 / frames / 1000.0,
+                v[2] as f64 / frames / 1000.0,
+            )
+        })
+        .collect();
+    tracing::info!(
+        "stage 3 class stalls per frame: claim {claim:.2} ms (its flush {flush:.2}); our sites releasing owned pages (pages, ms waiting + fetching): {}",
+        if named.is_empty() {
+            "none".to_string()
+        } else {
+            named.join(", ")
+        }
+    );
+}
+
+/// S3.1's tiles now (C4-3's line splits its pool by holder).
+pub(crate) fn tiles_live() -> u64 {
+    STATS[S_LIVE].load(Relaxed)
+}
 /// Pages on tiles the guards saw opened, by reason and alias.
 static WHY: [[AtomicU64; 2]; 16] = [const { [const { AtomicU64::new(0) }; 2] }; 16];
 const WHY_NAMES: [&str; 16] = [
@@ -926,9 +1095,21 @@ const WHY_NAMES: [&str; 16] = [
     "?",
 ];
 
+/// Since the last [`asked`]: pages the guards' asking made due alone, and
+/// pages it found due already.
+static ASKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// S3.2's line: [`ASKED`], taken.
+pub(crate) fn asked() -> [u64; 2] {
+    [0, 1].map(|i| ASKED[i].swap(0, Relaxed))
+}
+
 /// A host copy was placed on the table (`Shadow::tabled`).
-pub(crate) fn placed() {
+pub(crate) fn placed(class: bool) {
     STATS[S_PLACED].fetch_add(1, Relaxed);
+    if class {
+        STATS[S_CLASS_PLACED].fetch_add(1, Relaxed);
+    }
 }
 
 /// The frame line.
@@ -961,8 +1142,18 @@ pub(crate) fn line(frames: f64) {
         "S3.1 pages on tiles opened by the guards per frame, by why: {}",
         why.join(", ")
     );
+    if class_on() {
+        tracing::info!(
+            "stage 3 class 0x2404 per frame (old-path lines are to be 0): {:.2} copies placed on the table; old path: {:.2} copies not on the table, {:.2} declared shader writes on them, {:.3} MB of declared writes no claim took; home 0x2404 (S1's ring arena, class C) at the table or its claims {:.2} (to be 0)",
+            f(S_CLASS_PLACED),
+            f(S_CLASS_OFF),
+            f(S_CLASS_OFF + 1),
+            f(S_CLASS_OFF + 2) / 1e6,
+            f(S_CLASS_HOME),
+        );
+    }
     tracing::info!(
-        "S3.1 per frame: {:.1} copies placed on the table, {:.2} let go as shader-written, {:.1} refused (written pages), {:.1} pages named ({:.1} asks with no length), {:.1} not views; tiles {:.1} made, {:.1} gone, {} live ({:.0} MB), {:.1} with no tile; aliases {:.1} mapped, {:.1} held by card copies, {:.1} copies' own tiles mapped; pushes {:.1} ({:.2} MB, {:.1} mixed, {:.1} declared ranges kept out, {:.1} failed, {:.1} unguarded, {:.1} skipped as owned by the card); copy-back: {:.2} MB claimed for lazy, {:.2} MB of declared writes it could not take; hot set (S3.3): {} pages, {:.1} entered, {:.1} left, {:.1} pushed unasked; tiles freed {:.1} unnamed, {:.1} over the cap; {:.2} copies kept off a full table;{:.2} copies off the table for a refresh too wide to name; {:.3} ms of flush",
+        "S3.1 per frame: {:.1} copies placed on the table, {:.2} let go as shader-written, {:.1} refused (written pages), {:.1} pages named ({:.1} asks with no length), {:.1} not views; tiles {:.1} made, {:.1} gone, {} live ({:.0} MB), {:.1} with no tile; aliases {:.1} mapped, {:.1} held by card copies, {:.1} copies' own tiles mapped; pushes {:.1} ({:.2} MB, {:.1} mixed, {:.1} declared ranges kept out, {:.1} failed, {:.1} unguarded, {:.1} skipped as owned by the card); copy-back: {:.2} MB claimed for lazy, {:.2} MB of declared writes it could not take; hot set (S3.3): {} pages, {:.1} entered, {:.1} left, {:.1} pushed unasked; tiles freed {:.1} unnamed, {:.1} over the cap; {:.2} copies kept off a full table, {:.2} pages named over the cap (their copies leave);{:.2} copies off the table for a refresh too wide to name; {:.3} ms of flush",
         f(S_PLACED),
         f(S_LET_GO),
         f(S_REFUSED),
@@ -993,6 +1184,7 @@ pub(crate) fn line(frames: f64) {
         f(S_FREED_COLD),
         f(S_FREED_CAP),
         f(S_FULL),
+        f(S_OVER_CAP_NAMED),
         f(S_WIDE),
         f(S_FLUSH_US) / 1e3,
     );
@@ -1001,6 +1193,18 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::around;
+
+    /// Home memory is not the moved class, whatever its bits: S1's ring
+    /// arena holds 0x2404 pages, class C's arena is 0x2404 too.
+    #[test]
+    fn home_memory_is_not_the_moved_class() {
+        assert!(super::class_of(false, || 0x2404));
+        assert!(!super::class_of(true, || 0x2404));
+        assert!(!super::class_of(false, || 0x2004));
+        assert!(!super::class_of(true, || unreachable!(
+            "home is asked first"
+        )));
+    }
 
     #[test]
     fn pushes_go_around_declared_writes() {

@@ -200,8 +200,7 @@ fn ours() -> bool {
 /// The title's reservations: start -> (end, protection).
 static REGIONS: RwLock<BTreeMap<usize, (usize, u32)>> = RwLock::new(BTreeMap::new());
 
-/// [`protection`], for the pool census (diagnostics).
-#[cfg(feature = "diagnostics")]
+/// [`protection`], for the pool census and stage 3's classes.
 pub(crate) fn protection_of(at: usize) -> u32 {
     protection(at)
 }
