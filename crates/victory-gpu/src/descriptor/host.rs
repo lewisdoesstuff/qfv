@@ -5952,8 +5952,10 @@ pub(crate) mod keep_by_list {
             const { std::cell::Cell::new(std::ptr::null()) };
         /// The resources this thread had a list keep, for one list and epoch
         /// of its: ((the list, its epoch), their addresses).
-        static SEEN: std::cell::RefCell<((usize, u64), std::collections::HashSet<usize>)> =
-            std::cell::RefCell::new(((0, 0), std::collections::HashSet::new()));
+        // (Hashed by `crate::heap_spans::Quick`, not SipHash: run 861's
+        // replay spent 3.7 thread-ms a frame hashing these addresses.)
+        static SEEN: std::cell::RefCell<((usize, u64), crate::heap_spans::Set<usize>)> =
+            std::cell::RefCell::new(((0, 0), crate::heap_spans::Set::default()));
     }
 
     /// While it lives, dynamic slots made on this thread have what they view

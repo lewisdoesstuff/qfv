@@ -463,7 +463,19 @@ pub(crate) struct State {
     /// compared on a hit. A hit does what the list's cache of tables made
     /// afresh does on one: constants refreshed, named views made readable;
     /// the entries are as the first bind left them while the records are.
-    title_tables: std::collections::HashMap<(u64, u32, u128), Vec<[u32; 3]>>,
+    title_tables: std::collections::HashMap<
+        (u64, u32, u128),
+        Vec<[u32; 3]>,
+        std::hash::BuildHasherDefault<TightHash>,
+    >,
+    /// `VICTORY_REPLAY_CACHE` (#1): the views each bound table's slots were
+    /// found to hold, by the same keys as the caches above
+    /// (`crate::replay_cache::Resolved`).
+    resolved: std::collections::HashMap<
+        (u64, u32, u128),
+        crate::replay_cache::Resolved,
+        std::hash::BuildHasherDefault<TightHash>,
+    >,
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32)>,
@@ -511,6 +523,7 @@ impl State {
         self.fresh_tight.clear();
         self.large_tables.clear();
         self.title_tables.clear();
+        self.resolved.clear();
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
         self.tables_gone = true;
@@ -4116,6 +4129,8 @@ impl State {
         // `VICTORY_FRONT_CACHE` (P4): scratch vectors from this thread's
         // pools, given back on every way out (`crate::front_cache::Scratch`).
         let fc = crate::front_cache::on();
+        // `VICTORY_REPLAY_CACHE` (#1): a hit's views from its table's kept ones.
+        let fc_replay = crate::replay_cache::on();
         let tables = |u: &&UsedResource| u.root == RootType::Table;
         // `VICTORY_T2_CENSUS` (`crate::t2census`): every descriptor read
         // through a table, by its title slot.
@@ -4366,7 +4381,8 @@ impl State {
                 drop(key_span);
                 if hit {
                     budget!(TabRecordHit);
-                    table_again(list, table, n, &entries, &selected);
+                    let resolved = fc_replay.then(|| self.resolved.entry(key).or_default());
+                    table_again(list, table, n, &entries, &selected, resolved);
                     crate::descriptor::host::entries::TABLE_COUNTS[9]
                         .fetch_add(1, Ordering::Relaxed);
                     made.push((slot, title * 32));
@@ -4472,7 +4488,8 @@ impl State {
             drop(key_span);
             if let Some(first) = hit {
                 budget!(TabHit);
-                table_again(list, table, n, &entries, &selected);
+                let resolved = fc_replay.then(|| self.resolved.entry(key).or_default());
+                table_again(list, table, n, &entries, &selected, resolved);
                 made.push((slot, host.table_offset(first)));
                 continue;
             }
@@ -5656,32 +5673,61 @@ fn record_table(
 /// buffers read in place refreshed for this draw too (a copy step may have
 /// come between), and the views this draw's shaders name (`entries`, or
 /// picked by root index, `selected`) made readable.
-fn table_again(list: &HostList, table: u64, n: u32, entries: &[&UsedResource], selected: &[u32]) {
+fn table_again(
+    list: &HostList,
+    table: u64,
+    n: u32,
+    entries: &[&UsedResource],
+    selected: &[u32],
+    mut resolved: Option<&mut crate::replay_cache::Resolved>,
+) {
     #[cfg(feature = "diagnostics")]
     let _site = crate::readable_once::at_site(3);
-    for k in 0..n {
-        if let Some(View::Constant(address, size)) =
-            crate::descriptor::view(table + u64::from(k) * 32)
-        {
-            crate::cbv_in_place::again(list, address, size);
+    // `VICTORY_REPLAY_CACHE` (#1): slot `k`'s view from the table's kept
+    // ones (still named by the slot's words), else looked up as before.
+    let mut view_of = |k: u32, then: &mut dyn FnMut(&View)| match resolved.as_deref_mut() {
+        Some(r) => {
+            if let Some(view) = r.view(table, k) {
+                then(view);
+            }
         }
+        None => {
+            if let Some(view) = crate::descriptor::view(table + u64::from(k) * 32) {
+                then(&view);
+            }
+        }
+    };
+    for k in 0..n {
+        view_of(k, &mut |view| {
+            if let View::Constant(address, size) = *view {
+                crate::cbv_in_place::again(list, address, size);
+            }
+        });
     }
     for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
-        let handle = table + u64::from(u.table_offset_dwords) * 4;
-        if let Some(view) = crate::descriptor::view(handle) {
-            readable(list, u.kind, &view);
+        // (A slot's handle: `table_offset_dwords` counts 4-byte words, 8 a
+        // slot; entries name slot starts.)
+        if u.table_offset_dwords % 8 != 0 {
+            if let Some(view) =
+                crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
+            {
+                readable(list, u.kind, &view);
+            }
+            continue;
         }
+        view_of(u.table_offset_dwords / 8, &mut |view| {
+            readable(list, u.kind, view);
+        });
     }
     for &k in selected {
         if entries.iter().any(|u| u.table_offset_dwords / 8 == k) {
             continue;
         }
-        let handle = table + u64::from(k) * 32;
-        if let Some(view) = crate::descriptor::view(handle)
-            && let Some(kind) = view_kind(&view)
-        {
-            readable(list, kind, &view);
-        }
+        view_of(k, &mut |view| {
+            if let Some(kind) = view_kind(view) {
+                readable(list, kind, view);
+            }
+        });
     }
 }
 
@@ -6226,7 +6272,9 @@ mod tests {
 /// table cache hashed by a mix of its key's words, and each slot's used
 /// resource placed once per table.
 fn tables_tight() -> bool {
-    crate::toggled!("VICTORY_TABLES_TIGHT")
+    // With `VICTORY_REPLAY_CACHE` too (run 861's replay: SipHash on the
+    // table cache's keys).
+    crate::toggled!("VICTORY_TABLES_TIGHT") || crate::replay_cache::on()
 }
 
 /// [`State::fresh_tight`]'s hash: the key's words mixed (the table's

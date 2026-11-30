@@ -234,6 +234,8 @@ pub mod frame;
 #[cfg(windows)]
 pub mod framelog;
 mod front_cache;
+// `VICTORY_REPLAY_CACHE`: the replay's per-table caches.
+mod replay_cache;
 // A list's recorded calls in one buffer (`VICTORY_FRONT_CACHE` P3).
 #[cfg(windows)]
 mod call_arena;

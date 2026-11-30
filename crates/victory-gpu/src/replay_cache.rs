@@ -1,0 +1,95 @@
+//! `VICTORY_REPLAY_CACHE` (toggled!, off; flips in-run): the replay's
+//! per-call work on the defer threads (cpath, main 11-30; run 861's ETW:
+//! 216 thread-ms a frame of replay, `State::tables` 128 of it,
+//! cpath/frame-chain-861-2026-11-30.md "Replay").
+//!
+//! - #1: a table the list bound already (its cache of tables made afresh,
+//!   or R2.4's at their title slots) keeps the views its slots were found
+//!   to hold, so a hit does not look each one up again (`table_again`:
+//!   23.6 ms a frame, `view_at` 13.9 of it). A hit means the table's record
+//!   words are those of the first bind (compared there); a kept view is
+//!   used only while its slot holds the same words and those still name it
+//!   (`descriptor::record_still_names`: constant and placed views are held
+//!   whole in their words, an entry's generation is checked against
+//!   `LIVE`). What a view needs for the draw (`readable`) is done every
+//!   time, as before.
+//! - #4 (with it): the table caches hashed by their key's words, not SipHash
+//!   (`VICTORY_TABLES_TIGHT` on with it).
+//!
+//! Counters on one line every 2^20 asks (release builds too).
+
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use crate::descriptor::View;
+
+/// Whether the replay's caches are used now.
+pub(crate) fn on() -> bool {
+    crate::toggled!("VICTORY_REPLAY_CACHE")
+}
+
+/// [kept view used, looked up and kept, kept one gone stale].
+static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static ASKS: AtomicU64 = AtomicU64::new(0);
+
+fn count(what: usize) {
+    COUNTS[what].fetch_add(1, Relaxed);
+    if ASKS.fetch_add(1, Relaxed) & ((1 << 20) - 1) == (1 << 20) - 1 {
+        let c: Vec<u64> = COUNTS.iter().map(|c| c.swap(0, Relaxed)).collect();
+        tracing::info!(
+            "replay cache (VICTORY_REPLAY_CACHE): since the last line, table slots' views {} kept and used, {} looked up, {} kept but gone stale",
+            c[0],
+            c[1],
+            c[2]
+        );
+    }
+}
+
+/// One bound table's slots: per slot, the record words a view was found
+/// under and the view (`None`: not asked yet).
+#[derive(Default)]
+pub(crate) struct Resolved {
+    slots: Vec<Option<([u32; 3], Option<View>)>>,
+}
+
+impl Resolved {
+    /// The view at slot `k` of the table at `table` (as
+    /// `descriptor::view(table + 32 k)`), kept while it is still the one.
+    pub(crate) fn view(&mut self, table: u64, k: u32) -> Option<&View> {
+        let k = k as usize;
+        if self.slots.len() <= k {
+            self.slots.resize(k + 1, None);
+        }
+        let handle = table + k as u64 * 32;
+        let words = crate::descriptor::record_words(handle);
+        let kept = matches!(&self.slots[k], Some((w, _)) if *w == words)
+            && crate::descriptor::record_still_names(words);
+        if kept {
+            count(0);
+        } else {
+            count(if self.slots[k].is_some() { 2 } else { 1 });
+            self.slots[k] = Some((words, crate::descriptor::view(handle)));
+        }
+        self.slots[k].as_ref().and_then(|(_, view)| view.as_ref())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_slot_whose_words_change_is_looked_up_again() {
+        // A slot that holds no record of ours: no view, and asked again
+        // once its words change.
+        let mut slots = vec![[0u32; 8]; 2];
+        let table = slots.as_mut_ptr() as u64;
+        let mut r = Resolved::default();
+        assert!(r.view(table, 1).is_none());
+        let before = r.slots[1].as_ref().map(|(w, _)| *w);
+        slots[1][0] = 7;
+        assert!(r.view(table, 1).is_none());
+        let after = r.slots[1].as_ref().map(|(w, _)| *w);
+        assert_ne!(before, after);
+        assert_eq!(after.map(|w| w[0]), Some(7));
+    }
+}

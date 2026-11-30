@@ -1782,6 +1782,30 @@ pub(crate) fn view(handle: u64) -> Option<View> {
     view_at(i, generation)
 }
 
+/// The record words at `handle` (tag, entry or address word, generation
+/// word), as [`view`] reads them.
+pub(crate) fn record_words(handle: u64) -> [u32; 3] {
+    // SAFETY: as in `view`.
+    unsafe { (handle as *const [u32; 3]).read_unaligned() }
+}
+
+/// Whether record words `words` still name the view they named when it
+/// was looked up, without the lock (`crate::replay_cache`): a constant
+/// buffer view or a placed view is held whole in its words (shapes are
+/// never removed); an entry while [`LIVE`] says its generation is the
+/// entry's. `false` when that cannot be told without the lock.
+pub(crate) fn record_still_names(words: [u32; 3]) -> bool {
+    let [tag, i, generation] = words;
+    if tag != VIEW_TAG {
+        return false;
+    }
+    match generation >> KIND_SHIFT {
+        CONSTANT | PLACED => true,
+        0 => live(i) == Some(generation),
+        _ => false,
+    }
+}
+
 /// The view recorded at `handle`, and what says which record that is
 /// (`host::HostHeap::publish`).
 #[cfg(windows)]
@@ -2136,6 +2160,31 @@ static FUNCTIONS: Table<24> = {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `crate::replay_cache` keeps a looked-up view while its record words
+    /// still name it: an entry's words stop doing so when its resource is
+    /// released (the entry freed, its generation moved on), and a reused
+    /// entry's new words are not the old ones; words holding the view whole
+    /// always do.
+    #[test]
+    fn record_words_stop_naming_a_released_entry() {
+        let resource = 0x5eed_0000_usize;
+        let [i, generation] = views_write().entry(View::Shader(resource, None));
+        let words = [VIEW_TAG, i, generation];
+        assert!(record_still_names(words));
+        forget(resource);
+        assert!(!record_still_names(words));
+        // The entry given out again holds another generation.
+        let [j, again] = views_write().entry(View::Shader(resource + 1, None));
+        if j == i {
+            assert_ne!(again, generation);
+        }
+        assert!(!record_still_names(words));
+        assert!(record_still_names([VIEW_TAG, j, again]));
+        forget(resource + 1);
+        // Not ours: never.
+        assert!(!record_still_names([0, i, generation]));
+    }
 
     /// Placed views alike but for the resource description's padding are
     /// one record; a named field still tells them apart.
