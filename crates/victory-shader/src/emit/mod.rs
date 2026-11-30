@@ -297,6 +297,8 @@ const TRANSLATION_SWITCHES: &[&str] = &[
     "VICTORY_RECORD_BUFFERS",
     "VICTORY_RECORD_BUFFERS_VERIFY",
     "VICTORY_RECORD_BUFFERS_VERIFY_WRITES",
+    // Guard selects a later guard makes needless (`bitcode/guards.rs`).
+    "VICTORY_GUARD_TRIM",
 ];
 
 /// For a cube sample with gradients: whether its level is log2 of the

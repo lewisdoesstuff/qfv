@@ -9,6 +9,9 @@ use std::collections::HashMap;
 
 pub mod census;
 pub mod cfg;
+pub mod guards;
+#[cfg(test)]
+pub(crate) mod interp;
 pub mod opt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -378,10 +381,10 @@ impl Module {
     }
 
     /// Notes what instruction `v` is for (see [`Tag`]); only when modules
-    /// are counted.
+    /// are counted or guard selects trimmed (`guards`).
     pub fn tag(&mut self, v: V, tag: Tag) {
         if let V::Inst(i) = v
-            && census::enabled()
+            && (census::enabled() || guards::on())
         {
             self.tags.insert(i, tag);
         }

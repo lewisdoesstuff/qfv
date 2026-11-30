@@ -224,6 +224,23 @@ pub fn run(
                 victory_gpu::classhooks::said(i, &format!("{done:?}"));
             }
         }
+        // The title's flag stores that change nothing, left out
+        // (VICTORY_SKIP_SAME_STORES; reaudit/pool-writer-2026-11-30.md).
+        if victory_gpu::samestores::wanted()
+            && let Some(codes) = victory_gpu::samestores::patches(image.base(), size)
+        {
+            for (i, (s, code)) in victory_gpu::samestores::SITES.iter().zip(codes).enumerate() {
+                let site = victory_loader::resolution::Site {
+                    at: s.at,
+                    what: "a title flag store (checked before it is made)",
+                    bytes: s.bytes,
+                };
+                // SAFETY: as above.
+                let done =
+                    unsafe { victory_loader::resolution::write(image.base(), size, &site, &code) };
+                victory_gpu::samestores::said(i, &format!("{done:?}"));
+            }
+        }
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");

@@ -168,6 +168,8 @@ mod copystat;
 mod heap;
 mod r1dirty;
 #[cfg(windows)]
+pub mod samestores;
+#[cfg(windows)]
 #[allow(dead_code)]
 mod squeeze;
 #[cfg(windows)]
