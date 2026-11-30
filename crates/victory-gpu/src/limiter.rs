@@ -1,0 +1,319 @@
+//! The title's frame-latency limiter, replaced (`VICTORY_TITLE_FRAMES`;
+//! not hooked without it). A measurement, not a fix: the user approved it
+//! on 11-30 to test how far the title's fence wait is the frame.
+//!
+//! The title calls +0x2474740 once a frame (from +0x24848c5, its queue
+//! wrapper) with that frame's fence token. Its own code keeps two tokens
+//! (+0x75ddb60) and waits (+0x4fb0a50, a MONITORX loop on our fence's
+//! value) for the older one, so at most two frames are in flight. Then it
+//! steps its frame counters and frees one frame of its deferred releases
+//! (+0x75d5b60, 4096 entries, a null between frames) and puts a null in.
+//!
+//! The hook jumps from the entry to [`entry`], which builds the same frame,
+//! calls [`wait`] in place of the two-token ring, and goes on at
+//! +0x24747c0, the title's own counters and releases. [`wait`] keeps
+//! `K - 1` frames in flight: `K` is 3 with `VICTORY_TITLE_FRAMES` on, 2
+//! (the title's own) off, flipped in-run when it is in `VICTORY_AB`.
+//!
+//! The releases: a frame's are freed one frame later than with 2. The first
+//! time `K` is 3, [`wait`] puts one more null in the release ring, so every
+//! frame's releases wait one call more, and they keep waiting it (more lag
+//! is safe). Nothing else reads the two-token ring (`riprefs.py` over the
+//! image's .text: only this function names +0x75ddb60..78).
+//!
+//! What it may break: the title's per-frame buffers, if it keeps two
+//! (+0xa9437b4, said once), are written while the GPU may still read them.
+//! Input lags one frame more.
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::time::Instant;
+
+/// The limiter's entry, and what is there.
+pub const AT: usize = 0x2474740;
+/// `push rsi; push rdi; push rbp; push rbx; sub rsp, 28h; mov edx, [rip+..]`
+/// (14 bytes; the 12 of `mov rax, imm64; jmp rax` overwrite them).
+pub const BYTES: [u8; 14] = [
+    0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x8B, 0x15, 0xDE, 0x43, 0x99, 0x04,
+];
+/// Where the title's counters and releases begin, after its ring.
+const BACK_AT: usize = 0x24747c0;
+/// The title's wait for a token (rcx the token, dl 1).
+const WAIT_AT: usize = 0x4fb0a50;
+/// The title's push into its release ring (rcx the object; null between
+/// frames).
+const PUSH_AT: usize = 0xbfb010;
+/// Its release ring's reader and writer indices (u32 each, 4096 entries).
+const READ_AT: usize = 0x75d5b50;
+const WRITE_AT: usize = 0x75d5b54;
+/// Its frame index and the count it wraps at (frames it buffers).
+const FRAME_AT: usize = 0xa9437b0;
+const FRAMES_AT: usize = 0xa9437b4;
+
+/// The image's base (0 in tests: the title's counters are not read), and
+/// the title's code [`entry`] and [`wait`] go to.
+static BASE: AtomicUsize = AtomicUsize::new(0);
+static BACK: AtomicUsize = AtomicUsize::new(0);
+static WAIT: AtomicUsize = AtomicUsize::new(0);
+static PUSH: AtomicUsize = AtomicUsize::new(0);
+
+/// A u32 of the title's at `at` (0 without an image).
+fn title_u32(at: usize) -> u32 {
+    let base = BASE.load(Relaxed);
+    if base == 0 {
+        return 0;
+    }
+    // SAFETY: inside the title's image, where its own code reads it.
+    unsafe { std::ptr::read_volatile((base + at) as *const u32) }
+}
+
+/// Whether the hook is wanted: `VICTORY_TITLE_FRAMES` set, or named in
+/// `VICTORY_AB`.
+pub fn wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_TITLE_FRAMES").is_some()
+            || crate::ab::bit("VICTORY_TITLE_FRAMES").is_some()
+    })
+}
+
+fn three() -> bool {
+    #[cfg(test)]
+    if let Some(on) = tests::THREE.with(|t| t.get()) {
+        return on;
+    }
+    crate::toggled!("VICTORY_TITLE_FRAMES")
+}
+
+/// The bytes the loader writes at [`AT`] for an image at `base`: `mov rax,
+/// entry; jmp rax`.
+pub fn entry_code(base: usize) -> Vec<u8> {
+    BASE.store(base, Relaxed);
+    BACK.store(base + BACK_AT, Relaxed);
+    WAIT.store(base + WAIT_AT, Relaxed);
+    PUSH.store(base + PUSH_AT, Relaxed);
+    let mut code = vec![0x48, 0xB8];
+    code.extend_from_slice(&(entry as usize as u64).to_le_bytes());
+    code.extend_from_slice(&[0xFF, 0xE0]);
+    code
+}
+
+/// The loader's word.
+pub fn said(done: &str) {
+    tracing::info!(
+        done,
+        at = format_args!("{AT:#x}"),
+        frames = if three() { 3 } else { 2 },
+        "the title's frame limiter hooked (VICTORY_TITLE_FRAMES)"
+    );
+}
+
+/// The title's frame as its entry builds it (rsp 16-aligned at the call),
+/// then [`wait`], then on to its counters and releases.
+#[unsafe(naked)]
+unsafe extern "C" fn entry() {
+    core::arch::naked_asm!(
+        "push rsi",
+        "push rdi",
+        "push rbp",
+        "push rbx",
+        "sub rsp, 0x28",
+        "call {wait}",
+        "mov rax, qword ptr [rip + {back}]",
+        "jmp rax",
+        wait = sym wait,
+        back = sym BACK,
+    );
+}
+
+struct Ring {
+    tokens: std::collections::VecDeque<u64>,
+    /// One more null put in the release ring (the first call at 3).
+    lagged: bool,
+    /// Since the last line: calls, those at 3, waits, time waiting.
+    calls: u64,
+    at3: u64,
+    waits: u64,
+    waited: std::time::Duration,
+    since: Option<Instant>,
+}
+
+static RING: Mutex<Ring> = Mutex::new(Ring {
+    tokens: std::collections::VecDeque::new(),
+    lagged: false,
+    calls: 0,
+    at3: 0,
+    waits: 0,
+    waited: std::time::Duration::ZERO,
+    since: None,
+});
+static CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// In place of the title's two-token ring: `token` in, then the oldest
+/// waited for until `K - 1` are left.
+extern "system" fn wait(token: u64) {
+    // SAFETY: the title's own functions, at the addresses its code calls.
+    let title_wait: extern "system" fn(u64, u8) =
+        unsafe { std::mem::transmute::<usize, _>(WAIT.load(Relaxed)) };
+    let push: extern "system" fn(usize) =
+        unsafe { std::mem::transmute::<usize, _>(PUSH.load(Relaxed)) };
+    let k = if three() { 3 } else { 2 };
+    let mut ring = RING.lock().unwrap_or_else(|e| e.into_inner());
+    ring.tokens.push_back(token);
+    let began = Instant::now();
+    let mut waits = 0;
+    while ring.tokens.len() >= k {
+        let Some(t) = ring.tokens.pop_front() else {
+            break;
+        };
+        if t != u64::MAX {
+            title_wait(t, 1);
+            waits += 1;
+        }
+    }
+    let waited = began.elapsed();
+    if k == 3 && !ring.lagged {
+        ring.lagged = true;
+        push(0);
+        let (frame, frames) = (title_u32(FRAME_AT), title_u32(FRAMES_AT));
+        tracing::info!(
+            frame,
+            frames,
+            "title frames in flight now 3 (VICTORY_TITLE_FRAMES): its releases one frame later; its frame index wraps at {frames}"
+        );
+    }
+    ring.calls += 1;
+    ring.at3 += u64::from(k == 3);
+    ring.waits += waits;
+    ring.waited += waited;
+    let now = Instant::now();
+    let since = *ring.since.get_or_insert(now);
+    if CALLS.fetch_add(1, Relaxed) == 0 || now.duration_since(since).as_secs_f64() >= 2.0 {
+        let (read, write, frames) = (
+            title_u32(READ_AT),
+            title_u32(WRITE_AT),
+            title_u32(FRAMES_AT),
+        );
+        let n = ring.calls.max(1) as f64;
+        tracing::info!(
+            "title frame limiter (VICTORY_TITLE_FRAMES): {} calls, {} at 3 frames; waits {:.2} a call, {:.2} ms a call waiting; in flight after {}; release ring {} entries behind; frame index wraps at {}",
+            ring.calls,
+            ring.at3,
+            ring.waits as f64 / n,
+            ring.waited.as_secs_f64() * 1e3 / n,
+            ring.tokens.len(),
+            write.wrapping_sub(read) & 0xfff,
+            frames,
+        );
+        ring.calls = 0;
+        ring.at3 = 0;
+        ring.waits = 0;
+        ring.waited = std::time::Duration::ZERO;
+        ring.since = Some(now);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    thread_local! {
+        /// The switch as the test sets it.
+        pub(super) static THREE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    }
+    static WAITED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    static PUSHED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+    extern "system" fn fake_wait(token: u64, flag: u8) {
+        assert_eq!(flag, 1);
+        WAITED.lock().unwrap().push(token);
+    }
+    extern "system" fn fake_push(object: usize) {
+        PUSHED.lock().unwrap().push(object);
+    }
+
+    /// The title's tail after its ring: its frame undone, back to the caller.
+    #[unsafe(naked)]
+    unsafe extern "C" fn fake_back() {
+        core::arch::naked_asm!(
+            "add rsp, 0x28",
+            "pop rbx",
+            "pop rbp",
+            "pop rdi",
+            "pop rsi",
+            "ret",
+        );
+    }
+
+    /// Calls [`entry`] as the title does, with the callee-saved registers
+    /// set, and says whether they came back.
+    fn call(token: u64) -> bool {
+        let same: u64;
+        // SAFETY: entry keeps the title's frame and returns through
+        // fake_back; volatile registers are declared clobbered.
+        unsafe {
+            core::arch::asm!(
+                "push rbx",
+                "push rbp",
+                "push rsi",
+                "push rdi",
+                "mov rbx, 0x1111",
+                "mov rbp, 0x2222",
+                "mov rsi, 0x3333",
+                "mov rdi, 0x4444",
+                "sub rsp, 0x28",
+                "call {entry}",
+                "add rsp, 0x28",
+                "xor eax, eax",
+                "cmp rbx, 0x1111",
+                "jne 2f",
+                "cmp rbp, 0x2222",
+                "jne 2f",
+                "cmp rsi, 0x3333",
+                "jne 2f",
+                "cmp rdi, 0x4444",
+                "jne 2f",
+                "mov eax, 1",
+                "2:",
+                "pop rdi",
+                "pop rsi",
+                "pop rbp",
+                "pop rbx",
+                entry = sym entry,
+                in("rcx") token,
+                out("rax") same,
+                clobber_abi("system"),
+            );
+        }
+        same == 1
+    }
+
+    /// Two frames: each call waits for the one before (the title's own);
+    /// a token of all ones is not waited for. Three (in-run): one more in
+    /// flight, and one more null in the release ring, once.
+    #[test]
+    fn keeps_k_minus_one_in_flight_and_lags_releases_once() {
+        BACK.store(fake_back as usize, Relaxed);
+        WAIT.store(fake_wait as usize, Relaxed);
+        PUSH.store(fake_push as usize, Relaxed);
+        THREE.with(|t| t.set(Some(false)));
+        assert!(call(u64::MAX));
+        assert!(call(10));
+        assert!(call(11));
+        assert!(call(12));
+        assert_eq!(*WAITED.lock().unwrap(), [10, 11]);
+        assert!(PUSHED.lock().unwrap().is_empty());
+        THREE.with(|t| t.set(Some(true)));
+        assert!(call(13));
+        assert!(call(14));
+        assert!(call(15));
+        assert_eq!(*WAITED.lock().unwrap(), [10, 11, 12, 13]);
+        assert_eq!(*PUSHED.lock().unwrap(), [0]);
+        THREE.with(|t| t.set(Some(false)));
+        assert!(call(16));
+        assert_eq!(*WAITED.lock().unwrap(), [10, 11, 12, 13, 14, 15]);
+        THREE.with(|t| t.set(Some(true)));
+        assert!(call(17));
+        assert_eq!(*PUSHED.lock().unwrap(), [0]);
+    }
+}

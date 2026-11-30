@@ -174,6 +174,10 @@ mod squeeze;
 mod vram_home;
 #[cfg(windows)]
 pub mod writeback;
+// The title's frame-latency limiter, replaced (VICTORY_TITLE_FRAMES; a
+// measurement).
+#[cfg(windows)]
+pub mod limiter;
 #[cfg(windows)]
 pub use vram_home::{
     class_c as vram_home_class_c, query as vram_home_query, reserve as vram_home_reserve,

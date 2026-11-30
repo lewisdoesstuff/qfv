@@ -149,6 +149,20 @@ pub fn run(
                 victory_gpu::writeback::said_hooked(&format!("inlined {i} at {at:#x}: {done:?}"));
             }
         }
+        // The title's frame-latency limiter (VICTORY_TITLE_FRAMES; a
+        // measurement).
+        if victory_gpu::limiter::wanted() {
+            let site = victory_loader::resolution::Site {
+                at: victory_gpu::limiter::AT,
+                what: "the title's frame-latency limiter",
+                bytes: &victory_gpu::limiter::BYTES,
+            };
+            let code = victory_gpu::limiter::entry_code(image.base());
+            // SAFETY: as above.
+            let done =
+                unsafe { victory_loader::resolution::write(image.base(), size, &site, &code) };
+            victory_gpu::limiter::said(&format!("{done:?}"));
+        }
         // Stage 3's class: the title's write sites into its 0x2404 views
         // (VICTORY_CLASS_HOOKS=1).
         // And the descriptor tables' fillers (VICTORY_TABLE_HOOKS=1).
