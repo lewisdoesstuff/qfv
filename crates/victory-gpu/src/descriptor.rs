@@ -1484,6 +1484,13 @@ fn record(handle: u64, view: View) {
         if whole { 32 } else { 12 },
         crate::known_writes::Kind::Record,
     );
+    // `VICTORY_RECORD_TEXTURES` (with R1's push): the heap image on the card
+    // holds the record from the next push (run 842: the image was the
+    // empty heap of its first push, as nothing marked it after).
+    #[cfg(windows)]
+    if texture_records() {
+        crate::c4push::mark(handle, 32);
+    }
     #[cfg(windows)]
     mirror(handle);
 }

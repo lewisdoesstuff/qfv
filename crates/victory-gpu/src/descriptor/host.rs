@@ -3021,7 +3021,10 @@ impl HostHeap {
         let (frame, tables) = (crate::frame::current(), sync_tables() || all);
         // The card reads the records in place (RECORD_INDEX or
         // RECORD_VIEWS): changed ones go up with the next push.
-        let records = entries::records_on() || record_views::on();
+        let records = entries::records_on() || record_views::on()
+            // `VICTORY_RECORD_TEXTURES`: the draw log's pass reads the heap
+            // image too (run 842: never marked, all zeros on the card).
+            || crate::record_textures::on();
         let mut looked = 0u64;
         let mut due: Vec<(u32, u64)> = Vec::new();
         {

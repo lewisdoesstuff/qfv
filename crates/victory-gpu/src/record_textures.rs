@@ -330,10 +330,18 @@ pub(crate) fn index_for(view: &View) -> u32 {
 /// 50.7k new views beside live ones of the same texture, up to 4).
 const LEVEL_WORDS: [usize; 3] = [4, 5, 7];
 
+/// Views of one placed texture that differ only in [`LEVEL_WORDS`] kept
+/// live at once. Run 842 retired every older one as replaced and the title
+/// made them again (made 148k to 245k, found 140k to 59k): it reads two or
+/// three level ranges of a texture side by side (run 838: up to 4 beside a
+/// new one). Past this many, the oldest go.
+const LEVEL_VIEWS_MOST: usize = 6;
+
 /// The live views at `key`'s start of the same texture that `view` (new)
-/// differs from only in [`LEVEL_WORDS`]: the title replaced them. They
-/// retire [`entries2b::HOLD`](crate::entries2b::HOLD) frames on, not at
-/// once: tables filled this frame may hold their records still.
+/// differs from only in [`LEVEL_WORDS`], oldest first, past
+/// [`LEVEL_VIEWS_MOST`] with the new one. They retire
+/// [`entries2b::HOLD`](crate::entries2b::HOLD) frames on, not at once:
+/// tables filled this frame may hold their records still.
 fn replaced(s: &State, key: &Key, view: &View) -> Vec<Key> {
     let &Key::Placed(start, texture, _) = key else {
         return Vec::new();
@@ -344,7 +352,8 @@ fn replaced(s: &State, key: &Key, view: &View) -> Vec<Key> {
     if s.entries.find(key).is_some() {
         return Vec::new();
     }
-    s.entries
+    let mut same = s
+        .entries
         .at_start(start)
         .into_iter()
         .filter_map(|i| s.views.get(i as usize)?.as_ref())
@@ -360,7 +369,13 @@ fn replaced(s: &State, key: &Key, view: &View) -> Vec<Key> {
                 t == texture && (0..16).all(|w| LEVEL_WORDS.contains(&w) || old[w] == words[w]);
             same.then_some(k)
         })
-        .collect()
+        .collect::<Vec<Key>>();
+    // Oldest first (the order they were made in); the newest stay beside
+    // the new one.
+    let keep = LEVEL_VIEWS_MOST - 1;
+    let over = same.len().saturating_sub(keep);
+    same.truncate(over);
+    same
 }
 
 /// `VICTORY_DRAW_LOG_CHECK` (run 836: entries grew to the cap): a new
