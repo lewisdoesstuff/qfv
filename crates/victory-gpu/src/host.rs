@@ -10120,7 +10120,8 @@ impl HostList {
     }
 }
 
-/// `VICTORY_SUBMIT_LEAN` (toggled!, off; flips in-run): cpath, main 11-30,
+/// `VICTORY_SUBMIT_LEAN` (toggled!, on; `=0` off; flips in-run; landed on run
+/// 955: -0.3 +-0.4, picture on matches off): cpath, main 11-30,
 /// after run 946's trace of the submitting thread (31 ms a frame on the
 /// processor, `run_deferred` 13.5 of it): a submission's steps read the
 /// clock only where the time is counted (copies and fills, the frame
@@ -10128,7 +10129,7 @@ impl HostList {
 /// (`Instant::now` and `elapsed` 1.4 ms a frame). (The batch's maps hash by
 /// `crate::heap_spans::Quick` with or without it: SipHash ~0.8.)
 pub(crate) fn submit_lean() -> bool {
-    crate::toggled!("VICTORY_SUBMIT_LEAN")
+    crate::toggled!("VICTORY_SUBMIT_LEAN", on)
 }
 
 /// Whether a submission's texture refreshes run together on the wide
