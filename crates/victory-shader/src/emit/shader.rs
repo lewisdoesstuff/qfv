@@ -645,6 +645,8 @@ impl Shader {
             self.m.trim_guards();
         }
         self.m.optimise(passes);
+        #[cfg(test)]
+        super::bitcode::interp::capture(&self.m);
         let used = self.m.usage();
         for (flag, used) in [
             (flags::WAVE_OPS, used.wave_ops),

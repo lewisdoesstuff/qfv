@@ -40,14 +40,20 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_GUARD_TRIM").map_or(DEFAULT, |v| v.trim() != "0"))
 }
 
-/// Off until the house picture check (11-30); then on.
-const DEFAULT: bool = false;
+/// On (11-30): house run 907's captures match run 872's, all 4,338 plan
+/// programs validate, and the 286 the trim changes most (every one whose
+/// shape changed, and 200 more) run bit for bit as untrimmed
+/// ([`tests::trim_runs_as_untrimmed`], 48 seeds each).
+const DEFAULT: bool = true;
 
 #[cfg(test)]
 thread_local! {
     /// Tests: this setting whatever the switch says.
     pub(in crate::emit) static TEST_ON: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
+    /// Tests: every use of every guard select reads the guarded value (wrong
+    /// on purpose: the differential check must see it).
+    static TEST_UNSOUND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// How deep [`Trim::only_under`] follows uses, and [`Trim::implies`] an
@@ -117,6 +123,10 @@ impl Trim<'_> {
     /// Whether instruction `user`, which reads `v`, gives a result that
     /// matters only in lanes where `g` holds, as far as reading `v` goes.
     fn use_only_under(&mut self, user: u32, v: V, g: V, depth: u32) -> bool {
+        #[cfg(test)]
+        if TEST_UNSOUND.get() {
+            return true;
+        }
         if let Op::Select(c, t, f) = self.m.insts[user as usize].op
             && t == v
             && c != v
@@ -327,5 +337,107 @@ mod tests {
         super::TEST_ON.set(Some(false));
         assert!(!super::on());
         super::TEST_ON.set(None);
+    }
+
+    /// The title's programs (`.console` containers in the folder the
+    /// environment names, as `victory dxilq --dump` writes them), each
+    /// translated with the trim off and on and run on one lane for many
+    /// seeds (`interp`): the effects must be the same, bit for bit. Run by
+    /// hand: `VICTORY_SHADER_LOOP_LIMIT=256 <test exe> trim_runs_as_untrimmed
+    /// --ignored --nocapture` with the folder in `VICTORY` + `_TRIM_DIFF_DIR`.
+    #[test]
+    #[ignore = "needs a folder of the title's containers"]
+    fn trim_runs_as_untrimmed() {
+        use super::super::interp::{LAST, SEEDS};
+        let Some(dir) = std::env::var_os(concat!("VICTORY", "_TRIM_DIFF_DIR")) else {
+            return;
+        };
+        let seeds: u64 = std::env::var(concat!("VICTORY", "_TRIM_DIFF_SEEDS"))
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(48);
+        crate::emit::lower::set_host_max_wave(32);
+        crate::emit::shader::set_view_heap_limit(999_999);
+        SEEDS.with(|s| *s.borrow_mut() = (0..seeds).collect());
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "console"))
+            .collect();
+        files.sort();
+        // `i/n`: this process takes every n-th program from the i-th.
+        if let Some((i, n)) = std::env::var(concat!("VICTORY", "_TRIM_DIFF_SHARD"))
+            .ok()
+            .and_then(|s| {
+                let (i, n) = s.split_once('/')?;
+                Some((i.parse::<usize>().ok()?, n.parse::<usize>().ok()?))
+            })
+        {
+            files = files.into_iter().skip(i).step_by(n.max(1)).collect();
+        }
+        let (mut same, mut differ, mut capped, mut failed) = (0, Vec::new(), 0, 0);
+        for f in &files {
+            let container = std::fs::read(f).unwrap();
+            let mut runs = Vec::new();
+            for on in [false, true] {
+                super::TEST_ON.set(Some(on));
+                super::TEST_UNSOUND.set(
+                    on && std::env::var_os(concat!("VICTORY", "_TRIM_DIFF_UNSOUND")).is_some(),
+                );
+                LAST.with(|l| l.borrow_mut().clear());
+                if crate::emit::translate(&container).is_err() {
+                    failed += 1;
+                }
+                runs.push(LAST.with(|l| l.borrow().clone()));
+            }
+            super::TEST_ON.set(None);
+            super::TEST_UNSOUND.set(false);
+            let name = f.file_stem().unwrap().to_string_lossy().into_owned();
+            let (off, on) = (&runs[0], &runs[1]);
+            if off.is_empty() || off.len() != on.len() {
+                println!("{name}: no runs ({} / {})", off.len(), on.len());
+                differ.push(name);
+                continue;
+            }
+            let mut bad = None;
+            for (s, (a, b)) in off.iter().zip(on).enumerate() {
+                if a.ended == "steps" || b.ended == "steps" {
+                    capped += 1;
+                    // Compare what both did before either stopped.
+                    let n = a.effects.len().min(b.effects.len());
+                    if a.effects[..n] != b.effects[..n] {
+                        bad = Some(s);
+                    }
+                } else if a != b {
+                    bad = Some(s);
+                }
+                if bad.is_some() {
+                    break;
+                }
+            }
+            match bad {
+                None => same += 1,
+                Some(s) => {
+                    let (a, b) = (&off[s], &on[s]);
+                    let at = a.effects.iter().zip(&b.effects).position(|(x, y)| x != y);
+                    println!(
+                        "{name}: seed {s} differs: {} vs {} effects, first difference at {at:?}: {:?} vs {:?}",
+                        a.effects.len(),
+                        b.effects.len(),
+                        at.map(|i| &a.effects[i]),
+                        at.map(|i| &b.effects[i])
+                    );
+                    differ.push(name);
+                }
+            }
+        }
+        SEEDS.with(|s| s.borrow_mut().clear());
+        println!(
+            "{} programs, {seeds} seeds each: {same} the same, {} differ, {capped} runs capped, {failed} translations failed",
+            files.len(),
+            differ.len()
+        );
+        assert!(differ.is_empty(), "differ: {differ:?}");
     }
 }
