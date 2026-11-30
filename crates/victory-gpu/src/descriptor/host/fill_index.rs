@@ -300,6 +300,13 @@ impl HostHeap {
         {
             return false;
         }
+        // A buffer entry stands for its view only while the copies' tables
+        // are as they were when it was found on its host copy: after a
+        // change, the whole way (`index_copy` asks again).
+        let buffer = state & BUFFER != 0;
+        if buffer && STAMP[e as usize].load(Relaxed) != crate::shadow::tables_count() {
+            return false;
+        }
         let stamped = STAMPS.with_borrow_mut(|s| {
             let n = s.number(list);
             s.at.get(e as usize) == Some(&(u64::from(n) << 32 | state_hash(state)))
@@ -308,7 +315,7 @@ impl HostHeap {
             return false;
         }
         batch.push(self.cpu(index), cpu.at(e * 2 + ((state >> 1) & 1) as u32));
-        count(13);
+        count(if buffer { 14 } else { 13 });
         true
     }
 }
@@ -391,8 +398,9 @@ fn title_texture(view: &View) -> Option<usize> {
 /// texture; entries made, made again, refused.
 /// From 9: buffer views copied from their entry; buffer entries asked
 /// again after the copies' tables changed and still on theirs, made again
-/// on another copy; buffer entries made. 13: copies by a stamp (step 2).
-static COUNTS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+/// on another copy; buffer entries made. 13: copies by a stamp (step 2), 14:
+/// of buffer entries.
+static COUNTS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
 
 fn count(i: usize) {
     crate::hot_count::add(&COUNTS[i], 1);
@@ -640,7 +648,7 @@ pub(crate) fn line(frames: f64) {
         .each_ref()
         .map(|c| c.swap(0, Relaxed) as f64 / frames);
     tracing::info!(
-        "fill by index per frame (VICTORY_FILL_INDEX={}): {:.0} texture views copied from their entry; made as before: {:.0} no entry in the record, {:.0} entry not made, {:.0} entry holds another view, {:.0} host copy not the entry's, {:.0} not a texture; entries {:.1} made, {:.1} made again, {:.1} refused; {:.0} buffer views copied from their entry, {:.1} buffer entries asked again after the copies' tables changed, {:.1} made again on another copy, {:.1} buffer entries made (VICTORY_FILL_BUFFERS={}); copied by a list's stamp, nothing asked (VICTORY_FILL_CURRENT={}) {:.0}",
+        "fill by index per frame (VICTORY_FILL_INDEX={}): {:.0} texture views copied from their entry; made as before: {:.0} no entry in the record, {:.0} entry not made, {:.0} entry holds another view, {:.0} host copy not the entry's, {:.0} not a texture; entries {:.1} made, {:.1} made again, {:.1} refused; {:.0} buffer views copied from their entry, {:.1} buffer entries asked again after the copies' tables changed, {:.1} made again on another copy, {:.1} buffer entries made (VICTORY_FILL_BUFFERS={}); copied by a list's stamp, nothing asked (VICTORY_FILL_CURRENT={}): {:.0} texture views, {:.0} buffer views",
         u8::from(on()),
         c[0],
         c[1],
@@ -658,5 +666,6 @@ pub(crate) fn line(frames: f64) {
         u8::from(buffers_on()),
         u8::from(current_on()),
         c[13],
+        c[14],
     );
 }

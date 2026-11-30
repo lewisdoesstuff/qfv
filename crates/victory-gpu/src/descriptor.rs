@@ -2872,6 +2872,54 @@ mod tests {
         host::fill_index::FORCE.store(false, Relaxed);
     }
 
+    /// T1 step 2 for buffer entries (`VICTORY_FILL_CURRENT`): a list that
+    /// copied a buffer entry and made it readable (stamped) copies it again
+    /// with nothing asked; after the copies' tables change it does not
+    /// (the whole way, which asks again and stamps anew).
+    #[cfg(windows)]
+    #[test]
+    fn a_buffer_entry_stamped_in_a_list_is_copied_with_nothing_asked() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(h) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        if victory_shader::emit::slot_view_on() {
+            return;
+        }
+        host::fill_index::FORCE.store(true, Relaxed);
+        let mut slots = vec![0u64; 4 * 16];
+        let at = |i: usize| slots.as_ptr() as u64 + 32 * i as u64;
+        let buffer = crate::resource::test_buffer(65536);
+        let desc: [u32; 10] = [0, 1, 0x1688, 0, 0, 0, 1024, 4, 0, 0];
+        create_srv(std::ptr::null(), buffer, &desc, at(1));
+        let view1 = view(at(1)).expect("the view");
+        assert!(host::buffer_copy(&view1).is_some());
+        let heap = host::HostHeap::new(false, 64).expect("a host heap");
+        let list = h.new_list().expect("a host list");
+        let mut batch = heap.table_batch().expect("a table batch");
+        // Not stamped yet: the whole way.
+        assert!(!heap.index_current(&mut batch, &list, 0, at(1), 0));
+        let (e, state) = heap
+            .index_copy(&mut batch, &list, 0, &view1, at(1))
+            .expect("copied from its entry");
+        // As the fill does once `readable` says the list made it readable.
+        host::fill_index::stamp(&list, e, state);
+        assert!(heap.index_current(&mut batch, &list, 1, at(1), 0));
+        // The copies' tables changed: not until asked again.
+        crate::shadow::tables_changed_for_test();
+        assert!(!heap.index_current(&mut batch, &list, 2, at(1), 0));
+        let (e2, state2) = heap
+            .index_copy(&mut batch, &list, 2, &view1, at(1))
+            .expect("asked again, the same copy");
+        assert_eq!((e2, state2), (e, state));
+        host::fill_index::stamp(&list, e2, state2);
+        assert!(heap.index_current(&mut batch, &list, 3, at(1), 0));
+        drop(batch);
+        list.close();
+        forget(buffer as usize);
+        host::fill_index::FORCE.store(false, Relaxed);
+    }
+
     #[test]
     fn views_survive_copies() {
         let null = std::ptr::null();

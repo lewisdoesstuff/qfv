@@ -5712,6 +5712,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) -> bool {
             None => crate::indirect_hoist::written(list),
         }
     }
+    let mut buffer_noted = false;
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
     if !seen && let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
@@ -5736,8 +5737,13 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) -> bool {
         }
         if let Some(tables) = once.filter(|_| done) {
             crate::readable_once::buffer_note(list, unordered, view, tables);
+            buffer_noted = true;
         }
     }
+    // `VICTORY_FILL_CURRENT` (buffer entries): a buffer shader view this
+    // list made readable at the copies' tables' count now, passed over or
+    // noted, as `crate::readable_once` would pass it over next time.
+    let buffer_ready = kind == ResourceType::Srv && once.is_some() && (seen || buffer_noted);
     match (view, kind) {
         (View::Shader(resource, _), ResourceType::Srv) => {
             // The depth target the draw only tests is read in both ways at
@@ -5812,7 +5818,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) -> bool {
                     );
                 }
             }
-            (passed || noted) && state == SHADER_RESOURCE
+            buffer_ready || ((passed || noted) && state == SHADER_RESOURCE)
         }
         (View::Unordered(resource, _, _), ResourceType::Uav) => {
             #[cfg(feature = "diagnostics")]
@@ -5825,7 +5831,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) -> bool {
             }
             false
         }
-        _ => false,
+        _ => buffer_ready,
     }
 }
 

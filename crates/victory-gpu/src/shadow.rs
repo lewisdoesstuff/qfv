@@ -6908,6 +6908,12 @@ pub(crate) fn tables_count() -> u64 {
     TABLES_CHANGED.load(Ordering::SeqCst)
 }
 
+/// Tests: the copies' tables changed (nothing else done).
+#[cfg(test)]
+pub(crate) fn tables_changed_for_test() {
+    TABLES_CHANGED.fetch_add(1, Ordering::SeqCst);
+}
+
 #[cfg(test)]
 mod registration_tests {
     use super::{TABLES_CHANGED, buffers, register, unregister};
