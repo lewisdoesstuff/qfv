@@ -79,7 +79,8 @@ static BACK: AtomicUsize = AtomicUsize::new(0);
 static WAIT: AtomicUsize = AtomicUsize::new(0);
 static PUSH: AtomicUsize = AtomicUsize::new(0);
 
-/// A u32 of the title's at `at` (0 without an image).
+/// A u64 of the title's at `at` (0 without an image; diagnostics' reads).
+#[cfg(all(feature = "diagnostics", not(test)))]
 fn title_u64(at: usize) -> u64 {
     let base = BASE.load(Relaxed);
     if base == 0 {
@@ -95,7 +96,7 @@ fn title_u64(at: usize) -> u64 {
 /// flight would overrun): the first 48 changes of the counter, with the
 /// title's frame counter and the four pointers' memory protection
 /// (diagnostics builds).
-#[cfg(feature = "diagnostics")]
+#[cfg(all(feature = "diagnostics", not(test)))]
 fn pair_watch() {
     const STEP_AT: usize = 0xa509364;
     const PTRS: [usize; 4] = [
@@ -135,7 +136,7 @@ fn pair_watch() {
 /// table at +0x68929d0 (5..=10: the one at [+0x75e7088] instead), whose
 /// +0x10 is the fence; bits 0-55 are the value waited for. To compare with
 /// the fences our queue lines hold (run 920's dump: 0x62000e0).
-#[cfg(feature = "diagnostics")]
+#[cfg(all(feature = "diagnostics", not(test)))]
 fn token_fence(token: u64) {
     static SAID: AtomicU64 = AtomicU64::new(0);
     if SAID.fetch_add(1, Relaxed) >= 16 {
@@ -170,6 +171,7 @@ fn token_fence(token: u64) {
     );
 }
 
+/// A u32 of the title's at `at` (0 without an image).
 fn title_u32(at: usize) -> u32 {
     let base = BASE.load(Relaxed);
     if base == 0 {
@@ -386,9 +388,9 @@ extern "system" fn wait(token: u64) {
         unsafe { std::mem::transmute::<usize, _>(WAIT.load(Relaxed)) };
     let push: extern "system" fn(usize) =
         unsafe { std::mem::transmute::<usize, _>(PUSH.load(Relaxed)) };
-    #[cfg(feature = "diagnostics")]
+    #[cfg(all(feature = "diagnostics", not(test)))]
     pair_watch();
-    #[cfg(feature = "diagnostics")]
+    #[cfg(all(feature = "diagnostics", not(test)))]
     token_fence(token);
     let asked = three();
     let k = if asked && copies_three() {
