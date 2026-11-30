@@ -818,6 +818,9 @@ fn cpu_line(frames: f64) {
             process.saturating_sub(p) as f64 / wall_us,
         );
     }
+    drop(last);
+    #[cfg(windows)]
+    crate::cpu_groups::line(frames);
 }
 
 #[cfg(test)]

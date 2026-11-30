@@ -164,6 +164,8 @@ pub mod console;
 mod copy_queue;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
+#[cfg(windows)]
+mod cpu_groups;
 #[cfg(feature = "mimalloc")]
 mod heap;
 #[cfg(windows)]
