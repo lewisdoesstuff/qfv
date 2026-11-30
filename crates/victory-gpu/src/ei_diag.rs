@@ -144,12 +144,109 @@ static MOST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// An indirect command recorded: its arguments (`args`, at `at`, `len`
 /// bytes) and its count (4 bytes at `count_at`), if any.
+/// `VICTORY_EI_DIAG=2` (cpath 11-30, the 3-frame hang (ii')): windows of
+/// 30 title frames, one every 60 s, in which the first 8 indirect commands
+/// of each title frame are logged with their argument (and count) offset
+/// in the host copy, the title's frame counter and ours, to see a ring
+/// that alternates by frame; and at each window's start, every copy
+/// overlapping the argument copies seen so far and the two named ones.
+fn parity_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EI_DIAG").is_some_and(|v| v == "2"))
+}
+
+/// The parity window: its start, the title frame being logged, commands
+/// logged in it, title frames logged in the window, argument copies seen.
+struct Parity {
+    started: Option<std::time::Instant>,
+    frame: u32,
+    in_frame: u32,
+    frames: u32,
+    copies: Vec<(u64, u64)>,
+}
+
+static PARITY: Mutex<Parity> = Mutex::new(Parity {
+    started: None,
+    frame: u32::MAX,
+    in_frame: 0,
+    frames: 0,
+    copies: Vec::new(),
+});
+
+fn parity(
+    args: &Arc<crate::shadow::Shadow>,
+    at: u64,
+    len: u64,
+    count: Option<(&Arc<crate::shadow::Shadow>, u64)>,
+) {
+    #[cfg(not(test))]
+    let title = crate::limiter::title_frame();
+    #[cfg(test)]
+    let title = 0u32;
+    let mut p = PARITY.lock().unwrap_or_else(|e| e.into_inner());
+    let window_due = p.started.is_none_or(|t| t.elapsed().as_secs() >= 60);
+    if window_due {
+        p.started = Some(std::time::Instant::now());
+        p.frames = 0;
+        p.frame = u32::MAX;
+        let mut ranges = p.copies.clone();
+        ranges.push((0x56b3_0000, 0xae0_0000));
+        ranges.push((0xd_6610_6000, 0x8000));
+        ranges.sort_unstable();
+        ranges.dedup();
+        for (start, l) in ranges {
+            let over = crate::shadow::overlapping(start, l);
+            tracing::info!(
+                "indirect arguments (VICTORY_EI_DIAG=2): copies overlapping {start:#x}+{l:#x}: {}: {}",
+                over.len(),
+                over.join("; ")
+            );
+        }
+    }
+    if p.frames > 30 {
+        return;
+    }
+    if title != p.frame {
+        p.frame = title;
+        p.in_frame = 0;
+        p.frames += 1;
+        if p.frames > 30 {
+            return;
+        }
+    }
+    if p.in_frame >= 8 {
+        return;
+    }
+    p.in_frame += 1;
+    let (start, l) = args.span();
+    if p.copies.len() < 16 && !p.copies.contains(&(start, l)) {
+        p.copies.push((start, l));
+    }
+    let n = p.in_frame;
+    drop(p);
+    let counted = count.map(|(s, c)| {
+        let (cs, _) = s.span();
+        format!(", count at {cs:#x}+{:#x}", c - cs)
+    });
+    tracing::info!(
+        "indirect arguments (VICTORY_EI_DIAG=2): title frame {title} (parity {}), our frame {}, command {n}: arguments at {start:#x}+{:#x} ({len} bytes) of the copy {start:#x}+{l:#x}{}; flights in the air {}",
+        title & 1,
+        crate::frame::current(),
+        at.wrapping_sub(start),
+        counted.unwrap_or_default(),
+        flights()
+    );
+}
+
 pub(crate) fn recorded(
     args: &Arc<crate::shadow::Shadow>,
     at: u64,
     len: u64,
     count: Option<(&Arc<crate::shadow::Shadow>, u64)>,
 ) {
+    if parity_on() {
+        parity(args, at, len, count);
+    }
     let f = flights();
     C[0].fetch_add(1, Relaxed);
     C[2].fetch_add(u64::from(args.writes_pending()), Relaxed);

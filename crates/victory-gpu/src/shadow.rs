@@ -6701,6 +6701,49 @@ pub(crate) fn window_at(address: u64) -> Option<(u64, u64)> {
         .map(|(key, _)| *key)
 }
 
+/// Diagnostics (`VICTORY_EI_DIAG=2`, `crate::ei_diag`): every copy whose
+/// span overlaps `[at, at + len)`, among title buffers' copies, windows'
+/// and copies of a view's own bytes: where, its kind (`Shadow::kind`),
+/// whether it is in place, has a card copy, has shader writes pending to
+/// copy back, holds a snapshot for a compare (shader writes declared).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn overlapping(at: u64, len: u64) -> Vec<String> {
+    let end = at.saturating_add(len);
+    let mut found: Vec<(&str, Arc<Shadow>)> = Vec::new();
+    {
+        let map = BUFFERS.read().unwrap_or_else(|e| e.into_inner());
+        for entry in map.values() {
+            if let Some(s) = &entry.shadow {
+                found.push(("buffer", s.clone()));
+            }
+        }
+    }
+    for s in LOOSE.lock().unwrap_or_else(|e| e.into_inner()).values() {
+        found.push(("window", s.clone()));
+    }
+    for (s, _) in EXACT.lock().unwrap_or_else(|e| e.into_inner()).1.values() {
+        found.push(("own bytes", s.clone()));
+    }
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (what, s) in found {
+        let (start, l) = s.span();
+        if start >= end || start + l <= at || !seen.insert(s.id()) {
+            continue;
+        }
+        let snapshot = s.before.lock().map(|b| b.is_some()).unwrap_or(false);
+        out.push(format!(
+            "{what} copy {start:#x}+{l:#x} kind {} in place {} card copy {} writes pending {} snapshot {}",
+            s.kind(),
+            u8::from(s.place.is_some()),
+            u8::from(s.card.is_some()),
+            u8::from(s.writes_pending()),
+            u8::from(snapshot)
+        ));
+    }
+    out
+}
+
 /// Title memory `[at, at + len)` is about to show something else or be
 /// given up: what is in place there (`crate::inplace`) is taken out of the
 /// tables, so that the next ask makes a copy or opens the memory anew, and
