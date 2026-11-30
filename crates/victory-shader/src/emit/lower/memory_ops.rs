@@ -282,6 +282,9 @@ impl<'a> Lower<'a> {
             "image_get_resinfo" => (72, false),
             _ => return Err(name),
         };
+        if !self.s.pixel && matches!(op, 60 | 61 | 64 | 81) && self.quad_lod() {
+            self.s.quad_derivatives = true;
+        }
         if op == 72 {
             // Width, height, depth or layers, levels (per dmask) of the level
             // in the first address: DXIL's dimensions; a channel DXIL leaves

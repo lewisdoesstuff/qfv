@@ -432,7 +432,7 @@ pub fn run(o: Options) -> Result<()> {
                             "invalid: {}",
                             e.replace(['\t', '\n'], " ")
                                 .chars()
-                                .take(200)
+                                .take(800)
                                 .collect::<String>()
                         ),
                         (Some(Ok(())), _) => "ok".into(),

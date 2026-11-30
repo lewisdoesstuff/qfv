@@ -2826,6 +2826,7 @@ mod signature_tests {
             bindings: &[],
             threads: [0; 3],
             wave_size: None,
+            entry_name: false,
         })
     }
 
