@@ -77,7 +77,14 @@ pub(crate) const C_FILL_OVER: usize = 12;
 /// CPU steps of a submission over bytes one of its recordings copied on
 /// the card (read or written out of order: should stay 0).
 pub(crate) const C_STEP_OVER: usize = 13;
-const C_LEN: usize = 14;
+/// H1b: constant buffers read in place past their copy's end (inside the
+/// arena); fills done on the card, and their bytes; fills of bytes copied
+/// on the card that could not be (no chunk, too long): out of order.
+pub(crate) const C_PAST_END: usize = 14;
+pub(crate) const C_CARD_FILL: usize = 15;
+pub(crate) const C_CARD_FILL_BYTES: usize = 16;
+pub(crate) const C_CARD_FILL_LOST: usize = 17;
+const C_LEN: usize = 18;
 
 pub(crate) fn add(i: usize, n: u64) {
     COUNTS[i].fetch_add(n, Relaxed);
@@ -87,7 +94,13 @@ pub(crate) fn add(i: usize, n: u64) {
 /// in `list`: done on the card if the recording takes the switch and it is
 /// a copy into class C from home memory (true: the CPU leaves it out).
 pub(crate) fn copy(list: &HostList, dst: usize, src: usize, len: usize) -> bool {
-    if len == 0 || !crate::vram_home::class_c_inside(dst, len) || !list.home_constants() {
+    // Renderer port 5 reads constants through raw views, filled on the CPU
+    // (`HostList::fill_scratch_raw`): not with it.
+    if len == 0
+        || crate::port_cbv::on()
+        || !crate::vram_home::class_c_inside(dst, len)
+        || !list.home_constants()
+    {
         return false;
     }
     let Some((reader, from)) = crate::vram_home::reader(src, len) else {
@@ -99,6 +112,7 @@ pub(crate) fn copy(list: &HostList, dst: usize, src: usize, len: usize) -> bool 
         return false;
     };
     record(&list.list, &writer, to, &reader, from, len as u64);
+    note_block(dst, len);
     list.card_copied(dst, src, len);
     add(C_CARD, 1);
     add(C_CARD_BYTES, len as u64);
@@ -150,6 +164,126 @@ fn record(
     }
 }
 
+/// H1b: the class C ranges the title's copies have been done on the card
+/// into, merged: a fill over them is the card's ([`fill`]). For good: the
+/// title copies into the same blocks every frame (two in the house).
+static BLOCKS: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+
+fn note_block(at: usize, len: usize) {
+    let mut b = BLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    if b.iter().any(|&(s, e)| s <= at && at + len <= e) {
+        return;
+    }
+    let (mut s, mut e) = (at, at + len);
+    b.retain(|&(bs, be)| {
+        let touch = bs <= e && s <= be;
+        if touch {
+            s = s.min(bs);
+            e = e.max(be);
+        }
+        !touch
+    });
+    b.push((s, e));
+}
+
+fn over_block(at: usize, len: usize) -> bool {
+    BLOCKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|&(s, e)| overlaps(s, e - s, at, len))
+}
+
+/// H1b: a fill of upload memory from class C asked for by a recording that
+/// takes the switch, over bytes the title's copies are done on the card
+/// into: done on the card where the title asked for it, from the arena's
+/// reader into a GPU upload chunk of the recording's (its GPU address),
+/// behind the copies before it in the queue. A CPU fill at submission
+/// would read the bytes before them. `None`: not such a fill (or it could
+/// not be done: counted, filled on the CPU as before).
+pub(crate) fn fill(list: &HostList, src: usize, len: usize) -> Option<u64> {
+    if len == 0
+        || !crate::vram_home::class_c_inside(src, len)
+        || !over_block(src, len)
+        || !list.home_constants()
+    {
+        return None;
+    }
+    let made = crate::vram_home::reader(src, len)
+        .and_then(|(reader, from)| Some((reader, from, list.card_scratch(len as u64)?)));
+    let Some((reader, from, (chunk, at, gpu, _))) = made else {
+        add(C_CARD_FILL_LOST, 1);
+        return None;
+    };
+    let before = [crate::host::transition(
+        &chunk,
+        D3D12_RESOURCE_STATE_COMMON,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+    )];
+    let after = [crate::host::transition(
+        &chunk,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+        D3D12_RESOURCE_STATE_COMMON,
+    )];
+    // SAFETY: an open list; the chunk is held by the recording until its
+    // reset, the arena for good.
+    unsafe {
+        list.list.ResourceBarrier(&before);
+        list.list
+            .CopyBufferRegion(&chunk, at, &reader, from, len as u64);
+        list.list.ResourceBarrier(&after);
+    }
+    add(C_CARD_FILL, 1);
+    add(C_CARD_FILL_BYTES, len as u64);
+    Some(gpu)
+}
+
+/// The bytes of a card fill chunk.
+pub(crate) const CHUNK: u64 = 64 << 10;
+
+/// A GPU upload chunk for card fills: the buffer, its GPU address, where
+/// it is mapped.
+pub(crate) struct Chunk {
+    pub(crate) buffer: ID3D12Resource,
+    pub(crate) gpu: u64,
+    pub(crate) data: usize,
+}
+
+// SAFETY: a D3D12 buffer (free-threaded) and plain numbers.
+unsafe impl Send for Chunk {}
+// SAFETY: as above.
+unsafe impl Sync for Chunk {}
+
+/// Chunks given back by reset recordings, for the next (made once each, on
+/// the recording side only when the pool is empty).
+static FREE: std::sync::Mutex<Vec<Chunk>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn take_chunk() -> Option<Chunk> {
+    if let Some(c) = FREE.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+        return Some(c);
+    }
+    let (buffer, data) = crate::host::host()?.gpu_upload_buffer(CHUNK)?;
+    crate::host::name(&buffer, || "home constants: card fills".to_string());
+    // SAFETY: a plain query.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    Some(Chunk {
+        buffer,
+        gpu,
+        data: data as usize,
+    })
+}
+
+/// A reset recording's chunks, back to the pool (the recording has run: its
+/// `Deferred` is let go once the card is done with it).
+pub(crate) fn give_back(chunks: &mut Vec<Chunk>) {
+    if chunks.is_empty() {
+        return;
+    }
+    FREE.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .append(chunks);
+}
+
 /// Whether `[a, a + n)` and `[b, b + m)` overlap.
 pub(crate) fn overlaps(a: usize, n: usize, b: usize, m: usize) -> bool {
     a < b.saturating_add(m) && b < a.saturating_add(n)
@@ -168,7 +302,8 @@ pub(crate) fn line(frames: f64) {
         "class C constants per frame (VICTORY_HOME_CONSTANTS={}): title copies into class C on the card {:.1} ({:.3} MB), \
          refused {:.1} (source not home memory) + {:.1} (no buffers); on the CPU {:.1}, {:.2} ms a step, {:.2} ms of it the move; \
          fills from class C on the CPU {:.1}, {:.3} MB, {:.2} ms; constant buffers read in place from class C {:.1}, \
-         fills asked all the same {:.1}, {:.1} of them over bytes copied on the card; CPU steps over bytes copied on the card {:.1}",
+         fills asked all the same {:.1}, {:.1} of them over bytes copied on the card; CPU steps over bytes copied on the card {:.1}; \
+         H1b: in place past their copy's end {:.1}, fills on the card {:.1} ({:.3} MB), fills over card-copied bytes left to the CPU {:.1}",
         u8::from(on()),
         c[C_CARD],
         c[C_CARD_BYTES] / 1e6,
@@ -184,5 +319,9 @@ pub(crate) fn line(frames: f64) {
         c[C_FILL_ASKED],
         c[C_FILL_OVER],
         c[C_STEP_OVER],
+        c[C_PAST_END],
+        c[C_CARD_FILL],
+        c[C_CARD_FILL_BYTES] / 1e6,
+        c[C_CARD_FILL_LOST],
     );
 }

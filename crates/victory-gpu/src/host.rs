@@ -2512,6 +2512,11 @@ struct Deferred {
     /// The title's buffer copies this recording did on the card
     /// (`crate::home_consts::copy`): destination, source, bytes.
     home_card_copies: Vec<(usize, usize, usize)>,
+    /// `crate::home_consts`' card fills: the GPU upload chunks this
+    /// recording fills on the card (back to their pool at its reset), and
+    /// the bytes taken of the last.
+    card_scratch: Vec<crate::home_consts::Chunk>,
+    card_used: u64,
 }
 
 impl Deferred {
@@ -2529,6 +2534,7 @@ impl Drop for Deferred {
     fn drop(&mut self) {
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+        crate::home_consts::give_back(&mut self.card_scratch);
     }
 }
 
@@ -2606,6 +2612,10 @@ impl Drop for Recycle {
         keep!(texture_backs);
         free!(clamp_ring);
         keep!(home_writes);
+        free!(home_constants);
+        keep!(home_card_copies);
+        crate::home_consts::give_back(&mut d.card_scratch);
+        free!(card_used);
         let mut pool = DEFERRED_POOL.lock().unwrap_or_else(|e| e.into_inner());
         if pool.len() < DEFERRED_POOL_MOST && crate::alloc_free::on() {
             pool.push(Emptied(fresh));
@@ -2646,6 +2656,10 @@ mod recycle_tests {
             indirect_readable: _,
             clamp_ring: _,
             home_writes: _,
+            home_constants: _,
+            home_card_copies: _,
+            card_scratch: _,
+            card_used: _,
         } = &d;
     }
 
@@ -4496,26 +4510,6 @@ fn relay_hand_back(back: &[Declared]) {
     }
 }
 
-/// `crate::home_consts`' timing of a CPU step over class C: when it began,
-/// microseconds of its move.
-struct HomeStep(std::time::Instant, u64);
-
-impl HomeStep {
-    fn done(self, fill: bool, len: usize) {
-        use crate::home_consts::*;
-        let us = self.0.elapsed().as_micros() as u64;
-        if fill {
-            add(C_FILLS, 1);
-            add(C_FILL_BYTES, len as u64);
-            add(C_FILL_US, us);
-        } else {
-            add(C_CPU, 1);
-            add(C_CPU_US, us);
-            add(C_CPU_MOVE_US, self.1);
-        }
-    }
-}
-
 /// For the frame-rate line, with [`late`]: what the line of flights did
 /// per frame since the last one.
 fn late_line(frames: f64) {
@@ -4675,47 +4669,6 @@ fn late_line(frames: f64) {
         crate::c4table::line(frames);
         crate::s31::line(frames);
     }
-}
-
-/// `crate::home_consts`: CPU steps of the submission of `runs` over bytes
-/// one of its recordings copied on the card, counted. Every list's CPU steps
-/// run before the submission's lists do on the card, so a step of that
-/// recording or a later one reads (or writes) those bytes out of order.
-fn home_card_order(runs: &[&HostList]) {
-    let copies: Vec<(usize, Vec<(usize, usize, usize)>)> = runs
-        .iter()
-        .enumerate()
-        .filter_map(|(i, list)| {
-            let d = list.deferred();
-            (!d.home_card_copies.is_empty()).then(|| (i, d.home_card_copies.clone()))
-        })
-        .collect();
-    if copies.is_empty() {
-        return;
-    }
-    use crate::home_consts::overlaps;
-    let mut over = 0;
-    for (j, list) in runs.iter().enumerate() {
-        let mine: Vec<&(usize, usize, usize)> = copies
-            .iter()
-            .filter(|(i, _)| *i <= j)
-            .flat_map(|(_, c)| c.iter())
-            .collect();
-        if mine.is_empty() {
-            continue;
-        }
-        for step in list.deferred().copies.iter() {
-            let hit = match *step {
-                Step::Copy(dst, src, len) => mine.iter().any(|&&(d, s, n)| {
-                    overlaps(dst, len, d, n) || overlaps(src, len, d, n) || overlaps(dst, len, s, n)
-                }),
-                Step::Fill(_, src, len) => mine.iter().any(|&&(d, _, n)| overlaps(src, len, d, n)),
-                _ => false,
-            };
-            over += u64::from(hit);
-        }
-    }
-    crate::home_consts::add(crate::home_consts::C_STEP_OVER, over);
 }
 
 /// Title memory a submission of `runs` writes other than by its copies'
@@ -9328,61 +9281,6 @@ impl HostList {
         crate::vram_home::DECLARED[1].fetch_add(len as u64, Ordering::Relaxed);
     }
 
-    /// `crate::home_consts`: whether this recording does the title's copies
-    /// into class C on the card and reads class C constants in place. The
-    /// switch is taken once, at the recording's first question, so a list
-    /// never has one half without the other.
-    pub(crate) fn home_constants(&self) -> bool {
-        let mut d = self.deferred();
-        if d.home_constants == 0 {
-            d.home_constants = 1 + u8::from(crate::home_consts::on());
-        }
-        d.home_constants == 2
-    }
-
-    /// Tests: the switch for this recording.
-    #[cfg(test)]
-    pub(crate) fn set_home_constants(&self, on: bool) {
-        self.deferred().home_constants = 1 + u8::from(on);
-    }
-
-    /// A title buffer copy of this recording done on the card
-    /// (`crate::home_consts::copy`): what the CPU's copy would have made the
-    /// list forget is forgotten ([`HostList::defer_copy`]), and the
-    /// destination goes with the submission as the flight's write.
-    pub(crate) fn card_copied(&self, dst: usize, src: usize, len: usize) {
-        {
-            let mut deferred = self.deferred();
-            deferred.home_card_copies.push((dst, src, len));
-            deferred.refreshed.clear();
-            deferred.gpu_written.clear();
-            deferred.readable.forget();
-            deferred.filled.clear();
-            deferred.filled_raw.clear();
-        }
-        self.readable_gen.store(next_gen(), Ordering::Release);
-        self.home_written(dst, len);
-    }
-
-    /// `crate::home_consts`: a fill of `[src, src + len)` asked for while the
-    /// recording takes the switch and the source is class C: counted, and
-    /// counted again if it is over bytes the recording copied on the card
-    /// (the fill, on the CPU at submission, reads them before the copy).
-    fn home_fill_asked(&self, src: usize, len: usize) {
-        if !crate::vram_home::class_c_inside(src, len) || !self.home_constants() {
-            return;
-        }
-        crate::home_consts::add(crate::home_consts::C_FILL_ASKED, 1);
-        if self
-            .deferred()
-            .home_card_copies
-            .iter()
-            .any(|&(d, _, n)| crate::home_consts::overlaps(d, n, src, len))
-        {
-            crate::home_consts::add(crate::home_consts::C_FILL_OVER, 1);
-        }
-    }
-
     pub(crate) fn with_ring<R>(&self, f: impl FnOnce(&mut crate::clamp_ring::Ring) -> R) -> R {
         f(&mut self.deferred().clamp_ring)
     }
@@ -9432,6 +9330,14 @@ impl HostList {
         if once && let Some(&gpu) = self.deferred().filled.get(&key) {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::FillsOnce, 1);
+            return Some(gpu);
+        }
+        // `crate::home_consts` (H1b): over bytes the title copies on the
+        // card, the fill is the card's, in the queue's order.
+        if let Some(gpu) = crate::home_consts::fill(self, src as usize, len as usize) {
+            if once {
+                self.deferred().filled.insert(key, gpu);
+            }
             return Some(gpu);
         }
         let (gpu, to) = self.scratch(len)?;
@@ -12263,6 +12169,11 @@ mod batch;
 #[cfg(test)]
 #[path = "host_card_tests.rs"]
 mod card_tests;
+
+/// `crate::home_consts`' side of the host (H1/H1b).
+#[path = "host_home.rs"]
+mod home;
+use home::{HomeStep, home_card_order};
 
 /// `crate::home_consts`' tests, on the software adapter.
 #[cfg(test)]

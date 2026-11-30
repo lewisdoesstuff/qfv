@@ -72,9 +72,21 @@ pub(crate) fn place(list: &HostList, address: u64, size: u32) -> Option<(u64, ID
         COUNT[2].fetch_add(1, Relaxed);
         return None;
     }
-    if let Err(why) = fits(&shadow, address, size) {
-        COUNT[why].fetch_add(1, Relaxed);
-        return None;
+    // H1b: past its copy's end is no matter in class C, whose arena is one
+    // buffer: the view must only lie in the arena.
+    match fits(&shadow, address, size) {
+        Err(4)
+            if home
+                && !crate::port_cbv::on()
+                && crate::vram_home::class_c_inside(address as usize, needed(size) as usize) =>
+        {
+            crate::home_consts::add(crate::home_consts::C_PAST_END, 1);
+        }
+        Err(why) => {
+            COUNT[why].fetch_add(1, Relaxed);
+            return None;
+        }
+        Ok(()) => {}
     }
     if home {
         crate::home_consts::add(crate::home_consts::C_IN_PLACE, 1);

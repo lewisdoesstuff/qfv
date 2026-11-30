@@ -4,7 +4,7 @@
 //! the arena is a class C one of the test's, `vram_home::place_for_tests`).
 
 use super::*;
-use crate::home_consts::{C_FILL_ASKED, C_FILL_OVER, C_STEP_OVER, COUNTS};
+use crate::home_consts::{C_CARD_FILL, C_FILL_ASKED, C_FILL_OVER, C_STEP_OVER, COUNTS};
 
 /// The host on the software adapter with a class C arena of `len` bytes, or
 /// nothing (the test then does nothing).
@@ -145,30 +145,90 @@ fn class_c_constants_in_place_and_what_is_out_of_order_counted() {
     off.set_home_constants(false);
     assert!(crate::cbv_in_place::place(&off, (buffer + 256) as u64, 256).is_none());
 
+    // H1b: a view past its copy's end, still inside the arena, in place.
+    assert!(
+        crate::cbv_in_place::place(&on, (buffer + 0x10000 - 256) as u64, 512).is_some(),
+        "past the copy's end, inside the arena"
+    );
+
     let count = |i: usize| COUNTS[i].load(Ordering::Relaxed);
-    let (asked, over, steps) = (count(C_FILL_ASKED), count(C_FILL_OVER), count(C_STEP_OVER));
+    let (asked, over, steps, carded) = (
+        count(C_FILL_ASKED),
+        count(C_FILL_OVER),
+        count(C_STEP_OVER),
+        count(C_CARD_FILL),
+    );
     assert!(crate::home_consts::copy(&on, buffer, at, 512));
     on.fill_scratch((buffer + 128) as *const u8, 64)
         .expect("a fill");
-    assert!(count(C_FILL_ASKED) > asked);
-    assert!(
-        count(C_FILL_OVER) > over,
-        "a fill over bytes copied on the card"
-    );
+    // H1b: done on the card; without GPU upload heaps it is left to the
+    // CPU, and counted as out of order.
+    let on_card = count(C_CARD_FILL) > carded;
+    if !on_card {
+        assert!(count(C_FILL_ASKED) > asked);
+        assert!(
+            count(C_FILL_OVER) > over,
+            "a fill over bytes copied on the card"
+        );
+    }
     // A later recording of the submission reading them on the CPU.
     let later = host.new_list().expect("a host list");
     later
         .deferred()
         .copies
         .push(Step::Fill(0, buffer + 256, 16));
-    // The recording's own fill and the later one's.
+    // The later one's, and the recording's own if it was left to the CPU.
+    let own = u64::from(!on_card);
     home_card_order(&[&on, &later]);
-    assert_eq!(count(C_STEP_OVER) - steps, 2, "CPU steps over them");
-    // An earlier recording reads what was there before, as it should: only
-    // the recording's own fill is counted.
+    assert_eq!(count(C_STEP_OVER) - steps, 1 + own, "CPU steps over them");
+    // An earlier recording reads what was there before, as it should.
     let before = count(C_STEP_OVER);
     home_card_order(&[&later, &on]);
-    assert_eq!(count(C_STEP_OVER) - before, 1);
+    assert_eq!(count(C_STEP_OVER) - before, own);
     drop(shadow);
     crate::shadow::unregister(0x4843_0001, buffer as u64);
+}
+
+/// H1b: two recordings of one submission each copy their constants into one
+/// class C block on the card and fill from it (a constant buffer the card
+/// cannot read in place): each fill, done on the card in the queue's order,
+/// holds its own recording's constants.
+#[test]
+fn warp_fills_over_card_copies_are_the_cards_in_order() {
+    let Some((host, at)) = warp_arena(4 << 20) else {
+        return;
+    };
+    const N: usize = 256;
+    let (one, two, block) = (at, at + 0x1000, at + 0x10000);
+    put(one, &[0x11; N]);
+    put(two, &[0x22; N]);
+    put(block, &[0x55; N]);
+    let a = host.new_list().expect("a host list");
+    let b = host.new_list().expect("a host list");
+    a.set_home_constants(true);
+    b.set_home_constants(true);
+    assert!(crate::home_consts::copy(&a, block, one, N));
+    let Some(ga) = crate::home_consts::fill(&a, block + 16, 64) else {
+        eprintln!("home_consts tests: no GPU upload heaps; card fills not tried");
+        return;
+    };
+    assert!(crate::home_consts::copy(&b, block, two, N));
+    let gb = crate::home_consts::fill(&b, block + 16, 64).expect("a card fill");
+    let mapped = |list: &HostList, gpu: u64| {
+        let d = list.deferred();
+        let c = d
+            .card_scratch
+            .iter()
+            .find(|c| c.gpu <= gpu && gpu < c.gpu + crate::home_consts::CHUNK)
+            .expect("its chunk");
+        c.data + (gpu - c.gpu) as usize
+    };
+    let (pa, pb) = (mapped(&a, ga), mapped(&b, gb));
+    a.close();
+    b.close();
+    host.execute(&[&a, &b]);
+    settle_now(WHY_SYNC);
+    assert_eq!(get(pa, 64), vec![0x11; 64], "the first list's fill");
+    assert_eq!(get(pb, 64), vec![0x22; 64], "the second list's fill");
+    drop((a, b));
 }
