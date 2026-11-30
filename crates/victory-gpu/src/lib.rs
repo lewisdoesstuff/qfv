@@ -229,9 +229,11 @@ mod fill_marks;
 // `VICTORY_SIGNAL_TIMES`: the title's queue signals, call to fence set.
 #[cfg(windows)]
 mod fpsbox;
+// `VICTORY_FRONT_CACHE`: the recording front end's per-thread memos.
 pub mod frame;
 #[cfg(windows)]
 pub mod framelog;
+mod front_cache;
 mod gating_priority;
 #[cfg(windows)]
 mod hang_marks;

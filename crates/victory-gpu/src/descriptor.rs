@@ -185,10 +185,25 @@ static SYNCING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// The shader-visible heap holding `handle`, and the descriptor's index.
 #[cfg(windows)]
 pub(crate) fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
+    // `VICTORY_FRONT_CACHE` (P2): the heap this thread found last, while no
+    // heap was made or dropped since (as below, the heap is used after the
+    // list's lock is let go).
+    let memo = crate::front_cache::on();
+    if memo && let Some(at) = crate::front_cache::heap_get(handle) {
+        // SAFETY: registered heaps are live (removed when dropped, which
+        // moves the generation the memo is checked against).
+        let heap = unsafe { &*(at as *const Heap) };
+        return Some((heap, heap.index(handle)?));
+    }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    let &(_, _, at) = heaps
+    let generation =
+        crate::front_cache::HEAPS_GENERATION.load(std::sync::atomic::Ordering::Acquire);
+    let &(start, end, at) = heaps
         .iter()
         .find(|&&(start, end, _)| (start..end).contains(&handle))?;
+    if memo {
+        crate::front_cache::heap_put(generation, start, end, at);
+    }
     // SAFETY: registered heaps are live (removed when dropped).
     let heap = unsafe { &*(at as *const Heap) };
     Some((heap, heap.index(handle)?))
@@ -633,6 +648,7 @@ impl Drop for Heap {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         heaps.retain(|&(_, _, h)| h != at);
+        crate::front_cache::HEAPS_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
         if let Some(len) = self.records_len() {
             crate::c4push::unregister(self.start, len);
         }
@@ -1019,12 +1035,22 @@ fn words_for(view: View) -> [u32; 2] {
             View::Placed(unordered, resource, desc) => {
                 let (shape, address) = shape_of(*unordered, resource, desc);
                 if address >> PLACED_ADDRESS_BITS == 0 {
+                    // `VICTORY_FRONT_CACHE` (P1): this thread's memo of shape
+                    // numbers (shapes are never removed).
+                    let memo = crate::front_cache::on();
+                    if memo && let Some(number) = crate::front_cache::shape_get(&shape) {
+                        NAMED_WHOLE[1].fetch_add(1, Relaxed);
+                        return placed_words(number, address);
+                    }
                     // Nearly every placed view has a shape seen before.
                     let known = views_read().shape_index.get(&shape).copied();
-                    let shape = known.or_else(|| views_write().shape(shape));
-                    if let Some(shape) = shape {
+                    let number = known.or_else(|| views_write().shape(shape));
+                    if let Some(number) = number {
+                        if memo {
+                            crate::front_cache::shape_put(&shape, number);
+                        }
                         NAMED_WHOLE[1].fetch_add(1, Relaxed);
-                        return placed_words(shape, address);
+                        return placed_words(number, address);
                     }
                 }
             }
@@ -2066,6 +2092,7 @@ pub(crate) extern "system" fn create_heap(
         let at = std::ptr::from_ref::<Heap>(&heap) as usize;
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         heaps.push((start, start + size, at));
+        crate::front_cache::HEAPS_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
         drop(heaps);
         if let Some(len) = heap.records_len() {
             crate::c4push::register(start, len, crate::c4push::Class::Descriptors);

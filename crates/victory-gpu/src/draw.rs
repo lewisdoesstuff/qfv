@@ -4113,6 +4113,9 @@ impl State {
         roots: (&[u8], &[u8], &[u8]),
     ) -> Vec<(u8, u32)> {
         budget!(Tables);
+        // `VICTORY_FRONT_CACHE` (P4): scratch vectors from this thread's
+        // pools, given back on every way out (`crate::front_cache::Scratch`).
+        let fc = crate::front_cache::on();
         let tables = |u: &&UsedResource| u.root == RootType::Table;
         // `VICTORY_T2_CENSUS` (`crate::t2census`): every descriptor read
         // through a table, by its title slot.
@@ -4183,13 +4186,14 @@ impl State {
                         || (rec_rooted.contains(&at) && self.record_windowed(u, compute))
                 })
         };
-        let mut fresh: Vec<u8> = used
-            .iter()
-            .filter(tables)
-            .filter(|u| u.kind == ResourceType::Cbv)
-            .filter(|u| !k_rooted.contains(&std::ptr::from_ref(*u)))
-            .map(|u| u.slot)
-            .collect();
+        let mut fresh = crate::front_cache::scratch(fc, &crate::front_cache::FRESH);
+        fresh.extend(
+            used.iter()
+                .filter(tables)
+                .filter(|u| u.kind == ResourceType::Cbv)
+                .filter(|u| !k_rooted.contains(&std::ptr::from_ref(*u)))
+                .map(|u| u.slot),
+        );
         if !k_rooted.is_empty() {
             let mut kept: Vec<u8> = k_rooted
                 .iter()
@@ -4207,7 +4211,7 @@ impl State {
         // host's limit, 1,000,000 views on NVIDIA) are made afresh too: the
         // title's slots there have no host slot of their own.
         // Each table once (the walk reads each record's words).
-        let mut card: Vec<(u8, bool)> = Vec::new();
+        let mut card = crate::front_cache::scratch(fc, &crate::front_cache::CARD);
         for u in used.iter().filter(tables) {
             if fresh.contains(&u.slot) {
                 continue;
@@ -4279,8 +4283,9 @@ impl State {
                 self.table_entry(list, u, compute);
             }
         }
+        drop(card);
         let mut made = Vec::new();
-        for slot in fresh {
+        for &slot in fresh.iter() {
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
                 continue;
             };
@@ -4298,20 +4303,22 @@ impl State {
             let Some(host) = heap.host() else {
                 continue;
             };
-            let mut selected: Vec<u32> = indexed
-                .iter()
-                .filter(|index| index.table_slot == slot)
-                .map(|index| {
-                    let constant = self.user_value(
-                        compute,
-                        index.constant_slot,
-                        RootType::Constants,
-                        index.constant_dword,
-                    );
-                    // The shader adds i32 byte offsets and shifts by 5.
-                    index.byte_offset.wrapping_add(constant << index.shift) / 32
-                })
-                .collect();
+            let mut selected = crate::front_cache::scratch(fc, &crate::front_cache::SELECTED);
+            selected.extend(
+                indexed
+                    .iter()
+                    .filter(|index| index.table_slot == slot)
+                    .map(|index| {
+                        let constant = self.user_value(
+                            compute,
+                            index.constant_slot,
+                            RootType::Constants,
+                            index.constant_dword,
+                        );
+                        // The shader adds i32 byte offsets and shifts by 5.
+                        index.byte_offset.wrapping_add(constant << index.shift) / 32
+                    }),
+            );
             selected.sort_unstable();
             selected.dedup();
             let n = entries
@@ -4343,11 +4350,10 @@ impl State {
                 let key_span = budget_span!(TabRecordKey);
                 // SAFETY: descriptor slots in title memory (the last one is
                 // in the heap, checked above).
-                let records: Vec<[u32; 3]> = (0..n)
-                    .map(|k| unsafe {
-                        ((table + u64::from(k) * 32) as *const [u32; 3]).read_unaligned()
-                    })
-                    .collect();
+                let mut records = crate::front_cache::scratch(fc, &crate::front_cache::RECORDS);
+                records.extend((0..n).map(|k| unsafe {
+                    ((table + u64::from(k) * 32) as *const [u32; 3]).read_unaligned()
+                }));
                 // SAFETY: `[u32; 3]` has no padding.
                 let bytes = unsafe {
                     std::slice::from_raw_parts(records.as_ptr().cast::<u8>(), records.len() * 12)
@@ -4356,7 +4362,7 @@ impl State {
                 let hit = self
                     .title_tables
                     .get(&key)
-                    .is_some_and(|was| *was == records);
+                    .is_some_and(|was| *was == *records);
                 drop(key_span);
                 if hit {
                     budget!(TabRecordHit);
@@ -4371,7 +4377,7 @@ impl State {
                     record_table(list, host, table, title, n, &entries, &selected)
                 };
                 if bound {
-                    self.title_tables.insert(key, records);
+                    self.title_tables.insert(key, records.keep());
                     made.push((slot, title * 32));
                     continue;
                 }
@@ -4392,11 +4398,10 @@ impl State {
             let key_span = budget_span!(TabKey);
             // SAFETY: descriptor slots in title memory (the last one is in
             // the heap, checked above or by `longest`).
-            let records: Vec<[u32; 3]> = (0..n)
-                .map(|k| unsafe {
-                    ((table + u64::from(k) * 32) as *const [u32; 3]).read_unaligned()
-                })
-                .collect();
+            let mut records = crate::front_cache::scratch(fc, &crate::front_cache::RECORDS);
+            records.extend((0..n).map(|k| unsafe {
+                ((table + u64::from(k) * 32) as *const [u32; 3]).read_unaligned()
+            }));
             #[cfg(feature = "diagnostics")]
             crate::ecl_async::hash::read(list, crate::ecl_async::hash::Kind::Records, table, n);
             // The table and what its entries hold (record words).
@@ -4412,7 +4417,7 @@ impl State {
             } else {
                 use std::hash::{Hash, Hasher};
                 let mut h = std::collections::hash_map::DefaultHasher::new();
-                for record in &records {
+                for record in records.iter() {
                     record.hash(&mut h);
                 }
                 (table, n, u128::from(h.finish()))
@@ -4458,7 +4463,7 @@ impl State {
                 self.fresh_tables.get(&key)
             };
             let hit = found
-                .filter(|(_, was)| !quick || *was == records)
+                .filter(|(_, was)| !quick || *was == *records)
                 .map(|&(first, _)| first)
                 .or_else(|| {
                     let made = self.large_tables.get(&table).filter(|_| large)?;
@@ -4479,7 +4484,7 @@ impl State {
                 continue;
             };
             if large {
-                let value = (first, if quick { records.clone() } else { Vec::new() });
+                let value = (first, if quick { records.to_vec() } else { Vec::new() });
                 if tight {
                     self.fresh_tight.insert(key, value);
                 } else {
@@ -4488,9 +4493,9 @@ impl State {
                 self.large_tables
                     .entry(table)
                     .or_default()
-                    .push((records, first));
+                    .push((records.keep(), first));
             } else {
-                let value = (first, if quick { records } else { Vec::new() });
+                let value = (first, if quick { records.keep() } else { Vec::new() });
                 if tight {
                     self.fresh_tight.insert(key, value);
                 } else {
