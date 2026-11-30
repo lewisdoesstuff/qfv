@@ -11092,7 +11092,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
             #[cfg(not(feature = "diagnostics"))]
-            let read_now = false;
+            let read_now = crate::capture::wanted(frame);
             let slot = if late_free_present() && !read_now {
                 let finished = FINISHED.load(Ordering::Acquire);
                 p.ahead
@@ -11145,7 +11145,6 @@ impl Host {
                 crate::fpsbox::draw(self, list, &back, (width, height, format));
                 None
             };
-            #[cfg(feature = "diagnostics")]
             let capture = crate::capture::wanted(frame)
                 .then(|| crate::capture::read_back(&self.device, list, texture))
                 .flatten();
@@ -11155,8 +11154,6 @@ impl Host {
             } else {
                 crate::capture::probe(&self.device, list, texture)
             };
-            #[cfg(not(feature = "diagnostics"))]
-            let _ = frame;
             list.ResourceBarrier(&[
                 transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, state),
                 transition(
@@ -11182,7 +11179,6 @@ impl Host {
                     }
                 }
             }
-            #[cfg(feature = "diagnostics")]
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }

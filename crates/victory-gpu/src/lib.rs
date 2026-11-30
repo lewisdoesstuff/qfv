@@ -139,7 +139,7 @@ mod hot_count;
 pub use hints::{title_memory_alloc_hint, title_memory_physical_hint, title_memory_within_hint};
 #[cfg(windows)]
 mod c4table;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 mod capture;
 #[cfg(windows)]
 mod card_awake;

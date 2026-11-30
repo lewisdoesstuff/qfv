@@ -321,6 +321,10 @@ fn send_behind(this: This, planes: u32, plane_parameters: *const Plane, anyway: 
     if crate::capture::wanted(frame) || crate::capture::listed(frame) {
         return false;
     }
+    #[cfg(not(feature = "diagnostics"))]
+    if crate::capture::wanted(frame) {
+        return false;
+    }
     // SAFETY: the title passes `planes` plane descriptions.
     let Some(plane) = (unsafe { plane_parameters.as_ref() }) else {
         return false;
@@ -1945,6 +1949,9 @@ fn present_now(this: This, planes: u32, plane_parameters: *const Plane) -> HRESU
         crate::capture::poll_trigger(frame);
         crate::reload::poll(frame);
     }
+    // Release builds: `capture-now` alone (a picture after a timed run).
+    #[cfg(all(windows, not(feature = "diagnostics")))]
+    crate::capture::poll_trigger(frame);
     #[cfg(windows)]
     if !sent_behind
         && planes > 0

@@ -1,8 +1,15 @@
 //! Presented frames written to PNG files, to see what reaches the screen:
 //! with `VICTORY_CAPTURE=<folder>`, every frame whose number is a power of
 //! two (the frames the log reports) is saved as `frame-<n>.png`, at half
-//! size. Only in builds with diagnostics. Creating `capture-now` in that
-//! folder captures the next frame too (see [`poll_trigger`]).
+//! size. Creating `capture-now` in that folder captures the next frame
+//! too (see [`poll_trigger`]).
+//!
+//! Release builds (no diagnostics) keep only that: the `capture-now`
+//! frame is read back at its present and saved, nothing else (no
+//! power-of-two frames, lists, ranges, world pictures, op lines or
+//! target dumps), so a timed exe can still show its picture after the
+//! measurement (main 11-30; runs 923/933/938 asked and got none).
+#![cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 
 use std::path::PathBuf;
 
@@ -58,9 +65,12 @@ static TRIGGERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 /// At the present of frame `frame`: a file named `capture-now` in the
 /// capture folder (which it removes) lists the next frame, as if it were in
 /// `VICTORY_CAPTURE_FRAMES`, to capture a scene whose frame number is not
-/// known in advance.
-#[cfg(feature = "diagnostics")]
+/// known in advance. Looked for every 30th present (one file check, not
+/// one a present: release builds poll too).
 pub(crate) fn poll_trigger(frame: u64) {
+    if !frame.is_multiple_of(30) {
+        return;
+    }
     let Some(folder) = folder() else { return };
     let trigger = folder.join("capture-now");
     if trigger.exists() && std::fs::remove_file(&trigger).is_ok() {
@@ -220,7 +230,15 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
     }
 }
 
+/// Whether frame `n` is saved: in release builds only the frame
+/// `capture-now` asked for.
+#[cfg(not(feature = "diagnostics"))]
+pub(crate) fn wanted(n: u64) -> bool {
+    n != 0 && TRIGGERED.load(std::sync::atomic::Ordering::Relaxed) == n && folder().is_some()
+}
+
 /// Whether frame `n` is saved.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn wanted(n: u64) -> bool {
     // Before the world, with `VICTORY_CAPTURE_WORLD`: every 16th frame too
     // (small pictures of menus, loading screens and title cards).
@@ -505,6 +523,7 @@ fn dump_on() -> bool {
 }
 
 /// Notes a title texture the frame being built renders to or writes.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn note_target(resource: crate::object::This) {
     if resource.is_null() || !dump_on() || !listed(crate::queue::presented() + 1) {
         return;
@@ -518,6 +537,7 @@ pub(crate) fn note_target(resource: crate::object::This) {
 }
 
 /// At the present of frame `frame`: saves the noted targets.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn dump_targets(frame: u64) {
     use std::sync::atomic::Ordering::Relaxed;
     let targets = std::mem::take(&mut *TARGETS.lock().unwrap_or_else(|e| e.into_inner()));
