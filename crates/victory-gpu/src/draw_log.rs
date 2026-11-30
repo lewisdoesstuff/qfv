@@ -601,6 +601,7 @@ fn line() {
         hook_only = u[5],
         fill_runs = crate::fill_marks::COUNTS[0].load(Relaxed),
         fill_records = crate::fill_marks::COUNTS[1].load(Relaxed),
+        fill_heap_pages_pushed = crate::fill_marks::COUNTS[5].load(Relaxed),
         placed_beside = crate::record_textures::BESIDE.load(Relaxed),
         replaced = crate::record_textures::replaced_counts()[0],
         replaced_retired = crate::record_textures::replaced_counts()[1],

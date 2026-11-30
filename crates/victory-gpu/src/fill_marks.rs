@@ -35,6 +35,8 @@ struct Marks {
     entries: Box<[AtomicU32]>,
     /// A bit per page, set since the last submission.
     bits: Box<[AtomicU64]>,
+    /// A bit per page of the heap a filler wrote since the last submission.
+    dirty: Box<[AtomicU64]>,
 }
 
 fn marks() -> &'static Marks {
@@ -42,16 +44,22 @@ fn marks() -> &'static Marks {
     M.get_or_init(|| Marks {
         entries: (0..RANGE).map(|_| AtomicU32::new(0)).collect(),
         bits: (0..PAGES / 64).map(|_| AtomicU64::new(0)).collect(),
+        dirty: (0..PAGES / 64).map(|_| AtomicU64::new(0)).collect(),
     })
 }
 
 /// Pages newly marked since the last submission.
 static NEW_PAGES: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+/// Heap pages the fillers wrote since the last submission (runs 842 and
+/// 845: R1 pushes the heap whole once, at register, then only marked pages,
+/// and nothing marked the title's per-draw tables: the image on the card
+/// read zero everywhere the draw log looked).
+static NEW_DIRTY: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
 /// Since the start: runs and records handed over, records of ours with an
 /// entry, buffer records whose pages were marked, views whose pages were
-/// cut.
-pub(crate) static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// cut, heap pages handed to R1's push.
+pub(crate) static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// The frame as the stamps hold it (never 0).
 fn frame_stamp() -> u32 {
@@ -61,7 +69,8 @@ fn frame_stamp() -> u32 {
 /// The title copied `records` into a table at `dst` (inplace's hook note,
 /// on the copying thread, after the copy).
 pub(crate) fn title_records_filled(dst: usize, records: &[[u32; 8]]) {
-    let _ = dst;
+    // The heap pages written, for R1's push at the next submission.
+    mark_dirty(dst, records.len());
     // (Counted with the check only: title threads call this ~100k times a
     // frame, and shared counters would pass their line between them.)
     let counted = crate::record_textures::check_on();
@@ -120,6 +129,30 @@ fn mark_pages(m: &Marks, r: &[u32; 8]) {
     }
 }
 
+/// Marks the heap pages of `[dst, dst + 32 n)` written.
+fn mark_dirty(dst: usize, n: usize) {
+    if n == 0 {
+        return;
+    }
+    let m = marks();
+    let (first, last) = (dst >> 16, (dst + 32 * n - 1) >> 16);
+    for p in first..=last {
+        let p = p & (PAGES - 1);
+        let bit = 1u64 << (p % 64);
+        // (Read first: a page written a thousand times a submission is set
+        // once.)
+        if m.dirty[p / 64].load(Relaxed) & bit != 0 {
+            continue;
+        }
+        if m.dirty[p / 64].fetch_or(bit, Relaxed) & bit == 0 {
+            NEW_DIRTY
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(p as u32);
+        }
+    }
+}
+
 /// The frame a filler last copied a record of entry `e` (0: never).
 pub(crate) fn stamp(e: u32) -> u32 {
     marks()
@@ -141,11 +174,19 @@ pub(crate) fn at_submission(submission: u64) {
     if !any() {
         return;
     }
+    let m = marks();
+    // The heap pages the fillers wrote: up with R1's push at this
+    // submission's start (`c4push::mark`; c4table::flush pushes after this).
+    let dirty = std::mem::take(&mut *NEW_DIRTY.lock().unwrap_or_else(|e| e.into_inner()));
+    for &p in &dirty {
+        m.dirty[p as usize / 64].fetch_and(!(1u64 << (p % 64)), Relaxed);
+        crate::c4push::mark(u64::from(p) << 16, 1 << 16);
+    }
+    COUNTS[5].fetch_add(dirty.len() as u64, Relaxed);
     let pages = std::mem::take(&mut *NEW_PAGES.lock().unwrap_or_else(|e| e.into_inner()));
     if pages.is_empty() {
         return;
     }
-    let m = marks();
     for &p in &pages {
         m.bits[p as usize / 64].fetch_and(!(1u64 << (p % 64)), Relaxed);
     }
@@ -155,6 +196,23 @@ pub(crate) fn at_submission(submission: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_run_across_a_page_marks_both_heap_pages_once() {
+        // Four records ending 64 bytes past a page (the 128-byte copy).
+        let dst = 0x5_1234_FFC0;
+        mark_dirty(dst, 4);
+        mark_dirty(dst, 4);
+        let mut got: Vec<u32> = NEW_DIRTY
+            .lock()
+            .unwrap()
+            .iter()
+            .copied()
+            .filter(|&p| p >> 4 == 0x5123)
+            .collect();
+        got.sort_unstable();
+        assert_eq!(got, [0x5_1234, 0x5_1235]);
+    }
 
     #[test]
     fn a_filled_record_stamps_its_entry_and_marks_its_pages_once() {
