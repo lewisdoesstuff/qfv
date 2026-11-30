@@ -3986,6 +3986,30 @@ pub(crate) fn srv_buffer_home(view: &View) -> Option<ID3D12Resource> {
     buffer_home(address, len, &desc).map(|(s, ..)| s.buffer.clone())
 }
 
+/// The title memory a buffer view's host copy is found for, `[start, end)`,
+/// as [`make`] asks for it (`table_views`' kept views with
+/// `VICTORY_REPLAY_CACHE`): a view of a title buffer, or of placed buffer
+/// memory. `None` for any other view.
+pub(crate) fn buffer_view_span(view: &View) -> Option<(u64, u64)> {
+    const BUFFER: u32 = 1;
+    let (address, len) = match view {
+        View::Shader(r, Some(_)) | View::Unordered(r, _, Some(_)) => {
+            let r = *r as crate::object::This;
+            if crate::resource::host_described(r).is_some() {
+                return None;
+            }
+            let (data, len) = crate::resource::buffer_bytes(r)?;
+            (data as u64, len)
+        }
+        View::Placed(_, resource, d) if resource[0] == BUFFER => (
+            u64::from(d[10]) | u64::from(d[11]) << 32,
+            u64::from(resource[4]) | u64::from(resource[5]) << 32,
+        ),
+        _ => return None,
+    };
+    (len > 0).then(|| (address, address.saturating_add(len)))
+}
+
 fn buffer_srv(
     address: u64,
     len: u64,

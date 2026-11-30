@@ -6665,13 +6665,16 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
     // After the insert, with the table's lock still held ([`TABLES_CHANGED`];
     // fork pull request #1245: said before it, a thread that asked between
     // the two kept the old table's answer under the new count for good).
-    tables_changed(Changed::Register);
+    tables_changed_over(Changed::Register, start, start + len);
 }
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
     let mut map = buffers();
-    tables_changed(Changed::Unregister);
+    match map.get(&(start, resource)) {
+        Some(entry) => tables_changed_over(Changed::Unregister, start, entry.end),
+        None => tables_changed(Changed::Unregister),
+    }
     map.remove(&(start, resource));
 }
 
@@ -6920,8 +6923,61 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
 static TABLES_CHANGED: AtomicU64 = AtomicU64::new(0);
 
 fn tables_changed(why: Changed) {
-    TABLES_CHANGED.fetch_add(1, Ordering::SeqCst);
+    tables_changed_over(why, 0, u64::MAX);
+}
+
+/// [`tables_changed`] for a change that can change only what asks
+/// overlapping title memory `[start, end)` find, said in [`CHANGE_LOG`].
+fn tables_changed_over(why: Changed, start: u64, end: u64) {
+    let to = TABLES_CHANGED.fetch_add(1, Ordering::SeqCst) + 1;
+    // As a sequence lock: the count it is for written last, after a 0, so a
+    // reader that sees the count before and after the range read the range
+    // of that change.
+    let logged = &CHANGE_LOG[to as usize % CHANGES_LOGGED];
+    logged.0.store(0, Ordering::SeqCst);
+    logged.1.store(start, Ordering::SeqCst);
+    logged.2.store(end, Ordering::SeqCst);
+    logged.0.store(to, Ordering::SeqCst);
     CHANGES[why as usize].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Changes of the copies' tables kept in [`CHANGE_LOG`].
+const CHANGES_LOGGED: usize = 256;
+
+/// `VICTORY_REPLAY_CACHE` (`crate::replay_cache`, #2): by the count each
+/// change moved [`TABLES_CHANGED`] to (its place: that count modulo
+/// [`CHANGES_LOGGED`]), the title memory whose asks it can change: (count,
+/// start, end); 0 while being written. A title buffer registered or
+/// released changes what asks within it find, a window made what asks
+/// within the window find; anything else is logged over all memory.
+static CHANGE_LOG: [(AtomicU64, AtomicU64, AtomicU64); CHANGES_LOGGED] =
+    [const { (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)) }; CHANGES_LOGGED];
+
+/// The most changes [`untouched`] looks back over.
+const CHANGES_LOOKED_BACK: u64 = CHANGES_LOGGED as u64 / 2;
+
+/// Whether no change of the copies' tables after count `from`, up to count
+/// `to`, can change what an ask of title memory `[start, end)` finds: so an
+/// answer the tables gave under `from` is theirs under `to` too. False when
+/// that cannot be told (too many changes since, or one still being logged).
+pub(crate) fn untouched(from: u64, to: u64, start: u64, end: u64) -> bool {
+    if from == to {
+        return true;
+    }
+    if from > to || to - from > CHANGES_LOOKED_BACK {
+        return false;
+    }
+    (from + 1..=to).all(|count| {
+        let logged = &CHANGE_LOG[count as usize % CHANGES_LOGGED];
+        if logged.0.load(Ordering::SeqCst) != count {
+            return false;
+        }
+        let (s, e) = (
+            logged.1.load(Ordering::SeqCst),
+            logged.2.load(Ordering::SeqCst),
+        );
+        logged.0.load(Ordering::SeqCst) == count && (e <= start || end <= s)
+    })
 }
 
 /// What moved [`TABLES_CHANGED`] (counted for the lookup line).
@@ -7013,11 +7069,17 @@ mod front_tests {
         let mut f = Front::<u32>::new();
         let a = Arc::new(7);
         let key = (0x1000, 64, false);
-        assert!(f.get(1, key).is_none());
+        assert!(f.get(1, key, false).is_none());
         f.put(1, key, &a);
-        assert_eq!(f.get(1, key).as_deref(), Some(&7));
-        assert!(f.get(1, (0x1000, 64, true)).is_none(), "another kind");
-        assert!(f.get(1, (0x1000, 65, false)).is_none(), "another length");
+        assert_eq!(f.get(1, key, false).as_deref(), Some(&7));
+        assert!(
+            f.get(1, (0x1000, 64, true), false).is_none(),
+            "another kind"
+        );
+        assert!(
+            f.get(1, (0x1000, 65, false), false).is_none(),
+            "another length"
+        );
         // Another key in the same place takes it.
         let other = (1..u64::MAX)
             .map(|i| (0x1000 + i * 16, 64, false))
@@ -7025,14 +7087,89 @@ mod front_tests {
             .unwrap();
         let b = Arc::new(8);
         f.put(1, other, &b);
-        assert!(f.get(1, key).is_none(), "replaced");
-        assert_eq!(f.get(1, other).as_deref(), Some(&8));
+        assert!(f.get(1, key, false).is_none(), "replaced");
+        assert_eq!(f.get(1, other, false).as_deref(), Some(&8));
         // A count that moved forgets all.
-        assert!(f.get(2, other).is_none());
+        assert!(f.get(2, other, false).is_none());
         f.put(2, key, &a);
-        assert!(f.get(2, key).is_some());
+        assert!(f.get(2, key, false).is_some());
         drop(a);
-        assert!(f.get(2, key).is_none(), "gone");
+        assert!(f.get(2, key, false).is_none(), "gone");
+    }
+}
+
+/// `VICTORY_REPLAY_CACHE` (#2): an answer outlives a change of the copies'
+/// tables only when the change did not touch the asked memory and the log
+/// can still tell.
+#[cfg(test)]
+mod change_log_tests {
+    use super::{
+        CHANGE_LOG, CHANGES_LOGGED, CHANGES_LOOKED_BACK, Changed, Front, TABLES_CHANGED,
+        tables_changed, tables_changed_over, untouched,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    fn count() -> u64 {
+        TABLES_CHANGED.load(Ordering::SeqCst)
+    }
+
+    #[test]
+    fn a_change_touches_only_asks_within_its_memory() {
+        let from = count();
+        // A buffer registered over [0x10000, 0x20000).
+        tables_changed_over(Changed::Register, 0x10000, 0x20000);
+        let to = count();
+        assert!(!untouched(from, to, 0x18000, 0x18100), "within");
+        assert!(!untouched(from, to, 0xff00, 0x10100), "across its start");
+        assert!(!untouched(from, to, 0x1ff00, 0x20100), "across its end");
+        assert!(untouched(from, to, 0x20000, 0x20100), "just after");
+        assert!(untouched(from, to, 0xff00, 0x10000), "just before");
+        assert!(untouched(to, to, 0x18000, 0x18100), "no change since");
+        // A change of no particular memory touches every ask.
+        tables_changed(Changed::LetGo);
+        assert!(!untouched(to, count(), 0x5000_0000, 0x5000_0100));
+        assert!(!untouched(from, count(), 0x20000, 0x20100));
+    }
+
+    #[test]
+    fn the_log_tells_nothing_it_no_longer_holds() {
+        let from = count();
+        for i in 0..=CHANGES_LOOKED_BACK {
+            tables_changed_over(Changed::LooseWindow, 0x1000 * i, 0x1000 * i + 0x100);
+        }
+        // Far apart from all of them, but too many changes to look over.
+        assert!(!untouched(from, count(), 0x7000_0000, 0x7000_0100));
+        assert!(untouched(from + 1, count(), 0x7000_0000, 0x7000_0100));
+        // A change still being written (its count not yet there) tells
+        // nothing either.
+        let to = count();
+        let logged = &CHANGE_LOG[to as usize % CHANGES_LOGGED];
+        let was = logged.0.swap(0, Ordering::SeqCst);
+        assert!(!untouched(to - 1, to, 0x7000_0000, 0x7000_0100));
+        logged.0.store(was, Ordering::SeqCst);
+        assert!(untouched(to - 1, to, 0x7000_0000, 0x7000_0100));
+        // A count moved with nothing logged (as `tables_changed_for_test`).
+        TABLES_CHANGED.fetch_add(1, Ordering::SeqCst);
+        assert!(!untouched(to, count(), 0x7000_0000, 0x7000_0100));
+    }
+
+    #[test]
+    fn a_remembered_answer_lives_past_changes_elsewhere_only_when_ranged() {
+        let mut f = Front::<u32>::new();
+        let a = Arc::new(7);
+        let key = (0x40_0000, 0x100, false);
+        let from = count();
+        f.put(from, key, &a);
+        tables_changed_over(Changed::Register, 0x80_0000, 0x90_0000);
+        let to = count();
+        assert!(f.get(to, key, false).is_none(), "off: any change forgets");
+        f.put(from, key, &a);
+        assert_eq!(f.get(to, key, true).as_deref(), Some(&7), "elsewhere");
+        // Now kept as from `to`; a change over the asked memory forgets it.
+        tables_changed_over(Changed::Unregister, 0x40_0080, 0x40_1000);
+        assert!(f.get(count(), key, true).is_none(), "touched");
+        assert!(f.get(count(), key, true).is_none(), "and stays forgotten");
     }
 }
 
@@ -7130,9 +7267,27 @@ fn lookup_cache() -> bool {
 /// The most asks a thread remembers before it starts again.
 const FOUND_MOST: usize = 8192;
 
-type Found = std::collections::HashMap<(u64, u64, bool), std::sync::Weak<Shadow>>;
+/// An ask's answer, and the count of table changes it is from.
+type Answer = (std::sync::Weak<Shadow>, u64);
+type Found = std::collections::HashMap<(u64, u64, bool), Answer>;
 /// [`Found`] hashed by `crate::readable_once::Quick` ([`found_quick`]).
-type FoundQuick = crate::readable_once::Map<(u64, u64, bool), std::sync::Weak<Shadow>>;
+type FoundQuick = crate::readable_once::Map<(u64, u64, bool), Answer>;
+
+/// The title memory an ask is for.
+fn asked_span(key: (u64, u64, bool)) -> (u64, u64) {
+    (key.0, key.0.saturating_add(key.1.max(1)))
+}
+
+/// Whether an answer to `key` from count `from` is the tables' answer
+/// under `to`: the same count, or with `ranged` (`VICTORY_REPLAY_CACHE`)
+/// no change since touched the asked memory ([`untouched`]).
+fn still_answers(from: u64, to: u64, key: (u64, u64, bool), ranged: bool) -> bool {
+    from == to
+        || ranged && {
+            let (start, end) = asked_span(key);
+            untouched(from, to, start, end)
+        }
+}
 
 thread_local! {
     /// What this thread's asks found, and the count of table changes they
@@ -7166,18 +7321,16 @@ fn lookup_front() -> bool {
 /// Places in [`Front`].
 const FRONT_PLACES: usize = 256;
 
-/// The latest asks by place: key and what it found, weakly; all under one
-/// count of table changes.
+/// The latest asks by place: key, what it found (weakly), and the count of
+/// table changes it is from.
 struct Front<T> {
-    changes: u64,
-    places: [((u64, u64, bool), Option<std::sync::Weak<T>>); FRONT_PLACES],
+    places: [((u64, u64, bool), Option<std::sync::Weak<T>>, u64); FRONT_PLACES],
 }
 
 impl<T> Front<T> {
     const fn new() -> Self {
         Front {
-            changes: u64::MAX,
-            places: [const { ((0, 0, false), None) }; FRONT_PLACES],
+            places: [const { ((0, 0, false), None, u64::MAX) }; FRONT_PLACES],
         }
     }
 
@@ -7187,31 +7340,26 @@ impl<T> Front<T> {
         (h >> 56) as usize % FRONT_PLACES
     }
 
-    /// What `key` found under `changes`, if it is still alive.
-    fn get(&mut self, changes: u64, key: (u64, u64, bool)) -> Option<Arc<T>> {
-        if self.changes != changes {
-            for place in &mut self.places {
-                place.1 = None;
-            }
-            self.changes = changes;
-            return None;
-        }
-        let (k, found) = &self.places[Self::place(key)];
+    /// What `key` found, if it is still alive and the tables' answer under
+    /// `changes` ([`still_answers`]; then kept as from `changes`).
+    fn get(&mut self, changes: u64, key: (u64, u64, bool), ranged: bool) -> Option<Arc<T>> {
+        let (k, found, from) = &mut self.places[Self::place(key)];
         if *k != key {
             return None;
+        }
+        if *from != changes {
+            if !still_answers(*from, changes, key, ranged) {
+                *found = None;
+                return None;
+            }
+            *from = changes;
         }
         found.as_ref().and_then(std::sync::Weak::upgrade)
     }
 
     /// `key` found `it`, under `changes` (read before the asking).
     fn put(&mut self, changes: u64, key: (u64, u64, bool), it: &Arc<T>) {
-        if self.changes != changes {
-            for place in &mut self.places {
-                place.1 = None;
-            }
-            self.changes = changes;
-        }
-        self.places[Self::place(key)] = (key, Some(Arc::downgrade(it)));
+        self.places[Self::place(key)] = (key, Some(Arc::downgrade(it)), changes);
     }
 }
 
@@ -7229,11 +7377,14 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         return lookup_tables(address, len, any);
     }
     let changes = TABLES_CHANGED.load(Ordering::Acquire);
-    let quick = found_quick();
+    // `VICTORY_REPLAY_CACHE` (#2): an answer kept past changes of the
+    // tables that did not touch the asked memory; the memory hashed quickly.
+    let ranged = crate::replay_cache::on();
+    let quick = found_quick() || ranged;
     let front = lookup_front();
     let key = (address, len, any);
     let in_front = if front {
-        FRONT.with(|f| f.borrow_mut().get(changes, key))
+        FRONT.with(|f| f.borrow_mut().get(changes, key, ranged))
     } else {
         None
     };
@@ -7241,22 +7392,28 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let found = in_front.or_else(|| {
         FOUND.with(|f| {
             let f = &mut *f.borrow_mut();
-            if f.0 != changes {
+            if f.0 != changes && !ranged {
                 f.1.clear();
                 f.2.clear();
                 f.0 = changes;
             }
-            if quick {
-                f.2.get(&(address, len, any))
+            let answer = if quick {
+                f.2.get_mut(&key)
             } else {
-                f.1.get(&(address, len, any))
+                f.1.get_mut(&key)
+            }?;
+            if !still_answers(answer.1, changes, key, ranged) {
+                return None;
             }
-            .and_then(std::sync::Weak::upgrade)
+            answer.1 = changes;
+            answer.0.upgrade()
         })
     });
     // (The count again: a copy the sweep is taking out of its table at
     // this moment can still be alive for the weak handle.)
-    if let Some(shadow) = found.filter(|_| TABLES_CHANGED.load(Ordering::SeqCst) == changes) {
+    if let Some(shadow) =
+        found.filter(|_| still_answers(changes, TABLES_CHANGED.load(Ordering::SeqCst), key, ranged))
+    {
         crate::hot_count::add(&LOOKUPS[0], 1);
         if from_front {
             crate::hot_count::add(&FRONT_HITS, 1);
@@ -7279,18 +7436,19 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     FOUND.with(|f| {
         let f = &mut *f.borrow_mut();
         // (from the count read before the tables were: a change since
-        // clears it at the next ask)
-        if f.0 == changes {
+        // clears it at the next ask, or with `ranged` is looked at then)
+        if f.0 == changes || ranged {
             if quick {
-                if f.2.len() >= FOUND_MOST {
+                // (With `ranged` answers outlive a count: room for more.)
+                if f.2.len() >= if ranged { FOUND_MOST * 8 } else { FOUND_MOST } {
                     f.2.clear();
                 }
-                f.2.insert((address, len, any), Arc::downgrade(&shadow));
+                f.2.insert(key, (Arc::downgrade(&shadow), changes));
             } else {
                 if f.1.len() >= FOUND_MOST {
                     f.1.clear();
                 }
-                f.1.insert((address, len, any), Arc::downgrade(&shadow));
+                f.1.insert(key, (Arc::downgrade(&shadow), changes));
             }
         }
     });
@@ -7649,7 +7807,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
         note(&shadow);
         map.insert((start, len), shadow.clone());
-        tables_changed(Changed::LooseInPlace);
+        tables_changed_over(Changed::LooseInPlace, start, start.saturating_add(len));
         return Some(shadow);
     }
     // S3.1: section views on the C4 table.
@@ -7658,7 +7816,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let shadow = Arc::new(tabled);
         note(&shadow);
         map.insert((start, len), shadow.clone());
-        tables_changed(Changed::LooseInPlace);
+        tables_changed_over(Changed::LooseInPlace, start, start.saturating_add(len));
         return Some(shadow);
     }
     // In a GPU upload heap, if asked for and there is room: one buffer in
@@ -7675,7 +7833,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let shadow = Arc::new(shadow);
         note(&shadow);
         map.insert((start, len), shadow.clone());
-        tables_changed(Changed::LooseWindow);
+        tables_changed_over(Changed::LooseWindow, start, start.saturating_add(len));
         return Some(shadow);
     }
     let (buffer, data) = host()?.shared_buffer(len)?;
@@ -7726,7 +7884,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     }
     note(&shadow);
     map.insert((start, len), shadow.clone());
-    tables_changed(Changed::LooseOther);
+    tables_changed_over(Changed::LooseOther, start, start.saturating_add(len));
     Some(shadow)
 }
 

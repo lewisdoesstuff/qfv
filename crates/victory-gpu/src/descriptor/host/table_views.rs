@@ -25,7 +25,7 @@ use std::collections::HashMap;
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-use super::{HostHeap, View, is_texture_view, make};
+use super::{HostHeap, View, buffer_view_span, is_texture_view, make};
 
 /// Whether table buffer views are kept and copied.
 pub(crate) fn on() -> bool {
@@ -34,6 +34,11 @@ pub(crate) fn on() -> bool {
 
 /// Views kept per thread (a full cache is emptied and starts again).
 const SLOTS: u32 = 8192;
+
+/// With `VICTORY_REPLAY_CACHE`: the most changes of the copies' tables the
+/// views outlive before they are emptied (`crate::shadow::untouched` looks
+/// back no further).
+const KEPT_PAST: u64 = 128;
 /// The slots with [`table_big`].
 const SLOTS_BIG: u32 = 65536;
 
@@ -65,17 +70,27 @@ thread_local! {
         std::cell::RefCell::new(std::collections::HashSet::new());
 }
 
+/// A kept view: its slot in the cache's heap, the resource it shows, the
+/// count of table changes it was made or last found good under, and the
+/// title memory it shows (`buffer_view_span`).
+type KeptView = (u32, Option<ID3D12Resource>, u64, Option<(u64, u64)>);
+
 struct Cache {
     /// Owns the slots the views are kept in.
     _heap: ID3D12DescriptorHeap,
     start: usize,
     step: usize,
-    /// The count of table changes the views are from.
+    /// The count of table changes of the table being filled.
     count: u64,
-    /// Record -> (slot in `heap`, the resource the view shows).
-    views: HashMap<[u8; 32], (u32, Option<ID3D12Resource>)>,
+    /// The count when the views were last emptied: with
+    /// `VICTORY_REPLAY_CACHE` they outlive changes that do not touch them,
+    /// up to `crate::shadow`'s log's reach, then are emptied (a view kept
+    /// holds its buffer).
+    since: u64,
+    /// Record -> [`KeptView`].
+    views: HashMap<[u8; 32], KeptView>,
     /// The same, hashed by `Quick` ([`table_quick`]).
-    quick: crate::readable_once::Map<[u8; 32], (u32, Option<ID3D12Resource>)>,
+    quick: crate::readable_once::Map<[u8; 32], KeptView>,
     /// Slots used (in the map of the mode in use).
     used: u32,
     /// [`table_quick`] when the views were made: another mode empties them
@@ -118,6 +133,7 @@ impl Cache {
                 start,
                 step,
                 count: u64::MAX,
+                since: u64::MAX,
                 views: HashMap::new(),
                 quick: Default::default(),
                 used: 0,
@@ -180,13 +196,23 @@ impl HostHeap {
             let Some(cache) = cell.get_or_insert_with(Cache::new).as_mut() else {
                 return false;
             };
-            let mode = table_quick();
-            if cache.count != count || cache.mode != mode {
+            let mode = table_quick() || crate::replay_cache::on();
+            // `VICTORY_REPLAY_CACHE` (#2): views kept past changes of the
+            // copies' tables, each looked at when next named
+            // ([`HostHeap::table_view`]), for as long as the log can tell.
+            let kept_past = crate::replay_cache::on()
+                && cache.mode == mode
+                && count >= cache.since
+                && count - cache.since <= KEPT_PAST;
+            if cache.count != count && kept_past {
+                cache.count = count;
+            } else if cache.count != count || cache.mode != mode {
                 if !cache.is_empty() {
                     COUNTS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 cache.clear();
                 cache.count = count;
+                cache.since = count;
                 cache.mode = mode;
             }
             true
@@ -221,13 +247,49 @@ impl HostHeap {
         let found = CACHE.with(|cell| {
             let mut cell = cell.borrow_mut();
             let cache = cell.as_mut()?.as_mut()?;
+            let (count, start, step) = (cache.count, cache.start, cache.step);
+            let at_slot = move |slot: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: start + slot as usize * step,
+            };
+            let found = if cache.mode {
+                cache.quick.get_mut(&record)
+            } else {
+                cache.views.get_mut(&record)
+            };
+            // A view kept from an earlier count (`VICTORY_REPLAY_CACHE`):
+            // used if no change since touched its memory, else made again
+            // in its slot (none of this table's batch names it yet: one
+            // look a record a count).
+            if let Some(kept) = found
+                && kept.2 != count
+            {
+                let good = crate::replay_cache::on()
+                    && kept
+                        .3
+                        .is_some_and(|(s, e)| crate::shadow::untouched(kept.2, count, s, e));
+                if good {
+                    COUNTS[0].fetch_add(1, Relaxed);
+                    crate::replay_cache::count(crate::replay_cache::VIEW_KEPT);
+                    kept.2 = count;
+                } else {
+                    crate::replay_cache::count(crate::replay_cache::VIEW_REMADE);
+                    let Some(made) = make(view, at_slot(kept.0)) else {
+                        kept.1 = None;
+                        kept.2 = u64::MAX;
+                        return None;
+                    };
+                    COUNTS[1].fetch_add(1, Relaxed);
+                    *kept = (kept.0, made, count, buffer_view_span(view));
+                }
+                return Some((at_slot(kept.0), kept.1.clone()));
+            }
             let found = if cache.mode {
                 cache.quick.get(&record)
             } else {
                 cache.views.get(&record)
             };
             let (slot, kept) = match found {
-                Some((slot, kept)) => {
+                Some((slot, kept, ..)) => {
                     COUNTS[0].fetch_add(1, Relaxed);
                     (*slot, kept.clone())
                 }
@@ -255,10 +317,17 @@ impl HostHeap {
                     if matches!(view, View::Placed(..)) {
                         COUNTS[if again { 6 } else { 7 }].fetch_add(1, Relaxed);
                     }
+                    let span = crate::replay_cache::on()
+                        .then(|| buffer_view_span(view))
+                        .flatten();
                     if cache.mode {
-                        cache.quick.insert(record, (slot, kept.clone()));
+                        cache
+                            .quick
+                            .insert(record, (slot, kept.clone(), count, span));
                     } else {
-                        cache.views.insert(record, (slot, kept.clone()));
+                        cache
+                            .views
+                            .insert(record, (slot, kept.clone(), count, span));
                     }
                     (slot, kept)
                 }

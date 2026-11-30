@@ -15,6 +15,15 @@
 //!   time, as before.
 //! - #4 (with it): the table caches hashed by their key's words, not SipHash
 //!   (`VICTORY_TABLES_TIGHT` on with it).
+//! - #2 (with it): answers and views kept past changes of the copies' tables
+//!   that did not touch their memory (run 946: ~1-2 changes a frame, title
+//!   buffers registered and released, each emptied every thread's kept
+//!   table buffer views, 8.4k of the 14k made a frame made again, and its
+//!   memory of shadow look-ups, 30k of 106k asks a frame to the tables).
+//!   `crate::shadow` logs the memory each change touched
+//!   (`shadow::untouched`); a kept answer or view from an earlier count is
+//!   used only if none of the changes since touched it and the log still
+//!   holds them all, else asked or made again.
 //!
 //! Counters on one line every 2^20 asks (release builds too).
 
@@ -27,19 +36,28 @@ pub(crate) fn on() -> bool {
     crate::toggled!("VICTORY_REPLAY_CACHE")
 }
 
-/// [kept view used, looked up and kept, kept one gone stale].
-static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// [kept view used, looked up and kept, kept one gone stale, a table view
+/// kept past a change, one made again].
+static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 static ASKS: AtomicU64 = AtomicU64::new(0);
 
-fn count(what: usize) {
+/// #2: a kept table buffer view used after changes of the copies' tables
+/// that did not touch it (`descriptor::host::table_views`).
+pub(crate) const VIEW_KEPT: usize = 3;
+/// #2: a kept table buffer view made again (a change touched it).
+pub(crate) const VIEW_REMADE: usize = 4;
+
+pub(crate) fn count(what: usize) {
     COUNTS[what].fetch_add(1, Relaxed);
     if ASKS.fetch_add(1, Relaxed) & ((1 << 20) - 1) == (1 << 20) - 1 {
         let c: Vec<u64> = COUNTS.iter().map(|c| c.swap(0, Relaxed)).collect();
         tracing::info!(
-            "replay cache (VICTORY_REPLAY_CACHE): since the last line, table slots' views {} kept and used, {} looked up, {} kept but gone stale",
+            "replay cache (VICTORY_REPLAY_CACHE): since the last line, table slots' views {} kept and used, {} looked up, {} kept but gone stale; table buffer views {} kept past changes of the copies' tables, {} made again",
             c[0],
             c[1],
-            c[2]
+            c[2],
+            c[3],
+            c[4]
         );
     }
 }
