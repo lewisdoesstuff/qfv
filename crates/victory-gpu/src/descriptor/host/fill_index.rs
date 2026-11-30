@@ -334,14 +334,16 @@ static KEPT: [AtomicUsize; CAP as usize * 2] = [const { AtomicUsize::new(0) }; C
 /// The state's mark of a buffer entry (bits 10-61: the host buffer then).
 const BUFFER: u64 = 1 << 63;
 
-/// Whether buffer views are entries (`VICTORY_FILL_BUFFERS`, `=0` off; with
+/// Whether buffer views are entries (`VICTORY_FILL_BUFFERS=1`; off by
+/// default since run 927: of 8.9k buffer views re-made a frame, 8.5k are of
+/// placed memory, which entries cannot take, so they do not pay; with
 /// [`launch_on`], read once).
 pub(crate) fn buffers_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    launch_on()
-        && *ON.get_or_init(|| {
-            crate::switches::on_unless_0(std::env::var_os("VICTORY_FILL_BUFFERS").as_deref())
-        })
+    forced()
+        || (launch_on()
+            && *ON
+                .get_or_init(|| std::env::var_os("VICTORY_FILL_BUFFERS").is_some_and(|v| v == "1")))
 }
 
 /// Slot `at` keeps `resource` (a reference taken); the one it kept before
