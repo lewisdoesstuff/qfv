@@ -50,11 +50,29 @@ use crate::descriptor::View;
 use crate::descriptor::host::HostHeap;
 use crate::entries2b::{Entries, Key, Slots};
 
-/// The dynamic slots each host view heap gives the entries (run 786: ~39k
-/// live viewed textures at the house; run 836: 64k full, 118k made and 52k
-/// retired in six minutes: entries are views, not textures). Half the
-/// dynamic reserve of a capped heap (2^18).
+/// The most dynamic slots a host view heap gives the entries ([`range`]:
+/// what it gives now). Run 786: ~39k live viewed textures at the house;
+/// run 836: 64k full, 118k made and 52k retired in six minutes (entries are
+/// views, not textures).
 pub(crate) const RANGE: u32 = 1 << 17;
+
+/// The slots each heap gives the entries now: `VICTORY_RECORD_TEXTURES_SLOTS`
+/// (16 to [`RANGE`]), 2^14 by default. The host view heap is capped at
+/// 1,000,000 on NVIDIA (737k mirrored title slots and the 2^18 dynamic
+/// reserve), and per-draw tables past the cap already fill the reserve at
+/// peaks: run 842's 2^17 run left 7.9k table fills a frame refused, 25-63
+/// thread-ms a frame searching, and ~1.8k indirect draws a frame dropped
+/// (run 834, no run: none). Entries get room when the translator reads
+/// dword 3 and past-cap texture tables need no fill.
+pub(crate) fn range() -> u32 {
+    static R: OnceLock<u32> = OnceLock::new();
+    *R.get_or_init(|| {
+        std::env::var("VICTORY_RECORD_TEXTURES_SLOTS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map_or(1 << 14, |n| n.clamp(RECORD_TEXTURE_NULLS + 16, RANGE))
+    })
+}
 
 /// Whether texture views are entries (read once; no slot view table,
 /// whose heap sync stamps dword 3 itself). Records are then written whole
@@ -149,7 +167,7 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     let mut guard = state();
     let state = guard.get_or_insert_with(|| State {
-        entries: Entries::new(RECORD_TEXTURE_NULLS, RANGE),
+        entries: Entries::new(RECORD_TEXTURE_NULLS, range()),
         views: Vec::new(),
         bases: HashMap::new(),
         pending: BTreeMap::new(),
@@ -660,7 +678,7 @@ pub(crate) fn ready(heap: &HostHeap) {
         if s.bases.contains_key(&heap.id) {
             return;
         }
-        let Some(base) = heap.dynamic(RANGE) else {
+        let Some(base) = heap.dynamic(range()) else {
             tracing::warn!(
                 "VICTORY_RECORD_TEXTURES: no dynamic slots for the entries; this heap's textures read null"
             );
