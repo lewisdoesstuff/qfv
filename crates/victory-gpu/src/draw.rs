@@ -1979,6 +1979,9 @@ impl State {
         if crate::draw_log::on() {
             self.log_draw(list, p, compute);
         }
+        if victory_shader::emit::record_buffers_verify_on() {
+            crate::record_windows::verify::at_pipeline(&p.name);
+        }
         for stage in &p.stages {
             let t = stage.translated();
             STORES.set(t.stores);
@@ -1987,7 +1990,7 @@ impl State {
                 &t.used,
                 &t.host.root_indexed_views,
                 compute,
-                (&t.host.root_cbvs, &t.host.root_srvs),
+                (&t.host.root_cbvs, &t.host.root_srvs, &t.host.record_srvs),
             );
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
@@ -2513,16 +2516,34 @@ impl State {
         // Tests: a heap in plain process memory (no push holds it) has its
         // records copied into the list's upload memory at each bind, as
         // they are then (the title keeps them so until the list has run).
+        // The copy spans every record a shader may read: slice A's view
+        // read clamps a slot past the heap to the null slot, not to its
+        // end (a root SRV has no bounds; the rest is zero, not ours). So
+        // each copy is tens of MB: one per distinct state of the records,
+        // kept for the process (a test makes few).
         #[cfg(test)]
         if heap.records_gpu().is_none()
             && crate::record_windows::on()
             && let Some(len) = heap.records_len()
-            && let Some((gpu, to)) = _list.scratch(len)
         {
-            // SAFETY: `len` bytes of the heap's slots, and as many of the
-            // list's mapped upload memory.
-            unsafe { std::ptr::copy_nonoverlapping(heap.start as *const u8, to, len as usize) };
-            return Some(gpu);
+            static COPIES: std::sync::Mutex<Vec<(Vec<u8>, u64)>> =
+                std::sync::Mutex::new(Vec::new());
+            // SAFETY: `len` bytes of the heap's slots.
+            let now = unsafe { std::slice::from_raw_parts(heap.start as *const u8, len as usize) };
+            let mut copies = COPIES.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, gpu)) = copies.iter().find(|(c, _)| c[..] == now[..]) {
+                return Some(*gpu);
+            }
+            let span = len.max((u64::from(victory_shader::emit::view_heap_limit()) + 1) * 32);
+            if let Some((buffer, to)) = crate::host::host().and_then(|h| h.upload_buffer(span)) {
+                // SAFETY: `len` bytes into the buffer's `span`, mapped.
+                unsafe { std::ptr::copy_nonoverlapping(now.as_ptr(), to, now.len()) };
+                // SAFETY: a live buffer, kept for the process (leaked).
+                let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+                std::mem::forget(buffer);
+                copies.push((now.to_vec(), gpu));
+                return Some(gpu);
+            }
         }
         match heap.records_gpu() {
             Some(gpu) => Some(gpu),
@@ -3875,9 +3896,14 @@ impl State {
         }
     }
 
-    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
+    /// `VICTORY_RECORD_BUFFERS` (stage 2a's slim walk): a table buffer the
+    /// shader reads by its record. Read through a window
+    /// (`record_windows::route`), its bytes are brought up to date where
+    /// they are a copy and nothing is made; else the shader reads the view
+    /// at its slot, which is made here as any table entry's.
+    fn record_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
         budget!(TabEntry);
-        let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
         };
         let handle = table + u64::from(u.table_offset_dwords) * 4;
@@ -3887,12 +3913,77 @@ impl State {
         let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
             return;
         };
+        // SAFETY: a descriptor slot in title memory (32 bytes, in the heap).
+        let words = unsafe { (handle as *const [u32; 8]).read_unaligned() };
+        let route = crate::record_windows::route(host, words, index);
+        crate::record_windows::note_route(&words, route);
+        let copy =
+            crate::descriptor::view(handle).and_then(|v| crate::descriptor::host::buffer_copy(&v));
+        if let victory_shader::emit::RecordRoute::Window { table } = route {
+            if let Some((shadow, address, len)) = copy {
+                crate::record_windows::note_copy(&words, table, shadow.gpu(address));
+                shadow.refresh(list, address, len);
+            }
+            crate::record_windows::note_seen(handle, words);
+            // Verifying, the slot the shader compares the window with, and
+            // its mark: the shader reads it only where the host made it for
+            // this record (else the null slot).
+            if victory_shader::emit::record_buffers_verify_on() {
+                let made = index < host.count() && self.table_entry(list, u, compute);
+                crate::record_windows::verify::slot(index, &words, made);
+            }
+            return;
+        }
+        // At its slot: made as before (with the buffer's copy, if it has
+        // none yet: C4-3 may then hold it in the table for later draws).
+        let past_cap = index >= host.count();
+        crate::record_windows::note_slot(copy.is_none(), !past_cap);
+        if !past_cap {
+            self.table_entry(list, u, compute);
+        }
+    }
+
+    /// `VICTORY_RECORD_BUFFERS`: whether the table buffer `u` is read
+    /// through a window (else at its slot).
+    fn record_windowed(&self, u: &UsedResource, compute: bool) -> bool {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
+            return false;
+        };
+        let handle = table + u64::from(u.table_offset_dwords) * 4;
+        let Some(heap) = self.heap_of(handle) else {
+            return false;
+        };
+        let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
+            return false;
+        };
+        // SAFETY: a descriptor slot in title memory (32 bytes, in the heap).
+        let words = unsafe { (handle as *const [u32; 8]).read_unaligned() };
+        matches!(
+            crate::record_windows::route(host, words, index),
+            victory_shader::emit::RecordRoute::Window { .. }
+        )
+    }
+
+    /// Makes the table entry `u` reads at its slot; whether a view was made
+    /// (or found up to date) there.
+    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) -> bool {
+        budget!(TabEntry);
+        let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
+            return false;
+        };
+        let handle = table + u64::from(u.table_offset_dwords) * 4;
+        let Some(heap) = self.heap_of(handle) else {
+            return false;
+        };
+        let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
+            return false;
+        };
         // `VICTORY_RECORD_VIEWS`: the card finds the view by its record; the
         // sync made its entry. Only readable here.
         if host.has_entries() && crate::descriptor::host::record_views::sync_makes() {
             budget!(TabEntryViews);
             record_view_readable(list, host, index, handle, u.kind);
-            return;
+            return false;
         }
         let made = if host.has_entries() && crate::descriptor::host::entries::readonly() {
             host.draw_slot(index, handle)
@@ -3911,7 +4002,9 @@ impl State {
             } else {
                 host.buffer_slot_tabled(index);
             }
+            return true;
         }
+        false
     }
 
     /// The descriptors a shader reads through tables. Tables holding a
@@ -3931,7 +4024,7 @@ impl State {
         used: &[UsedResource],
         indexed: &[RootIndexedView],
         compute: bool,
-        roots: (&[u8], &[u8]),
+        roots: (&[u8], &[u8], &[u8]),
     ) -> Vec<(u8, u32)> {
         budget!(Tables);
         let tables = |u: &&UsedResource| u.root == RootType::Table;
@@ -3966,6 +4059,32 @@ impl State {
             crate::record_roots::p_on(),
             roots.1,
         );
+        // `VICTORY_RECORD_BUFFERS` (stage 2a): the table buffers the shader
+        // reads by record (`crate::record_windows`), by place.
+        let rec_rooted = rooted(
+            ResourceType::Srv,
+            |k| k as u8,
+            crate::record_windows::on(),
+            roots.2,
+        );
+        // A table every entry of which is a rooted constant buffer or a
+        // buffer read through a window needs no host slot of its own: it is
+        // read at its title slots wherever they are, past the host's cap too.
+        // One with a buffer read at its slot (not held in the C4 table, its
+        // check failed, ...) is made as before: afresh past the cap.
+        let card_table = |slot: u8| {
+            if rec_rooted.is_empty() {
+                return false;
+            }
+            used.iter()
+                .filter(tables)
+                .filter(|u| u.slot == slot)
+                .all(|u| {
+                    let at = std::ptr::from_ref(u);
+                    k_rooted.contains(&at)
+                        || (rec_rooted.contains(&at) && self.record_windowed(u, compute))
+                })
+        };
         let mut fresh: Vec<u8> = used
             .iter()
             .filter(tables)
@@ -3989,8 +4108,21 @@ impl State {
         // Tables reaching past a host heap smaller than the title's (the
         // host's limit, 1,000,000 views on NVIDIA) are made afresh too: the
         // title's slots there have no host slot of their own.
+        // Each table once (the walk reads each record's words).
+        let mut card: Vec<(u8, bool)> = Vec::new();
         for u in used.iter().filter(tables) {
             if fresh.contains(&u.slot) {
+                continue;
+            }
+            let is_card = match card.iter().find(|c| c.0 == u.slot) {
+                Some(c) => c.1,
+                None => {
+                    let c = card_table(u.slot);
+                    card.push((u.slot, c));
+                    c
+                }
+            };
+            if is_card {
                 continue;
             }
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
@@ -4019,6 +4151,10 @@ impl State {
         for u in used.iter().filter(tables) {
             if !fresh.contains(&u.slot) {
                 let at = std::ptr::from_ref(u);
+                if rec_rooted.contains(&at) {
+                    self.record_entry(list, u, compute);
+                    continue;
+                }
                 if k_rooted.contains(&at) || p_rooted.contains(&at) {
                     crate::record_roots::note_unmade();
                     continue;
@@ -5081,6 +5217,7 @@ impl State {
             self.last_indirect = (args.id(), offset);
         }
         INDIRECT.set(true);
+        crate::record_windows::verify::indirect(true);
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
             MESH => self.prepare_for(list, false, true),
@@ -5088,6 +5225,7 @@ impl State {
             _ => false,
         };
         INDIRECT.set(false);
+        crate::record_windows::verify::indirect(false);
         if !ran {
             why("prepare failed");
             return false;

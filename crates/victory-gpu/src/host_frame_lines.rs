@@ -12,6 +12,8 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::write_sites::frame();
         #[cfg(feature = "diagnostics")]
+        crate::readback_probe::frame();
+        #[cfg(feature = "diagnostics")]
         crate::budget::presented();
         self.frames += 1;
         #[cfg(feature = "diagnostics")]

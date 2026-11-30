@@ -2788,8 +2788,8 @@ const ABSENT_LONG_TURN: u64 = 8;
 /// by it and by [`readable`]; `QueryWorkingSetEx` questions; one-byte
 /// reads; of them failed; reads left out as known absent (or, switch off,
 /// that would have been); known absent pages read and found there.
-static MAPPED: [std::sync::atomic::AtomicU64; 7] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+static MAPPED: [std::sync::atomic::AtomicU64; 8] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 
 /// Kernel pages (address / 4096) found not readable, with when (ms).
 static ABSENT: Mutex<Option<HashMap<usize, u64>>> = Mutex::new(None);
@@ -2922,6 +2922,16 @@ fn pages_there_asked(at: &[usize], out: &mut Vec<bool>) {
                     continue;
                 }
             }
+            // A page the card owns (`crate::owner`, lazy copy-back) is
+            // mapped view memory with its access taken away: there. The
+            // one-byte read would release it, waiting for its flight and
+            // fetching all 64 KiB (run 817: 185 class pages a frame, 48 ms
+            // of this thread, the stage 3 class's whole stall).
+            if crate::owner::owned_in(page * KERNEL_PAGE, 1) {
+                MAPPED[7].fetch_add(1, Relaxed);
+                out.push(true);
+                continue;
+            }
             MAPPED[3].fetch_add(1, Relaxed);
             let mut byte = [0u8];
             let there = crate::host::read_into((page * KERNEL_PAGE) as *const u8, &mut byte);
@@ -2974,11 +2984,11 @@ pub(crate) fn mapped_line(frames: f64) {
     if frames <= 0.0 {
         return;
     }
-    let c = [0, 1, 2, 3, 4, 5, 6].map(|i| MAPPED[i].swap(0, Relaxed) as f64 / frames);
+    let c = [0, 1, 2, 3, 4, 5, 6, 7].map(|i| MAPPED[i].swap(0, Relaxed) as f64 / frames);
     tracing::info!(
         "texture memory questions per frame (VICTORY_MAPPED_BATCH={}, VICTORY_MAPPED_ABSENT={}, VICTORY_MAPPED_ABSENT_LONG={}{}): {:.0} mapped_bytes calls, \
          {:.0} pages asked about, {:.0} working-set questions, {:.0} one-byte reads, {:.0} of them failed; {:.0} pages known absent \
-         (not read with the switch on), {:.2} of them read and found there",
+         (not read with the switch on), {:.2} of them read and found there; {:.0} owned by the card, there unread",
         u8::from(mapped_batch()),
         u8::from(mapped_absent()),
         u8::from(absent_long()),
@@ -2989,7 +2999,8 @@ pub(crate) fn mapped_line(frames: f64) {
         c[3],
         c[4],
         c[5],
-        c[6]
+        c[6],
+        c[7]
     );
 }
 

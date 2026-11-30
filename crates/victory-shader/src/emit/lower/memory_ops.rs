@@ -1227,6 +1227,9 @@ impl<'a> Lower<'a> {
         // Slice P (`raw_cbv::p_bound`): whether the read is inside the root
         // SRV's bytes (it is read at 0 where not, and gives 0).
         let mut p_valid: Option<V> = None;
+        // By record (`raw_cbv::p_indexed`): whether the first load is the one
+        // read, and the other.
+        let mut p_alt: Option<(V, V)> = None;
         let r = if typed {
             if *offen || matches!(off, V::Inst(_)) || *offset != 0 {
                 return Err("a typed buffer load at an offset");
@@ -1272,7 +1275,8 @@ impl<'a> Lower<'a> {
                         .filter(|_| !uav && !d16 && narrow.is_none())
                     {
                         let v = self.p_view(j, src)?;
-                        let (r, valid) = self.p_indexed(v, index, stride, off, mask, count);
+                        let (r, valid, alt) = self.p_indexed(v, index, stride, off, mask, count);
+                        p_alt = alt;
                         p_valid = Some(valid);
                         r
                     } else {
@@ -1293,24 +1297,43 @@ impl<'a> Lower<'a> {
                     let p = self
                         .p_root(used)
                         .filter(|_| !uav && !d16 && narrow.is_none());
+                    let mut verify = None;
                     let (h, at) = match p {
                         Some(j) => {
                             let v = self.p_view(j, src)?;
                             let valid = self.p_bound(v.bytes, off, None, count);
                             p_valid = Some(valid);
+                            if let Some(s) = v.split.filter(|_| raw_cbv::record_buffers_verify()) {
+                                verify = Some((s, valid));
+                            }
                             let byte = self.s.m.bin(c, Bin::Add, v.base, off);
                             (v.h, self.inside_or_zero(valid, byte))
                         }
                         None => (self.handle(site, src, false, (11 | u, 0))?, off),
                     };
-                    self.s.op(
+                    let r = self.s.op(
                         c,
                         "rawBufferLoad.f32",
                         Attr::ReadOnly,
                         self.s.t.res_ret,
                         139,
                         &[h, at, iu, mask, align],
-                    )
+                    );
+                    // Verifying: the view's own slot (the host made it) at
+                    // the same byte of the view.
+                    if let Some((s, valid)) = verify {
+                        let h2 = self.s.heap_handle(c, s.verify_slot, false, false, (11, 0));
+                        let r2 = self.s.op(
+                            c,
+                            "rawBufferLoad.f32",
+                            Attr::ReadOnly,
+                            self.s.t.res_ret,
+                            139,
+                            &[h2, off, iu, mask, align],
+                        );
+                        self.p_verify(s, r, r2, valid);
+                    }
+                    r
                 }
             }
         };
@@ -1342,6 +1365,13 @@ impl<'a> Lower<'a> {
         }
         for k in 0..count {
             let x = self.s.m.extract(c, r, k);
+            let x = match p_alt {
+                Some((ok, r2)) => {
+                    let y = self.s.m.extract(c, r2, k);
+                    self.s.m.select(c, ok, x, y)
+                }
+                None => x,
+            };
             let mut x = self.as_int(x);
             if let Some(valid) = p_valid {
                 let zero = self.s.m.i32(0);

@@ -76,8 +76,9 @@ RWByteAddressBuffer outs : register(u2);
 // `victory_shader::emit::record_buffer_check`.
 uint check(uint d0, uint d1, uint d2) {
     uint h = d0 + d1 * 0x9E3779B1u + d2 * 0x85EBCA77u;
-    h ^= h >> 16;
-    return (TAG << 16) | (h & 0xFFFFu);
+    h = (h ^ (h >> 16)) * 0x85EBCA6Bu;
+    h = (h ^ (h >> 13)) * 0xC2B2AE35u;
+    return h ^ (h >> 16);
 }
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
@@ -125,8 +126,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// [`SOURCE`] with its constants filled in.
 pub(crate) fn source() -> String {
     let defines = format!(
-        "#define TAG {}u\n#define VIEW {}u\n#define NULLS {}u\n#define ENTRIES {}u\n#define ENTRIES_MOST {}u\n#define PAGES_MOST {}u\n#define VIEW_PAGES {}u\n#define HEAD {}u\n",
-        victory_shader::emit::RECORD_BUFFER_TAG,
+        "#define VIEW {}u\n#define NULLS {}u\n#define ENTRIES {}u\n#define ENTRIES_MOST {}u\n#define PAGES_MOST {}u\n#define VIEW_PAGES {}u\n#define HEAD {}u\n",
         crate::descriptor::VIEW_TAG,
         RECORD_TEXTURE_NULLS,
         ENTRIES,
@@ -456,14 +456,14 @@ fn take_done(ring: &mut Ring, done: u64) {
 }
 
 /// A pass's lists to their users: texture entries to
-/// `crate::record_textures`, pages to stage 3 (counted until its hook is
-/// in this base).
+/// `crate::record_textures`, pages to stage 3's eviction (`s31::card_used`).
 fn taken(listed: &Listed, submission: u64) {
     COUNTS[7].fetch_add(listed.entries.len() as u64, Relaxed);
     COUNTS[8].fetch_add(listed.pages.len() as u64, Relaxed);
     COUNTS[9].fetch_add(u64::from(listed.cut), Relaxed);
     COUNTS[10].fetch_add(u64::from(listed.over[0] + listed.over[1]), Relaxed);
     crate::record_textures::used(&listed.entries, submission);
+    crate::s31::card_used(&listed.pages, submission);
 }
 
 /// The pass for a submission of `runs`: a closed list to run after them

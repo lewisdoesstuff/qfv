@@ -47,9 +47,12 @@ pub(crate) enum Kind {
     /// The runtime wrote physical pages through a momentary view of its own
     /// (`crate::watch::title_pages_written`).
     View = 7,
+    /// The title unmapped a page it had mapped for a moment, which other
+    /// addresses still show ([`title_page_unmapped`]; the push only).
+    Unmap = 8,
 }
 
-pub(crate) const KINDS: [&str; 8] = [
+pub(crate) const KINDS: [&str; 9] = [
     "storage",
     "storage pages",
     "kernel",
@@ -58,6 +61,7 @@ pub(crate) const KINDS: [&str; 8] = [
     "layout",
     "descriptor records",
     "momentary views",
+    "momentary unmaps",
 ];
 
 /// Calls and bytes noted, by [`Kind`].
@@ -118,6 +122,24 @@ pub(crate) fn note(at: usize, len: usize, kind: Kind) {
     }
     NOTED[kind as usize][0].fetch_add(1, Relaxed);
     NOTED[kind as usize][1].fetch_add(len as u64, Relaxed);
+    // Records (12 bytes, ~22,700 a frame outside section views in run 792):
+    // the push's pages through S3.1's lock-free map from title page to
+    // section page, not the views map; nothing kept by address.
+    if matches!(kind, Kind::Record) {
+        let (first, last) = (at / PAGE, at.saturating_add(len - 1) / PAGE);
+        for p in [first, last]
+            .into_iter()
+            .take(if first == last { 1 } else { 2 })
+        {
+            match crate::s31::key_of(p * PAGE) {
+                Some((section, page)) => {
+                    crate::push::queued(section, page as usize * PAGE, 1, kind)
+                }
+                None => crate::push::outside(kind),
+            }
+        }
+        return;
+    }
     let len = if len.div_ceil(PAGE) > MOST {
         LONG.fetch_add(1, Relaxed);
         MOST * PAGE
@@ -297,6 +319,20 @@ pub fn title_alias_unmapped(at: usize, len: usize) {
 
 /// [`title_alias_unmapped`]'s calls and bytes, since the last line.
 pub(crate) static ALIAS_UNMAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`title_alias_unmapped`]'s physical side, for the push (`VICTORY_S32`):
+/// the page at byte `byte` of section `section` (its handle), unmapped from
+/// one address while others show it, may have been written through it. One
+/// call per page, not per other address; nothing while the push is off (the
+/// addresses answer for consumers by title address).
+pub fn title_page_unmapped(section: usize, byte: usize) {
+    if !crate::push::on() {
+        return;
+    }
+    NOTED[Kind::Unmap as usize][0].fetch_add(1, Relaxed);
+    NOTED[Kind::Unmap as usize][1].fetch_add(PAGE as u64, Relaxed);
+    crate::push::queued(section, byte, PAGE, Kind::Unmap);
+}
 
 /// The layout library (`xg_xs.dll`'s copy into a subresource) wrote
 /// `[at, at + len)` of a texture.

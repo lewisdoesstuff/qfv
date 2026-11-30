@@ -52,31 +52,157 @@ pub const RECORD_INDEX_BITS: u32 = 20;
 /// in its upper half: dword 4 the title address of its first byte, bits
 /// 0-31; dword 5 bits 32-39, its structure stride above them (bits 8-31, 0
 /// for none); dword 6 its bytes; dword 7 [`record_buffer_check`] of dwords
-/// 0-2 (dword 3 is the view's host index, stage 2b's). The upper half 16
-/// bits of dword 7: this tag.
-pub const RECORD_BUFFER_TAG: u32 = u16::from_le_bytes(*b"vB") as u32;
-
-/// Dword 7 of a buffer view's record ([`RECORD_BUFFER_TAG`]) for the lower
-/// half `d0`-`d2`: the tag above a 16-bit hash of them, so that an upper
-/// half the title's byte copies did not move with its lower half (run 784:
-/// ~1.7% of our records a frame) reads as no bytes, not as another view's.
-/// The translator emits the same arithmetic (`lower/raw_cbv.rs`).
+/// 0-2 (dword 3 is the view's host index, stage 2b's). A record is read
+/// inline only when dword 0 is ours (`RECORD_VIEW_TAG`) and dword 7 checks.
+///
+/// Dword 7 of a buffer view's record for the lower half `d0`-`d2`: a 32-bit
+/// hash of them (murmur3's finalizer), so that an upper half the title's
+/// 16-byte copies did not move with its lower half (run 784: ~4.7k records
+/// a frame), or a console descriptor the title placed over one of ours,
+/// reads at its slot, not as another view's bytes. (It was a 16-bit hash
+/// under a "vB" tag until runs 798/803/806: with ~40 such records a frame,
+/// one passed every couple of minutes and a compute program read a stale
+/// view's bytes and hung, ef154ebc9e03d1b1.) The translator emits the same
+/// arithmetic (`lower/raw_cbv.rs`).
 pub fn record_buffer_check(d0: u32, d1: u32, d2: u32) -> u32 {
     let h = d0
         .wrapping_add(d1.wrapping_mul(0x9E37_79B1))
         .wrapping_add(d2.wrapping_mul(0x85EB_CA77));
-    let h = h ^ (h >> 16);
-    RECORD_BUFFER_TAG << 16 | (h & 0xFFFF)
+    let h = (h ^ (h >> 16)).wrapping_mul(0x85EB_CA6B);
+    let h = (h ^ (h >> 13)).wrapping_mul(0xC2B2_AE35);
+    h ^ (h >> 16)
 }
 /// `VICTORY_RECORD_BUFFERS=1`: windows of title memory start every
 /// 2^this bytes of their buffer (the C4 table's, or VRAM home's arena's) and
 /// are [`RECORD_WINDOW_BYTES`] long, so a view of at most 2^this bytes lies
 /// whole in the window it starts in.
 pub const RECORD_WINDOW_STEP_LOG2: u32 = 28;
+/// `VICTORY_RECORD_BUFFERS=1`: whether translated shaders read the buffer
+/// view whose record (at title slot `slot`) is `words` through a window,
+/// with the windows' eight strides dwords `cfg` (`RECORD_WINDOWS_AT`: table
+/// run, home run, home first and end page; `RECORD_WINDOWS_AT - 32`: ring
+/// run, ring first and end page, first dynamic slot). Where not, they read
+/// the view at its slot, which the host then makes. A table window also
+/// needs the view's first and last 64 KiB pages held in the C4 table
+/// (`held(first, last)`: the bitmap the shader reads at the slot before
+/// the table's run). The same rules as `lower/raw_cbv.rs`'s
+/// `record_buffer_here`; keep them together.
+pub fn record_buffer_windowed(
+    words: [u32; 8],
+    slot: u32,
+    cfg: [u32; 8],
+    held: &dyn Fn(u32, u32) -> bool,
+) -> bool {
+    matches!(
+        record_buffer_route(words, slot, cfg, held),
+        RecordRoute::Window { .. }
+    )
+}
+
+/// How a translated shader reads a table buffer by its record
+/// ([`record_buffer_windowed`]): through a window (of the C4 table, or of
+/// an arena), or at its slot, for this reason.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordRoute {
+    /// Through a window; `table`: one of the C4 table's.
+    Window { table: bool },
+    /// A table in the host's dynamic slots.
+    Dynamic,
+    /// The upper half fails its check.
+    CheckFailed,
+    /// No window holds the address (above 2^37, not an arena's).
+    NoWindow,
+    /// Not whole in the window it starts in.
+    NotWhole,
+    /// In the C4 table's range, but its first or last page is not held there.
+    NotHeld,
+}
+
+/// The first and last 64 KiB title pages of the buffer view a record names
+/// (its first page for no bytes).
+pub fn record_buffer_pages(words: [u32; 8]) -> (u32, u32) {
+    let (lo, hi, size) = (words[4], words[5] & 0xFF, words[6]);
+    let page = hi << 16 | lo >> 16;
+    let span = (lo & 0xFFFF).wrapping_add(size).max(1);
+    (page, page.wrapping_add((span - 1) >> 16))
+}
+
+/// See [`record_buffer_windowed`].
+pub fn record_buffer_route(
+    words: [u32; 8],
+    slot: u32,
+    cfg: [u32; 8],
+    held: &dyn Fn(u32, u32) -> bool,
+) -> RecordRoute {
+    let [_, _, home_lo, home_end, _, ring_lo, ring_end, dynamic_from] = cfg;
+    if dynamic_from != 0 && slot >= dynamic_from {
+        return RecordRoute::Dynamic;
+    }
+    if words[0] != super::RECORD_VIEW_TAG
+        || words[7] != record_buffer_check(words[0], words[1], words[2])
+    {
+        return RecordRoute::CheckFailed;
+    }
+    let (lo, hi, size) = (words[4], words[5] & 0xFF, words[6]);
+    let (title_page, last_page) = record_buffer_pages(words);
+    let page = hi << 16 | lo >> 16;
+    let home = (home_lo..home_end).contains(&page);
+    let ring = !home && (ring_lo..ring_end).contains(&page);
+    let from = if home {
+        home_lo
+    } else if ring {
+        ring_lo
+    } else {
+        0
+    };
+    let page = page - from;
+    let w = page >> (RECORD_WINDOW_STEP_LOG2 - 16);
+    let base = (page & ((1 << (RECORD_WINDOW_STEP_LOG2 - 16)) - 1)) << 16 | (lo & 0xFFFF);
+    // As the shader: the window's bytes (a C4 part's last two are short;
+    // home's are taken short at the same places), a base past them outside.
+    let whole = record_window_bytes(w)
+        .checked_sub(base)
+        .is_some_and(|room| size <= room);
+    if !home && !ring && w >= RECORD_WINDOWS_TABLE {
+        RecordRoute::NoWindow
+    } else if !whole {
+        RecordRoute::NotWhole
+    } else if home || ring {
+        RecordRoute::Window { table: false }
+    } else if !held(title_page, last_page) {
+        RecordRoute::NotHeld
+    } else {
+        RecordRoute::Window { table: true }
+    }
+}
+
 /// The bytes of a window: a raw view holds at most 2^27 dwords.
 pub const RECORD_WINDOW_BYTES: u32 = 1 << 29;
 /// The windows over the C4 table (2^37 bytes, one every 2^28).
 pub const RECORD_WINDOWS_TABLE: u32 = 1 << (37 - RECORD_WINDOW_STEP_LOG2);
+/// The C4 table's windows in each of its parts (reserved buffers of 4 GiB:
+/// window `w` is in part `w / this`).
+pub const RECORD_WINDOWS_PER_PART: u32 = 1 << (32 - RECORD_WINDOW_STEP_LOG2);
+/// Bytes short of its part's byte 2^32 that a part's last windows end: a
+/// buffer view cannot end past byte 2^32 of its resource (the debug layer
+/// refuses CreateShaderResourceView, and the device is removed).
+pub const RECORD_WINDOW_END_SLACK: u32 = 64;
+/// The bytes of window `w` (of the C4 table's, or VRAM home's): 2^29, but
+/// for a part's last two, which end [`RECORD_WINDOW_END_SLACK`] short of the
+/// part's 4 GiB (2^29 - 64 and 2^28 - 64). A view is whole in its window
+/// when its first byte's place there plus its bytes is at most this. Home's
+/// windows are taken as short at the same places (home's arena is below
+/// 3.5 GiB: none are).
+pub const fn record_window_bytes(w: u32) -> u32 {
+    let i = w % RECORD_WINDOWS_PER_PART;
+    let to_end = ((RECORD_WINDOWS_PER_PART - i) as u64) << RECORD_WINDOW_STEP_LOG2;
+    let short = to_end - RECORD_WINDOW_END_SLACK as u64;
+    if short < RECORD_WINDOW_BYTES as u64 {
+        short as u32
+    } else {
+        RECORD_WINDOW_BYTES
+    }
+}
 /// Byte offset in the [`SLOT_STRIDES`] buffer of four dwords
 /// (`VICTORY_RECORD_BUFFERS=1`): the view heap slot of the C4 table's first
 /// window, that of the home arena's first window, and the arena's first and
@@ -345,6 +471,8 @@ pub(crate) struct Shader {
     pub root_srvs: Vec<(u8, V)>,
     /// Root UAVs (raw buffers) read or written, likewise.
     pub root_uavs: Vec<(u8, V)>,
+    /// Table buffers read by record (`HostShader::record_srvs`), by place.
+    pub record_srvs: Vec<u8>,
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
@@ -414,6 +542,7 @@ impl Shader {
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
+            record_srvs: Vec::new(),
             flags: 0,
             nonuniform_handles: 0,
             slot_viewed: std::collections::HashSet::new(),

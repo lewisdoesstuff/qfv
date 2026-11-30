@@ -191,6 +191,28 @@ pub(crate) fn verify_gpu() -> Option<u64> {
     counters().map(|c| c.gpu)
 }
 
+/// The verify counters' dword `k` (the card may be adding to it).
+pub(crate) fn verify_word(k: u32) -> Option<u32> {
+    if k >= victory_shader::emit::RECORD_VERIFY_DWORDS {
+        return None;
+    }
+    let c = counters()?;
+    // SAFETY: inside the counters' mapping (`k` below its dwords).
+    Some(unsafe { (c.data as *const u32).add(k as usize).read_volatile() })
+}
+
+/// Sets the verify counters' dword `k` (the marks the card reads,
+/// `victory_shader::emit::RECORD_BUFFERS_MARKS_AT`).
+pub(crate) fn verify_store(k: u32, v: u32) {
+    if k >= victory_shader::emit::RECORD_VERIFY_DWORDS {
+        return;
+    }
+    if let Some(c) = counters() {
+        // SAFETY: inside the counters' mapping (`k` below its dwords).
+        unsafe { (c.data as *mut u32).add(k as usize).write_volatile(v) };
+    }
+}
+
 /// With the frame line: the map's counts per frame and, verifying, the
 /// card's counters since the last line.
 pub(crate) fn line(frames: f64) {

@@ -100,6 +100,11 @@ pub fn encode(s: &HostShader) -> Vec<u8> {
             word(&mut out, value);
         }
     }
+    // Last, and only when there are any: entries without them read as before.
+    if !s.record_srvs.is_empty() {
+        word(&mut out, s.record_srvs.len() as u32);
+        out.extend(&s.record_srvs);
+    }
     out
 }
 
@@ -170,6 +175,11 @@ pub fn decode(bytes: &[u8]) -> Option<HostShader> {
             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
         });
     }
+    let record_srvs = if r.0.is_empty() {
+        Vec::new()
+    } else {
+        r.list()?
+    };
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -180,6 +190,7 @@ pub fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_srvs,
         root_uavs,
         root_indexed_views,
+        record_srvs,
     })
 }
 
@@ -214,6 +225,7 @@ mod tests {
                 byte_offset: 32,
                 shift: 5,
             }],
+            record_srvs: Vec::new(),
         }
     }
 
@@ -224,6 +236,16 @@ mod tests {
         assert_eq!(decode(&bytes[..bytes.len() - 1]), None);
         assert_eq!(decode(&[bytes.as_slice(), &[0]].concat()), None);
         assert_eq!(decode(b"VSH0"), None);
+    }
+
+    #[test]
+    fn table_buffers_read_by_record_round_trip() {
+        let mut s = shader();
+        s.record_srvs = vec![0, 2];
+        let bytes = encode(&s);
+        assert_eq!(decode(&bytes), Some(s));
+        assert_eq!(decode(&bytes[..bytes.len() - 1]), None);
+        assert_eq!(decode(&[bytes.as_slice(), &[0]].concat()), None);
     }
 
     /// The bytes are the shader cache's entries, which existing caches

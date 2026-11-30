@@ -373,6 +373,16 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     views().views.insert(at, (len, section, offset));
     // The guards learn which addresses show the same pages.
     crate::watch::view_mapped(at, len, section, offset);
+    // S3.1: the table's tiles by physical page.
+    crate::s31::mapped(at, len, section, offset);
+}
+
+/// The section and the byte offset in it that `at` shows, if it is view
+/// memory (one lookup, no scan).
+pub(crate) fn section_of(at: usize) -> Option<(usize, u64)> {
+    let v = views();
+    let (&base, &(len, section, offset)) = v.views.range(..=at).next_back()?;
+    (base + len > at).then(|| (section, offset + (at - base) as u64))
 }
 
 /// The parts of `[at, at + len)` that lie in views of sections: (section,
@@ -421,6 +431,7 @@ pub(crate) fn aliases(at: usize) -> Option<(usize, u64, Vec<usize>)> {
 /// the views that touch it are forgotten (the runtime tells again those it
 /// maps anew).
 pub(crate) fn views_gone(at: usize, len: usize) {
+    crate::s31::unmapped(at, len);
     let mut v = views();
     if v.views.is_empty() {
         return;

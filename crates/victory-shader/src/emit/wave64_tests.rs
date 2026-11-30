@@ -137,6 +137,7 @@ fn lowered_on(
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views,
+        record_srvs: Vec::new(),
     })
 }
 

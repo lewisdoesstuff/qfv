@@ -125,6 +125,7 @@ fn pass_through_vs() -> HostShader {
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),
+        record_srvs: Vec::new(),
     }
 }
 

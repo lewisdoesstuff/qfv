@@ -111,11 +111,58 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
             None => translate(container),
         };
     }
+    if record_buffers_skipped(container) {
+        let translate = |c: &[u8]| {
+            victory_shader::emit::translate_without_record_buffers(c).map_err(|e| e.to_string())
+        };
+        return match CACHE.get() {
+            Some(cache) => cached(cache, &build_skipped(), container, translate),
+            None => translate(container),
+        };
+    }
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
     match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate),
         None => translate(container),
     }
+}
+
+/// `VICTORY_RECORD_BUFFERS_SKIP=<hash>,<hash>,...` (with
+/// `VICTORY_RECORD_BUFFERS=1`; main, after runs 798/803): the containers
+/// named (by `container_hash`, as the logs name them) are translated
+/// without stage 2a, under a cache key of their own, so the rest keep
+/// their cached translations: a culprit is confirmed by leaving it out.
+fn record_buffers_skipped(container: &[u8]) -> bool {
+    static SKIP: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let skip = SKIP.get_or_init(|| {
+        let list: Vec<String> = std::env::var("VICTORY_RECORD_BUFFERS_SKIP")
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !list.is_empty() {
+            tracing::info!(
+                ?list,
+                "VICTORY_RECORD_BUFFERS_SKIP: these programs are translated without stage 2a"
+            );
+        }
+        list
+    });
+    victory_shader::emit::record_buffers_on()
+        && !skip.is_empty()
+        && skip.contains(&crate::pipeline::warm::container_hash(container))
+}
+
+/// [`build`] for a container translated without stage 2a.
+fn build_skipped() -> [u8; 32] {
+    key(
+        victory_shader::TRANSLATOR_FINGERPRINT,
+        &format!(
+            "{} VICTORY_RECORD_BUFFERS_SKIP",
+            victory_shader::emit::translation_settings()
+        ),
+    )
 }
 
 /// The offline warm-up (`victory translate --warm`, from the fork's
@@ -125,11 +172,18 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 pub fn warm(container: &[u8]) -> Result<bool, String> {
     let cache = CACHE.get().ok_or("no shader cache")?;
     let ran = AtomicBool::new(false);
+    let skipped = record_buffers_skipped(container);
     let translate = |c: &[u8]| {
         ran.store(true, Ordering::Relaxed);
-        victory_shader::emit::translate(c).map_err(|e| e.to_string())
+        if skipped {
+            victory_shader::emit::translate_without_record_buffers(c)
+        } else {
+            victory_shader::emit::translate(c)
+        }
+        .map_err(|e| e.to_string())
     };
-    cached(cache, &build(), container, translate).map(|_| ran.load(Ordering::Relaxed))
+    let build = if skipped { build_skipped() } else { build() };
+    cached(cache, &build, container, translate).map(|_| ran.load(Ordering::Relaxed))
 }
 
 /// The cache entry's converter: the build and the container in, the
@@ -223,6 +277,7 @@ mod tests {
                 byte_offset: 32,
                 shift: 5,
             }],
+            record_srvs: vec![1],
         }
     }
 

@@ -41,11 +41,31 @@ pub(crate) trait Backend: Send + Sync {
 
 static BACKEND: OnceLock<&'static dyn Backend> = OnceLock::new();
 
-/// S3.1 installs its side once (nothing does yet: S3.1's skeleton is to
-/// come, on local/s31).
+/// A side other than S3.1's, installed once (tests).
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn install(backend: &'static dyn Backend) -> bool {
     BACKEND.set(backend).is_ok()
+}
+
+/// S3.1's side (`crate::s31`): its tiles by (section handle, page).
+struct S31;
+
+impl Backend for S31 {
+    fn push_page(&self, key: Key) -> bool {
+        crate::s31::push_page((key.0, key.1 as u64))
+    }
+    fn mark_current(&self, key: Key) {
+        crate::s31::mark_current((key.0, key.1 as u64));
+    }
+}
+
+/// The side installed, else S3.1's while it is on (`VICTORY_S31=1`).
+fn backend() -> Option<&'static dyn Backend> {
+    static S: S31 = S31;
+    BACKEND
+        .get()
+        .copied()
+        .or_else(|| crate::s31::on().then_some(&S as &'static dyn Backend))
 }
 
 #[cfg(test)]
@@ -55,13 +75,26 @@ thread_local! {
 }
 
 /// Whether writers' pages are queued (`VICTORY_S32`, toggled!, off; needs
-/// S3.1's side installed).
+/// S3.1 on, `VICTORY_S31=1` with C4-3).
 pub(crate) fn on() -> bool {
     #[cfg(test)]
     if TEST_ON.with(std::cell::Cell::get) {
         return BACKEND.get().is_some();
     }
-    crate::toggled!("VICTORY_S32") && BACKEND.get().is_some()
+    // On by default (stage 3's landing, runs 824-830); `=0` turns it off.
+    if !crate::toggled!("VICTORY_S32", on) {
+        return false;
+    }
+    let on = backend().is_some();
+    static TOLD: std::sync::Once = std::sync::Once::new();
+    TOLD.call_once(|| {
+        if on {
+            tracing::info!("S3.2 on (VICTORY_S32): known writers' pages pushed to S3.1's tiles");
+        } else {
+            tracing::warn!("S3.2 (VICTORY_S32) needs S3.1 (VICTORY_S31=1, with C4-3): off");
+        }
+    });
+    on
 }
 
 /// Pages told since the last drain (with the kind that told them first in
@@ -123,7 +156,7 @@ pub(crate) struct Drained {
 /// and the current ones marked. A page both written and current is pushed
 /// (the push sends what is there now, which includes the copy-back).
 pub(crate) fn drain() -> Drained {
-    let Some(backend) = BACKEND.get().filter(|_| on()) else {
+    let Some(backend) = backend().filter(|_| on()) else {
         return Drained::default();
     };
     let (mut pages, mut current) = {
@@ -134,6 +167,7 @@ pub(crate) fn drain() -> Drained {
         return Drained::default();
     }
     DRAINS.fetch_add(1, Relaxed);
+    let started = std::time::Instant::now();
     // By key, the first teller kept (a stable sort keeps the told order).
     pages.sort_by_key(|&(k, _)| k);
     pages.dedup_by_key(|&mut (k, _)| k);
@@ -155,8 +189,12 @@ pub(crate) fn drain() -> Drained {
         d.current += 1;
     }
     CURRENT.fetch_add(d.current, Relaxed);
+    DRAIN_US.fetch_add(started.elapsed().as_micros() as u64, Relaxed);
     d
 }
+
+/// The drains' microseconds since the last line.
+static DRAIN_US: AtomicU64 = AtomicU64::new(0);
 
 /// With the frame line: per kind, pages told and MB pushed a frame, and
 /// pages with no tile; writes outside section views. Nothing while quiet.
@@ -168,10 +206,14 @@ pub(crate) fn line(frames: f64) {
     let outside = OUTSIDE.swap(0, Relaxed);
     let current = CURRENT.swap(0, Relaxed);
     let drains = DRAINS.swap(0, Relaxed);
-    if c.iter().all(|w| w[0] == 0) && outside == 0 {
+    let drain_ms = DRAIN_US.swap(0, Relaxed) as f64 / 1000.0 / frames;
+    // S3.1's pushes for the guards' asking: due for it alone, due already.
+    let asked = crate::s31::asked();
+    if c.iter().all(|w| w[0] == 0) && outside == 0 && asked == [0, 0] {
         return;
     }
     let mb = |pages: u64| (pages * PAGE as u64) as f64 / 1048576.0 / frames;
+    let pushed: u64 = c.iter().map(|w| w[1]).sum();
     let text: Vec<String> = (0..K)
         .filter(|&i| c[i][0] != 0)
         .map(|i| {
@@ -185,11 +227,15 @@ pub(crate) fn line(frames: f64) {
         })
         .collect();
     tracing::info!(
-        "known writers' pages per frame (VICTORY_S32): {}; {:.1} marked current; {:.1} writes outside section views; {:.1} drains",
+        "known writers' pages per frame (VICTORY_S32): {}; {:.1} marked current; {:.1} writes outside section views; {:.1} drains, {:.3} ms; pushed {:.2} MB for known writers against {:.2} MB asked (the guards' asking alone; {:.2} MB it found due already)",
         text.join("; "),
         current as f64 / frames,
         outside as f64 / frames,
-        drains as f64 / frames
+        drains as f64 / frames,
+        drain_ms,
+        mb(pushed),
+        mb(asked[0]),
+        mb(asked[1])
     );
 }
 
@@ -239,17 +285,21 @@ mod tests {
         crate::known_writes::note_pages(S, 5 * PAGE, PAGE, Kind::CopyBack); // 5: current
         crate::known_writes::note_pages(S, 4 * PAGE, 1, Kind::CopyBack); // 4: pushed already
         crate::known_writes::note_pages(S, 9 * PAGE, 1, Kind::Remap); // nothing
+        crate::known_writes::title_page_unmapped(S, 11 * PAGE); // 11
         let outside = OUTSIDE.load(Relaxed);
         // An address in no section view (tests register none).
         crate::known_writes::note(0x7_0000_0000, 10, Kind::Kernel);
         assert_eq!(OUTSIDE.load(Relaxed), outside + 1);
         let d = drain();
-        assert_eq!(*FAKE.pushed.lock().unwrap(), vec![(S, 3), (S, 4), (S, 7)]);
+        assert_eq!(
+            *FAKE.pushed.lock().unwrap(),
+            vec![(S, 3), (S, 4), (S, 7), (S, 11)]
+        );
         assert_eq!(*FAKE.current.lock().unwrap(), vec![(S, 5)]);
         assert_eq!(
             d,
             Drained {
-                pushed: 2,
+                pushed: 3,
                 untiled: 1,
                 current: 1
             }
@@ -258,6 +308,7 @@ mod tests {
         assert_eq!(pushed(Kind::View), 1, "page 3, told first by the view");
         assert_eq!(pushed(Kind::Record), 1);
         assert_eq!(pushed(Kind::Storage), 0, "told second");
+        assert_eq!(pushed(Kind::Unmap), 1, "page 11");
         assert_eq!(drain(), Drained::default(), "drained");
         line(1.0);
         assert_eq!(OUTSIDE.load(Relaxed), 0, "the line takes the counts");

@@ -212,7 +212,7 @@ struct Made<'a> {
 impl Made<'_> {
     fn each(&self, mut f: impl FnMut(&HostHeap, u32)) {
         crate::descriptor::each_host_view_heap(|heap| {
-            if let Some(&base) = self.bases.get(&heap.heap_id()) {
+            if let Some(&base) = self.bases.get(&heap.id) {
                 f(heap, base);
             }
         });
@@ -338,7 +338,7 @@ pub(crate) fn remapped(at: u64, len: u64) {
                 };
                 let mut made = true;
                 crate::descriptor::each_host_view_heap(|heap| {
-                    if let Some(&base) = s.bases.get(&heap.heap_id()) {
+                    if let Some(&base) = s.bases.get(&heap.id) {
                         made &= heap.view_at(base + index, view);
                     }
                 });
@@ -346,7 +346,7 @@ pub(crate) fn remapped(at: u64, len: u64) {
                     PASSED[3].fetch_add(1, Relaxed);
                 } else {
                     crate::descriptor::each_host_view_heap(|heap| {
-                        if let Some(&base) = s.bases.get(&heap.heap_id()) {
+                        if let Some(&base) = s.bases.get(&heap.id) {
                             heap.null_view_at(base + index, view);
                         }
                     });
@@ -394,13 +394,13 @@ pub(crate) fn at_submission(made: &[usize]) {
         let make = |s: &State, index: u32, view: &View| {
             let mut ok = true;
             crate::descriptor::each_host_view_heap(|heap| {
-                if let Some(&base) = s.bases.get(&heap.heap_id()) {
+                if let Some(&base) = s.bases.get(&heap.id) {
                     ok &= heap.view_at(base + index, view);
                 }
             });
             if !ok {
                 crate::descriptor::each_host_view_heap(|heap| {
-                    if let Some(&base) = s.bases.get(&heap.heap_id()) {
+                    if let Some(&base) = s.bases.get(&heap.id) {
                         heap.null_view_at(base + index, view);
                     }
                 });
@@ -512,7 +512,7 @@ pub(crate) fn ready(heap: &HostHeap) {
         return;
     }
     with(|s| {
-        if s.bases.contains_key(&heap.heap_id()) {
+        if s.bases.contains_key(&heap.id) {
             return;
         }
         let Some(base) = heap.dynamic(RANGE) else {
@@ -538,7 +538,7 @@ pub(crate) fn ready(heap: &HostHeap) {
         }
         // (Kept even without a strides buffer, so the run is not reserved
         // again at the next bind.)
-        s.bases.insert(heap.heap_id(), base);
+        s.bases.insert(heap.id, base);
         if !heap.strides_write(RECORD_TEXTURES_AT, &[base]) {
             tracing::warn!("VICTORY_RECORD_TEXTURES: a view heap without a strides buffer");
             return;

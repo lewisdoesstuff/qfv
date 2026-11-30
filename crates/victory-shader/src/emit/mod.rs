@@ -158,6 +158,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use lower::set_host_max_wave;
 pub use record_map::{
+    RECORD_BUFFERS_LOG, RECORD_BUFFERS_LOG_AT, RECORD_BUFFERS_MARKS_AT, RECORD_BUFFERS_VERIFY_AT,
     RECORD_DYNAMIC_BASE, RECORD_MAP_BUCKET, RECORD_MAP_BUFFER_BYTES, RECORD_MAP_BYTES,
     RECORD_MAP_GROUP_HLSL, RECORD_MAP_GROUPS, RECORD_MAP_GROUPS_LOG2, RECORD_MAP_KEYS_AT,
     RECORD_MAP_TOMB, RECORD_MAP_WAYS, RECORD_VERIFY_DWORDS, RECORD_VIEW_TAG, SLOT_RECORD_MAP,
@@ -167,14 +168,15 @@ pub use rect::rect_list_gs;
 pub use sampler::StaticSampler;
 pub use shader::{CBV_ROWS_MISSED, SLOT_CBV_ROWS, SLOT_CBV_ROWS_COUNT, constants_aligned};
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, RECORD_BUFFER_TAG, RECORD_GEN_AT, RECORD_GEN_BITS,
-    RECORD_INDEX_BITS, RECORD_TEXTURE_NULLS, RECORD_TEXTURES_AT, RECORD_VIEW_BASE_AT,
-    RECORD_VIEW_SLOTS, RECORD_WINDOW_BYTES, RECORD_WINDOW_STEP_LOG2, RECORD_WINDOWS_AT,
-    RECORD_WINDOWS_TABLE, ROOT_CBV_SPACE, ROOT_CBV0, ROOT_PARAMS_DWORDS, ROOT_SRV0, SAMPLER_SPACE,
-    SLOT_ADDRESSES_AT, SLOT_FAULTS, SLOT_MEMORY, SLOT_RECORDS, SLOT_ROOT_PARAMS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_VIEW_AT, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE,
-    USER_VIEW_ADDRESS, USER_VIEW_BIAS, constants_raw, record_buffer_check, set_view_heap_limit,
-    view_heap_limit,
+    MEMORY_FAULTS, MEMORY_PAGES, RECORD_GEN_AT, RECORD_GEN_BITS, RECORD_INDEX_BITS,
+    RECORD_TEXTURE_NULLS, RECORD_TEXTURES_AT, RECORD_VIEW_BASE_AT, RECORD_VIEW_SLOTS,
+    RECORD_WINDOW_BYTES, RECORD_WINDOW_END_SLACK, RECORD_WINDOW_STEP_LOG2, RECORD_WINDOWS_AT,
+    RECORD_WINDOWS_PER_PART, RECORD_WINDOWS_TABLE, ROOT_CBV_SPACE, ROOT_CBV0, ROOT_PARAMS_DWORDS,
+    ROOT_SRV0, RecordRoute, SAMPLER_SPACE, SLOT_ADDRESSES_AT, SLOT_FAULTS, SLOT_MEMORY,
+    SLOT_RECORDS, SLOT_ROOT_PARAMS, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_VIEW_AT,
+    USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    constants_raw, record_buffer_check, record_buffer_pages, record_buffer_route,
+    record_buffer_windowed, record_window_bytes, set_view_heap_limit, view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -292,6 +294,7 @@ const TRANSLATION_SWITCHES: &[&str] = &[
     "VICTORY_RECORD_ROOTS_ONLY",
     "VICTORY_RECORD_VIEWS_VERIFY",
     "VICTORY_RECORD_BUFFERS",
+    "VICTORY_RECORD_BUFFERS_VERIFY",
 ];
 
 /// For a cube sample with gradients: whether its level is log2 of the
@@ -345,6 +348,20 @@ pub fn record_roots_on() -> bool {
 /// records' inline address, size and stride, and the windows.
 pub fn record_buffers_on() -> bool {
     lower::raw_cbv::record_buffers()
+}
+
+/// `VICTORY_RECORD_BUFFERS_VERIFY=1` (with [`record_buffers_on`]): reads
+/// through windows are compared with the views' own slots on the card
+/// (`RECORD_BUFFERS_VERIFY_AT`); the host makes every slot.
+pub fn record_buffers_verify_on() -> bool {
+    lower::raw_cbv::record_buffers_verify()
+}
+
+/// [`translate`] with `VICTORY_RECORD_BUFFERS` left out of this program
+/// alone (`VICTORY_RECORD_BUFFERS_SKIP`: the host keys its cache entry
+/// apart): its table buffers are read as without the switch.
+pub fn translate_without_record_buffers(container: &[u8]) -> Result<HostShader, ShaderError> {
+    lower::raw_cbv::without_record_buffers(|| translate(container))
 }
 
 /// Whether `VICTORY_RECORD_VIEWS=1` (with `VICTORY_SLOT_VIEW=1`): views read through a table
@@ -452,6 +469,11 @@ pub struct HostShader {
     pub root_uavs: Vec<u8>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
+    /// `VICTORY_RECORD_BUFFERS=1` (stage 2a): the table buffers read untyped
+    /// that the shader reads by their record on the card, by their place
+    /// among the program's table SRVs (slice P's `j`): the host neither
+    /// binds a root SRV for them nor makes their title slots.
+    pub record_srvs: Vec<u8>,
 }
 
 /// Root SRVs that are the host's own (not a title view): root descriptors in
@@ -1370,6 +1392,7 @@ fn emit_program(
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
+        record_srvs: l.record_srvs,
     };
     Ok((shader, wave_size))
 }
@@ -1892,6 +1915,7 @@ mod tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            record_srvs: Vec::new(),
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -1904,6 +1928,7 @@ mod tests {
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
+                record_srvs: Vec::new(),
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -2193,6 +2218,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+                record_srvs: Vec::new(),
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [

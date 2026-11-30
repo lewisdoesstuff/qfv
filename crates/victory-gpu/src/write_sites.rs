@@ -161,7 +161,7 @@ struct Aligned16(CONTEXT);
 /// The faulting instruction and up to `DEPTH - 1` return addresses above
 /// it, by each image's unwind data (a frame without it is taken to have
 /// its return address at `rsp`). Stops at the stack's bounds.
-fn frames_of(context: &CONTEXT) -> [usize; DEPTH] {
+pub(crate) fn frames_of(context: &CONTEXT) -> [usize; DEPTH] {
     let mut out = [0usize; DEPTH];
     let (mut low, mut high) = (0usize, 0usize);
     // SAFETY: writes the current thread's stack bounds.
@@ -930,6 +930,27 @@ impl Modules {
             None => format!("{address:#x}"),
         }
     }
+}
+
+/// The modules seen so far, for [`in_title_image`] and [`code_name`].
+static NAMES: Mutex<Option<Modules>> = Mutex::new(None);
+
+/// Whether `address` is in a title image.
+pub(crate) fn in_title_image(address: usize) -> bool {
+    NAMES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Modules::default)
+        .in_title(address)
+}
+
+/// `module+rva` of a code address.
+pub(crate) fn code_name(address: usize) -> String {
+    NAMES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Modules::default)
+        .name(address)
 }
 
 fn module_at(address: usize) -> Option<Module> {

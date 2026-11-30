@@ -32,6 +32,8 @@ use windows_sys::core::BOOL;
 
 use crate::{HleModule, hle_export};
 
+mod ring;
+
 const MIB: usize = 1 << 20;
 
 /// Whether we run under Wine (its ntdll exports `wine_get_version`).
@@ -155,6 +157,12 @@ fn virtual_alloc(
     let placeholder = kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
+            // Stage 1's P-C (`VICTORY_RING_HOME`): the title's 0x8404 ring,
+            // split off a placeholder, becomes an arena shared with the card
+            // at its address.
+            if ring::ring_split(asked_protect, size) {
+                ring::carve_ring(base as usize, size, asked_protect);
+            }
             // Part of a placeholder the title split: it stays one.
             return base;
         }
@@ -220,6 +228,11 @@ fn virtual_alloc(
     }
     if base.is_null() && !at.is_null() {
         victory_gpu::title_memory_reserved(at as usize, size, asked_protect, asked_kind);
+        // Its extent, for the ring's home (`ring`): the rest of it after the
+        // ring's split.
+        if kind & MEM_RESERVE_PLACEHOLDER != 0 {
+            ring::reserved(at as usize, size);
+        }
     }
     if base.is_null() {
         tracing::debug!(
@@ -543,6 +556,7 @@ impl Drop for Section {
 /// stays written; the caller writes the whole range again its own way).
 /// Under the physical-page lock, so no view changes meanwhile.
 fn write_alias(at: usize, data: &[u8]) -> bool {
+    victory_gpu::pool_census_ours(0, at, data.len());
     let physical = physical();
     let _held = Held(std::time::Instant::now(), data.len());
     let mut done = 0;
@@ -613,6 +627,9 @@ struct Physical {
     /// card reads them and has them filled afterwards by DirectStorage,
     /// which writes through views of our own.
     shown: HashMap<(usize, usize), Vec<usize>>,
+    /// Pages the ring's arena shows (`ring`, `VICTORY_RING_HOME`): by
+    /// address, the page. Not views: the arena holds a copy of each.
+    homed: BTreeMap<usize, Slice>,
 }
 
 static PHYSICAL: LazyLock<Mutex<Physical>> = LazyLock::new(|| {
@@ -1064,6 +1081,8 @@ pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize
 /// the bytes are there, and without the page table's lock ([`shown_at`]
 /// takes and leaves it).
 pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
+    // The ring's arena holds copies of its pages (`ring`): the bytes there.
+    ring::storage_written(pages, offset, len);
     for (at, bytes) in shown_at(pages, offset, len) {
         victory_gpu::title_memory_written(at, bytes, true);
     }
@@ -1202,6 +1221,9 @@ fn map_alias_now(to: u64, from: u64, len: u64) -> bool {
     let (to, from, len) = (to as usize, from as usize, len as usize);
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
     let mut physical = Changing::new();
+    if victory_gpu::ring_home_inside(to, len) {
+        ring::queue_remap(to);
+    }
     unmap(&mut physical, to, len);
     for k in (0..len).step_by(PAGE) {
         if from == 0 {
@@ -1217,6 +1239,7 @@ fn map_alias_now(to: u64, from: u64, len: u64) -> bool {
                 index: s.index + (at - base) / PAGE,
                 section: s.section.clone(),
             })
+            .or_else(|| ring::slice_at(&physical, at))
         else {
             return false;
         };
@@ -1232,6 +1255,10 @@ fn map_alias_now(to: u64, from: u64, len: u64) -> bool {
 fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     use super::dstorage::prof::Phase;
     use super::dstorage::prof::timed;
+    // The ring's arena holds no placeholder: its pages are copies (`ring`).
+    if victory_gpu::ring_home_inside(base, len) {
+        return ring::map_into(physical, base, len, slice);
+    }
     let kernel = std::time::Instant::now();
     // SAFETY: splits the placeholder around the range (failing harmlessly
     // when the range is the whole placeholder), then maps the section
@@ -1296,16 +1323,96 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
             (slice.index * PAGE) as u64,
         );
     });
+    let census = victory_gpu::pool_census_on();
+    let class = if census {
+        victory_gpu::pool_census_class(base)
+    } else {
+        0
+    };
+    if census {
+        MAPS[class][0].fetch_add(1, Ordering::Relaxed);
+        MAPS[class][1].fetch_add(len.div_ceil(PAGE), Ordering::Relaxed);
+    }
     for k in 0..len.div_ceil(PAGE) {
-        physical
-            .shown
-            .entry(slice.key(k))
-            .or_default()
-            .push(base + k * PAGE);
+        let at = physical.shown.entry(slice.key(k)).or_default();
+        if census && !at.is_empty() {
+            MAPS[class][4].fetch_add(1, Ordering::Relaxed);
+        }
+        // A page the ring's arena shows too: its bytes are the arena's.
+        if !physical.homed.is_empty()
+            && let Some(&homed) = at.iter().find(|a| physical.homed.contains_key(a))
+        {
+            ring::aliased(homed, base + k * PAGE);
+        }
+        at.push(base + k * PAGE);
     }
     physical.views.insert(base, (len, slice));
     super::dstorage::prof::VIEWS.store(physical.views.len(), Ordering::Relaxed);
+    alias_census(physical);
     true
+}
+
+/// `VICTORY_POOL_CENSUS=1` (U4 of the CPU redesign): every ~10 s, how many
+/// of the title's physical pages show at more than one address now, and at
+/// how many in all.
+/// U4's mappings since the last line, by class (0x801, 0x8404, 0x2404,
+/// other): map calls, pages mapped, unmap calls, pages unmapped, pages
+/// mapped that showed somewhere already.
+static MAPS: [[AtomicUsize; 5]; 4] = [const { [const { AtomicUsize::new(0) }; 5] }; 4];
+
+fn alias_census(physical: &Physical) {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    if !victory_gpu::pool_census_on() {
+        return;
+    }
+    let secs = {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(t) = *last else {
+            *last = Some(std::time::Instant::now());
+            return;
+        };
+        if t.elapsed().as_secs_f64() < 5.0 {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+        t.elapsed().as_secs_f64().max(1e-3)
+    };
+    // By class of the page's first address: pages, aliased pages, the most
+    // addresses for one page.
+    let mut by = [[0usize; 3]; 4];
+    for at in physical.shown.values() {
+        let Some(&first) = at.first() else { continue };
+        let c = victory_gpu::pool_census_class(first);
+        by[c][0] += 1;
+        if at.len() > 1 {
+            by[c][1] += 1;
+        }
+        by[c][2] = by[c][2].max(at.len());
+    }
+    let names = ["0x801 pool", "0x8404 ring", "0x2404 views", "other"];
+    let rows: Vec<String> = (0..4)
+        .map(|c| {
+            let m = MAPS[c].each_ref().map(|a| a.swap(0, Ordering::Relaxed) as f64 / secs);
+            format!(
+                "{}: {} pages shown ({} MB), {} at more than one address (at most {}); a second: {:.1} maps ({:.1} pages a call), {:.1} unmaps ({:.1} pages a call), {:.1} pages mapped that showed elsewhere already",
+                names[c],
+                by[c][0],
+                by[c][0] * PAGE >> 20,
+                by[c][1],
+                by[c][2],
+                m[0],
+                m[1] / m[0].max(1e-9),
+                m[2],
+                m[3] / m[2].max(1e-9),
+                m[4]
+            )
+        })
+        .collect();
+    tracing::info!(
+        "pool census mappings ({} views): {}",
+        physical.views.len(),
+        rows.join("; ")
+    );
 }
 
 /// Commits the section pages a view shows (once per page, whichever view).
@@ -1365,7 +1472,16 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
     if len == 0 {
         return;
     }
+    if victory_gpu::pool_census_on() {
+        let class = victory_gpu::pool_census_class(base);
+        MAPS[class][2].fetch_add(1, Ordering::Relaxed);
+        MAPS[class][3].fetch_add(len.div_ceil(PAGE), Ordering::Relaxed);
+    }
     let end = base + len;
+    // The ring's pages there (`ring`): copies, not views.
+    if !physical.homed.is_empty() {
+        ring::unmap_in(physical, base, end);
+    }
     // Views do not overlap: the one holding `base`, then those starting
     // inside (the GPU's page mappings make one view per page).
     let first = physical
@@ -1395,6 +1511,13 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
                 if note && page >= base && page < end {
                     for &other in addresses.iter() {
                         victory_gpu::title_alias_unmapped(other, PAGE);
+                    }
+                    // The page itself, for the push (`VICTORY_S32`).
+                    if !addresses.is_empty() {
+                        victory_gpu::title_page_unmapped(
+                            slice.section.0 as usize,
+                            (slice.index + k) * PAGE,
+                        );
                     }
                 }
                 if addresses.is_empty() {

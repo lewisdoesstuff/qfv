@@ -208,6 +208,31 @@ pub(crate) fn record_buffers() -> bool {
     }
 }
 
+thread_local! {
+    /// `VICTORY_RECORD_BUFFERS_VERIFY` in this test thread.
+    pub(crate) static TEST_VERIFY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
+    /// This thread's translation leaves stage 2a out
+    /// (`VICTORY_RECORD_BUFFERS_SKIP`: [`crate::emit::translate_without_record_buffers`]).
+    static SKIP_RECORD_BUFFERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`record_buffers`] for the program being translated now: off for one
+/// translated with [`crate::emit::translate_without_record_buffers`].
+pub(crate) fn record_buffers_here() -> bool {
+    record_buffers() && !SKIP_RECORD_BUFFERS.with(std::cell::Cell::get)
+}
+
+/// Runs `f` with stage 2a left out of this thread's translations.
+pub(crate) fn without_record_buffers<R>(f: impl FnOnce() -> R) -> R {
+    let was = SKIP_RECORD_BUFFERS.with(|c| c.replace(true));
+    let r = f();
+    SKIP_RECORD_BUFFERS.with(|c| c.set(was));
+    r
+}
+
 /// Where slice P reads a table buffer: the handle, the byte of the view's
 /// first byte in it, and the view's bytes (reads at or past them give 0).
 #[derive(Clone, Copy)]
@@ -215,6 +240,53 @@ pub(crate) struct PView {
     pub(crate) h: V,
     pub(crate) base: V,
     pub(crate) bytes: V,
+    /// `VICTORY_RECORD_BUFFERS`: whether the record is read through its
+    /// window, the window's slot (else the null slot) and the view's own
+    /// slot (else the null slot).
+    pub(crate) split: Option<Split>,
+}
+
+/// A table buffer read by record ([`PView::split`]).
+#[derive(Clone, Copy)]
+pub(crate) struct Split {
+    /// Read through its window.
+    pub(crate) ok: V,
+    /// The window's slot where `ok`, else the null slot.
+    pub(crate) window_only: V,
+    /// The view's own slot where not `ok`, else the null slot.
+    pub(crate) slot_only: V,
+    /// The record's address, bits 0-31 and 32-39.
+    pub(crate) lo: V,
+    pub(crate) hi: V,
+    /// Its window is the home arena's (else the table's).
+    pub(crate) home: V,
+    /// Verifying: the host made the view's slot for this record at the
+    /// draw (else true).
+    pub(crate) made: V,
+    /// Verifying: the slot read beside the window's, the view's own where
+    /// `made`, else the null slot.
+    pub(crate) verify_slot: V,
+}
+
+/// `VICTORY_RECORD_BUFFERS_VERIFY=1` (part of the cache's key; main, after
+/// run 822): a read through a window also reads the view's own slot (made
+/// by the host for every record then) and counts where the two differ, by
+/// window, into the root UAV `SLOT_RECORD_VERIFY` from
+/// [`crate::emit::RECORD_BUFFERS_VERIFY_AT`], logging the first records'
+/// addresses.
+pub(crate) fn record_buffers_verify() -> bool {
+    #[cfg(test)]
+    {
+        TEST_VERIFY.with(std::cell::Cell::get) && record_buffers()
+    }
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            record_buffers()
+                && std::env::var_os("VICTORY_RECORD_BUFFERS_VERIFY").is_some_and(|v| v == "1")
+        })
+    }
 }
 
 /// Whether a table's constant buffers and untyped buffers become root views.
@@ -263,7 +335,7 @@ impl<'a> Lower<'a> {
     /// leave the table's slot unmade exactly when the shader declares the
     /// root SRV.
     pub(super) fn p_root(&self, u: Option<&UsedResource>) -> Option<u32> {
-        if !roots_k() || !(slices().1 || record_buffers()) {
+        if !roots_k() || !(slices().1 || record_buffers_here()) {
             return None;
         }
         let u = u?;
@@ -349,7 +421,7 @@ impl<'a> Lower<'a> {
         off: V,
         mask: V,
         count: u32,
-    ) -> (V, V) {
+    ) -> (V, V, Option<(V, V)>) {
         let c = self.cur;
         let size = self.s.m.i32(stride);
         let at = self.s.m.bin(c, Bin::Mul, index, size);
@@ -357,9 +429,36 @@ impl<'a> Lower<'a> {
         let valid = self.p_bound(v.bytes, byte, Some((index, stride)), count);
         let byte = self.s.m.bin(c, Bin::Add, v.base, byte);
         let byte = self.inside_or_zero(valid, byte);
-        let h = v.h;
         let iu = self.s.m.undef(self.s.t.i32);
         let align = self.s.m.i32(4);
+        // By record: the window read raw, and the view's slot read as the
+        // structured view the host made there (as the program's own
+        // lowering reads it); each the null slot where the other is read.
+        // Verifying, the view's slot is read always (the host made it).
+        let verify = record_buffers_verify();
+        let (h, alt) = match v.split {
+            Some(Split {
+                ok,
+                window_only,
+                slot_only,
+                verify_slot,
+                ..
+            }) => {
+                let w = self.s.heap_handle(c, window_only, false, false, (11, 0));
+                let slot = if verify { verify_slot } else { slot_only };
+                let s = self.s.heap_handle(c, slot, false, false, (12, stride));
+                let r2 = self.s.op(
+                    c,
+                    "rawBufferLoad.f32",
+                    Attr::ReadOnly,
+                    self.s.t.res_ret,
+                    139,
+                    &[s, index, off, mask, align],
+                );
+                (w, Some((ok, r2)))
+            }
+            None => (v.h, None),
+        };
         let r = self.s.op(
             c,
             "rawBufferLoad.f32",
@@ -368,7 +467,89 @@ impl<'a> Lower<'a> {
             139,
             &[h, byte, iu, mask, align],
         );
-        (r, valid)
+        if let (true, Some(s), Some((_, r2))) = (verify, v.split, alt) {
+            self.p_verify(s, r, r2, valid);
+        }
+        (r, valid, alt)
+    }
+
+    /// `VICTORY_RECORD_BUFFERS_VERIFY`: the first dword of the window's
+    /// read `a` against the view's own slot's `b` (both `ResRet`s), where
+    /// read through the window and inside the record's bytes: counted, and
+    /// where they differ counted by window and the record's address logged.
+    pub(super) fn p_verify(&mut self, s: Split, a: V, b: V, valid: V) {
+        use crate::emit::{RECORD_BUFFERS_LOG, RECORD_BUFFERS_LOG_AT, RECORD_BUFFERS_VERIFY_AT};
+        let c = self.cur;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let x = self.s.m.extract(c, a, 0);
+        let x = self.as_int(x);
+        let y = self.s.m.extract(c, b, 0);
+        let y = self.as_int(y);
+        let windowed = self.s.m.bin(c, Bin::And, s.ok, valid);
+        let compared = self.s.m.bin(c, Bin::And, windowed, s.made);
+        let t = self.s.m.bool(true);
+        let unmade = self.s.m.bin(c, Bin::Xor, s.made, t);
+        let unmade = self.s.m.bin(c, Bin::And, windowed, unmade);
+        let differ = self.s.m.cmp(c, pred::NE, x, y);
+        let differ = self.s.m.bin(c, Bin::And, differ, compared);
+        let uav = self.s.root_uav_handle(crate::emit::SLOT_RECORD_VERIFY);
+        let iu = self.s.m.undef(self.s.t.i32);
+        let i32t = self.s.t.i32;
+        let (one, zero) = (k(self, 1), k(self, 0));
+        let add = |l: &mut Self, dword: V, value: V| -> V {
+            let two = k(l, 2);
+            let byte = l.s.m.bin(c, Bin::Shl, dword, two);
+            let op = k(l, 0);
+            l.s.op(
+                c,
+                "atomicBinOp.i32",
+                Attr::NoUnwind,
+                i32t,
+                78,
+                &[uav, op, byte, iu, iu, value],
+            )
+        };
+        let at = k(self, RECORD_BUFFERS_VERIFY_AT);
+        let n = self.s.m.select(c, compared, one, zero);
+        add(self, at, n);
+        // Read through a window, the slot not made for it (not compared).
+        let unmade_at = k(self, RECORD_BUFFERS_VERIFY_AT + 6);
+        let u = self.s.m.select(c, unmade, one, zero);
+        add(self, unmade_at, u);
+        let table_at = k(self, RECORD_BUFFERS_VERIFY_AT + 1);
+        let arena_at = k(self, RECORD_BUFFERS_VERIFY_AT + 2);
+        let which = self.s.m.select(c, s.home, arena_at, table_at);
+        let d = self.s.m.select(c, differ, one, zero);
+        add(self, which, d);
+        let log_at = k(self, RECORD_BUFFERS_VERIFY_AT + 3);
+        let i = add(self, log_at, d);
+        // The address into log entry `i` (a ring the host reads behind),
+        // where they differ, else into a scratch pair (dwords 4-5 of the
+        // counters).
+        let ring = k(self, RECORD_BUFFERS_LOG - 1);
+        let i = self.s.m.bin(c, Bin::And, i, ring);
+        let logged = differ;
+        let i2 = self.s.m.bin(c, Bin::Shl, i, one);
+        let first = k(self, RECORD_BUFFERS_LOG_AT);
+        let entry = self.s.m.bin(c, Bin::Add, first, i2);
+        let scratch = k(self, RECORD_BUFFERS_VERIFY_AT + 4);
+        let dword = self.s.m.select(c, logged, entry, scratch);
+        let two = k(self, 2);
+        let byte = self.s.m.bin(c, Bin::Shl, dword, two);
+        let arena_bit = k(self, 1 << 8);
+        let tagged = self.s.m.bin(c, Bin::Or, s.hi, arena_bit);
+        let hi = self.s.m.select(c, s.home, tagged, s.hi);
+        let void = self.s.t.void;
+        let mask = self.s.m.i8(3);
+        let align = k(self, 4);
+        self.s.op(
+            c,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            void,
+            140,
+            &[uav, byte, iu, s.lo, hi, iu, iu, mask, align],
+        );
     }
 
     /// `byte` where `valid`, else 0: the address a root view is read at.
@@ -427,24 +608,33 @@ impl<'a> Lower<'a> {
     /// in dword 16 + j of the parameters, or with [`record_buffers`] the
     /// window its record names ([`Lower::record_buffer`]).
     pub(super) fn p_view(&mut self, j: u32, src: &Source) -> Result<PView, Why> {
-        if record_buffers() {
+        if record_buffers_here() {
             let Source::Loaded { load, first } = *src else {
                 return Err("a table buffer read by record not loaded from its table");
             };
-            return self.record_buffer(load, first);
+            let v = self.record_buffer(load, first)?;
+            // The host leaves its title slot unmade (all or nothing per
+            // buffer: `p_root`).
+            self.s.record_srvs.push(j as u8);
+            return Ok(v);
         }
         let h = self
             .s
             .root_srv_handle(crate::emit::shader::ROOT_SRV0 + j as u8);
         let base = self.s.m.i32(0);
         let bytes = self.root_param(16 + j);
-        Ok(PView { h, base, bytes })
+        Ok(PView {
+            h,
+            base,
+            bytes,
+            split: None,
+        })
     }
 
     /// `VICTORY_RECORD_BUFFERS`: the window, first byte and bytes of the
     /// buffer view whose record is at dword `first` of what the scalar load
     /// at `load` reads, from the record itself on the card: its upper half
-    /// as [`crate::emit::shader::RECORD_BUFFER_TAG`] says, checked against
+    /// as `crate::emit::shader::record_buffer_check` says, checked against
     /// its lower half (the bound view heap's
     /// title memory, root SRV `SLOT_RECORDS`; the table is given at its
     /// title slots). The address picks a window: one of VICTORY_VRAM_HOME's
@@ -501,8 +691,9 @@ impl<'a> Lower<'a> {
 
     fn record_buffer_here(&mut self, load: Site, first: u8) -> Result<PView, Why> {
         use crate::emit::shader::{
-            RECORD_BUFFER_TAG, RECORD_WINDOW_BYTES, RECORD_WINDOW_STEP_LOG2, RECORD_WINDOWS_AT,
-            RECORD_WINDOWS_TABLE, SLOT_RECORDS, SLOT_STRIDES, SLOT_STRIDES_COUNT,
+            RECORD_WINDOW_BYTES, RECORD_WINDOW_STEP_LOG2, RECORD_WINDOWS_AT,
+            RECORD_WINDOWS_PER_PART, RECORD_WINDOWS_TABLE, SLOT_RECORDS, SLOT_STRIDES,
+            SLOT_STRIDES_COUNT, record_window_bytes,
         };
         let (addr, root) = self.descriptor_byte(load, first)?;
         if root != Some(RootType::Table) {
@@ -521,6 +712,22 @@ impl<'a> Lower<'a> {
             .s
             .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[addr, last]);
         self.s.m.tag(addr, Tag::Clamp);
+        let strides = self.s.root_srv_handle(SLOT_STRIDES);
+        let windows = k(self, RECORD_WINDOWS_AT);
+        let [table0, home0, home_lo, home_end] = self.load_dwords(strides, windows);
+        let more = k(self, RECORD_WINDOWS_AT - 16 * 2);
+        let [ring0, ring_lo, ring_end, dynamic_from] = self.load_dwords(strides, more);
+        // A table the host made in dynamic slots (its slot at or past the
+        // first of them) holds no title records: SLOT_VIEW's slots, and the
+        // record read is record 0's (a root SRV has no bounds: the records'
+        // buffer need not reach the dynamic run).
+        let five = k(self, 5);
+        let title_slot = self.s.m.bin(c, Bin::LShr, addr, five);
+        let dynamic = self.s.m.cmp(c, pred::IUGE, title_slot, dynamic_from);
+        let zero = k(self, 0);
+        let any_dynamic = self.s.m.cmp(c, pred::NE, dynamic_from, zero);
+        let dynamic = self.s.m.bin(c, Bin::And, dynamic, any_dynamic);
+        let addr = self.s.m.select(c, dynamic, zero, addr);
         // The record's two halves (each read inside it): dwords 0-2, and
         // 4-7, the first byte's address bits 0-31, bits 32-39 (with the
         // stride above them), the bytes, the check (dword 3 is the view's
@@ -538,25 +745,73 @@ impl<'a> Lower<'a> {
         let x2 = self.s.m.bin(c, Bin::Mul, d2, m2);
         let h = self.s.m.bin(c, Bin::Add, d0, x1);
         let h = self.s.m.bin(c, Bin::Add, h, x2);
-        let hs = self.s.m.bin(c, Bin::LShr, h, k16);
-        let h = self.s.m.bin(c, Bin::Xor, h, hs);
-        let low = k(self, 0xFFFF);
-        let h = self.s.m.bin(c, Bin::And, h, low);
-        let tagged = k(self, RECORD_BUFFER_TAG << 16);
-        let check = self.s.m.bin(c, Bin::Or, h, tagged);
-        let strides = self.s.root_srv_handle(SLOT_STRIDES);
-        let windows = k(self, RECORD_WINDOWS_AT);
-        let [table0, home0, home_lo, home_end] = self.load_dwords(strides, windows);
+        let mix = |l: &mut Self, h: V, shift: u32, by: Option<u32>| {
+            let s = k(l, shift);
+            let hs = l.s.m.bin(c, Bin::LShr, h, s);
+            let h = l.s.m.bin(c, Bin::Xor, h, hs);
+            match by {
+                Some(m) => {
+                    let m = k(l, m);
+                    l.s.m.bin(c, Bin::Mul, h, m)
+                }
+                None => h,
+            }
+        };
+        let h = mix(self, h, 16, Some(0x85EB_CA6B));
+        let h = mix(self, h, 13, Some(0xC2B2_AE35));
+        let check = mix(self, h, 16, None);
+        // Dword 0 ours too (a console descriptor the title placed has no tag).
+        let view_tag = k(self, crate::emit::RECORD_VIEW_TAG);
+        let tagged = self.s.m.cmp(c, pred::EQ, d0, view_tag);
         // The 64 KiB title page of the first byte (title memory is below
-        // 2^48), whether it is the arena's, and the page in the run.
+        // 2^40), whether it is VRAM home's class C arena's or the ring's
+        // (`VICTORY_RING_HOME`), and the page in its run.
         let page_hi = self.s.m.bin(c, Bin::Shl, hi, k16);
         let page_lo = self.s.m.bin(c, Bin::LShr, lo, k16);
         let page = self.s.m.bin(c, Bin::Or, page_hi, page_lo);
-        let at_or_past = self.s.m.cmp(c, pred::IUGE, page, home_lo);
-        let before_end = self.s.m.cmp(c, pred::IULT, page, home_end);
-        let home = self.s.m.bin(c, Bin::And, at_or_past, before_end);
-        let into = self.s.m.bin(c, Bin::Sub, page, home_lo);
-        let page = self.s.m.select(c, home, into, page);
+        // Held in the C4 table: the view's first and last pages' bits in the
+        // host's bitmap, the raw view at the slot before the table's run
+        // (`record_buffer_pages`; a page past the bitmap reads 0: not held).
+        let low = k(self, 0xFFFF);
+        let in_page = self.s.m.bin(c, Bin::And, lo, low);
+        let span = self.s.m.bin(c, Bin::Add, in_page, size);
+        let one = k(self, 1);
+        let span = self
+            .s
+            .op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[span, one]);
+        let span = self.s.m.bin(c, Bin::Sub, span, one);
+        let span = self.s.m.bin(c, Bin::LShr, span, k16);
+        let last_page = self.s.m.bin(c, Bin::Add, page, span);
+        let bitmap_slot = self.s.m.bin(c, Bin::Sub, table0, one);
+        let bitmap = self.s.heap_handle(c, bitmap_slot, false, false, (11, 0));
+        let bit = |l: &mut Self, p: V| {
+            let three = k(l, 3);
+            let at = l.s.m.bin(c, Bin::LShr, p, three);
+            let dword = k(l, !3);
+            let at = l.s.m.bin(c, Bin::And, at, dword);
+            let word = l.load_dword(bitmap, at);
+            let thirty_one = k(l, 31);
+            let shift = l.s.m.bin(c, Bin::And, p, thirty_one);
+            l.s.m.bin(c, Bin::LShr, word, shift)
+        };
+        let first_bit = bit(self, page);
+        let last_bit = bit(self, last_page);
+        let both = self.s.m.bin(c, Bin::And, first_bit, last_bit);
+        let both = self.s.m.bin(c, Bin::And, both, one);
+        let held = self.s.m.cmp(c, pred::NE, both, zero);
+        let inside = |l: &mut Self, from: V, end: V| {
+            let a = l.s.m.cmp(c, pred::IUGE, page, from);
+            let b = l.s.m.cmp(c, pred::IULT, page, end);
+            l.s.m.bin(c, Bin::And, a, b)
+        };
+        let home = inside(self, home_lo, home_end);
+        let ring = inside(self, ring_lo, ring_end);
+        let t = self.s.m.bool(true);
+        let not_home = self.s.m.bin(c, Bin::Xor, home, t);
+        let ring = self.s.m.bin(c, Bin::And, ring, not_home);
+        let from = self.s.m.select(c, ring, ring_lo, zero);
+        let from = self.s.m.select(c, home, home_lo, from);
+        let page = self.s.m.bin(c, Bin::Sub, page, from);
         // Window w of the run (one every 2^28 bytes: 2^12 pages), and the
         // first byte's place in it.
         let page_bits = k(self, RECORD_WINDOW_STEP_LOG2 - 16);
@@ -567,26 +822,110 @@ impl<'a> Lower<'a> {
         let low = k(self, 0xFFFF);
         let b = self.s.m.bin(c, Bin::And, lo, low);
         let base = self.s.m.bin(c, Bin::Or, p, b);
-        // Whole in the window: base + size <= the window's bytes (base is
-        // below 2^28, so a size of at most 2^28 always is).
-        let room = k(self, RECORD_WINDOW_BYTES);
+        // Whole in the window: base + size <= the window's bytes
+        // (`record_window_bytes`: 2^29, but a C4 part's last two end 64
+        // bytes short of its 4 GiB; base is below 2^28).
+        let per_part = k(self, RECORD_WINDOWS_PER_PART - 1);
+        let i = self.s.m.bin(c, Bin::And, w, per_part);
+        let is_last = self.s.m.cmp(c, pred::EQ, i, per_part);
+        let second = k(self, RECORD_WINDOWS_PER_PART - 2);
+        let is_second = self.s.m.cmp(c, pred::EQ, i, second);
+        let full = k(self, RECORD_WINDOW_BYTES);
+        let last_bytes = k(self, record_window_bytes(RECORD_WINDOWS_PER_PART - 1));
+        let second_bytes = k(self, record_window_bytes(RECORD_WINDOWS_PER_PART - 2));
+        let room = self.s.m.select(c, is_second, second_bytes, full);
+        let room = self.s.m.select(c, is_last, last_bytes, room);
+        // A base in the last window's 64 short bytes is outside it.
+        let inside = self.s.m.cmp(c, pred::IULE, base, room);
         let room = self.s.m.bin(c, Bin::Sub, room, base);
         let whole = self.s.m.cmp(c, pred::IULE, size, room);
+        let whole = self.s.m.bin(c, Bin::And, whole, inside);
         let ours = self.s.m.cmp(c, pred::EQ, tag, check);
-        // Inside the table's 2^37 bytes when not the arena's.
+        let ours = self.s.m.bin(c, Bin::And, ours, tagged);
+        // Inside the table's 2^37 bytes when neither arena's.
         let windows = k(self, RECORD_WINDOWS_TABLE);
         let in_table = self.s.m.cmp(c, pred::IULT, w, windows);
-        let placed = self.s.m.bin(c, Bin::Or, home, in_table);
+        let in_table = self.s.m.bin(c, Bin::And, in_table, held);
+        let placed = self.s.m.bin(c, Bin::Or, home, ring);
+        let placed = self.s.m.bin(c, Bin::Or, placed, in_table);
         let ok = self.s.m.bin(c, Bin::And, ours, whole);
         let ok = self.s.m.bin(c, Bin::And, ok, placed);
-        let first_slot = self.s.m.select(c, home, home0, table0);
-        let slot = self.s.m.bin(c, Bin::Add, first_slot, w);
-        let slot = self.s.m.select(c, ok, slot, table0);
-        let zero = k(self, 0);
-        let bytes = self.s.m.select(c, ok, size, zero);
+        let not_dynamic = self.s.m.bin(c, Bin::Xor, dynamic, t);
+        let ok = self.s.m.bin(c, Bin::And, ok, not_dynamic);
+        let first_slot = self.s.m.select(c, ring, ring0, table0);
+        let first_slot = self.s.m.select(c, home, home0, first_slot);
+        let window = self.s.m.bin(c, Bin::Add, first_slot, w);
+        // Not read by record (no record, not whole in a window, no window,
+        // or a dynamic table): the view at its slot, which the host makes
+        // for exactly these (`record_windows::route`, the same rules),
+        // bounded by its own descriptor.
+        let fallback = self.heap_index(load, first, false)?;
+        let slot = self.s.m.select(c, ok, window, fallback);
+        let all = k(self, u32::MAX);
+        let bytes = self.s.m.select(c, ok, size, all);
         let base = self.s.m.select(c, ok, base, zero);
         let h = self.s.heap_handle(c, slot, false, false, (11, 0));
-        Ok(PView { h, base, bytes })
+        // For reads by index of a structured view: the window alone (the
+        // null slot where not read by record) and the slot alone (the null
+        // slot where read by record), each read with its own kind
+        // (`p_indexed`): the host's slot view is structured there, and a raw
+        // read of it is not the read the program's own lowering makes.
+        let limit = crate::emit::shader::view_heap_limit();
+        let null = k(self, if limit == 0 { u32::MAX } else { limit });
+        let window_only = self.s.m.select(c, ok, window, null);
+        let slot_only = self.s.m.select(c, ok, null, fallback);
+        // Verifying (main, after run 831): whether the host made the view's
+        // slot for this record at the draw (its check at the title slot's
+        // mark, `record_windows::verify::mark`); where not, the slot read
+        // beside the window's is the null slot's (a slot never made, or
+        // made for another record, may hold anything: 827 and 831 hung).
+        let (made, verify_slot) = if record_buffers_verify() {
+            let uav = self.s.root_uav_handle(crate::emit::SLOT_RECORD_VERIFY);
+            let marks = k(self, crate::emit::RECORD_BUFFERS_MARKS_AT);
+            let at = self.s.m.bin(c, Bin::Add, marks, title_slot);
+            let two = k(self, 2);
+            let at = self.s.m.bin(c, Bin::Shl, at, two);
+            let mark = self.load_dword(uav, at);
+            let made = self.s.m.cmp(c, pred::EQ, mark, check);
+            // Not read by record: the slot as without verifying.
+            let gated = self.s.m.select(c, made, fallback, null);
+            (made, self.s.m.select(c, ok, gated, fallback))
+        } else {
+            (t, fallback)
+        };
+        Ok(PView {
+            h,
+            base,
+            bytes,
+            split: Some(Split {
+                ok,
+                window_only,
+                slot_only,
+                lo,
+                hi,
+                home,
+                made,
+                verify_slot,
+            }),
+        })
+    }
+
+    /// Dword 0 of raw buffer `h` at byte `at`.
+    fn load_dword(&mut self, h: V, at: V) -> V {
+        let c = self.cur;
+        let iu = self.s.m.undef(self.s.t.i32);
+        let mask = self.s.m.i8(1);
+        let align = self.s.m.i32(4);
+        let r = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, at, iu, mask, align],
+        );
+        let x = self.s.m.extract(c, r, 0);
+        self.as_int(x)
     }
 
     /// Dwords 0-3 of raw buffer `h` at byte `at` (a uniform read).
