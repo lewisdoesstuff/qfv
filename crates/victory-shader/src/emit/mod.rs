@@ -306,6 +306,9 @@ const TRANSLATION_SWITCHES: &[&str] = &[
     "VICTORY_SMINMAX_SCC",
     // Implicit sample levels in compute from thread quads (`lower/memory_ops.rs`), off unless `=1`.
     "VICTORY_COMPUTE_QUAD_LOD",
+    // The water light's tile lists, a slot a lane (`water_tile_slots.rs`; on unless `=0`).
+    // It was read without being in the key (found 11-30).
+    "VICTORY_WATER_TILE_SLOTS",
 ];
 
 /// For a cube sample with gradients: whether its level is log2 of the
@@ -1634,6 +1637,10 @@ mod tests {
             "VICTORY_EMIT_DUMP",
             "VICTORY_REF_VS",
             "VICTORY_REF_PS",
+            // Read by tests only (`record_buffers_tests.rs`, `record_views_tests.rs`).
+            "VICTORY_RB_DUMP_IN",
+            "VICTORY_RB_DUMP_OUT",
+            "VICTORY_D1_SAMPLE",
         ];
         fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
             for e in std::fs::read_dir(dir).unwrap().flatten() {
