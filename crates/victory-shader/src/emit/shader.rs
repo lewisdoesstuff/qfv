@@ -639,6 +639,11 @@ impl Shader {
         if passes == 0 {
             return;
         }
+        // Before the passes (it reads the lowering's guard tags); the selects
+        // it leaves unused go with the dead-code pass.
+        if passes & super::bitcode::opt::DEAD != 0 && super::bitcode::guards::on() {
+            self.m.trim_guards();
+        }
         self.m.optimise(passes);
         let used = self.m.usage();
         for (flag, used) in [
