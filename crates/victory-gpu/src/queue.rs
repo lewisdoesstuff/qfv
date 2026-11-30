@@ -1677,6 +1677,7 @@ extern "system" fn present(
                 );
             }
         });
+        crate::samestores::follow();
     }
     hr
 }
