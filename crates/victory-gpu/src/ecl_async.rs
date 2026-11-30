@@ -229,6 +229,8 @@ fn expander() {
             item
         };
         crate::gating_priority::apply();
+        #[cfg(windows)]
+        crate::signal_times::picked(item.id);
         let lists: Vec<This> = item.lists.iter().map(|&l| l as This).collect();
         crate::queue::expand(item.queue as This, item.id, &lists, item.uploads);
         {

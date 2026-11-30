@@ -975,6 +975,8 @@ pub(crate) fn expand(this: This, id: u64, lists: &[This], uploads: Vec<crate::li
     {
         Some(at) => {
             held.splice(at..=at, pieces);
+            #[cfg(windows)]
+            crate::signal_times::resolved(id);
         }
         None => {
             static ONCE: AtomicBool = AtomicBool::new(false);
@@ -1487,7 +1489,13 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::fence::pace::signal_called(fence as usize, value);
     #[cfg(windows)]
-    crate::signal_times::called(fence as usize, value);
+    if crate::signal_times::on() && !this.is_null() {
+        let pending = lock(&queue(this).held).iter().rev().find_map(|h| match h {
+            Held::Pending(id) => Some(*id),
+            _ => None,
+        });
+        crate::signal_times::called(fence as usize, value, pending);
+    }
     // A queue that waits signals after what it holds.
     #[cfg(windows)]
     if hold(this, || Held::Signal(fence as usize, value)) {

@@ -29,6 +29,9 @@ pub(crate) fn on() -> bool {
 struct Stamp {
     called: Instant,
     sent: Option<(Instant, u64)>,
+    /// The newest submission ahead of it still being taken apart and
+    /// recorded (`VICTORY_ECL_ASYNC`'s mark), if any.
+    pending: Option<u64>,
 }
 
 #[derive(Default)]
@@ -40,6 +43,15 @@ struct State {
     to_card: Vec<u64>,
     landing: Vec<u64>,
     total: Vec<u64>,
+    /// Of `held`: until the newest submission ahead was picked by the
+    /// expander (its recordings done), expanded (its mark resolved), and
+    /// from there until sent (the submitting thread's serial release).
+    recording: Vec<u64>,
+    expanding: Vec<u64>,
+    after: Vec<u64>,
+    /// When each submission was picked and when its mark was resolved.
+    picked: HashMap<u64, Instant>,
+    resolved: HashMap<u64, Instant>,
     /// Set with no `sent` (not behind any flight) and not called through
     /// the queue (CPU `Signal`s).
     direct: u64,
@@ -57,8 +69,9 @@ fn state<R>(f: impl FnOnce(&mut State) -> R) -> R {
     f(s.get_or_insert_with(State::default))
 }
 
-/// The title called `Signal(fence, value)` on a queue.
-pub(crate) fn called(fence: usize, value: u64) {
+/// The title called `Signal(fence, value)` on a queue, behind the
+/// submission marked `pending` still being recorded, if any.
+pub(crate) fn called(fence: usize, value: u64, pending: Option<u64>) {
     if !on() {
         return;
     }
@@ -70,9 +83,39 @@ pub(crate) fn called(fence: usize, value: u64) {
                 Stamp {
                     called: now,
                     sent: None,
+                    pending,
                 },
             );
         }
+    });
+}
+
+/// `victory-ecl` picked the submission marked `id`: its recordings are
+/// done ([`resolved`] when its parts are in the line).
+pub(crate) fn picked(id: u64) {
+    stamp(id, true);
+}
+
+/// The submission marked `id` has been taken apart, its parts in its line.
+pub(crate) fn resolved(id: u64) {
+    stamp(id, false);
+}
+
+fn stamp(id: u64, picked: bool) {
+    if !on() {
+        return;
+    }
+    let now = Instant::now();
+    state(|s| {
+        let map = if picked {
+            &mut s.picked
+        } else {
+            &mut s.resolved
+        };
+        if map.len() > 8192 {
+            map.clear();
+        }
+        map.insert(id, now);
     });
 }
 
@@ -103,14 +146,28 @@ pub(crate) fn set(fence: usize, value: u64) {
             Some(Stamp {
                 called,
                 sent: Some((sent, behind)),
+                pending,
             }) => {
                 let done = card_done(behind).unwrap_or(now).max(sent).min(now);
+                let at = |m: &HashMap<u64, Instant>| {
+                    pending
+                        .and_then(|id| m.get(&id).copied())
+                        .unwrap_or(called)
+                        .clamp(called, sent)
+                };
+                let picked = at(&s.picked);
+                let resolved = at(&s.resolved).max(picked);
+                s.recording.push(us(called, picked));
+                s.expanding.push(us(picked, resolved));
+                s.after.push(us(resolved, sent));
                 s.held.push(us(called, sent));
                 s.to_card.push(us(sent, done));
                 s.landing.push(us(done, now));
                 s.total.push(us(called, now));
             }
-            Some(Stamp { called, sent: None }) => {
+            Some(Stamp {
+                called, sent: None, ..
+            }) => {
                 s.held.push(us(called, now));
                 s.to_card.push(0);
                 s.landing.push(0);
@@ -132,7 +189,15 @@ pub(crate) fn set(fence: usize, value: u64) {
             stat(&mut s.total),
             s.direct as f64 / secs,
             s.pending.len(),
+            [
+                stat(&mut s.recording),
+                stat(&mut s.expanding),
+                stat(&mut s.after),
+            ],
         );
+        s.recording.clear();
+        s.expanding.clear();
+        s.after.clear();
         s.held.clear();
         s.to_card.clear();
         s.landing.clear();
@@ -140,11 +205,17 @@ pub(crate) fn set(fence: usize, value: u64) {
         s.direct = 0;
         Some(out)
     });
-    if let Some((rate, held, to_card, landing, total, direct, pending)) = line {
+    if let Some((rate, held, to_card, landing, total, direct, pending, [rec, exp, after])) = line {
         tracing::info!(
-            "signal times (VICTORY_SIGNAL_TIMES): {rate:.1} queue signals/s; ms mean (p90): held in the queue until sent {:.1} ({:.1}), sent until the card ran its flight {:.1} ({:.1}), card done until the fence is set {:.1} ({:.1}), call to set {:.1} ({:.1}); {direct:.1}/s set with no queue call; {pending} pending",
+            "signal times (VICTORY_SIGNAL_TIMES): {rate:.1} queue signals/s; ms mean (p90): held in the queue until sent {:.1} ({:.1}) [until the submission ahead was recorded and picked by victory-ecl {:.1} ({:.1}), taken apart {:.1} ({:.1}), then until our submitting thread sent it {:.1} ({:.1})], sent until the card ran its flight {:.1} ({:.1}), card done until the fence is set {:.1} ({:.1}), call to set {:.1} ({:.1}); {direct:.1}/s set with no queue call; {pending} pending",
             held.0,
             held.1,
+            rec.0,
+            rec.1,
+            exp.0,
+            exp.1,
+            after.0,
+            after.1,
             to_card.0,
             to_card.1,
             landing.0,
