@@ -526,6 +526,15 @@ impl<'a> Lower<'a> {
         self.s.flags |= flags::WAVE_OPS;
         let count = |l: &mut Self, b: V| l.s.op(c, "waveAllOp", Attr::NoUnwind, i32t, 135, &[b]);
         let n = count(self, compared);
+        // The discriminator (main, after run 835: no counts at all): every
+        // read by record; those the card reads through a window, before the
+        // bounds and the mark; and those it reads at the slot whose mark is
+        // the record's (the host routed them through a window).
+        let all = count(self, t);
+        let card_ok = count(self, s.ok);
+        let card_not_ok = self.s.m.bin(c, Bin::Xor, s.ok, t);
+        let host_window = self.s.m.bin(c, Bin::And, card_not_ok, s.made);
+        let host_window = count(self, host_window);
         let u = count(self, unmade);
         let dt = count(self, differ_table);
         let da = count(self, differ_arena);
@@ -593,6 +602,9 @@ impl<'a> Lower<'a> {
         add(self, RECORD_BUFFERS_VERIFY_AT + 2, da);
         // Read through a window, the slot not made for it (not compared).
         add(self, RECORD_BUFFERS_VERIFY_AT + 6, u);
+        add(self, RECORD_BUFFERS_VERIFY_AT + 7, card_ok);
+        add(self, RECORD_BUFFERS_VERIFY_AT + 8, host_window);
+        add(self, RECORD_BUFFERS_VERIFY_AT + 9, all);
         // One record a wave into the log (a ring the host reads behind),
         // where any lane differs, else into a scratch pair (dwords 4-5).
         let (one, zero) = (k(self, 1), k(self, 0));

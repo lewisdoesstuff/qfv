@@ -3897,6 +3897,11 @@ impl State {
         // none yet: C4-3 may then hold it in the table for later draws).
         let past_cap = index >= host.count();
         crate::record_windows::note_slot(copy.is_none(), !past_cap);
+        // Verifying: not the record's mark (a mark left from a window route
+        // would read as the routes disagreeing).
+        if victory_shader::emit::record_buffers_verify_on() {
+            crate::descriptor::host::record_views::mark_store(index, !words[7]);
+        }
         if !past_cap {
             self.table_entry(list, u, compute);
         }

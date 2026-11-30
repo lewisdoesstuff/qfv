@@ -695,6 +695,16 @@ fn a_dispatch_reads_what_the_one_before_it_wrote_through_its_shader_view() {
     if crate::record_windows::on() {
         eprintln!("home flip: walk {:?}", crate::record_windows::walk_counts());
     }
+    // `VICTORY_RECORD_BUFFERS_VERIFY=1`: the card's counters as of the last
+    // copy (ahead of the last submission): compared, differing (table,
+    // arena), log, -, -, not made, through a window, routes disagreeing,
+    // all reads by record.
+    if victory_shader::emit::record_buffers_verify_on() {
+        let words: Vec<Option<u32>> = (64..74)
+            .map(crate::descriptor::host::record_views::verify_word)
+            .collect();
+        eprintln!("home flip: verify counters {words:?}");
+    }
     for w in wrong.iter().take(20) {
         eprintln!("  {w}");
     }

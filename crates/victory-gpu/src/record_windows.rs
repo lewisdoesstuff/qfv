@@ -439,7 +439,7 @@ pub(crate) mod verify {
 
     /// Where the log was read to.
     static READ_TO: Mutex<Option<u32>> = Mutex::new(None);
-    static LAST: Mutex<[u32; 4]> = Mutex::new([0; 4]);
+    static LAST: Mutex<[u32; 7]> = Mutex::new([0; 7]);
 
     /// The frame line over `frames`.
     pub(crate) fn line(frames: f64) {
@@ -452,7 +452,7 @@ pub(crate) mod verify {
         let word = crate::descriptor::host::record_views::verify_word;
         // Compared, differing through a table window, through an arena's,
         // and read through a window with the slot not made for it.
-        let Some(now) = [0, 1, 2, 6]
+        let Some(now) = [0, 1, 2, 6, 7, 8, 9]
             .into_iter()
             .map(|k| word(RECORD_BUFFERS_VERIFY_AT + k))
             .collect::<Option<Vec<u32>>>()
@@ -462,7 +462,7 @@ pub(crate) mod verify {
         let Some(index) = word(RECORD_BUFFERS_VERIFY_AT + 3) else {
             return;
         };
-        let d: [u32; 4] = {
+        let d: [u32; 7] = {
             let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
             let d = std::array::from_fn(|k| now[k].wrapping_sub(last[k]));
             last.copy_from_slice(&now);
@@ -572,6 +572,18 @@ pub(crate) mod verify {
             unmade_indirect,
             f64::from(d[3]) / frames,
             top(unmade),
+        );
+        // The discriminator (main, after run 835): what the card decides,
+        // against the host's route (the mark is the record's check exactly
+        // where the walk routed it through a window).
+        tracing::info!(
+            "table buffers verify routes per frame (VICTORY_RECORD_BUFFERS_VERIFY=1): the card read {:.0} by record, {:.0} \
+             of them through a window (before the bounds and the mark), and {:.0} at the slot where the host routed the \
+             record through a window (the routes disagree); the walk routed {:.0} through windows",
+            f64::from(d[6]) / frames,
+            f64::from(d[4]) / frames,
+            f64::from(d[5]) / frames,
+            made_direct + made_indirect + unmade_direct + unmade_indirect,
         );
         tracing::info!(
             "table buffers verify per frame (VICTORY_RECORD_BUFFERS_VERIFY=1): {:.0} reads through windows compared with \
