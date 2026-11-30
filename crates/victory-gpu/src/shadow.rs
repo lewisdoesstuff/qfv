@@ -129,6 +129,9 @@ pub(crate) struct Shadow {
     /// set. Each is copied whole, with no compare, before compares resume
     /// there ([`Shadow::copy_unsynced`]). Locked inside `copied`'s lock.
     unsynced: Mutex<Option<(Vec<bool>, usize)>>,
+    /// Stage 3's moved class on the table (`crate::s31::in_class`, asked
+    /// once in [`Shadow::tabled`]).
+    class: std::sync::atomic::AtomicBool,
 }
 
 /// R1 (`inplace/R1.md`; `VICTORY_R1`, `toggled!`, off by default; flips
@@ -3988,7 +3991,13 @@ impl Shadow {
         shadow.place = Some((None, bias));
         crate::s31::copy_made(shadow.id, first, tiles, &own);
         crate::s31::placed(class);
+        shadow.class.store(class, Ordering::Relaxed);
         Some(shadow)
+    }
+
+    /// Whether the copy is stage 3's moved class on the table.
+    pub(crate) fn is_class(&self) -> bool {
+        self.class.load(Ordering::Relaxed)
     }
 
     /// Whether the copy is S3.1's placement on the table.
@@ -4117,6 +4126,7 @@ impl Shadow {
             bias: 0,
             r1: AtomicU8::new(R1_OLD),
             unsynced: Mutex::new(None),
+            class: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -4325,11 +4335,19 @@ impl Shadow {
             #[cfg(windows)]
             if self.is_table() {
                 let len = len.min(self.left(address));
-                crate::s31::gpu_wrote(address, len);
-                // S3.1 is for copies shaders only read: this one leaves the
-                // table at the next flush, and its pages stay off it.
-                let (start, all) = self.span();
-                crate::s31::written_off(start, all);
+                // The moved class: pages pushed whole and claimed whole,
+                // staying on the table whatever writes them, so its declared
+                // ranges are not S3.1's to keep (run 837: 10,200 a frame, most
+                // of the flush on the submitting thread).
+                // (`VICTORY_S3_CLASS_RANGES=1`: kept as before, for an A/B.)
+                if !self.class.load(Ordering::Relaxed) || crate::toggled!("VICTORY_S3_CLASS_RANGES")
+                {
+                    crate::s31::gpu_wrote(address, len);
+                    // S3.1 is for copies shaders only read: this one leaves
+                    // the table at the next flush, and its pages stay off it.
+                    let (start, all) = self.span();
+                    crate::s31::written_off(start, all);
+                }
                 // Declared, for lazy copy-back from the tiles
                 // (`crate::host`'s `claim_table`); never the eager way.
                 list.defer_gpu_write(self, address as usize, len as usize);

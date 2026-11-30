@@ -4577,7 +4577,8 @@ fn claim_table(
     let (mut claimed, mut left) = (0u64, 0u64);
     // Stage 3's moved class: the CPU's writes reach the tiles (and their
     // pages are guarded clean again) before the shaders' claim them.
-    let class = |s: &crate::shadow::Shadow| crate::s31::in_class(s.span().0);
+    // Asked once when the copy was put on the table.
+    let class = |s: &crate::shadow::Shadow| s.is_class();
     let began = std::time::Instant::now();
     if claim
         && declared.iter().any(|(s, _)| class(s))
