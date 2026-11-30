@@ -128,6 +128,14 @@ pub fn run(o: Options) -> Result<()> {
     if o.dry_run || compute + graphics == 0 {
         return Ok(());
     }
+    // Before anything opens a shard or the index (`library_rotate`).
+    if !o.promote_only {
+        match victory_gpu::pipeline::library_rotate(&dir) {
+            Ok(Some(line)) => println!("rotated      {line}"),
+            Ok(None) => {}
+            Err(e) => println!("rotated      not: {e}"),
+        }
+    }
     victory_gpu::pipeline::library_compile(!o.promote_only);
     // A pipeline the library's index knows to be there is not loaded: a
     // new build's first loads cost the driver ~60 ms of CPU each (30-100 s

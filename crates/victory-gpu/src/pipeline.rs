@@ -924,6 +924,14 @@ pub fn library_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     library::files(dir)
 }
 
+/// Rotates the pipeline library in `dir` when it holds more than
+/// `VICTORY_LIBRARY_BUDGET_MB` (`victory warm`, before it opens anything):
+/// a line for the report when it did. See `library::rotate_if_over`.
+#[cfg(windows)]
+pub fn library_rotate(dir: &std::path::Path) -> std::io::Result<Option<String>> {
+    library::rotate_if_over(dir)
+}
+
 /// What the pipeline library in `dir` holds on disk, a line per file.
 #[cfg(windows)]
 pub fn library_describe(dir: &std::path::Path) -> Vec<String> {

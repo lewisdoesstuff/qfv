@@ -108,12 +108,20 @@ pub(super) fn generations(dir: &Path) -> [Vec<u64>; SHARDS] {
     out
 }
 
+/// The folder under the library's that [`rotate`] moves the shards into:
+/// read when a pipeline is not in its shard, never written but by the next
+/// rotation, which empties it first.
+pub(super) const PREVIOUS_DIR: &str = "previous";
+
 /// The library files in `dir` a process may have open: every shard
-/// generation and the old single file.
+/// generation, those in [`PREVIOUS_DIR`], and the old single file.
 pub(super) fn files(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    for (shard, list) in generations(dir).iter().enumerate() {
-        out.extend(list.iter().map(|&g| dir.join(generation_file(shard, g))));
+    let previous = dir.join(PREVIOUS_DIR);
+    for at in [dir, previous.as_path()] {
+        for (shard, list) in generations(at).iter().enumerate() {
+            out.extend(list.iter().map(|&g| at.join(generation_file(shard, g))));
+        }
     }
     for legacy in [LEGACY_NEXT, LEGACY_FILE] {
         let path = dir.join(legacy);
@@ -192,6 +200,70 @@ fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
         Some(80 | 183) => io::Error::new(io::ErrorKind::AlreadyExists, e),
         _ => e,
     })
+}
+
+/// The bytes of every shard's newest generation in `dir`: what a process
+/// opening the library reads, and what a save of every shard writes.
+pub(super) fn held_bytes(dir: &Path) -> u64 {
+    generations(dir)
+        .iter()
+        .enumerate()
+        .filter_map(|(shard, list)| {
+            let g = list.first()?;
+            std::fs::metadata(dir.join(generation_file(shard, *g))).ok()
+        })
+        .map(|m| m.len())
+        .sum()
+}
+
+/// What [`rotate`] did: the shard files moved into [`PREVIOUS_DIR`] and
+/// their bytes, and the files of the rotation before deleted.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Rotated {
+    pub moved: usize,
+    pub bytes: u64,
+    pub dropped: usize,
+}
+
+/// Starts the library in `dir` again empty, keeping its newest shards one
+/// rotation longer: deletes what [`PREVIOUS_DIR`] holds, then `index` (the
+/// names known to be in the shard files, which then are not), then moves
+/// each shard's newest generation into [`PREVIOUS_DIR`] and deletes its
+/// older ones. A process loading a pipeline its shard lacks looks there
+/// next, and stores what it finds into its shard, so the pipelines still
+/// in use come back over the next warm-ups and the rest go at the next
+/// rotation. The caller makes sure no process has a library file open
+/// (`victory warm`); a file someone has open fails the step that needs it,
+/// before anything in `dir` has moved when it is the first two.
+pub(super) fn rotate(dir: &Path, index: &str) -> io::Result<Rotated> {
+    let mut rotated = Rotated::default();
+    let previous = dir.join(PREVIOUS_DIR);
+    if previous.is_dir() {
+        for entry in std::fs::read_dir(&previous)? {
+            let path = entry?.path();
+            if path.is_file() {
+                std::fs::remove_file(&path)?;
+                rotated.dropped += 1;
+            }
+        }
+    }
+    std::fs::create_dir_all(&previous)?;
+    match std::fs::remove_file(dir.join(index)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    for (shard, list) in generations(dir).iter().enumerate() {
+        let Some(&newest) = list.first() else {
+            continue;
+        };
+        let file = generation_file(shard, newest);
+        let bytes = std::fs::metadata(dir.join(&file)).map_or(0, |m| m.len());
+        std::fs::rename(dir.join(&file), previous.join(&file))?;
+        rotated.moved += 1;
+        rotated.bytes += bytes;
+        prune(dir, shard, u64::MAX);
+    }
+    Ok(rotated)
 }
 
 /// What [`prune`] did: old generations deleted, and those kept because a
@@ -806,5 +878,53 @@ mod tests {
             .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, ["host-pipelines-v1-f.g3.bin", "host-pipelines.bin"]);
+    }
+
+    /// A rotation keeps each shard's newest generation in `previous/` (and
+    /// only that), drops the old generations and the index, and the next
+    /// rotation replaces what the one before kept.
+    #[test]
+    fn rotations_keep_one_set_of_shards_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let put = |at: &Path, shard: usize, g: u64, len: usize| {
+            std::fs::write(at.join(generation_file(shard, g)), vec![7u8; len]).unwrap();
+        };
+        put(d, 0, 1, 10);
+        put(d, 0, 2, 20);
+        put(d, 5, 9, 30);
+        std::fs::write(d.join("library-names.txt"), "driver x\n").unwrap();
+        assert_eq!(held_bytes(d), 50);
+
+        let r = rotate(d, "library-names.txt").unwrap();
+        assert_eq!(
+            r,
+            Rotated {
+                moved: 2,
+                bytes: 50,
+                dropped: 0
+            }
+        );
+        let previous = d.join(PREVIOUS_DIR);
+        assert_eq!(generations(d), <[Vec<u64>; SHARDS]>::default());
+        assert_eq!(generations(&previous)[0], [2]);
+        assert_eq!(generations(&previous)[5], [9]);
+        assert!(!d.join("library-names.txt").exists());
+        assert_eq!(held_bytes(d), 0);
+        // `victory warm` checks these too before it rotates.
+        assert_eq!(files(d).len(), 2);
+
+        put(d, 0, 3, 5);
+        let r = rotate(d, "library-names.txt").unwrap();
+        assert_eq!(
+            r,
+            Rotated {
+                moved: 1,
+                bytes: 5,
+                dropped: 2
+            }
+        );
+        assert_eq!(generations(&previous)[0], [3]);
+        assert!(generations(&previous)[5].is_empty());
     }
 }

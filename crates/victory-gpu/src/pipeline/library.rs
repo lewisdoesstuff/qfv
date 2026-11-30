@@ -604,6 +604,116 @@ fn legacy() -> Option<&'static Library> {
         .as_ref()
 }
 
+/// Shard `index` as the last rotation kept it ([`disk::rotate`]), opened at
+/// the first pipeline not in the shard; `None` when there is none or the
+/// host rejects it. Read only: what is found there is stored into the shard.
+fn previous(index: usize) -> Option<&'static Library> {
+    static PREVIOUS: [OnceLock<Option<Library>>; disk::SHARDS] =
+        [const { OnceLock::new() }; disk::SHARDS];
+    if !library_on() {
+        return None;
+    }
+    PREVIOUS[index]
+        .get_or_init(|| {
+            // Not with RenderDoc's device (as the shards).
+            #[cfg(feature = "diagnostics")]
+            if crate::renderdoc::loaded() {
+                return None;
+            }
+            let (device, dir) = (device()?, DIR.get()?);
+            open_previous(device, &dir.join(disk::PREVIOUS_DIR), index)
+        })
+        .as_ref()
+}
+
+fn open_previous(device: &ID3D12Device1, dir: &Path, index: usize) -> Option<Library> {
+    let generations = match disk::newest(dir, index, mapped()) {
+        Ok(g) => g,
+        Err(e) => {
+            tracing::warn!(error = %e, shard = index, "rotated host pipeline library shard not read");
+            return None;
+        }
+    };
+    for (generation, blob) in generations {
+        let started = Instant::now();
+        match make(device, blob.bytes()) {
+            Ok(library) => {
+                tracing::info!(
+                    shard = index,
+                    generation,
+                    bytes = blob.bytes().len(),
+                    ms = started.elapsed().as_secs_f64() * 1e3,
+                    "rotated host pipeline library shard opened: pipelines found there move into their shard"
+                );
+                note_blob(
+                    &blob,
+                    format!(
+                        "{}/{}",
+                        disk::PREVIOUS_DIR,
+                        disk::generation_file(index, generation)
+                    ),
+                );
+                return Some(Library {
+                    library,
+                    _blob: blob,
+                });
+            }
+            Err(e) => tracing::info!(
+                error = %e,
+                shard = index,
+                generation,
+                "rotated host pipeline library shard rejected"
+            ),
+        }
+    }
+    None
+}
+
+/// The library budget (`VICTORY_LIBRARY_BUDGET_MB`): `victory warm` rotates
+/// the library ([`rotate_if_over`]) when its shards hold more. Unset or 0:
+/// never.
+fn budget() -> Option<u64> {
+    std::env::var("VICTORY_LIBRARY_BUDGET_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&mb| mb > 0)
+        .map(|mb| mb << 20)
+}
+
+/// Rotates the library in `dir` ([`disk::rotate`]) if its shards' newest
+/// generations hold more than the budget ([`budget`]). For `victory warm`
+/// only, before any shard or the index is opened, with no other process
+/// holding a library file. A line for the report when it rotated.
+///
+/// Why (11-30): nothing ever left the library. It held 80,204 pipelines
+/// (12.4 GB) for a run's ~4,800; a process opening it read all of it
+/// (~8.6 GB more in memory), and a cold warm-up, whose new pipelines dirty
+/// every shard, wrote all of it at each save: 29 GB over three saves, 259 s
+/// of an 860 s warm-up.
+pub(crate) fn rotate_if_over(dir: &Path) -> std::io::Result<Option<String>> {
+    let Some(budget) = budget() else {
+        return Ok(None);
+    };
+    let held = disk::held_bytes(dir);
+    if held <= budget {
+        return Ok(None);
+    }
+    let started = Instant::now();
+    let r = disk::rotate(dir, names::FILE)?;
+    let line = format!(
+        "{} shard files ({:.1} GB, over the {:.1} GB budget) moved into {}/, {} files of the rotation before deleted, in {:.1} s: \
+         pipelines still in use move back as they are loaded",
+        r.moved,
+        r.bytes as f64 / 1e9,
+        budget as f64 / 1e9,
+        disk::PREVIOUS_DIR,
+        r.dropped,
+        started.elapsed().as_secs_f64()
+    );
+    tracing::info!("host pipeline library rotated: {line}");
+    Ok(Some(line))
+}
+
 fn open_legacy(device: &ID3D12Device1, dir: &Path) -> Option<Library> {
     for file in [disk::LEGACY_NEXT, disk::LEGACY_FILE] {
         let path = dir.join(file);
@@ -652,16 +762,18 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
 }
 
 /// The pipeline named `name`: loaded from its shard by `load` if it is
-/// there with the same description, else from the old single library (and
-/// stored into the shard), else made by `create` and stored.
+/// there with the same description, else from the shard the last rotation
+/// kept ([`previous`]) or, with none, the old single library (and stored
+/// into the shard), else made by `create` and stored.
 pub(crate) fn pipeline(
     name: &str,
     load: impl Fn(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    let index = disk::shard_of(name);
     get(
-        shard(disk::shard_of(name)),
-        legacy,
+        shard(index),
+        || previous(index).or_else(legacy),
         COMPILE.load(Ordering::Relaxed),
         name,
         load,
@@ -1014,7 +1126,7 @@ pub(crate) fn describe(dir: &Path) -> Vec<String> {
         out.push(format!(
             "{:>10.1} MB  {}",
             bytes as f64 / 1e6,
-            path.file_name().unwrap_or_default().to_string_lossy()
+            path.strip_prefix(dir).unwrap_or(&path).to_string_lossy()
         ));
     }
     out.push(format!("{:>10.1} MB  in all", total as f64 / 1e6));
