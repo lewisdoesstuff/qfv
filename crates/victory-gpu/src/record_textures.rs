@@ -383,6 +383,9 @@ pub(crate) fn at_submission(made: &[usize]) {
     if !on() {
         return;
     }
+    if check_on() {
+        mapped_line();
+    }
     let starts = std::mem::take(&mut *RESHOWN.lock().unwrap_or_else(|e| e.into_inner()));
     if made.is_empty() && starts.is_empty() {
         return;
@@ -432,6 +435,74 @@ pub(crate) fn at_submission(made: &[usize]) {
             }
         }
     });
+}
+
+/// `VICTORY_DRAW_LOG_CHECK`, every ten seconds (Mythos, 2b-2's rule 1:
+/// does uploading by write, marked or not, fit under the card's line?):
+/// the distinct title textures under live entries, their layout bytes,
+/// and the bytes of their memory the title has mapped, beside the card's
+/// budget and use.
+fn mapped_line() {
+    static AT_MS: AtomicU64 = AtomicU64::new(0);
+    let ms = crate::host::now_ms();
+    let last = AT_MS.load(Relaxed);
+    if ms < last + 10_000 || AT_MS.compare_exchange(last, ms, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    // The textures, under the lock; their memory, outside it.
+    let mut textures: Vec<usize> = {
+        let guard = state();
+        let Some(s) = guard.as_ref() else {
+            return;
+        };
+        s.views
+            .iter()
+            .flatten()
+            .filter_map(|v| match v {
+                View::Shader(r, _) => Some(*r),
+                View::Placed(false, resource, desc) => {
+                    let start = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                    crate::resource::texture_at(start, resource).map(|r| r as usize)
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    textures.sort_unstable();
+    textures.dedup();
+    let (mut layout, mut mapped, mut outside, mut waiting) = (0u64, 0u64, 0u64, 0u64);
+    for &r in &textures {
+        let this = r as crate::object::This;
+        let Some((at, len)) = crate::resource::texture_span(this) else {
+            continue;
+        };
+        layout += len;
+        let there: usize = crate::inplace::physical_runs(at, len as usize)
+            .iter()
+            .map(|run| run.2)
+            .sum();
+        // No view over any of it: the title's own private memory (all
+        // there, as far as this line goes; asking Windows per texture
+        // would take a millisecond each).
+        if there == 0 {
+            outside += len;
+        }
+        mapped += there as u64;
+        if crate::resource::host_waits(this) {
+            waiting += 1;
+        }
+    }
+    let card = crate::host::host().and_then(|h| h.video_memory());
+    tracing::info!(
+        textures = textures.len(),
+        layout_mb = layout >> 20,
+        mapped_in_views_mb = mapped >> 20,
+        outside_views_mb = outside >> 20,
+        no_host_copy = waiting,
+        card_budget_mb = card.map(|c| c[0] >> 20),
+        card_used_mb = card.map(|c| c[1] >> 20),
+        "VICTORY_DRAW_LOG_CHECK: title-mapped bytes under live texture views"
+    );
 }
 
 /// Makes `heap`'s run if it is not yet (once per heap): the nulls, every
