@@ -57,6 +57,20 @@ const WRITE_AT: usize = 0x75d5b54;
 /// Its frame index and the count it wraps at (frames it buffers).
 const FRAME_AT: usize = 0xa9437b0;
 const FRAMES_AT: usize = 0xa9437b4;
+/// The per-frame copies the title sized its arrays by (+0x247ac20), from
+/// its settings (+0x22435fc); `FRAMES_AT` is copied from it (+0x247937e).
+const COPIES_AT: usize = 0xa94390c;
+
+/// Whether the title keeps 3 copies of its per-frame data now: both its
+/// count and its frame index's wrap read 3 (run 901: the wrap read 2 with
+/// the settings patched, and 3 in flight crashed). Without an image
+/// (tests): yes.
+fn copies_three() -> bool {
+    BASE.load(Relaxed) == 0 || (title_u32(FRAMES_AT) >= 3 && title_u32(COPIES_AT) >= 3)
+}
+
+/// Calls at 3 refused because the title keeps fewer copies.
+static REFUSED: AtomicU64 = AtomicU64::new(0);
 
 /// The image's base (0 in tests: the title's counters are not read), and
 /// the title's code [`entry`] and [`wait`] go to.
@@ -124,6 +138,9 @@ pub fn said_buffers(done: &str) {
     tracing::info!(
         done,
         at = format_args!("{BUFFERS_AT:#x}"),
+        // (Before the title runs: both are zero-initialised data.)
+        copies_now = title_u32(COPIES_AT),
+        wrap_now = title_u32(FRAMES_AT),
         "the title keeps 3 copies of its per-frame data (VICTORY_TITLE_BUFFERS)"
     );
 }
@@ -187,7 +204,19 @@ extern "system" fn wait(token: u64) {
         unsafe { std::mem::transmute::<usize, _>(WAIT.load(Relaxed)) };
     let push: extern "system" fn(usize) =
         unsafe { std::mem::transmute::<usize, _>(PUSH.load(Relaxed)) };
-    let k = if three() { 3 } else { 2 };
+    let asked = three();
+    let k = if asked && copies_three() {
+        3
+    } else {
+        if asked && REFUSED.fetch_add(1, Relaxed) == 0 {
+            tracing::warn!(
+                wrap = title_u32(FRAMES_AT),
+                copies = title_u32(COPIES_AT),
+                "VICTORY_TITLE_FRAMES: 3 frames refused, the title keeps fewer than 3 copies of its per-frame data (kept at 2)"
+            );
+        }
+        2
+    };
     let mut ring = RING.lock().unwrap_or_else(|e| e.into_inner());
     ring.tokens.push_back(token);
     let began = Instant::now();
@@ -219,14 +248,15 @@ extern "system" fn wait(token: u64) {
     let now = Instant::now();
     let since = *ring.since.get_or_insert(now);
     if CALLS.fetch_add(1, Relaxed) == 0 || now.duration_since(since).as_secs_f64() >= 2.0 {
-        let (read, write, frames) = (
+        let (read, write, frames, copies) = (
             title_u32(READ_AT),
             title_u32(WRITE_AT),
             title_u32(FRAMES_AT),
+            title_u32(COPIES_AT),
         );
         let n = ring.calls.max(1) as f64;
         tracing::info!(
-            "title frame limiter (VICTORY_TITLE_FRAMES): {} calls, {} at 3 frames; waits {:.2} a call, {:.2} ms a call waiting; in flight after {}; release ring {} entries behind; frame index wraps at {}",
+            "title frame limiter (VICTORY_TITLE_FRAMES): {} calls, {} at 3 frames; waits {:.2} a call, {:.2} ms a call waiting; in flight after {}; release ring {} entries behind; frame index wraps at {}, per-frame copies {}; 3 refused for fewer copies {} calls since the start",
             ring.calls,
             ring.at3,
             ring.waits as f64 / n,
@@ -234,6 +264,8 @@ extern "system" fn wait(token: u64) {
             ring.tokens.len(),
             write.wrapping_sub(read) & 0xfff,
             frames,
+            copies,
+            REFUSED.load(Relaxed),
         );
         ring.calls = 0;
         ring.at3 = 0;
