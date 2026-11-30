@@ -200,13 +200,21 @@ impl HostHeap {
             // `VICTORY_REPLAY_CACHE` (#2): views kept past changes of the
             // copies' tables, each looked at when next named
             // ([`HostHeap::table_view`]), for as long as the log can tell.
+            // (Emptied too once three quarters full: kept longer, the views
+            // would fill it, and a full cache makes each new view as before
+            // until emptied; run 951: up to 31k a frame.)
+            let most = if table_big() { SLOTS_BIG } else { SLOTS };
             let kept_past = crate::replay_cache::on()
                 && cache.mode == mode
                 && count >= cache.since
-                && count - cache.since <= KEPT_PAST;
+                && count - cache.since <= KEPT_PAST
+                && cache.used < most / 4 * 3;
             if cache.count != count && kept_past {
                 cache.count = count;
-            } else if cache.count != count || cache.mode != mode {
+            } else if cache.count != count
+                || cache.mode != mode
+                || crate::replay_cache::on() && cache.used >= most / 4 * 3
+            {
                 if !cache.is_empty() {
                     COUNTS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
