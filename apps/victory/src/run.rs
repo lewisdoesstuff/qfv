@@ -163,6 +163,24 @@ pub fn run(
                 unsafe { victory_loader::resolution::write(image.base(), size, &site, &code) };
             victory_gpu::limiter::said(&format!("{done:?}"));
         }
+        // With it, the title's own triple buffering (VICTORY_TITLE_BUFFERS).
+        if victory_gpu::limiter::buffers_wanted() {
+            let site = victory_loader::resolution::Site {
+                at: victory_gpu::limiter::BUFFERS_AT,
+                what: "the title's per-frame copies, from its settings",
+                bytes: &victory_gpu::limiter::BUFFERS_BYTES,
+            };
+            // SAFETY: as above.
+            let done = unsafe {
+                victory_loader::resolution::write(
+                    image.base(),
+                    size,
+                    &site,
+                    &victory_gpu::limiter::BUFFERS_CODE,
+                )
+            };
+            victory_gpu::limiter::said_buffers(&format!("{done:?}"));
+        }
         // Stage 3's class: the title's write sites into its 0x2404 views
         // (VICTORY_CLASS_HOOKS=1).
         // And the descriptor tables' fillers (VICTORY_TABLE_HOOKS=1).

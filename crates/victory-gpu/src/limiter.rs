@@ -21,9 +21,17 @@
 //! is safe). Nothing else reads the two-token ring (`riprefs.py` over the
 //! image's .text: only this function names +0x75ddb60..78).
 //!
-//! What it may break: the title's per-frame buffers, if it keeps two
-//! (+0xa9437b4, said once), are written while the GPU may still read them.
-//! Input lags one frame more.
+//! The title's own triple buffering (`VICTORY_TITLE_BUFFERS`, on with the
+//! hook unless `0`; the user's go, 11-30): the title keeps its per-frame
+//! data in `[+0xa94390c]` copies, set at +0x22435f2 from a settings flag as
+//! `flag | 2`, so 2 or 3, and 2 here. Run 896 ran 3 frames in flight with
+//! 2 copies and the title crashed two frames after the switch went on. The
+//! patch makes it 3 (`mov eax, 3`), read when the settings are applied, so
+//! from the first frame: with 3 copies, 3 in flight is the title's own
+//! arrangement (one built, two queued), and 2 is merely cautious, so the
+//! hook's switch still flips in-run.
+//!
+//! Input lags one frame more at 3.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -96,6 +104,28 @@ pub fn entry_code(base: usize) -> Vec<u8> {
     code.extend_from_slice(&(entry as usize as u64).to_le_bytes());
     code.extend_from_slice(&[0xFF, 0xE0]);
     code
+}
+
+/// +0x22434a0's `movzx eax, byte [rsi+20Ch]; or eax, 2` (the title's
+/// per-frame copies from its settings' flag), and what it becomes: `mov
+/// eax, 3` and a 5-byte nop.
+pub const BUFFERS_AT: usize = 0x22435f2;
+pub const BUFFERS_BYTES: [u8; 10] = [0x0F, 0xB6, 0x86, 0x0C, 0x02, 0x00, 0x00, 0x83, 0xC8, 0x02];
+pub const BUFFERS_CODE: [u8; 10] = [0xB8, 0x03, 0x00, 0x00, 0x00, 0x0F, 0x1F, 0x44, 0x00, 0x00];
+
+/// Whether the title is made to keep 3 copies of its per-frame data
+/// (with the hook; `VICTORY_TITLE_BUFFERS=0`: not).
+pub fn buffers_wanted() -> bool {
+    wanted() && std::env::var_os("VICTORY_TITLE_BUFFERS").is_none_or(|v| v != "0")
+}
+
+/// The loader's word on [`BUFFERS_AT`].
+pub fn said_buffers(done: &str) {
+    tracing::info!(
+        done,
+        at = format_args!("{BUFFERS_AT:#x}"),
+        "the title keeps 3 copies of its per-frame data (VICTORY_TITLE_BUFFERS)"
+    );
 }
 
 /// The loader's word.
