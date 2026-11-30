@@ -1,4 +1,5 @@
-//! `VICTORY_REPLAY_CACHE` (toggled!, off; flips in-run): the replay's
+//! `VICTORY_REPLAY_CACHE` (toggled!, on; `=0` off; flips in-run; landed on
+//! run 951: -1.7 ms, t=-3.2, 4/4): the replay's
 //! per-call work on the defer threads (cpath, main 11-30; run 861's ETW:
 //! 216 thread-ms a frame of replay, `State::tables` 128 of it,
 //! cpath/frame-chain-861-2026-11-30.md "Replay").
@@ -33,7 +34,7 @@ use crate::descriptor::View;
 
 /// Whether the replay's caches are used now.
 pub(crate) fn on() -> bool {
-    crate::toggled!("VICTORY_REPLAY_CACHE")
+    crate::toggled!("VICTORY_REPLAY_CACHE", on)
 }
 
 /// [kept view used, looked up and kept, kept one gone stale, a table view
