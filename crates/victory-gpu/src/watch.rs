@@ -2066,22 +2066,39 @@ pub(crate) mod fault_waits {
         COUNTS[1].fetch_add(ns, Relaxed);
     }
 
+    /// Of [`fast`]'s waits, the one for the block's claim (held by another
+    /// thread's arming, opening or claim), and the longest of those.
+    static CLAIM: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+    pub(crate) fn claim(ns: u64) {
+        if ns > 0 {
+            CLAIM[0].fetch_add(1, Relaxed);
+            CLAIM[1].fetch_add(ns, Relaxed);
+            CLAIM[2].fetch_max(ns, Relaxed);
+        }
+    }
+
     /// Per frame.
     pub(crate) fn line(frames: f64) {
         let [n, ns, waits, waited, fast, fast_waited] =
             [0, 1, 2, 3, 4, 5].map(|i| COUNTS[i].swap(0, Relaxed) as f64);
         let longest = LONGEST.swap(0, Relaxed) as f64;
+        let [claims, claim_ns, claim_most] = [0, 1, 2].map(|i| CLAIM[i].swap(0, Relaxed) as f64);
         tracing::info!(
             "guard faults of the title's threads per frame: {:.0}, {:.2} ms in the handler; {:.0} waited for the guards' lock, \
              {:.2} ms in all; {:.0} taken under the block's claim (VICTORY_PORT_GUARD), {:.2} ms waiting for a claim or the \
-             views' lock (longest wait {:.2} ms since the last line)",
+             views' lock (longest wait {:.2} ms since the last line); of that, {:.1} faults waited for the block's claim, {:.2} ms \
+             (longest {:.2} ms)",
             n / frames,
             ns / frames / 1e6,
             waits / frames,
             waited / frames / 1e6,
             fast / frames,
             fast_waited / frames / 1e6,
-            longest / 1e6
+            longest / 1e6,
+            claims / frames,
+            claim_ns / frames / 1e6,
+            claim_most / 1e6
         );
     }
 }
@@ -3161,6 +3178,8 @@ fn fast_open(at: usize) -> (Fast, u64) {
     };
     let block = at / BLOCK;
     let mut waited = claim(block);
+    #[cfg(feature = "diagnostics")]
+    fault_waits::claim(waited);
     // Armed under its claim: read-only by our hand, unless lazy copy-back
     // owns it (no access then; its own handler had the first word). Windows
     // is not asked: `VirtualQuery` walks the page tables to the end of the
