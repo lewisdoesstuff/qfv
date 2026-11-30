@@ -3874,7 +3874,7 @@ impl State {
         };
         // SAFETY: a descriptor slot in title memory (32 bytes, in the heap).
         let words = unsafe { (handle as *const [u32; 8]).read_unaligned() };
-        let route = crate::record_windows::route(host, words, index);
+        let route = crate::record_windows::route_on_card(heap, host, words, index);
         crate::record_windows::note_route(&words, route);
         let copy =
             crate::descriptor::view(handle).and_then(|v| crate::descriptor::host::buffer_copy(&v));
@@ -3922,10 +3922,11 @@ impl State {
         };
         // SAFETY: a descriptor slot in title memory (32 bytes, in the heap).
         let words = unsafe { (handle as *const [u32; 8]).read_unaligned() };
+        // As `record_entry` routes it (`route_on_card`), not counted again.
         matches!(
             crate::record_windows::route(host, words, index),
             victory_shader::emit::RecordRoute::Window { .. }
-        )
+        ) && (heap.records_gpu().is_some() || cfg!(test))
     }
 
     /// Makes the table entry `u` reads at its slot; whether a view was made

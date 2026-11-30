@@ -52,6 +52,28 @@ pub(crate) fn route(heap: &HostHeap, words: [u32; 8], slot: u32) -> RecordRoute 
     victory_shader::emit::record_buffer_route(words, slot, ready(heap), &held)
 }
 
+/// [`route`] for a record of title heap `title`, as the card will decide
+/// it: the card reads the records from the heap's image on the card
+/// (`Heap::records_gpu`, R1's push); without one it reads the stand-in of
+/// zeros (`entries::records_standin`), finds no record and reads the slot,
+/// so the walk routes it to its slot too, which it then makes (runs 798 to
+/// 841 had no image: the card never read through a window, and read
+/// slots the walk had not made: 820's missing head).
+pub(crate) fn route_on_card(
+    title: &crate::descriptor::Heap,
+    heap: &HostHeap,
+    words: [u32; 8],
+    slot: u32,
+) -> RecordRoute {
+    let r = route(heap, words, slot);
+    // (Tests: `draw::State::heap_records` copies a heap without an image.)
+    if matches!(r, RecordRoute::Window { .. }) && title.records_gpu().is_none() && !cfg!(test) {
+        WALK[W_NO_IMAGE].fetch_add(1, Relaxed);
+        return RecordRoute::NoWindow;
+    }
+    r
+}
+
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use victory_shader::emit::RecordRoute;
@@ -209,7 +231,7 @@ pub(crate) fn held_flush(device: &ID3D12Device) {
 }
 
 /// The slim walk's records since the last line, by [`WALK`]'s places.
-static WALK: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
+static WALK: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
 const W_TABLE: usize = 0;
 const W_TABLE_PAST: usize = 1;
 const W_ARENA: usize = 2;
@@ -230,6 +252,9 @@ const W_MOVED: usize = 16;
 /// Of those not held, in a VRAM home arena (`vram_home::inside`; the ring's,
 /// S1, at the house: never in the table; diagnostics builds).
 const W_NOT_HELD_HOME: usize = 17;
+/// Routed through a window by the rules but to the slot: the card has no
+/// records image of the heap ([`route_on_card`]).
+const W_NO_IMAGE: usize = 18;
 
 /// A record the slim walk saw, read as `route` says.
 pub(crate) fn note_route(words: &[u32; 8], route: RecordRoute) {
@@ -755,6 +780,7 @@ pub(crate) fn walk_counts() -> Vec<(&'static str, u64)> {
         "changed by the flush",
         "address or bytes changed",
         "not held, in a home arena",
+        "no records image on the card",
     ];
     names
         .iter()
@@ -774,13 +800,14 @@ pub(crate) fn line(frames: f64) {
         .map(|a| a.swap(0, Relaxed) as f64 / frames)
         .collect();
     tracing::info!(
-        "table buffers read by record per frame (VICTORY_RECORD_BUFFERS): {:.0} through a table window ({:.0} of them past its first 4 GiB part), {:.0} through an arena's ({:.1} of the windowed with their copy elsewhere: the window may read bytes the card wrote to another copy); at their slot: {:.1} the check failed, {:.1} no window (above 2^37, not home), {:.1} not whole in a window, {:.1} not held in the table ({:.1} of them in a VRAM home arena: the ring's, S1), {:.1} in a dynamic table; of those at their slot, {:.1} with no copy yet (made), {:.1} slots made (the table work the fallback keeps), {:.1} past the host's cap (read null); held pages {:.0} changed, {:.0} bitmap bytes sent; of {:.0} windowed records looked at again at the submission, {:.1} the title had rewritten since the draw, {:.1} with another address or bytes",
+        "table buffers read by record per frame (VICTORY_RECORD_BUFFERS): {:.0} through a table window ({:.0} of them past its first 4 GiB part), {:.0} through an arena's ({:.1} of the windowed with their copy elsewhere: the window may read bytes the card wrote to another copy); at their slot: {:.1} the check failed, {:.1} no window (above 2^37, not home; {:.1} of them for want of the heap's records image on the card, R1_PUSH), {:.1} not whole in a window, {:.1} not held in the table ({:.1} of them in a VRAM home arena: the ring's, S1), {:.1} in a dynamic table; of those at their slot, {:.1} with no copy yet (made), {:.1} slots made (the table work the fallback keeps), {:.1} past the host's cap (read null); held pages {:.0} changed, {:.0} bitmap bytes sent; of {:.0} windowed records looked at again at the submission, {:.1} the title had rewritten since the draw, {:.1} with another address or bytes",
         v[W_TABLE],
         v[W_TABLE_PAST],
         v[W_ARENA],
         v[W_OTHER_COPY],
         v[W_CHECK],
         v[W_NO_WINDOW],
+        v[W_NO_IMAGE],
         v[W_NOT_WHOLE],
         v[W_NOT_HELD],
         v[W_NOT_HELD_HOME],
