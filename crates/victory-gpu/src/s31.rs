@@ -694,11 +694,23 @@ fn unmap_alias(page: &mut Page, t: u32) {
 
 /// victory-submit, ahead of C4-3's flush: the events since the last one
 /// change the table; new and changed pages are staged for the push.
+/// The flushes so far (the class hooks' clock).
+pub(crate) fn flushes() -> u64 {
+    FLUSH.load(Relaxed)
+}
+
 pub(crate) fn flush(device: &ID3D12Device) {
     if !on() {
         return;
     }
     let started = std::time::Instant::now();
+    // The class hooks' writes reach the guards' "opened" and so `DIRTY`
+    // before it is taken (`crate::classhooks`).
+    #[cfg(windows)]
+    if crate::classhooks::active() {
+        crate::classhooks::flushed(FLUSH.load(Relaxed) + 1);
+        crate::watch::drain_hooked();
+    }
     // Copies shaders write leave the table first (no lock of ours held).
     let let_go = std::mem::take(&mut *LET_GO.lock().unwrap_or_else(|e| e.into_inner()));
     for (at, len) in let_go {

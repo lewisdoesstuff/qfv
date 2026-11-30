@@ -1614,8 +1614,10 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
 fn drain_clwb(g: &mut Guards) {
     let mut written = Vec::new();
     crate::writeback::take_dirty(|block| written.push(block));
+    // Switched off live: every cached-garlic block left to the write-backs
+    // (stage 3's hooked blocks stay theirs; that switch is read once).
     if !crate::writeback::dirty_on() {
-        written.extend(g.clwb.iter().copied());
+        written.extend(g.clwb.iter().copied().filter(|&b| clwb_kind(b)));
     }
     for block in written {
         // Only blocks left to the write-backs: a guarded one says it by its
@@ -1633,6 +1635,22 @@ fn drain_clwb(g: &mut Guards) {
                 }
             }
         }
+    }
+}
+
+/// Whether left-unguarded block `block` is the write-backs' (cached garlic),
+/// not stage 3's hooks'.
+fn clwb_kind(block: usize) -> bool {
+    !crate::classhooks::active() || !crate::classhooks::hooked(block) || {
+        crate::writeback::dirty_block(block)
+    }
+}
+
+/// Stage 3's class hooks (`crate::classhooks`): what they noted reaches the
+/// guards' "opened" now (S3.1's flush, before it takes what is dirty).
+pub(crate) fn drain_hooked() {
+    if crate::writeback::dirty_pending() {
+        drop(guards());
     }
 }
 
@@ -4307,13 +4325,20 @@ fn protect(g: &mut Guards, from: usize, to: usize) {
     };
     // `crate::writeback::dirty_on`: cached garlic is made clean with no
     // guard (but one block in 16, the verify); the title's write-backs make
-    // it not clean again ([`drain_clwb`]). The rest of the run as below.
-    if crate::writeback::dirty_on() && !g.busy.iter().any(|&(a, b, _)| a < to && from < b) {
+    // it not clean again ([`drain_clwb`]). So are blocks of stage 3's class
+    // a hook has noted (`crate::classhooks`, one in 16 kept guarded). The
+    // rest of the run as below.
+    let clwb = crate::writeback::dirty_on();
+    let hooks = crate::classhooks::active();
+    if (clwb || hooks) && !g.busy.iter().any(|&(a, b, _)| a < to && from < b) {
         let mut rest: Vec<(usize, usize)> = Vec::new();
         for block in from..to {
-            if crate::writeback::dirty_block(block)
-                && !(crate::owner::on() && crate::owner::owned(block))
-            {
+            let left = (clwb && crate::writeback::dirty_block(block))
+                || (hooks && crate::classhooks::left_block(block));
+            if left && !(crate::owner::on() && crate::owner::owned(block)) {
+                if hooks && !clwb_kind(block) {
+                    crate::classhooks::LEFT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 g.written_open.remove(&block);
                 g.clean.insert(block);
                 if view_known() {
@@ -5927,6 +5952,12 @@ unsafe extern "system" fn on_write_timed(
                 rec.ExceptionInformation[1],
                 began.elapsed().as_nanos() as u64,
             );
+            // Stage 3's class hooks' coverage check (kept-guarded blocks).
+            if crate::classhooks::active() {
+                // SAFETY: the exception being dispatched.
+                let rip = unsafe { (*(*info).ContextRecord).Rip } as usize;
+                crate::classhooks::faulted(rec.ExceptionInformation[1], rip);
+            }
             // SAFETY: the exception being dispatched.
             #[cfg(all(windows, feature = "diagnostics"))]
             crate::poolcensus::fault(rec.ExceptionInformation[1], unsafe {

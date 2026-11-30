@@ -4397,6 +4397,7 @@ fn late_line(frames: f64) {
         );
     }
     crate::s31::stall_line(frames);
+    crate::classhooks::line(frames);
     // Release builds: the lines the class is judged on (diagnostics builds
     // print them with the copy line).
     #[cfg(not(feature = "diagnostics"))]
