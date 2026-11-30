@@ -136,7 +136,18 @@ pub fn entry_code(base: usize) -> Vec<u8> {
 /// - +0x247adf2 and +0x5eb2660 `cmp dword [count], 0`, each read by a `je`
 ///   only: `test rsp, rsp` (ZF clear, as for a count of 3) and a 4-byte
 ///   nop.
-pub const BUFFER_SITES: [(usize, &[u8], &[u8]); 10] = [
+/// - +0x247ad45 `mov eax, 5200000h; mov ecx, 4000000h`: the two sizes of
+///   the arena +0x247ad10 makes its per-copy targets in (an allocation hook,
+///   +0x56a2a60, base at [+0x75e6ff0]): room for two 0x1FE0000 targets, so
+///   the third overflowed it (run 911's int3 at +0x56a2afd). Half as much
+///   again: 0x7B00000 and 0x6000000 (its own check at +0x247af25 wants
+///   under 2 MB left: 384 KB at three).
+pub const BUFFER_SITES: [(usize, &[u8], &[u8]); 11] = [
+    (
+        0x247ad45,
+        &[0xB8, 0x00, 0x00, 0x20, 0x05, 0xB9, 0x00, 0x00, 0x00, 0x04],
+        &[0xB8, 0x00, 0x00, 0xB0, 0x07, 0xB9, 0x00, 0x00, 0x00, 0x06],
+    ),
     (
         0x22435f2,
         &[0x0F, 0xB6, 0x86, 0x0C, 0x02, 0x00, 0x00, 0x83, 0xC8, 0x02],
