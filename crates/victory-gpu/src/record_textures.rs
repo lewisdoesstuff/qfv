@@ -499,6 +499,10 @@ fn mapped_line() {
         mapped_in_views_mb = mapped >> 20,
         outside_views_mb = outside >> 20,
         no_host_copy = waiting,
+        // Host texture copies on the card: those with memory of their own,
+        // and the tiles given to those made level by level.
+        host_copies_mb = crate::resource::KINDS[1].load(Relaxed) >> 20,
+        host_tiles_mb = crate::tiles::given_total() >> 20,
         card_budget_mb = card.map(|c| c[0] >> 20),
         card_used_mb = card.map(|c| c[1] >> 20),
         "VICTORY_DRAW_LOG_CHECK: title-mapped bytes under live texture views"
