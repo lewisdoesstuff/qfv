@@ -142,7 +142,7 @@ pub(super) fn lowered(native: &NativeProgram, mode: u8) -> HostShader {
 }
 
 #[test]
-fn table_constant_buffers_read_as_raw_bytes_give_what_they_did() {
+fn gpu_table_constant_buffers_read_as_raw_bytes_give_what_they_did() {
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -201,7 +201,7 @@ fn table_constant_buffers_read_as_raw_bytes_give_what_they_did() {
 /// bytes below the title's address), the shader adds the rows `t<SLOT_CBV_ROWS>` gives for its
 /// slot, and reads the dwords it read without the switch from a view at their own place.
 #[test]
-fn aligned_constant_buffers_read_from_rows_early_give_what_they_did() {
+fn gpu_aligned_constant_buffers_read_from_rows_early_give_what_they_did() {
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -315,7 +315,7 @@ fn program_dynamic() -> NativeProgram {
 /// 0-15 the reads give what they gave without the switch from a view at the bytes' own place,
 /// on WARP and on the hardware adapter.
 #[test]
-fn aligned_constant_buffers_read_every_way_at_every_row_offset() {
+fn gpu_aligned_constant_buffers_read_every_way_at_every_row_offset() {
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(|e| e.into_inner());

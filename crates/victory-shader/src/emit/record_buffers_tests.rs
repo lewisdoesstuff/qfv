@@ -174,7 +174,7 @@ const TABLE_WINDOWS: u32 = 2 * RECORD_WINDOWS_PER_PART;
 /// (34), and F (35), the view the host made at the buffer's slot. The arena is title pages
 /// [0x10, 0x20); the table holds every page of its first two parts but window 5's first.
 #[test]
-fn a_table_buffer_reads_the_window_its_record_names() {
+fn gpu_a_table_buffer_reads_the_window_its_record_names() {
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(|e| e.into_inner());

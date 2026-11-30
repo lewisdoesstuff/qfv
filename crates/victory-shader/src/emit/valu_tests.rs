@@ -290,7 +290,7 @@ fn f16_to_f32(bits: u16) -> f32 {
 }
 
 #[test]
-fn packed_add_selects_halves_of_inline_constants() {
+fn gpu_packed_add_selects_halves_of_inline_constants() {
     // Add the inline constant 1/(2*pi) to v1 (zero) to read back its two halves.
     // The same GFX10 source field (248) has a different bit pattern for a
     // packed floating-point and a packed integer instruction.
@@ -389,7 +389,7 @@ fn permlane_source(lane: u32, s1: u32, s2: u32, cross: bool) -> u32 {
 }
 
 #[test]
-fn v_permlane16_and_x16_read_the_lanes_their_selectors_pick() {
+fn gpu_v_permlane16_and_x16_read_the_lanes_their_selectors_pick() {
     // 32 lanes, each with its lane number in v0; v1 = permute(v0, s0, s1);
     // lane `read` of v1 into s12, then into v0 for the store.
     let selectors: [(u32, u32); 3] = [
@@ -426,7 +426,7 @@ fn v_permlane16_and_x16_read_the_lanes_their_selectors_pick() {
 }
 
 #[test]
-fn v_med3_f32_matches_rdna2_with_nan() {
+fn gpu_v_med3_f32_matches_rdna2_with_nan() {
     // v_med3_f32 v0, v1, v2, v3 (VOP3 opcode 0x157)
     let shader = build_valu_cs(&vop3(0x157, 0, vgpr(1), vgpr(2), vgpr(3)));
     let nan = f32::NAN.to_bits();
@@ -476,7 +476,7 @@ fn v_med3_f32_matches_rdna2_with_nan() {
 /// RDNA2 orders -0 below +0 in its maximums and minimums; DXIL's FMax and
 /// FMin compare and select, which can give either zero.
 #[test]
-fn max_and_min_order_negative_zero_below_positive_zero() {
+fn gpu_max_and_min_order_negative_zero_below_positive_zero() {
     let (pz, nz) = (0_u32, 0x8000_0000_u32);
     // Each case has a -0 and a +0 among its first two operands.
     let cases = [
@@ -500,7 +500,7 @@ fn max_and_min_order_negative_zero_below_positive_zero() {
 }
 
 #[test]
-fn v_med3_f16_matches_rdna2_with_nan() {
+fn gpu_v_med3_f16_matches_rdna2_with_nan() {
     // v_med3_f16 v0, v1, v2, v3 (VOP3 opcode 0x357)
     let shader = build_valu_cs(&vop3(0x357, 0, vgpr(1), vgpr(2), vgpr(3)));
     let h0 = 0x0000u32; // 0.0
@@ -543,7 +543,7 @@ fn v_med3_f16_matches_rdna2_with_nan() {
 /// `v_cmp_lg_*` is "less or greater": ordered and not equal, so false when
 /// either operand is a NaN (RDNA2 ISA; the same on gfx1036 hardware).
 #[test]
-fn v_cmp_lg_is_false_for_nan() {
+fn gpu_v_cmp_lg_is_false_for_nan() {
     // v_cmp_lg_{f32,f16}_e64 s20, v1, v2 (VOPC 0x005 / 0x0cd in VOP3);
     // v_cndmask_b32_e64 v0, 0, 1, s20 (VOP3 0x101)
     let nan = f32::NAN.to_bits();
@@ -593,7 +593,7 @@ fn v_cmp_lg_is_false_for_nan() {
 }
 
 #[test]
-fn v_fract_f32_never_returns_one() {
+fn gpu_v_fract_f32_never_returns_one() {
     // v_fract_f32 v0, v1 (VOP1 opcode 0x020)
     let shader = build_valu_cs(&[vop1(0x020, 0, vgpr(1))]);
     let f = f32::to_bits;
@@ -642,7 +642,7 @@ fn v_fract_f32_never_returns_one() {
 }
 
 #[test]
-fn v_fract_f16_never_returns_one() {
+fn gpu_v_fract_f16_never_returns_one() {
     // v_fract_f16 v0, v1 (VOP1 opcode 0x05f)
     let shader = build_valu_cs(&[vop1(0x05f, 0, vgpr(1))]);
     let below_one = 0x3BFFu16; // 1.0 - 2^-11
@@ -710,7 +710,7 @@ fn cvt_norm16_reference(bits: u16, signed: bool) -> u16 {
 }
 
 #[test]
-fn v_cvt_norm_i16_and_u16_f16_round_the_exact_product() {
+fn gpu_v_cvt_norm_i16_and_u16_f16_round_the_exact_product() {
     // Every 251st f16 pattern, plus the values where an f32 product would
     // round before the rounding to an integer, ties, and the edges.
     let mut bits: Vec<u16> = (0..=u16::MAX).step_by(251).collect();
@@ -739,7 +739,7 @@ fn v_cvt_norm_i16_and_u16_f16_round_the_exact_product() {
 }
 
 #[test]
-fn v_sin_and_v_cos_f32_reduce_large_turns() {
+fn gpu_v_sin_and_v_cos_f32_reduce_large_turns() {
     let sin_shader = build_valu_cs(&[vop1(0x035, 0, vgpr(1))]);
     let cos_shader = build_valu_cs(&[vop1(0x036, 0, vgpr(1))]);
     let f = f32::to_bits;
@@ -839,7 +839,7 @@ fn v_sin_and_v_cos_f32_reduce_large_turns() {
 }
 
 #[test]
-fn v_cvt_u16_and_i16_f16_saturate() {
+fn gpu_v_cvt_u16_and_i16_f16_saturate() {
     // v_mov_b32 v0, 0; v_cvt_u16_f16 / v_cvt_i16_f16 v0, v1 (VOP1 0x052 / 0x053).
     let cases: &[(u16, u16, u16)] = &[
         // (f16 input, u16 result, i16 result)
@@ -879,7 +879,7 @@ fn v_cvt_u16_and_i16_f16_saturate() {
 }
 
 #[test]
-fn v_sin_and_v_cos_f16_reduce_large_turns() {
+fn gpu_v_sin_and_v_cos_f16_reduce_large_turns() {
     let sin_shader = build_valu_cs(&[vop1(0x060, 0, vgpr(1))]);
     let cos_shader = build_valu_cs(&[vop1(0x061, 0, vgpr(1))]);
 
@@ -960,7 +960,7 @@ fn v_sin_and_v_cos_f16_reduce_large_turns() {
 }
 
 #[test]
-fn bfe_signed_and_unsigned_match_rdna2() {
+fn gpu_bfe_signed_and_unsigned_match_rdna2() {
     // v_bfe_i32 v0, v1, v2, v3 (VOP3 opcode 0x149)
     let v_signed = build_valu_cs(&vop3(0x149, 0, vgpr(1), vgpr(2), vgpr(3)));
     // v_bfe_u32 v0, v1, v2, v3 (VOP3 opcode 0x148)
@@ -1033,7 +1033,7 @@ fn bfe_signed_and_unsigned_match_rdna2() {
 }
 
 #[test]
-fn f16_omod_applies_before_clamp() {
+fn gpu_f16_omod_applies_before_clamp() {
     // VOP3 v_add_f16 (0x132 = 0x100 + VOP2 0x32): v0 = (v1 + v2) * omod [clamp]
     let mul2 = build_valu_cs(&vop3_mod(0x132, 0, vgpr(1), vgpr(2), 0, 0, 0, 1, false));
     let mul4 = build_valu_cs(&vop3_mod(0x132, 0, vgpr(1), vgpr(2), 0, 0, 0, 2, false));
@@ -1084,7 +1084,7 @@ fn f16_omod_applies_before_clamp() {
 }
 
 #[test]
-fn cvt_16bit_int_from_f16_saturates_and_honors_modifiers() {
+fn gpu_cvt_16bit_int_from_f16_saturates_and_honors_modifiers() {
     // VOP3 v_cvt_u16_f16 = 0x1D2 (0x180 + VOP1 0x52)
     // VOP3 v_cvt_i16_f16 = 0x1D3 (0x180 + VOP1 0x53)
     let cvt_u16 = build_valu_cs(&vop3_mod(0x1D2, 0, vgpr(1), 0, 0, 0, 0, 0, false));
@@ -1205,7 +1205,7 @@ fn lds_min_max_ref(old: u32, data: u32, max: bool) -> u32 {
 }
 
 #[test]
-fn ds_min_max_f32_order_floats_and_return_the_old_value() {
+fn gpu_ds_min_max_f32_order_floats_and_return_the_old_value() {
     let values = [
         0.0f32,
         -0.0,
@@ -1285,7 +1285,7 @@ fn ds_min_max_f32_order_floats_and_return_the_old_value() {
 }
 
 #[test]
-fn ds_min_max_f32_are_atomic_across_waves() {
+fn gpu_ds_min_max_f32_are_atomic_across_waves() {
     // 64 threads (two host waves of 32 or one of 64): LDS[0] = v1, then
     // every thread applies (thread - 32) as a float; v0 = LDS[0].
     for (op, max, init, want) in [
@@ -1319,7 +1319,7 @@ fn ds_min_max_f32_are_atomic_across_waves() {
 }
 
 #[test]
-fn v_cmp_class_f16_matches_rdna2() {
+fn gpu_v_cmp_class_f16_matches_rdna2() {
     // v_cmp_class_f16_e64 s6, v1, v2 (VOP3 opcode 0x08f); v_cndmask_b32_e64 v0, 0, 1, s6
     let cmp_lo = build_valu_cs(&[
         vop3(0x08f, 6, vgpr(1), vgpr(2), 0)[0],
@@ -1389,7 +1389,7 @@ fn v_cmp_class_f16_matches_rdna2() {
 }
 
 #[test]
-fn v_cvt_f32_f64_matches_ieee754() {
+fn gpu_v_cvt_f32_f64_matches_ieee754() {
     // v_cvt_f32_f64 v0, v[1:2] (VOP1 opcode 0x00f -> VOP3 opcode 0x18f).
     let plain = build_valu_cs(&[vop1(0x00f, 0, vgpr(1))]);
     // Same with abs + neg on src0 (VOP3: abs[0] = bit 8 of w0, neg[0] = bit 29 of w1).
@@ -1479,7 +1479,7 @@ fn v_cvt_f32_f64_matches_ieee754() {
 }
 
 #[test]
-fn whole_wave_f64_sum_and_cvt_f32_f64() {
+fn gpu_whole_wave_f64_sum_and_cvt_f32_f64() {
     let s_or_saveexec_b32 =
         |sdst: u8, src0: u8| 0xBE80_0000 | (sdst as u32) << 16 | 0x3D << 8 | src0 as u32;
     let v_mov_dpp8 =
@@ -1652,7 +1652,7 @@ fn whole_wave_f64_sum_and_cvt_f32_f64() {
 /// value (2) by its own amount (4): 32. With the first source shuffled it
 /// was its own value (1) shifted: 16.
 #[test]
-fn dpp_on_a_reverse_shift_shuffles_the_value() {
+fn gpu_dpp_on_a_reverse_shift_shuffles_the_value() {
     let vop2 = |op: u32, vdst: u8, src0: u16, vsrc1: u8| {
         op << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | src0 as u32
     };
@@ -1683,7 +1683,7 @@ fn dpp_on_a_reverse_shift_shuffles_the_value() {
 /// on gfx1036 (RDNA2) upstream (#3364) with the same instruction words: each source holds
 /// two different halves, the destination starts as v4.
 #[test]
-fn vop3_forms_of_vop1_and_vop2_16bit_ops_ignore_op_sel() {
+fn gpu_vop3_forms_of_vop1_and_vop2_16bit_ops_ignore_op_sel() {
     let inputs: [[u32; 4]; 3] = [
         [0xaf6639cb, 0xc8d3c502, 0xadfa320b, 0xee3aec10],
         [0x4a9137b3, 0x2a99bb28, 0xcfdab5ce, 0x5e04de79],

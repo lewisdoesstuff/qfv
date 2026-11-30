@@ -16,7 +16,7 @@ use crate::{io, resource};
 /// to its output ring and emits it. Both validate, and the pipeline
 /// draws the triangle the vertex buffer holds.
 #[test]
-fn merged_geometry_stages_draw_their_triangle() {
+fn gpu_merged_geometry_stages_draw_their_triangle() {
     // Export: lanes with work from s3[7:0]; the ring slot from the
     // vertex index (v5) and the ring base (s6); position from v9-v12.
     let es_words: &[u32] = &[

@@ -251,7 +251,7 @@ fn split_stores_are_dword_stores() {
 }
 
 #[test]
-fn split_and_wide_stores_write_the_same_memory() {
+fn gpu_split_and_wide_stores_write_the_same_memory() {
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(|e| e.into_inner());

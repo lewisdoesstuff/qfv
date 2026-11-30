@@ -195,7 +195,7 @@ fn wide_scalar_loads_are_four_dwords_a_load() {
 }
 
 #[test]
-fn wide_and_dword_scalar_loads_read_the_same() {
+fn gpu_wide_and_dword_scalar_loads_read_the_same() {
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -253,7 +253,7 @@ fn wide_and_dword_scalar_loads_read_the_same() {
 }
 
 #[test]
-fn scalar_load_offsets_drop_their_low_bits_each_on_its_own() {
+fn gpu_scalar_load_offsets_drop_their_low_bits_each_on_its_own() {
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(|e| e.into_inner());

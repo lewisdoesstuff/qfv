@@ -142,7 +142,7 @@ fn lowered_on(
 }
 
 #[test]
-fn a_sum_of_halves_over_the_wave_is_the_consoles_tree_bit_for_bit() {
+fn gpu_a_sum_of_halves_over_the_wave_is_the_consoles_tree_bit_for_bit() {
     // thread t holds the 16-bit float with bits 0x3C00 + 37 t (1.0 and up, with odd
     // mantissas, so that additions round); all of them store the wave's sum
     let mut words = vec![
@@ -249,7 +249,7 @@ fn a_sum_of_halves_over_the_wave_is_the_consoles_tree_bit_for_bit() {
 /// tree they hold their run's partial sum all the same. On a host of 64-lane waves (AMD) the
 /// lanes that are here read each partner run's sum from a lane of it that is here.
 #[test]
-fn a_sum_of_halves_where_lanes_have_left_is_the_consoles_tree_bit_for_bit() {
+fn gpu_a_sum_of_halves_where_lanes_have_left_is_the_consoles_tree_bit_for_bit() {
     let mut words = vec![
         0x7DA8_0000, // v_cmpx_gt_u32 exec, s0, v0: the lanes below s0 stay
         0,           // s_cbranch_execz to the end (filled in below)
@@ -338,7 +338,7 @@ fn a_sum_of_halves_where_lanes_have_left_is_the_consoles_tree_bit_for_bit() {
 /// host's `f32tof16` may give 0x4201 (toward zero); with `VICTORY_F16_NEAREST=1` the
 /// translation gives the console's whatever the host does.
 #[test]
-fn a_16_bit_sum_rounds_to_nearest_when_asked_to() {
+fn gpu_a_16_bit_sum_rounds_to_nearest_when_asked_to() {
     let words = [
         0x7E0E_02FF,
         0x0000_3C03, // v_mov_b32 v7, 0x3c03
@@ -402,7 +402,7 @@ fn a_16_bit_sum_rounds_to_nearest_when_asked_to() {
 }
 
 #[test]
-fn a_wave_or_inside_a_lane_branch_needs_the_branch_wave_wide() {
+fn gpu_a_wave_or_inside_a_lane_branch_needs_the_branch_wave_wide() {
     for (skip, name) in [
         (0xBF88_0000, "s_cbranch_execz"),
         (0xBF84_0000, "s_cbranch_scc0"),
@@ -531,7 +531,7 @@ fn on_the_card(shader: &HostShader, constants: [u32; 2]) -> Option<u32> {
 /// (`deferred_tiled:CS_LaserLightShadowRaytracing`, s46 at 0x104, 0x75c and 0x188). The
 /// mask arrives as the ballot of its lanes.
 #[test]
-fn a_lane_mask_joined_with_a_number_is_read_as_the_number_it_is() {
+fn gpu_a_lane_mask_joined_with_a_number_is_read_as_the_number_it_is() {
     let words = [
         0x7D88_0000, // v_cmp_gt_u32 vcc_lo, s0, v0
         0xBE94_036A, // s_mov_b32 s20, vcc_lo
@@ -573,7 +573,7 @@ fn a_lane_mask_joined_with_a_number_is_read_as_the_number_it_is() {
 /// A lane that skipped on its own would see "some lane is left" instead: refused per lane,
 /// right with the branch taken wave-wide. Lane 31 stores what it saw.
 #[test]
-fn scc_of_a_mask_operation_joined_with_a_scalar_test_needs_the_skip_wave_wide() {
+fn gpu_scc_of_a_mask_operation_joined_with_a_scalar_test_needs_the_skip_wave_wide() {
     let words = [
         0x7D88_0000, // v_cmp_gt_u32 vcc_lo, s0, v0
         0xBE8D_3C6A, // s_and_saveexec_b32 s13, vcc_lo
@@ -642,7 +642,7 @@ fn scc_of_a_mask_operation_joined_with_a_scalar_test_needs_the_skip_wave_wide() 
 /// runs as two waves of one half each. the title's
 /// CS_WaterTransmittanceOpticalDepthProcessing (a929109552ce1e84) sums rows this way.
 #[test]
-fn permlane16_and_x16_read_the_selected_lane_of_a_row() {
+fn gpu_permlane16_and_x16_read_the_selected_lane_of_a_row() {
     const SEL: [u32; 2] = [0x3C2D_1E0F, 0x8BAD_F00D];
     let words = [
         0x4A0E_00FF,
@@ -732,7 +732,7 @@ fn permlane16_and_x16_read_the_selected_lane_of_a_row() {
 /// width and height (PS_PuddleDetect, 7d0f14ce44746d7e, scales by a heap texture's size). Both
 /// come from the host view's dimensions.
 #[test]
-fn size_fields_of_descriptors_nothing_reads_through_come_from_the_host_view() {
+fn gpu_size_fields_of_descriptors_nothing_reads_through_come_from_the_host_view() {
     let store = |v: u32, at: u32| [0x38 << 26 | 0x1C << 18 | at, 0x80 << 24 | 2 << 16 | v << 8];
     let mut words = vec![
         0x3D << 26 | 0x02 << 18 | 12 << 6 | 2,

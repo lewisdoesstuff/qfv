@@ -174,7 +174,7 @@ fn run(shader: &HostShader, dwords: u32) -> Option<Vec<u32>> {
 /// (count of the wave's lanes with t % 4 == 0, the high word of that mask, its console lane
 /// from `v_mbcnt`, lane 63's thread index from `v_readlane`).
 #[test]
-fn ballots_lane_numbers_and_lane_reads_are_the_consoles() {
+fn gpu_ballots_lane_numbers_and_lane_reads_are_the_consoles() {
     let mut body = vec![
         0x3602_0083, // v_and_b32 v1, 3, v0
         0x7D84_0280, // v_cmp_eq_u32 vcc, 0, v1
@@ -216,7 +216,7 @@ fn ballots_lane_numbers_and_lane_reads_are_the_consoles() {
 /// `v_readfirstlane` where EXEC holds only upper-half lanes (40..63 of each wave): the
 /// console's first lane of EXEC is lane 40, in the other half of the host thread's pair.
 #[test]
-fn the_first_lane_of_exec_may_be_in_the_upper_half() {
+fn gpu_the_first_lane_of_exec_may_be_in_the_upper_half() {
     let mut body = vec![
         0x3602_00BF, // v_and_b32 v1, 63, v0
         0xBE8C_047E, // s_mov_b64 s[12:13], exec
@@ -253,7 +253,7 @@ fn the_first_lane_of_exec_may_be_in_the_upper_half() {
 /// holds as an opaque atom). The halves come from the root constants (all 0), so they are
 /// not known when the program is lowered.
 #[test]
-fn a_mask_set_by_halves_tests_its_high_dword_in_lanes_32_to_63() {
+fn gpu_a_mask_set_by_halves_tests_its_high_dword_in_lanes_32_to_63() {
     let apart = [
         0xBE8C_0300, // s_mov_b32 s12, s0 (0)
         0xBE8D_0700, // s_not_b32 s13, s0 (-1)
@@ -425,7 +425,7 @@ fn scan_program() -> Vec<u32> {
 }
 
 #[test]
-fn a_group_prefix_scan_over_several_console_waves_is_exact() {
+fn gpu_a_group_prefix_scan_over_several_console_waves_is_exact() {
     let body = scan_program();
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()

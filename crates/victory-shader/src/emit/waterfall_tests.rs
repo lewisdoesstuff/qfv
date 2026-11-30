@@ -173,7 +173,7 @@ fn sampled(shader: &HostShader) -> Vec<(&'static str, Vec<f32>)> {
 }
 
 #[test]
-fn lanes_sample_the_texture_their_if_else_arm_chose() {
+fn gpu_lanes_sample_the_texture_their_if_else_arm_chose() {
     use crate::resource::tests::WATERFALL_JOINED_WAVE32;
     let shader = build(WATERFALL_JOINED_WAVE32, false);
     for (label, red) in sampled(&shader) {
@@ -184,7 +184,7 @@ fn lanes_sample_the_texture_their_if_else_arm_chose() {
 }
 
 #[test]
-fn lanes_sample_the_texture_their_arm_loaded_or_picked() {
+fn gpu_lanes_sample_the_texture_their_arm_loaded_or_picked() {
     use crate::resource::tests::WATERFALL_JOINED_MIXED_WAVE32;
     let shader = build(WATERFALL_JOINED_MIXED_WAVE32, false);
     for (label, red) in sampled(&shader) {
@@ -202,7 +202,7 @@ fn lanes_sample_the_texture_their_arm_loaded_or_picked() {
 }
 
 #[test]
-fn lanes_load_from_the_buffer_their_nested_arms_chose() {
+fn gpu_lanes_load_from_the_buffer_their_nested_arms_chose() {
     use crate::resource::tests::WATERFALL_JOINED_BUFFER_WAVE32;
     let shader = build(WATERFALL_JOINED_BUFFER_WAVE32, true);
     let first: Vec<u32> = (0..32).map(|i| 100 + i).collect();
@@ -233,7 +233,7 @@ fn lanes_load_from_the_buffer_their_nested_arms_chose() {
 }
 
 #[test]
-fn lanes_sample_the_entry_their_offset_names_in_the_console_waterfall() {
+fn gpu_lanes_sample_the_entry_their_offset_names_in_the_console_waterfall() {
     use crate::resource::tests::WATERFALL_INDEXED_WAVE32;
     let shader = build(WATERFALL_INDEXED_WAVE32, false);
     let results = sampled(&shader);
@@ -246,7 +246,7 @@ fn lanes_sample_the_entry_their_offset_names_in_the_console_waterfall() {
 }
 
 #[test]
-fn lanes_sample_with_their_own_image_and_sampler_in_the_consoles_nested_waterfalls() {
+fn gpu_lanes_sample_with_their_own_image_and_sampler_in_the_consoles_nested_waterfalls() {
     use crate::resource::tests::WATERFALL_NESTED_WAVE32;
     let shader = build_with(WATERFALL_NESTED_WAVE32, false, 2);
     let results = sampled(&shader);
@@ -260,7 +260,7 @@ fn lanes_sample_with_their_own_image_and_sampler_in_the_consoles_nested_waterfal
 }
 
 #[test]
-fn lanes_sample_their_own_texture_in_a_waterfall_narrowed_by_v_cmpx() {
+fn gpu_lanes_sample_their_own_texture_in_a_waterfall_narrowed_by_v_cmpx() {
     use crate::resource::tests::cmpx_waterfall;
     // Lanes below 16 hold the first descriptor, the others the second.
     let want: Vec<f32> = (0..32).map(|l| if l < 16 { 1.0 } else { 2.0 }).collect();

@@ -214,7 +214,7 @@ fn a_pixel_shaders_quad_reads_are_quad_operations() {
 /// on the host's GPU. (WARP's wave reads give helper lanes' values, so it
 /// cannot tell the two ways apart; AMD's give 0.)
 #[test]
-fn a_quads_derivative_at_a_triangles_edge_reads_its_helper_lanes() {
+fn gpu_a_quads_derivative_at_a_triangles_edge_reads_its_helper_lanes() {
     let vs = pass_through_vs();
     for warp in [true, false] {
         let device = if warp { "WARP" } else { "host GPU" };

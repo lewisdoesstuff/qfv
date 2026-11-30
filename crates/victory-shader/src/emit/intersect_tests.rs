@@ -588,7 +588,7 @@ fn run(wide: bool, descriptor: Descriptor, pointers: u64, sort: bool) {
 }
 
 #[test]
-fn the_64_bit_node_test_in_a_host_buffer_matches_the_reference_on_the_card() {
+fn gpu_the_64_bit_node_test_in_a_host_buffer_matches_the_reference_on_the_card() {
     // Pointers count from the buffer's start.
     run(true, Descriptor::Table, u64::from(NODES), true);
     assert_eq!(
@@ -598,7 +598,7 @@ fn the_64_bit_node_test_in_a_host_buffer_matches_the_reference_on_the_card() {
 }
 
 #[test]
-fn the_32_bit_node_test_in_a_host_buffer_matches_the_reference_on_the_card() {
+fn gpu_the_32_bit_node_test_in_a_host_buffer_matches_the_reference_on_the_card() {
     run(false, Descriptor::Table, u64::from(NODES), true);
 }
 
@@ -606,7 +606,7 @@ fn the_32_bit_node_test_in_a_host_buffer_matches_the_reference_on_the_card() {
 const BASE: u64 = 0x12_3456_7800;
 
 #[test]
-fn the_64_bit_node_test_over_title_memory_matches_the_reference_on_the_card() {
+fn gpu_the_64_bit_node_test_over_title_memory_matches_the_reference_on_the_card() {
     // The title's way: one descriptor for all of memory, the structure's
     // address folded into a 64-bit pointer.
     let _memory = Memory::at(BASE);
@@ -614,7 +614,7 @@ fn the_64_bit_node_test_over_title_memory_matches_the_reference_on_the_card() {
 }
 
 #[test]
-fn the_32_bit_node_test_over_title_memory_matches_the_reference_on_the_card() {
+fn gpu_the_32_bit_node_test_over_title_memory_matches_the_reference_on_the_card() {
     // The title's other way: the structure's address in the descriptor
     // (in 256-byte units, 40 bits), a 32-bit pointer from there. Here with
     // an address past 2^40 bytes, and without box sorting.

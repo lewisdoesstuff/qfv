@@ -218,7 +218,7 @@ fn check(label: &str, read: &[f32], want: impl Fn(usize) -> f32) {
 }
 
 #[test]
-fn a_cube_sample_with_gradients_reads_log2_of_their_length_in_texels() {
+fn gpu_a_cube_sample_with_gradients_reads_log2_of_their_length_in_texels() {
     let shader = build(&program(false));
     for (label, read) in levels_read(&shader) {
         // log2(2^(l/8) / 16 * 16) = l / 8; the factor 1/ln 2 the lowering
@@ -228,7 +228,7 @@ fn a_cube_sample_with_gradients_reads_log2_of_their_length_in_texels() {
 }
 
 #[test]
-fn a_cube_sample_with_gradients_keeps_its_minimum_level() {
+fn gpu_a_cube_sample_with_gradients_keeps_its_minimum_level() {
     let shader = build(&program(true));
     for (label, read) in levels_read(&shader) {
         check(label, &read, |lane| (lane as f32 / 8.0).max(2.0));

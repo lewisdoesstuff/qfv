@@ -54,7 +54,7 @@ fn the_switch_reads_the_records_the_map_and_the_slot_table() {
 /// The heap: the UAV the title's table names (0), two constant buffers (1: A, 2: B), and a
 /// dynamic table's copy of the UAV and B (3, 4).
 #[test]
-fn a_table_reads_the_view_its_record_names_or_falls_back() {
+fn gpu_a_table_reads_the_view_its_record_names_or_falls_back() {
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -460,7 +460,7 @@ fn index_mode_reads_and_its_card_cost() {
 /// of B, or 0x5C (cpath 11-29), past which the reads give 0 (the load of two dwords at 0x58
 /// split by it) as the console's descriptor bounds them.
 #[test]
-fn record_roots_read_by_view_index_and_root_cbv() {
+fn gpu_record_roots_read_by_view_index_and_root_cbv() {
     use super::{RECORD_GEN_AT, RECORD_VIEW_BASE_AT};
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()

@@ -276,7 +276,7 @@ fn white() -> Option<HostShader> {
 }
 
 #[test]
-fn mesh_programs_with_their_own_counts_draw_the_same() {
+fn gpu_mesh_programs_with_their_own_counts_draw_the_same() {
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(|e| e.into_inner());

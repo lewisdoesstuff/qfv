@@ -1631,6 +1631,8 @@ mod tests {
             "VICTORY_WAVE_WHY",
             "VICTORY_SHADER_CENSUS",
             "VICTORY_WARP",
+            // Set by `tools/runq/gpu-test.sh`; the test build's host gate (`host.rs`) reads it.
+            "VICTORY_GPU_LOCK",
             "VICTORY_D3D12_DEBUG",
             "VICTORY_DXIL",
             "VICTORY_TRANSLATOR_FINGERPRINT",
@@ -2013,7 +2015,7 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
-    fn stub_pipeline_is_created() {
+    fn gpu_stub_pipeline_is_created() {
         let Ok(host) = super::host::Host::new(false) else {
             eprintln!("no SM 6.6 device; skipped");
             return;
@@ -2214,7 +2216,7 @@ mod tests {
     }
 
     #[test]
-    fn valu_div_f32_sequence_executes_on_gpu() {
+    fn gpu_valu_div_f32_sequence_executes_on_gpu() {
         let words: &[u32] = &[
             0xBE85_0380, // s_mov_b32 s5, 0
             0xF408_0202,

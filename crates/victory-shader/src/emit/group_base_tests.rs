@@ -125,7 +125,7 @@ fn a_program_reading_its_group_id_asks_for_its_first_group() {
 /// `base + g` at dword g (`s0` = `base`), for a direct dispatch (0), the
 /// second part of a split one (65,535) and one past the second (131,070).
 #[test]
-fn groups_of_a_part_see_their_console_ids() {
+fn gpu_groups_of_a_part_see_their_console_ids() {
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(|e| e.into_inner());

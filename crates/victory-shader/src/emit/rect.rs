@@ -425,7 +425,7 @@ mod tests {
     /// half; without it part of the target is not drawn.
     #[test]
     #[cfg(windows)]
-    fn rectangles_are_drawn_whole() {
+    fn gpu_rectangles_are_drawn_whole() {
         use super::super::host::{Draw, Host};
         let Ok(host) = Host::new(false) else {
             eprintln!("no SM 6.6 device; skipped");
