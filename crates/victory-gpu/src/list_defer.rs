@@ -66,9 +66,40 @@ fn wide() -> bool {
     crate::toggled!("VICTORY_DEFER_WIDE")
 }
 
+/// The wide half's threads (`VICTORY_DEFER_WIDE_EXTRA`, 0 to 16; as many
+/// as [`workers`] by default): with `=2` and 4 workers the live flip is 4
+/// against 6 threads (main 11-30: 8.25 of 12 logical processors busy in
+/// run 942, not saturated as in 627).
+fn extra() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_DEFER_WIDE_EXTRA")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or_else(workers)
+            .min(16)
+    })
+}
+
 /// Pool threads taking recordings now.
 fn active() -> usize {
-    if wide() { 2 * workers() } else { workers() }
+    if wide() {
+        workers() + extra()
+    } else {
+        workers()
+    }
+}
+
+/// Microseconds since the first stamp (never 0): when a recording was
+/// closed, given to the pool, began and ended ([`Job`]'s stamps), for
+/// `crate::ecl_async`'s split of a submission's wait.
+pub(crate) fn now_us() -> u64 {
+    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+    EPOCH
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_micros() as u64
+        + 1
 }
 
 thread_local! {
@@ -124,10 +155,17 @@ struct Job {
     ran: Condvar,
     /// The title list recorded (0: none).
     list: usize,
+    /// [`now_us`] when it was closed, given to the pool (past its gate),
+    /// began and ended; 0 not yet.
+    stamps: [AtomicU64; 4],
 }
 
 impl Job {
+    fn stamp(&self, i: usize) {
+        self.stamps[i].store(now_us(), Relaxed);
+    }
     fn finish(&self) {
+        self.stamp(3);
         *self.done.lock().unwrap_or_else(|e| e.into_inner()) = true;
         self.ran.notify_all();
     }
@@ -344,7 +382,9 @@ pub(crate) fn close(this: This, close: impl FnOnce() + Send + 'static) -> bool {
         done: Mutex::new(false),
         ran: Condvar::new(),
         list: this as usize,
+        stamps: Default::default(),
     });
+    job.stamp(0);
     inner.1 = Some(job.clone());
     drop(inner);
     COUNTS[0].fetch_add(1, Relaxed);
@@ -379,6 +419,12 @@ impl Recorded {
     /// Whether it has run.
     pub(crate) fn done(&self) -> bool {
         *self.0.done.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// [`now_us`] when it was closed, given to the pool, began and ended (0:
+    /// not yet).
+    pub(crate) fn stamps(&self) -> [u64; 4] {
+        std::array::from_fn(|i| self.0.stamps[i].load(Relaxed))
     }
 }
 
@@ -504,6 +550,7 @@ impl Pool {
     }
 
     fn give(&self, recs: Recs, job: Arc<Job>) {
+        job.stamp(1);
         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         q.push_back((recs, job));
         COUNTS[5].fetch_max(q.len() as u64, Relaxed);
@@ -571,6 +618,7 @@ impl Pool {
                 }
             };
             crate::gating_priority::apply();
+            job.stamp(2);
             let started = std::time::Instant::now();
             // A call that panics is left out and the recording runs on, to
             // its close: the job is done, and its host list closed, so
@@ -627,7 +675,7 @@ fn pool() -> &'static Pool {
     static POOL: OnceLock<&'static Pool> = OnceLock::new();
     POOL.get_or_init(|| {
         let pool: &'static Pool = Box::leak(Box::new(Pool::new()));
-        for i in 0..2 * workers() {
+        for i in 0..workers() + extra() {
             // Normal priority (the do-not list: no starving our own work).
             let spawned = std::thread::Builder::new()
                 .name(format!("victory-defer-{i}"))
@@ -778,7 +826,7 @@ mod pool_tests {
     #[test]
     fn every_recording_given_runs_with_one_wake_each() {
         let pool: &'static Pool = Box::leak(Box::new(Pool::new()));
-        for i in 0..2 * workers() {
+        for i in 0..workers() + extra() {
             std::thread::spawn(move || pool.work(i));
         }
         let ran: &'static AtomicU64 = Box::leak(Box::new(AtomicU64::new(0)));
@@ -791,6 +839,7 @@ mod pool_tests {
                             done: Mutex::new(false),
                             ran: Condvar::new(),
                             list: 0,
+                            stamps: Default::default(),
                         });
                         let mut recs = Recs::fresh();
                         recs.push(move || {

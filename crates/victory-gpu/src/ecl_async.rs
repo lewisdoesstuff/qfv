@@ -85,6 +85,8 @@ struct Item {
     /// next uploads before this is taken apart.
     uploads: Vec<crate::list::Upload>,
     made: Instant,
+    /// `crate::list_defer::now_us` when made ([`split`]).
+    made_us: u64,
 }
 
 #[derive(Default)]
@@ -174,6 +176,7 @@ pub(crate) fn submit(queue: This, lists: &[This], put: impl FnOnce(u64)) {
         recorded,
         uploads,
         made: Instant::now(),
+        made_us: crate::list_defer::now_us(),
     });
     WORK.notify_one();
     COUNTS[0].fetch_add(1, Relaxed);
@@ -231,6 +234,7 @@ fn expander() {
         crate::gating_priority::apply();
         #[cfg(windows)]
         crate::signal_times::picked(item.id);
+        split(&item);
         let lists: Vec<This> = item.lists.iter().map(|&l| l as This).collect();
         crate::queue::expand(item.queue as This, item.id, &lists, item.uploads);
         {
@@ -255,6 +259,119 @@ fn expander() {
         // Its parts may be free to run.
         crate::queue::release_held(false);
     }
+}
+
+/// Since the last line (main 11-30: the 29 ms "until recorded and picked by
+/// victory-ecl" of `VICTORY_SIGNAL_TIMES`): submissions picked; and of the
+/// time from made to picked, by the recording of each that ran last, µs
+/// summed: held at its gate (`VICTORY_RESET_DEFER`), waiting for a pool
+/// thread, running, and from its end to the pick (victory-ecl's order and
+/// wake); then submissions whose recordings had all run when made, and
+/// those whose last recording was held at its gate at all; and the
+/// slowest made-to-picked.
+static SPLIT: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+/// [`SPLIT`] for `item`, picked now: the made-to-picked time cut along the
+/// stamps of its recording that ran last (each piece clipped to the wait,
+/// so the four add up to it).
+fn split(item: &Item) {
+    let picked = crate::list_defer::now_us();
+    let made = item.made_us;
+    let last = item
+        .recorded
+        .iter()
+        .map(crate::list_defer::Recorded::stamps)
+        .max_by_key(|s| s[3]);
+    let [held, queued, run, after] = pieces(made, picked, last);
+    SPLIT[0].fetch_add(1, Relaxed);
+    SPLIT[1].fetch_add(picked.saturating_sub(made), Relaxed);
+    SPLIT[2].fetch_add(held, Relaxed);
+    SPLIT[3].fetch_add(queued, Relaxed);
+    SPLIT[4].fetch_add(run, Relaxed);
+    SPLIT[5].fetch_add(after, Relaxed);
+    SPLIT[6].fetch_add(u64::from(last.is_none_or(|s| s[3] <= made)), Relaxed);
+    SPLIT[7].fetch_add(u64::from(held > 0), Relaxed);
+    SPLIT[8].fetch_max(picked.saturating_sub(made), Relaxed);
+}
+
+/// A submission made at `made` and picked at `picked` (µs), whose recording
+/// that ran last has the stamps `last` (closed, given to the pool, began,
+/// ended): the wait as held at the gate, waiting for a thread, running, and
+/// after it ran. Each piece is clipped to `[made, picked]`; they add up to
+/// the wait.
+fn pieces(made: u64, picked: u64, last: Option<[u64; 4]>) -> [u64; 4] {
+    let clip = |a: u64, b: u64| {
+        if a == 0 || b == 0 {
+            return 0;
+        }
+        b.min(picked).saturating_sub(a.max(made))
+    };
+    match last {
+        Some([closed, given, started, done]) if done > made => [
+            clip(closed, given),
+            clip(given, started),
+            clip(started, done),
+            picked.saturating_sub(done.min(picked)),
+        ],
+        _ => [0, 0, 0, picked.saturating_sub(made)],
+    }
+}
+
+#[cfg(test)]
+mod split_tests {
+    /// The pieces add up to the wait, each where its stamps put it.
+    #[test]
+    fn a_submissions_wait_is_cut_along_its_last_recording() {
+        // Closed before made, held past it, queued, run, picked later.
+        assert_eq!(
+            super::pieces(100, 200, Some([50, 120, 150, 190])),
+            [20, 30, 40, 10]
+        );
+        // Every recording ran before it was made: all after.
+        assert_eq!(
+            super::pieces(100, 130, Some([10, 20, 30, 90])),
+            [0, 0, 0, 30]
+        );
+        assert_eq!(super::pieces(100, 130, None), [0, 0, 0, 30]);
+        // Given before made: only the queue and the run count.
+        assert_eq!(
+            super::pieces(100, 180, Some([40, 60, 110, 170])),
+            [0, 10, 60, 10]
+        );
+        for (made, picked, last) in [
+            (5u64, 99u64, [1u64, 7, 40, 98]),
+            (5, 99, [1, 2, 3, 60]),
+            (50, 51, [1, 2, 3, 51]),
+        ] {
+            let p = super::pieces(made, picked, Some(last));
+            assert_eq!(
+                p.iter().sum::<u64>(),
+                picked - made,
+                "{made} {picked} {last:?}"
+            );
+        }
+    }
+}
+
+/// [`SPLIT`]'s line.
+fn split_line() {
+    let c: [u64; 9] = std::array::from_fn(|i| SPLIT[i].swap(0, Relaxed));
+    if c[0] == 0 {
+        return;
+    }
+    let each = |us: u64| us as f64 / 1000.0 / c[0] as f64;
+    tracing::info!(
+        "a submission's wait from made to picked by victory-ecl, ms each (by its recording that ran last): {:.2} = held at its gate {:.2} + waiting for a pool thread {:.2} + running {:.2} + after it ran {:.2}; {} submissions, {} with every recording run when made, {} whose last was held at its gate; slowest {:.1} ms",
+        each(c[1]),
+        each(c[2]),
+        each(c[3]),
+        each(c[4]),
+        each(c[5]),
+        c[0],
+        c[6],
+        c[7],
+        c[8] as f64 / 1000.0,
+    );
 }
 
 /// Whether submissions made are not taken apart yet.
@@ -461,6 +578,7 @@ pub(crate) fn line(frames: f64) {
             timed_out.saturating_sub(anyway),
         );
     }
+    split_line();
     if c[0] == 0 {
         return;
     }
