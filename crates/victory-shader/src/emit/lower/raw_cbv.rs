@@ -266,6 +266,12 @@ pub(crate) struct Split {
     /// Verifying: the slot read beside the window's, the view's own where
     /// `made`, else the null slot.
     pub(crate) verify_slot: V,
+    /// Verifying: the route's rules (tagged, the check, whole, held, in the
+    /// table, placed, not dynamic, ok).
+    pub(crate) rules: [V; 8],
+    /// Verifying: what the card read and decided, for the dump
+    /// (`RECORD_BUFFERS_DUMP_AT`).
+    pub(crate) dump: [V; 32],
 }
 
 /// `VICTORY_RECORD_BUFFERS_VERIFY=1` (part of the cache's key; main, after
@@ -534,7 +540,59 @@ impl<'a> Lower<'a> {
         let card_ok = count(self, s.ok);
         let card_not_ok = self.s.m.bin(c, Bin::Xor, s.ok, t);
         let host_window = self.s.m.bin(c, Bin::And, card_not_ok, s.made);
+        let disagree = host_window;
         let host_window = count(self, host_window);
+        // Of the reads the host routed through a window (the mark is the
+        // record's): each rule as the card decided it, and their number.
+        let rule_counts: Vec<V> = s
+            .rules
+            .iter()
+            .map(|&r| {
+                let x = self.s.m.bin(c, Bin::And, s.made, r);
+                count(self, x)
+            })
+            .collect();
+        let routed = count(self, s.made);
+        // One read where the routes disagree (the wave's first such lane),
+        // all of what the card read for it, for the dump.
+        let none_lane = k(self, u32::MAX);
+        let lane0 = self
+            .s
+            .op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let mine = self.s.m.select(c, disagree, lane0, none_lane);
+        let (minu, unsigned) = (self.s.m.i8(2), self.s.m.i8(1));
+        let dpick = self.s.op(
+            c,
+            "waveActiveOp.i32",
+            Attr::NoUnwind,
+            i32t,
+            119,
+            &[mine, minu, unsigned],
+        );
+        let dany = self.s.m.cmp(c, pred::NE, dpick, none_lane);
+        let lane_first = self.s.op(
+            c,
+            "waveReadLaneFirst.i32",
+            Attr::NoUnwind,
+            i32t,
+            118,
+            &[lane0],
+        );
+        let dpick = self.s.m.select(c, dany, dpick, lane_first);
+        let dumped: Vec<V> = s
+            .dump
+            .iter()
+            .map(|&v| {
+                self.s.op(
+                    c,
+                    "waveReadLaneAt.i32",
+                    Attr::NoUnwind,
+                    i32t,
+                    117,
+                    &[v, dpick],
+                )
+            })
+            .collect();
         let u = count(self, unmade);
         let dt = count(self, differ_table);
         let da = count(self, differ_arena);
@@ -605,6 +663,45 @@ impl<'a> Lower<'a> {
         add(self, RECORD_BUFFERS_VERIFY_AT + 7, card_ok);
         add(self, RECORD_BUFFERS_VERIFY_AT + 8, host_window);
         add(self, RECORD_BUFFERS_VERIFY_AT + 9, all);
+        for (n, &x) in rule_counts.iter().enumerate() {
+            add(self, RECORD_BUFFERS_VERIFY_AT + 10 + n as u32, x);
+        }
+        add(self, RECORD_BUFFERS_VERIFY_AT + 18, routed);
+        // The dump: entry `j` (the count's old value) while below the
+        // dumps' room, else a scratch entry.
+        {
+            use crate::emit::{RECORD_BUFFERS_DUMP_AT, RECORD_BUFFERS_DUMPS};
+            let (one, zero) = (k(self, 1), k(self, 0));
+            let wants = self.s.m.select(w, dany, one, zero);
+            let j = add(self, RECORD_BUFFERS_VERIFY_AT + 19, wants);
+            let room = k(self, RECORD_BUFFERS_DUMPS);
+            let fits = self.s.m.cmp(w, pred::IULT, j, room);
+            let fits = self.s.m.bin(w, Bin::And, fits, dany);
+            let k32 = k(self, 32);
+            let at = self.s.m.bin(w, Bin::Mul, j, k32);
+            let first = k(self, RECORD_BUFFERS_DUMP_AT);
+            let at = self.s.m.bin(w, Bin::Add, first, at);
+            let scratch = k(self, RECORD_BUFFERS_DUMP_AT + RECORD_BUFFERS_DUMPS * 32);
+            let at = self.s.m.select(w, fits, at, scratch);
+            let four = k(self, 4);
+            let byte0 = self.s.m.bin(w, Bin::Mul, at, four);
+            let void = self.s.t.void;
+            let mask = self.s.m.i8(0xF);
+            let align = k(self, 4);
+            for q in 0..8u32 {
+                let off = k(self, 16 * q);
+                let byte = self.s.m.bin(w, Bin::Add, byte0, off);
+                let v = &dumped[(4 * q) as usize..(4 * q + 4) as usize];
+                self.s.op(
+                    w,
+                    "rawBufferStore.i32",
+                    Attr::NoUnwind,
+                    void,
+                    140,
+                    &[uav, byte, iu, v[0], v[1], v[2], v[3], mask, align],
+                );
+            }
+        }
         // One record a wave into the log (a ring the host reads behind),
         // where any lane differs, else into a scratch pair (dwords 4-5).
         let (one, zero) = (k(self, 1), k(self, 0));
@@ -814,7 +911,7 @@ impl<'a> Lower<'a> {
         // 4-7, the first byte's address bits 0-31, bits 32-39 (with the
         // stride above them), the bytes, the check (dword 3 is the view's
         // host index, stage 2b's).
-        let [d0, d1, d2, _] = self.load_dwords(records, addr);
+        let [d0, d1, d2, d3] = self.load_dwords(records, addr);
         let k16 = k(self, 16);
         let at = self.s.m.bin(c, Bin::Add, addr, k16);
         let [lo, hi_stride, size, tag] = self.load_dwords(records, at);
@@ -874,10 +971,11 @@ impl<'a> Lower<'a> {
             let word = l.load_dword(bitmap, at);
             let thirty_one = k(l, 31);
             let shift = l.s.m.bin(c, Bin::And, p, thirty_one);
-            l.s.m.bin(c, Bin::LShr, word, shift)
+            (l.s.m.bin(c, Bin::LShr, word, shift), word)
         };
-        let first_bit = bit(self, page);
-        let last_bit = bit(self, last_page);
+        let (first_bit, first_word) = bit(self, page);
+        let (last_bit, last_word) = bit(self, last_page);
+        let first_page = page;
         let both = self.s.m.bin(c, Bin::And, first_bit, last_bit);
         let both = self.s.m.bin(c, Bin::And, both, one);
         let held = self.s.m.cmp(c, pred::NE, both, zero);
@@ -904,6 +1002,7 @@ impl<'a> Lower<'a> {
         let low = k(self, 0xFFFF);
         let b = self.s.m.bin(c, Bin::And, lo, low);
         let base = self.s.m.bin(c, Bin::Or, p, b);
+        let window_base = base;
         // Whole in the window: base + size <= the window's bytes
         // (`record_window_bytes`: 2^29, but a C4 part's last two end 64
         // bytes short of its 4 GiB; base is below 2^28).
@@ -961,7 +1060,7 @@ impl<'a> Lower<'a> {
         // mark, `record_windows::verify::mark`); where not, the slot read
         // beside the window's is the null slot's (a slot never made, or
         // made for another record, may hold anything: 827 and 831 hung).
-        let (made, verify_slot) = if record_buffers_verify() {
+        let (made, verify_slot, mark) = if record_buffers_verify() {
             // The marks: their own buffer in system memory the host writes,
             // only read here.
             let marks = self.s.root_uav_handle(crate::emit::SLOT_RECORD_MARKS);
@@ -971,10 +1070,69 @@ impl<'a> Lower<'a> {
             let made = self.s.m.cmp(c, pred::EQ, mark, check);
             // Not read by record: the slot as without verifying.
             let gated = self.s.m.select(c, made, fallback, null);
-            (made, self.s.m.select(c, ok, gated, fallback))
+            (made, self.s.m.select(c, ok, gated, fallback), mark)
         } else {
-            (t, fallback)
+            (t, fallback, zero)
         };
+        // Verifying (main, after run 841: the card never reads through a
+        // window where the host routes it so): the rules one by one, and
+        // what the card read to decide them, for `p_verify`'s dump.
+        let rules = [
+            tagged,
+            self.s.m.cmp(c, pred::EQ, tag, check),
+            whole,
+            held,
+            in_table,
+            placed,
+            not_dynamic,
+            ok,
+        ];
+        let flag = |l: &mut Self, b: V, n: u32| {
+            let one = k(l, 1);
+            let zero = k(l, 0);
+            let x = l.s.m.select(c, b, one, zero);
+            let s = k(l, n);
+            l.s.m.bin(c, Bin::Shl, x, s)
+        };
+        let mut flags = zero;
+        for (n, &b) in rules.iter().chain([home, ring, dynamic].iter()).enumerate() {
+            let f = flag(self, b, n as u32);
+            flags = self.s.m.bin(c, Bin::Or, flags, f);
+        }
+        let dump = [
+            d0,
+            d1,
+            d2,
+            d3,
+            lo,
+            hi_stride,
+            size,
+            tag,
+            check,
+            mark,
+            title_slot,
+            table0,
+            home0,
+            home_lo,
+            home_end,
+            ring0,
+            ring_lo,
+            ring_end,
+            dynamic_from,
+            bitmap_slot,
+            first_word,
+            last_word,
+            first_page,
+            last_page,
+            w,
+            window_base,
+            room,
+            fallback,
+            window,
+            flags,
+            k(self, 0x5645_5246),
+            null,
+        ];
         Ok(PView {
             h,
             base,
@@ -988,6 +1146,8 @@ impl<'a> Lower<'a> {
                 home,
                 made,
                 verify_slot,
+                rules,
+                dump,
             }),
         })
     }

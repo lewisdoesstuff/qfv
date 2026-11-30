@@ -700,7 +700,7 @@ fn a_dispatch_reads_what_the_one_before_it_wrote_through_its_shader_view() {
     // arena), log, -, -, not made, through a window, routes disagreeing,
     // all reads by record.
     if victory_shader::emit::record_buffers_verify_on() {
-        let words: Vec<Option<u32>> = (64..74)
+        let words: Vec<Option<u32>> = (64..84)
             .map(crate::descriptor::host::record_views::verify_word)
             .collect();
         eprintln!("home flip: verify counters {words:?}");

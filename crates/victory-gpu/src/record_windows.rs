@@ -585,6 +585,82 @@ pub(crate) mod verify {
             f64::from(d[3]) / frames,
             top(unmade),
         );
+        // Of the reads the host routed through a window: the rules as the
+        // card decided them (main, after run 841), and the dumps of reads
+        // where the routes disagree, each said once.
+        {
+            use victory_shader::emit::{RECORD_BUFFERS_DUMP_AT, RECORD_BUFFERS_DUMPS};
+            static RULES_LAST: Mutex<[u32; 9]> = Mutex::new([0; 9]);
+            static DUMPS_SAID: Mutex<u32> = Mutex::new(0);
+            let now: Vec<u32> = (10..19)
+                .map(|k| word(RECORD_BUFFERS_VERIFY_AT + k).unwrap_or(0))
+                .collect();
+            let r: Vec<f64> = {
+                let mut last = RULES_LAST.lock().unwrap_or_else(|e| e.into_inner());
+                let r = (0..9)
+                    .map(|k| f64::from(now[k].wrapping_sub(last[k])) / frames)
+                    .collect();
+                last.copy_from_slice(&now);
+                r
+            };
+            tracing::info!(
+                "table buffers verify rules per frame (VICTORY_RECORD_BUFFERS_VERIFY=1): of {:.0} reads the host routed \
+                 through a window, the card found {:.0} tagged, {:.0} with the check right, {:.0} whole in a window, \
+                 {:.0} held, {:.0} in the table, {:.0} placed, {:.0} not dynamic, {:.0} ok",
+                r[8],
+                r[0],
+                r[1],
+                r[2],
+                r[3],
+                r[4],
+                r[5],
+                r[6],
+                r[7],
+            );
+            let dumps = word(RECORD_BUFFERS_VERIFY_AT + 19)
+                .unwrap_or(0)
+                .min(RECORD_BUFFERS_DUMPS);
+            let mut said = DUMPS_SAID.lock().unwrap_or_else(|e| e.into_inner());
+            for j in *said..dumps {
+                let d: Vec<u32> = (0..32)
+                    .map(|k| word(RECORD_BUFFERS_DUMP_AT + 32 * j + k).unwrap_or(0))
+                    .collect();
+                tracing::warn!(
+                    "VICTORY_RECORD_BUFFERS_VERIFY dump {j} (the host routed the record through a window, the card did \
+                     not): record dw0-7 {:08x?}; check {:08x}, mark {:08x}, title slot {}; strides: table0 {}, home0 {}, \
+                     home pages [{:#x}, {:#x}), ring0 {}, ring pages [{:#x}, {:#x}), dynamic from {}; bitmap slot {}, \
+                     words {:08x} {:08x} (pages {:#x}, {:#x}); window {}, base {:#x}, room {:#x}; slot {}, window slot \
+                     {}; rules {:011b} (bit 0 tagged, 1 check, 2 whole, 3 held, 4 in table, 5 placed, 6 not dynamic, \
+                     7 ok, 8 home, 9 ring, 10 dynamic); tag {:08x}, null {}",
+                    &d[0..8],
+                    d[8],
+                    d[9],
+                    d[10],
+                    d[11],
+                    d[12],
+                    d[13],
+                    d[14],
+                    d[15],
+                    d[16],
+                    d[17],
+                    d[18],
+                    d[19],
+                    d[20],
+                    d[21],
+                    d[22],
+                    d[23],
+                    d[24],
+                    d[25],
+                    d[26],
+                    d[27],
+                    d[28],
+                    d[29],
+                    d[30],
+                    d[31],
+                );
+            }
+            *said = (*said).max(dumps);
+        }
         // The discriminator (main, after run 835): what the card decides,
         // against the host's route (the mark is the record's check exactly
         // where the walk routed it through a window).
