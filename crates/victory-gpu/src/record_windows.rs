@@ -256,7 +256,7 @@ pub(crate) fn held_flush(device: &ID3D12Device) {
 }
 
 /// The slim walk's records since the last line, by [`WALK`]'s places.
-static WALK: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
+static WALK: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
 const W_TABLE: usize = 0;
 const W_TABLE_PAST: usize = 1;
 const W_ARENA: usize = 2;
@@ -274,12 +274,15 @@ const W_OTHER_COPY: usize = 13;
 const W_SEEN: usize = 14;
 const W_CHANGED: usize = 15;
 const W_MOVED: usize = 16;
-/// Of those not held, in a VRAM home arena (`vram_home::inside`; the ring's,
-/// S1, at the house: never in the table; diagnostics builds).
+/// Of those not held, in a home arena (`vram_home::inside`: VRAM home's
+/// class C or S1's ring; never in the table; diagnostics builds).
 const W_NOT_HELD_HOME: usize = 17;
 /// Routed through a window by the rules but to the slot: the card has no
 /// records image of the heap ([`route_on_card`]).
 const W_NO_IMAGE: usize = 18;
+/// Of [`W_NOT_HELD_HOME`], in S1's ring arena (`vram_home::ring_inside`;
+/// with ring windows, a ring record lands here only if not whole in one).
+const W_NOT_HELD_RING: usize = 19;
 
 /// A record the slim walk saw, read as `route` says.
 pub(crate) fn note_route(words: &[u32; 8], route: RecordRoute) {
@@ -301,6 +304,9 @@ pub(crate) fn note_route(words: &[u32; 8], route: RecordRoute) {
                 let address = u64::from(words[5] & 0xFF) << 32 | u64::from(words[4]);
                 if crate::vram_home::inside(address as usize, words[6] as usize) {
                     WALK[W_NOT_HELD_HOME].fetch_add(1, Relaxed);
+                    if crate::vram_home::ring_inside(address as usize, words[6] as usize) {
+                        WALK[W_NOT_HELD_RING].fetch_add(1, Relaxed);
+                    }
                 }
             }
             W_NOT_HELD
@@ -806,6 +812,7 @@ pub(crate) fn walk_counts() -> Vec<(&'static str, u64)> {
         "address or bytes changed",
         "not held, in a home arena",
         "no records image on the card",
+        "not held, in the ring's arena",
     ];
     names
         .iter()
@@ -825,7 +832,7 @@ pub(crate) fn line(frames: f64) {
         .map(|a| a.swap(0, Relaxed) as f64 / frames)
         .collect();
     tracing::info!(
-        "table buffers read by record per frame (VICTORY_RECORD_BUFFERS): {:.0} through a table window ({:.0} of them past its first 4 GiB part), {:.0} through an arena's ({:.1} of the windowed with their copy elsewhere: the window may read bytes the card wrote to another copy); at their slot: {:.1} the check failed, {:.1} no window (above 2^37, not home; {:.1} of them for want of the heap's records image on the card, R1_PUSH), {:.1} not whole in a window, {:.1} not held in the table ({:.1} of them in a VRAM home arena: the ring's, S1), {:.1} in a dynamic table; of those at their slot, {:.1} with no copy yet (made), {:.1} slots made (the table work the fallback keeps), {:.1} past the host's cap (read null); held pages {:.0} changed, {:.0} bitmap bytes sent; of {:.0} windowed records looked at again at the submission, {:.1} the title had rewritten since the draw, {:.1} with another address or bytes",
+        "table buffers read by record per frame (VICTORY_RECORD_BUFFERS): {:.0} through a table window ({:.0} of them past its first 4 GiB part), {:.0} through an arena's ({:.1} of the windowed with their copy elsewhere: the window may read bytes the card wrote to another copy); at their slot: {:.1} the check failed, {:.1} no window (above 2^37, not home; {:.1} of them for want of the heap's records image on the card, R1_PUSH), {:.1} not whole in a window, {:.1} not held in the table ({:.1} of them in a home arena, {:.1} of those the ring's, S1), {:.1} in a dynamic table; of those at their slot, {:.1} with no copy yet (made), {:.1} slots made (the table work the fallback keeps), {:.1} past the host's cap (read null); held pages {:.0} changed, {:.0} bitmap bytes sent; of {:.0} windowed records looked at again at the submission, {:.1} the title had rewritten since the draw, {:.1} with another address or bytes",
         v[W_TABLE],
         v[W_TABLE_PAST],
         v[W_ARENA],
@@ -836,6 +843,7 @@ pub(crate) fn line(frames: f64) {
         v[W_NOT_WHOLE],
         v[W_NOT_HELD],
         v[W_NOT_HELD_HOME],
+        v[W_NOT_HELD_RING],
         v[W_DYNAMIC],
         v[W_MADE],
         v[W_FILLED],
