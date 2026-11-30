@@ -220,6 +220,7 @@ pub mod fence;
 mod fetch_rate;
 #[cfg(windows)]
 mod fill_marks;
+// `VICTORY_SIGNAL_TIMES`: the title's queue signals, call to fence set.
 #[cfg(windows)]
 mod fpsbox;
 pub mod frame;
@@ -247,6 +248,8 @@ mod indirect_split;
 mod inplace;
 #[cfg(windows)]
 mod known_writes;
+#[cfg(windows)]
+mod signal_times;
 // Stage 3's S3.2: known writers push (off; needs S3.1's side).
 #[cfg(windows)]
 mod large_tables;

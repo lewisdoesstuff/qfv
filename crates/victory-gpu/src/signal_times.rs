@@ -1,0 +1,220 @@
+//! `VICTORY_SIGNAL_TIMES=1` (launch time, off; release builds too): how long
+//! the title's queue `Signal`s take to reach its fence (cpath, main 11-30,
+//! after run 861's trace: the title's render thread spins ~18 ms a frame
+//! in its frame-latency limiter on one of these fences, read straight from
+//! memory, `fence::gpu_address`).
+//!
+//! Each signal is stamped when the title calls it ([`called`]), when it goes
+//! into the line behind the flights sent ahead ([`sent`], with the newest
+//! flight's host fence value it stands behind), and when the fence is set
+//! ([`set`]). A watcher thread stamps the host fence's completions, so the
+//! time from the call to the set splits into: held in the queue until our
+//! submitting thread sends it; sent until the card has run the flight it
+//! stands behind; card done until the value is set (landing: read-backs,
+//! merges, the relay's turn). One line every 2 s, means and p90s.
+
+#![cfg(windows)]
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
+
+/// Whether signals are timed.
+pub(crate) fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SIGNAL_TIMES").is_some_and(|v| v == "1"))
+}
+
+struct Stamp {
+    called: Instant,
+    sent: Option<(Instant, u64)>,
+}
+
+#[derive(Default)]
+struct State {
+    pending: HashMap<(usize, u64), Stamp>,
+    /// Per finished signal since the line: µs held, sent → card done,
+    /// card done → set, call → set.
+    held: Vec<u64>,
+    to_card: Vec<u64>,
+    landing: Vec<u64>,
+    total: Vec<u64>,
+    /// Set with no `sent` (not behind any flight) and not called through
+    /// the queue (CPU `Signal`s).
+    direct: u64,
+    line_at: Option<Instant>,
+}
+
+static STATE: Mutex<Option<State>> = Mutex::new(None);
+/// Host fence completions seen by the watcher: (value, when).
+static DONE: Mutex<VecDeque<(u64, Instant)>> = Mutex::new(VecDeque::new());
+static WATCHING: std::sync::Once = std::sync::Once::new();
+static LATEST: AtomicU64 = AtomicU64::new(0);
+
+fn state<R>(f: impl FnOnce(&mut State) -> R) -> R {
+    let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    f(s.get_or_insert_with(State::default))
+}
+
+/// The title called `Signal(fence, value)` on a queue.
+pub(crate) fn called(fence: usize, value: u64) {
+    if !on() {
+        return;
+    }
+    let now = Instant::now();
+    state(|s| {
+        if s.pending.len() < 4096 {
+            s.pending.insert(
+                (fence, value),
+                Stamp {
+                    called: now,
+                    sent: None,
+                },
+            );
+        }
+    });
+}
+
+/// The signal went into the line behind the flight with host fence value
+/// `behind` (0: none).
+pub(crate) fn sent(fence: usize, value: u64, behind: u64) {
+    if !on() {
+        return;
+    }
+    watch();
+    let now = Instant::now();
+    state(|s| {
+        if let Some(p) = s.pending.get_mut(&(fence, value)) {
+            p.sent = Some((now, behind));
+        }
+    });
+}
+
+/// The fence was set to `value`.
+pub(crate) fn set(fence: usize, value: u64) {
+    if !on() {
+        return;
+    }
+    let now = Instant::now();
+    let us = |a: Instant, b: Instant| b.saturating_duration_since(a).as_micros() as u64;
+    let line = state(|s| {
+        match s.pending.remove(&(fence, value)) {
+            Some(Stamp {
+                called,
+                sent: Some((sent, behind)),
+            }) => {
+                let done = card_done(behind).unwrap_or(now).max(sent).min(now);
+                s.held.push(us(called, sent));
+                s.to_card.push(us(sent, done));
+                s.landing.push(us(done, now));
+                s.total.push(us(called, now));
+            }
+            Some(Stamp { called, sent: None }) => {
+                s.held.push(us(called, now));
+                s.to_card.push(0);
+                s.landing.push(0);
+                s.total.push(us(called, now));
+            }
+            None => s.direct += 1,
+        }
+        let at = *s.line_at.get_or_insert(now);
+        if now.duration_since(at).as_secs_f64() < 2.0 {
+            return None;
+        }
+        s.line_at = Some(now);
+        let secs = now.duration_since(at).as_secs_f64();
+        let out = (
+            s.total.len() as f64 / secs,
+            stat(&mut s.held),
+            stat(&mut s.to_card),
+            stat(&mut s.landing),
+            stat(&mut s.total),
+            s.direct as f64 / secs,
+            s.pending.len(),
+        );
+        s.held.clear();
+        s.to_card.clear();
+        s.landing.clear();
+        s.total.clear();
+        s.direct = 0;
+        Some(out)
+    });
+    if let Some((rate, held, to_card, landing, total, direct, pending)) = line {
+        tracing::info!(
+            "signal times (VICTORY_SIGNAL_TIMES): {rate:.1} queue signals/s; ms mean (p90): held in the queue until sent {:.1} ({:.1}), sent until the card ran its flight {:.1} ({:.1}), card done until the fence is set {:.1} ({:.1}), call to set {:.1} ({:.1}); {direct:.1}/s set with no queue call; {pending} pending",
+            held.0,
+            held.1,
+            to_card.0,
+            to_card.1,
+            landing.0,
+            landing.1,
+            total.0,
+            total.1,
+        );
+    }
+}
+
+/// Mean and p90 in ms of µs samples.
+fn stat(v: &mut [u64]) -> (f64, f64) {
+    if v.is_empty() {
+        return (0.0, 0.0);
+    }
+    v.sort_unstable();
+    let mean = v.iter().sum::<u64>() as f64 / v.len() as f64 / 1000.0;
+    let p90 = v[(v.len() * 9 / 10).min(v.len() - 1)] as f64 / 1000.0;
+    (mean, p90)
+}
+
+/// When the watcher saw the host fence reach `value`.
+fn card_done(value: u64) -> Option<Instant> {
+    if value == 0 {
+        return None;
+    }
+    let d = DONE.lock().unwrap_or_else(|e| e.into_inner());
+    d.iter().find(|&&(v, _)| v >= value).map(|&(_, t)| t)
+}
+
+/// Starts the watcher once: it waits for each next value of the host fence
+/// and notes when it came.
+fn watch() {
+    WATCHING.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("victory-signal-times".into())
+            .spawn(|| {
+                use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+                let Some(host) = crate::host::host() else {
+                    return;
+                };
+                // SAFETY: a plain event of our own.
+                let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
+                    return;
+                };
+                loop {
+                    // SAFETY: a plain query.
+                    let c = unsafe { host.host_fence().GetCompletedValue() };
+                    if c > LATEST.load(Relaxed) && c != u64::MAX {
+                        LATEST.store(c, Relaxed);
+                        let mut d = DONE.lock().unwrap_or_else(|e| e.into_inner());
+                        d.push_back((c, Instant::now()));
+                        if d.len() > 8192 {
+                            d.pop_front();
+                        }
+                    }
+                    // SAFETY: the host's fence and our event; a timeout so
+                    // that a stopped card does not hold the thread.
+                    unsafe {
+                        if host
+                            .host_fence()
+                            .SetEventOnCompletion(c.saturating_add(1), event)
+                            .is_ok()
+                        {
+                            WaitForSingleObject(event, 50);
+                        } else {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                    }
+                }
+            });
+    });
+}

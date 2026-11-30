@@ -3889,6 +3889,18 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
     if line.line.is_empty() && !line.settling {
         return false;
     }
+    if crate::signal_times::on() {
+        let behind = line
+            .line
+            .iter()
+            .filter_map(|l| match l {
+                Late::Run(flight) => Some(flight.fence),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        crate::signal_times::sent(fence, value, behind);
+    }
     line.line.push(Late::Signal(fence, value));
     LATE_STATS[14].fetch_add(1, Ordering::Relaxed);
     drop(line);
@@ -5058,6 +5070,11 @@ fn hand_back(back: &[Declared]) {
 }
 
 impl Host {
+    /// The host's fence, for `crate::signal_times`'s watcher.
+    pub(crate) fn host_fence(&self) -> &ID3D12Fence {
+        &self.fence
+    }
+
     /// The adapter and its driver's user-mode version, as one line
     /// (`10de:2c05:53101458:a1 umd 32.0.15.9186`): a pipeline library
     /// saved on one is refused by another, so what is known about the
@@ -9721,9 +9738,28 @@ impl HostList {
         use crate::copystat::{C, add};
         #[cfg(feature = "diagnostics")]
         crate::cbv_in_place::check_order(self, &self.deferred().copies);
+        // `VICTORY_WIDE_TEXTURES`: the texture refreshes due, run together
+        // on the wide workers (and this thread) before the next step that
+        // may write title memory, and at the end ([`wide_textures`]).
+        let wide_tex = wide_textures();
+        let mut due: Vec<std::sync::Arc<crate::texture::Staging>> = Vec::new();
+        let refresh_due = |due: &mut Vec<std::sync::Arc<crate::texture::Staging>>| {
+            if due.is_empty() {
+                return;
+            }
+            budget!(StepTexture);
+            let jobs: Vec<Box<dyn FnOnce() + Send>> = due
+                .drain(..)
+                .map(|staging| Box::new(move || staging.refresh()) as Box<dyn FnOnce() + Send>)
+                .collect();
+            crate::shadow::wide_run_own(jobs);
+        };
         for (i, step) in self.deferred().copies.iter().enumerate() {
             if matches!(step, Step::Copy(..)) && taken(i) {
                 continue;
+            }
+            if wide_tex && !matches!(step, Step::Texture(_) | Step::Refresh(..)) {
+                refresh_due(&mut due);
             }
             let started = std::time::Instant::now();
             let copied = match step {
@@ -9850,6 +9886,12 @@ impl HostList {
                     continue;
                 }
                 Step::Texture(staging) => {
+                    if wide_tex {
+                        if batch.texture_due(staging) {
+                            due.push(staging.clone());
+                        }
+                        continue;
+                    }
                     budget!(StepTexture);
                     if batch.texture_due(staging) {
                         staging.refresh();
@@ -9860,7 +9902,21 @@ impl HostList {
             preparing(0, started.elapsed().as_micros() as u64);
             preparing(1, copied as u64);
         }
+        refresh_due(&mut due);
     }
+}
+
+/// Whether a submission's texture refreshes run together on the wide
+/// workers (`VICTORY_WIDE_TEXTURES`, toggled!, off; flips in-run): cpath,
+/// main 11-30, after run 861's trace. The submitting thread's serial
+/// release (the present waits for it, and the title's frame-latency fence
+/// stands behind it) spent 3.9 ms a frame on average, 14 in a heavy frame,
+/// in `Staging::refresh_now`, one texture after the other. The textures
+/// due between two steps that may write title memory (copies, fills,
+/// runs, host work, shader writes) are refreshed together before the
+/// next such step, so each still reads title memory where its step stands.
+pub(crate) fn wide_textures() -> bool {
+    crate::toggled!("VICTORY_WIDE_TEXTURES")
 }
 
 /// Whether a submission's refreshes of host copies run on several threads,
