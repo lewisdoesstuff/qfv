@@ -1458,7 +1458,11 @@ fn made_with_view(desc: &ResourceDesc, most: u64) -> bool {
         * u64::from(desc.depth_or_array_size.max(1))
         * u64::from(desc.sample_count.max(1));
     // (All levels are a third more than the first.)
-    let all = if desc.mip_levels == 1 { first } else { first + first / 3 };
+    let all = if desc.mip_levels == 1 {
+        first
+    } else {
+        first + first / 3
+    };
     all <= most
 }
 
@@ -4092,7 +4096,10 @@ mod tests {
         assert!(made_with_view(&page_table, 175 << 10));
         // Named by the lists that bind them: target, depth, target with unordered access.
         for flags in [0x1, 0x2, 0x5] {
-            assert!(!made_with_view(&with(texture(256, 256, 57, 6), flags), MIB), "flags {flags:#x}");
+            assert!(
+                !made_with_view(&with(texture(256, 256, 57, 6), flags), MIB),
+                "flags {flags:#x}"
+            );
         }
         // Filled by the title: the texture pass makes it.
         assert!(!made_with_view(&texture(256, 256, 57, 6), MIB));
@@ -4100,8 +4107,14 @@ mod tests {
         // A full-screen half-float texture (28.8 MiB at 2560x1440) waits.
         assert!(!made_with_view(&with(texture(2560, 1440, 10, 1), 0x4), MIB));
         // Block-compressed: by blocks (1024x1024 BC1 is 512 KiB).
-        assert!(made_with_view(&with(texture(1024, 1024, 71, 1), 0x4), 512 << 10));
-        assert!(!made_with_view(&with(texture(1024, 1024, 71, 1), 0x4), (512 << 10) - 1));
+        assert!(made_with_view(
+            &with(texture(1024, 1024, 71, 1), 0x4),
+            512 << 10
+        ));
+        assert!(!made_with_view(
+            &with(texture(1024, 1024, 71, 1), 0x4),
+            (512 << 10) - 1
+        ));
     }
 
     fn texture(width: u64, height: u32, format: u32, mips: u16) -> ResourceDesc {
