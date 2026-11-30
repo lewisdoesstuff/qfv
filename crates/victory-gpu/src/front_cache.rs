@@ -1,4 +1,5 @@
-//! `VICTORY_FRONT_CACHE` (toggled!, off; flips in-run): per-thread memos for
+//! `VICTORY_FRONT_CACHE` (toggled!, on; `=0` off; flips in-run; landed on run
+//! 944: -1.2 ms, within noise, not worse): per-thread memos for
 //! the recording front end on the title's threads (cpath, main 11-30; run
 //! 861's ETW, cpath/frame-chain-861-2026-11-30.md "Allocator and front
 //! end"):
@@ -20,7 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// Whether the memos are used now.
 pub(crate) fn on() -> bool {
-    crate::toggled!("VICTORY_FRONT_CACHE")
+    crate::toggled!("VICTORY_FRONT_CACHE", on)
 }
 
 /// [shape hit, shape miss, slot hit, slot miss, scratch reused, scratch made].
