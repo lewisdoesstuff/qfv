@@ -1026,7 +1026,7 @@ fn heap_wide() -> bool {
 /// (`VICTORY_HEAP_SPANS`) each drop and put is four ordered-map steps, and
 /// most slots made again show what they showed (run 317: finding the slots
 /// 10.4 ms, keeping their ranges 2.2 ms of the pass).
-fn heap_find_quick() -> bool {
+pub(crate) fn heap_find_quick() -> bool {
     crate::toggled!("VICTORY_HEAP_FIND_QUICK")
 }
 

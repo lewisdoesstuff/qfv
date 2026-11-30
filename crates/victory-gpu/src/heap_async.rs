@@ -121,6 +121,8 @@ fn run() {
             }
         };
         let (work, job) = next;
+        // `VICTORY_HEAP_PRIORITY`: at the title's priority while on.
+        crate::gating_priority::apply_heap();
         let mut refreshes: Vec<Refresh> = Vec::new();
         work(&mut |shadow, address, len| {
             refreshes.push((shadow.clone(), address, len));

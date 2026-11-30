@@ -418,6 +418,30 @@ impl Meter {
             );
             video_memory_line();
             crate::resource::tex_budget_line();
+            // `VICTORY_HEAP_PRIORITY`'s A/B: the heap pass's joins and
+            // whether the title's threads lose processor time.
+            {
+                let (ours, others, heap) = crate::cpu_split::per_frame(frames);
+                #[cfg(not(feature = "diagnostics"))]
+                let joins = if crate::heap_async::on() {
+                    let [waited, us, joined] = crate::heap_async::WAITS
+                        .each_ref()
+                        .map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+                    format!(
+                        "; the heap pass joined {joined:.1}, waited for {waited:.1}, {:.2} ms waited",
+                        us / 1e3
+                    )
+                } else {
+                    String::new()
+                };
+                #[cfg(feature = "diagnostics")]
+                let joins = String::new();
+                tracing::info!(
+                    "processor time per frame (VICTORY_HEAP_PRIORITY={}, VICTORY_HEAP_FIND_QUICK={}): ours {ours:.1} ms (of it the heap pass's thread {heap:.1}), not ours (the title's, the driver's) {others:.1} ms{joins}",
+                    u8::from(crate::gating_priority::heap_on()),
+                    u8::from(crate::draw::heap_find_quick()),
+                );
+            }
             if crate::shadow::cards() {
                 let per_frame = |i: usize| card[i] as f64 / frames;
                 tracing::info!(

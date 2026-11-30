@@ -243,6 +243,8 @@ mod replay_cache;
 // A list's recorded calls in one buffer (`VICTORY_FRONT_CACHE` P3).
 #[cfg(windows)]
 mod call_arena;
+#[cfg(windows)]
+mod cpu_split;
 mod gating_priority;
 #[cfg(windows)]
 mod hang_marks;

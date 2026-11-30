@@ -42,10 +42,32 @@ thread_local! {
     static APPLIED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// `VICTORY_HEAP_PRIORITY` (toggled!, off; flips in-run): the heap pass's
+/// thread (`victory-heap-pass`, [`crate::heap_async`]) is a gating thread
+/// too. Run 946's trace (gpu, 11-30): the submission waits ~18 ms a frame
+/// for the pass (joined late), which ran 7.7 ms and stood 9.4 ms runnable
+/// with no processor, preempted 2,791 times in 4 s, 2,727 of them by the
+/// title's threads at 10; the pass's thread was left at 8 when the switch
+/// above took the others to the title's priority.
+pub(crate) fn heap_on() -> bool {
+    crate::toggled!("VICTORY_HEAP_PRIORITY")
+}
+
+/// At the top of the heap pass thread's loop: [`apply`] while
+/// [`heap_on`], else the normal priority.
+pub(crate) fn apply_heap() {
+    set(on() && heap_on());
+}
+
 /// At the top of a gating thread's loop: this thread's priority as the
 /// switch says now, set only when that changed.
 pub(crate) fn apply() {
-    let want = on();
+    set(on());
+}
+
+/// This thread at the gating level (`want`) or the normal one, set only
+/// when that changed.
+fn set(want: bool) {
     if APPLIED.with(std::cell::Cell::get) == Some(want) {
         return;
     }
@@ -74,6 +96,33 @@ mod tests {
             let now = unsafe { GetThreadPriority(GetCurrentThread()) };
             let want = if super::on() { super::level() } else { 0 };
             assert_eq!(now, want);
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// The heap pass's thread: at the gating level only with both
+    /// switches on, else normal; and set again when the switch says
+    /// otherwise on the same thread.
+    #[cfg(windows)]
+    #[test]
+    fn the_heap_pass_thread_follows_its_switch() {
+        use windows::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+        std::thread::spawn(|| {
+            super::apply_heap();
+            // SAFETY: a plain call on our own thread.
+            let now = unsafe { GetThreadPriority(GetCurrentThread()) };
+            let want = if super::on() && super::heap_on() {
+                super::level()
+            } else {
+                0
+            };
+            assert_eq!(now, want);
+            // The other gating threads' setting, then back.
+            super::apply();
+            super::apply_heap();
+            // SAFETY: as above.
+            assert_eq!(unsafe { GetThreadPriority(GetCurrentThread()) }, want);
         })
         .join()
         .unwrap();
