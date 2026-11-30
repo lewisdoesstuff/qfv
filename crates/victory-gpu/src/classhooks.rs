@@ -53,6 +53,22 @@ pub enum Kind {
     /// The index list append's 9 bytes, the first and second site.
     C1,
     C2,
+    /// Descriptor tables (`VICTORY_TABLE_HOOKS=1`): a 32-byte record stored
+    /// into a draw's or dispatch's table by the graphics filler
+    /// (+0x4d9efd0, three loops) or the compute one (+0x4eec8e0, three);
+    /// the index into [`RECORD_STUBS`].
+    Record(usize),
+    /// The 128-byte table copy in +0x4d9f200 (its last two stores).
+    Record128,
+    /// A copier's call to memcpy (+0x4d9f200, +0x4d9f510): records.
+    RecordCopy,
+}
+
+impl Kind {
+    /// The descriptor-table set (`VICTORY_TABLE_HOOKS`), not the class's.
+    pub fn table(self) -> bool {
+        matches!(self, Kind::Record(_) | Kind::Record128 | Kind::RecordCopy)
+    }
 }
 
 const KINDS: [&str; 5] = [
@@ -73,7 +89,7 @@ pub struct Hook {
 
 const C_BYTES: &[u8] = &[0x4e, 0x8b, 0x44, 0xc1, 0x28, 0x41, 0x89, 0x14, 0xb0];
 
-pub const HOOKS: [Hook; 14] = [
+pub const HOOKS: [Hook; 23] = [
     Hook {
         at: 0x4f3f733,
         kind: Kind::A2,
@@ -144,12 +160,75 @@ pub const HOOKS: [Hook; 14] = [
         kind: Kind::C2,
         bytes: C_BYTES,
     },
+    // Descriptor tables (xmem review §3, §5.1; our own disassembly): the
+    // record stores, each the one `vmovups ymmword ptr [base+index], ymm0`.
+    Hook {
+        at: 0x4d9f059,
+        kind: Kind::Record(0),
+        bytes: &[0xc5, 0xfc, 0x11, 0x04, 0x31],
+    },
+    Hook {
+        at: 0x4d9f117,
+        kind: Kind::Record(1),
+        bytes: &[0xc5, 0xfc, 0x11, 0x04, 0x31],
+    },
+    Hook {
+        at: 0x4d9f1a8,
+        kind: Kind::Record(2),
+        bytes: &[0xc4, 0xc1, 0x7c, 0x11, 0x04, 0x31],
+    },
+    Hook {
+        at: 0x4eec968,
+        kind: Kind::Record(3),
+        bytes: &[0xc4, 0x81, 0x7c, 0x11, 0x04, 0x01],
+    },
+    Hook {
+        at: 0x4eeca12,
+        kind: Kind::Record(4),
+        bytes: &[0xc4, 0xa1, 0x7c, 0x11, 0x04, 0x07],
+    },
+    Hook {
+        at: 0x4eeca8d,
+        kind: Kind::Record(5),
+        bytes: &[0xc4, 0x81, 0x7c, 0x11, 0x04, 0x02],
+    },
+    // The 128-byte copy's last two stores ([rbx+0x20], [rbx]); the window
+    // ends at +0x4d9f272, a jump target.
+    Hook {
+        at: 0x4d9f269,
+        kind: Kind::Record128,
+        bytes: &[0xc5, 0xfc, 0x11, 0x4b, 0x20, 0xc5, 0xfc, 0x11, 0x03],
+    },
+    Hook {
+        at: 0x4d9f386,
+        kind: Kind::RecordCopy,
+        bytes: &[0xe8, 0xd5, 0x11, 0x1a, 0x01],
+    },
+    Hook {
+        at: 0x4d9f54c,
+        kind: Kind::RecordCopy,
+        bytes: &[0xe8, 0x0f, 0x10, 0x1a, 0x01],
+    },
 ];
 
 /// Where A2 and the C sites go back to (image offsets).
 const A2_BACK_AT: usize = 0x4f3f652;
 const C1_BACK_AT: usize = 0x50ebb86;
 const C2_BACK_AT: usize = 0x50ebc68;
+/// Where the record sites go back to: after each store, after the 128-byte
+/// copy's window.
+const RECORD_BACK_AT: [usize; 6] = [
+    0x4d9f05e, 0x4d9f11c, 0x4d9f1ae, 0x4eec96e, 0x4eeca18, 0x4eeca93,
+];
+const RECORD128_BACK_AT: usize = 0x4d9f272;
+static RB0: AtomicUsize = AtomicUsize::new(0);
+static RB1: AtomicUsize = AtomicUsize::new(0);
+static RB2: AtomicUsize = AtomicUsize::new(0);
+static RB3: AtomicUsize = AtomicUsize::new(0);
+static RB4: AtomicUsize = AtomicUsize::new(0);
+static RB5: AtomicUsize = AtomicUsize::new(0);
+static RECORD_BACK: [&AtomicUsize; 6] = [&RB0, &RB1, &RB2, &RB3, &RB4, &RB5];
+static RECORD128_BACK: AtomicUsize = AtomicUsize::new(0);
 /// Known CPU-only writers of the class (links of free elements): the pool's
 /// drain and initialisation, [start, end) by .pdata.
 const KNOWN: [(usize, usize); 2] = [(0x5244d50, 0x5245198), (0xcc0f80, 0xcc13a9)];
@@ -159,14 +238,33 @@ static C1_BACK: AtomicUsize = AtomicUsize::new(0);
 static C2_BACK: AtomicUsize = AtomicUsize::new(0);
 static BASE: AtomicUsize = AtomicUsize::new(0);
 
-/// Whether the hooks are asked for (`VICTORY_CLASS_HOOKS=1`; off).
+/// Whether the class's hooks are asked for (`VICTORY_CLASS_HOOKS=1`; off).
 pub fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_CLASS_HOOKS").is_some_and(|v| v == "1"))
 }
 
-/// Sites patched (the loader's `Done`).
+/// Whether the descriptor tables' hooks are asked for
+/// (`VICTORY_TABLE_HOOKS=1`; off).
+pub fn table_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_HOOKS").is_some_and(|v| v == "1"))
+}
+
+/// Whether site `h` is to be patched.
+pub fn wanted(h: &Hook) -> bool {
+    if h.kind.table() { table_on() } else { on() }
+}
+
+/// The class's sites (the rest of [`HOOKS`] are the tables').
+const CLASS_SITES: u32 = 14;
+const TABLE_SITES: u32 = 9;
+
+/// Sites patched (the loader's `Done`): the class's, the tables'.
 static PATCHED: AtomicU32 = AtomicU32::new(0);
+static TABLE_PATCHED: AtomicU32 = AtomicU32::new(0);
+/// Every table site patched: the record notes count.
+static TABLE_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// All sites patched and the class moved: notes count, hooked blocks are
 /// left unguarded.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -180,15 +278,23 @@ pub(crate) fn active() -> bool {
 /// The code to write at each of [`HOOKS`] for an image at `base` of `size`
 /// bytes, with the trampolines it reaches made near it; `None` (said why)
 /// if no memory near the image could be had.
-pub fn patches(base: usize, size: usize) -> Option<Vec<Vec<u8>>> {
+pub fn patches(base: usize, size: usize) -> Option<Vec<Option<Vec<u8>>>> {
     BASE.store(base, Relaxed);
     A2_BACK.store(base + A2_BACK_AT, Relaxed);
     C1_BACK.store(base + C1_BACK_AT, Relaxed);
     C2_BACK.store(base + C2_BACK_AT, Relaxed);
+    for (b, at) in RECORD_BACK.iter().zip(RECORD_BACK_AT) {
+        b.store(base + at, Relaxed);
+    }
+    RECORD128_BACK.store(base + RECORD128_BACK_AT, Relaxed);
     const SLOT: usize = 32;
     let page = near(base, size, HOOKS.len() * SLOT)?;
     let mut out = Vec::with_capacity(HOOKS.len());
     for (i, h) in HOOKS.iter().enumerate() {
+        if !wanted(h) {
+            out.push(None);
+            continue;
+        }
         let t = page + i * SLOT;
         let site = base + h.at;
         let stub: usize = match h.kind {
@@ -198,11 +304,14 @@ pub fn patches(base: usize, size: usize) -> Option<Vec<Vec<u8>>> {
             Kind::B4 => stub_b4 as usize,
             Kind::C1 => stub_c1 as usize,
             Kind::C2 => stub_c2 as usize,
+            Kind::Record(k) => RECORD_STUBS[k] as usize,
+            Kind::Record128 => stub_r128 as usize,
+            Kind::RecordCopy => stub_rcopy as usize,
         };
         // The trampoline: for a call or tail jump, the original target in
         // r11 (dead at a call), then to the stub; elsewhere straight to it.
         let mut tramp = Vec::with_capacity(SLOT);
-        if matches!(h.kind, Kind::B1 | Kind::B2 | Kind::B4) {
+        if matches!(h.kind, Kind::B1 | Kind::B2 | Kind::B4 | Kind::RecordCopy) {
             let rel = i32::from_le_bytes(h.bytes[1..5].try_into().ok()?);
             let target = (site as i64 + 5 + i64::from(rel)) as u64;
             tramp.extend_from_slice(&[0x49, 0xbb]);
@@ -221,14 +330,19 @@ pub fn patches(base: usize, size: usize) -> Option<Vec<Vec<u8>>> {
             );
             return None;
         };
-        let mut code = vec![if matches!(h.kind, Kind::C1 | Kind::C2) {
-            0xe9
-        } else {
+        // A call or jump keeps its opcode; a run of instructions becomes a
+        // jump (what is left of the run is never reached).
+        let mut code = vec![if matches!(
+            h.kind,
+            Kind::B1 | Kind::B2 | Kind::B4 | Kind::A2 | Kind::RecordCopy
+        ) {
             h.bytes[0]
+        } else {
+            0xe9
         }];
         code.extend_from_slice(&rel.to_le_bytes());
         code.resize(h.bytes.len(), 0xcc);
-        out.push(code);
+        out.push(Some(code));
     }
     // SAFETY: flushing our own page's lines.
     unsafe {
@@ -272,13 +386,16 @@ fn near(base: usize, size: usize, len: usize) -> Option<usize> {
 
 /// The loader's word on site `i` of [`HOOKS`].
 pub fn said(i: usize, done: &str) {
+    let h = &HOOKS[i];
     if done.ends_with("Done") {
-        let n = PATCHED.fetch_add(1, Relaxed) + 1;
-        if n as usize == HOOKS.len() && crate::s31::class_on() {
+        if h.kind.table() {
+            if TABLE_PATCHED.fetch_add(1, Relaxed) + 1 == TABLE_SITES {
+                TABLE_ACTIVE.store(true, Relaxed);
+            }
+        } else if PATCHED.fetch_add(1, Relaxed) + 1 == CLASS_SITES && crate::s31::class_on() {
             ACTIVE.store(true, Relaxed);
         }
     }
-    let h = &HOOKS[i];
     tracing::info!(
         done,
         at = format_args!("{:#x}", h.at),
@@ -536,6 +653,93 @@ mid_stub!(
     C2_BACK
 );
 
+// Descriptor tables: each record store is made again in the stub, then the
+// 32 bytes at the slot are noted.
+mid_stub!(
+    stub_r0,
+    "vmovups ymmword ptr [rcx + rsi], ymm0",
+    "lea rcx, [rcx + rsi]\nmov edx, 32",
+    note_records,
+    RB0
+);
+mid_stub!(
+    stub_r1,
+    "vmovups ymmword ptr [rcx + rsi], ymm0",
+    "lea rcx, [rcx + rsi]\nmov edx, 32",
+    note_records,
+    RB1
+);
+mid_stub!(
+    stub_r2,
+    "vmovups ymmword ptr [r9 + rsi], ymm0",
+    "lea rcx, [r9 + rsi]\nmov edx, 32",
+    note_records,
+    RB2
+);
+mid_stub!(
+    stub_r3,
+    "vmovups ymmword ptr [r9 + r8], ymm0",
+    "lea rcx, [r9 + r8]\nmov edx, 32",
+    note_records,
+    RB3
+);
+mid_stub!(
+    stub_r4,
+    "vmovups ymmword ptr [rdi + r8], ymm0",
+    "lea rcx, [rdi + r8]\nmov edx, 32",
+    note_records,
+    RB4
+);
+mid_stub!(
+    stub_r5,
+    "vmovups ymmword ptr [r10 + r8], ymm0",
+    "lea rcx, [r10 + r8]\nmov edx, 32",
+    note_records,
+    RB5
+);
+mid_stub!(
+    stub_r128,
+    "vmovups ymmword ptr [rbx + 0x20], ymm1\nvmovups ymmword ptr [rbx], ymm0",
+    "mov rcx, rbx\nmov edx, 0x80",
+    note_records,
+    RECORD128_BACK
+);
+call_stub!(
+    stub_rcopy,
+    "mov rbx, rcx\nmov rsi, r8",
+    "mov rcx, rbx\nmov rdx, rsi",
+    note_records
+);
+
+/// The record sites' stubs, by [`Kind::Record`]'s index.
+static RECORD_STUBS: [unsafe extern "C" fn(); 6] =
+    [stub_r0, stub_r1, stub_r2, stub_r3, stub_r4, stub_r5];
+
+/// Since the last line: record notes (calls) and records.
+static RECORD_CALLS: AtomicU64 = AtomicU64::new(0);
+static RECORDS: AtomicU64 = AtomicU64::new(0);
+
+/// A run of 32-byte descriptor records the title just stored at `dst`
+/// (`len` bytes), on this thread: read back and handed on.
+extern "C" fn note_records(dst: usize, len: usize) {
+    if !TABLE_ACTIVE.load(Relaxed) || dst == 0 || len < 32 {
+        return;
+    }
+    let n = len / 32;
+    RECORD_CALLS.fetch_add(1, Relaxed);
+    RECORDS.fetch_add(n as u64, Relaxed);
+    // SAFETY: the bytes the title just stored, in its table.
+    let records = unsafe { std::slice::from_raw_parts(dst as *const [u32; 8], n) };
+    title_records_filled(dst, records);
+}
+
+/// Records copied into a draw's or dispatch's descriptor table: stage 2b's
+/// (the GPU agent's: entry marks, buffer pages) and the heap's dirty slots
+/// (inplace's), wired in by them. Lock-free: called by title threads.
+pub(crate) fn title_records_filled(dst: usize, records: &[[u32; 8]]) {
+    let _ = (dst, records);
+}
+
 /// B1's blocks of the flush before, to be marked written at this one.
 static PENDING: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
@@ -620,10 +824,23 @@ pub(crate) fn flushed(now: u64) {
 
 /// The frame line (release builds too).
 pub(crate) fn line(frames: f64) {
-    if !on() || frames <= 0.0 {
+    if frames <= 0.0 {
         return;
     }
     let per = |a: &AtomicU64| a.swap(0, Relaxed) as f64 / frames;
+    if table_on() {
+        tracing::info!(
+            "descriptor table hooks per frame (VICTORY_TABLE_HOOKS, {} of {} sites, active {}): {:.0} notes, {:.0} records",
+            TABLE_PATCHED.load(Relaxed),
+            TABLE_SITES,
+            TABLE_ACTIVE.load(Relaxed),
+            per(&RECORD_CALLS),
+            per(&RECORDS)
+        );
+    }
+    if !on() {
+        return;
+    }
     let by: Vec<String> = (0..KINDS.len())
         .map(|k| {
             format!(
@@ -700,6 +917,39 @@ mod tests {
             );
         }
         assert_eq!(array[3], 0xabcd);
+    }
+
+    /// A record stub stores ymm0 at [rcx + rsi] as the filler's loop does
+    /// and goes back with ymm0 kept.
+    #[test]
+    fn the_record_stub_stores_the_record() {
+        #[unsafe(naked)]
+        unsafe extern "C" fn back() {
+            core::arch::naked_asm!("ret");
+        }
+        RB0.store(back as usize, Relaxed);
+        let record: [u32; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+        let mut table = [[0u32; 8]; 4];
+        let mut kept = [0u32; 8];
+        // SAFETY: as the site reaches the stub: rcx the table, rsi the
+        // offset, ymm0 the record; "back" returns to us.
+        unsafe {
+            core::arch::asm!(
+                "push rsi",
+                "mov rsi, 64",
+                "vmovups ymm0, [{rec}]",
+                "call {stub}",
+                "vmovups [{kept}], ymm0",
+                "pop rsi",
+                rec = in(reg) record.as_ptr(),
+                kept = in(reg) kept.as_mut_ptr(),
+                stub = sym stub_r0,
+                in("rcx") table.as_mut_ptr(),
+                clobber_abi("C"),
+            );
+        }
+        assert_eq!(table[2], record);
+        assert_eq!(kept, record);
     }
 
     /// A call-like stub gives the target its arguments and returns its rax.

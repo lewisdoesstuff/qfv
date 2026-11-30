@@ -151,10 +151,12 @@ pub fn run(
         }
         // Stage 3's class: the title's write sites into its 0x2404 views
         // (VICTORY_CLASS_HOOKS=1).
-        if victory_gpu::classhooks::on()
+        // And the descriptor tables' fillers (VICTORY_TABLE_HOOKS=1).
+        if (victory_gpu::classhooks::on() || victory_gpu::classhooks::table_on())
             && let Some(codes) = victory_gpu::classhooks::patches(image.base(), size)
         {
             for (i, (hook, code)) in victory_gpu::classhooks::HOOKS.iter().zip(codes).enumerate() {
+                let Some(code) = code else { continue };
                 let site = victory_loader::resolution::Site {
                     at: hook.at,
                     what: "a write site of stage 3's class (0x2404 views)",
