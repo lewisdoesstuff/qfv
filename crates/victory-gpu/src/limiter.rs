@@ -178,6 +178,47 @@ pub const BUFFER_SITES: [(usize, &[u8], &[u8]); 11] = [
 const MOV_EAX_3: [u8; 6] = [0xB8, 0x03, 0x00, 0x00, 0x00, 0x90];
 const NONZERO: [u8; 7] = [0x48, 0x85, 0xE4, 0x0F, 0x1F, 0x40, 0x00];
 
+/// The title's waits of two frames on its frame counter `[+0xa9437ac]`,
+/// made three (reaudit/limiter-slots-2026-11-30.md; run 914 still crashed
+/// at +0x4e9b54a with every count read 3: an upload block's
+/// deferred-release node named memory reused under it).
+/// - +0x122147 (fn +0x121f20) and +0x43c5409 (fn +0x43c50a0) `add eax, 2`:
+///   the deadline of a deferred free (`[obj+0x88]`, drained by +0x4fd22d0
+///   once the counter reaches it).
+/// - +0x2a65af4 `add esi, 2`: a gate restamped at `counter + 2`.
+/// - +0x25f1eba `cmp edx, 2`: a mode switch's drain wait.
+/// - +0x32be735 `cmp r8d, 2` and +0x32be17d `cmp rax, 2`: one state
+///   machine's two legs, `counter - [g] >= 2`.
+pub const AGE_SITES: [(usize, &[u8], &[u8]); 6] = [
+    (0x122147, &[0x83, 0xC0, 0x02], &[0x83, 0xC0, 0x03]),
+    (0x43c5409, &[0x83, 0xC0, 0x02], &[0x83, 0xC0, 0x03]),
+    (0x2a65af4, &[0x83, 0xC6, 0x02], &[0x83, 0xC6, 0x03]),
+    (0x25f1eba, &[0x83, 0xFA, 0x02], &[0x83, 0xFA, 0x03]),
+    (
+        0x32be735,
+        &[0x41, 0x83, 0xF8, 0x02],
+        &[0x41, 0x83, 0xF8, 0x03],
+    ),
+    (
+        0x32be17d,
+        &[0x48, 0x83, 0xF8, 0x02],
+        &[0x48, 0x83, 0xF8, 0x03],
+    ),
+];
+
+/// The age past which +0xe81c80 writes −1 into a slot (set at run time
+/// through a pointer; reaudit: if 1 or 2 it wants one more too).
+const SENTINEL_AGE_AT: usize = 0x76b23b4;
+
+/// The loader's word on [`AGE_SITES`]` [i]`.
+pub fn said_ages(i: usize, done: &str) {
+    tracing::info!(
+        done,
+        at = format_args!("{:#x}", AGE_SITES[i].0),
+        "the title waits three frames where it waited two (VICTORY_TITLE_BUFFERS)"
+    );
+}
+
 /// Whether the title is made to keep 3 copies of its per-frame data
 /// (with the hook; `VICTORY_TITLE_BUFFERS=0`: not).
 pub fn buffers_wanted() -> bool {
@@ -307,7 +348,7 @@ extern "system" fn wait(token: u64) {
         );
         let n = ring.calls.max(1) as f64;
         tracing::info!(
-            "title frame limiter (VICTORY_TITLE_FRAMES): {} calls, {} at 3 frames; waits {:.2} a call, {:.2} ms a call waiting; in flight after {}; release ring {} entries behind; frame index wraps at {}, per-frame copies {}; 3 refused for fewer copies {} calls since the start",
+            "title frame limiter (VICTORY_TITLE_FRAMES): {} calls, {} at 3 frames; waits {:.2} a call, {:.2} ms a call waiting; in flight after {}; release ring {} entries behind; frame index wraps at {}, per-frame copies {}; 3 refused for fewer copies {} calls since the start; sentinel age [+0x76b23b4] {}",
             ring.calls,
             ring.at3,
             ring.waits as f64 / n,
@@ -317,6 +358,7 @@ extern "system" fn wait(token: u64) {
             frames,
             copies,
             REFUSED.load(Relaxed),
+            title_u32(SENTINEL_AGE_AT),
         );
         ring.calls = 0;
         ring.at3 = 0;

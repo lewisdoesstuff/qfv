@@ -177,6 +177,18 @@ pub fn run(
                     unsafe { victory_loader::resolution::write(image.base(), size, &site, code) };
                 victory_gpu::limiter::said_buffers(i, &format!("{done:?}"));
             }
+            // And its waits of two frames on the frame counter: three.
+            for (i, &(at, bytes, code)) in victory_gpu::limiter::AGE_SITES.iter().enumerate() {
+                let site = victory_loader::resolution::Site {
+                    at,
+                    what: "a two-frame wait on the title's frame counter",
+                    bytes,
+                };
+                // SAFETY: as above.
+                let done =
+                    unsafe { victory_loader::resolution::write(image.base(), size, &site, code) };
+                victory_gpu::limiter::said_ages(i, &format!("{done:?}"));
+            }
         }
         // Stage 3's class: the title's write sites into its 0x2404 views
         // (VICTORY_CLASS_HOOKS=1).
