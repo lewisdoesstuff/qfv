@@ -373,6 +373,51 @@ mod tests {
         });
     }
 
+    /// How many of the folder's programs (any files: containers) translate to
+    /// other DXIL bytes with `VICTORY_HOST_FLOAT` at the bits in `VICTORY` +
+    /// `_TRIM_DIFF_FLOAT` than with none: the pipelines a switch A/B makes
+    /// again (the library keys on the code). Prints the changed hashes.
+    #[test]
+    #[ignore = "needs a folder of the title's containers"]
+    fn host_float_changes() {
+        let Some(dir) = std::env::var_os(concat!("VICTORY", "_TRIM_DIFF_DIR")) else {
+            return;
+        };
+        let bits: u32 = std::env::var(concat!("VICTORY", "_TRIM_DIFF_FLOAT"))
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(crate::emit::lower::host_float::MAX_MIN);
+        crate::emit::lower::set_host_max_wave(32);
+        crate::emit::shader::set_view_heap_limit(999_999);
+        let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).collect();
+        files.sort();
+        if let Some((i, n)) = std::env::var(concat!("VICTORY", "_TRIM_DIFF_SHARD")).ok().and_then(|s| {
+            let (i, n) = s.split_once('/')?;
+            Some((i.parse::<usize>().ok()?, n.parse::<usize>().ok()?))
+        }) {
+            files = files.into_iter().skip(i).step_by(n.max(1)).collect();
+        }
+        let (mut same, mut changed, mut failed) = (0, 0, 0);
+        for f in &files {
+            let container = std::fs::read(f).unwrap();
+            let mut out = Vec::new();
+            for b in [0, bits] {
+                crate::emit::lower::TEST_HOST_FLOAT.set(Some(b));
+                out.push(crate::emit::translate(&container).ok().map(|s| s.dxil));
+            }
+            crate::emit::lower::TEST_HOST_FLOAT.set(None);
+            match (&out[0], &out[1]) {
+                (Some(a), Some(b)) if a == b => same += 1,
+                (Some(_), Some(_)) => {
+                    changed += 1;
+                    println!("changed {}", f.file_stem().unwrap().to_string_lossy());
+                }
+                _ => failed += 1,
+            }
+        }
+        println!("{} programs: {same} the same, {changed} changed, {failed} not translated", files.len());
+    }
+
     /// Each program of the folder translated twice (`set(Some(false))`, then
     /// `set(Some(true))`; `set(None)` after) and run on [`interp`]'s seeds;
     /// `floats`: with [`interp::FLOATS`].
