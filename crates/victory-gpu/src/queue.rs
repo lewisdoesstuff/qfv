@@ -104,6 +104,9 @@ fn await_presents_shown() -> bool {
             PRESENT_WAITS[2].fetch_add(1, Ordering::Relaxed);
             PRESENT_WAITS[0].fetch_add(1, Ordering::Relaxed);
             PRESENT_WAITS[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+            drop(guard);
+            #[cfg(feature = "diagnostics")]
+            dump_held();
             return false;
         }
         // A short slice too: the count may fall between the look and the wait.
@@ -116,6 +119,90 @@ fn await_presents_shown() -> bool {
     PRESENT_WAITS[0].fetch_add(1, Ordering::Relaxed);
     PRESENT_WAITS[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     true
+}
+
+/// What each queue's line holds when a present has waited the most for
+/// the last to be shown (the first 4 times; diagnostics builds): run 917
+/// (3 title frames in flight) had presents wait 250 ms before the card
+/// hung. For a wait: the title's fence, the value, where the fence is now,
+/// and the title's own `Signal`s for it not reached yet, so a fence the
+/// title signals only after a later present tells itself apart from one
+/// whose signal we hold or never forward.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn dump_held() {
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let said = SAID.fetch_add(1, Ordering::Relaxed);
+    if said >= 4 {
+        return;
+    }
+    let queues = lock(&WAITING).clone();
+    // Signals held in any line, by fence: (value, queue).
+    let mut held_signals: Vec<(usize, u64, usize)> = Vec::new();
+    let mut lines: Vec<(usize, u32, Vec<String>, usize)> = Vec::new();
+    for &q in &queues {
+        let this = q as This;
+        let held = lock(&queue(this).held);
+        let mut items = Vec::new();
+        for h in held.iter() {
+            if let Held::Signal(fence, value) = h {
+                held_signals.push((fence.at(), *value, q));
+            }
+        }
+        for h in held.iter().take(32) {
+            items.push(match h {
+                Held::Wait(fence, value) => {
+                    let now = crate::fence::completed(fence.at() as This);
+                    let (asked, highest) = crate::fence::pace::asked_for(fence.at());
+                    format!(
+                        "WAIT fence {:#x} for {value} (now {now}{}); the title's Signals not reached: {asked}{}",
+                        fence.at(),
+                        if now >= *value { ", met" } else { "" },
+                        highest.map_or(String::new(), |(v, frame)| format!(
+                            ", highest {v} asked in frame {frame}"
+                        )),
+                    )
+                }
+                Held::Value(wait) => format!(
+                    "VALUE {wait:?} (met now: {})",
+                    value_met(wait)
+                ),
+                Held::Run(lists, _) => format!("RUN {} lists", lists.len()),
+                Held::Signal(fence, value) => format!(
+                    "SIGNAL fence {:#x} to {value} (now {})",
+                    fence.at(),
+                    crate::fence::completed(fence.at() as This)
+                ),
+                Held::Running => "RUNNING".to_string(),
+                Held::Pending(id) => format!("PENDING submission {id}"),
+                Held::Present(_, _, frame) => format!("PRESENT frame {frame}"),
+            });
+        }
+        lines.push((q, queue(this).kind, items, held.len()));
+    }
+    tracing::warn!(
+        dump = said + 1,
+        frame = presented(),
+        queues = lines.len(),
+        "a present waited 250 ms for the last to be shown: what the queues hold (VICTORY_ECL_ASYNC)"
+    );
+    for (q, kind, items, len) in &lines {
+        tracing::warn!(
+            queue = format_args!("{q:#x}"),
+            kind,
+            held = len,
+            "a queue's line, from its head (at most 32):\n  {}",
+            items.join("\n  ")
+        );
+    }
+    // A wait whose fence a line further on signals: the line order decides.
+    for &(fence, value, q) in &held_signals {
+        tracing::warn!(
+            fence = format_args!("{fence:#x}"),
+            value,
+            queue = format_args!("{q:#x}"),
+            "a signal held in a line"
+        );
+    }
 }
 
 /// `VICTORY_ECL_ASYNC`: presents in a row that waited the most for the

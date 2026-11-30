@@ -276,6 +276,16 @@ pub(crate) mod pace {
         }
     }
 
+    /// The title's `Signal`s on a queue for `fence` that it has not reached
+    /// yet: how many, the highest value and the frame it was asked in
+    /// (`crate::queue`'s held-line dump).
+    pub(crate) fn asked_for(fence: usize) -> (usize, Option<(u64, u64)>) {
+        let queued = QUEUED.lock().unwrap_or_else(|e| e.into_inner());
+        let mine = queued.iter().filter(|q| q.0 == fence);
+        let n = mine.clone().count();
+        (n, mine.map(|q| (q.1, q.3)).max_by_key(|q| q.0))
+    }
+
     pub(super) fn reached(fence: This, asked: &Mutex<Vec<Asked>>, value: u64) {
         let frame = crate::queue::presented();
         let render = RENDER.load(Ordering::Relaxed);
