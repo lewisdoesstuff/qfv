@@ -374,3 +374,86 @@ fn line() {
         per(21),
     );
 }
+
+/// Whether the heap-reader counts are on (`VICTORY_T2_READERS=1`, or with
+/// the census; diagnostics builds, read once): cheap, a few loads a bound
+/// shader stage, so they can ride on a run that must keep its timing.
+pub(crate) fn readers_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on() || std::env::var_os("VICTORY_T2_READERS").is_some_and(|v| v != "0"))
+}
+
+static READERS_AT: std::sync::Mutex<Option<(std::time::Instant, u64)>> =
+    std::sync::Mutex::new(None);
+
+fn readers_line() {
+    let now = std::time::Instant::now();
+    let frames = crate::queue::frames_presented();
+    let n = {
+        let Ok(mut at) = READERS_AT.try_lock() else {
+            return;
+        };
+        let (then, f0) = *at.get_or_insert((now, frames));
+        if now.duration_since(then).as_secs_f64() < 2.0 {
+            return;
+        }
+        *at = Some((now, frames));
+        frames.saturating_sub(f0).max(1) as f64
+    };
+    let h: Vec<u64> = H.iter().map(|a| a.swap(0, Relaxed)).collect();
+    let hp = |i: usize| h[i] as f64 / n;
+    let pipelines = {
+        let mut seen = HEAP_PIPELINES.lock().unwrap_or_else(|e| e.into_inner());
+        let k = seen.len();
+        seen.clear();
+        k
+    };
+    tracing::info!(
+        "T2 heap readers per frame (VICTORY_T2_READERS): {:.0} shader stages bound; {:.1} read the view heap at a computed index ({} pipelines this window), {:.1} pick buffers by a computed index (strides); tables read at their title slots {:.0} ({:.0} slots, largest {}), made afresh {:.0} ({:.0} slots, largest {})",
+        hp(0),
+        hp(1),
+        pipelines,
+        hp(2),
+        hp(3),
+        hp(4),
+        LARGEST[0].swap(0, Relaxed),
+        hp(5),
+        hp(6),
+        LARGEST[1].swap(0, Relaxed),
+    );
+}
+
+/// T2 step 1's question (cpath/t2-design-2026-11-30.md, revision): what
+/// reads the host's 1:1 copy of the title heap outside the tables a draw
+/// names. Per bound shader stage: whether it reads the view heap at an
+/// index it computes (an SM 6.6 heap root) and whether it picks buffers so
+/// (the strides root view); per table: read at its title slots or made
+/// afresh, and its length in slots (what moving it to dynamic slots costs).
+static H: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+static LARGEST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static HEAP_PIPELINES: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// A shader stage bound for a draw or dispatch (pipeline `pipeline`).
+pub(crate) fn stage(heap_reads: bool, strides: bool, pipeline: usize) {
+    H[0].fetch_add(1, Relaxed);
+    if heap_reads {
+        H[1].fetch_add(1, Relaxed);
+        let mut seen = HEAP_PIPELINES.lock().unwrap_or_else(|e| e.into_inner());
+        if !seen.contains(&pipeline) && seen.len() < 4096 {
+            seen.push(pipeline);
+        }
+    }
+    if strides {
+        H[2].fetch_add(1, Relaxed);
+    }
+    readers_line();
+}
+
+/// A table bound at its title slots (`fresh` false) or made afresh, `n`
+/// slots long.
+pub(crate) fn table_bind(fresh: bool, n: u32) {
+    let i = if fresh { 5 } else { 3 };
+    H[i].fetch_add(1, Relaxed);
+    H[i + 1].fetch_add(u64::from(n), Relaxed);
+    LARGEST[usize::from(fresh)].fetch_max(u64::from(n), Relaxed);
+}

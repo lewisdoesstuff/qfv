@@ -1998,6 +1998,21 @@ impl State {
         }
         for stage in &p.stages {
             let t = stage.translated();
+            // T2 step 1's question: what reads the host's 1:1 heap outside
+            // the draw's tables (`VICTORY_T2_CENSUS`).
+            #[cfg(feature = "diagnostics")]
+            if crate::t2census::readers_on() {
+                crate::t2census::stage(
+                    t.host
+                        .user_data
+                        .iter()
+                        .any(|u| u.root == RootType::ResourceHeap),
+                    t.host
+                        .root_srvs
+                        .contains(&victory_shader::emit::SLOT_STRIDES),
+                    std::ptr::from_ref(p) as usize,
+                );
+            }
             STORES.set(t.stores);
             let made = self.tables(
                 list,
@@ -4198,6 +4213,25 @@ impl State {
         }
         fresh.sort_unstable();
         fresh.dedup();
+        // `VICTORY_T2_CENSUS`: tables read at their title slots, and their
+        // length (what T2 would make in dynamic slots instead).
+        #[cfg(feature = "diagnostics")]
+        if crate::t2census::readers_on() {
+            let mut at_title: Vec<(u8, u32)> = Vec::new();
+            for u in used.iter().filter(tables) {
+                if fresh.contains(&u.slot) {
+                    continue;
+                }
+                let k = u.table_offset_dwords / 8 + 1;
+                match at_title.iter_mut().find(|s| s.0 == u.slot) {
+                    Some(s) => s.1 = s.1.max(k),
+                    None => at_title.push((u.slot, k)),
+                }
+            }
+            for (_, n) in at_title {
+                crate::t2census::table_bind(false, n);
+            }
+        }
         for u in used.iter().filter(tables) {
             if !fresh.contains(&u.slot) {
                 let at = std::ptr::from_ref(u);
@@ -4254,6 +4288,10 @@ impl State {
                 .max()
                 .unwrap_or(0)
                 + 1;
+            #[cfg(feature = "diagnostics")]
+            if crate::t2census::readers_on() {
+                crate::t2census::table_bind(true, n);
+            }
             let last = table.checked_add(u64::from(n - 1) * 32);
             if n > host.dynamic_slots() || last.and_then(|handle| heap.index(handle)).is_none() {
                 once!(slot, n, "fresh descriptor table exceeds the available span");
