@@ -178,8 +178,9 @@ fn recorded(view: &crate::descriptor::View) -> Kind {
 /// (tagged), 14 by none (raw), 15 first bind (no earlier record), 16
 /// highest slot bound (max), 17 shader writes over a heap, 18 their bytes,
 /// 19 title copies into a heap, 20 their bytes, 21 slots outside any
-/// counted heap.
-static C: [AtomicU64; 22] = [const { AtomicU64::new(0) }; 22];
+/// counted heap, 22 mismatched and written since last bound, 23 mismatched
+/// and unwritten, 24 the unwritten ones' frames since last bound (sum).
+static C: [AtomicU64; 25] = [const { AtomicU64::new(0) }; 25];
 /// Mismatches by (declared, recorded).
 static PAIRS: [[AtomicU64; 7]; 7] = [const { [const { AtomicU64::new(0) }; 7] }; 7];
 
@@ -204,7 +205,8 @@ pub(crate) fn bound(base: u64, handle: u64, kind: ResourceType, dwords: u8) {
     };
     let frame = (crate::queue::frames_presented() as u32).max(1);
     let i = i as usize;
-    if h.bound[i].swap(frame, Relaxed) != frame {
+    let before = h.bound[i].swap(frame, Relaxed);
+    if before != frame {
         C[1].fetch_add(1, Relaxed);
         if i as u32 >= CAP {
             C[2].fetch_add(1, Relaxed);
@@ -216,6 +218,9 @@ pub(crate) fn bound(base: u64, handle: u64, kind: ResourceType, dwords: u8) {
     }
     // SAFETY: a slot of a live shader-visible heap (title memory, 32 bytes).
     let r = unsafe { (handle as *const [u32; 8]).read_unaligned() };
+    // Writers since the slot was last bound (read before the kind check so
+    // a mismatch can say whether the title wrote the slot this lap).
+    let who = h.noted[i].swap(0, Relaxed);
     // Kind.
     let want = declared(kind, dwords);
     if r == [0; 8] {
@@ -234,6 +239,18 @@ pub(crate) fn bound(base: u64, handle: u64, kind: ResourceType, dwords: u8) {
                 } else {
                     C[8].fetch_add(1, Relaxed);
                     PAIRS[kind_index(want)][kind_index(got)].fetch_add(1, Relaxed);
+                    // Written since last bound (the title put that kind
+                    // there) or not (last lap's view, run 384's case);
+                    // for the unwritten, frames since the slot was last
+                    // bound (0 when bound earlier this frame).
+                    if who != 0 {
+                        C[22].fetch_add(1, Relaxed);
+                    } else {
+                        C[23].fetch_add(1, Relaxed);
+                        if before != 0 {
+                            C[24].fetch_add(u64::from(frame.saturating_sub(before)), Relaxed);
+                        }
+                    }
                 }
             }
         }
@@ -241,7 +258,6 @@ pub(crate) fn bound(base: u64, handle: u64, kind: ResourceType, dwords: u8) {
     // Writers.
     let now = hash(&r);
     let was = h.last[i].swap(now, Relaxed);
-    let who = h.noted[i].swap(0, Relaxed);
     if was == 0 {
         C[15].fetch_add(1, Relaxed);
     } else if was != now {
@@ -327,7 +343,7 @@ fn line() {
         }
     }
     tracing::info!(
-        "T2 census per frame (VICTORY_T2_CENSUS): {:.0} table descriptors read; slots bound {:.0} ({:.0} at or past 1M; highest this window {}), table bases ~{:.0}; ever bound {} slots, highest {}; kinds: {:.0} match, {:.1} empty, {:.1} raw, {:.1} stale, {:.1} mismatched [{}]; changed since last bound {:.0}: hook {:.0}, create {:.0}, our copy {:.0}, none-tagged {:.1}, none-raw {:.1} (first binds {:.0}); card-written heap: shader writes {:.1} ({:.0} B), title copies {:.1} ({:.0} B); outside counted heaps {:.1}",
+        "T2 census per frame (VICTORY_T2_CENSUS): {:.0} table descriptors read; slots bound {:.0} ({:.0} at or past 1M; highest this window {}), table bases ~{:.0}; ever bound {} slots, highest {}; kinds: {:.0} match, {:.1} empty, {:.1} raw, {:.1} stale, {:.1} mismatched [{}] (written since last bound {:.1}, unwritten {:.1}, unwritten's mean frames since last bound {:.1}); changed since last bound {:.0}: hook {:.0}, create {:.0}, our copy {:.0}, none-tagged {:.1}, none-raw {:.1} (first binds {:.0}); card-written heap: shader writes {:.1} ({:.0} B), title copies {:.1} ({:.0} B); outside counted heaps {:.1}",
         per(0),
         per(1),
         per(2),
@@ -341,6 +357,9 @@ fn line() {
         per(7),
         per(8),
         pairs.join(", "),
+        per(22),
+        per(23),
+        v[24] as f64 / (v[23].max(1) as f64),
         per(9),
         per(10),
         per(11),
