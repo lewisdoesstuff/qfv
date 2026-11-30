@@ -210,11 +210,20 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 
 /// Since the last line: takings of the entries' lock that waited for it,
 /// and the nanoseconds waited; [`index_for`] calls answered without it
-/// (the thread's own note of a live entry, [`KEYED`]), and with it.
-pub(crate) static LOCK_WAITS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// (the thread's own note of a live entry, [`KEYED`]), and with it; of
+/// those with it, buffer views (of a title buffer); and placed buffer
+/// views given no entry ([`placed_buffers`]).
+pub(crate) static LOCK_WAITS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// Whether views of placed buffer memory are entries
+/// (`VICTORY_FILL_PLACED_BUFFERS=1`; read once).
+fn placed_buffers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FILL_PLACED_BUFFERS").is_some_and(|v| v == "1"))
+}
 
 /// The counts of [`LOCK_WAITS`] since the last call, taken.
-pub(crate) fn lock_waits() -> [u64; 4] {
+pub(crate) fn lock_waits() -> [u64; 6] {
     LOCK_WAITS.each_ref().map(|c| c.swap(0, Relaxed))
 }
 
@@ -308,8 +317,15 @@ fn key(view: &View) -> Option<Key> {
         {
             Some(Key::Resource(*resource, hash(desc) | 1))
         }
+        // Views of placed buffer memory (the ring, per-frame memory) start
+        // elsewhere every frame: new keys that never come back, each made
+        // under the entries' lock (run 919: the thread's note hit ~10% of
+        // 12-16k records a frame, 40-46 ms of lock waits). Not entries
+        // unless `VICTORY_FILL_PLACED_BUFFERS=1`.
         View::Placed(false, resource, desc)
-            if resource[0] == BUFFER && crate::descriptor::host::fill_index::buffers_on() =>
+            if resource[0] == BUFFER
+                && crate::descriptor::host::fill_index::buffers_on()
+                && placed_buffers() =>
         {
             let start = u64::from(desc[10]) | u64::from(desc[11]) << 32;
             Some(Key::Placed(start, hash(resource), hash(desc)))
@@ -448,6 +464,11 @@ pub(crate) fn index_for(view: &View) -> u32 {
     }
     let Some(key) = key(view) else {
         PASSED[0].fetch_add(1, Relaxed);
+        if matches!(view, View::Placed(false, r, _) if r[0] == 1)
+            && crate::descriptor::host::fill_index::buffers_on()
+        {
+            LOCK_WAITS[5].fetch_add(1, Relaxed);
+        }
         return 0;
     };
     // A view made before by content, its entry still live: no lock.
@@ -456,6 +477,9 @@ pub(crate) fn index_for(view: &View) -> u32 {
         return index;
     }
     LOCK_WAITS[3].fetch_add(1, Relaxed);
+    if crate::descriptor::host::fill_index::is_buffer_entry(view) {
+        LOCK_WAITS[4].fetch_add(1, Relaxed);
+    }
     let noted_key = key;
     let index = with(|s| {
         if check_on() {
@@ -1140,10 +1164,11 @@ mod tests {
     fn buffers_and_unordered_views_are_not_entries() {
         let mut buffer = [0u32; 14];
         buffer[0] = 1;
-        // (T1's buffer entries, `VICTORY_FILL_BUFFERS`: buffers are entries.)
+        // (T1's buffer entries, `VICTORY_FILL_BUFFERS`: placed buffer views
+        // only with `VICTORY_FILL_PLACED_BUFFERS=1`.)
         assert_eq!(
             key(&View::Placed(false, buffer, [0; 16])).is_some(),
-            crate::descriptor::host::fill_index::buffers_on()
+            crate::descriptor::host::fill_index::buffers_on() && placed_buffers()
         );
         let mut texture = [0u32; 14];
         texture[0] = 3;
