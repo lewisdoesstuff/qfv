@@ -80,6 +80,56 @@ static WAIT: AtomicUsize = AtomicUsize::new(0);
 static PUSH: AtomicUsize = AtomicUsize::new(0);
 
 /// A u32 of the title's at `at` (0 without an image).
+fn title_u64(at: usize) -> u64 {
+    let base = BASE.load(Relaxed);
+    if base == 0 {
+        return 0;
+    }
+    // SAFETY: inside the title's image, where its own code reads it.
+    unsafe { std::ptr::read_volatile((base + at) as *const u64) }
+}
+
+/// reaudit's open item (limiter-slots §2b): +0x2e69a50 picks one of two
+/// pointers by `[+0xa509364] & 1`. Whether that steps once a title frame
+/// and the pointers are memory the card reads (a 2-deep pair 3 frames in
+/// flight would overrun): the first 48 changes of the counter, with the
+/// title's frame counter and the four pointers' memory protection
+/// (diagnostics builds).
+#[cfg(feature = "diagnostics")]
+fn pair_watch() {
+    const STEP_AT: usize = 0xa509364;
+    const PTRS: [usize; 4] = [
+        0x84dc078 + 0x70,
+        0x84dc078 + 0x78,
+        0x84dc078 + 0x2207d0,
+        0x84dc078 + 0x2207d8,
+    ];
+    static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let step = u64::from(title_u32(STEP_AT));
+    if LAST.swap(step, Relaxed) == step || SAID.fetch_add(1, Relaxed) >= 48 {
+        return;
+    }
+    let shown: Vec<String> = PTRS
+        .iter()
+        .map(|&at| {
+            let p = title_u64(at);
+            let protection = if p == 0 {
+                0
+            } else {
+                crate::writeback::protection_of(p as usize)
+            };
+            format!("[+{at:#x}] {p:#x} (protection {protection:#x})")
+        })
+        .collect();
+    tracing::info!(
+        step,
+        frame = title_u32(FRAME_AT),
+        "+0x2e69a50's pair (VICTORY_TITLE_FRAMES): [+0xa509364] changed; {}",
+        shown.join(", ")
+    );
+}
+
 fn title_u32(at: usize) -> u32 {
     let base = BASE.load(Relaxed);
     if base == 0 {
@@ -296,6 +346,8 @@ extern "system" fn wait(token: u64) {
         unsafe { std::mem::transmute::<usize, _>(WAIT.load(Relaxed)) };
     let push: extern "system" fn(usize) =
         unsafe { std::mem::transmute::<usize, _>(PUSH.load(Relaxed)) };
+    #[cfg(feature = "diagnostics")]
+    pair_watch();
     let asked = three();
     let k = if asked && copies_three() {
         3
