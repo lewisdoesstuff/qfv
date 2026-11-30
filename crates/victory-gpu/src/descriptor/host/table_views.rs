@@ -142,6 +142,18 @@ pub(crate) struct TableBatch {
     srcs: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
 }
 
+impl TableBatch {
+    /// One more slot to copy (`fill_index`'s entries).
+    pub(super) fn push(
+        &mut self,
+        dst: D3D12_CPU_DESCRIPTOR_HANDLE,
+        src: D3D12_CPU_DESCRIPTOR_HANDLE,
+    ) {
+        self.dsts.push(dst);
+        self.srcs.push(src);
+    }
+}
+
 /// Keys a list holds a kept view's resource under (`HostList::first_use`,
 /// apart from its texture keys).
 const HELD: usize = 1 << 62;

@@ -16,6 +16,7 @@ pub(crate) mod bits;
 pub(crate) mod entries;
 #[cfg(all(windows, test))]
 mod fill_bench;
+pub(crate) mod fill_index;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod mirror_meter;
 pub(crate) mod null_kind;
@@ -3024,7 +3025,7 @@ impl HostHeap {
         let records = entries::records_on() || record_views::on()
             // `VICTORY_RECORD_TEXTURES`: the draw log's pass reads the heap
             // image too (run 842: never marked, all zeros on the card).
-            || crate::record_textures::on()
+            || crate::record_textures::cards()
             // Stage 2a: the card reads records through the image's windows.
             || victory_shader::emit::record_buffers_on();
         let mut looked = 0u64;

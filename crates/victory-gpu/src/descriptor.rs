@@ -486,6 +486,7 @@ pub(crate) fn sync_line(frames: f64) {
         }
     }
     host::table_views::line(frames);
+    host::fill_index::line(frames);
     host::bits::line(frames);
     host::entries::line(frames);
     #[cfg(feature = "diagnostics")]
@@ -1437,6 +1438,11 @@ fn record(handle: u64, view: View) {
     #[cfg(not(windows))]
     let texture = 0u32;
     let [i, generation] = words_for(view);
+    // `VICTORY_FILL_INDEX`: the view the entry's records name.
+    #[cfg(windows)]
+    if texture != 0 && host::fill_index::launch_on() {
+        host::fill_index::owned(texture, i, generation);
+    }
     // `VICTORY_RECORD_INDEX=1`: a view's record is written whole, dwords
     // 3-7 zero, so a record made over another never carries the old one's
     // host index, and the heap sync stamps dword 3 only into bytes that are
@@ -1488,7 +1494,7 @@ fn record(handle: u64, view: View) {
     // holds the record from the next push (run 842: the image was the
     // empty heap of its first push, as nothing marked it after).
     #[cfg(windows)]
-    if texture_records() || victory_shader::emit::record_buffers_on() {
+    if crate::record_textures::cards() || victory_shader::emit::record_buffers_on() {
         crate::c4push::mark(handle, 32);
     }
     #[cfg(windows)]
@@ -2742,6 +2748,55 @@ mod tests {
         slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
         // SAFETY: this allocation belongs to the test.
         unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
+    }
+
+    /// `VICTORY_FILL_INDEX` (T1): a texture view's record carries its
+    /// entry, made in the processor-only heap at the create call; a copy
+    /// of the record (the title's memcpy into its tables) fills from it;
+    /// the title releasing the texture leaves the entry for no fill.
+    #[cfg(windows)]
+    #[test]
+    fn a_texture_view_fills_from_its_entry() {
+        use std::sync::atomic::Ordering::Relaxed;
+        if crate::host::host().is_none() || victory_shader::emit::slot_view_on() {
+            return; // no host GPU here; or entries of the slot view's
+        }
+        host::fill_index::FORCE.store(true, Relaxed);
+        let mut slots = vec![0u64; 4 * 16];
+        let base = slots.as_mut_ptr() as u64;
+        let at = |i: usize| base + 32 * i as u64;
+        let texture = crate::resource::test_texture(4, 4);
+        // Made as a first use would make it.
+        assert!(crate::resource::host_copy(texture).is_some());
+        create_srv(std::ptr::null(), texture, std::ptr::null(), at(1));
+        // SAFETY: slot 1 of the test's slots.
+        let words = unsafe { (at(1) as *const [u32; 4]).read_unaligned() };
+        assert_eq!(words[0], VIEW_TAG);
+        assert!(
+            words[3] >= victory_shader::emit::RECORD_TEXTURE_NULLS,
+            "{words:?}"
+        );
+        let view1 = view(at(1)).expect("the view");
+        let (src, made) = host::fill_index::source(&view1, at(1)).expect("an entry to copy");
+        // The title's own copy of the record, into another slot.
+        // SAFETY: slots 1 and 2 of the test's slots, 32 bytes each.
+        unsafe { std::ptr::copy_nonoverlapping(at(1) as *const u8, at(2) as *mut u8, 32) };
+        let (src2, _) = host::fill_index::source(&view1, at(2)).expect("the copy's entry");
+        assert_eq!(src.ptr, src2.ptr);
+        assert_eq!(
+            Some(windows::core::Interface::as_raw(&made.texture)),
+            crate::resource::host_copy(texture)
+                .map(|h| windows::core::Interface::as_raw(&h.texture))
+        );
+        // Another view of the same texture names the same entry.
+        create_srv(std::ptr::null(), texture, std::ptr::null(), at(3));
+        // SAFETY: slot 3 of the test's slots.
+        let words3 = unsafe { (at(3) as *const [u32; 4]).read_unaligned() };
+        assert_eq!(words3[3], words[3]);
+        // Released: no entry to copy.
+        forget(texture as usize);
+        assert!(host::fill_index::source(&view1, at(2)).is_none());
+        host::fill_index::FORCE.store(false, Relaxed);
     }
 
     #[test]

@@ -2569,6 +2569,16 @@ pub(crate) fn host_described<'a>(
     })
 }
 
+/// A title texture's host copy if it is made (none made here), shared
+/// (`descriptor::host::fill_index`).
+#[cfg(windows)]
+pub(crate) fn host_copy_made(this: This) -> Option<std::sync::Arc<HostTexture>> {
+    if this.is_null() {
+        return None;
+    }
+    hosted(this, false).map(|made| made.0)
+}
+
 /// A title texture's host copy, shared, for a list to hold.
 #[cfg(windows)]
 pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {

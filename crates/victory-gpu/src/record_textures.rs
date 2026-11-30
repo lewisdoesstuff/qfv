@@ -67,6 +67,10 @@ pub(crate) const RANGE: u32 = 1 << 17;
 pub(crate) fn range() -> u32 {
     static R: OnceLock<u32> = OnceLock::new();
     *R.get_or_init(|| {
+        // `VICTORY_FILL_INDEX`: the processor-only heap's entries.
+        if crate::descriptor::host::fill_index::launch_on() {
+            return crate::descriptor::host::fill_index::CAP;
+        }
         std::env::var("VICTORY_RECORD_TEXTURES_SLOTS")
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
@@ -78,9 +82,13 @@ pub(crate) fn range() -> u32 {
 /// whose heap sync stamps dword 3 itself). Records are then written whole
 /// (32 bytes) with or without 2a's `VICTORY_RECORD_BUFFERS`.
 pub(crate) fn on() -> bool {
+    if crate::descriptor::host::fill_index::forced() {
+        return true;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let asked = std::env::var_os("VICTORY_RECORD_TEXTURES").is_some_and(|v| v != "0");
+        let asked = std::env::var_os("VICTORY_RECORD_TEXTURES").is_some_and(|v| v != "0")
+            || crate::descriptor::host::fill_index::launch_on();
         if !asked {
             return false;
         }
@@ -90,6 +98,30 @@ pub(crate) fn on() -> bool {
         }
         true
     })
+}
+
+/// Whether the entries are made into the processor-only heap of
+/// `VICTORY_FILL_INDEX` (T1) and not into runs of the shader-visible heaps.
+pub(crate) fn cpu_mode() -> bool {
+    on() && crate::descriptor::host::fill_index::launch_on()
+}
+
+/// Whether the entries are the card's to read (stage 2b's runs, the heap
+/// image and the draw log), not T1's.
+pub(crate) fn cards() -> bool {
+    on() && !crate::descriptor::host::fill_index::launch_on()
+}
+
+/// T1's entry `index` made of `view` (true without T1).
+fn cpu_put(index: u32, view: &View) -> bool {
+    !cpu_mode() || crate::descriptor::host::fill_index::put(index, view)
+}
+
+/// T1's entry `index` null.
+fn cpu_null(index: u32) {
+    if cpu_mode() {
+        crate::descriptor::host::fill_index::null(index);
+    }
 }
 
 struct State {
@@ -267,6 +299,7 @@ impl Slots for Made<'_> {
             && crate::resource::host_waits(r as crate::object::This)
         {
             self.each(|heap, base| heap.null_view_at(base + index, view));
+            cpu_null(index);
             self.waiting.add(r, index);
             self.views[at] = Some(view.clone());
             PASSED[4].fetch_add(1, Relaxed);
@@ -275,8 +308,10 @@ impl Slots for Made<'_> {
         // No heap ready yet: made in each as it becomes ready.
         let mut made = true;
         self.each(|heap, base| made &= heap.view_at(base + index, view));
+        made &= cpu_put(index, view);
         if !made {
             self.each(|heap, base| heap.null_view_at(base + index, view));
+            cpu_null(index);
             // A placed texture: null until a remap there makes it.
             let &Key::Placed(start, ..) = key else {
                 return false;
@@ -289,6 +324,7 @@ impl Slots for Made<'_> {
     }
 
     fn null(&mut self, index: u32, key: &Key) {
+        cpu_null(index);
         self.waiting.drop_index(index);
         if let &Key::Placed(start, ..) = key
             && let Some(there) = self.pending.get_mut(&start)
@@ -501,6 +537,7 @@ pub(crate) fn remapped(at: u64, len: u64) {
                         made &= heap.view_at(base + index, view);
                     }
                 });
+                made &= cpu_put(index, view);
                 if made {
                     PASSED[3].fetch_add(1, Relaxed);
                 } else {
@@ -509,6 +546,7 @@ pub(crate) fn remapped(at: u64, len: u64) {
                             heap.null_view_at(base + index, view);
                         }
                     });
+                    cpu_null(index);
                     still.push(index);
                 }
             }
@@ -557,12 +595,14 @@ pub(crate) fn at_submission(made: &[usize]) {
                     ok &= heap.view_at(base + index, view);
                 }
             });
+            ok &= cpu_put(index, view);
             if !ok {
                 crate::descriptor::each_host_view_heap(|heap| {
                     if let Some(&base) = s.bases.get(&heap.id) {
                         heap.null_view_at(base + index, view);
                     }
                 });
+                cpu_null(index);
             }
         };
         for &r in made {
@@ -671,7 +711,8 @@ fn mapped_line() {
 /// Makes `heap`'s run if it is not yet (once per heap): the nulls, every
 /// live entry, and the base in its strides buffer.
 pub(crate) fn ready(heap: &HostHeap) {
-    if !on() {
+    // (T1's entries are in their processor-only heap.)
+    if !cards() {
         return;
     }
     with(|s| {

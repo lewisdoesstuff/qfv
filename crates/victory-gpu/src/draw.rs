@@ -4526,6 +4526,12 @@ impl State {
                         let kept = batch.as_mut().is_some_and(|b| {
                             host.table_view(b, list, index, &view, table + u64::from(k) * 32)
                         });
+                        // `VICTORY_FILL_INDEX` (T1): a texture view copied
+                        // from its entry.
+                        let kept = kept
+                            || batch.as_mut().is_some_and(|b| {
+                                host.index_copy(b, list, index, &view, table + u64::from(k) * 32)
+                            });
                         if !kept {
                             host.make_at(index, &view);
                         }
