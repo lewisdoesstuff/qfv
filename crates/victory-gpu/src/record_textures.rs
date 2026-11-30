@@ -1062,7 +1062,11 @@ mod tests {
     fn buffers_and_unordered_views_are_not_entries() {
         let mut buffer = [0u32; 14];
         buffer[0] = 1;
-        assert!(key(&View::Placed(false, buffer, [0; 16])).is_none());
+        // (T1's buffer entries, `VICTORY_FILL_BUFFERS`: buffers are entries.)
+        assert_eq!(
+            key(&View::Placed(false, buffer, [0; 16])).is_some(),
+            crate::descriptor::host::fill_index::buffers_on()
+        );
         let mut texture = [0u32; 14];
         texture[0] = 3;
         assert!(key(&View::Placed(true, texture, [0; 16])).is_none());
