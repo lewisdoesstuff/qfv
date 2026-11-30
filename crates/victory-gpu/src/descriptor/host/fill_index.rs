@@ -26,9 +26,17 @@
 //! - Buffer views stay `table_views`' (kept per thread, by record), and
 //!   constant views the fill's own.
 //!
-//! shortcut: what the fill asks of each record besides its descriptor
-//! (the view looked up, its currency and state) stays per record; the
-//! per-entry currency bit is the next step.
+//! Step 2, the currency bit (`VICTORY_FILL_CURRENT`, flips in-run, with
+//! the copies on): per recording thread, a stamp per entry says this list
+//! made the entry's texture readable as a shader resource at its current
+//! state count (`HostList::state_moves`), from the entry's state word as it
+//! is now. A record whose entry is stamped so is copied with no view looked
+//! up, no host copy asked for and no `readable`: what `readable_once` would
+//! pass over, without the lookups that decide it (the placed texture's, the
+//! serial's, the list's map). The first fill of an entry in a list, and
+//! every fill after a state moved, goes the whole way and stamps it.
+//! Fills of tables at their title slots (inside the host's cap) keep the
+//! whole way: their slot bookkeeping wants the view.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
@@ -63,6 +71,12 @@ pub(crate) fn launch_on() -> bool {
 /// Whether fills copy from the entries now (flips in-run).
 pub(crate) fn on() -> bool {
     forced() || (launch_on() && crate::toggled!("VICTORY_FILL_INDEX"))
+}
+
+/// Whether stamped entries skip the view, the host copy and `readable`
+/// (step 2; flips in-run; with [`on`]).
+pub(crate) fn current_on() -> bool {
+    on() && (forced() || crate::toggled!("VICTORY_FILL_CURRENT"))
 }
 
 /// Tests: the switch as if named and on (the switches are read once a
@@ -147,6 +161,104 @@ fn cpu() -> Option<&'static Cpu> {
 static STATE: [AtomicU64; CAP as usize] = [const { AtomicU64::new(0) }; CAP as usize];
 /// Per entry: the view its records name (generation << 32 | index).
 static OWNER: [AtomicU64; CAP as usize] = [const { AtomicU64::new(0) }; CAP as usize];
+/// Per entry: the title texture it shows (for the tested depth target).
+static TITLE: [AtomicU64; CAP as usize] = [const { AtomicU64::new(0) }; CAP as usize];
+
+/// This thread's stamps: the list (epoch) and state count they are for,
+/// that pair's number, and per entry `number << 32 | the state word's
+/// hash` when the entry was made readable under it.
+struct Stamps {
+    key: (u64, u64),
+    number: u32,
+    at: Vec<u64>,
+}
+
+thread_local! {
+    static STAMPS: std::cell::RefCell<Stamps> = const {
+        std::cell::RefCell::new(Stamps { key: (u64::MAX, u64::MAX), number: 0, at: Vec::new() })
+    };
+}
+
+fn state_hash(state: u64) -> u64 {
+    (state ^ (state >> 32)) & 0xFFFF_FFFF
+}
+
+impl Stamps {
+    /// The number for `list` as it stands now.
+    fn number(&mut self, list: &crate::host::HostList) -> u32 {
+        let key = (list.epoch(), list.state_moves());
+        if key != self.key {
+            self.key = key;
+            if self.number == u32::MAX {
+                self.at.iter_mut().for_each(|s| *s = 0);
+                self.number = 0;
+            }
+            self.number += 1;
+        }
+        if self.at.is_empty() {
+            self.at = vec![0; CAP as usize];
+        }
+        self.number
+    }
+}
+
+/// Entry `e` (state word `state`) was made readable for `list` now.
+pub(crate) fn stamp(list: &crate::host::HostList, e: u32, state: u64) {
+    STAMPS.with_borrow_mut(|s| {
+        let n = s.number(list);
+        if let Some(at) = s.at.get_mut(e as usize) {
+            *at = u64::from(n) << 32 | state_hash(state);
+        }
+    });
+}
+
+impl HostHeap {
+    /// Step 2: the record at `handle` copied into the table's dynamic slot
+    /// `index` from its entry, if `list` made the entry readable under its
+    /// state count now and the entry is as it was then; and the title
+    /// texture `tested` (the draw's tested depth, 0: none) is not its own.
+    /// False: the whole way.
+    pub(crate) fn index_current(
+        &self,
+        batch: &mut TableBatch,
+        list: &crate::host::HostList,
+        index: u32,
+        handle: u64,
+        tested: usize,
+    ) -> bool {
+        if !current_on() {
+            return false;
+        }
+        let Some(cpu) = cpu() else {
+            return false;
+        };
+        // SAFETY: a descriptor slot in title memory (32 bytes).
+        let words = unsafe { (handle as *const [u32; 4]).read_unaligned() };
+        let e = words[3];
+        if words[0] != crate::descriptor::VIEW_TAG
+            || !(victory_shader::emit::RECORD_TEXTURE_NULLS..CAP).contains(&e)
+        {
+            return false;
+        }
+        let state = STATE[e as usize].load(Acquire);
+        if state & MADE == 0
+            || OWNER[e as usize].load(Relaxed) != u64::from(words[2]) << 32 | u64::from(words[1])
+            || (tested != 0 && TITLE[e as usize].load(Relaxed) == tested as u64)
+        {
+            return false;
+        }
+        let stamped = STAMPS.with_borrow_mut(|s| {
+            let n = s.number(list);
+            s.at.get(e as usize) == Some(&(u64::from(n) << 32 | state_hash(state)))
+        });
+        if !stamped {
+            return false;
+        }
+        batch.push(self.cpu(index), cpu.at(e * 2 + ((state >> 1) & 1) as u32));
+        count(9);
+        true
+    }
+}
 
 const MADE: u64 = 1;
 const NONE_SHOWN: u64 = 0xFF;
@@ -179,7 +291,8 @@ fn title_texture(view: &View) -> Option<usize> {
 /// the record names no entry, the entry is not made, it holds another view,
 /// the texture's host copy is not the entry's (or not made), or not a
 /// texture; entries made, made again, refused.
-static COUNTS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+/// And copies by a stamp (step 2).
+static COUNTS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
 fn count(i: usize) {
     crate::hot_count::add(&COUNTS[i], 1);
@@ -222,6 +335,7 @@ pub(crate) fn put(index: u32, view: &View) -> bool {
     {
         return refused(old);
     }
+    TITLE[index as usize].store(texture as u64, Relaxed);
     state.store(pack(raw, shown(&host), slot), Release);
     count(if old & MADE != 0 { 7 } else { 6 });
     true
@@ -244,8 +358,8 @@ pub(crate) fn owned(index: u32, i: u32, generation: u32) {
 impl HostHeap {
     /// The table's dynamic slot `index` shows `view`, the title record at
     /// `handle`: copied with the batch from the record's entry, if it holds
-    /// that view as the texture's host copy stands now. False: the caller
-    /// makes the slot as before.
+    /// that view as the texture's host copy stands now: the entry and its
+    /// state word. None: the caller makes the slot as before.
     pub(crate) fn index_copy(
         &self,
         batch: &mut TableBatch,
@@ -253,17 +367,15 @@ impl HostHeap {
         index: u32,
         view: &View,
         handle: u64,
-    ) -> bool {
+    ) -> Option<(u32, u64)> {
         if !on() {
-            return false;
+            return None;
         }
-        let Some((src, host)) = source(view, handle) else {
-            return false;
-        };
+        let (src, host, e, state) = source_entry(view, handle)?;
         list.keep_once(&host.texture);
         batch.push(self.cpu(index), src);
         count(0);
-        true
+        Some((e, state))
     }
 }
 
@@ -276,6 +388,19 @@ pub(crate) fn source(
 ) -> Option<(
     D3D12_CPU_DESCRIPTOR_HANDLE,
     std::sync::Arc<crate::resource::HostTexture>,
+)> {
+    source_entry(view, handle).map(|(src, host, _, _)| (src, host))
+}
+
+/// [`source`], with the entry and the state word it was read at.
+fn source_entry(
+    view: &View,
+    handle: u64,
+) -> Option<(
+    D3D12_CPU_DESCRIPTOR_HANDLE,
+    std::sync::Arc<crate::resource::HostTexture>,
+    u32,
+    u64,
 )> {
     {
         let cpu = cpu()?;
@@ -311,7 +436,7 @@ pub(crate) fn source(
             count(4);
             return None;
         }
-        Some((cpu.at(e * 2 + ((state >> 1) & 1) as u32), host))
+        Some((cpu.at(e * 2 + ((state >> 1) & 1) as u32), host, e, state))
     }
 }
 
@@ -324,7 +449,7 @@ pub(crate) fn line(frames: f64) {
         .each_ref()
         .map(|c| c.swap(0, Relaxed) as f64 / frames);
     tracing::info!(
-        "fill by index per frame (VICTORY_FILL_INDEX={}): {:.0} texture views copied from their entry; made as before: {:.0} no entry in the record, {:.0} entry not made, {:.0} entry holds another view, {:.0} host copy not the entry's, {:.0} not a texture; entries {:.1} made, {:.1} made again, {:.1} refused",
+        "fill by index per frame (VICTORY_FILL_INDEX={}): {:.0} texture views copied from their entry; made as before: {:.0} no entry in the record, {:.0} entry not made, {:.0} entry holds another view, {:.0} host copy not the entry's, {:.0} not a texture; entries {:.1} made, {:.1} made again, {:.1} refused; copied by a list's stamp, nothing asked (VICTORY_FILL_CURRENT={}) {:.0}",
         u8::from(on()),
         c[0],
         c[1],
@@ -335,5 +460,7 @@ pub(crate) fn line(frames: f64) {
         c[6],
         c[7],
         c[8],
+        u8::from(current_on()),
+        c[9],
     );
 }

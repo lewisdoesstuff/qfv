@@ -3192,7 +3192,9 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 let _site = crate::readable_once::at_site(1);
                 match &mut into {
-                    Into::List(list) => readable(list, sampled.kind, view),
+                    Into::List(list) => {
+                        readable(list, sampled.kind, view);
+                    }
                     Into::Ahead(batch) => {
                         let Some(list) = batch.list() else {
                             return;
@@ -4466,6 +4468,27 @@ impl State {
                     // aligned view is made below.
                     host.set_cbv_rows(index, 0);
                 }
+                // `VICTORY_FILL_CURRENT` (T1 step 2): a texture view this
+                // list made readable already, copied from its entry with
+                // nothing asked (a table outside the title's slots, read
+                // as a shader resource).
+                if title_first.is_none()
+                    && used.map_or_else(
+                        || selected.binary_search(&k).is_ok(),
+                        |u| u.kind == ResourceType::Srv,
+                    )
+                    && batch.as_mut().is_some_and(|b| {
+                        host.index_current(
+                            b,
+                            list,
+                            index,
+                            table + u64::from(k) * 32,
+                            TESTED_DEPTH.get().0,
+                        )
+                    })
+                {
+                    continue;
+                }
                 #[cfg(feature = "diagnostics")]
                 metered.entry(crate::descriptor::view(table + u64::from(k) * 32).as_ref());
                 // Whether the title slot's entry could have been copied
@@ -4540,10 +4563,14 @@ impl State {
                         });
                         // `VICTORY_FILL_INDEX` (T1): a texture view copied
                         // from its entry.
-                        let kept = kept
-                            || batch.as_mut().is_some_and(|b| {
+                        let entry = if kept {
+                            None
+                        } else {
+                            batch.as_mut().and_then(|b| {
                                 host.index_copy(b, list, index, &view, table + u64::from(k) * 32)
-                            });
+                            })
+                        };
+                        let kept = kept || entry.is_some();
                         if !kept {
                             host.make_at(index, &view);
                         }
@@ -4557,7 +4584,16 @@ impl State {
                             budget!(TabFillReadable);
                             #[cfg(feature = "diagnostics")]
                             let _site = crate::readable_once::at_site(2);
-                            readable(list, kind, &view);
+                            let ready = readable(list, kind, &view);
+                            // `VICTORY_FILL_CURRENT`: the entry stands for
+                            // it in this list until a state moves.
+                            if ready
+                                && kind == ResourceType::Srv
+                                && let Some((e, state)) = entry
+                                && crate::descriptor::host::fill_index::current_on()
+                            {
+                                crate::descriptor::host::fill_index::stamp(list, e, state);
+                            }
                         }
                         // The title's slot is a table's: out of the queue
                         // of textures picked by index if the draw read it
@@ -5644,7 +5680,10 @@ fn depth_state(texture: &ID3D12Resource, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_
     }
 }
 
-fn readable(list: &HostList, kind: ResourceType, view: &View) {
+/// Whether the view now counts as made readable as a shader resource by
+/// this list at its state count (`readable_once`'s pass-over would pass it
+/// next time): `fill_index`'s stamp may stand for it.
+fn readable(list: &HostList, kind: ResourceType, view: &View) -> bool {
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
@@ -5726,9 +5765,10 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             if passed {
                 crate::hot_count::add(&crate::readable_once::TEXTURE_COUNTS[0], 1);
                 if !crate::readable_once::texture_verify() {
-                    return;
+                    return state == SHADER_RESOURCE;
                 }
             }
+            let mut noted = false;
             let moves = list.state_moves();
             // A view the title placed, in another format, in the memory of
             // a texture the host writes: that texture's texels, copied on
@@ -5761,6 +5801,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             {
                 crate::readable_once::texture_note(list, serial, state);
                 crate::hot_count::add(&crate::readable_once::TEXTURE_COUNTS[1], 1);
+                noted = true;
             }
             #[cfg(feature = "diagnostics")]
             if let Some((t, stored)) = crate::resource::host_described(*resource as This) {
@@ -5773,6 +5814,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
                     );
                 }
             }
+            (passed || noted) && state == SHADER_RESOURCE
         }
         (View::Unordered(resource, _, _), ResourceType::Uav) => {
             #[cfg(feature = "diagnostics")]
@@ -5783,8 +5825,9 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             if !list.twin_use(*resource as This, true, true) {
                 crate::list::ensure_state(list, *resource as This, UNORDERED_ACCESS);
             }
+            false
         }
-        _ => {}
+        _ => false,
     }
 }
 
