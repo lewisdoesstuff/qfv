@@ -2569,6 +2569,24 @@ pub(crate) fn host_described<'a>(
     })
 }
 
+/// A title texture's host copy if it is made (none made here): its
+/// texture's address and the first level a view shows from, read under its
+/// lock with no reference taken (`descriptor::host::fill_index`'s fill).
+#[cfg(windows)]
+pub(crate) fn host_copy_shown(this: This) -> Option<(usize, Option<u32>)> {
+    if this.is_null() {
+        return None;
+    }
+    hosted_read(this, false, |(host, _)| {
+        (
+            windows::core::Interface::as_raw(&host.texture) as usize,
+            host.tiled
+                .as_ref()
+                .and_then(crate::tiles::Tiled::first_shown),
+        )
+    })
+}
+
 /// A title texture's host copy if it is made (none made here), shared
 /// (`descriptor::host::fill_index`).
 #[cfg(windows)]

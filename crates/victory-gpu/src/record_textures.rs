@@ -169,6 +169,8 @@ impl Waiting {
 fn title_texture(view: &View) -> Option<usize> {
     match view {
         View::Shader(r, _) => Some(*r),
+        // (T1's unordered texture views.)
+        View::Unordered(r, 0, _) => Some(*r),
         View::Placed(false, ..) => match crate::descriptor::host::placed_texture(view)? {
             View::Shader(r, _) => Some(r),
             _ => None,
@@ -246,7 +248,20 @@ fn key(view: &View) -> Option<Key> {
             if crate::resource::buffer_bytes(r).is_some() || desc.is_some_and(|d| d[1] == BUFFER) {
                 return None;
             }
-            Some(Key::Resource(*resource, desc.map_or(0, |d| hash(&d) | 1)))
+            // (Bit 1 clear: a shader view; set: an unordered one.)
+            Some(Key::Resource(
+                *resource,
+                desc.map_or(0, |d| hash(&d) & !2 | 1),
+            ))
+        }
+        // T1 (`cpu_mode`): unordered views of textures are entries too (run
+        // 904: 8k fills a frame made as before for want of one).
+        View::Unordered(resource, 0, desc) if cpu_mode() => {
+            let r = *resource as crate::object::This;
+            if crate::resource::buffer_bytes(r).is_some() || desc.is_some_and(|d| d[1] == BUFFER) {
+                return None;
+            }
+            Some(Key::Resource(*resource, desc.map_or(2, |d| hash(&d) | 3)))
         }
         View::Placed(false, resource, desc) if resource[0] != BUFFER => {
             let start = u64::from(desc[10]) | u64::from(desc[11]) << 32;

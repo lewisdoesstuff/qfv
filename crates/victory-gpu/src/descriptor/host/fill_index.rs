@@ -171,12 +171,53 @@ struct Stamps {
     key: (u64, u64),
     number: u32,
     at: Vec<u64>,
+    /// The list (epoch) the keeps are for, its number, and per entry the
+    /// number of the list that keeps its texture (`HostList::keep_once`
+    /// once a list, not once a fill).
+    kept_key: u64,
+    kept_number: u32,
+    kept: Vec<u32>,
 }
 
 thread_local! {
     static STAMPS: std::cell::RefCell<Stamps> = const {
-        std::cell::RefCell::new(Stamps { key: (u64::MAX, u64::MAX), number: 0, at: Vec::new() })
+        std::cell::RefCell::new(Stamps {
+            key: (u64::MAX, u64::MAX),
+            number: 0,
+            at: Vec::new(),
+            kept_key: u64::MAX,
+            kept_number: 0,
+            kept: Vec::new(),
+        })
     };
+}
+
+/// Whether this thread has had `list` keep entry `e`'s texture; noted if
+/// not.
+fn kept_by(list: &crate::host::HostList, e: u32) -> bool {
+    STAMPS.with_borrow_mut(|s| {
+        let epoch = list.epoch();
+        if epoch != s.kept_key {
+            s.kept_key = epoch;
+            if s.kept_number == u32::MAX {
+                s.kept.iter_mut().for_each(|k| *k = 0);
+                s.kept_number = 0;
+            }
+            s.kept_number += 1;
+        }
+        if s.kept.is_empty() {
+            s.kept = vec![0; CAP as usize];
+        }
+        let n = s.kept_number;
+        match s.kept.get_mut(e as usize) {
+            Some(k) if *k == n => true,
+            Some(k) => {
+                *k = n;
+                false
+            }
+            None => false,
+        }
+    })
 }
 
 fn state_hash(state: u64) -> u64 {
@@ -279,6 +320,7 @@ fn shown(host: &crate::resource::HostTexture) -> u64 {
 fn title_texture(view: &View) -> Option<usize> {
     match view {
         View::Shader(r, _) => Some(*r),
+        View::Unordered(r, 0, _) => Some(*r),
         View::Placed(false, ..) => match super::placed_texture(view)? {
             View::Shader(r, _) => Some(r),
             _ => None,
@@ -371,8 +413,17 @@ impl HostHeap {
         if !on() {
             return None;
         }
-        let (src, host, e, state) = source_entry(view, handle)?;
-        list.keep_once(&host.texture);
+        let (src, texture, e, state) = source_entry(view, handle)?;
+        // The list keeps the texture once (the descriptor holds no
+        // reference): the first copy of the entry this thread makes for it.
+        if !kept_by(list, e) {
+            match crate::resource::host_copy_made(texture as crate::object::This) {
+                Some(host) => {
+                    list.keep_once(&host.texture);
+                }
+                None => return None,
+            }
+        }
         batch.push(self.cpu(index), src);
         count(0);
         Some((e, state))
@@ -381,7 +432,8 @@ impl HostHeap {
 
 /// The entry slot to copy for `view`, the record at `handle`, and the host
 /// copy it shows, if the entry holds that view as the copy stands now
-/// (each other case counted).
+/// (each other case counted). Tests: the fill reads [`source_entry`].
+#[cfg(test)]
 pub(crate) fn source(
     view: &View,
     handle: u64,
@@ -389,19 +441,20 @@ pub(crate) fn source(
     D3D12_CPU_DESCRIPTOR_HANDLE,
     std::sync::Arc<crate::resource::HostTexture>,
 )> {
-    source_entry(view, handle).map(|(src, host, _, _)| (src, host))
+    let (src, texture, _, _) = source_entry(view, handle)?;
+    Some((
+        src,
+        crate::resource::host_copy_made(texture as crate::object::This)?,
+    ))
 }
 
-/// [`source`], with the entry and the state word it was read at.
+/// [`source`], by the entry's own title texture (no placed lookup, no
+/// reference taken): the slot, the title texture, the entry and the state
+/// word it was read at.
 fn source_entry(
     view: &View,
     handle: u64,
-) -> Option<(
-    D3D12_CPU_DESCRIPTOR_HANDLE,
-    std::sync::Arc<crate::resource::HostTexture>,
-    u32,
-    u64,
-)> {
+) -> Option<(D3D12_CPU_DESCRIPTOR_HANDLE, usize, u32, u64)> {
     {
         let cpu = cpu()?;
         // SAFETY: the handle is a descriptor slot in title memory, as the
@@ -423,20 +476,27 @@ fn source_entry(
             count(3);
             return None;
         }
-        let Some(texture) = title_texture(view) else {
+        // The entry's own title texture: the owner check says the record
+        // names the entry's view.
+        let texture = TITLE[e as usize].load(Relaxed) as usize;
+        if !matches!(
+            view,
+            View::Shader(..) | View::Placed(false, ..) | View::Unordered(_, 0, _)
+        ) {
             count(5);
             return None;
-        };
-        let Some(host) = crate::resource::host_copy_made(texture as crate::object::This) else {
+        }
+        let Some((raw, first)) = crate::resource::host_copy_shown(texture as crate::object::This)
+        else {
             count(4);
             return None;
         };
-        let raw = windows::core::Interface::as_raw(&host.texture) as usize;
-        if state >> 10 != raw as u64 || (state >> 2) & 0xFF != shown(&host) {
+        let first = first.map_or(NONE_SHOWN, |s| u64::from(s).min(NONE_SHOWN - 1));
+        if state >> 10 != raw as u64 || (state >> 2) & 0xFF != first {
             count(4);
             return None;
         }
-        Some((cpu.at(e * 2 + ((state >> 1) & 1) as u32), host, e, state))
+        Some((cpu.at(e * 2 + ((state >> 1) & 1) as u32), texture, e, state))
     }
 }
 

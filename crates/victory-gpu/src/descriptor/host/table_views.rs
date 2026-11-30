@@ -55,8 +55,15 @@ fn table_quick() -> bool {
 /// Since the last line: hits, views made into the cache, caches emptied by
 /// a change of the copies' tables, views made as before (not cacheable or
 /// not made).
-static COUNTS: [std::sync::atomic::AtomicU64; 4] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// And of those made, made before by the thread, new to it.
+static COUNTS: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+thread_local! {
+    /// The records this thread has made views of (emptied at 2^20).
+    static MADE_EVER: std::cell::RefCell<std::collections::HashSet<[u8; 32]>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+}
 
 struct Cache {
     /// Owns the slots the views are kept in.
@@ -233,6 +240,16 @@ impl HostHeap {
                     let kept = make(view, cache.at(slot))?;
                     cache.used += 1;
                     COUNTS[1].fetch_add(1, Relaxed);
+                    // Made before by this thread (its cache emptied since)
+                    // or new to it (review-t1-step1: only the first kind
+                    // goes with buffer entries).
+                    let again = MADE_EVER.with_borrow_mut(|ever| {
+                        if ever.len() >= 1 << 20 {
+                            ever.clear();
+                        }
+                        !ever.insert(record)
+                    });
+                    COUNTS[if again { 4 } else { 5 }].fetch_add(1, Relaxed);
                     if cache.mode {
                         cache.quick.insert(record, (slot, kept.clone()));
                     } else {
@@ -286,19 +303,21 @@ impl HostHeap {
 
 /// With the frame lines: what the kept views did per frame over `frames`.
 pub(crate) fn line(frames: f64) {
-    let [hit, made, emptied, plain] =
-        [0, 1, 2, 3].map(|i| COUNTS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    let [hit, made, emptied, plain, again, new] =
+        [0, 1, 2, 3, 4, 5].map(|i| COUNTS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if hit + made + plain == 0 || frames <= 0.0 {
         return;
     }
     tracing::info!(
-        "table buffer views per frame (VICTORY_TABLE_VIEWS; VICTORY_TABLE_QUICK={}, VICTORY_TABLE_BIG={}): {:.0} copied from a kept view, {:.0} made and kept, {:.1} caches emptied by a change of the copies' tables, {:.0} made as before (one CopyDescriptors a table; the list holds the views' resources)",
+        "table buffer views per frame (VICTORY_TABLE_VIEWS; VICTORY_TABLE_QUICK={}, VICTORY_TABLE_BIG={}): {:.0} copied from a kept view, {:.0} made and kept, {:.1} caches emptied by a change of the copies' tables, {:.0} made as before (one CopyDescriptors a table; the list holds the views' resources); of those made and kept, {:.0} records the thread had made before (its cache emptied since), {:.0} new to it",
         u8::from(table_quick()),
         u8::from(table_big()),
         hit as f64 / frames,
         made as f64 / frames,
         emptied as f64 / frames,
-        plain as f64 / frames
+        plain as f64 / frames,
+        again as f64 / frames,
+        new as f64 / frames
     );
 }
 
