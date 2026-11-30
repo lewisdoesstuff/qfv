@@ -419,7 +419,10 @@ fn a_dispatch_reads_what_the_one_before_it_wrote_through_its_shader_view() {
         eprintln!("home flip: skipped, no host device");
         return;
     }
-    let home = std::env::var_os("VICTORY_FLIP_HOME").is_some_and(|v| v == "1");
+    // `VICTORY_FLIP_HOME=ring`: the arena in the PC's memory, as S1's ring
+    // (`vram_home::Kind::Ring`; stage 2a's ring windows).
+    let ring = std::env::var_os("VICTORY_FLIP_HOME").is_some_and(|v| v == "ring");
+    let home = ring || std::env::var_os("VICTORY_FLIP_HOME").is_some_and(|v| v == "1");
     // `VICTORY_FLIP_HOME=c4`: ordinary memory, on 64 KiB lines, so that the
     // buffers' host copies may take C4 tiles (`crate::c4read`: shaders read
     // a card copy through the C4 table's address, write it through its own).
@@ -438,7 +441,12 @@ fn a_dispatch_reads_what_the_one_before_it_wrote_through_its_shader_view() {
             "VICTORY_FLIP_HOME=1 wants VICTORY_VRAM_HOME on"
         );
         let len = 64usize << 20;
-        let at = crate::vram_home::place_for_tests(len).expect("an arena placed");
+        let at = if ring {
+            crate::vram_home::place_ring_for_tests(len)
+        } else {
+            crate::vram_home::place_for_tests(len)
+        }
+        .expect("an arena placed");
         HOME.store(at, Relaxed);
         HOME_END.store(at + len, Relaxed);
         crate::resource::use_allocator(home_alloc, home_free);
@@ -454,7 +462,7 @@ fn a_dispatch_reads_what_the_one_before_it_wrote_through_its_shader_view() {
         crate::resource::use_allocator(home_alloc, home_free);
     }
     eprintln!(
-        "home flip: roots {}, home {home}, c4 {c4}, queue {kind}, split {split}",
+        "home flip: roots {}, home {home}, ring {ring}, c4 {c4}, queue {kind}, split {split}",
         crate::record_roots::on()
     );
     let null = std::ptr::null();

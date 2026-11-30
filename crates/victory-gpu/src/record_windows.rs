@@ -41,7 +41,32 @@ fn windows(len: u64) -> u32 {
 
 /// `heap`'s eight window dwords, its windows made the first time.
 pub(crate) fn ready(heap: &HostHeap) -> [u32; 8] {
-    *heap.record_windows.get_or_init(|| make(heap))
+    let cfg = *heap.record_windows.get_or_init(|| make(heap));
+    // An arena placed after the windows were made has none: its buffers
+    // fall to the table's rules (not held: at their slots). Not rebuilt (a
+    // view the card may be reading would change under it); said once.
+    if crate::vram_home::arenas_generation() != GENERATION_MADE.load(Relaxed)
+        && !MOVED_SAID.swap(true, Relaxed)
+    {
+        tracing::warn!(
+            "VICTORY_RECORD_BUFFERS: a home arena was placed after a view heap's windows were made; its buffers are read at their slots"
+        );
+    }
+    cfg
+}
+
+/// The arenas' generation (`crate::vram_home::arenas_generation`) when
+/// windows were last made, and whether a later one was said.
+static GENERATION_MADE: AtomicU64 = AtomicU64::new(0);
+static MOVED_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// S1's ring arena (`VICTORY_RING_HOME`): its buffer, title address and
+/// bytes, if placed where records' 40-bit addresses reach.
+fn ring_arena() -> Option<(ID3D12Resource, usize, usize)> {
+    crate::vram_home::arenas_for_windows()
+        .into_iter()
+        .find(|a| a.3 == crate::vram_home::Kind::Ring && a.1 + a.2 <= 1 << 40)
+        .map(|(buffer, at, len, _)| (buffer, at, len))
 }
 
 /// How shaders read the buffer view whose record at title slot `slot` of
@@ -836,9 +861,18 @@ fn make(heap: &HostHeap) -> [u32; 8] {
     let arena = crate::vram_home::arena_for_windows()
         .filter(|_| crate::toggled!("VICTORY_RECORD_BUFFERS_HOME", on));
     let home_windows = arena.as_ref().map_or(1, |a| windows(a.2).max(1));
+    // S1's ring home (`VICTORY_RING_HOME`, system memory the card reads in
+    // place; placed at boot, before the first heap's windows): its own
+    // windows, after home's (main, 11-30: ~14.8k of the ~16k buffer
+    // records a frame at the house are there). `VICTORY_RECORD_BUFFERS_RING=0`
+    // (toggled!, on): none, its buffers read at their slots as before.
+    let ring = ring_arena().filter(|_| crate::toggled!("VICTORY_RECORD_BUFFERS_RING", on));
+    let ring_windows = ring.as_ref().map_or(0, |a| windows(a.2 as u64));
+    GENERATION_MADE.store(crate::vram_home::arenas_generation(), Relaxed);
     // The bitmap's view first, then the table's windows: the shader reads
     // the bitmap at the slot before the table's run.
-    let Some(bitmap_slot) = heap.dynamic(1 + RECORD_WINDOWS_TABLE + home_windows) else {
+    let Some(bitmap_slot) = heap.dynamic(1 + RECORD_WINDOWS_TABLE + home_windows + ring_windows)
+    else {
         tracing::warn!(
             "VICTORY_RECORD_BUFFERS: no dynamic slots for the windows; table buffers are read at their slots"
         );
@@ -886,8 +920,29 @@ fn make(heap: &HostHeap) -> [u32; 8] {
             (0, 0)
         }
     };
-    // shortcut: no ring arena yet (reaudit's S1 adds its run).
-    let cfg = [run, home0, lo, end, 0, 0, 0, heap.dynamic_from()];
+    let ring0 = home0 + home_windows;
+    let (ring_lo, ring_end) = match &ring {
+        Some((buffer, at, len)) => {
+            let (at, len) = (*at as u64, *len as u64);
+            for w in 0..ring_windows {
+                let start = u64::from(w) * step;
+                let bytes = u64::from(RECORD_WINDOW_BYTES).min(len - start);
+                heap.raw_srv_at(ring0 + w, Some(buffer), start, bytes);
+            }
+            ((at >> 16) as u32, ((at + len) >> 16) as u32)
+        }
+        None => (0, 0),
+    };
+    let cfg = [
+        run,
+        home0,
+        lo,
+        end,
+        ring0,
+        ring_lo,
+        ring_end,
+        heap.dynamic_from(),
+    ];
     let written = heap.strides_write(RECORD_WINDOWS_AT, &cfg[..4])
         && heap.strides_write(RECORD_WINDOWS_AT - 32, &cfg[4..]);
     if !written {
@@ -899,6 +954,8 @@ fn make(heap: &HostHeap) -> [u32; 8] {
         table = table.is_some(),
         home_windows,
         home_pages = ?(lo, end),
+        ring_windows,
+        ring_pages = ?(ring_lo, ring_end),
         dynamic_from = cfg[7],
         "VICTORY_RECORD_BUFFERS: a view heap's windows made"
     );

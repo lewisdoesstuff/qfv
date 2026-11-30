@@ -98,14 +98,12 @@ static RING_READ: AtomicU64 = AtomicU64::new(0);
 /// start ([`placed`]): should stay 0.
 static RING_STRADDLED: AtomicU64 = AtomicU64::new(0);
 
-#[allow(dead_code)] // 2a's `record_windows` (cpath) takes it.
 pub(crate) fn arenas_generation() -> u64 {
     GENERATION.load(Relaxed)
 }
 
 /// Every arena's buffer, title address, bytes and kind, class C first (for
 /// stage 2a's windows: buffer byte = title address - `at`).
-#[allow(dead_code)] // 2a's `record_windows` (cpath) takes it.
 pub(crate) fn arenas_for_windows() -> Vec<(ID3D12Resource, usize, usize, Kind)> {
     let arenas = ARENAS.read().unwrap_or_else(|e| e.into_inner());
     let mut out: Vec<_> = arenas
@@ -139,7 +137,7 @@ static ARENAS: RwLock<Vec<Arena>> = RwLock::new(Vec::new());
 /// `VICTORY_RECORD_BUFFERS` (`crate::record_windows`): the first class C
 /// arena's buffer, title address and bytes, and how many class C arenas
 /// there are (the shaders' windows cover one). The ring's arena (S1,
-/// system memory) is not windowed: its buffers are read at their slots.
+/// system memory) has its own windows ([`arenas_for_windows`]).
 pub(crate) fn arena_for_windows() -> Option<(ID3D12Resource, u64, u64, usize)> {
     let arenas = ARENAS.read().unwrap_or_else(|e| e.into_inner());
     let class_c = || arenas.iter().filter(|a| a.kind == Kind::ClassC);
@@ -541,6 +539,18 @@ pub fn reserve(size: usize, lowest: usize, highest: usize) -> Option<usize> {
     }
     let device = crate::host::host()?.device.clone();
     place_on(&device, size, lowest, highest)
+}
+
+/// Tests: an arena of `len` bytes in the PC's memory, as S1's ring (stage
+/// 2a's ring windows, cpath 11-30).
+#[cfg(test)]
+pub(crate) fn place_ring_for_tests(len: usize) -> Option<usize> {
+    // As S1's ring (`ring_place`): system memory at an address the
+    // squeeze gives, not the title's placeholder.
+    let device = crate::host::host()?.device.clone();
+    let len = len.next_multiple_of(2 << 20);
+    let at = crate::squeeze::target(len, 4 << 30, 1 << 37)?;
+    place_at(&device, at, len, Kind::Ring, std::time::Instant::now()).then_some(at)
 }
 
 /// Tests: an arena of `len` bytes on the host device, as [`reserve`]
