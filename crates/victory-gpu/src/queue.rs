@@ -1046,6 +1046,8 @@ fn release_held_now(all: bool) {
                     Some(&Held::Wait(fence, value))
                         if !all && crate::fence::completed(fence as This) < value =>
                     {
+                        #[cfg(windows)]
+                        crate::signal_times::blocked(q);
                         break;
                     }
                     // With parts taken and not sent: only what is known
@@ -1054,18 +1056,29 @@ fn release_held_now(all: bool) {
                     Some(Held::Value(wait)) if !all && !joined.is_empty() => {
                         if !wait.met() && !crate::host::late_met_known(wait) {
                             if !joined.meets(wait) {
+                                #[cfg(windows)]
+                                crate::signal_times::blocked(q);
                                 break;
                             }
                             JOINED[4].fetch_add(1, Ordering::Relaxed);
                         }
                     }
-                    Some(Held::Value(wait)) if !all && !value_met(wait) => break,
+                    Some(Held::Value(wait)) if !all && !value_met(wait) => {
+                        #[cfg(windows)]
+                        crate::signal_times::blocked(q);
+                        break;
+                    }
                     // The frame is shown behind the parts taken: they are
                     // sent first.
                     Some(Held::Present(..)) if !joined.is_empty() => break,
                     Some(_) => {}
                 }
-                match held.remove(base) {
+                let removed = held.remove(base);
+                #[cfg(windows)]
+                if matches!(removed, Held::Wait(..) | Held::Value(_)) {
+                    crate::signal_times::unblocked(q);
+                }
+                match removed {
                     Held::Wait(..) | Held::Running | Held::Pending(_) => {}
                     Held::Value(wait) => {
                         // Passed at a present without being met: what the
@@ -1494,7 +1507,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
             Held::Pending(id) => Some(*id),
             _ => None,
         });
-        crate::signal_times::called(fence as usize, value, pending);
+        crate::signal_times::called(fence as usize, value, pending, this as usize);
     }
     // A queue that waits signals after what it holds.
     #[cfg(windows)]

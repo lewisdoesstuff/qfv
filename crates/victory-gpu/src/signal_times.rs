@@ -32,6 +32,8 @@ struct Stamp {
     /// The newest submission ahead of it still being taken apart and
     /// recorded (`VICTORY_ECL_ASYNC`'s mark), if any.
     pending: Option<u64>,
+    /// The queue it was called on.
+    queue: usize,
 }
 
 #[derive(Default)]
@@ -52,6 +54,20 @@ struct State {
     /// When each submission was picked and when its mark was resolved.
     picked: HashMap<u64, Instant>,
     resolved: HashMap<u64, Instant>,
+    /// Of `after` (main 11-30, S0): the send that carried the signal's own
+    /// parts, the sends before it, its queue standing at an unmet wait for
+    /// another queue's fence or a memory value (where no send ran), and
+    /// the rest (our thread doing other things, or not running).
+    own: Vec<u64>,
+    earlier: Vec<u64>,
+    fenced: Vec<u64>,
+    other: Vec<u64>,
+    /// The submitting thread's sends (`Host::execute_late`), recent first
+    /// at the back.
+    sends: VecDeque<(Instant, Instant)>,
+    /// Per queue: since when its line stands at an unmet wait, and the
+    /// stretches it stood.
+    blocked: HashMap<usize, (Option<Instant>, VecDeque<(Instant, Instant)>)>,
     /// Set with no `sent` (not behind any flight) and not called through
     /// the queue (CPU `Signal`s).
     direct: u64,
@@ -71,7 +87,7 @@ fn state<R>(f: impl FnOnce(&mut State) -> R) -> R {
 
 /// The title called `Signal(fence, value)` on a queue, behind the
 /// submission marked `pending` still being recorded, if any.
-pub(crate) fn called(fence: usize, value: u64, pending: Option<u64>) {
+pub(crate) fn called(fence: usize, value: u64, pending: Option<u64>, queue: usize) {
     if !on() {
         return;
     }
@@ -84,10 +100,107 @@ pub(crate) fn called(fence: usize, value: u64, pending: Option<u64>) {
                     called: now,
                     sent: None,
                     pending,
+                    queue,
                 },
             );
         }
     });
+}
+
+/// The submitting thread sent a part (`Host::execute_late`) from `began`
+/// until now.
+pub(crate) fn sent_part(began: Instant) {
+    let now = Instant::now();
+    state(|s| {
+        s.sends.push_back((began, now));
+        if s.sends.len() > 4096 {
+            s.sends.pop_front();
+        }
+    });
+}
+
+/// `queue`'s line stands at a wait not met (looked at by our thread).
+pub(crate) fn blocked(queue: usize) {
+    if !on() {
+        return;
+    }
+    let now = Instant::now();
+    state(|s| {
+        let b = s.blocked.entry(queue).or_default();
+        b.0.get_or_insert(now);
+    });
+}
+
+/// `queue`'s line passed a wait.
+pub(crate) fn unblocked(queue: usize) {
+    if !on() {
+        return;
+    }
+    let now = Instant::now();
+    state(|s| {
+        if let Some(b) = s.blocked.get_mut(&queue)
+            && let Some(since) = b.0.take()
+        {
+            b.1.push_back((since, now));
+            if b.1.len() > 1024 {
+                b.1.pop_front();
+            }
+        }
+    });
+}
+
+/// µs of `[a, b)` inside `[from, to)`.
+fn overlap(a: Instant, b: Instant, from: Instant, to: Instant) -> u64 {
+    let (lo, hi) = (a.max(from), b.min(to));
+    hi.saturating_duration_since(lo).as_micros() as u64
+}
+
+/// `[from, to)` of a signal of `queue` sent at `to`, split: the send
+/// that carried it (the last one ending by `to`), the sends before it,
+/// its queue standing at an unmet wait while no send ran, the rest.
+fn split_after(s: &State, queue: usize, from: Instant, to: Instant) -> [u64; 4] {
+    let all = to.saturating_duration_since(from).as_micros() as u64;
+    let sends: Vec<(Instant, Instant)> = s
+        .sends
+        .iter()
+        .rev()
+        .take_while(|&&(_, e)| e >= from)
+        .filter(|&&(b, _)| b < to)
+        .copied()
+        .collect();
+    // (Newest first: the first ending by `to` carried it.)
+    let own_at = sends.iter().position(|&(_, e)| e <= to);
+    let mut own = 0;
+    let mut earlier = 0;
+    for (k, &(b, e)) in sends.iter().enumerate() {
+        let o = overlap(b, e, from, to);
+        if Some(k) == own_at {
+            own += o;
+        } else {
+            earlier += o;
+        }
+    }
+    let mut fenced = 0;
+    if let Some((open, stretches)) = s.blocked.get(&queue) {
+        let mut parts: Vec<(Instant, Instant)> = stretches
+            .iter()
+            .filter(|&&(_, e)| e >= from)
+            .copied()
+            .collect();
+        if let Some(since) = open {
+            parts.push((*since, to));
+        }
+        for (b, e) in parts {
+            let o = overlap(b, e, from, to);
+            let under_sends: u64 = sends
+                .iter()
+                .map(|&(sb, se)| overlap(sb, se, b.max(from), e.min(to)))
+                .sum();
+            fenced += o.saturating_sub(under_sends);
+        }
+    }
+    let other = all.saturating_sub(own + earlier + fenced);
+    [own, earlier, fenced, other]
 }
 
 /// `victory-ecl` picked the submission marked `id`: its recordings are
@@ -147,6 +260,7 @@ pub(crate) fn set(fence: usize, value: u64) {
                 called,
                 sent: Some((sent, behind)),
                 pending,
+                queue,
             }) => {
                 let done = card_done(behind).unwrap_or(now).max(sent).min(now);
                 let at = |m: &HashMap<u64, Instant>| {
@@ -160,6 +274,11 @@ pub(crate) fn set(fence: usize, value: u64) {
                 s.recording.push(us(called, picked));
                 s.expanding.push(us(picked, resolved));
                 s.after.push(us(resolved, sent));
+                let [own, earlier, fenced, other] = split_after(s, queue, resolved, sent);
+                s.own.push(own);
+                s.earlier.push(earlier);
+                s.fenced.push(fenced);
+                s.other.push(other);
                 s.held.push(us(called, sent));
                 s.to_card.push(us(sent, done));
                 s.landing.push(us(done, now));
@@ -194,7 +313,17 @@ pub(crate) fn set(fence: usize, value: u64) {
                 stat(&mut s.expanding),
                 stat(&mut s.after),
             ],
+            [
+                stat(&mut s.own),
+                stat(&mut s.earlier),
+                stat(&mut s.fenced),
+                stat(&mut s.other),
+            ],
         );
+        s.own.clear();
+        s.earlier.clear();
+        s.fenced.clear();
+        s.other.clear();
         s.recording.clear();
         s.expanding.clear();
         s.after.clear();
@@ -205,7 +334,35 @@ pub(crate) fn set(fence: usize, value: u64) {
         s.direct = 0;
         Some(out)
     });
-    if let Some((rate, held, to_card, landing, total, direct, pending, [rec, exp, after])) = line {
+    if let Some((
+        rate,
+        held,
+        to_card,
+        landing,
+        total,
+        direct,
+        pending,
+        [rec, exp, after],
+        [own, earlier, fenced, other],
+    )) = line
+    {
+        tracing::info!(
+            "signal times (VICTORY_SIGNAL_TIMES): of the wait for our submitting thread {:.1} ms mean: the send carrying the signal's own parts {:.1} ({:.1} p90), sends before it {:.1} ({:.1}), its queue standing at an unmet wait for another queue's fence or a memory value {:.1} ({:.1}), the rest (our thread elsewhere or not running) {:.1} ({:.1})",
+            after.0,
+            own.0,
+            own.1,
+            earlier.0,
+            earlier.1,
+            fenced.0,
+            fenced.1,
+            other.0,
+            other.1,
+        );
+        let [picks, inversions, inverted_us] = crate::list_defer::order_counts();
+        tracing::info!(
+            "signal times (VICTORY_SIGNAL_TIMES): the list pool took {picks} recordings, {inversions} of them while one further back was named by a submission ({:.1} ms of recording run ahead of a named one; VICTORY_DEFER_SUBMITTED_FIRST takes the named one)",
+            inverted_us as f64 / 1000.0
+        );
         tracing::info!(
             "signal times (VICTORY_SIGNAL_TIMES): {rate:.1} queue signals/s; ms mean (p90): held in the queue until sent {:.1} ({:.1}) [until the submission ahead was recorded and picked by victory-ecl {:.1} ({:.1}), taken apart {:.1} ({:.1}), then until our submitting thread sent it {:.1} ({:.1})], sent until the card ran its flight {:.1} ({:.1}), card done until the fence is set {:.1} ({:.1}), call to set {:.1} ({:.1}); {direct:.1}/s set with no queue call; {pending} pending",
             held.0,

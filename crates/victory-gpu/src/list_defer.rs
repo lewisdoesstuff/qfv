@@ -525,13 +525,34 @@ impl Pool {
     fn work(&self, i: usize) {
         RUNNING.set(true);
         loop {
+            let mut inverted = false;
             let (recs, job) = {
                 let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
-                    if i < active()
-                        && let Some(next) = q.pop_front()
-                    {
-                        break next;
+                    if i < active() && !q.is_empty() {
+                        // `VICTORY_DEFER_SUBMITTED_FIRST` (and measured with
+                        // `VICTORY_SIGNAL_TIMES`): a recording at the head
+                        // whose list no submission names yet, while one
+                        // further back is named: the submission waits.
+                        let mut at = 0;
+                        let first = submitted_first();
+                        if (first || crate::signal_times::on()) && q.len() > 1 {
+                            let lists: Vec<usize> = q.iter().map(|(_, j)| j.list).collect();
+                            if let Some(k) = crate::ecl_async::first_named(&lists)
+                                && k > 0
+                            {
+                                ORDER[1].fetch_add(1, Relaxed);
+                                if first {
+                                    at = k;
+                                } else {
+                                    inverted = true;
+                                }
+                            }
+                        }
+                        ORDER[0].fetch_add(1, Relaxed);
+                        if let Some(next) = q.remove(at) {
+                            break next;
+                        }
                     }
                     // A shut thread of the wide half looks again now and
                     // then, so a live flip on reaches it.
@@ -567,12 +588,36 @@ impl Pool {
                 }
             }
             FOR.set(was_for);
+            if inverted {
+                ORDER[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+            }
             COUNTS[4].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
             job.finish();
             self.recheck();
             crate::ecl_async::recording_done();
         }
     }
+}
+
+/// `VICTORY_DEFER_SUBMITTED_FIRST` (toggled!, off; flips in-run): the
+/// pool takes the first recording whose list a submission names before
+/// those no submission names yet (cpath, main 11-30: run 877, a title
+/// signal waits ~29 ms for the recordings of the submission ahead of it;
+/// the pool runs recordings in the order the lists were closed). A list's
+/// own calls stay in order (one recording each); lists are independent.
+fn submitted_first() -> bool {
+    crate::toggled!("VICTORY_DEFER_SUBMITTED_FIRST")
+}
+
+/// Since the last [`order_counts`]: recordings taken, those taken while a
+/// recording further back was named by a submission (inversions; with the
+/// switch, the named one taken instead), and the microseconds of the
+/// recordings run instead of a named one (without the switch).
+static ORDER: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// [`ORDER`]'s counts, taken.
+pub(crate) fn order_counts() -> [u64; 3] {
+    [0, 1, 2].map(|k| ORDER[k].swap(0, Relaxed))
 }
 
 fn pool() -> &'static Pool {

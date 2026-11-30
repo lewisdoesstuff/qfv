@@ -370,6 +370,19 @@ pub(crate) fn wait_list_clear_below(list: This, upto: u64) {
     }
 }
 
+/// The first of `lists` (title list addresses) that a submission not taken
+/// apart yet names, under one lock (`crate::list_defer`'s pool order).
+pub(crate) fn first_named(lists: &[usize]) -> Option<usize> {
+    if !pending() {
+        return None;
+    }
+    let s = state();
+    let s = s.as_ref()?;
+    lists
+        .iter()
+        .position(|l| *l != 0 && s.pending.contains_key(l))
+}
+
 /// Whether a submission naming `list` is not taken apart yet.
 pub(crate) fn names(list: This) -> bool {
     pending()

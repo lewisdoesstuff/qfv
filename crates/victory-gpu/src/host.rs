@@ -7039,11 +7039,16 @@ impl Host {
     /// the air, at the next point where what they do can be observed
     /// ([`late`] lists those points); their host lists are reset and kept
     /// for reuse then, as a queue does for the lists it ran.
-    pub(crate) fn execute_late(
-        &self,
-        mut lists: Vec<crate::list::Detached>,
-        mut order: Vec<usize>,
-    ) {
+    pub(crate) fn execute_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>) {
+        // `VICTORY_SIGNAL_TIMES`: the submitting thread's sends, timed.
+        let began = crate::signal_times::on().then(std::time::Instant::now);
+        self.execute_late_timed(lists, order);
+        if let Some(began) = began {
+            crate::signal_times::sent_part(began);
+        }
+    }
+
+    fn execute_late_timed(&self, mut lists: Vec<crate::list::Detached>, mut order: Vec<usize>) {
         if order.is_empty() {
             crate::list::recycle(lists, &order);
             return;
