@@ -578,6 +578,36 @@ impl<'a> Lower<'a> {
 /// ray-node tests miss every node (in the translation settings, so the
 /// shader cache keys on it).
 pub(crate) fn bvh_miss() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MISS.with(std::cell::Cell::get) {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_MISS").is_none_or(|v| v != "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: what [`bvh_miss`] answers on this thread, whatever the switch
+    /// says (the switch is read once per process, and is on by default).
+    pub(crate) static TEST_MISS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tests that read nodes (the node tests) lower with the miss switch off
+/// for as long as this lives, on this thread.
+#[cfg(test)]
+pub(crate) struct MissOff(Option<bool>);
+
+#[cfg(test)]
+impl MissOff {
+    pub(crate) fn new() -> MissOff {
+        MissOff(TEST_MISS.with(|t| t.replace(Some(false))))
+    }
+}
+
+#[cfg(test)]
+impl Drop for MissOff {
+    fn drop(&mut self) {
+        TEST_MISS.with(|t| t.set(self.0));
+    }
 }

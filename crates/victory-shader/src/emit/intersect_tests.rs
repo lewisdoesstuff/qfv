@@ -162,6 +162,9 @@ fn build(
     wide: bool,
     descriptor: Descriptor,
 ) -> Result<(HostShader, resource::Resources), ShaderError> {
+    // These tests read the nodes: `VICTORY_BVH_MISS` (on by default since
+    // m1 pair 465/471) would make every node test miss without a read.
+    let _reads = super::lower::intersect::MissOff::new();
     let native = native(&program(wide, descriptor));
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let st = structure::structure(&p).expect("structure");
