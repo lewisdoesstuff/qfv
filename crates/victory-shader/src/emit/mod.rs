@@ -302,6 +302,8 @@ const TRANSLATION_SWITCHES: &[&str] = &[
     // Upstream #1477 and #1337 (`sampler.rs`), off unless `=1`.
     "VICTORY_SAMPLER_CMP_SLOTS",
     "VICTORY_ANISO_POINT_MIP",
+    // Vice-Tay 3c83a339 (`lower/dpp_rev.rs`), off unless `=1`.
+    "VICTORY_SMINMAX_SCC",
 ];
 
 /// For a cube sample with gradients: whether its level is log2 of the

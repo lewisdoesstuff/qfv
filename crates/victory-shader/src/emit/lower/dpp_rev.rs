@@ -61,6 +61,17 @@ fn flag(name: &str, cell: &'static std::sync::OnceLock<bool>) -> bool {
     *cell.get_or_init(|| std::env::var_os(name).is_none_or(|v| v != "0"))
 }
 
+/// `VICTORY_SMINMAX_SCC=1` (off; always in tests; Vice-Tay 3c83a339 through
+/// VIctory-NVIDIA 532127a7a): `s_min_*` and `s_max_*` set SCC to "the first
+/// operand was taken", not to "the result is not zero".
+pub(in crate::emit) fn sminmax_scc_on() -> bool {
+    if cfg!(test) {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SMINMAX_SCC").is_some_and(|v| v == "1"))
+}
+
 /// Whether `VICTORY_SMEM_ALIGN` is set (always in tests).
 pub(super) fn smem_align_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
