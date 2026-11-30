@@ -1129,8 +1129,12 @@ pub(crate) mod host_float {
     /// maximum (rests on the host's zeros as `MAX_MIN` does).
     pub const MED3: u32 = 4;
     pub const ALL: u32 = 7;
-    /// Unset: none, as before.
-    pub const DEFAULT: u32 = 0;
+    /// Unset: [`MAX_MIN`] (11-30, run 957: house captures match run 907's;
+    /// bit-exact on the card test and over 286 programs in the interpreter
+    /// differential; -3.3% DXIL on the slowest programs). `LEGACY` stays off
+    /// (exact, but +4% instructions, +19% bytes), `MED3` too (no size case).
+    /// `VICTORY_HOST_FLOAT=0`: as before.
+    pub const DEFAULT: u32 = MAX_MIN;
 }
 
 /// `VICTORY_HOST_FLOAT`: a set of [`host_float`] bits (a number), unset
