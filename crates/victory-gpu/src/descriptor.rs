@@ -3061,6 +3061,11 @@ mod tests {
     /// resource at the same address is a new record.
     #[test]
     fn views_die_with_their_resource() {
+        // A made-up resource (see `quick_lookups_by`).
+        #[cfg(windows)]
+        if crate::record_textures::on() {
+            return;
+        }
         let null = std::ptr::null();
         let slots = [0u64; 2 * 4];
         let (a, b) = (slots.as_ptr() as u64, slots.as_ptr() as u64 + 32);
