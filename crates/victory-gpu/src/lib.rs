@@ -345,6 +345,9 @@ mod switches;
 // `VICTORY_T2_CENSUS` (diagnostics): T2's census of tables, kinds and writers.
 #[cfg(all(windows, feature = "diagnostics"))]
 mod t2census;
+// `VICTORY_EI_DIAG` (diagnostics): indirect commands' ranges at recording and release.
+#[cfg(all(windows, feature = "diagnostics"))]
+mod ei_diag;
 #[cfg(windows)]
 mod tex_by_write;
 #[cfg(windows)]

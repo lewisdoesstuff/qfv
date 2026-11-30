@@ -130,6 +130,46 @@ fn pair_watch() {
     );
 }
 
+/// The fence the title's frame token names, as +0x4fb0a50 finds it (the
+/// first 16 tokens; diagnostics builds): bits 56-63 pick an object from the
+/// table at +0x68929d0 (5..=10: the one at [+0x75e7088] instead), whose
+/// +0x10 is the fence; bits 0-55 are the value waited for. To compare with
+/// the fences our queue lines hold (run 920's dump: 0x62000e0).
+#[cfg(feature = "diagnostics")]
+fn token_fence(token: u64) {
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.fetch_add(1, Relaxed) >= 16 {
+        return;
+    }
+    let index = (token >> 56) as usize;
+    let value = token & ((1 << 56) - 1);
+    let object = if (5..=10).contains(&index) {
+        title_u64(0x75e7088)
+    } else {
+        title_u64(0x68929d0 + index * 8)
+    };
+    let fence = if object == 0 || (5..=10).contains(&index) {
+        object
+    } else {
+        // SAFETY: the title's own object, read where its code reads it.
+        unsafe { std::ptr::read_volatile((object as usize + 0x10) as *const u64) }
+    };
+    let now = if fence == 0 {
+        0
+    } else {
+        crate::fence::completed(fence as crate::object::This)
+    };
+    tracing::info!(
+        token = format_args!("{token:#x}"),
+        index,
+        value,
+        object = format_args!("{object:#x}"),
+        fence = format_args!("{fence:#x}"),
+        now,
+        "the title's frame token: its fence (VICTORY_TITLE_FRAMES)"
+    );
+}
+
 fn title_u32(at: usize) -> u32 {
     let base = BASE.load(Relaxed);
     if base == 0 {
@@ -348,6 +388,8 @@ extern "system" fn wait(token: u64) {
         unsafe { std::mem::transmute::<usize, _>(PUSH.load(Relaxed)) };
     #[cfg(feature = "diagnostics")]
     pair_watch();
+    #[cfg(feature = "diagnostics")]
+    token_fence(token);
     let asked = three();
     let k = if asked && copies_three() {
         3

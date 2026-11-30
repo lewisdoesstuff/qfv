@@ -4988,6 +4988,15 @@ impl State {
             },
             None => None,
         };
+        // `VICTORY_EI_DIAG`: the ranges' state at recording (run 920).
+        #[cfg(feature = "diagnostics")]
+        if crate::ei_diag::on() {
+            crate::ei_diag::recorded(
+                std::ptr::from_ref(list) as usize,
+                &args,
+                counter.as_ref().map(|(s, _)| s),
+            );
+        }
         let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
             .then(|| host_signature(kind, stride))
             .flatten()

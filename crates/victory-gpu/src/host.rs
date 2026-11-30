@@ -6746,6 +6746,8 @@ impl Host {
         for item in items {
             match item {
                 Late::Run(flight) => {
+                    #[cfg(feature = "diagnostics")]
+                    crate::ei_diag::flight_landed();
                     last = flight.number;
                     for &i in &flight.order {
                         read_backs(flight.lists[i].host());
@@ -7066,6 +7068,15 @@ impl Host {
             lists.extend(ahead.into_iter().map(crate::list::Detached::ours));
         }
         late_threads();
+        // `VICTORY_EI_DIAG`: the indirect commands' ranges at release.
+        #[cfg(feature = "diagnostics")]
+        if crate::ei_diag::on() {
+            let at: Vec<usize> = order
+                .iter()
+                .map(|&i| std::ptr::from_ref(lists[i].host()) as usize)
+                .collect();
+            crate::ei_diag::released(&at);
+        }
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
             self.submit(&runs, true)
@@ -7095,6 +7106,8 @@ impl Host {
             );
             *flying += order.len();
             *target = *submitted;
+            #[cfg(feature = "diagnostics")]
+            crate::ei_diag::flight_sent();
             items.push(Late::Run(Flight {
                 number: sent.number,
                 fence: *target,
@@ -7164,6 +7177,8 @@ impl Host {
             );
             *flying += 1;
             *target = *submitted;
+            #[cfg(feature = "diagnostics")]
+            crate::ei_diag::flight_sent();
             items.push(Late::Run(Flight {
                 number,
                 fence: *target,
