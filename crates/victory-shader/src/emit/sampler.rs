@@ -33,6 +33,30 @@ pub struct StaticSampler {
 // The floats come from fixed-point fields: never NaN.
 impl Eq for StaticSampler {}
 
+fn flag(name: &str, cell: &'static std::sync::OnceLock<bool>) -> bool {
+    if cfg!(test) {
+        return true;
+    }
+    *cell.get_or_init(|| std::env::var_os(name).is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_SAMPLER_CMP_SLOTS=1` (off; always in tests; upstream #1477):
+/// immediate samplers of the same words used with and without comparison
+/// get a slot each. Off, the one slot is a comparison sampler for both.
+pub(super) fn cmp_slots() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    flag("VICTORY_SAMPLER_CMP_SLOTS", &ON)
+}
+
+/// `VICTORY_ANISO_POINT_MIP=1` (off; always in tests; upstream #1337): an
+/// anisotropic immediate sampler keeps the console's point mip filter. Off,
+/// it filters mips linearly whatever the words say. The host needs
+/// `D3D12_OPTIONS19::AnisoFilterWithPointMipSupported` for it.
+pub(super) fn aniso_point_mip() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    flag("VICTORY_ANISO_POINT_MIP", &ON)
+}
+
 impl StaticSampler {
     /// Decodes the four sampler words.
     pub fn from_words(w: [u32; 4]) -> Self {
@@ -47,7 +71,7 @@ impl StaticSampler {
             _ => 0,
         };
         let filter = if mag >= 2 || min >= 2 {
-            0x54 | u32::from(mip == 2) | reduction << 7
+            0x54 | u32::from(mip == 2 || !aniso_point_mip()) | reduction << 7
         } else {
             (min & 1) << 4 | (mag & 1) << 2 | u32::from(mip == 2) | reduction << 7
         };

@@ -6801,9 +6801,16 @@ impl<'a> Lower<'a> {
                     .and_then(|w| w.try_into().ok())
                     .ok_or("a sampler constant")?;
                 let comparison = props.0 & 0x8000 != 0;
+                // Without `VICTORY_SAMPLER_CMP_SLOTS`: one slot per words, as
+                // before upstream #1477 (a comparison use makes it a
+                // comparison sampler for every use).
+                let apart = super::sampler::cmp_slots();
                 let slot = self.samplers.iter().enumerate().position(|(n, w)| {
-                    *w == words && (self.s.cmp_samplers >> n & 1 != 0) == comparison
+                    *w == words && (!apart || (self.s.cmp_samplers >> n & 1 != 0) == comparison)
                 });
+                if let (Some(n), false, true) = (slot, apart, comparison) {
+                    self.s.cmp_samplers |= 1 << n;
+                }
                 let n = match slot {
                     Some(n) => n,
                     None => {
