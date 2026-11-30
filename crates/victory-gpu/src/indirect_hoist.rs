@@ -413,7 +413,8 @@ pub(crate) fn written(list: &HostList) {
     }
 }
 
-/// `VICTORY_HOIST_RANGES` (toggled!, off; an in-run A/B bit): a draw's
+/// `VICTORY_HOIST_RANGES` (toggled!, on by default, `=0` off; run 869's
+/// in-run A/B, house release: wall -2.7 +-0.6 ms, card queued -9.1): a draw's
 /// clamp is hoisted after shader writes in its host list too, if none of
 /// them can have written its records or count (title ranges). Without it,
 /// any write ends the hoisting (run 753 on, after a2cf4dda0 declared the
@@ -421,7 +422,7 @@ pub(crate) fn written(list: &HostList) {
 /// hoisted a frame, house diag 759 -> 765; card queued +9.5 ms, 750 ->
 /// 753).
 pub(crate) fn ranges_on() -> bool {
-    crate::toggled!("VICTORY_HOIST_RANGES")
+    crate::toggled!("VICTORY_HOIST_RANGES", on)
 }
 
 /// Stage C0 (release too): indirect records by where their clamp ran,
