@@ -2070,7 +2070,17 @@ impl State {
                 None
             };
             if let Some((param, dwords)) = stage.user_data {
-                let mut values = vec![0u32; dwords as usize];
+                // `VICTORY_ALLOC_FREE` (A1): on the stack (a root signature
+                // holds at most 64 DWORDs).
+                let mut on_stack = [0u32; 64];
+                let mut on_heap = Vec::new();
+                let values: &mut [u32] =
+                    if dwords as usize <= on_stack.len() && crate::alloc_free::on() {
+                        &mut on_stack[..dwords as usize]
+                    } else {
+                        on_heap.resize(dwords as usize, 0);
+                        &mut on_heap
+                    };
                 for u in &t.host.user_data {
                     if let RootType::Other(kind) = u.root {
                         values[u.index as usize] =

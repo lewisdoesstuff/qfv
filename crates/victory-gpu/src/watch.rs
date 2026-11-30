@@ -1106,6 +1106,25 @@ fn writes_as(
     writes_memo_as(start, end, guarded, light).map(|(now, written, _)| (now, written))
 }
 
+thread_local! {
+    /// `VICTORY_ALLOC_FREE` (A5): [`writes_memo_as`]'s pages, kept.
+    static PAGES: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The journal's pages written in `[first, last)`, with what wrote them:
+/// with `VICTORY_ALLOC_FREE` (A5) counted first, so the list is made once
+/// at its size, not grown.
+fn written_in(j: &Journal, first: usize, last: usize) -> Vec<(usize, u64)> {
+    let pairs = j.written.range(first..last).map(|(&p, &w)| (p, w));
+    if !crate::alloc_free::on() {
+        return pairs.collect();
+    }
+    let n = j.written.range(first..last).count();
+    let mut out = Vec::with_capacity(n);
+    out.extend(pairs);
+    out
+}
+
 /// [`writes_memo`] with the light refresh as `light` says ([`writes_as`]).
 fn writes_memo_as(
     start: usize,
@@ -1134,14 +1153,7 @@ fn writes_memo_as(
             now: j.asked,
             guards: None,
         };
-        return Some((
-            j.ahead_asked,
-            j.written
-                .range(first..last)
-                .map(|(&p, &w)| (p, w))
-                .collect(),
-            Some(memo),
-        ));
+        return Some((j.ahead_asked, written_in(j, first, last), Some(memo)));
     }
     // The light refresh: every block of the range is read-only by our hand
     // and unwritten since an asking noted it, or a hole noted for good
@@ -1154,14 +1166,7 @@ fn writes_memo_as(
         #[cfg(feature = "diagnostics")]
         lockmeter::seg(lockmeter::SEG_LIGHT, std::time::Instant::now());
         j.asked += 1;
-        return Some((
-            j.asked,
-            j.written
-                .range(first..last)
-                .map(|(&p, &w)| (p, w))
-                .collect(),
-            None,
-        ));
+        return Some((j.asked, written_in(j, first, last), None));
     }
     let mut count = 0;
     #[cfg(feature = "diagnostics")]
@@ -1232,11 +1237,19 @@ fn writes_memo_as(
     let noting = std::time::Instant::now();
     j.asked += 1;
     let now = j.asked;
-    let pages: Vec<usize> = j.found[..count]
-        .iter()
-        .map(|&at| at / PAGE)
-        .chain(guarded)
-        .collect();
+    // `VICTORY_ALLOC_FREE` (A5): the pages in the thread's kept list.
+    let alloc_free = crate::alloc_free::on();
+    let mut pages: Vec<usize> = if alloc_free {
+        PAGES.with(|p| {
+            p.try_borrow_mut()
+                .map(|mut v| std::mem::take(&mut *v))
+                .unwrap_or_default()
+        })
+    } else {
+        Vec::new()
+    };
+    pages.clear();
+    pages.extend(j.found[..count].iter().map(|&at| at / PAGE).chain(guarded));
     for &page in &pages {
         note(j, page, now);
     }
@@ -1253,6 +1266,13 @@ fn writes_memo_as(
         #[cfg(feature = "diagnostics")]
         lockmeter::seg(lockmeter::SEG_PUBLISH, publishing);
     }
+    if alloc_free {
+        PAGES.with(|p| {
+            if let Ok(mut kept) = p.try_borrow_mut() {
+                *kept = pages;
+            }
+        });
+    }
     // A view that is not all guarded now (blocks unmapped, or refused the
     // guard) is looked at again at every refresh, as before.
     let memo = (!failed || seq.is_some()).then_some(Memo {
@@ -1261,14 +1281,7 @@ fn writes_memo_as(
         now,
         guards: seq,
     });
-    Some((
-        now,
-        j.written
-            .range(first..last)
-            .map(|(&p, &w)| (p, w))
-            .collect(),
-        memo,
-    ))
+    Some((now, written_in(j, first, last), memo))
 }
 
 /// Diagnostics: one in 2,048 of the askings the kernel's write watch

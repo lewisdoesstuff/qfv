@@ -285,6 +285,7 @@ mod merge_mask;
 pub mod object;
 // S4, lazy copy-back by ownership (inplace/S4.md), behind
 // VICTORY_LAZY_BACK.
+mod alloc_free;
 #[cfg(windows)]
 mod memory_second;
 #[cfg(windows)]

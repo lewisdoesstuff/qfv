@@ -2526,6 +2526,172 @@ impl Drop for Deferred {
     }
 }
 
+/// `VICTORY_ALLOC_FREE` (A2): a reset list's [`Deferred`], released where
+/// it always was (the release thread, `crate::release_later`, or at once),
+/// whose emptied containers then go back to [`DEFERRED_POOL`] for the
+/// next reset instead of being freed and grown again from nothing.
+///
+/// What it held is let go as a plain drop would: first [`Deferred`]'s own
+/// drop (the upload counts), then every field in the order it is declared,
+/// its elements in their order (`clear` drops them as the container's drop
+/// would). Only the containers' room moves on, into a `Default` (a field
+/// added later and not named here is dropped with the rest, last, and
+/// starts from its default: nothing of a recording outlives its reset).
+struct Recycle(Deferred);
+
+/// Emptied [`Deferred`]s for the next resets (at most this many).
+const DEFERRED_POOL_MOST: usize = 64;
+/// A container holding more than this many elements is let go, not kept
+/// (one big recording does not pin its room for every later one).
+const DEFERRED_KEEP_MOST: usize = 1 << 14;
+static DEFERRED_POOL: Mutex<Vec<Emptied>> = Mutex::new(Vec::new());
+
+/// A [`Deferred`] in [`DEFERRED_POOL`]: emptied, every container cleared
+/// and every other field its default.
+struct Emptied(Deferred);
+
+// SAFETY: an emptied `Deferred` holds no element (no COM interface, no
+// `Arc` of a list's): only the room of its containers, which is plain
+// memory, and its defaults. It is moved between the release thread and a
+// resetting list as `crate::release_later` moves a whole one.
+unsafe impl Send for Emptied {}
+
+impl Drop for Recycle {
+    fn drop(&mut self) {
+        let d = &mut self.0;
+        // As `Deferred::drop`, which then finds nothing left to count.
+        ALIVE[6].fetch_sub(d.uploads.len() as u64, Ordering::Relaxed);
+        ALIVE[7].fetch_sub(d.upload_bytes, Ordering::Relaxed);
+        d.upload_bytes = 0;
+        let mut fresh = Deferred::default();
+        macro_rules! keep {
+            ($f:ident) => {
+                d.$f.clear();
+                if d.$f.capacity() <= DEFERRED_KEEP_MOST {
+                    fresh.$f = std::mem::take(&mut d.$f);
+                } else {
+                    d.$f = Default::default();
+                }
+            };
+        }
+        macro_rules! free {
+            ($f:ident) => {
+                drop(std::mem::take(&mut d.$f));
+            };
+        }
+        // Every field, in declaration order.
+        keep!(copies);
+        free!(heap_pass);
+        keep!(uploads);
+        keep!(kept);
+        keep!(kept_once);
+        keep!(refreshed);
+        keep!(gpu_written);
+        free!(readable);
+        keep!(filled);
+        keep!(filled_raw);
+        keep!(bound);
+        keep!(textures);
+        keep!(texture_reads);
+        keep!(texture_aliases);
+        keep!(writes);
+        keep!(backs);
+        keep!(back_wanted);
+        keep!(texture_backs);
+        free!(clamp_ring);
+        keep!(home_writes);
+        let mut pool = DEFERRED_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() < DEFERRED_POOL_MOST && crate::alloc_free::on() {
+            pool.push(Emptied(fresh));
+        }
+    }
+}
+
+#[cfg(test)]
+mod recycle_tests {
+    use super::*;
+
+    /// Every field of [`Deferred`] named: a field added breaks this, and
+    /// [`Recycle`]'s list wants it too.
+    #[test]
+    fn recycle_names_every_field() {
+        let d = Deferred::default();
+        let Deferred {
+            copies: _,
+            heap_pass: _,
+            uploads: _,
+            upload_bytes: _,
+            kept: _,
+            kept_once: _,
+            refreshed: _,
+            gpu_written: _,
+            readable: _,
+            filled: _,
+            filled_raw: _,
+            bound: _,
+            textures: _,
+            texture_reads: _,
+            texture_aliases: _,
+            writes: _,
+            backs: _,
+            back_wanted: _,
+            texture_backs: _,
+            budget_zeroed: _,
+            indirect_readable: _,
+            clamp_ring: _,
+            home_writes: _,
+        } = &d;
+    }
+
+    /// A recycled one comes back empty in everything, with its room; off,
+    /// nothing goes to the pool.
+    #[test]
+    fn a_recycled_deferred_is_empty_with_its_room() {
+        crate::alloc_free::TEST_ON.with(|t| t.set(Some(true)));
+        DEFERRED_POOL.lock().unwrap().clear();
+        let mut d = Deferred::default();
+        d.home_writes.extend((0..100).map(|i| (i, i)));
+        d.kept_once.extend(0..100);
+        d.bound.insert(7);
+        d.refreshed.insert((1, 2, 3));
+        d.budget_zeroed = true;
+        d.indirect_readable = 9;
+        drop(Recycle(d));
+        let back = Deferred::pooled();
+        assert!(back.home_writes.is_empty() && back.home_writes.capacity() >= 100);
+        assert!(back.kept_once.is_empty() && back.kept_once.capacity() >= 100);
+        assert!(back.bound.is_empty() && back.refreshed.is_empty());
+        assert!(!back.budget_zeroed);
+        assert_eq!(back.indirect_readable, 0);
+        assert_eq!(back.upload_bytes, 0);
+        assert!(DEFERRED_POOL.lock().unwrap().is_empty(), "taken");
+        // Too big to keep: let go, the rest kept.
+        let mut big = Deferred::default();
+        big.home_writes.reserve(DEFERRED_KEEP_MOST + 1);
+        big.kept_once.insert(1);
+        drop(Recycle(big));
+        let back = Deferred::pooled();
+        assert_eq!(back.home_writes.capacity(), 0);
+        assert!(back.kept_once.capacity() > 0);
+        crate::alloc_free::TEST_ON.with(|t| t.set(Some(false)));
+        drop(Recycle(Deferred::default()));
+        assert!(DEFERRED_POOL.lock().unwrap().is_empty(), "off: not kept");
+        crate::alloc_free::TEST_ON.with(|t| t.set(None));
+    }
+}
+
+impl Deferred {
+    /// For a reset (A2): an emptied one from [`DEFERRED_POOL`] if there is
+    /// one, else a new one.
+    fn pooled() -> Deferred {
+        DEFERRED_POOL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+            .map_or_else(Deferred::default, |e| e.0)
+    }
+}
+
 /// Whether a queue's submissions go to the card without a wait for each
 /// (`VICTORY_LATE_WAIT=1`; off by default, and off in the timing run, which
 /// waits for every list on its own).
@@ -8264,7 +8430,14 @@ impl HostList {
         self.ecl_reads().clear();
         // What the list kept goes, here or on a thread of its own
         // (`VICTORY_STAGING_RELEASE`).
-        crate::release_later::release(std::mem::take(&mut *self.deferred()));
+        // `VICTORY_ALLOC_FREE` (A2): a pooled one in its place, and the
+        // old one's containers back to the pool once released.
+        if crate::alloc_free::on() {
+            let old = std::mem::replace(&mut *self.deferred(), Deferred::pooled());
+            crate::release_later::release(Recycle(old));
+        } else {
+            crate::release_later::release(std::mem::take(&mut *self.deferred()));
+        }
         self.epoch.store(next_gen(), Ordering::Release);
         self.readable_gen.store(next_gen(), Ordering::Release);
         crate::indirect_hoist::reset(self);
@@ -10103,6 +10276,11 @@ fn cut_range(ranges: &mut Vec<(usize, usize)>, at: usize, end: usize) {
 type Ranges =
     std::collections::HashMap<usize, (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)>;
 
+/// With `VICTORY_ALLOC_FREE` (A3): the jobs a wide refresh is split into,
+/// each taking copies in turn (the wide workers are 2 to 6, and the
+/// submitting thread takes jobs too).
+const WIDE_TAKERS: usize = 8;
+
 #[derive(Default)]
 struct Batch {
     /// Per copy, the ranges to bring up to date: one (their span), or with
@@ -10534,18 +10712,46 @@ impl Batch {
                     Self::brought(&mut self.current, shadow, from, to);
                 }
             }
-            let jobs: Vec<Box<dyn FnOnce() + Send>> = self
-                .refreshes
-                .drain(..)
-                .map(|(shadow, ranges)| {
-                    Box::new(move || {
-                        for (from, to) in ranges {
-                            Self::update(&shadow, from, to);
-                        }
-                    }) as Box<dyn FnOnce() + Send>
-                })
-                .collect();
-            crate::shadow::wide_run(jobs);
+            if crate::alloc_free::on() {
+                // `VICTORY_ALLOC_FREE` (A3): a few jobs taking the copies in
+                // turn, not a boxed job a copy; the list's room kept.
+                let items = std::sync::Arc::new(std::mem::take(&mut self.refreshes));
+                let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let jobs: Vec<Box<dyn FnOnce() + Send>> = (0..items.len().min(WIDE_TAKERS))
+                    .map(|_| {
+                        let (items, next) = (items.clone(), next.clone());
+                        Box::new(move || {
+                            while let Some((shadow, ranges)) =
+                                items.get(next.fetch_add(1, Ordering::Relaxed))
+                            {
+                                for &(from, to) in ranges {
+                                    Self::update(shadow, from, to);
+                                }
+                            }
+                        }) as Box<dyn FnOnce() + Send>
+                    })
+                    .collect();
+                crate::shadow::wide_run(jobs);
+                // Every job has run and let go of its handle (`wide_run`
+                // returns after the last).
+                if let Ok(mut emptied) = std::sync::Arc::try_unwrap(items) {
+                    emptied.clear();
+                    self.refreshes = emptied;
+                }
+            } else {
+                let jobs: Vec<Box<dyn FnOnce() + Send>> = self
+                    .refreshes
+                    .drain(..)
+                    .map(|(shadow, ranges)| {
+                        Box::new(move || {
+                            for (from, to) in ranges {
+                                Self::update(&shadow, from, to);
+                            }
+                        }) as Box<dyn FnOnce() + Send>
+                    })
+                    .collect();
+                crate::shadow::wide_run(jobs);
+            }
             let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
             let over = summed.saturating_sub(started.elapsed().as_micros() as u64);
             PREPARING[0].fetch_sub(over, Ordering::Relaxed);

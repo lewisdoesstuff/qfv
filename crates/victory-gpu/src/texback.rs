@@ -380,7 +380,6 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
 
 /// Once the list has run, tile its texels back into the same title allocation.
 pub(crate) fn land(back: &Back) {
-    static COPIED: AtomicU64 = AtomicU64::new(0);
     static STALE: AtomicU64 = AtomicU64::new(0);
     let _mapping = crate::watch::title_memory_reading();
     let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
@@ -396,7 +395,13 @@ pub(crate) fn land(back: &Back) {
     }
     let (at, end) = back.range();
     let size = end - at;
-    let mut tiled = vec![0u8; size];
+    // `VICTORY_ALLOC_FREE` (A4): in the thread's kept buffer.
+    crate::alloc_free::with_bytes(size, |tiled| land_into(back, at, size, tiled));
+}
+
+/// [`land`] with the `size` bytes at title address `at` in `tiled`.
+fn land_into(back: &Back, at: usize, size: usize, tiled: &mut [u8]) {
+    static COPIED: AtomicU64 = AtomicU64::new(0);
     // Keep title bytes the subresources do not cover: copied by the card
     // into the read-back buffer (home memory, [`card_landing`]), or read.
     if let Some(t) = back.title {
@@ -421,7 +426,7 @@ pub(crate) fn land(back: &Back) {
         #[cfg(not(windows))]
         let home = false;
         LANDED[if home { 1 } else { 2 }].fetch_add(1, Ordering::Relaxed);
-        if !crate::host::read_into(at as *const u8, &mut tiled) {
+        if !crate::host::read_into(at as *const u8, tiled) {
             return;
         }
     }
@@ -441,9 +446,9 @@ pub(crate) fn land(back: &Back) {
         let linear = unsafe {
             std::slice::from_raw_parts(data.cast::<u8>().add(footprint.Offset as usize), len)
         };
-        if let Err(e) =
-            back.layout
-                .tile(&mut tiled, mip, slice, linear, pitch, pitch * rows as usize)
+        if let Err(e) = back
+            .layout
+            .tile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
         {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| {
