@@ -2365,6 +2365,31 @@ impl HostHeap {
         c
     }
 
+    /// Per title range, this heap's buffer slots naming memory in it
+    /// (`VICTORY_EI_DIAG`).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn buffer_slots_reaching(&self, ranges: &[(u64, u64)]) -> Vec<u64> {
+        let mut c = vec![0u64; ranges.len()];
+        let keys = self.keys();
+        for index in self.buffer_slots() {
+            let Some(key) = keys.get(index as usize).filter(|&k| k != 0) else {
+                continue;
+            };
+            let Some((address, len)) = view_at(key as u32, (key >> 32) as u32)
+                .as_ref()
+                .and_then(buffer_range)
+            else {
+                continue;
+            };
+            for (n, &(start, bytes)) in c.iter_mut().zip(ranges) {
+                if address < start + bytes && start < address + len.max(1) {
+                    *n += 1;
+                }
+            }
+        }
+        c
+    }
+
     pub(crate) fn buffer_slots(&self) -> Vec<u32> {
         if bits::buffer_bits() {
             return bits::listed(&self.buffer_bits, None);

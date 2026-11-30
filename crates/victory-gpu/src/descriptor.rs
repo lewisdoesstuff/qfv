@@ -231,6 +231,27 @@ pub(crate) fn buffer_slots_classes() -> [u64; 12] {
     all
 }
 
+/// `VICTORY_EI_DIAG` (cpath, run 924's lead): per title range, how many
+/// buffer slots of the shader-visible view heaps name memory in it. A
+/// shader that picks buffers by a computed index reaches any of them, and
+/// its stores there are writes the host cannot place.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn buffer_slots_reaching(ranges: &[(u64, u64)]) -> Vec<u64> {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut all = vec![0u64; ranges.len()];
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped), and the
+        // registry's lock is held.
+        let heap = unsafe { &*(at as *const Heap) };
+        if let Some(Some(host)) = heap.host.get() {
+            for (a, c) in all.iter_mut().zip(host.buffer_slots_reaching(ranges)) {
+                *a += c;
+            }
+        }
+    }
+    all
+}
+
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap.
 #[cfg(windows)]

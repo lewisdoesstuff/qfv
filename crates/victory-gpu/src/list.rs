@@ -2471,6 +2471,12 @@ pub(crate) struct ValueWait {
 }
 
 impl ValueWait {
+    /// The address waited on (diagnostics: the held-line dump's owner).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn address(&self) -> u64 {
+        self.address
+    }
+
     /// Whether the memory holds what is waited for now.
     /// shortcut: the comparison codes are taken to be the comparison
     /// functions' (1 never .. 8 always, value against reference); one not

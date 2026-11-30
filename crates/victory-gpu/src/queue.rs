@@ -163,8 +163,9 @@ fn dump_held() {
                     )
                 }
                 Held::Value(wait) => format!(
-                    "VALUE {wait:?} (met now: {})",
-                    value_met(wait)
+                    "VALUE {wait:?} (met now: {}){}",
+                    value_met(wait),
+                    value_owner(wait.address())
                 ),
                 Held::Run(lists, _) => format!("RUN {} lists", lists.len()),
                 Held::Signal(fence, value) => format!(
@@ -202,6 +203,32 @@ fn dump_held() {
             queue = format_args!("{q:#x}"),
             "a signal held in a line"
         );
+    }
+}
+
+/// A value wait's address by owner (reaudit/limiter-slots §3.5): an upload
+/// block, the 2-slot arena, or an object of the 48-byte entry pools with
+/// its sequence (+8) and "retired up to" (+0xC).
+#[cfg(all(windows, feature = "diagnostics"))]
+fn value_owner(address: u64) -> String {
+    #[cfg(not(test))]
+    {
+        let (owner, i, slot, frame) = crate::limiter::owner_of(address);
+        let pool = crate::limiter::pool_object_of(address)
+            .map_or(String::new(), |(obj, seq, retired)| {
+                format!(", pool object {obj:#x}: +8 {seq}, +0xC {retired}")
+            });
+        let what = match owner {
+            1 => format!("upload block {i}"),
+            2 => format!("arena slot {i} (index now {slot})"),
+            _ => "other".to_string(),
+        };
+        format!(" [{what}; title frame {frame}{pool}]")
+    }
+    #[cfg(test)]
+    {
+        let _ = address;
+        String::new()
     }
 }
 

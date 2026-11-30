@@ -203,6 +203,33 @@ pub(crate) fn owner_of(address: u64) -> (u8, u32, u32, u32) {
     (0, 0, index, counter)
 }
 
+/// The object of the title's 48-byte entry pools at `address`, if any
+/// (reaudit §3.1/3.5: records at [+0x75df220 + 16 i], a base and a count),
+/// with its sequence (+8) and "retired up to" (+0xC).
+#[cfg(all(feature = "diagnostics", not(test)))]
+pub(crate) fn pool_object_of(address: u64) -> Option<(u64, u32, u32)> {
+    const OBJECT: u64 = 0x30;
+    for i in 0..16usize {
+        let base = title_u64(0x75df220 + 16 * i);
+        let count = u64::from(title_u32(0x75df220 + 16 * i + 8)).min(1 << 20);
+        if base == 0 || count == 0 {
+            continue;
+        }
+        if (base..base + count * OBJECT).contains(&address) {
+            let obj = base + (address - base) / OBJECT * OBJECT;
+            // SAFETY: the title's own pool object, read where its code reads it.
+            let (seq, retired) = unsafe {
+                (
+                    std::ptr::read_volatile((obj + 8) as *const u32),
+                    std::ptr::read_volatile((obj + 0xC) as *const u32),
+                )
+            };
+            return Some((obj, seq, retired));
+        }
+    }
+    None
+}
+
 /// The title's frame counter (diagnostics' reads).
 #[cfg(all(feature = "diagnostics", not(test)))]
 pub(crate) fn title_frame() -> u32 {

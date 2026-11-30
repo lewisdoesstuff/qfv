@@ -211,12 +211,15 @@ fn line() {
     let copies = {
         let mut copies = COPIES.lock().unwrap_or_else(|e| e.into_inner());
         copies.sort_by(|a, b| b.2.cmp(&a.2));
+        let ranges: Vec<(u64, u64)> = copies.iter().take(8).map(|c| (c.0, c.1)).collect();
+        let reached = crate::descriptor::buffer_slots_reaching(&ranges);
         let top: Vec<String> = copies
             .iter()
             .take(8)
-            .map(|(start, len, n, count)| {
+            .zip(reached)
+            .map(|((start, len, n, count), slots)| {
                 format!(
-                    "{}{start:#x}+{len:#x} x{n}",
+                    "{}{start:#x}+{len:#x} x{n} (heap buffer slots reaching it: {slots})",
                     if *count { "count " } else { "" }
                 )
             })
