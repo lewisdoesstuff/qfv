@@ -647,8 +647,9 @@ pub(crate) fn line(frames: f64) {
     let c = COUNTS
         .each_ref()
         .map(|c| c.swap(0, Relaxed) as f64 / frames);
+    let w = crate::record_textures::lock_waits();
     tracing::info!(
-        "fill by index per frame (VICTORY_FILL_INDEX={}): {:.0} texture views copied from their entry; made as before: {:.0} no entry in the record, {:.0} entry not made, {:.0} entry holds another view, {:.0} host copy not the entry's, {:.0} not a texture; entries {:.1} made, {:.1} made again, {:.1} refused; {:.0} buffer views copied from their entry, {:.1} buffer entries asked again after the copies' tables changed, {:.1} made again on another copy, {:.1} buffer entries made (VICTORY_FILL_BUFFERS={}); copied by a list's stamp, nothing asked (VICTORY_FILL_CURRENT={}): {:.0} texture views, {:.0} buffer views",
+        "fill by index per frame (VICTORY_FILL_INDEX={}): {:.0} texture views copied from their entry; made as before: {:.0} no entry in the record, {:.0} entry not made, {:.0} entry holds another view, {:.0} host copy not the entry's, {:.0} not a texture; entries {:.1} made, {:.1} made again, {:.1} refused; {:.0} buffer views copied from their entry, {:.1} buffer entries asked again after the copies' tables changed, {:.1} made again on another copy, {:.1} buffer entries made (VICTORY_FILL_BUFFERS={}); copied by a list's stamp, nothing asked (VICTORY_FILL_CURRENT={}): {:.0} texture views, {:.0} buffer views; the entries' lock: {:.0} takings waited, {:.3} ms waited, records given their entry {:.0} without it, {:.0} under it",
         u8::from(on()),
         c[0],
         c[1],
@@ -667,5 +668,9 @@ pub(crate) fn line(frames: f64) {
         u8::from(current_on()),
         c[13],
         c[14],
+        w[0] as f64 / frames,
+        w[1] as f64 / 1e6 / frames,
+        w[2] as f64 / frames,
+        w[3] as f64 / frames,
     );
 }

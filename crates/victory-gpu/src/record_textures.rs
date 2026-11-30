@@ -41,7 +41,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release,
+};
 use std::sync::{Mutex, OnceLock};
 
 use victory_shader::emit::{RECORD_TEXTURE_NULLS, RECORD_TEXTURES_AT};
@@ -193,7 +195,63 @@ static PASSED: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 static RESHOWN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
-    STATE.lock().unwrap_or_else(|e| e.into_inner())
+    match STATE.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let waited = std::time::Instant::now();
+            let guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            LOCK_WAITS[0].fetch_add(1, Relaxed);
+            LOCK_WAITS[1].fetch_add(waited.elapsed().as_nanos() as u64, Relaxed);
+            guard
+        }
+    }
+}
+
+/// Since the last line: takings of the entries' lock that waited for it,
+/// and the nanoseconds waited; [`index_for`] calls answered without it
+/// (the thread's own note of a live entry, [`KEYED`]), and with it.
+pub(crate) static LOCK_WAITS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The counts of [`LOCK_WAITS`] since the last call, taken.
+pub(crate) fn lock_waits() -> [u64; 4] {
+    LOCK_WAITS.each_ref().map(|c| c.swap(0, Relaxed))
+}
+
+/// Per entry, the hash of the key it is live under (0: none): set when the
+/// entry is made for a key, cleared when it retires. A thread's note of a
+/// key's entry ([`NOTED`]) holds while the hash is still the key's, so a
+/// view made again by content (most of the ~70k records a frame) is given
+/// its index with no lock.
+static KEYED: [AtomicU64; crate::descriptor::host::fill_index::CAP as usize] =
+    [const { AtomicU64::new(0) }; crate::descriptor::host::fill_index::CAP as usize];
+
+thread_local! {
+    /// This thread's notes of keys' entries (emptied when full).
+    static NOTED: std::cell::RefCell<HashMap<Key, u32>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// `key`'s hash for [`KEYED`] (never 0).
+fn key_hash(key: &Key) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut h);
+    h.finish() | 1
+}
+
+/// The live entry of `key` this thread noted, if its entry is still the
+/// key's.
+fn noted(key: &Key) -> Option<u32> {
+    let index = NOTED.with_borrow(|n| n.get(key).copied())?;
+    (KEYED.get(index as usize)?.load(Acquire) == key_hash(key)).then_some(index)
+}
+
+fn note(key: Key, index: u32) {
+    NOTED.with_borrow_mut(|n| {
+        if n.len() >= 1 << 14 {
+            n.clear();
+        }
+        n.insert(key, index);
+    });
 }
 
 /// `f` on the state, made at first use, with the submission and frame
@@ -317,6 +375,9 @@ impl Slots for Made<'_> {
         let Some(view) = self.view else {
             return false;
         };
+        if let Some(k) = KEYED.get(index as usize) {
+            k.store(key_hash(key), Release);
+        }
         let at = index as usize;
         if self.views.len() <= at {
             self.views.resize(at + 1, None);
@@ -359,6 +420,9 @@ impl Slots for Made<'_> {
     }
 
     fn null(&mut self, index: u32, key: &Key) {
+        if let Some(k) = KEYED.get(index as usize) {
+            k.store(0, Release);
+        }
         cpu_null(index);
         self.waiting.drop_index(index);
         if let &Key::Placed(start, ..) = key
@@ -386,6 +450,13 @@ pub(crate) fn index_for(view: &View) -> u32 {
         PASSED[0].fetch_add(1, Relaxed);
         return 0;
     };
+    // A view made before by content, its entry still live: no lock.
+    if let Some(index) = noted(&key) {
+        LOCK_WAITS[2].fetch_add(1, Relaxed);
+        return index;
+    }
+    LOCK_WAITS[3].fetch_add(1, Relaxed);
+    let noted_key = key;
     let index = with(|s| {
         if check_on() {
             beside(s, &key, view);
@@ -407,6 +478,13 @@ pub(crate) fn index_for(view: &View) -> u32 {
         }
         index
     });
+    if let Some(index) = index
+        && KEYED
+            .get(index as usize)
+            .is_some_and(|k| k.load(Acquire) == key_hash(&noted_key))
+    {
+        note(noted_key, index);
+    }
     index.unwrap_or_else(|| {
         PASSED[1].fetch_add(1, Relaxed);
         0
