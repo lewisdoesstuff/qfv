@@ -9780,6 +9780,8 @@ impl HostList {
                         add(C::CopyBytes, len as u64);
                     }
                     batch.title_wrote(dst, len);
+                    #[cfg(feature = "diagnostics")]
+                    crate::t2census::title_copy(dst, len);
                     // Behind the submission's shaders: after the copy-back
                     // (upstream #2810).
                     let held = {
@@ -9887,6 +9889,8 @@ impl HostList {
                     #[cfg(feature = "diagnostics")]
                     let snapshot = std::time::Instant::now();
                     shadow.writing(*address, *len);
+                    #[cfg(feature = "diagnostics")]
+                    crate::t2census::shader_write(*address, *len);
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::GpuWrites, 1);

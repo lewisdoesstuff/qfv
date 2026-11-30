@@ -739,6 +739,8 @@ extern "C" fn note_records(dst: usize, len: usize) {
 pub(crate) fn title_records_filled(dst: usize, records: &[[u32; 8]]) {
     // Stage 2b's marks (`crate::fill_marks`).
     crate::fill_marks::title_records_filled(dst, records);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::t2census::noted(dst as u64, records.len(), crate::t2census::HOOK);
 }
 
 /// B1's blocks of the flush before, to be marked written at this one.

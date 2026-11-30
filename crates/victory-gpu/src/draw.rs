@@ -4064,6 +4064,18 @@ impl State {
     ) -> Vec<(u8, u32)> {
         budget!(Tables);
         let tables = |u: &&UsedResource| u.root == RootType::Table;
+        // `VICTORY_T2_CENSUS` (`crate::t2census`): every descriptor read
+        // through a table, by its title slot.
+        #[cfg(feature = "diagnostics")]
+        if crate::t2census::on() {
+            for u in used.iter().filter(tables) {
+                if let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot))
+                {
+                    let at = table + u64::from(u.table_offset_dwords) * 4;
+                    crate::t2census::bound(table, at, u.kind, u.dwords);
+                }
+            }
+        }
         // `VICTORY_RECORD_ROOTS` (`crate::record_roots`): the table resources
         // the shader reads through root views; with `VICTORY_ROOTS_K` / `_P`
         // the table work for them is left out.

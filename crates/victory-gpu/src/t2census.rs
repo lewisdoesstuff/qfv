@@ -1,0 +1,357 @@
+//! T2's census (reaudit, main 11-30; `review-progress-2026-11-30.md` §7.2,
+//! "fill at the write from the table hooks"): the facts T2 needs before it
+//! is built, counted in a run. `VICTORY_T2_CENSUS=1` (launch time, off;
+//! diagnostics builds only). Counters only: nothing is changed.
+//!
+//! 1. **Table bases and the 1M cap.** Every descriptor a draw's or
+//!    dispatch's pipeline reads through a table (`State::tables`), by its
+//!    title slot: the slots bound in a window, their highest index, how many
+//!    lie at or past 1,000,000 (NVIDIA's shader-visible cap), the distinct
+//!    table bases, and the slots ever bound.
+//! 2. **Kinds.** The record at each such slot against what the pipeline
+//!    declares there (constant, buffer or texture SRV, buffer or texture
+//!    UAV, sampler): matching, empty (zeros), raw (no tag of ours), stale (a
+//!    tag whose view is gone) and mismatched by pair. The ring is never
+//!    cleared, so a slot the title did not write this lap holds last lap's
+//!    view of whatever kind (run 384's hang read through such a view).
+//! 3. **Writers.** A slot whose record changed since it was last bound, by
+//!    who wrote it in between: a table hook (`crate::classhooks`: the
+//!    fillers, the 128-byte copy, the memcpy copier), our create calls, our
+//!    `CopyDescriptors`, or none of those (tagged: copied as bytes by a writer
+//!    with no hook; raw: the title's own 16-byte descriptors).
+//! 4. **Descriptors the card writes.** Shader writes declared over the
+//!    shader-visible heaps' memory, and title buffer copies into it.
+
+#![cfg(all(windows, feature = "diagnostics"))]
+
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
+
+use victory_shader::native::ResourceType;
+
+/// Whether the census runs (`VICTORY_T2_CENSUS=1`).
+pub(crate) fn on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_T2_CENSUS").is_some_and(|v| v == "1"))
+}
+
+/// Who wrote a slot since it was last bound (bits).
+pub(crate) const HOOK: u8 = 1;
+pub(crate) const CREATE: u8 = 2;
+pub(crate) const COPY: u8 = 4;
+
+/// NVIDIA's cap on shader-visible view descriptors.
+const CAP: u32 = 1_000_000;
+
+struct PerHeap {
+    start: u64,
+    step: u64,
+    count: u32,
+    /// Per slot: a hash of the record when last bound (0: never).
+    last: Box<[AtomicU64]>,
+    /// Per slot: writers seen since it was last bound.
+    noted: Box<[AtomicU8]>,
+    /// Per slot: the frame it was last bound in (0: never).
+    bound: Box<[AtomicU32]>,
+}
+
+static HEAPS: RwLock<Vec<&'static PerHeap>> = RwLock::new(Vec::new());
+
+/// The census's arrays for the view heap holding `handle`, and the slot.
+fn slot(handle: u64) -> Option<(&'static PerHeap, u32)> {
+    {
+        let heaps = HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        for h in heaps.iter() {
+            if handle >= h.start && handle < h.start + h.step * u64::from(h.count) {
+                return Some((h, ((handle - h.start) / h.step) as u32));
+            }
+        }
+    }
+    let (heap, index) = crate::descriptor::shader_slot(handle)?;
+    if heap.samplers() {
+        return None;
+    }
+    let count = heap.count();
+    let start = heap.handle(0)?;
+    let step = heap.handle(1).map_or(32, |h| h - start);
+    let mut heaps = HEAPS.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(h) = heaps.iter().find(|h| h.start == start) {
+        return Some((h, index));
+    }
+    let n = count as usize;
+    let h: &'static PerHeap = Box::leak(Box::new(PerHeap {
+        start,
+        step,
+        count,
+        last: (0..n).map(|_| AtomicU64::new(0)).collect(),
+        noted: (0..n).map(|_| AtomicU8::new(0)).collect(),
+        bound: (0..n).map(|_| AtomicU32::new(0)).collect(),
+    }));
+    tracing::info!(
+        start = format_args!("{start:#x}"),
+        count,
+        "T2 census: a shader-visible view heap is counted (VICTORY_T2_CENSUS)"
+    );
+    heaps.push(h);
+    Some((h, index))
+}
+
+/// `n` slots from `handle` were written by `who`.
+pub(crate) fn noted(handle: u64, n: usize, who: u8) {
+    if !on() {
+        return;
+    }
+    let Some((h, first)) = slot(handle) else {
+        return;
+    };
+    for i in first as usize..(first as usize + n).min(h.count as usize) {
+        h.noted[i].fetch_or(who, Relaxed);
+    }
+}
+
+/// What a record or a declaration is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Cbv,
+    SrvBuffer,
+    SrvTexture,
+    UavBuffer,
+    UavTexture,
+    Sampler,
+    Other,
+}
+
+const KIND_NAMES: [&str; 7] = [
+    "cbv", "srv-buf", "srv-tex", "uav-buf", "uav-tex", "sampler", "other",
+];
+
+fn kind_index(k: Kind) -> usize {
+    k as usize
+}
+
+fn declared(kind: ResourceType, dwords: u8) -> Kind {
+    match kind {
+        ResourceType::Cbv => Kind::Cbv,
+        ResourceType::Sampler => Kind::Sampler,
+        ResourceType::Srv if dwords >= 8 => Kind::SrvTexture,
+        ResourceType::Srv => Kind::SrvBuffer,
+        ResourceType::Uav if dwords >= 8 => Kind::UavTexture,
+        ResourceType::Uav => Kind::UavBuffer,
+        ResourceType::Other(_) => Kind::Other,
+    }
+}
+
+fn recorded(view: &crate::descriptor::View) -> Kind {
+    use crate::descriptor::View;
+    let texture = crate::descriptor::host::is_texture_view(view);
+    match view {
+        View::Constant(..) => Kind::Cbv,
+        View::Shader(..) => {
+            if texture {
+                Kind::SrvTexture
+            } else {
+                Kind::SrvBuffer
+            }
+        }
+        View::Unordered(..) => {
+            if texture {
+                Kind::UavTexture
+            } else {
+                Kind::UavBuffer
+            }
+        }
+        View::Placed(uav, ..) => match (uav, texture) {
+            (true, true) => Kind::UavTexture,
+            (true, false) => Kind::UavBuffer,
+            (false, true) => Kind::SrvTexture,
+            (false, false) => Kind::SrvBuffer,
+        },
+        View::Sampler(_) | View::ConsoleSampler(_) => Kind::Sampler,
+    }
+}
+
+/// Counters since the last line.
+/// 0 declared slots looked at, 1 slots bound first time this frame, 2 of
+/// them at or past the cap, 3 table bases (distinct per frame, approx.),
+/// 4 matching, 5 empty, 6 raw, 7 stale, 8 mismatched, 9 changed since last
+/// bound, 10 by a hook, 11 by a create call, 12 by our copy, 13 by none
+/// (tagged), 14 by none (raw), 15 first bind (no earlier record), 16
+/// highest slot bound (max), 17 shader writes over a heap, 18 their bytes,
+/// 19 title copies into a heap, 20 their bytes, 21 slots outside any
+/// counted heap.
+static C: [AtomicU64; 22] = [const { AtomicU64::new(0) }; 22];
+/// Mismatches by (declared, recorded).
+static PAIRS: [[AtomicU64; 7]; 7] = [const { [const { AtomicU64::new(0) }; 7] }; 7];
+
+fn hash(r: &[u32; 8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for w in r {
+        h = (h ^ u64::from(*w)).wrapping_mul(0x0100_0000_01b3);
+    }
+    h | 1
+}
+
+/// A pipeline reads the descriptor at `handle` (declared `kind`, `dwords`
+/// wide) through the table based at `base`.
+pub(crate) fn bound(base: u64, handle: u64, kind: ResourceType, dwords: u8) {
+    if !on() {
+        return;
+    }
+    C[0].fetch_add(1, Relaxed);
+    let Some((h, i)) = slot(handle) else {
+        C[21].fetch_add(1, Relaxed);
+        return;
+    };
+    let frame = (crate::queue::frames_presented() as u32).max(1);
+    let i = i as usize;
+    if h.bound[i].swap(frame, Relaxed) != frame {
+        C[1].fetch_add(1, Relaxed);
+        if i as u32 >= CAP {
+            C[2].fetch_add(1, Relaxed);
+        }
+        C[16].fetch_max(i as u64, Relaxed);
+    }
+    if handle == base {
+        C[3].fetch_add(1, Relaxed);
+    }
+    // SAFETY: a slot of a live shader-visible heap (title memory, 32 bytes).
+    let r = unsafe { (handle as *const [u32; 8]).read_unaligned() };
+    // Kind.
+    let want = declared(kind, dwords);
+    if r == [0; 8] {
+        C[5].fetch_add(1, Relaxed);
+    } else if r[0] != crate::descriptor::VIEW_TAG {
+        C[6].fetch_add(1, Relaxed);
+    } else {
+        match crate::descriptor::view(handle) {
+            None => {
+                C[7].fetch_add(1, Relaxed);
+            }
+            Some(v) => {
+                let got = recorded(&v);
+                if got == want {
+                    C[4].fetch_add(1, Relaxed);
+                } else {
+                    C[8].fetch_add(1, Relaxed);
+                    PAIRS[kind_index(want)][kind_index(got)].fetch_add(1, Relaxed);
+                }
+            }
+        }
+    }
+    // Writers.
+    let now = hash(&r);
+    let was = h.last[i].swap(now, Relaxed);
+    let who = h.noted[i].swap(0, Relaxed);
+    if was == 0 {
+        C[15].fetch_add(1, Relaxed);
+    } else if was != now {
+        C[9].fetch_add(1, Relaxed);
+        if who & HOOK != 0 {
+            C[10].fetch_add(1, Relaxed);
+        } else if who & CREATE != 0 {
+            C[11].fetch_add(1, Relaxed);
+        } else if who & COPY != 0 {
+            C[12].fetch_add(1, Relaxed);
+        } else if r[0] == crate::descriptor::VIEW_TAG {
+            C[13].fetch_add(1, Relaxed);
+        } else {
+            C[14].fetch_add(1, Relaxed);
+        }
+    }
+    line();
+}
+
+/// Whether `[at, at + len)` touches a shader-visible heap's memory.
+fn in_heap(at: usize, len: usize) -> bool {
+    crate::descriptor::shader_heap_ranges()
+        .iter()
+        .any(|&(s, n)| at < s + n && s < at + len)
+}
+
+/// Shaders are declared to write `[at, at + len)` of title memory.
+pub(crate) fn shader_write(at: usize, len: usize) {
+    if on() && in_heap(at, len) {
+        C[17].fetch_add(1, Relaxed);
+        C[18].fetch_add(len as u64, Relaxed);
+    }
+}
+
+/// A title buffer copy (at submission) writes `[at, at + len)`.
+pub(crate) fn title_copy(at: usize, len: usize) {
+    if on() && in_heap(at, len) {
+        C[19].fetch_add(1, Relaxed);
+        C[20].fetch_add(len as u64, Relaxed);
+    }
+}
+
+static LINE_AT: std::sync::Mutex<Option<(std::time::Instant, u64)>> = std::sync::Mutex::new(None);
+
+fn line() {
+    let now = std::time::Instant::now();
+    let frames = crate::queue::frames_presented();
+    let n = {
+        let Ok(mut at) = LINE_AT.try_lock() else {
+            return;
+        };
+        let (then, f0) = *at.get_or_insert((now, frames));
+        if now.duration_since(then).as_secs_f64() < 2.0 {
+            return;
+        }
+        *at = Some((now, frames));
+        frames.saturating_sub(f0).max(1) as f64
+    };
+    let v: Vec<u64> = C.iter().map(|a| a.swap(0, Relaxed)).collect();
+    let per = |i: usize| v[i] as f64 / n;
+    // Ever bound, and the highest slot ever, over every counted heap.
+    let (mut ever, mut top) = (0u64, 0usize);
+    for h in HEAPS.read().unwrap_or_else(|e| e.into_inner()).iter() {
+        for (i, b) in h.bound.iter().enumerate() {
+            if b.load(Relaxed) != 0 {
+                ever += 1;
+                top = top.max(i);
+            }
+        }
+    }
+    let mut pairs = Vec::new();
+    for (d, row) in PAIRS.iter().enumerate() {
+        for (g, c) in row.iter().enumerate() {
+            let c = c.swap(0, Relaxed);
+            if c > 0 {
+                pairs.push(format!(
+                    "{}<-{} {:.1}",
+                    KIND_NAMES[d],
+                    KIND_NAMES[g],
+                    c as f64 / n
+                ));
+            }
+        }
+    }
+    tracing::info!(
+        "T2 census per frame (VICTORY_T2_CENSUS): {:.0} table descriptors read; slots bound {:.0} ({:.0} at or past 1M; highest this window {}), table bases ~{:.0}; ever bound {} slots, highest {}; kinds: {:.0} match, {:.1} empty, {:.1} raw, {:.1} stale, {:.1} mismatched [{}]; changed since last bound {:.0}: hook {:.0}, create {:.0}, our copy {:.0}, none-tagged {:.1}, none-raw {:.1} (first binds {:.0}); card-written heap: shader writes {:.1} ({:.0} B), title copies {:.1} ({:.0} B); outside counted heaps {:.1}",
+        per(0),
+        per(1),
+        per(2),
+        v[16],
+        per(3),
+        ever,
+        top,
+        per(4),
+        per(5),
+        per(6),
+        per(7),
+        per(8),
+        pairs.join(", "),
+        per(9),
+        per(10),
+        per(11),
+        per(12),
+        per(13),
+        per(14),
+        per(15),
+        per(17),
+        per(18),
+        per(19),
+        per(20),
+        per(21),
+    );
+}

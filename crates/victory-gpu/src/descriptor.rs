@@ -78,6 +78,12 @@ impl Heap {
         self.desc.kind == SAMPLERS
     }
 
+    /// The descriptors the title's heap holds.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    pub(crate) fn count(&self) -> u32 {
+        self.desc.count
+    }
+
     /// The host heap, made on first use from what the title wrote so far.
     /// Made late because a host view heap the size of the title's
     /// costs over 100 MB of commit, which its boot needs for its page pool.
@@ -1422,6 +1428,8 @@ fn record(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::t2census::noted(handle, 1, crate::t2census::CREATE);
     let sampler = matches!(view, View::Sampler(_) | View::ConsoleSampler(_));
     // `VICTORY_RECORD_BUFFERS=1`: a buffer view's bytes and stride, inline.
     let inline = (victory_shader::emit::record_buffers_on() && !sampler)
@@ -1829,6 +1837,10 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
     if dst != 0 && src != 0 {
         // SAFETY: both ranges are descriptor slots the title owns.
         unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len as usize) };
+        #[cfg(all(windows, feature = "diagnostics"))]
+        if kind == VIEWS_KIND {
+            crate::t2census::noted(dst, count as usize, crate::t2census::COPY);
+        }
         #[cfg(windows)]
         for i in 0..u64::from(count) {
             mirror(dst + i * step);

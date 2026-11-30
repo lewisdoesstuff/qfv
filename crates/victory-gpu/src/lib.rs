@@ -342,6 +342,9 @@ mod spread;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod stale_diag;
 mod switches;
+// `VICTORY_T2_CENSUS` (diagnostics): T2's census of tables, kinds and writers.
+#[cfg(all(windows, feature = "diagnostics"))]
+mod t2census;
 #[cfg(windows)]
 mod tex_by_write;
 #[cfg(windows)]
