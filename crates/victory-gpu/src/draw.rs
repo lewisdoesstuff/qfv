@@ -2015,6 +2015,27 @@ impl State {
                     t.stores,
                 );
             }
+            // `VICTORY_TEX_BUDGET` (run 930: all 5.3 GB of idle slot-held
+            // copies were never in a table): what may read title slots by
+            // an index, outside tables.
+            if crate::resource::tex_budget_count() {
+                crate::resource::index_readers_stage(
+                    t.host
+                        .user_data
+                        .iter()
+                        .any(|u| u.root == RootType::ResourceHeap),
+                    t.host
+                        .root_srvs
+                        .contains(&victory_shader::emit::SLOT_RECORDS),
+                    t.host
+                        .root_srvs
+                        .contains(&victory_shader::emit::SLOT_RECORD_MAP),
+                    t.host
+                        .root_srvs
+                        .contains(&victory_shader::emit::SLOT_STRIDES),
+                    &stage.shader.hash,
+                );
+            }
             STORES.set(t.stores);
             let made = self.tables(
                 list,

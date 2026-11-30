@@ -2064,6 +2064,87 @@ pub(crate) fn tex_budget_count() -> bool {
     })
 }
 
+/// Stages bound since the last texture budget line that may read title
+/// view slots by an index outside tables: 0 the whole view heap (dynamic
+/// resources), 1 view records (`SLOT_RECORDS`), 2 the record map
+/// (`SLOT_RECORD_MAP`), 3 buffers by stride only (`SLOT_STRIDES`, none of
+/// the others: buffer pickers, which still set off the texture pass); 4
+/// all stages bound. And the shaders of the first three, with stages.
+#[cfg(windows)]
+static INDEX_READERS: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+#[cfg(windows)]
+static INDEX_READER_SHADERS: std::sync::Mutex<
+    Option<std::collections::HashMap<String, (u8, u64)>>,
+> = std::sync::Mutex::new(None);
+
+/// A stage bound ([`INDEX_READERS`]): which of the index paths it has.
+#[cfg(windows)]
+pub(crate) fn index_readers_stage(heap: bool, records: bool, map: bool, strides: bool, hash: &str) {
+    use std::sync::atomic::Ordering::Relaxed;
+    INDEX_READERS[4].fetch_add(1, Relaxed);
+    let kinds = u8::from(heap) | u8::from(records) << 1 | u8::from(map) << 2;
+    if kinds == 0 {
+        if strides {
+            INDEX_READERS[3].fetch_add(1, Relaxed);
+        }
+        return;
+    }
+    for (i, on) in [heap, records, map].into_iter().enumerate() {
+        if on {
+            INDEX_READERS[i].fetch_add(1, Relaxed);
+        }
+    }
+    let mut g = INDEX_READER_SHADERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let m = g.get_or_insert_with(Default::default);
+    if m.len() < 4096 || m.contains_key(hash) {
+        let e = m.entry(hash.to_string()).or_insert((kinds, 0));
+        e.1 += 1;
+    }
+}
+
+/// The index readers' part of the texture budget line, counts since the
+/// last (then cleared).
+#[cfg(windows)]
+fn index_readers_text() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let c = INDEX_READERS.each_ref().map(|c| c.swap(0, Relaxed));
+    let mut top: Vec<(String, (u8, u64))> = INDEX_READER_SHADERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    top.sort_unstable_by(|a, b| b.1.1.cmp(&a.1.1));
+    let n = top.len();
+    let names: Vec<String> = top
+        .iter()
+        .take(16)
+        .map(|(h, (k, s))| {
+            let kind = [(1, "heap"), (2, "records"), (4, "record map")]
+                .iter()
+                .filter(|(b, _)| k & b != 0)
+                .map(|(_, w)| *w)
+                .collect::<Vec<_>>()
+                .join("+");
+            format!("{} ({kind}) {s}", &h[..h.len().min(12)])
+        })
+        .collect();
+    format!(
+        "; stages that may read title slots by index, since the last line, of {} bound: the view heap {}, view records {}, the record map {}; buffer pickers only (set off the texture pass) {}; {} such shaders, most stages first: {}",
+        c[4],
+        c[0],
+        c[1],
+        c[2],
+        c[3],
+        n,
+        names.join(", ")
+    )
+}
+
 /// `VICTORY_TEX_BUDGET=why` (926: stage B refused all 670k candidates):
 /// the count, and every 10 s why each slot-held copy idle for
 /// [`budget_idle_ms`] would be refused ([`BUDGET_WHY`]), letting nothing
@@ -2312,7 +2393,7 @@ pub(crate) fn tex_budget_line() {
         "texture budget count (VICTORY_TEX_BUDGET=count): host copies the title fills alive {} MB, the rest (rendered to or written, twins) {} MB; filled copies by idle time (the longest bucket each is in) and holder{text}{}",
         filled >> 20,
         all.saturating_sub(filled) >> 20,
-        budget_b_text()
+        budget_b_text() + &index_readers_text()
     );
 }
 
