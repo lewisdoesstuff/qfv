@@ -59,15 +59,15 @@ use crate::descriptor::View;
 /// Entries the processor-only heap holds (two slots each).
 pub(crate) const CAP: u32 = 1 << 18;
 
-/// Whether the entries are made (`VICTORY_FILL_INDEX` set and not `0`, or
-/// named in `VICTORY_AB`; read once).
+/// Whether the entries are made (on by default since run 931; `VICTORY_FILL_INDEX=0`
+/// off; named in `VICTORY_AB`: made; read once).
 pub(crate) fn launch_on() -> bool {
     if forced() {
         return true;
     }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_FILL_INDEX").is_some_and(|v| v != "0")
+        let on = std::env::var_os("VICTORY_FILL_INDEX").is_none_or(|v| v != "0")
             || crate::ab::bit("VICTORY_FILL_INDEX").is_some();
         if on && victory_shader::emit::slot_view_on() {
             tracing::warn!("VICTORY_FILL_INDEX needs no VICTORY_SLOT_VIEW: off");
@@ -79,13 +79,14 @@ pub(crate) fn launch_on() -> bool {
 
 /// Whether fills copy from the entries now (flips in-run).
 pub(crate) fn on() -> bool {
-    forced() || (launch_on() && crate::toggled!("VICTORY_FILL_INDEX"))
+    forced() || (launch_on() && crate::toggled!("VICTORY_FILL_INDEX", on))
 }
 
 /// Whether stamped entries skip the view, the host copy and `readable`
-/// (step 2; flips in-run; with [`on`]).
+/// (step 2; on by default since run 931, `VICTORY_FILL_CURRENT=0` off; flips
+/// in-run; with [`on`]).
 pub(crate) fn current_on() -> bool {
-    on() && (forced() || crate::toggled!("VICTORY_FILL_CURRENT"))
+    on() && (forced() || crate::toggled!("VICTORY_FILL_CURRENT", on))
 }
 
 /// Tests: the switch as if named and on (the switches are read once a
