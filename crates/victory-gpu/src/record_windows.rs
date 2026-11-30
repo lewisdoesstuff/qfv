@@ -349,15 +349,15 @@ pub(crate) mod verify {
 
     /// The walk routed a record (`words`) through a window, at title slot
     /// `index`; `made`: its slot was made for it. The mark the shaders
-    /// compare (`RECORD_BUFFERS_MARKS_AT`): its check where made, else not.
+    /// compare (`SLOT_RECORD_MARKS`): its check where made, else not.
     pub(crate) fn slot(index: u32, words: &[u32; 8], made: bool) {
         use std::sync::atomic::Ordering::Relaxed;
         if index >= 1 << 21 {
             return;
         }
         let check = words[7];
-        let at = victory_shader::emit::RECORD_BUFFERS_MARKS_AT + index;
-        let store = crate::descriptor::host::record_views::verify_store;
+        let at = index;
+        let store = crate::descriptor::host::record_views::mark_store;
         let key = AT.with(|a| a.borrow().clone());
         SLOTS[usize::from(made) * 2 + usize::from(key.1)].fetch_add(1, Relaxed);
         {

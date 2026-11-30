@@ -136,11 +136,13 @@ fn verifying_reads_the_slot_too_and_counts() {
             "indexed {indexed}: {:?}",
             plain.root_uavs
         );
-        assert!(
-            verify.root_uavs.contains(&super::SLOT_RECORD_VERIFY),
-            "indexed {indexed}: {:?}",
-            verify.root_uavs
-        );
+        for slot in [super::SLOT_RECORD_VERIFY, super::SLOT_RECORD_MARKS] {
+            assert!(
+                verify.root_uavs.contains(&slot),
+                "indexed {indexed}, slot {slot}: {:?}",
+                verify.root_uavs
+            );
+        }
     }
 }
 

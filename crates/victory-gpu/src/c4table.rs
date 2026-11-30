@@ -353,6 +353,8 @@ pub(crate) fn flush(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
     // with the table's changes above).
     crate::record_windows::held_flush(device);
     crate::record_windows::seen_flush();
+    // The verify counters' copy, as of the submissions before this one.
+    crate::descriptor::host::record_views::verify_copy(queue);
     // R1's registered ranges (`crate::c4push`), onto their tiles once the
     // table holds them.
     crate::c4push::push(device, queue);

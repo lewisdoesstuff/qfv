@@ -1337,6 +1337,8 @@ impl<'a> Lower<'a> {
                 }
             }
         };
+        // Verifying (`raw_cbv::p_verify`) may have moved to a later block.
+        let c = self.cur;
         let Some(Operand::Vector { reg, .. }) = *data else {
             return Err("a buffer result");
         };

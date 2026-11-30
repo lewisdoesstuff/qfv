@@ -289,6 +289,23 @@ pub(crate) fn record_buffers_verify() -> bool {
     }
 }
 
+/// `VICTORY_RECORD_BUFFERS_VERIFY_WRITES=0` (part of the cache's key; main,
+/// after run 833): verifying, the slot reads stay but nothing is counted or
+/// logged (whether a hang is the writes' or the reads').
+pub(crate) fn record_buffers_verify_writes() -> bool {
+    #[cfg(test)]
+    {
+        true
+    }
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var_os("VICTORY_RECORD_BUFFERS_VERIFY_WRITES").is_none_or(|v| v != "0")
+        })
+    }
+}
+
 /// Whether a table's constant buffers and untyped buffers become root views.
 pub(crate) fn roots_k() -> bool {
     #[cfg(test)]
@@ -476,11 +493,21 @@ impl<'a> Lower<'a> {
     /// `VICTORY_RECORD_BUFFERS_VERIFY`: the first dword of the window's
     /// read `a` against the view's own slot's `b` (both `ResRet`s), where
     /// read through the window and inside the record's bytes: counted, and
-    /// where they differ counted by window and the record's address logged.
+    /// where they differ counted by window and a record's address logged.
+    /// Summed over the wave and written by its first lane alone, into the
+    /// card's counters (`SLOT_RECORD_VERIFY`, device memory; main, after run
+    /// 833: every lane's atomics on a buffer in system memory are the
+    /// suspect of the hangs). With `VICTORY_RECORD_BUFFERS_VERIFY_WRITES=0`
+    /// nothing is written (the slot reads stay). Leaves `self.cur` at the
+    /// block after the writes.
     pub(super) fn p_verify(&mut self, s: Split, a: V, b: V, valid: V) {
         use crate::emit::{RECORD_BUFFERS_LOG, RECORD_BUFFERS_LOG_AT, RECORD_BUFFERS_VERIFY_AT};
+        if !record_buffers_verify_writes() {
+            return;
+        }
         let c = self.cur;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let i32t = self.s.t.i32;
         let x = self.s.m.extract(c, a, 0);
         let x = self.as_int(x);
         let y = self.s.m.extract(c, b, 0);
@@ -492,16 +519,68 @@ impl<'a> Lower<'a> {
         let unmade = self.s.m.bin(c, Bin::And, windowed, unmade);
         let differ = self.s.m.cmp(c, pred::NE, x, y);
         let differ = self.s.m.bin(c, Bin::And, differ, compared);
-        let uav = self.s.root_uav_handle(crate::emit::SLOT_RECORD_VERIFY);
-        let iu = self.s.m.undef(self.s.t.i32);
-        let i32t = self.s.t.i32;
-        let (one, zero) = (k(self, 1), k(self, 0));
-        let add = |l: &mut Self, dword: V, value: V| -> V {
-            let two = k(l, 2);
-            let byte = l.s.m.bin(c, Bin::Shl, dword, two);
-            let op = k(l, 0);
+        let not_home = self.s.m.bin(c, Bin::Xor, s.home, t);
+        let differ_table = self.s.m.bin(c, Bin::And, differ, not_home);
+        let differ_arena = self.s.m.bin(c, Bin::And, differ, s.home);
+        // The wave's counts (lanes true), and its first lane.
+        self.s.flags |= flags::WAVE_OPS;
+        let count = |l: &mut Self, b: V| l.s.op(c, "waveAllOp", Attr::NoUnwind, i32t, 135, &[b]);
+        let n = count(self, compared);
+        let u = count(self, unmade);
+        let dt = count(self, differ_table);
+        let da = count(self, differ_arena);
+        let lane = self
+            .s
+            .op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let first = self.s.op(
+            c,
+            "waveReadLaneFirst.i32",
+            Attr::NoUnwind,
+            i32t,
+            118,
+            &[lane],
+        );
+        let is_first = self.s.m.cmp(c, pred::EQ, lane, first);
+        // The first differing lane's record (else the first lane's).
+        let none = k(self, u32::MAX);
+        let mine = self.s.m.select(c, differ, lane, none);
+        let (minu, unsigned) = (self.s.m.i8(2), self.s.m.i8(1));
+        let pick = self.s.op(
+            c,
+            "waveActiveOp.i32",
+            Attr::NoUnwind,
+            i32t,
+            119,
+            &[mine, minu, unsigned],
+        );
+        let any = self.s.m.cmp(c, pred::NE, pick, none);
+        let pick = self.s.m.select(c, any, pick, first);
+        let arena_bit = k(self, 1 << 8);
+        let tagged = self.s.m.bin(c, Bin::Or, s.hi, arena_bit);
+        let hi = self.s.m.select(c, s.home, tagged, s.hi);
+        let at_lane = |l: &mut Self, v: V| {
             l.s.op(
                 c,
+                "waveReadLaneAt.i32",
+                Attr::NoUnwind,
+                i32t,
+                117,
+                &[v, pick],
+            )
+        };
+        let lo = at_lane(self, s.lo);
+        let hi = at_lane(self, hi);
+        // The first lane writes.
+        let (write, join) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(c, Term::CondBr(is_first, write, join));
+        let w = write;
+        let uav = self.s.root_uav_handle(crate::emit::SLOT_RECORD_VERIFY);
+        let iu = self.s.m.undef(i32t);
+        let add = |l: &mut Self, dword: u32, value: V| -> V {
+            let byte = k(l, 4 * dword);
+            let op = k(l, 0);
+            l.s.op(
+                w,
                 "atomicBinOp.i32",
                 Attr::NoUnwind,
                 i32t,
@@ -509,47 +588,38 @@ impl<'a> Lower<'a> {
                 &[uav, op, byte, iu, iu, value],
             )
         };
-        let at = k(self, RECORD_BUFFERS_VERIFY_AT);
-        let n = self.s.m.select(c, compared, one, zero);
-        add(self, at, n);
+        add(self, RECORD_BUFFERS_VERIFY_AT, n);
+        add(self, RECORD_BUFFERS_VERIFY_AT + 1, dt);
+        add(self, RECORD_BUFFERS_VERIFY_AT + 2, da);
         // Read through a window, the slot not made for it (not compared).
-        let unmade_at = k(self, RECORD_BUFFERS_VERIFY_AT + 6);
-        let u = self.s.m.select(c, unmade, one, zero);
-        add(self, unmade_at, u);
-        let table_at = k(self, RECORD_BUFFERS_VERIFY_AT + 1);
-        let arena_at = k(self, RECORD_BUFFERS_VERIFY_AT + 2);
-        let which = self.s.m.select(c, s.home, arena_at, table_at);
-        let d = self.s.m.select(c, differ, one, zero);
-        add(self, which, d);
-        let log_at = k(self, RECORD_BUFFERS_VERIFY_AT + 3);
-        let i = add(self, log_at, d);
-        // The address into log entry `i` (a ring the host reads behind),
-        // where they differ, else into a scratch pair (dwords 4-5 of the
-        // counters).
+        add(self, RECORD_BUFFERS_VERIFY_AT + 6, u);
+        // One record a wave into the log (a ring the host reads behind),
+        // where any lane differs, else into a scratch pair (dwords 4-5).
+        let (one, zero) = (k(self, 1), k(self, 0));
+        let logs = self.s.m.select(w, any, one, zero);
+        let i = add(self, RECORD_BUFFERS_VERIFY_AT + 3, logs);
         let ring = k(self, RECORD_BUFFERS_LOG - 1);
-        let i = self.s.m.bin(c, Bin::And, i, ring);
-        let logged = differ;
-        let i2 = self.s.m.bin(c, Bin::Shl, i, one);
-        let first = k(self, RECORD_BUFFERS_LOG_AT);
-        let entry = self.s.m.bin(c, Bin::Add, first, i2);
+        let i = self.s.m.bin(w, Bin::And, i, ring);
+        let i2 = self.s.m.bin(w, Bin::Shl, i, one);
+        let log0 = k(self, RECORD_BUFFERS_LOG_AT);
+        let entry = self.s.m.bin(w, Bin::Add, log0, i2);
         let scratch = k(self, RECORD_BUFFERS_VERIFY_AT + 4);
-        let dword = self.s.m.select(c, logged, entry, scratch);
+        let dword = self.s.m.select(w, any, entry, scratch);
         let two = k(self, 2);
-        let byte = self.s.m.bin(c, Bin::Shl, dword, two);
-        let arena_bit = k(self, 1 << 8);
-        let tagged = self.s.m.bin(c, Bin::Or, s.hi, arena_bit);
-        let hi = self.s.m.select(c, s.home, tagged, s.hi);
+        let byte = self.s.m.bin(w, Bin::Shl, dword, two);
         let void = self.s.t.void;
         let mask = self.s.m.i8(3);
         let align = k(self, 4);
         self.s.op(
-            c,
+            w,
             "rawBufferStore.i32",
             Attr::NoUnwind,
             void,
             140,
-            &[uav, byte, iu, s.lo, hi, iu, iu, mask, align],
+            &[uav, byte, iu, lo, hi, iu, iu, mask, align],
         );
+        self.s.m.terminate(w, Term::Br(join));
+        self.cur = join;
     }
 
     /// `byte` where `valid`, else 0: the address a root view is read at.
@@ -880,12 +950,12 @@ impl<'a> Lower<'a> {
         // beside the window's is the null slot's (a slot never made, or
         // made for another record, may hold anything: 827 and 831 hung).
         let (made, verify_slot) = if record_buffers_verify() {
-            let uav = self.s.root_uav_handle(crate::emit::SLOT_RECORD_VERIFY);
-            let marks = k(self, crate::emit::RECORD_BUFFERS_MARKS_AT);
-            let at = self.s.m.bin(c, Bin::Add, marks, title_slot);
+            // The marks: their own buffer in system memory the host writes,
+            // only read here.
+            let marks = self.s.root_uav_handle(crate::emit::SLOT_RECORD_MARKS);
             let two = k(self, 2);
-            let at = self.s.m.bin(c, Bin::Shl, at, two);
-            let mark = self.load_dword(uav, at);
+            let at = self.s.m.bin(c, Bin::Shl, title_slot, two);
+            let mark = self.load_dword(marks, at);
             let made = self.s.m.cmp(c, pred::EQ, mark, check);
             // Not read by record: the slot as without verifying.
             let gated = self.s.m.select(c, made, fallback, null);

@@ -158,11 +158,11 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use lower::set_host_max_wave;
 pub use record_map::{
-    RECORD_BUFFERS_LOG, RECORD_BUFFERS_LOG_AT, RECORD_BUFFERS_MARKS_AT, RECORD_BUFFERS_VERIFY_AT,
-    RECORD_DYNAMIC_BASE, RECORD_MAP_BUCKET, RECORD_MAP_BUFFER_BYTES, RECORD_MAP_BYTES,
-    RECORD_MAP_GROUP_HLSL, RECORD_MAP_GROUPS, RECORD_MAP_GROUPS_LOG2, RECORD_MAP_KEYS_AT,
-    RECORD_MAP_TOMB, RECORD_MAP_WAYS, RECORD_VERIFY_DWORDS, RECORD_VIEW_TAG, SLOT_RECORD_MAP,
-    SLOT_RECORD_VERIFY, record_map_group, record_map_group_in, record_map_word,
+    RECORD_BUFFERS_LOG, RECORD_BUFFERS_LOG_AT, RECORD_BUFFERS_VERIFY_AT, RECORD_DYNAMIC_BASE,
+    RECORD_MAP_BUCKET, RECORD_MAP_BUFFER_BYTES, RECORD_MAP_BYTES, RECORD_MAP_GROUP_HLSL,
+    RECORD_MAP_GROUPS, RECORD_MAP_GROUPS_LOG2, RECORD_MAP_KEYS_AT, RECORD_MAP_TOMB,
+    RECORD_MAP_WAYS, RECORD_MARKS_DWORDS, RECORD_VERIFY_DWORDS, RECORD_VIEW_TAG, SLOT_RECORD_MAP,
+    SLOT_RECORD_MARKS, SLOT_RECORD_VERIFY, record_map_group, record_map_group_in, record_map_word,
 };
 pub use rect::rect_list_gs;
 pub use sampler::StaticSampler;
@@ -295,6 +295,7 @@ const TRANSLATION_SWITCHES: &[&str] = &[
     "VICTORY_RECORD_VIEWS_VERIFY",
     "VICTORY_RECORD_BUFFERS",
     "VICTORY_RECORD_BUFFERS_VERIFY",
+    "VICTORY_RECORD_BUFFERS_VERIFY_WRITES",
 ];
 
 /// For a cube sample with gradients: whether its level is log2 of the
@@ -493,7 +494,7 @@ pub fn host_owned_srv(slot: u8) -> bool {
 
 /// Root UAVs that are the host's own (see [`host_owned_srv`]).
 pub fn host_owned_uav(slot: u8) -> bool {
-    slot == SLOT_FAULTS || slot == SLOT_RECORD_VERIFY
+    slot == SLOT_FAULTS || slot == SLOT_RECORD_VERIFY || slot == SLOT_RECORD_MARKS
 }
 
 /// The root dwords one root signature holds (D3D12's limit): the stages of a

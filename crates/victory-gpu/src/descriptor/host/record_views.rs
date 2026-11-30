@@ -154,30 +154,174 @@ pub(crate) fn verify_submission(runs: &[&crate::host::HostList]) {
     }
 }
 
-/// The verify counters (`SLOT_RECORD_VERIFY`): a buffer the card adds to
-/// and the host reads, and its GPU address.
+/// The verify counters (`SLOT_RECORD_VERIFY`): a buffer in the card's
+/// memory the shaders add to, and a copy of it the host reads, brought up
+/// to date ahead of each submission by a list recorded once (main, after
+/// run 833: shaders' atomics on system memory were the suspect of the
+/// hangs, and stage 2a's verify adds from every read through a window).
 struct Counters {
-    _buffer: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    _buffer: ID3D12Resource,
+    _back: ID3D12Resource,
+    _allocator: ID3D12CommandAllocator,
+    copy: Vec<ID3D12CommandList>,
+    next: std::sync::atomic::AtomicUsize,
+    /// The copy's mapping.
     data: usize,
     gpu: u64,
 }
+
+/// The copy lists' ring.
+const COPIES: usize = 8;
 
 // SAFETY: D3D12 objects are free-threaded; the mapping is only read.
 unsafe impl Send for Counters {}
 unsafe impl Sync for Counters {}
 
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
+    D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
+    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12CommandAllocator,
+    ID3D12CommandList, ID3D12CommandQueue, ID3D12GraphicsCommandList, ID3D12Resource,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
 fn counters() -> Option<&'static Counters> {
     static C: std::sync::OnceLock<Option<Counters>> = std::sync::OnceLock::new();
     C.get_or_init(|| {
-        let dwords = u64::from(victory_shader::emit::RECORD_VERIFY_DWORDS);
-        let (buffer, data) = crate::host::host()?.shared_buffer(dwords * 4)?;
-        crate::host::name(&buffer, || "record map verify counters".to_owned());
+        let bytes = u64::from(victory_shader::emit::RECORD_VERIFY_DWORDS) * 4;
+        let host = crate::host::host()?;
+        // Zeros at first (a committed buffer is made zeroed).
+        let buffer = host.uav_buffer(bytes)?;
+        crate::host::name(&buffer, || "record verify counters (card)".to_owned());
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_READBACK,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: bytes,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut back: Option<ID3D12Resource> = None;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: plain creation and mapping of a readback buffer, and a
+        // list of ours recorded once: the copy of the counters into it.
+        unsafe {
+            host.device
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut back,
+                )
+                .ok()?;
+            let back = back?;
+            back.Map(0, None, Some(&mut data)).ok()?;
+            std::ptr::write_bytes(data.cast::<u8>(), 0, bytes as usize);
+            crate::host::name(&back, || "record verify counters (copy)".to_owned());
+            let allocator: ID3D12CommandAllocator = host
+                .device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .ok()?;
+            // A ring of the same list (one is never sent again while it may
+            // still run: submissions in flight are few).
+            let mut copy = Vec::with_capacity(COPIES);
+            for _ in 0..COPIES {
+                let list: ID3D12GraphicsCommandList = host
+                    .device
+                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+                    .ok()?;
+                list.CopyBufferRegion(&back, 0, &buffer, 0, bytes);
+                list.Close().ok()?;
+                copy.push(windows::core::Interface::cast(&list).ok()?);
+            }
+            let gpu = buffer.GetGPUVirtualAddress();
+            Some(Counters {
+                _buffer: buffer,
+                _back: back,
+                _allocator: allocator,
+                copy,
+                next: std::sync::atomic::AtomicUsize::new(0),
+                data: data as usize,
+                gpu,
+            })
+        }
+    })
+    .as_ref()
+}
+
+/// Ahead of a submission (`crate::c4table::flush`): the counters' copy
+/// brought up to date with the submissions before it, once there are
+/// counters (a shader that adds to them was bound).
+pub(crate) fn verify_copy(queue: &ID3D12CommandQueue) {
+    if !COPYING.load(Relaxed) {
+        return;
+    }
+    if let Some(c) = counters() {
+        // SAFETY: a closed list of ours, its buffers alive for the process;
+        // the queue runs it in order with the submissions around it.
+        let at = c.next.fetch_add(1, Relaxed) % COPIES;
+        unsafe { queue.ExecuteCommandLists(&[Some(c.copy[at].clone())]) };
+    }
+}
+
+/// The verify counters' GPU address (root UAV `u<SLOT_RECORD_VERIFY>`).
+pub(crate) fn verify_gpu() -> Option<u64> {
+    let gpu = counters().map(|c| c.gpu);
+    if gpu.is_some() {
+        COPYING.store(true, Relaxed);
+    }
+    gpu
+}
+
+/// Whether a shader was given the counters (so they are copied).
+static COPYING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The verify counters' dword `k` as of the last copy.
+pub(crate) fn verify_word(k: u32) -> Option<u32> {
+    if k >= victory_shader::emit::RECORD_VERIFY_DWORDS {
+        return None;
+    }
+    let c = counters()?;
+    // SAFETY: inside the copy's mapping (`k` below its dwords).
+    Some(unsafe { (c.data as *const u32).add(k as usize).read_volatile() })
+}
+
+/// The marks (`SLOT_RECORD_MARKS`): a buffer in system memory the host
+/// writes and shaders read.
+struct Marks {
+    _buffer: ID3D12Resource,
+    data: usize,
+    gpu: u64,
+}
+
+// SAFETY: D3D12 objects are free-threaded; the mapping is written with
+// volatile stores of whole dwords.
+unsafe impl Send for Marks {}
+unsafe impl Sync for Marks {}
+
+fn marks() -> Option<&'static Marks> {
+    static M: std::sync::OnceLock<Option<Marks>> = std::sync::OnceLock::new();
+    M.get_or_init(|| {
+        let bytes = u64::from(victory_shader::emit::RECORD_MARKS_DWORDS) * 4;
+        let (buffer, data) = crate::host::host()?.shared_buffer(bytes)?;
+        crate::host::name(&buffer, || "record verify marks".to_owned());
         // SAFETY: a fresh mapping of that many bytes; a live buffer.
         let gpu = unsafe {
-            std::ptr::write_bytes(data, 0, (dwords * 4) as usize);
+            std::ptr::write_bytes(data, 0, bytes as usize);
             buffer.GetGPUVirtualAddress()
         };
-        Some(Counters {
+        Some(Marks {
             _buffer: buffer,
             data: data as usize,
             gpu,
@@ -186,30 +330,19 @@ fn counters() -> Option<&'static Counters> {
     .as_ref()
 }
 
-/// The verify counters' GPU address (root UAV `u<SLOT_RECORD_VERIFY>`).
-pub(crate) fn verify_gpu() -> Option<u64> {
-    counters().map(|c| c.gpu)
+/// The marks' GPU address (root UAV `u<SLOT_RECORD_MARKS>`).
+pub(crate) fn marks_gpu() -> Option<u64> {
+    marks().map(|m| m.gpu)
 }
 
-/// The verify counters' dword `k` (the card may be adding to it).
-pub(crate) fn verify_word(k: u32) -> Option<u32> {
-    if k >= victory_shader::emit::RECORD_VERIFY_DWORDS {
-        return None;
-    }
-    let c = counters()?;
-    // SAFETY: inside the counters' mapping (`k` below its dwords).
-    Some(unsafe { (c.data as *const u32).add(k as usize).read_volatile() })
-}
-
-/// Sets the verify counters' dword `k` (the marks the card reads,
-/// `victory_shader::emit::RECORD_BUFFERS_MARKS_AT`).
-pub(crate) fn verify_store(k: u32, v: u32) {
-    if k >= victory_shader::emit::RECORD_VERIFY_DWORDS {
+/// Sets title slot `index`'s mark.
+pub(crate) fn mark_store(index: u32, v: u32) {
+    if index >= victory_shader::emit::RECORD_MARKS_DWORDS {
         return;
     }
-    if let Some(c) = counters() {
-        // SAFETY: inside the counters' mapping (`k` below its dwords).
-        unsafe { (c.data as *mut u32).add(k as usize).write_volatile(v) };
+    if let Some(m) = marks() {
+        // SAFETY: inside the marks' mapping (`index` below its dwords).
+        unsafe { (m.data as *mut u32).add(index as usize).write_volatile(v) };
     }
 }
 

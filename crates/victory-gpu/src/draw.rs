@@ -2220,6 +2220,21 @@ impl State {
                     }
                     continue;
                 }
+                if slot == victory_shader::emit::SLOT_RECORD_MARKS {
+                    // Ours (`VICTORY_RECORD_BUFFERS_VERIFY=1`): the marks.
+                    if let Some(gpu) = crate::descriptor::host::record_views::marks_gpu() {
+                        // SAFETY: an open list; the buffer lives as long as
+                        // the process.
+                        unsafe {
+                            if compute {
+                                l.SetComputeRootUnorderedAccessView(param, gpu);
+                            } else {
+                                l.SetGraphicsRootUnorderedAccessView(param, gpu);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if slot == victory_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty.
                     if let Some(m) = &memory {
