@@ -2160,6 +2160,63 @@ impl HostHeap {
         true
     }
 
+    /// Texture budget, stage B (`crate::resource::budget_unhold`): for the
+    /// title slots of this heap that hold one of `wanted` (raw host
+    /// textures), per texture whether each such slot is one only tables
+    /// read, last read by a draw through its table at least `idle` frames
+    /// before `frame` (`ok` stays true only if every one is), and how many.
+    pub(crate) fn budget_holders(
+        &self,
+        wanted: &std::collections::HashSet<usize>,
+        frame: u64,
+        idle: u64,
+        found: &mut std::collections::HashMap<usize, (bool, u32)>,
+    ) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.sampler {
+            return;
+        }
+        for index in 0..self.count.min(self.kept.len() as u32) {
+            let Some(held) = self.kept_in(index, |slot| slot.load(Relaxed) as usize) else {
+                continue;
+            };
+            if held == 0 || !wanted.contains(&held) {
+                continue;
+            }
+            let stamp = self
+                .tabled
+                .get(index as usize)
+                .map_or(0, |s| s.load(Relaxed));
+            let read = u64::from((stamp & !TABLED_READ).wrapping_sub(1));
+            let ok = stamp & TABLED_READ != 0
+                && (frame as u32 as u64).wrapping_sub(read) & 0xFFFF_FFFF >= idle;
+            let entry = found.entry(held).or_insert((true, 0));
+            entry.0 &= ok;
+            entry.1 += 1;
+        }
+    }
+
+    /// Texture budget, stage B: the title slots of this heap that hold one
+    /// of `textures` are made null again ([`HostHeap::unmake`]; a draw that
+    /// reads one through its table makes it again, with the host copy);
+    /// how many.
+    pub(crate) fn budget_unhold(&self, textures: &std::collections::HashSet<usize>) -> u32 {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.sampler {
+            return 0;
+        }
+        let mut n = 0;
+        for index in 0..self.count.min(self.kept.len() as u32) {
+            let held = self
+                .kept_in(index, |slot| slot.load(Relaxed) as usize)
+                .unwrap_or(0);
+            if held != 0 && textures.contains(&held) && self.texture_slot_gone(index) {
+                n += 1;
+            }
+        }
+        n
+    }
+
     /// Makes host slot `index` null again, as it is before its view is
     /// made: a null view of the kind it held.
     fn unmake(&self, made: &Keys<'_>, index: u32) {
@@ -5995,4 +6052,45 @@ pub(crate) fn keep_line(frames: f64) {
         r[0],
         r[1],
     );
+}
+
+/// Texture budget, stage B (`crate::resource::tex_budget_evict`).
+#[cfg(all(test, windows))]
+mod budget_tests {
+    use super::HostHeap;
+    use crate::descriptor::View;
+
+    /// A texture is the budget's to take only if every title slot holding
+    /// its host copy is one a draw last read through its table at least the
+    /// idle frames ago; the slots that hold it are made null again.
+    #[test]
+    fn the_budget_takes_only_textures_held_by_tables_unread_for_long() {
+        if crate::host::host().is_none() {
+            return; // no host GPU here
+        }
+        let Some(heap) = HostHeap::new(false, 64) else {
+            return;
+        };
+        let texture = crate::resource::test_texture(4, 4);
+        let view = View::Shader(texture as usize, None);
+        heap.make_at(1, &view);
+        heap.make_at(2, &view);
+        let raw = crate::resource::host_copy(texture)
+            .map(|h| windows::core::Interface::as_raw(&h.texture) as usize)
+            .expect("its host copy");
+        let wanted: std::collections::HashSet<usize> = [raw].into();
+        let found = |frame: u64| {
+            let mut found = std::collections::HashMap::new();
+            heap.budget_holders(&wanted, frame, 50, &mut found);
+            found.get(&raw).copied()
+        };
+        let frame = crate::frame::current();
+        // Slot 2 was never read through a table: not the budget's.
+        heap.texture_slot_tabled(1, true);
+        assert_eq!(found(frame + 100), Some((false, 2)));
+        heap.texture_slot_tabled(2, true);
+        // Both tables' now, read lately: not yet; long unread: taken.
+        assert_eq!(found(frame + 10), Some((false, 2)));
+        assert_eq!(found(frame + 100), Some((true, 2)));
+    }
 }

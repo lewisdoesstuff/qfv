@@ -212,6 +212,21 @@ pub(crate) fn each_host_view_heap(mut f: impl FnMut(&host::HostHeap)) {
     }
 }
 
+/// `f` on the host heap of each shader-visible heap the title has, under
+/// the heaps' registry lock (texture budget, `crate::resource`).
+#[cfg(windows)]
+pub(crate) fn each_host_heap(mut f: impl FnMut(&host::HostHeap)) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped), and the
+        // registry's lock is held.
+        let heap = unsafe { &*(at as *const Heap) };
+        if let Some(Some(host)) = heap.host.get() {
+            f(host);
+        }
+    }
+}
+
 /// T2 (`crate::t2census`): the title buffer slots of every shader-visible
 /// view heap, by their memory's host copy ([`host::HostHeap::buffer_slots_classes`]).
 #[cfg(all(windows, feature = "diagnostics"))]

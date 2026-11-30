@@ -1568,6 +1568,10 @@ fn hosted_in<R>(this: This, make: bool, f: impl FnOnce(&Made) -> R) -> Option<R>
         if r.host.gone.load(Relaxed) {
             KINDS[4].fetch_add(1, Relaxed);
             KINDS[5].fetch_add(host.bytes, Relaxed);
+            #[cfg(windows)]
+            if tex_budget_evict() {
+                budget_made_again(this as usize);
+            }
         }
         KINDS[6].fetch_add(1, Relaxed);
         *made = Some((std::sync::Arc::new(host), twin));
@@ -2060,6 +2064,164 @@ pub(crate) fn tex_budget_count() -> bool {
     })
 }
 
+/// Stage B's line: what the budget made null, and copies made again soon.
+#[cfg(windows)]
+fn budget_b_text() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let b = BUDGET_B.each_ref().map(|c| c.load(Relaxed));
+    format!(
+        "; stage B (VICTORY_TEX_BUDGET=1, evict {}) since the start: {} passes, {} textures' slots made null ({} slots, {} MB), {} refused (a slot not only a table's, or read lately), made again within 1 s {}, within 10 s {}",
+        u8::from(tex_budget_evict()),
+        b[0],
+        b[1],
+        b[2],
+        b[3] >> 20,
+        b[4],
+        b[5],
+        b[6]
+    )
+}
+
+/// `VICTORY_TEX_BUDGET=1` (stage B; with the count): over the card's budget
+/// less [`budget_headroom`], host copies of filled textures that only
+/// descriptor slots hold, unused for [`budget_idle_ms`], have their slots
+/// made null again, oldest first, when every slot holding one is a table's
+/// that no draw read for as long ([`budget_unhold`]); the sweep then lets
+/// them go. In-run: `VICTORY_TEX_EVICT` (`toggled!`, on).
+#[cfg(windows)]
+pub(crate) fn tex_budget_evict() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_TEX_BUDGET").is_ok_and(|v| v.trim() == "1"))
+        && crate::toggled!("VICTORY_TEX_EVICT", on)
+}
+
+/// The room left free under the card's budget (`VICTORY_TEX_BUDGET_MB`,
+/// 1024 by default), in bytes.
+#[cfg(windows)]
+fn budget_headroom() -> u64 {
+    static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MB.get_or_init(|| {
+        std::env::var("VICTORY_TEX_BUDGET_MB")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(1024)
+    }) << 20
+}
+
+/// How long a copy is unused before the budget takes it
+/// (`VICTORY_TEX_BUDGET_IDLE_S`, 30 by default), in milliseconds; and the
+/// frames its slots' tables must be unread for (as many at 30 frames a
+/// second).
+#[cfg(windows)]
+fn budget_idle_ms() -> (u64, u64) {
+    static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let s = *S.get_or_init(|| {
+        std::env::var("VICTORY_TEX_BUDGET_IDLE_S")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(30)
+    });
+    (s * 1000, s * 30)
+}
+
+/// Stage B since the start: unhold passes, textures whose slots were made
+/// null, slots made null, their bytes, textures refused (a slot held them
+/// that is not only a table's, or was read lately), copies the budget let
+/// go that were made again within 1 s, within 10 s.
+#[cfg(windows)]
+pub(crate) static BUDGET_B: [std::sync::atomic::AtomicU64; 7] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
+/// Title textures whose slots the budget made null, and when
+/// (`crate::host::coarse_ms`): a copy made again soon after is counted
+/// ([`BUDGET_B`] 5, 6). Kept a minute.
+#[cfg(windows)]
+static BUDGET_LET: std::sync::Mutex<Option<std::collections::HashMap<usize, u64>>> =
+    std::sync::Mutex::new(None);
+
+/// A copy of title texture `at` was made again (after being let go).
+#[cfg(windows)]
+fn budget_made_again(at: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut let_go = BUDGET_LET.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(when) = let_go.as_mut().and_then(|m| m.remove(&at)) else {
+        return;
+    };
+    let ago = crate::host::coarse_ms().saturating_sub(when);
+    if ago <= 1_000 {
+        BUDGET_B[5].fetch_add(1, Relaxed);
+    }
+    if ago <= 10_000 {
+        BUDGET_B[6].fetch_add(1, Relaxed);
+    }
+}
+
+/// Whether the unhold thread is at work.
+#[cfg(windows)]
+static UNHOLDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Stage B, on a thread of its own: `candidates` (title texture, raw host
+/// texture, bytes; oldest first) whose every holding slot is a table's
+/// unread for the idle frames have those slots made null, until `over`
+/// bytes are covered.
+#[cfg(windows)]
+fn budget_unhold(candidates: Vec<(usize, usize, u64)>, over: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if candidates.is_empty() || UNHOLDING.swap(true, Relaxed) {
+        return;
+    }
+    let work = move || {
+        let wanted: std::collections::HashSet<usize> =
+            candidates.iter().map(|&(_, raw, _)| raw).collect();
+        let (_, idle_frames) = budget_idle_ms();
+        let frame = crate::frame::current();
+        let mut found = std::collections::HashMap::new();
+        crate::descriptor::each_host_heap(|h| {
+            h.budget_holders(&wanted, frame, idle_frames, &mut found)
+        });
+        let mut take = std::collections::HashSet::new();
+        let (mut bytes, mut refused) = (0u64, 0u64);
+        let mut let_go = Vec::new();
+        for &(at, raw, size) in &candidates {
+            if bytes >= over {
+                break;
+            }
+            match found.get(&raw) {
+                Some(&(true, _)) => {
+                    take.insert(raw);
+                    bytes += size;
+                    let_go.push(at);
+                }
+                _ => refused += 1,
+            }
+        }
+        let mut slots = 0u64;
+        if !take.is_empty() {
+            crate::descriptor::each_host_heap(|h| slots += u64::from(h.budget_unhold(&take)));
+            let now = crate::host::coarse_ms();
+            let mut map = BUDGET_LET.lock().unwrap_or_else(|e| e.into_inner());
+            let map = map.get_or_insert_with(Default::default);
+            map.retain(|_, &mut t| now.saturating_sub(t) < 60_000);
+            for at in let_go {
+                map.insert(at, now);
+            }
+        }
+        BUDGET_B[0].fetch_add(1, Relaxed);
+        BUDGET_B[1].fetch_add(take.len() as u64, Relaxed);
+        BUDGET_B[2].fetch_add(slots, Relaxed);
+        BUDGET_B[3].fetch_add(bytes, Relaxed);
+        BUDGET_B[4].fetch_add(refused, Relaxed);
+        UNHOLDING.store(false, Relaxed);
+    };
+    if std::thread::Builder::new()
+        .name("texture budget".into())
+        .spawn(work)
+        .is_err()
+    {
+        UNHOLDING.store(false, Relaxed);
+    }
+}
+
 /// Ages since last use the budget's count splits by: at least these
 /// milliseconds (and [`BUDGET_AGE_FRAMES`] frames) ago.
 #[cfg(windows)]
@@ -2101,9 +2263,10 @@ pub(crate) fn tex_budget_line() {
     let filled = KINDS[1].load(Relaxed);
     let all = HOST_TEXTURES[1].load(Relaxed);
     tracing::info!(
-        "texture budget count (VICTORY_TEX_BUDGET=count): host copies the title fills alive {} MB, the rest (rendered to or written, twins) {} MB; filled copies by idle time (the longest bucket each is in) and holder{text}",
+        "texture budget count (VICTORY_TEX_BUDGET=count): host copies the title fills alive {} MB, the rest (rendered to or written, twins) {} MB; filled copies by idle time (the longest bucket each is in) and holder{text}{}",
         filled >> 20,
-        all.saturating_sub(filled) >> 20
+        all.saturating_sub(filled) >> 20,
+        budget_b_text()
     );
 }
 
@@ -2139,6 +2302,11 @@ pub(crate) fn let_go_idle() {
     // `VICTORY_TEX_BUDGET=count`: this sweep's count ([`BUDGET_AGES`]).
     let counting = tex_budget_count();
     let mut ages = [0u64; 30];
+    // Stage B: copies only slots hold, unused for the idle time (the
+    // title texture, the host texture, its bytes, its last use).
+    let evict = tex_budget_evict();
+    let (evict_ms, _) = budget_idle_ms();
+    let mut slot_held: Vec<(u64, usize, usize, u64)> = Vec::new();
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
@@ -2168,6 +2336,15 @@ pub(crate) fn let_go_idle() {
                 let i = (age * 3 + holder) * 2;
                 ages[i] += 1;
                 ages[i + 1] += host.bytes;
+                if evict && holder == 1 && crate::host::long_ago(used, evict_ms, BUDGET_AGE_FRAMES)
+                {
+                    slot_held.push((
+                        used & 0xffff_ffff,
+                        at,
+                        windows::core::Interface::as_raw(&host.texture) as usize,
+                        host.bytes,
+                    ));
+                }
             }
             let idle = made.as_ref().is_some_and(|(host, _)| {
                 crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
@@ -2206,6 +2383,25 @@ pub(crate) fn let_go_idle() {
     if counting {
         for (c, n) in BUDGET_AGES.iter().zip(ages) {
             c.store(n, Relaxed);
+        }
+    }
+    // Stage B: over the budget less the headroom, the oldest slot-held
+    // copies (by their last use's tenths of a second) to the unhold thread.
+    if evict
+        && let Some([budget, used, ..]) = video_memory
+        && budget > 0
+    {
+        let over = used.saturating_sub(budget.saturating_sub(budget_headroom()));
+        if over > 0 {
+            slot_held.sort_unstable();
+            budget_unhold(
+                slot_held
+                    .into_iter()
+                    .map(|(_, at, raw, bytes)| (at, raw, bytes))
+                    .take(4096)
+                    .collect(),
+                over,
+            );
         }
     }
     // [`sweep_target`]: over the target, the oldest idle copies go until
