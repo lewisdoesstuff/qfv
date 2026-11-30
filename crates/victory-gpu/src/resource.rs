@@ -2048,6 +2048,65 @@ fn sweep_target() -> Option<u64> {
 pub(crate) static SWEPT_BY_AGE: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// `VICTORY_TEX_BUDGET` (gpu/tex-budget-design.md): `count` counts, at each
+/// sweep, the bytes of host copies of textures the title fills by how long
+/// ago they were last used and by what holds them ([`BUDGET_AGES`]). Read
+/// once.
+#[cfg(windows)]
+pub(crate) fn tex_budget_count() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_TEX_BUDGET").is_ok_and(|v| v.trim() == "count" || v.trim() == "1")
+    })
+}
+
+/// Ages since last use the budget's count splits by: at least these
+/// milliseconds (and [`BUDGET_AGE_FRAMES`] frames) ago.
+#[cfg(windows)]
+const BUDGET_AGES_MS: [u64; 5] = [0, 1_000, 5_000, 30_000, 120_000];
+#[cfg(windows)]
+const BUDGET_AGE_FRAMES: u64 = 4;
+
+/// The last sweep's count ([`tex_budget_count`]): per age bucket (the
+/// longest of [`BUDGET_AGES_MS`] the copy is idle for) and holder (0: the
+/// title texture alone, the sweep's to let go; 1: a descriptor slot or a
+/// list's keep, no list's states; 2: a list's states), copies then bytes.
+#[cfg(windows)]
+pub(crate) static BUDGET_AGES: [std::sync::atomic::AtomicU64; 30] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 30];
+
+/// The budget's count line (with the memory lines): what of the host
+/// copies the title fills could leave the card, and how long unread.
+#[cfg(windows)]
+pub(crate) fn tex_budget_line() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !tex_budget_count() {
+        return;
+    }
+    let a: Vec<u64> = BUDGET_AGES.iter().map(|c| c.load(Relaxed)).collect();
+    let cell = |age: usize, holder: usize| {
+        let i = (age * 3 + holder) * 2;
+        format!("{} {} MB", a[i], a[i + 1] >> 20)
+    };
+    let mut text = String::new();
+    for (age, ms) in BUDGET_AGES_MS.iter().enumerate() {
+        text.push_str(&format!(
+            "; idle >= {} s: alone {}, slot or keep {}, a list's {}",
+            ms / 1000,
+            cell(age, 0),
+            cell(age, 1),
+            cell(age, 2)
+        ));
+    }
+    let filled = KINDS[1].load(Relaxed);
+    let all = HOST_TEXTURES[1].load(Relaxed);
+    tracing::info!(
+        "texture budget count (VICTORY_TEX_BUDGET=count): host copies the title fills alive {} MB, the rest (rendered to or written, twins) {} MB; filled copies by idle time (the longest bucket each is in) and holder{text}",
+        filled >> 20,
+        all.saturating_sub(filled) >> 20
+    );
+}
+
 #[cfg(windows)]
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
@@ -2077,6 +2136,9 @@ pub(crate) fn let_go_idle() {
     // Copies idle by the pressure floor but not by `idle_ms`: candidates
     // for the age-ordered pass (their last use, the texture).
     let mut older: Vec<(u64, usize)> = Vec::new();
+    // `VICTORY_TEX_BUDGET=count`: this sweep's count ([`BUDGET_AGES`]).
+    let counting = tex_budget_count();
+    let mut ages = [0u64; 30];
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
@@ -2090,6 +2152,23 @@ pub(crate) fn let_go_idle() {
         }
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            if counting && let Some((host, _)) = made.as_ref() {
+                let used = r.host.used.load(Relaxed);
+                let age = BUDGET_AGES_MS
+                    .iter()
+                    .rposition(|&ms| crate::host::long_ago(used, ms, BUDGET_AGE_FRAMES))
+                    .unwrap_or(0);
+                let holder = if std::sync::Arc::strong_count(host) > 1 {
+                    2
+                } else if crate::host::references(&host.texture) > 1 {
+                    1
+                } else {
+                    0
+                };
+                let i = (age * 3 + holder) * 2;
+                ages[i] += 1;
+                ages[i + 1] += host.bytes;
+            }
             let idle = made.as_ref().is_some_and(|(host, _)| {
                 crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
                     && std::sync::Arc::strong_count(host) == 1
@@ -2122,6 +2201,11 @@ pub(crate) fn let_go_idle() {
                 first = Some(at);
             }
             crate::host::retire(host);
+        }
+    }
+    if counting {
+        for (c, n) in BUDGET_AGES.iter().zip(ages) {
+            c.store(n, Relaxed);
         }
     }
     // [`sweep_target`]: over the target, the oldest idle copies go until
