@@ -555,7 +555,8 @@ impl Heap {
     pub(crate) fn records_len(&self) -> Option<u64> {
         ((victory_shader::emit::record_index_on()
             || host::record_views::on()
-            || victory_shader::emit::record_buffers_on())
+            || victory_shader::emit::record_buffers_on()
+            || texture_records())
             && self.desc.kind == VIEWS_KIND
             && self.desc.flags & SHADER_VISIBLE != 0)
             .then(|| u64::from(self.desc.count) * 32)
@@ -1391,6 +1392,19 @@ fn entry_waited(handle: u64, resource: usize) {
     }
 }
 
+/// Whether records are written whole for `VICTORY_RECORD_TEXTURES`
+/// (`crate::record_textures`), and its heaps keep an image on the card.
+fn texture_records() -> bool {
+    #[cfg(windows)]
+    {
+        crate::record_textures::on()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 fn record(handle: u64, view: View) {
     if handle == 0 {
         return;
@@ -1434,7 +1448,9 @@ fn record(handle: u64, view: View) {
         }
         // SAFETY: as below; a view descriptor is 32 bytes.
         unsafe { (handle as *mut [u32; 8]).write_unaligned(words) };
-    } else if victory_shader::emit::record_index_on() && !sampler {
+    } else if (victory_shader::emit::record_index_on() || texture_records()) && !sampler {
+        // (`VICTORY_RECORD_TEXTURES` without 2a: the same whole record,
+        // with the entry in dword 3.)
         // SAFETY: as below; a view descriptor is 32 bytes.
         unsafe {
             (handle as *mut [u32; 8])

@@ -54,8 +54,9 @@ use crate::entries2b::{Entries, Key, Slots};
 /// live viewed textures at the house).
 pub(crate) const RANGE: u32 = 1 << 16;
 
-/// Whether texture views are entries (read once; needs 2a's 32-byte
-/// records and no slot view table).
+/// Whether texture views are entries (read once; no slot view table,
+/// whose heap sync stamps dword 3 itself). Records are then written whole
+/// (32 bytes) with or without 2a's `VICTORY_RECORD_BUFFERS`.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -63,14 +64,8 @@ pub(crate) fn on() -> bool {
         if !asked {
             return false;
         }
-        let buffers = victory_shader::emit::record_buffers_on();
-        let slot_view = victory_shader::emit::slot_view_on();
-        if !buffers || slot_view {
-            tracing::warn!(
-                buffers,
-                slot_view,
-                "VICTORY_RECORD_TEXTURES needs VICTORY_RECORD_BUFFERS=1 and no VICTORY_SLOT_VIEW: off"
-            );
+        if victory_shader::emit::slot_view_on() {
+            tracing::warn!("VICTORY_RECORD_TEXTURES needs no VICTORY_SLOT_VIEW: off");
             return false;
         }
         true
