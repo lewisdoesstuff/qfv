@@ -23,15 +23,27 @@
 //!   it), swept and made again, levels moved, an entry another view took.
 //! - The list keeps the host texture once, as `table_views` keeps its
 //!   buffers' resources.
-//! - Buffer views stay `table_views`' (kept per thread, by record), and
-//!   constant views the fill's own.
+//! - Buffer views (`VICTORY_FILL_BUFFERS`, on with the entries; `=0` off)
+//!   are entries too: shader views of buffers, the title's and placed ones
+//!   (not unordered views: tables holding a write stay as they were). An
+//!   entry is made on the host copy the view's memory finds then; when the
+//!   copies' tables change (`shadow::tables_count`), the first fill after
+//!   asks again which copy the view would be made on, once per entry, and
+//!   the entry is made again only if it is another. A fill copies it before
+//!   `table_views`' per-thread views, which stay for the rest. Constant
+//!   views stay the fill's own.
+//! - Each slot keeps the resource its descriptor shows ([`KEPT`]), so the
+//!   list keeps it without a look-up.
 //!
 //! shortcut: what the fill asks of each record besides its descriptor
 //! (the view looked up, its currency and state) stays per record; the
 //! per-entry currency bit is the next step.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
+use std::sync::atomic::{
+    AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed,
+    Ordering::Release,
+};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -147,6 +159,50 @@ fn cpu() -> Option<&'static Cpu> {
 static STATE: [AtomicU64; CAP as usize] = [const { AtomicU64::new(0) }; CAP as usize];
 /// Per entry: the view its records name (generation << 32 | index).
 static OWNER: [AtomicU64; CAP as usize] = [const { AtomicU64::new(0) }; CAP as usize];
+/// Per buffer entry: `shadow::tables_count` when the host copy it shows
+/// was last found to be the one its view is made on.
+static STAMP: [AtomicU64; CAP as usize] = [const { AtomicU64::new(0) }; CAP as usize];
+/// Per slot (two an entry): the resource its descriptor shows, a raw COM
+/// pointer this module holds a reference on until the slot is made again.
+///
+/// shortcut: a fill that read an entry's state reads its slot's resource a
+/// moment later; were the entry made again twice in between, the resource
+/// could be released under it (as with the slot's bytes, see the two
+/// slots).
+static KEPT: [AtomicUsize; CAP as usize * 2] = [const { AtomicUsize::new(0) }; CAP as usize * 2];
+
+/// The state's mark of a buffer entry (bits 10-61: the host buffer then).
+const BUFFER: u64 = 1 << 63;
+
+/// Whether buffer views are entries (`VICTORY_FILL_BUFFERS`, `=0` off; with
+/// [`launch_on`], read once).
+pub(crate) fn buffers_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    launch_on()
+        && *ON.get_or_init(|| {
+            crate::switches::on_unless_0(std::env::var_os("VICTORY_FILL_BUFFERS").as_deref())
+        })
+}
+
+/// Slot `at` keeps `resource` (a reference taken); the one it kept before
+/// is let go.
+fn keep(at: usize, resource: &ID3D12Resource) {
+    let raw = windows::core::Interface::into_raw(resource.clone()) as usize;
+    let old = KEPT[at].swap(raw, AcqRel);
+    if old != 0 {
+        // SAFETY: a reference this module took (`into_raw` above).
+        drop(unsafe {
+            <ID3D12Resource as windows::core::Interface>::from_raw(old as *mut std::ffi::c_void)
+        });
+    }
+}
+
+/// The resource slot `at` keeps, if any (a reference of the caller's).
+fn kept(at: usize) -> Option<ID3D12Resource> {
+    let raw = KEPT[at].load(Acquire) as *mut std::ffi::c_void;
+    // SAFETY: null, or a live reference this module holds (see [`KEPT`]).
+    unsafe { <ID3D12Resource as windows::core::Interface>::from_raw_borrowed(&raw) }.cloned()
+}
 
 const MADE: u64 = 1;
 const NONE_SHOWN: u64 = 0xFF;
@@ -179,7 +235,10 @@ fn title_texture(view: &View) -> Option<usize> {
 /// the record names no entry, the entry is not made, it holds another view,
 /// the texture's host copy is not the entry's (or not made), or not a
 /// texture; entries made, made again, refused.
-static COUNTS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+/// From 9: buffer views copied from their entry; buffer entries asked
+/// again after the copies' tables changed and still on theirs, made again
+/// on another copy; buffer entries made.
+static COUNTS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 
 fn count(i: usize) {
     crate::hot_count::add(&COUNTS[i], 1);
@@ -202,6 +261,22 @@ pub(crate) fn put(index: u32, view: &View) -> bool {
         count(8);
         false
     };
+    if buffers_on() && is_buffer_entry(view) {
+        let stamp = crate::shadow::tables_count();
+        let at = index * 2 + slot as u32;
+        let Some(Some(made)) = super::make(view, cpu.at(at)) else {
+            // Tried at this count of the copies' tables: a fill tries again
+            // only after it changes ([`source`]).
+            STAMP[index as usize].store(stamp, Relaxed);
+            return refused(old);
+        };
+        keep(at as usize, &made);
+        STAMP[index as usize].store(stamp, Relaxed);
+        let raw = windows::core::Interface::as_raw(&made) as u64;
+        state.store(BUFFER | raw << 10 | slot << 1 | MADE, Release);
+        count(if old & MADE != 0 { 7 } else { 12 });
+        return true;
+    }
     let Some(texture) = title_texture(view) else {
         return refused(old);
     };
@@ -222,9 +297,25 @@ pub(crate) fn put(index: u32, view: &View) -> bool {
     {
         return refused(old);
     }
+    keep(index as usize * 2 + slot as usize, &host.texture);
     state.store(pack(raw, shown(&host), slot), Release);
     count(if old & MADE != 0 { 7 } else { 6 });
     true
+}
+
+/// Whether `view` is a buffer view made as an entry: a shader view (not
+/// unordered) of a title buffer or of placed buffer memory.
+pub(crate) fn is_buffer_entry(view: &View) -> bool {
+    const BUFFER_DIMENSION: u32 = 1;
+    match view {
+        View::Shader(r, Some(_)) => {
+            let r = *r as crate::object::This;
+            crate::resource::host_described(r).is_none()
+                && crate::resource::buffer_bytes(r).is_some()
+        }
+        View::Placed(false, resource, _) => resource[0] == BUFFER_DIMENSION,
+        _ => false,
+    }
 }
 
 /// Entry `index` holds nothing (retired, or waiting for its host copy).
@@ -257,12 +348,11 @@ impl HostHeap {
         if !on() {
             return false;
         }
-        let Some((src, host)) = source(view, handle) else {
+        let Some((src, resource)) = source(view, handle) else {
             return false;
         };
-        list.keep_once(&host.texture);
+        list.keep_once(&resource);
         batch.push(self.cpu(index), src);
-        count(0);
         true
     }
 }
@@ -273,10 +363,7 @@ impl HostHeap {
 pub(crate) fn source(
     view: &View,
     handle: u64,
-) -> Option<(
-    D3D12_CPU_DESCRIPTOR_HANDLE,
-    std::sync::Arc<crate::resource::HostTexture>,
-)> {
+) -> Option<(D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12Resource)> {
     {
         let cpu = cpu()?;
         // SAFETY: the handle is a descriptor slot in title memory, as the
@@ -289,14 +376,32 @@ pub(crate) fn source(
             count(1);
             return None;
         }
-        let state = STATE[e as usize].load(Acquire);
+        let mut state = STATE[e as usize].load(Acquire);
+        let owned =
+            OWNER[e as usize].load(Relaxed) == u64::from(words[2]) << 32 | u64::from(words[1]);
+        // A buffer entry not made when its view was (no host copy found
+        // then): made here, once per change of the copies' tables.
+        if state & MADE == 0
+            && owned
+            && buffers_on()
+            && STAMP[e as usize].load(Relaxed) != crate::shadow::tables_count()
+            && is_buffer_entry(view)
+        {
+            count(11);
+            if crate::record_textures::remake(e) {
+                state = STATE[e as usize].load(Acquire);
+            }
+        }
         if state & MADE == 0 {
             count(2);
             return None;
         }
-        if OWNER[e as usize].load(Relaxed) != u64::from(words[2]) << 32 | u64::from(words[1]) {
+        if !owned {
             count(3);
             return None;
+        }
+        if state & BUFFER != 0 {
+            return buffer_source(cpu, e, state, view);
         }
         let Some(texture) = title_texture(view) else {
             count(5);
@@ -311,8 +416,48 @@ pub(crate) fn source(
             count(4);
             return None;
         }
-        Some((cpu.at(e * 2 + ((state >> 1) & 1) as u32), host))
+        count(0);
+        Some((
+            cpu.at(e * 2 + ((state >> 1) & 1) as u32),
+            host.texture.clone(),
+        ))
     }
+}
+
+/// [`source`] for buffer entry `e` (`state` read): copied if the host copy
+/// it shows is the one its view is made on now (asked again once the
+/// copies' tables changed since; made again if another).
+fn buffer_source(
+    cpu: &Cpu,
+    e: u32,
+    state: u64,
+    view: &View,
+) -> Option<(D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12Resource)> {
+    let now = crate::shadow::tables_count();
+    let mut state = state;
+    if STAMP[e as usize].load(Relaxed) != now {
+        let home =
+            super::srv_buffer_home(view).map(|b| windows::core::Interface::as_raw(&b) as u64);
+        if home.is_some_and(|raw| (state & !BUFFER) >> 10 == raw) {
+            STAMP[e as usize].store(now, Relaxed);
+            count(10);
+        } else {
+            // Another copy now (or none): made again, under the entries'
+            // lock, into the entry's other slot.
+            count(11);
+            if !crate::record_textures::remake(e) {
+                return None;
+            }
+            state = STATE[e as usize].load(Acquire);
+            if state & MADE == 0 || state & BUFFER == 0 || STAMP[e as usize].load(Relaxed) != now {
+                return None;
+            }
+        }
+    }
+    let slot = e * 2 + ((state >> 1) & 1) as u32;
+    let resource = kept(slot as usize)?;
+    count(9);
+    Some((cpu.at(slot), resource))
 }
 
 /// With the frame lines.
@@ -324,7 +469,7 @@ pub(crate) fn line(frames: f64) {
         .each_ref()
         .map(|c| c.swap(0, Relaxed) as f64 / frames);
     tracing::info!(
-        "fill by index per frame (VICTORY_FILL_INDEX={}): {:.0} texture views copied from their entry; made as before: {:.0} no entry in the record, {:.0} entry not made, {:.0} entry holds another view, {:.0} host copy not the entry's, {:.0} not a texture; entries {:.1} made, {:.1} made again, {:.1} refused",
+        "fill by index per frame (VICTORY_FILL_INDEX={}): {:.0} texture views copied from their entry; made as before: {:.0} no entry in the record, {:.0} entry not made, {:.0} entry holds another view, {:.0} host copy not the entry's, {:.0} not a texture; entries {:.1} made, {:.1} made again, {:.1} refused; {:.0} buffer views copied from their entry, {:.1} buffer entries asked again after the copies' tables changed, {:.1} made again on another copy, {:.1} buffer entries made (VICTORY_FILL_BUFFERS={})",
         u8::from(on()),
         c[0],
         c[1],
@@ -335,5 +480,10 @@ pub(crate) fn line(frames: f64) {
         c[6],
         c[7],
         c[8],
+        c[9],
+        c[10],
+        c[11],
+        c[12],
+        u8::from(buffers_on()),
     );
 }

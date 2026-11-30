@@ -220,6 +220,14 @@ impl Entries {
             .unwrap_or_default()
     }
 
+    /// The live entries of views of `resource` (oldest first).
+    pub(crate) fn at_resource(&self, resource: usize) -> Vec<u32> {
+        self.by_resource
+            .get(&resource)
+            .map(|there| there.iter().map(|&(_, i)| i).collect())
+            .unwrap_or_default()
+    }
+
     /// The live entry of `key`, if any (nothing made).
     pub(crate) fn find(&self, key: &Key) -> Option<u32> {
         self.by_key.get(key).copied()

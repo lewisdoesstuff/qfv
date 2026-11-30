@@ -4523,14 +4523,15 @@ impl State {
                         host.constant_at(index, gpu, size);
                     }
                     Some(view) => {
+                        // `VICTORY_FILL_INDEX` (T1): a texture or buffer
+                        // view copied from its entry; else a buffer view
+                        // from this thread's kept views.
                         let kept = batch.as_mut().is_some_and(|b| {
-                            host.table_view(b, list, index, &view, table + u64::from(k) * 32)
+                            host.index_copy(b, list, index, &view, table + u64::from(k) * 32)
                         });
-                        // `VICTORY_FILL_INDEX` (T1): a texture view copied
-                        // from its entry.
                         let kept = kept
                             || batch.as_mut().is_some_and(|b| {
-                                host.index_copy(b, list, index, &view, table + u64::from(k) * 32)
+                                host.table_view(b, list, index, &view, table + u64::from(k) * 32)
                             });
                         if !kept {
                             host.make_at(index, &view);
