@@ -737,7 +737,8 @@ extern "C" fn note_records(dst: usize, len: usize) {
 /// (the GPU agent's: entry marks, buffer pages) and the heap's dirty slots
 /// (inplace's), wired in by them. Lock-free: called by title threads.
 pub(crate) fn title_records_filled(dst: usize, records: &[[u32; 8]]) {
-    let _ = (dst, records);
+    // Stage 2b's marks (`crate::fill_marks`).
+    crate::fill_marks::title_records_filled(dst, records);
 }
 
 /// B1's blocks of the flush before, to be marked written at this one.

@@ -60,10 +60,18 @@ fn frame_stamp() -> u32 {
 
 /// The title copied `records` into a table at `dst` (inplace's hook note,
 /// on the copying thread, after the copy).
-pub fn title_records_filled(dst: usize, records: &[[u32; 8]]) {
+pub(crate) fn title_records_filled(dst: usize, records: &[[u32; 8]]) {
     let _ = dst;
-    COUNTS[0].fetch_add(1, Relaxed);
-    COUNTS[1].fetch_add(records.len() as u64, Relaxed);
+    // (Counted with the check only: title threads call this ~100k times a
+    // frame, and shared counters would pass their line between them.)
+    let counted = crate::record_textures::check_on();
+    if counted {
+        COUNTS[0].fetch_add(1, Relaxed);
+        COUNTS[1].fetch_add(records.len() as u64, Relaxed);
+    }
+    if !ANY.load(Relaxed) {
+        ANY.store(true, Relaxed);
+    }
     let m = marks();
     let frame = frame_stamp();
     for r in records {
@@ -72,11 +80,20 @@ pub fn title_records_filled(dst: usize, records: &[[u32; 8]]) {
         }
         let e = r[3];
         if (RECORD_TEXTURE_NULLS..RANGE).contains(&e) {
-            m.entries[e as usize].store(frame, Relaxed);
-            COUNTS[2].fetch_add(1, Relaxed);
+            // (Read first: an entry drawn a thousand times a frame is
+            // written once.)
+            let stamp = &m.entries[e as usize];
+            if stamp.load(Relaxed) != frame {
+                stamp.store(frame, Relaxed);
+            }
+            if counted {
+                COUNTS[2].fetch_add(1, Relaxed);
+            }
         }
         if r[6] != 0 && r[7] == victory_shader::emit::record_buffer_check(r[0], r[1], r[2]) {
-            COUNTS[3].fetch_add(1, Relaxed);
+            if counted {
+                COUNTS[3].fetch_add(1, Relaxed);
+            }
             mark_pages(m, r);
         }
     }
@@ -113,8 +130,10 @@ pub(crate) fn stamp(e: u32) -> u32 {
 
 /// Whether any filler has handed anything over (the hooks are in).
 pub(crate) fn any() -> bool {
-    COUNTS[0].load(Relaxed) != 0
+    ANY.load(Relaxed)
 }
+
+static ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// At a submission, on the thread that submits: the pages marked since the
 /// last one go to stage 3 and their bits clear.
