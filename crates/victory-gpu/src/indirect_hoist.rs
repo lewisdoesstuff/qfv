@@ -364,6 +364,10 @@ pub(crate) struct Hoist {
     /// Shader writes to title buffers declared in the host list since its
     /// reset.
     written: bool,
+    /// `VICTORY_HOIST_RANGES`: of those writes, the title ranges (start,
+    /// end) known, and whether any write's range is not known.
+    ranges: Vec<(u64, u64)>,
+    unknown: bool,
     /// The open prelude's clamps bound their signature, pipeline and
     /// budget (`crate::once_per_list::clamp_bind`).
     bound: bool,
@@ -403,8 +407,149 @@ pub(crate) fn written(list: &HostList) {
         lock(list).wrote = (true, true);
     }
     if on() {
-        lock(list).written = true;
+        let mut h = lock(list);
+        h.written = true;
+        h.unknown = true;
     }
+}
+
+/// `VICTORY_HOIST_RANGES` (toggled!, on by default, `=0` off; run 869's
+/// in-run A/B, house release: wall -2.7 +-0.6 ms, card queued -9.1): a draw's
+/// clamp is hoisted after shader writes in its host list too, if none of
+/// them can have written its records or count (title ranges). Without it,
+/// any write ends the hoisting (run 753 on, after a2cf4dda0 declared the
+/// writers a hoist cut's memo passes over: ~570 fewer dispatch clamps
+/// hoisted a frame, house diag 759 -> 765; card queued +9.5 ms, 750 ->
+/// 753).
+pub(crate) fn ranges_on() -> bool {
+    crate::toggled!("VICTORY_HOIST_RANGES", on)
+}
+
+/// Stage C0 (release too): indirect records by where their clamp ran,
+/// draws then dispatches: hoisted to the prelude, a window's hit, gathered
+/// in the prelude, in the list (a clamp between two waits); then hoist cuts.
+static PLACES: [std::sync::atomic::AtomicU64; 9] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+
+/// An indirect record's clamp ran at `place` (0 hoisted, 1 window hit, 2
+/// gathered, 3 in the list).
+pub(crate) fn placed(dispatch: bool, place: usize) {
+    PLACES[usize::from(dispatch) * 4 + place].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Stage C0: barriers made (host transitions, the clamps' UAV barriers),
+/// the title's barrier calls, and the barriers they asked for.
+static BARRIERS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+pub(crate) fn barrier_made(kind: usize) {
+    BARRIERS[kind].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn barriers_asked(n: u32) {
+    BARRIERS[3].fetch_add(u64::from(n), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A hoist cut was made.
+pub(crate) fn cut_made() {
+    PLACES[8].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The frame line of [`PLACES`], its counts taken.
+pub(crate) fn places_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let p = PLACES
+        .each_ref()
+        .map(|c| c.swap(0, Relaxed) as f64 / frames);
+    tracing::info!(
+        "indirect clamps by place per frame (VICTORY_HOIST_RANGES={}): draws hoisted {:.0}, window hits {:.0}, gathered {:.0}, in the list {:.0}; dispatches hoisted {:.0}, window hits {:.0}, gathered {:.0}, in the list {:.0}; hoist cuts {:.0}",
+        u8::from(ranges_on()),
+        p[0],
+        p[1],
+        p[2],
+        p[3],
+        p[4],
+        p[5],
+        p[6],
+        p[7],
+        p[8]
+    );
+    let b = BARRIERS
+        .each_ref()
+        .map(|c| c.swap(0, Relaxed) as f64 / frames);
+    tracing::info!(
+        "barriers per frame: host transitions made {:.0}, clamp UAV barriers {:.0}; the title's barrier calls {:.0} asking {:.0}",
+        b[0],
+        b[1],
+        b[2],
+        b[3]
+    );
+}
+
+/// Ranges a host list keeps; past them its writes count as unknown.
+const RANGES_MOST: usize = 256;
+
+/// The host list declared a shader write to title `[address, address +
+/// len)`: [`written`], the range kept for [`hoists_reading`].
+pub(crate) fn written_range(list: &HostList, address: u64, len: u64) {
+    #[cfg(feature = "diagnostics")]
+    {
+        lock(list).wrote = (true, true);
+    }
+    if on() {
+        let mut h = lock(list);
+        h.written = true;
+        if h.ranges.len() < RANGES_MOST {
+            h.ranges.push((address, address.saturating_add(len)));
+        } else {
+            h.unknown = true;
+        }
+    }
+}
+
+/// Whether nothing the host list wrote can be in the title ranges `reads`
+/// (start, end): with [`ranges_on`], no write of unknown range and none
+/// overlapping; without, no write at all.
+fn clear_of(h: &Hoist, reads: &[(u64, u64)]) -> bool {
+    if !h.written {
+        return true;
+    }
+    if h.unknown || !ranges_on() {
+        return false;
+    }
+    !overlaps(&h.ranges, reads)
+}
+
+/// Whether any of `written` overlaps any of `reads` (half-open ranges; an
+/// empty one overlaps nothing).
+fn overlaps(written: &[(u64, u64)], reads: &[(u64, u64)]) -> bool {
+    written
+        .iter()
+        .any(|&(a, b)| reads.iter().any(|&(c, d)| a < d && c < b))
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::overlaps;
+
+    #[test]
+    fn a_draw_hoists_past_writes_only_elsewhere() {
+        let written = [(0x1000, 0x2000), (0x5000, 0x5010)];
+        // Records after both, a count before: clear.
+        assert!(!overlaps(&written, &[(0x2000, 0x2100), (0x0ff0, 0x0ff4)]));
+        // Records inside the first write, or the count in the second.
+        assert!(overlaps(&written, &[(0x1ff0, 0x2010), (0, 0)]));
+        assert!(overlaps(&written, &[(0x9000, 0x9100), (0x500c, 0x5010)]));
+        // No count: (0, 0) overlaps nothing.
+        assert!(!overlaps(&[(0, 0x10)], &[(0x20, 0x30), (0, 0)]));
+    }
+}
+
+/// Whether an indirect draw reading its records and count at the title
+/// ranges `reads` has its clamp hoisted now ([`hoists`], by range with
+/// `VICTORY_HOIST_RANGES`).
+pub(crate) fn hoists_reading(list: &HostList, reads: &[(u64, u64)]) -> bool {
+    on() && clear_of(&lock(list), reads)
 }
 
 /// Diagnostics, for hoisting dispatch clamps too (gpu-passes "fewer
@@ -456,6 +601,7 @@ pub(crate) fn bound(
     count: Option<(&ID3D12Resource, u64)>,
     (kind, stride, records): (u32, u32, u32),
     note: Option<(u64, u32)>,
+    reads: &[(u64, u64)],
 ) -> Option<(ID3D12Resource, u64, Option<u64>)> {
     if !on() || records == 0 {
         return None;
@@ -476,7 +622,7 @@ pub(crate) fn bound(
         return None;
     }
     let mut h = lock(list);
-    if h.written {
+    if !clear_of(&h, reads) {
         return None;
     }
     let host = host()?;
@@ -776,6 +922,8 @@ pub(crate) fn reset(list: &HostList) {
     h.used = 0;
     h.at = 0;
     h.written = false;
+    h.ranges.clear();
+    h.unknown = false;
     h.rows.clear();
     #[cfg(feature = "diagnostics")]
     {

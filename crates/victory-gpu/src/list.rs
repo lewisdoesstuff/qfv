@@ -532,7 +532,7 @@ fn cut(this: This, wait: ValueWait) {
 /// a new one, whose clamp prelude takes their clamps. (Belobug's ccab973
 /// cuts the same way at the first draw of a run.)
 #[cfg(windows)]
-fn hoist_cut(this: This, site: usize) {
+fn hoist_cut(this: This, site: usize, reads: &[(u64, u64)]) {
     if this.is_null() || !crate::indirect_hoist::cuts() || !crate::queue::cuts() {
         return;
     }
@@ -542,12 +542,15 @@ fn hoist_cut(this: This, site: usize) {
     let Some(current) = list.host.as_ref() else {
         return;
     };
-    if crate::indirect_hoist::hoists(current) || current.untouched() {
+    // (`VICTORY_HOIST_RANGES`: nor while the part so far can still take
+    // this draw's clamp.)
+    if crate::indirect_hoist::hoists_reading(current, reads) || current.untouched() {
         return;
     }
     let Some(fresh) = fresh_list() else {
         return;
     };
+    crate::indirect_hoist::cut_made();
     current.close();
     // `VICTORY_CUT_MEMOS` (on; `=0` off): what the part so far noted is not
     // noted again by the part after it (run 542: ~200 cuts a frame cost
@@ -1139,6 +1142,9 @@ const UAV_BARRIER: Barrier = Barrier {
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     defer!(this => 0; [count]; [barriers * count]; barrier(this, count, barriers));
+    // (Counted where it runs, not where a deferred call is queued.)
+    crate::indirect_hoist::barrier_made(2);
+    crate::indirect_hoist::barriers_asked(count);
     crate::defer_note!(this, "barrier", [count], [(barriers, count)]);
     #[cfg(windows)]
     if let Some(list) = host_list(this)
@@ -2379,12 +2385,18 @@ extern "system" fn execute_indirect(
         } else {
             *kind
         };
+        // The title ranges its clamp reads (`VICTORY_HOIST_RANGES`).
+        let len = u64::from(stride) * u64::from(max.max(1));
+        let reads = [
+            (address, address + len),
+            counter.map_or((0, 0), |at| (at, at + 4)),
+        ];
         // `VICTORY_HOIST_DISPATCH_CUT=0`: a dispatch takes the prelude only
         // while nothing in its list has written, with no cut for it (run
         // 542: ~200 cuts a frame cost ~22 ms of recording summed over
         // threads, more than the clamps they saved on the card).
         if kind != DISPATCH {
-            hoist_cut(this, 0);
+            hoist_cut(this, 0, &reads);
         } else if crate::indirect_hoist::dispatches()
             && crate::toggled!("VICTORY_HOIST_DISPATCH_CUT", on)
         {
@@ -2393,7 +2405,7 @@ extern "system" fn execute_indirect(
             let mut site = 0;
             with_state(this, |_, s| site = s.pipeline_key());
             if site != 0 && crate::indirect_hoist::cut_pays(site) {
-                hoist_cut(this, site);
+                hoist_cut(this, site, &reads);
             }
         }
         with_state(this, |list, s| {

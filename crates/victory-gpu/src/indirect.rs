@@ -1559,6 +1559,7 @@ pub(crate) fn check_hit(
 }
 
 fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
+    crate::indirect_hoist::barrier_made(1);
     D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,

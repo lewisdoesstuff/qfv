@@ -68,6 +68,7 @@ impl Meter {
                 slots as f64 / frames
             );
         }
+        crate::indirect_hoist::places_line(frames);
         #[cfg(feature = "diagnostics")]
         tracing::info!("{}", crate::indirect_hoist::line(frames));
         {

@@ -4976,8 +4976,13 @@ impl State {
         if kind == DISPATCH {
             crate::indirect_hoist::note_dispatch(list);
         }
+        // The title ranges the clamp reads (`VICTORY_HOIST_RANGES`).
+        let mut reads = [(arguments, arguments + len), (0, 0)];
+        if let Some((_, at)) = &counter {
+            reads[1] = (*at, *at + 4);
+        }
         let hoist_kind = (kind != DISPATCH || crate::indirect_hoist::dispatches())
-            && crate::indirect_hoist::hoists(list);
+            && crate::indirect_hoist::hoists_reading(list, &reads);
         let hoisted = hoist_kind
             .then(|| {
                 args.refresh(list, arguments, len);
@@ -4999,6 +5004,7 @@ impl State {
                         count_arg,
                         (k, stride, max),
                         note,
+                        &reads,
                     )
                 } else {
                     crate::indirect_hoist::bound(
@@ -5007,6 +5013,7 @@ impl State {
                         count_arg,
                         (kind, stride, max),
                         None,
+                        &reads,
                     )
                 }
             })
@@ -5032,6 +5039,16 @@ impl State {
         } else {
             None
         };
+        // Stage C0: where this record's clamp runs.
+        crate::indirect_hoist::placed(
+            kind == DISPATCH,
+            match (&hoisted, &hit, &gathered) {
+                (Some(_), _, _) => 0,
+                (None, Some(_), _) => 1,
+                (None, None, Some(_)) => 2,
+                (None, None, None) => 3,
+            },
+        );
         let (bounded, at) = match (hoisted, hit, gathered) {
             (Some((hoisted, at, _)), _, _) => (hoisted, at),
             (None, Some((scratch, at, step)), _) => {
@@ -5628,7 +5645,17 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
     // run the clamps of indirect dispatches after this writer ahead of it,
     // on the arguments an earlier writer left: run 732's hang.)
     if seen && unordered && (STORES.get() || !write_skip()) {
-        crate::indirect_hoist::written(list);
+        // `VICTORY_HOIST_RANGES`: with its range, so draws whose records
+        // lie elsewhere still hoist.
+        match crate::indirect_hoist::ranges_on()
+            .then(|| crate::descriptor::host::buffer_copy(view))
+            .flatten()
+        {
+            Some((_, address, len)) => {
+                crate::indirect_hoist::written_range(list, address as u64, len as u64);
+            }
+            None => crate::indirect_hoist::written(list),
+        }
     }
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
