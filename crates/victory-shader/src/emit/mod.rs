@@ -304,6 +304,8 @@ const TRANSLATION_SWITCHES: &[&str] = &[
     "VICTORY_ANISO_POINT_MIP",
     // Vice-Tay 3c83a339 (`lower/dpp_rev.rs`), off unless `=1`.
     "VICTORY_SMINMAX_SCC",
+    // Implicit sample levels in compute from thread quads (`lower/memory_ops.rs`), off unless `=1`.
+    "VICTORY_COMPUTE_QUAD_LOD",
 ];
 
 /// For a cube sample with gradients: whether its level is log2 of the

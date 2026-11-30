@@ -1739,3 +1739,45 @@ fn vop3_forms_of_vop1_and_vop2_16bit_ops_ignore_op_sel() {
         }
     }
 }
+
+/// A probe, not a check (run with `--ignored --nocapture`): what each host
+/// does with 32-bit denormals in translated code. The console flushes them
+/// on input and output (`float_mode` 192 in every program header the GDK's
+/// disassembler shows; the notes' picture/rdna2-compare-2026-11-30.md), so
+/// it gives 0 for every case here. Our DXIL names no denormal mode, which
+/// leaves the host free to keep them.
+#[test]
+#[ignore = "a probe of the host's denormal mode: prints, asserts nothing"]
+fn host_denormals_probe() {
+    let two_30 = 2f32.powi(30).to_bits();
+    let cases = [
+        // a denormal operand times a normal one (kept: a normal product)
+        [0x007F_FFFF, two_30, 0, 0],
+        [0x0000_0001, two_30, 0, 0],
+        // two normals whose product is denormal (kept: 0x0040_0000)
+        [0x0080_0000, 0.5f32.to_bits(), 0, 0],
+        // a denormal operand and zero, for the sum
+        [0x007F_FFFF, 0, 0, 0],
+    ];
+    let ops = [
+        ("v_mul_f32", 0x108),
+        ("v_mul_legacy_f32", 0x107),
+        ("v_add_f32", 0x103),
+    ];
+    for (name, op) in ops {
+        let shader = build_valu_cs(&vop3(op, 0, vgpr(1), vgpr(2), vgpr(3)));
+        run_cases(&shader, &cases, |backend, i, inp, got| {
+            let flushed = got & 0x7FFF_FFFF == 0;
+            println!(
+                "denormals {backend}: {name} case {i} ({:#010x}, {:#010x}) = {got:#010x}: {}",
+                inp[0],
+                inp[1],
+                if flushed {
+                    "flushed, as the console"
+                } else {
+                    "kept (the console gives 0)"
+                }
+            );
+        });
+    }
+}

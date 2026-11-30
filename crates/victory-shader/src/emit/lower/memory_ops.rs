@@ -4,7 +4,34 @@
 
 use super::*;
 
+/// `VICTORY_COMPUTE_QUAD_LOD=1` (off; in `TRANSLATION_SWITCHES`): a compute
+/// program's samples with an implicit level take it from the 2x2 quad of
+/// threads, as shader model 6.6 defines it and as the console does from the
+/// lane quad (`s_wqm` and `image_sample`; picture/rdna2-compare-2026-11-30.md
+/// in the notes). Off, they read level 0 as before.
+fn compute_quad_lod() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COMPUTE_QUAD_LOD").is_some_and(|v| v == "1"))
+}
+
 impl<'a> Lower<'a> {
+    /// Whether a sample with an implicit level has derivatives to take it
+    /// from: a pixel shader's, or with `VICTORY_COMPUTE_QUAD_LOD` those of a
+    /// compute program's thread quads. The latter only where a host thread
+    /// is a console thread at its own place in the group (not the paired
+    /// form, whose group is halved and one-dimensional) and the group is
+    /// two-dimensional with even sides, so that the host's quads are the
+    /// console's.
+    fn quad_lod(&self) -> bool {
+        self.s.pixel
+            || (compute_quad_lod()
+                && !self.paired
+                && self
+                    .s
+                    .threads
+                    .is_some_and(|t| t[0] % 2 == 0 && t[1] % 2 == 0))
+    }
+
     pub(super) fn image(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
         let Fields::Image {
             data,
@@ -245,10 +272,10 @@ impl<'a> Lower<'a> {
             "image_sample_b" | "image_sample_b_cl" => (61, true),
             "image_sample_c_lz" => (65, true),
             "image_sample_d" | "image_sample_d_cl" => (63, true),
-            "image_get_lod" if self.s.pixel => (81, true),
-            // Implicit derivatives: pixel shaders only.
-            "image_sample_c" if self.s.pixel => (64, true),
-            "image_sample_c_cl" if self.s.pixel => (64, true),
+            "image_get_lod" if self.quad_lod() => (81, true),
+            // Implicit derivatives: pixel shaders (and `quad_lod`).
+            "image_sample_c" if self.quad_lod() => (64, true),
+            "image_sample_c_cl" if self.quad_lod() => (64, true),
             "image_gather4" | "image_gather4_lz" | "image_gather4_lz_o" | "image_gather4_l"
             | "image_gather4_l_o" => (73, true),
             "image_load" | "image_load_mip" => (66, false),
@@ -428,7 +455,7 @@ impl<'a> Lower<'a> {
                 // level). The console takes derivatives from neighbouring
                 // lanes there; compute them from the lanes if a resolve
                 // shows the wrong mip.
-                60 if !self.s.pixel => {
+                60 if !self.quad_lod() => {
                     args.extend(&os);
                     args.push(self.s.m.f32(0));
                     self.s.op(
@@ -479,7 +506,7 @@ impl<'a> Lower<'a> {
                         self.as_float(bias)
                     };
                     args.extend(&os);
-                    if self.s.pixel {
+                    if self.quad_lod() {
                         args.extend([bias, clamp]);
                         self.s.op(
                             c,
