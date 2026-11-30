@@ -429,11 +429,16 @@ pub fn run(
             alive.fetch_add(1, Ordering::Relaxed);
             let work = move || {
                 let _alive = Alive(alive);
-                // Below the desktop's own work, as the runtime's workers.
-                // SAFETY: a plain call on our own thread.
-                unsafe {
-                    use windows::Win32::System::Threading::*;
-                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                // At normal priority (11-30): the run queue waits on the
+                // warm-up, which is CPU-bound on every core, and other
+                // agents' work at normal priority took the cores from it.
+                // `VICTORY_WARM_LOW_PRIORITY=1`: below normal, as before.
+                if std::env::var_os("VICTORY_WARM_LOW_PRIORITY").is_some_and(|v| v == "1") {
+                    // SAFETY: a plain call on our own thread.
+                    unsafe {
+                        use windows::Win32::System::Threading::*;
+                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                    }
                 }
                 while let Some(p) = plan.jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let began = Instant::now();

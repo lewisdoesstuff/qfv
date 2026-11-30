@@ -3088,8 +3088,9 @@ enum Late {
     /// A title buffer copy or fill of the flight before it, held past its
     /// run ([`Batch::hold`]): it runs after the copy-back.
     Copy(Held),
-    /// A fence (its address) signalled behind the flights before it.
-    Signal(usize, u64),
+    /// A fence signalled behind the flights before it (held alive until
+    /// it is set: `crate::fence::Kept`).
+    Signal(crate::fence::Kept, u64),
 }
 
 struct Line {
@@ -3901,7 +3902,10 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
             .unwrap_or(0);
         crate::signal_times::sent(fence, value, behind);
     }
-    line.line.push(Late::Signal(fence, value));
+    line.line.push(Late::Signal(
+        crate::fence::Kept::new(fence as crate::object::This),
+        value,
+    ));
     LATE_STATS[14].fetch_add(1, Ordering::Relaxed);
     drop(line);
     // A signal alone (behind a settle under way) has no flight to wake
@@ -6757,7 +6761,7 @@ impl Host {
                 Late::Copy(held) => run_held(&[held]),
                 Late::Write(at, what, bytes) => what.write(at as *mut u8, bytes),
                 Late::Signal(fence, value) => {
-                    crate::fence::set(fence as crate::object::This, value)
+                    crate::fence::set(fence.at() as crate::object::This, value)
                 }
             }
         }
@@ -7335,7 +7339,7 @@ impl Host {
                     Late::Copy(held) => run_held(&[held]),
                     Late::Write(at, what, bytes) => what.write(at as *mut u8, bytes),
                     Late::Signal(fence, value) => {
-                        crate::fence::set(fence as crate::object::This, value)
+                        crate::fence::set(fence.at() as crate::object::This, value)
                     }
                 }
             }

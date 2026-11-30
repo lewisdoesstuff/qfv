@@ -732,3 +732,73 @@ fn hash_cost_bench() {
     assert_eq!(release(l), 0);
     assert_eq!(release(a), 0);
 }
+
+/// The references a fence has now (one taken and given back to count).
+fn refs(f: This) -> u32 {
+    let n = crate::object::add_ref(f);
+    release(f);
+    n - 1
+}
+
+/// The title may release a fence right after `Signal` or `Wait` (D3D12
+/// keeps it alive until the signal or wait is done; upstream #3227). A
+/// line that names the fence, held back behind a submission or behind a
+/// flight in the air, keeps a reference of its own until the entry goes:
+/// the fence is set and the waiting queue runs on, with no freed memory
+/// touched, and the references come back down after.
+#[test]
+fn a_fence_the_title_released_stays_alive_while_a_line_names_it() {
+    let Some(_on) = On::new("fence kept") else {
+        return;
+    };
+    let (q1, q2, f, f2, a) = (
+        new_queue(),
+        new_queue(),
+        new_fence(),
+        new_fence(),
+        new_allocator(),
+    );
+    // The test's own reference, so that it may look at the fence after the
+    // title let go of its own.
+    crate::object::add_ref(f);
+    assert_eq!(refs(f), 2);
+    let (l1, l2) = (new_list(a), new_list(a));
+    let (r1, r2, order) = (
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU64::new(0)),
+    );
+    slow(l1, 150, &r1, &order);
+    close(l1);
+    slow(l2, 1, &r2, &order);
+    close(l2);
+    submit(q1, &[l1]);
+    assert_eq!(signal(q1, f, 1), S_OK);
+    assert_eq!(wait(q2, f, 1), S_OK);
+    submit(q2, &[l2]);
+    assert_eq!(signal(q2, f2, 1), S_OK);
+    assert!(
+        refs(f) > 2,
+        "the lines hold the fence: {} references",
+        refs(f)
+    );
+    // The title's own reference goes at once.
+    assert!(release(f) >= 2, "still held by the lines and the test");
+    assert!(reaches(f2, 1), "the waiting queue ran on");
+    assert!(crate::fence::completed(f) >= 1);
+    // Every entry that named it is gone by now, or goes with the landing.
+    let began = Instant::now();
+    while refs(f) > 1 && began.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(refs(f), 1, "only the test's reference is left");
+    assert_eq!(release(f), 0);
+    for l in [l1, l2] {
+        reset(l, a);
+        assert_eq!(release(l), 0);
+    }
+    assert_eq!(release(a), 0);
+    for o in [q1, q2, f2] {
+        assert_eq!(release(o), 0);
+    }
+}

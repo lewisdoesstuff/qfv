@@ -80,6 +80,33 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Fence>(this)
 }
+
+/// A reference to a fence, held while one of our lines names it after the
+/// call that put it there returned: a queue's wait or signal held back
+/// (`crate::queue`), a signal behind flights in the air (`crate::host`).
+/// The title may release its own reference right after `Signal` or
+/// `Wait`, as D3D12 allows (the queue keeps the fence alive until the
+/// signal or wait is done); without this the line named freed memory
+/// (upstream #3227). Released when the entry goes, set or not.
+pub(crate) struct Kept(usize);
+
+impl Kept {
+    pub(crate) fn new(this: This) -> Kept {
+        object::add_ref(this);
+        Kept(this as usize)
+    }
+
+    /// The fence's address (for comparing and setting).
+    pub(crate) fn at(&self) -> usize {
+        self.0
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        release(self.0 as This);
+    }
+}
 pub(crate) extern "system" fn completed(this: This) -> u64 {
     fence(this).value.load(Ordering::Acquire)
 }
