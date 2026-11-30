@@ -149,6 +149,7 @@ pub fn run(
                 victory_gpu::writeback::said_hooked(&format!("inlined {i} at {at:#x}: {done:?}"));
             }
         }
+        victory_gpu::limiter::note_base(image.base());
         // The title's frame-latency limiter (VICTORY_TITLE_FRAMES; a
         // measurement).
         if victory_gpu::limiter::wanted() {

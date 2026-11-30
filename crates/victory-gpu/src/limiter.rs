@@ -294,6 +294,13 @@ fn three() -> bool {
     crate::toggled!("VICTORY_TITLE_FRAMES")
 }
 
+/// The image's base, noted with or without the limiter: the title's
+/// counters ([`title_frame`], the owners `crate::ei_diag` asks) are read at
+/// 2 frames too (`VICTORY_EI_DIAG=2`'s parity log).
+pub fn note_base(base: usize) {
+    BASE.store(base, Relaxed);
+}
+
 /// The bytes the loader writes at [`AT`] for an image at `base`: `mov rax,
 /// entry; jmp rax`.
 pub fn entry_code(base: usize) -> Vec<u8> {
