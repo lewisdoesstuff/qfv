@@ -396,6 +396,15 @@ mod tests {
             if code != 0xc000_0005 || data == 0 {
                 return 0;
             }
+            // Only a fault on this test's own page: the handler is
+            // process-wide, and other tests (run beside this one) fault on
+            // pages of theirs. EXCEPTION_RECORD: the first two information
+            // words, at offset 32, are the access kind and the address.
+            // SAFETY: the system's EXCEPTION_POINTERS; its record is read.
+            let at = unsafe { (*info as *const u64).add(5).read() } as usize;
+            if !(data..data + 0x1000).contains(&at) {
+                return 0;
+            }
             FAULTS.fetch_add(1, SeqCst);
             // The system's frame search: from the fault's context, function
             // entry and unwind, or a leaf's return address at rsp.

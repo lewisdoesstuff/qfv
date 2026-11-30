@@ -121,7 +121,7 @@ static DRAINS: AtomicU64 = AtomicU64::new(0);
 /// `crate::known_writes`: bytes `[byte, byte + len)` of section `section`
 /// were written by `kind`.
 pub(crate) fn queued(section: usize, byte: usize, len: usize, kind: Kind) {
-    if len == 0 {
+    if len == 0 || !this_thread() {
         return;
     }
     let (first, last) = (byte / PAGE, byte.saturating_add(len).div_ceil(PAGE));
@@ -139,7 +139,26 @@ pub(crate) fn queued(section: usize, byte: usize, len: usize, kind: Kind) {
 /// `crate::known_writes`: a write by `kind` that no section view shows
 /// (left to today's path).
 pub(crate) fn outside(_kind: Kind) {
-    OUTSIDE.fetch_add(1, Relaxed);
+    if this_thread() {
+        OUTSIDE.fetch_add(1, Relaxed);
+    }
+}
+
+/// Tests share this module's queue and counts and the installed side:
+/// only a thread that turned it on (`TEST_ON`) takes part, so a test of
+/// another module that writes memory beside the push test's thread
+/// changes nothing it counts (the suite runs in parallel). Always true
+/// outside tests.
+#[inline(always)]
+fn this_thread() -> bool {
+    #[cfg(test)]
+    {
+        TEST_ON.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
 }
 
 /// What a drain did.
@@ -156,7 +175,7 @@ pub(crate) struct Drained {
 /// and the current ones marked. A page both written and current is pushed
 /// (the push sends what is there now, which includes the copy-back).
 pub(crate) fn drain() -> Drained {
-    let Some(backend) = backend().filter(|_| on()) else {
+    let Some(backend) = backend().filter(|_| this_thread() && on()) else {
         return Drained::default();
     };
     let (mut pages, mut current) = {
