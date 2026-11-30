@@ -22,8 +22,8 @@
 //! every call returns at once.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, RwLock};
 
 const PAGE: usize = 64 << 10;
 
@@ -79,7 +79,26 @@ static SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Pages by (space, page number), each with the number of its last write:
 /// space 0 is title addresses, any other a section's handle.
-static PAGES: Mutex<BTreeMap<(usize, usize), u64>> = Mutex::new(BTreeMap::new());
+///
+/// A reader-writer lock: the textures' questions (~5,000 a second at the
+/// house) do not wait for one another, only for a note (run 775: ~7 µs a
+/// question in the game against ~0.1 µs alone). A note takes its number
+/// under the lock, so a consumer that read [`now`] before asking sees
+/// every note numbered up to it.
+static PAGES: RwLock<BTreeMap<(usize, usize), u64>> = RwLock::new(BTreeMap::new());
+
+fn pages_mut() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(usize, usize), u64>> {
+    PAGES.write().unwrap_or_else(|e| e.into_inner())
+}
+
+fn pages() -> std::sync::RwLockReadGuard<'static, BTreeMap<(usize, usize), u64>> {
+    PAGES.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The next number, taken under [`PAGES`]'s write lock.
+fn next(_held: &std::sync::RwLockWriteGuard<'static, BTreeMap<(usize, usize), u64>>) -> u64 {
+    SEQ.fetch_add(1, Relaxed) + 1
+}
 
 /// Whether writes are noted at all.
 pub(crate) fn on() -> bool {
@@ -121,7 +140,6 @@ pub(crate) fn note(at: usize, len: usize, kind: Kind) {
         }
         return;
     }
-    let seq = SEQ.fetch_add(1, Relaxed) + 1;
     let len = if len.div_ceil(PAGE) > MOST {
         LONG.fetch_add(1, Relaxed);
         MOST * PAGE
@@ -131,7 +149,8 @@ pub(crate) fn note(at: usize, len: usize, kind: Kind) {
     let end = at.saturating_add(len);
     let runs = crate::inplace::physical_runs(at, len);
     {
-        let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pages = pages_mut();
+        let seq = next(&pages);
         for page in at / PAGE..end.div_ceil(PAGE) {
             pages.insert((0, page), seq);
         }
@@ -169,9 +188,9 @@ pub(crate) fn note_pages(section: usize, byte: usize, len: usize, kind: Kind) {
     if matches!(kind, Kind::Remap) {
         return;
     }
-    let seq = SEQ.fetch_add(1, Relaxed) + 1;
     {
-        let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pages = pages_mut();
+        let seq = next(&pages);
         for page in byte / PAGE..byte.saturating_add(len).div_ceil(PAGE) {
             pages.insert((section, page), seq);
         }
@@ -258,7 +277,7 @@ pub(crate) fn written_since_cached(
 
 fn written_in(at: usize, len: usize, runs: &[(usize, usize, usize)], seen: u64) -> bool {
     let end = at.saturating_add(len);
-    let pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+    let pages = pages();
     if pages
         .range((0, at / PAGE)..(0, end.div_ceil(PAGE)))
         .any(|(_, &s)| s > seen)
@@ -289,10 +308,10 @@ pub fn title_alias_unmapped(at: usize, len: usize) {
     }
     ALIAS_UNMAPS[0].fetch_add(1, Relaxed);
     ALIAS_UNMAPS[1].fetch_add(len as u64, Relaxed);
-    let seq = SEQ.fetch_add(1, Relaxed) + 1;
     let len = len.min(MOST * PAGE);
     let end = at.saturating_add(len);
-    let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut pages = pages_mut();
+    let seq = next(&pages);
     for page in at / PAGE..end.div_ceil(PAGE) {
         pages.insert((0, page), seq);
     }

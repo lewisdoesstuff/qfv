@@ -335,6 +335,8 @@ static RESHOWN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 /// The first level with memory of the placed texture at `start` changed:
 /// its slots are made again at the next texture pass.
 pub(crate) fn levels_changed(start: u64) {
+    // `VICTORY_RECORD_TEXTURES`: its entries too.
+    crate::record_textures::reshown(start);
     RESHOWN
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -2741,6 +2743,38 @@ impl HostHeap {
         self.keep(index, buffer.cloned());
     }
 
+    /// Makes slot `index` (a dynamic one) the host descriptor of `view`
+    /// (`crate::record_textures`' entries): whether it could.
+    pub(crate) fn view_at(&self, index: u32, view: &View) -> bool {
+        match make(view, self.cpu(index)) {
+            Some(kept) => {
+                self.keep(index, kept);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Makes slot `index` (a dynamic one) a null view of `view`'s kind.
+    pub(crate) fn null_view_at(&self, index: u32, view: &View) {
+        null_for(view, self.cpu(index));
+        self.keep(index, None);
+    }
+
+    /// Makes slot `index` (a dynamic one) a null shader resource view of
+    /// D3D12 SRV dimension `dimension` (1 a buffer, 2-10 textures).
+    pub(crate) fn null_srv_at(&self, index: u32, dimension: u32) {
+        let at = self.cpu(index);
+        if dimension == 1 {
+            null_buffer_view(at);
+        } else {
+            let mut words = [0u32; 10];
+            words[1] = dimension;
+            null_like(&words, at);
+        }
+        self.keep(index, None);
+    }
+
     /// Writes `words` at byte `at` of this heap's strides buffer (the
     /// shaders' `SLOT_STRIDES`), if it has one.
     pub(crate) fn strides_write(&self, at: u32, words: &[u32]) -> bool {
@@ -2987,7 +3021,12 @@ impl HostHeap {
         let (frame, tables) = (crate::frame::current(), sync_tables() || all);
         // The card reads the records in place (RECORD_INDEX or
         // RECORD_VIEWS): changed ones go up with the next push.
-        let records = entries::records_on() || record_views::on();
+        let records = entries::records_on() || record_views::on()
+            // `VICTORY_RECORD_TEXTURES`: the draw log's pass reads the heap
+            // image too (run 842: never marked, all zeros on the card).
+            || crate::record_textures::on()
+            // Stage 2a: the card reads records through the image's windows.
+            || victory_shader::emit::record_buffers_on();
         let mut looked = 0u64;
         let mut due: Vec<(u32, u64)> = Vec::new();
         {

@@ -50,7 +50,7 @@
 //! asked to be opened in place during a sample frame gets a copy instead
 //! (its pages are not all read-write then).
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 
@@ -218,6 +218,15 @@ pub(crate) unsafe fn guard_fault(info: *mut EXCEPTION_POINTERS, at: usize, len: 
     }
     // SAFETY: the caller's.
     let frames = frames_of(unsafe { &*(*info).ContextRecord });
+    // `VICTORY_TEX_BY_WRITE`: a texture changed by no known writer, in
+    // guarded (mapped) memory, which the sampler does not take (run 779:
+    // it holds private memory only); kept to be named at the next present.
+    if let Ok(mut p) = PREFERRED.try_lock()
+        && p.0.contains(&(at / PAGE))
+        && p.1.len() < 400
+    {
+        p.1.push((at, frames));
+    }
     push(Rec {
         frames,
         at,
@@ -364,6 +373,14 @@ pub(crate) unsafe fn sampled_fault(info: *mut EXCEPTION_POINTERS, at: usize) -> 
     };
     // SAFETY: the caller's.
     let frames = frames_of(unsafe { &*(*info).ContextRecord });
+    // `VICTORY_TEX_BY_WRITE`: a texture page changed by no known writer
+    // was written here; kept to be named from the next present.
+    if let Ok(mut p) = PREFERRED.try_lock()
+        && p.0.contains(&(at / PAGE))
+        && p.1.len() < 400
+    {
+        p.1.push((at, frames));
+    }
     push(Rec {
         frames,
         at: from,
@@ -583,6 +600,39 @@ pub(crate) fn compared(from: usize, to: usize) {
 /// was seen writing (no writer, or only kernel writes: ours), outside the
 /// runtime's views (guarded already), most bytes first, up to
 /// `VICTORY_WRITE_SITES_MB` (512); joined into runs.
+/// Pages of textures that changed with no known writer
+/// (`crate::tex_by_write`): sampled first, every time, and their faults
+/// kept (address, frames) to be logged at the next present.
+static PREFERRED: Mutex<(BTreeSet<usize>, Vec<(usize, [usize; DEPTH])>)> =
+    Mutex::new((BTreeSet::new(), Vec::new()));
+
+/// `[from, to)` is a texture changed by a writer the known-write feed does
+/// not know: its pages are sampled first.
+pub(crate) fn prefer(from: usize, to: usize) {
+    let mut p = PREFERRED.lock().unwrap_or_else(|e| e.into_inner());
+    p.0.extend(from / PAGE..to.div_ceil(PAGE));
+}
+
+/// Logs the faults kept on preferred pages since the last call (from
+/// [`frame`]), each with its instruction and callers.
+fn log_preferred() {
+    let taken = {
+        let mut p = PREFERRED.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut p.1)
+    };
+    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    for (at, frames) in taken {
+        if SAID.fetch_add(1, Relaxed) >= 400 {
+            return;
+        }
+        tracing::info!(
+            at = format_args!("{at:#x}"),
+            frames = ?frames.iter().map(|f| format!("{f:#x}")).collect::<Vec<_>>(),
+            "texture by write: a texture with no known writer written here (sampled fault)"
+        );
+    }
+}
+
 fn unseen_pages(agg: &Agg) -> Vec<(usize, usize)> {
     let seen = |page: &usize| {
         agg.writers.get(page).is_some_and(|w| {
@@ -602,7 +652,26 @@ fn unseen_pages(agg: &Agg) -> Vec<(usize, usize)> {
         .collect();
     pages.sort_by_key(|&(p, b)| (std::cmp::Reverse(b), p));
     let most = (env_num("VICTORY_WRITE_SITES_MB", 512) << 20) as usize / PAGE;
-    let mut taken: Vec<usize> = pages.into_iter().take(most).map(|(p, _)| p).collect();
+    // Textures with no known writer first, every time
+    // (`crate::tex_by_write`), outside memory held in place.
+    let preferred: Vec<usize> = {
+        let p = PREFERRED.lock().unwrap_or_else(|e| e.into_inner());
+        p.0.iter()
+            .copied()
+            .filter(|&p| crate::inplace::cover(p * PAGE, PAGE) == crate::inplace::Cover::None)
+            .collect()
+    };
+    let mut taken: Vec<usize> = preferred
+        .iter()
+        .copied()
+        .chain(
+            pages
+                .into_iter()
+                .map(|(p, _)| p)
+                .filter(|p| !preferred.contains(p)),
+        )
+        .take(most)
+        .collect();
     taken.sort_unstable();
     let mut runs: Vec<(usize, usize)> = Vec::new();
     for p in taken {
@@ -1003,6 +1072,7 @@ pub(crate) fn frame() {
     if !on() {
         return;
     }
+    log_preferred();
     let mut guard = PRESENT.lock().unwrap_or_else(|e| e.into_inner());
     let now = std::time::Instant::now();
     let p = guard.get_or_insert_with(|| {

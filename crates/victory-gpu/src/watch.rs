@@ -1614,8 +1614,10 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
 fn drain_clwb(g: &mut Guards) {
     let mut written = Vec::new();
     crate::writeback::take_dirty(|block| written.push(block));
+    // Switched off live: every cached-garlic block left to the write-backs
+    // (stage 3's hooked blocks stay theirs; that switch is read once).
     if !crate::writeback::dirty_on() {
-        written.extend(g.clwb.iter().copied());
+        written.extend(g.clwb.iter().copied().filter(|&b| clwb_kind(b)));
     }
     for block in written {
         // Only blocks left to the write-backs: a guarded one says it by its
@@ -1633,6 +1635,22 @@ fn drain_clwb(g: &mut Guards) {
                 }
             }
         }
+    }
+}
+
+/// Whether left-unguarded block `block` is the write-backs' (cached garlic),
+/// not stage 3's hooks'.
+fn clwb_kind(block: usize) -> bool {
+    !crate::classhooks::active() || !crate::classhooks::hooked(block) || {
+        crate::writeback::dirty_block(block)
+    }
+}
+
+/// Stage 3's class hooks (`crate::classhooks`): what they noted reaches the
+/// guards' "opened" now (S3.1's flush, before it takes what is dirty).
+pub(crate) fn drain_hooked() {
+    if crate::writeback::dirty_pending() {
+        drop(guards());
     }
 }
 
@@ -2048,22 +2066,39 @@ pub(crate) mod fault_waits {
         COUNTS[1].fetch_add(ns, Relaxed);
     }
 
+    /// Of [`fast`]'s waits, the one for the block's claim (held by another
+    /// thread's arming, opening or claim), and the longest of those.
+    static CLAIM: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+    pub(crate) fn claim(ns: u64) {
+        if ns > 0 {
+            CLAIM[0].fetch_add(1, Relaxed);
+            CLAIM[1].fetch_add(ns, Relaxed);
+            CLAIM[2].fetch_max(ns, Relaxed);
+        }
+    }
+
     /// Per frame.
     pub(crate) fn line(frames: f64) {
         let [n, ns, waits, waited, fast, fast_waited] =
             [0, 1, 2, 3, 4, 5].map(|i| COUNTS[i].swap(0, Relaxed) as f64);
         let longest = LONGEST.swap(0, Relaxed) as f64;
+        let [claims, claim_ns, claim_most] = [0, 1, 2].map(|i| CLAIM[i].swap(0, Relaxed) as f64);
         tracing::info!(
             "guard faults of the title's threads per frame: {:.0}, {:.2} ms in the handler; {:.0} waited for the guards' lock, \
              {:.2} ms in all; {:.0} taken under the block's claim (VICTORY_PORT_GUARD), {:.2} ms waiting for a claim or the \
-             views' lock (longest wait {:.2} ms since the last line)",
+             views' lock (longest wait {:.2} ms since the last line); of that, {:.1} faults waited for the block's claim, {:.2} ms \
+             (longest {:.2} ms)",
             n / frames,
             ns / frames / 1e6,
             waits / frames,
             waited / frames / 1e6,
             fast / frames,
             fast_waited / frames / 1e6,
-            longest / 1e6
+            longest / 1e6,
+            claims / frames,
+            claim_ns / frames / 1e6,
+            claim_most / 1e6
         );
     }
 }
@@ -3143,6 +3178,8 @@ fn fast_open(at: usize) -> (Fast, u64) {
     };
     let block = at / BLOCK;
     let mut waited = claim(block);
+    #[cfg(feature = "diagnostics")]
+    fault_waits::claim(waited);
     // Armed under its claim: read-only by our hand, unless lazy copy-back
     // owns it (no access then; its own handler had the first word). Windows
     // is not asked: `VirtualQuery` walks the page tables to the end of the
@@ -4307,13 +4344,20 @@ fn protect(g: &mut Guards, from: usize, to: usize) {
     };
     // `crate::writeback::dirty_on`: cached garlic is made clean with no
     // guard (but one block in 16, the verify); the title's write-backs make
-    // it not clean again ([`drain_clwb`]). The rest of the run as below.
-    if crate::writeback::dirty_on() && !g.busy.iter().any(|&(a, b, _)| a < to && from < b) {
+    // it not clean again ([`drain_clwb`]). So are blocks of stage 3's class
+    // a hook has noted (`crate::classhooks`, one in 16 kept guarded). The
+    // rest of the run as below.
+    let clwb = crate::writeback::dirty_on();
+    let hooks = crate::classhooks::active();
+    if (clwb || hooks) && !g.busy.iter().any(|&(a, b, _)| a < to && from < b) {
         let mut rest: Vec<(usize, usize)> = Vec::new();
         for block in from..to {
-            if crate::writeback::dirty_block(block)
-                && !(crate::owner::on() && crate::owner::owned(block))
-            {
+            let left = (clwb && crate::writeback::dirty_block(block))
+                || (hooks && crate::classhooks::left_block(block));
+            if left && !(crate::owner::on() && crate::owner::owned(block)) {
+                if hooks && !clwb_kind(block) {
+                    crate::classhooks::LEFT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 g.written_open.remove(&block);
                 g.clean.insert(block);
                 if view_known() {
@@ -4650,6 +4694,11 @@ pub(crate) fn write_back(at: usize, data: &[u8]) -> WriteBack {
         // A placed texture there changes with no descriptor written (as
         // `writing` says).
         crate::descriptor::host::remapped(at, len);
+        // A known write (`crate::known_writes`): our copy-back through the
+        // section's alias, which no guard sees (runs 777-781: textures
+        // changed with no fault and no other note).
+        #[cfg(windows)]
+        crate::known_writes::note(at, len, crate::known_writes::Kind::CopyBack);
         let mut j = journal();
         let mut g = guards();
         let clean = shut(&g);
@@ -5736,6 +5785,8 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     // A placed texture there arrives, goes or changes with no descriptor
     // written.
     crate::descriptor::host::remapped(at, len);
+    // `VICTORY_RECORD_TEXTURES`: entries there left null are made again.
+    crate::record_textures::remapped(at as u64, len as u64);
     // The views the runtime told us of there are no longer what it shows.
     crate::inplace::views_gone(at, len);
     // And nothing stays in place over it.
@@ -5927,6 +5978,12 @@ unsafe extern "system" fn on_write_timed(
                 rec.ExceptionInformation[1],
                 began.elapsed().as_nanos() as u64,
             );
+            // Stage 3's class hooks' coverage check (kept-guarded blocks).
+            if crate::classhooks::active() {
+                // SAFETY: the exception being dispatched.
+                let rip = unsafe { (*(*info).ContextRecord).Rip } as usize;
+                crate::classhooks::faulted(rec.ExceptionInformation[1], rip);
+            }
             // SAFETY: the exception being dispatched.
             #[cfg(all(windows, feature = "diagnostics"))]
             crate::poolcensus::fault(rec.ExceptionInformation[1], unsafe {

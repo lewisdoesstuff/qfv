@@ -157,6 +157,8 @@ mod cardmeter;
 mod cbv_in_place;
 #[cfg(windows)]
 mod clamp_ring;
+#[cfg(windows)]
+pub mod classhooks;
 pub mod console;
 #[cfg(windows)]
 mod copy_queue;
@@ -181,6 +183,8 @@ pub use vram_home::{
 #[cfg(feature = "diagnostics")]
 mod r1probe;
 mod record_roots;
+#[cfg(windows)]
+mod record_textures;
 mod record_windows;
 #[cfg(all(windows, test))]
 mod slot_rewrite_tests;
@@ -199,13 +203,23 @@ pub mod device;
 #[cfg(windows)]
 mod draw;
 #[cfg(windows)]
+mod draw_log;
+#[cfg(all(windows, test))]
+mod draw_log_tests;
+#[cfg(windows)]
 mod drvwatch;
 pub mod dxgi;
 #[cfg(windows)]
 mod ecl_async;
+/// Stage 2b's entries by content (logic only; not wired yet).
+#[cfg(windows)]
+#[allow(dead_code)]
+mod entries2b;
 pub mod fence;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod fetch_rate;
+#[cfg(windows)]
+mod fill_marks;
 #[cfg(windows)]
 mod fpsbox;
 pub mod frame;

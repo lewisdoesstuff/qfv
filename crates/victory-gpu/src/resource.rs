@@ -2798,6 +2798,14 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     (r.desc.dimension != BUFFER).then(|| (r.data().cast_const(), r.desc))
 }
 
+/// A texture's console memory and its layout's bytes; `None` for buffers
+/// or a layout the host cannot work out.
+#[cfg(windows)]
+pub(crate) fn texture_span(this: This) -> Option<(usize, u64)> {
+    let (data, desc) = texture_memory(this)?;
+    Some((data as usize, footprint(&desc)?.size))
+}
+
 /// A buffer's host memory and size; `None` for textures.
 pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     if this.is_null() {

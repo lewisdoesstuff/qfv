@@ -188,6 +188,24 @@ pub(crate) fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
     Some((heap, heap.index(handle)?))
 }
 
+/// `f` on the host heap of every shader-visible view heap that has one
+/// (`crate::record_textures`: an entry is written in each). `f` must not
+/// make or drop a heap.
+#[cfg(windows)]
+pub(crate) fn each_host_view_heap(mut f: impl FnMut(&host::HostHeap)) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped).
+        let heap = unsafe { &*(at as *const Heap) };
+        if heap.samplers() {
+            continue;
+        }
+        if let Some(Some(host)) = heap.host.get() {
+            f(host);
+        }
+    }
+}
+
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap.
 #[cfg(windows)]
@@ -549,7 +567,8 @@ impl Heap {
     pub(crate) fn records_len(&self) -> Option<u64> {
         ((victory_shader::emit::record_index_on()
             || host::record_views::on()
-            || victory_shader::emit::record_buffers_on())
+            || victory_shader::emit::record_buffers_on()
+            || texture_records())
             && self.desc.kind == VIEWS_KIND
             && self.desc.flags & SHADER_VISIBLE != 0)
             .then(|| u64::from(self.desc.count) * 32)
@@ -750,7 +769,7 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     shapes: Vec::new(),
     shape_index: std::collections::BTreeMap::new(),
 });
-const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
+pub(crate) const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 /// A record is the tag and two words, `i` and `generation` (the host keeps
 /// them as one 64-bit key per slot). The top two bits of `generation` say
@@ -1322,6 +1341,9 @@ fn wait_for(resource: usize, handle: u64) {
 pub(crate) fn make_waiting() {
     budget!(MakeWaiting);
     let made = std::mem::take(&mut *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()));
+    // `VICTORY_RECORD_TEXTURES`: entries that waited for these copies, and
+    // those of textures whose first shown level moved.
+    crate::record_textures::at_submission(&made);
     for resource in made {
         let handles = WAITING
             .lock()
@@ -1382,6 +1404,19 @@ fn entry_waited(handle: u64, resource: usize) {
     }
 }
 
+/// Whether records are written whole for `VICTORY_RECORD_TEXTURES`
+/// (`crate::record_textures`), and its heaps keep an image on the card.
+fn texture_records() -> bool {
+    #[cfg(windows)]
+    {
+        crate::record_textures::on()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 fn record(handle: u64, view: View) {
     if handle == 0 {
         return;
@@ -1391,6 +1426,16 @@ fn record(handle: u64, view: View) {
     let inline = (victory_shader::emit::record_buffers_on() && !sampler)
         .then(|| host::buffer_range(&view).map(|r| (r, host::buffer_stride(&view).unwrap_or(0))))
         .flatten();
+    // `VICTORY_RECORD_TEXTURES=1` (stage 2b): a texture view's host heap
+    // entry, its index in dword 3 (0: none, null).
+    #[cfg(windows)]
+    let texture = if sampler {
+        0
+    } else {
+        crate::record_textures::index_for(&view)
+    };
+    #[cfg(not(windows))]
+    let texture = 0u32;
     let [i, generation] = words_for(view);
     // `VICTORY_RECORD_INDEX=1`: a view's record is written whole, dwords
     // 3-7 zero, so a record made over another never carries the old one's
@@ -1398,8 +1443,11 @@ fn record(handle: u64, view: View) {
     // all a record of ours (`host::entries::stamp_guard`: the title reuses
     // heap memory for its own data, a stale tag left in front of it, run
     // 677). Sampler records are 16 bytes: as before.
+    // `VICTORY_RECORD_TEXTURES` (with or without 2a): the same whole
+    // record, with the entry in dword 3.
     let whole = (victory_shader::emit::record_buffers_on()
-        || victory_shader::emit::record_index_on())
+        || victory_shader::emit::record_index_on()
+        || texture_records())
         && !sampler;
     if victory_shader::emit::record_buffers_on() && !sampler {
         // `VICTORY_RECORD_BUFFERS=1` (stage 2a): a buffer view's record
@@ -1409,7 +1457,7 @@ fn record(handle: u64, view: View) {
         // translated shaders read on the card; any other view's dwords 3-7
         // are zero. Written whole here, inside the title's own call, and
         // never later.
-        let mut words = [VIEW_TAG, i, generation, 0, 0, 0, 0, 0];
+        let mut words = [VIEW_TAG, i, generation, texture, 0, 0, 0, 0];
         if let Some(((address, len), stride)) = inline {
             words[4] = address as u32;
             words[5] = (address >> 32) as u32 & 0xFF | stride << 8;
@@ -1421,7 +1469,8 @@ fn record(handle: u64, view: View) {
     } else if whole {
         // SAFETY: as below; a view descriptor is 32 bytes.
         unsafe {
-            (handle as *mut [u32; 8]).write_unaligned([VIEW_TAG, i, generation, 0, 0, 0, 0, 0])
+            (handle as *mut [u32; 8])
+                .write_unaligned([VIEW_TAG, i, generation, texture, 0, 0, 0, 0])
         };
     } else {
         // SAFETY: the handle is a descriptor slot, at least 16 bytes.
@@ -1435,12 +1484,21 @@ fn record(handle: u64, view: View) {
         if whole { 32 } else { 12 },
         crate::known_writes::Kind::Record,
     );
+    // `VICTORY_RECORD_TEXTURES` (with R1's push): the heap image on the card
+    // holds the record from the next push (run 842: the image was the
+    // empty heap of its first push, as nothing marked it after).
+    #[cfg(windows)]
+    if texture_records() || victory_shader::emit::record_buffers_on() {
+        crate::c4push::mark(handle, 32);
+    }
     #[cfg(windows)]
     mirror(handle);
 }
 
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
+    #[cfg(windows)]
+    crate::record_textures::released(resource);
     #[cfg(windows)]
     WAITING
         .lock()
@@ -1768,6 +1826,15 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         #[cfg(windows)]
         for i in 0..u64::from(count) {
             mirror(dst + i * step);
+        }
+        // `VICTORY_RECORD_TEXTURES` or stage 2a (with R1's push): copies into
+        // the heap reach its image on the card at the next push (gpu's run
+        // 852: the walk's reads the card missed were all slots of the heap's
+        // fixed part, filled by these copies, which no table hook and no
+        // create call marked; gpu's ddb6d9102).
+        #[cfg(windows)]
+        if (texture_records() || victory_shader::emit::record_buffers_on()) && kind == VIEWS_KIND {
+            crate::c4push::mark(dst, len);
         }
     }
 }

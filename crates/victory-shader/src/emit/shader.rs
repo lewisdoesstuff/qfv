@@ -209,6 +209,17 @@ pub const fn record_window_bytes(w: u32) -> u32 {
 /// end 64 KiB title pages. Four dwords of the generation table below its
 /// last, which no view index reaches.
 pub const RECORD_WINDOWS_AT: u32 = RECORD_VIEW_BASE_AT - 16;
+/// Byte offset in the [`SLOT_STRIDES`] buffer of the dword holding the view
+/// heap slot of stage 2b's entries (`VICTORY_RECORD_TEXTURES=1`, with
+/// `VICTORY_RECORD_BUFFERS=1`; gpu/stage2b-design.md §12): a texture view's
+/// record holds its entry's index in dword 3, read at this base plus the
+/// index. Indices below [`RECORD_TEXTURE_NULLS`] are null views: index `d`
+/// one of D3D12 SRV dimension `d` (1 a buffer, 2-10 the textures), so a
+/// record with dword 3 zero is read at the base plus the site's dimension.
+pub const RECORD_TEXTURES_AT: u32 = RECORD_WINDOWS_AT - 16;
+/// Stage 2b's null entries ([`RECORD_TEXTURES_AT`]): the first index given
+/// to a view.
+pub const RECORD_TEXTURE_NULLS: u32 = 16;
 /// `VICTORY_RECORD_ROOTS=1` (review3 step 4, slice A's shaders): views of the
 /// view list (record kind 0) below this index have a host slot of their own,
 /// at [`RECORD_VIEW_BASE_AT`]'s base plus the index, live while the dword at

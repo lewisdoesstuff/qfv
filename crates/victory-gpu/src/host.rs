@@ -1091,6 +1091,8 @@ pub(crate) struct HostList {
     /// The records its draws read from slots that its prelude fills
     /// (`crate::indirect::gather`).
     gather: Mutex<Gather>,
+    /// `VICTORY_DRAW_LOG`: the records its draws read (`crate::draw_log`).
+    draw_log: Mutex<crate::draw_log::ListLog>,
     /// The texts of the markers `note_op` set, in order (for device-removed
     /// data without marker texts), with the host GPU range a copy reads.
     #[cfg(feature = "diagnostics")]
@@ -4455,6 +4457,7 @@ fn late_line(frames: f64) {
         );
     }
     crate::s31::stall_line(frames);
+    crate::classhooks::line(frames);
     // Release builds: the lines the class is judged on (diagnostics builds
     // print them with the copy line).
     #[cfg(not(feature = "diagnostics"))]
@@ -4634,7 +4637,8 @@ fn claim_table(
     let (mut claimed, mut left) = (0u64, 0u64);
     // Stage 3's moved class: the CPU's writes reach the tiles (and their
     // pages are guarded clean again) before the shaders' claim them.
-    let class = |s: &crate::shadow::Shadow| crate::s31::in_class(s.span().0);
+    // Asked once when the copy was put on the table.
+    let class = |s: &crate::shadow::Shadow| s.is_class();
     let began = std::time::Instant::now();
     if claim
         && declared.iter().any(|(s, _)| class(s))
@@ -5231,6 +5235,7 @@ impl Host {
                 pipeline_meter: AtomicU32::new(u32::MAX),
                 mark: std::sync::atomic::AtomicU64::new(mark),
                 gather: Mutex::default(),
+                draw_log: Mutex::default(),
                 #[cfg(feature = "diagnostics")]
                 notes: std::sync::Arc::default(),
                 #[cfg(feature = "diagnostics")]
@@ -7607,11 +7612,24 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         drop(queue_ordering);
+        // Stage 2b-2: pages the title's table fillers named since the last
+        // submission, to stage 3 (`crate::fill_marks`).
+        crate::fill_marks::at_submission(*submitted + 1);
+        // `VICTORY_DRAW_LOG`: what the lists' draws read, marked by the card
+        // after them, on this queue (`crate::draw_log`).
+        if crate::draw_log::on() {
+            // SAFETY: our fence.
+            let done = unsafe { self.fence.GetCompletedValue() };
+            if let Some(pass) = crate::draw_log::pass(&self.device, runs, done) {
+                lists.push(Some(pass));
+            }
+        }
         // C4-2a: the page table up to date before the lists run.
         crate::c4table::flush(&self.device, &self.queue);
         let prepared = std::time::Instant::now();
         if late {
             *submitted += 1;
+            crate::draw_log::sent(*submitted);
             #[cfg(feature = "diagnostics")]
             let executing = crate::budget::span(crate::budget::K::Execute);
             // SAFETY: closed lists; the fence is ours.
@@ -7680,6 +7698,8 @@ impl Host {
         #[cfg(not(feature = "diagnostics"))]
         let groups = [&lists[..]];
         submitting(2, runs.len());
+        // (The pass, if any, is in the last group.)
+        crate::draw_log::sent(*submitted + groups.len() as u64);
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();
@@ -8208,6 +8228,7 @@ impl HostList {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.draw_log().clear();
         self.pipelines
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -9001,6 +9022,11 @@ impl HostList {
 
     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
         self.deferred.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Its draw log (`crate::draw_log`).
+    pub(crate) fn draw_log(&self) -> std::sync::MutexGuard<'_, crate::draw_log::ListLog> {
+        self.draw_log.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// This recording's clamp ring (`crate::clamp_ring`).
