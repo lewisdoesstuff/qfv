@@ -2204,6 +2204,21 @@ impl HostHeap {
             entry.0 = entry.0.max(why);
             entry.1 += 1;
         }
+        // The dynamic slots past the title's (`record_textures`' entries,
+        // tables made afresh): 6, held by one (the worst; run 931: ~2 GB
+        // more host textures alive with T1's entries).
+        let end = (self.count + self.dynamic).min(self.kept.len() as u32);
+        for index in self.count..end {
+            let Some(held) = self.kept_in(index, |slot| slot.load(Relaxed) as usize) else {
+                continue;
+            };
+            if held == 0 || !wanted.contains(&held) {
+                continue;
+            }
+            let entry = found.entry(held).or_insert((0, 0));
+            entry.0 = 6;
+            entry.1 += 1;
+        }
     }
 
     /// Texture budget, stage B: the title slots of this heap that hold one

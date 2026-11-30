@@ -2145,6 +2145,13 @@ fn index_readers_text() -> String {
     )
 }
 
+/// At the last look (`VICTORY_TEX_BUDGET=why`): slot-held copies used
+/// lately, their bytes, and of them those a dynamic slot holds (an entry's,
+/// run 931), their bytes.
+#[cfg(windows)]
+static BUDGET_RECENT: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
 /// `VICTORY_TEX_BUDGET=why` (926: stage B refused all 670k candidates):
 /// the count, and every 10 s why each slot-held copy idle for
 /// [`budget_idle_ms`] would be refused ([`BUDGET_WHY`]), letting nothing
@@ -2160,10 +2167,11 @@ fn tex_budget_why() -> bool {
 /// slot counts): 0 every slot read through a table long ago (taken),
 /// 1 in a table long ago and not read, 2 in a table lately and not read,
 /// 3 read through a table lately, 4 never in a table (picked by index
-/// only, or never read), 5 held by no slot (a keep); copies, then bytes.
+/// only, or never read), 5 held by no slot (a keep), 6 held by a dynamic
+/// slot (an entry's, or a table made afresh); copies, then bytes.
 #[cfg(windows)]
-pub(crate) static BUDGET_WHY: [std::sync::atomic::AtomicU64; 12] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 12];
+pub(crate) static BUDGET_WHY: [std::sync::atomic::AtomicU64; 14] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 14];
 
 /// Stage B's line: what the budget made null, and copies made again soon.
 #[cfg(windows)]
@@ -2183,20 +2191,31 @@ fn budget_b_text() -> String {
     ) + &{
         let w = BUDGET_WHY.each_ref().map(|c| c.load(Relaxed));
         format!(
-            "; slot-held idle copies by why (last look): read through a table long ago {} ({} MB), in a table long ago not read {} ({} MB), in a table lately not read {} ({} MB), read through a table lately {} ({} MB), never in a table {} ({} MB), no slot (a keep) {} ({} MB)",
+            "; slot-held idle copies by why (last look): read through a table long ago {} ({} MB), in a table long ago not read {} ({} MB), in a table lately not read {} ({} MB), read through a table lately {} ({} MB), never in a table {} ({} MB), no slot (a keep) {} ({} MB), held by a dynamic slot (an entry's) {} ({} MB)",
             w[0],
-            w[6] >> 20,
-            w[1],
             w[7] >> 20,
-            w[2],
+            w[1],
             w[8] >> 20,
-            w[3],
+            w[2],
             w[9] >> 20,
-            w[4],
+            w[3],
             w[10] >> 20,
+            w[4],
+            w[11] >> 20,
             w[5],
-            w[11] >> 20
-        )
+            w[12] >> 20,
+            w[6],
+            w[13] >> 20
+        ) + &{
+            let r = BUDGET_RECENT.each_ref().map(|c| c.load(Relaxed));
+            format!(
+                "; slot-held copies used lately {} ({} MB), of them held by a dynamic slot {} ({} MB)",
+                r[0],
+                r[1] >> 20,
+                r[2],
+                r[3] >> 20
+            )
+        }
     }
 }
 
@@ -2283,29 +2302,44 @@ static UNHOLDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// unread for the idle frames have those slots made null, until `over`
 /// bytes are covered.
 #[cfg(windows)]
-fn budget_unhold(candidates: Vec<(usize, usize, u64)>, over: u64) {
+fn budget_unhold(candidates: Vec<(usize, usize, u64)>, over: u64, recent: Vec<(usize, u64)>) {
     use std::sync::atomic::Ordering::Relaxed;
-    if candidates.is_empty() || UNHOLDING.swap(true, Relaxed) {
+    if (candidates.is_empty() && recent.is_empty()) || UNHOLDING.swap(true, Relaxed) {
         return;
     }
     let work = move || {
-        let wanted: std::collections::HashSet<usize> =
-            candidates.iter().map(|&(_, raw, _)| raw).collect();
+        let wanted: std::collections::HashSet<usize> = candidates
+            .iter()
+            .map(|&(_, raw, _)| raw)
+            .chain(recent.iter().map(|&(raw, _)| raw))
+            .collect();
         let (_, idle_frames) = budget_idle_ms();
         let frame = crate::frame::current();
         let mut found = std::collections::HashMap::new();
         crate::descriptor::each_host_heap(|h| {
             h.budget_holders(&wanted, frame, idle_frames, &mut found)
         });
-        let mut why = [0u64; 12];
+        let mut why = [0u64; 14];
         for &(_, raw, size) in &candidates {
             let w = found.get(&raw).map_or(5, |&(w, _)| usize::from(w));
             why[w] += 1;
-            why[6 + w] += size;
+            why[7 + w] += size;
         }
         for (c, n) in BUDGET_WHY.iter().zip(why) {
             c.store(n, Relaxed);
         }
+        // Used lately (`VICTORY_TEX_BUDGET=why`): those a dynamic slot holds.
+        let (mut n, mut b) = (0u64, 0u64);
+        for &(raw, size) in &recent {
+            if found.get(&raw).is_some_and(|&(w, _)| w == 6) {
+                n += 1;
+                b += size;
+            }
+        }
+        BUDGET_RECENT[0].store(recent.len() as u64, Relaxed);
+        BUDGET_RECENT[1].store(recent.iter().map(|r| r.1).sum(), Relaxed);
+        BUDGET_RECENT[2].store(n, Relaxed);
+        BUDGET_RECENT[3].store(b, Relaxed);
         let mut take = std::collections::HashSet::new();
         let (mut bytes, mut refused) = (0u64, 0u64);
         let mut let_go = Vec::new();
@@ -2434,6 +2468,8 @@ pub(crate) fn let_go_idle() {
     let evict = tex_budget_evict();
     let (evict_ms, _) = budget_idle_ms();
     let mut slot_held: Vec<(u64, usize, usize, u64)> = Vec::new();
+    // `VICTORY_TEX_BUDGET=why`: slot-held copies used lately (raw, bytes).
+    let mut slot_recent: Vec<(usize, u64)> = Vec::new();
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
@@ -2463,6 +2499,15 @@ pub(crate) fn let_go_idle() {
                 let i = (age * 3 + holder) * 2;
                 ages[i] += 1;
                 ages[i + 1] += host.bytes;
+                if tex_budget_why()
+                    && holder == 1
+                    && !crate::host::long_ago(used, evict_ms, BUDGET_AGE_FRAMES)
+                {
+                    slot_recent.push((
+                        windows::core::Interface::as_raw(&host.texture) as usize,
+                        host.bytes,
+                    ));
+                }
                 if (evict || tex_budget_why())
                     && holder == 1
                     && crate::host::long_ago(used, evict_ms, BUDGET_AGE_FRAMES)
@@ -2529,6 +2574,7 @@ pub(crate) fn let_go_idle() {
                     .map(|&(_, at, raw, bytes)| (at, raw, bytes))
                     .collect(),
                 0,
+                std::mem::take(&mut slot_recent),
             );
         }
     }
@@ -2546,6 +2592,7 @@ pub(crate) fn let_go_idle() {
                     .take(4096)
                     .collect(),
                 over,
+                Vec::new(),
             );
         }
     }
