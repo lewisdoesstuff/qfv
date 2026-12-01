@@ -525,6 +525,8 @@ impl Meter {
                     std::sync::atomic::AtomicBool::new(false);
                 if !TOLD.swap(true, Ordering::Relaxed) {
                     crate::heap::large_pages_line();
+                    #[cfg(all(windows, not(feature = "diagnostics")))]
+                    crate::alloc_profile::start();
                 }
             }
             #[cfg(feature = "diagnostics")]

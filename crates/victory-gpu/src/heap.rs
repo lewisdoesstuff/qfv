@@ -192,11 +192,16 @@ unsafe impl GlobalAlloc for Chosen {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
         unsafe {
-            if system() {
+            let at = if system() {
                 System.alloc(layout)
             } else {
                 mimalloc::MiMalloc.alloc(layout)
+            };
+            #[cfg(all(windows, feature = "mimalloc", not(feature = "diagnostics")))]
+            if crate::alloc_profile::every() != 0 {
+                crate::alloc_profile::made(at, layout.size());
             }
+            at
         }
     }
 
@@ -204,11 +209,16 @@ unsafe impl GlobalAlloc for Chosen {
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
         unsafe {
-            if system() {
+            let at = if system() {
                 System.alloc_zeroed(layout)
             } else {
                 mimalloc::MiMalloc.alloc_zeroed(layout)
+            };
+            #[cfg(all(windows, feature = "mimalloc", not(feature = "diagnostics")))]
+            if crate::alloc_profile::every() != 0 {
+                crate::alloc_profile::made(at, layout.size());
             }
+            at
         }
     }
 
@@ -216,6 +226,10 @@ unsafe impl GlobalAlloc for Chosen {
     unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
         // SAFETY: the caller's contract, passed on.
         unsafe {
+            #[cfg(all(windows, feature = "mimalloc", not(feature = "diagnostics")))]
+            if crate::alloc_profile::every() != 0 {
+                crate::alloc_profile::freed(at);
+            }
             if system() {
                 System.dealloc(at, layout)
             } else {
@@ -228,11 +242,20 @@ unsafe impl GlobalAlloc for Chosen {
     unsafe fn realloc(&self, at: *mut u8, layout: Layout, size: usize) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
         unsafe {
-            if system() {
+            #[cfg(all(windows, feature = "mimalloc", not(feature = "diagnostics")))]
+            if crate::alloc_profile::every() != 0 {
+                crate::alloc_profile::freed(at);
+            }
+            let moved = if system() {
                 System.realloc(at, layout, size)
             } else {
                 mimalloc::MiMalloc.realloc(at, layout, size)
+            };
+            #[cfg(all(windows, feature = "mimalloc", not(feature = "diagnostics")))]
+            if crate::alloc_profile::every() != 0 {
+                crate::alloc_profile::made(moved, size);
             }
+            moved
         }
     }
 }
