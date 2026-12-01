@@ -31,10 +31,19 @@ pub(crate) enum Kind {
     ComputeTable = 1,
     /// A host view of a title buffer (shader resource or unordered access).
     BufferView = 2,
+    /// A table read at its title slots (under the host's cap), keyed by its
+    /// address, length and records: what homes made once would carry from
+    /// frame to frame under route B (cpath/homes-routeB-plan-2026-12-01.md).
+    TitleTable = 3,
 }
 
-const KINDS: usize = 3;
-const NAMES: [&str; KINDS] = ["graphics tables", "compute tables", "buffer views"];
+const KINDS: usize = 4;
+const NAMES: [&str; KINDS] = [
+    "graphics tables",
+    "compute tables",
+    "buffer views",
+    "tables at their title slots",
+];
 const STRIPES: usize = 16;
 
 /// Per kind, by stripe: key → the last frame it was seen in.

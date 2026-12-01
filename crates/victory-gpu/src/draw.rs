@@ -4451,6 +4451,43 @@ impl State {
                 crate::t2census::table_bind(false, n);
             }
         }
+        // `VICTORY_REUSE_COUNT`: each table read at its title slots, by its
+        // address, length and records, against the two frames before (route
+        // B: what a home made once would carry; plan note §2).
+        if crate::reuse_count::on() {
+            let mut at_title: Vec<(u8, u32)> = Vec::new();
+            for u in used.iter().filter(tables) {
+                if fresh.contains(&u.slot) {
+                    continue;
+                }
+                let k = u.table_offset_dwords / 8 + 1;
+                match at_title.iter_mut().find(|s| s.0 == u.slot) {
+                    Some(s) => s.1 = s.1.max(k),
+                    None => at_title.push((u.slot, k)),
+                }
+            }
+            for (slot, n) in at_title {
+                if let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) {
+                    let mut words = Vec::with_capacity(n as usize * 2 + 2);
+                    words.push(table);
+                    words.push(u64::from(n));
+                    for k in 0..n {
+                        // SAFETY: descriptor slots in title memory: the
+                        // table's used entries lie in the heap (checked
+                        // above), and its records are consecutive.
+                        let r = unsafe {
+                            ((table + u64::from(k) * 32) as *const [u32; 3]).read_unaligned()
+                        };
+                        words.push(u64::from(r[0]) | u64::from(r[1]) << 32);
+                        words.push(u64::from(r[2]));
+                    }
+                    crate::reuse_count::note(
+                        crate::reuse_count::Kind::TitleTable,
+                        crate::reuse_count::key(&words),
+                    );
+                }
+            }
+        }
         for u in used.iter().filter(tables) {
             if !fresh.contains(&u.slot) {
                 let at = std::ptr::from_ref(u);
