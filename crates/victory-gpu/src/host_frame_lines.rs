@@ -72,6 +72,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         tracing::info!("{}", crate::indirect_hoist::line(frames));
         crate::descriptor::host::slots_line(frames);
+        tracing::info!("{}", crate::queue::cross_line(frames));
         {
             let [busy, detiling, lists, shown, again, left] =
                 std::array::from_fn::<f64, 6, _>(|i| {

@@ -1166,6 +1166,7 @@ fn release_held_now(all: bool) {
                     {
                         #[cfg(windows)]
                         crate::signal_times::blocked(q);
+                        cross_blocked(q, false);
                         break;
                     }
                     // With parts taken and not sent: only what is known
@@ -1176,6 +1177,7 @@ fn release_held_now(all: bool) {
                             if !joined.meets(wait) {
                                 #[cfg(windows)]
                                 crate::signal_times::blocked(q);
+                                cross_blocked(q, true);
                                 break;
                             }
                             JOINED[4].fetch_add(1, Ordering::Relaxed);
@@ -1184,6 +1186,7 @@ fn release_held_now(all: bool) {
                     Some(Held::Value(wait)) if !all && !value_met(wait) => {
                         #[cfg(windows)]
                         crate::signal_times::blocked(q);
+                        cross_blocked(q, true);
                         break;
                     }
                     // The frame is shown behind the parts taken: they are
@@ -1195,6 +1198,7 @@ fn release_held_now(all: bool) {
                 #[cfg(windows)]
                 if matches!(removed, Held::Wait(..) | Held::Value(_)) {
                     crate::signal_times::unblocked(q);
+                    cross_unblocked(q);
                 }
                 match removed {
                     Held::Wait(..) | Held::Running | Held::Pending(_) => {}
@@ -1473,6 +1477,17 @@ fn execute_now(this: This, count: u32, lists: *const This) {
     if lists.is_null() {
         return;
     }
+    // The card meter: which of the title's queues each list was sent on.
+    #[cfg(windows)]
+    if !this.is_null() && crate::cardmeter::on() {
+        let compute = queue(this).kind == 2;
+        // SAFETY: the title passes `count` lists.
+        for &l in unsafe { std::slice::from_raw_parts(lists, count as usize) } {
+            if let Some(h) = crate::list::host_list(l) {
+                h.sent_on(compute);
+            }
+        }
+    }
     // `VICTORY_ECL_ASYNC`: a mark in the line now, the parts later.
     #[cfg(windows)]
     if !this.is_null() && crate::host::host().is_some() && crate::ecl_async::on() {
@@ -1565,6 +1580,57 @@ fn execute_now(this: This, count: u32, lists: *const This) {
     if !ONCE.swap(true, Ordering::Relaxed) {
         tracing::warn!(count, "command lists submitted; no host GPU runs them");
     }
+}
+
+/// Async-compute step 0 (gpu 12-01): how long the title's queues stand
+/// in our line at a wait another queue must meet, which a host compute
+/// queue would move onto the card. Per queue: [direct, compute] x [holds at
+/// a memory value, their microseconds, holds at a fence, their
+/// microseconds], since the last line.
+static CROSS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// Queues standing at a wait now: since when, and whether at a memory value.
+static CROSS_SINCE: std::sync::Mutex<Vec<(usize, std::time::Instant, bool)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Queue `q`'s line stands at a wait (`value`: a memory value, else a
+/// fence); counted from the first time it is found there.
+fn cross_blocked(q: usize, value: bool) {
+    let mut since = lock(&CROSS_SINCE);
+    if !since.iter().any(|&(at, ..)| at == q) {
+        since.push((q, std::time::Instant::now(), value));
+    }
+}
+
+/// Queue `q`'s line passed a wait.
+fn cross_unblocked(q: usize) {
+    let mut since = lock(&CROSS_SINCE);
+    if let Some(i) = since.iter().position(|&(at, ..)| at == q) {
+        let (_, began, value) = since.swap_remove(i);
+        drop(since);
+        let compute = queue(q as This).kind == 2;
+        let at = usize::from(compute) * 4 + if value { 0 } else { 2 };
+        CROSS[at].fetch_add(1, Ordering::Relaxed);
+        CROSS[at + 1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+}
+
+/// The frame-rate line's part for [`CROSS`], per frame.
+pub(crate) fn cross_line(frames: f64) -> String {
+    let c = CROSS
+        .each_ref()
+        .map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
+    format!(
+        "the title's queues standing in our line at a wait for another queue, per frame: direct queue {:.1} at a memory value ({:.2} ms), {:.1} at a fence ({:.2} ms); compute queue {:.1} at a memory value ({:.2} ms), {:.1} at a fence ({:.2} ms)",
+        c[0],
+        c[1] / 1e3,
+        c[2],
+        c[3] / 1e3,
+        c[4],
+        c[5] / 1e3,
+        c[6],
+        c[7] / 1e3
+    )
 }
 
 /// The start of a present plane: frame token, then the plane's resources.
@@ -2258,6 +2324,33 @@ mod tests {
             7
         );
         assert_eq!(slot::<extern "system" fn(This) -> u32>(q, 0x10)(q), 0);
+    }
+
+    /// A queue standing at a wait is counted once, from the first time it
+    /// is found there, by its kind and the wait's: a compute queue's
+    /// memory-value hold lands in the compute queue's value cells.
+    #[test]
+    fn a_queue_standing_at_a_wait_is_counted_by_its_kind() {
+        let null = std::ptr::null();
+        let desc = QueueDescX {
+            kind: 2,
+            flags: 0,
+            engine_or_pipe: 1,
+            queue: 0,
+        };
+        let mut q = null;
+        assert_eq!(create_x(null, &desc, &QUEUE_IIDS[0], &mut q), S_OK);
+        let before = [
+            CROSS[4].load(Ordering::Relaxed),
+            CROSS[5].load(Ordering::Relaxed),
+        ];
+        cross_blocked(q as usize, true);
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        cross_blocked(q as usize, true); // found there again: still one hold
+        cross_unblocked(q as usize);
+        cross_unblocked(q as usize); // passed already: nothing more
+        assert_eq!(CROSS[4].load(Ordering::Relaxed) - before[0], 1);
+        assert!(CROSS[5].load(Ordering::Relaxed) - before[1] >= 3000);
     }
 
     /// The title's compute queue: `{COMPUTE, 0, pipe 1, queue 0}`.

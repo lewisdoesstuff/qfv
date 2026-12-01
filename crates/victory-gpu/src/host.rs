@@ -1100,6 +1100,12 @@ pub(crate) struct HostList {
     /// The pair of timestamps its run is timed with since its last reset
     /// (`crate::cardmeter`), or none.
     meter: AtomicU32,
+    /// The same pair once the list closed (`meter` is emptied then), and
+    /// the title's queue it was submitted on since its reset (0 none, 1
+    /// another, 2 its compute queue): the pair is tagged with the queue
+    /// at whichever of the two comes last (`crate::cardmeter::submitted_on`).
+    metered: AtomicU32,
+    sent_on: AtomicU32,
     /// With `crate::cardmeter::pipelines`: the pair of the pipeline bound
     /// last, open until the next one is bound or the list closes.
     pipeline_meter: AtomicU32,
@@ -5123,6 +5129,8 @@ impl Host {
                 window_check: OnceLock::new(),
                 _alive: Counted::new(),
                 meter: AtomicU32::new(u32::MAX),
+                metered: AtomicU32::new(u32::MAX),
+                sent_on: AtomicU32::new(0),
                 pipeline_meter: AtomicU32::new(u32::MAX),
                 mark: std::sync::atomic::AtomicU64::new(mark),
                 gather: Mutex::default(),
@@ -7967,6 +7975,18 @@ impl Host {
 }
 
 impl HostList {
+    /// The title submitted this list on its compute queue (`compute`) or
+    /// another (`crate::cardmeter::submitted_on`, with the list's pair if
+    /// it closed already; else its close tags it).
+    pub(crate) fn sent_on(&self, compute: bool) {
+        if !crate::cardmeter::on() {
+            return;
+        }
+        self.sent_on
+            .store(if compute { 2 } else { 1 }, Ordering::Relaxed);
+        crate::cardmeter::submitted_on(self.metered.load(Ordering::Relaxed), compute);
+    }
+
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
     fn stamps(&self) -> Option<&(ID3D12QueryHeap, ID3D12Resource)> {
@@ -8106,11 +8126,17 @@ impl HostList {
             &self.list,
             crate::cardmeter::Span::from_raw(self.pipeline_meter.swap(u32::MAX, Ordering::Relaxed)),
         );
+        let pair = self.meter.swap(u32::MAX, Ordering::Relaxed);
         crate::cardmeter::end_named(
             &self.list,
-            crate::cardmeter::Span::from_raw(self.meter.swap(u32::MAX, Ordering::Relaxed)),
+            crate::cardmeter::Span::from_raw(pair),
             &self.pipelines.lock().unwrap_or_else(|e| e.into_inner()),
         );
+        self.metered.store(pair, Ordering::Relaxed);
+        match self.sent_on.load(Ordering::Relaxed) {
+            0 => {}
+            on => crate::cardmeter::submitted_on(pair, on == 2),
+        }
         #[cfg(feature = "diagnostics")]
         crate::shot::close(self);
         #[cfg(feature = "diagnostics")]
@@ -8227,6 +8253,8 @@ impl HostList {
             crate::cardmeter::begin(&self.list, crate::cardmeter::Kind::Lists).raw(),
             Ordering::Relaxed,
         );
+        self.metered.store(u32::MAX, Ordering::Relaxed);
+        self.sent_on.store(0, Ordering::Relaxed);
         // A frame shot tells the lists begun inside its frame from the ones
         // it found half recorded, and times each from its very start: what
         // the card does in a list before the title's first command is the

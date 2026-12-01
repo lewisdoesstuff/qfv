@@ -2459,6 +2459,50 @@ const BUDGET_AGE_FRAMES: u64 = 4;
 pub(crate) static BUDGET_AGES: [std::sync::atomic::AtomicU64; 30] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 30];
 
+/// The last sweep's count of the host copies the host renders to or
+/// writes (targets, depth, unordered access, written fills; card cut #1,
+/// gpu 12-01: fork B5's transient-target aliasing, 964's 4.4 GB of them):
+/// copies and bytes alive; bytes idle at least 4 frames, 1 s, 5 s, 30 s;
+/// then of those whose title memory overlaps another's: copies, their
+/// bytes, the bytes of the title memory they span together, what sharing
+/// that memory would save ([`shared_memory`]), and the groups.
+#[cfg(windows)]
+pub(crate) static TARGET_COUNTS: [std::sync::atomic::AtomicU64; 11] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 11];
+
+/// Of copies over title memory `(start, end, host bytes)`: those whose
+/// memory overlaps another's, grouped by overlap. Returns copies in such
+/// groups, their host bytes, the bytes of title memory the groups span,
+/// what the groups would save with one host allocation each as big as
+/// the memory they span (never below their largest copy), and the groups.
+pub(crate) fn shared_memory(mut ranges: Vec<(u64, u64, u64)>) -> [u64; 5] {
+    ranges.sort_unstable();
+    let mut out = [0u64; 5];
+    let mut i = 0;
+    while i < ranges.len() {
+        let (start, mut end, first) = ranges[i];
+        let (mut n, mut bytes, mut largest) = (1u64, first, first);
+        let mut j = i + 1;
+        while j < ranges.len() && ranges[j].0 < end {
+            end = end.max(ranges[j].1);
+            n += 1;
+            bytes += ranges[j].2;
+            largest = largest.max(ranges[j].2);
+            j += 1;
+        }
+        if n > 1 {
+            let span = end - start;
+            out[0] += n;
+            out[1] += bytes;
+            out[2] += span;
+            out[3] += bytes.saturating_sub(span.max(largest));
+            out[4] += 1;
+        }
+        i = j;
+    }
+    out
+}
+
 /// The budget's count line (with the memory lines): what of the host
 /// copies the title fills could leave the card, and how long unread.
 #[cfg(windows)]
@@ -2482,6 +2526,22 @@ pub(crate) fn tex_budget_line() {
             cell(age, 2)
         ));
     }
+    let t: Vec<u64> = TARGET_COUNTS.iter().map(|c| c.load(Relaxed)).collect();
+    let mb = |b: u64| b >> 20;
+    tracing::info!(
+        "texture budget count, copies the host renders to or writes: {} alive, {} MB; idle >= 4 frames {} MB, >= 1 s {} MB, >= 5 s {} MB, >= 30 s {} MB; over title memory another of them shares: {} copies in {} groups, {} MB of copies over {} MB of memory, sharing it would save {} MB",
+        t[0],
+        mb(t[1]),
+        mb(t[2]),
+        mb(t[3]),
+        mb(t[4]),
+        mb(t[5]),
+        t[6],
+        t[10],
+        mb(t[7]),
+        mb(t[8]),
+        mb(t[9])
+    );
     let filled = KINDS[1].load(Relaxed);
     let all = HOST_TEXTURES[1].load(Relaxed);
     tracing::info!(
@@ -2524,6 +2584,9 @@ pub(crate) fn let_go_idle() {
     // `VICTORY_TEX_BUDGET=count`: this sweep's count ([`BUDGET_AGES`]).
     let counting = tex_budget_count();
     let mut ages = [0u64; 30];
+    // The copies the host renders to or writes ([`TARGET_COUNTS`]).
+    let mut targets = [0u64; 6];
+    let mut target_ranges: Vec<(u64, u64, u64)> = Vec::new();
     // Stage B: copies only slots hold, unused for the idle time (the
     // title texture, the host texture, its bytes, its last use).
     let evict = tex_budget_evict();
@@ -2540,6 +2603,23 @@ pub(crate) fn let_go_idle() {
         // lock held here (`Drop for Resource`).
         let r = unsafe { &*(at as *const Resource) };
         if !fills(&r.desc) || crate::texture::host_wrote(at) {
+            if counting {
+                let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((host, _)) = made.as_ref() {
+                    let used = r.host.used.load(Relaxed);
+                    targets[0] += 1;
+                    targets[1] += host.bytes;
+                    for (k, ms) in [0u64, 1_000, 5_000, 30_000].into_iter().enumerate() {
+                        if crate::host::long_ago(used, ms, BUDGET_AGE_FRAMES) {
+                            targets[2 + k] += host.bytes;
+                        }
+                    }
+                    if let Some(info) = footprint(&r.desc) {
+                        let start = r.data() as u64;
+                        target_ranges.push((start, start + info.size, host.bytes));
+                    }
+                }
+            }
             continue;
         }
         let gone = {
@@ -2617,6 +2697,10 @@ pub(crate) fn let_go_idle() {
     }
     if counting {
         for (c, n) in BUDGET_AGES.iter().zip(ages) {
+            c.store(n, Relaxed);
+        }
+        let shared = shared_memory(target_ranges);
+        for (c, n) in TARGET_COUNTS.iter().zip(targets.into_iter().chain(shared)) {
             c.store(n, Relaxed);
         }
     }
@@ -4052,6 +4136,32 @@ static RESOURCE_FUNCTIONS: Table<32> = {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// Targets over overlapping title memory are grouped; alone they are
+    /// not counted. A group saves its copies' bytes less the memory it
+    /// spans, never less than its largest copy.
+    #[test]
+    fn targets_sharing_title_memory_are_grouped_and_their_saving_sized() {
+        const M: u64 = 1 << 20;
+        let ranges = vec![
+            // A group of three over 0..10 MB (8 + 6 + 4 MB of copies).
+            (0, 8 * M, 8 * M),
+            (2 * M, 8 * M, 6 * M),
+            (6 * M, 10 * M, 4 * M),
+            // Alone.
+            (20 * M, 24 * M, 4 * M),
+            // Two over the same 2 MB, each copy larger than the memory.
+            (30 * M, 32 * M, 3 * M),
+            (30 * M, 32 * M, 3 * M),
+        ];
+        let [copies, bytes, span, saving, groups] = shared_memory(ranges);
+        assert_eq!((copies, groups), (5, 2));
+        assert_eq!(bytes, 24 * M);
+        assert_eq!(span, 12 * M);
+        // 18 - 10 for the first group; 6 - max(2, 3) for the second.
+        assert_eq!(saving, 8 * M + 3 * M);
+        assert_eq!(shared_memory(Vec::new()), [0; 5]);
+    }
 
     type Release = extern "system" fn(This) -> u32;
     type Map = extern "system" fn(This, u32, *const c_void, *mut *mut u8) -> HRESULT;

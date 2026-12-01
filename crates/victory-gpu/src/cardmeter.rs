@@ -85,6 +85,10 @@ struct Meter {
     /// The same by pipeline ([`begin_named`]): the times it was bound and
     /// the microseconds until the next one was.
     by_pipeline: std::collections::HashMap<String, (u64, u64)>,
+    /// The same lists by the title's queue they were submitted on
+    /// ([`submitted_on`]): its direct queue, its compute queue, not known;
+    /// lists and microseconds.
+    by_queue: [(u64, u64); 3],
     /// Frames since the last table.
     frames: u64,
     /// What each place held when it was last read: a place the card has
@@ -174,6 +178,7 @@ fn make() -> Option<Meter> {
             names: Default::default(),
             by_name: Default::default(),
             by_pipeline: Default::default(),
+            by_queue: [(0, 0); 3],
             frames: 0,
             seen: vec![(0, 0); PAIRS as usize],
         })
@@ -181,6 +186,24 @@ fn make() -> Option<Meter> {
 }
 
 /// A list of `kind` begins here: the first timestamp of a pair.
+/// The title's queue each timed list was submitted on, by its pair
+/// (async-compute step 0, gpu 12-01: how much of the title's card time is
+/// on its compute queue at the house; 355 put ~2.5 ms there in mission1).
+static ON_QUEUE: Mutex<Option<std::collections::HashMap<u32, bool>>> = Mutex::new(None);
+
+/// The list timed by `pair` (a [`Span`]'s raw place) was submitted on the
+/// title's compute queue (`compute`) or another.
+pub(crate) fn submitted_on(pair: u32, compute: bool) {
+    if pair == u32::MAX || !on() {
+        return;
+    }
+    let mut map = ON_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let map = map.get_or_insert_with(Default::default);
+    if map.len() < PAIRS as usize {
+        map.insert(pair, compute);
+    }
+}
+
 pub(crate) fn begin(list: &ID3D12GraphicsCommandList, kind: Kind) -> Span {
     if !on() {
         return Span::NONE;
@@ -336,6 +359,18 @@ pub(crate) fn collect() {
             Kind::Lists => {
                 add(T::CardListsUs, us);
                 add(T::CardLists, 1);
+                let queue = ON_QUEUE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_mut()
+                    .and_then(|m| m.remove(&pair));
+                let q = &mut m.by_queue[match queue {
+                    Some(false) => 0,
+                    Some(true) => 1,
+                    None => 2,
+                }];
+                q.0 += 1;
+                q.1 += us;
                 if let Some(name) = m.names.remove(&pair) {
                     let e = m.by_name.entry(name).or_insert((0, 0));
                     e.0 += 1;
@@ -364,6 +399,22 @@ pub(crate) fn collect() {
             table.iter().map(|&(_, (n, _))| n).sum::<u64>() as f64 / frames,
             table.len()
         );
+        {
+            let q = std::mem::replace(&mut m.by_queue, [(0, 0); 3]);
+            let cell = |(n, us): (u64, u64)| {
+                format!(
+                    "{:.2} ms in {:.1} lists",
+                    us as f64 / 1e3 / frames,
+                    n as f64 / frames
+                )
+            };
+            tracing::info!(
+                "card time of the title's lists by the title's queue they were sent on, per frame: its direct queue {}, its compute queue {}, not known {}",
+                cell(q[0]),
+                cell(q[1]),
+                cell(q[2])
+            );
+        }
         for (name, (n, us)) in table.into_iter().take(24) {
             tracing::info!(
                 "  card {:6.2} ms a frame in {:5.1} lists: {name}",
