@@ -1181,13 +1181,20 @@ mod tests {
                 imdct_half(&input, &mut plain, scale);
                 imdct_half_tables(&input, &mut table, scale, &mut scratch);
                 assert!(
-                    plain.iter().zip(&table).all(|(a, b)| a.to_bits() == b.to_bits()),
+                    plain
+                        .iter()
+                        .zip(&table)
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
                     "n {n} round {round}"
                 );
             }
         }
         for exp in -1100..1100 {
-            assert_eq!(quant_step(exp).to_bits(), 10f32.powf(exp as f32 / 20.0).to_bits(), "{exp}");
+            assert_eq!(
+                quant_step(exp).to_bits(),
+                10f32.powf(exp as f32 / 20.0).to_bits(),
+                "{exp}"
+            );
         }
     }
 

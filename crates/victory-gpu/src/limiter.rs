@@ -614,9 +614,14 @@ mod tests {
                 "mov rbp, 0x2222",
                 "mov rsi, 0x3333",
                 "mov rdi, 0x4444",
-                "sub rsp, 0x28",
+                // The asm starts 16-aligned and four pushes keep it so; 0x20
+                // (shadow space only) keeps it at the call, so `entry` gets
+                // rsp 8 mod 16 as from the title's call and `wait` an
+                // aligned stack. (0x28 left `wait` 8 off: its Rust code's
+                // aligned stores faulted with mimalloc, reaudit 12-01.)
+                "sub rsp, 0x20",
                 "call {entry}",
-                "add rsp, 0x28",
+                "add rsp, 0x20",
                 "xor eax, eax",
                 "cmp rbx, 0x1111",
                 "jne 2f",
