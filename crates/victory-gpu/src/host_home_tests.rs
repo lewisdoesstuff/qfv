@@ -46,7 +46,7 @@ fn get(at: usize, len: usize) -> Vec<u8> {
 /// queue would have it. On the CPU the second's copy would have run before
 /// the first list's read.
 #[test]
-fn warp_two_lists_copying_into_one_block_each_read_their_own() {
+fn gpu_two_lists_copying_into_one_block_each_read_their_own() {
     let Some((host, at)) = warp_arena(4 << 20) else {
         return;
     };
@@ -94,7 +94,7 @@ fn warp_two_lists_copying_into_one_block_each_read_their_own() {
 /// Refused, left to the CPU as before: the recording does not take the
 /// switch, the destination is not class C, the source is not home memory.
 #[test]
-fn copies_the_card_cannot_do_are_left_to_the_cpu() {
+fn gpu_copies_the_card_cannot_do_are_left_to_the_cpu() {
     let Some((host, at)) = warp_arena(2 << 20) else {
         return;
     };
@@ -126,7 +126,7 @@ fn copies_the_card_cannot_do_are_left_to_the_cpu() {
 /// bytes the recording copied on the card, or as a CPU step of the
 /// submission over them, is counted.
 #[test]
-fn class_c_constants_in_place_and_what_is_out_of_order_counted() {
+fn gpu_class_c_constants_in_place_and_what_is_out_of_order_counted() {
     let Some((host, at)) = warp_arena(2 << 20) else {
         return;
     };
@@ -194,7 +194,7 @@ fn class_c_constants_in_place_and_what_is_out_of_order_counted() {
 /// cannot read in place): each fill, done on the card in the queue's order,
 /// holds its own recording's constants.
 #[test]
-fn warp_fills_over_card_copies_are_the_cards_in_order() {
+fn gpu_fills_over_card_copies_are_the_cards_in_order() {
     let Some((host, at)) = warp_arena(4 << 20) else {
         return;
     };
