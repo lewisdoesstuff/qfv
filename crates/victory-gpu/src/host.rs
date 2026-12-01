@@ -8684,14 +8684,21 @@ impl HostList {
             (real != *first)
                 .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
         }));
-        // Copies of targets on the pool of physical pages: the card's tiles
-        // are theirs from here (`crate::alias_targets`), ahead of the moves.
+        // Copies of targets on the pool of physical pages whose tiles another
+        // copy had since: theirs from here (`crate::alias_targets`), with an
+        // aliasing barrier ahead of the moves and a discard after them (in
+        // the state the list starts them in).
+        let mut discards: Vec<(std::sync::Arc<crate::resource::HostTexture>, u32)> = Vec::new();
         if crate::alias_targets::barriers() {
-            let aliased: Vec<D3D12_RESOURCE_BARRIER> = states
-                .values()
-                .filter(|(_, _, copy)| copy.is_pooled())
-                .map(|(_, _, copy)| crate::alias_targets::aliasing(&copy.texture))
-                .collect();
+            let mut aliased: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+            for (first, _, copy) in states.values() {
+                if let Some(p) = copy.pooled()
+                    && crate::alias_targets::claim(p)
+                {
+                    aliased.push(crate::alias_targets::aliasing(&copy.texture));
+                    discards.push((copy.clone(), *first));
+                }
+            }
             if !aliased.is_empty() {
                 barriers.splice(0..0, aliased);
             }
@@ -8738,6 +8745,11 @@ impl HostList {
                 }
                 if !barriers.is_empty() {
                     list.ResourceBarrier(&barriers);
+                }
+                for (copy, first) in &discards {
+                    if crate::alias_targets::discard_takes(*first) {
+                        list.DiscardResource(&copy.texture, None);
+                    }
                 }
                 if gathered {
                     // The slots must hold clamped records before a draw

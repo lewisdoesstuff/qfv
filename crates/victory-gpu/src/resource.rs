@@ -1166,6 +1166,11 @@ impl HostTexture {
     pub(crate) fn is_pooled(&self) -> bool {
         self.pooled.is_some()
     }
+
+    /// Its tiles of the pool of physical pages, if it is on it.
+    pub(crate) fn pooled(&self) -> Option<&crate::alias_targets::Pooled> {
+        self.pooled.as_ref()
+    }
 }
 
 /// Host textures made since the start ([`HostTexture::generation`]).

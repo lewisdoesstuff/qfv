@@ -28,6 +28,19 @@
 //!   back (tiles.rs `keep_on`'s faults).
 //! - Mapped on the queue when the copy is made, so ahead of every list
 //!   that names it.
+//! - Ownership (alias3, run 984: blocks of garbage in the water with a
+//!   barrier on every use and no initialisation): the prelude claims each
+//!   pool tile a copy has for it, in submission order ([`claim`]). Only when
+//!   another copy (or none) had any of them does the copy get the aliasing
+//!   barrier, and then `DiscardResource` once it is in a writable state:
+//!   Direct3D asks a target or depth texture that takes over memory to be
+//!   initialised (clear, copy or discard) before it is used, or its
+//!   compression data is another's. A copy used list after list keeps its
+//!   contents and gets neither. Changes between two copies whose title
+//!   memory overlaps by address (the title reading the same pages as two
+//!   formats: there a discard loses what it means to read) are counted
+//!   apart. `VICTORY_ALIAS_TARGETS_VA=0` (launch time) leaves a copy off
+//!   the pool when its title memory overlaps a pooled copy's by address.
 //! - An aliasing barrier of our own (nothing before, the copy after) for
 //!   every copy on the pool a list uses, in the list's state prelude
 //!   (`host.rs` `HostList::prelude`), which runs on the queue right ahead
@@ -114,7 +127,7 @@ fn capacity() -> u32 {
 /// full, the card's refusal; copies alive; their tiles; of those, tiles
 /// shared with the title's page (keyed) and tiles of their own (private);
 /// the title's aliasing barriers.
-pub(crate) static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+pub(crate) static STATS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 const MADE: usize = 0;
 const NOT_PHYSICAL: usize = 1;
 const NOT_ALIGNED: usize = 2;
@@ -126,6 +139,7 @@ const TILES: usize = 7;
 const KEYED: usize = 8;
 const PRIVATE: usize = 9;
 const TITLE_ALIASING: usize = 10;
+const VA: usize = 11;
 
 /// The pool's bookkeeping: tiles by physical page, with how many host
 /// tiles are mapped to each, and the free ones. Plain numbers, so the
@@ -223,6 +237,78 @@ pub(crate) struct Pooled {
     tiles: Vec<u32>,
     /// Its number in [`LIVE`].
     id: u64,
+    /// Its title memory.
+    start: u64,
+    len: u64,
+}
+
+/// The owner of each pool tile: the number of the copy that last claimed
+/// it, plus one (0: none yet).
+static OWNERS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// Since the line before: claims that took tiles from another copy (or
+/// none), of them from a copy whose title memory overlaps by address,
+/// discards recorded, and claims whose copy was not in a state a discard
+/// takes.
+static CLAIMS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// At a list's state prelude, in submission order: the pool tiles of
+/// `p` are its own from here. Whether any of them was another copy's (or
+/// nobody's) since `p` last claimed them: then the copy needs the aliasing
+/// barrier and initialising.
+pub(crate) fn claim(p: &Pooled) -> bool {
+    let me = p.id + 1;
+    let mut before: Vec<u64> = Vec::new();
+    {
+        let mut owners = OWNERS.lock().unwrap_or_else(|e| e.into_inner());
+        if owners.is_empty() {
+            owners.resize(capacity() as usize, 0);
+        }
+        for &t in &p.tiles {
+            let Some(o) = owners.get_mut(t as usize) else {
+                continue;
+            };
+            if *o != me {
+                if *o != 0 && !before.contains(o) {
+                    before.push(*o);
+                }
+                *o = me;
+            }
+        }
+    }
+    // A first claim initialises the copy whoever had its tiles.
+    let changed =
+        !before.is_empty() || FIRST.lock().unwrap_or_else(|e| e.into_inner()).insert(p.id);
+    if changed {
+        CLAIMS[0].fetch_add(1, Relaxed);
+        if !before.is_empty() {
+            let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+            let end = p.start + p.len;
+            if before.iter().any(|o| {
+                live.get(&(o - 1))
+                    .is_some_and(|&(s, l, _, _)| s < end && p.start < s + l)
+            }) {
+                CLAIMS[1].fetch_add(1, Relaxed);
+            }
+        }
+    }
+    changed
+}
+
+/// Copies that have claimed their tiles at least once (their first claim
+/// initialises them, whoever had the tiles).
+static FIRST: Mutex<std::collections::BTreeSet<u64>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+/// Whether a discard takes a copy in host state `state`: render target,
+/// depth write, unordered access.
+pub(crate) fn discard_takes(state: u32) -> bool {
+    const RENDER_TARGET: u32 = 0x4;
+    const UNORDERED: u32 = 0x8;
+    const DEPTH_WRITE: u32 = 0x10;
+    let ok = state == RENDER_TARGET || state == UNORDERED || state == DEPTH_WRITE;
+    CLAIMS[if ok { 2 } else { 3 }].fetch_add(1, Relaxed);
+    ok
 }
 
 /// The copies on the pool by number: their title memory and the pages it
@@ -273,6 +359,10 @@ impl Drop for Pooled {
         LIVE.lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.id);
+        FIRST
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
         if let Some((_, pool)) = POOL.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             pool.give(&self.keys, &self.tiles);
         }
@@ -303,6 +393,17 @@ fn refuse(why: usize) -> Option<Pooled> {
 pub(crate) fn pool(texture: &ID3D12Resource, start: u64, len: u64) -> Option<Pooled> {
     if start % TILE != 0 {
         return refuse(NOT_ALIGNED);
+    }
+    if !va_shared_ok() {
+        let end = start + len;
+        let overlaps = LIVE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|&(s, l, _, _)| s < end && start < s + l);
+        if overlaps {
+            return refuse(VA);
+        }
     }
     let pages = len.div_ceil(TILE) as usize;
     let keys = crate::resource::physical_pages(start, len);
@@ -416,7 +517,13 @@ pub(crate) fn pool(texture: &ID3D12Resource, start: u64, len: u64) -> Option<Poo
     LIVE.lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(id, (start, len, keys.clone(), false));
-    Some(Pooled { keys, tiles, id })
+    Some(Pooled {
+        keys,
+        tiles,
+        id,
+        start,
+        len,
+    })
 }
 
 /// The bytes of the pool's heap once made (0 before): the card's memory
@@ -463,6 +570,14 @@ pub(crate) fn aliasing(copy: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
     }
 }
 
+/// Whether a copy whose title memory overlaps a pooled copy's by address
+/// may go on the pool too (`VICTORY_ALIAS_TARGETS_VA`, launch time, on;
+/// `=0` leaves it off).
+fn va_shared_ok() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_ALIAS_TARGETS_VA").is_some_and(|v| v == "0"))
+}
+
 /// The card refused the reserved texture: counted.
 pub(crate) fn refused() {
     STATS[REFUSED].fetch_add(1, Relaxed);
@@ -493,6 +608,8 @@ pub(crate) fn line(frames: f64) {
     );
     let aliasing = per(TITLE_ALIASING);
     let ours = OURS.swap(0, Relaxed) as f64 / frames;
+    let va = per(VA);
+    let claims: [f64; 4] = std::array::from_fn(|i| CLAIMS[i].swap(0, Relaxed) as f64 / frames);
     let now = |i: usize| STATS[i].load(Relaxed);
     let used = POOL
         .lock()
@@ -501,7 +618,11 @@ pub(crate) fn line(frames: f64) {
         .map_or(0, |(_, p)| u64::from(p.used()));
     let mb = |tiles: u64| tiles * TILE >> 20;
     tracing::info!(
-        "alias targets (VICTORY_ALIAS_TARGETS) per frame: {made:.1} copies made on the pool; refused {not_physical:.1} not all on physical pages, {not_aligned:.1} not on a page, {shape:.1} shape, {full:.1} pool full, {refused:.1} by the card; {aliasing:.1} title aliasing barriers, {ours:.1} of ours in preludes. Now: {} copies on the pool, {} MB of their tiles ({} MB on the title's pages, {} MB their own) on {} MB of the pool's {} MB; since the start, copies found over other pages than they were made over {} (of them no longer all mapped {})",
+        "alias targets (VICTORY_ALIAS_TARGETS) per frame: {made:.1} copies made on the pool; refused {not_physical:.1} not all on physical pages, {not_aligned:.1} not on a page, {shape:.1} shape, {full:.1} pool full, {refused:.1} by the card; {va:.1} overlapping a pooled copy by address (VICTORY_ALIAS_TARGETS_VA=0); {aliasing:.1} title aliasing barriers, {ours:.1} of ours in preludes; copies taking tiles over {:.1} ({:.1} from a copy over the same title addresses), discarded {:.1}, not in a state a discard takes {:.1}. Now: {} copies on the pool, {} MB of their tiles ({} MB on the title's pages, {} MB their own) on {} MB of the pool's {} MB; since the start, copies found over other pages than they were made over {} (of them no longer all mapped {})",
+        claims[0],
+        claims[1],
+        claims[2],
+        claims[3],
         now(ALIVE),
         mb(now(TILES)),
         mb(now(KEYED)),
