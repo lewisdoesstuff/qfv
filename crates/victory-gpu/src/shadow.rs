@@ -7115,7 +7115,7 @@ mod change_log_tests {
     }
 
     #[test]
-    fn a_change_touches_only_asks_within_its_memory() {
+    fn serial_a_change_touches_only_asks_within_its_memory() {
         let from = count();
         // A buffer registered over [0x10000, 0x20000).
         tables_changed_over(Changed::Register, 0x10000, 0x20000);
@@ -7133,7 +7133,7 @@ mod change_log_tests {
     }
 
     #[test]
-    fn the_log_tells_nothing_it_no_longer_holds() {
+    fn serial_the_log_tells_nothing_it_no_longer_holds() {
         let from = count();
         for i in 0..=CHANGES_LOOKED_BACK {
             tables_changed_over(Changed::LooseWindow, 0x1000 * i, 0x1000 * i + 0x100);
@@ -7155,7 +7155,7 @@ mod change_log_tests {
     }
 
     #[test]
-    fn a_remembered_answer_lives_past_changes_elsewhere_only_when_ranged() {
+    fn serial_a_remembered_answer_lives_past_changes_elsewhere_only_when_ranged() {
         let mut f = Front::<u32>::new();
         let a = Arc::new(7);
         let key = (0x40_0000, 0x100, false);
