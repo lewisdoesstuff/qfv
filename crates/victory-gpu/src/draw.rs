@@ -2059,6 +2059,7 @@ impl State {
                 );
             }
             STORES.set(t.stores);
+            crate::t2bind::shader(t.computed);
             let made = self.tables(
                 list,
                 &t.used,
@@ -3413,6 +3414,23 @@ impl State {
         self.pipeline
     }
 
+    /// `VICTORY_EI_RUNS`' key (`crate::ei_runs`): the pipeline, and for
+    /// draws the render targets, depth and topology; the tables bound.
+    pub(crate) fn run_key(&self, compute: bool) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (self.pipeline, compute).hash(&mut h);
+        if !compute {
+            (&self.target_handles, self.depth_handle, self.topology).hash(&mut h);
+        }
+        for (i, root) in self.roots_ref(compute).iter().enumerate() {
+            if let Root::Table(table) = root {
+                (i, *table).hash(&mut h);
+            }
+        }
+        h.finish()
+    }
+
     /// Runs a dispatch on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32) {
         // It may write the arguments a window holds clamped.
@@ -4362,6 +4380,9 @@ impl State {
             #[cfg(feature = "diagnostics")]
             if crate::t2census::readers_on() {
                 crate::t2census::table_bind(true, n);
+            }
+            if crate::t2bind::on() {
+                crate::t2bind::table(slot, n, entries, &selected);
             }
             let last = table.checked_add(u64::from(n - 1) * 32);
             if n > host.dynamic_slots() || last.and_then(|handle| heap.index(handle)).is_none() {

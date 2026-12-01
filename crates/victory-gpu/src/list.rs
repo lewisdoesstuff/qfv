@@ -1142,6 +1142,7 @@ const UAV_BARRIER: Barrier = Barrier {
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     defer!(this => 0; [count]; [barriers * count]; barrier(this, count, barriers));
+    crate::ei_runs::other();
     // (Counted where it runs, not where a deferred call is queued.)
     crate::indirect_hoist::barrier_made(2);
     crate::indirect_hoist::barriers_asked(count);
@@ -1240,6 +1241,7 @@ extern "system" fn copy_buffer_region(
 ) {
     defer!(this => (); [dst, dst_offset, src, src_offset, len]; []; copy_buffer_region(this, dst, dst_offset, src, src_offset, len));
     crate::barrier_census::command();
+    crate::ei_runs::other();
     crate::defer_note!(
         this,
         "copy_buffer_region",
@@ -1286,6 +1288,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
     defer!(this => (); [dst, src]; []; copy_resource(this, dst, src));
     crate::defer_note!(this, "copy_resource", [dst as usize, src as usize], []);
     crate::barrier_census::command();
+    crate::ei_runs::other();
     #[cfg(windows)]
     {
         let Some(list) = host_list(this) else {
@@ -1390,6 +1393,7 @@ extern "system" fn copy_texture_region(
         [(dst, 1), (src, 1), (source_box, 1)]
     );
     crate::barrier_census::command();
+    crate::ei_runs::other();
     #[cfg(windows)]
     {
         use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
@@ -1646,6 +1650,7 @@ extern "system" fn resolve(
 ) {
     defer!(this => (); [dst, dst_sub, src, src_sub, format]; []; resolve(this, dst, dst_sub, src, src_sub, format));
     crate::barrier_census::command();
+    crate::ei_runs::other();
     crate::defer_note!(
         this,
         "resolve",
@@ -1737,6 +1742,7 @@ extern "system" fn clear_rtv(
     rects: *const Rect,
 ) {
     defer!(this => (); [handle, count]; [color * 1, rects * count]; clear_rtv(this, handle, color, count, rects));
+    crate::ei_runs::other();
     crate::defer_note!(
         this,
         "clear_rtv",
@@ -1794,6 +1800,7 @@ extern "system" fn clear_dsv(
     rects: *const Rect,
 ) {
     defer!(this => (); [handle, flags, depth, stencil, count]; [rects * count]; clear_dsv(this, handle, flags, depth, stencil, count, rects));
+    crate::ei_runs::other();
     crate::defer_note!(
         this,
         "clear_dsv",
@@ -2336,6 +2343,7 @@ mod state {
 fn count_draw() {
     DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     crate::barrier_census::command();
+    crate::ei_runs::other();
 }
 
 /// Draws of the kinds the host does not run yet (indirect, mesh), and
@@ -2385,6 +2393,8 @@ extern "system" fn execute_indirect(
     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
     let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
     let mut ran = false;
+    // `VICTORY_EI_RUNS`: its run key.
+    let mut run = None;
     #[cfg(windows)]
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
@@ -2421,6 +2431,9 @@ extern "system" fn execute_indirect(
         }
         with_state(this, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
+            if crate::ei_runs::on() {
+                run = Some(s.run_key(kind == DISPATCH));
+            }
         });
     } else {
         #[cfg(all(windows, feature = "diagnostics"))]
@@ -2430,6 +2443,7 @@ extern "system" fn execute_indirect(
             count.is_null() || counter.is_some()
         ));
     }
+    crate::ei_runs::indirect(this as usize, run.filter(|_| ran));
     if ran {
         return;
     }
@@ -2457,6 +2471,7 @@ static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 fn count_dispatch() {
     DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     crate::barrier_census::command();
+    crate::ei_runs::other();
 }
 #[cfg(not(windows))]
 extern "system" fn dispatch(_: This) {

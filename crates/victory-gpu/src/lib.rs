@@ -168,6 +168,7 @@ mod copy_queue;
 mod copystat;
 #[cfg(windows)]
 mod cpu_groups;
+mod ei_runs;
 #[cfg(feature = "mimalloc")]
 mod heap;
 #[cfg(windows)]
@@ -180,6 +181,7 @@ pub mod samestores;
 #[cfg(windows)]
 #[allow(dead_code)]
 mod squeeze;
+mod t2bind;
 #[cfg(windows)]
 mod vram_home;
 #[cfg(windows)]

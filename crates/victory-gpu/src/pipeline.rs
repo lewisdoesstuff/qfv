@@ -142,6 +142,9 @@ pub(crate) struct Translated {
     /// Whether the shader's code can store to buffer memory ([`stores`]);
     /// true when its code is not known.
     pub(crate) stores: bool,
+    /// The tables it reads at a computed index (`VICTORY_T2_BIND_COUNT`
+    /// at launch; else not traced).
+    pub(crate) computed: crate::t2bind::Computed,
 }
 
 #[cfg(windows)]
@@ -244,6 +247,11 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
     };
     let host = crate::shader_cache::host_shader(container)?;
     let stores = programs.is_empty() || programs.iter().any(stores);
+    let computed = if crate::t2bind::on() {
+        crate::t2bind::computed(&c, programs.iter().find(|p| p.stage == host.stage))
+    } else {
+        crate::t2bind::Computed::default()
+    };
     // The program that was translated: the first of its stage (an export
     // program only where the container has no vertex program).
     let used = programs
@@ -251,7 +259,12 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         .find(|p| p.stage == host.stage)
         .map(|p| p.used)
         .unwrap_or_default();
-    Ok(Translated { host, used, stores })
+    Ok(Translated {
+        host,
+        used,
+        stores,
+        computed,
+    })
 }
 
 /// The compute pipelines of the console's ray-tracing structure builder
