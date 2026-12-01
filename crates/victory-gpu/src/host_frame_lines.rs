@@ -511,6 +511,12 @@ impl Meter {
                 placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
             );
+            let builder = crate::draw::take_builder_dropped() as f64 / frames;
+            if builder > 0.0 {
+                tracing::info!(
+                    "  dispatches of the ray-tracing structure builder left out per frame (it is off; not missing pipelines): {builder:.0}"
+                );
+            }
             #[cfg(feature = "diagnostics")]
             {
                 crate::copystat::log(std::mem::take(&mut self.copy_stats_frames) as f64);

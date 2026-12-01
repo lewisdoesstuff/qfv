@@ -614,6 +614,15 @@ pub(crate) fn take_frame() -> Vec<String> {
 pub(crate) fn take_dropped() -> u64 {
     DROPPED.swap(0, Ordering::Relaxed)
 }
+
+/// Dispatches of the ray-tracing structure builder left out on purpose
+/// since the last call (the builder is off: `pipeline.rs` `Builder`).
+static BUILDER_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+/// See [`BUILDER_DROPPED`].
+pub(crate) fn take_builder_dropped() -> u64 {
+    BUILDER_DROPPED.swap(0, Ordering::Relaxed)
+}
 /// A root SRV's dynamic slot in a list, and the host copy it shows.
 type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
 
@@ -3535,7 +3544,9 @@ impl State {
         }
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            // Not a missing pipeline: counted apart, so the frame line's
+            // "dropped without a host pipeline" is 0 in steady play.
+            BUILDER_DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_why(

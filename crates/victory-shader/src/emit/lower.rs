@@ -3914,10 +3914,13 @@ impl<'a> Lower<'a> {
         if host_float() & 8 != 0 {
             return m;
         }
+        // A value times itself: 0 × 0 is +0 by the plain product too, and no
+        // other square is a zero the rule would change (an underflow of a
+        // non-zero factor keeps the product, +0 here).
+        if a == b {
+            return m;
+        }
         if host_float() & host_float::LEGACY != 0 {
-            if a == b {
-                return m;
-            }
             if self.s.m.float_k(a).is_none() && self.s.m.float_k(b).is_none() {
                 let (fa, fb) = (self.unary(6, a), self.unary(6, b));
                 let least = self.binary(36, fa, fb);
