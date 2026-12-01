@@ -1928,7 +1928,7 @@ fn gpu_host_float_forms_give_the_spelled_out_bits() {
 /// network that moves its faces reads indices this way). A program that
 /// moves no halves names nothing.
 #[test]
-fn halves_go_through_a_table_as_they_are_and_name_their_views() {
+fn gpu_halves_go_through_a_table_as_they_are_and_name_their_views() {
     use super::host::Stride;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_UINT;
     /// MUBUF `op vdata, vaddr, s[srsrc:srsrc+3], 0 idxen`.
@@ -2210,7 +2210,7 @@ fn half_places_are_the_descriptors_the_program_loads() {
 /// a whole float (a view of numbers the program also picks one half float
 /// out of, as hundreds of the title's pixel programs do).
 #[test]
-fn a_format_load_read_as_halves_loads_the_integer() {
+fn gpu_a_format_load_read_as_halves_loads_the_integer() {
     use super::host::Stride;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16_UINT;
     /// MUBUF `op vdata, vaddr, s[srsrc:srsrc+3], 0 idxen`.

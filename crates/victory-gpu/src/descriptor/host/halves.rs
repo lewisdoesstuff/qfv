@@ -74,6 +74,62 @@ pub(crate) fn half_inexact(view: &View) -> Option<u32> {
     (!EXACT.contains(&format)).then_some(format)
 }
 
+/// Diagnostics: each kind of view found where a shader moves halves, once:
+/// its variant, format and dimension, and what the host showed for it. A
+/// view that is neither given a twin nor a buffer of an exact format is
+/// read as unsigned integers through whatever it is.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn note(slot: u8, at: u32, view: Option<&View>) {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+    static SEEN: Mutex<Option<HashSet<(u8, u32, u32, u8)>>> = Mutex::new(None);
+    let (kind, format, dimension) = match view {
+        None => (0, 0, 0),
+        Some(View::Shader(_, Some(d))) => (1, d[0], d[1]),
+        Some(View::Shader(_, None)) => (2, 0, 0),
+        Some(View::Unordered(_, _, Some(d))) => (3, d[0], d[1]),
+        Some(View::Unordered(_, _, None)) => (4, 0, 0),
+        Some(View::Placed(_, r, d)) => (5, d[0], d[1] | r[0] << 8),
+        Some(View::Constant(..)) => (6, 0, 0),
+        Some(View::Sampler(_) | View::ConsoleSampler(_)) => (7, 0, 0),
+    };
+    let outcome = match view {
+        None => 0,
+        Some(v) if half_view(v).is_some() => 1,
+        Some(v) if half_inexact(v).is_some() => 2,
+        Some(_) => 3,
+    };
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen
+        .get_or_insert_with(HashSet::new)
+        .insert((kind, format, dimension, outcome))
+    {
+        tracing::info!(
+            slot,
+            at,
+            kind = [
+                "no view",
+                "shader",
+                "shader, no description",
+                "unordered",
+                "unordered, no description",
+                "placed",
+                "constant",
+                "sampler"
+            ][usize::from(kind)],
+            format,
+            dimension,
+            shown = [
+                "nothing",
+                "its unsigned twin",
+                "as it is: the console would convert",
+                "as it is"
+            ][usize::from(outcome)],
+            "a view where a shader moves halves (VICTORY_HALVES_AS_BITS), the first of its kind"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -169,7 +225,7 @@ mod tests {
     /// not checked (1 pattern of 65,536 on the cards tried: the network
     /// that moves the title's faces computed zeros).
     #[test]
-    fn halves_cross_an_unsigned_buffer_view_unchanged() {
+    fn gpu_halves_cross_an_unsigned_buffer_view_unchanged() {
         const MOVES: &str = r#"
 #define RS "DescriptorTable(UAV(u0, numDescriptors=2))"
 #ifdef BY_FLOATS

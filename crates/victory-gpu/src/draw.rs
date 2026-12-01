@@ -4357,7 +4357,10 @@ impl State {
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
                 continue;
             };
-            let Some(view) = crate::descriptor::view(table + u64::from(at) * 4) else {
+            let view = crate::descriptor::view(table + u64::from(at) * 4);
+            #[cfg(feature = "diagnostics")]
+            crate::descriptor::host::half_note(slot, at, view.as_ref());
+            let Some(view) = view else {
                 continue;
             };
             if crate::descriptor::host::half_view(&view).is_some() {

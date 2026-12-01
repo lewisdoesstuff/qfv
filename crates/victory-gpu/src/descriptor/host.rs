@@ -30,6 +30,8 @@ mod record_views_tests;
 
 /// Unsigned twins of 16-bit buffer views (`VICTORY_HALVES_AS_BITS`).
 mod halves;
+#[cfg(feature = "diagnostics")]
+pub(crate) use halves::note as half_note;
 pub(crate) use halves::{half_inexact, half_view};
 mod slots;
 pub(crate) mod table_views;
