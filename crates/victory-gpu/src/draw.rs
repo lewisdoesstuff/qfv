@@ -4529,7 +4529,10 @@ impl State {
             // the title's filler wrote was made in a run of our ring when
             // the filler returned; bound there, with its constants refreshed
             // and its entries made readable as for a table found again.
+            // (Not a table a shader moves halves through: its home holds the
+            // title's formats, `VICTORY_HALVES_AS_BITS`.)
             if crate::descriptor::host::homes::on()
+                && !halved_slot
                 && let Some(title) = heap.index(table)
                 && let Some(first) = crate::descriptor::host::homes::bind(
                     host,
