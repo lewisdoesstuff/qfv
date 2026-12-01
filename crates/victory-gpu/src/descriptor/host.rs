@@ -1067,10 +1067,36 @@ pub(crate) static REFUSED_VIEWS: std::sync::atomic::AtomicU64 =
 /// after that): for passes that make many views, to name the one that did
 /// it.
 pub(crate) fn device_removed() -> Option<String> {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    // `VICTORY_QUIET_SYSCALLS`: `GetDeviceRemovedReason` is a graphics-
+    // kernel call (1.7 ms a frame from heap passes and every bind, run 961):
+    // asked at most once a millisecond process-wide, and once gone, gone
+    // (the reason kept). The relay's landing checks still catch a removal
+    // within one landing.
+    static GONE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    static LAST_MS: AtomicU64 = AtomicU64::new(u64::MAX);
+    let quiet = crate::quiet_syscalls();
+    if quiet {
+        if let Some(why) = GONE.get() {
+            return Some(why.clone());
+        }
+        let now = crate::host::now_ms();
+        let last = LAST_MS.load(Relaxed);
+        if last != u64::MAX && now.saturating_sub(last) < 1 {
+            return None;
+        }
+        if LAST_MS.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+            return None;
+        }
+    }
     let host = host()?;
     // SAFETY: a plain query.
     let reason = unsafe { host.device.GetDeviceRemovedReason() };
-    reason.err().map(|e| e.to_string())
+    let why = reason.err().map(|e| e.to_string());
+    if quiet && let Some(why) = &why {
+        let _ = GONE.set(why.clone());
+    }
+    why
 }
 
 /// Writes of title view-heap slots with a placed texture view and with a

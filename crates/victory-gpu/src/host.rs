@@ -2535,6 +2535,9 @@ struct Deferred {
     /// the bytes taken of the last.
     card_scratch: Vec<crate::home_consts::Chunk>,
     card_used: u64,
+    /// `VICTORY_POOL_BUFFERS`: the pooled buffers (also in `uploads` or
+    /// `backs`) given back at the reset (`crate::buffer_pool`).
+    pooled: Vec<crate::buffer_pool::Held>,
 }
 
 impl Deferred {
@@ -2550,6 +2553,7 @@ impl Deferred {
 
 impl Drop for Deferred {
     fn drop(&mut self) {
+        crate::buffer_pool::give_all(&mut self.pooled);
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
         crate::home_consts::give_back(&mut self.card_scratch);
@@ -2634,6 +2638,8 @@ impl Drop for Recycle {
         keep!(home_card_copies);
         crate::home_consts::give_back(&mut d.card_scratch);
         free!(card_used);
+        crate::buffer_pool::give_all(&mut d.pooled);
+        keep!(pooled);
         let mut pool = DEFERRED_POOL.lock().unwrap_or_else(|e| e.into_inner());
         if pool.len() < DEFERRED_POOL_MOST && crate::alloc_free::on() {
             pool.push(Emptied(fresh));
@@ -2678,6 +2684,7 @@ mod recycle_tests {
             home_card_copies: _,
             card_scratch: _,
             card_used: _,
+            pooled: _,
         } = &d;
     }
 
@@ -9254,10 +9261,41 @@ impl HostList {
     ///
     /// shortcut: one buffer per copy; pool them once uploads are frequent.
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        if let Some((buffer, data)) = self.pooled_upload(host, size) {
+            return Some((buffer, data));
+        }
         let (buffer, data) = host.upload_buffer(size)?;
         name_frame(&buffer, || format!("list upload {size:#x}"));
         self.deferred().hold_upload(buffer.clone(), size);
         Some((buffer, data))
+    }
+
+    /// `VICTORY_POOL_BUFFERS`: an upload buffer of at least `size` bytes
+    /// from `crate::buffer_pool`, held until the reset and given back then.
+    fn pooled_upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        if !crate::buffer_pool::on() {
+            return None;
+        }
+        let (held, data) = crate::buffer_pool::upload(host, size)?;
+        let buffer = held.buffer().clone();
+        let mut d = self.deferred();
+        d.hold_upload(buffer.clone(), size);
+        d.pooled.push(held);
+        Some((buffer, data))
+    }
+
+    /// `VICTORY_POOL_BUFFERS`: a read-back buffer of at least `size` bytes
+    /// for a copy into it, held until the reset (as [`Self::defer_read_back`]
+    /// holds one) and given back to `crate::buffer_pool` then. None: off, too
+    /// big, or none made (the caller makes its own).
+    pub(crate) fn pooled_read_back(&self, host: &Host, size: u64) -> Option<ID3D12Resource> {
+        if !crate::buffer_pool::on() {
+            return None;
+        }
+        let held = crate::buffer_pool::read_back(host, size)?;
+        let buffer = held.buffer().clone();
+        self.deferred().pooled.push(held);
+        Some(buffer)
     }
 
     /// `len` bytes of upload memory (256-byte aligned) until the list is
@@ -9277,6 +9315,12 @@ impl HostList {
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let len = len.max(1).next_multiple_of(256);
         if len > SCRATCH_CHUNK {
+            drop(s);
+            if let Some((buffer, data)) = self.pooled_upload(host, len) {
+                // SAFETY: a live buffer.
+                let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+                return Some(f(&buffer, 0, gpu, data));
+            }
             let (buffer, data) = host.upload_buffer(len)?;
             name_frame(&buffer, || format!("list scratch {len:#x}"));
             // SAFETY: a live buffer.

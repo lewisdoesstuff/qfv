@@ -424,6 +424,7 @@ impl Meter {
                 slow[2] as f64 / 1e3
             );
             video_memory_line();
+            crate::buffer_pool::line();
             crate::resource::tex_budget_line();
             // `VICTORY_HEAP_PRIORITY`'s A/B: the heap pass's joins and
             // whether the title's threads lose processor time.

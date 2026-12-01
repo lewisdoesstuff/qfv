@@ -2648,6 +2648,41 @@ fn by_query() -> bool {
 /// A page that is committed and may not be read counts as not there, which
 /// is what the callers ask for: they read or write the memory next.
 fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
+    const KERNEL_PAGE: usize = 4096;
+    if !crate::page_cache::on() || len == 0 || crate::vram_home::inside(at, len) {
+        return readable_asked(at, len, all);
+    }
+    // `VICTORY_PAGE_CACHE`: pages noted there are not asked about; each
+    // run of the others is, and noted if all of it is there.
+    let (first, last) = (at / KERNEL_PAGE, at.saturating_add(len - 1) / KERNEL_PAGE);
+    let of = last - first + 1;
+    let now = crate::host::now_ms();
+    let known: Vec<bool> = (first..=last)
+        .map(|page| crate::page_cache::known(page, now))
+        .collect();
+    let mut there = known.iter().filter(|&&k| k).count();
+    let mut i = 0;
+    while i < known.len() {
+        if known[i] {
+            i += 1;
+            continue;
+        }
+        let end = known[i..].iter().position(|&k| k).map_or(known.len(), |n| i + n);
+        let asked = crate::page_cache::generation();
+        let (t, n) = readable_asked((first + i) * KERNEL_PAGE, (end - i) * KERNEL_PAGE, all);
+        there += t;
+        if t == n {
+            crate::page_cache::note(first + i..first + end, asked, now);
+        } else if all {
+            return (there.min(of - 1), of);
+        }
+        i = end;
+    }
+    (there, of)
+}
+
+/// [`readable`], every page asked of the kernel.
+fn readable_asked(at: usize, len: usize, all: bool) -> (usize, usize) {
     use windows_sys::Win32::System::ProcessStatus::{
         K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION,
     };
@@ -2867,6 +2902,44 @@ fn pages_there(at: &[usize], out: &mut Vec<bool>) {
 
 /// [`pages_there`] of memory not home memory.
 fn pages_there_asked(at: &[usize], out: &mut Vec<bool>) {
+    const KERNEL_PAGE: usize = 4096;
+    if !crate::page_cache::on() {
+        return pages_there_kernel(at, out);
+    }
+    // `VICTORY_PAGE_CACHE`: pages noted there are not asked about; those
+    // asked and found there are noted.
+    let now = crate::host::now_ms();
+    let known: Vec<bool> = at
+        .iter()
+        .map(|&a| crate::page_cache::known(a / KERNEL_PAGE, now))
+        .collect();
+    if !known.contains(&false) {
+        out.extend(known);
+        return;
+    }
+    let ask: Vec<usize> = at
+        .iter()
+        .zip(&known)
+        .filter(|&(_, &k)| !k)
+        .map(|(&a, _)| a)
+        .collect();
+    let asked = crate::page_cache::generation();
+    let mut answered = Vec::with_capacity(ask.len());
+    pages_there_kernel(&ask, &mut answered);
+    crate::page_cache::note(
+        ask.iter()
+            .zip(&answered)
+            .filter(|&(_, &t)| t)
+            .map(|(&a, _)| a / KERNEL_PAGE),
+        asked,
+        now,
+    );
+    let mut answers = answered.into_iter();
+    out.extend(known.iter().map(|&k| k || answers.next().unwrap_or(false)));
+}
+
+/// [`pages_there_asked`], every page asked of the kernel.
+fn pages_there_kernel(at: &[usize], out: &mut Vec<bool>) {
     use std::sync::atomic::Ordering::{Relaxed, Release};
     use windows_sys::Win32::System::ProcessStatus::{
         K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION,
@@ -2984,6 +3057,7 @@ pub(crate) fn mapped_line(frames: f64) {
     if frames <= 0.0 {
         return;
     }
+    crate::page_cache::line(frames);
     let c = [0, 1, 2, 3, 4, 5, 6, 7].map(|i| MAPPED[i].swap(0, Relaxed) as f64 / frames);
     tracing::info!(
         "texture memory questions per frame (VICTORY_MAPPED_BATCH={}, VICTORY_MAPPED_ABSENT={}, VICTORY_MAPPED_ABSENT_LONG={}{}): {:.0} mapped_bytes calls, \

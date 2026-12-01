@@ -115,6 +115,15 @@ trait Source: Send {
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
 }
 
+/// The keys polled with `VICTORY_QUIET_SYSCALLS`: the stand-in pad's
+/// buttons, sticks and triggers ([`fallback`]), left/right Shift, Ctrl and
+/// Alt, and space.
+const QUIET_KEYS: [u8; 31] = [
+    0x1B, 0x09, 0x0D, 0x08, b'X', b'Y', 0x26, 0x28, 0x25, 0x27, b'Q', b'E', b'F', b'H', b'W',
+    b'A', b'S', b'D', b'I', b'J', b'K', b'L', b'Z', b'C', 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5,
+    0x20,
+];
+
 fn fallback(keys: &[KeyState]) -> PadState {
     let on = |vk: u8| {
         if keys.iter().any(|k| k.virtual_key == vk) {
@@ -1170,7 +1179,17 @@ mod host {
             if focused() {
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08).
-                let held: Vec<u8> = (0x08..=0xFE_u8)
+                // `VICTORY_QUIET_SYSCALLS`: only the keys the stand-in pad
+                // maps, the modifiers and space (one syscall each; all 241
+                // were 1.35 ms a frame of kernel time, run 961). The title
+                // then sees no other key held.
+                let held: Vec<u8> = if victory_gpu::quiet_syscalls() {
+                    QUIET_KEYS.to_vec()
+                } else {
+                    (0x08..=0xFE_u8).collect()
+                };
+                let held: Vec<u8> = held
+                    .into_iter()
                     .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk))
                     // SAFETY: plain queries.
                     .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)

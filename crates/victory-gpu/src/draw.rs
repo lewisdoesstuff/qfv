@@ -750,7 +750,9 @@ fn heap_pass(
     let wide = heap_wide();
     let quick = heap_find_quick();
     let mut todo: Vec<(usize, u32, u64)> = Vec::new();
-    // Every 64 views while the device lives (a cheap query).
+    // Every 64 views while the device lives (a graphics-kernel call:
+    // `device_removed` asks at most once a millisecond with
+    // `VICTORY_QUIET_SYSCALLS`).
     let mut check_device = |n: usize, index: u32| {
         if alive
             && n % 64 == 63

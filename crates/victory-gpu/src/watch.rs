@@ -5775,6 +5775,9 @@ pub fn title_memory_committed(at: usize, len: usize) {
 /// shows is new and read-write, so it is no longer guarded (nor known
 /// unmapped).
 pub fn title_memory_remapped(at: usize, len: usize) {
+    if crate::page_cache::on() {
+        crate::page_cache::forget(at, len);
+    }
     crate::known_writes::note(at, len, crate::known_writes::Kind::Remap);
     // R1 (`crate::r1dirty`): what the whole range shows is new, written or
     // not (the title maps streamed pages into its tiled heap): looked at by

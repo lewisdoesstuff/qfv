@@ -111,6 +111,15 @@ pub fn pool_census_ours(kind: usize, at: usize, len: usize) {
     let _ = (kind, at, len);
 }
 
+/// `VICTORY_QUIET_SYSCALLS` (reaudit 12-01, an A/B bit): fewer system calls
+/// that ask what rarely changes, the device's removal
+/// (`descriptor::host::device_removed`) and the keyboard (victory-hle's
+/// gameinput polls only the keys it maps).
+#[cfg(windows)]
+pub fn quiet_syscalls() -> bool {
+    toggled!("VICTORY_QUIET_SYSCALLS")
+}
+
 pub fn ab_switched(switch: &str) -> Option<bool> {
     #[cfg(all(windows, feature = "diagnostics"))]
     {
@@ -375,6 +384,10 @@ mod ei_diag;
 mod tex_by_write;
 #[cfg(windows)]
 mod texback;
+#[cfg(windows)]
+mod buffer_pool;
+#[cfg(windows)]
+mod page_cache;
 #[cfg(windows)]
 mod texheap;
 #[cfg(windows)]

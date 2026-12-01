@@ -1588,7 +1588,10 @@ fn read_back(
     let data = buffer_range(dst.resource, dst.footprint.offset, bytes)
         .ok_or("a destination outside its buffer")?;
     let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
-    let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
+    let buffer = match list.pooled_read_back(host, size) {
+        Some(buffer) => buffer,
+        None => host.read_back_buffer(size).ok_or("no read-back buffer")?,
+    };
     // As a texture source of any copy: what shaders wrote to a depth twin
     // and what the title wrote itself first, then the state.
     list.twin_use(src.resource, false, false);
