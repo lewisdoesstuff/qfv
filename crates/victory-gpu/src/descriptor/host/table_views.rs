@@ -57,12 +57,83 @@ fn table_quick() -> bool {
     crate::toggled!("VICTORY_TABLE_QUICK")
 }
 
+/// `VICTORY_TABLE_VIEW_FRONT` (toggled!, off; main 12-01, option (i) after
+/// run 961's samples): a kept view is looked for first in a small
+/// direct-mapped front ([`FRONT`] places a thread, keyed by the record's 32
+/// bytes) before the thread's big map. Run 961: 12.0 ms a frame of
+/// `State::tables` was the big map's probe (`draw.rs`, `table_view`
+/// inlined), two cache misses a slot in a map of up to 65,536 views. The
+/// front answers only for a view the map holds as good under the count now
+/// (same slot, same resource), so what is copied is the same.
+fn table_front() -> bool {
+    crate::toggled!("VICTORY_TABLE_VIEW_FRONT")
+}
+
+/// Places in a thread's front (64 bytes each: 512 KiB).
+const FRONT: usize = 8192;
+
+/// One place of the front: the record, its kept view's slot, the resource
+/// (raw, for the list's hold; the map holds the reference), and the cache's
+/// emptyings and count of table changes it is good under.
+#[derive(Clone, Copy)]
+#[repr(C, align(64))]
+struct FrontPlace {
+    record: [u8; 32],
+    count: u64,
+    stamp: u64,
+    raw: usize,
+    slot: u32,
+}
+
+const FRONT_EMPTY: FrontPlace = FrontPlace {
+    record: [0; 32],
+    count: u64::MAX,
+    stamp: 0,
+    raw: 0,
+    slot: 0,
+};
+
+/// The record's place in the front.
+fn front_place(record: &[u8; 32]) -> usize {
+    let w = |i: usize| u64::from_le_bytes(record[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
+    let h = w(0) ^ w(1).rotate_left(17) ^ w(2).rotate_left(31) ^ w(3).rotate_left(47);
+    (h.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - FRONT.trailing_zeros())) as usize
+}
+
+thread_local! {
+    /// This thread's front answers and misses, added to [`COUNTS`] in
+    /// batches (the front's hits are not counted one by one in the shared
+    /// counters).
+    static FRONT_HERE: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// A front answer (`true`) or miss, counted.
+fn front_counted(hit: bool) {
+    let (mut h, mut m) = FRONT_HERE.get();
+    if hit {
+        h += 1;
+    } else {
+        m += 1;
+    }
+    if h + m >= 4096 {
+        use std::sync::atomic::Ordering::Relaxed;
+        COUNTS[0].fetch_add(h, Relaxed);
+        COUNTS[8].fetch_add(h, Relaxed);
+        COUNTS[9].fetch_add(m, Relaxed);
+        h = 0;
+        m = 0;
+    }
+    FRONT_HERE.set((h, m));
+}
+
 /// Since the last line: hits, views made into the cache, caches emptied by
 /// a change of the copies' tables, views made as before (not cacheable or
 /// not made).
 /// And of those made, made before by the thread, new to it.
-static COUNTS: [std::sync::atomic::AtomicU64; 8] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+/// Then the front's ([`table_front`]) answers (counted in the hits too) and
+/// misses.
+static COUNTS: [std::sync::atomic::AtomicU64; 10] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 10];
 
 thread_local! {
     /// The records this thread has made views of (emptied at 2^20).
@@ -96,6 +167,10 @@ struct Cache {
     /// [`table_quick`] when the views were made: another mode empties them
     /// (the two maps would name the same slots).
     mode: bool,
+    /// [`table_front`]'s places (empty until first used).
+    front: Vec<FrontPlace>,
+    /// Emptyings of the views (from 1): a front place of another is stale.
+    stamp: u64,
 }
 
 impl Cache {
@@ -103,6 +178,32 @@ impl Cache {
         self.views.clear();
         self.quick.clear();
         self.used = 0;
+        self.stamp += 1;
+    }
+
+    /// The front's answer for `record`: its kept view's slot and resource
+    /// (raw), when the map holds it as good under the count now.
+    fn front_get(&self, record: &[u8; 32]) -> Option<(u32, usize)> {
+        let p = self.front.get(front_place(record))?;
+        (p.stamp == self.stamp && p.count == self.count && p.record == *record)
+            .then_some((p.slot, p.raw))
+    }
+
+    /// `record`'s kept view, good under the count now, into the front.
+    fn front_put(&mut self, record: &[u8; 32], slot: u32, resource: &Option<ID3D12Resource>) {
+        if self.front.is_empty() {
+            self.front = vec![FRONT_EMPTY; FRONT];
+        }
+        let raw = resource
+            .as_ref()
+            .map_or(0, |r| windows::core::Interface::as_raw(r) as usize);
+        self.front[front_place(record)] = FrontPlace {
+            record: *record,
+            count: self.count,
+            stamp: self.stamp,
+            raw,
+            slot,
+        };
     }
 
     fn is_empty(&self) -> bool {
@@ -138,6 +239,8 @@ impl Cache {
                 quick: Default::default(),
                 used: 0,
                 mode: false,
+                front: Vec::new(),
+                stamp: 1,
             })
         }
     }
@@ -252,6 +355,34 @@ impl HostHeap {
         // SAFETY: the handle is a descriptor slot in title memory, as the
         // caller read the view from it.
         let record = unsafe { (handle as *const [u8; 32]).read_unaligned() };
+        let front = table_front();
+        if front {
+            let hit = CACHE.with(|cell| {
+                let cell = cell.borrow();
+                let cache = cell.as_ref()?.as_ref()?;
+                cache
+                    .front_get(&record)
+                    .map(|(slot, raw)| (cache.at(slot), raw))
+            });
+            front_counted(hit.is_some());
+            if let Some((src, raw)) = hit {
+                if raw != 0 && list.first_use(raw | HELD) {
+                    // SAFETY: the front answers only while the map holds
+                    // this view under the count now, its resource with it
+                    // (a remade view or an emptying makes the place stale).
+                    let ptr = raw as *mut core::ffi::c_void;
+                    let resource = unsafe {
+                        <ID3D12Resource as windows::core::Interface>::from_raw_borrowed(&ptr)
+                    };
+                    if let Some(resource) = resource {
+                        list.keep(resource);
+                    }
+                }
+                batch.dsts.push(self.cpu(index));
+                batch.srcs.push(src);
+                return true;
+            }
+        }
         let found = CACHE.with(|cell| {
             let mut cell = cell.borrow_mut();
             let cache = cell.as_mut()?.as_mut()?;
@@ -289,7 +420,11 @@ impl HostHeap {
                     COUNTS[1].fetch_add(1, Relaxed);
                     *kept = (kept.0, made, count, buffer_view_span(view));
                 }
-                return Some((at_slot(kept.0), kept.1.clone()));
+                let (slot, resource) = (kept.0, kept.1.clone());
+                if front {
+                    cache.front_put(&record, slot, &resource);
+                }
+                return Some((at_slot(slot), resource));
             }
             let found = if cache.mode {
                 cache.quick.get(&record)
@@ -340,6 +475,9 @@ impl HostHeap {
                     (slot, kept)
                 }
             };
+            if front {
+                cache.front_put(&record, slot, &kept);
+            }
             Some((cache.at(slot), kept))
         });
         let Some((src, kept)) = found else {
@@ -394,12 +532,15 @@ pub(crate) fn line(frames: f64) {
         new,
         placed_again,
         placed_new,
-    ] = [0, 1, 2, 3, 4, 5, 6, 7].map(|i| COUNTS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+        front_hit,
+        front_miss,
+    ] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+        .map(|i| COUNTS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if hit + made + plain == 0 || frames <= 0.0 {
         return;
     }
     tracing::info!(
-        "table buffer views per frame (VICTORY_TABLE_VIEWS; VICTORY_TABLE_QUICK={}, VICTORY_TABLE_BIG={}): {:.0} copied from a kept view, {:.0} made and kept, {:.1} caches emptied by a change of the copies' tables, {:.0} made as before (one CopyDescriptors a table; the list holds the views' resources); of those made and kept, {:.0} records the thread had made before (its cache emptied since), {:.0} new to it; of each, views of placed memory {:.0} and {:.0}",
+        "table buffer views per frame (VICTORY_TABLE_VIEWS; VICTORY_TABLE_QUICK={}, VICTORY_TABLE_BIG={}): {:.0} copied from a kept view, {:.0} made and kept, {:.1} caches emptied by a change of the copies' tables, {:.0} made as before (one CopyDescriptors a table; the list holds the views' resources); of those made and kept, {:.0} records the thread had made before (its cache emptied since), {:.0} new to it; of each, views of placed memory {:.0} and {:.0}; VICTORY_TABLE_VIEW_FRONT={}: {:.0} answered by the front (in the copied), {:.0} not",
         u8::from(table_quick()),
         u8::from(table_big()),
         hit as f64 / frames,
@@ -409,13 +550,35 @@ pub(crate) fn line(frames: f64) {
         again as f64 / frames,
         new as f64 / frames,
         placed_again as f64 / frames,
-        placed_new as f64 / frames
+        placed_new as f64 / frames,
+        u8::from(table_front()),
+        front_hit as f64 / frames,
+        front_miss as f64 / frames
     );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The front's places are one cache line each, and a record's place
+    /// is in the front.
+    #[test]
+    fn front_places_are_a_line_and_in_range() {
+        assert_eq!(std::mem::size_of::<FrontPlace>(), 64);
+        assert!(FRONT.is_power_of_two());
+        let mut seen = std::collections::HashSet::new();
+        for i in 0..4096u64 {
+            let mut record = [0u8; 32];
+            record[..8].copy_from_slice(&(0x1_0000_0000 + i * 256).to_le_bytes());
+            record[8..16].copy_from_slice(&(i * 3).to_le_bytes());
+            let p = front_place(&record);
+            assert!(p < FRONT);
+            seen.insert(p);
+        }
+        // Records apart only in their address spread over the places.
+        assert!(seen.len() > 3000, "{}", seen.len());
+    }
 
     #[test]
     fn only_buffer_views_are_kept() {
