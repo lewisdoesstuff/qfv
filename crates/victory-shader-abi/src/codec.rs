@@ -268,22 +268,28 @@ mod tests {
         assert_eq!(decode(&[bytes.as_slice(), &[0]].concat()), None);
     }
 
-    /// The bytes are the shader cache's entries, which existing caches
-    /// hold: the code moved here from `victory-gpu`'s `shader_cache`
-    /// unchanged (hot-reload port), and this pins its output from then on.
-    /// A deliberate change of the encoding changes [`MAGIC`] too.
-    /// Half views (`VICTORY_HALVES_AS_BITS`) ride in a trailer that only
-    /// they add: entries without them keep the pinned bytes.
+    /// Half views (`VICTORY_HALVES_AS_BITS`) ride in a trailer after the
+    /// record list's, which is then written even when empty (one word):
+    /// entries with neither keep the pinned bytes.
     #[test]
     fn half_views_round_trip_in_their_trailer() {
         let mut halved = shader();
         halved.half_views = vec![(0, 8), (4, 0)];
         let bytes = encode(&halved);
-        assert_eq!(bytes.len(), encode(&shader()).len() + 4 * 5);
+        assert_eq!(bytes.len(), encode(&shader()).len() + 4 * 6);
+        assert_eq!(decode(&bytes), Some(halved.clone()));
+        assert_eq!(decode(&bytes[..bytes.len() - 4]), None);
+        // Both trailers.
+        halved.record_srvs = vec![0, 2];
+        let bytes = encode(&halved);
         assert_eq!(decode(&bytes), Some(halved));
         assert_eq!(decode(&bytes[..bytes.len() - 4]), None);
     }
 
+    /// The bytes are the shader cache's entries, which existing caches
+    /// hold: the code moved here from `victory-gpu`'s `shader_cache`
+    /// unchanged (hot-reload port), and this pins its output from then on.
+    /// A deliberate change of the encoding changes [`MAGIC`] too.
     #[test]
     fn the_encoding_is_unchanged() {
         assert_eq!(blake3::hash(&encode(&shader())).to_hex().as_str(), PINNED);
