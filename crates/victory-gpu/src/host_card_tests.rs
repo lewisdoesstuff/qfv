@@ -43,6 +43,71 @@ mod queue2_tests {
         round_trip(0);
     }
 
+    /// `VICTORY_SUBMIT_PIPE` (`host_pipe`): the same round trip with the
+    /// lists sent by `victory-send` while the next submission is prepared;
+    /// title memory must come out byte for byte as without it.
+    #[test]
+    fn warp_the_round_trip_with_submissions_in_two_stages() {
+        with_pipe(|| round_trip(0));
+    }
+
+    /// The pipe, the legal rewrite (inplace's review): each round the title
+    /// waits for the last submission's fence and then rewrites the same
+    /// dword for the next; each round's shader reads its own round's value.
+    #[test]
+    fn warp_a_rewrite_after_the_fence_is_what_the_next_submission_reads() {
+        with_pipe(|| round_trip_as(0, true));
+    }
+
+    /// The pipe, out of order: `victory-send` held while the submitting
+    /// thread prepares the rounds. Every round refreshes memory the round
+    /// before declared its shaders write, so the second waits for the first
+    /// to land, which cannot happen before B sends it: the rounds stand,
+    /// B holds a job, and once B is let go every round completes with title
+    /// memory right (no deadlock, A's order kept).
+    #[test]
+    fn warp_rounds_wait_for_a_held_send_and_complete_once_it_goes() {
+        with_pipe(|| {
+            if !late() || !relay() || host().is_none() {
+                eprintln!(
+                    "queue2_tests: skipped, not sent ahead through the relay (VICTORY_RELAY=2)"
+                );
+                return;
+            }
+            pipe::hold(true);
+            let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let rounds = {
+                let done = done.clone();
+                std::thread::spawn(move || {
+                    round_trip(0);
+                    done.store(true, Ordering::SeqCst);
+                })
+            };
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let standing = pipe::queued();
+            let finished = done.load(Ordering::SeqCst);
+            pipe::hold(false);
+            rounds.join().expect("the rounds");
+            if standing == 0 && finished {
+                // (Skipped inside: not the software adapter, or no card copy.)
+                return;
+            }
+            assert!(!finished, "the rounds finished with B held");
+            assert!(standing >= 1, "B held no job while the rounds stood");
+            assert!(done.load(Ordering::SeqCst));
+        });
+    }
+
+    /// Runs `f` with the pipe on, B let go and drained after.
+    fn with_pipe(f: impl FnOnce()) {
+        pipe::FORCE.store(true, Ordering::Relaxed);
+        f();
+        pipe::hold(false);
+        pipe::drain();
+        settle_now(WHY_SYNC);
+        pipe::FORCE.store(false, Ordering::Relaxed);
+    }
+
     /// The same with the title buffer off a 64 KiB line and its copy made
     /// from the line below (`Shadow::bias`, `VICTORY_C4_UNALIGNED`): every
     /// offset of the card paths (sends, hashes, compares, fetches, merges)
@@ -56,6 +121,12 @@ mod queue2_tests {
 
     /// The round trip of title memory from `bias` bytes past a 64 KiB line.
     fn round_trip(bias: usize) {
+        round_trip_as(bias, false);
+    }
+
+    /// [`round_trip`]; with `rewrite`, every round reads the same dword,
+    /// which the title rewrites after waiting for the last round's fence.
+    fn round_trip_as(bias: usize, rewrite: bool) {
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
         };
@@ -136,7 +207,13 @@ mod queue2_tests {
         // shader adds k to it and stores the sum in piece 30+k, a range
         // declared as shader-written. Nothing is waited for between the
         // rounds where submissions are sent ahead.
-        let from = |k: usize| (1 + k) * PIECE + 4 * k + 64;
+        let from = |k: usize| {
+            if rewrite {
+                PIECE + 64
+            } else {
+                (1 + k) * PIECE + 4 * k + 64
+            }
+        };
         let to = |k: usize| (30 + k) * PIECE + 8 * k + 128;
         let titles = |k: usize| 0x0100_0000 + 0x1000 * k as u32 + 7;
         let mut lists = Vec::new();
@@ -169,13 +246,23 @@ mod queue2_tests {
                 host.execute(&[&list]);
             }
             lists.push(list);
+            if rewrite {
+                // The title waits for this round's fence before it writes
+                // the dword again.
+                settle_now(WHY_SYNC);
+            }
         }
         settle_now(WHY_SYNC);
         for k in 0..ROUNDS {
             // SAFETY: inside the allocation.
             let (sum, kept) =
                 unsafe { (dword(to(k)).read_volatile(), dword(from(k)).read_volatile()) };
-            assert_eq!(kept, titles(k), "round {k}: the title's own dword changed");
+            let last = if rewrite { ROUNDS - 1 } else { k };
+            assert_eq!(
+                kept,
+                titles(last),
+                "round {k}: the title's own dword changed"
+            );
             assert_eq!(
                 sum,
                 titles(k) + k as u32,
@@ -187,6 +274,7 @@ mod queue2_tests {
         // Nothing else moved.
         let touched: std::collections::HashSet<usize> =
             (0..ROUNDS).flat_map(|k| [from(k), to(k)]).collect();
+        let _ = rewrite;
         for i in (0..LEN / 4).filter(|i| !touched.contains(&(i * 4))) {
             // SAFETY: inside the allocation.
             let got = unsafe { dword(i * 4).read_volatile() };

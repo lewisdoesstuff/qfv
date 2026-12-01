@@ -6231,6 +6231,9 @@ impl Host {
                 // In the order of the queue: the sends of title bytes so
                 // far are ahead of this fetch, every later one behind it.
                 let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+                if pipe::on() {
+                    pipe::drain();
+                }
                 #[cfg(feature = "diagnostics")]
                 let held = crate::budget::span(crate::budget::K::RelayOrderHeld);
                 self.queue.ExecuteCommandLists(&lists);
@@ -6967,7 +6970,9 @@ impl Host {
             LINE_MOVED.notify_one();
         }
         drop(submitted);
-        land();
+        if !pipe::on() {
+            land();
+        }
     }
 
     /// Sends `list`, a closed list of ours (the present's copy), as a
@@ -7219,6 +7224,9 @@ impl Host {
             crate::copystat::submission_begins();
         }
         budget!(Submit);
+        if !late && pipe::on() {
+            pipe::drain();
+        }
         #[cfg(feature = "diagnostics")]
         crate::profile::seen(crate::profile::Seen::Submit);
         // `VICTORY_HEAP_JOIN_LATE`: the heap passes the lists handed off,
@@ -7491,25 +7499,40 @@ impl Host {
                 lists.push(Some(pass));
             }
         }
-        // C4-2a: the page table up to date before the lists run.
-        crate::c4table::flush(&self.device, &self.queue);
+        // C4-2a: the page table up to date before the lists run (with the
+        // pipe, by B just before them).
+        let piped = late && pipe::on();
+        if !piped {
+            crate::c4table::flush(&self.device, &self.queue);
+        }
         let prepared = std::time::Instant::now();
         if late {
             *submitted += 1;
             crate::draw_log::sent(*submitted);
             #[cfg(feature = "diagnostics")]
             let executing = crate::budget::span(crate::budget::K::Execute);
-            // SAFETY: closed lists; the fence is ours.
-            let signalled = unsafe {
-                self.queue.ExecuteCommandLists(&lists);
-                self.queue.Signal(&self.fence, *submitted)
+            let signalled = if piped {
+                let lists = std::mem::take(&mut lists);
+                pipe::send(pipe::Job {
+                    lists,
+                    value: *submitted,
+                });
+                Ok(())
+            } else {
+                // SAFETY: closed lists; the fence is ours.
+                unsafe {
+                    self.queue.ExecuteCommandLists(&lists);
+                    self.queue.Signal(&self.fence, *submitted)
+                }
             };
             #[cfg(feature = "diagnostics")]
             {
                 drop(executing);
                 crate::budget::card_sent(&self.fence, *submitted, crate::budget::late_kind());
             }
-            self.card_sent();
+            if !piped {
+                self.card_sent();
+            }
             if let Err(e) = signalled {
                 fail(format_args!(
                     "a submission sent ahead could not be followed by a signal ({e})"
@@ -11094,6 +11117,9 @@ impl Host {
             // What Present answers was thrown away: a removal it is the
             // first to report then looked as if the next call found it.
             // Said once (a status that is no error, as "occluded", is not).
+            if pipe::on() {
+                pipe::drain();
+            }
             let shown = p.swap_chain.Present(0, DXGI_PRESENT(0));
             if shown.is_err() {
                 static ONCE: std::sync::Once = std::sync::Once::new();
@@ -11807,6 +11833,10 @@ mod card_tests;
 /// `crate::home_consts`' side of the host (H1/H1b).
 #[path = "host_home.rs"]
 mod home;
+
+/// `VICTORY_SUBMIT_PIPE`: submissions sent ahead in two stages.
+#[path = "host_pipe.rs"]
+mod pipe;
 use home::{HomeStep, home_card_order};
 
 /// `crate::home_consts`' tests, on the software adapter.
