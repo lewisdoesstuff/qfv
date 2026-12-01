@@ -192,6 +192,8 @@ pub mod samestores;
 #[allow(dead_code)]
 mod squeeze;
 mod t2bind;
+#[cfg(all(windows, test))]
+mod test_child;
 #[cfg(windows)]
 mod vram_home;
 #[cfg(windows)]

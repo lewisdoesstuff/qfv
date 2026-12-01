@@ -16,45 +16,19 @@ struct On;
 impl On {
     /// `Some` when this process runs these tests (a host device, and the
     /// relay's second stage with submissions behind our thread). Else the
-    /// module's `gpu_` tests are run once in a process of their own with
-    /// `VICTORY_RELAY=2` (both are latched for a process: a test cannot
-    /// turn them on for itself alone), this test's result there is its
-    /// result, and `None` says it ran there. Main 12-01: these tests returned quietly without the relay,
-    /// and counted as passed in every suite.
+    /// module's `gpu_` tests run once in a child with `VICTORY_RELAY=2`
+    /// (`crate::test_child`: both are latched for a process), this test's
+    /// result there is its result, and `None` says it ran there.
     fn new(name: &str) -> Option<On> {
         if crate::host::host().is_some() && behind() {
             crate::ecl_async::FORCE.store(2, SeqCst);
             return Some(On);
         }
-        const CHILD: &str = "VICTORY_ECL_TEST_CHILD";
-        assert!(
-            std::env::var_os(CHILD).is_none(),
-            "{name}: in a process of its own with VICTORY_RELAY=2, and still no host device or submissions not behind our thread"
-        );
-        let test = std::thread::current()
-            .name()
-            .map(str::to_owned)
-            .expect("the test's thread is named after it");
-        // One process for all of them (a host device each would cost the
-        // GPU lock ~14 s a test): the first asks, the others read its log.
-        static RAN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-        let log = RAN.get_or_init(|| {
-            let out = std::process::Command::new(std::env::current_exe().expect("the test exe"))
-                .args(["ecl_async_tests::gpu_", "--test-threads=1"])
-                .env("VICTORY_RELAY", "2")
-                .env(CHILD, "1")
-                .output()
-                .expect("the test exe runs again");
-            format!(
-                "{}\n{}\n{}",
-                out.status,
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            )
-        });
-        assert!(
-            log.lines().any(|l| l == format!("test {test} ... ok")),
-            "{name} ({test}) in a process of its own with VICTORY_RELAY=2 did not pass:\n{log}"
+        crate::test_child::run_in_child(
+            "ecl_async",
+            &["ecl_async_tests::gpu_"],
+            &[("VICTORY_RELAY", "2")],
+            &format!("{name}: no host device, or submissions not behind our thread"),
         );
         None
     }

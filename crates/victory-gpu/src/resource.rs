@@ -4430,6 +4430,30 @@ mod tests {
         slot::<Copy>(list, 0x80)(list, &to, 0, 0, 0, &from, null.cast());
         slot::<extern "system" fn(This) -> HRESULT>(list, 0x48)(list);
         slot::<extern "system" fn(This, u32, *const This)>(queue, 0x50)(queue, 1, &list);
+        // The submission's list holds the texture while it is in the air
+        // (without the relay until the list's reset; with it, until the
+        // flight has landed and its list is recycled).
+        assert!(std::sync::Arc::strong_count(&host_copy(image).unwrap()) > 2);
+        // The copy is waited for as a title waits for it: a fence signalled
+        // behind the submission. With the relay (`VICTORY_RELAY=2`) the
+        // submission returns at once and our thread sends it later.
+        let mut fence = null;
+        assert_eq!(
+            crate::fence::create(null, 0, 0, &crate::fence::FENCE_IIDS[0], &mut fence),
+            S_OK
+        );
+        assert_eq!(
+            slot::<extern "system" fn(This, This, u64) -> HRESULT>(queue, 0x70)(queue, fence, 1),
+            S_OK
+        );
+        let began = std::time::Instant::now();
+        while crate::fence::completed(fence) < 1 {
+            assert!(
+                began.elapsed() < std::time::Duration::from_secs(10),
+                "the submission's fence was never reached"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
 
         // Read the host texture back into a readback buffer.
         let readback_heap = D3D12_HEAP_PROPERTIES {
@@ -4467,8 +4491,6 @@ mod tests {
         let host_image = host_resource(image).unwrap();
         let back = host.new_list().unwrap();
         let (_, before) = host_transition(image, 0x800).unwrap();
-        // The upload list holds the texture until it is reset.
-        assert!(std::sync::Arc::strong_count(&host_copy(image).unwrap()) > 2);
         use windows::core::Interface;
         let out_to = Location {
             resource: readback.as_raw().cast_const().cast(),
@@ -4499,7 +4521,8 @@ mod tests {
         back.close();
         host.execute(&[&back]);
         let mut mapped = std::ptr::null_mut();
-        // SAFETY: the copy finished (execute waits); the buffer is 1024 bytes.
+        // SAFETY: the read-back finished (`Host::execute` waits for its own
+        // list); the buffer is 1024 bytes.
         let read = unsafe {
             readback
                 .Map(

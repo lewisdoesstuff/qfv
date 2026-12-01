@@ -15,18 +15,17 @@ fn fixture() -> Option<Vec<u8>> {
     match std::fs::read(&path) {
         Ok(bytes) => Some(bytes),
         Err(e) => {
-            eprintln!("flip_tests: skipped, {path:?}: {e}");
-            None
+            panic!("VICTORY_FLIP_CONTAINER={path:?}: {e}");
         }
     }
 }
 
 /// Step 1: what the translator says the fixture reads (no device needed).
 #[test]
+#[ignore = "needs VICTORY_FLIP_CONTAINER=<a .cdxil> (a title container, kept out of the repository)"]
 fn flip_fixture_reads_what_it_says() {
     let Some(bytes) = fixture() else {
-        eprintln!("flip_tests: skipped, VICTORY_FLIP_CONTAINER is unset");
-        return;
+        panic!("VICTORY_FLIP_CONTAINER is unset");
     };
     let t = translate(&bytes).expect("the fixture translates");
     eprintln!(

@@ -144,23 +144,19 @@ fn schedule(n: usize) -> Vec<u32> {
 }
 
 #[test]
+#[ignore = "needs VICTORY_FLIP_CONTAINER=<a .cdxil> (a title container, kept out of the repository)"]
 fn flip_k_and_p_with_lists_in_flight_and_every_dispatch_writes_the_same() {
     let Some(bytes) =
         std::env::var_os("VICTORY_FLIP_CONTAINER").and_then(|p| std::fs::read(p).ok())
     else {
-        eprintln!("flip_run_tests: skipped, VICTORY_FLIP_CONTAINER is unset or unreadable");
-        return;
+        panic!("VICTORY_FLIP_CONTAINER is unset or unreadable");
     };
     if !crate::record_roots::on() {
-        eprintln!("flip_run_tests: skipped, VICTORY_RECORD_ROOTS is off");
-        return;
+        panic!("VICTORY_RECORD_ROOTS is off");
     }
     let names = switches();
     if crate::ab::bit("VICTORY_ROOTS_K").is_none() || crate::ab::bit("VICTORY_ROOTS_P").is_none() {
-        eprintln!(
-            "flip_run_tests: skipped, VICTORY_AB names neither VICTORY_ROOTS_K nor VICTORY_ROOTS_P"
-        );
-        return;
+        panic!("VICTORY_AB names neither VICTORY_ROOTS_K nor VICTORY_ROOTS_P");
     }
     if crate::host::host().is_none() {
         eprintln!("flip_run_tests: skipped, no host device");
@@ -407,13 +403,13 @@ extern "system" fn home_free(_at: *mut std::ffi::c_void, _attributes: u64) {}
 /// p_k, 2k + 1 = a value m_k. Dispatch B reads W as its elements and, for
 /// thread k below 32, stores m_k at p_k of its output.
 #[test]
+#[ignore = "needs VICTORY_FLIP_CONTAINER=<a .cdxil> (a title container, kept out of the repository)"]
 fn a_dispatch_reads_what_the_one_before_it_wrote_through_its_shader_view() {
     use std::sync::atomic::Ordering::Relaxed;
     let Some(bytes) =
         std::env::var_os("VICTORY_FLIP_CONTAINER").and_then(|p| std::fs::read(p).ok())
     else {
-        eprintln!("home flip: skipped, VICTORY_FLIP_CONTAINER is unset or unreadable");
-        return;
+        panic!("VICTORY_FLIP_CONTAINER is unset or unreadable");
     };
     if crate::host::host().is_none() {
         eprintln!("home flip: skipped, no host device");

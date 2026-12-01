@@ -17,7 +17,10 @@ fn warp_arena(len: usize) -> Option<(&'static Host, usize)> {
         .and_then(|a| unsafe { a.GetDesc1() }.ok())
         .is_some_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0);
     if !software || !crate::vram_home::on() {
-        eprintln!("home_consts tests: skipped, not the software adapter or no home memory");
+        crate::test_child::run_self_in_child(
+            &[("VICTORY_D3D12_WARP", "1")],
+            "not the software adapter, or no home memory",
+        );
         return None;
     }
     let at = crate::vram_home::place_for_tests(len)?;
@@ -46,6 +49,10 @@ fn get(at: usize, len: usize) -> Vec<u8> {
 /// queue would have it. On the CPU the second's copy would have run before
 /// the first list's read.
 #[test]
+#[cfg_attr(
+    not(feature = "diagnostics"),
+    ignore = "the software adapter: VICTORY_D3D12_WARP=1, diagnostics builds"
+)]
 fn gpu_two_lists_copying_into_one_block_each_read_their_own() {
     let Some((host, at)) = warp_arena(4 << 20) else {
         return;
@@ -94,6 +101,10 @@ fn gpu_two_lists_copying_into_one_block_each_read_their_own() {
 /// Refused, left to the CPU as before: the recording does not take the
 /// switch, the destination is not class C, the source is not home memory.
 #[test]
+#[cfg_attr(
+    not(feature = "diagnostics"),
+    ignore = "the software adapter: VICTORY_D3D12_WARP=1, diagnostics builds"
+)]
 fn gpu_copies_the_card_cannot_do_are_left_to_the_cpu() {
     let Some((host, at)) = warp_arena(2 << 20) else {
         return;
@@ -126,6 +137,10 @@ fn gpu_copies_the_card_cannot_do_are_left_to_the_cpu() {
 /// bytes the recording copied on the card, or as a CPU step of the
 /// submission over them, is counted.
 #[test]
+#[cfg_attr(
+    not(feature = "diagnostics"),
+    ignore = "the software adapter: VICTORY_D3D12_WARP=1, diagnostics builds"
+)]
 fn gpu_class_c_constants_in_place_and_what_is_out_of_order_counted() {
     let Some((host, at)) = warp_arena(2 << 20) else {
         return;
@@ -194,6 +209,10 @@ fn gpu_class_c_constants_in_place_and_what_is_out_of_order_counted() {
 /// cannot read in place): each fill, done on the card in the queue's order,
 /// holds its own recording's constants.
 #[test]
+#[cfg_attr(
+    not(feature = "diagnostics"),
+    ignore = "the software adapter: VICTORY_D3D12_WARP=1, diagnostics builds"
+)]
 fn gpu_fills_over_card_copies_are_the_cards_in_order() {
     let Some((host, at)) = warp_arena(4 << 20) else {
         return;

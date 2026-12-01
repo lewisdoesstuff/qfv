@@ -21,6 +21,21 @@ use super::*;
 mod queue2_tests {
     use super::*;
 
+    /// What a child running one of these tests gets (`crate::test_child`)
+    /// when its own process lacks it: the software adapter and the copy
+    /// in the card's memory, and the relay for the ones that need it.
+    fn queue2_env() -> Vec<(&'static str, &'static str)> {
+        let mut env = vec![
+            ("VICTORY_D3D12_WARP", "1"),
+            ("VICTORY_CARD_BUFFERS_MIN_MB", "1"),
+        ];
+        let test = std::thread::current().name().unwrap_or_default().to_owned();
+        if test.contains("gpu_rounds_wait") || test.contains("piece_fetched") {
+            env.push(("VICTORY_RELAY", "2"));
+        }
+        env
+    }
+
     /// `memory[to] = memory[from] + add`, after `spin` steps.
     const ADD: &str = r#"
     #define RS "RootConstants(num32BitConstants=4, b0), UAV(u0)"
@@ -39,6 +54,10 @@ mod queue2_tests {
 "#;
 
     #[test]
+    #[cfg_attr(
+        not(feature = "diagnostics"),
+        ignore = "the software adapter: VICTORY_D3D12_WARP=1, diagnostics builds"
+    )]
     fn gpu_title_bytes_go_up_and_shader_writes_come_back_whatever_the_queues() {
         round_trip(0);
     }
@@ -47,6 +66,10 @@ mod queue2_tests {
     /// lists sent by `victory-send` while the next submission is prepared;
     /// title memory must come out byte for byte as without it.
     #[test]
+    #[cfg_attr(
+        not(feature = "diagnostics"),
+        ignore = "the software adapter: VICTORY_D3D12_WARP=1, diagnostics builds"
+    )]
     fn gpu_the_round_trip_with_submissions_in_two_stages() {
         with_pipe(|| round_trip(0));
     }
@@ -55,6 +78,10 @@ mod queue2_tests {
     /// waits for the last submission's fence and then rewrites the same
     /// dword for the next; each round's shader reads its own round's value.
     #[test]
+    #[cfg_attr(
+        not(feature = "diagnostics"),
+        ignore = "the software adapter: VICTORY_D3D12_WARP=1, diagnostics builds"
+    )]
     fn gpu_a_rewrite_after_the_fence_is_what_the_next_submission_reads() {
         with_pipe(|| round_trip_as(0, true));
     }
@@ -66,11 +93,16 @@ mod queue2_tests {
     /// B holds a job, and once B is let go every round completes with title
     /// memory right (no deadlock, A's order kept).
     #[test]
-    fn warp_rounds_wait_for_a_held_send_and_complete_once_it_goes() {
+    #[cfg_attr(
+        not(feature = "diagnostics"),
+        ignore = "the software adapter: VICTORY_D3D12_WARP=1, diagnostics builds"
+    )]
+    fn gpu_rounds_wait_for_a_held_send_and_complete_once_it_goes() {
         with_pipe(|| {
             if !late() || !relay() || host().is_none() {
-                eprintln!(
-                    "queue2_tests: skipped, not sent ahead through the relay (VICTORY_RELAY=2)"
+                crate::test_child::run_self_in_child(
+                    &queue2_env(),
+                    "not sent ahead through the relay (VICTORY_RELAY=2)",
                 );
                 return;
             }
@@ -106,7 +138,16 @@ mod queue2_tests {
     /// rewrite; an unsynchronised one is the console's own race and has no
     /// equality test). With the pipe every round reads back byte for byte
     /// what it reads without it, and never a later round's texels.
+    ///
+    /// Also the regression test of `VICTORY_TEX_BY_WRITE`'s count and skip
+    /// (12-01: with them on, every round read round 0's texels, a writer
+    /// never learned; both off by default again): whoever turns them on
+    /// again makes this pass with them.
     #[test]
+    #[cfg_attr(
+        not(feature = "diagnostics"),
+        ignore = "the software adapter: VICTORY_D3D12_WARP=1, diagnostics builds"
+    )]
     fn gpu_a_texture_rewritten_after_the_fence_reads_the_same_in_two_stages() {
         let Some(off) = texture_rounds() else {
             return;
@@ -156,8 +197,9 @@ mod queue2_tests {
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
             .is_some_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0);
         if !software {
-            eprintln!(
-                "queue2_tests: skipped, the host device is not the software adapter (VICTORY_D3D12_WARP=1, diagnostics)"
+            crate::test_child::run_self_in_child(
+                &queue2_env(),
+                "the host device is not the software adapter",
             );
             return None;
         }
@@ -234,6 +276,10 @@ mod queue2_tests {
     /// offset of the card paths (sends, hashes, compares, fetches, merges)
     /// goes through the bias, and title memory comes out the same.
     #[test]
+    #[cfg_attr(
+        not(feature = "diagnostics"),
+        ignore = "the software adapter: VICTORY_D3D12_WARP=1, diagnostics builds"
+    )]
     fn gpu_a_copy_with_a_bias_takes_the_same_round_trip() {
         crate::shadow::UNALIGNED_FORCE.with(|f| f.set(true));
         round_trip(0x3100);
@@ -263,8 +309,9 @@ mod queue2_tests {
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
             .is_some_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0);
         if !software {
-            eprintln!(
-                "queue2_tests: skipped, the host device is not the software adapter (VICTORY_D3D12_WARP=1, diagnostics)"
+            crate::test_child::run_self_in_child(
+                &queue2_env(),
+                "the host device is not the software adapter",
             );
             return;
         }
@@ -298,8 +345,9 @@ mod queue2_tests {
             "the copy's bias"
         );
         if !shadow.carded() {
-            eprintln!(
-                "queue2_tests: skipped, the copy is not in the card's memory (VICTORY_CARD_BUFFERS_MIN_MB=1)"
+            crate::test_child::run_self_in_child(
+                &queue2_env(),
+                "the copy is not in the card's memory",
             );
             return;
         }
@@ -478,6 +526,10 @@ void main() {
     /// `VICTORY_QUEUE2` the fetch goes to the relay's own copy queue
     /// (`crate::copy_queue`), which had the same hole.
     #[test]
+    #[cfg_attr(
+        not(feature = "diagnostics"),
+        ignore = "the software adapter: VICTORY_D3D12_WARP=1, diagnostics builds"
+    )]
     fn gpu_a_piece_fetched_while_a_later_flight_writes_it_is_fetched_again() {
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
@@ -494,8 +546,9 @@ void main() {
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
             .is_some_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0);
         if !software {
-            eprintln!(
-                "queue2_tests: skipped, the host device is not the software adapter (VICTORY_D3D12_WARP=1, diagnostics)"
+            crate::test_child::run_self_in_child(
+                &queue2_env(),
+                "the host device is not the software adapter",
             );
             return;
         }
@@ -504,8 +557,9 @@ void main() {
         if !relay()
             || !(crate::queue2::second().is_some_and(|s| s.fetches()) || crate::copy_queue::on())
         {
-            eprintln!(
-                "queue2_tests: skipped, fetches do not go to a copy queue beside the relay (VICTORY_RELAY=1, and VICTORY_QUEUE2=1 or VICTORY_RELAY_COPY_QUEUE on)"
+            crate::test_child::run_self_in_child(
+                &queue2_env(),
+                "fetches do not go to a copy queue beside the relay",
             );
             return;
         }
@@ -529,8 +583,9 @@ void main() {
         crate::shadow::register(0x52_5252, title as u64, LEN as u64);
         let shadow = crate::shadow::find(title as u64, LEN as u64).expect("a host copy");
         if !shadow.carded() {
-            eprintln!(
-                "queue2_tests: skipped, the copy is not in the card's memory (VICTORY_CARD_BUFFERS_MIN_MB=1)"
+            crate::test_child::run_self_in_child(
+                &queue2_env(),
+                "the copy is not in the card's memory",
             );
             return;
         }
@@ -710,6 +765,10 @@ void main() {
     /// there before the copy, without it the copy of the first's old bytes.
     /// Only a submission cut after the copy would give the console's.
     #[test]
+    #[cfg_attr(
+        not(feature = "diagnostics"),
+        ignore = "the software adapter: VICTORY_D3D12_WARP=1, diagnostics builds"
+    )]
     fn gpu_a_dispatch_behind_a_held_copy_reads_what_was_there_before() {
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
@@ -725,7 +784,10 @@ void main() {
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
             .is_some_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0);
         if !software {
-            eprintln!("copy_order: skipped, the host device is not the software adapter");
+            crate::test_child::run_self_in_child(
+                &[("VICTORY_D3D12_WARP", "1")],
+                "the host device is not the software adapter",
+            );
             return;
         }
         const PIECE: usize = 64 << 10;
@@ -881,6 +943,10 @@ void main() {
     /// writes are back in title memory. A copy touching nothing the
     /// shaders write is done at once.
     #[test]
+    #[cfg_attr(
+        not(feature = "diagnostics"),
+        ignore = "the software adapter: VICTORY_D3D12_WARP=1, diagnostics builds"
+    )]
     fn gpu_a_copy_past_a_gpu_write_sees_what_it_wrote() {
         if copy_hold() == 0 {
             eprintln!("copy_order: nothing held with VICTORY_COPY_HOLD=0; skipped");
@@ -900,8 +966,9 @@ void main() {
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
             .is_some_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0);
         if !software {
-            eprintln!(
-                "copy_order: skipped, the host device is not the software adapter (VICTORY_D3D12_WARP=1, diagnostics)"
+            crate::test_child::run_self_in_child(
+                &[("VICTORY_D3D12_WARP", "1")],
+                "the host device is not the software adapter",
             );
             return;
         }
@@ -1019,6 +1086,14 @@ mod r1_tests {
     use super::*;
     use crate::c4table::TILE;
 
+    /// What a child running one of these tests gets (`crate::test_child`)
+    /// when its own process lacks it.
+    const R1_ENV: [(&str, &str); 3] = [
+        ("VICTORY_CARD_BUFFERS_MIN_MB", "1"),
+        ("VICTORY_C4_TABLE", "1"),
+        ("VICTORY_C4_READ", "1"),
+    ];
+
     /// `out[slot] = src[at]`.
     const READ: &str = r#"
 #define RS "RootConstants(num32BitConstants=2, b0), SRV(t0), UAV(u0)"
@@ -1125,9 +1200,7 @@ void main() { memory.Store(to, memory.Load(from) + add); }
         crate::shadow::register(0x52_3131 + bias, title as u64, LEN as u64);
         let shadow = crate::shadow::find(title as u64, LEN as u64).expect("a host copy");
         if !shadow.carded() {
-            eprintln!(
-                "r1_tests: skipped, the copy is not in the card's memory (VICTORY_CARD_BUFFERS_MIN_MB=1)"
-            );
+            crate::test_child::run_self_in_child(&R1_ENV, "the copy is not in the card's memory");
             return;
         }
         assert_eq!(shadow.res(0), bias as u64, "the copy's bias");
@@ -1197,9 +1270,7 @@ void main() { memory.Store(to, memory.Load(from) + add); }
             crate::c4read::owned_tiles()
         );
         if crate::c4read::owned_tiles().is_empty() {
-            eprintln!(
-                "r1_tests: skipped, the copy is not in the title-VA table (VICTORY_C4_TABLE=1 VICTORY_C4_READ=1, and a device that makes it)"
-            );
+            crate::test_child::run_self_in_child(&R1_ENV, "the copy is not in the title-VA table");
             crate::shadow::R1_FORCE.store(0, Ordering::Relaxed);
             return;
         }

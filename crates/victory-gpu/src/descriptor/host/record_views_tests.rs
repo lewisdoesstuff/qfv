@@ -18,9 +18,14 @@ fn mapped(heap: &HostHeap, slot: u32, handle: u64) -> (u32, Option<u32>) {
     (e, en.map_for_tests().and_then(|m| m.find(i, g)))
 }
 
+/// What a child running a `VICTORY_RECORD_VIEWS` test gets
+/// (`crate::test_child`) when its own process lacks it.
+const VIEWS: [(&str, &str); 2] = [("VICTORY_RECORD_VIEWS", "1"), ("VICTORY_SLOT_VIEW", "1")];
+
 #[test]
-fn the_sync_puts_an_entry_in_the_map_and_its_grave_takes_it_out() {
+fn gpu_the_sync_puts_an_entry_in_the_map_and_its_grave_takes_it_out() {
     if !record_views::on() {
+        crate::test_child::run_self_in_child(&VIEWS, "VICTORY_RECORD_VIEWS is off");
         return;
     }
     let Some(heap) = HostHeap::new(false, 64) else {
@@ -76,8 +81,9 @@ void main() { outp.Store(slot * 4, data.Load(0)); }
 "#;
 
 #[test]
-fn a_buffer_written_between_two_draws_is_seen_by_the_second() {
+fn gpu_a_buffer_written_between_two_draws_is_seen_by_the_second() {
     if !record_views::on() {
+        crate::test_child::run_self_in_child(&VIEWS, "VICTORY_RECORD_VIEWS is off");
         return;
     }
     let Some(host) = host() else {
@@ -171,8 +177,12 @@ fn a_buffer_written_between_two_draws_is_seen_by_the_second() {
 /// title writes another view there and the sync looks again, the table
 /// names the new one, made from the record there (what the verify checks).
 #[test]
-fn d1_lite_the_sync_makes_the_entry_the_slot_table_names() {
+fn gpu_d1_lite_the_sync_makes_the_entry_the_slot_table_names() {
     if !record_views::lite() || record_views::on() {
+        crate::test_child::run_self_in_child(
+            &[("VICTORY_D1_LITE", "1"), ("VICTORY_SLOT_VIEW", "1")],
+            "VICTORY_D1_LITE is off (or VICTORY_RECORD_VIEWS on)",
+        );
         return;
     }
     let Some(heap) = HostHeap::new(false, 64) else {
