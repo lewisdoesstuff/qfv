@@ -4,8 +4,8 @@
 //! the turn hashes at every submission that samples it
 //! ([`crate::texture::Staging::refresh`]).
 //!
-//! - `0`: off, nothing noted.
-//! - unset or `count`: textures are refreshed as today; the feed is kept beside it,
+//! - unset or `0`: off, nothing noted.
+//! - `count`: textures are refreshed as today; the feed is kept beside it,
 //!   and each refresh is tallied by what found the change: both, asking
 //!   only (a writer we do not know of, as a title thread's own store),
 //!   or the feed only (written with the same bytes, or asking missed it).
@@ -35,11 +35,14 @@ pub(crate) fn mode() -> u8 {
             .as_deref()
             .map(str::trim)
         {
-            Ok("0") => 0,
+            Ok("count") => 1,
             Ok("1") => 2,
-            // Unset or `count` (run 973, main 12-01: with the skip on by
-            // default, refresh -29 thread-ms/s, wall null, picture clean).
-            _ => 1,
+            // Off unless asked (back to off 12-01: the skip trusts the feed
+            // alone, and a rewrite by a writer the feed does not know is
+            // never asked for, so never learned; run 973's off phases found
+            // 15 such a second by asking only; inplace's queue2 WARP test
+            // reads round 0's texels in every round).
+            _ => 0,
         }
     })
 }
@@ -60,12 +63,13 @@ static LINE_AT: AtomicU64 = AtomicU64::new(0);
 static NAMED: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the feed is trusted now: `1`, or under `count` the switch
-/// `VICTORY_TEX_BY_WRITE_SKIP` (`toggled!`, on; `=0` off: an in-run A/B bit). A flip
+/// `VICTORY_TEX_BY_WRITE_SKIP` (`toggled!`, off: an in-run A/B bit; unsafe
+/// until writers the feed does not know are caught, see [`mode`]). A flip
 /// back is safe: the asking then answers from its own last stamp.
 pub(crate) fn trusted() -> bool {
     match mode() {
         2 => true,
-        1 => crate::toggled!("VICTORY_TEX_BY_WRITE_SKIP", on),
+        1 => crate::toggled!("VICTORY_TEX_BY_WRITE_SKIP"),
         _ => false,
     }
 }
