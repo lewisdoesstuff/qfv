@@ -86,7 +86,7 @@ fn kind_of(shadow: &Shadow, address: u64, size: u32) -> usize {
         K_CARD
     } else if shadow.is_table() {
         K_TABLE
-    } else if shadow.is_placed() && crate::vram_home::ring_inside(at, len) {
+    } else if shadow.is_placed() && crate::vram_home::ring_holds(at, len) {
         K_RING
     } else if crate::vram_home::class_c_inside(at, len) {
         K_CLASS_C
@@ -140,7 +140,7 @@ pub(crate) fn place(list: &HostList, address: u64, size: u32) -> Option<(u64, ID
         return None;
     }
     let Some(shadow) = crate::shadow::find(address, u64::from(size).max(1)) else {
-        COUNT[1].fetch_add(1, Relaxed);
+        crate::hot_count::add(&COUNT[1], 1);
         return None;
     };
     let kind = kind_of(&shadow, address, size);
@@ -148,8 +148,8 @@ pub(crate) fn place(list: &HostList, address: u64, size: u32) -> Option<(u64, ID
     // recording's switch its constants are read where they are.
     let home = mode == 1 && kind == K_CLASS_C && !shadow.carded() && list.home_constants();
     if !readable_here(mode, kind) && !home {
-        COUNT[2].fetch_add(1, Relaxed);
-        BY_KIND[kind][1].fetch_add(1, Relaxed);
+        crate::hot_count::add(&COUNT[2], 1);
+        crate::hot_count::add(&BY_KIND[kind][1], 1);
         return None;
     }
     // H1b: past its copy's end is no matter in class C, whose arena is one
@@ -163,8 +163,8 @@ pub(crate) fn place(list: &HostList, address: u64, size: u32) -> Option<(u64, ID
             crate::home_consts::add(crate::home_consts::C_PAST_END, 1);
         }
         Err(why) => {
-            COUNT[why].fetch_add(1, Relaxed);
-            BY_KIND[kind][if why == 4 { 3 } else { 2 }].fetch_add(1, Relaxed);
+            crate::hot_count::add(&COUNT[why], 1);
+            crate::hot_count::add(&BY_KIND[kind][if why == 4 { 3 } else { 2 }], 1);
             return None;
         }
         Ok(()) => {}
@@ -172,12 +172,17 @@ pub(crate) fn place(list: &HostList, address: u64, size: u32) -> Option<(u64, ID
     if home {
         crate::home_consts::add(crate::home_consts::C_IN_PLACE, 1);
     }
-    BY_KIND[kind][0].fetch_add(1, Relaxed);
+    crate::hot_count::add(&BY_KIND[kind][0], 1);
     let gpu = shadow.gpu(address);
-    shadow.refresh(list, address, u64::from(size));
+    // The ring's arena is title memory in place for the whole run: nothing
+    // to bring up and nothing to hold (run 1006: the refresh's list lock,
+    // set and hold of the one ring copy, per constant, cost the pool).
+    if kind != K_RING {
+        shadow.refresh(list, address, u64::from(size));
+    }
     #[cfg(feature = "diagnostics")]
     crate::ecl_async::hash::read(list, crate::ecl_async::hash::Kind::Place, address, size);
-    COUNT[0].fetch_add(1, Relaxed);
+    crate::hot_count::add(&COUNT[0], 1);
     #[cfg(feature = "diagnostics")]
     order::placed(list, address as usize, size as usize);
     Some((gpu, shadow.buffer.clone()))
@@ -262,10 +267,11 @@ pub(crate) fn again(list: &HostList, address: u64, size: u32) {
         return;
     }
     if let Some(shadow) = crate::shadow::find(address, u64::from(size).max(1))
-        // Table copies and the ring whether `VICTORY_CBV_KINDS` is on now
-        // or not: one placed before the in-run switch flipped is refreshed
-        // all the same (a refresh too many does no harm).
-        && (mode() == 2 || matches!(kind_of(&shadow, address, size), K_CARD | K_TABLE | K_RING))
+        // Table copies whether `VICTORY_CBV_KINDS` is on now or not: one
+        // placed before the in-run switch flipped is refreshed all the same
+        // (a refresh too many does no harm). The ring's arena has nothing to
+        // refresh ([`place`]).
+        && (mode() == 2 || matches!(kind_of(&shadow, address, size), K_CARD | K_TABLE))
         && fits(&shadow, address, size).is_ok()
     {
         shadow.refresh(list, address, u64::from(size));

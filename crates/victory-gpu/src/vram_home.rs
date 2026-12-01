@@ -159,6 +159,9 @@ static HI: AtomicUsize = AtomicUsize::new(0);
 /// The same of the class C arenas alone ([`class_c_inside`]).
 static CLO: AtomicUsize = AtomicUsize::new(usize::MAX);
 static CHI: AtomicUsize = AtomicUsize::new(0);
+/// The same of the ring's arena ([`ring_holds`]; arenas are never let go).
+static RLO: AtomicUsize = AtomicUsize::new(usize::MAX);
+static RHI: AtomicUsize = AtomicUsize::new(0);
 
 /// Counts since the start: arenas placed, refused; their bytes; the warm
 /// heap's milliseconds; placement milliseconds; copies made in place;
@@ -657,6 +660,20 @@ pub fn ring_home_pretend(at: usize, len: usize) {
 
 static PRETEND: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 
+/// Whether all of `[at, at + len)` is in the ring's arena, without a lock
+/// (one ring arena, never let go: its bounds in two atomics). For
+/// `crate::cbv_in_place`, asked per table constant buffer by every
+/// recording thread (run 1006: `ring_inside`'s read lock there cost the
+/// pool).
+pub(crate) fn ring_holds(at: usize, len: usize) -> bool {
+    let p = PRETEND[1].load(Relaxed);
+    if p != 0 {
+        let from = PRETEND[0].load(Relaxed);
+        return at >= from && at.saturating_add(len) <= from + p;
+    }
+    at >= RLO.load(Relaxed) && at.saturating_add(len) <= RHI.load(Relaxed)
+}
+
 /// Whether any of `[at, at + len)` is the ring's arena.
 pub fn ring_inside(at: usize, len: usize) -> bool {
     let p = PRETEND[1].load(Relaxed);
@@ -755,6 +772,10 @@ fn place_at(
     if kind == Kind::ClassC {
         CLO.fetch_min(at, Relaxed);
         CHI.fetch_max(at + len, Relaxed);
+    }
+    if kind == Kind::Ring {
+        RLO.fetch_min(at, Relaxed);
+        RHI.fetch_max(at + len, Relaxed);
     }
     GENERATION.fetch_add(1, Relaxed);
     STATS[S_PLACED].fetch_add(1, Relaxed);
