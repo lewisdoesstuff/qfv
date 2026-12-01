@@ -1372,8 +1372,6 @@ pub(crate) fn log(frames: f64) {
         if !TOLD.swap(true, Relaxed) {
             #[cfg(feature = "mimalloc")]
             tracing::info!("the Rust side's blocks come from {}", crate::heap::name());
-            #[cfg(all(windows, feature = "mimalloc"))]
-            crate::heap::large_pages_line();
             #[cfg(not(feature = "mimalloc"))]
             tracing::info!(
                 "the Rust side's blocks come from the process heap (built without mimalloc)"

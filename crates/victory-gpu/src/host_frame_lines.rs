@@ -518,6 +518,14 @@ impl Meter {
                     "  dispatches of the ray-tracing structure builder left out per frame (it is off; not missing pipelines): {builder:.0}"
                 );
             }
+            // Once, in every build: whether mimalloc got large pages.
+            #[cfg(feature = "mimalloc")]
+            {
+                static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !TOLD.swap(true, Ordering::Relaxed) {
+                    crate::heap::large_pages_line();
+                }
+            }
             #[cfg(feature = "diagnostics")]
             {
                 crate::copystat::log(std::mem::take(&mut self.copy_stats_frames) as f64);
