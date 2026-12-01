@@ -4490,7 +4490,16 @@ impl State {
                 records.extend((0..n).map(|k| unsafe {
                     ((table + u64::from(k) * 32) as *const [u32; 3]).read_unaligned()
                 }));
-                table_again(list, table, n, entries, &selected, None, &records);
+                table_again(
+                    list,
+                    table,
+                    n,
+                    entries,
+                    &selected,
+                    None,
+                    &records,
+                    Some(title),
+                );
                 made.push((slot, host.table_offset(first)));
                 continue;
             }
