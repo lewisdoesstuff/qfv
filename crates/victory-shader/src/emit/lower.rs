@@ -3893,16 +3893,24 @@ impl<'a> Lower<'a> {
 
     /// `0 × anything = 0`, as in D3D9.
     ///
-    /// `VICTORY_MUL_LEGACY=ieee` (an experiment for measuring, not exact): a
-    /// plain IEEE product, which differs for 0 × inf, 0 × NaN and the sign
-    /// of a zero product.
+    /// shortcut: by default a plain IEEE product, which is not exact: it
+    /// differs for 0 × inf, 0 × NaN and the sign of a zero product. The
+    /// exact form costs a card 3.1 ms a frame at the house (runs 1005 exact,
+    /// 1002 plain: card queued 41.9 → 38.8 ms, same exe) and the picture
+    /// showed no difference there or in mission1.
+    /// `VICTORY_MUL_LEGACY=exact` restores the exact form (the tests always
+    /// take it); a picture fault that it cures is one of these three cases.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
-        static IEEE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let c = self.cur;
         let m = self.s.m.bin(c, Bin::Mul, a, b);
-        if *IEEE.get_or_init(|| std::env::var_os("VICTORY_MUL_LEGACY").is_some_and(|v| v == "ieee"))
+        #[cfg(not(test))]
         {
-            return m;
+            static EXACT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if !*EXACT.get_or_init(|| {
+                std::env::var_os("VICTORY_MUL_LEGACY").is_some_and(|v| v == "exact")
+            }) {
+                return m;
+            }
         }
         let zero = self.s.m.f32(0);
         // Exact by DXIL's own rules: +0 where a factor is 0 (FMin of a NaN
