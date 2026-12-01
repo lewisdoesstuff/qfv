@@ -6,7 +6,7 @@
 //! emitter cannot express is `Missing` with a reason, and only fails the
 //! program when something with an effect (an export, a branch) needs it.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::UserData;
 use super::bitcode::{Attr, Bin, Cast, Rmw, Tag, Term, V, pred};
@@ -45,6 +45,10 @@ mod wide_loads;
 // Renderer port 5 (`VICTORY_PORT_CBV=1`): tables' constant buffers read as raw bytes.
 mod memory_ops;
 pub(crate) mod raw_cbv;
+
+/// 16-bit halves moved as bits (`VICTORY_HALVES_AS_BITS`), after fxceless 58de9bf4.
+#[path = "halves.rs"]
+mod halves;
 
 /// Samplers picked from immediate ones by control flow, a child module too.
 #[path = "sampler_choice.rs"]
@@ -96,6 +100,8 @@ pub(crate) struct Lowered {
     pub root_uavs: Vec<u8>,
     /// Table buffers read by record (`HostShader::record_srvs`).
     pub record_srvs: Vec<u8>,
+    /// See [`super::HostShader::half_views`].
+    pub half_views: Vec<(u8, u32)>,
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
@@ -245,6 +251,9 @@ struct Lower<'a> {
     params: HashMap<Value, (usize, u32)>,
     user_data: Option<V>,
     user_reads: BTreeMap<u32, UserData>,
+    /// Table places moving halves, and those every access moves halves through ([`halves`]).
+    half_views: BTreeSet<(u8, u32)>,
+    halves_only: BTreeSet<(u8, u32)>,
     samplers: Vec<[u32; 4]>,
     /// Samplers the code picks from immediate ones by control flow, by the
     /// handle [`Lower::handle`] gives for them (the first choice's): the
@@ -1875,6 +1884,8 @@ impl<'a> Lower<'a> {
             params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
             user_data: None,
             user_reads: BTreeMap::new(),
+            half_views: BTreeSet::new(),
+            halves_only: BTreeSet::new(),
             samplers: Vec::new(),
             sampler_choices: HashMap::new(),
             descriptors: x
@@ -2814,6 +2825,7 @@ impl<'a> Lower<'a> {
 
     fn run(mut self) -> Result<Lowered, Stop> {
         let p = self.x.p;
+        self.halves_only = self.places_read_as_halves();
         let order = crate::ir::reverse_postorder(&p.blocks);
         for (n, &b) in order.iter().enumerate() {
             self.rpo[b] = n;
@@ -2911,6 +2923,7 @@ impl<'a> Lower<'a> {
             root_srvs,
             root_uavs,
             record_srvs,
+            half_views: self.half_views.iter().copied().collect(),
             #[cfg(test)]
             nonuniform_handles: self.s.nonuniform_handles,
             #[cfg(test)]
@@ -6453,7 +6466,7 @@ impl<'a> Lower<'a> {
                 let props = if un.starts_with("buffer_load_format")
                     || un.starts_with("buffer_store_format")
                 {
-                    (10 | u, 0x409)
+                    (10 | u, self.half_component(site, first, ui))
                 } else if *idxen && format.is_none() && stride >= 4 && stride.is_multiple_of(4) {
                     (12 | u, stride)
                 } else {
@@ -8807,11 +8820,14 @@ impl<'a> Lower<'a> {
         let mut high = dpp_rev::half_opsel(inst, v.opsel) >> 3 & 1 != 0;
         // SDWA: the word written, the other one kept (preserve) or zero
         // (pad; a sign extension above the high word adds nothing).
-        let mut keep = true;
+        let (mut keep, mut sext) = (true, false);
         if let Some(sd) = v.sdwa {
             match (sd.dst_sel, sd.dst_unused) {
                 (4, 2) => {}
                 (5, 2) => high = true,
+                // sext of WORD_0; reserved dst_unused 3 ([`halves`]).
+                (4, 1) if halves::on() => (keep, sext) = (false, true),
+                (_, 3) if halves::on() => return Err("a reserved SDWA dst_unused"),
                 (4 | 6, _) => keep = false,
                 (5, _) => (high, keep) = (true, false),
                 _ => return Err("an SDWA destination of a 16-bit operation"),
@@ -8833,6 +8849,7 @@ impl<'a> Lower<'a> {
             let o = self.s.m.bin(c, Bin::And, old, keep);
             self.s.m.bin(c, Bin::Or, o, x)
         };
+        let r = if sext { self.sext16(r) } else { r };
         self.write_placed(inst, Reg::V(reg), r, guard);
         Ok(())
     }

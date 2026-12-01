@@ -921,6 +921,7 @@ impl<'a> Lower<'a> {
             .copied()
             .ok_or("an untracked buffer")?;
         let used = self.used_kind(src);
+        let halves = self.half_place(src, inst, typed, d16);
         let (base, extra) = self.built_offset(src)?;
         if base != 0 {
             let b = self.s.m.i32(base);
@@ -1182,6 +1183,11 @@ impl<'a> Lower<'a> {
                         let k16 = self.s.m.i32(16);
                         x = self.s.m.bin(c, Bin::LShr, x, k16);
                     }
+                    if halves {
+                        let low = self.s.m.i32(0xffff);
+                        wide.push(self.s.m.bin(c, Bin::And, x, low));
+                        continue;
+                    }
                     let f32t = self.s.t.f32;
                     let f = self
                         .s
@@ -1228,16 +1234,27 @@ impl<'a> Lower<'a> {
             if count != 4 || *offen || *offset != 0 {
                 return Err("a typed buffer store of some channels or at an offset");
             }
-            let mut args = vec![self.handle(site, src, false, (10 | u, 0x409))?];
+            let kind = if halves { 0x405 } else { 0x409 };
+            let mut args = vec![self.handle(site, src, false, (10 | u, kind))?];
             args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
             for x in vals {
-                args.push(self.as_float(x));
+                args.push(if halves { x } else { self.as_float(x) });
             }
             args.push(self.s.m.i8(0xF));
             let at = self.begin_guarded(guard);
             let void = self.s.t.void;
-            self.s
-                .op(self.cur, "bufferStore.f32", Attr::NoUnwind, void, 69, &args);
+            self.s.op(
+                self.cur,
+                if halves {
+                    "bufferStore.i32"
+                } else {
+                    "bufferStore.f32"
+                },
+                Attr::NoUnwind,
+                void,
+                69,
+                &args,
+            );
             self.end_guarded(at, &[]);
             return Ok(());
         }
@@ -1267,16 +1284,8 @@ impl<'a> Lower<'a> {
             if uav {
                 self.s.flags |= flags::TYPED_UAV_LOADS;
             }
-            let h = self.handle(site, src, false, (10 | u, 0x409))?;
             let index = index.unwrap_or(self.s.m.i32(0));
-            self.s.op(
-                c,
-                "bufferLoad.f32",
-                Attr::ReadOnly,
-                self.s.t.res_ret,
-                68,
-                &[h, index, iu],
-            )
+            self.typed_load((site, src, u), halves, index, iu)?
         } else {
             let mask = self.s.m.i8((1u8 << count) - 1);
             let align = self.s.m.i32(4);
@@ -1373,16 +1382,14 @@ impl<'a> Lower<'a> {
             return Err("a buffer result");
         };
         if d16 {
-            // Two f16 channels per VGPR (an odd last high half 0).
+            // Two f16 channels per VGPR (an odd last high half 0); the
+            // 16 bits as they are where the load moved halves.
             let k16 = self.s.m.i32(16);
-            let i32t = self.s.t.i32;
             for k in 0..count.div_ceil(2) {
                 let mut x = None;
                 for ch in (2 * k..(2 * k + 2).min(count)).rev() {
                     let f = self.s.m.extract(c, r, ch);
-                    let h = self
-                        .s
-                        .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
+                    let h = self.d16_half(f, halves);
                     x = Some(match x {
                         Some(hi) => {
                             let hi = self.s.m.bin(c, Bin::Shl, hi, k16);
@@ -1404,7 +1411,7 @@ impl<'a> Lower<'a> {
                 }
                 None => x,
             };
-            let mut x = self.as_int(x);
+            let mut x = if halves { x } else { self.as_int(x) };
             if let Some(valid) = p_valid {
                 let zero = self.s.m.i32(0);
                 x = self.s.m.select(c, valid, x, zero);

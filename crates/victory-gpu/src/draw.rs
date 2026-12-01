@@ -2091,6 +2091,7 @@ impl State {
                 list,
                 &t.used,
                 &t.host.root_indexed_views,
+                &t.host.half_views,
                 compute,
                 (&t.host.root_cbvs, &t.host.root_srvs, &t.host.record_srvs),
             );
@@ -4225,11 +4226,19 @@ impl State {
     /// once: its constant data is copied at submission either way, and the
     /// big tables the world binds would otherwise take hundreds of slots per
     /// draw, wrapping the dynamic slots onto lists not yet submitted.
+    ///
+    /// `half`: the table descriptors the shader moves sixteen bits a
+    /// channel as unsigned integers (`HostShader::half_views`,
+    /// `VICTORY_HALVES_AS_BITS`). A table with a 16-bit float or signed
+    /// buffer view at one of them is made afresh, with that view in the
+    /// unsigned format of the same layout (`descriptor::host::half_view`):
+    /// the title's own slot keeps its format for shaders that read floats.
     pub(crate) fn tables(
         &mut self,
         list: &HostList,
         used: &[UsedResource],
         indexed: &[RootIndexedView],
+        half: &[(u8, u32)],
         compute: bool,
         roots: (&[u8], &[u8], &[u8]),
     ) -> Vec<(u8, u32)> {
@@ -4328,6 +4337,27 @@ impl State {
             kept.dedup();
             for _ in kept {
                 crate::record_roots::note_kept();
+            }
+        }
+        // `VICTORY_HALVES_AS_BITS`: a table with a 16-bit float or signed
+        // buffer view where the shader moves halves is made afresh, with
+        // that view in the unsigned format of the same layout.
+        for &(slot, at) in half {
+            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+                continue;
+            };
+            let Some(view) = crate::descriptor::view(table + u64::from(at) * 4) else {
+                continue;
+            };
+            if crate::descriptor::host::half_view(&view).is_some() {
+                if !fresh.contains(&slot) {
+                    fresh.push(slot);
+                }
+            } else if let Some(format) = crate::descriptor::host::half_inexact(&view) {
+                once!(
+                    format,
+                    "a shader moves a buffer's 16-bit channels as integers through a view whose values the console converts: they are read and written unconverted"
+                );
             }
         }
         // Tables reaching past a host heap smaller than the title's (the
@@ -4449,6 +4479,17 @@ impl State {
                         index.byte_offset.wrapping_add(constant << index.shift) / 32
                     }),
             );
+            // `VICTORY_HALVES_AS_BITS`: the descriptors the shader moves
+            // halves through are made too (they may lie past the range
+            // starts the entries give), and the table is another one than
+            // the same records made for a shader that reads the title's
+            // formats.
+            let halved_slot = half.iter().any(|&(s, _)| s == slot);
+            selected.extend(
+                half.iter()
+                    .filter(|&&(s, _)| s == slot)
+                    .map(|&(_, at)| at / 8),
+            );
             selected.sort_unstable();
             selected.dedup();
             let n = entries
@@ -4511,6 +4552,7 @@ impl State {
             // be read in place is made as before.
             if host.has_entries()
                 && crate::descriptor::host::entries::record_tables()
+                && !halved_slot
                 && let Some(title) = heap.index(table).filter(|first| first + n <= host.slots())
             {
                 let key_span = budget_span!(TabRecordKey);
@@ -4562,7 +4604,8 @@ impl State {
             // and serves shorter reads of the same records
             // (`crate::large_tables`, off by default).
             let read = n;
-            let large = n >= crate::large_tables::LARGE && crate::large_tables::on();
+            let large =
+                n >= crate::large_tables::LARGE && crate::large_tables::on() && !halved_slot;
             let n = if large {
                 crate::large_tables::longest(table, n, |most| {
                     most <= host.dynamic_slots()
@@ -4617,6 +4660,18 @@ impl State {
                 (table, n, u128::from(h.finish()))
             };
             let key = (key.0, key.1, key.2 ^ u128::from(lead) << 104);
+            // `VICTORY_HALVES_AS_BITS`: another table than the same records
+            // made for a shader that reads them in the title's formats.
+            let key = if halved_slot {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                half.iter()
+                    .filter(|&&(s, _)| s == slot)
+                    .for_each(|p| p.hash(&mut h));
+                (key.0, key.1, key.2 ^ (u128::from(h.finish() | 1) << 64))
+            } else {
+                key
+            };
             // How many of these repeat a frame before's, and the time the
             // rest of this table takes (`VICTORY_REUSE_COUNT`).
             let _timed = crate::reuse_count::on().then(|| {
@@ -4880,15 +4935,33 @@ impl State {
                         // view copied from its entry (the entry and its
                         // state word, for `VICTORY_FILL_CURRENT`'s stamp);
                         // else a buffer view from this thread's kept views.
-                        let entry = batch.as_mut().and_then(|b| {
-                            host.index_copy(b, list, index, &view, table + u64::from(k) * 32)
-                        });
-                        let kept = entry.is_some()
-                            || batch.as_mut().is_some_and(|b| {
-                                host.table_view(b, list, index, &view, table + u64::from(k) * 32)
-                            });
+                        // `VICTORY_HALVES_AS_BITS`: where the shader moves
+                        // halves, the unsigned twin of the title's view, made
+                        // here (an entry or a kept view holds the title's
+                        // format).
+                        let shown = (halved_slot && half.contains(&(slot, k * 8)))
+                            .then(|| crate::descriptor::host::half_view(&view))
+                            .flatten();
+                        let entry = if shown.is_some() {
+                            None
+                        } else {
+                            batch.as_mut().and_then(|b| {
+                                host.index_copy(b, list, index, &view, table + u64::from(k) * 32)
+                            })
+                        };
+                        let kept = shown.is_none()
+                            && (entry.is_some()
+                                || batch.as_mut().is_some_and(|b| {
+                                    host.table_view(
+                                        b,
+                                        list,
+                                        index,
+                                        &view,
+                                        table + u64::from(k) * 32,
+                                    )
+                                }));
                         if !kept {
-                            host.make_at(index, &view);
+                            host.make_at(index, shown.as_ref().unwrap_or(&view));
                         }
                         let kind = used.map(|u| u.kind).or_else(|| {
                             selected

@@ -27,6 +27,10 @@ mod record_map_card_tests;
 pub(crate) mod record_views;
 #[cfg(all(windows, test))]
 mod record_views_tests;
+
+/// Unsigned twins of 16-bit buffer views (`VICTORY_HALVES_AS_BITS`).
+mod halves;
+pub(crate) use halves::{half_inexact, half_view};
 mod slots;
 pub(crate) mod table_views;
 

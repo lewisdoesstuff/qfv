@@ -311,6 +311,8 @@ const TRANSLATION_SWITCHES: &[&str] = &[
     "VICTORY_WATER_TILE_SLOTS",
     // Shorter float forms (`lower.rs` `host_float`).
     "VICTORY_HOST_FLOAT",
+    // fxceless 58de9bf4 (#927, upstream #3124; `halves.rs`).
+    "VICTORY_HALVES_AS_BITS",
 ];
 
 /// For a cube sample with gradients: whether its level is log2 of the
@@ -491,6 +493,17 @@ pub struct HostShader {
     /// among the program's table SRVs (slice P's `j`): the host neither
     /// binds a root SRV for them nor makes their title slots.
     pub record_srvs: Vec<u8>,
+    /// Table descriptors (root parameter, dword offset in the table) whose
+    /// buffer the shader moves sixteen bits a channel as unsigned integers
+    /// (`VICTORY_HALVES_AS_BITS`, `lower/halves.rs`): d16 typed accesses, and
+    /// format loads read only as halves. On the console each channel's 16
+    /// bits move as they are through a 16-bit float view and a 16-bit integer
+    /// one alike; the host shows the shader a 16-bit float or signed buffer
+    /// view at these places as the unsigned format of the same layout.
+    /// shortcut: a normalised 16-bit view, whose values the console would
+    /// convert, is read as its integers; a descriptor picked at run time
+    /// keeps the float path. Empty with the switch off.
+    pub half_views: Vec<(u8, u32)>,
 }
 
 /// Root SRVs that are the host's own (not a title view): root descriptors in
@@ -1410,6 +1423,7 @@ fn emit_program(
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
         record_srvs: l.record_srvs,
+        half_views: l.half_views,
     };
     Ok((shader, wave_size))
 }
@@ -2031,6 +2045,7 @@ mod tests {
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             record_srvs: Vec::new(),
+            half_views: Vec::new(),
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -2044,6 +2059,7 @@ mod tests {
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
                 record_srvs: Vec::new(),
+                half_views: Vec::new(),
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -2334,6 +2350,7 @@ mod tests {
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
                 record_srvs: Vec::new(),
+                half_views: Vec::new(),
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [

@@ -278,6 +278,7 @@ mod tests {
                 shift: 5,
             }],
             record_srvs: vec![1],
+            half_views: Vec::new(),
         }
     }
 

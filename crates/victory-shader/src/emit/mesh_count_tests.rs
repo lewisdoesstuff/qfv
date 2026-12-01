@@ -272,6 +272,7 @@ fn white() -> Option<HostShader> {
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),
         record_srvs: Vec::new(),
+        half_views: Vec::new(),
     })
 }
 

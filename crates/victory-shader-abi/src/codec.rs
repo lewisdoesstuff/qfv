@@ -101,9 +101,18 @@ pub fn encode(s: &HostShader) -> Vec<u8> {
         }
     }
     // Last, and only when there are any: entries without them read as before.
-    if !s.record_srvs.is_empty() {
+    // Two trailers in a fixed order: the first is written (empty) whenever
+    // the second is, so a reader can tell them apart.
+    if !s.record_srvs.is_empty() || !s.half_views.is_empty() {
         word(&mut out, s.record_srvs.len() as u32);
         out.extend(&s.record_srvs);
+    }
+    if !s.half_views.is_empty() {
+        word(&mut out, s.half_views.len() as u32);
+        for &(slot, dword) in &s.half_views {
+            word(&mut out, u32::from(slot));
+            word(&mut out, dword);
+        }
     }
     out
 }
@@ -180,6 +189,15 @@ pub fn decode(bytes: &[u8]) -> Option<HostShader> {
     } else {
         r.list()?
     };
+    // Optional trailer (`VICTORY_HALVES_AS_BITS`): absent when empty, so
+    // entries made without it keep their bytes.
+    let mut half_views = Vec::new();
+    if !r.0.is_empty() {
+        let n = r.word()? as usize;
+        for _ in 0..n.min(4096) {
+            half_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
+        }
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -191,6 +209,7 @@ pub fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_uavs,
         root_indexed_views,
         record_srvs,
+        half_views,
     })
 }
 
@@ -226,6 +245,7 @@ mod tests {
                 shift: 5,
             }],
             record_srvs: Vec::new(),
+            half_views: Vec::new(),
         }
     }
 
@@ -252,6 +272,18 @@ mod tests {
     /// hold: the code moved here from `victory-gpu`'s `shader_cache`
     /// unchanged (hot-reload port), and this pins its output from then on.
     /// A deliberate change of the encoding changes [`MAGIC`] too.
+    /// Half views (`VICTORY_HALVES_AS_BITS`) ride in a trailer that only
+    /// they add: entries without them keep the pinned bytes.
+    #[test]
+    fn half_views_round_trip_in_their_trailer() {
+        let mut halved = shader();
+        halved.half_views = vec![(0, 8), (4, 0)];
+        let bytes = encode(&halved);
+        assert_eq!(bytes.len(), encode(&shader()).len() + 4 * 5);
+        assert_eq!(decode(&bytes), Some(halved));
+        assert_eq!(decode(&bytes[..bytes.len() - 4]), None);
+    }
+
     #[test]
     fn the_encoding_is_unchanged() {
         assert_eq!(blake3::hash(&encode(&shader())).to_hex().as_str(), PINNED);
