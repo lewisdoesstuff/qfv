@@ -48,9 +48,38 @@ pub(crate) const VIEW_KEPT: usize = 3;
 /// #2: a kept table buffer view made again (a change touched it).
 pub(crate) const VIEW_REMADE: usize = 4;
 
+thread_local! {
+    /// This thread's counts not yet added to [`COUNTS`], and how many.
+    static LOCAL: std::cell::Cell<([u64; 5], u32)> = const { std::cell::Cell::new(([0; 5], 0)) };
+}
+
+/// Counted on the calling thread and added to the shared counts once in
+/// [`BATCH`]: two shared adds a call, from the pool's threads at once, were
+/// 7.1 thread-ms a frame in run 961 (cpath, 12-01).
+const BATCH: u32 = 4096;
+
 pub(crate) fn count(what: usize) {
-    COUNTS[what].fetch_add(1, Relaxed);
-    if ASKS.fetch_add(1, Relaxed) & ((1 << 20) - 1) == (1 << 20) - 1 {
+    let full = LOCAL.with(|l| {
+        let (mut c, n) = l.get();
+        c[what] += 1;
+        if n + 1 < BATCH {
+            l.set((c, n + 1));
+            None
+        } else {
+            l.set(([0; 5], 0));
+            Some(c)
+        }
+    });
+    let Some(c) = full else {
+        return;
+    };
+    for (i, &v) in c.iter().enumerate() {
+        if v != 0 {
+            COUNTS[i].fetch_add(v, Relaxed);
+        }
+    }
+    let before = ASKS.fetch_add(u64::from(BATCH), Relaxed);
+    if before >> 20 != (before + u64::from(BATCH)) >> 20 {
         let c: Vec<u64> = COUNTS.iter().map(|c| c.swap(0, Relaxed)).collect();
         tracing::info!(
             "replay cache (VICTORY_REPLAY_CACHE): since the last line, table slots' views {} kept and used, {} looked up, {} kept but gone stale; table buffer views {} kept past changes of the copies' tables, {} made again",

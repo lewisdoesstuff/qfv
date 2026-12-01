@@ -399,9 +399,10 @@ pub(crate) fn claim_quick() -> bool {
     crate::toggled!("VICTORY_CLAIM_QUICK")
 }
 
-/// Since the last line: ranges claimed again in one pass, their pages, and
-/// ranges looked at that were not (claimed as before).
-static QUICK: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Since the last line: ranges claimed again in one pass, their pages; and
+/// ranges looked at that were not (claimed as before), by why: not inside
+/// one lazy kind, a page not the copy's, an alias, a demoted page.
+static QUICK: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// [`claim`] of `[at, at + len)` (whole pages) when the copy owns every page
 /// of it already: none being released, none demoted, none another address
@@ -412,24 +413,33 @@ static QUICK: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// 1.45 ms a frame of the submitting thread, with 8.5k pages a frame
 /// claimed again and nothing new).
 ///
+/// Only for a range wholly inside one lazy kind (`crate::watch`'s
+/// `lazy_kind_covers`), so never broader than the claim it replaces: owned
+/// pages whose kind is gone are memory the title freed and reserved again
+/// unseen, and claims there must stop (inplace's review, 12-01).
+///
 /// `None`, nothing changed, if a page is not such: the caller claims the
 /// range as before. A page a release takes between the look and the move
-/// is claimed by [`claim`] on its own.
+/// goes the eager way, as [`claim`] sends a page being released.
 pub(crate) fn reclaim_owned(at: usize, len: usize, owner: Owner) -> Option<Claimed> {
     if len == 0 || hooks().filter(|_| on()).is_none() {
         return None;
     }
-    let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
+    let not_quick = |why: usize| {
+        QUICK[why].fetch_add(1, Ordering::Relaxed);
+        None
+    };
+    let end = at.saturating_add(len);
+    if !crate::watch::lazy_kind_covers(at, end) {
+        return not_quick(2);
+    }
+    let (first, last) = (at / PAGE, end.div_ceil(PAGE));
     let slot = slot_of(owner.copy);
     let ours =
         |cur: u64| cur & (OWNED | RELEASING) == OWNED && cur >> SLOT_SHIFT & SLOT_MASK == slot;
-    let not_quick = || {
-        QUICK[2].fetch_add(1, Ordering::Relaxed);
-        None
-    };
     if !(first..last).all(|page| word(page, false).is_some_and(|w| ours(w.load(Ordering::Acquire))))
     {
-        return not_quick();
+        return not_quick(3);
     }
     if ALIASED.load(Ordering::Acquire) != 0 {
         let aliases = ALIASES.read().unwrap_or_else(|e| e.into_inner());
@@ -437,7 +447,7 @@ pub(crate) fn reclaim_owned(at: usize, len: usize, owner: Owner) -> Option<Claim
             .as_ref()
             .is_some_and(|m| (first..last).any(|page| m.contains_key(&page)))
         {
-            return not_quick();
+            return not_quick(4);
         }
     }
     {
@@ -446,7 +456,7 @@ pub(crate) fn reclaim_owned(at: usize, len: usize, owner: Owner) -> Option<Claim
             .as_ref()
             .is_some_and(|m| (first..last).any(|page| m.get(&page).is_some_and(|&n| n >= DEMOTE)))
         {
-            return not_quick();
+            return not_quick(5);
         }
     }
     // As a claim: a walk of the write watch meanwhile marks nothing.
@@ -454,7 +464,6 @@ pub(crate) fn reclaim_owned(at: usize, len: usize, owner: Owner) -> Option<Claim
     CLAIMS.fetch_add(1, Ordering::AcqRel);
     let mine = pack(OWNED, slot, owner.submission);
     let mut done = Claimed::default();
-    let mut missed = Vec::new();
     for page in first..last {
         let moved = word(page, false).is_some_and(|w| {
             let cur = w.load(Ordering::Acquire);
@@ -465,7 +474,14 @@ pub(crate) fn reclaim_owned(at: usize, len: usize, owner: Owner) -> Option<Claim
         if moved {
             done.reclaimed += 1;
         } else {
-            missed.push(page);
+            // Released meanwhile: this flight's writes come back the eager
+            // way once.
+            let (a, b) = (page * PAGE, (page + 1) * PAGE);
+            match done.eager.last_mut() {
+                Some(e) if e.1 == a => e.1 = b,
+                _ => done.eager.push((a, b)),
+            }
+            COUNTS.eager.fetch_add(1, Ordering::Relaxed);
         }
     }
     CLAIMING.fetch_sub(1, Ordering::AcqRel);
@@ -477,12 +493,6 @@ pub(crate) fn reclaim_owned(at: usize, len: usize, owner: Owner) -> Option<Claim
         .fetch_add((done.reclaimed * PAGE) as u64, Ordering::Relaxed);
     QUICK[0].fetch_add(1, Ordering::Relaxed);
     QUICK[1].fetch_add(done.reclaimed as u64, Ordering::Relaxed);
-    for page in missed {
-        let c = claim(page * PAGE, PAGE, owner);
-        done.pages += c.pages;
-        done.reclaimed += c.reclaimed;
-        done.eager.extend(c.eager);
-    }
     Some(done)
 }
 
@@ -1129,8 +1139,8 @@ pub(crate) fn line(frames: f64) {
             .each_ref()
             .map(|q| q.swap(0, Ordering::Relaxed) as f64 / frames);
         format!(
-            "; VICTORY_CLAIM_QUICK: {:.1} ranges claimed again in one pass ({:.1} pages), {:.1} not",
-            q[0], q[1], q[2]
+            "; VICTORY_CLAIM_QUICK: {:.1} ranges claimed again in one pass ({:.1} pages); not: {:.1} outside one lazy kind, {:.1} a page not the copy's, {:.1} an alias, {:.1} demoted",
+            q[0], q[1], q[2], q[3], q[4], q[5]
         )
     } else {
         String::new()

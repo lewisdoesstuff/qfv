@@ -35,9 +35,38 @@ pub(crate) const SLOT_MISS: usize = 3;
 pub(crate) const SCRATCH_REUSED: usize = 4;
 pub(crate) const SCRATCH_MADE: usize = 5;
 
+thread_local! {
+    /// This thread's counts not yet added to [`COUNTS`], and how many.
+    static LOCAL: Cell<([u64; 6], u32)> = const { Cell::new(([0; 6], 0)) };
+}
+
+/// Counted on the calling thread and added to the shared counts once in
+/// [`BATCH`] (as `crate::replay_cache::count`: shared adds a call from the
+/// pool's threads at once, 1.3 thread-ms a frame in run 961).
+const BATCH: u32 = 4096;
+
 pub(crate) fn count(what: usize) {
-    COUNTS[what].fetch_add(1, Relaxed);
-    if LOOKUPS.fetch_add(1, Relaxed) & ((1 << 20) - 1) == (1 << 20) - 1 {
+    let full = LOCAL.with(|l| {
+        let (mut c, n) = l.get();
+        c[what] += 1;
+        if n + 1 < BATCH {
+            l.set((c, n + 1));
+            None
+        } else {
+            l.set(([0; 6], 0));
+            Some(c)
+        }
+    });
+    let Some(c) = full else {
+        return;
+    };
+    for (i, &v) in c.iter().enumerate() {
+        if v != 0 {
+            COUNTS[i].fetch_add(v, Relaxed);
+        }
+    }
+    let before = LOOKUPS.fetch_add(u64::from(BATCH), Relaxed);
+    if before >> 20 != (before + u64::from(BATCH)) >> 20 {
         let c: Vec<u64> = COUNTS.iter().map(|c| c.swap(0, Relaxed)).collect();
         tracing::info!(
             "front cache (VICTORY_FRONT_CACHE): since the last line, placed shapes {} found in the memo, {} looked up; heap slots {} found, {} looked up; tables' scratch {} reused, {} made",

@@ -4954,6 +4954,18 @@ pub(crate) mod lazy_verify {
 static LAZY_KIND: std::sync::RwLock<BTreeMap<usize, usize>> =
     std::sync::RwLock::new(BTreeMap::new());
 
+/// Whether `[a, b)` lies wholly inside one entry of the lazy kinds (the
+/// write-combined placeholder reservations, or class C's private ranges
+/// when on): `crate::owner::reclaim_owned`'s first condition, stricter than
+/// [`lazy_candidates`]' "a block in kind" (inplace's review, 12-01).
+pub(crate) fn lazy_kind_covers(a: usize, b: usize) -> bool {
+    let inside =
+        |m: &BTreeMap<usize, usize>| m.range(..=a).next_back().is_some_and(|(_, &end)| b <= end);
+    inside(&LAZY_KIND.read().unwrap_or_else(|e| e.into_inner()))
+        || lazy_private_mode() != 0
+            && inside(&LAZY_PRIVATE.read().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// Addresses beyond which a block is not claimed (each is armed and
 /// disarmed with it).
 const LAZY_MANY: usize = 16;
@@ -7847,6 +7859,29 @@ mod write_back_tests {
             assert_eq!(protection(t.view + BLOCK), PAGE_NOACCESS);
             owner::release(t.view, 2 * BLOCK, owner::Release::Shutdown);
             assert_eq!(protection(t.view), PAGE_READONLY);
+        }
+
+        /// `VICTORY_CLAIM_QUICK` (inplace's review, 12-01): a range the copy
+        /// owns whole is claimed again in one pass only while it lies inside
+        /// one lazy kind. Once the title reserves the memory again, not
+        /// write-combined, the quick way refuses it and the old way offers
+        /// nothing: its flights' writes go the eager way.
+        #[test]
+        fn serial_owned_blocks_outside_a_lazy_kind_are_not_claimed_again_quickly() {
+            let (_s, t) = rig();
+            assert_eq!(claim(&t, 2).pages, 2);
+            let again = |submission| Owner {
+                copy: 0x5a4e,
+                submission,
+            };
+            assert!(lazy_kind_covers(t.view, t.view + 2 * BLOCK));
+            let c = owner::reclaim_owned(t.view, 2 * BLOCK, again(10)).expect("owned, in kind");
+            assert_eq!((c.reclaimed, c.eager.len()), (2, 0));
+            title_memory_reserved(t.view, 2 * BLOCK, 0x4, 0x2040_2000);
+            assert!(!lazy_kind_covers(t.view, t.view + 2 * BLOCK));
+            assert_eq!(owner::reclaim_owned(t.view, 2 * BLOCK, again(11)), None);
+            assert_eq!(lazy_candidates(t.view, t.view + 2 * BLOCK), vec![]);
+            owner::release(t.view, 2 * BLOCK, owner::Release::Shutdown);
         }
 
         #[test]
