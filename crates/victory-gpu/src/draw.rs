@@ -4450,6 +4450,24 @@ impl State {
             } else {
                 n
             };
+            // `VICTORY_TABLES_TRIM`: the slots before the first entry
+            // shaders read are not taken; the table's handle (`base`) points
+            // that many slots before the run. (Not for large tables, whose
+            // runs serve shorter reads of the same records.) The lead is in
+            // the key: the same records bound for a shader that reads from an
+            // earlier slot must not find a run whose slots before its lead
+            // were never filled (they are another table's).
+            let lead = if large || !crate::descriptor::host::tables_trim() {
+                0
+            } else {
+                entries
+                    .iter()
+                    .map(|u| u.table_offset_dwords / 8)
+                    .chain(selected.first().copied())
+                    .min()
+                    .unwrap_or(0)
+                    .min(n - 1)
+            };
             let key_span = budget_span!(TabKey);
             // SAFETY: descriptor slots in title memory (the last one is in
             // the heap, checked above or by `longest`).
@@ -4477,6 +4495,7 @@ impl State {
                 }
                 (table, n, u128::from(h.finish()))
             };
+            let key = (key.0, key.1, key.2 ^ u128::from(lead) << 104);
             // How many of these repeat a frame before's, and the time the
             // rest of this table takes (`VICTORY_REUSE_COUNT`).
             let _timed = crate::reuse_count::on().then(|| {
@@ -4533,21 +4552,6 @@ impl State {
                 continue;
             }
             budget!(TabFill);
-            // `VICTORY_TABLES_TRIM`: the slots before the first entry
-            // shaders read are not taken; the table's handle (`base`) points
-            // that many slots before the run. (Not for large tables, whose
-            // runs serve shorter reads of the same records.)
-            let lead = if large || !crate::descriptor::host::tables_trim() {
-                0
-            } else {
-                entries
-                    .iter()
-                    .map(|u| u.table_offset_dwords / 8)
-                    .chain(selected.first().copied())
-                    .min()
-                    .unwrap_or(0)
-                    .min(n - 1)
-            };
             let Some(first) = host.dynamic(n - lead) else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
