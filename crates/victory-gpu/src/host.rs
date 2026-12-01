@@ -8684,6 +8684,18 @@ impl HostList {
             (real != *first)
                 .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
         }));
+        // Copies of targets on the pool of physical pages: the card's tiles
+        // are theirs from here (`crate::alias_targets`), ahead of the moves.
+        if crate::alias_targets::barriers() {
+            let aliased: Vec<D3D12_RESOURCE_BARRIER> = states
+                .values()
+                .filter(|(_, _, copy)| copy.is_pooled())
+                .map(|(_, _, copy)| crate::alias_targets::aliasing(&copy.texture))
+                .collect();
+            if !aliased.is_empty() {
+                barriers.splice(0..0, aliased);
+            }
+        }
         // (The same order in every frame, whatever order the map gives.)
         #[cfg(feature = "diagnostics")]
         leaving.sort_by_key(|l| std::sync::Arc::as_ptr(&l.0) as usize);

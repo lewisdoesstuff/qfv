@@ -1098,19 +1098,23 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
                 last: u64::from(legal),
             })
         }
-        1 => Some(Barrier {
-            first: if b.first.is_null() {
-                b.first
-            } else {
-                host(b.first)?
-            },
-            second: if b.second == 0 {
-                0
-            } else {
-                host(b.second as This)? as u64
-            },
-            ..*b
-        }),
+        1 => {
+            // Counted for the pool of targets (`crate::alias_targets`).
+            crate::alias_targets::title_aliasing();
+            Some(Barrier {
+                first: if b.first.is_null() {
+                    b.first
+                } else {
+                    host(b.first)?
+                },
+                second: if b.second == 0 {
+                    0
+                } else {
+                    host(b.second as This)? as u64
+                },
+                ..*b
+            })
+        }
         2 => Some(Barrier {
             first: if b.first.is_null() {
                 b.first

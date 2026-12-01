@@ -74,6 +74,7 @@ impl Meter {
         crate::descriptor::host::slots_line(frames);
         tracing::info!("{}", crate::queue::cross_line(frames));
         crate::gpu_class::apply();
+        crate::alias_targets::line(frames);
         {
             let [busy, detiling, lists, shown, again, left] =
                 std::array::from_fn::<f64, 6, _>(|i| {

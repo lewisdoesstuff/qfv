@@ -267,6 +267,10 @@ mod call_arena;
 mod cpu_split;
 mod gating_priority;
 mod gpu_class;
+// Host copies of targets share the card's memory as the title's pages do
+// (`VICTORY_ALIAS_TARGETS`, aliasing stage 2).
+#[cfg(windows)]
+mod alias_targets;
 #[cfg(windows)]
 mod hang_marks;
 #[cfg(windows)]

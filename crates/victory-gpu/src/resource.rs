@@ -1155,6 +1155,17 @@ pub(crate) struct HostTexture {
     /// holds instead of a reference (`descriptor::host::fill_index`), so a
     /// copy made later at the same address is not taken for it.
     pub(crate) generation: u64,
+    /// A target's copy on the pool of physical pages (`crate::alias_targets`):
+    /// its tiles, given back with it.
+    pooled: Option<crate::alias_targets::Pooled>,
+}
+
+#[cfg(windows)]
+impl HostTexture {
+    /// Whether it is a target's copy on the pool of physical pages.
+    pub(crate) fn is_pooled(&self) -> bool {
+        self.pooled.is_some()
+    }
 }
 
 /// Host textures made since the start ([`HostTexture::generation`]).
@@ -1596,6 +1607,32 @@ fn hosted_in<R>(this: This, make: bool, f: impl FnOnce(&Made) -> R) -> Option<R>
                 texture = reserved;
             }
         }
+        // A target over the title's physical pages: on the pool, sharing
+        // tiles where the title's pages are shared (`crate::alias_targets`).
+        let mut pooled = None;
+        if texture.is_none()
+            && !fills(&r.desc)
+            && crate::alias_targets::shape_fits(
+                r.desc.dimension,
+                r.desc.mip_levels,
+                r.desc.depth_or_array_size,
+                r.desc.sample_count,
+            )
+            && crate::alias_targets::on()
+            && let Some(info) = footprint(&r.desc)
+        {
+            match host_texture_as(&r.desc, r.host.state, clear, true) {
+                Some(reserved) => {
+                    if let Some(p) =
+                        crate::alias_targets::pool(&reserved, r.data() as u64, info.size)
+                    {
+                        pooled = Some(p);
+                        texture = Some(reserved);
+                    }
+                }
+                None => crate::alias_targets::refused(),
+            }
+        }
         let texture = match texture {
             Some(texture) => Some(texture),
             None => host_texture(&r.desc, r.host.state, clear),
@@ -1621,6 +1658,7 @@ fn hosted_in<R>(this: This, make: bool, f: impl FnOnce(&Made) -> R) -> Option<R>
             Some(tiled) => HostTexture::new_tiled(texture, state, tiled),
             None => HostTexture::new(texture, state),
         };
+        host.pooled = pooled;
         host.filled = fills(&r.desc);
         if host.filled {
             KINDS[0].fetch_add(1, Relaxed);
@@ -1731,10 +1769,13 @@ pub(crate) fn targets_room_kept() -> u64 {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .map_or(3072 << 20, |mb| mb.min(8192) << 20)
     });
-    // Every host texture's bytes less those of the copies the title fills.
+    // Every host texture's bytes less those of the copies the title fills,
+    // and the pool the copies of targets on physical pages share
+    // (`crate::alias_targets`; theirs count as none).
     let targets = HOST_TEXTURES[1]
         .load(Relaxed)
-        .saturating_sub(KINDS[1].load(Relaxed));
+        .saturating_sub(KINDS[1].load(Relaxed))
+        + crate::alias_targets::heap_bytes();
     most.saturating_sub(targets)
 }
 
@@ -2483,6 +2524,17 @@ pub fn set_physical_pages_of(of: fn(usize, usize, &mut Vec<(usize, usize)>)) {
     let _ = PHYSICAL_OF.set(of);
 }
 
+/// The physical pages under `[start, start + len)`, a key each for those
+/// mapped (none without the kernel side's hook).
+#[cfg(windows)]
+pub(crate) fn physical_pages(start: u64, len: u64) -> Vec<(usize, usize)> {
+    let mut pages = Vec::new();
+    if let Some(of) = PHYSICAL_OF.get() {
+        of(start as usize, len as usize, &mut pages);
+    }
+    pages
+}
+
 /// The last sweep's copies the host renders to or writes, as `(title
 /// start, title end, host bytes)`, for the line's grouping by physical page
 /// (done there, outside the textures' lock).
@@ -3079,6 +3131,7 @@ impl HostTexture {
             tiled: None,
             made_at: crate::host::started(),
             generation: next_generation(),
+            pooled: None,
         }
     }
 
@@ -3099,6 +3152,7 @@ impl HostTexture {
             tiled: Some(tiled),
             made_at: crate::host::started(),
             generation: next_generation(),
+            pooled: None,
         }
     }
 }
@@ -3442,7 +3496,8 @@ fn host_texture_as(
         // The card's own layout of 64 KiB tiles, which a reserved texture
         // must have.
         d.layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE.0 as u32;
-        // SAFETY: as below; a texture the title fills has no clear value.
+        // SAFETY: as below; a texture the title fills has no clear value,
+        // a target on the pool of physical pages may (`crate::alias_targets`).
         unsafe {
             host.device.CreateReservedResource(
                 (&raw const d).cast(),
@@ -3450,7 +3505,7 @@ fn host_texture_as(
                     d.flags,
                     crate::host::texture_state(state),
                 ) as i32),
-                None,
+                clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
                 &mut texture,
             )
         }
