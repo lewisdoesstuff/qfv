@@ -419,6 +419,10 @@ fn watch() {
                     return;
                 };
                 loop {
+                    // At the relay's priority (`VICTORY_GATING_RELAY`): the
+                    // watcher at 8 behind a relay at 10 notes fences late
+                    // (Neon, reviews/neon-relay-fence-gap-2026-12-01.md).
+                    crate::gating_priority::apply_relay();
                     // SAFETY: a plain query.
                     let c = unsafe { host.host_fence().GetCompletedValue() };
                     if c > LATEST.load(Relaxed) && c != u64::MAX {
