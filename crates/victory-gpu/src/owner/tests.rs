@@ -504,6 +504,9 @@ fn releases_are_counted_by_why() {
 fn a_range_owned_whole_is_claimed_again_in_one_pass() {
     let rig = Rig::new(3);
     let at = rig.page(0);
+    // A lazy kind, as the title's write-combined placeholder reservations
+    // are (the quick way is only for a range inside one).
+    crate::watch::title_memory_reserved(at, 3 * PAGE, 0x404, 0x2040_2000);
     // Not owned yet: the quick way declines.
     assert_eq!(reclaim_owned(at, 3 * PAGE, owner(45, 1)), None);
     assert_eq!(claim(at, 3 * PAGE, owner(45, 1)).pages, 3);
@@ -519,4 +522,6 @@ fn a_range_owned_whole_is_claimed_again_in_one_pass() {
     assert_eq!(logged()[0], ("wait", 2));
     // One page gone back to the CPU: the range is declined.
     assert_eq!(reclaim_owned(at, 3 * PAGE, owner(45, 4)), None);
+    // Not a lazy kind any more (reserved again, not write-combined).
+    crate::watch::title_memory_reserved(at, 3 * PAGE, 0x4, 0x2040_2000);
 }
