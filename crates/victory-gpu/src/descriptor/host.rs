@@ -192,6 +192,11 @@ pub(crate) struct HostHeap {
     /// 45), under the lock all of them need. (A free run that lies across
     /// the place the search starts from is seen by neither.)
     too_long: std::sync::atomic::AtomicU32,
+    /// Signalled under `next`'s lock when slots are given back, with the
+    /// count of givings: a table that found no room waits on it
+    /// ([`slots_wait`]).
+    given_back: std::sync::Condvar,
+    givings: std::sync::atomic::AtomicU64,
     /// View heaps: the bytes per element of the buffer view at each title
     /// slot, for shaders that pick a buffer by an index they compute
     /// (`victory_shader::emit::SLOT_STRIDES`): an upload buffer of
@@ -1241,6 +1246,63 @@ fn dynamic_reserve(count: u32, null: u32) -> u32 {
     }
 }
 
+/// Whether a table that finds no free dynamic slots waits for some to be
+/// given back instead of being refused (`VICTORY_SLOTS_WAIT`, toggled!, on;
+/// `=0` refuses at once, as before). Main 12-01: run 983 (a machine stall
+/// in the settle) refused a table of 191 slots and 977 one of 185; a refused
+/// table drops its draw, which is never right. Slots come back when the
+/// lists that hold them are sent (`crate::list::tables_done`), on other
+/// threads; a wait that could only end by this thread's own progress (the
+/// submission it records for holds them) ends at [`slots_wait_ms`], and
+/// after such a timeout the rest of the frame's tables do not wait.
+fn slots_wait() -> bool {
+    crate::toggled!("VICTORY_SLOTS_WAIT", on)
+}
+
+/// The longest a table waits for slots: `VICTORY_SLOTS_WAIT_MS`, 250.
+fn slots_wait_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_SLOTS_WAIT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(250)
+            .min(5_000)
+    })
+}
+
+/// Since the line before: tables that waited for slots, the microseconds
+/// they waited, those that got slots by waiting, those that timed out, and
+/// tables refused (with or without a wait); and since the start, the most
+/// dynamic view slots held at once (all heaps).
+pub(crate) static SLOT_WAITS: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// The frame a wait for slots last timed out in: later tables of that
+/// frame are refused without one.
+static SLOTS_TIMED_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// With the frame lines, once a second: said when tables waited for slots
+/// or were refused since the last line.
+pub(crate) fn slots_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let s: [u64; 5] = std::array::from_fn(|i| SLOT_WAITS[i].swap(0, Relaxed));
+    if s[0] == 0 && s[4] == 0 {
+        return;
+    }
+    tracing::warn!(
+        "dynamic descriptor slots (VICTORY_SLOTS_WAIT): {} tables waited for slots ({:.2} ms in all, {:.2} ms a frame), {} got them, {} timed out; {} tables refused (their draws dropped); most slots held at once {} of {}",
+        s[0],
+        s[1] as f64 / 1000.0,
+        s[1] as f64 / 1000.0 / frames.max(1.0),
+        s[2],
+        s[3],
+        s[4],
+        SLOT_WAITS[5].load(Relaxed),
+        DYNAMIC_IN_USE[1].load(Relaxed),
+    );
+}
+
 /// `VICTORY_DYNAMIC_WALKS=<n>`: after `n` searches for free dynamic slots
 /// that walked them all and failed in a frame, later ones in that frame are
 /// refused without a walk (Belobug 788ea46: once slots ran out, releases
@@ -1488,6 +1550,8 @@ impl HostHeap {
                 std::sync::atomic::AtomicU32::new(extra)
             },
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
+            given_back: std::sync::Condvar::new(),
+            givings: std::sync::atomic::AtomicU64::new(0),
             strides,
             cbv_rows_seen: (0..if cbv_rows.is_some() {
                 victory_shader::emit::SLOT_CBV_ROWS_COUNT
@@ -1642,11 +1706,95 @@ fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 
 impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
-    /// [`HostHeap::release`]: the first's index.
+    /// [`HostHeap::release`]: the first's index. With [`slots_wait`], a
+    /// table that finds none waits for slots to be given back, up to
+    /// [`slots_wait_ms`].
     pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {
+        // (Not in unit tests, which ask for slots they know are not there:
+        // the waiting itself is tested through `dynamic_waiting`.) After a
+        // timeout the rest of the frame's tables do not wait.
+        let wait = (slots_wait()
+            && !cfg!(test)
+            && SLOTS_TIMED_OUT.load(std::sync::atomic::Ordering::Relaxed)
+                != crate::frame::current())
+        .then(|| std::time::Duration::from_millis(slots_wait_ms()));
+        self.dynamic_waiting(n, wait)
+    }
+
+    /// [`HostHeap::dynamic`], waiting up to `wait` (none: not at all).
+    pub(crate) fn dynamic_waiting(&self, n: u32, wait: Option<std::time::Duration>) -> Option<u32> {
+        use std::sync::atomic::Ordering::Relaxed;
         if self.sampler || n == 0 || n > self.dynamic {
             return None;
         }
+        let seen = self.givings.load(Relaxed);
+        if let Some(first) = self.dynamic_once(n) {
+            return Some(first);
+        }
+        let Some(wait) = wait else {
+            return self.refused(n);
+        };
+        let started = std::time::Instant::now();
+        let deadline = started + wait;
+        SLOT_WAITS[0].fetch_add(1, Relaxed);
+        let mut seen = seen;
+        let got = loop {
+            {
+                let guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+                // Given back since the last look: look again at once.
+                if self.givings.load(Relaxed) == seen {
+                    let left = deadline.saturating_duration_since(std::time::Instant::now());
+                    if left.is_zero() {
+                        break None;
+                    }
+                    let _unused = self
+                        .given_back
+                        .wait_timeout(guard, left)
+                        .unwrap_or_else(|e| e.into_inner());
+                }
+            }
+            seen = self.givings.load(Relaxed);
+            if let Some(first) = self.dynamic_once(n) {
+                break Some(first);
+            }
+            if std::time::Instant::now() >= deadline {
+                break None;
+            }
+        };
+        SLOT_WAITS[1].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+        match got {
+            Some(first) => {
+                SLOT_WAITS[2].fetch_add(1, Relaxed);
+                Some(first)
+            }
+            None => {
+                SLOT_WAITS[3].fetch_add(1, Relaxed);
+                SLOTS_TIMED_OUT.store(crate::frame::current(), Relaxed);
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    tracing::warn!(
+                        n,
+                        ms = wait.as_millis() as u64,
+                        "a table waited for free dynamic descriptor slots and timed out: it is not made"
+                    )
+                });
+                self.refused(n)
+            }
+        }
+    }
+
+    /// A table of `n` slots refused: counted, said once.
+    fn refused(&self, n: u32) -> Option<u32> {
+        SLOT_WAITS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(n, "no free dynamic descriptor slots: a table is not made")
+        });
+        None
+    }
+
+    /// One look for `n` free dynamic slots ([`HostHeap::dynamic`]).
+    fn dynamic_once(&self, n: u32) -> Option<u32> {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -1696,10 +1844,6 @@ impl HostHeap {
                     .fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
                 FAILED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| {
-                tracing::warn!(n, "no free dynamic descriptor slots: a table is not made")
-            });
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
@@ -1717,7 +1861,9 @@ impl HostHeap {
         let before = self
             .free
             .fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
-        DYNAMIC_IN_USE[0].fetch_add(n as u32, std::sync::atomic::Ordering::Relaxed);
+        let held =
+            DYNAMIC_IN_USE[0].fetch_add(n as u32, std::sync::atomic::Ordering::Relaxed) + n as u32;
+        SLOT_WAITS[5].fetch_max(u64::from(held), std::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         DYNAMIC_HELD[0].fetch_max(
             self.dynamic - (before - n as u32),
@@ -2722,6 +2868,11 @@ impl HostHeap {
             self.too_long
                 .store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
             slots.fill(false);
+            if given > 0 {
+                self.givings
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.given_back.notify_all();
+            }
         }
     }
 
@@ -5837,6 +5988,40 @@ mod tests {
         assert_eq!(heap.dynamic(6), Some(4 + 10));
         // And nothing is found where nothing is.
         assert_eq!(heap.dynamic(1), None);
+    }
+
+    /// Slots run out: a table waits and gets them when another thread gives
+    /// some back; with nothing given back it is refused at its time limit;
+    /// without a wait it is refused at once.
+    #[test]
+    fn gpu_a_table_waits_for_slots_given_back_and_is_refused_after_its_time() {
+        use std::time::Duration;
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        let all = heap.dynamic_waiting(heap.dynamic, None).unwrap();
+        assert_eq!(heap.dynamic_waiting(10, None), None);
+        let heap = std::sync::Arc::new(heap);
+        let giver = {
+            let heap = heap.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                heap.release(heap.id, all, 20);
+            })
+        };
+        let started = std::time::Instant::now();
+        let got = heap.dynamic_waiting(10, Some(Duration::from_secs(5)));
+        giver.join().unwrap();
+        assert_eq!(got, Some(all));
+        assert!(started.elapsed() >= Duration::from_millis(40));
+        // Ten of the twenty given back are left; twenty more are not there.
+        let started = std::time::Instant::now();
+        assert_eq!(
+            heap.dynamic_waiting(20, Some(Duration::from_millis(60))),
+            None
+        );
+        assert!(started.elapsed() >= Duration::from_millis(55));
+        assert_eq!(heap.dynamic_waiting(10, None), Some(all + 10));
     }
 
     #[test]
