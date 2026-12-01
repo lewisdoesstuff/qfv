@@ -109,8 +109,9 @@ thread_local! {
     static LAST: std::cell::Cell<(u64, usize)> = const { std::cell::Cell::new((u64::MAX, 0)) };
 }
 
-/// `host`'s homes, made (its ring taken from the dynamic slots) if `make`.
-fn homes_of(host: &HostHeap, make_it: bool) -> Option<&'static Homes> {
+/// `host`'s homes, made (its ring taken from the dynamic slots, a home word
+/// for each of the title heap's `titles` slots) if `make` gives the count.
+fn homes_of(host: &HostHeap, make: Option<u32>) -> Option<&'static Homes> {
     let (id, at) = LAST.get();
     if id == host.id && at != 0 {
         // SAFETY: a leaked `Homes`, kept for the process.
@@ -119,9 +120,9 @@ fn homes_of(host: &HostHeap, make_it: bool) -> Option<&'static Homes> {
     let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
     let found = match all.iter().find(|(id, _)| *id == host.id) {
         Some((_, h)) => *h,
-        None if !make_it => return None,
         None => {
-            let h = Homes::new(host);
+            let titles = make?;
+            let h = Homes::new(host, titles);
             all.push((host.id, h));
             h
         }
@@ -133,7 +134,7 @@ fn homes_of(host: &HostHeap, make_it: bool) -> Option<&'static Homes> {
 }
 
 impl Homes {
-    fn new(host: &HostHeap) -> Option<&'static Homes> {
+    fn new(host: &HostHeap, titles: u32) -> Option<&'static Homes> {
         let len = ring_len().min(host.dynamic_slots() / 4 * 3) / SEGMENTS * SEGMENTS;
         let first = (len >= SEGMENTS)
             .then(|| host.dynamic_waiting(len, None))
@@ -145,7 +146,7 @@ impl Homes {
             );
             return None;
         };
-        let titles = host.slots() as usize;
+        let titles = titles as usize;
         tracing::info!(
             first,
             len,
@@ -211,6 +212,18 @@ impl Homes {
         Some((next * self.seg, lap as u32))
     }
 
+    /// The run of `n` at `first` was not used (its table got no home):
+    /// taken back if it is still the last taken (else its slots wait for
+    /// the segment's next lap). What its slots hold goes as they are filled
+    /// again.
+    fn give_back(&self, first: u32, n: u32) {
+        let mut a = self.alloc.lock().unwrap_or_else(|e| e.into_inner());
+        if a.1 == first + n {
+            a.1 = first;
+            GIVEN_BACK.fetch_add(1, Relaxed);
+        }
+    }
+
     /// Ring slot `i` now shows `resource`. (A slot is filled once a lap;
     /// its last lap's resource went when its segment was taken again.)
     fn hold(&self, i: u32, resource: Option<ID3D12Resource>) {
@@ -235,6 +248,8 @@ static BINDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static BIND_NOT: [AtomicU64; B_COUNT] = [const { AtomicU64::new(0) }; B_COUNT];
 /// Segments taken again (laps of the ring), since the last line.
 static LAPS: AtomicU64 = AtomicU64::new(0);
+/// Runs given back by tables that got no home midway, since the last line.
+static GIVEN_BACK: AtomicU64 = AtomicU64::new(0);
 
 const R_NOT_HEAP: usize = 0;
 const R_SAMPLER: usize = 1;
@@ -350,10 +365,12 @@ pub(crate) fn filled(layout: usize, table: usize) {
     if host.has_entries() || crate::port_cbv::on() {
         return no(R_MODE);
     }
-    if title + count > host.slots() || heap.index(table + u64::from(count - 1) * 32).is_none() {
+    // (Past the host's mirrored slots is no matter: the run is in our ring,
+    // the home word by the title's slot.)
+    if heap.index(table + u64::from(count - 1) * 32).is_none() {
         return no(R_SPAN);
     }
-    let Some(homes) = homes_of(host, true) else {
+    let Some(homes) = homes_of(host, Some(heap.count())) else {
         return no(R_NO_RING);
     };
     // A bind from now finds no home until this table has its run.
@@ -382,7 +399,10 @@ pub(crate) fn filled(layout: usize, table: usize) {
             &mut sources,
         ) {
             Ok(resource) => homes.hold(first + k, resource),
-            Err(r) => return no(r),
+            Err(r) => {
+                homes.give_back(first, count);
+                return no(r);
+            }
         }
     }
     let hash = records_hash(table, count);
@@ -525,7 +545,7 @@ pub(crate) fn bind(
         BIND_NOT[r].fetch_add(1, Relaxed);
         None
     };
-    let Some(homes) = homes_of(host, false) else {
+    let Some(homes) = homes_of(host, None) else {
         return not(B_NONE);
     };
     let w = homes.home.get(title as usize)?.load(Acquire);
@@ -581,6 +601,7 @@ pub(crate) fn line(frames: f64) {
     let b: [u64; 2] = std::array::from_fn(|i| BINDS[i].swap(0, Relaxed));
     let bn: [u64; B_COUNT] = std::array::from_fn(|i| BIND_NOT[i].swap(0, Relaxed));
     let laps = LAPS.swap(0, Relaxed);
+    let given = GIVEN_BACK.swap(0, Relaxed);
     let per = |v: u64| v as f64 / frames;
     let list = |names: &[&str], v: &[u64]| {
         names
@@ -592,7 +613,7 @@ pub(crate) fn line(frames: f64) {
             .join(", ")
     };
     tracing::info!(
-        "descriptor homes per frame (VICTORY_HOMES={}): {:.0} tables filled by the title, {:.0} homed ({:.0} slots: {}); no home: {}; binds of fresh tables {:.0}, at their home {:.0}, not: {}; ring segments taken again {:.1}",
+        "descriptor homes per frame (VICTORY_HOMES={}): {:.0} tables filled by the title, {:.0} homed ({:.0} slots: {}); no home: {}; binds of fresh tables {:.0}, at their home {:.0}, not: {}; ring segments taken again {:.1}, runs given back {:.0}",
         u8::from(on()),
         per(f[0]),
         per(f[1]),
@@ -602,7 +623,8 @@ pub(crate) fn line(frames: f64) {
         per(b[0]),
         per(b[1]),
         list(&B_NAMES, &bn),
-        laps as f64 / frames
+        laps as f64 / frames,
+        per(given)
     );
 }
 
