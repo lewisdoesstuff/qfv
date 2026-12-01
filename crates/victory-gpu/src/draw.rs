@@ -4994,7 +4994,11 @@ impl State {
                         );
                     }
                 }
-                match crate::descriptor::view(table + u64::from(k) * 32) {
+                // (With the view's 8-byte key, of the same read of the slot:
+                // `VICTORY_TABLE_KEY8`'s kept views are found by it.)
+                let keyed = crate::descriptor::view_keyed(table + u64::from(k) * 32);
+                let key = keyed.as_ref().map(|(key, _)| *key);
+                match keyed.map(|(_, view)| view) {
                     Some(View::Constant(address, size)) => {
                         // Read where it is, in the queue's order
                         // (`crate::cbv_in_place`); else filled.
@@ -5074,6 +5078,7 @@ impl State {
                                         index,
                                         &view,
                                         table + u64::from(k) * 32,
+                                        key,
                                     )
                                 }));
                         if !kept {

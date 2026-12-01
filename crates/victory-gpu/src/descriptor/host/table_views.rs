@@ -379,7 +379,10 @@ impl HostHeap {
     /// be copied with the batch. False if it is not one to keep (not a
     /// buffer view, not made, or no room left until the next table): the
     /// caller makes the slot as before. The list holds the view's resource
-    /// (once per list), not the slot.
+    /// (once per list), not the slot. `key`: `view`'s
+    /// `descriptor::record_key`, when the caller has it from the read it
+    /// decoded `view` from (`descriptor::view_keyed`); used with
+    /// `VICTORY_TABLE_KEY8`, which then reads the title slot no more.
     pub(crate) fn table_view(
         &self,
         batch: &mut TableBatch,
@@ -387,13 +390,14 @@ impl HostHeap {
         index: u32,
         view: &View,
         handle: u64,
+        key: Option<u64>,
     ) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         if !cacheable(view) {
             return false;
         }
         if batch.key8 {
-            return key8::table_view(self, batch, list, index, view, handle, table_front());
+            return key8::table_view(self, batch, list, index, view, handle, key, table_front());
         }
         // SAFETY: the handle is a descriptor slot in title memory, as the
         // caller read the view from it.

@@ -173,8 +173,8 @@ thread_local! {
 fn key_of(handle: u64) -> Option<u64> {
     // SAFETY: the handle is a descriptor slot in title memory, as the
     // caller read the view from it.
-    let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-    (tag == crate::descriptor::VIEW_TAG).then_some(u64::from(generation) << 32 | u64::from(i))
+    let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    (words[0] == crate::descriptor::VIEW_TAG).then(|| crate::descriptor::record_key(words))
 }
 
 /// [`HostHeap::table_batch`]'s part: this thread's kept views brought to
@@ -213,9 +213,12 @@ pub(super) fn table_view(
     index: u32,
     view: &View,
     handle: u64,
+    key: Option<u64>,
     front: bool,
 ) -> bool {
-    let Some(key) = key_of(handle) else {
+    // The caller's key is of the read it decoded `view` from; without one
+    // the slot is read again.
+    let Some(key) = key.or_else(|| key_of(handle)) else {
         COUNTS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return false;
     };

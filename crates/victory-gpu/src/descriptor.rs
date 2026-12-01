@@ -1783,6 +1783,29 @@ pub(crate) fn view(handle: u64) -> Option<View> {
     view_at(i, generation)
 }
 
+/// The 8 bytes that name the view of record words `words` exactly:
+/// `generation << 32 | i`. Every view record is `[VIEW_TAG, i, generation]`
+/// (an entry's index and generation, or a constant's or a placed view's
+/// payload under its kind in the generation word's top bits), so two
+/// records of ours with the same key are the same view. Only for words
+/// whose tag is [`VIEW_TAG`].
+pub(crate) fn record_key(words: [u32; 3]) -> u64 {
+    u64::from(words[2]) << 32 | u64::from(words[1])
+}
+
+/// [`view`] with the view's [`record_key`], from the one read of the slot.
+pub(crate) fn view_keyed(handle: u64) -> Option<(u64, View)> {
+    if handle == 0 {
+        return None;
+    }
+    // SAFETY: the handle is a descriptor slot the title passes back.
+    let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    if words[0] != VIEW_TAG {
+        return None;
+    }
+    Some((record_key(words), view_at(words[1], words[2])?))
+}
+
 /// The constant buffer view record words `words` hold, if they hold one: as
 /// [`view`] decodes them, a constant view being held whole in its words
 /// (`VICTORY_AGAIN_RECORDS`: `draw::table_again` reads them from the records
