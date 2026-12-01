@@ -868,7 +868,16 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
-        tracing::info!("host D3D12 device ready");
+        // NVIDIA's FMax/FMin order -0 below +0 as the console does, so the
+        // translator may use them bare (`VICTORY_HOST_FLOAT`'s default);
+        // elsewhere (WARP: either zero) it keeps the spelled-out forms.
+        let vendor = adapter
+            .as_ref()
+            .and_then(|a| a.cast::<IDXGIAdapter1>().ok())
+            .and_then(|a| a.GetDesc1().ok())
+            .map(|d| d.VendorId);
+        victory_shader::emit::set_host_nvidia(vendor == Some(0x10DE));
+        tracing::info!(vendor = format_args!("{vendor:#x?}"), "host D3D12 device ready");
         Ok(Host {
             device,
             queue,

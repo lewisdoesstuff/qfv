@@ -156,7 +156,7 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
-pub use lower::set_host_max_wave;
+pub use lower::{host_nvidia, set_host_max_wave, set_host_nvidia};
 pub use record_map::{
     RECORD_BUFFERS_DUMP_AT, RECORD_BUFFERS_DUMPS, RECORD_BUFFERS_LOG, RECORD_BUFFERS_LOG_AT,
     RECORD_BUFFERS_VERIFY_AT, RECORD_DYNAMIC_BASE, RECORD_MAP_BUCKET, RECORD_MAP_BUFFER_BYTES,
@@ -404,10 +404,11 @@ pub fn translation_settings() -> String {
             .collect()
     });
     format!(
-        "loop-limit={} group-sync={} host-wave={} view-limit={} shader-opt={} opt={}{switches}",
+        "loop-limit={} group-sync={} host-wave={} host-nvidia={} view-limit={} shader-opt={} opt={}{switches}",
         loop_limit(),
         group_sync(),
         lower::host_max_wave(),
+        u8::from(lower::host_nvidia()),
         shader::view_heap_limit(),
         shader_opt(),
         opt_key()

@@ -1133,24 +1133,43 @@ pub(crate) mod host_float {
     /// bit-exact on the card test and over 286 programs in the interpreter
     /// differential; -3.3% DXIL on the slowest programs). `LEGACY` stays off
     /// (exact, but +4% instructions, +19% bytes), `MED3` too (no size case).
-    /// `VICTORY_HOST_FLOAT=0`: as before.
+    /// `VICTORY_HOST_FLOAT=0`: as before. Only on an NVIDIA host
+    /// ([`super::set_host_nvidia`]): WARP's FMax/FMin give either zero
+    /// (`valu_tests::max_and_min_order_negative_zero_below_positive_zero`),
+    /// and other cards are not checked.
     pub const DEFAULT: u32 = MAX_MIN;
 }
 
+static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator that the host's card is NVIDIA's (PCI vendor 0x10DE):
+/// [`host_float`]'s default forms were checked on such a card only. In the
+/// translation settings, so the shader cache keys on it.
+pub fn set_host_nvidia(on: bool) {
+    HOST_NVIDIA.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`set_host_nvidia`].
+pub fn host_nvidia() -> bool {
+    HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// `VICTORY_HOST_FLOAT`: a set of [`host_float`] bits (a number), unset
-/// [`host_float::DEFAULT`]; bits past [`host_float::ALL`] are ignored.
+/// [`host_float::DEFAULT`] on an NVIDIA host and none elsewhere; bits past
+/// [`host_float::ALL`] are ignored.
 pub(crate) fn host_float() -> u32 {
     #[cfg(test)]
     if let Some(bits) = TEST_HOST_FLOAT.get() {
         return bits;
     }
-    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *BITS.get_or_init(|| {
+    static ASKED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
         std::env::var("VICTORY_HOST_FLOAT")
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
-            .map_or(host_float::DEFAULT, |b| b & host_float::ALL)
-    })
+            .map(|b| b & host_float::ALL)
+    });
+    asked.unwrap_or(if host_nvidia() { host_float::DEFAULT } else { 0 })
 }
 
 #[cfg(test)]

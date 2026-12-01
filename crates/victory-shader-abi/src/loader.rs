@@ -119,7 +119,7 @@ impl Library {
     pub fn settings(&self, host: HostValues) -> Result<String, String> {
         self.call(|out, len| {
             // SAFETY: the export's signature (checked at load).
-            unsafe { (self.settings)(host.max_wave, host.view_heap_limit, out, len) }
+            unsafe { (self.settings)(host.max_wave, host.view_heap_limit, host.flags(), out, len) }
         })
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
     }
@@ -135,6 +135,7 @@ impl Library {
                     container.len(),
                     host.max_wave,
                     host.view_heap_limit,
+                    host.flags(),
                     out,
                     len,
                 )

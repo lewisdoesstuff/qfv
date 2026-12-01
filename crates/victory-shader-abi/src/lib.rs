@@ -45,7 +45,7 @@ use std::ffi::CStr;
 pub use loader::Library;
 
 /// The version of the exports' signatures and of the output encoding.
-pub const ABI_VERSION: u32 = 2;
+pub const ABI_VERSION: u32 = 3;
 
 pub const ABI: &CStr = c"victory_shader_abi";
 pub const FINGERPRINT: &CStr = c"victory_shader_fingerprint";
@@ -64,6 +64,7 @@ pub type FingerprintFn = unsafe extern "C" fn(out: *mut *const u8, out_len: *mut
 pub type SettingsFn = unsafe extern "C" fn(
     host_max_wave: u32,
     view_heap_limit: u32,
+    host_flags: u32,
     out: *mut *mut u8,
     out_len: *mut usize,
 ) -> i32;
@@ -72,18 +73,20 @@ pub type TranslateFn = unsafe extern "C" fn(
     len: usize,
     host_max_wave: u32,
     view_heap_limit: u32,
+    host_flags: u32,
     out: *mut *mut u8,
     out_len: *mut usize,
 ) -> i32;
 pub type FreeFn = unsafe extern "C" fn(ptr: *mut u8, len: usize);
 
 /// The host's values the translator keeps as statics (see the crate
-/// notes): `victory_shader::emit::set_host_max_wave` and
-/// `set_view_heap_limit`.
+/// notes): `victory_shader::emit::set_host_max_wave`, `set_view_heap_limit`
+/// and `set_host_nvidia` (ABI 3: in `host_flags`, bit 0).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HostValues {
     pub max_wave: u32,
     pub view_heap_limit: u32,
+    pub nvidia: bool,
 }
 
 impl HostValues {
@@ -91,5 +94,16 @@ impl HostValues {
     pub fn apply(self) {
         victory_shader::emit::set_host_max_wave(self.max_wave);
         victory_shader::emit::set_view_heap_limit(self.view_heap_limit);
+        victory_shader::emit::set_host_nvidia(self.nvidia);
+    }
+
+    /// The exports' `host_flags`: bit 0, an NVIDIA host.
+    pub fn flags(self) -> u32 {
+        u32::from(self.nvidia)
+    }
+
+    /// The values from the exports' arguments.
+    pub fn from_args(max_wave: u32, view_heap_limit: u32, host_flags: u32) -> HostValues {
+        HostValues { max_wave, view_heap_limit, nvidia: host_flags & 1 != 0 }
     }
 }

@@ -20,6 +20,7 @@ fn built() -> PathBuf {
 const HOST: HostValues = HostValues {
     max_wave: 32,
     view_heap_limit: 0,
+    nvidia: false,
 };
 
 /// A console shader container holding one compute program: `code`, with

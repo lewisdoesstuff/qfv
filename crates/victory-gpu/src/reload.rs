@@ -100,6 +100,7 @@ pub(crate) fn host_values() -> HostValues {
     HostValues {
         max_wave: crate::host::HOST_MAX_WAVE.load(Ordering::Relaxed),
         view_heap_limit: victory_shader::emit::view_heap_limit(),
+        nvidia: victory_shader::emit::host_nvidia(),
     }
 }
 

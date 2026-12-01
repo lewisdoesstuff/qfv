@@ -45,16 +45,14 @@ pub unsafe extern "C" fn victory_shader_fingerprint(out: *mut *const u8, out_len
 pub unsafe extern "C" fn victory_shader_settings(
     host_max_wave: u32,
     view_heap_limit: u32,
+    host_flags: u32,
     out: *mut *mut u8,
     out_len: *mut usize,
 ) -> i32 {
     if out.is_null() || out_len.is_null() {
         return BAD_ARGUMENTS;
     }
-    let host = HostValues {
-        max_wave: host_max_wave,
-        view_heap_limit,
-    };
+    let host = HostValues::from_args(host_max_wave, view_heap_limit, host_flags);
     let done = run(|| {
         host.apply();
         Ok(victory_shader::emit::translation_settings().into_bytes())
@@ -77,6 +75,7 @@ pub unsafe extern "C" fn victory_translate(
     len: usize,
     host_max_wave: u32,
     view_heap_limit: u32,
+    host_flags: u32,
     out: *mut *mut u8,
     out_len: *mut usize,
 ) -> i32 {
@@ -89,10 +88,7 @@ pub unsafe extern "C" fn victory_translate(
         // SAFETY: the caller passes `len` readable bytes.
         unsafe { std::slice::from_raw_parts(container, len) }
     };
-    let host = HostValues {
-        max_wave: host_max_wave,
-        view_heap_limit,
-    };
+    let host = HostValues::from_args(host_max_wave, view_heap_limit, host_flags);
     let done = run(|| {
         host.apply();
         victory_shader::emit::translate(input)
@@ -158,6 +154,7 @@ mod tests {
     const HOST: HostValues = HostValues {
         max_wave: 64,
         view_heap_limit: 999,
+        nvidia: false,
     };
 
     /// Calls the export as the loader does: status and output bytes.
@@ -171,6 +168,7 @@ mod tests {
                 container.len(),
                 HOST.max_wave,
                 HOST.view_heap_limit,
+                HOST.flags(),
                 &mut out,
                 &mut len,
             )
@@ -207,7 +205,7 @@ mod tests {
         let mut len = 0;
         // SAFETY: writable outputs.
         let status = unsafe {
-            victory_shader_settings(HOST.max_wave, HOST.view_heap_limit, &mut out, &mut len)
+            victory_shader_settings(HOST.max_wave, HOST.view_heap_limit, HOST.flags(), &mut out, &mut len)
         };
         assert_eq!(status, OK);
         // SAFETY: the export's output, freed once.
@@ -224,7 +222,7 @@ mod tests {
         let mut len = 0;
         // SAFETY: null outputs are checked before anything is written.
         let status = unsafe {
-            victory_translate(std::ptr::null(), 4, 32, 0, std::ptr::null_mut(), &mut len)
+            victory_translate(std::ptr::null(), 4, 32, 0, 0, std::ptr::null_mut(), &mut len)
         };
         assert_eq!(status, BAD_ARGUMENTS);
         assert_eq!(victory_shader_abi(), ABI_VERSION);
