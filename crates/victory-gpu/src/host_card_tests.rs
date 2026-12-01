@@ -98,6 +98,127 @@ mod queue2_tests {
         });
     }
 
+    /// The pipe and texture staging (inplace's review): the one buffer
+    /// shared across submissions with no flight guard (`Staging::refresh`,
+    /// in A). Each round the title rewrites the whole texture, its list
+    /// uploads it as the staging buffer says and copies it back, and the
+    /// title waits for the round's fence before the next rewrite (the legal
+    /// rewrite; an unsynchronised one is the console's own race and has no
+    /// equality test). With the pipe every round reads back byte for byte
+    /// what it reads without it, and never a later round's texels.
+    #[test]
+    fn warp_a_texture_rewritten_after_the_fence_reads_the_same_in_two_stages() {
+        let Some(off) = texture_rounds() else {
+            return;
+        };
+        let mut on = None;
+        with_pipe(|| on = texture_rounds());
+        let on = on.expect("the rounds with the pipe");
+        eprintln!(
+            "queue2_tests: late {} relay {}: texture rounds read {off:x?}",
+            late(),
+            relay()
+        );
+        assert_eq!(on, off, "the rounds read other texels with the pipe");
+        assert_eq!(off[0], texels(0), "the first upload");
+        for (k, &v) in off.iter().enumerate() {
+            assert!(
+                (0..=k).any(|j| v == texels(j)),
+                "round {k} read {v:#x}, no round's up to it"
+            );
+        }
+        assert!(
+            off.iter()
+                .enumerate()
+                .any(|(k, &v)| k > 0 && v == texels(k)),
+            "no later round read its own texels"
+        );
+    }
+
+    /// Every texel of round `k`'s texture.
+    fn texels(k: usize) -> u32 {
+        0x1122_3300 + k as u32
+    }
+
+    /// [`warp_a_texture_rewritten_after_the_fence_reads_the_same_in_two_stages`]'s
+    /// rounds on a fresh title texture (kept: its address is not handed
+    /// out again to the next pass): what each round read back (`None`: not
+    /// the software adapter).
+    fn texture_rounds() -> Option<Vec<u32>> {
+        const SIDE: usize = 64;
+        const ROUNDS: usize = 8;
+        let host = host()?;
+        // Never on a real card.
+        // SAFETY: a plain query.
+        let software = host
+            .adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .is_some_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0);
+        if !software {
+            eprintln!(
+                "queue2_tests: skipped, the host device is not the software adapter (VICTORY_D3D12_WARP=1, diagnostics)"
+            );
+            return None;
+        }
+        let texture = crate::resource::test_texture(SIDE as u64, SIDE as u32);
+        let (memory, desc) = crate::resource::texture_memory(texture).expect("title memory");
+        let size = crate::resource::texture_layout(&desc)
+            .expect("a console layout")
+            .planes[0]
+            .layout
+            .size as usize;
+        let sampled = crate::resource::host_resource(texture)
+            .expect("a host texture")
+            .clone();
+        let mut read = Vec::new();
+        for k in 0..ROUNDS {
+            let words = memory.cast_mut().cast::<u32>();
+            for i in 0..size / 4 {
+                // SAFETY: inside the texture's memory.
+                unsafe { words.add(i).write_volatile(texels(k)) };
+            }
+            let list = host.new_list().expect("a host list");
+            crate::texture::upload(&list, texture, &sampled);
+            crate::list::ensure_state(&list, texture, D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32);
+            let (back, rows) =
+                crate::capture::read_back(&host.device, &list.list, &sampled).expect("a read-back");
+            list.close();
+            if late() {
+                host.execute_own(&list);
+            } else {
+                host.execute(&[&list]);
+            }
+            // The title waits for the round's fence before it rewrites.
+            settle_now(WHY_SYNC);
+            let mut got = Vec::with_capacity(SIDE * SIDE);
+            let mut mapped = std::ptr::null_mut();
+            // SAFETY: the copy has completed; SIDE rows of SIDE texels at
+            // the footprint's pitch.
+            unsafe {
+                back.Map(0, None, Some(&mut mapped)).expect("mapped");
+                let at = mapped.cast::<u8>().add(rows.Offset as usize);
+                for y in 0..SIDE {
+                    for x in 0..SIDE {
+                        got.push(
+                            at.add(y * rows.Footprint.RowPitch as usize + x * 4)
+                                .cast::<u32>()
+                                .read_unaligned(),
+                        );
+                    }
+                }
+                back.Unmap(0, None);
+            }
+            assert!(
+                got.iter().all(|&t| t == got[0]),
+                "round {k}: the texture read back is not one value"
+            );
+            read.push(got[0]);
+            drop(list);
+        }
+        Some(read)
+    }
+
     /// Runs `f` with the pipe on, B let go and drained after.
     fn with_pipe(f: impl FnOnce()) {
         pipe::FORCE.store(true, Ordering::Relaxed);
