@@ -702,6 +702,7 @@ void main() {
 
     impl Warp {
         fn new(bits: u32) -> Option<Warp> {
+            crate::gate::warp("queue2::Warp");
             // SAFETY: plain DXGI and D3D12 set-up on the software adapter.
             unsafe {
                 let factory: IDXGIFactory4 =

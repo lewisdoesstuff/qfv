@@ -1829,7 +1829,7 @@ mod tests {
     /// The sampler's parts on this test's own threads: a busy thread is
     /// found, suspended, walked to a function of ours and named.
     #[test]
-    fn samples_a_busy_thread_and_names_its_function() {
+    fn serial_samples_a_busy_thread_and_names_its_function() {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let busy = {
             let stop = stop.clone();

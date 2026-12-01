@@ -39,7 +39,7 @@ mod queue2_tests {
 "#;
 
     #[test]
-    fn warp_title_bytes_go_up_and_shader_writes_come_back_whatever_the_queues() {
+    fn gpu_title_bytes_go_up_and_shader_writes_come_back_whatever_the_queues() {
         round_trip(0);
     }
 
@@ -234,7 +234,7 @@ mod queue2_tests {
     /// offset of the card paths (sends, hashes, compares, fetches, merges)
     /// goes through the bias, and title memory comes out the same.
     #[test]
-    fn warp_a_copy_with_a_bias_takes_the_same_round_trip() {
+    fn gpu_a_copy_with_a_bias_takes_the_same_round_trip() {
         crate::shadow::UNALIGNED_FORCE.with(|f| f.set(true));
         round_trip(0x3100);
         crate::shadow::UNALIGNED_FORCE.with(|f| f.set(false));
@@ -478,7 +478,7 @@ void main() {
     /// `VICTORY_QUEUE2` the fetch goes to the relay's own copy queue
     /// (`crate::copy_queue`), which had the same hole.
     #[test]
-    fn warp_a_piece_fetched_while_a_later_flight_writes_it_is_fetched_again() {
+    fn gpu_a_piece_fetched_while_a_later_flight_writes_it_is_fetched_again() {
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
         };
@@ -710,7 +710,7 @@ void main() {
     /// there before the copy, without it the copy of the first's old bytes.
     /// Only a submission cut after the copy would give the console's.
     #[test]
-    fn a_dispatch_behind_a_held_copy_reads_what_was_there_before() {
+    fn gpu_a_dispatch_behind_a_held_copy_reads_what_was_there_before() {
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };
@@ -881,7 +881,7 @@ void main() {
     /// writes are back in title memory. A copy touching nothing the
     /// shaders write is done at once.
     #[test]
-    fn a_copy_past_a_gpu_write_sees_what_it_wrote() {
+    fn gpu_a_copy_past_a_gpu_write_sees_what_it_wrote() {
         if copy_hold() == 0 {
             eprintln!("copy_order: nothing held with VICTORY_COPY_HOLD=0; skipped");
             return;
@@ -1069,7 +1069,7 @@ void main() { memory.Store(to, memory.Load(from) + add); }
     }
 
     #[test]
-    fn r1_pushes_writes_and_leaves_cleanly() {
+    fn gpu_r1_pushes_writes_and_leaves_cleanly() {
         r1_round(0);
     }
 
@@ -1079,7 +1079,7 @@ void main() { memory.Store(to, memory.Load(from) + add); }
     /// pushes, the reads through the table and the shaders' writes coming
     /// back all go through the bias.
     #[test]
-    fn r1_a_copy_with_a_bias_is_in_the_table_and_round_trips() {
+    fn gpu_r1_a_copy_with_a_bias_is_in_the_table_and_round_trips() {
         crate::shadow::UNALIGNED_FORCE.with(|f| f.set(true));
         r1_round(0x3100);
         crate::shadow::UNALIGNED_FORCE.with(|f| f.set(false));

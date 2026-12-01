@@ -1606,6 +1606,7 @@ void main() {
 
     impl WarpHarness {
         fn new() -> Option<Self> {
+            crate::gate::warp("indirect::WarpHarness");
             // SAFETY: plain DXGI WARP query and D3D12 test harness setup.
             unsafe {
                 let factory: IDXGIFactory4 =
@@ -2160,7 +2161,7 @@ void main(uint3 group : SV_GroupID) {
 
     /// The clamp compiles with the system's compiler and the host takes it.
     #[test]
-    fn argument_clamp_builds() {
+    fn gpu_argument_clamp_builds() {
         if super::host().is_none() {
             return; // no host GPU here
         }
@@ -2915,7 +2916,7 @@ void main(uint3 group : SV_GroupID) {
     /// tracked state, `Host::execute`, and `HostList::reset` end-to-end on
     /// the host device.
     #[test]
-    fn host_list_reuses_and_grows_scratch_across_submissions() {
+    fn gpu_host_list_reuses_and_grows_scratch_across_submissions() {
         let Some(host) = super::host() else {
             return;
         };
@@ -3093,7 +3094,7 @@ void main(uint3 group : SV_GroupID) {
     /// states must be different".
     #[test]
     #[ignore]
-    fn debug_layer_reports_a_wrong_barrier() {
+    fn gpu_debug_layer_reports_a_wrong_barrier() {
         let Some(host) = super::host() else {
             return;
         };
@@ -3130,7 +3131,7 @@ void main(uint3 group : SV_GroupID) {
     /// record there (two groups run); the debug layer finds no error in the
     /// enhanced barriers or the buffer's promotions.
     #[test]
-    fn clamp_ring_gives_each_clamp_its_own_stretch() {
+    fn gpu_clamp_ring_gives_each_clamp_its_own_stretch() {
         let Some(host) = super::host() else {
             return;
         };
@@ -3221,7 +3222,7 @@ void main(uint3 group : SV_GroupID) {
     /// clamps spend all of it is followed, after the reset, by one whose
     /// small record still runs.
     #[test]
-    fn host_list_budget_starts_empty_at_each_submission() {
+    fn gpu_host_list_budget_starts_empty_at_each_submission() {
         let Some(host) = super::host() else {
             return;
         };
@@ -3334,7 +3335,7 @@ void main(uint3 group : SV_GroupID) {
     /// (an untracked writer) is found, and named as the window had it and
     /// as it is now.
     #[test]
-    fn host_list_window_check_finds_a_record_written_under_its_window() {
+    fn gpu_host_list_window_check_finds_a_record_written_under_its_window() {
         let Some(host) = super::host() else {
             return;
         };
@@ -3499,7 +3500,7 @@ void main(uint3 group : SV_GroupID) {
     /// again. With the debug layer on (`VICTORY_D3D12_DEBUG=1` in a
     /// diagnostics build) no barrier names a state the buffer is not in.
     #[test]
-    fn host_list_window_executions_need_no_barrier_of_their_own() {
+    fn gpu_host_list_window_executions_need_no_barrier_of_their_own() {
         let Some(host) = super::host() else {
             return;
         };
@@ -3866,6 +3867,7 @@ void work() {
             // views are made in heaps that live as long as the rig.
             unsafe {
                 let mut device: Option<ID3D12Device> = None;
+                crate::gate::card("indirect rig on the card");
                 D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
                 let device = device?;
                 let desc = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
@@ -4228,7 +4230,7 @@ void work() {
 
     #[test]
     #[ignore = "a measurement on the card: run it by name with --ignored --nocapture"]
-    fn bare_command_cost() {
+    fn gpu_bare_command_cost() {
         let Some(mut rig) = Rig::new() else {
             eprintln!("no hardware adapter, or our shaders did not compile; skipped");
             return;

@@ -205,7 +205,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn waits_end_on_ticks_and_count_frames() {
+    fn serial_waits_end_on_ticks_and_count_frames() {
         let null = std::ptr::null();
         assert_eq!(set_interval(null, null, 2_000, 1, 0), S_OK);
         let mut first = 0;

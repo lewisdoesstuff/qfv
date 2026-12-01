@@ -278,7 +278,7 @@ mod stamp_tests {
     use super::*;
 
     #[test]
-    fn stamps_answer_as_the_tree_would() {
+    fn serial_stamps_answer_as_the_tree_would() {
         // A page near the end of a piece and the next piece's first pages.
         let base = 7 * PIECE_BLOCKS + PIECE_BLOCKS - 2;
         let taken = [5u64, 5, 5, 5];
@@ -304,7 +304,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_mirrored_set_keeps_its_bit() {
+    fn serial_a_mirrored_set_keeps_its_bit() {
         let mut p = Mirrored::<PROTECTED>::new();
         let mut c = Mirrored::<CLEAN>::new();
         let b = 0x7000_1234;

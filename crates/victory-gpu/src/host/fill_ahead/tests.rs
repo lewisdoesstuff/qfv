@@ -13,7 +13,7 @@ fn pieces() -> (Vec<u8>, usize) {
 }
 
 #[test]
-fn a_changed_fill_makes_only_its_piece_wait() {
+fn serial_a_changed_fill_makes_only_its_piece_wait() {
     if global() || !on() {
         return;
     }
@@ -33,7 +33,7 @@ fn a_changed_fill_makes_only_its_piece_wait() {
 }
 
 #[test]
-fn a_landing_that_puts_the_same_bytes_back_changes_nothing() {
+fn serial_a_landing_that_puts_the_same_bytes_back_changes_nothing() {
     if global() || !on() {
         return;
     }
@@ -48,7 +48,7 @@ fn a_landing_that_puts_the_same_bytes_back_changes_nothing() {
 /// Fills noted together when the batch goes (`blocked_by` ending either
 /// way) are checked as when noted one by one.
 #[test]
-fn fills_noted_in_a_batch_are_checked_at_landing() {
+fn serial_fills_noted_in_a_batch_are_checked_at_landing() {
     if global() || !on() {
         return;
     }

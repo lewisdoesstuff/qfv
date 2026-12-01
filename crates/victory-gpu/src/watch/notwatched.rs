@@ -298,7 +298,7 @@ mod tests {
     /// A view is covered from its start to its end; forgotten when the
     /// runtime changes any part of it; one remembered again replaces it.
     #[test]
-    fn views_the_watch_refused_are_remembered_until_the_runtime_changes_them() {
+    fn serial_views_the_watch_refused_are_remembered_until_the_runtime_changes_them() {
         let mut n = NotWatched::new();
         assert!(!n.covers(0x1000_0000));
         n.add(0x1000_0000, 0x1260_0000);
@@ -327,7 +327,7 @@ mod tests {
     /// forgotten when the runtime says it changed. Private memory is not
     /// remembered.
     #[test]
-    fn a_refused_section_view_is_remembered_and_private_memory_is_not() {
+    fn serial_a_refused_section_view_is_remembered_and_private_memory_is_not() {
         use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, FILE_MAP_WRITE, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
@@ -382,7 +382,7 @@ mod tests {
     }
 
     #[test]
-    fn streaks_fall_in_their_buckets() {
+    fn serial_streaks_fall_in_their_buckets() {
         let got: Vec<usize> = [0, 1, 3, 4, 15, 16, 63, 64, 1000]
             .iter()
             .map(|&s| bucket(s))

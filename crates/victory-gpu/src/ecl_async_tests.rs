@@ -133,7 +133,7 @@ fn reaches(fence: This, value: u64) -> bool {
 /// A signal right after the submission goes behind it: the fence is
 /// reached only once the list's recording has run and the list has run.
 #[test]
-fn a_signal_stays_behind_a_submission_that_returned_at_once() {
+fn gpu_a_signal_stays_behind_a_submission_that_returned_at_once() {
     let Some(_on) = On::new("signal behind") else {
         return;
     };
@@ -166,7 +166,7 @@ fn a_signal_stays_behind_a_submission_that_returned_at_once() {
 /// submissions made before it (they read through the old mappings), and
 /// for nothing made after.
 #[test]
-fn a_page_mapping_waits_for_the_recordings_made_before() {
+fn gpu_a_page_mapping_waits_for_the_recordings_made_before() {
     let Some(_on) = On::new("pages narrow") else {
         return;
     };
@@ -196,7 +196,7 @@ fn a_page_mapping_waits_for_the_recordings_made_before() {
 /// submission has taken the list's host side; the list records and is
 /// submitted again.
 #[test]
-fn a_reset_right_after_the_submission_waits_for_it() {
+fn gpu_a_reset_right_after_the_submission_waits_for_it() {
     let Some(_on) = On::new("reset after") else {
         return;
     };
@@ -240,7 +240,7 @@ fn a_reset_right_after_the_submission_waits_for_it() {
 /// Another queue that waits for a fence the first signals behind its
 /// submission runs its own work only after it: its signal comes after.
 #[test]
-fn another_queue_waiting_for_the_signal_runs_after_it() {
+fn gpu_another_queue_waiting_for_the_signal_runs_after_it() {
     let Some(_on) = On::new("other queue") else {
         return;
     };
@@ -285,7 +285,7 @@ fn another_queue_waiting_for_the_signal_runs_after_it() {
 /// The title's blocking fence wait (no event) for a signal behind a
 /// submission that returned at once sees the signal.
 #[test]
-fn a_blocking_fence_wait_sees_the_signal() {
+fn gpu_a_blocking_fence_wait_sees_the_signal() {
     let Some(_on) = On::new("blocking wait") else {
         return;
     };
@@ -314,7 +314,7 @@ fn a_blocking_fence_wait_sees_the_signal() {
 /// Flipped off with a submission not taken apart yet: the next one, made
 /// the old way, goes behind it, and the signal behind both.
 #[test]
-fn a_flip_off_keeps_the_order() {
+fn gpu_a_flip_off_keeps_the_order() {
     let Some(_on) = On::new("flip off") else {
         return;
     };
@@ -349,7 +349,7 @@ fn a_flip_off_keeps_the_order() {
 /// A queue released with a submission not taken apart yet: the release
 /// waits for it first.
 #[test]
-fn a_queue_released_right_after_waits() {
+fn gpu_a_queue_released_right_after_waits() {
     let Some(_on) = On::new("queue release") else {
         return;
     };
@@ -370,13 +370,13 @@ fn a_queue_released_right_after_waits() {
 /// Many submissions on two queues, each list reset and submitted again at
 /// once, fences in between: every signal is reached, in order on each.
 #[test]
-fn many_submissions_with_resets_between() {
+fn gpu_many_submissions_with_resets_between() {
     many_rounds(false);
 }
 
 /// The same with the resets deferred (`VICTORY_RESET_DEFER`).
 #[test]
-fn many_submissions_with_deferred_resets_between() {
+fn gpu_many_submissions_with_deferred_resets_between() {
     many_rounds(true);
 }
 
@@ -456,7 +456,7 @@ fn allocate_upload(list: This, size: u64) -> *mut u8 {
 /// the title before the first submission was taken apart, is still the
 /// title's afterwards; both submissions run.
 #[test]
-fn a_deferred_reset_rerecords_while_the_last_recording_runs() {
+fn gpu_a_deferred_reset_rerecords_while_the_last_recording_runs() {
     let Some(_on) = On::new("deferred reset") else {
         return;
     };
@@ -519,7 +519,7 @@ fn a_deferred_reset_rerecords_while_the_last_recording_runs() {
 /// is reached first. With `VICTORY_RESET_DEFER`, its list's next recording
 /// is not held for the other list's submission.
 #[test]
-fn submissions_are_taken_apart_when_their_own_recordings_are_done() {
+fn gpu_submissions_are_taken_apart_when_their_own_recordings_are_done() {
     let Some(_on) = On::new("out of order") else {
         return;
     };
@@ -574,7 +574,7 @@ fn submissions_are_taken_apart_when_their_own_recordings_are_done() {
 /// its next close, waits for the list to be free and runs the reset there;
 /// one closed and released waits for its held recording.
 #[test]
-fn a_release_after_a_deferred_reset_waits() {
+fn gpu_a_release_after_a_deferred_reset_waits() {
     let Some(_on) = On::new("release after deferred reset") else {
         return;
     };
@@ -615,7 +615,7 @@ fn a_release_after_a_deferred_reset_waits() {
 /// A removed device itself ends the run (`crate::host::fail`); nothing here
 /// waits on the card.
 #[test]
-fn a_failed_recording_does_not_hold_anything() {
+fn gpu_a_failed_recording_does_not_hold_anything() {
     let Some(_on) = On::new("failed recording") else {
         return;
     };
@@ -657,7 +657,7 @@ fn a_failed_recording_does_not_hold_anything() {
 /// submission is counted; one left alone is not.
 #[cfg(feature = "diagnostics")]
 #[test]
-fn the_hash_check_counts_rewritten_memory() {
+fn gpu_the_hash_check_counts_rewritten_memory() {
     use crate::ecl_async::hash::{self, Kind};
     if crate::host::host().is_none() {
         eprintln!("hash check: no host device");
@@ -694,7 +694,7 @@ fn the_hash_check_counts_rewritten_memory() {
 #[cfg(feature = "diagnostics")]
 #[test]
 #[ignore]
-fn hash_cost_bench() {
+fn gpu_hash_cost_bench() {
     use crate::ecl_async::hash::{self, Kind};
     if crate::host::host().is_none() {
         eprintln!("hash bench: no host device");
@@ -747,7 +747,7 @@ fn refs(f: This) -> u32 {
 /// the fence is set and the waiting queue runs on, with no freed memory
 /// touched, and the references come back down after.
 #[test]
-fn a_fence_the_title_released_stays_alive_while_a_line_names_it() {
+fn gpu_a_fence_the_title_released_stays_alive_while_a_line_names_it() {
     let Some(_on) = On::new("fence kept") else {
         return;
     };

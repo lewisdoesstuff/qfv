@@ -150,7 +150,7 @@ mod fence_confirm {
     use super::super::*;
 
     #[test]
-    fn a_stale_signal_does_not_end_the_wait() {
+    fn gpu_a_stale_signal_does_not_end_the_wait() {
         let Some(host) = host() else {
             return;
         };

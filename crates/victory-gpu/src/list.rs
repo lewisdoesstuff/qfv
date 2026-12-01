@@ -2904,7 +2904,7 @@ mod tests {
     use crate::object::slot;
 
     #[test]
-    fn every_inline_command_falls_back_to_the_table() {
+    fn gpu_every_inline_command_falls_back_to_the_table() {
         let null = std::ptr::null();
         let mut allocator = null;
         assert_eq!(
@@ -2960,7 +2960,7 @@ mod tests {
     /// throughout, as before.
     #[cfg(windows)]
     #[test]
-    fn lazy_lists_take_a_host_list_at_close() {
+    fn gpu_lazy_lists_take_a_host_list_at_close() {
         if crate::host::host().is_none() {
             eprintln!("lazy lists: no host device");
             return;
@@ -3036,7 +3036,7 @@ mod tests {
     /// submission, the same title memory copied.
     #[cfg(windows)]
     #[test]
-    fn deferred_lists_run_the_calls_they_were_given() {
+    fn gpu_deferred_lists_run_the_calls_they_were_given() {
         use crate::list_defer::journal;
         use windows::Win32::Foundation::RECT;
         use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;

@@ -2189,7 +2189,7 @@ mod tests {
     /// Placed views alike but for the resource description's padding are
     /// one record; a named field still tells them apart.
     #[test]
-    fn placed_views_share_resources_across_description_padding() {
+    fn gpu_placed_views_share_resources_across_description_padding() {
         let mut slot = [0u32; 8];
         let handle = slot.as_mut_ptr() as u64;
         let view_desc = [0u32; 16];
@@ -2339,7 +2339,7 @@ mod tests {
     /// submission; one written before its pass, by the pass.
     #[cfg(windows)]
     #[test]
-    fn the_catch_up_makes_what_the_sync_thread_did_not() {
+    fn gpu_the_catch_up_makes_what_the_sync_thread_did_not() {
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };
@@ -2634,7 +2634,7 @@ mod tests {
     /// the next submission, even though no descriptor method saw the copy.
     #[cfg(windows)]
     #[test]
-    fn records_copied_as_bytes_are_made_at_the_next_sync() {
+    fn gpu_records_copied_as_bytes_are_made_at_the_next_sync() {
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };
@@ -2687,7 +2687,7 @@ mod tests {
     /// since is not until it is made again, an empty slot not made is.
     #[cfg(windows)]
     #[test]
-    fn slots_are_made_as_their_records_say_until_written_again() {
+    fn gpu_slots_are_made_as_their_records_say_until_written_again() {
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };
@@ -2736,7 +2736,7 @@ mod tests {
     /// the title rewrites them leave every slot made as its record says.
     #[cfg(windows)]
     #[test]
-    fn slots_made_by_threads_at_once_agree_with_their_records() {
+    fn gpu_slots_made_by_threads_at_once_agree_with_their_records() {
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };
@@ -2804,7 +2804,7 @@ mod tests {
     /// `VICTORY_HEAP_WIDE`: slots made in pieces on the kept threads come
     /// back in the order asked, each made from its record, as one by one.
     #[test]
-    fn heap_slots_made_wide_come_back_in_order_and_made() {
+    fn gpu_heap_slots_made_wide_come_back_in_order_and_made() {
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };
@@ -2867,7 +2867,7 @@ mod tests {
     /// made once that submission has finished.
     #[cfg(windows)]
     #[test]
-    fn a_slot_shows_a_new_texture_once_earlier_submissions_ran() {
+    fn gpu_a_slot_shows_a_new_texture_once_earlier_submissions_ran() {
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };
@@ -2931,7 +2931,7 @@ mod tests {
     /// the title releasing the texture leaves the entry for no fill.
     #[cfg(windows)]
     #[test]
-    fn a_texture_view_fills_from_its_entry() {
+    fn gpu_a_texture_view_fills_from_its_entry() {
         use std::sync::atomic::Ordering::Relaxed;
         if crate::host::host().is_none() || victory_shader::emit::slot_view_on() {
             return; // no host GPU here; or entries of the slot view's
@@ -2986,7 +2986,7 @@ mod tests {
     /// range another; the title releasing the buffer leaves it for no fill.
     #[cfg(windows)]
     #[test]
-    fn a_buffer_view_fills_from_its_entry() {
+    fn gpu_a_buffer_view_fills_from_its_entry() {
         use std::sync::atomic::Ordering::Relaxed;
         if crate::host::host().is_none() || victory_shader::emit::slot_view_on() {
             return; // no host GPU here; or entries of the slot view's
@@ -3047,7 +3047,7 @@ mod tests {
     /// (the whole way, which asks again and stamps anew).
     #[cfg(windows)]
     #[test]
-    fn a_buffer_entry_stamped_in_a_list_is_copied_with_nothing_asked() {
+    fn gpu_a_buffer_entry_stamped_in_a_list_is_copied_with_nothing_asked() {
         use std::sync::atomic::Ordering::Relaxed;
         let Some(h) = crate::host::host() else {
             return; // no host GPU here
@@ -3090,7 +3090,7 @@ mod tests {
     }
 
     #[test]
-    fn views_survive_copies() {
+    fn gpu_views_survive_copies() {
         let null = std::ptr::null();
         let mut heap = vec![0u64; 4 * 8]; // four 32-byte slots
         let at = |i: usize| heap.as_ptr() as u64 + 32 * i as u64;

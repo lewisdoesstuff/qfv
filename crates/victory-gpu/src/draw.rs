@@ -6214,7 +6214,7 @@ mod tests {
     /// indirect dispatch's clamp runs in the prelude, ahead of the writer,
     /// on the arguments an earlier writer left. GPU test (a host device).
     #[test]
-    fn a_writer_passed_over_after_a_hoist_cut_still_keeps_clamps_behind_it() {
+    fn gpu_a_writer_passed_over_after_a_hoist_cut_still_keeps_clamps_behind_it() {
         let Some(host) = crate::host::host() else {
             return;
         };

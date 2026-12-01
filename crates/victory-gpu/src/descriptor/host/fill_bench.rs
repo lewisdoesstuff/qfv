@@ -11,7 +11,7 @@ use super::HostHeap;
 
 #[test]
 #[ignore]
-fn fill_bench() {
+fn gpu_fill_bench() {
     const SLOTS: u32 = 6 * 4096;
     let Some(heap) = HostHeap::new(false, 1 << 16) else {
         return; // no host GPU

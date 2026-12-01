@@ -241,11 +241,11 @@ fn check(name: &str, gpu: Option<Gpu>) {
 }
 
 #[test]
-fn the_card_reads_no_wrong_entry_beside_inserts_and_removes_warp() {
+fn warp_the_card_reads_no_wrong_entry_beside_inserts_and_removes_warp() {
     check("WARP", Gpu::warp());
 }
 
 #[test]
-fn the_card_reads_no_wrong_entry_beside_inserts_and_removes_hardware() {
+fn gpu_the_card_reads_no_wrong_entry_beside_inserts_and_removes_hardware() {
     check("hardware", Gpu::new());
 }

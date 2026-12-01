@@ -806,7 +806,7 @@ mod tests {
     /// On a device: a committed buffer on the card is counted by its
     /// allocation size while it lives, a heap by its size.
     #[test]
-    fn the_hooked_device_counts_what_it_makes() {
+    fn gpu_the_hooked_device_counts_what_it_makes() {
         let Some(gpu) = crate::card_compare_tests::Gpu::new() else {
             return;
         };

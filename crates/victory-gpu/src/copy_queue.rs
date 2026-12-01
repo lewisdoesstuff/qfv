@@ -163,7 +163,8 @@ mod tests {
     /// time, with a timeout (`AGENTS.md`); skipped without a hardware
     /// device.
     #[test]
-    fn the_copy_queue_fetches_what_the_main_queue_wrote() {
+    fn gpu_the_copy_queue_fetches_what_the_main_queue_wrote() {
+        crate::gate::card("copy_queue test");
         // SAFETY: objects of our own on a device of our own.
         unsafe {
             let mut device: Option<ID3D12Device> = None;

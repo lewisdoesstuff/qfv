@@ -1754,7 +1754,7 @@ mod tests {
     /// A mesh pipeline whose integer target the title blends (the
     /// windshield wiper mask's R8_UINT target with MAX) is made.
     #[test]
-    fn a_mesh_pipeline_blending_an_integer_target_is_made() {
+    fn gpu_a_mesh_pipeline_blending_an_integer_target_is_made() {
         let Some(host) = host() else {
             return; // no host GPU here
         };
@@ -1952,7 +1952,7 @@ mod tests {
     }
 
     #[test]
-    fn a_mesh_pipeline_loads_from_the_library() {
+    fn gpu_a_mesh_pipeline_loads_from_the_library() {
         let Some(host) = host() else {
             return; // no host GPU here
         };
@@ -1993,7 +1993,7 @@ mod tests {
     /// pipeline library and culls or passes fragments according to
     /// `OMSetDepthBounds` (including across a command-list cut).
     #[test]
-    fn depth_bounds_pipeline_loads_and_filters_draws() {
+    fn gpu_depth_bounds_pipeline_loads_and_filters_draws() {
         let Some(host) = host() else {
             return;
         };

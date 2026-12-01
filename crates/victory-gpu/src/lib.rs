@@ -78,6 +78,7 @@ macro_rules! toggled {
 
 #[cfg(windows)]
 mod ab;
+mod gate;
 
 /// Whether `switch` is one of those `VICTORY_AB` flips, and if so whether it
 /// is on now (for crates that poll it instead of `toggled!`). `None` outside

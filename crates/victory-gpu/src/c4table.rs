@@ -495,7 +495,7 @@ mod tests {
     /// the title unmapped reads zeros, and tiles of a copy that went read
     /// zeros; nothing above 2^39 is taken.
     #[test]
-    fn the_table_follows_copies_and_page_changes() {
+    fn gpu_the_table_follows_copies_and_page_changes() {
         // The runtime's word on the calls (with the SDK layers installed).
         if std::env::var_os("C4_TABLE_DEBUG").is_some() {
             let mut debug: Option<ID3D12Debug> = None;
@@ -882,7 +882,7 @@ void main() { dst.Store(0, src.Load(0)); }
     /// buffer (prints; for the table test's failure).
     #[test]
     #[ignore]
-    fn c4_map_variants() {
+    fn gpu_c4_map_variants() {
         let Some(mut gpu) = Gpu::new() else {
             return;
         };
@@ -1210,7 +1210,7 @@ void main(uint3 g : SV_GroupID, uint t : SV_GroupIndex) {
     /// Prints; run with the game not running.
     #[test]
     #[ignore]
-    fn r1_push_bench() {
+    fn gpu_r1_push_bench() {
         let Some(mut gpu) = Gpu::new() else {
             return;
         };
@@ -1496,7 +1496,7 @@ void main(uint3 g : SV_GroupID, uint t : SV_GroupIndex) {
     /// sent through a copy's own buffer reads back through the table.
     #[test]
     #[ignore]
-    fn c4_per_copy_cost() {
+    fn gpu_c4_per_copy_cost() {
         let Some(mut gpu) = Gpu::new() else {
             return;
         };

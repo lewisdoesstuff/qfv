@@ -178,7 +178,7 @@ enum Barriers {
 
 #[test]
 #[ignore = "benchmark; see the module notes"]
-fn bench_indirect_draw_barriers() {
+fn gpu_bench_indirect_draw_barriers() {
     let Some(host) = super::host() else {
         eprintln!("no host GPU");
         return;

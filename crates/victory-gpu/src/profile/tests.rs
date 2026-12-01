@@ -125,7 +125,7 @@ fn role(report: &Report, role: Role) -> &RoleSummary {
 /// a third: the report gives each thread's time to the right one, as
 /// running or as waiting, and per frame.
 #[test]
-fn time_goes_to_the_function_that_spent_it() {
+fn serial_time_goes_to_the_function_that_spent_it() {
     static PRESENTS: AtomicU64 = AtomicU64::new(0);
     let stop = Arc::new(AtomicBool::new(false));
     let lock = Arc::new(Mutex::new(0u64));
@@ -256,7 +256,7 @@ fn time_goes_to_the_function_that_spent_it() {
 /// A stack deeper than is kept, and one longer than is copied: the
 /// innermost frames are still named, and the stack is marked as cut.
 #[test]
-fn deep_stacks_are_cut_not_lost() {
+fn serial_deep_stacks_are_cut_not_lost() {
     let stop = Arc::new(AtomicBool::new(false));
     let (deep, running) = thread({
         let stop = stop.clone();
@@ -311,7 +311,7 @@ fn deep_stacks_are_cut_not_lost() {
 /// code: the walk stops, and reads nothing outside its copy (a read
 /// elsewhere would end the test with an access violation).
 #[test]
-fn stacks_that_mean_nothing_are_walked_without_a_fault() {
+fn serial_stacks_that_mean_nothing_are_walked_without_a_fault() {
     let mut symbols = Symbols::new(false);
     symbols.refresh();
     let modules: Vec<(u64, u64)> = symbols.modules.iter().map(|m| (m.base, m.end)).collect();
@@ -576,7 +576,7 @@ fn a_tree_keeps_each_call_site_once() {
 /// The hooks' own cost and the roles they give: a thread that submits is
 /// followed as submitting once it has done so often enough.
 #[test]
-fn threads_are_followed_by_what_they_were_seen_doing() {
+fn serial_threads_are_followed_by_what_they_were_seen_doing() {
     STATE.store(ON, Relaxed);
     let stop = Arc::new(AtomicBool::new(false));
     let (submits, a) = thread({
@@ -650,7 +650,7 @@ fn threads_are_followed_by_what_they_were_seen_doing() {
 /// its name and a busy thread by its work, and writes the report and the
 /// stacks file when its time is up.
 #[test]
-fn the_sampler_finds_threads_and_writes_its_files() {
+fn serial_the_sampler_finds_threads_and_writes_its_files() {
     let stop = Arc::new(AtomicBool::new(false));
     let named = {
         let stop = stop.clone();
@@ -731,7 +731,7 @@ fn the_sampler_finds_threads_and_writes_its_files() {
 /// decide the result; rounds with and without the profiler alternate.
 #[test]
 #[ignore = "a measurement, not a test"]
-fn what_looking_costs() {
+fn serial_what_looking_costs() {
     use windows_sys::Win32::System::Threading::{SetThreadAffinityMask, THREAD_PRIORITY_HIGHEST};
     #[repr(align(128))]
     struct Count(AtomicU64);

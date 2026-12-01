@@ -57,7 +57,7 @@ fn pass(gpu: &mut Gpu, pass: &Pass, records: &[[u32; 8]], log: &[u32], epoch: u3
 }
 
 #[test]
-fn the_pass_lists_entries_and_pages_once_and_ignores_what_is_not_ours() {
+fn gpu_the_pass_lists_entries_and_pages_once_and_ignores_what_is_not_ours() {
     let Some(mut gpu) = Gpu::new() else {
         return; // no hardware device
     };

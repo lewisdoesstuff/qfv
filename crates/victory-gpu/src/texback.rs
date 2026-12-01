@@ -475,7 +475,7 @@ mod tests {
     /// A buffer given back is taken again for its size only; the pool keeps
     /// at most its bound; off, nothing is kept or taken.
     #[test]
-    fn read_back_buffers_are_kept_by_size_within_bounds() {
+    fn gpu_read_back_buffers_are_kept_by_size_within_bounds() {
         use windows::core::Interface;
         let Some(host) = crate::host::host() else {
             return; // no host GPU

@@ -890,7 +890,7 @@ mod tests {
     /// Reads are all before writes, between two buffers and within one, and
     /// the buffers are usable in the lists that follow in the same call.
     #[test]
-    fn the_card_copies_what_is_recorded() {
+    fn gpu_the_card_copies_what_is_recorded() {
         let Some(host) = host() else {
             return; // no host GPU
         };

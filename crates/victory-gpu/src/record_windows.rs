@@ -983,7 +983,7 @@ mod tests {
     /// SDK layers installed (it enables the debug layer itself).
     #[test]
     #[ignore]
-    fn a_views_end_near_a_parts_4_gib() {
+    fn gpu_a_views_end_near_a_parts_4_gib() {
         let mut debug: Option<ID3D12Debug> = None;
         // SAFETY: before any device is made in this process (run alone).
         unsafe {

@@ -355,7 +355,7 @@ mod heap_tests {
     /// allocator would hand those slots out again (upstream #3611's hole,
     /// here keyed by heap).
     #[test]
-    fn a_new_heap_at_a_dropped_ones_address_takes_its_own_run() {
+    fn gpu_a_new_heap_at_a_dropped_ones_address_takes_its_own_run() {
         let Some(first) = HostHeap::new(false, 64) else {
             return; // No host device.
         };

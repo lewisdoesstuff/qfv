@@ -4880,7 +4880,7 @@ mod tests {
     /// outside diagnostics): `lock_bench --ignored --nocapture --test-threads=1`.
     #[test]
     #[ignore]
-    fn lock_bench() {
+    fn gpu_lock_bench() {
         const TABLES: usize = 4096;
         const N: usize = 8;
         const SLOTS: usize = TABLES * N;
@@ -5106,7 +5106,7 @@ mod tests {
     /// set; a write of another view takes the lock, forgets it there and
     /// clears the bit; writes after that leave the lock alone.
     #[test]
-    fn writes_of_other_views_leave_the_spans_alone_once_the_slot_is_out() {
+    fn gpu_writes_of_other_views_leave_the_spans_alone_once_the_slot_is_out() {
         let Some(heap) = HostHeap::new(false, 64) else {
             return;
         };
@@ -5200,7 +5200,7 @@ mod tests {
     /// says hold buffer views, by sixteenth as the locked sets do, and the
     /// sets made again from it after writes that left them behind match.
     #[test]
-    fn buffer_bits_hold_the_buffer_slots_and_the_sets_catch_up() {
+    fn gpu_buffer_bits_hold_the_buffer_slots_and_the_sets_catch_up() {
         let Some(heap) = HostHeap::new(false, 64) else {
             return;
         };
@@ -5235,7 +5235,7 @@ mod tests {
     /// buffer view's slot is listed, by sixteenth too, until another view
     /// is written there; and every change is in `buffer_changes`.
     #[test]
-    fn buffer_slots_follow_the_views_written_whatever_the_switches() {
+    fn gpu_buffer_slots_follow_the_views_written_whatever_the_switches() {
         let Some(heap) = HostHeap::new(false, 64) else {
             return;
         };
@@ -5264,7 +5264,7 @@ mod tests {
 
     /// A null 3D UAV made on the real device leaves it alive.
     #[test]
-    fn null_3d_uav_is_accepted_by_the_device() {
+    fn gpu_null_3d_uav_is_accepted_by_the_device() {
         let Some(host) = host() else {
             return; // no host GPU
         };
@@ -5569,7 +5569,7 @@ mod tests {
     /// counted, and made due two frames on when that is asked for. (The
     /// ranges are handed over here, not through the list all heaps share.)
     #[test]
-    fn a_page_write_makes_an_uploaded_texture_slot_due_when_asked() {
+    fn gpu_a_page_write_makes_an_uploaded_texture_slot_due_when_asked() {
         let Some(heap) = HostHeap::new(false, 8) else {
             return; // no host GPU
         };
@@ -5615,7 +5615,7 @@ mod tests {
     /// published, and does not go back into the queue of textures picked by
     /// index for that; one the title wrote again is left alone.
     #[test]
-    fn a_published_slot_stays_out_of_the_queue() {
+    fn gpu_a_published_slot_stays_out_of_the_queue() {
         let Some(heap) = HostHeap::new(false, 8) else {
             return; // no host GPU
         };
@@ -5706,7 +5706,7 @@ mod tests {
     /// Memory the runtime maps under a slot's texture makes the slot due
     /// again from the next frame; a stale slot leaves the queue.
     #[test]
-    fn remapped_memory_makes_its_texture_slots_due() {
+    fn gpu_remapped_memory_makes_its_texture_slots_due() {
         let Some(heap) = HostHeap::new(false, 8) else {
             return; // no host GPU
         };
@@ -5752,7 +5752,7 @@ mod tests {
     /// next write of it waits for its draw, and is due after the grace
     /// frames if none reads it.
     #[test]
-    fn slots_read_through_tables_leave_the_texture_queue() {
+    fn gpu_slots_read_through_tables_leave_the_texture_queue() {
         // With entries the queue holds entries, not title slots.
         if entries::on() {
             return;
@@ -5818,7 +5818,7 @@ mod tests {
 
     /// Fork 4d0c6345's test: it fails on the search that stopped at `next`.
     #[test]
-    fn a_free_run_across_the_place_the_search_starts_from_is_found() {
+    fn gpu_a_free_run_across_the_place_the_search_starts_from_is_found() {
         let Some(heap) = HostHeap::new(false, 4) else {
             return; // no host GPU
         };
@@ -5840,7 +5840,7 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_slots_are_held_until_released() {
+    fn gpu_dynamic_slots_are_held_until_released() {
         let Some(heap) = HostHeap::new(false, 4) else {
             return; // no host GPU
         };
@@ -5863,7 +5863,7 @@ mod tests {
     /// what comes back, and a release under another heap's id changes
     /// nothing. (Deltas: other heaps of the run hold their own.)
     #[test]
-    fn slots_held_follow_takes_and_releases() {
+    fn gpu_slots_held_follow_takes_and_releases() {
         use std::sync::atomic::Ordering::Relaxed;
         let Some(heap) = HostHeap::new(false, 4) else {
             return; // no host GPU
@@ -6115,7 +6115,7 @@ mod budget_tests {
     /// its host copy is one a draw last read through its table at least the
     /// idle frames ago; the slots that hold it are made null again.
     #[test]
-    fn the_budget_takes_only_textures_held_by_tables_unread_for_long() {
+    fn gpu_the_budget_takes_only_textures_held_by_tables_unread_for_long() {
         if crate::host::host().is_none() {
             return; // no host GPU here
         }

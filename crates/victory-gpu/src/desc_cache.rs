@@ -542,7 +542,7 @@ mod tests {
     /// two turns is dropped with its reference, and its slot used again. A
     /// copied view holds the same bytes as one made directly.
     #[test]
-    fn views_are_kept_copied_and_let_go() {
+    fn gpu_views_are_kept_copied_and_let_go() {
         let Some(host) = crate::host::host() else {
             return;
         };
@@ -637,7 +637,7 @@ mod tests {
     /// -- --ignored --nocapture view_call_bench`).
     #[test]
     #[ignore]
-    fn view_call_bench() {
+    fn gpu_view_call_bench() {
         let Some(host) = crate::host::host() else {
             return;
         };

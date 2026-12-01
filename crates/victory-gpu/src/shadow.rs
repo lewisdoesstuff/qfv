@@ -8109,6 +8109,7 @@ mod card_merge_tests {
     /// A plain buffer on the software adapter: what a copy's `buffer` and
     /// its card's `staging` are; the merge never touches them.
     fn warp_buffer() -> Option<ID3D12Resource> {
+        crate::gate::warp("shadow::warp_buffer");
         // SAFETY: plain DXGI and D3D12 creation calls on the software adapter.
         unsafe {
             let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
@@ -8160,7 +8161,7 @@ mod card_merge_tests {
     /// lands; with the mark at the fetch's count (as before the fix) the
     /// title's byte is put back to the card's older one.
     #[test]
-    fn a_title_byte_sent_after_a_flight_survives_its_slot() {
+    fn warp_a_title_byte_sent_after_a_flight_survives_its_slot() {
         let (Some(buffer), Some(staging)) = (warp_buffer(), warp_buffer()) else {
             return;
         };
@@ -8231,7 +8232,7 @@ mod card_merge_tests {
     /// stay the title's; every shader byte lands; the third page's bytes
     /// are the card's (equal to the CPU side, so nothing moves).
     #[test]
-    fn masked_title_bytes_survive_beside_shader_bytes_in_their_dwords() {
+    fn warp_masked_title_bytes_survive_beside_shader_bytes_in_their_dwords() {
         use crate::merge_mask::{Masked, diff_mask};
         let (Some(buffer), Some(staging)) = (warp_buffer(), warp_buffer()) else {
             return;

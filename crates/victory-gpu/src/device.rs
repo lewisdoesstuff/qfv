@@ -533,7 +533,7 @@ mod tests {
     /// The host's: a fence's `GetDevice` for `ID3D12Device5`.
     #[cfg(windows)]
     #[test]
-    fn the_hosts_children_hand_out_newer_device_levels() {
+    fn gpu_the_hosts_children_hand_out_newer_device_levels() {
         use windows::Win32::Graphics::Direct3D12::{
             D3D12_FENCE_FLAG_NONE, ID3D12Device5, ID3D12Fence,
         };

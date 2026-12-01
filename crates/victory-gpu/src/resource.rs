@@ -4325,7 +4325,7 @@ mod tests {
     /// then read back from the host GPU.
     #[cfg(windows)]
     #[test]
-    fn buffer_data_reaches_the_host_texture() {
+    fn gpu_buffer_data_reaches_the_host_texture() {
         use windows::Win32::Graphics::Direct3D12::*;
         let Some(host) = crate::host::host() else {
             return; // no host GPU here
@@ -4584,7 +4584,7 @@ mod tests {
     /// (fxceless a463dcb1, #1336).
     #[cfg(all(windows, feature = "diagnostics"))]
     #[test]
-    fn an_alias_source_is_held_after_the_title_releases_it() {
+    fn gpu_an_alias_source_is_held_after_the_title_releases_it() {
         use std::sync::atomic::Ordering::Relaxed;
         if crate::host::host().is_none() {
             return;
@@ -4640,7 +4640,7 @@ mod tests {
     /// from a GPU-written probe atlas into the same sampled texture.
     #[cfg(all(windows, feature = "diagnostics"))]
     #[test]
-    fn alias_after_title_upload_copies_the_gpu_atlas() {
+    fn gpu_alias_after_title_upload_copies_the_gpu_atlas() {
         use std::sync::atomic::Ordering::Relaxed;
         use windows::Win32::Graphics::Direct3D12::*;
 
@@ -4761,7 +4761,7 @@ mod tests {
     /// build).
     #[cfg(windows)]
     #[test]
-    fn a_depth_texture_and_its_twin_copy_into_each_other() {
+    fn gpu_a_depth_texture_and_its_twin_copy_into_each_other() {
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
         let Some(host) = crate::host::host() else {
@@ -4929,7 +4929,7 @@ mod tests {
     /// a pattern put into the twin is read back from the plane.
     #[cfg(windows)]
     #[test]
-    fn a_stencil_planes_twin_reaches_the_plane() {
+    fn gpu_a_stencil_planes_twin_reaches_the_plane() {
         use std::sync::atomic::Ordering::Relaxed;
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
@@ -5118,7 +5118,7 @@ mod tests {
     /// nearest 1/65535) then cover the texels of that class and no other.
     #[cfg(windows)]
     #[test]
-    fn a_depth_planes_twin_is_drawn_into_the_plane() {
+    fn gpu_a_depth_planes_twin_is_drawn_into_the_plane() {
         use std::sync::atomic::Ordering::Relaxed;
         use windows::Win32::Foundation::RECT;
         use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;

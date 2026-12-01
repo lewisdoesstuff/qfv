@@ -307,7 +307,7 @@ mod tests {
 
     /// The pass compiles with the system's compiler and the host takes it.
     #[test]
-    fn ambient_pass_builds() {
+    fn gpu_ambient_pass_builds() {
         let Some(host) = crate::host::host() else {
             return;
         };

@@ -1286,7 +1286,7 @@ mod tests {
     }
 
     #[test]
-    fn a_rejected_blob_gives_an_empty_library() {
+    fn gpu_a_rejected_blob_gives_an_empty_library() {
         let Some(device) = device() else {
             return; // no host GPU here
         };
@@ -1411,7 +1411,7 @@ mod tests {
     /// Compiled and stored into a shard, saved to its file, and loaded from
     /// that file by the next "run" without compiling.
     #[test]
-    fn a_pipeline_round_trips_through_a_shard_file() {
+    fn gpu_a_pipeline_round_trips_through_a_shard_file() {
         let Some(device) = device() else {
             return; // no host GPU here
         };
@@ -1459,7 +1459,7 @@ mod tests {
     /// compiling and stored into its shard, which the next save writes;
     /// from then on the shard alone has it.
     #[test]
-    fn a_pipeline_in_the_old_library_moves_into_its_shard() {
+    fn gpu_a_pipeline_in_the_old_library_moves_into_its_shard() {
         let Some(device) = device() else {
             return; // no host GPU here
         };
@@ -1504,7 +1504,7 @@ mod tests {
     /// With compiling off (`victory library split`), a pipeline in no
     /// library is not made.
     #[test]
-    fn split_compiles_nothing() {
+    fn gpu_split_compiles_nothing() {
         let Some(device) = device() else {
             return; // no host GPU here
         };

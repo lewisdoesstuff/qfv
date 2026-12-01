@@ -1662,6 +1662,7 @@ mod tests {
     pub(crate) fn warp() -> Option<ID3D12Device> {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         use windows::Win32::Graphics::Dxgi::*;
+        crate::gate::warp("inplace::warp()");
         // SAFETY: plain DXGI queries and device creation on the software
         // adapter; a card is never opened.
         unsafe {

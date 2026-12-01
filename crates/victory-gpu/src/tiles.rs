@@ -1026,6 +1026,9 @@ void look() {
             // SAFETY: plain object creation on a device of our own.
             unsafe {
                 let card = std::env::var_os("VICTORY_TILES_TEST_CARD").is_some_and(|v| v == "1");
+                if card {
+                    crate::gate::card("tiles::Rig on the card");
+                }
                 // The debug layer, before the device is made: a call that
                 // is not well formed is then refused and named by the
                 // runtime, not handed to the driver.
@@ -1883,7 +1886,7 @@ void look() {
     /// On the software adapter unless `VICTORY_TILES_TEST_CARD=1`.
     #[test]
     #[ignore = "on the card: run it by name with --ignored --nocapture"]
-    fn levels_on_demand_on_the_card() {
+    fn warp_levels_on_demand_on_the_card() {
         let Some(mut rig) = Rig::new() else {
             eprintln!(
                 "no adapter with tiled resources of tier 2, or no debug layer for a run on the card; skipped"
@@ -1984,7 +1987,7 @@ void look() {
     }
 
     #[test]
-    fn card_wrote_failure_does_not_poison_card_mask() {
+    fn gpu_card_wrote_failure_does_not_poison_card_mask() {
         let Some(host) = host() else {
             return;
         };

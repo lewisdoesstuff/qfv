@@ -33,6 +33,9 @@ impl Gpu {
     }
 
     fn on(adapter: Option<windows::Win32::Graphics::Dxgi::IDXGIAdapter>) -> Option<Gpu> {
+        if adapter.is_none() {
+            crate::gate::card("card_compare_tests::Gpu::new()");
+        }
         // SAFETY: objects of our own.
         unsafe {
             let mut device: Option<ID3D12Device> = None;
@@ -274,7 +277,7 @@ fn flags(gpu: &mut Gpu, piece: usize, skew: usize, changes: &[usize]) -> Vec<u32
 }
 
 #[test]
-fn the_compare_flags_exactly_the_pieces_with_changed_bytes() {
+fn gpu_the_compare_flags_exactly_the_pieces_with_changed_bytes() {
     let Some(mut gpu) = Gpu::new() else {
         return;
     };

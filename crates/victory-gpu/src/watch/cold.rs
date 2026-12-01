@@ -389,7 +389,7 @@ mod tests {
     /// faults it open and the next asking finds the page; our own writes
     /// and the runtime open or drop it; switched off, nothing is guarded.
     #[test]
-    fn a_cold_chunk_is_guarded_and_a_write_opens_it_and_is_found() {
+    fn serial_a_cold_chunk_is_guarded_and_a_write_opens_it_and_is_found() {
         super::super::install();
         TEST_ON.with(|t| t.set(Some(true)));
         let (at, len, chunk) = memory();

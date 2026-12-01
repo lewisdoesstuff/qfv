@@ -135,7 +135,7 @@ fn poke(at: usize, v: u8) {
 /// the write and the refresh takes it; a range beside the written page
 /// stays answered; with no asking standing, the kernel is asked again.
 #[test]
-fn write_watched_memory_is_taken_again_when_the_asking_finds_a_write() {
+fn serial_write_watched_memory_is_taken_again_when_the_asking_finds_a_write() {
     let _one = one_at_a_time();
     let p = watched(4);
     let end = p + 4 * PAGE;
@@ -168,7 +168,7 @@ fn write_watched_memory_is_taken_again_when_the_asking_finds_a_write() {
 /// Our own writes into title memory told to the journal (`wrote`, the
 /// title's buffer copies at submission) end the memo where they land.
 #[test]
-fn our_writes_told_to_the_journal_end_the_memo() {
+fn serial_our_writes_told_to_the_journal_end_the_memo() {
     let _one = one_at_a_time();
     let p = watched(2);
     let end = p + 2 * PAGE;
@@ -194,7 +194,7 @@ fn our_writes_told_to_the_journal_end_the_memo() {
 /// refresh takes it, other blocks stay answered; a remapping ends the memo
 /// over its blocks. Range edges inside blocks are kept to.
 #[test]
-fn view_memory_is_taken_again_after_a_fault_or_a_remapping() {
+fn serial_view_memory_is_taken_again_after_a_fault_or_a_remapping() {
     let _one = one_at_a_time();
     let v = view(4);
     let (from, to) = (v + 100, v + 4 * BLOCK - 100);
@@ -234,7 +234,7 @@ fn view_memory_is_taken_again_after_a_fault_or_a_remapping() {
 /// Memory with nothing mapped (blocks noted absent) is looked at again at
 /// every refresh: no memo vouches for it.
 #[test]
-fn unmapped_view_memory_gets_no_memo() {
+fn serial_unmapped_view_memory_gets_no_memo() {
     let _one = one_at_a_time();
     // SAFETY: a fresh reservation, nothing committed (kept for good).
     let r =
@@ -251,7 +251,7 @@ fn unmapped_view_memory_gets_no_memo() {
 /// memory). Once it stops, one more asking and refresh make the copy equal
 /// to title memory: no write is lost to the memo.
 #[test]
-fn no_title_write_is_lost_while_refreshes_race_it() {
+fn serial_no_title_write_is_lost_while_refreshes_race_it() {
     let _one = one_at_a_time();
     for viewed in [false, true] {
         let pages = 8;
@@ -313,7 +313,7 @@ fn no_title_write_is_lost_while_refreshes_race_it() {
 /// Guarded view memory is not asked of the kernel's write watch: the
 /// answer is the same as when it was.
 #[test]
-fn guarded_views_skip_the_kernel_asking() {
+fn serial_guarded_views_skip_the_kernel_asking() {
     let _one = one_at_a_time();
     let v = view(2);
     let (_, first, _) = writes_memo(v, v + 2 * BLOCK, true).unwrap();
@@ -330,7 +330,7 @@ fn guarded_views_skip_the_kernel_asking() {
 /// [`known_views`] (`VICTORY_VIEWS_ONCE`) answers as [`known_view`] does,
 /// range by range: a guarded view and plain watched memory.
 #[test]
-fn known_views_answer_as_known_view() {
+fn serial_known_views_answer_as_known_view() {
     let _one = one_at_a_time();
     let v = view(2);
     let _ = writes_memo(v, v + 2 * BLOCK, true).unwrap();
@@ -399,7 +399,7 @@ impl Copy {
 /// taken once the runtime's remap notice marks them. Range edges inside a
 /// block are looked at again.
 #[test]
-fn r1_drain_takes_guarded_writes_and_remaps() {
+fn serial_r1_drain_takes_guarded_writes_and_remaps() {
     let _one = one_at_a_time();
     let (v, section) = views(4);
     let end = v + 4 * BLOCK;
@@ -527,7 +527,7 @@ fn watched_low(pages: usize) -> usize {
 /// are noted (and marked for R1) at once, the journal answers it while the
 /// asking stands, and with no asking standing it is left to the old way.
 #[test]
-fn write_watched_ranges_join_the_standing_asking() {
+fn serial_write_watched_ranges_join_the_standing_asking() {
     let _one = one_at_a_time();
     let p = watched_low(2);
     let q = watched_low(2);

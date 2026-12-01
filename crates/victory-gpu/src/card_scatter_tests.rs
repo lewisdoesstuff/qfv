@@ -167,7 +167,7 @@ fn scatter_masked(
 }
 
 #[test]
-fn the_pass_writes_exactly_the_runs() {
+fn gpu_the_pass_writes_exactly_the_runs() {
     let Some(mut gpu) = Gpu::new() else {
         eprintln!("no D3D12 device: skipped");
         return;
@@ -189,7 +189,7 @@ fn the_pass_writes_exactly_the_runs() {
 }
 
 #[test]
-fn many_runs_sharing_dwords_leave_the_bytes_between_them() {
+fn gpu_many_runs_sharing_dwords_leave_the_bytes_between_them() {
     let Some(mut gpu) = Gpu::new() else {
         eprintln!("no D3D12 device: skipped");
         return;
@@ -234,7 +234,7 @@ fn mask(at: usize, len: usize, pick: impl Fn(usize) -> bool) -> Masked {
 /// whole 64 KiB page, one at the buffer's end, and runs through the
 /// scatter pass in the same copy.
 #[test]
-fn the_masked_pass_writes_exactly_the_masked_bytes() {
+fn gpu_the_masked_pass_writes_exactly_the_masked_bytes() {
     let Some(mut gpu) = Gpu::new() else {
         eprintln!("no D3D12 device: skipped");
         return;
@@ -269,7 +269,7 @@ fn the_masked_pass_writes_exactly_the_masked_bytes() {
 /// pass with no barrier between (the card may run both at once). Every
 /// shader byte and every masked byte must be there after both.
 #[test]
-fn shader_bytes_in_masked_dwords_survive_the_masked_pass() {
+fn gpu_shader_bytes_in_masked_dwords_survive_the_masked_pass() {
     let Some(mut gpu) = Gpu::new() else {
         eprintln!("no D3D12 device: skipped");
         return;

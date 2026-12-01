@@ -1113,7 +1113,7 @@ mod tests {
     /// buffer at the right offsets, read back by the streaming copy.
     #[test]
     #[ignore]
-    fn an_arena_is_placed_and_read_in_place() {
+    fn gpu_an_arena_is_placed_and_read_in_place() {
         let Some(gpu) = crate::card_compare_tests::Gpu::new() else {
             return;
         };
@@ -1148,7 +1148,7 @@ mod tests {
     /// section view can replace.
     #[test]
     #[ignore]
-    fn the_ring_is_placed_in_a_hole_of_its_placeholder() {
+    fn gpu_the_ring_is_placed_in_a_hole_of_its_placeholder() {
         use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER,
@@ -1242,7 +1242,7 @@ mod tests {
     /// reads what the CPU wrote and the CPU reads what the card wrote.
     #[test]
     #[ignore]
-    fn the_ring_in_system_memory_is_placed_and_shared_with_the_card() {
+    fn gpu_the_ring_in_system_memory_is_placed_and_shared_with_the_card() {
         use windows_sys::Win32::System::Memory::{
             MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER,
             PAGE_NOACCESS, VirtualAlloc2, VirtualFree,
@@ -1307,7 +1307,7 @@ mod tests {
     /// at spread places of a 2.2 GB arena.
     #[test]
     #[ignore]
-    fn asking_windows_about_home_memory() {
+    fn gpu_asking_windows_about_home_memory() {
         use windows_sys::Win32::System::Memory::{
             GetWriteWatch, MEMORY_BASIC_INFORMATION, VirtualQuery,
         };
@@ -1386,7 +1386,7 @@ mod tests {
     /// there; `query` answers as VirtualQuery does.
     #[test]
     #[ignore]
-    fn the_watch_leaves_home_memory_alone() {
+    fn gpu_the_watch_leaves_home_memory_alone() {
         use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
         let _turn = crate::watch::journal_turn();
         let Some(gpu) = crate::card_compare_tests::Gpu::new() else {
@@ -1444,7 +1444,7 @@ mod tests {
     /// the title writes through the guards' faults. The device must stay.
     #[test]
     #[ignore]
-    fn the_card_reads_home_memory_while_it_is_guarded() {
+    fn gpu_the_card_reads_home_memory_while_it_is_guarded() {
         use std::sync::atomic::AtomicBool;
         let _turn = crate::watch::journal_turn();
         let Some(mut gpu) = crate::card_compare_tests::Gpu::new() else {
@@ -1582,7 +1582,7 @@ mod tests {
     /// normal residency priority and at the maximum.
     #[test]
     #[ignore]
-    fn home_memory_under_card_memory_pressure() {
+    fn gpu_home_memory_under_card_memory_pressure() {
         use windows::Win32::Graphics::Dxgi::*;
         use windows::core::Interface;
         let Some(mut gpu) = crate::card_compare_tests::Gpu::new() else {
@@ -1722,7 +1722,7 @@ mod tests {
     /// submission: the card's own time (timestamps) and the fence wait.
     #[test]
     #[ignore]
-    fn what_stalls_the_card_with_home_memory() {
+    fn gpu_what_stalls_the_card_with_home_memory() {
         use std::sync::atomic::AtomicBool;
         use windows::Win32::Graphics::Dxgi::*;
         use windows::core::Interface;
@@ -1925,7 +1925,7 @@ mod tests {
     /// streaming loads.
     #[test]
     #[ignore]
-    fn read_into_home_memory() {
+    fn gpu_read_into_home_memory() {
         use std::sync::atomic::AtomicBool;
         let Some(mut gpu) = crate::card_compare_tests::Gpu::new() else {
             return;
@@ -1994,7 +1994,7 @@ mod tests {
     /// placed arena, by size, three times each.
     #[test]
     #[ignore]
-    fn read_speed_of_home_memory() {
+    fn gpu_read_speed_of_home_memory() {
         let Some(gpu) = crate::card_compare_tests::Gpu::new() else {
             return;
         };
@@ -2041,7 +2041,7 @@ mod tests {
     /// 17 landings of 256-512 KiB cost so, against streaming loads.
     #[test]
     #[ignore]
-    fn the_card_copies_home_memory_out_for_a_landing() {
+    fn gpu_the_card_copies_home_memory_out_for_a_landing() {
         let Some(mut gpu) = crate::card_compare_tests::Gpu::new() else {
             return;
         };

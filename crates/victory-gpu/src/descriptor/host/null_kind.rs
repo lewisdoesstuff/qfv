@@ -350,7 +350,7 @@ mod tests {
     /// A slot made from a buffer UAV whose view goes is made a null of that
     /// kind, counted under it; a slot never made is counted as unknown.
     #[test]
-    fn a_gone_view_is_made_null_of_the_kind_it_held() {
+    fn gpu_a_gone_view_is_made_null_of_the_kind_it_held() {
         let Some(heap) = HostHeap::new(false, 4) else {
             return; // no host GPU
         };

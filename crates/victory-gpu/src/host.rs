@@ -692,6 +692,7 @@ pub(crate) static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(0);
 
 pub(crate) fn host() -> Option<&'static Host> {
+    crate::gate::card("host()");
     static HOST: OnceLock<Option<Host>> = OnceLock::new();
     HOST.get_or_init(|| match create() {
         Ok(host) => Some(host),
@@ -903,6 +904,7 @@ fn create() -> windows::core::Result<Host> {
 /// DXGI may return hardware for `EnumWarpAdapter` (notably under Proton).
 /// Reject it before creating a device in diagnostics' software-only mode.
 pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
+    crate::gate::warp("warp_adapter()");
     // SAFETY: plain DXGI adapter queries.
     unsafe {
         let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
@@ -945,7 +947,7 @@ mod tests {
     /// that serial, until any of the list's textures changes state; a
     /// reset (which takes the deferred state) forgets it.
     #[test]
-    fn a_noted_texture_read_holds_until_a_state_moves() {
+    fn gpu_a_noted_texture_read_holds_until_a_state_moves() {
         let Some(list) = crate::list::fresh_list() else {
             return; // no host GPU
         };
@@ -1011,6 +1013,7 @@ mod tests {
 
     #[test]
     fn warp_adapter_accepts_only_software() {
+        crate::gate::warp("warp_adapter_accepts_only_software");
         // This probes DXGI without creating a D3D12 device or running a title.
         // SAFETY: plain DXGI adapter queries.
         let raw = unsafe {
@@ -4324,7 +4327,7 @@ mod home_tests {
     /// as the flight's writes, and a read of those bytes on the CPU (a
     /// title buffer copy) is then blocked until the flight lands.
     #[test]
-    fn home_memory_written_by_shaders_is_a_flights_write() {
+    fn gpu_home_memory_written_by_shaders_is_a_flights_write() {
         let Some(host) = super::host() else {
             return;
         };

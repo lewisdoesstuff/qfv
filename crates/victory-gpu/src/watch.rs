@@ -896,7 +896,7 @@ mod wrote_own_tests {
     /// A memo taken before our own write of a page, and of its other
     /// address, no longer holds over either; one taken after does.
     #[test]
-    fn a_memo_from_before_our_own_write_does_not_hold() {
+    fn serial_a_memo_from_before_our_own_write_does_not_hold() {
         use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc};
         // Two pages no other test uses (reserved here, never released: the
         // journal keeps its pages).
@@ -6071,7 +6071,7 @@ mod tests {
     const MEM_WRITE_WATCH: u32 = 0x20_0000;
 
     #[test]
-    fn written_pages_are_reported_to_every_asker() {
+    fn serial_written_pages_are_reported_to_every_asker() {
         let _turn = super::journal_turn();
         // SAFETY: a fresh write-watched allocation, freed at the end.
         let p = unsafe {
@@ -6117,7 +6117,7 @@ mod tests {
     /// title writes it back (or, in a verify block, by its fault); switched
     /// off, every block left unguarded is taken as written.
     #[test]
-    fn cached_garlic_is_written_when_the_title_writes_it_back() {
+    fn serial_cached_garlic_is_written_when_the_title_writes_it_back() {
         use std::sync::atomic::Ordering::Relaxed;
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFileEx,
@@ -6210,7 +6210,7 @@ mod tests {
     /// memory opens the armed blocks after it too (up to 4), and they all
     /// count as written; cached garlic opens its block alone.
     #[test]
-    fn a_fault_opens_the_guarded_run_after_it() {
+    fn serial_a_fault_opens_the_guarded_run_after_it() {
         use std::sync::atomic::Ordering::Relaxed;
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile,
@@ -6281,7 +6281,7 @@ mod tests {
     /// A kernel read into a guarded view block fails; opened first, it
     /// lands and the block counts as written.
     #[test]
-    fn kernel_reads_into_guarded_blocks_after_opening() {
+    fn serial_kernel_reads_into_guarded_blocks_after_opening() {
         use std::io::{Read, Seek, Write};
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile,
@@ -6335,7 +6335,7 @@ mod tests {
     }
 
     #[test]
-    fn writes_in_partly_committed_view_blocks_are_reported() {
+    fn serial_writes_in_partly_committed_view_blocks_are_reported() {
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
@@ -6396,7 +6396,7 @@ mod tests {
     /// all the same: its blocks are reported once, then the ones written
     /// or mapped since.
     #[test]
-    fn a_range_that_begins_in_an_unmapped_block_is_guarded() {
+    fn serial_a_range_that_begins_in_an_unmapped_block_is_guarded() {
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER,
             MEM_RESERVE_PLACEHOLDER, MapViewOfFile3, PAGE_NOACCESS, UnmapViewOfFile2,
@@ -6496,7 +6496,7 @@ mod tests {
     /// runtime's own (DirectStorage destinations). The boot movie's planes
     /// were written that way and their host copies kept old frames.
     #[test]
-    fn a_write_through_another_view_of_the_pages_is_seen() {
+    fn serial_a_write_through_another_view_of_the_pages_is_seen() {
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
@@ -6607,7 +6607,7 @@ mod tests {
     /// Blocks of a placeholder between views are reported once, then not
     /// again (they cannot be guarded) until the runtime maps them.
     #[test]
-    fn unmapped_blocks_are_reported_once_until_mapped() {
+    fn serial_unmapped_blocks_are_reported_once_until_mapped() {
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER,
             MEM_RESERVE_PLACEHOLDER, MapViewOfFile3, PAGE_NOACCESS, UnmapViewOfFile2,
@@ -6740,7 +6740,7 @@ mod tests {
     /// of them: the fault at that view is the guard's to see, and the
     /// guarded view's next check reports the pages written.
     #[test]
-    fn a_write_through_another_view_is_reported_at_the_guarded_one() {
+    fn serial_a_write_through_another_view_is_reported_at_the_guarded_one() {
         const SIZE: usize = 2 * BLOCK;
         let (section, guarded, other) = two_views(SIZE);
         let pages = |block: usize| (guarded + block * BLOCK) / PAGE;
@@ -6769,7 +6769,7 @@ mod tests {
     /// can write through it), so the guarded view stays clean, and a write
     /// through the new view is reported there.
     #[test]
-    fn a_view_mapped_beside_a_guarded_one_is_guarded_at_once() {
+    fn serial_a_view_mapped_beside_a_guarded_one_is_guarded_at_once() {
         const SIZE: usize = 2 * BLOCK;
         let (section, guarded, other) = two_views(SIZE);
         let pages = |block: usize| (guarded + block * BLOCK) / PAGE;
@@ -6806,7 +6806,7 @@ mod tests {
     /// seen, so the checked view is not noted clean, and its pages are
     /// reported again at each check until the other view can be guarded.
     #[test]
-    fn a_view_that_cannot_be_guarded_leaves_its_pages_not_clean() {
+    fn serial_a_view_that_cannot_be_guarded_leaves_its_pages_not_clean() {
         const SIZE: usize = 2 * BLOCK;
         let (section, guarded, other) = two_views(SIZE);
         let pages = |block: usize| (guarded + block * BLOCK) / PAGE;
@@ -6837,7 +6837,7 @@ mod tests {
     /// refused block breaks the run and comes back failed; the others are
     /// guarded and noted so.
     #[test]
-    fn alias_runs_guard_adjacent_blocks_and_report_each() {
+    fn serial_alias_runs_guard_adjacent_blocks_and_report_each() {
         const SIZE: usize = 4 * BLOCK;
         let (section, guarded, other) = two_views(SIZE);
         let b = other / BLOCK;
@@ -6876,7 +6876,7 @@ mod tests {
     /// The same when the other view is mapped anew and cannot be guarded
     /// as it is mapped.
     #[test]
-    fn a_view_mapped_that_cannot_be_guarded_leaves_its_pages_not_clean() {
+    fn serial_a_view_mapped_that_cannot_be_guarded_leaves_its_pages_not_clean() {
         const SIZE: usize = 2 * BLOCK;
         let (section, guarded, other) = two_views(SIZE);
         let pages = |block: usize| (guarded + block * BLOCK) / PAGE;
@@ -6908,7 +6908,7 @@ mod tests {
     /// A write of the runtime's own, told at one view of the pages
     /// (`writing`): the other views' next checks report the pages written.
     #[test]
-    fn a_write_told_at_one_view_is_reported_at_the_others() {
+    fn serial_a_write_told_at_one_view_is_reported_at_the_others() {
         const SIZE: usize = 2 * BLOCK;
         let (section, guarded, other) = two_views(SIZE);
         let pages = |block: usize| (guarded + block * BLOCK) / PAGE;
@@ -6940,7 +6940,7 @@ mod tests {
     /// view's check must not note the second view clean, or its copy would
     /// keep the bytes from before the write.
     #[test]
-    fn a_write_is_reported_at_every_checked_view() {
+    fn serial_a_write_is_reported_at_every_checked_view() {
         const SIZE: usize = 2 * BLOCK;
         let (section, one, two) = two_views(SIZE);
         let pages = |view: usize, block: usize| (view + block * BLOCK) / PAGE;
@@ -6987,7 +6987,7 @@ mod tests {
     /// A page shown in more than `MANY_VIEWS` views is guarded at each by
     /// itself: the others stay writable, and nothing looks through them all.
     #[test]
-    fn a_page_of_many_views_is_guarded_one_view_at_a_time() {
+    fn serial_a_page_of_many_views_is_guarded_one_view_at_a_time() {
         let (section, one, two) = two_views(BLOCK);
         let filler = one + (1 << 45);
         for n in 0..MANY_VIEWS {
@@ -7006,7 +7006,7 @@ mod tests {
     /// title's `fread` with a huge count) covers up to the end; the sum used
     /// to overflow. Up there no test has guarded blocks.
     #[test]
-    fn ranges_past_the_address_space_end_do_not_overflow() {
+    fn serial_ranges_past_the_address_space_end_do_not_overflow() {
         let top = usize::MAX - 16;
         drop(writing(top, PAGE));
         title_memory_remapped(top, usize::MAX);
@@ -7017,7 +7017,7 @@ mod tests {
     /// faults take the blocks' claims, not the guards' lock): no fault goes
     /// unhandled, and each write is reported by the first asking after it.
     #[test]
-    fn writes_racing_the_guards_are_reported_by_the_next_asking() {
+    fn serial_writes_racing_the_guards_are_reported_by_the_next_asking() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
         use windows_sys::Win32::System::Memory::{
@@ -7113,7 +7113,7 @@ mod mapping_tests {
     /// A change of mapping waits for a read in place that is under way, and
     /// a read in place waits for a change of mapping.
     #[test]
-    fn reads_in_place_and_remappings_wait_for_each_other() {
+    fn serial_reads_in_place_and_remappings_wait_for_each_other() {
         // A reader holds; the change does not begin until it lets go.
         let changed = Arc::new(AtomicBool::new(false));
         let reading = title_memory_reading();
@@ -7266,7 +7266,7 @@ mod write_back_tests {
     }
 
     #[test]
-    fn the_writing_copy_stays_current_and_others_see_the_page_written() {
+    fn serial_the_writing_copy_stays_current_and_others_see_the_page_written() {
         let t = Twice::new(false);
         let page = t.view / PAGE;
         // Both copies take the section; its blocks are guarded and clean.
@@ -7304,7 +7304,7 @@ mod write_back_tests {
     }
 
     #[test]
-    fn a_title_write_between_ours_and_the_look_is_not_lost() {
+    fn serial_a_title_write_between_ours_and_the_look_is_not_lost() {
         let t = Twice::new(true);
         let page = t.view / PAGE;
         let first = t.ask();
@@ -7323,7 +7323,7 @@ mod write_back_tests {
     }
 
     #[test]
-    fn a_title_write_before_ours_is_not_lost() {
+    fn serial_a_title_write_before_ours_is_not_lost() {
         let t = Twice::new(false);
         let page = t.view / PAGE;
         let first = t.ask();
@@ -7337,7 +7337,7 @@ mod write_back_tests {
     }
 
     #[test]
-    fn a_copy_that_was_stale_before_stays_stale() {
+    fn serial_a_copy_that_was_stale_before_stays_stale() {
         // Copied at asking 5, the page last found written at 7: our bytes
         // do not make the rest of the page current.
         assert!(!current_after_write_back(5, 7));
@@ -7489,7 +7489,7 @@ mod write_back_tests {
         }
 
         #[test]
-        fn class_c_blocks_are_candidates_and_other_private_memory_is_not() {
+        fn serial_class_c_blocks_are_candidates_and_other_private_memory_is_not() {
             let _s = hooks();
             let c = Private::new(2);
             assert_eq!(
@@ -7532,7 +7532,7 @@ mod write_back_tests {
         /// out; a title write faults it released (walked again) and the
         /// next asking finds the write.
         #[test]
-        fn an_owned_page_walked_once_is_left_out_until_a_write_releases_it() {
+        fn serial_an_owned_page_walked_once_is_left_out_until_a_write_releases_it() {
             let _s = hooks();
             let _on = SkipOwned::on();
             let c = Private::new(2);
@@ -7555,7 +7555,7 @@ mod write_back_tests {
         /// found by the first asking after the claim: the page is not left
         /// out before a walk has walked it owned.
         #[test]
-        fn a_write_before_the_claim_is_found_after_it() {
+        fn serial_a_write_before_the_claim_is_found_after_it() {
             let _s = hooks();
             let _on = SkipOwned::on();
             let c = Private::new(2);
@@ -7574,7 +7574,7 @@ mod write_back_tests {
         /// (class C, checked after arming) is always walked; a release
         /// (here our copy's) and a claim again make a page walked again.
         #[test]
-        fn claims_during_a_walk_held_claims_and_releases_are_walked() {
+        fn serial_claims_during_a_walk_held_claims_and_releases_are_walked() {
             let _s = hooks();
             let _on = SkipOwned::on();
             let c = Private::new(2);
@@ -7604,7 +7604,7 @@ mod write_back_tests {
         /// took its access: given back untouched, nothing fetched; the
         /// other page stays claimed and is fetched on a touch.
         #[test]
-        fn a_class_c_page_written_after_the_copy_took_it_is_given_back_untouched() {
+        fn serial_a_class_c_page_written_after_the_copy_took_it_is_given_back_untouched() {
             let _s = hooks();
             let c = Private::new(2);
             let took = c.refresh();
@@ -7640,7 +7640,7 @@ mod write_back_tests {
         /// are fetched, and the write lands on them; with the check, the
         /// title bytes hashed at the claim are found unchanged.
         #[test]
-        fn a_title_write_to_a_claimed_class_c_page_lands_on_the_fetched_bytes() {
+        fn serial_a_title_write_to_a_claimed_class_c_page_lands_on_the_fetched_bytes() {
             let _s = hooks();
             let c = Private::new(1);
             // Every 4 KiB page touched first: a never-touched page that the
@@ -7682,7 +7682,7 @@ mod write_back_tests {
         /// write survives (a write the check missed would be overwritten by
         /// the card's bytes at its fetch).
         #[test]
-        fn title_writes_racing_class_c_claims_are_never_lost() {
+        fn serial_title_writes_racing_class_c_claims_are_never_lost() {
             use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::SeqCst};
             let _s = hooks();
             const BLOCKS: usize = 8;
@@ -7797,7 +7797,7 @@ mod write_back_tests {
         }
 
         #[test]
-        fn claimable_blocks_are_guarded_clean_or_never_guarded() {
+        fn serial_claimable_blocks_are_guarded_clean_or_never_guarded() {
             let _s = hooks();
             // Never guarded (no copy asked yet): claimable.
             let fresh = Twice::new(false);
@@ -7823,7 +7823,7 @@ mod write_back_tests {
 
         /// A demoted block is not offered for a claim again.
         #[test]
-        fn a_demoted_block_is_no_candidate() {
+        fn serial_a_demoted_block_is_no_candidate() {
             let (_s, t) = rig();
             for _ in 0..owner::DEMOTE {
                 assert_eq!(claim(&t, 1).pages, 1);
@@ -7837,7 +7837,7 @@ mod write_back_tests {
         }
 
         #[test]
-        fn the_guards_leave_a_claimed_block_without_access() {
+        fn serial_the_guards_leave_a_claimed_block_without_access() {
             let (_s, t) = rig();
             assert_eq!(claim(&t, 2).pages, 2);
             assert_eq!(protection(t.view), PAGE_NOACCESS);
@@ -7850,7 +7850,7 @@ mod write_back_tests {
         }
 
         #[test]
-        fn a_never_guarded_block_goes_back_to_read_write() {
+        fn serial_a_never_guarded_block_goes_back_to_read_write() {
             let _s = hooks();
             let t = Twice::new(false);
             title_memory_reserved(t.view, 2 * BLOCK, 0x404, 0x2040_2000);
@@ -7862,7 +7862,7 @@ mod write_back_tests {
         }
 
         #[test]
-        fn a_title_read_of_a_claimed_block_fetches_it_through_the_handler() {
+        fn serial_a_title_read_of_a_claimed_block_fetches_it_through_the_handler() {
             let (_s, t) = rig();
             claim(&t, 2);
             let before = fetches();
@@ -7880,7 +7880,7 @@ mod write_back_tests {
         }
 
         #[test]
-        fn a_title_write_to_a_claimed_block_lands_on_the_fetched_bytes() {
+        fn serial_a_title_write_to_a_claimed_block_lands_on_the_fetched_bytes() {
             let (_s, t) = rig();
             claim(&t, 1);
             // SAFETY: the title view; faults twice (owned, then guarded).
@@ -7893,7 +7893,7 @@ mod write_back_tests {
         }
 
         #[test]
-        fn a_kernel_write_of_a_whole_claimed_block_drops_it_unfetched() {
+        fn serial_a_kernel_write_of_a_whole_claimed_block_drops_it_unfetched() {
             let (_s, t) = rig();
             claim(&t, 2);
             let before = fetches();
@@ -7905,7 +7905,7 @@ mod write_back_tests {
         }
 
         #[test]
-        fn an_unmap_releases_through_the_view() {
+        fn serial_an_unmap_releases_through_the_view() {
             let (_s, t) = rig();
             claim(&t, 1);
             title_memory_remapped(t.view, 2 * BLOCK);
@@ -7918,7 +7918,7 @@ mod write_back_tests {
         /// as class D is): both lose their access, and a read at the other
         /// address fetches once and gives both back.
         #[test]
-        fn a_block_shown_twice_is_claimed_at_both_and_read_through_either() {
+        fn serial_a_block_shown_twice_is_claimed_at_both_and_read_through_either() {
             let _s = hooks();
             let (section, one, two) = super::super::tests::two_views(2 * BLOCK);
             title_memory_reserved(one, 2 * BLOCK, 0x404, 0x2040_2000);
@@ -7987,7 +7987,7 @@ mod light_tests {
     /// the written block's bit, through the guarded view or through another
     /// view of the same pages, and the next asking reports it.
     #[test]
-    fn a_range_is_known_by_its_bits_until_a_write() {
+    fn serial_a_range_is_known_by_its_bits_until_a_write() {
         let _turn = light_turn();
         const SIZE: usize = 3 * BLOCK;
         let (section, one, two) = two_views(SIZE);
@@ -8054,7 +8054,7 @@ mod light_tests {
     /// in it or not, is reported by the first asking of the phase with.
     /// With the switch off no bit is ever set.
     #[test]
-    fn bits_kept_through_a_phase_that_does_not_ask_them_are_true_in_the_next() {
+    fn serial_bits_kept_through_a_phase_that_does_not_ask_them_are_true_in_the_next() {
         let _turn = light_turn();
         const SIZE: usize = 2 * BLOCK;
         let (section, one, two) = two_views(SIZE);
@@ -8115,7 +8115,7 @@ mod light_tests {
     /// hole in an ordinary reservation is never known by a bit, and its
     /// note grows old.
     #[test]
-    fn holes_are_known_by_their_bits_only_when_noted_for_good() {
+    fn serial_holes_are_known_by_their_bits_only_when_noted_for_good() {
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER,
             MEM_RESERVE_PLACEHOLDER, MapViewOfFile3, PAGE_NOACCESS, UnmapViewOfFile2,
@@ -8292,7 +8292,7 @@ mod light_tests {
     /// took every page of it after the page's last noted write, and that is
     /// known with nothing asked.
     #[test]
-    fn a_copy_that_holds_every_noted_write_has_nothing_new() {
+    fn serial_a_copy_that_holds_every_noted_write_has_nothing_new() {
         let _turn = light_turn();
         const SIZE: usize = 2 * BLOCK;
         let (section, one, two) = two_views(SIZE);
@@ -8344,7 +8344,7 @@ mod light_tests {
     /// (shown once its holder lets the journal go, and taken back when
     /// the ranges asked ahead are let go), or leaves it to the lock.
     #[test]
-    fn the_light_check_without_the_lock_answers_as_with_it() {
+    fn serial_the_light_check_without_the_lock_answers_as_with_it() {
         let _turn = light_turn();
         const SIZE: usize = 2 * BLOCK;
         let (section, one, two) = two_views(SIZE);
@@ -8412,7 +8412,7 @@ mod light_tests {
     /// with whatever could make something new there: a write (its bit
     /// cleared), an asking that notes it, the ranges asked ahead let go.
     #[test]
-    fn a_quiet_mark_moves_with_what_could_make_something_new() {
+    fn serial_a_quiet_mark_moves_with_what_could_make_something_new() {
         let _turn = light_turn();
         const SIZE: usize = 2 * BLOCK;
         let (section, one, two) = two_views(SIZE);
@@ -8441,7 +8441,7 @@ mod light_tests {
 
     /// A range's bits are all of its blocks', whatever lies beside them.
     #[test]
-    fn bits_of_ranges() {
+    fn serial_bits_of_ranges() {
         static BITS: Bits = Bits::new();
         let blocks = [
             0usize,

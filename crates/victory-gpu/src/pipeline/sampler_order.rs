@@ -351,7 +351,7 @@ mod tests {
     /// root signature of its own (the call the driver gives places at), a
     /// comparison sampler and one visible to one stage among them.
     #[test]
-    fn each_sampler_gets_a_root_signature_of_its_own() {
+    fn warp_each_sampler_gets_a_root_signature_of_its_own() {
         // A device on the software adapter of our own.
         let Some(device) = crate::host::warp_adapter().ok().and_then(|adapter| {
             let mut device: Option<ID3D12Device> = None;

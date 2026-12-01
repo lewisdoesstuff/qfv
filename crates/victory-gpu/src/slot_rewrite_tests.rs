@@ -273,7 +273,7 @@ fn one(mut gpu: Gpu, label: &str, groups: u32, loops: u32) {
 
 #[test]
 #[ignore]
-fn a_slot_rewritten_under_a_running_dispatch_reads_null_or_real() {
+fn gpu_a_slot_rewritten_under_a_running_dispatch_reads_null_or_real() {
     let gpu = Gpu::new().expect("a hardware device");
     one(gpu, "hardware", 8192, 8192);
     // WARP reads descriptors on CPU threads: `VICTORY_REWRITE_WARP=1` to try it too.

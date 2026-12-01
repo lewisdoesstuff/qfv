@@ -1026,6 +1026,7 @@ mod tests {
             // SAFETY: plain object creation.
             unsafe {
                 if std::env::var_os("VICTORY_STATS_TEST_GPU").is_some() {
+                    crate::gate::card("stats_draw::Gpu on the card");
                     D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
                 } else {
                     let adapter = crate::host::warp_adapter().ok()?;
@@ -1382,7 +1383,7 @@ mod tests {
     }
 
     #[test]
-    fn the_overlay_draws_on_the_back_buffer_and_the_title_s_frame_stays_as_it_was() {
+    fn warp_the_overlay_draws_on_the_back_buffer_and_the_title_s_frame_stays_as_it_was() {
         let Some(gpu) = Gpu::new() else {
             eprintln!("skipped: no device (WARP missing?)");
             return;
@@ -1515,7 +1516,7 @@ mod tests {
     }
 
     #[test]
-    fn a_buffer_in_flight_is_not_written_a_second_one_is_made_and_both_come_back() {
+    fn warp_a_buffer_in_flight_is_not_written_a_second_one_is_made_and_both_come_back() {
         let Some(gpu) = Gpu::new() else {
             return;
         };
@@ -1590,7 +1591,7 @@ mod tests {
     }
 
     #[test]
-    fn frame_lengths_are_noted_from_the_second_draw_on() {
+    fn warp_frame_lengths_are_noted_from_the_second_draw_on() {
         let Some(gpu) = Gpu::new() else {
             return;
         };
@@ -1651,7 +1652,7 @@ mod tests {
     /// text is made again for every snapshot): the mean cost a frame.
     #[test]
     #[ignore = "a measurement, not a test"]
-    fn stats_cost_cpu_rotating() {
+    fn warp_stats_cost_cpu_rotating() {
         let Some(gpu) = Gpu::new() else {
             return;
         };
@@ -1715,7 +1716,7 @@ mod tests {
 
     #[test]
     #[ignore = "a measurement, not a test"]
-    fn stats_cost_cpu() {
+    fn warp_stats_cost_cpu() {
         let Some(gpu) = Gpu::new() else {
             return;
         };
@@ -1819,7 +1820,7 @@ mod tests {
 
     #[test]
     #[ignore = "a measurement, not a test"]
-    fn stats_cost_gpu() {
+    fn warp_stats_cost_gpu() {
         let Some(gpu) = Gpu::new() else {
             return;
         };
