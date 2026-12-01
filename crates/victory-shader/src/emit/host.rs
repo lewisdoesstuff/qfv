@@ -15,6 +15,10 @@ use crate::dxbc::{Container, FourCC};
 
 pub struct Host {
     pub device: ID3D12Device,
+    /// The direct queue every run uses, made at the first run: creating
+    /// one costs the driver 13-34 ms, as much as a whole case took
+    /// (11-30: the 1,400-case tests spent 80 % of their time in it).
+    queue: std::sync::OnceLock<ID3D12CommandQueue>,
 }
 
 /// Tests: nonzero, the register of an unread root constant every root
@@ -90,6 +94,22 @@ fn err(e: windows::core::Error) -> String {
 }
 
 impl Host {
+    /// The direct queue (see the field).
+    fn queue(&self) -> Result<ID3D12CommandQueue, String> {
+        if let Some(q) = self.queue.get() {
+            return Ok(q.clone());
+        }
+        // SAFETY: plain queue creation on our device.
+        let q: ID3D12CommandQueue = unsafe {
+            self.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            })
+        }
+        .map_err(err)?;
+        Ok(self.queue.get_or_init(|| q).clone())
+    }
+
     /// The default adapter, or WARP with `warp` (or `VICTORY_WARP=1`).
     pub fn new(warp: bool) -> Result<Self, String> {
         let warp = warp || std::env::var("VICTORY_WARP").is_ok_and(|v| v == "1");
@@ -149,7 +169,10 @@ impl Host {
                     sm.HighestShaderModel.0
                 ));
             }
-            Ok(Host { device })
+            Ok(Host {
+                device,
+                queue: std::sync::OnceLock::new(),
+            })
         }
     }
 
@@ -748,12 +771,7 @@ impl Host {
         // SAFETY: D3D12 calls with descriptions that outlive them; resources
         // are kept alive until the fence says the GPU is done.
         unsafe {
-            let queue: ID3D12CommandQueue = dev
-                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-                    ..Default::default()
-                })
-                .map_err(err)?;
+            let queue = self.queue()?;
             let alloc: ID3D12CommandAllocator = dev
                 .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
                 .map_err(err)?;
@@ -1139,12 +1157,7 @@ impl Host {
         // SAFETY: D3D12 calls with descriptions that outlive them; resources
         // stay alive until the fence says the GPU is done.
         unsafe {
-            let queue: ID3D12CommandQueue = dev
-                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-                    ..Default::default()
-                })
-                .map_err(err)?;
+            let queue = self.queue()?;
             let alloc: ID3D12CommandAllocator = dev
                 .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
                 .map_err(err)?;
