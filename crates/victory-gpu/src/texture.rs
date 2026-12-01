@@ -3056,7 +3056,7 @@ mod mapped_tests {
     /// Batched or not, known absent or not: the same bytes as page by page,
     /// for whole, partial and absent ranges.
     #[test]
-    fn mapped_bytes_answers_the_same_every_way() {
+    fn serial_mapped_bytes_answers_the_same_every_way() {
         let at = blocks(&[0, 2]);
         let ranges = [
             (at, 4 * BLOCK),
@@ -3091,7 +3091,7 @@ mod mapped_tests {
     /// A block found absent is not read again until the runtime says it
     /// mapped it; then it is found.
     #[test]
-    fn an_absent_block_is_found_after_the_runtime_maps_it() {
+    fn serial_an_absent_block_is_found_after_the_runtime_maps_it() {
         let _s = Switches::set(true, true);
         let at = blocks(&[0]);
         let len = 2 * BLOCK;
