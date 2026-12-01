@@ -28,6 +28,17 @@
 //!   back (tiles.rs `keep_on`'s faults).
 //! - Mapped on the queue when the copy is made, so ahead of every list
 //!   that names it.
+//! - Inside a list (alias4, run 987: the blocks stayed; control 989 with
+//!   the pool off was clean): the title hands pages from one target to
+//!   another between passes of one list. Each host list keeps which copy
+//!   last used each pool tile ([`InList`]); a use of a copy whose tiles
+//!   another copy of the same list used since gets, right there in the
+//!   list, the aliasing barrier and a discard (`host.rs`
+//!   `HostList::transition`). The prelude claims across lists only the
+//!   copies not handed over inside the list, in the order the list first
+//!   used them, and then leaves each tile to its last user in the list.
+//!   Depth textures shaders also write (a colour twin, copied in the
+//!   prelude) stay off the pool.
 //! - Ownership (alias3, run 984: blocks of garbage in the water with a
 //!   barrier on every use and no initialisation): the prelude claims each
 //!   pool tile a copy has for it, in submission order ([`claim`]). Only when
@@ -240,6 +251,94 @@ pub(crate) struct Pooled {
     /// Its title memory.
     start: u64,
     len: u64,
+}
+
+impl Pooled {
+    /// Its number (the owners' key).
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+}
+
+/// A host list's uses of copies on the pool, as recorded: which copy last
+/// used each tile, a count of handovers (a copy's tiles are looked at again
+/// only after one), the count each copy was last looked at under, and the
+/// copies in the order of their first use, with whether that first use
+/// took tiles over from another of the list's copies.
+#[derive(Default)]
+pub(crate) struct InList {
+    handovers: u64,
+    tiles: std::collections::HashMap<u32, u64>,
+    seen: std::collections::HashMap<u64, u64>,
+    pub(crate) order: Vec<(std::sync::Arc<crate::resource::HostTexture>, bool)>,
+}
+
+impl InList {
+    pub(crate) fn clear(&mut self) {
+        *self = InList::default();
+    }
+
+    /// A use of `copy` (on the pool, `p`) recorded in the list: whether it
+    /// takes tiles over from another copy the list used since its own last
+    /// use (then the caller records the aliasing barrier and discard).
+    pub(crate) fn used(
+        &mut self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        p: &Pooled,
+    ) -> bool {
+        let id = p.id;
+        let first = match self.seen.get(&id) {
+            Some(&at) if at == self.handovers => return false,
+            Some(_) => false,
+            None => true,
+        };
+        let mut from = None;
+        for &t in &p.tiles {
+            if let Some(o) = self.tiles.insert(t, id)
+                && o != id
+                && from.is_none()
+            {
+                from = Some(o);
+            }
+        }
+        if let Some(o) = from {
+            self.handovers += 1;
+            IN_LIST[0].fetch_add(1, Relaxed);
+            let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+            let end = p.start + p.len;
+            if live
+                .get(&o)
+                .is_some_and(|&(s, l, _, _)| s < end && p.start < s + l)
+            {
+                IN_LIST[1].fetch_add(1, Relaxed);
+            }
+        }
+        self.seen.insert(id, self.handovers);
+        if first {
+            self.order.push((copy.clone(), from.is_some()));
+        }
+        from.is_some()
+    }
+}
+
+/// Since the line: handovers inside lists, and of them between copies over
+/// the same title addresses.
+static IN_LIST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// After a list's prelude: each tile the list used is its last user's.
+pub(crate) fn leave_owners(list: &InList) {
+    if list.tiles.is_empty() {
+        return;
+    }
+    let mut owners = OWNERS.lock().unwrap_or_else(|e| e.into_inner());
+    if owners.is_empty() {
+        owners.resize(capacity() as usize, 0);
+    }
+    for (&t, &id) in &list.tiles {
+        if let Some(o) = owners.get_mut(t as usize) {
+            *o = id + 1;
+        }
+    }
 }
 
 /// The owner of each pool tile: the number of the copy that last claimed
@@ -610,6 +709,7 @@ pub(crate) fn line(frames: f64) {
     let ours = OURS.swap(0, Relaxed) as f64 / frames;
     let va = per(VA);
     let claims: [f64; 4] = std::array::from_fn(|i| CLAIMS[i].swap(0, Relaxed) as f64 / frames);
+    let in_list: [f64; 2] = std::array::from_fn(|i| IN_LIST[i].swap(0, Relaxed) as f64 / frames);
     let now = |i: usize| STATS[i].load(Relaxed);
     let used = POOL
         .lock()
@@ -618,11 +718,13 @@ pub(crate) fn line(frames: f64) {
         .map_or(0, |(_, p)| u64::from(p.used()));
     let mb = |tiles: u64| tiles * TILE >> 20;
     tracing::info!(
-        "alias targets (VICTORY_ALIAS_TARGETS) per frame: {made:.1} copies made on the pool; refused {not_physical:.1} not all on physical pages, {not_aligned:.1} not on a page, {shape:.1} shape, {full:.1} pool full, {refused:.1} by the card; {va:.1} overlapping a pooled copy by address (VICTORY_ALIAS_TARGETS_VA=0); {aliasing:.1} title aliasing barriers, {ours:.1} of ours in preludes; copies taking tiles over {:.1} ({:.1} from a copy over the same title addresses), discarded {:.1}, not in a state a discard takes {:.1}. Now: {} copies on the pool, {} MB of their tiles ({} MB on the title's pages, {} MB their own) on {} MB of the pool's {} MB; since the start, copies found over other pages than they were made over {} (of them no longer all mapped {})",
+        "alias targets (VICTORY_ALIAS_TARGETS) per frame: {made:.1} copies made on the pool; refused {not_physical:.1} not all on physical pages, {not_aligned:.1} not on a page, {shape:.1} shape, {full:.1} pool full, {refused:.1} by the card; {va:.1} overlapping a pooled copy by address (VICTORY_ALIAS_TARGETS_VA=0); {aliasing:.1} title aliasing barriers, {ours:.1} of ours in preludes; copies taking tiles over {:.1} ({:.1} from a copy over the same title addresses), discarded {:.1}, not in a state a discard takes {:.1}; handovers inside lists {:.1} ({:.1} between copies over the same title addresses). Now: {} copies on the pool, {} MB of their tiles ({} MB on the title's pages, {} MB their own) on {} MB of the pool's {} MB; since the start, copies found over other pages than they were made over {} (of them no longer all mapped {})",
         claims[0],
         claims[1],
         claims[2],
         claims[3],
+        in_list[0],
+        in_list[1],
         now(ALIVE),
         mb(now(TILES)),
         mb(now(KEYED)),

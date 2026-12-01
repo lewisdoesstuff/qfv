@@ -1615,8 +1615,11 @@ fn hosted_in<R>(this: This, make: bool, f: impl FnOnce(&Made) -> R) -> Option<R>
         // A target over the title's physical pages: on the pool, sharing
         // tiles where the title's pages are shared (`crate::alias_targets`).
         let mut pooled = None;
+        // (Not a depth texture shaders also write: its colour twin is copied
+        // into it in the prelude, ahead of the pool's barriers.)
         if texture.is_none()
             && !fills(&r.desc)
+            && r.desc.flags & 6 != 6
             && crate::alias_targets::shape_fits(
                 r.desc.dimension,
                 r.desc.mip_levels,

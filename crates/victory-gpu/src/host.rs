@@ -1073,6 +1073,9 @@ pub(crate) struct HostList {
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
+    /// Its uses of copies on the pool of physical pages, as recorded
+    /// (`crate::alias_targets::InList`).
+    pool_uses: Mutex<crate::alias_targets::InList>,
     /// The list that runs those transitions just before this one, made
     /// when the list first has such transitions ([`lazy_prelude`]).
     prelude: OnceLock<Option<Prelude>>,
@@ -5121,6 +5124,7 @@ impl Host {
                 epoch: std::sync::atomic::AtomicU64::new(next_gen()),
                 readable_gen: std::sync::atomic::AtomicU64::new(next_gen()),
                 twins: Mutex::default(),
+                pool_uses: Mutex::default(),
                 prelude,
                 pipelines: std::sync::Arc::default(),
                 budget: OnceLock::new(),
@@ -8202,6 +8206,10 @@ impl HostList {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.pool_uses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.draw_log().clear();
         self.pipelines
             .lock()
@@ -8327,6 +8335,37 @@ impl HostList {
             before,
             wanted,
         );
+        // A copy on the pool that takes tiles over from another copy this
+        // list used: the aliasing barrier, its move, and a discard, here in
+        // the list (`crate::alias_targets`).
+        if let Some(p) = copy.pooled()
+            && crate::alias_targets::barriers()
+            && self
+                .pool_uses
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .used(&copy, p)
+        {
+            let mut moves = vec![crate::alias_targets::aliasing(texture)];
+            if let Some(was) = before
+                && was != wanted
+            {
+                moves.push(transition(
+                    texture,
+                    D3D12_RESOURCE_STATES(was as i32),
+                    D3D12_RESOURCE_STATES(wanted as i32),
+                ));
+                self.state_moved();
+            }
+            // SAFETY: an open list of ours; the texture is held by it (`states`).
+            unsafe {
+                self.list.ResourceBarrier(&moves);
+                if crate::alias_targets::discard_takes(wanted) {
+                    self.list.DiscardResource(texture, None);
+                }
+            }
+            return None;
+        }
         let before = before?;
         if before == wanted {
             return None;
@@ -8690,15 +8729,23 @@ impl HostList {
         // the state the list starts them in).
         let mut discards: Vec<(std::sync::Arc<crate::resource::HostTexture>, u32)> = Vec::new();
         if crate::alias_targets::barriers() {
+            let uses = self.pool_uses.lock().unwrap_or_else(|e| e.into_inner());
             let mut aliased: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
-            for (first, _, copy) in states.values() {
-                if let Some(p) = copy.pooled()
+            for (copy, handed) in &uses.order {
+                if *handed {
+                    continue;
+                }
+                let first = states
+                    .get(&(std::sync::Arc::as_ptr(copy) as usize))
+                    .map(|s| s.0);
+                if let (Some(p), Some(first)) = (copy.pooled(), first)
                     && crate::alias_targets::claim(p)
                 {
                     aliased.push(crate::alias_targets::aliasing(&copy.texture));
-                    discards.push((copy.clone(), *first));
+                    discards.push((copy.clone(), first));
                 }
             }
+            crate::alias_targets::leave_owners(&uses);
             if !aliased.is_empty() {
                 barriers.splice(0..0, aliased);
             }
