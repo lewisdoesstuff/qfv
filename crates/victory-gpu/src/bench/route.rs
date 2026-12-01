@@ -98,6 +98,22 @@ pub enum Clock {
     Wall,
 }
 
+/// `hold-clock`: the title's clock held at a time, or where it was at the
+/// world.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ClockHold {
+    Keep,
+    At(u8, u8),
+}
+
+/// `hold-weather`: a weather by name, by hash, or the one at the world.
+#[derive(Clone, Debug, PartialEq)]
+pub enum WeatherHold {
+    Keep,
+    Name(String),
+    Hash(u32),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Keepalive {
     /// Buttons tapped in turn ([`buttons`]).
@@ -121,6 +137,9 @@ pub struct Route {
     /// Scored laps after the warm-up lap 0.
     pub laps: u32,
     pub segs: Vec<Seg>,
+    /// World holds through the title's commands (`bench/title.rs`).
+    pub hold_clock: Option<ClockHold>,
+    pub hold_weather: Option<WeatherHold>,
     /// FNV-1a over the parsed lines.
     pub hash: u64,
 }
@@ -179,6 +198,8 @@ pub fn parse(text: &str) -> Result<Route, String> {
         trim_s: 1.0,
         laps: 2,
         segs: Vec::new(),
+        hold_clock: None,
+        hold_weather: None,
         hash: 0xcbf2_9ce4_8422_2325,
     };
     for (n, line) in text.lines().enumerate() {
@@ -227,6 +248,29 @@ pub fn parse(text: &str) -> Result<Route, String> {
                     return Err(at("keepalive period too short".into()));
                 }
                 r.keepalive = Some(Keepalive { taps, period });
+            }
+            ("hold-clock", ["keep"]) => r.hold_clock = Some(ClockHold::Keep),
+            ("hold-clock", [hhmm]) => {
+                let bad = || at(format!("hold-clock wants HH:MM or keep: {hhmm}"));
+                let (h, m) = hhmm.split_once(':').ok_or_else(bad)?;
+                let (h, m) = (
+                    h.parse::<u8>().map_err(|_| bad())?,
+                    m.parse::<u8>().map_err(|_| bad())?,
+                );
+                if h > 23 || m > 59 {
+                    return Err(bad());
+                }
+                r.hold_clock = Some(ClockHold::At(h, m));
+            }
+            ("hold-weather", ["keep"]) => r.hold_weather = Some(WeatherHold::Keep),
+            ("hold-weather", [w]) => {
+                r.hold_weather = Some(match w.strip_prefix("0x") {
+                    Some(x) => WeatherHold::Hash(
+                        u32::from_str_radix(x, 16)
+                            .map_err(|_| at(format!("hold-weather: bad hash {w}")))?,
+                    ),
+                    None => WeatherHold::Name(w.to_string()),
+                })
             }
             ("trim", [s]) => r.trim_s = number(s, "trim").map_err(at)?.max(0.0),
             ("laps", [n]) => {
@@ -386,6 +430,55 @@ mod tests {
         assert_eq!(parse(&spaced).unwrap().hash, a);
         let changed = HOUSE.replace("RX=0.30", "RX=0.31");
         assert_ne!(parse(&changed).unwrap().hash, a);
+    }
+
+    #[test]
+    fn holds_are_read() {
+        let r = parse(
+            "route x
+hold-clock 12:30
+hold-weather EXTRASUNNY
+seg a 5",
+        )
+        .unwrap();
+        assert_eq!(r.hold_clock, Some(ClockHold::At(12, 30)));
+        assert_eq!(r.hold_weather, Some(WeatherHold::Name("EXTRASUNNY".into())));
+        let r = parse(
+            "route x
+hold-clock keep
+hold-weather 0x36a83d84
+seg a 5",
+        )
+        .unwrap();
+        assert_eq!(
+            (r.hold_clock, r.hold_weather),
+            (Some(ClockHold::Keep), Some(WeatherHold::Hash(0x36a83d84)))
+        );
+        assert_eq!(parse(HOUSE).unwrap().hold_clock, None);
+        assert!(
+            parse(
+                "route x
+hold-clock 25:00
+seg a 5"
+            )
+            .is_err()
+        );
+        assert!(
+            parse(
+                "route x
+hold-clock noon
+seg a 5"
+            )
+            .is_err()
+        );
+        assert!(
+            parse(
+                "route x
+hold-weather 0xzz
+seg a 5"
+            )
+            .is_err()
+        );
     }
 
     #[test]

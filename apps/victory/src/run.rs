@@ -124,6 +124,24 @@ pub fn run(
         // The bench (VICTORY_BENCH) reads the title's clock words; kept
         // only, nothing read without it.
         victory_gpu::bench::title_image(image.base(), size);
+        // Its clock and weather holds (route lines hold-clock/hold-weather):
+        // the title's own commands, called after its script runs (four
+        // function-table words exchanged; no title instruction changes).
+        if victory_gpu::bench::wants_title() {
+            let done = victory_gpu::bench::title::check(image.base(), size).and_then(|()| {
+                // SAFETY: the image is mapped, its hash is checked inside,
+                // and nothing of it has run yet.
+                unsafe {
+                    victory_loader::after_scripts::install(
+                        image.base(),
+                        size,
+                        hash.as_str(),
+                        victory_gpu::bench::title::after_script,
+                    )
+                }
+            });
+            victory_gpu::bench::title::said(done);
+        }
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
         // The title's write-back helper (VICTORY_CLWB_HOOK=1, a counter).

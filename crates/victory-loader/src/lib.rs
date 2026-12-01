@@ -21,6 +21,9 @@
 //!    point on a thread with the stack size the image asks for; from then
 //!    on, pass every thread start and end on to the attached images.
 
+/// A title thread after its script runs (the bench's clock and weather).
+#[cfg(windows)]
+pub mod after_scripts;
 #[cfg(windows)]
 mod console_insn;
 mod crash;

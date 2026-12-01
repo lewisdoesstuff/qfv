@@ -25,6 +25,8 @@
 
 pub mod record;
 pub mod route;
+#[cfg(windows)]
+pub mod title;
 
 pub use route::{Pad, buttons};
 
@@ -84,6 +86,12 @@ fn bench() -> Option<&'static Bench> {
             })
         })
         .as_ref()
+}
+
+/// Whether the route holds the clock or the weather (then run.rs puts
+/// [`title::after_script`] behind the title's script runs).
+pub fn wants_title() -> bool {
+    bench().is_some_and(|b| b.route.hold_clock.is_some() || b.route.hold_weather.is_some())
 }
 
 /// Whether `VICTORY_BENCH` names a route that was read.
