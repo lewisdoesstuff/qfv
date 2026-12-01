@@ -1278,6 +1278,27 @@ fn slots_wait_ms() -> u64 {
 pub(crate) static SLOT_WAITS: [std::sync::atomic::AtomicU64; 6] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
+/// Tables whose title records changed while they waited for slots, since
+/// the line before ([`waited`]).
+static CHANGED_IN_WAIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    /// Whether this thread's last [`HostHeap::dynamic`] waited for slots.
+    static WAITED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether this thread's last [`HostHeap::dynamic`] waited for slots
+/// ([`slots_wait`]): the title may have written the table's slots since
+/// its caller read them.
+pub(crate) fn waited() -> bool {
+    WAITED.get()
+}
+
+/// A table whose records changed while it waited for slots (counted).
+pub(crate) fn changed_in_wait() {
+    CHANGED_IN_WAIT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The frame a wait for slots last timed out in: later tables of that
 /// frame are refused without one.
 static SLOTS_TIMED_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
@@ -1290,12 +1311,14 @@ pub(crate) fn slots_line(frames: f64) {
     if s[0] == 0 && s[4] == 0 {
         return;
     }
+    let changed = CHANGED_IN_WAIT.swap(0, Relaxed);
     tracing::warn!(
-        "dynamic descriptor slots (VICTORY_SLOTS_WAIT): {} tables waited for slots ({:.2} ms in all, {:.2} ms a frame), {} got them, {} timed out; {} tables refused (their draws dropped); most slots held at once {} of {}",
+        "dynamic descriptor slots (VICTORY_SLOTS_WAIT): {} tables waited for slots ({:.2} ms in all, {:.2} ms a frame), {} got them ({} with records the title changed meanwhile: not kept), {} timed out; {} tables refused (their draws dropped); most slots held at once {} of {}",
         s[0],
         s[1] as f64 / 1000.0,
         s[1] as f64 / 1000.0 / frames.max(1.0),
         s[2],
+        changed,
         s[3],
         s[4],
         SLOT_WAITS[5].load(Relaxed),
@@ -1724,6 +1747,7 @@ impl HostHeap {
     /// [`HostHeap::dynamic`], waiting up to `wait` (none: not at all).
     pub(crate) fn dynamic_waiting(&self, n: u32, wait: Option<std::time::Duration>) -> Option<u32> {
         use std::sync::atomic::Ordering::Relaxed;
+        WAITED.set(false);
         if self.sampler || n == 0 || n > self.dynamic {
             return None;
         }
@@ -1734,6 +1758,7 @@ impl HostHeap {
         let Some(wait) = wait else {
             return self.refused(n);
         };
+        WAITED.set(true);
         let started = std::time::Instant::now();
         let deadline = started + wait;
         SLOT_WAITS[0].fetch_add(1, Relaxed);

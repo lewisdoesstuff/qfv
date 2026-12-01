@@ -4537,7 +4537,26 @@ impl State {
                 made.push((slot, u32::MAX));
                 continue;
             };
-            if large {
+            // `VICTORY_SLOTS_WAIT`: the slots are filled below from the
+            // title's slots as they are now. If the title changed the
+            // records while this table waited for slots, the table is not
+            // kept under the records read before the wait: a later table
+            // with those records would replay views made from the new ones
+            // (gpu 12-01, run 989: the ladder by the stairs showed another
+            // texture from the world's first frames, when the waits fell).
+            let keep = !crate::descriptor::host::waited()
+                || (0..n).all(|k| {
+                    // SAFETY: descriptor slots in title memory, as above.
+                    let now = unsafe {
+                        ((table + u64::from(k) * 32) as *const [u32; 3]).read_unaligned()
+                    };
+                    now == records[k as usize]
+                })
+                || {
+                    crate::descriptor::host::changed_in_wait();
+                    false
+                };
+            if keep && large {
                 let value = (first, if quick { records.to_vec() } else { Vec::new() });
                 if tight {
                     self.fresh_tight.insert(key, value);
@@ -4548,7 +4567,7 @@ impl State {
                     .entry(table)
                     .or_default()
                     .push((records.keep(), first));
-            } else {
+            } else if keep {
                 let value = (first, if quick { records.keep() } else { Vec::new() });
                 if tight {
                     self.fresh_tight.insert(key, value);
