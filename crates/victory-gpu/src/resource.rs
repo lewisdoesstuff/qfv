@@ -1415,8 +1415,10 @@ fn alias_find(this: This, quick: bool) -> Option<Held> {
 
 /// Whether views placed in another format over textures the host writes
 /// are read through the source's host copy cast to their format instead of
-/// copied into a texture of their own (`VICTORY_ALIAS_CAST=1`, launch time,
-/// off; card plan #2, GPU agent 12-01). Run 999: all 91 alias copies a frame
+/// copied into a texture of their own (`VICTORY_ALIAS_CAST`, launch time,
+/// on; `=0` off; card plan #2, GPU agent 12-01; on by default since the
+/// house PGO pair 1025/1029: card queued 40.5 -> 37.9 ms, wall 48.9 -> 46.9,
+/// picture clean; 1019's 15 captures clean). Run 999: all 91 alias copies a frame
 /// at the house are `R32_UINT` written and read as `R9G9B9E5_SHAREDEXP`
 /// (the packed light: sky, probes, bounce), 1.95 ms in timing mode, each
 /// two copies through a buffer and three barriers. Host copies made as
@@ -1425,7 +1427,7 @@ fn alias_find(this: This, quick: bool) -> Option<Held> {
 #[cfg(windows)]
 pub(crate) fn cast_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_CAST").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_CAST").is_none_or(|v| v != "0"))
 }
 
 #[cfg(windows)]
