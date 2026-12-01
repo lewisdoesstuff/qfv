@@ -3900,15 +3900,28 @@ impl<'a> Lower<'a> {
     /// showed no difference there or in mission1.
     /// `VICTORY_MUL_LEGACY=exact` restores the exact form (the tests always
     /// take it); a picture fault that it cures is one of these three cases.
+    ///
+    /// A program that moves 16-bit halves as bits (`halves_only`, the face
+    /// network's) keeps the exact form: with the plain product and the
+    /// halves fix together the player's face was black at the house (run
+    /// 1018; fine with either alone, runs 1002 and 1021).
+    /// `VICTORY_MUL_LEGACY=plain` takes the plain product there too.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         #[cfg(not(test))]
         {
-            static EXACT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            if !*EXACT.get_or_init(|| {
-                std::env::var_os("VICTORY_MUL_LEGACY").is_some_and(|v| v == "exact")
-            }) {
+            // 0: by the program; 1: exact everywhere; 2: plain everywhere.
+            static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+            let mode =
+                *MODE.get_or_init(
+                    || match std::env::var("VICTORY_MUL_LEGACY").ok().as_deref() {
+                        Some("exact") => 1,
+                        Some("plain") => 2,
+                        _ => 0,
+                    },
+                );
+            if mode == 2 || mode == 0 && self.halves_only.is_empty() {
                 return m;
             }
         }
