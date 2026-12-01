@@ -38,13 +38,14 @@ static GEN: AtomicU64 = AtomicU64::new(0);
 /// skipped for a remap.
 pub(crate) static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
-/// Whether the cache is used (`VICTORY_PAGE_CACHE=1`; an A/B bit).
+/// Whether the cache is used (on by default since run 990, -0.4 ms wall;
+/// `VICTORY_PAGE_CACHE=0` turns it off; an A/B bit).
 pub(crate) fn on() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST.with(std::cell::Cell::get) {
         return on;
     }
-    crate::toggled!("VICTORY_PAGE_CACHE")
+    crate::toggled!("VICTORY_PAGE_CACHE", on)
 }
 
 #[cfg(test)]

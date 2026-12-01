@@ -114,7 +114,8 @@ pub fn pool_census_ours(kind: usize, at: usize, len: usize) {
 /// `VICTORY_QUIET_SYSCALLS` (reaudit 12-01, an A/B bit): fewer system calls
 /// that ask what rarely changes, the device's removal
 /// (`descriptor::host::device_removed`) and the keyboard (victory-hle's
-/// gameinput polls only the keys it maps).
+/// gameinput polls only the keys it maps). Off: run 990 read it +0.8 ms
+/// wall (within noise, no mechanism found).
 #[cfg(windows)]
 pub fn quiet_syscalls() -> bool {
     toggled!("VICTORY_QUIET_SYSCALLS")

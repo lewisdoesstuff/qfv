@@ -24,9 +24,10 @@ const MOST_ONE: u64 = 16 << 20;
 /// The bytes kept of each kind.
 const MOST_BYTES: u64 = 128 << 20;
 
-/// Whether the pool is used (`VICTORY_POOL_BUFFERS=1`; an A/B bit).
+/// Whether the pool is used (on by default since run 990, -0.7 ms wall;
+/// `VICTORY_POOL_BUFFERS=0` turns it off; an A/B bit).
 pub(crate) fn on() -> bool {
-    crate::toggled!("VICTORY_POOL_BUFFERS")
+    crate::toggled!("VICTORY_POOL_BUFFERS", on)
 }
 
 /// What a pooled buffer is.
