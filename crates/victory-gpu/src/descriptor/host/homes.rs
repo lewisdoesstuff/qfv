@@ -345,7 +345,9 @@ pub(crate) fn filled(layout: usize, table: usize) {
     let Some(host) = heap.host() else {
         return no(R_NOT_HEAP);
     };
-    if host.has_entries() || crate::port_cbv::on() || crate::port_cbv::aligned() {
+    // (`VICTORY_PORT_CBV=aligned` is served: its constants' rows are set
+    // per ring slot in `fill_one`.)
+    if host.has_entries() || crate::port_cbv::on() {
         return no(R_MODE);
     }
     if title + count > host.slots() || heap.index(table + u64::from(count - 1) * 32).is_none() {
@@ -367,8 +369,18 @@ pub(crate) fn filled(layout: usize, table: usize) {
     let mut sources = [0u64; S_COUNT];
     for k in 0..count {
         let handle = table + u64::from(k) * 32;
-        let at = host.cpu(homes.first + first + k);
-        match fill_one(host, &device.device, at, handle, &mut tokens, &mut sources) {
+        let index = homes.first + first + k;
+        // `VICTORY_PORT_CBV=aligned`: no rows but a constant's (which sets
+        // its own); the slot's last ones were another table's.
+        host.set_cbv_rows(index, 0);
+        match fill_one(
+            host,
+            &device.device,
+            index,
+            handle,
+            &mut tokens,
+            &mut sources,
+        ) {
             Ok(resource) => homes.hold(first + k, resource),
             Err(r) => return no(r),
         }
@@ -396,11 +408,12 @@ pub(crate) fn filled(layout: usize, table: usize) {
 fn fill_one(
     host: &HostHeap,
     device: &ID3D12Device,
-    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    index: u32,
     handle: u64,
     tokens: &mut Vec<crate::cbv_in_place::Token>,
     sources: &mut [u64; S_COUNT],
 ) -> Result<Option<ID3D12Resource>, usize> {
+    let at = host.cpu(index);
     let copy = |src: D3D12_CPU_DESCRIPTOR_HANDLE| {
         // SAFETY: a slot of our shader-visible heap and a made view of a
         // processor-only heap of ours.
@@ -416,16 +429,31 @@ fn fill_one(
             let Some((gpu, buffer, token)) = crate::cbv_in_place::placed_at(address, size) else {
                 return Err(R_CBV);
             };
+            // `VICTORY_PORT_CBV=aligned`: the view starts on 256 bytes below,
+            // padded to take the bytes, and the shader adds the rows it
+            // starts early by (as `HostHeap::constant_aligned`; `placed_at`
+            // checked that the padded view fits).
+            let (location, bytes) = if crate::port_cbv::aligned() {
+                let early = gpu & 255;
+                let Some(padded) = crate::port_cbv::padded(early, size) else {
+                    return Err(R_CBV);
+                };
+                host.set_cbv_rows(index, (early / 16) as u32);
+                (gpu - early, padded as u32)
+            } else {
+                (gpu, size.next_multiple_of(256).max(256))
+            };
             let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
-                BufferLocation: gpu,
-                SizeInBytes: size.next_multiple_of(256).max(256),
+                BufferLocation: location,
+                SizeInBytes: bytes,
             };
             // SAFETY: a slot of our heap; the view lies in the buffer
-            // (`placed_at`), which the ring slot keeps.
+            // (`placed_at`), which the ring slot keeps (or the ring arena,
+            // which lives as long as the process: no buffer given).
             unsafe { device.CreateConstantBufferView(Some(&desc), at) };
             tokens.push(token);
             sources[S_CBV] += 1;
-            Ok(Some(buffer))
+            Ok(buffer)
         }
         View::Unordered(..) | View::Placed(true, ..) => Err(R_WRITE),
         View::Sampler(_) | View::ConsoleSampler(_) => Err(R_OTHER),

@@ -69,7 +69,8 @@ fn table_front() -> bool {
     crate::toggled!("VICTORY_TABLE_VIEW_FRONT", on)
 }
 
-/// `VICTORY_FILL_LEAN` (toggled!, off; main 12-01, item (B) after run 996):
+/// `VICTORY_FILL_LEAN` (toggled!, on, =0 off; main 12-01, item (B) after run 996;
+/// run 1007: pool -7.1 +-2.5 thread-ms, 4/4, wall -0.8 +-0.9):
 /// the fill's own upkeep left out. Run 996 (plain build): `table_view`'s
 /// line spent ~4 ms a frame on [`MADE_EVER`]'s insert and its two shared
 /// counters (only for this module's line), and the fill ~4.9 ms on a
@@ -77,7 +78,7 @@ fn table_front() -> bool {
 /// and its counts are not kept, and a thread's batch vectors and ones are
 /// used again.
 pub(crate) fn fill_lean() -> bool {
-    crate::toggled!("VICTORY_FILL_LEAN")
+    crate::toggled!("VICTORY_FILL_LEAN", on)
 }
 
 thread_local! {
