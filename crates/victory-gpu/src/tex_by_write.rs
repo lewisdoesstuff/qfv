@@ -4,8 +4,8 @@
 //! the turn hashes at every submission that samples it
 //! ([`crate::texture::Staging::refresh`]).
 //!
-//! - unset or `0`: off, nothing noted.
-//! - `count`: textures are refreshed as today; the feed is kept beside it,
+//! - `0`: off, nothing noted.
+//! - unset or `count`: textures are refreshed as today; the feed is kept beside it,
 //!   and each refresh is tallied by what found the change: both, asking
 //!   only (a writer we do not know of, as a title thread's own store),
 //!   or the feed only (written with the same bytes, or asking missed it).
@@ -35,9 +35,11 @@ pub(crate) fn mode() -> u8 {
             .as_deref()
             .map(str::trim)
         {
-            Ok("count") => 1,
+            Ok("0") => 0,
             Ok("1") => 2,
-            _ => 0,
+            // Unset or `count` (run 973, main 12-01: with the skip on by
+            // default, refresh -29 thread-ms/s, wall null, picture clean).
+            _ => 1,
         }
     })
 }
@@ -58,12 +60,12 @@ static LINE_AT: AtomicU64 = AtomicU64::new(0);
 static NAMED: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the feed is trusted now: `1`, or under `count` the switch
-/// `VICTORY_TEX_BY_WRITE_SKIP` (`toggled!`, off: an in-run A/B bit). A flip
+/// `VICTORY_TEX_BY_WRITE_SKIP` (`toggled!`, on; `=0` off: an in-run A/B bit). A flip
 /// back is safe: the asking then answers from its own last stamp.
 pub(crate) fn trusted() -> bool {
     match mode() {
         2 => true,
-        1 => crate::toggled!("VICTORY_TEX_BY_WRITE_SKIP"),
+        1 => crate::toggled!("VICTORY_TEX_BY_WRITE_SKIP", on),
         _ => false,
     }
 }

@@ -3857,13 +3857,13 @@ pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
 }
 
-/// `VICTORY_LAND_RELAY` (toggled!, off; needs the relay): the lists of
+/// `VICTORY_LAND_RELAY` (toggled!, on; `=0` off; needs the relay; run 973: wall +0.6 +-2.1, null): the lists of
 /// landed flights are recycled ([`land`]) by the relay's thread right after
 /// it lands them, not by the submitting thread after each submission (cpath,
 /// run 961: 2.2 ms a frame of the submitting thread, 0.4 of it while the
 /// card had nothing of ours; item 5 of cpath/card-ours-sizing-2026-12-01.md).
 fn land_relay() -> bool {
-    relay() && crate::toggled!("VICTORY_LAND_RELAY")
+    relay() && crate::toggled!("VICTORY_LAND_RELAY", on)
 }
 
 /// Resets the host lists of settled flights and keeps them for reuse, as

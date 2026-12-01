@@ -393,10 +393,10 @@ pub(crate) fn claim_held(at: usize, len: usize, owner: Owner) -> Claimed {
     claim_as(at, len, owner, true)
 }
 
-/// `VICTORY_CLAIM_QUICK` (toggled!, off): `Host::card_before`'s claims of a
+/// `VICTORY_CLAIM_QUICK` (toggled!, on; `=0` off; run 973: wall -0.3 +-1.0, ~78 ranges a frame in one pass): `Host::card_before`'s claims of a
 /// range its copy owns whole already go in one pass ([`reclaim_owned`]).
 pub(crate) fn claim_quick() -> bool {
-    crate::toggled!("VICTORY_CLAIM_QUICK")
+    crate::toggled!("VICTORY_CLAIM_QUICK", on)
 }
 
 /// Since the last line: ranges claimed again in one pass, their pages; and
