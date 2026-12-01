@@ -57,8 +57,8 @@ fn table_quick() -> bool {
     crate::toggled!("VICTORY_TABLE_QUICK")
 }
 
-/// `VICTORY_TABLE_VIEW_FRONT` (toggled!, off; main 12-01, option (i) after
-/// run 961's samples): a kept view is looked for first in a small
+/// `VICTORY_TABLE_VIEW_FRONT` (toggled!, on; `=0` off; main 12-01, option
+/// (i) after run 961's samples; run 988: pool -3.0 thread-ms a frame, 7/8): a kept view is looked for first in a small
 /// direct-mapped front ([`FRONT`] places a thread, keyed by the record's 32
 /// bytes) before the thread's big map. Run 961: 12.0 ms a frame of
 /// `State::tables` was the big map's probe (`draw.rs`, `table_view`
@@ -66,7 +66,7 @@ fn table_quick() -> bool {
 /// front answers only for a view the map holds as good under the count now
 /// (same slot, same resource), so what is copied is the same.
 fn table_front() -> bool {
-    crate::toggled!("VICTORY_TABLE_VIEW_FRONT")
+    crate::toggled!("VICTORY_TABLE_VIEW_FRONT", on)
 }
 
 /// Places in a thread's front (64 bytes each: 512 KiB).
