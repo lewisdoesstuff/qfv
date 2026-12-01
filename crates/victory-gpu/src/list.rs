@@ -2348,7 +2348,7 @@ mod state {
 }
 
 fn count_draw() {
-    DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    crate::hot_count::bump(&DRAWS);
     crate::barrier_census::command();
     crate::ei_runs::other();
 }
@@ -2476,7 +2476,7 @@ pub(crate) fn take_indirect() -> u64 {
 }
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn count_dispatch() {
-    DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    crate::hot_count::bump(&DISPATCHES);
     crate::barrier_census::command();
     crate::ei_runs::other();
 }

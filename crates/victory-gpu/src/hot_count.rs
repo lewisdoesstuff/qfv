@@ -17,8 +17,33 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// Bumps a thread keeps before it adds them to the shared counter.
 const EVERY: u32 = 256;
-/// Counters a thread keeps tallies for at once (by address).
+/// Counters a thread keeps tallies for at once (by address): [`PLACES`],
+/// or with [`stripes`] all of [`PLACES_MOST`].
 const PLACES: usize = 16;
+const PLACES_MOST: usize = 64;
+
+/// `VICTORY_COUNT_STRIPES` (toggled!, off by default; an A/B bit; reaudit
+/// 12-01, Neon's data-layout audit #6 and the Aspect port check): 64 tally
+/// places a thread, not 16 (counters whose addresses meet in one place put
+/// their tallies into the shared counter at every turn), and the per-draw and
+/// per-record statistics counters still bumped on one shared line from every
+/// recording thread go through [`add`] ([`bump`]): `list`'s draws and
+/// dispatches, `draw`'s dropped, `descriptor`'s views named whole,
+/// `list_defer`'s calls kept, `SPANS_QUICK`'s found. Frame lines read them at
+/// most [`EVERY`] bumps a thread short, as the others.
+pub(crate) fn stripes() -> bool {
+    crate::toggled!("VICTORY_COUNT_STRIPES")
+}
+
+/// One bump of a statistics counter: batched with [`stripes`], else at once.
+#[inline]
+pub(crate) fn bump(counter: &'static AtomicU64) {
+    if stripes() {
+        add(counter, 1);
+    } else {
+        counter.fetch_add(1, Relaxed);
+    }
+}
 
 /// `VICTORY_HOT_COUNTS` (on by default since run 707, `=0` off; flips with
 /// the in-run A/B): counters bumped
@@ -28,7 +53,7 @@ pub(crate) fn on() -> bool {
 }
 
 struct Tally {
-    places: [Cell<(usize, u64, u32)>; PLACES],
+    places: [Cell<(usize, u64, u32)>; PLACES_MOST],
 }
 
 impl Drop for Tally {
@@ -41,7 +66,7 @@ impl Drop for Tally {
 
 thread_local! {
     static TALLY: Tally = const {
-        Tally { places: [const { Cell::new((0, 0, 0)) }; PLACES] }
+        Tally { places: [const { Cell::new((0, 0, 0)) }; PLACES_MOST] }
     };
 }
 
@@ -64,7 +89,8 @@ pub(crate) fn add(counter: &'static AtomicU64, n: u64) {
     }
     let at = std::ptr::from_ref(counter) as usize;
     let kept = TALLY.try_with(|t| {
-        let place = &t.places[(at >> 3) % PLACES];
+        let places = if stripes() { PLACES_MOST } else { PLACES };
+        let place = &t.places[(at >> 3) % places];
         let (held, sum, bumps) = place.get();
         if held != at {
             put(place);

@@ -145,7 +145,11 @@ impl Heap {
     pub(crate) fn index(&self, handle: u64) -> Option<u32> {
         let step = u64::from(increment(self.desc.kind)?);
         let at = handle.checked_sub(self.start)?;
-        let index = at / step;
+        let index = if step.is_power_of_two() && crate::host::lean_lists() {
+            at >> step.trailing_zeros()
+        } else {
+            at / step
+        };
         (index < u64::from(self.desc.count)).then_some(index as u32)
     }
 }
@@ -178,6 +182,74 @@ pub(crate) fn shader_heap_ranges() -> Vec<(usize, usize)> {
         .collect()
 }
 
+/// `VICTORY_HEAP_SNAP` (toggled!, off by default; an A/B bit; reaudit 12-01,
+/// Neon's data-layout audit #6): [`shader_slot`] looks in this thread's copy
+/// of the shader-visible heaps' ranges, taken again only when a heap was made
+/// or dropped (`HEAPS_GENERATION`), so neither a hit nor a miss takes
+/// [`SHADER_HEAPS`]' lock. The P2 memo (`front_cache::heap_get`) kept one
+/// heap and so missed every handle of a heap that is not shader-visible
+/// (~80% of lookups at the house, 1040: FRONT_SMALL's second slot changed
+/// nothing), each miss a read lock and a scan that found nothing.
+#[cfg(windows)]
+pub(crate) fn heap_snap() -> bool {
+    crate::toggled!("VICTORY_HEAP_SNAP")
+}
+
+/// Heaps a thread's snapshot holds; with more, [`snap_find`] reads the list.
+#[cfg(windows)]
+const SNAP: usize = 8;
+
+#[cfg(windows)]
+thread_local! {
+    /// (generation, ranges held or `usize::MAX` for "too many"), and the
+    /// ranges: (start, end, heap).
+    static SNAP_AT: std::cell::Cell<(u64, usize)> = const { std::cell::Cell::new((0, 0)) };
+    static SNAP_HEAPS: [std::cell::Cell<(u64, u64, usize)>; SNAP] =
+        const { [const { std::cell::Cell::new((0, 0, 0)) }; SNAP] };
+}
+
+/// The shader-visible heap holding `handle`, from this thread's snapshot.
+#[cfg(windows)]
+fn snap_find(handle: u64) -> Option<usize> {
+    use std::sync::atomic::Ordering::Acquire;
+    let generation = crate::front_cache::HEAPS_GENERATION.load(Acquire);
+    let (held, n) = SNAP_AT.with(std::cell::Cell::get);
+    let n = if held == generation {
+        n
+    } else {
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        // Read under the lock: makers and droppers move it under the write
+        // lock, so this matches the list copied.
+        let generation = crate::front_cache::HEAPS_GENERATION.load(Acquire);
+        let n = if heaps.len() > SNAP {
+            usize::MAX
+        } else {
+            SNAP_HEAPS.with(|s| {
+                for (slot, &h) in s.iter().zip(heaps.iter()) {
+                    slot.set(h);
+                }
+            });
+            heaps.len()
+        };
+        SNAP_AT.with(|s| s.set((generation, n)));
+        n
+    };
+    if n == usize::MAX {
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        return heaps
+            .iter()
+            .find(|&&(start, end, _)| (start..end).contains(&handle))
+            .map(|&(_, _, at)| at);
+    }
+    SNAP_HEAPS.with(|s| {
+        s[..n]
+            .iter()
+            .map(std::cell::Cell::get)
+            .find(|&(start, end, _)| (start..end).contains(&handle))
+            .map(|(_, _, at)| at)
+    })
+}
+
 /// One [`sync_heaps`] at a time, as when the list above was a mutex.
 #[cfg(windows)]
 static SYNCING: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -188,6 +260,13 @@ pub(crate) fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
     // `VICTORY_FRONT_CACHE` (P2): the heap this thread found last, while no
     // heap was made or dropped since (as below, the heap is used after the
     // list's lock is let go).
+    if heap_snap() {
+        let at = snap_find(handle)?;
+        // SAFETY: registered heaps are live (removed when dropped, which
+        // moves the generation the snapshot is checked against).
+        let heap = unsafe { &*(at as *const Heap) };
+        return Some((heap, heap.index(handle)?));
+    }
     let memo = crate::front_cache::on();
     if memo && let Some(at) = crate::front_cache::heap_get(handle) {
         // SAFETY: registered heaps are live (removed when dropped, which
@@ -1040,7 +1119,7 @@ fn words_for(view: View) -> [u32; 2] {
                     // numbers (shapes are never removed).
                     let memo = crate::front_cache::on();
                     if memo && let Some(number) = crate::front_cache::shape_get(&shape) {
-                        NAMED_WHOLE[1].fetch_add(1, Relaxed);
+                        crate::hot_count::bump(&NAMED_WHOLE[1]);
                         return placed_words(number, address);
                     }
                     // Nearly every placed view has a shape seen before.
@@ -1050,7 +1129,7 @@ fn words_for(view: View) -> [u32; 2] {
                         if memo {
                             crate::front_cache::shape_put(&shape, number);
                         }
-                        NAMED_WHOLE[1].fetch_add(1, Relaxed);
+                        crate::hot_count::bump(&NAMED_WHOLE[1]);
                         return placed_words(number, address);
                     }
                 }
@@ -3455,5 +3534,41 @@ mod tests {
         // A size that does not match the count is not a placement.
         assert_eq!(create(desc, Placement { address, size: 7 }, &mut h), S_OK);
         assert_ne!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
+    }
+}
+
+#[cfg(all(windows, test))]
+mod snap_tests {
+    use super::{SHADER_HEAPS, snap_find};
+    use std::sync::atomic::Ordering::Release;
+
+    /// `VICTORY_HEAP_SNAP`: a thread's snapshot finds a registered range,
+    /// finds nothing outside every range without a lock, and follows a heap
+    /// made or dropped (the generation moves).
+    #[test]
+    fn the_snapshot_follows_heaps_made_and_dropped() {
+        // Far from any real heap's handles; our own fake heap addresses.
+        let (a, b) = (0x7e00_0000_0000u64, 0x7e00_1000_0000u64);
+        let bump = || crate::front_cache::HEAPS_GENERATION.fetch_add(1, Release);
+        {
+            let mut heaps = SHADER_HEAPS.write().unwrap();
+            heaps.push((a, a + 0x1000, 0x1111));
+            bump();
+        }
+        assert_eq!(snap_find(a + 0x10), Some(0x1111));
+        assert_eq!(snap_find(b + 0x10), None, "outside every range");
+        {
+            let mut heaps = SHADER_HEAPS.write().unwrap();
+            heaps.push((b, b + 0x1000, 0x2222));
+            bump();
+        }
+        assert_eq!(snap_find(b + 0x10), Some(0x2222), "a heap made later");
+        {
+            let mut heaps = SHADER_HEAPS.write().unwrap();
+            heaps.retain(|&(_, _, at)| at != 0x1111 && at != 0x2222);
+            bump();
+        }
+        assert_eq!(snap_find(a + 0x10), None, "a dropped heap");
+        assert_eq!(snap_find(b + 0x10), None);
     }
 }

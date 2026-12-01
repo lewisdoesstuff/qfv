@@ -1081,6 +1081,9 @@ pub(crate) struct HostList {
     prelude: OnceLock<Option<Prelude>>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
+    /// With [`lean_lists`]: a twin was marked written-by-the-next-draw since
+    /// [`HostList::twins_written`] last looked (set under `twins`' lock).
+    twins_writing: std::sync::atomic::AtomicBool,
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
     /// it what the clamp notes about mesh records. In memory the CPU maps.
@@ -3887,6 +3890,18 @@ fn land_relay() -> bool {
     relay() && crate::toggled!("VICTORY_LAND_RELAY", on)
 }
 
+/// `VICTORY_LEAN_LISTS` (toggled!, off by default; an A/B bit; reaudit
+/// 12-01, Neon's data-layout audit #5/#7 and the Aspect port check): small
+/// cuts on every list and draw. The pipeline names a list binds are kept
+/// (a `String` each, under a lock) only when something reads them, and
+/// [`HostList::close`] locks them only for a card-meter span or a hang mark
+/// that uses them; [`HostList::twins_written`] takes the twins' lock only
+/// when a twin was marked since it last looked; `descriptor::Heap::index`
+/// shifts instead of dividing when the descriptor size is a power of two.
+pub(crate) fn lean_lists() -> bool {
+    crate::toggled!("VICTORY_LEAN_LISTS")
+}
+
 /// Resets the host lists of settled flights and keeps them for reuse, as
 /// a queue does for the lists it ran (`crate::list::recycle`).
 fn land() {
@@ -5135,6 +5150,7 @@ impl Host {
                 pool_uses: Mutex::default(),
                 prelude,
                 pipelines: std::sync::Arc::default(),
+                twins_writing: std::sync::atomic::AtomicBool::new(false),
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
@@ -8139,11 +8155,15 @@ impl HostList {
             crate::cardmeter::Span::from_raw(self.pipeline_meter.swap(u32::MAX, Ordering::Relaxed)),
         );
         let pair = self.meter.swap(u32::MAX, Ordering::Relaxed);
-        crate::cardmeter::end_named(
-            &self.list,
-            crate::cardmeter::Span::from_raw(pair),
-            &self.pipelines.lock().unwrap_or_else(|e| e.into_inner()),
-        );
+        // With `lean_lists`, the names are locked only for a span that uses
+        // them (`end_named` returns at once for none).
+        if !lean_lists() || pair != u32::MAX {
+            crate::cardmeter::end_named(
+                &self.list,
+                crate::cardmeter::Span::from_raw(pair),
+                &self.pipelines.lock().unwrap_or_else(|e| e.into_inner()),
+            );
+        }
         self.metered.store(pair, Ordering::Relaxed);
         match self.sent_on.load(Ordering::Relaxed) {
             0 => {}
@@ -8162,11 +8182,14 @@ impl HostList {
                     .ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
         }
-        crate::hang_marks::end(
-            &self.list,
-            self.mark.swap(crate::hang_marks::none(), Ordering::Relaxed),
-            &self.pipelines.lock().unwrap_or_else(|e| e.into_inner()),
-        );
+        let mark = self.mark.swap(crate::hang_marks::none(), Ordering::Relaxed);
+        if !lean_lists() || mark != crate::hang_marks::none() {
+            crate::hang_marks::end(
+                &self.list,
+                mark,
+                &self.pipelines.lock().unwrap_or_else(|e| e.into_inner()),
+            );
+        }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
             fail(format_args!(
@@ -8493,7 +8516,10 @@ impl HostList {
             // Shaders write the twin when the draw or dispatch runs: what
             // the same one reads of the depth texture is prepared before
             // (`twins_written`).
-            (true, true) => u.writing = true,
+            (true, true) => {
+                u.writing = true;
+                self.twins_writing.store(true, Ordering::Relaxed);
+            }
             (true, false) => u.behind[1] = Some(true),
             (false, _) => {}
         }
@@ -8644,7 +8670,14 @@ impl HostList {
     /// The draw or dispatch just prepared is recorded: the twins it writes
     /// now hold what their depth textures lack.
     pub(crate) fn twins_written(&self) {
+        let lean = lean_lists();
+        if lean && !self.twins_writing.load(Ordering::Relaxed) {
+            return;
+        }
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        if lean {
+            self.twins_writing.store(false, Ordering::Relaxed);
+        }
         for u in twins.values_mut().filter(|u| u.writing) {
             u.writing = false;
             u.behind[0] = Some(true);
@@ -9021,6 +9054,13 @@ impl HostList {
 
     /// Notes a pipeline the list binds; called where it is bound.
     pub(crate) fn used_pipeline(&self, name: &str) {
+        // With `lean_lists`, the names are kept only for those that read
+        // them: the card meter, the hang marks, and diagnostics builds (a
+        // slow submission's warning then names none).
+        if !lean_lists()
+            || crate::cardmeter::on()
+            || crate::hang_marks::on()
+            || cfg!(feature = "diagnostics")
         {
             let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
             if !pipelines.contains(name) {
