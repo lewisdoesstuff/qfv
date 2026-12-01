@@ -43,6 +43,23 @@ fn rgb9e5(r: u32, g: u32, b: u32, exponent: u32) -> (u32, [f32; 3]) {
 
 #[test]
 fn gpu_a_uint_texture_reads_as_shared_exponent_through_a_cast_view() {
+    probe(D3D12_BARRIER_LAYOUT_COMMON, D3D12_RESOURCE_STATE_COMMON);
+}
+
+/// As above, made in the layout of the legacy state it starts in (unordered
+/// access: the title's packed-light textures are written by compute), then
+/// moved with legacy barriers from that state.
+#[test]
+fn gpu_a_cast_texture_made_in_a_legacy_state_layout_takes_legacy_barriers() {
+    probe(
+        D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    );
+}
+
+/// The texture made in `layout`, the legacy state it is then in being
+/// `state`.
+fn probe(layout: D3D12_BARRIER_LAYOUT, state: D3D12_RESOURCE_STATES) {
     let Some(mut gpu) = Gpu::new() else {
         return;
     };
@@ -110,7 +127,7 @@ fn gpu_a_uint_texture_reads_as_shared_exponent_through_a_cast_view() {
                 },
                 D3D12_HEAP_FLAG_NONE,
                 &desc,
-                D3D12_BARRIER_LAYOUT_COMMON,
+                layout,
                 None,
                 None::<&ID3D12ProtectedResourceSession>,
                 Some(&castable),
@@ -209,12 +226,7 @@ fn gpu_a_uint_texture_reads_as_shared_exponent_through_a_cast_view() {
         // SAFETY: an open list of the test's, live resources and states as
         // moved here.
         unsafe {
-            move_to(
-                list,
-                &texture,
-                D3D12_RESOURCE_STATE_COMMON,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-            );
+            move_to(list, &texture, state, D3D12_RESOURCE_STATE_COPY_DEST);
             list.CopyTextureRegion(
                 &D3D12_TEXTURE_COPY_LOCATION {
                     pResource: std::mem::transmute_copy(&texture),
