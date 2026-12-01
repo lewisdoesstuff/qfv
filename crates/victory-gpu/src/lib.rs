@@ -121,6 +121,16 @@ pub fn quiet_syscalls() -> bool {
     toggled!("VICTORY_QUIET_SYSCALLS")
 }
 
+/// `VICTORY_XMA_TABLES` (reaudit 12-01; on by default since run 1010:
+/// decode 37.5 -> 31.0 us a frame, our other threads -4.4 +-1.4 thread-ms;
+/// `=0` off): victory-hle's XMA decoder takes its transform twiddles and
+/// dequantizer steps from tables (`victory_formats::xma::Decoder::set_tables`;
+/// the same output, bit for bit).
+#[cfg(windows)]
+pub fn xma_tables() -> bool {
+    toggled!("VICTORY_XMA_TABLES", on)
+}
+
 pub fn ab_switched(switch: &str) -> Option<bool> {
     #[cfg(all(windows, feature = "diagnostics"))]
     {

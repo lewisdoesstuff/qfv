@@ -314,6 +314,84 @@ fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
     }
 }
 
+/// The twiddles [`imdct_half`] computes for `n` coefficients, made once:
+/// `(sin, cos)` before the FFT (`m = n / 2` of them) and after it.
+struct Twiddles {
+    pre: Vec<(f64, f64)>,
+    post: Vec<(f64, f64)>,
+}
+
+impl Twiddles {
+    fn new(n: usize) -> Twiddles {
+        let m = n / 2;
+        Twiddles {
+            pre: (0..m)
+                .map(|k| (-std::f64::consts::PI * k as f64 / n as f64).sin_cos())
+                .collect(),
+            post: (0..m)
+                .map(|k| (-std::f64::consts::PI * (4 * k + 1) as f64 / (4 * n) as f64).sin_cos())
+                .collect(),
+        }
+    }
+}
+
+/// [`Twiddles`] for the subframe sizes, 128, 256 and 512.
+fn twiddles(n: usize) -> Option<&'static Twiddles> {
+    static T: OnceLock<[Twiddles; 3]> = OnceLock::new();
+    let t = T.get_or_init(|| [Twiddles::new(128), Twiddles::new(256), Twiddles::new(512)]);
+    match n {
+        128 => Some(&t[0]),
+        256 => Some(&t[1]),
+        512 => Some(&t[2]),
+        _ => None,
+    }
+}
+
+/// [`imdct_half`] with its twiddles from [`twiddles`] and its scratch in
+/// `scratch`: the same arithmetic on the same values, so the same output.
+fn imdct_half_tables(
+    input: &[f32],
+    out: &mut [f32],
+    scale: f32,
+    scratch: &mut (Vec<f64>, Vec<f64>),
+) {
+    let n = input.len();
+    let Some(t) = twiddles(n) else {
+        return imdct_half(input, out, scale);
+    };
+    let m = n / 2;
+    let (re, im) = scratch;
+    re.clear();
+    re.resize(m, 0.0);
+    im.clear();
+    im.resize(m, 0.0);
+    for k in 0..m {
+        let (a, b) = (input[2 * k] as f64, input[n - 1 - 2 * k] as f64);
+        let (s, c) = t.pre[k];
+        (re[k], im[k]) = (a * c - b * s, a * s + b * c);
+    }
+    fft(re, im);
+    for k in 0..m {
+        let (s, c) = t.post[k];
+        let (wr, wi) = (re[k] * c - im[k] * s, re[k] * s + im[k] * c);
+        out[n - 1 - 2 * k] = (wr as f32) * scale;
+        out[2 * k] = -(wi as f32) * scale;
+    }
+}
+
+/// `10f32.powf(exp as f32 / 20.0)` for the dequantizer, from a table for
+/// exponents in -1024..1024 (each entry that same expression), else
+/// computed.
+fn quant_step(exp: i32) -> f32 {
+    const LOW: i32 = -1024;
+    static T: OnceLock<Vec<f32>> = OnceLock::new();
+    let t = T.get_or_init(|| (LOW..-LOW).map(|e| 10f32.powf(e as f32 / 20.0)).collect());
+    match t.get((exp - LOW) as usize) {
+        Some(&q) if exp >= LOW => q,
+        _ => 10f32.powf(exp as f32 / 20.0),
+    }
+}
+
 /// In-place radix-2 forward DFT (`exp(-2πi nk/N)`).
 fn fft(re: &mut [f64], im: &mut [f64]) {
     let n = re.len();
@@ -422,6 +500,10 @@ pub struct Decoder {
     transform: bool,
     transform_band: [bool; MAX_BANDS],
     parsed_all_subframes: bool,
+    /// [`Decoder::set_tables`]: the transform's twiddles and the
+    /// dequantizer's steps from tables, and its scratch kept.
+    tables: bool,
+    scratch: (Vec<f64>, Vec<f64>),
 }
 
 /// What the decoder needs from the stream format: the channel count and
@@ -486,7 +568,20 @@ impl Decoder {
             transform: false,
             transform_band: [false; MAX_BANDS],
             parsed_all_subframes: false,
+            tables: false,
+            scratch: (Vec::new(), Vec::new()),
         }
+    }
+
+    /// With `on`, the inverse transform takes its twiddles from tables made
+    /// once per block size and keeps its scratch between subframes, and the
+    /// dequantizer takes `10^(e/20)` from a table by exponent. Each table
+    /// entry is the same expression the plain path computes each time, so
+    /// the output is identical bit for bit (reaudit 12-01: the plain path's
+    /// `sin_cos` and allocations were ~5 ms a frame of the audio thread at
+    /// the house, run 996).
+    pub fn set_tables(&mut self, on: bool) {
+        self.tables = on;
     }
 
     pub fn channels(&self) -> usize {
@@ -954,7 +1049,11 @@ impl Decoder {
                     let end = sfb[band + 1].min(subframe_len);
                     let exp =
                         ch.quant_step - (ch.max_scale_factor - sf[band]) * ch.scale_factor_step;
-                    let quant = 10f32.powf(exp as f32 / 20.0);
+                    let quant = if self.tables {
+                        quant_step(exp)
+                    } else {
+                        10f32.powf(exp as f32 / 20.0)
+                    };
                     for (t, &c) in tmp[sfb[band]..end]
                         .iter_mut()
                         .zip(&ch.coeffs[sfb[band]..end])
@@ -962,11 +1061,20 @@ impl Decoder {
                         *t = c * quant;
                     }
                 }
-                imdct_half(
-                    &tmp[..subframe_len],
-                    &mut ch.out[at..at + subframe_len],
-                    scale,
-                );
+                if self.tables {
+                    imdct_half_tables(
+                        &tmp[..subframe_len],
+                        &mut ch.out[at..at + subframe_len],
+                        scale,
+                        &mut self.scratch,
+                    );
+                } else {
+                    imdct_half(
+                        &tmp[..subframe_len],
+                        &mut ch.out[at..at + subframe_len],
+                        scale,
+                    );
+                }
             }
         } else {
             for i in 0..self.channels_for_cur_subframe {
@@ -1052,6 +1160,36 @@ fn to_i16(v: f32) -> i16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `Decoder::set_tables`: the table transform and dequantizer give the
+    /// plain path's output bit for bit, for every subframe size.
+    #[test]
+    fn tables_are_bit_exact() {
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0
+        };
+        let mut scratch = (Vec::new(), Vec::new());
+        for n in [128usize, 256, 512] {
+            for round in 0..20 {
+                let input: Vec<f32> = (0..n).map(|_| next() * 1000.0).collect();
+                let scale = 2.0 / n as f32 / 32768.0 * (round + 1) as f32;
+                let (mut plain, mut table) = (vec![0f32; n], vec![0f32; n]);
+                imdct_half(&input, &mut plain, scale);
+                imdct_half_tables(&input, &mut table, scale, &mut scratch);
+                assert!(
+                    plain.iter().zip(&table).all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "n {n} round {round}"
+                );
+            }
+        }
+        for exp in -1100..1100 {
+            assert_eq!(quant_step(exp).to_bits(), 10f32.powf(exp as f32 / 20.0).to_bits(), "{exp}");
+        }
+    }
 
     /// Writes `value` as `n` bits, MSB first, at bit `pos`.
     fn put_bits(data: &mut [u8], pos: usize, n: u32, value: u32) {
@@ -1215,11 +1353,18 @@ mod tests {
             let word = u32::from_le_bytes(ctx[4..8].try_into().unwrap());
             let rate = [24_000, 32_000, 44_100, 48_000][(word >> 27 & 3) as usize];
             let mut decoder = Decoder::new(1 + (word >> 29 & 1) as usize, rate);
+            // The same stream through the tables too: the same samples.
+            let mut tabled = decoder.clone();
+            tabled.set_tables(true);
+            let mut again = Vec::new();
             let (mut walked, mut errors, mut peak, mut pcm) = (0, 0, 0i16, Vec::new());
             let mut at = Some(HEADER_BITS + packet(&data, 0).unwrap().first_frame_bit as usize);
             while let Some(frame) = at.and_then(|bit| read_frame(&data, bit)) {
                 pcm.clear();
                 errors += decoder.decode(&frame.data, frame.bits, &mut pcm).is_err() as u32;
+                again.clear();
+                let _ = tabled.decode(&frame.data, frame.bits, &mut again);
+                assert_eq!(pcm, again, "tables changed the output");
                 peak = pcm.iter().fold(peak, |p, s| p.max(s.saturating_abs()));
                 walked += 1;
                 at = frame.next;

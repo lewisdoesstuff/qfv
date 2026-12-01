@@ -312,6 +312,38 @@ pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
 
 use victory_formats::xma;
 
+/// The XMA decoder's volume, for sizing its cost (reaudit 12-01): since the
+/// last line, frames decoded (mono, stereo), samples out per channel, and
+/// microseconds decoding. A line about every 5 s: "xma decoder per second".
+static XMA_COUNTS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+fn xma_count(channels: usize, samples: usize, took: std::time::Duration) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static SINCE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    XMA_COUNTS[if channels > 1 { 1 } else { 0 }].fetch_add(1, Relaxed);
+    XMA_COUNTS[2].fetch_add(samples as u64 * channels.max(1) as u64, Relaxed);
+    XMA_COUNTS[3].fetch_add(took.as_micros() as u64, Relaxed);
+    let mut since = SINCE.lock().unwrap_or_else(|e| e.into_inner());
+    let start = *since.get_or_insert_with(std::time::Instant::now);
+    let secs = start.elapsed().as_secs_f64();
+    if secs < 5.0 {
+        return;
+    }
+    *since = Some(std::time::Instant::now());
+    drop(since);
+    let c = [0, 1, 2, 3].map(|i| XMA_COUNTS[i].swap(0, Relaxed) as f64 / secs);
+    tracing::info!(
+        "xma decoder per second (VICTORY_XMA_TABLES={}): {:.0} frames ({:.0} mono, {:.0} stereo), {:.2} s of audio decoded (channel-seconds at 48 kHz), {:.1} ms decoding",
+        u8::from(victory_gpu::xma_tables()),
+        c[0] + c[1],
+        c[0],
+        c[1],
+        c[2] / 48_000.0,
+        c[3] / 1000.0
+    );
+}
+
 const ENABLE_XMA: u32 = 5;
 const ENABLE_XMAS: u32 = 6;
 const DISABLE_XMA: u32 = 7;
@@ -591,7 +623,11 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     });
     let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
     voice.trace.frames += 1;
-    if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
+    decoder.set_tables(victory_gpu::xma_tables());
+    let decoding = std::time::Instant::now();
+    let decoded = decoder.decode(&frame.data, frame.bits, &mut pcm);
+    xma_count(channels, pcm.len() / channels.max(1), decoding.elapsed());
+    if let Err(e) = decoded {
         voice.trace.bad_frames += 1;
         if voice.trace.bad_frames <= 2 {
             tracing::debug!(
