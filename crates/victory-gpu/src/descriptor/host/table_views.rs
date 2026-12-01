@@ -27,6 +27,10 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use super::{HostHeap, View, buffer_view_span, is_texture_view, make};
 
+/// The kept views keyed by the record's 8 bytes (`VICTORY_TABLE_KEY8`).
+#[path = "table_views8.rs"]
+mod key8;
+
 /// Whether table buffer views are kept and copied.
 pub(crate) fn on() -> bool {
     crate::toggled!("VICTORY_TABLE_VIEWS", on)
@@ -285,6 +289,9 @@ fn cacheable(view: &View) -> bool {
 pub(crate) struct TableBatch {
     dsts: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
     srcs: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    /// `VICTORY_TABLE_KEY8` when the batch was started: the cache its
+    /// views are looked for in (the one brought to the count then).
+    key8: bool,
 }
 
 impl TableBatch {
@@ -313,51 +320,57 @@ impl HostHeap {
             return None;
         }
         let count = crate::shadow::tables_count();
-        let ready = CACHE.with(|cell| {
-            let mut cell = cell.borrow_mut();
-            let Some(cache) = cell.get_or_insert_with(Cache::new).as_mut() else {
-                return false;
-            };
-            let mode = table_quick() || crate::replay_cache::on();
-            // `VICTORY_REPLAY_CACHE` (#2): views kept past changes of the
-            // copies' tables, each looked at when next named
-            // ([`HostHeap::table_view`]), for as long as the log can tell.
-            // (Emptied too once three quarters full: kept longer, the views
-            // would fill it, and a full cache makes each new view as before
-            // until emptied; run 951: up to 31k a frame.)
-            let most = if table_big() { SLOTS_BIG } else { SLOTS };
-            let kept_past = crate::replay_cache::on()
-                && cache.mode == mode
-                && count >= cache.since
-                && count - cache.since <= KEPT_PAST
-                && cache.used < most / 4 * 3;
-            if cache.count != count && kept_past {
-                cache.count = count;
-            } else if cache.count != count
-                || cache.mode != mode
-                || crate::replay_cache::on() && cache.used >= most / 4 * 3
-            {
-                if !cache.is_empty() {
-                    COUNTS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
-                cache.clear();
-                cache.count = count;
-                cache.since = count;
-                cache.mode = mode;
-            }
-            true
-        });
+        let key8 = key8::on();
+        let ready = key8 && key8::ready(count);
+        let ready = ready
+            || !key8
+                && CACHE.with(|cell| {
+                    let mut cell = cell.borrow_mut();
+                    let Some(cache) = cell.get_or_insert_with(Cache::new).as_mut() else {
+                        return false;
+                    };
+                    let mode = table_quick() || crate::replay_cache::on();
+                    // `VICTORY_REPLAY_CACHE` (#2): views kept past changes of the
+                    // copies' tables, each looked at when next named
+                    // ([`HostHeap::table_view`]), for as long as the log can tell.
+                    // (Emptied too once three quarters full: kept longer, the views
+                    // would fill it, and a full cache makes each new view as before
+                    // until emptied; run 951: up to 31k a frame.)
+                    let most = if table_big() { SLOTS_BIG } else { SLOTS };
+                    let kept_past = crate::replay_cache::on()
+                        && cache.mode == mode
+                        && count >= cache.since
+                        && count - cache.since <= KEPT_PAST
+                        && cache.used < most / 4 * 3;
+                    if cache.count != count && kept_past {
+                        cache.count = count;
+                    } else if cache.count != count
+                        || cache.mode != mode
+                        || crate::replay_cache::on() && cache.used >= most / 4 * 3
+                    {
+                        if !cache.is_empty() {
+                            COUNTS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        cache.clear();
+                        cache.count = count;
+                        cache.since = count;
+                        cache.mode = mode;
+                    }
+                    true
+                });
         if !ready {
             return None;
         }
         if fill_lean()
-            && let Some(batch) = BATCHES.with_borrow_mut(Vec::pop)
+            && let Some(mut batch) = BATCHES.with_borrow_mut(Vec::pop)
         {
+            batch.key8 = key8;
             return Some(batch);
         }
         Some(TableBatch {
             dsts: Vec::new(),
             srcs: Vec::new(),
+            key8,
         })
     }
 
@@ -378,6 +391,9 @@ impl HostHeap {
         use std::sync::atomic::Ordering::Relaxed;
         if !cacheable(view) {
             return false;
+        }
+        if batch.key8 {
+            return key8::table_view(self, batch, list, index, view, handle, table_front());
         }
         // SAFETY: the handle is a descriptor slot in title memory, as the
         // caller read the view from it.
@@ -438,6 +454,12 @@ impl HostHeap {
     ) -> Option<(D3D12_CPU_DESCRIPTOR_HANDLE, Option<ID3D12Resource>)> {
         if !cacheable(view) {
             return None;
+        }
+        // (Homes bring the views to the count with `home_views_ready` just
+        // before; a flip of the switch between the two finds the other
+        // cache at another count and makes the view as before.)
+        if key8::on() {
+            return key8::home_kept(view, handle, table_front());
         }
         // SAFETY: the handle is a descriptor slot in title memory, as the
         // caller read the view from it.
