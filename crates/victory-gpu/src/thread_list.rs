@@ -8,11 +8,13 @@
 //! block, and such frames went from 0.1-0.2% (948, 955) to 1.5% (969), each
 //! ~36 ms over two frames (cpath, main 12-01).
 //!
-//! `VICTORY_CPU_LINES_QUICK` (toggled!): the list is the last snapshot,
+//! `VICTORY_CPU_LINES_QUICK` (toggled!, on; `=0` off): the list is the last snapshot,
 //! taken again at most every 30 s on a thread of its own
 //! (`victory-threads`), never on the caller's. A thread made since is
 //! counted from the next snapshot on; one that ended keeps its last times.
-//! Without the switch, a snapshot every call, as before.
+//! With it off, a snapshot every call, as before. Run 971 (in-run A/B, 9
+//! cycles): frames over 93 ms 1.74% off, 0.16% on; p99 -23.6 ms, wall -1.2
+//! +-1.8.
 
 #![cfg(windows)]
 
@@ -21,7 +23,7 @@ use std::sync::{Arc, Mutex};
 
 /// Whether the lines take the kept list.
 pub(crate) fn quick() -> bool {
-    crate::toggled!("VICTORY_CPU_LINES_QUICK")
+    crate::toggled!("VICTORY_CPU_LINES_QUICK", on)
 }
 
 /// How old the kept list may be.
