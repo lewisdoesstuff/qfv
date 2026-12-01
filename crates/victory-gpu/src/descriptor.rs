@@ -1024,12 +1024,11 @@ impl Views {
 /// The two words that name `view` in a record: the view itself where its
 /// kind allows ([`Views`]), else its table entry.
 fn words_for(view: View) -> [u32; 2] {
-    use std::sync::atomic::Ordering::Relaxed;
     if inline() {
         match &view {
             View::Constant(address, size) => {
                 if let Some(words) = constant_words(*address, *size) {
-                    NAMED_WHOLE[0].fetch_add(1, Relaxed);
+                    crate::front_cache::named_whole(0, &NAMED_WHOLE);
                     return words;
                 }
             }
@@ -1040,7 +1039,7 @@ fn words_for(view: View) -> [u32; 2] {
                     // numbers (shapes are never removed).
                     let memo = crate::front_cache::on();
                     if memo && let Some(number) = crate::front_cache::shape_get(&shape) {
-                        NAMED_WHOLE[1].fetch_add(1, Relaxed);
+                        crate::front_cache::named_whole(1, &NAMED_WHOLE);
                         return placed_words(number, address);
                     }
                     // Nearly every placed view has a shape seen before.
@@ -1050,7 +1049,7 @@ fn words_for(view: View) -> [u32; 2] {
                         if memo {
                             crate::front_cache::shape_put(&shape, number);
                         }
-                        NAMED_WHOLE[1].fetch_add(1, Relaxed);
+                        crate::front_cache::named_whole(1, &NAMED_WHOLE);
                         return placed_words(number, address);
                     }
                 }

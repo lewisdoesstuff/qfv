@@ -4070,6 +4070,7 @@ fn relay_worker() {
     };
     let mut fetch: Option<RelayFetch> = None;
     loop {
+        crate::gating_priority::apply_relay();
         let next = {
             let mut line = line();
             loop {

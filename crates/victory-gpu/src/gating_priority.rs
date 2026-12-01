@@ -63,6 +63,23 @@ pub(crate) fn apply_heap() {
     set(on() && heap_on());
 }
 
+/// `VICTORY_GATING_RELAY` (toggled!, off by default; an A/B bit; reaudit
+/// 12-01): the relay (`victory-relay`, which lands submissions sent ahead
+/// and resets their lists) is a gating thread too. Neon's review of run
+/// 1035's trace (reviews/neon-trace-review-2026-12-01.md, a 3 s CSwitch
+/// slice): it was the one gating-chain thread left at 8, on the processor
+/// 12.3 ms a frame and runnable with none 12.9 ms, preempted ~57 times a
+/// frame, which feeds `card done -> fence set` (p90 11-13 ms).
+pub(crate) fn relay_on() -> bool {
+    crate::toggled!("VICTORY_GATING_RELAY")
+}
+
+/// At the top of the relay's loop: [`apply`] while [`relay_on`], else the
+/// normal priority.
+pub(crate) fn apply_relay() {
+    set(on() && relay_on());
+}
+
 /// At the top of a gating thread's loop: this thread's priority as the
 /// switch says now, set only when that changed.
 pub(crate) fn apply() {
