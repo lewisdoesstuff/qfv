@@ -54,7 +54,8 @@ pub(crate) fn on() -> bool {
     crate::toggled!("VICTORY_HOME_CONSTANTS", on)
 }
 
-/// `VICTORY_HOME_LEAN` (toggled!, off; main 12-01, after run 954's +4.2 ms
+/// `VICTORY_HOME_LEAN` (toggled!, on since run 967: replay summed -2.0 ms,
+/// victory-submit -0.6, wall null, captures clean; =0 off. Main 12-01, after run 954's +4.2 ms
 /// of replay summed): the class C question answered by the class C arenas'
 /// bounds before their lock (`vram_home::class_c_inside`: asked of every
 /// constant buffer and fill, ~35k a frame); a card fill with one barrier
@@ -63,7 +64,7 @@ pub(crate) fn on() -> bool {
 /// by itself (the null aliasing barriers stay: they order the copy after
 /// the reads before it and the reads after it).
 pub(crate) fn lean() -> bool {
-    crate::toggled!("VICTORY_HOME_LEAN")
+    crate::toggled!("VICTORY_HOME_LEAN", on)
 }
 
 /// Counts since the last line.
