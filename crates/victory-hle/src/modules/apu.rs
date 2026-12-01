@@ -312,6 +312,55 @@ pub extern "system" fn XApuEnqueueCommand(
     S_OK
 }
 
+/// Since the last line (`audio decoder per second`, every ~5 s, info): what
+/// the title had decoded, to size the decode work on its audio thread
+/// (reaudit cpu-capacity-2026-12-01 b4: 17.7 ms/f of opus in run 961).
+/// Packets; of them SILK, hybrid, CELT (by the TOC); stereo; frames decoded
+/// (48 kHz, per channel); frames kept for the title; packets that kept
+/// fewer frames than they decoded; packets with a pitch asked other than 1;
+/// bytes in; microseconds decoding.
+static COUNTS: [std::sync::atomic::AtomicU64; 10] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+static LAST_LINE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+fn count(packet: &[u8], channels: usize, decoded: usize, kept: usize, pitch: bool, us: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let c = &COUNTS;
+    c[0].fetch_add(1, Relaxed);
+    let kind = match packet.first().map_or(0, |t| t >> 3) {
+        0..=11 => 1,
+        12..=15 => 2,
+        _ => 3,
+    };
+    c[kind].fetch_add(1, Relaxed);
+    if channels == 2 {
+        c[4].fetch_add(1, Relaxed);
+    }
+    c[5].fetch_add(decoded as u64, Relaxed);
+    c[6].fetch_add(kept as u64, Relaxed);
+    if kept < decoded {
+        c[7].fetch_add(1, Relaxed);
+    }
+    if pitch {
+        c[8].fetch_add(1, Relaxed);
+    }
+    c[9].fetch_add(us, Relaxed);
+    let now = std::time::Instant::now();
+    let mut last = LAST_LINE.lock().unwrap_or_else(|e| e.into_inner());
+    let since = *last.get_or_insert(now);
+    let secs = now.duration_since(since).as_secs_f64();
+    if secs < 5.0 {
+        return;
+    }
+    *last = Some(now);
+    drop(last);
+    let v: Vec<f64> = c.iter().map(|x| x.swap(0, Relaxed) as f64 / secs).collect();
+    tracing::info!(
+        "audio decoder per second: {:.0} packets ({:.0} SILK, {:.0} hybrid, {:.0} CELT; {:.0} stereo),          {:.2} s of audio decoded per channel layout and {:.2} s kept, {:.0} packets kept less than they decoded,          {:.0} asked a pitch other than 1, {:.0} ms decoding",
+        v[0], v[1], v[2], v[3], v[4], v[5] / 48_000.0, v[6] / 48_000.0, v[7], v[8], v[9] / 1000.0
+    );
+}
+
 /// Decodes one packet into the command's output buffer, keeping the frames
 /// from `first_frame` on, at most `frame_count` of them.
 fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &mut ApuResult) {
@@ -328,6 +377,7 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
     // SAFETY: the title's packet in its connection memory.
     let packet = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
     let mut pcm = vec![0f32; MAX_FRAMES * channels];
+    let began = std::time::Instant::now();
     let decoded = match decoder.decode(packet, MAX_FRAMES, &mut pcm) {
         Ok(n) => n,
         Err(_) => {
@@ -340,6 +390,15 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
         .min(command.frame_count as usize)
         .min(output_length as usize / (4 * channels));
     let kept = &pcm[first * channels..(first + frames) * channels];
+    let (pitch_ramp, target_pitch) = (command.pitch_ramp, command.target_pitch);
+    count(
+        packet,
+        channels,
+        decoded,
+        frames,
+        target_pitch != 1.0 || pitch_ramp != 0.0,
+        began.elapsed().as_micros() as u64,
+    );
     // SAFETY: the title's output buffer holds `output_length` bytes.
     let out = unsafe { std::slice::from_raw_parts_mut(output.cast::<f32>(), frames * channels) };
     if options & DEINTERLEAVED_OUTPUT != 0 && channels == 2 {
