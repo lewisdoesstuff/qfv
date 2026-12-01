@@ -8741,8 +8741,15 @@ impl HostList {
                 if let (Some(p), Some(first)) = (copy.pooled(), first)
                     && crate::alias_targets::claim(p)
                 {
-                    aliased.push(crate::alias_targets::aliasing(&copy.texture));
-                    discards.push((copy.clone(), first));
+                    // Taken over and read first: it leaves the shared
+                    // tiles for its own (mapped on the queue, before this
+                    // list runs); else the barrier and a discard.
+                    if crate::alias_targets::reads(first) {
+                        crate::alias_targets::go_private(p, &copy.texture);
+                    } else {
+                        aliased.push(crate::alias_targets::aliasing(&copy.texture));
+                        discards.push((copy.clone(), first));
+                    }
                 }
             }
             crate::alias_targets::leave_owners(&uses);

@@ -28,6 +28,15 @@
 //!   back (tiles.rs `keep_on`'s faults).
 //! - Mapped on the queue when the copy is made, so ahead of every list
 //!   that names it.
+//! - Readers go private (alias5, run 992: in-list handovers were none and
+//!   the blocks stayed; 9.5 takeovers a frame began with a read). A copy
+//!   whose tiles another copy took, and whose next use reads them (not a
+//!   target, depth or unordered-access write, nor a copy into it), is the
+//!   title reading one target's bytes through another texture at another
+//!   address over the same physical pages; our layouts differ, so it read
+//!   garbage. Such a copy leaves the shared tiles for good ([`go_private`]):
+//!   tiles of its own from the pool, mapped on the queue before its list
+//!   runs, as before the pool (it reads what it last wrote itself).
 //! - Inside a list (alias4, run 987: the blocks stayed; control 989 with
 //!   the pool off was clean): the title hands pages from one target to
 //!   another between passes of one list. Each host list keeps which copy
@@ -244,8 +253,9 @@ static POOL: Mutex<Option<(ID3D12Heap, Pool)>> = Mutex::new(None);
 /// A copy's tiles of the pool, given back when it is dropped (with its
 /// host texture, once the submissions that name it have run).
 pub(crate) struct Pooled {
-    keys: Vec<Key>,
-    tiles: Vec<u32>,
+    /// The title pages it follows, and its tiles of the pool (the first
+    /// follow the pages); no pages once it went private.
+    held: Mutex<(Vec<Key>, Vec<u32>)>,
     /// Its number in [`LIVE`].
     id: u64,
     /// Its title memory.
@@ -258,6 +268,100 @@ impl Pooled {
     pub(crate) fn id(&self) -> u64 {
         self.id
     }
+
+    /// Its tiles of the pool now.
+    fn tiles(&self) -> Vec<u32> {
+        self.held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .1
+            .clone()
+    }
+}
+
+/// Since the start: copies that went private ([`go_private`]) and their
+/// bytes.
+static PRIVATE_NOW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A copy on the pool whose takeover began with a read: it leaves the
+/// shared tiles for good, for tiles of its own (`texture` is its reserved
+/// texture). On the queue now, so ahead of the list whose prelude found it.
+/// Nothing if it is private already or the pool has no room (counted with
+/// the refusals).
+pub(crate) fn go_private(p: &Pooled, texture: &ID3D12Resource) {
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    // (The pool's lock first, as `Pooled::drop` takes them.)
+    let mut guard = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut held = p.held.lock().unwrap_or_else(|e| e.into_inner());
+    if held.0.is_empty() {
+        return;
+    }
+    let total = held.1.len() as u32;
+    let Some((heap, pool)) = guard.as_mut() else {
+        return;
+    };
+    let Some(fresh) = pool.take(&[], total) else {
+        STATS[FULL].fetch_add(1, Relaxed);
+        return;
+    };
+    let (starts, counts) = runs(&fresh);
+    let flags = vec![D3D12_TILE_RANGE_FLAG_NONE; starts.len()];
+    let at = D3D12_TILED_RESOURCE_COORDINATE::default();
+    let size = D3D12_TILE_REGION_SIZE {
+        NumTiles: total,
+        ..Default::default()
+    };
+    // SAFETY: as in `pool`: its reserved texture, our heap, one region of
+    // all its tiles on runs that add up to them.
+    unsafe {
+        host.queue().UpdateTileMappings(
+            texture,
+            1,
+            Some(&raw const at),
+            Some(&raw const size),
+            &*heap,
+            starts.len() as u32,
+            Some(flags.as_ptr()),
+            Some(starts.as_ptr()),
+            Some(counts.as_ptr()),
+            D3D12_TILE_MAPPING_FLAG_NONE,
+        );
+    }
+    let keyed = held.0.len().min(held.1.len()) as u64;
+    pool.give(&held.0, &held.1);
+    *held = (Vec::new(), fresh);
+    STATS[KEYED].fetch_sub(keyed, Relaxed);
+    STATS[PRIVATE].fetch_add(keyed, Relaxed);
+    PRIVATE_NOW[0].fetch_add(1, Relaxed);
+    PRIVATE_NOW[1].fetch_add(u64::from(total) * TILE, Relaxed);
+}
+
+/// Runs of consecutive tiles: their first tiles and lengths.
+fn runs(tiles: &[u32]) -> (Vec<u32>, Vec<u32>) {
+    let mut starts: Vec<u32> = Vec::new();
+    let mut counts: Vec<u32> = Vec::new();
+    for &tile in tiles {
+        match (starts.last(), counts.last_mut()) {
+            (Some(&s), Some(c)) if s + *c == tile => *c += 1,
+            _ => {
+                starts.push(tile);
+                counts.push(1);
+            }
+        }
+    }
+    (starts, counts)
+}
+
+/// Whether a takeover in host state `state` reads what is there (not a
+/// target, depth or unordered-access write, nor a copy into it).
+pub(crate) fn reads(state: u32) -> bool {
+    const RENDER_TARGET: u32 = 0x4;
+    const UNORDERED: u32 = 0x8;
+    const DEPTH_WRITE: u32 = 0x10;
+    const COPY_DEST: u32 = 0x400;
+    !matches!(state, RENDER_TARGET | UNORDERED | DEPTH_WRITE | COPY_DEST)
 }
 
 /// A host list's uses of copies on the pool, as recorded: which copy last
@@ -293,7 +397,7 @@ impl InList {
             None => true,
         };
         let mut from = None;
-        for &t in &p.tiles {
+        for t in p.tiles() {
             if let Some(o) = self.tiles.insert(t, id)
                 && o != id
                 && from.is_none()
@@ -363,7 +467,7 @@ pub(crate) fn claim(p: &Pooled) -> bool {
         if owners.is_empty() {
             owners.resize(capacity() as usize, 0);
         }
-        for &t in &p.tiles {
+        for t in p.tiles() {
             let Some(o) = owners.get_mut(t as usize) else {
                 continue;
             };
@@ -463,13 +567,15 @@ impl Drop for Pooled {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.id);
         if let Some((_, pool)) = POOL.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            pool.give(&self.keys, &self.tiles);
+            let held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+            pool.give(&held.0, &held.1);
         }
-        let keyed = self.keys.len().min(self.tiles.len()) as u64;
+        let held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        let keyed = held.0.len().min(held.1.len()) as u64;
         STATS[ALIVE].fetch_sub(1, Relaxed);
-        STATS[TILES].fetch_sub(self.tiles.len() as u64, Relaxed);
+        STATS[TILES].fetch_sub(held.1.len() as u64, Relaxed);
         STATS[KEYED].fetch_sub(keyed, Relaxed);
-        STATS[PRIVATE].fetch_sub(self.tiles.len() as u64 - keyed, Relaxed);
+        STATS[PRIVATE].fetch_sub(held.1.len() as u64 - keyed, Relaxed);
     }
 }
 
@@ -617,8 +723,7 @@ pub(crate) fn pool(texture: &ID3D12Resource, start: u64, len: u64) -> Option<Poo
         .unwrap_or_else(|e| e.into_inner())
         .insert(id, (start, len, keys.clone(), false));
     Some(Pooled {
-        keys,
-        tiles,
+        held: Mutex::new((keys, tiles)),
         id,
         start,
         len,
@@ -718,13 +823,15 @@ pub(crate) fn line(frames: f64) {
         .map_or(0, |(_, p)| u64::from(p.used()));
     let mb = |tiles: u64| tiles * TILE >> 20;
     tracing::info!(
-        "alias targets (VICTORY_ALIAS_TARGETS) per frame: {made:.1} copies made on the pool; refused {not_physical:.1} not all on physical pages, {not_aligned:.1} not on a page, {shape:.1} shape, {full:.1} pool full, {refused:.1} by the card; {va:.1} overlapping a pooled copy by address (VICTORY_ALIAS_TARGETS_VA=0); {aliasing:.1} title aliasing barriers, {ours:.1} of ours in preludes; copies taking tiles over {:.1} ({:.1} from a copy over the same title addresses), discarded {:.1}, not in a state a discard takes {:.1}; handovers inside lists {:.1} ({:.1} between copies over the same title addresses). Now: {} copies on the pool, {} MB of their tiles ({} MB on the title's pages, {} MB their own) on {} MB of the pool's {} MB; since the start, copies found over other pages than they were made over {} (of them no longer all mapped {})",
+        "alias targets (VICTORY_ALIAS_TARGETS) per frame: {made:.1} copies made on the pool; refused {not_physical:.1} not all on physical pages, {not_aligned:.1} not on a page, {shape:.1} shape, {full:.1} pool full, {refused:.1} by the card; {va:.1} overlapping a pooled copy by address (VICTORY_ALIAS_TARGETS_VA=0); {aliasing:.1} title aliasing barriers, {ours:.1} of ours in preludes; copies taking tiles over {:.1} ({:.1} from a copy over the same title addresses), discarded {:.1}, not in a state a discard takes {:.1}; handovers inside lists {:.1} ({:.1} between copies over the same title addresses); since the start, copies gone private after a takeover that read {} ({} MB). Now: {} copies on the pool, {} MB of their tiles ({} MB on the title's pages, {} MB their own) on {} MB of the pool's {} MB; since the start, copies found over other pages than they were made over {} (of them no longer all mapped {})",
         claims[0],
         claims[1],
         claims[2],
         claims[3],
         in_list[0],
         in_list[1],
+        PRIVATE_NOW[0].load(Relaxed),
+        PRIVATE_NOW[1].load(Relaxed) >> 20,
         now(ALIVE),
         mb(now(TILES)),
         mb(now(KEYED)),
