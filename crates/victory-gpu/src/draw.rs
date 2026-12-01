@@ -5783,7 +5783,8 @@ fn table_again(
     }
 }
 
-/// `VICTORY_AGAIN_RECORDS` (toggled!, off; main 12-01, the walk): a table
+/// `VICTORY_AGAIN_RECORDS` (toggled!, on; `=0` off; run 983: pool -5.7
+/// +-5.9 thread-ms a frame, wall -0.7 +-1.6, captures clean; main 12-01, the walk): a table
 /// replayed ([`table_again`]) refreshes its constants read in place from
 /// the record words the bind read already, instead of a view looked up at
 /// each of its slots (run 961: `table_again` 25.5 thread-ms a frame, 14.3 of
@@ -5793,7 +5794,7 @@ fn table_again(
 /// the look would read, in the same order; the other slots' looks did
 /// nothing.
 fn again_records() -> bool {
-    crate::toggled!("VICTORY_AGAIN_RECORDS")
+    crate::toggled!("VICTORY_AGAIN_RECORDS", on)
 }
 
 /// `VICTORY_RECORD_VIEWS` ([`State::tables`]' table at its title slots):
