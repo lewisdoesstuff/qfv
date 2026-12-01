@@ -3339,13 +3339,13 @@ impl State {
                 let _site = crate::readable_once::at_site(1);
                 match &mut into {
                     Into::List(list) => {
-                        readable(list, sampled.kind, view);
+                        readable(list, sampled.kind, view, Some(index));
                     }
                     Into::Ahead(batch) => {
                         let Some(list) = batch.list() else {
                             return;
                         };
-                        readable(list, sampled.kind, view);
+                        readable(list, sampled.kind, view, Some(index));
                         if let (Some(handle), Some((_, key))) = (heap.record(index), &record) {
                             batch.publish(index, handle, *key);
                         }
@@ -4200,7 +4200,7 @@ impl State {
         if let Some(view) = made {
             #[cfg(feature = "diagnostics")]
             let _site = crate::readable_once::at_site(4);
-            readable(list, u.kind, &view);
+            readable(list, u.kind, &view, Some(index));
             // `VICTORY_DRAW_LOG_CHECK`: the walk's read, for the card's marks.
             crate::record_textures::walked(&view);
             // Up to date by this draw: not the texture pass's to make.
@@ -4524,7 +4524,16 @@ impl State {
                 if hit {
                     budget!(TabRecordHit);
                     let resolved = fc_replay.then(|| self.resolved.entry(key).or_default());
-                    table_again(list, table, n, entries, &selected, resolved, &records);
+                    table_again(
+                        list,
+                        table,
+                        n,
+                        entries,
+                        &selected,
+                        resolved,
+                        &records,
+                        Some(title),
+                    );
                     crate::descriptor::host::entries::TABLE_COUNTS[9]
                         .fetch_add(1, Ordering::Relaxed);
                     made.push((slot, title * 32));
@@ -4650,7 +4659,17 @@ impl State {
             if let Some(first) = hit {
                 budget!(TabHit);
                 let resolved = fc_replay.then(|| self.resolved.entry(key).or_default());
-                table_again(list, table, n, entries, &selected, resolved, &records);
+                let title_first = heap.index(table).filter(|first| first + n <= host.slots());
+                table_again(
+                    list,
+                    table,
+                    n,
+                    entries,
+                    &selected,
+                    resolved,
+                    &records,
+                    title_first,
+                );
                 made.push((slot, host.table_offset(first)));
                 continue;
             }
@@ -4872,7 +4891,7 @@ impl State {
                             budget!(TabFillReadable);
                             #[cfg(feature = "diagnostics")]
                             let _site = crate::readable_once::at_site(2);
-                            let ready = readable(list, kind, &view);
+                            let ready = readable(list, kind, &view, title_first.map(|t| t + k));
                             // `VICTORY_FILL_CURRENT`: the entry stands for
                             // it in this list until a state moves.
                             if ready
@@ -5846,7 +5865,7 @@ fn record_table(
                         budget!(TabRecordReadable);
                         #[cfg(feature = "diagnostics")]
                         let _site = crate::readable_once::at_site(5);
-                        readable(list, kind, &view);
+                        readable(list, kind, &view, Some(title + k));
                     }
                     if crate::descriptor::host::is_texture_view(&view) {
                         host.texture_slot_tabled(title + k, matches!(kind, Some(Some(_))));
@@ -5879,6 +5898,9 @@ fn table_again(
     selected: &[u32],
     mut resolved: Option<&mut crate::replay_cache::Resolved>,
     records: &[[u32; 3]],
+    // The table's first title slot (`readable`'s stamp), if it is in the
+    // title's span.
+    title_first: Option<u32>,
 ) {
     #[cfg(feature = "diagnostics")]
     let _site = crate::readable_once::at_site(3);
@@ -5920,12 +5942,13 @@ fn table_again(
             if let Some(view) =
                 crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
             {
-                readable(list, u.kind, &view);
+                readable(list, u.kind, &view, None);
             }
             continue;
         }
-        view_of(u.table_offset_dwords / 8, &mut |view| {
-            readable(list, u.kind, view);
+        let k = u.table_offset_dwords / 8;
+        view_of(k, &mut |view| {
+            readable(list, u.kind, view, title_first.map(|t| t + k));
         });
     }
     for &k in selected {
@@ -5934,7 +5957,7 @@ fn table_again(
         }
         view_of(k, &mut |view| {
             if let Some(kind) = view_kind(view) {
-                readable(list, kind, view);
+                readable(list, kind, view, title_first.map(|t| t + k));
             }
         });
     }
@@ -5970,7 +5993,7 @@ pub(crate) fn record_view_readable(
     if let Some(view) = crate::descriptor::view(handle) {
         #[cfg(feature = "diagnostics")]
         let _site = crate::readable_once::at_site(4);
-        readable(list, kind, &view);
+        readable(list, kind, &view, Some(index));
         if crate::descriptor::host::is_texture_view(&view) {
             host.texture_slot_tabled(index, true);
         } else {
@@ -6036,7 +6059,9 @@ fn depth_state(texture: &ID3D12Resource, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_
 /// Whether the view now counts as made readable as a shader resource by
 /// this list at its state count (`readable_once`'s pass-over would pass it
 /// next time): `fill_index`'s stamp may stand for it.
-fn readable(list: &HostList, kind: ResourceType, view: &View) -> bool {
+/// `at`: the view's title slot, if known (`crate::readable_once`'s stamp:
+/// only which entry to look at, never an answer by itself).
+fn readable(list: &HostList, kind: ResourceType, view: &View, at: Option<u32>) -> bool {
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
@@ -6045,8 +6070,17 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) -> bool {
     let unordered = kind == ResourceType::Uav;
     let once = (crate::readable_once::on() && crate::readable_once::buffer_view(view))
         .then(crate::shadow::tables_count);
-    let seen =
-        once.is_some_and(|tables| crate::readable_once::buffer_seen(list, unordered, view, tables));
+    // `VICTORY_READABLE_STAMP`: the thread's stamp first, then the memo
+    // (and the stamp learns what the memo said).
+    let seen = once.is_some_and(|tables| {
+        crate::readable_once::stamp_seen(list, at, unordered, view, tables) || {
+            let seen = crate::readable_once::buffer_seen(list, unordered, view, tables);
+            if seen {
+                crate::readable_once::stamp_learn(list, at, unordered, view, tables);
+            }
+            seen
+        }
+    });
     #[cfg(feature = "diagnostics")]
     crate::readable_once::note_site(seen);
     // Passed over, a view stored through is written all the same: from here
@@ -6058,7 +6092,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) -> bool {
         // `VICTORY_HOIST_RANGES`: with its range, so draws whose records
         // lie elsewhere still hoist.
         match crate::indirect_hoist::ranges_on()
-            .then(|| crate::descriptor::host::buffer_copy(view))
+            .then(|| crate::readable_once::stamp_copy(at, view, once))
             .flatten()
         {
             Some((_, address, len)) => {
@@ -6070,7 +6104,8 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) -> bool {
     let mut buffer_noted = false;
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
-    if !seen && let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
+    if !seen && let Some((shadow, address, len)) = crate::readable_once::stamp_copy(at, view, once)
+    {
         shadow.refresh(list, address, len);
         // Whether a second time would note nothing: the refresh is noted
         // once until the list's refreshes are emptied, and so is the
@@ -6092,6 +6127,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) -> bool {
         }
         if let Some(tables) = once.filter(|_| done) {
             crate::readable_once::buffer_note(list, unordered, view, tables);
+            crate::readable_once::stamp_learn(list, at, unordered, view, tables);
             buffer_noted = true;
         }
     }
@@ -6447,7 +6483,7 @@ mod tests {
         STORES.set(true);
         // W1 in the first part: its write declared, nothing hoisted after it.
         let first = host.new_list().expect("a host list");
-        readable(&first, ResourceType::Uav, &view);
+        readable(&first, ResourceType::Uav, &view, None);
         assert!(
             !crate::indirect_hoist::hoists(&first),
             "W1's write stops the first part's hoisting"
@@ -6460,7 +6496,7 @@ mod tests {
             "a fresh part hoists until a write"
         );
         // W2 in the second part, through the same view, then EI2.
-        readable(&second, ResourceType::Uav, &view);
+        readable(&second, ResourceType::Uav, &view, None);
         assert!(
             !crate::indirect_hoist::hoists(&second),
             "W2's write must stop the second part's hoisting (EI2's clamp after W2)"

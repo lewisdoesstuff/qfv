@@ -567,6 +567,178 @@ fn site_line(frames: f64) {
     );
 }
 
+/// `VICTORY_READABLE_STAMP` (toggled!, off; readable-2026-12-01.md): a
+/// buffer view's answers kept by the recording thread at the view's title
+/// slot, asked before the list's memo. Run 996 (plain build): of
+/// `draw::readable`'s 32.7 thread-ms a frame, ~9.9 decided "made readable
+/// already in this list" (the list's lock and the view's hash, ~120k times
+/// a frame, 104k of them passed over) and ~6.3 looked for the view's copy
+/// (`buffer_copy`, ~320 ns each).
+///
+/// An entry, at the slot's place in a direct-mapped table per thread,
+/// holds the view it is for and answers only for that view, compared
+/// whole (the slot only picks the entry; a wrong or another slot's number
+/// costs a miss, not an answer):
+/// - "seen": the list's memo said so (passed over or noted) under the
+///   list's memo generation (`HostList::readable_gen`: new at the list's
+///   reset, its memo's forgetting and hand-over) and the copy tables'
+///   count. That is the memo's own key ([`Seen`]): a "seen" here is one the
+///   memo would give.
+/// - the view's copy (`buffer_copy`'s answer) under the tables' count: the
+///   copy found depends only on the view and the tables, which count every
+///   change that could change it; held weakly (a copy let go is looked up
+///   again).
+pub(crate) fn stamp_on() -> bool {
+    crate::toggled!("VICTORY_READABLE_STAMP")
+}
+
+/// Entries in a thread's table.
+const STAMPS: usize = 4096;
+
+/// A view's copy: the copy, the view's address and bytes in it.
+pub(crate) type ViewCopy = (std::sync::Arc<crate::shadow::Shadow>, u64, u64);
+
+struct Stamp {
+    at: u32,
+    view: View,
+    /// The memo generation and tables' count `seen` holds for.
+    seen_for: (u64, u64),
+    /// Seen as a shader read, as unordered access.
+    seen: [bool; 2],
+    /// The tables' count `copy` holds for.
+    copy_tables: u64,
+    copy: Option<(std::sync::Weak<crate::shadow::Shadow>, u64, u64)>,
+}
+
+thread_local! {
+    static STAMP_TABLE: std::cell::RefCell<Vec<Option<Stamp>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Since the last line: views passed over by the stamp, copies taken from
+/// it, asks it could not answer (the memo asked).
+static STAMP_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// `f` on the thread's entry for `view` at slot `at`, if it holds it.
+fn stamp_with<R>(at: u32, view: &View, f: impl FnOnce(&mut Stamp) -> R) -> Option<R> {
+    STAMP_TABLE.with_borrow_mut(|t| {
+        let e = t.get_mut(at as usize % STAMPS)?.as_mut()?;
+        (e.at == at && e.view == *view).then(|| f(e))
+    })
+}
+
+/// The thread's entry for `view` at slot `at`, made (over another) if it
+/// does not hold it.
+fn stamp_entry(at: u32, view: &View, f: impl FnOnce(&mut Stamp)) {
+    STAMP_TABLE.with_borrow_mut(|t| {
+        if t.is_empty() {
+            t.resize_with(STAMPS, || None);
+        }
+        let slot = &mut t[at as usize % STAMPS];
+        if !slot.as_ref().is_some_and(|e| e.at == at && e.view == *view) {
+            *slot = Some(Stamp {
+                at,
+                view: view.clone(),
+                seen_for: (0, u64::MAX),
+                seen: [false; 2],
+                copy_tables: u64::MAX,
+                copy: None,
+            });
+        }
+        if let Some(e) = slot {
+            f(e);
+        }
+    });
+}
+
+/// Whether buffer view `view` at title slot `at` was made readable as
+/// `unordered` in `list` under `tables`, by the thread's stamp; false if it
+/// does not know (the memo is asked).
+pub(crate) fn stamp_seen(
+    list: &crate::host::HostList,
+    at: Option<u32>,
+    unordered: bool,
+    view: &View,
+    tables: u64,
+) -> bool {
+    let Some(at) = at.filter(|_| stamp_on()) else {
+        return false;
+    };
+    let key = (list.readable_gen(), tables);
+    let seen = stamp_with(at, view, |e| {
+        e.seen_for == key && e.seen[usize::from(unordered)]
+    })
+    .unwrap_or(false);
+    crate::hot_count::add(&STAMP_COUNTS[if seen { 0 } else { 2 }], 1);
+    seen
+}
+
+/// The list's memo said buffer view `view` at `at` is made readable as
+/// `unordered` under `tables` (passed over or noted): the stamp learns it.
+pub(crate) fn stamp_learn(
+    list: &crate::host::HostList,
+    at: Option<u32>,
+    unordered: bool,
+    view: &View,
+    tables: u64,
+) {
+    let Some(at) = at.filter(|_| stamp_on()) else {
+        return;
+    };
+    let key = (list.readable_gen(), tables);
+    stamp_entry(at, view, |e| {
+        if e.seen_for != key {
+            e.seen_for = key;
+            e.seen = [false; 2];
+        }
+        e.seen[usize::from(unordered)] = true;
+    });
+}
+
+/// `buffer_copy(view)`, from the stamp when it holds the answer under
+/// `tables`, else asked (and learnt).
+pub(crate) fn stamp_copy(at: Option<u32>, view: &View, tables: Option<u64>) -> Option<ViewCopy> {
+    let (Some(at), Some(tables)) = (at.filter(|_| stamp_on()), tables) else {
+        return crate::descriptor::host::buffer_copy(view);
+    };
+    let kept = stamp_with(at, view, |e| {
+        (e.copy_tables == tables)
+            .then(|| {
+                e.copy
+                    .as_ref()
+                    .and_then(|(w, a, n)| Some((w.upgrade()?, *a, *n)))
+            })
+            .flatten()
+    })
+    .flatten();
+    if kept.is_some() {
+        crate::hot_count::add(&STAMP_COUNTS[1], 1);
+        return kept;
+    }
+    let copy = crate::descriptor::host::buffer_copy(view);
+    if let Some((shadow, a, n)) = &copy {
+        stamp_entry(at, view, |e| {
+            e.copy_tables = tables;
+            e.copy = Some((std::sync::Arc::downgrade(shadow), *a, *n));
+        });
+    }
+    copy
+}
+
+/// The stamp's line, per frame.
+pub(crate) fn stamp_line(frames: f64) {
+    let [passed, copies, asked] = STAMP_COUNTS
+        .each_ref()
+        .map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+    if passed + copies + asked == 0.0 {
+        return;
+    }
+    tracing::info!(
+        "buffer views by the thread's stamp (VICTORY_READABLE_STAMP={}), per frame: {passed:.0} passed over, {copies:.0} copies taken from it, {asked:.0} not known (the list's memo asked)",
+        u8::from(stamp_on())
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Seen, buffer_view};
@@ -658,5 +830,36 @@ mod tests {
         seen.note(false, &view, 8);
         seen.forget();
         assert!(!seen.seen(false, &view, 8), "the list forgot");
+    }
+
+    /// The stamp's entry answers only for its own view at its own slot: a
+    /// slot whose view changed, or another slot at the same place in the
+    /// table, finds nothing.
+    #[test]
+    fn a_stamp_answers_only_for_its_view_at_its_slot() {
+        use super::{STAMPS, stamp_entry, stamp_with};
+        let a = View::Constant(0x1000, 256);
+        let b = View::Constant(0x2000, 256);
+        stamp_entry(7, &a, |e| {
+            e.seen_for = (1, 2);
+            e.seen[0] = true;
+        });
+        assert_eq!(
+            stamp_with(7, &a, |e| e.seen_for == (1, 2) && e.seen[0]),
+            Some(true)
+        );
+        assert_eq!(stamp_with(7, &b, |_| ()), None, "the slot's view changed");
+        assert_eq!(
+            stamp_with(7 + STAMPS as u32, &a, |_| ()),
+            None,
+            "another slot, same place"
+        );
+        // A new view at the slot starts knowing nothing.
+        stamp_entry(7, &b, |_| {});
+        assert_eq!(
+            stamp_with(7, &b, |e| e.seen[0] || e.copy.is_some()),
+            Some(false)
+        );
+        assert_eq!(stamp_with(7, &a, |_| ()), None, "made over");
     }
 }

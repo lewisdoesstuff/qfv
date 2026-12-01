@@ -4195,6 +4195,7 @@ fn late_line(frames: f64) {
     crate::port_cbv::line(frames);
     bulk_line(frames);
     crate::readable_once::line(frames);
+    crate::readable_once::stamp_line(frames);
     crate::draw::keep_line(frames);
     crate::shadow::quiet_line(frames);
     crate::desc_cache::line(frames);
