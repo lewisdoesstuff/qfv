@@ -24,39 +24,27 @@ pub(crate) fn on() -> bool {
     crate::toggled!("VICTORY_FRONT_CACHE", on)
 }
 
-/// `VICTORY_KEEP_COPY` (toggled!, off by default; an A/B bit; reaudit 12-01,
+/// `VICTORY_KEEP_COPY` (toggled!, on by default; `=0` off; reaudit 12-01,
 /// Neon's trace review #3): a scratch vector the caller keeps
-/// ([`Scratch::keep`]) is handed over as an exact-size copy and the
-/// vector itself, with its room, goes back to the pool. Before, the
-/// vector itself was kept, so the pool's next take started from nothing
-/// and grew again (~35k vectors made a frame at the house, 1034/1035,
-/// freed later on the relay's thread).
+/// ([`Scratch::keep`]) is handed over as an exact-size copy, and the
+/// vector itself, with its room, goes back to the pool. Before, the vector
+/// itself was kept, so the pool's next take started from nothing and grew
+/// again. Run 1040 (in-run A/B at the house, 4 clean cycles): scratch made
+/// per take 10.6% -> 6.8%, wall +0.1 +-0.3, process thread-ms +2.0 +-2.8
+/// (both null); landed under the submit-cuts rule (correct, not worse,
+/// picture clean).
 pub(crate) fn keep_copy() -> bool {
     #[cfg(test)]
-    if let Some(on) = TEST.with(Cell::get).0 {
+    if let Some(on) = TEST_KEEP_COPY.with(Cell::get) {
         return on;
     }
-    crate::toggled!("VICTORY_KEEP_COPY")
-}
-
-/// `VICTORY_FRONT_SMALL` (toggled!, off by default; an A/B bit; reaudit
-/// 12-01, Neon's trace review #3): the heap memo (P2) keeps the last two
-/// heaps a thread found, not one (79-81% misses at the house: a thread
-/// moves between two heaps), and `descriptor::words_for`'s count of views
-/// named whole is added up per thread, as [`count`] is, not on one shared
-/// counter from every recording thread.
-pub(crate) fn small() -> bool {
-    #[cfg(test)]
-    if let Some(on) = TEST.with(Cell::get).1 {
-        return on;
-    }
-    crate::toggled!("VICTORY_FRONT_SMALL")
+    crate::toggled!("VICTORY_KEEP_COPY", on)
 }
 
 #[cfg(test)]
 thread_local! {
-    /// Tests: [`keep_copy`] and [`small`] as set here, on this thread.
-    static TEST: Cell<(Option<bool>, Option<bool>)> = const { Cell::new((None, None)) };
+    /// Tests: [`keep_copy`] as set here, on this thread.
+    static TEST_KEEP_COPY: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 /// [shape hit, shape miss, slot hit, slot miss, scratch reused, scratch made].
@@ -168,69 +156,21 @@ pub(crate) static HEAPS_GENERATION: AtomicU64 = AtomicU64::new(1);
 thread_local! {
     /// The heap this thread found last: (generation, start, end, heap).
     static LAST_HEAP: Cell<(u64, u64, u64, usize)> = const { Cell::new((0, 0, 0, 0)) };
-    /// With [`small`]: the one found before it.
-    static PREVIOUS_HEAP: Cell<(u64, u64, u64, usize)> = const { Cell::new((0, 0, 0, 0)) };
 }
 
 /// P2: the heap `handle` lies in, if it is the one this thread found last
-/// (or, with [`small`], the one before) and no heap was made or dropped
-/// since.
+/// and no heap was made or dropped since.
 pub(crate) fn heap_get(handle: u64) -> Option<usize> {
     let generation = HEAPS_GENERATION.load(std::sync::atomic::Ordering::Acquire);
-    let found = |(g, start, end, at): (u64, u64, u64, usize)| {
-        (g == generation && (start..end).contains(&handle)).then_some(at)
-    };
-    let mut hit = found(LAST_HEAP.with(Cell::get));
-    if hit.is_none() && small() {
-        let previous = PREVIOUS_HEAP.with(Cell::get);
-        hit = found(previous);
-        if hit.is_some() {
-            // The one before is the one now: swap the two.
-            let last = LAST_HEAP.with(|l| l.replace(previous));
-            PREVIOUS_HEAP.with(|p| p.set(last));
-        }
-    }
+    let (g, start, end, at) = LAST_HEAP.with(Cell::get);
+    let hit = (g == generation && (start..end).contains(&handle)).then_some(at);
     count(if hit.is_some() { SLOT_HIT } else { SLOT_MISS });
     hit
 }
 
 /// P2: `handle`'s heap is `at`, spanning `[start, end)`, as of `generation`.
 pub(crate) fn heap_put(generation: u64, start: u64, end: u64, at: usize) {
-    let last = LAST_HEAP.with(|l| l.replace((generation, start, end, at)));
-    if small() {
-        PREVIOUS_HEAP.with(|p| p.set(last));
-    }
-}
-
-thread_local! {
-    /// This thread's [`named_whole`] counts not yet added, and how many.
-    static NAMED: Cell<([u64; 2], u32)> = const { Cell::new(([0; 2], 0)) };
-}
-
-/// One view named whole of kind `kind` (0 constant, 1 placed): added to
-/// `shared` at once, or with [`small`] in batches of [`BATCH`] from this
-/// thread.
-pub(crate) fn named_whole(kind: usize, shared: &[AtomicU64; 2]) {
-    if !small() {
-        shared[kind].fetch_add(1, Relaxed);
-        return;
-    }
-    let full = NAMED.with(|l| {
-        let (mut c, n) = l.get();
-        c[kind] += 1;
-        if n + 1 < BATCH {
-            l.set((c, n + 1));
-            None
-        } else {
-            l.set(([0; 2], 0));
-            Some(c)
-        }
-    });
-    if let Some(c) = full {
-        for (s, v) in shared.iter().zip(c) {
-            s.fetch_add(v, Relaxed);
-        }
-    }
+    LAST_HEAP.with(|l| l.set((generation, start, end, at)));
 }
 
 /// P4: per-thread pools of scratch vectors, one pool a type; a call takes
@@ -361,43 +301,27 @@ mod tests {
         assert_eq!(shape_get(&b), None);
     }
 
-    /// With `VICTORY_FRONT_SMALL`, the last two heaps are found, the one
-    /// found becoming the last; a change of heaps forgets both.
-    #[test]
-    fn two_heaps_are_remembered_with_small() {
-        TEST.with(|t| t.set((None, Some(true))));
-        {
-            let g = HEAPS_GENERATION.load(Relaxed);
-            heap_put(g, 0x1000, 0x2000, 1);
-            heap_put(g, 0x5000, 0x6000, 2);
-            assert_eq!(heap_get(0x5800), Some(2));
-            assert_eq!(heap_get(0x1800), Some(1), "the one before");
-            assert_eq!(heap_get(0x5800), Some(2), "swapped back");
-            assert_eq!(heap_get(0x9000), None);
-            HEAPS_GENERATION.fetch_add(1, Relaxed);
-            assert_eq!(heap_get(0x1800), None);
-            assert_eq!(heap_get(0x5800), None);
-        }
-        TEST.with(|t| t.set((None, None)));
-    }
-
     /// With `VICTORY_KEEP_COPY`, a kept scratch vector is a copy of the
-    /// same items, and the pool's next take has the room back.
+    /// same items, and the pool's next take has the room back; without it,
+    /// the vector itself is kept.
     #[test]
     fn a_kept_vector_is_copied_and_its_room_stays() {
-        TEST.with(|t| t.set((Some(true), None)));
-        {
+        for copy in [true, false] {
+            TEST_KEEP_COPY.with(|t| t.set(Some(copy)));
             let kept = {
                 let mut s = scratch(true, &NUMBERS);
                 s.extend(0..100u32);
                 s.keep()
             };
             assert_eq!(kept, (0..100).collect::<Vec<_>>());
-            assert_eq!(kept.capacity(), 100);
             let again = scratch(true, &NUMBERS);
-            assert!(again.is_empty() && again.capacity() >= 100);
+            assert!(again.is_empty());
+            if copy {
+                assert_eq!(kept.capacity(), 100);
+                assert!(again.capacity() >= 100);
+            }
         }
-        TEST.with(|t| t.set((None, None)));
+        TEST_KEEP_COPY.with(|t| t.set(None));
     }
 
     #[test]
