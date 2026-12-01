@@ -638,6 +638,8 @@ impl HostHeap {
 
 /// With the frame lines: what the kept views did per frame over `frames`.
 pub(crate) fn line(frames: f64) {
+    #[cfg(feature = "diagnostics")]
+    key8::verify::line(frames);
     let [
         hit,
         made,

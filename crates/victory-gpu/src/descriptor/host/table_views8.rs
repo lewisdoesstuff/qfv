@@ -222,6 +222,8 @@ pub(super) fn table_view(
         COUNTS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return false;
     };
+    #[cfg(feature = "diagnostics")]
+    verify::seen(key, view, handle);
     if front {
         let hit = CACHE.with(|cell| {
             let cell = cell.borrow();
@@ -358,6 +360,82 @@ fn kept_lookup(
         }
         Some((at_slot(slot), resource))
     })
+}
+
+/// `VICTORY_TABLE_KEY8_VERIFY=1` (diagnostics builds, launch time): what
+/// the 8-byte key rests on, checked at every use: a key always comes with
+/// the same view. Each thread remembers the view it first saw under a key
+/// and compares every later one; a difference is counted and the first few
+/// are logged with both views and the slot's eight words. (Whether a kept
+/// view still shows the right host copy is the copies' tables' count's
+/// business, as with the 32-byte key; this is only about the key.)
+#[cfg(feature = "diagnostics")]
+pub(super) mod verify {
+    use super::View;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_KEY8_VERIFY").is_some_and(|v| v == "1"))
+    }
+
+    /// Uses checked, keys first seen, keys that came with another view.
+    static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+    thread_local! {
+        static SEEN: std::cell::RefCell<std::collections::HashMap<u64, View>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+
+    pub(super) fn seen(key: u64, view: &View, handle: u64) {
+        if !on() {
+            return;
+        }
+        COUNTS[0].fetch_add(1, Relaxed);
+        let differs = SEEN.with_borrow_mut(|seen| {
+            // (Bounded: a thread starts again at a million keys.)
+            if seen.len() >= 1 << 20 {
+                seen.clear();
+            }
+            match seen.get(&key) {
+                Some(was) if was != view => Some(was.clone()),
+                Some(_) => None,
+                None => {
+                    COUNTS[1].fetch_add(1, Relaxed);
+                    seen.insert(key, view.clone());
+                    None
+                }
+            }
+        });
+        if let Some(was) = differs
+            && COUNTS[2].fetch_add(1, Relaxed) < 16
+        {
+            // SAFETY: the handle is the title's descriptor slot the caller
+            // read the view from.
+            let words = unsafe { (handle as *const [u32; 8]).read_unaligned() };
+            tracing::warn!(
+                key = format_args!("{key:#018x}"),
+                ?was,
+                now = ?view,
+                slot = format_args!("{words:08x?}"),
+                "VICTORY_TABLE_KEY8_VERIFY: a key came with another view than before"
+            );
+        }
+    }
+
+    /// With the frame lines.
+    pub(crate) fn line(frames: f64) {
+        if !on() || frames <= 0.0 {
+            return;
+        }
+        let [uses, new, differ] = [0, 1, 2].map(|i| COUNTS[i].swap(0, Relaxed));
+        tracing::info!(
+            "kept table views' 8-byte keys verified per frame (VICTORY_TABLE_KEY8_VERIFY=1): {:.0} uses, {:.0} keys new to their thread, {} that came with ANOTHER VIEW than before since the last line",
+            uses as f64 / frames,
+            new as f64 / frames,
+            differ
+        );
+    }
 }
 
 #[cfg(test)]
