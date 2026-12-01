@@ -3366,13 +3366,13 @@ impl State {
                 let _site = crate::readable_once::at_site(1);
                 match &mut into {
                     Into::List(list) => {
-                        readable(list, sampled.kind, view, Some(index));
+                        readable(list, sampled.kind, view, Some(index), None);
                     }
                     Into::Ahead(batch) => {
                         let Some(list) = batch.list() else {
                             return;
                         };
-                        readable(list, sampled.kind, view, Some(index));
+                        readable(list, sampled.kind, view, Some(index), None);
                         if let (Some(handle), Some((_, key))) = (heap.record(index), &record) {
                             batch.publish(index, handle, *key);
                         }
@@ -4229,7 +4229,13 @@ impl State {
         if let Some(view) = made {
             #[cfg(feature = "diagnostics")]
             let _site = crate::readable_once::at_site(4);
-            readable(list, u.kind, &view, Some(index));
+            readable(
+                list,
+                u.kind,
+                &view,
+                Some(index),
+                Some(crate::descriptor::record_words(handle)),
+            );
             // `VICTORY_DRAW_LOG_CHECK`: the walk's read, for the card's marks.
             crate::record_textures::walked(&view);
             // Up to date by this draw: not the texture pass's to make.
@@ -5083,7 +5089,13 @@ impl State {
                             budget!(TabFillReadable);
                             #[cfg(feature = "diagnostics")]
                             let _site = crate::readable_once::at_site(2);
-                            let ready = readable(list, kind, &view, title_first.map(|t| t + k));
+                            let ready = readable(
+                                list,
+                                kind,
+                                &view,
+                                title_first.map(|t| t + k),
+                                Some(crate::descriptor::record_words(table + u64::from(k) * 32)),
+                            );
                             // `VICTORY_FILL_CURRENT`: the entry stands for
                             // it in this list until a state moves.
                             if ready
@@ -6057,7 +6069,13 @@ fn record_table(
                         budget!(TabRecordReadable);
                         #[cfg(feature = "diagnostics")]
                         let _site = crate::readable_once::at_site(5);
-                        readable(list, kind, &view, Some(title + k));
+                        readable(
+                            list,
+                            kind,
+                            &view,
+                            Some(title + k),
+                            Some(crate::descriptor::record_words(handle)),
+                        );
                     }
                     if crate::descriptor::host::is_texture_view(&view) {
                         host.texture_slot_tabled(title + k, matches!(kind, Some(Some(_))));
@@ -6118,22 +6136,30 @@ fn table_again(
             if let Some(view) =
                 crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
             {
-                readable(list, u.kind, &view, None);
+                readable(list, u.kind, &view, None, None);
             }
             continue;
         }
         let k = u.table_offset_dwords / 8;
+        let words = records
+            .get(k as usize)
+            .copied()
+            .filter(|_| records.len() == n as usize);
         view_of(k, &mut |view| {
-            readable(list, u.kind, view, title_first.map(|t| t + k));
+            readable(list, u.kind, view, title_first.map(|t| t + k), words);
         });
     }
     for &k in selected {
         if entries.iter().any(|u| u.table_offset_dwords / 8 == k) {
             continue;
         }
+        let words = records
+            .get(k as usize)
+            .copied()
+            .filter(|_| records.len() == n as usize);
         view_of(k, &mut |view| {
             if let Some(kind) = view_kind(view) {
-                readable(list, kind, view, title_first.map(|t| t + k));
+                readable(list, kind, view, title_first.map(|t| t + k), words);
             }
         });
     }
@@ -6385,7 +6411,13 @@ pub(crate) fn record_view_readable(
     if let Some(view) = crate::descriptor::view(handle) {
         #[cfg(feature = "diagnostics")]
         let _site = crate::readable_once::at_site(4);
-        readable(list, kind, &view, Some(index));
+        readable(
+            list,
+            kind,
+            &view,
+            Some(index),
+            Some(crate::descriptor::record_words(handle)),
+        );
         if crate::descriptor::host::is_texture_view(&view) {
             host.texture_slot_tabled(index, true);
         } else {
@@ -6452,8 +6484,16 @@ fn depth_state(texture: &ID3D12Resource, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_
 /// this list at its state count (`readable_once`'s pass-over would pass it
 /// next time): `fill_index`'s stamp may stand for it.
 /// `at`: the view's title slot, if known (`crate::readable_once`'s stamp:
-/// only which entry to look at, never an answer by itself).
-fn readable(list: &HostList, kind: ResourceType, view: &View, at: Option<u32>) -> bool {
+/// only which entry to look at, never an answer by itself). `words`: the
+/// record words the view was read from, if the caller has them
+/// (`VICTORY_SEEN_WORDS`: the list's memo keys on them).
+fn readable(
+    list: &HostList,
+    kind: ResourceType,
+    view: &View,
+    at: Option<u32>,
+    words: Option<[u32; 3]>,
+) -> bool {
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
@@ -6462,9 +6502,16 @@ fn readable(list: &HostList, kind: ResourceType, view: &View, at: Option<u32>) -
     let unordered = kind == ResourceType::Uav;
     let once = (crate::readable_once::on() && crate::readable_once::buffer_view(view))
         .then(crate::shadow::tables_count);
+    // `VICTORY_SEEN_WORDS`: the memo by the record words.
+    let key = words
+        .filter(|_| crate::readable_once::seen_words())
+        .map(crate::readable_once::words_key);
     // `VICTORY_READABLE_STAMP`: the thread's stamp first, then the memo
     // (and the stamp learns what the memo said).
     let seen = once.is_some_and(|tables| {
+        if let Some(key) = key {
+            return list.readable_seen_key(unordered, key, tables);
+        }
         crate::readable_once::stamp_seen(list, at, unordered, view, tables) || {
             let seen = crate::readable_once::buffer_seen(list, unordered, view, tables);
             if seen {
@@ -6520,8 +6567,12 @@ fn readable(list: &HostList, kind: ResourceType, view: &View, at: Option<u32>) -
             }
         }
         if let Some(tables) = once.filter(|_| done) {
-            crate::readable_once::buffer_note(list, unordered, view, tables);
-            crate::readable_once::stamp_learn(list, at, unordered, view, tables);
+            if let Some(key) = key {
+                list.readable_note_key(unordered, key, tables);
+            } else {
+                crate::readable_once::buffer_note(list, unordered, view, tables);
+                crate::readable_once::stamp_learn(list, at, unordered, view, tables);
+            }
             buffer_noted = true;
         }
     }
@@ -6943,7 +6994,7 @@ mod tests {
         STORES.set(true);
         // W1 in the first part: its write declared, nothing hoisted after it.
         let first = host.new_list().expect("a host list");
-        readable(&first, ResourceType::Uav, &view, None);
+        readable(&first, ResourceType::Uav, &view, None, None);
         assert!(
             !crate::indirect_hoist::hoists(&first),
             "W1's write stops the first part's hoisting"
@@ -6956,7 +7007,7 @@ mod tests {
             "a fresh part hoists until a write"
         );
         // W2 in the second part, through the same view, then EI2.
-        readable(&second, ResourceType::Uav, &view, None);
+        readable(&second, ResourceType::Uav, &view, None, None);
         assert!(
             !crate::indirect_hoist::hoists(&second),
             "W2's write must stop the second part's hoisting (EI2's clamp after W2)"

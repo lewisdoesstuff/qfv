@@ -2630,7 +2630,12 @@ impl Drop for Recycle {
         keep!(kept_once);
         keep!(refreshed);
         keep!(gpu_written);
-        free!(readable);
+        // `VICTORY_SEEN_WORDS`: the memo's room kept too.
+        if crate::readable_once::seen_words() {
+            keep!(readable);
+        } else {
+            free!(readable);
+        }
         keep!(filled);
         keep!(filled_raw);
         keep!(bound);
@@ -9292,6 +9297,17 @@ impl HostList {
         tables: u64,
     ) -> bool {
         self.deferred().readable.seen(unordered, view, tables)
+    }
+
+    /// [`Self::readable_seen`] by the view's record words
+    /// (`crate::readable_once::seen_words`).
+    pub(crate) fn readable_seen_key(&self, unordered: bool, key: u64, tables: u64) -> bool {
+        self.deferred().readable.seen_key(unordered, key, tables)
+    }
+
+    /// [`Self::readable_note`] by the view's record words.
+    pub(crate) fn readable_note_key(&self, unordered: bool, key: u64, tables: u64) {
+        self.deferred().readable.note_key(unordered, key, tables);
     }
 
     /// Buffer view `view` was made readable in this list, its copy found
