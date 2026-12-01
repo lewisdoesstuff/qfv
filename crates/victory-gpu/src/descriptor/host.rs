@@ -3250,8 +3250,14 @@ impl HostHeap {
     /// As [`HostHeap::constant_at`], for a view of `buffer` (a host copy
     /// read in place, `crate::cbv_in_place`): the slot keeps the buffer, so
     /// the copy is not let go while a draw may read it through the slot.
-    pub(crate) fn constant_in(&self, index: u32, gpu: u64, size: u32, buffer: ID3D12Resource) {
-        self.keep(index, Some(buffer));
+    pub(crate) fn constant_in(
+        &self,
+        index: u32,
+        gpu: u64,
+        size: u32,
+        buffer: Option<ID3D12Resource>,
+    ) {
+        self.keep(index, buffer);
         let Some(host) = host() else { return };
         let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
             BufferLocation: gpu,
@@ -3315,10 +3321,16 @@ impl HostHeap {
     /// on 256 bytes below them, padded to take them all, and notes the rows it
     /// starts early by for the shader (`cbv_in_place::place` checked that the
     /// view fits).
-    pub(crate) fn constant_aligned(&self, index: u32, gpu: u64, size: u32, buffer: ID3D12Resource) {
+    pub(crate) fn constant_aligned(
+        &self,
+        index: u32,
+        gpu: u64,
+        size: u32,
+        buffer: Option<ID3D12Resource>,
+    ) {
         let early = gpu & 255;
         let padded = crate::port_cbv::padded(early, size).unwrap_or(256);
-        self.keep(index, Some(buffer));
+        self.keep(index, buffer);
         self.set_cbv_rows(index, (early / 16) as u32);
         let Some(host) = host() else { return };
         let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {

@@ -882,7 +882,7 @@ impl HostHeap {
         handle: u64,
         gpu: u64,
         size: u32,
-        buffer: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        buffer: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
     ) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         let e = self.entry_of(title);
@@ -919,7 +919,7 @@ impl HostHeap {
         handle: u64,
         gpu: u64,
         size: u32,
-        buffer: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        buffer: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
     ) {
         let Some(at) = made_of(self.id, self.count).get(e as usize) else {
             return;
@@ -1842,7 +1842,7 @@ mod tests {
             base + 256
         };
         let over = use_count(7);
-        assert!(heap.table_constant(5, handle, gpu, 256, buffer.clone()));
+        assert!(heap.table_constant(5, handle, gpu, 256, Some(buffer.clone())));
         let made =
             made_of(heap.id, heap.count)[e as usize].load(std::sync::atomic::Ordering::Relaxed);
         assert_eq!(made, gpu);
@@ -1858,10 +1858,10 @@ mod tests {
         // Frame 2: the same table's draw finds it made.
         let found = use_count(1);
         heap.entry_write(5, handle, false);
-        assert!(heap.table_constant(5, handle, gpu, 256, buffer.clone()));
+        assert!(heap.table_constant(5, handle, gpu, 256, Some(buffer.clone())));
         assert_eq!(use_count(1), found + 1, "found made");
         // The copy elsewhere: never made over; the table goes to dynamic slots.
-        assert!(!heap.table_constant(5, handle, gpu + 256, 256, buffer.clone()));
+        assert!(!heap.table_constant(5, handle, gpu + 256, 256, Some(buffer.clone())));
         assert_eq!(
             made_of(heap.id, heap.count)[e as usize].load(std::sync::atomic::Ordering::Relaxed),
             gpu
@@ -1938,7 +1938,7 @@ mod tests {
         for s in 0..SLOTS {
             heap.mirror_title(s as u32, at(s), s % N != 0);
             if s % N == 0 {
-                heap.table_constant(s as u32, at(s), gpu_of(s), 256, upload.clone());
+                heap.table_constant(s as u32, at(s), gpu_of(s), 256, Some(upload.clone()));
             }
         }
         // Where each constant's entry was made (where the draws find it).
@@ -2002,7 +2002,7 @@ mod tests {
                             at(s),
                             gpu_of(s),
                             256,
-                            upload.clone(),
+                            Some(upload.clone()),
                         ));
                     }
                     0
@@ -2058,7 +2058,7 @@ mod tests {
                                         at(r),
                                         gpu_of(r),
                                         256,
-                                        upload.clone(),
+                                        Some(upload.clone()),
                                     );
                                 }
                                 heap.buffer_slot_tabled(r as u32);
@@ -2093,7 +2093,13 @@ mod tests {
                     for r in s..s + N {
                         if matches!(views[r - s], Some(crate::descriptor::View::Constant(..))) {
                             heap.mirror_title(r as u32, at(r), false);
-                            heap.table_constant(r as u32, at(r), gpu_of(r), 256, upload.clone());
+                            heap.table_constant(
+                                r as u32,
+                                at(r),
+                                gpu_of(r),
+                                256,
+                                Some(upload.clone()),
+                            );
                             heap.buffer_slot_tabled(r as u32);
                         }
                     }

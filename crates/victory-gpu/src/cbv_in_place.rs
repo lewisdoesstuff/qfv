@@ -133,8 +133,15 @@ static COUNT: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 static BY_KIND: [[AtomicU64; 4]; KINDS] = [const { [const { AtomicU64::new(0) }; 4] }; KINDS];
 
 /// If the card can read `[address, address + size)` in place: refreshes it
-/// for `list` and returns the GPU address and the buffer that holds it.
-pub(crate) fn place(list: &HostList, address: u64, size: u32) -> Option<(u64, ID3D12Resource)> {
+/// for `list` and returns the GPU address and the buffer that holds it, for
+/// the slot to keep: none for the ring's arena, which lives for the run (a
+/// buffer kept per constant was a reference count every recording thread
+/// bumped on the one arena buffer, ~18k a frame).
+pub(crate) fn place(
+    list: &HostList,
+    address: u64,
+    size: u32,
+) -> Option<(u64, Option<ID3D12Resource>)> {
     let mode = mode();
     if mode == 0 {
         return None;
@@ -185,7 +192,7 @@ pub(crate) fn place(list: &HostList, address: u64, size: u32) -> Option<(u64, ID
     crate::hot_count::add(&COUNT[0], 1);
     #[cfg(feature = "diagnostics")]
     order::placed(list, address as usize, size as usize);
-    Some((gpu, shadow.buffer.clone()))
+    Some((gpu, (kind != K_RING).then(|| shadow.buffer.clone())))
 }
 
 /// Where the constant buffer of `size` bytes at `address` would be read in
@@ -193,7 +200,7 @@ pub(crate) fn place(list: &HostList, address: u64, size: u32) -> Option<(u64, ID
 /// address and buffer. R2.4 makes a constant's entry once, when the entry
 /// is made (`descriptor::host::entries`); homes ask it per constant record.
 /// The [`Token`] says whether the answer still holds when bound later.
-pub(crate) fn placed_at(address: u64, size: u32) -> Option<(u64, ID3D12Resource, Token)> {
+pub(crate) fn placed_at(address: u64, size: u32) -> Option<(u64, Option<ID3D12Resource>, Token)> {
     let mode = mode();
     if mode == 0 {
         return None;
@@ -205,7 +212,8 @@ pub(crate) fn placed_at(address: u64, size: u32) -> Option<(u64, ID3D12Resource,
     }
     fits(&shadow, address, size).ok()?;
     let token = Token((kind != K_RING).then(|| Arc::downgrade(&shadow)));
-    Some((shadow.gpu(address), shadow.buffer.clone(), token))
+    let buffer = (kind != K_RING).then(|| shadow.buffer.clone());
+    Some((shadow.gpu(address), buffer, token))
 }
 
 /// Whether the constant buffer of `size` bytes at `address` can be read in

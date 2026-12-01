@@ -4780,8 +4780,15 @@ impl State {
                         };
                         if let Some((gpu, buffer)) = placed {
                             if crate::port_cbv::on() {
-                                // Renderer port 5: read as raw bytes.
-                                host.constant_raw(index, &buffer, gpu, size, true);
+                                // Renderer port 5: read as raw bytes (raw
+                                // views are made in their buffer: never the
+                                // ring's, `cbv_in_place::readable_here`).
+                                match &buffer {
+                                    Some(buffer) => {
+                                        host.constant_raw(index, buffer, gpu, size, true)
+                                    }
+                                    None => host.make_null(index),
+                                }
                                 crate::port_cbv::in_place();
                             } else if aligned {
                                 // Renderer port 5, aligned: a view on 256
