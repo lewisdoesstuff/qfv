@@ -1795,7 +1795,7 @@ fn host_denormals_probe() {
 /// to a zero from factors that are not 0, values below the normal range,
 /// infinities and NaN. Adapted from foxhound 03ab73969's test of its forms.
 #[test]
-fn host_float_forms_give_the_spelled_out_bits() {
+fn gpu_host_float_forms_give_the_spelled_out_bits() {
     use super::lower::host_float::{LEGACY, MAX_MIN, MED3};
     const ONE: u16 = 242;
     const MINUS_ONE: u16 = 243;

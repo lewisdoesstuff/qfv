@@ -47,7 +47,7 @@ mod queue2_tests {
     /// lists sent by `victory-send` while the next submission is prepared;
     /// title memory must come out byte for byte as without it.
     #[test]
-    fn warp_the_round_trip_with_submissions_in_two_stages() {
+    fn gpu_the_round_trip_with_submissions_in_two_stages() {
         with_pipe(|| round_trip(0));
     }
 
@@ -55,7 +55,7 @@ mod queue2_tests {
     /// waits for the last submission's fence and then rewrites the same
     /// dword for the next; each round's shader reads its own round's value.
     #[test]
-    fn warp_a_rewrite_after_the_fence_is_what_the_next_submission_reads() {
+    fn gpu_a_rewrite_after_the_fence_is_what_the_next_submission_reads() {
         with_pipe(|| round_trip_as(0, true));
     }
 
@@ -107,7 +107,7 @@ mod queue2_tests {
     /// equality test). With the pipe every round reads back byte for byte
     /// what it reads without it, and never a later round's texels.
     #[test]
-    fn warp_a_texture_rewritten_after_the_fence_reads_the_same_in_two_stages() {
+    fn gpu_a_texture_rewritten_after_the_fence_reads_the_same_in_two_stages() {
         let Some(off) = texture_rounds() else {
             return;
         };
@@ -140,7 +140,7 @@ mod queue2_tests {
         0x1122_3300 + k as u32
     }
 
-    /// [`warp_a_texture_rewritten_after_the_fence_reads_the_same_in_two_stages`]'s
+    /// [`gpu_a_texture_rewritten_after_the_fence_reads_the_same_in_two_stages`]'s
     /// rounds on a fresh title texture (kept: its address is not handed
     /// out again to the next pass): what each round read back (`None`: not
     /// the software adapter).
