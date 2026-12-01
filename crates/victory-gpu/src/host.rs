@@ -246,11 +246,14 @@ fn sweep() {
     {
         return;
     }
+    let _one = sweep_thread::ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let began = std::time::Instant::now();
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
     crate::tiles::let_go_held();
+    sweep_thread::swept(began);
 }
 
 /// Drops `object` once every submission running now has finished: at once
@@ -7319,7 +7322,9 @@ impl Host {
         // sweep waits for a submission that finds none in the air: there is
         // one at every present).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if !behind {
+        if sweep_thread::on() && sweep_thread::start() {
+            // `victory-sweep` sweeps (`host_sweep`).
+        } else if !behind {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 {
@@ -8244,7 +8249,14 @@ impl HostList {
                     Some(std::mem::replace(&mut o.get_mut().1, wanted))
                 }
             }
-        }?;
+        };
+        crate::barrier_census::used(
+            std::ptr::from_ref(self) as usize,
+            std::sync::Arc::as_ptr(&copy) as usize,
+            before,
+            wanted,
+        );
+        let before = before?;
         if before == wanted {
             return None;
         }
@@ -8290,6 +8302,12 @@ impl HostList {
                 if before != wanted {
                     self.state_moved();
                 }
+                crate::barrier_census::used(
+                    std::ptr::from_ref(self) as usize,
+                    std::sync::Arc::as_ptr(copy) as usize,
+                    Some(before),
+                    wanted,
+                );
                 (before != wanted).then_some(before)
             }
         };
@@ -11840,6 +11858,10 @@ mod home;
 /// `VICTORY_SUBMIT_PIPE`: submissions sent ahead in two stages.
 #[path = "host_pipe.rs"]
 mod pipe;
+
+/// `VICTORY_SWEEP_THREAD`: the sweep on a thread of its own.
+#[path = "host_sweep.rs"]
+mod sweep_thread;
 use home::{HomeStep, home_card_order};
 
 /// `crate::home_consts`' tests, on the software adapter.

@@ -1239,6 +1239,7 @@ extern "system" fn copy_buffer_region(
     len: u64,
 ) {
     defer!(this => (); [dst, dst_offset, src, src_offset, len]; []; copy_buffer_region(this, dst, dst_offset, src, src_offset, len));
+    crate::barrier_census::command();
     crate::defer_note!(
         this,
         "copy_buffer_region",
@@ -1284,6 +1285,7 @@ pub(crate) static SELF_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic:
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     defer!(this => (); [dst, src]; []; copy_resource(this, dst, src));
     crate::defer_note!(this, "copy_resource", [dst as usize, src as usize], []);
+    crate::barrier_census::command();
     #[cfg(windows)]
     {
         let Some(list) = host_list(this) else {
@@ -1387,6 +1389,7 @@ extern "system" fn copy_texture_region(
         [x, y, z],
         [(dst, 1), (src, 1), (source_box, 1)]
     );
+    crate::barrier_census::command();
     #[cfg(windows)]
     {
         use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
@@ -1642,6 +1645,7 @@ extern "system" fn resolve(
     format: u32,
 ) {
     defer!(this => (); [dst, dst_sub, src, src_sub, format]; []; resolve(this, dst, dst_sub, src, src_sub, format));
+    crate::barrier_census::command();
     crate::defer_note!(
         this,
         "resolve",
@@ -2331,6 +2335,7 @@ mod state {
 
 fn count_draw() {
     DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    crate::barrier_census::command();
 }
 
 /// Draws of the kinds the host does not run yet (indirect, mesh), and
@@ -2451,6 +2456,7 @@ pub(crate) fn take_indirect() -> u64 {
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn count_dispatch() {
     DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    crate::barrier_census::command();
 }
 #[cfg(not(windows))]
 extern "system" fn dispatch(_: This) {

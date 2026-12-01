@@ -111,6 +111,8 @@ impl Meter {
         crate::host::alive_by_site_line(10);
         late_line(frames);
         super::pipe::line(frames);
+        super::sweep_thread::line(frames);
+        crate::barrier_census::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::stale_diag::line(frames);
         #[cfg(feature = "diagnostics")]

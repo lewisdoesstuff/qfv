@@ -138,6 +138,7 @@ mod c4read;
 mod hints;
 mod hot_count;
 pub use hints::{title_memory_alloc_hint, title_memory_physical_hint, title_memory_within_hint};
+mod barrier_census;
 #[cfg(windows)]
 mod c4table;
 #[cfg(windows)]
