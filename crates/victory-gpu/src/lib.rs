@@ -266,6 +266,7 @@ mod call_arena;
 #[cfg(windows)]
 mod cpu_split;
 mod gating_priority;
+mod gpu_class;
 #[cfg(windows)]
 mod hang_marks;
 #[cfg(windows)]
