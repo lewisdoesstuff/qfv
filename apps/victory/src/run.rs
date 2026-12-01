@@ -121,6 +121,9 @@ pub fn run(
     #[cfg(windows)]
     if execute {
         let size = image.info().size_of_image as usize;
+        // The bench (VICTORY_BENCH) reads the title's clock words; kept
+        // only, nothing read without it.
+        victory_gpu::bench::title_image(image.base(), size);
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
         // The title's write-back helper (VICTORY_CLWB_HOOK=1, a counter).

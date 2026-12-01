@@ -78,6 +78,8 @@ macro_rules! toggled {
 
 #[cfg(windows)]
 mod ab;
+/// The in-game benchmark (`VICTORY_BENCH`); gameinput reads its route pad.
+pub mod bench;
 mod gate;
 
 /// Whether `switch` is one of those `VICTORY_AB` flips, and if so whether it

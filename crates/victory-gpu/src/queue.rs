@@ -1891,6 +1891,9 @@ extern "system" fn present(
                 );
             }
         });
+        // `VICTORY_BENCH`: the bench route's segments (one OnceLock read
+        // without it).
+        crate::bench::presented();
         crate::samestores::follow();
     }
     hr

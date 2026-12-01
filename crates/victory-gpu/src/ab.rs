@@ -27,6 +27,8 @@ const SETTLE_S: f64 = 1.0;
 struct Asked {
     seconds: f64,
     switches: Vec<String>,
+    /// Phases set by the bench by lap (`VICTORY_BENCH_AB`), not by time.
+    driven: bool,
 }
 
 fn parse(text: &str) -> Option<Asked> {
@@ -40,14 +42,21 @@ fn parse(text: &str) -> Option<Asked> {
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .collect();
-    (!switches.is_empty() && switches.len() <= 8).then_some(Asked { seconds, switches })
+    (!switches.is_empty() && switches.len() <= 8).then_some(Asked {
+        seconds,
+        switches,
+        driven: false,
+    })
 }
 
 fn asked() -> Option<&'static Asked> {
     static ASKED: OnceLock<Option<Asked>> = OnceLock::new();
     ASKED
         .get_or_init(|| {
-            let asked = parse(&std::env::var("VICTORY_AB").ok()?)?;
+            let Ok(text) = std::env::var("VICTORY_AB") else {
+                return bench_driven();
+            };
+            let asked = parse(&text)?;
             tracing::info!(
                 "A/B: every {} s, switches [{}] (first {SETTLE_S} s of each phase not counted)",
                 asked.seconds,
@@ -56,6 +65,30 @@ fn asked() -> Option<&'static Asked> {
             Some(asked)
         })
         .as_ref()
+}
+
+/// `VICTORY_BENCH_AB=<switch>[+<switch>]` with `VICTORY_BENCH` (and no
+/// `VICTORY_AB`): one bit, set by the bench at each lap ([`drive`]).
+fn bench_driven() -> Option<Asked> {
+    std::env::var_os("VICTORY_BENCH")?;
+    let switch = std::env::var("VICTORY_BENCH_AB").ok()?;
+    let switch = switch.trim();
+    if switch.is_empty() {
+        return None;
+    }
+    tracing::info!("A/B by bench lap: switch [{switch}] (VICTORY_BENCH_AB)");
+    Some(Asked {
+        seconds: f64::INFINITY,
+        switches: vec![switch.to_string()],
+        driven: true,
+    })
+}
+
+/// The bench sets the bits for its next lap (`VICTORY_BENCH_AB`).
+pub(crate) fn drive(bits: u32) {
+    if asked().is_some_and(|a| a.driven) {
+        BITS.store(bits, Relaxed);
+    }
 }
 
 /// The switches that are on now, a bit each.
@@ -210,7 +243,7 @@ fn summary(frames: &mut [f32]) -> Summary {
 /// `change`: called when another phase begins, before any switch changes,
 /// with what `switch` is and what it will be.
 pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
-    let Some(asked) = asked() else {
+    let Some(asked) = asked().filter(|a| !a.driven) else {
         return;
     };
     static PHASE: Mutex<Option<Phase>> = Mutex::new(None);
