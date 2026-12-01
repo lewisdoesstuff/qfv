@@ -116,6 +116,7 @@ impl Meter {
         crate::home_copies::line(frames);
         crate::barrier_census::line(frames);
         crate::ei_runs::line(frames);
+        crate::arg_repeats::line(frames);
         crate::t2bind::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::stale_diag::line(frames);

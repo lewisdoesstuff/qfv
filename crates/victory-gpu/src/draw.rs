@@ -1887,6 +1887,16 @@ impl State {
                 SizeInBytes: v.size,
                 StrideInBytes: v.stride,
             };
+            crate::arg_repeats::note(
+                std::ptr::from_ref(list) as usize,
+                crate::arg_repeats::Class::Vertex,
+                false,
+                slot as u32,
+                crate::arg_repeats::mix(&[
+                    view.BufferLocation,
+                    u64::from(v.size) << 32 | u64::from(v.stride),
+                ]),
+            );
         }
         // SAFETY: an open list; the views name live host buffers.
         unsafe {
@@ -1905,6 +1915,16 @@ impl State {
                 SizeInBytes: v.size,
                 Format: DXGI_FORMAT(v.format as i32),
             };
+            crate::arg_repeats::note(
+                std::ptr::from_ref(list) as usize,
+                crate::arg_repeats::Class::Index,
+                false,
+                0,
+                crate::arg_repeats::mix(&[
+                    view.BufferLocation,
+                    u64::from(v.size) << 32 | u64::from(v.format),
+                ]),
+            );
             // SAFETY: an open list; the view names a live host buffer.
             unsafe { l.IASetIndexBuffer(Some(&view)) };
         }
@@ -2001,6 +2021,7 @@ impl State {
                     l.SetGraphicsRootSignature(&p.root);
                 }
             }
+            crate::arg_repeats::roots_changed(std::ptr::from_ref(list) as usize, compute);
             self.host_roots[usize::from(compute)] = root;
         }
         // By host object: a title pipeline released and another made at its
@@ -2120,6 +2141,19 @@ impl State {
                         None => self.user_value(compute, u.slot, u.root, u.dword),
                     };
                 }
+                if crate::arg_repeats::on() {
+                    let words: Vec<u64> = values[..dwords as usize]
+                        .iter()
+                        .map(|&v| u64::from(v))
+                        .collect();
+                    crate::arg_repeats::note(
+                        std::ptr::from_ref(list) as usize,
+                        crate::arg_repeats::Class::Constants,
+                        compute,
+                        param,
+                        crate::arg_repeats::mix(&words),
+                    );
+                }
                 // SAFETY: an open list; `values` covers the parameter.
                 unsafe {
                     if compute {
@@ -2154,6 +2188,13 @@ impl State {
                         } else {
                             b.cbv[usize::from(slot - victory_shader::emit::ROOT_CBV0)]
                         };
+                        crate::arg_repeats::note(
+                            std::ptr::from_ref(list) as usize,
+                            crate::arg_repeats::Class::RootView,
+                            compute,
+                            param,
+                            gpu,
+                        );
                         // SAFETY: an open list; the bytes are a host copy's (the
                         // list holds it through its refresh), scratch of the
                         // list's, or the zeros kept for the run.
@@ -2170,6 +2211,13 @@ impl State {
                     if srv && slot == victory_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
                         if let Some(m) = &memory {
+                            crate::arg_repeats::note(
+                                std::ptr::from_ref(list) as usize,
+                                crate::arg_repeats::Class::HostView,
+                                compute,
+                                param,
+                                m.directory,
+                            );
                             // SAFETY: an open list; the directory lives as
                             // long as the process and the list holds it.
                             unsafe {
@@ -2287,6 +2335,13 @@ impl State {
                             None,
                         ));
                     }
+                    crate::arg_repeats::note(
+                        std::ptr::from_ref(list) as usize,
+                        crate::arg_repeats::Class::RootView,
+                        compute,
+                        param,
+                        gpu,
+                    );
                     // SAFETY: an open list; the address is in live memory.
                     unsafe {
                         match (compute, srv) {
@@ -2474,6 +2529,13 @@ impl State {
             ready(*a, s);
         }
         let handle = host.gpu_handle(index);
+        crate::arg_repeats::note(
+            std::ptr::from_ref(list) as usize,
+            crate::arg_repeats::Class::RootTable,
+            compute,
+            param,
+            handle.ptr,
+        );
         // SAFETY: an open list; the slot is in the bound view heap.
         unsafe {
             if compute {
@@ -2557,6 +2619,13 @@ impl State {
             s.refresh(list, *a, s.left(*a));
         }
         let handle = host.gpu_handle(index);
+        crate::arg_repeats::note(
+            std::ptr::from_ref(list) as usize,
+            crate::arg_repeats::Class::RootTable,
+            compute,
+            param,
+            handle.ptr,
+        );
         // SAFETY: an open list; the slot is in the bound view heap.
         unsafe {
             if compute {
@@ -3281,7 +3350,13 @@ impl State {
             }
             // A texture view the host refuses removes the device: name it.
             static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            if !GONE.load(Ordering::Relaxed)
+            // `VICTORY_DRAW_QUICK`: asked every 64th slot, as the pass over
+            // the heap's buffer views asks (the query is a kernel call:
+            // run 961, 1.0 thread-ms a frame of the pool here).
+            static TURN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let ask = !crate::draw_quick::on() || TURN.fetch_add(1, Ordering::Relaxed) % 64 == 63;
+            if ask
+                && !GONE.load(Ordering::Relaxed)
                 && let Some(why) = crate::descriptor::host::device_removed()
             {
                 GONE.store(true, Ordering::Relaxed);

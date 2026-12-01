@@ -174,6 +174,26 @@ fn notes() -> Option<&'static Notes> {
 /// The notes' address and the slot of the program `hash`, for the clamp
 /// ([`crate::indirect::bound_dispatch`]).
 pub(crate) fn note(hash: &str) -> Option<(u64, u32)> {
+    // `VICTORY_DRAW_QUICK`: a program's slot never changes once given, so
+    // each thread keeps what it was told. Without it every indirect
+    // dispatch took the lock below and searched the programs' names in
+    // order (run 961: 2.7 thread-ms a frame of the pool).
+    if crate::draw_quick::on() {
+        thread_local! {
+            static TOLD: std::cell::RefCell<std::collections::HashMap<String, (u64, u32)>> =
+                std::cell::RefCell::new(std::collections::HashMap::new());
+        }
+        if let Some(told) = TOLD.with_borrow(|t| t.get(hash).copied()) {
+            return Some(told);
+        }
+        let told = note_locked(hash)?;
+        TOLD.with_borrow_mut(|t| t.insert(hash.to_owned(), told));
+        return Some(told);
+    }
+    note_locked(hash)
+}
+
+fn note_locked(hash: &str) -> Option<(u64, u32)> {
     let n = notes()?;
     let mut programs = n.programs.lock().unwrap_or_else(|e| e.into_inner());
     let slot = match programs.iter().position(|(h, _)| h == hash) {

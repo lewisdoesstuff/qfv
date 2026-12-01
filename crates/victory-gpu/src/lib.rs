@@ -178,6 +178,8 @@ mod copy_queue;
 mod copystat;
 #[cfg(windows)]
 mod cpu_groups;
+mod arg_repeats;
+mod draw_quick;
 mod ei_runs;
 #[cfg(feature = "mimalloc")]
 mod heap;
