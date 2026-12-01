@@ -2842,6 +2842,10 @@ const ABSENT_MOST: usize = 1 << 20;
 /// lock of its own, a leaf.
 pub(crate) fn absent_forget(at: usize, len: usize) {
     use std::sync::atomic::Ordering::{Acquire, Release};
+    // Pages noted there are asked about again too (`VICTORY_PAGE_CACHE`).
+    if crate::page_cache::on() {
+        crate::page_cache::forget(at, len);
+    }
     if !ABSENT_ANY.load(Acquire) {
         return;
     }
