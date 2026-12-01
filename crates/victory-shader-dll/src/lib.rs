@@ -205,7 +205,13 @@ mod tests {
         let mut len = 0;
         // SAFETY: writable outputs.
         let status = unsafe {
-            victory_shader_settings(HOST.max_wave, HOST.view_heap_limit, HOST.flags(), &mut out, &mut len)
+            victory_shader_settings(
+                HOST.max_wave,
+                HOST.view_heap_limit,
+                HOST.flags(),
+                &mut out,
+                &mut len,
+            )
         };
         assert_eq!(status, OK);
         // SAFETY: the export's output, freed once.
@@ -222,7 +228,15 @@ mod tests {
         let mut len = 0;
         // SAFETY: null outputs are checked before anything is written.
         let status = unsafe {
-            victory_translate(std::ptr::null(), 4, 32, 0, 0, std::ptr::null_mut(), &mut len)
+            victory_translate(
+                std::ptr::null(),
+                4,
+                32,
+                0,
+                0,
+                std::ptr::null_mut(),
+                &mut len,
+            )
         };
         assert_eq!(status, BAD_ARGUMENTS);
         assert_eq!(victory_shader_abi(), ABI_VERSION);

@@ -104,6 +104,10 @@ impl HostValues {
 
     /// The values from the exports' arguments.
     pub fn from_args(max_wave: u32, view_heap_limit: u32, host_flags: u32) -> HostValues {
-        HostValues { max_wave, view_heap_limit, nvidia: host_flags & 1 != 0 }
+        HostValues {
+            max_wave,
+            view_heap_limit,
+            nvidia: host_flags & 1 != 0,
+        }
     }
 }

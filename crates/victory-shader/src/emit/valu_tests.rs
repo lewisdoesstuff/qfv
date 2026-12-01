@@ -1809,21 +1809,63 @@ fn host_float_forms_give_the_spelled_out_bits() {
         ("max3", vop3(0x154, 0, a, b, c).to_vec(), MAX_MIN),
         ("min3", vop3(0x151, 0, a, b, c).to_vec(), MAX_MIN),
         ("max by 0", vop3(0x110, 0, a, ZERO, 0).to_vec(), MAX_MIN),
-        ("min of -a and b", vop3_mod(0x10F, 0, a, b, 0, 0, 1, 0, false).to_vec(), MAX_MIN),
+        (
+            "min of -a and b",
+            vop3_mod(0x10F, 0, a, b, 0, 0, 1, 0, false).to_vec(),
+            MAX_MIN,
+        ),
         ("med3 0 1", vop3(0x157, 0, a, ZERO, ONE).to_vec(), MED3),
         ("med3 1 0", vop3(0x157, 0, ONE, a, ZERO).to_vec(), MED3),
-        ("med3 1 -1", vop3(0x157, 0, ONE, MINUS_ONE, a).to_vec(), MED3),
+        (
+            "med3 1 -1",
+            vop3(0x157, 0, ONE, MINUS_ONE, a).to_vec(),
+            MED3,
+        ),
         ("mul_legacy", vop3(0x107, 0, a, b, 0).to_vec(), LEGACY),
-        ("mul_legacy by itself", vop3(0x107, 0, a, a, 0).to_vec(), LEGACY),
-        ("mul_legacy by a constant", vop3(0x107, 0, a, MINUS_ONE, 0).to_vec(), LEGACY),
-        ("mul_legacy of a saturated", two(saturated, vop3(0x107, 0, vgpr(5), b, 0)), LEGACY),
+        (
+            "mul_legacy by itself",
+            vop3(0x107, 0, a, a, 0).to_vec(),
+            LEGACY,
+        ),
+        (
+            "mul_legacy by a constant",
+            vop3(0x107, 0, a, MINUS_ONE, 0).to_vec(),
+            LEGACY,
+        ),
+        (
+            "mul_legacy of a saturated",
+            two(saturated, vop3(0x107, 0, vgpr(5), b, 0)),
+            LEGACY,
+        ),
         ("mad_legacy", vop3(0x140, 0, a, b, c).to_vec(), LEGACY),
-        ("max of a mul_legacy", two(vop3(0x107, 5, a, b, 0), vop3(0x110, 0, vgpr(5), c, 0)), LEGACY | MAX_MIN),
-        ("min3 of a mul_legacy", two(vop3(0x107, 5, a, b, 0), vop3(0x151, 0, vgpr(5), c, a)), LEGACY | MAX_MIN),
+        (
+            "max of a mul_legacy",
+            two(vop3(0x107, 5, a, b, 0), vop3(0x110, 0, vgpr(5), c, 0)),
+            LEGACY | MAX_MIN,
+        ),
+        (
+            "min3 of a mul_legacy",
+            two(vop3(0x107, 5, a, b, 0), vop3(0x151, 0, vgpr(5), c, a)),
+            LEGACY | MAX_MIN,
+        ),
     ];
     let numbers = [
-        0.0f32, -0.0, 1.0, -1.0, 0.3, -2.5e-7, 3e38, -3e38, 1e-30, -1e-30, 1e-40, -1e-40, 1e-20,
-        f32::INFINITY, f32::NEG_INFINITY, f32::NAN,
+        0.0f32,
+        -0.0,
+        1.0,
+        -1.0,
+        0.3,
+        -2.5e-7,
+        3e38,
+        -3e38,
+        1e-30,
+        -1e-30,
+        1e-40,
+        -1e-40,
+        1e-20,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
     ];
     let mut cases = Vec::new();
     for (i, x) in numbers.iter().enumerate() {
@@ -1843,7 +1885,9 @@ fn host_float_forms_give_the_spelled_out_bits() {
             lower::TEST_HOST_FLOAT.set(None);
             written.push(shader.dxil.clone());
             let mut all = Vec::new();
-            run_cases_on(&shader, &cases, &[("hardware", false)], |_, _, _, r| all.push(r));
+            run_cases_on(&shader, &cases, &[("hardware", false)], |_, _, _, r| {
+                all.push(r)
+            });
             got.push(all);
         }
         if got[0].is_empty() {
@@ -1865,5 +1909,10 @@ fn host_float_forms_give_the_spelled_out_bits() {
     }
     // (A form may be the spelled-out one, as `mul_legacy by a constant`.)
     eprintln!("written as before: {same_dxil:?}");
-    assert!(wrong.is_empty(), "{} cases differ:\n{}", wrong.len(), wrong.join("\n"));
+    assert!(
+        wrong.is_empty(),
+        "{} cases differ:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
 }

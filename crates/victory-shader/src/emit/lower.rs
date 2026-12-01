@@ -1169,7 +1169,11 @@ pub(crate) fn host_float() -> u32 {
             .and_then(|v| v.trim().parse::<u32>().ok())
             .map(|b| b & host_float::ALL)
     });
-    asked.unwrap_or(if host_nvidia() { host_float::DEFAULT } else { 0 })
+    asked.unwrap_or(if host_nvidia() {
+        host_float::DEFAULT
+    } else {
+        0
+    })
 }
 
 #[cfg(test)]

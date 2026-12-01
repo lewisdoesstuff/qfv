@@ -40,7 +40,18 @@ thread_local! {
 
 /// The inputs [`FLOATS`] draws from (and, for the rest, a hash's bits).
 const EDGES: [f32; 12] = [
-    0.0, -0.0, 1.0, -1.0, 0.5, -3.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 1e-30, -1e-30, 3e38,
+    0.0,
+    -0.0,
+    1.0,
+    -1.0,
+    0.5,
+    -3.0,
+    f32::INFINITY,
+    f32::NEG_INFINITY,
+    f32::NAN,
+    1e-30,
+    -1e-30,
+    3e38,
 ];
 
 /// [`FLOATS`]: `dx.op` float call `name` with arguments `a` (the opcode
@@ -62,10 +73,16 @@ fn float_op(name: &str, a: &[u64]) -> Option<u64> {
         if (x > y) == max { x } else { y }
     };
     match (name, a.first().copied()?) {
-        (n, 6) if n.starts_with("dx.op.unary.f32") => bits(f32::from_bits(a[1] as u32 & 0x7FFF_FFFF)),
+        (n, 6) if n.starts_with("dx.op.unary.f32") => {
+            bits(f32::from_bits(a[1] as u32 & 0x7FFF_FFFF))
+        }
         (n, 7) if n.starts_with("dx.op.unary.f32") => {
             let x = f(1);
-            bits(if x.is_nan() { 0.0 } else { x.clamp(0.0, 1.0) + 0.0 })
+            bits(if x.is_nan() {
+                0.0
+            } else {
+                x.clamp(0.0, 1.0) + 0.0
+            })
         }
         (n, 35) if n.starts_with("dx.op.binary.f32") => bits(max_min(f(1), f(2), true)),
         (n, 36) if n.starts_with("dx.op.binary.f32") => bits(max_min(f(1), f(2), false)),
@@ -143,9 +160,9 @@ pub(crate) fn run(m: &Module, seed: u64, steps: u64) -> Run {
             (Const::Float(bits), Kind::F64) => f64::from(f32::from_bits(*bits)).to_bits(),
             (Const::Float(bits), _) => u64::from(*bits),
             (Const::Undef, _) => 0,
-            (Const::Aggregate(parts), _) => {
-                parts.iter().fold(mix(0, 7), |h, &p| mix(h, konst_of(m, kind, p)))
-            }
+            (Const::Aggregate(parts), _) => parts
+                .iter()
+                .fold(mix(0, 7), |h, &p| mix(h, konst_of(m, kind, p))),
         }
     }
     let konst = |c: u32| -> u64 { konst_of(m, &kind, c) };
@@ -337,7 +354,11 @@ pub(crate) fn run(m: &Module, seed: u64, steps: u64) -> Run {
                     if floats && let Some(x) = float_op(&func.name, &a) {
                         x
                     } else if floats && effects_of[*f as usize] != Effect::Writes {
-                        let h = if effects_of[*f as usize] == Effect::Reads { mix(h, epoch) } else { h };
+                        let h = if effects_of[*f as usize] == Effect::Reads {
+                            mix(h, epoch)
+                        } else {
+                            h
+                        };
                         if h >> 61 != 0 {
                             u64::from(EDGES[(h >> 32) as usize % EDGES.len()].to_bits())
                         } else {
@@ -345,13 +366,13 @@ pub(crate) fn run(m: &Module, seed: u64, steps: u64) -> Run {
                         }
                     } else {
                         match effects_of[*f as usize] {
-                        Effect::Pure | Effect::Lanes => h,
-                        Effect::Reads => mix(h, epoch),
-                        Effect::Writes => {
-                            out.effects.push((func.name.clone(), a));
-                            epoch = mix(epoch, h);
-                            mix(h, epoch)
-                        }
+                            Effect::Pure | Effect::Lanes => h,
+                            Effect::Reads => mix(h, epoch),
+                            Effect::Writes => {
+                                out.effects.push((func.name.clone(), a));
+                                epoch = mix(epoch, h);
+                                mix(h, epoch)
+                            }
                         }
                     }
                 }

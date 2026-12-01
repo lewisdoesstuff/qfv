@@ -351,7 +351,8 @@ mod tests {
         differential(false, &|on| {
             super::TEST_ON.set(on);
             super::TEST_UNSOUND.set(
-                on == Some(true) && std::env::var_os(concat!("VICTORY", "_TRIM_DIFF_UNSOUND")).is_some(),
+                on == Some(true)
+                    && std::env::var_os(concat!("VICTORY", "_TRIM_DIFF_UNSOUND")).is_some(),
             );
         });
     }
@@ -389,12 +390,19 @@ mod tests {
             .unwrap_or(crate::emit::lower::host_float::MAX_MIN);
         crate::emit::lower::set_host_max_wave(32);
         crate::emit::shader::set_view_heap_limit(999_999);
-        let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).collect();
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
         files.sort();
-        if let Some((i, n)) = std::env::var(concat!("VICTORY", "_TRIM_DIFF_SHARD")).ok().and_then(|s| {
-            let (i, n) = s.split_once('/')?;
-            Some((i.parse::<usize>().ok()?, n.parse::<usize>().ok()?))
-        }) {
+        if let Some((i, n)) = std::env::var(concat!("VICTORY", "_TRIM_DIFF_SHARD"))
+            .ok()
+            .and_then(|s| {
+                let (i, n) = s.split_once('/')?;
+                Some((i.parse::<usize>().ok()?, n.parse::<usize>().ok()?))
+            })
+        {
             files = files.into_iter().skip(i).step_by(n.max(1)).collect();
         }
         let (mut same, mut changed, mut failed) = (0, 0, 0);
@@ -415,7 +423,10 @@ mod tests {
                 _ => failed += 1,
             }
         }
-        println!("{} programs: {same} the same, {changed} changed, {failed} not translated", files.len());
+        println!(
+            "{} programs: {same} the same, {changed} changed, {failed} not translated",
+            files.len()
+        );
     }
 
     /// Each program of the folder translated twice (`set(Some(false))`, then
