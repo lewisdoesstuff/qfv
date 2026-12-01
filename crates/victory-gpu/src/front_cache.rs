@@ -164,6 +164,11 @@ thread_local! {
     pub(crate) static SELECTED: RefCell<Vec<Vec<u32>>> = const { RefCell::new(Vec::new()) };
     /// `State::tables`: a table's record words.
     pub(crate) static RECORDS: RefCell<Vec<Vec<[u32; 3]>>> = const { RefCell::new(Vec::new()) };
+    /// `State::tables`: a table's used resources, and with
+    /// `VICTORY_TABLES_TIGHT` the same placed by slot (null: none). Pointers
+    /// into the call's used-resource list, never kept past the call.
+    pub(crate) static USED: RefCell<Vec<Vec<*const victory_shader::UsedResource>>> =
+        const { RefCell::new(Vec::new()) };
 }
 
 /// A scratch vector that goes back to its pool when dropped (with the

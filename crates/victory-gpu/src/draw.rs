@@ -4308,16 +4308,23 @@ impl State {
             }
         }
         drop(card);
-        let mut made = Vec::new();
+        let mut made = Vec::with_capacity(fresh.len());
         for &slot in fresh.iter() {
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
                 continue;
             };
-            let entries: Vec<&UsedResource> = used
-                .iter()
-                .filter(tables)
-                .filter(|u| u.slot == slot)
-                .collect();
+            // From this thread's pool (P4), not a new vector a table.
+            let mut held = crate::front_cache::scratch(fc, &crate::front_cache::USED);
+            held.extend(
+                used.iter()
+                    .filter(tables)
+                    .filter(|u| u.slot == slot)
+                    .map(std::ptr::from_ref),
+            );
+            // SAFETY: each pointer is from a reference into `used`, alive
+            // for this call; `*const T` and `&T` share a layout.
+            let entries: &[&UsedResource] =
+                unsafe { std::slice::from_raw_parts(held.as_ptr().cast(), held.len()) };
             let Some(heap) = self.heap_of(table) else {
                 continue;
             };
@@ -4391,7 +4398,7 @@ impl State {
                 if hit {
                     budget!(TabRecordHit);
                     let resolved = fc_replay.then(|| self.resolved.entry(key).or_default());
-                    table_again(list, table, n, &entries, &selected, resolved);
+                    table_again(list, table, n, entries, &selected, resolved);
                     crate::descriptor::host::entries::TABLE_COUNTS[9]
                         .fetch_add(1, Ordering::Relaxed);
                     made.push((slot, title * 32));
@@ -4399,7 +4406,7 @@ impl State {
                 }
                 let bound = {
                     budget!(TabRecord);
-                    record_table(list, host, table, title, n, &entries, &selected)
+                    record_table(list, host, table, title, n, entries, &selected)
                 };
                 if bound {
                     self.title_tables.insert(key, records.keep());
@@ -4498,7 +4505,7 @@ impl State {
             if let Some(first) = hit {
                 budget!(TabHit);
                 let resolved = fc_replay.then(|| self.resolved.entry(key).or_default());
-                table_again(list, table, n, &entries, &selected, resolved);
+                table_again(list, table, n, entries, &selected, resolved);
                 made.push((slot, host.table_offset(first)));
                 continue;
             }
@@ -4545,13 +4552,15 @@ impl State {
             // `VICTORY_TABLES_TIGHT`: each slot's used resource placed once
             // (the first that names it, as `find` takes), not looked for
             // among the table's entries at every slot.
-            let by_k: Option<Vec<Option<&UsedResource>>> = tight.then(|| {
-                let mut v: Vec<Option<&UsedResource>> = vec![None; n as usize];
-                for &u in &entries {
+            // From the pool too; a null pointer is a slot with none.
+            let by_k = tight.then(|| {
+                let mut v = crate::front_cache::scratch(fc, &crate::front_cache::USED);
+                v.resize(n as usize, std::ptr::null());
+                for &u in entries {
                     if let Some(at) = v.get_mut((u.table_offset_dwords / 8) as usize)
-                        && at.is_none()
+                        && at.is_null()
                     {
-                        *at = Some(u);
+                        *at = std::ptr::from_ref(u);
                     }
                 }
                 v
@@ -4559,7 +4568,8 @@ impl State {
             for k in 0..n {
                 let index = first + k;
                 let used = match &by_k {
-                    Some(v) => v[k as usize],
+                    // SAFETY: null or from a reference into `used`.
+                    Some(v) => unsafe { v[k as usize].as_ref() },
                     None => entries
                         .iter()
                         .find(|u| u.table_offset_dwords / 8 == k)
