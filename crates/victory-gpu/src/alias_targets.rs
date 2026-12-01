@@ -1,4 +1,4 @@
-//! `VICTORY_ALIAS_TARGETS=1` (launch time, off): host copies of the title's
+//! `VICTORY_ALIAS_TARGETS` (launch time, on; `=0` off): host copies of the title's
 //! render targets share the card's memory where the title's do (aliasing,
 //! stage 2; gpu/card-cuts-house-2026-12-01.md, main 12-01).
 //!
@@ -93,13 +93,16 @@ const TILE: u64 = 64 << 10;
 /// A physical page: the section and the page in it (xmem's key).
 pub(crate) type Key = (usize, usize);
 
-/// Whether copies of targets are made on the pool: the switch, and a card
-/// that maps tiles of textures (tiled resources tier 2) into a heap that
-/// holds any texture (resource heap tier 2).
+/// Whether copies of targets are made on the pool: the switch
+/// (`VICTORY_ALIAS_TARGETS`, launch time, on; `=0` off), and a card that maps
+/// tiles of textures (tiled resources tier 2) into a heap that holds any
+/// texture (resource heap tier 2). On by default since the house pair
+/// 1004/1008 (PGO): ~1 GB less card memory, wall not worse (48.6 / 49.0 ms,
+/// noise), picture clean; 1001 (WPR): paging DMA 4.2 -> 2.7 ms a frame.
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        if !std::env::var_os("VICTORY_ALIAS_TARGETS").is_some_and(|v| v == "1") {
+        if std::env::var_os("VICTORY_ALIAS_TARGETS").is_some_and(|v| v == "0") {
             return false;
         }
         let Some(host) = crate::host::host() else {
@@ -122,20 +125,21 @@ pub(crate) fn on() -> bool {
             heap,
             on,
             mb = u64::from(capacity()) * TILE >> 20,
-            "host copies of targets on physical pages share the card's memory as the title's pages do (VICTORY_ALIAS_TARGETS=1)"
+            "host copies of targets on physical pages share the card's memory as the title's pages do (VICTORY_ALIAS_TARGETS)"
         );
         on
     })
 }
 
-/// The pool's tiles: `VICTORY_ALIAS_TARGETS_MB`, default 1024.
+/// The pool's tiles: `VICTORY_ALIAS_TARGETS_MB`, default 1280 (the house
+/// filled 1,018 of 1,024 MB in run 998; 970-1,066 of 1,280 in 1001/1008).
 fn capacity() -> u32 {
     static TILES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *TILES.get_or_init(|| {
         let mb = std::env::var("VICTORY_ALIAS_TARGETS_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(1024)
+            .unwrap_or(1280)
             .clamp(64, 4096);
         (mb * (1 << 20) / TILE) as u32
     })
