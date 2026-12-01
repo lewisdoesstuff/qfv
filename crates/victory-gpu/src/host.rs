@@ -3857,6 +3857,15 @@ pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
 }
 
+/// `VICTORY_LAND_RELAY` (toggled!, off; needs the relay): the lists of
+/// landed flights are recycled ([`land`]) by the relay's thread right after
+/// it lands them, not by the submitting thread after each submission (cpath,
+/// run 961: 2.2 ms a frame of the submitting thread, 0.4 of it while the
+/// card had nothing of ours; item 5 of cpath/card-ours-sizing-2026-12-01.md).
+fn land_relay() -> bool {
+    relay() && crate::toggled!("VICTORY_LAND_RELAY")
+}
+
 /// Resets the host lists of settled flights and keeps them for reuse, as
 /// a queue does for the lists it ran (`crate::list::recycle`).
 fn land() {
@@ -4083,7 +4092,12 @@ fn relay_worker() {
             }
         };
         match next {
-            Ok(items) => host.relay_land(items, &mut fetch),
+            Ok(items) => {
+                host.relay_land(items, &mut fetch);
+                if land_relay() {
+                    land();
+                }
+            }
             Err(target) => {
                 let waiting = std::time::Instant::now();
                 // SAFETY: the host's fence and this thread's event.
@@ -6998,7 +7012,7 @@ impl Host {
             LINE_MOVED.notify_one();
         }
         drop(submitted);
-        if !pipe::on() {
+        if !pipe::on() && !land_relay() {
             land();
         }
     }
