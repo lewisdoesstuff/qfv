@@ -69,6 +69,24 @@ fn table_front() -> bool {
     crate::toggled!("VICTORY_TABLE_VIEW_FRONT", on)
 }
 
+/// `VICTORY_FILL_LEAN` (toggled!, off; main 12-01, item (B) after run 996):
+/// the fill's own upkeep left out. Run 996 (plain build): `table_view`'s
+/// line spent ~4 ms a frame on [`MADE_EVER`]'s insert and its two shared
+/// counters (only for this module's line), and the fill ~4.9 ms on a
+/// table's batch vectors and `table_done`'s ones. With the switch the set
+/// and its counts are not kept, and a thread's batch vectors and ones are
+/// used again.
+pub(crate) fn fill_lean() -> bool {
+    crate::toggled!("VICTORY_FILL_LEAN")
+}
+
+thread_local! {
+    /// `VICTORY_FILL_LEAN`: batch vectors given back by `table_done`.
+    static BATCHES: std::cell::RefCell<Vec<TableBatch>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// `VICTORY_FILL_LEAN`: `table_done`'s ones.
+    static ONES: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Places in a thread's front (64 bytes each: 512 KiB).
 const FRONT: usize = 8192;
 
@@ -328,7 +346,15 @@ impl HostHeap {
             }
             true
         });
-        ready.then(|| TableBatch {
+        if !ready {
+            return None;
+        }
+        if fill_lean()
+            && let Some(batch) = BATCHES.with_borrow_mut(Vec::pop)
+        {
+            return Some(batch);
+        }
+        Some(TableBatch {
             dsts: Vec::new(),
             srcs: Vec::new(),
         })
@@ -383,7 +409,58 @@ impl HostHeap {
                 return true;
             }
         }
-        let found = CACHE.with(|cell| {
+        let found = self.kept_lookup(view, &record, front);
+        let Some((src, kept)) = found else {
+            COUNTS[3].fetch_add(1, Relaxed);
+            return false;
+        };
+        if let Some(resource) = &kept
+            && list.first_use(windows::core::Interface::as_raw(resource) as usize | HELD)
+        {
+            list.keep(resource);
+        }
+        batch.dsts.push(self.cpu(index));
+        batch.srcs.push(src);
+        true
+    }
+
+    /// Descriptor homes (`super::homes`): the kept view for `view`, the
+    /// title record at `handle`, from this thread's kept views (made into
+    /// them if new): the slot to copy from and the resource it shows (a
+    /// reference the home keeps). None if it is not one to keep. The views
+    /// are brought to the copies' tables' count first, as
+    /// [`HostHeap::table_batch`] does for a table.
+    pub(crate) fn home_kept(
+        &self,
+        view: &View,
+        handle: u64,
+    ) -> Option<(D3D12_CPU_DESCRIPTOR_HANDLE, Option<ID3D12Resource>)> {
+        if !cacheable(view) {
+            return None;
+        }
+        // SAFETY: the handle is a descriptor slot in title memory, as the
+        // caller read the view from it.
+        let record = unsafe { (handle as *const [u8; 32]).read_unaligned() };
+        self.kept_lookup(view, &record, table_front())
+    }
+
+    /// Brings this thread's kept views to the copies' tables' count now
+    /// (homes: once a table, as [`HostHeap::table_batch`]).
+    pub(crate) fn home_views_ready(&self) -> bool {
+        self.table_batch().is_some()
+    }
+
+    /// [`HostHeap::table_view`]'s look in the thread's map (and the front's
+    /// fill): the kept view's slot and resource, made if new.
+    fn kept_lookup(
+        &self,
+        view: &View,
+        record: &[u8; 32],
+        front: bool,
+    ) -> Option<(D3D12_CPU_DESCRIPTOR_HANDLE, Option<ID3D12Resource>)> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let record = *record;
+        CACHE.with(|cell| {
             let mut cell = cell.borrow_mut();
             let cache = cell.as_mut()?.as_mut()?;
             let (count, start, step) = (cache.count, cache.start, cache.step);
@@ -447,18 +524,20 @@ impl HostHeap {
                     COUNTS[1].fetch_add(1, Relaxed);
                     // Made before by this thread (its cache emptied since)
                     // or new to it (review-t1-step1: only the first kind
-                    // goes with buffer entries).
-                    let again = MADE_EVER.with_borrow_mut(|ever| {
-                        if ever.len() >= 1 << 20 {
-                            ever.clear();
+                    // goes with buffer entries). Not with `VICTORY_FILL_LEAN`.
+                    if !fill_lean() {
+                        let again = MADE_EVER.with_borrow_mut(|ever| {
+                            if ever.len() >= 1 << 20 {
+                                ever.clear();
+                            }
+                            !ever.insert(record)
+                        });
+                        COUNTS[if again { 4 } else { 5 }].fetch_add(1, Relaxed);
+                        // Of them, views of placed memory (ring and per-frame
+                        // memory: T1 makes no buffer entries of these).
+                        if matches!(view, View::Placed(..)) {
+                            COUNTS[if again { 6 } else { 7 }].fetch_add(1, Relaxed);
                         }
-                        !ever.insert(record)
-                    });
-                    COUNTS[if again { 4 } else { 5 }].fetch_add(1, Relaxed);
-                    // Of them, views of placed memory (ring and per-frame
-                    // memory: T1 makes no buffer entries of these).
-                    if matches!(view, View::Placed(..)) {
-                        COUNTS[if again { 6 } else { 7 }].fetch_add(1, Relaxed);
                     }
                     let span = crate::replay_cache::on()
                         .then(|| buffer_view_span(view))
@@ -479,44 +558,53 @@ impl HostHeap {
                 cache.front_put(&record, slot, &kept);
             }
             Some((cache.at(slot), kept))
-        });
-        let Some((src, kept)) = found else {
-            COUNTS[3].fetch_add(1, Relaxed);
-            return false;
-        };
-        if let Some(resource) = &kept
-            && list.first_use(windows::core::Interface::as_raw(resource) as usize | HELD)
-        {
-            list.keep(resource);
-        }
-        batch.dsts.push(self.cpu(index));
-        batch.srcs.push(src);
-        true
+        })
     }
 
     /// Copies the batch's kept views into their slots: one call.
-    pub(crate) fn table_done(&self, batch: TableBatch) {
-        if batch.dsts.is_empty() {
-            return;
+    pub(crate) fn table_done(&self, mut batch: TableBatch) {
+        let lean = fill_lean();
+        if !batch.dsts.is_empty()
+            && let Some(host) = crate::host::host()
+        {
+            let n = batch.dsts.len() as u32;
+            let copy = |ones: &[u32]| {
+                // SAFETY: `n` single-slot ranges of the host heap and `n`
+                // made slots of this thread's processor-only heap, all
+                // views; the arrays live through the call.
+                unsafe {
+                    host.device.CopyDescriptors(
+                        n,
+                        batch.dsts.as_ptr(),
+                        Some(ones.as_ptr()),
+                        n,
+                        batch.srcs.as_ptr(),
+                        Some(ones.as_ptr()),
+                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    );
+                }
+            };
+            if lean {
+                ONES.with_borrow_mut(|ones| {
+                    if ones.len() < n as usize {
+                        ones.resize(n as usize, 1);
+                    }
+                    copy(&ones[..n as usize]);
+                });
+            } else {
+                copy(&vec![1u32; n as usize]);
+            }
         }
-        let Some(host) = crate::host::host() else {
-            return;
-        };
-        let n = batch.dsts.len() as u32;
-        let ones = vec![1u32; n as usize];
-        // SAFETY: `n` single-slot ranges of the host heap and `n` made
-        // slots of this thread's processor-only heap, all views; the arrays
-        // live through the call.
-        unsafe {
-            host.device.CopyDescriptors(
-                n,
-                batch.dsts.as_ptr(),
-                Some(ones.as_ptr()),
-                n,
-                batch.srcs.as_ptr(),
-                Some(ones.as_ptr()),
-                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            );
+        // `VICTORY_FILL_LEAN`: the vectors are used again by the thread's
+        // next table.
+        if lean {
+            batch.dsts.clear();
+            batch.srcs.clear();
+            BATCHES.with_borrow_mut(|b| {
+                if b.len() < 8 {
+                    b.push(batch);
+                }
+            });
         }
     }
 }

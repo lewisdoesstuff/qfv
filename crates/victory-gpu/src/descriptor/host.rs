@@ -17,6 +17,7 @@ pub(crate) mod entries;
 #[cfg(all(windows, test))]
 mod fill_bench;
 pub(crate) mod fill_index;
+pub(crate) mod homes;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod mirror_meter;
 pub(crate) mod null_kind;

@@ -62,6 +62,11 @@ pub enum Kind {
     Record128,
     /// A copier's call to memcpy (+0x4d9f200, +0x4d9f510): records.
     RecordCopy,
+    /// Descriptor homes (`VICTORY_HOMES`, step 1): a call of a table filler
+    /// (through its thunk, `rcx` the context, `rdx` the layout with the
+    /// count at `word [rdx + 8]`, `r8` the table): the table is homed when
+    /// the filler returns (`crate::descriptor::host::homes::filled`).
+    Filler,
 }
 
 impl Kind {
@@ -89,7 +94,7 @@ pub struct Hook {
 
 const C_BYTES: &[u8] = &[0x4e, 0x8b, 0x44, 0xc1, 0x28, 0x41, 0x89, 0x14, 0xb0];
 
-pub const HOOKS: [Hook; 23] = [
+pub const HOOKS: [Hook; 26] = [
     Hook {
         at: 0x4f3f733,
         kind: Kind::A2,
@@ -209,6 +214,25 @@ pub const HOOKS: [Hook; 23] = [
         kind: Kind::RecordCopy,
         bytes: &[0xe8, 0x0f, 0x10, 0x1a, 0x01],
     },
+    // Descriptor homes (rt's design §9.3; our own read of the image): the
+    // only calls of the two fillers' thunks, after `mov rcx, rsi; mov rdx,
+    // r12; mov r8, r13/r15`: graphics (+0x4d9efc0) twice, compute
+    // (+0x4eec8d0) once.
+    Hook {
+        at: 0x321d3,
+        kind: Kind::Filler,
+        bytes: &[0xe8, 0xe8, 0xcd, 0xd6, 0x04],
+    },
+    Hook {
+        at: 0x248c413,
+        kind: Kind::Filler,
+        bytes: &[0xe8, 0xa8, 0x2b, 0x91, 0x02],
+    },
+    Hook {
+        at: 0x248c7d3,
+        kind: Kind::Filler,
+        bytes: &[0xe8, 0xf8, 0x00, 0xa6, 0x02],
+    },
 ];
 
 /// Where A2 and the C sites go back to (image offsets).
@@ -253,7 +277,19 @@ pub fn table_on() -> bool {
 
 /// Whether site `h` is to be patched.
 pub fn wanted(h: &Hook) -> bool {
-    if h.kind.table() { table_on() } else { on() }
+    if h.kind == Kind::Filler {
+        crate::descriptor::host::homes::launch_on()
+    } else if h.kind.table() {
+        table_on()
+    } else {
+        on()
+    }
+}
+
+/// Whether any site is to be patched (the loader asks before
+/// [`patches`]).
+pub fn any() -> bool {
+    on() || table_on() || crate::descriptor::host::homes::launch_on()
 }
 
 /// The class's sites (the rest of [`HOOKS`] are the tables').
@@ -307,11 +343,15 @@ pub fn patches(base: usize, size: usize) -> Option<Vec<Option<Vec<u8>>>> {
             Kind::Record(k) => RECORD_STUBS[k] as usize,
             Kind::Record128 => stub_r128 as usize,
             Kind::RecordCopy => stub_rcopy as usize,
+            Kind::Filler => stub_filler as usize,
         };
         // The trampoline: for a call or tail jump, the original target in
         // r11 (dead at a call), then to the stub; elsewhere straight to it.
         let mut tramp = Vec::with_capacity(SLOT);
-        if matches!(h.kind, Kind::B1 | Kind::B2 | Kind::B4 | Kind::RecordCopy) {
+        if matches!(
+            h.kind,
+            Kind::B1 | Kind::B2 | Kind::B4 | Kind::RecordCopy | Kind::Filler
+        ) {
             let rel = i32::from_le_bytes(h.bytes[1..5].try_into().ok()?);
             let target = (site as i64 + 5 + i64::from(rel)) as u64;
             tramp.extend_from_slice(&[0x49, 0xbb]);
@@ -334,7 +374,7 @@ pub fn patches(base: usize, size: usize) -> Option<Vec<Option<Vec<u8>>>> {
         // jump (what is left of the run is never reached).
         let mut code = vec![if matches!(
             h.kind,
-            Kind::B1 | Kind::B2 | Kind::B4 | Kind::A2 | Kind::RecordCopy
+            Kind::B1 | Kind::B2 | Kind::B4 | Kind::A2 | Kind::RecordCopy | Kind::Filler
         ) {
             h.bytes[0]
         } else {
@@ -387,6 +427,15 @@ fn near(base: usize, size: usize, len: usize) -> Option<usize> {
 /// The loader's word on site `i` of [`HOOKS`].
 pub fn said(i: usize, done: &str) {
     let h = &HOOKS[i];
+    if h.kind == Kind::Filler {
+        crate::descriptor::host::homes::site_said(done.ends_with("Done"));
+        tracing::info!(
+            done,
+            at = format_args!("{:#x}", h.at),
+            "a descriptor table filler's call hooked (VICTORY_HOMES)"
+        );
+        return;
+    }
     if done.ends_with("Done") {
         if h.kind.table() {
             if TABLE_PATCHED.fetch_add(1, Relaxed) + 1 == TABLE_SITES {
@@ -710,6 +759,19 @@ call_stub!(
     "mov rcx, rbx\nmov rdx, rsi",
     note_records
 );
+
+// Descriptor homes: the filler runs (its context, layout and table as
+// given), then the table is homed (layout and table kept in rbx and rsi).
+call_stub!(
+    stub_filler,
+    "mov rbx, rdx\nmov rsi, r8",
+    "mov rcx, rbx\nmov rdx, rsi",
+    note_filler
+);
+
+extern "C" fn note_filler(layout: usize, table: usize) {
+    crate::descriptor::host::homes::filled(layout, table);
+}
 
 /// The record sites' stubs, by [`Kind::Record`]'s index.
 static RECORD_STUBS: [unsafe extern "C" fn(); 6] =

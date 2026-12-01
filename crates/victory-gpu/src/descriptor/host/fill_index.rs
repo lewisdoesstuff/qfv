@@ -530,6 +530,20 @@ pub(crate) fn source(
     Some((src, holder(e, state, view)?))
 }
 
+/// Descriptor homes (`super::homes`): the entry slot to copy for `view`, the
+/// record at `handle`, and the host copy it shows (a reference the home
+/// keeps), if the entry holds that view as the copy stands now. No list.
+pub(crate) fn home_source(
+    view: &View,
+    handle: u64,
+) -> Option<(D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12Resource)> {
+    if !on() {
+        return None;
+    }
+    let (src, _, e, state) = source_entry(view, handle)?;
+    Some((src, holder(e, state, view)?))
+}
+
 /// [`source`], by the entry's own title texture (no placed lookup, no
 /// reference taken): the slot's handle and number, the entry and the state
 /// word it was read at.

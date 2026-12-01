@@ -579,6 +579,7 @@ pub(crate) fn sync_line(frames: f64) {
         }
     }
     host::table_views::line(frames);
+    host::homes::line(frames);
     host::fill_index::line(frames);
     host::bits::line(frames);
     host::entries::line(frames);

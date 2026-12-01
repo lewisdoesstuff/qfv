@@ -391,6 +391,9 @@ pub(crate) fn window_line(frames: f64) {
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
+    /// `VICTORY_HOMES`: the ring segments this list's binds hold, let go
+    /// with its dynamic slots.
+    homes_held: crate::descriptor::host::homes::Held,
     pipeline: usize,
     /// View heap, sampler heap.
     heaps: [usize; 2],
@@ -519,6 +522,7 @@ impl State {
         for (heap, id, first, n) in self.dynamic.drain(..) {
             crate::descriptor::release_dynamic(heap, id, first, n);
         }
+        self.homes_held.release();
         self.fresh_tables.clear();
         self.fresh_tight.clear();
         self.large_tables.clear();
@@ -4464,6 +4468,30 @@ impl State {
             let last = table.checked_add(u64::from(n - 1) * 32);
             if n > host.dynamic_slots() || last.and_then(|handle| heap.index(handle)).is_none() {
                 once!(slot, n, "fresh descriptor table exceeds the available span");
+                continue;
+            }
+            // `VICTORY_HOMES` (`crate::descriptor::host::homes`): the table
+            // the title's filler wrote was made in a run of our ring when
+            // the filler returned; bound there, with its constants refreshed
+            // and its entries made readable as for a table found again.
+            if crate::descriptor::host::homes::on()
+                && let Some(title) = heap.index(table)
+                && let Some(first) = crate::descriptor::host::homes::bind(
+                    host,
+                    table,
+                    title,
+                    n,
+                    &mut self.homes_held,
+                )
+            {
+                let mut records = crate::front_cache::scratch(fc, &crate::front_cache::RECORDS);
+                // SAFETY: descriptor slots in title memory (the last one is
+                // in the heap, checked above).
+                records.extend((0..n).map(|k| unsafe {
+                    ((table + u64::from(k) * 32) as *const [u32; 3]).read_unaligned()
+                }));
+                table_again(list, table, n, entries, &selected, None, &records);
+                made.push((slot, host.table_offset(first)));
                 continue;
             }
             // R2.4 (`VICTORY_RECORD_TABLES`, toggled!, with entries;
