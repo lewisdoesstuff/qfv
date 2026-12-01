@@ -112,6 +112,7 @@ impl Meter {
         late_line(frames);
         super::pipe::line(frames);
         super::sweep_thread::line(frames);
+        crate::home_copies::line(frames);
         crate::barrier_census::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::stale_diag::line(frames);

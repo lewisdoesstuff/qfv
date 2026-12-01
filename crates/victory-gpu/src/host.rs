@@ -4532,6 +4532,28 @@ fn claim_table(
             } else {
                 shadow.id()
             };
+            // `VICTORY_CLAIM_QUICK`: a range the copy owns whole already
+            // (the watch would offer every block of it) in one pass.
+            let quick = crate::owner::claim_quick()
+                .then(|| {
+                    crate::owner::reclaim_owned(a, b - a, crate::owner::Owner { copy, submission })
+                })
+                .flatten();
+            if let Some(c) = quick {
+                if !registered {
+                    if whole {
+                        crate::lazy_back::register_table(copy, &shadow.buffer, 0, usize::MAX / 2);
+                    } else {
+                        crate::lazy_back::register_table(copy, &shadow.buffer, start, end - start);
+                    }
+                    registered = true;
+                }
+                let eager: u64 = c.eager.iter().map(|&(x, y)| (y - x) as u64).sum();
+                let took = (b - a) as u64 - eager.min((b - a) as u64);
+                claimed += took;
+                left += all - took.min(all);
+                continue;
+            }
             for (ca, cb) in crate::watch::lazy_candidates(a, b) {
                 if !registered {
                     if whole {
@@ -9714,6 +9736,7 @@ impl HostList {
                         budget!(CopyMove);
                         copy_mapped(dst as *mut u8, src as *const u8, len, true);
                     }
+                    crate::home_copies::note(dst, src, len, moved.elapsed().as_micros() as u64);
                     if let Some(h) = home.as_mut() {
                         h.1 = moved.elapsed().as_micros() as u64;
                     }

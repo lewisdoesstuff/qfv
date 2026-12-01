@@ -172,6 +172,8 @@ mod cpu_groups;
 mod heap;
 #[cfg(windows)]
 mod home_consts;
+#[cfg(windows)]
+mod home_copies;
 mod r1dirty;
 #[cfg(windows)]
 pub mod samestores;

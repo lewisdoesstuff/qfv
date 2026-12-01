@@ -393,6 +393,99 @@ pub(crate) fn claim_held(at: usize, len: usize, owner: Owner) -> Claimed {
     claim_as(at, len, owner, true)
 }
 
+/// `VICTORY_CLAIM_QUICK` (toggled!, off): `Host::card_before`'s claims of a
+/// range its copy owns whole already go in one pass ([`reclaim_owned`]).
+pub(crate) fn claim_quick() -> bool {
+    crate::toggled!("VICTORY_CLAIM_QUICK")
+}
+
+/// Since the last line: ranges claimed again in one pass, their pages, and
+/// ranges looked at that were not (claimed as before).
+static QUICK: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// [`claim`] of `[at, at + len)` (whole pages) when the copy owns every page
+/// of it already: none being released, none demoted, none another address
+/// of an owned page. Each page moves to `owner.submission` as [`claim`]
+/// moves it, after one look at the alias and fault tables for the whole
+/// range instead of one a page, and without the class's and the watch's
+/// asking a block (cpath, run 961: the claims in `Host::card_before` were
+/// 1.45 ms a frame of the submitting thread, with 8.5k pages a frame
+/// claimed again and nothing new).
+///
+/// `None`, nothing changed, if a page is not such: the caller claims the
+/// range as before. A page a release takes between the look and the move
+/// is claimed by [`claim`] on its own.
+pub(crate) fn reclaim_owned(at: usize, len: usize, owner: Owner) -> Option<Claimed> {
+    if len == 0 || hooks().filter(|_| on()).is_none() {
+        return None;
+    }
+    let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
+    let slot = slot_of(owner.copy);
+    let ours =
+        |cur: u64| cur & (OWNED | RELEASING) == OWNED && cur >> SLOT_SHIFT & SLOT_MASK == slot;
+    let not_quick = || {
+        QUICK[2].fetch_add(1, Ordering::Relaxed);
+        None
+    };
+    if !(first..last).all(|page| word(page, false).is_some_and(|w| ours(w.load(Ordering::Acquire))))
+    {
+        return not_quick();
+    }
+    if ALIASED.load(Ordering::Acquire) != 0 {
+        let aliases = ALIASES.read().unwrap_or_else(|e| e.into_inner());
+        if aliases
+            .as_ref()
+            .is_some_and(|m| (first..last).any(|page| m.contains_key(&page)))
+        {
+            return not_quick();
+        }
+    }
+    {
+        let faulted = FAULTED.lock().unwrap_or_else(|e| e.into_inner());
+        if faulted
+            .as_ref()
+            .is_some_and(|m| (first..last).any(|page| m.get(&page).is_some_and(|&n| n >= DEMOTE)))
+        {
+            return not_quick();
+        }
+    }
+    // As a claim: a walk of the write watch meanwhile marks nothing.
+    CLAIMING.fetch_add(1, Ordering::AcqRel);
+    CLAIMS.fetch_add(1, Ordering::AcqRel);
+    let mine = pack(OWNED, slot, owner.submission);
+    let mut done = Claimed::default();
+    let mut missed = Vec::new();
+    for page in first..last {
+        let moved = word(page, false).is_some_and(|w| {
+            let cur = w.load(Ordering::Acquire);
+            ours(cur)
+                && w.compare_exchange(cur, mine, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+        });
+        if moved {
+            done.reclaimed += 1;
+        } else {
+            missed.push(page);
+        }
+    }
+    CLAIMING.fetch_sub(1, Ordering::AcqRel);
+    COUNTS
+        .reclaimed
+        .fetch_add(done.reclaimed as u64, Ordering::Relaxed);
+    COUNTS
+        .claimed_bytes
+        .fetch_add((done.reclaimed * PAGE) as u64, Ordering::Relaxed);
+    QUICK[0].fetch_add(1, Ordering::Relaxed);
+    QUICK[1].fetch_add(done.reclaimed as u64, Ordering::Relaxed);
+    for page in missed {
+        let c = claim(page * PAGE, PAGE, owner);
+        done.pages += c.pages;
+        done.reclaimed += c.reclaimed;
+        done.eager.extend(c.eager);
+    }
+    Some(done)
+}
+
 fn claim_as(at: usize, len: usize, owner: Owner, hold: bool) -> Claimed {
     let done = Claimed::default();
     if len == 0 {
@@ -1031,8 +1124,19 @@ pub(crate) fn line(frames: f64) {
         .collect::<Vec<_>>()
         .join(", ");
     let owned = slab(|s| s.pages.values().map(BTreeSet::len).sum::<usize>());
+    let quick = if claim_quick() {
+        let q = QUICK
+            .each_ref()
+            .map(|q| q.swap(0, Ordering::Relaxed) as f64 / frames);
+        format!(
+            "; VICTORY_CLAIM_QUICK: {:.1} ranges claimed again in one pass ({:.1} pages), {:.1} not",
+            q[0], q[1], q[2]
+        )
+    } else {
+        String::new()
+    };
     tracing::info!(
-        "lazy copy-back per frame (VICTORY_LAZY_BACK): {:.1} pages claimed, {:.1} claimed again with nothing fetched ({:.2} MB not copied back), {:.1} left eager ({:.1} refused arming); released: {releases}; title threads waited {:.2} ms for claiming flights; {:.2} MB of sends left out for owned pages; {owned} pages owned now ({:.1} MB), {} pages demoted, {} fetches failed since the start",
+        "lazy copy-back per frame (VICTORY_LAZY_BACK): {:.1} pages claimed, {:.1} claimed again with nothing fetched ({:.2} MB not copied back), {:.1} left eager ({:.1} refused arming); released: {releases}; title threads waited {:.2} ms for claiming flights; {:.2} MB of sends left out for owned pages; {owned} pages owned now ({:.1} MB), {} pages demoted, {} fetches failed since the start{quick}",
         t(&COUNTS.claimed),
         t(&COUNTS.reclaimed),
         // Every page claimed or claimed again is a page not copied back.
