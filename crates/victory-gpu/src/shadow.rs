@@ -7420,8 +7420,9 @@ thread_local! {
 /// Since the last frame line: asks answered by [`Front`].
 pub(crate) static FRONT_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// `VICTORY_LOOKUP_SPANS=1` (off; in-run A/B; Neon's layout audit #2,
-/// 12-01): a thread keeps its last few answers by the span of asks each
+/// `VICTORY_LOOKUP_SPANS` (on by default, `=0` off; in-run A/B; Neon's
+/// layout audit #2, 12-01; run 1049: pool -5.6 +-5.4 thread-ms, 6/6
+/// cycles, wall null, table asks ~17k -> ~1.7k a frame): a thread keeps its last few answers by the span of asks each
 /// one answers, not by the exact (address, length, kind) asked ([`Front`],
 /// [`FOUND`]). Run 1034: of ~105k asks a frame, ~18k missed both and took
 /// the copy tables' lock alone (`buffers`) for a key they had not seen,
@@ -7438,7 +7439,7 @@ pub(crate) static FRONT_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::
 /// Kept as from a count of table changes, and kept past changes that did
 /// not touch the span ([`untouched`]), as the replay cache keeps answers.
 fn lookup_spans() -> bool {
-    crate::toggled!("VICTORY_LOOKUP_SPANS")
+    crate::toggled!("VICTORY_LOOKUP_SPANS", on)
 }
 
 /// What asks an answer of the tables answers the same: see [`lookup_spans`].
