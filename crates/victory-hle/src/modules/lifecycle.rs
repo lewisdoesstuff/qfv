@@ -472,7 +472,10 @@ mod pgo_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("child.profraw");
         let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "modules::lifecycle::pgo_tests::the_profile_is_written_before_terminate_process"])
+            .args([
+                "--exact",
+                "modules::lifecycle::pgo_tests::the_profile_is_written_before_terminate_process",
+            ])
             .env("VICTORY_PGO_CHILD", "1")
             .env("LLVM_PROFILE_FILE", &file)
             .status()
