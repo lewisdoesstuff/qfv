@@ -289,6 +289,19 @@ fn end() {
     // Compiled host pipelines kept for the next run.
     #[cfg(windows)]
     victory_gpu::pipeline::save_pipeline_cache();
+    // A PGO-instrumented build (`--cfg victory_pgo`, rbuild's RB_PGO=gen):
+    // the profiler runtime writes its counters at exit through the CRT,
+    // which `TerminateProcess` skips, so they are written here.
+    #[cfg(victory_pgo)]
+    {
+        unsafe extern "C" {
+            fn __llvm_profile_write_file() -> i32;
+        }
+        // SAFETY: the profiler runtime's own entry point, linked into an
+        // instrumented build; it writes the counters to its file.
+        let written = unsafe { __llvm_profile_write_file() };
+        tracing::info!(written, "PGO profile written (victory_pgo)");
+    }
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }
