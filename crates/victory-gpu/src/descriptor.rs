@@ -1782,6 +1782,15 @@ pub(crate) fn view(handle: u64) -> Option<View> {
     view_at(i, generation)
 }
 
+/// The constant buffer view record words `words` hold, if they hold one: as
+/// [`view`] decodes them, a constant view being held whole in its words
+/// (`VICTORY_AGAIN_RECORDS`: `draw::table_again` reads them from the records
+/// the bind read already).
+pub(crate) fn constant_in(words: [u32; 3]) -> Option<View> {
+    let [tag, i, generation] = words;
+    (tag == VIEW_TAG && generation >> KIND_SHIFT == CONSTANT).then(|| constant_of(i, generation))
+}
+
 /// The record words at `handle` (tag, entry or address word, generation
 /// word), as [`view`] reads them.
 pub(crate) fn record_words(handle: u64) -> [u32; 3] {
@@ -2160,6 +2169,28 @@ static FUNCTIONS: Table<24> = {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `VICTORY_AGAIN_RECORDS`: a constant view decoded from record words
+    /// is the one [`view`] finds at a slot holding them; other words hold
+    /// none.
+    #[test]
+    fn constants_in_record_words_are_what_view_finds() {
+        for (address, size) in [
+            (0x1000u64, 256u32),
+            (0x7fff_0000_0040, 16_384),
+            (0x2_0000_0100, 64),
+        ] {
+            let [i, generation] = constant_words(address, size).expect("encodable");
+            let words = [VIEW_TAG, i, generation];
+            let found = view(std::ptr::from_ref(&words) as u64);
+            assert!(matches!(found, Some(View::Constant(a, s)) if a == address && s == size));
+            assert!(
+                matches!(constant_in(words), Some(View::Constant(a, s)) if a == address && s == size)
+            );
+        }
+        assert!(constant_in([0, 1, 1]).is_none());
+        assert!(constant_in([VIEW_TAG, 5, 3]).is_none());
+    }
 
     /// `crate::replay_cache` keeps a looked-up view while its record words
     /// still name it: an entry's words stop doing so when its resource is

@@ -4419,7 +4419,7 @@ impl State {
                 if hit {
                     budget!(TabRecordHit);
                     let resolved = fc_replay.then(|| self.resolved.entry(key).or_default());
-                    table_again(list, table, n, entries, &selected, resolved);
+                    table_again(list, table, n, entries, &selected, resolved, &records);
                     crate::descriptor::host::entries::TABLE_COUNTS[9]
                         .fetch_add(1, Ordering::Relaxed);
                     made.push((slot, title * 32));
@@ -4526,7 +4526,7 @@ impl State {
             if let Some(first) = hit {
                 budget!(TabHit);
                 let resolved = fc_replay.then(|| self.resolved.entry(key).or_default());
-                table_again(list, table, n, entries, &selected, resolved);
+                table_again(list, table, n, entries, &selected, resolved, &records);
                 made.push((slot, host.table_offset(first)));
                 continue;
             }
@@ -5712,7 +5712,8 @@ fn record_table(
 /// made afresh, or R2.4's of tables at their title slots): its constant
 /// buffers read in place refreshed for this draw too (a copy step may have
 /// come between), and the views this draw's shaders name (`entries`, or
-/// picked by root index, `selected`) made readable.
+/// picked by root index, `selected`) made readable. `records`: the table's
+/// record words, as this bind read them.
 fn table_again(
     list: &HostList,
     table: u64,
@@ -5720,6 +5721,7 @@ fn table_again(
     entries: &[&UsedResource],
     selected: &[u32],
     mut resolved: Option<&mut crate::replay_cache::Resolved>,
+    records: &[[u32; 3]],
 ) {
     #[cfg(feature = "diagnostics")]
     let _site = crate::readable_once::at_site(3);
@@ -5737,12 +5739,22 @@ fn table_again(
             }
         }
     };
-    for k in 0..n {
-        view_of(k, &mut |view| {
-            if let View::Constant(address, size) = *view {
+    // `VICTORY_AGAIN_RECORDS` ([`again_records`]): the constants from the
+    // records this bind read, not a look at every slot.
+    if again_records() && records.len() == n as usize {
+        for words in records {
+            if let Some(View::Constant(address, size)) = crate::descriptor::constant_in(*words) {
                 crate::cbv_in_place::again(list, address, size);
             }
-        });
+        }
+    } else {
+        for k in 0..n {
+            view_of(k, &mut |view| {
+                if let View::Constant(address, size) = *view {
+                    crate::cbv_in_place::again(list, address, size);
+                }
+            });
+        }
     }
     for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
         // (A slot's handle: `table_offset_dwords` counts 4-byte words, 8 a
@@ -5769,6 +5781,19 @@ fn table_again(
             }
         });
     }
+}
+
+/// `VICTORY_AGAIN_RECORDS` (toggled!, off; main 12-01, the walk): a table
+/// replayed ([`table_again`]) refreshes its constants read in place from
+/// the record words the bind read already, instead of a view looked up at
+/// each of its slots (run 961: `table_again` 25.5 thread-ms a frame, 14.3 of
+/// it the per-slot look). The same: the loop it replaces acts only on
+/// constant views, and a constant view is held whole in its record words
+/// (`descriptor::record_still_names`), so it is decoded from the same words
+/// the look would read, in the same order; the other slots' looks did
+/// nothing.
+fn again_records() -> bool {
+    crate::toggled!("VICTORY_AGAIN_RECORDS")
 }
 
 /// `VICTORY_RECORD_VIEWS` ([`State::tables`]' table at its title slots):
