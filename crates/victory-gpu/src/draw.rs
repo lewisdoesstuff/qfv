@@ -63,6 +63,11 @@ thread_local! {
     /// and whether a view its shaders read is of that same texture.
     static TESTED_DEPTH: std::cell::Cell<(usize, bool)> =
         const { std::cell::Cell::new((0, false)) };
+    /// While a draw or dispatch is prepared (`VICTORY_ALIAS_CAST`'s count):
+    /// the sources its cast views read, the textures it writes (unordered
+    /// access, targets), and whether it was counted as doing both.
+    static CAST_DRAW: std::cell::RefCell<(Vec<usize>, Vec<usize>, bool)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new(), false)) };
     /// While a stage's tables are walked (`State::tables`): whether that
     /// stage's shader can store to buffers (`Translated::stores`).
     static STORES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
@@ -1944,6 +1949,9 @@ impl State {
         const RENDER_TARGET: u32 = 0x4;
         for &t in &self.targets {
             crate::list::ensure_state(list, t as This, RENDER_TARGET);
+            if t != 0 && crate::resource::cast_on() {
+                cast_draw_use(t as usize, true);
+            }
         }
         if self.depth != 0 {
             // A depth texture shaders also write: what they wrote, first.
@@ -2024,6 +2032,13 @@ impl State {
             0
         };
         TESTED_DEPTH.set((tested, false));
+        if crate::resource::cast_on() {
+            CAST_DRAW.with_borrow_mut(|(read, written, counted)| {
+                read.clear();
+                written.clear();
+                *counted = false;
+            });
+        }
         let root = p.root.as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {
             // SAFETY: an open list and a live root signature.
@@ -6288,6 +6303,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View, at: Option<u32>) -
                 });
             let read = cast.as_ref().map_or(*resource as This, |(source, _)| {
                 crate::resource::CASTS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                cast_draw_use(source.get() as usize, false);
                 source.get()
             });
             let described = if aliased {
@@ -6334,6 +6350,9 @@ fn readable(list: &HostList, kind: ResourceType, view: &View, at: Option<u32>) -
             crate::capture::note_target(*resource as This);
             // Some compute-written textures are also read by the title CPU.
             list.texture_written(*resource as This);
+            if crate::resource::cast_on() {
+                cast_draw_use(*resource, true);
+            }
             // Unordered access to a depth texture is its colour twin's.
             if !list.twin_use(*resource as This, true, true) {
                 crate::list::ensure_state(list, *resource as This, UNORDERED_ACCESS);
@@ -6342,6 +6361,45 @@ fn readable(list: &HostList, kind: ResourceType, view: &View, at: Option<u32>) -
         }
         _ => buffer_ready,
     }
+}
+
+/// `VICTORY_ALIAS_CAST`'s count: a use of `texture` by the draw being
+/// prepared, a write (unordered access, target) or a read through a cast
+/// view of it as the source. A draw that does both is counted once
+/// ([`crate::resource::CASTS`] 4) and each texture it does both to
+/// ([`crate::resource::CASTS`] 5; the first 32 such textures are logged).
+fn cast_draw_use(texture: usize, write: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    CAST_DRAW.with_borrow_mut(|(read, written, counted)| {
+        let (mine, other) = if write {
+            (&mut *written, &*read)
+        } else {
+            (&mut *read, &*written)
+        };
+        if mine.contains(&texture) {
+            return;
+        }
+        mine.push(texture);
+        if !other.contains(&texture) {
+            return;
+        }
+        crate::resource::CASTS[5].fetch_add(1, Relaxed);
+        if !*counted {
+            *counted = true;
+            crate::resource::CASTS[4].fetch_add(1, Relaxed);
+        }
+        static LOGGED: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+        let mut logged = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+        if logged.len() < 32 && !logged.contains(&texture) {
+            logged.push(texture);
+            let d = crate::resource::cast_describe(texture as This);
+            tracing::info!(
+                texture = format_args!("{texture:#x}"),
+                desc = %d,
+                "a draw reads a cast view of a texture it also writes (VICTORY_ALIAS_CAST)"
+            );
+        }
+    });
 }
 
 /// The pixel shaders whose draws get their slots listed

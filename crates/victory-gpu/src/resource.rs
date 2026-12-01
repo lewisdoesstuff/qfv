@@ -1441,10 +1441,32 @@ const CASTABLE: windows::core::GUID =
 
 /// Since the line: host copies made castable, views made cast, reads of
 /// cast views in lists, and views whose source's copy was not castable
-/// (made before the switch's textures, or refused a layout).
+/// (made before the switch's textures, or refused a layout); then draws
+/// and dispatches that read a cast view of a texture they also write
+/// (unordered access or target), and such textures (`draw`
+/// `cast_draw_use`): the copy gave those a snapshot of their own.
 #[cfg(windows)]
-pub(crate) static CASTS: [std::sync::atomic::AtomicU64; 4] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+pub(crate) static CASTS: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// Texture `this` as the title describes it, for the cast count's log.
+#[cfg(windows)]
+pub(crate) fn cast_describe(this: This) -> String {
+    if this.is_null() {
+        return "none".into();
+    }
+    let d = &resource(this).desc;
+    format!(
+        "{}x{}x{} levels {} format {} flags {:#x} at {:#x}",
+        d.width,
+        d.height,
+        d.depth_or_array_size,
+        d.mip_levels,
+        d.format,
+        d.flags,
+        resource(this).data() as u64
+    )
+}
 
 /// The barrier layout a texture made in legacy state `state` starts in, for
 /// the legacy states with one (`cast_probe_tests`: such a texture then
@@ -1497,14 +1519,16 @@ pub(crate) fn cast_line(frames: f64) {
     if !cast_on() {
         return;
     }
-    let c: [u64; 4] = std::array::from_fn(|i| CASTS[i].swap(0, Relaxed));
+    let c: [u64; 6] = std::array::from_fn(|i| CASTS[i].swap(0, Relaxed));
     let f = frames.max(1.0);
     tracing::info!(
-        "alias views read cast (VICTORY_ALIAS_CAST): host copies made castable {}, views made cast {:.1} a frame, reads of them in lists {:.1} a frame, views over copies not castable {:.1} a frame",
+        "alias views read cast (VICTORY_ALIAS_CAST): host copies made castable {}, views made cast {:.1} a frame, reads of them in lists {:.1} a frame, views over copies not castable {:.1} a frame; draws reading a cast view of a texture they also write {:.1} a frame ({:.1} such textures)",
         c[0],
         c[1] as f64 / f,
         c[2] as f64 / f,
         c[3] as f64 / f,
+        c[4] as f64 / f,
+        c[5] as f64 / f,
     );
 }
 
