@@ -521,7 +521,8 @@ impl Meter {
             // Once, in every build: whether mimalloc got large pages.
             #[cfg(feature = "mimalloc")]
             {
-                static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                static TOLD: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
                 if !TOLD.swap(true, Ordering::Relaxed) {
                     crate::heap::large_pages_line();
                 }

@@ -92,7 +92,9 @@ mod early {
     fn variable(name: &[u16], value: &mut [u16; 8]) -> Option<usize> {
         use windows_sys::Win32::System::Environment::GetEnvironmentVariableW;
         // SAFETY: `name` ends in a 0 and the buffer's length is the one passed.
-        let n = unsafe { GetEnvironmentVariableW(name.as_ptr(), value.as_mut_ptr(), value.len() as u32) };
+        let n = unsafe {
+            GetEnvironmentVariableW(name.as_ptr(), value.as_mut_ptr(), value.len() as u32)
+        };
         (n != 0).then_some(n as usize)
     }
 
@@ -145,7 +147,11 @@ pub(crate) fn large_pages_line() {
     info.VirtualAddress = block.as_ptr() as *mut _;
     // SAFETY: one entry of the size given; our own process.
     let ok = unsafe {
-        K32QueryWorkingSetEx(GetCurrentProcess(), (&mut info as *mut PSAPI_WORKING_SET_EX_INFORMATION).cast(), size_of_val(&info) as u32)
+        K32QueryWorkingSetEx(
+            GetCurrentProcess(),
+            (&mut info as *mut PSAPI_WORKING_SET_EX_INFORMATION).cast(),
+            size_of_val(&info) as u32,
+        )
     } != 0;
     // SAFETY: plain data the query filled in.
     let large = ok && unsafe { info.VirtualAttributes.Flags } >> 23 & 1 != 0;
