@@ -285,23 +285,26 @@ pub fn wait_for_previous() {
     }
 }
 
+/// A PGO-instrumented build (`--cfg victory_pgo`, rbuild's `RB_PGO=gen`):
+/// the profiler runtime writes its counters at exit through the CRT, which
+/// `TerminateProcess` skips, so [`end`] has them written first.
+#[cfg(victory_pgo)]
+pub(crate) fn write_pgo_profile() {
+    unsafe extern "C" {
+        fn __llvm_profile_write_file() -> i32;
+    }
+    // SAFETY: the profiler runtime's own entry point, linked into an
+    // instrumented build; it writes the counters to its file.
+    let written = unsafe { __llvm_profile_write_file() };
+    tracing::info!(written, "PGO profile written (victory_pgo)");
+}
+
 fn end() {
     // Compiled host pipelines kept for the next run.
     #[cfg(windows)]
     victory_gpu::pipeline::save_pipeline_cache();
-    // A PGO-instrumented build (`--cfg victory_pgo`, rbuild's RB_PGO=gen):
-    // the profiler runtime writes its counters at exit through the CRT,
-    // which `TerminateProcess` skips, so they are written here.
     #[cfg(victory_pgo)]
-    {
-        unsafe extern "C" {
-            fn __llvm_profile_write_file() -> i32;
-        }
-        // SAFETY: the profiler runtime's own entry point, linked into an
-        // instrumented build; it writes the counters to its file.
-        let written = unsafe { __llvm_profile_write_file() };
-        tracing::info!(written, "PGO profile written (victory_pgo)");
-    }
+    write_pgo_profile();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }
@@ -447,5 +450,36 @@ mod tests {
         }
         let seen = COMMANDS.with(|c| c.borrow().clone());
         assert_eq!(seen, [wm::SC_MINIMIZE as usize]);
+    }
+}
+
+/// Instrumented builds only: the profile [`end`] writes survives the
+/// `TerminateProcess` that follows (checked in a child process, which this
+/// test runs again as itself).
+#[cfg(all(test, victory_pgo, windows))]
+mod pgo_tests {
+    #[test]
+    fn the_profile_is_written_before_terminate_process() {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        if std::env::var_os("VICTORY_PGO_CHILD").is_some() {
+            super::write_pgo_profile();
+            // SAFETY: ends this child process, as `end` ends the game.
+            unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+            unreachable!();
+        }
+        let dir = std::env::temp_dir().join(format!("victory-pgo-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("child.profraw");
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "modules::lifecycle::pgo_tests::the_profile_is_written_before_terminate_process"])
+            .env("VICTORY_PGO_CHILD", "1")
+            .env("LLVM_PROFILE_FILE", &file)
+            .status()
+            .unwrap();
+        assert!(status.success(), "child ended with {status}");
+        let len = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(len > 0, "no profile written before TerminateProcess");
     }
 }
