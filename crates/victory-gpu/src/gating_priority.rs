@@ -70,12 +70,10 @@ pub(crate) fn apply_heap() {
 /// slice): it was the one gating-chain thread left at 8, on the processor
 /// 12.3 ms a frame and runnable with none 12.9 ms, preempted ~57 times a
 /// frame. Run 1040 (in-run A/B at the house, 4 clean cycles): wall -0.4
-/// +-0.2 (4/4), p99 -1.1, process thread-ms -1.1 +-2.8 (null); picture
-/// clean. Caveat: SIGNAL_TIMES' "card done until the fence is set" reads
-/// ~3 ms with it on against ~1 ms off (p90 ~8 vs ~3; the line lags one
-/// phase), while the wall improves: likely the observing thread (at 8)
-/// starved by the relay at 10, not fences set later. To be checked in a
-/// CSwitch trace (the observer's Ready time).
+/// +-0.2 (4/4), p99 -1.1, process thread-ms -1.1 +-2.8 (null); SIGNAL_TIMES'
+/// "card done until the fence is set" 3.1 -> 1.0 ms mean, p90 9.0 -> 2.2;
+/// picture clean. (A first reading had this reversed: the "A/B phase"
+/// line ends its phase, so the lines after it belong to the next one.)
 pub(crate) fn relay_on() -> bool {
     crate::toggled!("VICTORY_GATING_RELAY", on)
 }

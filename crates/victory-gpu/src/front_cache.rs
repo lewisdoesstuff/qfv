@@ -30,9 +30,9 @@ pub(crate) fn on() -> bool {
 /// vector itself, with its room, goes back to the pool. Before, the vector
 /// itself was kept, so the pool's next take started from nothing and grew
 /// again. Run 1040 (in-run A/B at the house, 4 clean cycles): scratch made
-/// per take 10.6% -> 6.8%, wall +0.1 +-0.3, process thread-ms +2.0 +-2.8
-/// (both null); landed under the submit-cuts rule (correct, not worse,
-/// picture clean).
+/// per take 14% -> under 0.1%, wall +0.1 +-0.3, process thread-ms +2.0
+/// +-2.8 (both null); landed under the submit-cuts rule (correct, not
+/// worse, picture clean).
 pub(crate) fn keep_copy() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_KEEP_COPY.with(Cell::get) {
