@@ -69,6 +69,103 @@ fn asked_system() -> bool {
     false
 }
 
+/// `VICTORY_LARGE_PAGES` (reaudit 12-01; on by default, `=0` off): mimalloc
+/// takes its memory in large OS pages (2 MiB) when the account holds "Lock
+/// pages in memory". Runs 1015 against 1027 and 1034 against 1030: -3 ms
+/// wall and -15 to -17 process thread-ms at the house; the picture is clean
+/// on 998865eca. mimalloc reads its options and takes the privilege in its
+/// own start-up callback, before `main`; so this switch is read in a TLS
+/// callback that runs before it (`.CRT$XLA1` sorts before mimalloc's and
+/// Rust's `.CRT$XLB`), which sets `MIMALLOC_ALLOW_LARGE_OS_PAGES=1` in the
+/// process environment unless the switch is 0 or the variable is set
+/// already. Without the privilege mimalloc falls back to normal pages
+/// (and says so on stderr); [`large_pages_line`] logs what was granted.
+#[cfg(all(windows, feature = "mimalloc", not(test)))]
+mod early {
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+
+    /// 0: the callback did not run, 1: it set the variable, 2: off by the
+    /// switch, 3: the variable was set already.
+    pub(super) static DID: AtomicU8 = AtomicU8::new(0);
+
+    fn variable(name: &[u16], value: &mut [u16; 8]) -> Option<usize> {
+        use windows_sys::Win32::System::Environment::GetEnvironmentVariableW;
+        // SAFETY: `name` ends in a 0 and the buffer's length is the one passed.
+        let n = unsafe { GetEnvironmentVariableW(name.as_ptr(), value.as_mut_ptr(), value.len() as u32) };
+        (n != 0).then_some(n as usize)
+    }
+
+    /// The TLS callback: at process attach only.
+    unsafe extern "system" fn at_start(_: *mut c_void, reason: u32, _: *mut c_void) {
+        use windows_sys::Win32::System::Environment::SetEnvironmentVariableW;
+        const DLL_PROCESS_ATTACH: u32 = 1;
+        if reason != DLL_PROCESS_ATTACH || DID.load(Relaxed) != 0 {
+            return;
+        }
+        const SWITCH: [u16; 20] = super::wide::<20>("VICTORY_LARGE_PAGES");
+        const MIMALLOC: [u16; 30] = super::wide::<30>("MIMALLOC_ALLOW_LARGE_OS_PAGES");
+        let mut value = [0u16; 8];
+        if variable(&SWITCH, &mut value) == Some(1) && value[0] == u16::from(b'0') {
+            DID.store(2, Relaxed);
+            return;
+        }
+        if variable(&MIMALLOC, &mut value).is_some() {
+            DID.store(3, Relaxed);
+            return;
+        }
+        const ONE: [u16; 2] = super::wide::<2>("1");
+        // SAFETY: both strings end in a 0.
+        unsafe { SetEnvironmentVariableW(MIMALLOC.as_ptr(), ONE.as_ptr()) };
+        DID.store(1, Relaxed);
+    }
+
+    #[used]
+    #[unsafe(link_section = ".CRT$XLA1")]
+    static AT_START: unsafe extern "system" fn(*mut c_void, u32, *mut c_void) = at_start;
+}
+
+/// With the allocator line: whether large pages were asked for and whether
+/// a fresh 8 MiB block landed in them (`QueryWorkingSetEx`, bit 23).
+#[cfg(all(windows, feature = "mimalloc"))]
+pub(crate) fn large_pages_line() {
+    use windows_sys::Win32::System::Memory::GetLargePageMinimum;
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    #[cfg(not(test))]
+    let did = early::DID.load(Relaxed);
+    #[cfg(test)]
+    let did = 0u8;
+    let asked = std::env::var_os("MIMALLOC_ALLOW_LARGE_OS_PAGES").is_some_and(|v| v != "0");
+    let block = vec![1u8; 8 << 20];
+    // SAFETY: plain data.
+    let mut info: PSAPI_WORKING_SET_EX_INFORMATION = unsafe { std::mem::zeroed() };
+    info.VirtualAddress = block.as_ptr() as *mut _;
+    // SAFETY: one entry of the size given; our own process.
+    let ok = unsafe {
+        K32QueryWorkingSetEx(GetCurrentProcess(), (&mut info as *mut PSAPI_WORKING_SET_EX_INFORMATION).cast(), size_of_val(&info) as u32)
+    } != 0;
+    // SAFETY: plain data the query filled in.
+    let large = ok && unsafe { info.VirtualAttributes.Flags } >> 23 & 1 != 0;
+    drop(block);
+    // SAFETY: a plain query.
+    let minimum = unsafe { GetLargePageMinimum() } >> 10;
+    tracing::info!(
+        "large OS pages (VICTORY_LARGE_PAGES, on by default; =0 off): {}; MIMALLOC_ALLOW_LARGE_OS_PAGES {}; a fresh 8 MiB block {} in large pages (the system's are {} KiB)",
+        match did {
+            1 => "on, set at start",
+            2 => "off by the switch",
+            3 => "the variable was set by whoever started us",
+            _ => "the start-up callback did not run",
+        },
+        u8::from(asked),
+        if large { "is" } else { "is not" },
+        minimum
+    );
+}
+
 /// Which allocator the Rust side uses, for the log.
 pub(crate) fn name() -> &'static str {
     if system() {
