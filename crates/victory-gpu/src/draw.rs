@@ -6238,7 +6238,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View, at: Option<u32>) -
     // noted, as `crate::readable_once` would pass it over next time.
     let buffer_ready = kind == ResourceType::Srv && once.is_some() && (seen || buffer_noted);
     match (view, kind) {
-        (View::Shader(resource, _), ResourceType::Srv) => {
+        (View::Shader(resource, view_desc), ResourceType::Srv) => {
             // The depth target the draw only tests is read in both ways at
             // once: both read states, which its preparation asks for too.
             let (tested, _) = TESTED_DEPTH.get();
@@ -6270,10 +6270,26 @@ fn readable(list: &HostList, kind: ResourceType, view: &View, at: Option<u32>) -
             // A view the title placed, in another format, in the memory of
             // a texture the host writes: that texture's texels, copied on
             // the host (title memory does not have them).
-            let alias = crate::resource::alias_of(*resource as This);
-            let aliased = alias
-                .as_ref()
-                .is_some_and(|source| crate::texture::alias(list, *resource as This, source.get()));
+            // `VICTORY_ALIAS_CAST`: such a view reads the source's host copy
+            // cast (as `descriptor::host::make` made it), so the source is
+            // what moves to the read state, and nothing is copied.
+            let cast = view_desc
+                .is_some()
+                .then(|| crate::resource::cast_source(*resource as This))
+                .flatten();
+            let alias = if cast.is_some() {
+                None
+            } else {
+                crate::resource::alias_of(*resource as This)
+            };
+            let aliased = cast.is_some()
+                || alias.as_ref().is_some_and(|source| {
+                    crate::texture::alias(list, *resource as This, source.get())
+                });
+            let read = cast.as_ref().map_or(*resource as This, |(source, _)| {
+                crate::resource::CASTS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                source.get()
+            });
             let described = if aliased {
                 None
             } else {
@@ -6286,9 +6302,9 @@ fn readable(list: &HostList, kind: ResourceType, view: &View, at: Option<u32>) -
             }
             // A depth texture shaders also write: what they wrote, first.
             list.twin_use(*resource as This, false, false);
-            crate::list::ensure_state(list, *resource as This, state);
+            crate::list::ensure_state(list, read, state);
             if passed {
-                if alias.is_some() || list.state_moves() != moves {
+                if alias.is_some() || cast.is_some() || list.state_moves() != moves {
                     crate::hot_count::add(&crate::readable_once::TEXTURE_COUNTS[2], 1);
                 }
             } else if once

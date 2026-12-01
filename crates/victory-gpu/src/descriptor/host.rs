@@ -4717,6 +4717,18 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
         }
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
+            // `VICTORY_ALIAS_CAST`: a view placed as R9G9B9E5 over a texture
+            // the host writes reads that texture's host copy, cast (no copy
+            // of its own; `draw` moves the source's state).
+            if let Some(words) = desc
+                && let Some((_held, source)) = crate::resource::cast_source(resource)
+            {
+                let mut d = srv_desc(words);
+                d.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
+                crate::desc_cache::srv(device, &source, Some(&d), at, false);
+                crate::resource::CASTS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Some(Some(source));
+            }
             if let Some((texture, stored)) = crate::resource::host_described(resource) {
                 // The title's views of textures with a stencil plane, as it
                 // describes them (format, dimension, component mapping, a

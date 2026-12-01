@@ -1413,6 +1413,101 @@ fn alias_find(this: This, quick: bool) -> Option<Held> {
     Some(Held(other))
 }
 
+/// Whether views placed in another format over textures the host writes
+/// are read through the source's host copy cast to their format instead of
+/// copied into a texture of their own (`VICTORY_ALIAS_CAST=1`, launch time,
+/// off; card plan #2, GPU agent 12-01). Run 999: all 91 alias copies a frame
+/// at the house are `R32_UINT` written and read as `R9G9B9E5_SHAREDEXP`
+/// (the packed light: sky, probes, bounce), 1.95 ms in timing mode, each
+/// two copies through a buffer and three barriers. Host copies made as
+/// `R32_UINT` then carry `R9G9B9E5_SHAREDEXP` among their castable formats
+/// (relaxed format casting; `cast_probe_tests`).
+#[cfg(windows)]
+pub(crate) fn cast_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_CAST").is_some_and(|v| v == "1"))
+}
+
+#[cfg(windows)]
+const R32_UINT: u32 = 42;
+#[cfg(windows)]
+const RGB9E5: u32 = 67;
+
+/// The private-data key that marks a host copy made with
+/// `R9G9B9E5_SHAREDEXP` castable.
+#[cfg(windows)]
+const CASTABLE: windows::core::GUID =
+    windows::core::GUID::from_u128(0x5f1c_2a3e_8b4d_4c1e_9a7f_2d6e_0b3c_9a51);
+
+/// Since the line: host copies made castable, views made cast, reads of
+/// cast views in lists, and views whose source's copy was not castable
+/// (made before the switch's textures, or refused a layout).
+#[cfg(windows)]
+pub(crate) static CASTS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// The barrier layout a texture made in legacy state `state` starts in, for
+/// the legacy states with one (`cast_probe_tests`: such a texture then
+/// takes legacy barriers from that state).
+#[cfg(windows)]
+fn layout_for(state: u32) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_LAYOUT> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    const SHADER_READS: u32 = 0x40 | 0x80;
+    Some(match state {
+        0 => D3D12_BARRIER_LAYOUT_COMMON,
+        0x4 => D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+        0x8 => D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+        0x400 => D3D12_BARRIER_LAYOUT_COPY_DEST,
+        0x800 => D3D12_BARRIER_LAYOUT_COPY_SOURCE,
+        s if s != 0 && s & !SHADER_READS == 0 => D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+        _ => return None,
+    })
+}
+
+/// For a view the title placed as `R9G9B9E5_SHAREDEXP` over a texture the
+/// host writes ([`alias_of`]): that texture, held, and its host copy, if
+/// the copy was made castable ([`cast_on`]).
+#[cfg(windows)]
+pub(crate) fn cast_source(
+    placed: This,
+) -> Option<(Held, windows::Win32::Graphics::Direct3D12::ID3D12Resource)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !cast_on() || placed.is_null() || pc_format(resource(placed).desc.format) != RGB9E5 {
+        return None;
+    }
+    let held = alias_of(placed)?;
+    let texture = host_resource(held.get())?.clone();
+    let mut size = 1u32;
+    let mut mark = 0u8;
+    // SAFETY: a live texture; one byte asked into ours.
+    let marked =
+        unsafe { texture.GetPrivateData(&CASTABLE, &mut size, Some((&raw mut mark).cast())) }
+            .is_ok();
+    if !marked {
+        CASTS[3].fetch_add(1, Relaxed);
+        return None;
+    }
+    Some((held, texture))
+}
+
+/// The line of [`CASTS`] (with [`cast_on`]).
+#[cfg(windows)]
+pub(crate) fn cast_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !cast_on() {
+        return;
+    }
+    let c: [u64; 4] = std::array::from_fn(|i| CASTS[i].swap(0, Relaxed));
+    let f = frames.max(1.0);
+    tracing::info!(
+        "alias views read cast (VICTORY_ALIAS_CAST): host copies made castable {}, views made cast {:.1} a frame, reads of them in lists {:.1} a frame, views over copies not castable {:.1} a frame",
+        c[0],
+        c[1] as f64 / f,
+        c[2] as f64 / f,
+        c[3] as f64 / f,
+    );
+}
+
 /// Whether host copies are made on first use. On by default;
 /// `VICTORY_LAZY_TEXTURES=0` makes each when the title creates its texture,
 /// as before.
@@ -3428,6 +3523,7 @@ fn host_texture_as(
     reserved: bool,
 ) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
     use windows::Win32::Graphics::Direct3D12::*;
+    use windows::core::Interface as _;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
     if desc.dimension == BUFFER {
         return None;
@@ -3497,9 +3593,71 @@ fn host_texture_as(
             )
         })
         .flatten();
+    // `VICTORY_ALIAS_CAST`: an R32_UINT copy (not in a shared heap) with
+    // R9G9B9E5_SHAREDEXP castable, made in the layout of its legacy start
+    // state, and marked.
+    let initial = crate::host::legal_for(d.flags, crate::host::texture_state(state));
+    let cast = (placed.is_none() && cast_on() && d.format == R32_UINT)
+        .then(|| layout_for(initial))
+        .flatten()
+        .zip(host.device.cast::<ID3D12Device10>().ok());
+    let castable = [windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(
+        RGB9E5 as i32,
+    )];
     let made = if let Some(placed) = placed {
         texture = Some(placed);
         Ok(())
+    } else if let Some((layout, device10)) = &cast {
+        if reserved {
+            d.layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE.0 as u32;
+        }
+        // SAFETY: as below; the description has the host layout.
+        let d0 = unsafe { *(&raw const d).cast::<D3D12_RESOURCE_DESC>() };
+        let d1 = D3D12_RESOURCE_DESC1 {
+            Dimension: d0.Dimension,
+            Alignment: d0.Alignment,
+            Width: d0.Width,
+            Height: d0.Height,
+            DepthOrArraySize: d0.DepthOrArraySize,
+            MipLevels: d0.MipLevels,
+            Format: d0.Format,
+            SampleDesc: d0.SampleDesc,
+            Layout: d0.Layout,
+            Flags: d0.Flags,
+            ..Default::default()
+        };
+        let clear_ptr = clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast());
+        // SAFETY: descriptions of our own; the out pointer is ours.
+        let r = unsafe {
+            if reserved {
+                device10.CreateReservedResource2(
+                    &d0,
+                    *layout,
+                    None,
+                    None::<&ID3D12ProtectedResourceSession>,
+                    Some(&castable),
+                    &mut texture,
+                )
+            } else {
+                device10.CreateCommittedResource3(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &d1,
+                    *layout,
+                    clear_ptr,
+                    None::<&ID3D12ProtectedResourceSession>,
+                    Some(&castable),
+                    &mut texture,
+                )
+            }
+        };
+        if let (Ok(()), Some(t)) = (&r, &texture) {
+            let mark = 1u8;
+            // SAFETY: a live texture; one byte of ours.
+            let _ = unsafe { t.SetPrivateData(&CASTABLE, 1, Some((&raw const mark).cast())) };
+            CASTS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        r
     } else if reserved {
         // The card's own layout of 64 KiB tiles, which a reserved texture
         // must have.
