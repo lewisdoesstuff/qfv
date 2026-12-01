@@ -1,4 +1,4 @@
-//! `VICTORY_SWEEP_THREAD` (toggled!, off): the once-a-second sweep
+//! `VICTORY_SWEEP_THREAD` (toggled!, on by default; =0 off, run 969): the once-a-second sweep
 //! ([`super::sweep`]) on a thread of its own, `victory-sweep`, instead of on
 //! the submitting thread before a submission with nothing in the air (cpath,
 //! main 12-01; cpath/card-ours-sizing-2026-12-01.md §5).
@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 /// Whether the sweep runs on its own thread.
 pub(super) fn on() -> bool {
-    crate::toggled!("VICTORY_SWEEP_THREAD")
+    crate::toggled!("VICTORY_SWEEP_THREAD", on)
 }
 
 /// One sweep at a time.
