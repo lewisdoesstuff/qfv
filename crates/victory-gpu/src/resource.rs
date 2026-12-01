@@ -2470,6 +2470,84 @@ pub(crate) static BUDGET_AGES: [std::sync::atomic::AtomicU64; 30] =
 pub(crate) static TARGET_COUNTS: [std::sync::atomic::AtomicU64; 11] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 11];
 
+/// The physical pages a title range shows, from the kernel side (xmem's
+/// page table; set by victory-hle): appends each page's key (section,
+/// page) under `[address, address + len)`, in order, for those mapped.
+/// The console aliases transient targets by mapping the same physical
+/// pages at several addresses, so sharing is found by page, not address.
+static PHYSICAL_OF: std::sync::OnceLock<fn(usize, usize, &mut Vec<(usize, usize)>)> =
+    std::sync::OnceLock::new();
+
+/// Set by victory-hle's xmem module (as `set_title_alias_writer`).
+pub fn set_physical_pages_of(of: fn(usize, usize, &mut Vec<(usize, usize)>)) {
+    let _ = PHYSICAL_OF.set(of);
+}
+
+/// The last sweep's copies the host renders to or writes, as `(title
+/// start, title end, host bytes)`, for the line's grouping by physical page
+/// (done there, outside the textures' lock).
+#[cfg(windows)]
+static TARGET_RANGES: std::sync::Mutex<Vec<(u64, u64, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// Of copies each over a set of physical pages `(page keys, host bytes)`:
+/// those sharing a page with another, grouped (transitively). Returns as
+/// [`shared_memory`]: copies in such groups, their host bytes, the bytes
+/// of the distinct pages the groups span (`page` bytes each), what one
+/// host allocation per group as big as its pages (never below its largest
+/// copy) would save, and the groups.
+pub(crate) fn shared_pages(copies: &[(Vec<(usize, usize)>, u64)], page: u64) -> [u64; 5] {
+    let n = copies.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    let mut first: std::collections::HashMap<(usize, usize), usize> =
+        std::collections::HashMap::new();
+    for (i, (pages, _)) in copies.iter().enumerate() {
+        for &key in pages {
+            match first.get(&key) {
+                Some(&j) => {
+                    let (a, b) = (root(&mut parent, i), root(&mut parent, j));
+                    if a != b {
+                        parent[a] = b;
+                    }
+                }
+                None => {
+                    first.insert(key, i);
+                }
+            }
+        }
+    }
+    // Per group: copies, bytes, largest, distinct pages.
+    let mut groups: std::collections::HashMap<
+        usize,
+        (u64, u64, u64, std::collections::HashSet<(usize, usize)>),
+    > = std::collections::HashMap::new();
+    for (i, (pages, bytes)) in copies.iter().enumerate() {
+        let g = groups.entry(root(&mut parent, i)).or_default();
+        g.0 += 1;
+        g.1 += bytes;
+        g.2 = g.2.max(*bytes);
+        g.3.extend(pages.iter().copied());
+    }
+    let mut out = [0u64; 5];
+    for (copies, bytes, largest, pages) in groups.into_values() {
+        if copies > 1 {
+            let span = pages.len() as u64 * page;
+            out[0] += copies;
+            out[1] += bytes;
+            out[2] += span;
+            out[3] += bytes.saturating_sub(span.max(largest));
+            out[4] += 1;
+        }
+    }
+    out
+}
+
 /// Of copies over title memory `(start, end, host bytes)`: those whose
 /// memory overlaps another's, grouped by overlap. Returns copies in such
 /// groups, their host bytes, the bytes of title memory the groups span,
@@ -2542,6 +2620,33 @@ pub(crate) fn tex_budget_line() {
         mb(t[8]),
         mb(t[9])
     );
+    // The same copies grouped by the physical pages their title memory
+    // shows (outside the textures' lock; the kernel side's table).
+    if let Some(of) = PHYSICAL_OF.get() {
+        let ranges = TARGET_RANGES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let copies: Vec<(Vec<(usize, usize)>, u64)> = ranges
+            .iter()
+            .map(|&(start, end, bytes)| {
+                let mut pages = Vec::new();
+                of(start as usize, (end - start) as usize, &mut pages);
+                (pages, bytes)
+            })
+            .collect();
+        let unmapped = copies.iter().filter(|(p, _)| p.is_empty()).count();
+        let p = shared_pages(&copies, 64 << 10);
+        tracing::info!(
+            "texture budget count, the same copies by the physical pages their title memory shows: {} copies in {} groups share pages, {} MB of copies over {} MB of pages, sharing them would save {} MB; {} copies over memory with no physical page known",
+            p[0],
+            p[4],
+            mb(p[1]),
+            mb(p[2]),
+            mb(p[3]),
+            unmapped
+        );
+    }
     let filled = KINDS[1].load(Relaxed);
     let all = HOST_TEXTURES[1].load(Relaxed);
     tracing::info!(
@@ -2699,7 +2804,8 @@ pub(crate) fn let_go_idle() {
         for (c, n) in BUDGET_AGES.iter().zip(ages) {
             c.store(n, Relaxed);
         }
-        let shared = shared_memory(target_ranges);
+        let shared = shared_memory(target_ranges.clone());
+        *TARGET_RANGES.lock().unwrap_or_else(|e| e.into_inner()) = target_ranges;
         for (c, n) in TARGET_COUNTS.iter().zip(targets.into_iter().chain(shared)) {
             c.store(n, Relaxed);
         }
@@ -4161,6 +4267,29 @@ mod tests {
         // 18 - 10 for the first group; 6 - max(2, 3) for the second.
         assert_eq!(saving, 8 * M + 3 * M);
         assert_eq!(shared_memory(Vec::new()), [0; 5]);
+    }
+
+    /// Copies are grouped through any shared physical page, transitively
+    /// (A shares with B, B with C), wherever their addresses are; a copy
+    /// sharing nothing is not counted.
+    #[test]
+    fn targets_sharing_physical_pages_are_grouped_transitively() {
+        const P: u64 = 1 << 16;
+        let s = 0x1000usize; // one section
+        let copies = vec![
+            (vec![(s, 0), (s, 1)], 3 * P),
+            (vec![(s, 1), (s, 2)], 2 * P),
+            (vec![(s, 2), (s, 3)], 2 * P),
+            (vec![(s, 9)], P),
+            // Another section, page 0: not the first's page 0.
+            (vec![(s + 1, 0)], P),
+            (Vec::new(), 5 * P),
+        ];
+        let [copies, bytes, span, saving, groups] = shared_pages(&copies, P);
+        assert_eq!((copies, groups), (3, 1));
+        assert_eq!(bytes, 7 * P);
+        assert_eq!(span, 4 * P);
+        assert_eq!(saving, 3 * P);
     }
 
     type Release = extern "system" fn(This) -> u32;

@@ -425,6 +425,8 @@ pub use known_writes::{
     title_page_unmapped,
 };
 #[cfg(windows)]
+pub use resource::set_physical_pages_of;
+#[cfg(windows)]
 pub use watch::{
     Remapping, Writing as KernelWrite, lock_waits, set_title_alias_writer, title_memory_committed,
     title_memory_reading, title_memory_remap_counted, title_memory_remapped,

@@ -1640,10 +1640,28 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
     moved.into()
 }
 
+/// The physical pages `[address, address + len)` shows, for the GPU
+/// side's count of targets sharing memory (`victory_gpu::set_physical_pages_of`):
+/// each mapped page's key (its section and index there), in address order.
+fn physical_pages_of(address: usize, len: usize, out: &mut Vec<(usize, usize)>) {
+    let physical = physical();
+    let end = address.saturating_add(len);
+    let mut at = address & !(PAGE - 1);
+    while at < end {
+        if let Some((&start, (view_len, slice))) = physical.views.range(..=at).next_back()
+            && at < start + view_len
+        {
+            out.push(slice.key((at - start) / PAGE));
+        }
+        at += PAGE;
+    }
+}
+
 pub(crate) fn module() -> HleModule {
     // Our copy-back of what shaders wrote goes in through the sections,
     // past the GPU side's guards (`victory_gpu::set_title_alias_writer`).
     victory_gpu::set_title_alias_writer(write_alias);
+    victory_gpu::set_physical_pages_of(physical_pages_of);
     HleModule {
         name: "xmem",
         dlls: &["xmem.dll"],
