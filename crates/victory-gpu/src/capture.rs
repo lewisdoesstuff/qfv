@@ -230,11 +230,32 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
     }
 }
 
-/// Whether frame `n` is saved: in release builds only the frame
-/// `capture-now` asked for.
+/// Whether frame `n` is saved: in release builds the frame `capture-now`
+/// asked for, and those named in `VICTORY_CAPTURE_FRAMES` ([`named`]).
 #[cfg(not(feature = "diagnostics"))]
 pub(crate) fn wanted(n: u64) -> bool {
-    n != 0 && TRIGGERED.load(std::sync::atomic::Ordering::Relaxed) == n && folder().is_some()
+    n != 0
+        && (TRIGGERED.load(std::sync::atomic::Ordering::Relaxed) == n || named(n))
+        && folder().is_some()
+}
+
+/// Release builds: whether frame `n` is named in `VICTORY_CAPTURE_FRAMES`
+/// (its picture is saved; nothing is traced). Unset, as in every run that
+/// does not ask, nothing is: one load and an empty list a present. For
+/// pictures of a scene the runner's `capture-now` comes too late for (the
+/// opening cutscene runs during the settle; run 1054 asked for 116 frames
+/// of a release exe and got its one end capture).
+#[cfg(not(feature = "diagnostics"))]
+fn named(n: u64) -> bool {
+    static LIST: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| {
+        std::env::var("VICTORY_CAPTURE_FRAMES")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|f| f.trim().parse().ok())
+            .collect()
+    })
+    .contains(&n)
 }
 
 /// Whether frame `n` is saved.
