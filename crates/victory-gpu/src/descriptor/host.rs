@@ -1085,7 +1085,10 @@ pub(crate) fn device_removed() -> Option<String> {
         if last != u64::MAX && now.saturating_sub(last) < 1 {
             return None;
         }
-        if LAST_MS.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+        if LAST_MS
+            .compare_exchange(last, now, Relaxed, Relaxed)
+            .is_err()
+        {
             return None;
         }
     }

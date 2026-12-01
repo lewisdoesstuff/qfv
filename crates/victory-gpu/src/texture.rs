@@ -2667,7 +2667,10 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
             i += 1;
             continue;
         }
-        let end = known[i..].iter().position(|&k| k).map_or(known.len(), |n| i + n);
+        let end = known[i..]
+            .iter()
+            .position(|&k| k)
+            .map_or(known.len(), |n| i + n);
         let asked = crate::page_cache::generation();
         let (t, n) = readable_asked((first + i) * KERNEL_PAGE, (end - i) * KERNEL_PAGE, all);
         there += t;

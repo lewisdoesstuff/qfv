@@ -379,16 +379,16 @@ mod switches;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod t2census;
 // `VICTORY_EI_DIAG` (diagnostics): indirect commands' ranges at recording and release.
+#[cfg(windows)]
+mod buffer_pool;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod ei_diag;
+#[cfg(windows)]
+mod page_cache;
 #[cfg(windows)]
 mod tex_by_write;
 #[cfg(windows)]
 mod texback;
-#[cfg(windows)]
-mod buffer_pool;
-#[cfg(windows)]
-mod page_cache;
 #[cfg(windows)]
 mod texheap;
 #[cfg(windows)]

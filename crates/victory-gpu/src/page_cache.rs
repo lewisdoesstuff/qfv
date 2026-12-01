@@ -71,7 +71,11 @@ fn check_every() -> u64 {
         std::env::var("VICTORY_PAGE_CACHE_CHECK")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(if cfg!(feature = "diagnostics") && !cfg!(test) { 256 } else { 0 })
+            .unwrap_or(if cfg!(feature = "diagnostics") && !cfg!(test) {
+                256
+            } else {
+                0
+            })
     })
 }
 
@@ -191,7 +195,11 @@ pub(crate) fn forget(at: usize, len: usize) {
         };
         // The pages of the block in the range.
         let lo = if block == b0 { first % BLOCK_PAGES } else { 0 };
-        let hi = if block == b1 { last % BLOCK_PAGES } else { BLOCK_PAGES - 1 };
+        let hi = if block == b1 {
+            last % BLOCK_PAGES
+        } else {
+            BLOCK_PAGES - 1
+        };
         let mask = ((1u32 << (hi + 1)) - (1u32 << lo)) as u16;
         entry.0 &= !mask;
         if entry.0 == 0 {

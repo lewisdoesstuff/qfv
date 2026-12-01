@@ -119,9 +119,8 @@ trait Source: Send {
 /// buttons, sticks and triggers ([`fallback`]), left/right Shift, Ctrl and
 /// Alt, and space.
 const QUIET_KEYS: [u8; 31] = [
-    0x1B, 0x09, 0x0D, 0x08, b'X', b'Y', 0x26, 0x28, 0x25, 0x27, b'Q', b'E', b'F', b'H', b'W',
-    b'A', b'S', b'D', b'I', b'J', b'K', b'L', b'Z', b'C', 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5,
-    0x20,
+    0x1B, 0x09, 0x0D, 0x08, b'X', b'Y', 0x26, 0x28, 0x25, 0x27, b'Q', b'E', b'F', b'H', b'W', b'A',
+    b'S', b'D', b'I', b'J', b'K', b'L', b'Z', b'C', 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x20,
 ];
 
 fn fallback(keys: &[KeyState]) -> PadState {

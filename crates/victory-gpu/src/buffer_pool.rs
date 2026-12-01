@@ -209,17 +209,26 @@ mod tests {
         let raw = a.buffer().as_raw() as usize;
         give_all(&mut vec![a]);
         let (b, again) = upload(host, 70 << 10).unwrap();
-        assert_eq!(b.buffer().as_raw() as usize, raw, "the same class: the same buffer");
+        assert_eq!(
+            b.buffer().as_raw() as usize,
+            raw,
+            "the same class: the same buffer"
+        );
         assert_eq!(again, data, "still mapped where it was");
         let (c, _) = upload(host, 300 << 10).unwrap();
         assert_ne!(c.buffer().as_raw() as usize, raw, "another class");
         let r = read_back(host, 1000).unwrap();
         let back = r.buffer().as_raw() as usize;
         give_all(&mut vec![b, c, r]);
-        assert_eq!(read_back(host, 4096).unwrap().buffer().as_raw() as usize, back);
+        assert_eq!(
+            read_back(host, 4096).unwrap().buffer().as_raw() as usize,
+            back
+        );
         // The cap: 16 MiB buffers past 128 MiB are dropped.
         let before = COUNTS[4].load(Relaxed);
-        let many: Vec<Held> = (0..9).filter_map(|_| upload(host, 16 << 20).map(|u| u.0)).collect();
+        let many: Vec<Held> = (0..9)
+            .filter_map(|_| upload(host, 16 << 20).map(|u| u.0))
+            .collect();
         give_all(&mut { many });
         assert!(COUNTS[4].load(Relaxed) > before);
         assert!(kept()[0] <= MOST_BYTES);
