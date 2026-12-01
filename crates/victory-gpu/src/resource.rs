@@ -1444,10 +1444,12 @@ const CASTABLE: windows::core::GUID =
 /// (made before the switch's textures, or refused a layout); then draws
 /// and dispatches that read a cast view of a texture they also write
 /// (unordered access or target), and such textures (`draw`
-/// `cast_draw_use`): the copy gave those a snapshot of their own.
+/// `cast_draw_use`): the copy gave those a snapshot of their own; then
+/// look-ups of views left to the copy because their source has several
+/// levels.
 #[cfg(windows)]
-pub(crate) static CASTS: [std::sync::atomic::AtomicU64; 6] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+pub(crate) static CASTS: [std::sync::atomic::AtomicU64; 7] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 7];
 
 /// Texture `this` as the title describes it, for the cast count's log.
 #[cfg(windows)]
@@ -1498,6 +1500,14 @@ pub(crate) fn cast_source(
         return None;
     }
     let held = alias_of(placed)?;
+    // A source of several levels keeps the copy: run 1016 found draws that
+    // read one level of such a texture through a cast view while writing
+    // another (the 2048x456 four-level atlas, ~1 a frame), which the copy
+    // gives a snapshot of its own (main 12-01, card plan #2 (b)).
+    if resource(held.get()).desc.mip_levels > 1 {
+        CASTS[6].fetch_add(1, Relaxed);
+        return None;
+    }
     let texture = host_resource(held.get())?.clone();
     let mut size = 1u32;
     let mut mark = 0u8;
@@ -1519,16 +1529,17 @@ pub(crate) fn cast_line(frames: f64) {
     if !cast_on() {
         return;
     }
-    let c: [u64; 6] = std::array::from_fn(|i| CASTS[i].swap(0, Relaxed));
+    let c: [u64; 7] = std::array::from_fn(|i| CASTS[i].swap(0, Relaxed));
     let f = frames.max(1.0);
     tracing::info!(
-        "alias views read cast (VICTORY_ALIAS_CAST): host copies made castable {}, views made cast {:.1} a frame, reads of them in lists {:.1} a frame, views over copies not castable {:.1} a frame; draws reading a cast view of a texture they also write {:.1} a frame ({:.1} such textures)",
+        "alias views read cast (VICTORY_ALIAS_CAST): host copies made castable {}, views made cast {:.1} a frame, reads of them in lists {:.1} a frame, views over copies not castable {:.1} a frame; draws reading a cast view of a texture they also write {:.1} a frame ({:.1} such textures); look-ups left to the copy (source of several levels) {:.1} a frame",
         c[0],
         c[1] as f64 / f,
         c[2] as f64 / f,
         c[3] as f64 / f,
         c[4] as f64 / f,
         c[5] as f64 / f,
+        c[6] as f64 / f,
     );
 }
 
