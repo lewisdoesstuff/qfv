@@ -17,7 +17,9 @@ fn warp_arena(len: usize) -> Option<(&'static Host, usize)> {
         .and_then(|a| unsafe { a.GetDesc1() }.ok())
         .is_some_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0);
     if !software || !crate::vram_home::on() {
-        crate::test_child::run_self_in_child(
+        crate::test_child::run_in_child(
+            "home_consts",
+            &["home_consts_tests::gpu_"],
             &[("VICTORY_D3D12_WARP", "1")],
             "not the software adapter, or no home memory",
         );

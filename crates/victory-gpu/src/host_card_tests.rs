@@ -21,19 +21,30 @@ use super::*;
 mod queue2_tests {
     use super::*;
 
-    /// What a child running one of these tests gets (`crate::test_child`)
-    /// when its own process lacks it: the software adapter and the copy
-    /// in the card's memory, and the relay for the ones that need it.
-    fn queue2_env() -> Vec<(&'static str, &'static str)> {
-        let mut env = vec![
-            ("VICTORY_D3D12_WARP", "1"),
-            ("VICTORY_CARD_BUFFERS_MIN_MB", "1"),
-        ];
-        let test = std::thread::current().name().unwrap_or_default().to_owned();
-        if test.contains("gpu_rounds_wait") || test.contains("piece_fetched") {
-            env.push(("VICTORY_RELAY", "2"));
-        }
-        env
+    /// Whether the host device is the software adapter.
+    fn software() -> bool {
+        host()
+            .and_then(|h| h.adapter.as_ref())
+            // SAFETY: a plain query.
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .is_some_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0)
+    }
+
+    /// A test of this module that its own process cannot run (`why`): the
+    /// module's `gpu_` tests run once in a child with the software adapter,
+    /// the copy in the card's memory and the relay (`crate::test_child`;
+    /// one child for all of them: a device each cost the GPU lock ~15 s).
+    fn queue2_child(why: &str) {
+        crate::test_child::run_in_child(
+            "queue2_tests",
+            &["queue2_tests::gpu_"],
+            &[
+                ("VICTORY_D3D12_WARP", "1"),
+                ("VICTORY_CARD_BUFFERS_MIN_MB", "1"),
+                ("VICTORY_RELAY", "2"),
+            ],
+            why,
+        );
     }
 
     /// `memory[to] = memory[from] + add`, after `spin` steps.
@@ -99,10 +110,11 @@ mod queue2_tests {
     )]
     fn gpu_rounds_wait_for_a_held_send_and_complete_once_it_goes() {
         with_pipe(|| {
-            if !late() || !relay() || host().is_none() {
-                crate::test_child::run_self_in_child(
-                    &queue2_env(),
-                    "not sent ahead through the relay (VICTORY_RELAY=2)",
+            // (The software adapter asked here too: the rounds run on a
+            // thread of their own, which cannot ask for a child.)
+            if !late() || !relay() || !software() {
+                queue2_child(
+                    "not sent ahead through the relay (VICTORY_RELAY=2), or not the software adapter",
                 );
                 return;
             }
@@ -197,10 +209,7 @@ mod queue2_tests {
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
             .is_some_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0);
         if !software {
-            crate::test_child::run_self_in_child(
-                &queue2_env(),
-                "the host device is not the software adapter",
-            );
+            queue2_child("the host device is not the software adapter");
             return None;
         }
         let texture = crate::resource::test_texture(SIDE as u64, SIDE as u32);
@@ -309,10 +318,7 @@ mod queue2_tests {
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
             .is_some_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0);
         if !software {
-            crate::test_child::run_self_in_child(
-                &queue2_env(),
-                "the host device is not the software adapter",
-            );
+            queue2_child("the host device is not the software adapter");
             return;
         }
         const PIECE: usize = 64 << 10;
@@ -345,10 +351,7 @@ mod queue2_tests {
             "the copy's bias"
         );
         if !shadow.carded() {
-            crate::test_child::run_self_in_child(
-                &queue2_env(),
-                "the copy is not in the card's memory",
-            );
+            queue2_child("the copy is not in the card's memory");
             return;
         }
         let code = compile(ADD, windows::core::s!("main"), windows::core::s!("cs_5_1"))
@@ -546,10 +549,7 @@ void main() {
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
             .is_some_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0);
         if !software {
-            crate::test_child::run_self_in_child(
-                &queue2_env(),
-                "the host device is not the software adapter",
-            );
+            queue2_child("the host device is not the software adapter");
             return;
         }
         // Either copy queue: the fork's (`VICTORY_QUEUE2` bit 1) or the
@@ -557,10 +557,7 @@ void main() {
         if !relay()
             || !(crate::queue2::second().is_some_and(|s| s.fetches()) || crate::copy_queue::on())
         {
-            crate::test_child::run_self_in_child(
-                &queue2_env(),
-                "fetches do not go to a copy queue beside the relay",
-            );
+            queue2_child("fetches do not go to a copy queue beside the relay");
             return;
         }
         const PIECE: usize = 64 << 10;
@@ -583,10 +580,7 @@ void main() {
         crate::shadow::register(0x52_5252, title as u64, LEN as u64);
         let shadow = crate::shadow::find(title as u64, LEN as u64).expect("a host copy");
         if !shadow.carded() {
-            crate::test_child::run_self_in_child(
-                &queue2_env(),
-                "the copy is not in the card's memory",
-            );
+            queue2_child("the copy is not in the card's memory");
             return;
         }
         let code = compile(
@@ -784,7 +778,9 @@ void main() {
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
             .is_some_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0);
         if !software {
-            crate::test_child::run_self_in_child(
+            crate::test_child::run_in_child(
+                "copy_order",
+                &["copy_order::gpu_"],
                 &[("VICTORY_D3D12_WARP", "1")],
                 "the host device is not the software adapter",
             );
@@ -966,7 +962,9 @@ void main() {
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
             .is_some_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0);
         if !software {
-            crate::test_child::run_self_in_child(
+            crate::test_child::run_in_child(
+                "copy_order",
+                &["copy_order::gpu_"],
                 &[("VICTORY_D3D12_WARP", "1")],
                 "the host device is not the software adapter",
             );

@@ -25,7 +25,15 @@ const VIEWS: [(&str, &str); 2] = [("VICTORY_RECORD_VIEWS", "1"), ("VICTORY_SLOT_
 #[test]
 fn gpu_the_sync_puts_an_entry_in_the_map_and_its_grave_takes_it_out() {
     if !record_views::on() {
-        crate::test_child::run_self_in_child(&VIEWS, "VICTORY_RECORD_VIEWS is off");
+        crate::test_child::run_in_child(
+            "record_views",
+            &[
+                "record_views_tests::gpu_the_sync_puts",
+                "record_views_tests::gpu_a_buffer_written",
+            ],
+            &VIEWS,
+            "VICTORY_RECORD_VIEWS is off",
+        );
         return;
     }
     let Some(heap) = HostHeap::new(false, 64) else {
@@ -83,7 +91,15 @@ void main() { outp.Store(slot * 4, data.Load(0)); }
 #[test]
 fn gpu_a_buffer_written_between_two_draws_is_seen_by_the_second() {
     if !record_views::on() {
-        crate::test_child::run_self_in_child(&VIEWS, "VICTORY_RECORD_VIEWS is off");
+        crate::test_child::run_in_child(
+            "record_views",
+            &[
+                "record_views_tests::gpu_the_sync_puts",
+                "record_views_tests::gpu_a_buffer_written",
+            ],
+            &VIEWS,
+            "VICTORY_RECORD_VIEWS is off",
+        );
         return;
     }
     let Some(host) = host() else {

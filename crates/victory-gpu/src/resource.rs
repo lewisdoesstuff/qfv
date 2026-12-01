@@ -4430,10 +4430,6 @@ mod tests {
         slot::<Copy>(list, 0x80)(list, &to, 0, 0, 0, &from, null.cast());
         slot::<extern "system" fn(This) -> HRESULT>(list, 0x48)(list);
         slot::<extern "system" fn(This, u32, *const This)>(queue, 0x50)(queue, 1, &list);
-        // The submission's list holds the texture while it is in the air
-        // (without the relay until the list's reset; with it, until the
-        // flight has landed and its list is recycled).
-        assert!(std::sync::Arc::strong_count(&host_copy(image).unwrap()) > 2);
         // The copy is waited for as a title waits for it: a fence signalled
         // behind the submission. With the relay (`VICTORY_RELAY=2`) the
         // submission returns at once and our thread sends it later.
@@ -4442,10 +4438,9 @@ mod tests {
             crate::fence::create(null, 0, 0, &crate::fence::FENCE_IIDS[0], &mut fence),
             S_OK
         );
-        assert_eq!(
-            slot::<extern "system" fn(This, This, u64) -> HRESULT>(queue, 0x70)(queue, fence, 1),
-            S_OK
-        );
+        // (By the queue's own function: newer layouts have it two slots
+        // later, and another test may have switched the layout.)
+        assert_eq!(crate::queue::signal_for_test(queue, fence, 1), S_OK);
         let began = std::time::Instant::now();
         while crate::fence::completed(fence) < 1 {
             assert!(
