@@ -79,7 +79,7 @@ impl Heap {
     }
 
     /// The descriptors the title's heap holds.
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     pub(crate) fn count(&self) -> u32 {
         self.desc.count
     }
