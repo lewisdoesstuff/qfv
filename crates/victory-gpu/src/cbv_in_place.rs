@@ -27,12 +27,31 @@
 //! is fixed for its life, the list's refresh step holds it until the list
 //! has run, and the slot keeps its buffer (`HostHeap::constant_in`), so the
 //! sweep of idle copies passes it by.
+//!
+//! `VICTORY_CBV_KINDS` (toggled!, off; cbv-in-place-kinds-2026-12-01.md):
+//! in mode `card`, two more kinds of copy are read in place. Since S3.1
+//! (run 824) the house's ~16k table constant buffers a frame lie in them
+//! and were refused as "in the PC's memory":
+//! - S3.1's table copies (`Shadow::is_table`): the C4 table's tiles, the
+//!   card's memory. A submission's CPU steps run before `c4table::flush`
+//!   pushes their pages, ahead of its lists, as for every reader of the
+//!   table.
+//! - The ring's arena (`vram_home`, `VICTORY_RING_HOME`): PC memory the
+//!   card reads where it is, as it reads the fill's upload memory today
+//!   and as `draw::root_view` has read root constant buffers all along.
+//!
+//! Class C stays with `crate::home_consts` (H1's hazard). Not with renderer
+//! port 5's raw views (`VICTORY_PORT_CBV=1`), which take offsets in the
+//! copy's own buffer. The constants are on 16 bytes: read in place they
+//! need `VICTORY_PORT_CBV=aligned`.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Weak};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::HostList;
+use crate::shadow::Shadow;
 
 /// 0: off; 1: copies in the card's memory; 2: every copy.
 pub(crate) fn mode() -> u8 {
@@ -46,10 +65,72 @@ pub(crate) fn mode() -> u8 {
     )
 }
 
+/// `VICTORY_CBV_KINDS`: table copies and the ring's arena read in place in
+/// mode `card` (see the module's doc).
+pub(crate) fn kinds() -> bool {
+    crate::toggled!("VICTORY_CBV_KINDS")
+}
+
+/// Kinds of copy, for [`readable_here`] and the counts.
+const K_CARD: usize = 0;
+const K_TABLE: usize = 1;
+const K_RING: usize = 2;
+const K_CLASS_C: usize = 3;
+const K_PC: usize = 4;
+const KINDS: usize = 5;
+
+/// The kind of `shadow`, which holds `[address, address + size)`.
+fn kind_of(shadow: &Shadow, address: u64, size: u32) -> usize {
+    let (at, len) = (address as usize, size.max(1) as usize);
+    if shadow.carded() {
+        K_CARD
+    } else if shadow.is_table() {
+        K_TABLE
+    } else if shadow.is_placed() && crate::vram_home::ring_inside(at, len) {
+        K_RING
+    } else if crate::vram_home::class_c_inside(at, len) {
+        K_CLASS_C
+    } else {
+        K_PC
+    }
+}
+
+/// Whether mode `mode` reads constants in place from a copy of `kind`
+/// (class C aside: `crate::home_consts`).
+fn readable_here(mode: u8, kind: usize) -> bool {
+    readable_with(mode, kind, crate::port_cbv::on(), kinds())
+}
+
+/// [`readable_here`] with the switches given: `raw` renderer port 5's raw
+/// views, `kinds` [`kinds`].
+fn readable_with(mode: u8, kind: usize, raw: bool, kinds: bool) -> bool {
+    mode == 2 || kind == K_CARD || (matches!(kind, K_TABLE | K_RING) && !raw && kinds)
+}
+
+/// Whether a constant buffer [`placed_at`] answered for may still be bound
+/// where it said: false once its copy is let go (a table copy's tiles are
+/// nulled at the next flush). The ring's arena lives as long as the
+/// process: its token never fails. One load to ask.
+#[derive(Clone)]
+pub(crate) struct Token(Option<Weak<Shadow>>);
+
+impl Token {
+    // Asked by homes (cpath's `homes::end` and bind) once they use it.
+    #[allow(dead_code)]
+    pub(crate) fn still(&self) -> bool {
+        self.0.as_ref().is_none_or(|w| w.strong_count() > 0)
+    }
+}
+
 /// Since the last report: placed in place; filled because there is no
 /// copy, the copy is in the PC's memory (`card`), the address is not
 /// aligned, the view runs past the copy.
 static COUNT: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// Since the last report, by kind of copy: placed, refused for its kind,
+/// not aligned (or the padded view over 64 KiB or before its buffer), past
+/// the copy's end.
+static BY_KIND: [[AtomicU64; 4]; KINDS] = [const { [const { AtomicU64::new(0) }; 4] }; KINDS];
 
 /// If the card can read `[address, address + size)` in place: refreshes it
 /// for `list` and returns the GPU address and the buffer that holds it.
@@ -62,14 +143,13 @@ pub(crate) fn place(list: &HostList, address: u64, size: u32) -> Option<(u64, ID
         COUNT[1].fetch_add(1, Relaxed);
         return None;
     };
+    let kind = kind_of(&shadow, address, size);
     // `crate::home_consts`: class C is the card's own memory; with the
     // recording's switch its constants are read where they are.
-    let home = mode == 1
-        && !shadow.carded()
-        && crate::vram_home::class_c_inside(address as usize, size.max(1) as usize)
-        && list.home_constants();
-    if mode == 1 && !shadow.carded() && !home {
+    let home = mode == 1 && kind == K_CLASS_C && !shadow.carded() && list.home_constants();
+    if !readable_here(mode, kind) && !home {
         COUNT[2].fetch_add(1, Relaxed);
+        BY_KIND[kind][1].fetch_add(1, Relaxed);
         return None;
     }
     // H1b: past its copy's end is no matter in class C, whose arena is one
@@ -84,6 +164,7 @@ pub(crate) fn place(list: &HostList, address: u64, size: u32) -> Option<(u64, ID
         }
         Err(why) => {
             COUNT[why].fetch_add(1, Relaxed);
+            BY_KIND[kind][if why == 4 { 3 } else { 2 }].fetch_add(1, Relaxed);
             return None;
         }
         Ok(()) => {}
@@ -91,6 +172,7 @@ pub(crate) fn place(list: &HostList, address: u64, size: u32) -> Option<(u64, ID
     if home {
         crate::home_consts::add(crate::home_consts::C_IN_PLACE, 1);
     }
+    BY_KIND[kind][0].fetch_add(1, Relaxed);
     let gpu = shadow.gpu(address);
     shadow.refresh(list, address, u64::from(size));
     #[cfg(feature = "diagnostics")]
@@ -104,18 +186,21 @@ pub(crate) fn place(list: &HostList, address: u64, size: u32) -> Option<(u64, ID
 /// Where the constant buffer of `size` bytes at `address` would be read in
 /// place, without refreshing it ([`place`] refreshes it for a draw): its GPU
 /// address and buffer. R2.4 makes a constant's entry once, when the entry
-/// is made (`descriptor::host::entries`).
-pub(crate) fn placed_at(address: u64, size: u32) -> Option<(u64, ID3D12Resource)> {
+/// is made (`descriptor::host::entries`); homes ask it per constant record.
+/// The [`Token`] says whether the answer still holds when bound later.
+pub(crate) fn placed_at(address: u64, size: u32) -> Option<(u64, ID3D12Resource, Token)> {
     let mode = mode();
     if mode == 0 {
         return None;
     }
     let shadow = crate::shadow::find(address, u64::from(size).max(1))?;
-    if mode == 1 && !shadow.carded() {
+    let kind = kind_of(&shadow, address, size);
+    if !readable_here(mode, kind) {
         return None;
     }
     fits(&shadow, address, size).ok()?;
-    Some((shadow.gpu(address), shadow.buffer.clone()))
+    let token = Token((kind != K_RING).then(|| Arc::downgrade(&shadow)));
+    Some((shadow.gpu(address), shadow.buffer.clone(), token))
 }
 
 /// Whether the constant buffer of `size` bytes at `address` can be read in
@@ -139,8 +224,9 @@ fn fits(shadow: &crate::shadow::Shadow, address: u64, size: u32) -> Result<(), u
         if size == 0 || shadow.left(address) + early < padded {
             return Err(4);
         }
-        // SAFETY: a live buffer.
-        let base = unsafe { shadow.buffer.GetGPUVirtualAddress() };
+        // The base `gpu` is an offset from: a table copy's (S3.1) and a C4
+        // card copy's addresses are the table's, not their own buffer's.
+        let base = shadow.buffer_va();
         if gpu - early < base {
             return Err(6);
         }
@@ -176,7 +262,10 @@ pub(crate) fn again(list: &HostList, address: u64, size: u32) {
         return;
     }
     if let Some(shadow) = crate::shadow::find(address, u64::from(size).max(1))
-        && (mode() == 2 || shadow.carded())
+        // Table copies and the ring whether `VICTORY_CBV_KINDS` is on now
+        // or not: one placed before the in-run switch flipped is refreshed
+        // all the same (a refresh too many does no harm).
+        && (mode() == 2 || matches!(kind_of(&shadow, address, size), K_CARD | K_TABLE | K_RING))
         && fits(&shadow, address, size).is_ok()
     {
         shadow.refresh(list, address, u64::from(size));
@@ -207,6 +296,35 @@ pub(crate) fn line(frames: f64) {
          title copies after a draw that read their bytes in place, since the start: {later}",
         ["off", "card", "all"][mode() as usize],
         crate::port_cbv::align(),
+    );
+    let k = BY_KIND
+        .each_ref()
+        .map(|r| r.each_ref().map(|v| v.swap(0, Relaxed) as f64 / frames));
+    tracing::info!(
+        "table constant buffers per frame by copy (VICTORY_CBV_KINDS={}), placed / refused for the kind / not aligned / past the end: \
+         card {:.0}/{:.0}/{:.0}/{:.0}, S3.1 table {:.0}/{:.0}/{:.0}/{:.0}, ring {:.0}/{:.0}/{:.0}/{:.0}, \
+         class C {:.0}/{:.0}/{:.0}/{:.0}, PC {:.0}/{:.0}/{:.0}/{:.0}",
+        u8::from(kinds()),
+        k[0][0],
+        k[0][1],
+        k[0][2],
+        k[0][3],
+        k[1][0],
+        k[1][1],
+        k[1][2],
+        k[1][3],
+        k[2][0],
+        k[2][1],
+        k[2][2],
+        k[2][3],
+        k[3][0],
+        k[3][1],
+        k[3][2],
+        k[3][3],
+        k[4][0],
+        k[4][1],
+        k[4][2],
+        k[4][3],
     );
 }
 
@@ -267,4 +385,40 @@ mod order {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn check_order(list: &HostList, steps: &[crate::host::Step]) {
     order::check(list, steps);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_copies_and_the_ring_are_read_in_place_only_with_the_switch() {
+        for kind in [K_TABLE, K_RING] {
+            assert!(
+                !readable_with(1, kind, false, false),
+                "card mode, switch off"
+            );
+            assert!(readable_with(1, kind, false, true), "card mode, switch on");
+            assert!(!readable_with(1, kind, true, true), "not with raw views");
+            assert!(readable_with(2, kind, false, false), "all");
+        }
+        for kind in [K_CLASS_C, K_PC] {
+            assert!(
+                !readable_with(1, kind, false, true),
+                "class C and PC stay filled"
+            );
+        }
+        assert!(readable_with(1, K_CARD, false, false));
+    }
+
+    #[test]
+    fn a_token_fails_once_its_copy_is_let_go() {
+        let copy = Arc::new(7u32);
+        // (A stand-in for the copy: the token only watches its count.)
+        let weak: Weak<u32> = Arc::downgrade(&copy);
+        assert!(weak.strong_count() > 0);
+        drop(copy);
+        assert_eq!(weak.strong_count(), 0);
+        assert!(Token(None).still(), "the ring's never fails");
+    }
 }

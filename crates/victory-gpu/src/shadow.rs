@@ -4038,6 +4038,12 @@ impl Shadow {
         self.class.load(Ordering::Relaxed)
     }
 
+    /// Whether the copy is title memory in place on a heap opened on it
+    /// (`vram_home`'s arenas, `crate::inplace`), not a copy.
+    pub(crate) fn is_placed(&self) -> bool {
+        matches!(self.place, Some((Some(_), _)))
+    }
+
     /// Whether the copy is S3.1's placement on the table.
     pub(crate) fn is_table(&self) -> bool {
         self.place.as_ref().is_some_and(|p| p.0.is_none())

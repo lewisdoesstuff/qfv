@@ -842,7 +842,7 @@ impl HostHeap {
         if fresh
             && record_tables()
             && let (Some(super::View::Constant(address, size)), Some(h)) = (&view, e_handle)
-            && let Some((gpu, buffer)) = crate::cbv_in_place::placed_at(*address, *size)
+            && let Some((gpu, buffer, _)) = crate::cbv_in_place::placed_at(*address, *size)
         {
             self.make_constant(e, h, gpu, *size, buffer);
             TABLE_COUNTS[5].fetch_add(1, Relaxed);
