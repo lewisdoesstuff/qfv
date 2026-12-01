@@ -42,7 +42,11 @@ thread_local! {
     static APPLIED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// `VICTORY_HEAP_PRIORITY` (toggled!, off; flips in-run): the heap pass's
+/// `VICTORY_HEAP_PRIORITY` (toggled!, on by default since run 960's
+/// in-run A/B at the house with 6 list workers: wall -0.4 +-0.6, 4/5
+/// cycles, p99 +0.8 (noise); the submission's wait for the pass 5.4 -> 0.5
+/// ms a frame; processor time not ours +1 to +3 %, so no title starvation;
+/// picture clean. Lands under the 11-30 rule. =0 off): the heap pass's
 /// thread (`victory-heap-pass`, [`crate::heap_async`]) is a gating thread
 /// too. Run 946's trace (gpu, 11-30): the submission waits ~18 ms a frame
 /// for the pass (joined late), which ran 7.7 ms and stood 9.4 ms runnable
@@ -50,7 +54,7 @@ thread_local! {
 /// title's threads at 10; the pass's thread was left at 8 when the switch
 /// above took the others to the title's priority.
 pub(crate) fn heap_on() -> bool {
-    crate::toggled!("VICTORY_HEAP_PRIORITY")
+    crate::toggled!("VICTORY_HEAP_PRIORITY", on)
 }
 
 /// At the top of the heap pass thread's loop: [`apply`] while

@@ -421,12 +421,23 @@ impl Meter {
             // `VICTORY_HEAP_PRIORITY`'s A/B: the heap pass's joins and
             // whether the title's threads lose processor time.
             {
-                let (ours, others, heap) = crate::cpu_split::per_frame(frames);
+                // This part runs every few lines (~5 s), and `frames` counts
+                // the last second's: per frame here is over the frames
+                // since this part last ran (runs 938-960 printed ~5x).
+                static LAST: std::sync::Mutex<Option<std::time::Instant>> =
+                    std::sync::Mutex::new(None);
+                let span = {
+                    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+                    let since = last.map_or(elapsed, |t| t.elapsed());
+                    *last = Some(std::time::Instant::now());
+                    (since.as_secs_f64() * fps).max(1.0)
+                };
+                let (ours, others, heap) = crate::cpu_split::per_frame(span);
                 #[cfg(not(feature = "diagnostics"))]
                 let joins = if crate::heap_async::on() {
                     let [waited, us, joined] = crate::heap_async::WAITS
                         .each_ref()
-                        .map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+                        .map(|c| c.swap(0, Ordering::Relaxed) as f64 / span);
                     format!(
                         "; the heap pass joined {joined:.1}, waited for {waited:.1}, {:.2} ms waited",
                         us / 1e3
