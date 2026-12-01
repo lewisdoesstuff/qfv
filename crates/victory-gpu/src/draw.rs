@@ -4234,7 +4234,9 @@ impl State {
                 u.kind,
                 &view,
                 Some(index),
-                Some(crate::descriptor::record_words(handle)),
+                Some(crate::descriptor::record_key(
+                    crate::descriptor::record_words(handle),
+                )),
             );
             // `VICTORY_DRAW_LOG_CHECK`: the walk's read, for the card's marks.
             crate::record_textures::walked(&view);
@@ -5094,13 +5096,8 @@ impl State {
                             budget!(TabFillReadable);
                             #[cfg(feature = "diagnostics")]
                             let _site = crate::readable_once::at_site(2);
-                            let ready = readable(
-                                list,
-                                kind,
-                                &view,
-                                title_first.map(|t| t + k),
-                                Some(crate::descriptor::record_words(table + u64::from(k) * 32)),
-                            );
+                            let ready =
+                                readable(list, kind, &view, title_first.map(|t| t + k), key);
                             // `VICTORY_FILL_CURRENT`: the entry stands for
                             // it in this list until a state moves.
                             if ready
@@ -6079,7 +6076,9 @@ fn record_table(
                             kind,
                             &view,
                             Some(title + k),
-                            Some(crate::descriptor::record_words(handle)),
+                            Some(crate::descriptor::record_key(
+                                crate::descriptor::record_words(handle),
+                            )),
                         );
                     }
                     if crate::descriptor::host::is_texture_view(&view) {
@@ -6146,25 +6145,25 @@ fn table_again(
             continue;
         }
         let k = u.table_offset_dwords / 8;
-        let words = records
+        let key = records
             .get(k as usize)
-            .copied()
-            .filter(|_| records.len() == n as usize);
+            .filter(|_| records.len() == n as usize)
+            .map(|&words| crate::descriptor::record_key(words));
         view_of(k, &mut |view| {
-            readable(list, u.kind, view, title_first.map(|t| t + k), words);
+            readable(list, u.kind, view, title_first.map(|t| t + k), key);
         });
     }
     for &k in selected {
         if entries.iter().any(|u| u.table_offset_dwords / 8 == k) {
             continue;
         }
-        let words = records
+        let key = records
             .get(k as usize)
-            .copied()
-            .filter(|_| records.len() == n as usize);
+            .filter(|_| records.len() == n as usize)
+            .map(|&words| crate::descriptor::record_key(words));
         view_of(k, &mut |view| {
             if let Some(kind) = view_kind(view) {
-                readable(list, kind, view, title_first.map(|t| t + k), words);
+                readable(list, kind, view, title_first.map(|t| t + k), key);
             }
         });
     }
@@ -6413,16 +6412,10 @@ pub(crate) fn record_view_readable(
     kind: ResourceType,
 ) {
     crate::descriptor::host::record_views::note_read(list, handle);
-    if let Some(view) = crate::descriptor::view(handle) {
+    if let Some((key, view)) = crate::descriptor::view_keyed(handle) {
         #[cfg(feature = "diagnostics")]
         let _site = crate::readable_once::at_site(4);
-        readable(
-            list,
-            kind,
-            &view,
-            Some(index),
-            Some(crate::descriptor::record_words(handle)),
-        );
+        readable(list, kind, &view, Some(index), Some(key));
         if crate::descriptor::host::is_texture_view(&view) {
             host.texture_slot_tabled(index, true);
         } else {
@@ -6489,15 +6482,16 @@ fn depth_state(texture: &ID3D12Resource, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_
 /// this list at its state count (`readable_once`'s pass-over would pass it
 /// next time): `fill_index`'s stamp may stand for it.
 /// `at`: the view's title slot, if known (`crate::readable_once`'s stamp:
-/// only which entry to look at, never an answer by itself). `words`: the
-/// record words the view was read from, if the caller has them
-/// (`VICTORY_SEEN_WORDS`: the list's memo keys on them).
+/// only which entry to look at, never an answer by itself). `key`: the
+/// [`crate::descriptor::record_key`] of the record words the view was read
+/// from, if the caller has them (`VICTORY_SEEN_WORDS`: the list's memo
+/// keys on it).
 fn readable(
     list: &HostList,
     kind: ResourceType,
     view: &View,
     at: Option<u32>,
-    words: Option<[u32; 3]>,
+    key: Option<u64>,
 ) -> bool {
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
@@ -6508,9 +6502,7 @@ fn readable(
     let once = (crate::readable_once::on() && crate::readable_once::buffer_view(view))
         .then(crate::shadow::tables_count);
     // `VICTORY_SEEN_WORDS`: the memo by the record words.
-    let key = words
-        .filter(|_| crate::readable_once::seen_words())
-        .map(crate::readable_once::words_key);
+    let key = key.filter(|_| crate::readable_once::seen_words());
     // `VICTORY_READABLE_STAMP`: the thread's stamp first, then the memo
     // (and the stamp learns what the memo said).
     let seen = once.is_some_and(|tables| {

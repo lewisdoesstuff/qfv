@@ -175,20 +175,15 @@ pub(crate) struct Seen {
 }
 
 /// `VICTORY_SEEN_WORDS` (toggled!, off; Neon's layout audit #1, 12-01;
-/// in-run A/B): [`Seen`] keeps a buffer view by the two record words that
-/// name it (`descriptor::view`'s entry or address word and generation word,
-/// 8 bytes: they name one view, `descriptor::view_at` decodes them) where
+/// in-run A/B): [`Seen`] keeps a buffer view by the 8-byte key of the
+/// record words that name it (`crate::descriptor::record_key`: they name
+/// one view, `descriptor::view_at` decodes them) where
 /// the caller read them, instead of the whole `View` (128 bytes a key,
 /// hashed word by word, compared whole). And a list's memo keeps its room
 /// across resets like the list's other containers (`Recycle`), not let go
 /// and grown again at every reset.
 pub(crate) fn seen_words() -> bool {
     crate::toggled!("VICTORY_SEEN_WORDS")
-}
-
-/// The key of record words `[tag, i, generation]` ([`seen_words`]).
-pub(crate) fn words_key(words: [u32; 3]) -> u64 {
-    u64::from(words[2]) << 32 | u64::from(words[1])
 }
 
 /// Whether [`Seen`] keeps a view by a 128-bit fingerprint of its words
