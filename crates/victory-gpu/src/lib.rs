@@ -176,6 +176,8 @@ mod card_scatter_tests;
 mod card_time;
 #[cfg(windows)]
 mod cardmeter;
+#[cfg(all(windows, test))]
+mod cast_probe_tests;
 #[cfg(windows)]
 mod cbv_in_place;
 #[cfg(windows)]
