@@ -4531,6 +4531,9 @@ impl State {
             // and its entries made readable as for a table found again.
             // (Not a table a shader moves halves through: its home holds the
             // title's formats, `VICTORY_HALVES_AS_BITS`.)
+            if halved_slot && crate::descriptor::host::homes::on() {
+                crate::descriptor::host::homes::skipped_halved();
+            }
             if crate::descriptor::host::homes::on()
                 && !halved_slot
                 && let Some(title) = heap.index(table)

@@ -250,6 +250,15 @@ static BIND_NOT: [AtomicU64; B_COUNT] = [const { AtomicU64::new(0) }; B_COUNT];
 static LAPS: AtomicU64 = AtomicU64::new(0);
 /// Runs given back by tables that got no home midway, since the last line.
 static GIVEN_BACK: AtomicU64 = AtomicU64::new(0);
+/// Binds not asked because a shader moves halves through the table
+/// (`VICTORY_HALVES_AS_BITS`: it needs unsigned twins, the home holds the
+/// title's formats), since the last line. Not among [`BINDS`].
+static SKIPPED_HALVED: AtomicU64 = AtomicU64::new(0);
+
+/// See [`SKIPPED_HALVED`].
+pub(crate) fn skipped_halved() {
+    SKIPPED_HALVED.fetch_add(1, Relaxed);
+}
 
 const R_NOT_HEAP: usize = 0;
 const R_SAMPLER: usize = 1;
@@ -602,7 +611,14 @@ pub(crate) fn line(frames: f64) {
     let bn: [u64; B_COUNT] = std::array::from_fn(|i| BIND_NOT[i].swap(0, Relaxed));
     let laps = LAPS.swap(0, Relaxed);
     let given = GIVEN_BACK.swap(0, Relaxed);
+    let halved = SKIPPED_HALVED.swap(0, Relaxed);
     let per = |v: u64| v as f64 / frames;
+    if halved > 0 {
+        tracing::info!(
+            "  descriptor homes: {:.1} tables a frame not bound at their home because a shader moves halves through them (VICTORY_HALVES_AS_BITS; not counted as binds)",
+            per(halved)
+        );
+    }
     let list = |names: &[&str], v: &[u64]| {
         names
             .iter()
