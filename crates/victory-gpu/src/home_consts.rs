@@ -54,6 +54,18 @@ pub(crate) fn on() -> bool {
     crate::toggled!("VICTORY_HOME_CONSTANTS", on)
 }
 
+/// `VICTORY_HOME_LEAN` (toggled!, off; main 12-01, after run 954's +4.2 ms
+/// of replay summed): the class C question answered by the class C arenas'
+/// bounds before their lock (`vram_home::class_c_inside`: asked of every
+/// constant buffer and fill, ~35k a frame); a card fill with one barrier
+/// (the chunk's slot is fresh: it comes to COPY_DEST by itself and is put
+/// back to COMMON after), a title copy with the writer coming to COPY_DEST
+/// by itself (the null aliasing barriers stay: they order the copy after
+/// the reads before it and the reads after it).
+pub(crate) fn lean() -> bool {
+    crate::toggled!("VICTORY_HOME_LEAN")
+}
+
 /// Counts since the last line.
 pub(crate) static COUNTS: [AtomicU64; C_LEN] = [const { AtomicU64::new(0) }; C_LEN];
 /// Title copies into class C done on the card, and their bytes.
@@ -145,6 +157,7 @@ fn record(
             }),
         },
     };
+    let lean = lean();
     let before = [
         aliasing(),
         crate::host::transition(
@@ -153,6 +166,8 @@ fn record(
             D3D12_RESOURCE_STATE_COPY_DEST,
         ),
     ];
+    // Lean: the writer is promoted to COPY_DEST by the copy (a buffer).
+    let before = if lean { &before[..1] } else { &before[..] };
     let after = [
         crate::host::transition(
             writer,
@@ -163,7 +178,7 @@ fn record(
     ];
     // SAFETY: an open list; the arenas' buffers live as long as the process.
     unsafe {
-        list.ResourceBarrier(&before);
+        list.ResourceBarrier(before);
         list.CopyBufferRegion(writer, to, reader, from, len);
         list.ResourceBarrier(&after);
     }
@@ -233,7 +248,10 @@ pub(crate) fn fill(list: &HostList, src: usize, len: usize) -> Option<u64> {
     // SAFETY: an open list; the chunk is held by the recording until its
     // reset, the arena for good.
     unsafe {
-        list.list.ResourceBarrier(&before);
+        // Lean: a fresh slot, promoted to COPY_DEST by the copy.
+        if !lean() {
+            list.list.ResourceBarrier(&before);
+        }
         list.list
             .CopyBufferRegion(&chunk, at, &reader, from, len as u64);
         list.list.ResourceBarrier(&after);

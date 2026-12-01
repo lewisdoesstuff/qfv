@@ -156,6 +156,9 @@ pub(crate) fn arena_for_windows() -> Option<(ID3D12Resource, u64, u64, usize)> {
 /// The lowest start and highest end of the arenas (a quick no).
 static LO: AtomicUsize = AtomicUsize::new(usize::MAX);
 static HI: AtomicUsize = AtomicUsize::new(0);
+/// The same of the class C arenas alone ([`class_c_inside`]).
+static CLO: AtomicUsize = AtomicUsize::new(usize::MAX);
+static CHI: AtomicUsize = AtomicUsize::new(0);
 
 /// Counts since the start: arenas placed, refused; their bytes; the warm
 /// heap's milliseconds; placement milliseconds; copies made in place;
@@ -536,6 +539,11 @@ pub(crate) fn class_c_inside(at: usize, len: usize) -> bool {
     if at < LO.load(Relaxed) || end > HI.load(Relaxed) {
         return false;
     }
+    // `VICTORY_HOME_LEAN`: the class C arenas' own bounds first, without the
+    // lock (the ring's arena lies outside them; most asks are of it).
+    if crate::home_consts::lean() && (at < CLO.load(Relaxed) || end > CHI.load(Relaxed)) {
+        return false;
+    }
     ARENAS
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -744,6 +752,10 @@ fn place_at(
     note_first_page(at, len);
     LO.fetch_min(at, Relaxed);
     HI.fetch_max(at + len, Relaxed);
+    if kind == Kind::ClassC {
+        CLO.fetch_min(at, Relaxed);
+        CHI.fetch_max(at + len, Relaxed);
+    }
     GENERATION.fetch_add(1, Relaxed);
     STATS[S_PLACED].fetch_add(1, Relaxed);
     STATS[S_BYTES].fetch_add(len as u64, Relaxed);
