@@ -54,42 +54,18 @@ fn time_of(handle: windows_sys::Win32::Foundation::HANDLE) -> u64 {
 /// Processor ms per frame since the last call: our threads, the others,
 /// and of ours the heap pass's thread (`victory-heap-pass`).
 pub(crate) fn per_frame(frames: f64) -> (f64, f64, f64) {
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
-    };
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentProcessId, OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
+    // The process's threads (`crate::thread_list`: with
+    // `VICTORY_CPU_LINES_QUICK`, a list at most 30 s old taken off this
+    // thread).
+    let Some(alive) = crate::thread_list::ids() else {
+        return (0.0, 0.0, 0.0);
     };
     let mut threads = THREADS.lock().unwrap_or_else(|e| e.into_inner());
     let threads = threads.get_or_insert_with(HashMap::new);
-    // SAFETY: plain queries and a snapshot of the system's threads.
-    let (process, snapshot) = unsafe {
-        (
-            GetCurrentProcessId(),
-            CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0),
-        )
-    };
-    if snapshot == INVALID_HANDLE_VALUE {
-        return (0.0, 0.0, 0.0);
-    }
-    let mut alive = Vec::new();
-    // SAFETY: zeroed is a valid THREADENTRY32; its size is set before use.
-    let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
-    entry.dwSize = size_of::<THREADENTRY32>() as u32;
-    // SAFETY: `snapshot` is open; `entry` is sized.
-    let mut more = unsafe { Thread32First(snapshot, &mut entry) } != 0;
-    while more {
-        if entry.th32OwnerProcessID == process {
-            alive.push(entry.th32ThreadID);
-        }
-        // SAFETY: as above.
-        more = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
-    }
-    // SAFETY: we opened it.
-    unsafe { CloseHandle(snapshot) };
     let (mut ours, mut others, mut heap) = (0u64, 0u64, 0u64);
-    for &id in &alive {
+    for &id in alive.iter() {
         let seen = match threads.get_mut(&id) {
             Some(seen) => seen,
             None => {
@@ -136,6 +112,10 @@ mod tests {
     /// A busy thread named as ours is counted as ours.
     #[test]
     fn a_busy_thread_of_ours_is_counted_as_ours() {
+        // (With the kept list a thread made now is not in it yet.)
+        if crate::thread_list::quick() {
+            return;
+        }
         let _ = super::per_frame(1.0);
         let busy = std::thread::Builder::new()
             .name("victory-cpu-split-test".into())

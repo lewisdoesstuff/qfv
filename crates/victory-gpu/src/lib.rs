@@ -271,6 +271,7 @@ mod inplace;
 mod known_writes;
 #[cfg(windows)]
 mod signal_times;
+mod thread_list;
 // Stage 3's S3.2: known writers push (off; needs S3.1's side).
 #[cfg(windows)]
 mod large_tables;

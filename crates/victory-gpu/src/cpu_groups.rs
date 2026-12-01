@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 
 struct Thread {
     id: u32,
@@ -87,42 +87,18 @@ fn spent(handle: HANDLE) -> u64 {
 /// The line: each group's processor ms a frame since the last, biggest
 /// first (the first line only learns the threads).
 pub(crate) fn line(frames: f64) {
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
-    };
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentProcessId, OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
-    };
+    use windows_sys::Win32::System::Threading::{OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
     if frames <= 0.0 {
         return;
     }
+    // The process's threads (`crate::thread_list`: with
+    // `VICTORY_CPU_LINES_QUICK`, a list at most 30 s old taken off this
+    // thread).
+    let Some(seen) = crate::thread_list::ids() else {
+        return;
+    };
     let mut threads = THREADS.lock().unwrap_or_else(|e| e.into_inner());
     let first = threads.is_empty();
-    // SAFETY: plain queries and a snapshot of the system's threads.
-    let (process, snapshot) = unsafe {
-        (
-            GetCurrentProcessId(),
-            CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0),
-        )
-    };
-    if snapshot == INVALID_HANDLE_VALUE {
-        return;
-    }
-    let mut seen = Vec::new();
-    // SAFETY: zeroed is a valid THREADENTRY32; its size is set before use.
-    let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
-    entry.dwSize = size_of::<THREADENTRY32>() as u32;
-    // SAFETY: `snapshot` is open; `entry` is sized.
-    let mut more = unsafe { Thread32First(snapshot, &mut entry) } != 0;
-    while more {
-        if entry.th32OwnerProcessID == process {
-            seen.push(entry.th32ThreadID);
-        }
-        // SAFETY: as above.
-        more = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
-    }
-    // SAFETY: we opened it.
-    unsafe { CloseHandle(snapshot) };
     for t in threads.iter_mut() {
         t.alive = seen.contains(&t.id);
     }
@@ -146,7 +122,7 @@ pub(crate) fn line(frames: f64) {
         }
         t.alive
     });
-    for id in seen {
+    for &id in seen.iter() {
         if threads.iter().any(|t| t.id == id) {
             continue;
         }
