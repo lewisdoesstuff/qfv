@@ -2324,6 +2324,7 @@ fn workers() -> &'static Workers {
         let n = std::thread::available_parallelism()
             .map_or(4, |n| n.get() / 4)
             .clamp(2, 6);
+        WIDE_WORKERS.store(n, Ordering::Relaxed);
         for i in 0..n {
             let _ = std::thread::Builder::new()
                 .name(format!("victory-wide-{i}"))
@@ -2348,6 +2349,35 @@ fn workers() -> &'static Workers {
     workers
 }
 
+/// The kept threads [`workers`] started.
+static WIDE_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// `VICTORY_WAKE_FEW` (reaudit 12-01, park-wake-2026-12-01.md; on by
+/// default since run 1003: wall -0.5 clear, process thread-ms -7.7;
+/// `=0` off): `jobs` jobs were queued for the kept threads, so only as many
+/// of them are woken (one each, at most all of them), not every one. Off:
+/// all, as before.
+/// A thread that wakes and finds the line empty parks again either way.
+fn wake_workers(workers: &Workers, jobs: usize) {
+    if crate::toggled!("VICTORY_WAKE_FEW", on) {
+        for _ in 0..jobs.min(WIDE_WORKERS.load(Ordering::Relaxed).max(1)) {
+            workers.more.notify_one();
+        }
+    } else {
+        workers.more.notify_all();
+    }
+}
+
+/// The job count `left` reached zero: its one waiter (the caller of
+/// [`wide`] or [`wide_run_own`]) is told.
+fn wake_caller(left: &std::sync::Condvar) {
+    if crate::toggled!("VICTORY_WAKE_FEW", on) {
+        left.notify_one();
+    } else {
+        left.notify_all();
+    }
+}
+
 /// Runs `jobs` on the kept threads and on this one, and returns when all
 /// of them are done. The jobs copy and compare memory; they do not panic.
 fn wide(jobs: Vec<Job>) {
@@ -2358,6 +2388,7 @@ fn wide(jobs: Vec<Job>) {
         return;
     }
     let workers = workers();
+    let count = jobs.len();
     let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
@@ -2371,12 +2402,13 @@ fn wide(jobs: Vec<Job>) {
                 let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
                 *n -= 1;
                 if *n == 0 {
-                    left.1.notify_all();
+                    wake_caller(&left.1);
                 }
             }));
         }
     }
-    workers.more.notify_all();
+    // (This thread takes jobs too: one fewer kept thread is needed.)
+    wake_workers(workers, count - 1);
     {
         budget!(WideOwn);
         loop {
@@ -2424,7 +2456,7 @@ pub(crate) fn wide_run_own(jobs: Vec<Job>) {
                     let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
                     *n -= 1;
                     if *n == 0 {
-                        left.1.notify_all();
+                        wake_caller(&left.1);
                     }
                 }) as Job
             })
@@ -2443,7 +2475,7 @@ pub(crate) fn wide_run_own(jobs: Vec<Job>) {
             }));
         }
     }
-    workers.more.notify_all();
+    wake_workers(workers, n - 1);
     {
         budget!(WideOwn);
         loop {
