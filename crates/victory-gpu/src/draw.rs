@@ -4533,12 +4533,34 @@ impl State {
                 continue;
             }
             budget!(TabFill);
-            let Some(first) = host.dynamic(n) else {
+            // `VICTORY_TABLES_TRIM`: the slots before the first entry
+            // shaders read are not taken; the table's handle (`base`) points
+            // that many slots before the run. (Not for large tables, whose
+            // runs serve shorter reads of the same records.)
+            let lead = if large || !crate::descriptor::host::tables_trim() {
+                0
+            } else {
+                entries
+                    .iter()
+                    .map(|u| u.table_offset_dwords / 8)
+                    .chain(selected.first().copied())
+                    .min()
+                    .unwrap_or(0)
+                    .min(n - 1)
+            };
+            let Some(first) = host.dynamic(n - lead) else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
                 made.push((slot, u32::MAX));
                 continue;
             };
+            if lead > 0 {
+                use std::sync::atomic::Ordering::Relaxed;
+                crate::descriptor::host::TRIMMED[0].fetch_add(1, Relaxed);
+                crate::descriptor::host::TRIMMED[1].fetch_add(u64::from(lead), Relaxed);
+            }
+            // (Dynamic slots follow the title's, so `first` is past `lead`.)
+            let base = first - lead;
             // `VICTORY_SLOTS_WAIT`: the slots are filled below from the
             // title's slots as they are now. If the title changed the
             // records while this table waited for slots, the table is not
@@ -4559,7 +4581,7 @@ impl State {
                     false
                 };
             if keep && large {
-                let value = (first, if quick { records.to_vec() } else { Vec::new() });
+                let value = (base, if quick { records.to_vec() } else { Vec::new() });
                 if tight {
                     self.fresh_tight.insert(key, value);
                 } else {
@@ -4570,7 +4592,7 @@ impl State {
                     .or_default()
                     .push((records.keep(), first));
             } else if keep {
-                let value = (first, if quick { records.keep() } else { Vec::new() });
+                let value = (base, if quick { records.keep() } else { Vec::new() });
                 if tight {
                     self.fresh_tight.insert(key, value);
                 } else {
@@ -4578,7 +4600,7 @@ impl State {
                 }
             }
             self.dynamic
-                .push((std::ptr::from_ref(heap) as usize, host.id, first, n));
+                .push((std::ptr::from_ref(heap) as usize, host.id, first, n - lead));
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.slots());
@@ -4607,8 +4629,8 @@ impl State {
                 }
                 v
             });
-            for k in 0..n {
-                let index = first + k;
+            for k in lead..n {
+                let index = base + k;
                 let used = match &by_k {
                     // SAFETY: null or from a reference into `used`.
                     Some(v) => unsafe { v[k as usize].as_ref() },
@@ -4790,7 +4812,7 @@ impl State {
             if let Some(batch) = batch {
                 host.table_done(batch);
             }
-            made.push((slot, host.table_offset(first)));
+            made.push((slot, host.table_offset(base)));
         }
         made
     }

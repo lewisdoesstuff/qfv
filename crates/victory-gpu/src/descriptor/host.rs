@@ -1283,7 +1283,7 @@ fn dynamic_reserve(count: u32, null: u32) -> u32 {
 /// lists that hold them are sent (`crate::list::tables_done`), on other
 /// threads; a wait that could only end by this thread's own progress (the
 /// submission it records for holds them) ends at [`slots_wait_ms`], and
-/// after such a timeout the rest of the frame's tables do not wait.
+/// after such a timeout the rest of the frame's tables wait only briefly ([`slots_wait_after_ms`]).
 fn slots_wait() -> bool {
     crate::toggled!("VICTORY_SLOTS_WAIT", on)
 }
@@ -1299,6 +1299,34 @@ fn slots_wait_ms() -> u64 {
             .min(5_000)
     })
 }
+
+/// The wait for slots after one timed out in the frame:
+/// `VICTORY_SLOTS_WAIT_AFTER_MS`, 25.
+fn slots_wait_after_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_SLOTS_WAIT_AFTER_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(25)
+            .min(1_000)
+    })
+}
+
+/// Whether a table made afresh leaves out the slots before the first entry
+/// shaders read (`VICTORY_TABLES_TRIM`, toggled!, on; `=0` the whole table
+/// from slot 0, as before): its GPU handle points that many slots before
+/// the run it takes, which shaders never read below (an array starts at
+/// its first entry). Upstream #2475's idea (read only, not ported). Run 992:
+/// 9,600 of 98,000 fresh-table slots a frame at the house were before the
+/// first entry read.
+pub(crate) fn tables_trim() -> bool {
+    crate::toggled!("VICTORY_TABLES_TRIM", on)
+}
+
+/// Since the line: tables trimmed and the slots they left out.
+pub(crate) static TRIMMED: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Since the line before: tables that waited for slots, the microseconds
 /// they waited, those that got slots by waiting, those that timed out, and
@@ -1337,6 +1365,14 @@ static SLOTS_TIMED_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 pub(crate) fn slots_line(frames: f64) {
     use std::sync::atomic::Ordering::Relaxed;
     let s: [u64; 5] = std::array::from_fn(|i| SLOT_WAITS[i].swap(0, Relaxed));
+    let trimmed = [0, 1].map(|i| TRIMMED[i].swap(0, Relaxed));
+    if trimmed[0] > 0 {
+        tracing::info!(
+            "fresh descriptor tables trimmed to their first entry read (VICTORY_TABLES_TRIM): {:.0} a frame, {:.0} slots a frame left out",
+            trimmed[0] as f64 / frames.max(1.0),
+            trimmed[1] as f64 / frames.max(1.0),
+        );
+    }
     if s[0] == 0 && s[4] == 0 {
         return;
     }
@@ -1763,13 +1799,20 @@ impl HostHeap {
     /// [`slots_wait_ms`].
     pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {
         // (Not in unit tests, which ask for slots they know are not there:
-        // the waiting itself is tested through `dynamic_waiting`.) After a
-        // timeout the rest of the frame's tables do not wait.
-        let wait = (slots_wait()
-            && !cfg!(test)
-            && SLOTS_TIMED_OUT.load(std::sync::atomic::Ordering::Relaxed)
-                != crate::frame::current())
-        .then(|| std::time::Duration::from_millis(slots_wait_ms()));
+        // the waiting itself is tested through `dynamic_waiting`.)
+        // After a timeout in this frame a table waits a little only
+        // (`VICTORY_SLOTS_WAIT_AFTER_MS`, 25): run 995 refused 9,710 tables
+        // in the frame after one timed out at the world's start, while
+        // slots came back as flights landed.
+        let timed_out =
+            SLOTS_TIMED_OUT.load(std::sync::atomic::Ordering::Relaxed) == crate::frame::current();
+        let wait = (slots_wait() && !cfg!(test)).then(|| {
+            std::time::Duration::from_millis(if timed_out {
+                slots_wait_after_ms()
+            } else {
+                slots_wait_ms()
+            })
+        });
         self.dynamic_waiting(n, wait)
     }
 
