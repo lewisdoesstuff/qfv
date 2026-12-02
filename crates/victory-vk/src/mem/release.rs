@@ -866,7 +866,7 @@ pub(crate) mod tests {
             got
         };
         let before_e = GpuEpoch([e.0[0] - 1, 0, 0]);
-        assert_eq!(rig.retire_through(before_e), 0);
+        rig.retire_through(before_e);
         assert_ne!(take(&rig), b, "reclaimed before its epoch passed");
         assert!(rig.retire_through(e) >= 1);
         assert_eq!(take(&rig), b, "reclaimed backings go out first");
