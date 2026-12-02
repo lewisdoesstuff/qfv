@@ -1476,10 +1476,13 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     // Under vk a title-thread entry point: retire the textures that died.
     #[cfg(all(windows, feature = "vk"))]
     crate::vk_tex::title_entry();
-    // Under vk, before the relay, the deferred lists and the host: the lists
-    // carry no recording until P5, so they are counted and nothing runs.
+    // Under vk, before the relay, the deferred lists and the host: the
+    // lists' recordings go to the submitter (P5).
     #[cfg(feature = "vk")]
-    if !this.is_null() && queue(this).vk.is_some() && crate::vkq::execute(count, lists) {
+    if !this.is_null()
+        && let Some(vk) = &queue(this).vk
+    {
+        crate::vkq::execute_on(vk, count, lists);
         return;
     }
     #[cfg(windows)]
