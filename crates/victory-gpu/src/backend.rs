@@ -55,6 +55,32 @@ pub fn on_vk_engine(f: EngineHook) {
     hooks.push(f);
 }
 
+/// The translator's host wave under vk: the card's widest subgroup, as the
+/// D3D12 host gives `WaveLaneCountMax` when it makes its device (which never
+/// happens under vk). Without it the translator's host wave is 0 and console
+/// wave64 compute programs never get their 32-lane forms (rung 1, run 1114:
+/// compute 926c46bab3b86bd6 translated on D3D12, refused under vk).
+#[cfg(feature = "vk")]
+fn set_host_wave(b: &victory_vk::backend::Backend) {
+    use ash::vk;
+    let mut v13 = vk::PhysicalDeviceVulkan13Properties::default();
+    let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut v13);
+    // SAFETY: a plain query of the backend's physical device; `v13` outlives it.
+    unsafe {
+        b.dev
+            .instance
+            .get_physical_device_properties2(b.dev.pdev, &mut p2)
+    };
+    let lanes = v13.max_subgroup_size;
+    victory_shader::emit::set_host_max_wave(lanes);
+    #[cfg(windows)]
+    crate::host::HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
+    tracing::info!(
+        lanes,
+        "vk: the translator's host wave (the card's widest subgroup)"
+    );
+}
+
 /// victory-vk's backend (made on first call when `vk` is selected).
 #[cfg(feature = "vk")]
 pub(crate) fn vk() -> Option<&'static victory_vk::backend::Backend> {
@@ -78,7 +104,10 @@ pub(crate) fn vk() -> Option<&'static victory_vk::backend::Backend> {
             fence_slots: 4096,
         };
         match std::panic::catch_unwind(|| victory_vk::backend::Backend::new(&cfg)) {
-            Ok(Ok(b)) => Some(b),
+            Ok(Ok(b)) => {
+                set_host_wave(&b);
+                Some(b)
+            }
             Ok(Err(e)) => {
                 tracing::error!(error = %e, "VICTORY_BACKEND=vk: no Vulkan backend; command lists will not run");
                 None

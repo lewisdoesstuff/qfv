@@ -456,6 +456,15 @@ impl TexCard for BackendTexCard {
     }
     fn retire(&self, t: tex::Texture, last: GpuEpoch) {
         let b = self.backend;
+        // A texture released before any batch flushed its creation
+        // transition: the transition goes with it. If a batch already
+        // recorded it, that batch may have been handed after `last` was
+        // read: retire after it too (rung 1, run 1114).
+        let last = if b.prelude.forget_image(t.image) {
+            last
+        } else {
+            last.max(&b.submit.handle().submitted())
+        };
         tex::retire(
             t,
             &b.dev,
