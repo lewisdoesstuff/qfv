@@ -730,6 +730,23 @@ impl PageTable {
         self.lock().aliases.get(&phys).cloned().unwrap_or_default()
     }
 
+    /// Backed physical pages with no virtual page bound to their backing (as
+    /// of the queued binds), ascending. Nothing can push to, fill or copy
+    /// back from such a page: the sparse pool has no address for it (WP-M13).
+    /// A diagnostic and the tests' invariant (`backed ⇒ bound`); it scans
+    /// every backed page, so not a per-frame call.
+    pub fn orphans(&self) -> Vec<PhysPage> {
+        let inner = self.lock();
+        let mut out: Vec<PhysPage> = inner
+            .backed
+            .iter()
+            .filter(|(_, info)| !inner.bound_rev.contains_key(&info.backing))
+            .map(|(phys, _)| *phys)
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
     /// Up to `limit` backed physical pages last named before
     /// `now - frames` (wrapping arithmetic on the frame clock), oldest stamp
     /// first, never one with a pinned alias. The budget reclaims their
@@ -1245,6 +1262,65 @@ mod tests {
             t.take_binds();
         }
         assert_eq!(t.counters().mapped, map.len() as u64);
+    }
+
+    /// WP-M13: whatever the title maps, unmaps and remaps, and whatever the
+    /// budget and a section free do, a backed page keeps a virtual page bound
+    /// to its backing (so the pool has an address to push to, fill and copy
+    /// back through). Few addresses, so a remap often lands on a page's last
+    /// one, bound or ghost (unmapped but still bound).
+    #[test]
+    #[ignore = "WP-M13: PageTable::map leaves a backing with no bound address (page-table parking not built yet)"]
+    fn churn_never_leaves_a_backed_page_without_a_bound_address() {
+        let t = PageTable::new(W);
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut rnd = |m: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % m
+        };
+        let mut next = 0u32;
+        for step in 0..20_000u32 {
+            let va = A + rnd(6) * PAGE;
+            let ph = p(1 + rnd(2) as u32, rnd(5) as u32);
+            let what = match rnd(10) {
+                0..=3 => {
+                    t.map(va, ph);
+                    "map"
+                }
+                4 | 5 => {
+                    t.unmap(va);
+                    "unmap"
+                }
+                6 | 7 => {
+                    t.name(Range::new(va, 1));
+                    for q in t.take_newly_named(step).back {
+                        next += 1;
+                        t.set_backing(q, b(next));
+                    }
+                    "name + set_backing"
+                }
+                8 => {
+                    t.clear_backing(&[ph]);
+                    "clear_backing"
+                }
+                _ => {
+                    // Rare: the section goes (its ids are never used again in
+                    // the engine, but the table must cope with reuse).
+                    if rnd(8) == 0 {
+                        t.drop_section(ph.section);
+                    }
+                    "drop_section"
+                }
+            };
+            t.take_binds();
+            assert_eq!(
+                t.orphans(),
+                vec![],
+                "step {step} ({what} {va:#x} {ph:?}): backed pages with no bound address"
+            );
+        }
     }
 }
 

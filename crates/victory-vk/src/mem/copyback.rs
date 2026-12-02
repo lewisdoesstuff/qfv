@@ -677,4 +677,205 @@ mod tests {
         assert_eq!(rig.engine.owners.owner(p0), Owner::Cpu);
         teardown(k, rig, sub, cb);
     }
+
+    // ---- WP-M13: a backed page whose last bound address goes ----------------
+
+    /// An empty list: a release that only carries the queued binds out.
+    fn flush(rig: &Rig) {
+        let none = recorded(&[], &[]);
+        let done = rig.release(&[&none]);
+        rig.retire_through(done.epoch);
+    }
+
+    /// Maps a page nobody backed at `va(i)` (its own bytes), over whatever
+    /// showed there.
+    fn remap_to_another_page(rig: &Rig, i: u64) -> victory_mem::PhysPage {
+        let q = rig.phys(5);
+        rig.bytes.put(q, pattern(9, PAGE as usize));
+        rig.engine.map(rig.va(i), q);
+        q
+    }
+
+    /// The tasked sequence: the card writes the page, its only address is
+    /// rebound, a new alias maps it, the CPU reads the card's bytes. Passes
+    /// today (the backing is never freed, so a later alias finds it again) and
+    /// must keep passing: a guard for the body.
+    #[test]
+    fn vk_gpu_a_card_owned_orphans_bytes_survive_a_rebind_and_a_new_alias() {
+        let Some(k) = Kit::for_test() else { return };
+        let (rig, sub, cb) = setup(k, 31);
+        let card = pattern(2, PAGE as usize);
+        let p0 = card_owned_page(&rig, 1, &card);
+        remap_to_another_page(&rig, 0);
+        flush(&rig);
+        rig.engine.map(rig.va(3), p0);
+        flush(&rig);
+
+        let plan = rig
+            .engine
+            .acquire_for_cpu(Range::new(rig.va(3) + 0x10, 4), false);
+        assert_eq!(plan.fetch, vec![p0]);
+        assert!(cb.copy_back(&plan), "copy_back failed");
+        same(
+            &rig.bytes.get(p0, 0, PAGE as usize),
+            &card,
+            "the page after the copy-back at the new alias",
+        );
+        same(
+            &rig.pool_read(rig.va(3), PAGE),
+            &card,
+            "the card's view at the new alias",
+        );
+        rig.engine.owners.finish_cpu_acquire(&plan.fetch);
+        teardown(k, rig, sub, cb);
+    }
+
+    /// While the card-owned page has no title address, a CPU touch through a
+    /// view outside the page table's window (xmem's 0x4 aliases) or a reader
+    /// that names the page itself needs its bytes: the plan is by physical
+    /// page. The backing must still be reachable for the copy-back.
+    #[test]
+    #[ignore = "WP-M13: the rebind leaves the backing with no pool address (copy_back finds no target)"]
+    fn vk_gpu_a_card_owned_orphan_can_be_fetched_while_it_has_no_address() {
+        let Some(k) = Kit::for_test() else { return };
+        let (rig, sub, cb) = setup(k, 30);
+        let card = pattern(2, PAGE as usize);
+        let p0 = card_owned_page(&rig, 1, &card);
+        remap_to_another_page(&rig, 0);
+        flush(&rig);
+
+        let whole = PhysRange {
+            page: p0,
+            offset: 0,
+            len: PAGE as u32,
+        };
+        let plan = rig
+            .engine
+            .owners
+            .acquire_for_cpu(&[whole], false, &rig.engine.log);
+        assert_eq!(plan.fetch, vec![p0]);
+        assert!(
+            cb.copy_back(&plan),
+            "copy_back found no address for the page"
+        );
+        same(
+            &rig.bytes.get(p0, 0, PAGE as usize),
+            &card,
+            "the page after the copy-back",
+        );
+        rig.engine.owners.finish_cpu_acquire(&plan.fetch);
+        teardown(k, rig, sub, cb);
+    }
+
+    /// A CPU-owned page whose only address is remapped, written by the CPU
+    /// while it has no address (xmem's own view: `record_phys`), then mapped
+    /// again and named: the card must show the CPU's current bytes. Today the
+    /// push is skipped (no target) and the new bind shows the old fill.
+    #[test]
+    #[ignore = "WP-M13: the push to an orphan is skipped and a later alias shows the stale backing"]
+    fn vk_gpu_a_cpu_owned_orphan_follows_the_cpu_bytes_when_mapped_again() {
+        let Some(k) = Kit::for_test() else { return };
+        let rig = Rig::new(k, 32, RING, false);
+        let p0 = rig.page_at(0, 0, 1);
+        let first = recorded(&[Range::new(rig.va(0), 0x40)], &[]);
+        let done = rig.release(&[&first]);
+        rig.retire_through(done.epoch);
+        remap_to_another_page(&rig, 0);
+        flush(&rig);
+
+        let y = pattern(3, 0x40);
+        rig.bytes.patch(p0, 0x100, &y);
+        rig.engine.record_phys(
+            &[PhysRange {
+                page: p0,
+                offset: 0x100,
+                len: 0x40,
+            }],
+            victory_mem::Producer::Hle,
+        );
+        flush(&rig);
+
+        rig.engine.map(rig.va(3), p0);
+        let again = recorded(&[Range::new(rig.va(3), 0x40)], &[]);
+        let done = rig.release(&[&again]);
+        rig.retire_through(done.epoch);
+        let mut want = pattern(1, PAGE as usize);
+        want[0x100..0x140].copy_from_slice(&y);
+        same(
+            &rig.pool_read(rig.va(3), PAGE),
+            &want,
+            "the page at its new address",
+        );
+        rig.finish();
+    }
+
+    /// The claim resolves through the page table at `take_binds` time, not at
+    /// `after`: a title thread's remap that lands inside `before` (after the
+    /// binds are taken) is for the next release, and the card still wrote the
+    /// old page through the old binding. Today `end_submission` resolves the
+    /// address again and claims the new page (unbacked: nothing), so the old
+    /// page stays CPU-owned over the card's bytes.
+    #[test]
+    #[ignore = "WP-M13: end_submission resolves the lists' writes after a remap that landed inside the release"]
+    fn vk_gpu_a_remap_during_a_release_does_not_move_the_claim() {
+        let Some(k) = Kit::for_test() else { return };
+        let rig = Rig::new(k, 33, RING, false);
+        let p0 = rig.page_at(0, 0, 1);
+        let q = rig.phys(5);
+        rig.bytes.put(q, pattern(9, PAGE as usize));
+        let first = recorded(&[Range::new(rig.va(0), 0x40)], &[]);
+        let done = rig.release(&[&first]);
+        rig.retire_through(done.epoch);
+
+        // A CPU write, so the release reads the page (`on_next_read` fires
+        // inside `before`, after `take_binds`); the title remaps then.
+        rig.bytes.patch(p0, 0x100, &pattern(3, 0x10));
+        rig.engine.record(
+            Range::new(rig.va(0) + 0x100, 0x10),
+            victory_mem::Producer::Hle,
+        );
+        let engine = rig.engine.clone();
+        let va0 = rig.va(0);
+        rig.bytes.on_next_read(move || {
+            engine.map(va0, q);
+        });
+        let writes = Range::new(rig.va(0), 0x40);
+        let second = recorded(&[writes], &[writes]);
+        let done = rig.release(&[&second]);
+        rig.retire_through(done.epoch);
+
+        assert_eq!(rig.engine.pages.phys_at(rig.va(0)), Some(q), "the hook ran");
+        assert!(
+            !matches!(rig.engine.owners.owner(p0), Owner::Cpu),
+            "the card wrote the old page: it must be claimed"
+        );
+        assert_eq!(
+            rig.engine.owners.owner(q),
+            Owner::Cpu,
+            "the new page was not written"
+        );
+        rig.finish();
+    }
+
+    /// Item B. `Backend::new`'s topology: the engine holds the registered
+    /// `CopyBack`, which holds a `SubmitHandle` (the submitter's shared state:
+    /// its `MemRelease` holds the engine) and the engine. Once the test's own
+    /// holds go, nothing outside that loop holds the engine, so it must be
+    /// freed. Today it is not: the engine is reachable from itself. A
+    /// `Weak<Engine>` in `CopyBack` alone leaves the loop through the shared
+    /// state: the handle must be weak too.
+    #[test]
+    #[ignore = "WP-M13: Engine -> CopyBack -> SubmitHandle -> Shared -> MemRelease -> Engine keeps the engine alive"]
+    fn vk_gpu_dropping_the_engines_owners_frees_the_engine() {
+        let Some(k) = Kit::for_test() else { return };
+        let (rig, sub, cb) = setup(k, 34);
+        let probe = Arc::downgrade(&rig.engine);
+        rig.engine.set_copy_back(Box::new(cb));
+        sub.destroy(&k.dev);
+        rig.finish();
+        assert!(
+            probe.upgrade().is_none(),
+            "the engine is still held after its owners were dropped (the copy-back cycle)"
+        );
+    }
 }

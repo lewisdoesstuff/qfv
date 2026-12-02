@@ -1368,6 +1368,126 @@ mod tests {
         assert_eq!(e.guards.counters().guarded_pages, 0);
     }
 
+    // ---- WP-M13: a backed page whose last bound address goes -----------------
+
+    const B0: Backing = Backing { block: 0, page: 0 };
+
+    /// A CPU-owned backed page whose only address is remapped to another page
+    /// has no use for its backing (the title bytes are the truth): the
+    /// backing comes back in the next plan's `free`, the page is unbacked and
+    /// its guard is forgotten at every view, so a later naming re-backs it
+    /// from the CPU's bytes.
+    #[test]
+    #[ignore = "WP-M13: no orphan give-back yet"]
+    fn a_cpu_owned_orphans_backing_comes_back_in_a_later_plans_free() {
+        let (e, ops, _) = guarded();
+        back_page_0(&e);
+        e.map(A, pg(1)); // the page's only address now shows another page
+        let plan = e.begin_submission(2, &[]);
+        assert_eq!(plan.free, vec![(pg(0), B0)]);
+        assert_eq!(e.pages.backing(pg(0)), None);
+        assert_eq!(e.guards.tracked(pg(0)), None);
+        assert_eq!(
+            ops.0.lock().unwrap().last(),
+            Some(&GuardOp {
+                page: pg(0),
+                units: 0xFFFF,
+                to: Protect::Open
+            }),
+            "the protector must apply the forgotten guard (views outside the window)"
+        );
+        assert!(e.pages.orphans().is_empty());
+        // Mapped and named again later: backed again, nothing freed twice.
+        e.map(A + PAGE, pg(0));
+        let plan = e.begin_submission(3, &[Range::new(A + PAGE, 4)]);
+        assert!(plan.free.is_empty());
+        assert_eq!(plan.back, vec![pg(0)]);
+    }
+
+    /// `unmap` queues no bind: the address stays bound to the backing (its
+    /// anchor). Mapping another page there takes the anchor away just as a
+    /// remap does, though no alias of the page was shown there.
+    #[test]
+    #[ignore = "WP-M13: no orphan give-back yet"]
+    fn an_unmapped_then_reused_address_orphans_too() {
+        let (e, _, _) = guarded();
+        back_page_0(&e);
+        e.unmap(A);
+        assert!(e.pages.orphans().is_empty(), "a ghost address is an anchor");
+        e.map(A, pg(1));
+        assert!(e.pages.orphans().is_empty());
+        assert_eq!(e.begin_submission(2, &[]).free, vec![(pg(0), B0)]);
+        assert_eq!(e.pages.backing(pg(0)), None);
+    }
+
+    /// A page that still has another address keeps its backing.
+    #[test]
+    fn a_remap_that_leaves_another_alias_gives_nothing_back() {
+        let (e, _, _) = guarded();
+        back_page_0(&e);
+        e.map(A + PAGE, pg(0));
+        e.take_binds();
+        e.map(A, pg(1));
+        let plan = e.begin_submission(2, &[]);
+        assert!(plan.free.is_empty());
+        assert_eq!(e.pages.backing(pg(0)), Some(B0));
+        assert!(e.pages.orphans().is_empty());
+    }
+
+    /// The title unmaps the page's last address between `take_newly_named`
+    /// and `backed`: the backing binds nowhere and would never be filled (no
+    /// pool address), so it goes straight back and the page is not armed.
+    #[test]
+    #[ignore = "WP-M13: no orphan give-back yet"]
+    fn a_page_backed_with_no_alias_is_given_back_at_once() {
+        let (e, _, _) = guarded();
+        e.map(A, pg(0));
+        let plan = e.begin_submission(1, &[Range::new(A, 4)]);
+        assert_eq!(plan.back, vec![pg(0)]);
+        e.unmap(A);
+        e.backed(pg(0), B0);
+        e.arm(&plan);
+        assert_eq!(e.pages.backing(pg(0)), None);
+        assert_eq!(e.guards.counters().guarded_pages, 0);
+        assert_eq!(e.begin_submission(2, &[]).free, vec![(pg(0), B0)]);
+        assert!(e.begin_submission(3, &[]).free.is_empty());
+    }
+
+    /// The section goes before the next submission gave the orphan back:
+    /// the backing is freed once, not by both paths.
+    #[test]
+    fn an_orphan_dropped_with_its_section_is_freed_once() {
+        let (e, _, _) = guarded();
+        back_page_0(&e);
+        e.map(A, pg(1));
+        assert_eq!(e.drop_section(SectionId(1)), vec![(pg(0), B0)]);
+        assert_eq!(e.begin_submission(2, &[]).free, vec![(pg(0), B0)]);
+        assert!(e.begin_submission(3, &[]).free.is_empty());
+    }
+
+    /// A card-owned page's bytes live only in its backing: when its last
+    /// address is remapped the backing stays, owned by the card, and stays
+    /// reachable (an address bound to it), so a later copy-back, push or
+    /// alias finds it. The submission must not hand it back.
+    #[test]
+    #[ignore = "WP-M13: the remap leaves the card-owned backing with no bound address"]
+    fn a_card_owned_orphan_stays_backed_and_reachable() {
+        let (e, _, _) = guarded();
+        back_page_0(&e);
+        e.end_submission(&[Range::new(A, 0x40)], GpuEpoch([7, 0, 0]));
+        e.map(A, pg(1));
+        assert!(e.pages.orphans().is_empty(), "{:?}", e.pages.orphans());
+        let plan = e.begin_submission(2, &[]);
+        assert!(plan.free.is_empty(), "the card's bytes must not be freed");
+        assert_eq!(e.pages.backing(pg(0)), Some(B0));
+        assert_eq!(
+            e.owners.owner(pg(0)),
+            crate::own::Owner::Gpu(GpuEpoch([7, 0, 0]))
+        );
+        // Still guarded no-access at every view: a touch fetches it.
+        assert_eq!(e.guards.protection(pg(0)), Protect::NoAccess);
+    }
+
     #[test]
     fn a_new_view_is_protected_under_the_engines_lock() {
         let e = engine();
@@ -1637,6 +1757,52 @@ mod loom_tests {
             let free = e.begin_submission(2, &[]).free;
             assert_eq!(free, vec![(PG, b)]);
             assert!(e.begin_submission(3, &[]).free.is_empty());
+        });
+    }
+
+    /// WP-M13: the title remaps the page's only address while the submitting
+    /// thread ends a submission that writes it and begins the next one.
+    /// Whatever the order: no backed page is left without a bound address;
+    /// and either the claim landed first (the page is card-owned, backed and
+    /// not freed) or the remap did (the claim found another page there, the
+    /// page is CPU-owned and its backing was handed back, exactly once).
+    #[test]
+    #[ignore = "WP-M13: a remap leaves the backing with no bound address"]
+    fn loom_a_remap_racing_a_claim_and_the_next_begin_never_loses_the_page() {
+        loom::model(|| {
+            let (e, _os) = armed();
+            let other = PhysPage {
+                section: SectionId(1),
+                page: 1,
+            };
+            let remapper = {
+                let e = e.clone();
+                thread::spawn(move || {
+                    e.map(A, other);
+                })
+            };
+            e.end_submission(&[Range::new(A, 4)], GpuEpoch([1, 0, 0]));
+            let mut freed = e.begin_submission(2, &[]).free;
+            remapper.join().unwrap();
+            freed.extend(e.begin_submission(3, &[]).free);
+            let b = Backing { block: 0, page: 0 };
+            assert!(
+                e.pages.orphans().is_empty(),
+                "a backed page with no address"
+            );
+            match e.pages.backing(PG) {
+                Some(_) => {
+                    assert!(freed.is_empty(), "freed but still backed: {freed:?}");
+                    assert!(
+                        crate::copy::card_owned(e.owners.owner(PG)),
+                        "a CPU-owned orphan kept its backing"
+                    );
+                }
+                None => {
+                    assert_eq!(freed, vec![(PG, b)], "freed other than once");
+                    assert_eq!(e.owners.owner(PG), crate::own::Owner::Cpu);
+                }
+            }
         });
     }
 
