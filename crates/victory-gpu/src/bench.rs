@@ -348,6 +348,17 @@ fn lap_bits(lap: u32) -> u32 {
     }
 }
 
+/// A monotonic count of the title's draws, for world detection (B01). On
+/// D3D12 the draws the host executed; under vk (P8, vk-lead 12-02) the draws
+/// recorded (`vklist::counts().draws`: nothing runs on a D3D12 host there).
+fn drawn_so_far() -> u64 {
+    #[cfg(all(windows, feature = "vk"))]
+    if crate::backend::selected() == crate::backend::Backend::Vk {
+        return crate::vklist::counts().draws;
+    }
+    crate::draw::drawn()
+}
+
 /// The title's present is over (one at a time, under the present lock).
 pub(crate) fn presented() {
     let Some(b) = bench() else {
@@ -355,7 +366,7 @@ pub(crate) fn presented() {
     };
     static STATE: Mutex<Option<State>> = Mutex::new(None);
     let now = Instant::now();
-    let drawn = crate::draw::drawn();
+    let drawn = drawn_so_far();
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let s = guard.get_or_insert_with(|| State {
         stage: Stage::Boot { run: 0 },

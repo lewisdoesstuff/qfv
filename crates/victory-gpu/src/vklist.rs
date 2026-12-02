@@ -80,6 +80,8 @@ impl Held {
 
 /// Copies, clears, resolves and barriers (P6).
 pub(crate) mod copies;
+/// PresentX: the flip into the title's window and the capture (P8).
+pub(crate) mod flip;
 /// Value writes and waits, ExecuteIndirect and queries (P7).
 pub(crate) mod values;
 
@@ -310,6 +312,7 @@ fn log_now() {
         unmapped_formats = n.unmapped_formats,
         "vk lists (per 600 frames)"
     );
+    flip::log_line();
 }
 
 // ---- user data (pure) -------------------------------------------------
