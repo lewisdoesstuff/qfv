@@ -39,10 +39,10 @@
 //! `&self` (called from the submitting thread and from CPU readers).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::log::WriteLog;
+use crate::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use crate::{GpuEpoch, PAGE, PhysPage, PhysRange, SectionId};
 
 /// CPU-owned runs on one page closer than this many bytes are pushed as one
