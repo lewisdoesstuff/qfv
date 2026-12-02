@@ -61,8 +61,18 @@ impl ImageArena {
         if req.size == 0 {
             return Err(Error::Other("image arena: zero-byte request".into()));
         }
-        let ty = dev
-            .memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+        // Prefer a device-local type that isn't host-visible: the ReBAR types
+        // are DEVICE_LOCAL too, may come first, and are class C's.
+        let ty = (0..dev.mem.memory_type_count)
+            .find(|&i| {
+                let f = dev.mem.memory_types[i as usize].property_flags;
+                req.memory_type_bits & (1 << i) != 0
+                    && f.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                    && !f.contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
+            })
+            .or_else(|| {
+                dev.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            })
             .ok_or(Error::Unsupported("no device-local memory for this image"))?;
         let size = req.size;
         let align = req.alignment.max(1);
