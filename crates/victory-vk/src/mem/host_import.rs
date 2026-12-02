@@ -152,8 +152,20 @@ impl HostImport {
     }
 
     /// Hands the import to the retire queue (freed after `last`).
-    pub fn retire(self, retire: &crate::submit::Retire, last: victory_mem::GpuEpoch) {
-        todo!("vk-lead: retire needs a device; comes with the retire queue")
+    pub fn retire(self, dev: &Device, retire: &crate::submit::Retire, last: victory_mem::GpuEpoch) {
+        let device = dev.device.clone();
+        let (buffer, memory) = (self.buffer, self.memory);
+        retire.after(
+            last,
+            Box::new(move || {
+                // SAFETY: ours; `last` has passed on every queue, so the card
+                // is done with both; each is freed once (`self` was consumed).
+                unsafe {
+                    device.destroy_buffer(buffer, None);
+                    device.free_memory(memory, None);
+                }
+            }),
+        );
     }
 
     /// Frees it now (the caller knows the card is done: tests, teardown).
