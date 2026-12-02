@@ -828,6 +828,10 @@ pub struct Counters {
     /// Subresources phase 1 returned not done (the new image holds garbage
     /// for them until the next release uploads them).
     pub swap_not_done: u64,
+    /// Swaps refused because the texture's usage has a render target, depth
+    /// target or storage image (residency only touches sampled-only textures;
+    /// the policy forgets the texture, so it is not offered again).
+    pub swap_refused_usage: u64,
     /// Steps that asked for the pressure and got 0 (no shrink was possible):
     /// with `pressure() = 0` until the budget feed exists, this is every step.
     pub pressure_zero_steps: u64,
@@ -842,6 +846,7 @@ struct Counts {
     swaps_failed: AtomicU64,
     swap_waits_prelude: AtomicU64,
     swap_not_done: AtomicU64,
+    swap_refused_usage: AtomicU64,
     pressure_zero_steps: AtomicU64,
     created: AtomicU64,
     retired: AtomicU64,
@@ -908,6 +913,9 @@ pub(crate) struct StepReport {
     pub finished: usize,
     /// Swaps whose phase 1 the card refused (the texture is left as it was).
     pub failed: usize,
+    /// Swaps refused for the texture's usage (counted, never started, and
+    /// the texture is out of the policy so it is not offered again).
+    pub refused: usize,
 }
 
 /// How a phase 1 went.
@@ -915,6 +923,10 @@ enum Started {
     Yes,
     Failed,
     Skipped,
+    /// The texture's usage (render target, depth target or storage image)
+    /// keeps it out of residency: counted, nothing started, and the policy
+    /// has let it go.
+    Refused,
     /// The old image's creation transition is still queued in the prelude: not
     /// this step (any batch flushes it); the candidate stays.
     Waits,
@@ -1483,6 +1495,8 @@ impl Textures {
                             rep.failed += 1;
                             done += 1;
                         }
+                        // Costs nothing: no card call was made.
+                        Started::Refused => rep.refused += 1,
                         Started::Skipped => {}
                     }
                     self.clear_queued(id);
@@ -1528,6 +1542,7 @@ impl Textures {
                                 rep.failed += 1;
                                 done += 1;
                             }
+                            Started::Refused => rep.refused += 1,
                             Started::Skipped | Started::Waits => {}
                         }
                     }
@@ -1559,6 +1574,21 @@ impl Textures {
             return Started::Skipped;
         }
         let cur = vk.texture();
+        // Residency only touches sampled-only textures: `tex::create` does
+        // not track the others, so this is a texture the policy was made to
+        // hold anyway. Counted, not retried (the policy lets it go, so
+        // neither `to_grow` nor the evictions offer it again). Before the
+        // prelude check: that wait would be for nothing.
+        if !tex::residency_eligible(cur.desc.usage) {
+            self.counts.swap_refused_usage.fetch_add(1, Relaxed);
+            card.policy().forget(id);
+            tracing::warn!(
+                texture = id.0,
+                usage = ?cur.desc.usage,
+                "vk texture residency: refused (render, depth or storage usage)"
+            );
+            return Started::Refused;
+        }
         // The old image must have had its creation transition recorded by a
         // batch (the prelude flushes at any release): that was handed to the
         // card before this returns `false`, and `submitted()` (read inside
@@ -1711,6 +1741,7 @@ impl Textures {
             swaps_failed: c.swaps_failed.load(Relaxed),
             swap_waits_prelude: c.swap_waits_prelude.load(Relaxed),
             swap_not_done: c.swap_not_done.load(Relaxed),
+            swap_refused_usage: c.swap_refused_usage.load(Relaxed),
             pressure_zero_steps: c.pressure_zero_steps.load(Relaxed),
         }
     }

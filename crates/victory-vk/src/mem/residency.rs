@@ -163,6 +163,7 @@ impl Residency {
     /// `first..old.first_level` are uploaded from title memory. `old` is not
     /// touched (lists in flight read it).
     pub fn grow(&self, cx: &ResidencyCtx<'_>, old: &Texture, first: u32) -> Result<Swap> {
+        refuse_usage(old)?;
         if first >= old.first_level {
             return Err(Error::Other(format!(
                 "grow of texture {:?} to level {first}: it holds {}.. already",
@@ -187,6 +188,7 @@ impl Residency {
     /// it): those levels are copied from `old`. Nothing is uploaded. The
     /// bytes freed are `old`'s minus the new image's, once `old` retires.
     pub fn shrink(&self, cx: &ResidencyCtx<'_>, old: &Texture, first: u32) -> Result<Swap> {
+        refuse_usage(old)?;
         if first <= old.first_level || first >= old.desc.mips {
             return Err(Error::Other(format!(
                 "shrink of texture {:?} to level {first}: it holds {}.. of {} levels",
@@ -209,6 +211,19 @@ impl Residency {
         // Nothing of ours is on the card: no pool, no objects.
         let _ = dev;
     }
+}
+
+/// Residency only touches sampled-only textures (WP-M16; `tex::create` does
+/// not track the others, and the step refuses them first): a defence in
+/// depth, before an image is made or an item run.
+fn refuse_usage(old: &Texture) -> Result<()> {
+    if crate::tex::residency_eligible(old.desc.usage) {
+        return Ok(());
+    }
+    Err(Error::Other(format!(
+        "texture {:?} has a render, depth or storage usage ({:?}): residency never changes its levels",
+        old.id, old.desc.usage
+    )))
 }
 
 /// Both phase-1s: the new image for `first..`, one item that transitions it,

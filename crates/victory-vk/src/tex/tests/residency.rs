@@ -366,3 +366,65 @@ fn vk_gpu_residency_a_partial_image_skips_levels_below_first_level_in_uploads_an
     rig.end(dev, vec![part]);
     k.vvl_check().unwrap();
 }
+
+#[test]
+fn vk_gpu_residency_refuses_a_texture_with_a_render_depth_or_storage_usage() {
+    // WP-M16: residency only ever touches sampled-only textures (vkdesc does
+    // not offset a render-target view on a shrunk image and an unordered view
+    // of a dropped level is refused). `tex::create` does not track such a
+    // texture; grow and shrink refuse it as well, whatever the caller asked
+    // (defence in depth), before an image is made or an item is run.
+    use vk::ImageUsageFlags as U;
+    let Some(k) = Kit::for_test() else { return };
+    let dev = &k.dev;
+    let rig = Rig::new(dev, "resid-usage", 8 << 20, 2);
+    let run = OneShot::new(dev);
+    let res = Residency::new(dev).unwrap();
+    let cx = ctx(&rig, dev, &run);
+
+    // A sampled-only texture holding the tail: the grow below is legal.
+    let s = tiled();
+    let tail = crate::tex::tail_first(&s.desc.source.as_ref().unwrap().subresources, s.desc.mips);
+    let sampled = full_texture(&rig, dev, 1, &s);
+    let part = res.shrink(&cx, &sampled, tail).unwrap().new;
+    res.retire_replaced(&cx, sampled, e(1_000));
+    assert_eq!(rig.policy.wanted(part.id), Some(0), "tracked: sampled-only");
+    let items = run.submitted();
+    let mut kept = vec![part];
+
+    for (n, extra) in [U::STORAGE, U::COLOR_ATTACHMENT].into_iter().enumerate() {
+        // Shrink of a full texture made with that usage.
+        let mut s = tiled();
+        s.desc.usage |= extra;
+        let t = full_texture(&rig, dev, 10 + n as u32, &s);
+        let r = res.shrink(&cx, &t, tail);
+        let err = r
+            .err()
+            .expect("a shrink of a storage or render texture is refused");
+        assert!(err.to_string().contains("usage"), "{err}");
+        assert_eq!(rig.policy.wanted(t.id), None, "{extra:?}: not tracked");
+
+        // And the grow of a partial one: the same image as `part` under a
+        // description with that usage.
+        let held = Texture {
+            id: kept[0].id,
+            image: kept[0].image,
+            format: kept[0].format,
+            place: kept[0].place,
+            first_level: kept[0].first_level,
+            desc: TextureDesc {
+                usage: kept[0].desc.usage | extra,
+                ..kept[0].desc.clone()
+            },
+        };
+        let err = res
+            .grow(&cx, &held, 0)
+            .err()
+            .expect("a grow is refused too");
+        assert!(err.to_string().contains("usage"), "{err}");
+        kept.push(t);
+    }
+    assert_eq!(run.submitted(), items, "no item was run for a refused swap");
+    rig.end(dev, kept);
+    k.vvl_check().unwrap();
+}

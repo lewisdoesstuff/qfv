@@ -127,13 +127,30 @@ impl Texture {
     }
 }
 
+/// Whether residency (WP-20b's grow and shrink) may touch an image made with
+/// `usage` (WP-M16): only a sampled-only texture. A render target's view is
+/// not offset on a shrunk image by vkdesc, and an unordered view of a dropped
+/// level is refused, so a texture with `COLOR_ATTACHMENT`,
+/// `DEPTH_STENCIL_ATTACHMENT` or `STORAGE` in its usage is never tracked by
+/// the policy, never grown and never shrunk. `TRANSFER_SRC`/`TRANSFER_DST` are
+/// on every image (see `make_image`) and do not count.
+pub fn residency_eligible(usage: vk::ImageUsageFlags) -> bool {
+    !usage.intersects(
+        vk::ImageUsageFlags::COLOR_ATTACHMENT
+            | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+            | vk::ImageUsageFlags::STORAGE,
+    )
+}
+
 /// Creates texture `id` (image + memory; prelude transition and zero fill
 /// queued; its title range watched by the engine and its levels tracked by
 /// the residency policy, if it has a [`Source`]). Every level of
 /// `desc.mips` is made, and each is reported present to the policy
 /// (`set_present`): levels on demand (making fewer, growing later) move to
-/// WP-20b. A texture with a source is also reported resident from level 0
-/// (`set_resident`), so the policy's bytes and `to_grow` agree with the card.
+/// WP-20b. A texture with a source and a [`residency_eligible`] usage is also
+/// reported resident from level 0 (`set_resident`), so the policy's bytes and
+/// `to_grow` agree with the card; one with a render, depth or storage usage is
+/// watched and uploaded but not tracked.
 pub fn create(
     dev: &Device,
     arena: &std::sync::Mutex<ImageArena>,
@@ -161,15 +178,19 @@ pub fn create(
                 },
             );
         }
-        policy.track(
-            id,
-            &level_sizes(desc, &info),
-            tail_first(&src.subresources, desc.mips),
-        );
-        for level in 0..desc.mips {
-            policy.set_present(id, level, true);
+        // Residency only ever touches sampled-only textures (WP-M16). The
+        // watch above and the uploads apply to any texture with a source.
+        if residency_eligible(desc.usage) {
+            policy.track(
+                id,
+                &level_sizes(desc, &info),
+                tail_first(&src.subresources, desc.mips),
+            );
+            for level in 0..desc.mips {
+                policy.set_present(id, level, true);
+            }
+            policy.set_resident(id, Some(0));
         }
-        policy.set_resident(id, Some(0));
     }
     Ok(Texture {
         id,
@@ -2521,6 +2542,69 @@ mod tests {
             rig.in_use() > 0,
             "the image's place is not freed before `last`"
         );
+        rig.end(dev, vec![]);
+        k.vvl_check().unwrap();
+    }
+
+    #[test]
+    fn vk_gpu_create_tracks_only_sampled_only_textures() {
+        // WP-M16: residency may only ever touch sampled-only textures. A
+        // render target, depth target or storage image with a source (an
+        // addressable layout) is watched and uploaded like any other, but
+        // never tracked: vkdesc does not offset render-target views on a
+        // shrunk image, and an unordered view of a dropped level is refused.
+        use vk::ImageUsageFlags as U;
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let rig = Rig::new(dev, "track-usage", 1 << 20, 1);
+        // (name, dxgi, usage, tracked). Format 40 is D32_FLOAT (4 bytes a
+        // texel, as the subject's RGBA8).
+        let cases = [
+            ("sampled", 28, U::SAMPLED, true),
+            ("color", 28, U::SAMPLED | U::COLOR_ATTACHMENT, false),
+            ("storage", 28, U::SAMPLED | U::STORAGE, false),
+            ("depth", 40, U::SAMPLED | U::DEPTH_STENCIL_ATTACHMENT, false),
+            (
+                "color+storage",
+                28,
+                U::SAMPLED | U::COLOR_ATTACHMENT | U::STORAGE,
+                false,
+            ),
+        ];
+        let mut made = Vec::new();
+        for (n, &(name, dxgi, usage, tracked)) in cases.iter().enumerate() {
+            let id = n as u32 + 1;
+            let mut s = subject(formats::Swizzle::LINEAR, 33, 17, 4, 2);
+            s.desc.dxgi = dxgi;
+            s.desc.usage = usage | U::TRANSFER_SRC | U::TRANSFER_DST;
+            let t = rig.create(dev, id, &s.desc);
+            let tid = TextureId(id);
+            assert_eq!(
+                rig.policy.wanted(tid),
+                tracked.then_some(0),
+                "{name}: tracked by the policy only if sampled-only"
+            );
+            assert_eq!(
+                rig.policy.resident(tid).is_some(),
+                tracked,
+                "{name}: reported resident only if tracked"
+            );
+            // The watch is not the policy's: every texture with a source has it.
+            let src = s.desc.source.clone().unwrap();
+            let r = Range::new(src.address, 1);
+            assert!(
+                rig.engine.textures.over(r).iter().any(|&(i, _)| i == tid),
+                "{name}: the engine watches it"
+            );
+            made.push((t, s));
+        }
+        // Retire forgets the watch and the policy for all of them, tracked or
+        // not (the policy's forget of an id it never had is a no-op).
+        for (i, (t, _)) in made.into_iter().enumerate() {
+            rig.retire(dev, t, 10 + i as u64);
+        }
+        assert!(rig.engine.textures.is_empty());
+        assert_eq!(rig.policy.resident_bytes(), 0);
         rig.end(dev, vec![]);
         k.vvl_check().unwrap();
     }
