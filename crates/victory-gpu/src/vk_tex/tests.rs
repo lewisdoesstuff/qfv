@@ -977,7 +977,8 @@ fn usage_bits_come_from_the_resource_flags() {
         (2, U::SAMPLED | U::DEPTH_STENCIL_ATTACHMENT),
         (4, U::SAMPLED | U::STORAGE),
         (1 | 4, U::SAMPLED | U::COLOR_ATTACHMENT | U::STORAGE),
-        (2 | 4, U::SAMPLED | U::DEPTH_STENCIL_ATTACHMENT | U::STORAGE),
+        // Depth/stencil attachment + unordered access: no STORAGE (WP-M18b).
+        (2 | 4, U::SAMPLED | U::DEPTH_STENCIL_ATTACHMENT),
         // Bit 3: deny shader resource.
         (8, U::empty()),
         (1 | 8, U::COLOR_ATTACHMENT),
@@ -985,19 +986,17 @@ fn usage_bits_come_from_the_resource_flags() {
         (4 | 8, U::STORAGE),
         // The flags that run 2 logged: depth + unordered access, with the
         // console's own bits above bit 3.
-        (
-            2_150_629_382,
-            U::SAMPLED | U::DEPTH_STENCIL_ATTACHMENT | U::STORAGE,
-        ),
-        (
-            25_165_830,
-            U::SAMPLED | U::DEPTH_STENCIL_ATTACHMENT | U::STORAGE,
-        ),
+        (2_150_629_382, U::SAMPLED | U::DEPTH_STENCIL_ATTACHMENT),
+        (25_165_830, U::SAMPLED | U::DEPTH_STENCIL_ATTACHMENT),
         (0x8000_0000, U::SAMPLED),
     ];
+    // (A colour format; a depth/stencil format also drops STORAGE: below.)
     for (flags, want) in table {
-        assert_eq!(usage_of(flags), want, "flags {flags:#x}");
+        assert_eq!(usage_of(flags, RGBA8), want, "flags {flags:#x}");
     }
+    assert_eq!(usage_of(4, 45), U::SAMPLED, "D24S8 with only the UAV flag");
+    assert_eq!(usage_of(4, 20), U::SAMPLED, "D32S8 with only the UAV flag");
+    assert!(is_depth_stencil(0, 40) && !is_depth_stencil(0, RGBA8));
     // And through the conversion, for the depth + UAV array run 1000 logged
     // (format 53, 6 layers).
     let logged = Desc {
@@ -1006,10 +1005,7 @@ fn usage_bits_come_from_the_resource_flags() {
         ..plain(128, 128, 53, 1)
     };
     let (td, _) = texture_desc(&logged, A).unwrap();
-    assert_eq!(
-        td.usage,
-        U::SAMPLED | U::DEPTH_STENCIL_ATTACHMENT | U::STORAGE
-    );
+    assert_eq!(td.usage, U::SAMPLED | U::DEPTH_STENCIL_ATTACHMENT);
     assert_eq!(td.layers, 6);
     assert!(td.source.is_none(), "a depth texture has no source");
 }
@@ -1454,6 +1450,85 @@ fn lazy_create_happens_once_under_races() {
     // (No `violations` check here: the probe cannot tell which thread holds
     // the table, and the 15 waiters take it too. That `create` runs with it
     // free is pinned by the single-thread tests.)
+}
+
+/// WP-M18b: a texture whose source lies in the title heap's `Buffer` region
+/// (`create_heap` memory, a buffer block) gets no write watch, so its CPU
+/// writes read stale: counted, with the bytes it covers. One over the watched
+/// `Other` region, or at any other address, is not.
+#[test]
+fn a_texture_over_unwatched_title_heap_memory_is_counted() {
+    use crate::vk_heap::{self, Purpose};
+    let (t, _card) = setup();
+    let desc = plain(64, 64, RGBA8, 1);
+    let size = victory_decode::texture::footprint(&desc)
+        .expect("a layout")
+        .size;
+    let buffer = vk_heap::alloc(0x10_0000, 0x1_0000, Purpose::Buffer).expect("heap memory");
+    let other = vk_heap::alloc(0x10_0000, 0x1_0000, Purpose::Other).expect("heap memory");
+    let before = vk_heap::unwatched_textures();
+    // Over Buffer-region memory: counted.
+    t.get_or_create(key(1), &desc, buffer.at).expect("made");
+    assert_eq!(
+        vk_heap::unwatched_textures(),
+        (before.0 + 1, before.1 + size)
+    );
+    // Over the watched region, a class A address elsewhere: not.
+    t.get_or_create(key(2), &desc, other.at).expect("made");
+    t.get_or_create(key(3), &desc, addr(3)).expect("made");
+    assert_eq!(
+        vk_heap::unwatched_textures(),
+        (before.0 + 1, before.1 + size)
+    );
+    // A second texture over the same block counts too (each is a texture).
+    t.get_or_create(key(4), &plain(32, 32, RGBA8, 1), buffer.at + 0x8_0000)
+        .expect("made");
+    assert_eq!(vk_heap::unwatched_textures().0, before.0 + 2);
+}
+
+/// WP-M18b (H08 gate): the title flags some depth textures for unordered
+/// access, but a depth/stencil image can't be a storage image on the card
+/// (D24S8 and D32S8 with STORAGE: VK_ERROR_FORMAT_NOT_SUPPORTED, VVL
+/// imageCreateMaxMipLevels-02251). vkdesc already refuses UAV views of depth.
+/// So a depth/stencil image (the DS flag, or a depth/stencil format) gets no
+/// STORAGE; a colour image keeps it.
+#[test]
+fn depth_stencil_images_get_no_storage_usage_and_colour_keeps_it() {
+    use vk::ImageUsageFlags as U;
+    let usage = |format: u32, flags: u32| {
+        let d = Desc {
+            flags,
+            ..plain(64, 64, format, 1)
+        };
+        texture_desc(&d, addr(1)).expect("a description").0.usage
+    };
+    const DS_UAV: u32 = 2 | 4;
+    // Depth + stencil formats with the DS and UAV flags (the logged ones),
+    // and with the UAV flag alone: the depth/stencil attachment and sampling
+    // stay, STORAGE goes.
+    for (name, format) in [
+        ("D16S8 (console 118, the PC's D24S8)", 118),
+        ("D32S8 (typeless 19)", 19),
+        ("D32S8 (20)", 20),
+        ("D32 (40)", 40),
+    ] {
+        let got = usage(format, DS_UAV);
+        assert!(!got.contains(U::STORAGE), "{name} with DS|UAV: {got:?}");
+        assert!(
+            got.contains(U::DEPTH_STENCIL_ATTACHMENT | U::SAMPLED),
+            "{name}"
+        );
+        let got = usage(format, 4);
+        assert!(!got.contains(U::STORAGE), "{name} with UAV only: {got:?}");
+    }
+    // The DS flag alone makes it depth/stencil whatever the format says.
+    assert!(!usage(RGBA8, DS_UAV).contains(U::STORAGE), "DS flag");
+    // Colour keeps STORAGE.
+    assert_eq!(
+        usage(RGBA8, 1 | 4),
+        U::SAMPLED | U::COLOR_ATTACHMENT | U::STORAGE
+    );
+    assert_eq!(usage(RGBA8, 4), U::SAMPLED | U::STORAGE);
 }
 
 #[test]
@@ -2017,13 +2092,14 @@ fn gpu_vk_tex_card_creates_and_uploads_hand_built_descs_on_the_real_backend() {
 }
 
 /// `usage_of`'s table for the logged flags, by hand (the real function is
-/// todo): depth + storage + sampled.
+/// todo): depth + sampled, and storage for a colour image only (a
+/// depth/stencil image can't be a storage image: WP-M18b).
 fn usage_of_by_hand(flags: u32) -> vk::ImageUsageFlags {
     let mut u = vk::ImageUsageFlags::SAMPLED;
     if flags & 2 != 0 {
         u |= vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
     }
-    if flags & 4 != 0 {
+    if flags & 4 != 0 && flags & 2 == 0 {
         u |= vk::ImageUsageFlags::STORAGE;
     }
     u
@@ -2090,6 +2166,74 @@ fn gpu_vk_tex_title_descs_through_the_table_and_the_hook_on_the_real_backend() {
     invariant(&c);
     assert_eq!((c.live, c.dead_depth), (0, 0));
     assert!(backend.engine.textures.is_empty());
+}
+
+/// WP-M18b: each depth/stencil texture made with the UAV flag counts one
+/// `storage_dropped_depth`; colour textures and depth ones without the flag
+/// don't.
+#[test]
+fn a_dropped_storage_usage_on_a_depth_texture_is_counted() {
+    let (t, _card) = setup();
+    let made = |n: u64, format: u32, flags: u32| {
+        let d = Desc {
+            flags,
+            ..plain(64, 64, format, 1)
+        };
+        t.get_or_create(key(n), &d, addr(n)).expect("made");
+    };
+    made(1, 118, 2 | 4);
+    made(2, 19, 4);
+    assert_eq!(t.counters().storage_dropped_depth, 2);
+    made(3, RGBA8, 1 | 4);
+    made(4, 118, 2);
+    made(5, 118, 0);
+    assert_eq!(t.counters().storage_dropped_depth, 2, "nothing to drop");
+}
+
+/// WP-M18b: D24S8 and D32S8 textures flagged for UAV and depth/stencil, made
+/// through the real path, give no validation message (run with
+/// `VICTORY_VK_VVL=1`) and no STORAGE usage.
+#[test]
+fn gpu_vk_tex_depth_stencil_with_uav_flags_makes_no_validation_messages() {
+    use victory_vk::submit::QueueKind;
+    let backend = real_backend();
+    let t = Textures::new();
+    t.attach(Arc::new(BackendTexCard::new(backend)));
+    let h = backend.submit.handle();
+    // Messages of earlier tests in this process are theirs.
+    let _ = victory_vk::device::take_messages();
+    for (n, (name, format)) in [
+        ("D24S8 (console 118)", 118u32),
+        ("D32S8 (19)", 19),
+        ("D32 (40)", 40),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let d = Desc {
+            flags: 2 | 4,
+            ..plain(256, 256, format, 1)
+        };
+        let vt = t
+            .get_or_create(key(500 + n as u64), &d, addr(n as u64))
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert!(
+            !vt.texture()
+                .desc
+                .usage
+                .contains(vk::ImageUsageFlags::STORAGE),
+            "{name}: no storage usage on a depth/stencil image"
+        );
+        h.run_item(QueueKind::Graphics, GpuEpoch::default(), &mut |dev, cb| {
+            backend.prelude.record(dev, cb)
+        })
+        .unwrap();
+        drop(vt);
+        assert!(t.release(&key(500 + n as u64), || {}, || {}, || {}));
+    }
+    t.drain_dead();
+    let (errors, _warnings, first) = victory_vk::device::take_messages();
+    assert_eq!(errors, 0, "validation errors: {first:?}");
 }
 
 #[test]

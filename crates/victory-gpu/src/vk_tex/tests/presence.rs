@@ -1030,6 +1030,10 @@ mod real {
     fn gpu_vk_tex_a_title_style_stream_grows_then_shrinks_a_class_b_texture() {
         use victory_vk::submit::QueueKind;
         let backend = real_backend();
+        // The layer's messages since the last take are earlier tests' (the
+        // gpu tests share a process): drop them, so the check at the end is
+        // this test's own.
+        let _ = victory_vk::device::take_messages();
         let b = base(1);
         class_b_home(backend, b);
         let t = Textures::new();
@@ -1111,6 +1115,8 @@ mod real {
     fn gpu_vk_tex_a_texture_with_only_its_tail_mapped_is_made_at_the_tail() {
         use victory_vk::submit::QueueKind;
         let backend = real_backend();
+        // As above: earlier tests' validation messages are theirs.
+        let _ = victory_vk::device::take_messages();
         let b = base(2);
         class_b_home(backend, b);
         let t = Textures::new();
