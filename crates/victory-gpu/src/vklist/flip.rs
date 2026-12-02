@@ -259,6 +259,105 @@ fn ensure_window(b: &Backend, frame: u64, extent: vk::Extent2D) -> bool {
 /// after-present hooks. Never blocks without a limit: `Backend::present`
 /// skips a flip whose waits run out, and the capture's read-back waits 10 s
 /// at most (only on a captured frame).
+// ---- what the presented texture was given (run 1116: a black picture) ----
+
+/// A colour target as the diagnostics count it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Target {
+    /// `VkTexture::id`.
+    pub(crate) id: u64,
+    /// The title's resource object.
+    pub(crate) resource: usize,
+    /// Its title memory.
+    pub(crate) address: u64,
+    pub(crate) extent: (u32, u32),
+    pub(crate) dxgi: u32,
+}
+
+/// Per texture (`TextureId`): the target (`None` if only copied into),
+/// draws into it, clears of it, copies into it.
+type Writes = std::collections::HashMap<u64, (Option<Target>, [u64; 3])>;
+static WRITES: Mutex<Option<Writes>> = Mutex::new(None);
+
+fn writes() -> MutexGuard<'static, Option<Writes>> {
+    WRITES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn note(id: u64, t: Option<&Target>, which: usize) {
+    let mut w = writes();
+    let e = w
+        .get_or_insert_with(Default::default)
+        .entry(id)
+        .or_insert((None, [0; 3]));
+    if e.0.is_none() {
+        e.0 = t.copied();
+    }
+    e.1[which] += 1;
+}
+
+/// A draw was recorded into `targets`.
+pub(crate) fn note_draw(targets: &[Target]) {
+    for t in targets {
+        note(t.id, Some(t), 0);
+    }
+}
+
+/// A clear of `t` was recorded.
+pub(crate) fn note_clear(t: &Target) {
+    note(t.id, Some(t), 1);
+}
+
+/// A copy into texture `id` was recorded.
+pub(crate) fn note_copy(id: u64) {
+    note(id, None, 2);
+}
+
+/// The present's source against what was drawn: its own draws, clears and
+/// copies, the targets drawn most, and any at the source's title memory (an
+/// alias). At the first present and at power-of-two frames from 64.
+fn say_writes(frame: u64, resource: This, t: &VkTexture) {
+    if !(frame <= 1 || frame >= 64 && frame.is_power_of_two()) {
+        return;
+    }
+    let address = crate::resource::texture_memory(resource).map_or(0, |(d, _)| d as usize as u64);
+    let w = writes();
+    let empty = Writes::new();
+    let m = w.as_ref().unwrap_or(&empty);
+    let me = u64::from(t.texture_id().0);
+    let own = m.get(&me).map_or([0; 3], |e| e.1);
+    let show = |id: &u64, e: &(Option<Target>, [u64; 3])| match &e.0 {
+        Some(g) => format!(
+            "id {id} res {:#x} at {:#x} {}x{} fmt {} draws/clears/copies {:?}",
+            g.resource, g.address, g.extent.0, g.extent.1, g.dxgi, e.1
+        ),
+        None => format!("id {id} (copied into only) {:?}", e.1),
+    };
+    let mut top: Vec<_> = m.iter().collect();
+    top.sort_by_key(|(_, e)| std::cmp::Reverse(e.1[0]));
+    let top: Vec<String> = top.iter().take(4).map(|(id, e)| show(id, e)).collect();
+    let aliases: Vec<String> = m
+        .iter()
+        .filter(|(id, e)| **id != me && e.0.is_some_and(|g| g.address == address))
+        .map(|(id, e)| show(id, e))
+        .collect();
+    let e = t.texture().desc.extent;
+    tracing::info!(
+        frame,
+        source_id = me,
+        source_res = format_args!("{:#x}", resource as usize),
+        source_at = format_args!("{address:#x}"),
+        size = format_args!("{}x{}", e.width, e.height),
+        format = ?t.texture().format,
+        draws = own[0],
+        clears = own[1],
+        copies = own[2],
+        targets = m.len(),
+        ?top,
+        ?aliases,
+        "vk: the presented texture and what was drawn"
+    );
+}
+
 pub(crate) fn present(graphics: bool, frame: u64, resource: Option<This>) {
     let Some(b) = super::active() else {
         return;
@@ -279,6 +378,7 @@ pub(crate) fn present(graphics: bool, frame: u64, resource: Option<This>) {
         skip("the first resource is not a texture the card made");
         return;
     };
+    say_writes(frame, resource, &t);
     let queued = flip(b, frame, &t);
     if crate::capture::wanted(frame) {
         // A frame that was not queued is still read back, behind what the
