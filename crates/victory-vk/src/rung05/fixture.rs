@@ -1141,4 +1141,73 @@ mod tests {
         assert_eq!(f.resolve_stats().missed(), 0);
         f.vvl_check().unwrap();
     }
+
+    /// A pool offset (a function, so a title address below `POOL_BASE`
+    /// fails at run time, not as a compile-time overflow).
+    fn pool_offset(va: u64) -> u64 {
+        va - POOL_BASE
+    }
+
+    #[test]
+    fn vk_gpu_rung05_wp_m15_the_card_reads_a_page_through_an_alias_below_4_gib() {
+        // Rung 0's finding (run 1113): the title's 32-bit heap sits at
+        // 0x5b030000, its ring split at 0x5bb30000. A page shown there, and
+        // at the fixture's own two aliases, reads the same bytes on the card
+        // through each: the low alias is one more name of the page (a class
+        // B home at pool offset `va`, as the glue makes it).
+        const LOW: u64 = 0x5bb3_0000;
+        let Some(f) = Fixture::for_test(Options::default()) else {
+            return;
+        };
+        let engine = f.engine().clone();
+        assert!(
+            engine.pages.window().contains(LOW),
+            "page table window {:?} does not cover {LOW:#x}",
+            engine.pages.window()
+        );
+        engine.edit_ranges(|t| {
+            t.insert(
+                Range::new(LOW, PAGE),
+                Home {
+                    class: Class::Section,
+                    kind: Kind::CardOnly,
+                    arena: SPARSE_ARENA,
+                    offset: pool_offset(LOW),
+                },
+            )
+            .expect("class B home below 4 GiB")
+        });
+        assert_eq!(engine.map(LOW, f.phys(0)), None);
+        f.put_host(0, 0, &pattern(0x31, PAGE as usize));
+
+        let dev = &f.backend().dev;
+        let rb = f.host_buf(2 * PAGE, vk::BufferUsageFlags::TRANSFER_DST);
+        {
+            let mut snap = f.snapshot();
+            let low = f
+                .resolve(&mut snap, LOW, PAGE)
+                .expect("resolve below 4 GiB");
+            assert_eq!((low.arena, low.offset), (SPARSE_ARENA, pool_offset(LOW)));
+            let high = f.resolve(&mut snap, f.alias(0, 0), PAGE).unwrap();
+            let mut rec = f.recorder();
+            rec.note_named(Range::new(LOW, PAGE));
+            rec.note_named(f.alias_range(0, 0, 0, PAGE));
+            rec.copy_buffer((rb.buffer, 0), (low.buffer, low.offset), PAGE);
+            rec.copy_buffer((rb.buffer, PAGE), (high.buffer, high.offset), PAGE);
+            dev.host_read_barrier(rec.cb());
+            f.wait(f.submit(QueueKind::Graphics, rec));
+        }
+        // SAFETY: mapped host-coherent memory of 2 pages, written and waited for.
+        let got = unsafe { std::slice::from_raw_parts(rb.mapped, 2 * PAGE as usize) };
+        let want = pattern(0x31, PAGE as usize);
+        same(&got[..PAGE as usize], &want, "page 0 through the low alias");
+        same(&got[PAGE as usize..], &want, "page 0 through a high alias");
+        f.free_buf(&rb);
+        // One page, two names: backed once.
+        assert_eq!(f.mem_counters().backed_pages, 1);
+        engine.unmap(LOW);
+        engine.edit_ranges(|t| t.remove(Range::new(LOW, PAGE)));
+        assert_eq!(f.homeless(), 0);
+        f.vvl_check().unwrap();
+    }
 }

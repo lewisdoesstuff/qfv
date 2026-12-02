@@ -3,8 +3,9 @@
 //! with vk-lead 12-02).
 //!
 //! - One sparse buffer (`SPARSE_BINDING | RESIDENCY | ALIASED`) of
-//!   [`POOL_SIZE`], indexed by title address − [`POOL_BASE`] (title
-//!   addresses lie between 2^34 and 2^37), with a title buffer's usage
+//!   [`POOL_SIZE`], indexed by title address − [`POOL_BASE`] (0: title
+//!   addresses lie between 0 and 2^37, WP-M15: the title's 32-bit heap is a
+//!   class B placeholder below 4 GiB), with a title buffer's usage
 //!   (storage, uniform, index, vertex, indirect, transfer both ways, device
 //!   address).
 //! - **Condition 1 (M0):** at start every 2 MiB region of the pool has one
@@ -41,7 +42,7 @@ use crate::error::{Error, Result};
 use crate::mem::release::TransferSlot;
 
 /// Title address of the pool buffer's byte 0.
-pub const POOL_BASE: u64 = 1 << 34;
+pub const POOL_BASE: u64 = 0;
 /// The pool buffer's size (covers title addresses up to 2^37).
 pub const POOL_SIZE: u64 = (1 << 37) - POOL_BASE;
 /// The parking pages (WP-M13): pool offsets `POOL_SIZE..POOL_SIZE +
@@ -1107,6 +1108,38 @@ mod tests {
             // A bind there lands inside the buffer; one past it does not.
             assert!(park.end - POOL_BASE <= BUFFER_SIZE);
             assert_eq!(park.end - POOL_BASE, BUFFER_SIZE);
+        }
+    }
+
+    /// WP-M15: title addresses below 4 GiB (rung 0, run 1113: the title's
+    /// 185 MiB 32-bit heap sits at 0x5b030000, its ring split at 0x5bb30000).
+    mod low {
+        use victory_mem::{Engine, Range};
+
+        use super::*;
+
+        /// The pool window covers every address the title can have a host
+        /// placeholder at, including the low 4 GiB, and its offsets are the
+        /// addresses themselves (`Home.offset`, `bind`'s offset and the
+        /// parking pages stay as they are).
+        #[test]
+        fn vk_cpu_the_pool_window_covers_title_addresses_below_4_gib() {
+            for at in [0x1_0000u64, 0x5b03_0000, 0x5bb3_0000, 0xffff_0000] {
+                assert!(
+                    at >= POOL_BASE && at + PAGE <= POOL_BASE + POOL_SIZE,
+                    "{at:#x} is outside the pool window [{:#x}, {:#x})",
+                    POOL_BASE,
+                    POOL_BASE + POOL_SIZE
+                );
+            }
+            // The upper placeholders stay inside, and the parking pages stay
+            // just past the top: nothing above 2^37 moved.
+            assert_eq!(POOL_BASE + POOL_SIZE, 1 << 37);
+            let e = Engine::new(Range::new(POOL_BASE, POOL_SIZE));
+            assert!(e.pages.window().contains(0x5bb3_0000));
+            assert!(e.pages.window().contains((1 << 37) - PAGE));
+            assert_eq!(e.pages.parking().start, 1 << 37);
+            assert_eq!(BUFFER_SIZE, POOL_SIZE + PARK_SIZE);
         }
     }
 

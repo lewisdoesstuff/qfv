@@ -233,10 +233,11 @@ mod vk_tex;
 mod vk_pages;
 
 /// xmem, for a placeholder reservation under `VICTORY_BACKEND=vk`: the
-/// inclusive address window to ask Windows for (the pool window
-/// `[2^34, 2^37)`: lowest raised, highest capped); `None` on D3D12, or when
-/// the request lies outside the pool window (then as asked: the placeholder
-/// is reported outside it and counted).
+/// inclusive address window to ask Windows for (`[2^34, 2^37)`, the
+/// placeholder floor to the pool window's end: lowest raised, highest
+/// capped); `None` on D3D12, or when the request lies outside it (a 32-bit
+/// request stays where Windows puts it, below 4 GiB, inside the pool window
+/// `[0, 2^37)` and homed there; one above 2^37 is reported and counted).
 #[cfg(windows)]
 pub fn vk_placeholder_window(lowest: usize, highest: usize) -> Option<(usize, usize)> {
     #[cfg(feature = "vk")]
