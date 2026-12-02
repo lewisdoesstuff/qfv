@@ -1,11 +1,8 @@
 //! Arena glue for the Vulkan backend (`VICTORY_BACKEND=vk`, bring-up rung 2):
 //! gives every title arena a home in the memory engine's range table and,
 //! for classes A and C, a Vulkan object in the backend's address table.
-//! Package WP-M10 (vk-mem). Spec: victory-notes/vk/mem-arena-glue-2026-12-02.md.
-//!
-//! **Skeleton and tests only (phase 1).** The signatures and the tests in
-//! `vk_arenas/tests.rs` are the contract; every body is `todo!("WP-M10")`
-//! until the body phase. The tests pin the spec, not an implementation.
+//! Package WP-M10 (vk-mem). Spec: victory-notes/vk/mem-arena-glue-2026-12-02.md
+//! (with its "Body decisions"); the tests are in `vk_arenas/tests.rs`.
 //!
 //! # Design, briefly
 //!
@@ -24,28 +21,36 @@
 //!   so it needs nothing: the part resolves through the placeholder's home.
 //!   xmem raises a placeholder's lowest address to [`POOL_BASE`] under vk
 //!   ([`placeholder_window`]); a placeholder outside `[POOL_BASE, POOL_END)`
-//!   gets no home and is counted as a window-full event.
+//!   gets no home and is counted as a window-full event (logged loudly, the
+//!   first 16; `debug_assert!` at the call site).
 //! - **Class C** (write-combined, 2 MiB pages, committed): `place_class_c`
 //!   (xmem, for `vram_home_reserve`) asks the card for a free target
 //!   ([`Card::target`], victory-vk `platform::target`), places a `BarArena`
 //!   there, registers it and inserts `Home { CardArena, CardMapped, id, 0 }`.
-//!   The notices xmem sends afterwards for the same address confirm it. Below
+//!   The record is marked placed-unconfirmed; the first `on_reserved` with
+//!   exactly that (at, len) confirms it, any other overlap is reuse. Below
 //!   `MIN_PLACED`, or when placement fails, it returns `None`, xmem reserves
 //!   as usual, and the reservation is class A.
 //! - **Class A, lazy** (main 12-02): a committed, non-placeholder
-//!   reservation not placed as class C gets a `Home { InPlace, PcCached, id,
-//!   0 }` with a fresh arena id and no Vulkan object. When the card first
-//!   names an address in it the resolver misses (`Miss::Unbound`) and calls
-//!   the hook this module installs ([`Arenas::on_unbound`]): one `HostImport`
-//!   over the committed extent (4 KiB aligned), once, under a lock, then
-//!   `add_arena`. A later commit that grows an imported reservation replaces
-//!   the import; the old one is retired at the latest submitted epoch.
+//!   reservation not placed as class C gets one `Home { InPlace, PcCached,
+//!   id, 0 }` over the whole reservation, a fresh arena id and no Vulkan
+//!   object. When the card first names an address in it the resolver misses
+//!   (`Miss::Unbound`) and calls the hook this module installs
+//!   ([`Arenas::on_unbound`]): one `HostImport` over the contiguous committed
+//!   run from the reservation's base (4 KiB aligned), then `add_arena`. The
+//!   state lock is not held across the import; a second caller waits for the
+//!   first's object. A commit that grows an imported reservation unbinds it
+//!   (`remove_arena`, the object retired at the latest submitted epoch, the
+//!   id kept); the next naming imports the grown extent. A reservation whose
+//!   base isn't committed finds no import (a miss, logged once).
 //! - **Reuse is free.** Frees are never seen: a new reservation overlapping
-//!   existing homes first removes them whole (range table, `remove_arena`
-//!   for arenas that have one, the Vulkan object retired). The pool arena is
-//!   never removed.
+//!   existing homes first removes them whole (range table, then
+//!   `remove_arena` for arenas that have one, the Vulkan object retired).
+//!   The pool arena is never removed.
 //! - **Arena ids** count up from 1 and assert below `u32::MAX - 1`
 //!   (`SPARSE_ARENA` and the bar probe stay reserved), never reused.
+//! - **Counters** are live for imports, bar arenas and placeholder bytes
+//!   (held now), all-time for `window_full`.
 //!
 //! # The seam for tests
 //!
@@ -56,18 +61,18 @@
 //! process-global [`Arenas`] through the free functions below; tests build
 //! their own.
 //!
-//! # Call sites (body phase)
+//! # Call sites
 //!
-//! Each is a minimal `if vk { vk_arenas::… }` in front of the D3D12 code;
-//! the points are marked `WP-M10` in watch.rs, vram_home.rs and xmem.rs.
+//! Each is a minimal `if vk { vk_arenas::… }` in front of the D3D12 code
+//! (watch.rs `title_memory_reserved` / `title_memory_committed`,
+//! vram_home.rs `reserve`, xmem.rs's placeholder window and refusal through
+//! `vk_placeholder_window` / `vk_placeholder_refused` in lib.rs).
 
-// Skeleton: goes with the last `todo!()`.
-#![allow(unused_variables, dead_code)]
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex};
-
-use victory_mem::{ArenaId, Engine, GpuEpoch, Range};
+use victory_mem::{ArenaId, Class, Engine, GpuEpoch, Home, Kind, Range};
 use victory_vk::addr::{ArenaVk, UnboundHook};
 
 /// First title address of the sparse pool window (class B placeholders).
@@ -80,6 +85,23 @@ pub(crate) const SPARSE_ARENA: ArenaId = victory_vk::backend::SPARSE_ARENA;
 pub(crate) const MIN_PLACED: u64 = victory_vk::mem::bar::MIN_PLACED;
 /// A host import's alignment (4 KiB on NVIDIA).
 pub(crate) const IMPORT_ALIGN: u64 = 4096;
+
+/// The title's bits (`XMemVirtualAlloc`'s `kind`): 64 KiB pages, and commit.
+const PAGES_64K: u32 = 0x2040_0000;
+const MEM_COMMIT: u32 = 0x1000;
+/// What a placed class C record says it was reserved with until xmem's own
+/// notice confirms it: write-combined, 2 MiB pages, reserved and committed.
+const PLACED_PROTECT: u32 = 0x400;
+const PLACED_KIND: u32 = 0x2000_3000;
+/// A class C arena's size is a multiple of this (2 MiB pages).
+const REGION: u64 = 2 << 20;
+/// Logged in full: the first this many events of a kind.
+const LOGGED: u32 = 16;
+
+/// A 64 KiB-page reservation with no commit: the title's placeholder.
+fn is_placeholder(kind: u32) -> bool {
+    kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0
+}
 
 /// What the glue needs from the Vulkan side. [`BackendCard`] is the real one;
 /// the tests implement a fake. The card owns the Vulkan objects it makes
@@ -122,6 +144,7 @@ pub(crate) struct BackendCard {
     backend: &'static victory_vk::backend::Backend,
     /// Live objects by handle (`HostImport` / `BarArena`), for `retire`.
     objects: Mutex<HashMap<u64, Object>>,
+    next_handle: AtomicU64,
 }
 
 enum Object {
@@ -131,37 +154,82 @@ enum Object {
 
 impl BackendCard {
     pub(crate) fn new(backend: &'static victory_vk::backend::Backend) -> BackendCard {
-        todo!("WP-M10")
+        BackendCard {
+            backend,
+            objects: Mutex::new(HashMap::new()),
+            next_handle: AtomicU64::new(1),
+        }
+    }
+
+    /// Keeps `obj` under a new handle.
+    fn keep(&self, vk: ArenaVk, obj: Object) -> Made {
+        let handle = self.next_handle.fetch_add(1, Relaxed);
+        self.objects
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(handle, obj);
+        Made { vk, handle }
     }
 }
 
 impl Card for BackendCard {
     fn engine(&self) -> Arc<Engine> {
-        todo!("WP-M10")
+        self.backend.engine.clone()
     }
     fn target(&self, len: u64, lowest: u64, highest: u64) -> Option<u64> {
-        todo!("WP-M10")
+        victory_vk::platform::target(len, lowest, highest)
     }
     fn import(&self, arena: ArenaId, at: u64, len: u64) -> Result<Made, String> {
-        todo!("WP-M10")
+        let imp = victory_vk::mem::host_import::HostImport::new(
+            &self.backend.dev,
+            arena,
+            at as usize as *mut u8,
+            len,
+        )
+        .map_err(|e| e.to_string())?;
+        let vk = ArenaVk {
+            buffer: imp.buffer,
+            address: imp.address,
+            size: len,
+        };
+        Ok(self.keep(vk, Object::Import(imp)))
     }
     fn place_bar(&self, arena: ArenaId, at: u64, len: u64) -> Result<Made, String> {
-        todo!("WP-M10")
+        // WP-22: place_on (BarArena::place zero-fills with dev.once on the
+        // graphics queue, which races the submitter).
+        let bar = victory_vk::mem::bar::BarArena::place(&self.backend.dev, arena, at, len, 3)
+            .map_err(|e| e.to_string())?;
+        let vk = ArenaVk {
+            buffer: bar.buffer,
+            address: bar.address,
+            size: len,
+        };
+        Ok(self.keep(vk, Object::Bar(bar)))
     }
     fn add_arena(&self, arena: ArenaId, vk: ArenaVk) {
-        todo!("WP-M10")
+        self.backend.add_arena(arena, vk);
     }
     fn remove_arena(&self, arena: ArenaId) -> Result<(), String> {
-        todo!("WP-M10")
+        self.backend.remove_arena(arena).map_err(|e| e.to_string())
     }
     fn latest_epoch(&self) -> GpuEpoch {
-        todo!("WP-M10")
+        self.backend.submit.handle().submitted()
     }
     fn retire(&self, handle: u64, last: GpuEpoch) {
-        todo!("WP-M10")
+        let obj = self
+            .objects
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&handle);
+        let retire = self.backend.submit.retire();
+        match obj {
+            Some(Object::Import(i)) => i.retire(&self.backend.dev, retire, last),
+            Some(Object::Bar(b)) => b.retire(&self.backend.dev, retire, last),
+            None => {}
+        }
     }
     fn set_unbound_hook(&self, hook: UnboundHook) -> bool {
-        todo!("WP-M10")
+        self.backend.resolver.set_hook(hook)
     }
 }
 
@@ -179,20 +247,21 @@ pub(crate) struct Reservation {
     pub committed: Vec<Range>,
 }
 
-/// Counters (all-time, since the arenas were made; the house report logs
-/// them). Q1: host-import objects and bytes; also bar arenas, the
-/// placeholders' total size, and window-full events (Q3).
+/// Counters (the house report logs them). Q1: host-import objects and
+/// bytes; also bar arenas, the placeholders' total size, and window-full
+/// events (Q3). Imports, bars and placeholder bytes are live (held now);
+/// `window_full` is all-time.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counters {
-    /// `HostImport` objects made.
+    /// `HostImport` objects held.
     pub host_imports: u64,
     /// Bytes of those imports.
     pub host_import_bytes: u64,
-    /// `BarArena` objects made.
+    /// `BarArena` objects held.
     pub bar_arenas: u64,
     /// Bytes of those arenas.
     pub bar_bytes: u64,
-    /// Bytes of placeholders given a class B home.
+    /// Bytes of placeholders with a class B home.
     pub placeholder_bytes: u64,
     /// Placeholders that found no room in `[POOL_BASE, POOL_END)`: refused
     /// by the OS for want of room, or reported outside the window.
@@ -208,16 +277,320 @@ pub(crate) struct Ids {
 
 impl Ids {
     pub(crate) fn new() -> Ids {
-        todo!("WP-M10")
+        Ids { next: 1 }
     }
     /// Tests: an allocator whose next id is `next`.
     pub(crate) fn starting_at(next: u32) -> Ids {
-        todo!("WP-M10")
+        Ids { next }
     }
     /// The next id. Asserts (panics) rather than hand out `u32::MAX - 1` or
     /// above.
     pub(crate) fn next(&mut self) -> ArenaId {
-        todo!("WP-M10")
+        assert!(
+            self.next < u32::MAX - 1,
+            "vk_arenas: out of arena ids (SPARSE_ARENA and the bar probe's are reserved)"
+        );
+        let id = ArenaId(self.next);
+        self.next += 1;
+        id
+    }
+}
+
+/// The Vulkan object a class A arena holds now.
+struct Bound {
+    handle: u64,
+    /// Bytes imported (4 KiB multiple), from the reservation's base.
+    extent: u64,
+    vk: ArenaVk,
+}
+
+/// What a recorded reservation has in the range table.
+enum Bind {
+    /// No home: an uncommitted reservation, or a placeholder the pool
+    /// window can't hold, or no engine yet.
+    None,
+    /// A class B home in the pool.
+    Placeholder,
+    /// A class A home over the reservation; `bound` once imported.
+    ClassA {
+        arena: ArenaId,
+        bound: Option<Bound>,
+    },
+    /// A class C arena placed by `place_class_c`; confirmed by xmem's notice.
+    ClassC {
+        arena: ArenaId,
+        handle: u64,
+        /// The arena's (and home's) size: `len` rounded up to 2 MiB.
+        home_len: u64,
+        confirmed: bool,
+    },
+}
+
+struct Rec {
+    r: Reservation,
+    bind: Bind,
+}
+
+impl Rec {
+    /// One past the last address this record's home covers.
+    fn end(&self) -> u64 {
+        match self.bind {
+            Bind::ClassC { home_len, .. } => self.r.at + self.r.len.max(home_len),
+            _ => self.r.at + self.r.len,
+        }
+    }
+
+    /// Bytes of contiguous committed memory from the reservation's base.
+    fn extent(&self) -> u64 {
+        self.r
+            .committed
+            .iter()
+            .find(|c| c.start == self.r.at)
+            .map_or(0, |c| c.len())
+    }
+}
+
+/// Adds `run` to sorted, disjoint `runs`, merging what touches it.
+fn add_run(runs: &mut Vec<Range>, run: Range) {
+    runs.push(run);
+    runs.sort_by_key(|r| r.start);
+    let mut out: Vec<Range> = Vec::with_capacity(runs.len());
+    for r in runs.drain(..) {
+        match out.last_mut() {
+            Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
+            _ => out.push(r),
+        }
+    }
+    *runs = out;
+}
+
+fn section_home(at: u64) -> Home {
+    Home {
+        class: Class::Section,
+        kind: Kind::CardOnly,
+        arena: SPARSE_ARENA,
+        offset: at - POOL_BASE,
+    }
+}
+
+/// Inserts a home; `false` (logged) if the table refuses it.
+fn insert_home(card: &Arc<dyn Card>, range: Range, home: Home) -> bool {
+    match card.engine().edit_ranges(|t| t.insert(range, home)) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::error!(
+                at = format_args!("{:#x}", range.start),
+                "vk arenas: no home: {e:?}"
+            );
+            false
+        }
+    }
+}
+
+struct State {
+    card: Option<Arc<dyn Card>>,
+    ids: Ids,
+    /// By start address.
+    reservations: BTreeMap<u64, Rec>,
+    /// Class A arena → its reservation's start.
+    arena_at: HashMap<ArenaId, u64>,
+    /// Arenas whose import is being made (outside the lock).
+    in_flight: HashSet<ArenaId>,
+    counters: Counters,
+    /// Reservations whose missing import was logged.
+    logged_imports: HashSet<u64>,
+    logged_orphan_commit: bool,
+    window_logged: u32,
+    /// Objects to retire when the lock is dropped (see [`State::release`]).
+    retiring: Vec<u64>,
+}
+
+/// The state lock. Dropping it releases the lock first, then retires what
+/// was released under it, at one `latest_epoch()` taken after: a later epoch
+/// is only safer. No call that takes the submitter's lock (`latest_epoch`,
+/// `retire`) runs under the state lock: a recorder holding the submitter's
+/// lock can enter the unbound hook (which takes the state lock).
+struct Locked<'a> {
+    st: Option<MutexGuard<'a, State>>,
+    owner: &'a Arenas,
+}
+
+impl std::ops::Deref for Locked<'_> {
+    type Target = State;
+    fn deref(&self) -> &State {
+        self.st.as_deref().expect("locked")
+    }
+}
+
+impl std::ops::DerefMut for Locked<'_> {
+    fn deref_mut(&mut self) -> &mut State {
+        self.st.as_deref_mut().expect("locked")
+    }
+}
+
+impl Locked<'_> {
+    /// Waits for an import to end (the lock is released while waiting).
+    fn wait(&mut self) {
+        if let Some(g) = self.st.take() {
+            self.st = Some(self.owner.done.wait(g).unwrap_or_else(|e| e.into_inner()));
+        }
+    }
+}
+
+impl Drop for Locked<'_> {
+    fn drop(&mut self) {
+        let Some(mut st) = self.st.take() else {
+            return;
+        };
+        let handles = std::mem::take(&mut st.retiring);
+        let card = st.card.clone();
+        drop(st);
+        if let (false, Some(card)) = (handles.is_empty(), card) {
+            let last = card.latest_epoch();
+            for h in handles {
+                card.retire(h, last);
+            }
+        }
+    }
+}
+
+impl State {
+    fn set_bind(&mut self, at: u64, bind: Bind) {
+        if let Some(rec) = self.reservations.get_mut(&at) {
+            rec.bind = bind;
+        }
+    }
+
+    /// Gives the reservation at `at` its home if it has none and can have
+    /// one. `true`: a placeholder outside the pool window (counted, logged).
+    fn home(&mut self, at: u64) -> bool {
+        let Some(card) = self.card.clone() else {
+            return false;
+        };
+        let Some(rec) = self.reservations.get(&at) else {
+            return false;
+        };
+        if !matches!(rec.bind, Bind::None) {
+            return false;
+        }
+        let (len, kind, committed) = (rec.r.len, rec.r.kind, !rec.r.committed.is_empty());
+        let range = Range::new(at, len);
+        if is_placeholder(kind) {
+            if at < POOL_BASE || at.saturating_add(len) > POOL_END {
+                self.window_full(at, len, "reported outside");
+                return true;
+            }
+            if insert_home(&card, range, section_home(at)) {
+                self.counters.placeholder_bytes += len;
+                self.set_bind(at, Bind::Placeholder);
+            }
+        } else if committed {
+            let arena = self.ids.next();
+            let home = Home {
+                class: Class::InPlace,
+                kind: Kind::PcCached,
+                arena,
+                offset: 0,
+            };
+            if insert_home(&card, range, home) {
+                self.arena_at.insert(arena, at);
+                self.set_bind(at, Bind::ClassA { arena, bound: None });
+            }
+        }
+        false
+    }
+
+    /// A window-full event: counted, and logged loudly (the first 16).
+    fn window_full(&mut self, at: u64, len: u64, what: &str) {
+        self.counters.window_full += 1;
+        if self.window_logged < LOGGED {
+            self.window_logged += 1;
+            tracing::error!(
+                at = format_args!("{at:#x}"),
+                len = format_args!("{len:#x}"),
+                placeholder_bytes = self.counters.placeholder_bytes,
+                "vk arenas: a placeholder {what} the pool window [2^34, 2^37) (window full or floor not applied)"
+            );
+        }
+    }
+
+    /// The card's object for `arena` goes: unregistered now, retired once the
+    /// lock is dropped (the card may still read it until then): the epoch
+    /// and `Retire` take the submitter's lock, which is never taken under
+    /// this one ([`Locked`]).
+    fn release(&mut self, card: &Arc<dyn Card>, arena: ArenaId, handle: u64) {
+        if let Err(e) = card.remove_arena(arena) {
+            tracing::error!(arena = arena.0, "vk arenas: remove_arena: {e}");
+        }
+        self.retiring.push(handle);
+    }
+
+    /// Takes a class A arena's import away (growth: the next naming imports
+    /// the larger extent); the arena keeps its id and its home.
+    fn unbind(&mut self, card: &Arc<dyn Card>, arena: ArenaId, b: Bound) {
+        self.release(card, arena, b.handle);
+        self.counters.host_imports = self.counters.host_imports.saturating_sub(1);
+        self.counters.host_import_bytes = self.counters.host_import_bytes.saturating_sub(b.extent);
+    }
+
+    /// Reuse: removes every record overlapping `[at, end)` whole, with its
+    /// home, arena and Vulkan object. Range table first, so no recorder is
+    /// handed an arena that is going.
+    fn remove_overlapping(&mut self, at: u64, end: u64) {
+        let starts: Vec<u64> = self
+            .reservations
+            .range(..end)
+            .rev()
+            .take_while(|(_, rec)| rec.end() > at)
+            .map(|(&s, _)| s)
+            .collect();
+        let gone: Vec<Rec> = starts
+            .iter()
+            .filter_map(|s| self.reservations.remove(s))
+            .collect();
+        let Some(card) = self.card.clone() else {
+            return;
+        };
+        let ranges: Vec<Range> = gone
+            .iter()
+            .filter(|rec| !matches!(rec.bind, Bind::None))
+            .map(|rec| Range {
+                start: rec.r.at,
+                end: rec.end(),
+            })
+            .collect();
+        if !ranges.is_empty() {
+            card.engine().edit_ranges(|t| {
+                for r in &ranges {
+                    t.remove(*r);
+                }
+            });
+        }
+        for rec in gone {
+            match rec.bind {
+                Bind::None => {}
+                Bind::Placeholder => {
+                    self.counters.placeholder_bytes =
+                        self.counters.placeholder_bytes.saturating_sub(rec.r.len);
+                }
+                Bind::ClassA { arena, bound } => {
+                    self.arena_at.remove(&arena);
+                    if let Some(b) = bound {
+                        self.unbind(&card, arena, b);
+                    }
+                }
+                Bind::ClassC {
+                    arena,
+                    handle,
+                    home_len,
+                    ..
+                } => {
+                    self.release(&card, arena, handle);
+                    self.counters.bar_arenas = self.counters.bar_arenas.saturating_sub(1);
+                    self.counters.bar_bytes = self.counters.bar_bytes.saturating_sub(home_len);
+                }
+            }
+        }
     }
 }
 
@@ -226,25 +599,43 @@ impl Ids {
 /// ([`global`]) serves the call sites; tests make their own.
 pub(crate) struct Arenas {
     state: Mutex<State>,
-}
-
-struct State {
-    card: Option<Arc<dyn Card>>,
-    ids: Ids,
-    /// By start address.
-    reservations: BTreeMap<u64, Reservation>,
-    counters: Counters,
-    // The body phase adds: arena → (reservation, handle, imported extent).
+    /// Signalled when an import ends (a waiting `on_unbound` looks again).
+    done: Condvar,
+    /// The class C search fell back to the placeholder window (logged once).
+    window_fallback_logged: AtomicBool,
 }
 
 impl Arenas {
     pub(crate) fn new() -> Arenas {
-        todo!("WP-M10")
+        Arenas::with_ids(Ids::new())
     }
 
     /// Tests: with a given id allocator.
     pub(crate) fn with_ids(ids: Ids) -> Arenas {
-        todo!("WP-M10")
+        Arenas {
+            state: Mutex::new(State {
+                card: None,
+                ids,
+                reservations: BTreeMap::new(),
+                arena_at: HashMap::new(),
+                in_flight: HashSet::new(),
+                counters: Counters::default(),
+                logged_imports: HashSet::new(),
+                logged_orphan_commit: false,
+                window_logged: 0,
+                retiring: Vec::new(),
+            }),
+            done: Condvar::new(),
+            window_fallback_logged: AtomicBool::new(false),
+        }
+    }
+
+    fn lock(&self) -> Locked<'_> {
+        // A panic under the lock (the id assert) leaves the record usable.
+        Locked {
+            st: Some(self.state.lock().unwrap_or_else(|e| e.into_inner())),
+            owner: self,
+        }
     }
 
     /// A reservation `[at, at + len)` with the title's `protect` and `kind`.
@@ -255,14 +646,102 @@ impl Arenas {
     /// committed reservation its class A home (a recorded class C arena
     /// keeps its home).
     pub(crate) fn on_reserved(&self, at: usize, len: usize, protect: u32, kind: u32) {
-        todo!("WP-M10")
+        self.reserved(at, len, protect, kind);
+    }
+
+    /// [`Arenas::on_reserved`]; `true` if it was a placeholder outside the
+    /// pool window.
+    fn reserved(&self, at: usize, len: usize, protect: u32, kind: u32) -> bool {
+        let (at, len) = (at as u64, len as u64);
+        if len == 0 {
+            return false;
+        }
+        let mut st = self.lock();
+        // xmem's notice for a class C arena just placed: the same address and
+        // size confirms it. Anything else overlapping is a reuse.
+        if let Some(rec) = st.reservations.get_mut(&at)
+            && let Bind::ClassC { confirmed, .. } = &mut rec.bind
+            && !*confirmed
+            && rec.r.len == len
+        {
+            *confirmed = true;
+            rec.r.protect = protect;
+            rec.r.kind = kind;
+            if kind & MEM_COMMIT != 0 {
+                add_run(&mut rec.r.committed, Range::new(at, len));
+            }
+            return false;
+        }
+        st.remove_overlapping(at, at + len);
+        let mut committed = Vec::new();
+        if kind & MEM_COMMIT != 0 {
+            committed.push(Range::new(at, len));
+        }
+        st.reservations.insert(
+            at,
+            Rec {
+                r: Reservation {
+                    at,
+                    len,
+                    protect,
+                    kind,
+                    committed,
+                },
+                bind: Bind::None,
+            },
+        );
+        st.home(at)
     }
 
     /// `[at, at + len)` was committed (4 KiB aligned): recorded as a
-    /// committed run; with a card, a class A home is made or its extent
-    /// grown (an imported one is replaced). Nothing is imported here.
+    /// committed run; with a card, a class A home is made or, for an imported
+    /// one the commit grows, the import is taken away (the next naming
+    /// imports the larger extent). Nothing is imported here.
     pub(crate) fn on_committed(&self, at: usize, len: usize) {
-        todo!("WP-M10")
+        let (at, len) = (at as u64, len as u64);
+        if len == 0 {
+            return;
+        }
+        let mut st = self.lock();
+        let key = st
+            .reservations
+            .range(..=at)
+            .next_back()
+            .filter(|(_, rec)| at < rec.r.at + rec.r.len)
+            .map(|(&k, _)| k);
+        let Some(key) = key else {
+            if !st.logged_orphan_commit {
+                st.logged_orphan_commit = true;
+                tracing::warn!(
+                    at = format_args!("{at:#x}"),
+                    len = format_args!("{len:#x}"),
+                    "vk arenas: a commit outside every recorded reservation is ignored (logged once)"
+                );
+            }
+            return;
+        };
+        let Some(rec) = st.reservations.get_mut(&key) else {
+            return;
+        };
+        let end = (at + len).min(rec.r.at + rec.r.len);
+        add_run(&mut rec.r.committed, Range { start: at, end });
+        let grown = rec.extent().next_multiple_of(IMPORT_ALIGN);
+        let unbind = match &mut rec.bind {
+            Bind::None if !is_placeholder(rec.r.kind) => {
+                st.home(key);
+                return;
+            }
+            Bind::ClassA {
+                arena,
+                bound: bound @ Some(_),
+            } if bound.as_ref().is_some_and(|b| grown > b.extent) => {
+                bound.take().map(|b| (*arena, b))
+            }
+            _ => None,
+        };
+        if let (Some((arena, b)), Some(card)) = (unbind, st.card.clone()) {
+            st.unbind(&card, arena, b);
+        }
     }
 
     /// xmem, for a class C reservation of `size` bytes the title lets us
@@ -276,97 +755,295 @@ impl Arenas {
         lowest: usize,
         highest: usize,
     ) -> Option<usize> {
-        todo!("WP-M10")
+        let card = self.lock().card.clone()?;
+        let len = (size as u64).next_multiple_of(REGION);
+        if len < MIN_PLACED {
+            return None;
+        }
+        let from = (lowest as u64).max(4 << 30);
+        let to = (highest as u64).saturating_add(1).min(POOL_END);
+        // Below the pool window first: the window `[2^34, 2^37)` is what
+        // placeholders need. Only if nothing is free there, inside it.
+        let below = (from < POOL_BASE)
+            .then(|| card.target(len, from, to.min(POOL_BASE)))
+            .flatten();
+        let inside = || {
+            let lo = from.max(POOL_BASE);
+            let found = (lo < to).then(|| card.target(len, lo, to)).flatten();
+            if found.is_some() && !self.window_fallback_logged.swap(true, Relaxed) {
+                tracing::warn!(
+                    size,
+                    "vk arenas: no free range for class C below 2^34; placed inside the placeholder window (logged once)"
+                );
+            }
+            found
+        };
+        let Some(at) = below.or_else(inside) else {
+            tracing::warn!(
+                size,
+                "vk arenas: no free range for class C; reserved as before"
+            );
+            return None;
+        };
+        let id = self.lock().ids.next();
+        // The slow part (the driver's first squeeze stalls for seconds) runs
+        // outside the lock.
+        let made = match card.place_bar(id, at, len) {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::warn!(
+                    at = format_args!("{at:#x}"),
+                    "vk arenas: class C not placed: {e}"
+                );
+                return None;
+            }
+        };
+        let mut st = self.lock();
+        // The address was free when the target was found; what is recorded
+        // there now is stale (freed unseen).
+        st.remove_overlapping(at, at + len);
+        // Registered before it is homed, so no recorder is told of a home
+        // whose arena is missing.
+        card.add_arena(id, made.vk);
+        let home = Home {
+            class: Class::CardArena,
+            kind: Kind::CardMapped,
+            arena: id,
+            offset: 0,
+        };
+        if !insert_home(&card, Range::new(at, len), home) {
+            st.release(&card, id, made.handle);
+            return None;
+        }
+        st.reservations.insert(
+            at,
+            Rec {
+                r: Reservation {
+                    at,
+                    len: size as u64,
+                    protect: PLACED_PROTECT,
+                    kind: PLACED_KIND,
+                    committed: vec![Range::new(at, len)],
+                },
+                bind: Bind::ClassC {
+                    arena: id,
+                    handle: made.handle,
+                    home_len: len,
+                    confirmed: false,
+                },
+            },
+        );
+        st.counters.bar_arenas += 1;
+        st.counters.bar_bytes += len;
+        Some(at as usize)
     }
 
     /// The engine exists: keeps the card, installs the unbound hook (one
     /// closure over `self`), and replays every recorded reservation as
     /// `on_reserved`/`on_committed` would have, in address order.
     pub(crate) fn attach(self: &Arc<Self>, card: Arc<dyn Card>) {
-        todo!("WP-M10")
+        // The hook can outlive the glue's owner; it holds no strong ref.
+        let me = Arc::downgrade(self);
+        card.set_unbound_hook(Box::new(move |id| me.upgrade()?.on_unbound(id)));
+        let mut st = self.lock();
+        st.card = Some(card);
+        let starts: Vec<u64> = st.reservations.keys().copied().collect();
+        for at in starts {
+            st.home(at);
+        }
     }
 
     /// The unbound hook's body: makes class A arena `id`'s Vulkan object (one
     /// `HostImport` over the committed extent, 4 KiB aligned), registers it
-    /// (`add_arena`) and returns it. Idempotent under a lock: a second
-    /// caller gets the first's object. `None` for an arena that isn't a
-    /// class A arena of ours, or if the import fails.
+    /// (`add_arena`) and returns it. Idempotent: a second caller waits for
+    /// the first's import and gets its object (the lock is not held across
+    /// the import). `None` for an arena that isn't a class A arena of ours,
+    /// or if the import fails.
     pub(crate) fn on_unbound(&self, id: ArenaId) -> Option<ArenaVk> {
-        todo!("WP-M10")
+        let mut st = self.lock();
+        loop {
+            let card = st.card.clone()?;
+            let at = *st.arena_at.get(&id)?;
+            let (bound, extent, runs) = {
+                let rec = st.reservations.get(&at)?;
+                let Bind::ClassA { bound, .. } = &rec.bind else {
+                    return None;
+                };
+                (
+                    bound.as_ref().map(|b| b.vk),
+                    rec.extent(),
+                    rec.r.committed.len(),
+                )
+            };
+            if bound.is_some() {
+                return bound;
+            }
+            if st.in_flight.contains(&id) {
+                st.wait();
+                continue;
+            }
+            if extent == 0 {
+                if st.logged_imports.insert(at) {
+                    tracing::warn!(
+                        at = format_args!("{at:#x}"),
+                        "vk arenas: the reservation's base is not committed: nothing to import (logged once)"
+                    );
+                }
+                return None;
+            }
+            if runs > 1 && st.logged_imports.insert(at) {
+                tracing::warn!(
+                    at = format_args!("{at:#x}"),
+                    "vk arenas: commits with a gap: only the run from the base is imported (logged once)"
+                );
+            }
+            let len = extent.next_multiple_of(IMPORT_ALIGN);
+            st.in_flight.insert(id);
+            drop(st);
+            let made = card.import(id, at, len);
+            st = self.lock();
+            st.in_flight.remove(&id);
+            self.done.notify_all();
+            let made = match made {
+                Ok(m) => m,
+                Err(e) => {
+                    tracing::warn!(
+                        at = format_args!("{at:#x}"),
+                        "vk arenas: host import failed: {e}"
+                    );
+                    return None;
+                }
+            };
+            // The reservation may have been reused, or grown, meanwhile.
+            let still = st.arena_at.get(&id) == Some(&at)
+                && st.reservations.get(&at).is_some_and(|rec| {
+                    matches!(rec.bind, Bind::ClassA { bound: None, .. })
+                        && rec.extent().next_multiple_of(IMPORT_ALIGN) == len
+                });
+            if !still {
+                // Retired with the lock dropped (the epoch and `Retire`
+                // take the submitter's lock); then looked at again.
+                let gone = st.arena_at.get(&id) != Some(&at);
+                drop(st);
+                card.retire(made.handle, card.latest_epoch());
+                if gone {
+                    return None;
+                }
+                st = self.lock();
+                continue;
+            }
+            card.add_arena(id, made.vk);
+            if let Some(rec) = st.reservations.get_mut(&at)
+                && let Bind::ClassA { bound, .. } = &mut rec.bind
+            {
+                *bound = Some(Bound {
+                    handle: made.handle,
+                    extent: len,
+                    vk: made.vk,
+                });
+            }
+            st.counters.host_imports += 1;
+            st.counters.host_import_bytes += len;
+            return Some(made.vk);
+        }
     }
 
     /// xmem got no address for a placeholder under vk (`[POOL_BASE,
     /// POOL_END)` is full): counted (`window_full`) and logged loudly.
     pub(crate) fn placeholder_refused(&self, len: usize) {
-        todo!("WP-M10")
-    }
-
-    /// Removes every home overlapping `[at, at + len)` whole (not just the
-    /// overlap): range table, then `remove_arena` for each arena that has a
-    /// Vulkan object, then its object retired at `latest_epoch()`. Never
-    /// touches `SPARSE_ARENA`. Private: tests go through `on_reserved`.
-    fn remove_overlapping(&self, at: u64, len: u64) {
-        todo!("WP-M10")
+        self.lock()
+            .window_full(0, len as u64, "was refused by the OS in");
     }
 
     pub(crate) fn counters(&self) -> Counters {
-        todo!("WP-M10")
+        self.lock().counters
     }
 
     /// The recorded reservation that starts at `at`.
     pub(crate) fn reservation(&self, at: usize) -> Option<Reservation> {
-        todo!("WP-M10")
+        self.lock()
+            .reservations
+            .get(&(at as u64))
+            .map(|rec| rec.r.clone())
     }
 }
 
 /// The process-global instance, made on first use.
 pub(crate) fn global() -> &'static Arc<Arenas> {
-    todo!("WP-M10")
+    static GLOBAL: OnceLock<Arc<Arenas>> = OnceLock::new();
+    GLOBAL.get_or_init(|| Arc::new(Arenas::new()))
+}
+
+/// Whether this process runs the Vulkan backend (the call sites' `if vk`).
+pub(crate) fn active() -> bool {
+    crate::backend::selected() == crate::backend::Backend::Vk
 }
 
 /// For xmem under vk: the window a placeholder may be reserved in:
 /// `[max(lowest, POOL_BASE), min(highest, POOL_END - 1)]` (inclusive, as
 /// xmem has them), or `None` if the request lies outside the pool window.
 pub fn placeholder_window(lowest: usize, highest: usize) -> Option<(usize, usize)> {
-    todo!("WP-M10")
+    let lo = lowest.max(POOL_BASE as usize);
+    let hi = highest.min(POOL_END as usize - 1);
+    (lo <= hi).then_some((lo, hi))
 }
 
 /// Call site (watch.rs `title_memory_reserved`): [`Arenas::on_reserved`] on
 /// the global instance. Under vk only.
 pub fn on_reserved(at: usize, len: usize, protect: u32, kind: u32) {
-    todo!("WP-M10")
+    register();
+    let outside = global().reserved(at, len, protect, kind);
+    debug_assert!(
+        !outside,
+        "vk arenas: placeholder {at:#x} + {len:#x} is outside the pool window [2^34, 2^37)"
+    );
 }
 
 /// Call site (watch.rs `title_memory_committed`).
 pub fn on_committed(at: usize, len: usize) {
-    todo!("WP-M10")
+    register();
+    global().on_committed(at, len);
 }
 
 /// Call site (vram_home.rs `reserve`).
 pub fn place_class_c(size: usize, lowest: usize, highest: usize) -> Option<usize> {
-    todo!("WP-M10")
+    register();
+    global().place_class_c(size, lowest, highest)
 }
 
 /// Call site (xmem: `VirtualAlloc2` returned null for a placeholder).
 pub fn placeholder_refused(len: usize) {
-    todo!("WP-M10")
+    register();
+    global().placeholder_refused(len);
+    debug_assert!(
+        false,
+        "vk arenas: no room for a placeholder of {len:#x} bytes in the pool window [2^34, 2^37)"
+    );
 }
 
 /// The backend exists: [`Arenas::attach`] on the global instance with the
 /// real card. Replays and sets the hook.
 pub fn attach(backend: &'static victory_vk::backend::Backend) {
-    todo!("WP-M10")
+    global().attach(Arc::new(BackendCard::new(backend)));
 }
 
-/// Registers [`attach`] with `on_vk_engine` once (the call-site branches call
-/// it first, so a reservation before the engine exists is recorded).
+/// Registers [`attach`] with `on_vk_engine` once (the call-site functions
+/// call it first, so a reservation before the engine exists is recorded).
 pub fn register() {
-    todo!("WP-M10")
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        global();
+        crate::backend::on_vk_engine(|_| {
+            if let Some(backend) = crate::backend::vk() {
+                attach(backend);
+            }
+        });
+    });
 }
 
 /// The counters of the global instance (the house report).
 pub fn counters() -> Counters {
-    todo!("WP-M10")
+    global().counters()
 }
 
 #[cfg(test)]

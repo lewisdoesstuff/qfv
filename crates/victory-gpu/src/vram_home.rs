@@ -582,7 +582,10 @@ pub(crate) fn warm(device: &ID3D12Device) {
 /// lets us place in `[lowest, highest]`: the address of an arena placed
 /// for it, or `None` (then reserved as before).
 pub fn reserve(size: usize, lowest: usize, highest: usize) -> Option<usize> {
-    // WP-M10 (body phase): under vk, `return vk_arenas::place_class_c(size, lowest, highest)` goes here.
+    #[cfg(feature = "vk")]
+    if crate::vk_arenas::active() {
+        return crate::vk_arenas::place_class_c(size, lowest, highest);
+    }
     if !on() || size == 0 {
         return None;
     }

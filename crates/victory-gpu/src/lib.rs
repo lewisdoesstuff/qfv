@@ -222,6 +222,32 @@ mod vram_home;
 #[cfg(all(windows, feature = "vk"))]
 #[cfg_attr(not(test), allow(dead_code))]
 mod vk_arenas;
+
+/// xmem, for a placeholder reservation under `VICTORY_BACKEND=vk`: the
+/// inclusive address window to ask Windows for (the pool window
+/// `[2^34, 2^37)`: lowest raised, highest capped); `None` on D3D12, or when
+/// the request lies outside the pool window (then as asked: the placeholder
+/// is reported outside it and counted).
+#[cfg(windows)]
+pub fn vk_placeholder_window(lowest: usize, highest: usize) -> Option<(usize, usize)> {
+    #[cfg(feature = "vk")]
+    if vk_arenas::active() {
+        return vk_arenas::placeholder_window(lowest, highest);
+    }
+    let _ = (lowest, highest);
+    None
+}
+
+/// xmem: Windows had no address for a placeholder (under vk: the pool
+/// window is full; counted and logged).
+#[cfg(windows)]
+pub fn vk_placeholder_refused(len: usize) {
+    #[cfg(feature = "vk")]
+    if vk_arenas::active() {
+        vk_arenas::placeholder_refused(len);
+    }
+    let _ = len;
+}
 #[cfg(windows)]
 pub mod writeback;
 // The title's frame-latency limiter, replaced (VICTORY_TITLE_FRAMES; a
