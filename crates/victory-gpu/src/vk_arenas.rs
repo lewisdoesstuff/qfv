@@ -13,14 +13,18 @@
 //!   `kind`, committed runs) goes into [`Arenas`]'s table whether or not the
 //!   engine exists yet; [`Arenas::attach`] (from `on_vk_engine`, which fires
 //!   late: at the first `host()` call) replays the table.
-//! - **Class B, placeholders** (`kind` has `PAGES_64K` and no `MEM_COMMIT`),
-//!   and the 0x8404 ring with them: one `Home { Section, CardOnly,
-//!   SPARSE_ARENA, offset: at - POOL_BASE }` per placeholder. The pool arena
-//!   is the backend's own (registered at start-up, never made or removed
-//!   here). A split of a placeholder is never reported (xmem returns early),
-//!   so it needs nothing: the part resolves through the placeholder's home.
-//!   xmem raises a placeholder's lowest address to [`POOL_BASE`] under vk
-//!   ([`placeholder_window`]); a placeholder outside `[POOL_BASE, POOL_END)`
+//! - **Class B, placeholders** (`kind` has `PAGES_64K` or the host's
+//!   `MEM_RESERVE_PLACEHOLDER`, and no `MEM_COMMIT`; WP-M15: the title's
+//!   32-bit graphics heap, kind 0x42000, is one), and the 0x8404 ring with
+//!   them: one `Home { Section, CardOnly, SPARSE_ARENA, offset: at -
+//!   POOL_BASE }` per placeholder. The pool arena is the backend's own
+//!   (registered at start-up, never made or removed here). A split of a
+//!   placeholder is never reported (xmem returns early), so it needs
+//!   nothing: the part resolves through the placeholder's home. The pool
+//!   window is `[0, 2^37)` (`POOL_BASE` 0, WP-M15). xmem raises the lowest
+//!   address of a placeholder that may move to [`PLACEHOLDER_FLOOR`] (2^34)
+//!   under vk ([`placeholder_window`]); the 32-bit heap stays where Windows
+//!   puts it below 4 GiB. A placeholder outside `[POOL_BASE, POOL_END)`
 //!   gets no home and is counted as a window-full event (logged loudly, the
 //!   first 16; `debug_assert!` at the call site).
 //! - **Class C** (write-combined, 2 MiB pages, committed): `place_class_c`
@@ -79,6 +83,13 @@ use victory_vk::addr::{ArenaVk, UnboundHook};
 pub(crate) const POOL_BASE: u64 = victory_vk::mem::sparse::POOL_BASE;
 /// One past the pool window: `POOL_BASE + POOL_SIZE` (2^37).
 pub(crate) const POOL_END: u64 = POOL_BASE + victory_vk::mem::sparse::POOL_SIZE;
+/// Where xmem puts the title's placeholders that are free to move (WP-M15):
+/// the pool window is `[0, 2^37)` since the title's 32-bit heap is a class B
+/// placeholder wherever Windows puts it below 4 GiB, but a placeholder that
+/// may be anywhere is raised to here, so the title's 32-bit requests keep
+/// the low 4 GiB (and the 4..16 GiB below) clear, and class C is searched
+/// below here first.
+pub(crate) const PLACEHOLDER_FLOOR: u64 = 1 << 34;
 /// The pool's arena (the backend registers its buffer at start-up).
 pub(crate) const SPARSE_ARENA: ArenaId = victory_vk::backend::SPARSE_ARENA;
 /// Smallest class C arena that places (below it: class A).
@@ -89,6 +100,8 @@ pub(crate) const IMPORT_ALIGN: u64 = 4096;
 /// The title's bits (`XMemVirtualAlloc`'s `kind`): 64 KiB pages, and commit.
 const PAGES_64K: u32 = 0x2040_0000;
 const MEM_COMMIT: u32 = 0x1000;
+/// The host's `MEM_RESERVE_PLACEHOLDER`.
+const MEM_RESERVE_PLACEHOLDER: u32 = 0x4_0000;
 /// What a placed class C record says it was reserved with until xmem's own
 /// notice confirms it: write-combined, 2 MiB pages, reserved and committed.
 const PLACED_PROTECT: u32 = 0x400;
@@ -98,9 +111,14 @@ const REGION: u64 = 2 << 20;
 /// Logged in full: the first this many events of a kind.
 const LOGGED: u32 = 16;
 
-/// A 64 KiB-page reservation with no commit: the title's placeholder.
+/// A host placeholder (`MEM_RESERVE_PLACEHOLDER`, the title's 32-bit
+/// graphics heap, kind 0x42000) or a reservation with the 64 KiB-page bits,
+/// and no commit: the title's placeholder, class B (WP-M15). xmem's own
+/// `placeholder` stays the 64 KiB test: it decides where xmem reserves
+/// (the floor) and what it adds to the host kind, and a kind that already
+/// is a host placeholder needs neither.
 fn is_placeholder(kind: u32) -> bool {
-    kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0
+    (kind & PAGES_64K == PAGES_64K || kind & MEM_RESERVE_PLACEHOLDER != 0) && kind & MEM_COMMIT == 0
 }
 
 /// What the glue needs from the Vulkan side. [`BackendCard`] is the real one;
@@ -516,7 +534,7 @@ impl State {
                 at = format_args!("{at:#x}"),
                 len = format_args!("{len:#x}"),
                 placeholder_bytes = self.counters.placeholder_bytes,
-                "vk arenas: a placeholder {what} the pool window [2^34, 2^37) (window full or floor not applied)"
+                "vk arenas: a placeholder {what} the pool window [0, 2^37) (window full or floor not applied)"
             );
         }
     }
@@ -769,13 +787,14 @@ impl Arenas {
         }
         let from = (lowest as u64).max(4 << 30);
         let to = (highest as u64).saturating_add(1).min(POOL_END);
-        // Below the pool window first: the window `[2^34, 2^37)` is what
-        // placeholders need. Only if nothing is free there, inside it.
-        let below = (from < POOL_BASE)
-            .then(|| card.target(len, from, to.min(POOL_BASE)))
+        // Below the placeholder floor first: `[2^34, 2^37)` is what the
+        // placeholders that may move need. Only if nothing is free there,
+        // above it.
+        let below = (from < PLACEHOLDER_FLOOR)
+            .then(|| card.target(len, from, to.min(PLACEHOLDER_FLOOR)))
             .flatten();
         let inside = || {
-            let lo = from.max(POOL_BASE);
+            let lo = from.max(PLACEHOLDER_FLOOR);
             let found = (lo < to).then(|| card.target(len, lo, to)).flatten();
             if found.is_some() && !self.window_fallback_logged.swap(true, Relaxed) {
                 tracing::warn!(
@@ -987,10 +1006,12 @@ pub(crate) fn active() -> bool {
 }
 
 /// For xmem under vk: the window a placeholder may be reserved in:
-/// `[max(lowest, POOL_BASE), min(highest, POOL_END - 1)]` (inclusive, as
-/// xmem has them), or `None` if the request lies outside the pool window.
+/// `[max(lowest, PLACEHOLDER_FLOOR), min(highest, POOL_END - 1)]` (inclusive,
+/// as xmem has them), or `None` if the request lies outside it (32-bit
+/// requests stay where Windows puts them, below 4 GiB: inside the pool
+/// window, so homed all the same).
 pub fn placeholder_window(lowest: usize, highest: usize) -> Option<(usize, usize)> {
-    let lo = lowest.max(POOL_BASE as usize);
+    let lo = lowest.max(PLACEHOLDER_FLOOR as usize);
     let hi = highest.min(POOL_END as usize - 1);
     (lo <= hi).then_some((lo, hi))
 }
@@ -1002,7 +1023,7 @@ pub fn on_reserved(at: usize, len: usize, protect: u32, kind: u32) {
     let outside = global().reserved(at, len, protect, kind);
     debug_assert!(
         !outside,
-        "vk arenas: placeholder {at:#x} + {len:#x} is outside the pool window [2^34, 2^37)"
+        "vk arenas: placeholder {at:#x} + {len:#x} is outside the pool window [0, 2^37)"
     );
 }
 
@@ -1024,7 +1045,7 @@ pub fn placeholder_refused(len: usize) {
     global().placeholder_refused(len);
     debug_assert!(
         false,
-        "vk arenas: no room for a placeholder of {len:#x} bytes in the pool window [2^34, 2^37)"
+        "vk arenas: no room for a placeholder of {len:#x} bytes in the pool window [0, 2^37)"
     );
 }
 

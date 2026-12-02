@@ -225,6 +225,11 @@ pub struct NewlyNamed {
     /// Named virtual pages with no physical page mapped (counted, R11; the
     /// card reads the zero page there).
     pub unmapped: u32,
+    /// The title addresses of those pages, in address order. The page table
+    /// doesn't know classes: a name inside the window may be class A or C
+    /// memory (the window is `[0, 2^37)`), so the engine counts only the
+    /// ones whose home is class B (`SubmissionPlan::unmapped_named`).
+    pub unmapped_at: Vec<u64>,
     /// Named pages that were already backed (their stamp was refreshed).
     pub stamped: u32,
 }
@@ -803,6 +808,7 @@ impl PageTable {
                     bits &= bits - 1;
                     let Some(phys) = decode(self.map[i].load(Ordering::Acquire)) else {
                         out.unmapped += 1;
+                        out.unmapped_at.push(self.va_of(i));
                         continue;
                     };
                     if !seen.insert(phys) {
