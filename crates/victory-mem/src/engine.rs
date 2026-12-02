@@ -180,7 +180,10 @@ pub trait PageBytes: Send + Sync {
     /// Runs `f` with each page's first byte, in `pages` order: `PAGE` bytes
     /// from it are the page's bytes now, readable and writable, while none
     /// of the pages' sections can go away (`None`: the page's section is
-    /// gone). `f` must not call into the engine or xmem.
+    /// gone). `f` must not call into the engine or xmem, and the caller
+    /// must hold no engine lock: when `with` lets go of the last hold on a
+    /// section xmem freed meanwhile, the section closes on the calling
+    /// thread, and that calls `Engine::drop_section` (WP-M7b).
     fn with(&self, pages: &[PhysPage], f: &mut dyn FnMut(&[Option<std::ptr::NonNull<u8>>]));
 }
 

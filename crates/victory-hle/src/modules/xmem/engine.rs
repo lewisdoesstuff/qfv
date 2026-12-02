@@ -61,10 +61,14 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
-use std::sync::{Arc, Once, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{
+    Arc, LazyLock, Mutex, MutexGuard, Once, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+    Weak,
+};
 
-use victory_mem::engine::{Protector, Touch};
+use victory_mem::engine::{PageBytes, Protector, Touch};
 use victory_mem::guard::{GuardOp, Protect, UNIT};
 use victory_mem::{Engine, PhysPage, PhysRange, Producer, SectionId};
 use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
@@ -132,6 +136,7 @@ pub(crate) fn attach(engine: Arc<Engine>) {
         }
     }
     state.engine.set_protector(Box::new(XProtector(state)));
+    state.engine.set_page_bytes(Box::new(XPageBytes));
     install_handler();
     STATE.store(std::ptr::from_ref(state).cast_mut(), Ordering::Release);
 }
@@ -158,22 +163,34 @@ pub(crate) fn phys_of(addr: usize) -> Option<(PhysPage, u32)> {
 /// it is first fed and stays its own until it is freed).
 static NEXT_SECTION: AtomicU32 = AtomicU32::new(1);
 
+/// The live sections that have an id, by id (for [`XPageBytes`]); a section
+/// leaves it when it is freed ([`dropped`]). A leaf lock: nothing is called
+/// while it is held.
+static SECTIONS: LazyLock<Mutex<HashMap<u32, Weak<Section>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn sections() -> MutexGuard<'static, HashMap<u32, Weak<Section>>> {
+    SECTIONS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// `section`'s id, made on first use. `u32::MAX` has no encoding in the
 /// engine, so the counter stops short of it.
-fn id_of(section: &Section) -> SectionId {
-    let id = section.4.load(Ordering::Relaxed);
+fn id_of(section: &Arc<Section>) -> SectionId {
+    let id = section.4.load(Ordering::Acquire);
+    if id != 0 {
+        return SectionId(id);
+    }
+    let mut known = sections();
+    // Made by another thread while this one waited.
+    let id = section.4.load(Ordering::Acquire);
     if id != 0 {
         return SectionId(id);
     }
     let fresh = NEXT_SECTION.fetch_add(1, Ordering::Relaxed);
     assert!(fresh < u32::MAX - 1, "xmem: out of section ids");
-    match section
-        .4
-        .compare_exchange(0, fresh, Ordering::Relaxed, Ordering::Relaxed)
-    {
-        Ok(_) => SectionId(fresh),
-        Err(made) => SectionId(made),
-    }
+    known.insert(fresh, Arc::downgrade(section));
+    section.4.store(fresh, Ordering::Release);
+    SectionId(fresh)
 }
 
 // ---- the resolver and the protector ----------------------------------------
@@ -385,6 +402,41 @@ fn set_protection(seg: &Seg) {
     }
 }
 
+/// xmem's [`PageBytes`]: the pages' bytes through the sections' own views
+/// (`Section::alias`), which no protection ever touches. No `PHYSICAL`, no
+/// engine call. The sections are held for the whole call, so none closes
+/// meanwhile (one freed by the last of these holds is freed on this thread,
+/// after `f`).
+struct XPageBytes;
+
+impl PageBytes for XPageBytes {
+    fn with(&self, pages: &[PhysPage], f: &mut dyn FnMut(&[Option<NonNull<u8>>])) {
+        let held: Vec<Option<Arc<Section>>> = {
+            let known = sections();
+            pages
+                .iter()
+                .map(|p| known.get(&p.section.0).and_then(Weak::upgrade))
+                .collect()
+        };
+        let bytes: Vec<Option<NonNull<u8>>> = pages
+            .iter()
+            .zip(&held)
+            .map(|(p, section)| {
+                let section = section.as_ref()?;
+                let alias = section.alias()?;
+                let at = alias + p.page as usize * PAGE;
+                // The title's view of the page is committed in the section;
+                // the part of our view over it is committed too (once).
+                section
+                    .commit_in_alias(alias, at, PAGE)
+                    .then(|| NonNull::new(at as *mut u8))?
+            })
+            .collect();
+        f(&bytes);
+        drop(held);
+    }
+}
+
 /// xmem's [`Protector`]: through the resolver, to every title view.
 struct XProtector(&'static State);
 
@@ -493,10 +545,11 @@ pub(super) fn written(pages: &[usize], offset: usize, len: usize) {
 
 /// A section was freed (nothing shows it, nothing holds it).
 pub(super) fn dropped(section: &Section) {
-    let id = section.4.load(Ordering::Relaxed);
+    let id = section.4.load(Ordering::Acquire);
     if id == 0 {
         return;
     }
+    sections().remove(&id);
     if let Some(s) = state() {
         // The backing it frees reaches the backend through the next
         // submission plan.
@@ -759,6 +812,114 @@ mod tests {
     #[test]
     fn serial_an_unknown_address_is_not_ours() {
         assert_eq!(phys_of(0x10), None);
+    }
+
+    /// `n` new physical pages, and each of the first `views` addresses
+    /// (a reservation of `n` pages each) showing all of them.
+    fn pages_and_views(n: usize, views: usize) -> (Vec<usize>, Vec<*mut c_void>) {
+        let (mut pages, mut given) = (vec![0usize; n], n);
+        assert_eq!(
+            XMemAllocatePhysicalPages(0, &mut given, pages.as_mut_ptr()),
+            1
+        );
+        let at = (0..views)
+            .map(|_| {
+                let at = XMemVirtualAlloc(
+                    std::ptr::null_mut(),
+                    n * PAGE,
+                    MEM_RESERVE | PAGES_64K,
+                    0,
+                    PAGE_READWRITE,
+                );
+                assert!(!at.is_null());
+                assert_eq!(XMemMapPhysicalPages(at, n, pages.as_ptr()), at);
+                at
+            })
+            .collect();
+        (pages, at)
+    }
+
+    fn page_id(page: usize) -> PhysPage {
+        let slice = physical().pages.get(&page).cloned().unwrap();
+        PhysPage {
+            section: id_of(&slice.section),
+            page: slice.index as u32,
+        }
+    }
+
+    /// The bytes of `pages` through [`XPageBytes`].
+    fn through_page_bytes(pages: &[PhysPage]) -> Vec<Option<usize>> {
+        let mut seen = Vec::new();
+        XPageBytes.with(pages, &mut |b| {
+            seen = b.iter().map(|p| p.map(|p| p.as_ptr() as usize)).collect()
+        });
+        seen
+    }
+
+    /// What a title view writes reads back through `PageBytes`, what
+    /// `PageBytes` writes shows at every title view, a page whose title
+    /// views are no-access (claimed by the card) is still readable through
+    /// it without a fault, and a freed section gives `None`.
+    #[test]
+    fn serial_page_bytes_meet_every_title_view_and_go_with_their_section() {
+        let (pages, at) = pages_and_views(2, 2);
+        let (a, b) = (at[0], at[1]);
+        let ids = [page_id(pages[0]), page_id(pages[1])];
+
+        // Title view -> PageBytes.
+        // SAFETY: both pages are mapped read-write at `a`.
+        unsafe {
+            a.cast::<u8>().add(5).write(0x11);
+            a.cast::<u8>().add(PAGE + 7).write(0x22);
+        }
+        let got = through_page_bytes(&[ids[1], ids[0], ids[1]]);
+        assert!(got.iter().all(Option::is_some));
+        // SAFETY: the pointers are the pages' bytes in our own view.
+        unsafe {
+            assert_eq!(*(got[0].unwrap() as *const u8).add(7), 0x22);
+            assert_eq!(*(got[1].unwrap() as *const u8).add(5), 0x11);
+        }
+        assert_eq!(got[0], got[2], "the same page, the same address");
+        assert_eq!(
+            got[0].unwrap(),
+            got[1].unwrap() + PAGE,
+            "consecutive pages of a section are consecutive"
+        );
+
+        // PageBytes -> every title view.
+        // SAFETY: as above; writable.
+        unsafe { (got[1].unwrap() as *mut u8).add(0x40).write(0x33) };
+        // SAFETY: both views are mapped read-write.
+        unsafe {
+            assert_eq!(a.cast::<u8>().add(0x40).read(), 0x33);
+            assert_eq!(b.cast::<u8>().add(0x40).read(), 0x33);
+        }
+
+        // A claimed page: no access at the title views, still readable.
+        let mut old = 0;
+        for v in [a, b] {
+            // SAFETY: our views; opened again below.
+            unsafe { VirtualProtect(v, 2 * PAGE, PAGE_NOACCESS, &mut old) };
+        }
+        let got = through_page_bytes(&[ids[0]]);
+        // SAFETY: our own view; no title view is touched.
+        assert_eq!(unsafe { *(got[0].unwrap() as *const u8).add(0x40) }, 0x33);
+        for v in [a, b] {
+            // SAFETY: as above.
+            unsafe { VirtualProtect(v, 2 * PAGE, PAGE_READWRITE, &mut old) };
+        }
+
+        // Unknown section, and a section that is gone.
+        let unknown = PhysPage {
+            section: SectionId(u32::MAX - 2),
+            page: 0,
+        };
+        assert_eq!(through_page_bytes(&[unknown, ids[0]])[0], None);
+        for v in [a, b] {
+            assert_eq!(XMemMapPhysicalPages(v, 2, std::ptr::null()), v);
+        }
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+        assert_eq!(through_page_bytes(&[ids[0], ids[1]]), vec![None, None]);
     }
 
     /// The protector on its own (no engine): every title view of a page gets
