@@ -871,7 +871,11 @@ mod tests {
             );
         }
         // The file the D3D12 path would save: frame-2.png at half size.
-        let png = std::fs::read(dir.path().join("frame-2.png")).expect("frame-2.png was saved");
+        // (In the child the folder is the one the parent named in the environment, not `dir`.)
+        let saved_in = std::path::PathBuf::from(
+            std::env::var_os("VICTORY_CAPTURE").expect("the child has a capture folder"),
+        );
+        let png = std::fs::read(saved_in.join("frame-2.png")).expect("frame-2.png was saved");
         assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
         let dim = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap());
         assert_eq!((dim(16), dim(20)), (width / 2, height / 2), "IHDR");
