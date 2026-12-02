@@ -2065,7 +2065,7 @@ pub fn title_entry() {
 /// title's maps and unmaps, and the device-local budget drives the pressure
 /// shrink (WP-M17). Off (the default): every texture holds every level from
 /// create and nothing swaps.
-fn residency_on() -> bool {
+pub(crate) fn residency_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_VK_RESIDENCY").is_ok_and(|v| v == "1"))
 }

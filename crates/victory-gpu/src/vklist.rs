@@ -318,6 +318,24 @@ fn log_now() {
         unmapped_formats = n.unmapped_formats,
         "vk lists (per 600 frames)"
     );
+    // H08 (WP-M19): the engine's CPU watches of the title's descriptor heaps,
+    // totals so far.
+    if let Some(b) = crate::backend::vk() {
+        let c = b.engine.cpu_watch_counters();
+        tracing::info!(
+            watches = c.watches,
+            units = c.watched_units,
+            unmapped = c.unmapped_units,
+            faults = c.faults,
+            collateral = c.collateral_faults,
+            hot = c.hot_units,
+            hashed_bytes = c.hashed_bytes,
+            takes = c.takes,
+            reported = c.reported_units,
+            claimed = c.claimed,
+            "vk: descriptor heap CPU watches (totals)"
+        );
+    }
     flip::log_line();
 }
 
