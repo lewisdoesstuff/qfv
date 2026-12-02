@@ -36,21 +36,8 @@ enum Root {
     View(u64),
 }
 
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct VertexView {
-    address: u64,
-    size: u32,
-    stride: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct IndexView {
-    address: u64,
-    size: u32,
-    format: u32,
-}
+use victory_decode::input::RECTANGLES;
+pub(crate) use victory_decode::input::{IndexView, VertexView};
 
 /// Host states of a depth target, and of a texture shaders read.
 const DEPTH_WRITE: u32 = 0x10;
@@ -1483,14 +1470,10 @@ impl State {
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
         self.topology = topology;
         self.topology_set = true;
-        let host = match topology {
-            RECTANGLES => 4,
-            TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => {
-                once!(topology, "console topology drawn as a triangle list");
-                4
-            }
-            t => t,
-        };
+        if victory_decode::input::drawn_as_triangles(topology) {
+            once!(topology, "console topology drawn as a triangle list");
+        }
+        let host = victory_decode::input::host_topology(topology);
         // SAFETY: an open list.
         unsafe {
             list.list
@@ -6914,12 +6897,6 @@ fn placed(range: Option<(u64, u64)>) -> String {
 }
 
 /// The console's own primitive topologies.
-const TRIANGLE_FAN: u32 = 6;
-const RECTANGLES: u32 = 17;
-const LINE_LOOP: u32 = 18;
-const QUADS: u32 = 19;
-const QUAD_STRIP: u32 = 20;
-
 /// Fixed-function state, straight onto the host list.
 pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
     // SAFETY: an open list.
