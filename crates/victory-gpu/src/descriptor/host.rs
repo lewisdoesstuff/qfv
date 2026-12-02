@@ -3587,6 +3587,14 @@ impl HostHeap {
     /// [`HostHeap::mirror`] for title slot `index`: with entries
     /// ([`entries`]), its entry found or made and the host's table told.
     pub(crate) fn mirror_title(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
+        // P3, vk-lead 12-02: under vk the title's records go to victory-vk's
+        // heap (`vkdesc::mirror`, found by handle); this host heap makes
+        // nothing.
+        #[cfg(feature = "vk")]
+        if crate::vkdesc::selected() {
+            crate::vkdesc::mirror_handle(handle);
+            return None;
+        }
         if self.entries.is_some() {
             return self.entry_write(index, handle, for_draw);
         }

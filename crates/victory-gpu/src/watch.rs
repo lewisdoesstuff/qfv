@@ -65,7 +65,7 @@ pub(crate) struct Tracked {
 /// `views` is true. Other process memory is not tracked.
 pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
     let end = start.checked_add(len)?;
-    if len == 0 || writes(start, end, views).is_none() {
+    if len == 0 || writes(start, end, views && guards_allowed()).is_none() {
         return None;
     }
     Some(Tracked {
@@ -73,6 +73,17 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
         end,
         seen: Mutex::default(),
     })
+}
+
+/// Whether view memory may be guarded (made read-only so a fault notes the
+/// write). Under `VICTORY_BACKEND=vk` it may not: [`install`] leaves the
+/// guard handler out there (xmem's routes faults to the vk memory engine), so
+/// a guarded page would crash the title's next write. Heap tracking
+/// ([`track`], [`Tracked::take`]; P3, vk-lead 12-02) then asks the kernel's
+/// write watch alone, and memory it does not watch is not tracked. D3D12:
+/// unchanged (always true).
+fn guards_allowed() -> bool {
+    crate::backend::selected() != crate::backend::Backend::Vk
 }
 
 /// Names the code holding the watch's locks from here to the end of the
@@ -1335,7 +1346,7 @@ impl Tracked {
         if from >= to {
             return Vec::new();
         }
-        let Some((_, pages)) = writes(from, to, true) else {
+        let Some((_, pages)) = writes(from, to, guards_allowed()) else {
             return Vec::new();
         };
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());

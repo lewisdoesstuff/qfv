@@ -446,6 +446,8 @@ mod spread;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod stale_diag;
 mod switches;
+#[cfg(all(windows, feature = "vk"))]
+mod vkdesc;
 #[cfg(feature = "vk")]
 mod vkq;
 // P4: the vk side of pipeline states. `vkpipe::graphics` and the PSO's

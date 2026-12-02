@@ -89,6 +89,11 @@ impl Heap {
     /// costs over 100 MB of commit, which its boot needs for its page pool.
     #[cfg(windows)]
     pub(crate) fn host(&self) -> Option<&host::HostHeap> {
+        // P3, vk-lead 12-02: under vk the heaps are victory-vk's, never D3D12's.
+        #[cfg(feature = "vk")]
+        if crate::vkdesc::selected() {
+            return None;
+        }
         if let Some(h) = self.host.get() {
             return h.as_ref();
         }
@@ -383,10 +388,17 @@ pub(crate) fn unordered_buffer_ranges() -> Vec<(u64, u64)> {
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap.
 #[cfg(windows)]
-fn mirror(handle: u64) {
+pub(crate) fn mirror(handle: u64) {
     let Some((heap, index)) = shader_slot(handle) else {
         return;
     };
+    // P3, vk-lead 12-02: under vk the record is decoded and written to
+    // victory-vk's heaps; nothing D3D12 runs (no host heap, no pending list).
+    #[cfg(feature = "vk")]
+    if crate::vkdesc::selected() {
+        crate::vkdesc::mirror(heap, index, handle);
+        return;
+    }
     let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
     match heap.host.get() {
         None => pending.push(index),
@@ -415,6 +427,13 @@ pub(crate) fn sync_heaps() {
     dump_heaps();
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SYNC").is_none_or(|v| v != "0")) {
+        return;
+    }
+    // P3, vk-lead 12-02 (H08): under vk the changed pages go to vkdesc, on this
+    // thread; no sync thread, no D3D12 host heap.
+    #[cfg(feature = "vk")]
+    if crate::vkdesc::selected() {
+        sync_heaps_vk();
         return;
     }
     // With `VICTORY_SYNC_THREAD` (on by default), a thread of its own looks at the
@@ -467,6 +486,52 @@ pub(crate) fn sync_heaps() {
         started.elapsed().as_micros() as u64,
     ]) {
         count.fetch_add(n, Relaxed);
+    }
+}
+
+/// [`sync_heaps`] under vk (P3, H08): the pages the title changed in the
+/// placed shader-visible heaps victory-vk mirrors, their records read through
+/// the kernel and handed to [`crate::vkdesc::sync_record`], which skips the
+/// ones it last saw there. Heaps that are not write-watched (never tracked)
+/// are not seen at all; [`crate::vkdesc::heap_made`] counts them.
+#[cfg(all(windows, feature = "vk"))]
+fn sync_heaps_vk() {
+    let _one = SYNCING.lock().unwrap_or_else(|e| e.into_inner());
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut page_bytes: Vec<u8> = Vec::new();
+    for &(start, end, at) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped).
+        let heap = unsafe { &*(at as *const Heap) };
+        let (Some(written), Some(step)) = (&heap.written, increment(heap.desc.kind)) else {
+            continue;
+        };
+        if !crate::vkdesc::claimed(at, heap.samplers()) {
+            continue;
+        }
+        let step = u64::from(step);
+        for (range_from, range_end) in written.take(start as usize, end as usize) {
+            let mut page = range_from & !(crate::watch::PAGE - 1);
+            while page < range_end {
+                let from = page.max(range_from);
+                let to = (page + crate::watch::PAGE).min(range_end);
+                page += crate::watch::PAGE;
+                page_bytes.resize(to - from, 0);
+                if !crate::host::read_into(from as *const u8, &mut page_bytes) {
+                    continue;
+                }
+                for index in changed_slots(from, to, start as usize, step, heap.desc.count) {
+                    // A record that straddles the range's ends is left to
+                    // the range that holds its first byte.
+                    let handle = start + index * step;
+                    let Some(off) = (handle as usize).checked_sub(from) else {
+                        continue;
+                    };
+                    if let Some(record) = page_bytes.get(off..off + step as usize) {
+                        crate::vkdesc::sync_record(heap, index as u32, record);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -731,6 +796,10 @@ impl Drop for Heap {
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         heaps.retain(|&(_, _, h)| h != at);
         crate::front_cache::HEAPS_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
+        #[cfg(feature = "vk")]
+        if crate::vkdesc::selected() {
+            crate::vkdesc::heap_gone(at);
+        }
         if let Some(len) = self.records_len() {
             crate::c4push::unregister(self.start, len);
         }
@@ -1832,6 +1901,15 @@ pub(crate) fn view(handle: u64) -> Option<View> {
     view_at(i, generation)
 }
 
+/// The view the record words `words` name, if they name a live one (what
+/// [`view`] finds at a slot holding them; P3's sync reads its records from
+/// page copies).
+#[cfg(feature = "vk")]
+pub(crate) fn view_of_words(words: [u32; 3]) -> Option<View> {
+    let [tag, i, generation] = words;
+    (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten()
+}
+
 /// The 8 bytes that name the view of record words `words` exactly:
 /// `generation << 32 | i`. Every view record is `[VIEW_TAG, i, generation]`
 /// (an entry's index and generation, or a constant's or a placed view's
@@ -2042,9 +2120,18 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         if kind == VIEWS_KIND {
             crate::t2census::noted(dst, count as usize, crate::t2census::COPY);
         }
+        // P3, vk-lead 12-02 (H07): under vk, copies inside the view heap are
+        // slot copies of victory-vk's heap; the rest are decoded slot by slot
+        // by `mirror`'s vk branch (samplers have no slot copy).
+        #[cfg(all(windows, feature = "vk"))]
+        let handled = crate::vkdesc::copy_views(kind, dst, src, count);
+        #[cfg(all(windows, not(feature = "vk")))]
+        let handled = false;
         #[cfg(windows)]
-        for i in 0..u64::from(count) {
-            mirror(dst + i * step);
+        if !handled {
+            for i in 0..u64::from(count) {
+                mirror(dst + i * step);
+            }
         }
         // `VICTORY_RECORD_TEXTURES` or stage 2a (with R1's push): copies into
         // the heap reach its image on the card at the next push (gpu's run
@@ -2182,6 +2269,12 @@ pub(crate) extern "system" fn create_heap(
         heaps.push((start, start + size, at));
         crate::front_cache::HEAPS_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
         drop(heaps);
+        // P3, vk-lead 12-02 (H01): the first shader-visible view heap and the
+        // first sampler heap are victory-vk's heaps (title slot = vk slot).
+        #[cfg(feature = "vk")]
+        if crate::vkdesc::selected() {
+            crate::vkdesc::heap_made(at, heap.samplers(), heap.desc.count, heap.written.is_some());
+        }
         if let Some(len) = heap.records_len() {
             crate::c4push::register(start, len, crate::c4push::Class::Descriptors);
         }
