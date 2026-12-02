@@ -1657,6 +1657,17 @@ fn gpu_vk_tex_forget_watch_stops_the_engine_and_policy_and_retire_after_it_is_ha
     // The range goes to a new texture (as freed title memory would); the
     // dead one's retire leaves that watch alone.
     let again = card.create(TextureId(201), &by_hand(&d, address)).unwrap();
+    // The creation prelude goes out before the images are retired (it names
+    // them: a later test's release would otherwise record dead images).
+    let h = backend.submit.handle();
+    let e = h
+        .run_item(
+            victory_vk::submit::QueueKind::Graphics,
+            GpuEpoch::default(),
+            &mut |dev, cb| backend.prelude.record(dev, cb),
+        )
+        .unwrap();
+    assert!(h.wait_epoch(e, 10_000_000_000).unwrap());
     card.retire(t, backend.submit.handle().submitted());
     assert_eq!(backend.engine.textures.len(), 1);
     assert_eq!(backend.policy.wanted(TextureId(201)), Some(0));
