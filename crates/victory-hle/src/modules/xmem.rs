@@ -471,6 +471,8 @@ struct Section(
     /// Pages of the section committed by a title view's mapping (`map`),
     /// with `VICTORY_MAP_CUTS=1`.
     Mutex<std::collections::HashSet<usize>>,
+    /// The vk memory engine's id of the section (`engine`; 0: never told it).
+    std::sync::atomic::AtomicU32,
 );
 
 // SAFETY: a section handle may be used from any thread.
@@ -533,6 +535,7 @@ static SECTION_VIEWS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8:
 
 impl Drop for Section {
     fn drop(&mut self) {
+        engine::dropped(self);
         if let Some(&at) = self.1.get()
             && at != 0
         {
@@ -768,6 +771,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
             std::sync::OnceLock::new(),
             Mutex::default(),
             Mutex::default(),
+            Default::default(),
         )));
     }
     tracing::debug!(
@@ -1086,6 +1090,8 @@ pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize
 pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
     // The ring's arena holds copies of its pages (`ring`): the bytes there.
     ring::storage_written(pages, offset, len);
+    // The vk backend's memory engine, when there is one.
+    engine::written(pages, offset, len);
     for (at, bytes) in shown_at(pages, offset, len) {
         victory_gpu::title_memory_written(at, bytes, true);
     }
@@ -1256,6 +1262,13 @@ fn map_alias_now(to: u64, from: u64, len: u64) -> bool {
 /// Maps `slice` and the slices after it over `[base, base + len)`, which
 /// must lie in one placeholder.
 fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
+    map_view(physical, base, len, slice, true)
+}
+
+/// [`map`]. `fresh` is false for what stays of a view that [`unmap`] cut:
+/// the same pages at the same addresses, a new OS view only (the vk memory
+/// engine keeps its page table for them).
+fn map_view(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: bool) -> bool {
     use super::dstorage::prof::Phase;
     use super::dstorage::prof::timed;
     // The ring's arena holds no placeholder: its pages are copies (`ring`).
@@ -1349,6 +1362,7 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
         }
         at.push(base + k * PAGE);
     }
+    engine::mapped(base, len, &slice, fresh);
     physical.views.insert(base, (len, slice));
     super::dstorage::prof::VIEWS.store(physical.views.len(), Ordering::Relaxed);
     alias_census(physical);
@@ -1502,6 +1516,9 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             continue;
         };
         super::dstorage::prof::VIEWS.store(physical.views.len(), Ordering::Relaxed);
+        // The vk memory engine: the view leaves its resolver before the OS
+        // view goes.
+        engine::unmapped(at, size, &slice, base, end);
         let note = victory_gpu::known_writes_on();
         for k in 0..size.div_ceil(PAGE) {
             let key = slice.key(k);
@@ -1547,11 +1564,17 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         let kept = (base.saturating_sub(at)) + (at + size).saturating_sub(end);
         timed(Phase::MapResplit, kept, || {
             if at < base {
-                map(physical, at, base - at, slice.clone());
+                map_view(physical, at, base - at, slice.clone(), false);
             }
             if at + size > end {
                 let index = slice.index + (end - at) / PAGE;
-                map(physical, end, at + size - end, Slice { index, ..slice });
+                map_view(
+                    physical,
+                    end,
+                    at + size - end,
+                    Slice { index, ..slice },
+                    false,
+                );
             }
         });
     }
