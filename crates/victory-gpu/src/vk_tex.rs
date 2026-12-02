@@ -266,7 +266,7 @@ pub(crate) fn texture_desc(
     // The format the host has (`fmt::from_dxgi` takes the PC number: the
     // console's 16-bit depth with stencil, 118-120, is 45-47 there).
     let dxgi = victory_decode::format::pc_format(desc.format);
-    let usage = usage_of(desc.flags);
+    let usage = usage_of(desc.flags, dxgi);
     let samples = |n: u32| match n {
         1 | 2 | 4 | 8 | 16 | 32 | 64 => Ok(vk::SampleCountFlags::from_raw(n)),
         _ => Err(NoSource::NoLayout),
@@ -349,7 +349,7 @@ pub(crate) fn texture_desc(
 /// (deny shader resource); bit 0 colour attachment (render target); bit 1
 /// depth-stencil attachment; bit 2 storage (unordered access). The copy
 /// bits are `tex::create`'s.
-pub(crate) fn usage_of(flags: u32) -> vk::ImageUsageFlags {
+pub(crate) fn usage_of(flags: u32, dxgi: u32) -> vk::ImageUsageFlags {
     let mut usage = vk::ImageUsageFlags::empty();
     if flags & 8 == 0 {
         usage |= vk::ImageUsageFlags::SAMPLED;
@@ -360,10 +360,24 @@ pub(crate) fn usage_of(flags: u32) -> vk::ImageUsageFlags {
     if flags & 2 != 0 {
         usage |= vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
     }
-    if flags & 4 != 0 {
+    // A depth/stencil image can't be a storage image on the card (D24S8 and
+    // D32S8 with STORAGE: VK_ERROR_FORMAT_NOT_SUPPORTED), and vkdesc refuses
+    // UAV views of depth anyway: the title's UAV flag on one is dropped.
+    if flags & 4 != 0 && !is_depth_stencil(flags, dxgi) {
         usage |= vk::ImageUsageFlags::STORAGE;
     }
     usage
+}
+
+/// Whether an image of these title `flags` and (PC) `dxgi` format is a
+/// depth/stencil image: the depth/stencil attachment bit, or a format with a
+/// depth or stencil aspect.
+pub(crate) fn is_depth_stencil(flags: u32, dxgi: u32) -> bool {
+    flags & 2 != 0
+        || victory_vk::fmt::from_dxgi(dxgi).is_some_and(|f| {
+            f.aspect
+                .intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL)
+        })
 }
 
 // ---- keys -----------------------------------------------------------------
@@ -977,6 +991,9 @@ pub struct Counters {
     /// Steps that asked for the pressure and got 0 (no pressure shrink was
     /// possible).
     pub pressure_zero_steps: u64,
+    /// Textures made with the UAV flag whose STORAGE usage was dropped
+    /// because the image is depth/stencil (WP-M18b).
+    pub storage_dropped_depth: u64,
     // ---- WP-M17: residency able to go live ----
     /// Textures whose presence the step recomputed (a map or unmap of their
     /// pages, or the one check after the create).
@@ -1026,6 +1043,7 @@ struct Counts {
     swap_not_done: AtomicU64,
     swap_refused_usage: AtomicU64,
     pressure_zero_steps: AtomicU64,
+    storage_dropped_depth: AtomicU64,
     created: AtomicU64,
     retired: AtomicU64,
     retired_unreleased: AtomicU64,
@@ -1285,6 +1303,18 @@ impl Textures {
         }
         self.counts.created.fetch_add(1, Relaxed);
         self.dead.live.fetch_add(1, Relaxed);
+        // WP-M18b: the UAV flag on a depth/stencil image was dropped (counted;
+        // the first few at debug).
+        if desc.flags & 4 != 0 && is_depth_stencil(desc.flags, td.dxgi) {
+            let n = self.counts.storage_dropped_depth.fetch_add(1, Relaxed) + 1;
+            if n <= 4 {
+                tracing::debug!(
+                    flags = format_args!("{:#x}", desc.flags),
+                    format = desc.format,
+                    "vk texture: the unordered access flag on a depth/stencil image is dropped (no STORAGE usage)"
+                );
+            }
+        }
         // WP-M18b: over the title heap's unwatched Buffer region, the CPU's
         // texel writes are never seen: counted and logged.
         crate::vk_heap::note_texture(
@@ -2014,6 +2044,7 @@ impl Textures {
             swap_not_done: c.swap_not_done.load(Relaxed),
             swap_refused_usage: c.swap_refused_usage.load(Relaxed),
             pressure_zero_steps: c.pressure_zero_steps.load(Relaxed),
+            storage_dropped_depth: c.storage_dropped_depth.load(Relaxed),
             presence_recomputed: c.presence_recomputed.load(Relaxed),
             presence_grows_queued: c.presence_grows_queued.load(Relaxed),
             presence_shrinks_started: c.presence_shrinks_started.load(Relaxed),

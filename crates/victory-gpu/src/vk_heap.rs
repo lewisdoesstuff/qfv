@@ -1135,8 +1135,9 @@ fn tick() {
         .collect();
     let (calls, total, max) = harvest_times();
     let (unwatched, unwatched_bytes) = unwatched_textures();
+    let dropped = crate::vk_tex::counters().storage_dropped_depth;
     tracing::info!(
-        "vk heap (per minute): {} | XMemAllocDefault by memory type (region/Rust/refused): {} | harvest: {calls} calls, {total} us total, {max} us longest | textures over unwatched memory (Buffer region): {unwatched} ({} MB) | heap {heap:?} | glue imports {} ({} MB held)",
+        "vk heap (per minute): {} | XMemAllocDefault by memory type (region/Rust/refused): {} | harvest: {calls} calls, {total} us total, {max} us longest | textures over unwatched memory (Buffer region): {unwatched} ({} MB) | depth textures whose UAV flag was dropped: {dropped} | heap {heap:?} | glue imports {} ({} MB held)",
         paths.join("; "),
         types.join(", "),
         unwatched_bytes >> 20,
