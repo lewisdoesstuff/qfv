@@ -83,7 +83,8 @@ use super::{PAGE, Section, Slice, physical};
 /// xmem's module init; the backend calls it once it exists, or at once if
 /// it already does). Idempotent.
 pub(crate) fn register() {
-    todo!("WP-M7: needs victory-gpu's vk seam (on_vk_engine) in victory-hle")
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| victory_gpu::on_vk_engine(attach));
 }
 
 /// What `attach` leaves: the engine and the resolver. Made once per attach,
@@ -423,23 +424,19 @@ pub(super) fn mapped(base: usize, len: usize, slice: &Slice, fresh: bool) {
 /// A new view starts read-write; if the page is guarded at its other views,
 /// this one gets the same protection (the whole page: the table doesn't say
 /// which units are armed, and a store to an open unit that faults is opened
-/// again, harmless). Re-read after setting, so a change made meanwhile by
-/// another thread is not lost.
+/// again, harmless). The engine reads the page's protection and hands it to
+/// us under its protect lock, so a claim made meanwhile cannot slip past.
 fn guard_new_view(engine: &Engine, page: PhysPage, at: usize) {
-    let mut set = Protect::Open;
-    for _ in 0..4 {
-        let now = engine.guards.protection(page);
-        if now == set {
-            return;
+    engine.with_protection(page, |now| {
+        if now != Protect::Open {
+            set_protection(&Seg {
+                at,
+                len: PAGE,
+                view: at,
+                prot: os_protection(now),
+            });
         }
-        set_protection(&Seg {
-            at,
-            len: PAGE,
-            view: at,
-            prot: os_protection(now),
-        });
-        set = now;
-    }
+    });
 }
 
 /// The view at `at` (`size` bytes, showing `slice`) was taken away. Pages in
@@ -501,15 +498,9 @@ pub(super) fn dropped(section: &Section) {
         return;
     }
     if let Some(s) = state() {
-        // shortcut: the backing it returns is not handed to the backend yet
-        // (the seam has no call for it); the backend frees what it holds
-        // when it goes.
-        let freed = s.engine.drop_section(SectionId(id));
-        tracing::debug!(
-            section = id,
-            backings = freed.len(),
-            "vk guards: section dropped"
-        );
+        // The backing it frees reaches the backend through the next
+        // submission plan.
+        s.engine.drop_section(SectionId(id));
     }
 }
 
@@ -546,7 +537,7 @@ unsafe extern "system" fn on_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     let write = kind == 1;
-    let Some((page, offset)) = s.views.resolve(addr) else {
+    let Some((page, offset)) = phys_of(addr) else {
         return EXCEPTION_CONTINUE_SEARCH;
     };
     // The resolver is let go: `on_touch` may wait on a fetch, and its

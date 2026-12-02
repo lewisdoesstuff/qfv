@@ -33,7 +33,6 @@ use windows_sys::core::BOOL;
 use crate::{HleModule, hle_export};
 
 // The vk backend's memory engine: feed, guards, fault handler (WP-M7).
-#[allow(dead_code)] // skeleton: goes when WP-M7 wires it in
 mod engine;
 mod ring;
 
@@ -1688,6 +1687,8 @@ pub(crate) fn module() -> HleModule {
     // past the GPU side's guards (`victory_gpu::set_title_alias_writer`).
     victory_gpu::set_title_alias_writer(write_alias);
     victory_gpu::set_physical_pages_of(physical_pages_of);
+    // The vk backend's memory engine, once it exists (never, with D3D12).
+    engine::register();
     HleModule {
         name: "xmem",
         dlls: &["xmem.dll"],
@@ -2405,6 +2406,25 @@ mod tests {
         assert_eq!(page_bytes(pages[2])[..], data[PAGE - 7..2 * PAGE - 7]);
         assert_eq!(XMemMapPhysicalPages(at, 5, std::ptr::null()), at);
         assert_eq!(XMemFreePhysicalPages(5, pages.as_ptr()), 1);
+    }
+
+    /// The mapping tests above, with the vk memory engine attached (its
+    /// window over addresses nothing here maps at, so the feed runs and
+    /// guards nothing): mapping, aliasing, unmapping and cutting views work
+    /// as before.
+    #[test]
+    fn serial_mapping_works_with_an_engine_attached() {
+        let engine = Arc::new(victory_mem::Engine::new(victory_mem::Range::new(
+            1 << 44,
+            PAGE as u64,
+        )));
+        engine::attach(engine);
+        physical_pages_map_alias_and_unmap();
+        mapping_no_pages_changes_nothing();
+        pages_say_where_they_are_mapped();
+        cut_calls_map_and_unmap_as_the_full_ones();
+        split_sections_map_and_write_across_their_seams();
+        engine::detach();
     }
 
     #[test]
