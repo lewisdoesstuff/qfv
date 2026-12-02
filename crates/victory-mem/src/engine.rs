@@ -74,7 +74,7 @@ use std::time::Duration;
 
 pub use crate::guard::{CopyBackExec, Touch};
 use crate::guard::{GuardOp, GuardTable, Hit, UNIT};
-use crate::log::{Producer, WriteLog};
+use crate::log::{Producer, TEXTURE_GAP, WriteLog};
 use crate::own::{CopyBackPlan, OwnershipTable, PushPlan};
 use crate::page::{Backing, Bind, PageTable};
 use crate::sync::atomic::{AtomicU64, Ordering};
@@ -109,6 +109,9 @@ struct Carry {
     /// Backing of dropped sections, handed to the backend by the next
     /// `begin_submission` (`SubmissionPlan::free`).
     free: Vec<(PhysPage, Backing)>,
+    /// Texture bytes marked dirty by address (`Engine::mark_textures`),
+    /// added to the next plan's `dirty_textures`.
+    marked: Vec<(TextureId, Range)>,
     /// Sections xmem freed since the latest `begin_submission` began, and
     /// during the one before it. A section id is never used again, so a
     /// page of one that is reported backed after the drop (`backed`: the
@@ -125,6 +128,22 @@ struct Carry {
     /// `backed`, and goes at N+3). That is the window the sets must cover.
     dropped_now: HashSet<SectionId>,
     dropped_prev: HashSet<SectionId>,
+}
+
+/// Orders `v` by texture and unites each texture's ranges that overlap or
+/// lie within `TEXTURE_GAP` (as the write-log drain reports them).
+fn merge_textures(v: &mut Vec<(TextureId, Range)>) {
+    v.sort_unstable_by_key(|(id, r)| (*id, r.start, r.end));
+    let mut out: Vec<(TextureId, Range)> = Vec::with_capacity(v.len());
+    for &(id, r) in v.iter() {
+        match out.last_mut() {
+            Some((last_id, last)) if *last_id == id && r.start < last.end + TEXTURE_GAP => {
+                last.end = last.end.max(r.end);
+            }
+            _ => out.push((id, r)),
+        }
+    }
+    *v = out;
 }
 
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -424,6 +443,22 @@ impl Engine {
         self.pages.unpin(range)
     }
 
+    /// The bytes of every texture over title address `range` changed
+    /// without a write: xmem showed other pages there (a remap). The next
+    /// `begin_submission` reports each texture with the part of `range`
+    /// inside its extent in `dirty_textures`. No write-log entry, no push:
+    /// the card's bytes are what they were, and textures over other
+    /// addresses that show the same physical pages are left alone.
+    pub fn mark_textures(&self, range: Range) {
+        if range.is_empty() {
+            return;
+        }
+        let found = self.textures.over(range);
+        if !found.is_empty() {
+            locked(&self.carry).marked.extend(found);
+        }
+    }
+
     // ---- the submission ---------------------------------------------------
 
     /// Step 1 (module doc).
@@ -459,12 +494,23 @@ impl Engine {
             (drained, push)
         };
         let named = self.pages.take_newly_named(frame);
-        let free = std::mem::take(&mut locked(&self.carry).free);
+        let (free, marked) = {
+            let mut carry = locked(&self.carry);
+            (
+                std::mem::take(&mut carry.free),
+                std::mem::take(&mut carry.marked),
+            )
+        };
+        let mut dirty_textures = drained.dirty_textures;
+        if !marked.is_empty() {
+            dirty_textures.extend(marked);
+            merge_textures(&mut dirty_textures);
+        }
         SubmissionPlan {
             free,
             push,
             back: named.back,
-            dirty_textures: drained.dirty_textures,
+            dirty_textures,
             homeless: drained.homeless,
             unmapped_named: named.unmapped,
             upto: drained.upto,
@@ -866,6 +912,54 @@ mod tests {
         let plan = e.begin_submission(2, &[Range::new(A, 4)]);
         assert!(plan.back.is_empty());
         assert_eq!(plan.push.runs.len(), 1);
+    }
+
+    /// P2c: `mark_textures` reports the textures over an address range with
+    /// the overlap, once, with no push and no write-log entry; a texture over
+    /// another alias of the same physical page is not reported.
+    #[test]
+    fn mark_textures_reports_the_overlap_and_leaves_other_aliases_alone() {
+        let e = engine();
+        let (a, b) = (A, A + 4 * PAGE);
+        e.map(a, pg(0));
+        e.map(b, pg(0)); // the same physical page at a second address
+        e.begin_submission(1, &[Range::new(a, 4)]);
+        e.backed(pg(0), Backing { block: 0, page: 0 });
+        e.take_binds();
+        // T1 starts in the middle of the range, T2 is over the other alias,
+        // T3 lies elsewhere.
+        e.textures
+            .watch(TextureId(1), Range::new(a + 0x8000, 2 * PAGE));
+        e.textures.watch(TextureId(2), Range::new(b, PAGE));
+        e.textures
+            .watch(TextureId(3), Range::new(a + 2 * PAGE, PAGE));
+
+        e.mark_textures(Range::new(a, PAGE));
+        e.mark_textures(Range::new(a, 0)); // empty: nothing
+        let plan = e.begin_submission(2, &[]);
+        assert_eq!(
+            plan.dirty_textures,
+            vec![(TextureId(1), Range::new(a + 0x8000, 0x8000))],
+            "the overlap only; T2 and T3 are not over the range"
+        );
+        assert!(plan.push.runs.is_empty() && plan.push.refused.is_empty());
+        assert!(plan.homeless.is_empty());
+        // Reported once.
+        assert!(e.begin_submission(3, &[]).dirty_textures.is_empty());
+
+        // Marks and writes in one plan: united per texture, in id order.
+        e.mark_textures(Range::new(a, PAGE));
+        e.mark_textures(Range::new(a + PAGE, PAGE));
+        e.record(Range::new(a + 0x20, 8), Producer::Hle);
+        let plan = e.begin_submission(4, &[]);
+        assert_eq!(
+            plan.dirty_textures,
+            vec![
+                (TextureId(1), Range::new(a + 0x8000, 2 * PAGE - 0x8000)),
+                (TextureId(2), Range::new(b + 0x20, 8)),
+            ],
+            "a write is seen at every alias of the page, a mark only where it was made"
+        );
     }
 
     #[test]

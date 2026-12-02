@@ -104,7 +104,7 @@ pub struct Drained {
 }
 
 /// Dirty parts of one texture closer than this are one report.
-const TEXTURE_GAP: u64 = 4096;
+pub(crate) const TEXTURE_GAP: u64 = 4096;
 
 thread_local! {
     /// This thread's buffer in each log it has recorded to (usually one),

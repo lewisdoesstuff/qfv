@@ -70,7 +70,7 @@ use std::sync::{
 
 use victory_mem::engine::{PageBytes, Protector, Touch};
 use victory_mem::guard::{GuardOp, Protect, UNIT};
-use victory_mem::{Engine, PhysPage, PhysRange, Producer, SectionId};
+use victory_mem::{Engine, PhysPage, PhysRange, Producer, Range, SectionId};
 use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
 use windows_sys::Win32::System::Diagnostics::Debug::{
     AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
@@ -480,12 +480,12 @@ impl Protector for XProtector {
 
 // ---- the feed (called by xmem, under `PHYSICAL`) ---------------------------
 
-/// `mapped` calls that recorded newly shown pages, and the pages they
-/// recorded ([`Producer::XmemRemap`], P2c / D1).
+/// `mapped` calls that marked textures over newly shown pages
+/// (`Engine::mark_textures`), and the pages they marked (P2c / D1).
 static REMAP_CALLS: AtomicU64 = AtomicU64::new(0);
 static REMAP_PAGES: AtomicU64 = AtomicU64::new(0);
 
-/// `(calls, pages)` recorded as remaps so far (tests; the house report
+/// `(calls, pages)` marked as remaps so far (tests; the house report
 /// reads it once one exists).
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn remap_records() -> (u64, u64) {
@@ -506,10 +506,11 @@ pub(super) fn mapped(base: usize, len: usize, slice: &Slice, fresh: bool) {
     };
     let (section, first) = (id_of(&slice.section), slice.index as u32);
     s.views.insert(base, len, section, first);
-    // The pages this call newly shows inside the engine's window (P2c / D1):
-    // their bytes are new at the address, whatever the card holds for a
-    // texture over it.
-    let mut shown: Vec<PhysRange> = Vec::new();
+    // The pages this call newly shows inside the engine's window (P2c / D1;
+    // the window is one run of addresses, so these are contiguous): the
+    // bytes at those addresses are new, whatever the card holds for a
+    // texture over them.
+    let mut shown: Option<(usize, usize)> = None; // (first page index, count)
     for k in 0..len.div_ceil(PAGE) {
         let (at, page) = (
             base + k * PAGE,
@@ -521,22 +522,24 @@ pub(super) fn mapped(base: usize, len: usize, slice: &Slice, fresh: bool) {
         if fresh {
             s.engine.map(at as u64, page);
             if s.engine.pages.phys_at(at as u64) == Some(page) {
-                shown.push(PhysRange {
-                    page,
-                    offset: 0,
-                    len: PAGE as u32,
+                shown = Some(match shown {
+                    Some((from, n)) => (from, n + 1),
+                    None => (k, 1),
                 });
             }
         }
         guard_new_view(&s.engine, page, at);
     }
-    // One record a call, whole pages: the drain finds each texture at every
-    // alias of them. Not for the part of a cut view that stays (`!fresh`):
-    // its pages and addresses did not change.
-    if !shown.is_empty() {
-        s.engine.record_phys(&shown, Producer::XmemRemap);
+    // One mark a call, by address: the textures over these addresses
+    // re-upload. No write is recorded: the card's bytes are what they were,
+    // and textures over other aliases of the same pages are left alone. Not
+    // for the part of a cut view that stays (`!fresh`): its pages and
+    // addresses did not change.
+    if let Some((from, n)) = shown {
+        s.engine
+            .mark_textures(Range::new((base + from * PAGE) as u64, (n * PAGE) as u64));
         REMAP_CALLS.fetch_add(1, Ordering::Relaxed);
-        REMAP_PAGES.fetch_add(shown.len() as u64, Ordering::Relaxed);
+        REMAP_PAGES.fetch_add(n as u64, Ordering::Relaxed);
     }
 }
 
@@ -1269,15 +1272,15 @@ mod tests {
             vec![(TextureId(7), Range::new(mid as u64, PAGE as u64))],
             "the remapped page, not what stayed of the view"
         );
-        // Nothing more is logged: the next drain is empty.
+        // Nothing more is marked: the next plan is empty.
         let plan = engine.begin_submission(3, &[]);
         assert!(plan.dirty_textures.is_empty());
         release(&pages, a);
     }
 
     /// P2c (D1), the choice for a first map: pages mapped where nothing
-    /// showed (an `XMemMapPhysicalPages` of untouched pages) are recorded
-    /// too. xmem unmaps a range before it maps it, so the feed cannot tell a
+    /// showed (an `XMemMapPhysicalPages` of untouched pages) mark their
+    /// textures too. xmem unmaps a range before it maps it, so the feed cannot tell a
     /// first map from a remap, and the title streams into pool pages (a drain
     /// may run in between) before it maps them under a texture.
     #[test]
@@ -1300,8 +1303,8 @@ mod tests {
         );
         let now = remap_records();
         assert_eq!((now.0 - before.0, now.1 - before.1), (1, 1), "calls, pages");
-        // A map outside the engine's window records nothing (no page table
-        // entry, no alias there).
+        // A map outside the engine's window marks nothing (no page table
+        // entry there).
         let outside = a + 3 * PAGE;
         assert_eq!(
             XMemMapPhysicalPages(outside as *mut c_void, 1, pages[3..].as_ptr()),
@@ -1312,17 +1315,15 @@ mod tests {
         release(&pages, a);
     }
 
-    /// P2c, the cost of recording a remap by physical page. A backed page
-    /// shown at `a` (under texture 1) is mapped at a second address (under
-    /// texture 3):
-    /// - the drain marks both textures (it looks at every alias of the
-    ///   page), though one address changed;
-    /// - while the CPU owns the page its whole 64 KiB is pushed to the card
-    ///   (a redundant upload: `XmemRemap` is an inexact producer);
-    /// - once the card owns it, the push is refused: nothing overwrites the
-    ///   card's bytes, and the texture is still marked.
+    /// P2c, the cost of a remap. A backed page shown at `a` (under texture
+    /// 1) is mapped at a second address (under texture 3), then at a third
+    /// (texture 4):
+    /// - only the texture over the address that changed is marked, never the
+    ///   one over the page's other aliases;
+    /// - nothing is pushed, whoever owns the page (the card's bytes are what
+    ///   they were), and nothing is refused: no write was logged.
     #[test]
-    fn serial_a_remap_of_a_backed_page_costs_a_push_only_while_the_cpu_owns_it() {
+    fn serial_a_remap_of_a_backed_page_marks_only_its_address_and_pushes_nothing() {
         let (pages, at) = pages_and_views(6, 1);
         let a = at[0] as usize;
         let engine = Arc::new(Engine::new(Range::new(a as u64, (5 * PAGE) as u64)));
@@ -1345,7 +1346,7 @@ mod tests {
         engine.arm(&plan);
         engine.take_binds();
 
-        // Map it at the third page: texture 1 (its own address) and 3.
+        // Map it at the third page: texture 3 only.
         let map_p0_at = |k: usize| {
             let to = (a + k * PAGE) as *mut c_void;
             assert_eq!(XMemMapPhysicalPages(to, 1, pages[..1].as_ptr()), to);
@@ -1355,9 +1356,9 @@ mod tests {
         let pushed: u32 = plan.push.runs.iter().map(|r| r.len).sum();
         let marked: Vec<u32> = plan.dirty_textures.iter().map(|(t, _)| t.0).collect();
         eprintln!("cpu-owned remap: pushed {pushed:#x}, textures {marked:?}");
-        assert_eq!(pushed, PAGE as u32, "the whole page, a redundant upload");
+        assert_eq!(pushed, 0, "no upload of the page");
         assert!(plan.push.refused.is_empty());
-        assert_eq!(marked, vec![1, 3], "every alias's texture, not one");
+        assert_eq!(marked, vec![3], "not texture 1, over another alias");
 
         // The card writes the page: now it owns it.
         engine.end_submission(&[Range::new(a as u64, 0x40)], GpuEpoch([1, 0, 0]));
@@ -1370,8 +1371,8 @@ mod tests {
             plan.push.refused.len()
         );
         assert_eq!(pushed, 0, "never over the card's bytes");
-        assert_eq!(plan.push.refused.len(), 1);
-        assert_eq!(marked, vec![1, 3, 4]);
+        assert!(plan.push.refused.is_empty());
+        assert_eq!(marked, vec![4]);
 
         let mut old = 0;
         for k in 0..6 {
