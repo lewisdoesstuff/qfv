@@ -863,40 +863,21 @@ pub(crate) extern "system" fn create_dsv(
 }
 const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
 
-/// A shader view or sampler as the title described it (descriptions in the
-/// host's layout, kept as words), for the host to build its own from.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) enum View {
-    /// Constant buffer: GPU address and size.
-    Constant(u64, u32),
-    /// Shader resource: resource, description (none: the resource's own).
-    Shader(usize, Option<[u32; 10]>),
-    /// Unordered access: resource, counter resource, description.
-    Unordered(usize, usize, Option<[u32; 10]>),
-    Sampler([u32; 13]),
-    /// The console's own sampler description: flags, filters per axis,
-    /// addressing, LOD and anisotropy settings, border color, then
-    /// console-only tuning words.
-    ConsoleSampler([u32; 27]),
-    /// A view of memory without a resource object: whether it is unordered
-    /// access, the resource description, then the view's (the plain one
-    /// followed by the memory address and console fields).
-    Placed(bool, [u32; 14], [u32; 16]),
-}
+/// A shader view or sampler as the title described it: the neutral type in
+/// victory-decode, shared with the Vulkan path.
+pub(crate) use victory_decode::view::View;
 
-impl View {
-    /// Whether the view reads buffer memory (constant buffers, buffer views
-    /// of resources or of memory) or memory the title placed a texture in:
-    /// such views get host slots only for draws.
-    #[cfg(windows)]
-    pub(crate) fn is_buffer(&self) -> bool {
-        match self {
-            View::Constant(..) | View::Placed(..) => true,
-            View::Shader(r, _) | View::Unordered(r, _, _) => {
-                crate::resource::buffer_bytes(*r as This).is_some()
-            }
-            View::Sampler(_) | View::ConsoleSampler(_) => false,
+/// Whether `view` reads buffer memory (constant buffers, buffer views of
+/// resources or of memory) or memory the title placed a texture in: such
+/// views get host slots only for draws.
+#[cfg(windows)]
+pub(crate) fn is_buffer(view: &View) -> bool {
+    match view {
+        View::Constant(..) | View::Placed(..) => true,
+        View::Shader(r, _) | View::Unordered(r, _, _) => {
+            crate::resource::buffer_bytes(*r as This).is_some()
         }
+        View::Sampler(_) | View::ConsoleSampler(_) => false,
     }
 }
 
@@ -1445,29 +1426,16 @@ pub(crate) fn views_kept() -> [u64; 8] {
     ]
 }
 
-impl View {
-    /// The resource objects the view names.
-    fn resources(&self) -> [usize; 2] {
-        match *self {
-            View::Shader(r, _) => [r, 0],
-            View::Unordered(r, counter, _) => [r, counter],
-            _ => [0, 0],
+/// The texture object `view` is of, if that texture has no host copy yet
+/// (`crate::resource::host_waits`): a slot written with such a view is left
+/// null until the texture is first used.
+#[cfg(windows)]
+pub(crate) fn waiting_texture(view: &View) -> Option<usize> {
+    match *view {
+        View::Shader(r, _) | View::Unordered(r, _, _) if crate::resource::host_waits(r as This) => {
+            Some(r)
         }
-    }
-
-    /// The texture object the view is of, if that texture has no host copy
-    /// yet (`crate::resource::host_waits`): a slot written with such a
-    /// view is left null until the texture is first used.
-    #[cfg(windows)]
-    fn waiting_texture(&self) -> Option<usize> {
-        match *self {
-            View::Shader(r, _) | View::Unordered(r, _, _)
-                if crate::resource::host_waits(r as This) =>
-            {
-                Some(r)
-            }
-            _ => None,
-        }
+        _ => None,
     }
 }
 
@@ -1996,11 +1964,10 @@ fn placed_normalize() -> bool {
 /// 1 (after Dimension, before the 8-byte Alignment) and 13 (after Flags, to
 /// 56 bytes) may be left unwritten by the title.
 fn placed_resource_words(desc: *const [u32; 14]) -> Option<[u32; 14]> {
-    let mut d = words(desc)?;
-    if placed_normalize() {
-        (d[1], d[13]) = (0, 0);
-    }
-    Some(d)
+    Some(victory_decode::view::placed_resource_words(
+        words(desc)?,
+        placed_normalize(),
+    ))
 }
 
 /// A placed view description with the words its kind does not use set to
@@ -2012,28 +1979,11 @@ fn placed_resource_words(desc: *const [u32; 14]) -> Option<[u32; 14]> {
 /// D3D12_TEX2D_SRV and the like). Words 10 on (the address, the console's
 /// own) are kept, and so is all of an unknown dimension.
 fn placed_view_words(desc: *const [u32; 16], unordered: bool) -> Option<[u32; 16]> {
-    let mut d = words(desc)?;
-    if !placed_normalize() {
-        return Some(d);
-    }
-    let (start, used) = if unordered {
-        // D3D12_UAV_DIMENSION: buffer, 1D, 1D array, 2D, 2D array, 2D MS,
-        // 2D MS array, 3D.
-        const USED: [usize; 9] = [0, 7, 1, 3, 2, 4, 0, 2, 3];
-        (2, USED.get(d[1] as usize).copied())
-    } else {
-        // D3D12_SRV_DIMENSION: buffer, 1D, 1D array, 2D, 2D array, 2D MS,
-        // 2D MS array, 3D, cube, cube array, acceleration structure.
-        const USED: [usize; 12] = [0, 5, 3, 5, 4, 6, 0, 2, 3, 3, 5, 2];
-        (4, USED.get(d[1] as usize).copied())
-    };
-    if let Some(used) = used.filter(|_| d[1] != 0) {
-        if !unordered {
-            d[3] = 0;
-        }
-        d[start + used..10].fill(0);
-    }
-    Some(d)
+    Some(victory_decode::view::placed_view_words(
+        words(desc)?,
+        unordered,
+        placed_normalize(),
+    ))
 }
 
 /// Device methods 0x230 and 0x238: shader resource and unordered access

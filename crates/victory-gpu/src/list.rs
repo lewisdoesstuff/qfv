@@ -1073,32 +1073,49 @@ pub(crate) struct Barrier {
     last: u64,
 }
 
+#[cfg(windows)]
+impl Barrier {
+    /// The barrier with its resource as an address, for victory-decode.
+    fn title(&self) -> victory_decode::barrier::Barrier {
+        victory_decode::barrier::Barrier {
+            kind: self.kind,
+            flags: self.flags,
+            first: self.first as usize as u64,
+            second: self.second,
+            last: self.last,
+        }
+    }
+}
+
 /// The barrier on host resources, or `None` if it names a resource the host
 /// GPU does not have (buffers so far).
 #[cfg(windows)]
 fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
+    use victory_decode::barrier::{ALL_SUBRESOURCES, Decoded, transition_words};
     use windows::core::Interface;
     let host = |r: This| crate::resource::host_resource(r).map(|h| h.as_raw().cast_const().cast());
-    match b.kind {
-        0 => {
+    match b.title().decode() {
+        Decoded::Transition {
+            begin_only, after, ..
+        } => {
             // A split barrier's first half: its second half transitions.
-            const BEGIN_ONLY: u32 = 1;
-            if b.flags & BEGIN_ONLY != 0 {
+            if begin_only {
                 return None;
             }
             // shortcut: whole resources, from the state the list tracked
             // (`HostList::transition`); subresources are not told apart.
-            let wanted = crate::host::texture_state(b.last as u32);
+            let wanted = crate::host::texture_state(after);
             let (texture, before, legal) = list.transition(b.first, wanted)?;
+            let (second, last) = transition_words(ALL_SUBRESOURCES, before, legal);
             Some(Barrier {
                 kind: 0,
                 flags: 0,
                 first: texture.as_raw().cast_const().cast(),
-                second: 0xffff_ffff | (u64::from(before) << 32),
-                last: u64::from(legal),
+                second,
+                last,
             })
         }
-        1 => {
+        Decoded::Aliasing { .. } => {
             // Counted for the pool of targets (`crate::alias_targets`).
             crate::alias_targets::title_aliasing();
             Some(Barrier {
@@ -1115,7 +1132,7 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
                 ..*b
             })
         }
-        2 => Some(Barrier {
+        Decoded::Unordered { .. } => Some(Barrier {
             first: if b.first.is_null() {
                 b.first
             } else {
@@ -1129,7 +1146,7 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             },
             ..*b
         }),
-        _ => None,
+        Decoded::Unknown(_) => None,
     }
 }
 
@@ -1178,7 +1195,8 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
         if barriers.iter().any(|b| {
-            b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
+            b.title().orders_writes_to().is_some()
+                && crate::resource::buffer_bytes(b.first).is_some()
         }) {
             room[len] = UAV_BARRIER;
             len += 1;

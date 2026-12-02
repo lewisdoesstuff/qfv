@@ -24,17 +24,8 @@ use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 
-/// A root argument as the title set it.
-#[derive(Debug, Clone, Default)]
-enum Root {
-    #[default]
-    None,
-    /// A descriptor table's first descriptor (an address in a heap).
-    Table(u64),
-    Constants(Vec<u32>),
-    /// A root view's GPU address.
-    View(u64),
-}
+/// A root argument as the title set it (victory-decode).
+use victory_decode::root::Root;
 
 use victory_decode::input::RECTANGLES;
 pub(crate) use victory_decode::input::{IndexView, VertexView};
@@ -1725,23 +1716,30 @@ impl State {
     /// The user-data value of a root argument, as translated shaders read
     /// it: a table's byte offset in its heap, a constant's value.
     fn user_value(&self, compute: bool, slot: u8, root: RootType, dword: u32) -> u32 {
-        match (self.roots_ref(compute).get(usize::from(slot)), root) {
-            (Some(Root::Table(handle)), RootType::Table) => match self.heap_of(*handle) {
-                Some(heap) => (handle - heap.start) as u32,
-                None => {
-                    once!(
-                        handle = format_args!("{handle:#x}"),
-                        "descriptor table outside the bound heaps"
-                    );
-                    0
-                }
-            },
-            (Some(Root::Constants(c)), RootType::Constants) => {
-                c.get(dword as usize).copied().unwrap_or(0)
-            }
+        use victory_decode::root::{UserValue, Wants, user_value};
+        let wants = match root {
+            RootType::Table => Wants::Table,
+            RootType::Constants => Wants::Constants,
             // The host's own ([`Self::host_word`]): no root argument.
-            (_, RootType::Other(_)) => 0,
-            _ => {
+            RootType::Other(_) => Wants::Host,
+            _ => Wants::Neither,
+        };
+        let found = user_value(
+            self.roots_ref(compute).get(usize::from(slot)),
+            wants,
+            dword,
+            |handle| self.heap_of(handle).map(|heap| heap.start),
+        );
+        match found {
+            UserValue::Word(word) => word,
+            UserValue::OutsideHeaps(handle) => {
+                once!(
+                    handle = format_args!("{handle:#x}"),
+                    "descriptor table outside the bound heaps"
+                );
+                0
+            }
+            UserValue::NotSet => {
                 once!(
                     slot,
                     ?root,
@@ -1762,46 +1760,49 @@ impl State {
         dword: u32,
         memory: Option<&crate::memory::Ready>,
     ) -> u32 {
+        use victory_decode::root::{HostWord, host_word, view_bias};
         use victory_shader::emit::{USER_MEMORY_BASE, USER_VIEW_ADDRESS, USER_VIEW_BIAS};
-        if kind == USER_MEMORY_BASE {
-            return memory.map_or(0, |m| m.base);
-        }
-        if kind == USER_VIEW_BIAS {
+        let which = match kind {
+            USER_MEMORY_BASE => HostWord::MemoryBase,
+            USER_VIEW_BIAS => HostWord::ViewBias,
+            USER_VIEW_ADDRESS => HostWord::ViewAddressLow,
+            k if k == USER_VIEW_ADDRESS + 1 => HostWord::ViewAddressHigh,
+            _ => {
+                once!(kind, "a shader reads a host value this build does not know");
+                return 0;
+            }
+        };
+        let found = host_word(
+            which,
+            self.roots_ref(compute).get(usize::from(slot)),
+            dword,
+            || memory.map_or(0, |m| m.base),
             // The view begins on 16 bytes of the copy the address finds
             // (`root_uav`, `root_srv_table`).
             // shortcut: found again here, not taken from the list's slot.
-            return match self.roots_ref(compute).get(usize::from(slot)) {
-                Some(&Root::View(address)) => crate::shadow::find(address, 1).map_or(0, |s| {
+            |address| {
+                crate::shadow::find(address, 1).map_or(0, |s| {
                     // SAFETY: a live buffer.
                     let base = s.buffer_va();
-                    ((s.gpu(address) - base) & 15) as u32
-                }),
-                _ => 0,
-            };
-        }
-        if kind != USER_VIEW_ADDRESS && kind != USER_VIEW_ADDRESS + 1 {
-            once!(kind, "a shader reads a host value this build does not know");
-            return 0;
-        }
-        // The title address of the buffer view at that dword of the table.
-        let address = match self.roots_ref(compute).get(usize::from(slot)) {
-            Some(&Root::Table(table)) => crate::descriptor::view(table + u64::from(dword) * 4)
-                .and_then(|view| crate::descriptor::host::buffer_range(&view))
-                .map_or(0, |range| range.0),
-            _ => 0,
-        };
-        if address == 0 {
+                    view_bias(s.gpu(address) - base)
+                })
+            },
+            // The title address of the buffer view at that dword of the
+            // table.
+            |entry| {
+                crate::descriptor::view(entry)
+                    .and_then(|view| crate::descriptor::host::buffer_range(&view))
+                    .map(|range| range.0)
+            },
+        );
+        if found.no_address {
             once!(
                 slot,
                 dword,
                 "a shader takes the address of a buffer view that is not there: it reads 0"
             );
         }
-        if kind == USER_VIEW_ADDRESS {
-            address as u32
-        } else {
-            (address >> 32) as u32
-        }
+        found.word
     }
 
     /// For a shader that reads title memory by address
@@ -4757,7 +4758,7 @@ impl State {
                 for k in 0..n {
                     match crate::descriptor::view(table + u64::from(k) * 32) {
                         Some(View::Constant(..)) => cbv = true,
-                        Some(v) if v.is_buffer() => {}
+                        Some(v) if crate::descriptor::is_buffer(&v) => {}
                         Some(_) => texture = true,
                         None => {}
                     }
@@ -4968,7 +4969,7 @@ impl State {
                     let kind = match crate::descriptor::view(handle) {
                         Some(View::Constant(..)) => Some(0),
                         Some(v) if crate::descriptor::host::is_texture_view(&v) => Some(1),
-                        Some(v) if v.is_buffer() => Some(2),
+                        Some(v) if crate::descriptor::is_buffer(&v) => Some(2),
                         Some(_) => Some(3),
                         None => None,
                     };

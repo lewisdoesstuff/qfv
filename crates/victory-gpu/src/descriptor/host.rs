@@ -2566,7 +2566,8 @@ impl HostHeap {
         let word =
             |at: usize| u32::from_le_bytes(record[at..at + 4].try_into().unwrap_or_default());
         let left = word(0) == VIEW_TAG
-            && view_at(word(4), word(8)).is_some_and(|v| v.is_buffer() && !is_texture_view(&v));
+            && view_at(word(4), word(8))
+                .is_some_and(|v| crate::descriptor::is_buffer(&v) && !is_texture_view(&v));
         #[cfg(feature = "diagnostics")]
         if left {
             crate::copystat::add(crate::copystat::C::TableBuffersLeft, 1);
@@ -3653,12 +3654,12 @@ impl HostHeap {
             let waiting = if for_draw {
                 None
             } else {
-                view.waiting_texture()
+                crate::descriptor::waiting_texture(&view)
             };
             if let Some(texture) = waiting {
                 super::wait_for(texture, handle);
             }
-            let later = !for_draw && (view.is_buffer() || waiting.is_some());
+            let later = !for_draw && (crate::descriptor::is_buffer(&view) || waiting.is_some());
             // Another view of the placed texture the slot shows already (a
             // title that streams a texture in writes its view again with
             // more mips each time some arrive): the slot goes on showing
@@ -3820,8 +3821,7 @@ macro_rules! once {
 
 /// A view description from its words, with the format as the host has it.
 fn srv_desc(words: &[u32; 10]) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
-    let mut words = *words;
-    words[0] = crate::resource::pc_format(words[0]);
+    let words = victory_decode::view::srv_words(words);
     // SAFETY: 40 bytes in the host's layout.
     unsafe {
         std::ptr::from_ref(&words)
@@ -3831,8 +3831,7 @@ fn srv_desc(words: &[u32; 10]) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
 }
 
 fn uav_desc(words: &[u32; 10]) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
-    let mut words = *words;
-    words[0] = crate::resource::pc_format(words[0]);
+    let words = victory_decode::view::uav_words(words);
     // SAFETY: 40 bytes in the host's layout.
     unsafe {
         std::ptr::from_ref(&words)
@@ -3878,13 +3877,12 @@ pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
         }
         _ => return None,
     };
-    let desc = srv_desc(words);
-    let element = element_size(&desc);
-    // SAFETY: a buffer view's union member.
-    let buffer = unsafe { desc.Anonymous.Buffer };
+    // `element_size` of a format with none is 0 here: an empty range.
+    let view = victory_decode::view::srv_buffer(words);
+    let element = view.element_size().unwrap_or(0);
     Some((
-        base + buffer.FirstElement * element,
-        u64::from(buffer.NumElements) * element,
+        base + view.first_element * element,
+        u64::from(view.num_elements) * element,
     ))
 }
 
@@ -3966,20 +3964,7 @@ pub(crate) fn buffer_copy(
 
 /// [`buffer_range`] of an unordered access view of memory at `base`.
 fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
-    let desc = uav_desc(words);
-    // SAFETY: a buffer view's union member.
-    let buffer = unsafe { desc.Anonymous.Buffer };
-    let element = if buffer.StructureByteStride > 0 {
-        u64::from(buffer.StructureByteStride)
-    } else if buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0 {
-        4
-    } else {
-        crate::resource::element(desc.Format.0 as u32)?.0
-    };
-    Some((
-        base + buffer.FirstElement * element,
-        u64::from(buffer.NumElements) * element,
-    ))
+    victory_decode::view::uav_buffer(words).range(base)
 }
 
 /// The host resource a slot made by [`make`] views, if any.

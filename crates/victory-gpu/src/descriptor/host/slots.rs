@@ -110,7 +110,7 @@ fn left_to_draws_when(view: &View, now: bool) -> bool {
     const BUFFER: u32 = 1;
     match view {
         View::Placed(false, resource, _) if now => resource[0] == BUFFER,
-        other => other.is_buffer(),
+        other => crate::descriptor::is_buffer(other),
     }
 }
 
@@ -276,7 +276,7 @@ impl HostHeap {
                         let waiting = if for_draw {
                             None
                         } else {
-                            view.waiting_texture()
+                            crate::descriptor::waiting_texture(&view)
                         };
                         if let Some(texture) = waiting {
                             sync_path!(2);
