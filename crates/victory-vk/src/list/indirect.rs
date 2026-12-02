@@ -184,16 +184,20 @@ impl ClampProgram {
                 return Err(Error::vk("vkCreateShaderModule (clamp)", r));
             }
         };
+        // Not robust (D3): our own program reads raw addresses.
+        let mut rob = crate::shader::pipeline::robustness(false);
         let ci = [vk::ComputePipelineCreateInfo::default()
             .flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT)
             .stage(
                 vk::PipelineShaderStageCreateInfo::default()
                     .stage(vk::ShaderStageFlags::COMPUTE)
                     .module(module)
-                    .name(c"main"),
+                    .name(c"main")
+                    .push_next(&mut rob),
             )
             .layout(layout)];
-        // SAFETY: valid create info; the module is destroyed after.
+        // SAFETY: valid create info; the module and `rob` outlive the call,
+        // and the module is destroyed after.
         let made = unsafe { d.create_compute_pipelines(vk::PipelineCache::null(), &ci, None) };
         // SAFETY: the pipeline (if made) holds what it needs.
         unsafe { d.destroy_shader_module(module, None) };

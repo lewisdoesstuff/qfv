@@ -155,16 +155,20 @@ impl ValueWriter {
                 return Err(Error::vk("vkCreateShaderModule (value writer)", r));
             }
         };
+        // Not robust (D3): our own program reads raw addresses.
+        let mut rob = crate::shader::pipeline::robustness(false);
         let ci = [vk::ComputePipelineCreateInfo::default()
             .flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT)
             .stage(
                 vk::PipelineShaderStageCreateInfo::default()
                     .stage(vk::ShaderStageFlags::COMPUTE)
                     .module(module)
-                    .name(c"main"),
+                    .name(c"main")
+                    .push_next(&mut rob),
             )
             .layout(layout)];
-        // SAFETY: valid create info; the module is destroyed after.
+        // SAFETY: valid create info; the module and `rob` outlive the call,
+        // and the module is destroyed after.
         let made = unsafe { d.create_compute_pipelines(vk::PipelineCache::null(), &ci, None) };
         // SAFETY: the pipeline (if made) holds what it needs.
         unsafe { d.destroy_shader_module(module, None) };
@@ -248,12 +252,47 @@ pub struct CmdArena {
     /// the current recording wrote into it.
     table: Option<crate::device::Buf>,
     table_rows: u32,
+    /// The arena's set-2 rings (D3, main 12-02): host-visible buffers of
+    /// root-view records ([`Recorder`]'s bounded root views, one
+    /// `RootViewLayout::size` each), made on demand; `rv_at` is the one new
+    /// records come from now (checkout resets them all).
+    rv_rings: Vec<RvRing>,
+    rv_at: usize,
+}
+
+/// One buffer of set-2 records (D3): bump-allocated, aligned to
+/// `descriptorBufferOffsetAlignment`, reset when its arena is reused.
+struct RvRing {
+    buf: crate::device::Buf,
+    used: u64,
 }
 
 /// The smallest clamp ring, bytes.
 const RING_MIN: u64 = 1 << 20;
 /// The smallest clamp table, bytes.
 const TABLE_MIN: u64 = 4096;
+/// The smallest set-2 ring, bytes (it is made at least four records long).
+const RV_RING_MIN: u64 = 64 << 10;
+/// `set_root_view`'s range: the view's length is not known, so a bounded
+/// descriptor over it takes the card's largest storage-buffer range.
+const RANGE_UNKNOWN: u64 = u64::MAX;
+
+impl RvRing {
+    /// A ring that holds at least four records of `record` bytes (zeroed:
+    /// every allocation is, before first use).
+    fn new(dev: &crate::device::Device, record: u64) -> Result<RvRing> {
+        let bytes = RV_RING_MIN.max((record * 4).next_power_of_two());
+        let buf = dev
+            .buffer(
+                bytes,
+                vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )
+            .map_err(Error::Other)?;
+        buf.words().fill(0);
+        Ok(RvRing { buf, used: 0 })
+    }
+}
 
 impl CmdArena {
     /// An arena with no pool, for tests that build a [`Recorded`] by hand
@@ -272,7 +311,76 @@ impl CmdArena {
             ring_at: 0,
             table: None,
             table_rows: 0,
+            rv_rings: Vec::new(),
+            rv_at: 0,
         }
+    }
+
+    /// The device address of the set-2 ring new records come from (D3), made
+    /// (`size` bytes of record, at least four) if the arena has none: what
+    /// `HeapAddrs::bind_all` binds as buffer 2.
+    fn rv_address(&mut self, dev: &crate::device::Device, size: u64) -> Result<vk::DeviceAddress> {
+        if self.rv_rings.is_empty() {
+            self.rv_rings.push(RvRing::new(dev, size)?);
+            self.rv_at = 0;
+        }
+        self.rv_rings
+            .get(self.rv_at)
+            .map(|r| r.buf.address)
+            .ok_or_else(|| Error::Other("set-2 ring missing".into()))
+    }
+
+    /// A new set-2 record of `size` bytes at `align` (a ring index and the
+    /// offset in it), moving on to the next ring (made if there is none) when
+    /// the current one is full. Its bytes are a copy of the record `from`
+    /// (ring, offset), or zeros. Nothing reads it before the recorder binds it.
+    fn rv_record(
+        &mut self,
+        dev: &crate::device::Device,
+        size: u64,
+        align: u64,
+        from: Option<(usize, u64)>,
+    ) -> Result<(usize, u64)> {
+        let align = align.max(1);
+        let (ring, at) = loop {
+            let Some(r) = self.rv_rings.get_mut(self.rv_at) else {
+                self.rv_rings.push(RvRing::new(dev, size)?);
+                continue;
+            };
+            let at = r.used.next_multiple_of(align);
+            if at + size <= r.buf.size {
+                r.used = at + size;
+                break (self.rv_at, at);
+            }
+            self.rv_at += 1;
+        };
+        let (len, at_us) = (size as usize, at as usize);
+        let dst = self.rv_rings[ring].buf.mapped;
+        if dst.is_null() {
+            return Err(Error::Other("set-2 ring is not mapped".into()));
+        }
+        match from.and_then(|(r, o)| Some((self.rv_rings.get(r)?.buf.mapped, o as usize))) {
+            // SAFETY: both records are `len` bytes inside mapped rings of this
+            // arena (their offsets were handed out by this function, the
+            // sources hold at least `len` bytes), and they never overlap: a
+            // record is allocated once and only the newest is written.
+            Some((src, o)) if !src.is_null() => unsafe {
+                std::ptr::copy_nonoverlapping(src.add(o), dst.add(at_us), len)
+            },
+            // SAFETY: `len` bytes inside the mapped ring, ours alone.
+            _ => unsafe { std::ptr::write_bytes(dst.add(at_us), 0, len) },
+        }
+        Ok((ring, at))
+    }
+
+    /// The bytes of a record made by [`CmdArena::rv_record`], for the
+    /// recorder to write descriptors into before anything binds it.
+    fn rv_bytes(&mut self, ring: usize, at: u64, size: u64) -> &mut [u8] {
+        let r = &self.rv_rings[ring];
+        assert!(!r.buf.mapped.is_null() && at + size <= r.buf.size);
+        // SAFETY: inside the mapped ring (checked above), which lives as long
+        // as the arena; the record is the recorder's alone until bound.
+        unsafe { std::slice::from_raw_parts_mut(r.buf.mapped.add(at as usize), size as usize) }
     }
 
     /// A slot of `max_count` records of `stride` bytes in the current clamp
@@ -427,6 +535,11 @@ impl CmdArenaPool {
                     }
                     a.ring_at = 0;
                     a.table_rows = 0;
+                    // The previous list has run: its set-2 records are free.
+                    for r in &mut a.rv_rings {
+                        r.used = 0;
+                    }
+                    a.rv_at = 0;
                     Ok(a)
                 }
                 Err(r) => {
@@ -452,6 +565,8 @@ impl CmdArenaPool {
             ring_at: 0,
             table: None,
             table_rows: 0,
+            rv_rings: Vec::new(),
+            rv_at: 0,
         })
     }
 
@@ -497,6 +612,9 @@ impl CmdArenaPool {
             }
             if let Some(t) = &a.table {
                 dev.free(t);
+            }
+            for r in &a.rv_rings {
+                dev.free(&r.buf);
             }
             // SAFETY: idle by the caller's wait; the pool owns its buffers.
             unsafe {
@@ -599,6 +717,9 @@ const PUSH_BLOCK: usize = 256;
 #[derive(Clone, Copy)]
 struct StageArgs {
     views: [u64; MAX_VIEWS],
+    /// Each view's length as the title's resolve gave it (D3), or
+    /// [`RANGE_UNKNOWN`]: only a bounded view of the bound pipeline reads it.
+    ranges: [u64; MAX_VIEWS],
     words: [u32; MAX_WORDS],
 }
 
@@ -606,7 +727,33 @@ impl Default for StageArgs {
     fn default() -> Self {
         StageArgs {
             views: [0; MAX_VIEWS],
+            ranges: [RANGE_UNKNOWN; MAX_VIEWS],
             words: [0; MAX_WORDS],
+        }
+    }
+}
+
+/// The set-2 record a bind point's draws and dispatches read (D3): where it
+/// is in the arena's rings, and the (address, range) of each binding it holds.
+#[derive(Clone, Copy)]
+struct RvRec {
+    /// A record exists (`ring` and `at` are its place).
+    have: bool,
+    ring: usize,
+    at: u64,
+    /// Bit `i` = binding `i` has been written into the record.
+    valid: u32,
+    content: [(u64, u64); crate::shader::dxil::ROOT_VIEW_BINDINGS as usize],
+}
+
+impl RvRec {
+    fn new() -> RvRec {
+        RvRec {
+            have: false,
+            ring: 0,
+            at: 0,
+            valid: 0,
+            content: [(0, 0); crate::shader::dxil::ROOT_VIEW_BINDINGS as usize],
         }
     }
 }
@@ -641,6 +788,10 @@ struct Shadow {
     push_owner: Option<usize>,
     /// The layout the heaps were last bound for, per bind point.
     heap_layout: [Option<vk::PipelineLayout>; 2],
+    /// The device address bound as descriptor buffer 2 (the arena's set-2
+    /// ring), and the (layout, offset) set 2 was last set to, per bind point.
+    rv_buf: Option<vk::DeviceAddress>,
+    rv_bound: [Option<(vk::PipelineLayout, u64)>; 2],
     /// `D_*` bits.
     dirty: u32,
 }
@@ -664,6 +815,8 @@ impl Shadow {
             args_dirty: [true; 2],
             push_owner: None,
             heap_layout: [None; 2],
+            rv_buf: None,
+            rv_bound: [None; 2],
             dirty: D_ALL,
         }
     }
@@ -675,6 +828,8 @@ impl Shadow {
         self.args_dirty = [true; 2];
         self.push_owner = None;
         self.heap_layout = [None; 2];
+        self.rv_buf = None;
+        self.rv_bound = [None; 2];
         self.dirty = D_ALL;
     }
 }
@@ -880,6 +1035,10 @@ pub struct Recorder {
     named: Vec<victory_mem::Range>,
     staged: Vec<Ticket>,
     counters: ListCounters,
+    /// The set-2 record in use per bind point (D3).
+    rv: [RvRec; 2],
+    /// The card's `maxStorageBufferRange`: a bounded view's range is cut to it.
+    rv_limit: u64,
     st: Shadow,
     max_fb: (u32, u32),
     /// The card has `occlusionQueryPrecise`.
@@ -952,6 +1111,8 @@ impl Recorder {
             named: Vec::new(),
             staged: Vec::new(),
             counters: ListCounters::default(),
+            rv: [RvRec::new(); 2],
+            rv_limit: u64::from(limits.max_storage_buffer_range),
             st: Shadow::new(),
             max_fb: (limits.max_framebuffer_width, limits.max_framebuffer_height),
             precise_ok: dev.feats.core.features.occlusion_query_precise == vk::TRUE,
@@ -1018,16 +1179,123 @@ impl Recorder {
         self.pass_layers = layers;
     }
 
-    /// Binds the heaps for pipeline `p` unless they are bound for its layout.
-    fn bind_heaps(&mut self, b: usize, p: &Pipeline) {
-        if self.st.heap_layout[b] == Some(p.layout) {
-            return;
+    /// Records the failure of a call that made memory (the first one is kept;
+    /// `finish` returns it).
+    fn failed(&mut self, e: Error) -> bool {
+        if self.fail.is_none() {
+            self.fail = Some(e);
         }
-        self.heaps.bind(&self.dbuf, self.cb, p.layout, p.bind_point);
-        self.st.heap_layout[b] = Some(p.layout);
-        // Binding the descriptor buffers again may disturb the offsets set
-        // for the other bind point: set them again there too.
-        self.st.heap_layout[1 - b] = None;
+        false
+    }
+
+    /// D3: the set-2 record bind point `b` reads for pipeline `p`, up to date
+    /// with the bounded root views the title has set; the arena's set-2 ring
+    /// exists afterwards (`bind_all` binds it whatever the pipeline). A new
+    /// record (a copy of the one in use) is taken only when a bounded view's
+    /// (address, range) differs from what the record in use holds, or the
+    /// record is in a ring other than the one bound; only the bindings that
+    /// differ are written.
+    fn root_views_ready(&mut self, b: usize, p: &Pipeline) -> bool {
+        let dev = self.dev_ref.get();
+        let layout = self.heaps.root_views;
+        let Some(arena) = self.arena.as_mut() else {
+            return self.failed(Error::Other("recorder already finished".into()));
+        };
+        if let Err(e) = arena.rv_address(dev, layout.size) {
+            return self.failed(e);
+        }
+        if !p.robust {
+            return true;
+        }
+        // What each bounded view should be now, against what the record holds.
+        let mut want = [(0u32, 0u64, 0u64); crate::shader::dxil::ROOT_VIEW_BINDINGS as usize];
+        let mut n = 0;
+        let rec = &self.rv[b];
+        for (s, sp) in p.push.iter().enumerate() {
+            let mut bits = sp.bounded;
+            while bits != 0 {
+                let i = bits.trailing_zeros();
+                bits &= bits - 1;
+                let binding = u32::from(sp.base) / 8 + i;
+                let args = &self.st.args[b][s];
+                if binding >= crate::shader::dxil::ROOT_VIEW_BINDINGS || i as usize >= MAX_VIEWS {
+                    debug_assert!(false, "a bounded root view past the set's bindings");
+                    continue;
+                }
+                let address = args.views[i as usize];
+                // A null address, or an empty range, is a null descriptor.
+                let range = if address == 0 {
+                    0
+                } else {
+                    args.ranges[i as usize].min(self.rv_limit)
+                };
+                let address = if range == 0 { 0 } else { address };
+                if rec.valid & (1 << binding) == 0
+                    || rec.content[binding as usize] != (address, range)
+                {
+                    want[n] = (binding, address, range);
+                    n += 1;
+                }
+            }
+        }
+        let in_bound_ring = rec.have && rec.ring == arena.rv_at;
+        if n == 0 && in_bound_ring {
+            return true;
+        }
+        let from = rec.have.then_some((rec.ring, rec.at));
+        let (ring, at) = match arena.rv_record(dev, layout.size, layout.align, from) {
+            Ok(r) => r,
+            Err(e) => return self.failed(e),
+        };
+        let set = arena.rv_bytes(ring, at, layout.size);
+        for &(binding, address, range) in &want[..n] {
+            layout.write(&self.dbuf, set, binding, address, range);
+        }
+        let rec = &mut self.rv[b];
+        for &(binding, address, range) in &want[..n] {
+            rec.valid |= 1 << binding;
+            rec.content[binding as usize] = (address, range);
+        }
+        (rec.have, rec.ring, rec.at) = (true, ring, at);
+        self.counters.root_view_sets += 1;
+        self.counters.root_view_writes += n as u32;
+        true
+    }
+
+    /// Binds the heaps (and the set-2 ring) for pipeline `p` unless they are
+    /// bound for its layout, and, for a pipeline with bounded root views,
+    /// points set 2 at the record in use unless it already is.
+    fn bind_heaps(&mut self, b: usize, p: &Pipeline) -> bool {
+        let dev = self.dev_ref.get();
+        let size = self.heaps.root_views.size;
+        let Some(arena) = self.arena.as_mut() else {
+            return self.failed(Error::Other("recorder already finished".into()));
+        };
+        let ring = match arena.rv_address(dev, size) {
+            Ok(a) => a,
+            Err(e) => return self.failed(e),
+        };
+        if self.st.heap_layout[b] != Some(p.layout) || self.st.rv_buf != Some(ring) {
+            self.heaps
+                .bind_all(&self.dbuf, self.cb, p.layout, p.bind_point, ring);
+            self.st.heap_layout[b] = Some(p.layout);
+            self.st.rv_buf = Some(ring);
+            // Binding the descriptor buffers again forgets every offset, set 2's
+            // included, and may disturb the offsets set for the other bind
+            // point: set them again there too.
+            self.st.heap_layout[1 - b] = None;
+            self.st.rv_bound = [None; 2];
+        }
+        if p.robust {
+            let at = self.rv[b].at;
+            if self.st.rv_bound[b] != Some((p.layout, at)) {
+                self.heaps
+                    .set_root_views(&self.dbuf, self.cb, p.layout, p.bind_point, at);
+                self.st.rv_bound[b] = Some((p.layout, at));
+            }
+            self.counters.robust_calls += 1;
+        }
+        true
     }
 
     /// Binds `p` on the command buffer unless it is bound.
@@ -1092,7 +1360,9 @@ impl Recorder {
         };
         self.ensure_pass();
         self.bind_pipeline(GFX, &p);
-        self.bind_heaps(GFX, &p);
+        if !self.root_views_ready(GFX, &p) || !self.bind_heaps(GFX, &p) {
+            return false;
+        }
         self.push_block(GFX, &p);
         let (d, cb) = (&self.dev, self.cb);
         let st = &mut self.st;
@@ -1180,7 +1450,9 @@ impl Recorder {
         };
         self.end_pass();
         self.bind_pipeline(CMP, &p);
-        self.bind_heaps(CMP, &p);
+        if !self.root_views_ready(CMP, &p) || !self.bind_heaps(CMP, &p) {
+            return false;
+        }
         self.push_block(CMP, &p);
         true
     }
@@ -1232,16 +1504,18 @@ impl Recorder {
             (index as usize) < MAX_VIEWS,
             "root view past the push block"
         );
-        let Some(slot) = self.st.args[b][stage as usize]
-            .views
-            .get_mut(index as usize)
-        else {
+        let args = &mut self.st.args[b][stage as usize];
+        let i = index as usize;
+        if i >= MAX_VIEWS {
             return;
-        };
-        if *slot != address {
-            *slot = address;
+        }
+        if args.views[i] != address {
+            args.views[i] = address;
             self.st.args_dirty[b] = true;
         }
+        // Its length isn't known: a bounded descriptor over it is as long as
+        // the card allows (raw-address behaviour, as before D3).
+        args.ranges[i] = RANGE_UNKNOWN;
     }
 
     /// Root view `index` of `stage` = `address`, `range` bytes long (the
@@ -1262,8 +1536,23 @@ impl Recorder {
         address: vk::DeviceAddress,
         range: u64,
     ) {
-        let _ = (bind, stage, index, address, range);
-        todo!("WP-21")
+        let b = bi(bind);
+        debug_assert!(
+            (index as usize) < MAX_VIEWS,
+            "root view past the push block"
+        );
+        let args = &mut self.st.args[b][stage as usize];
+        let i = index as usize;
+        if i >= MAX_VIEWS {
+            return;
+        }
+        if args.views[i] != address {
+            args.views[i] = address;
+            self.st.args_dirty[b] = true;
+        }
+        // The descriptor is written at the next draw or dispatch that needs it
+        // (`root_views_ready`), and only if (address, range) changed there.
+        args.ranges[i] = range;
     }
 
     pub fn set_targets(&mut self, colors: &[ColorTarget], depth: Option<DepthTarget>) {
@@ -2993,6 +3282,175 @@ mod tests {
             }
         }
         dev.free(&args);
+        w.end(dev);
+        k.vvl_check().unwrap();
+    }
+
+    // ---- WP-21 (D3, main 12-02): bounded root views. ----
+
+    /// The bounded-read program (`BOUNDED_READ`): root view 0 is a bounded
+    /// SRV (set 2 binding 0), root view 1 an unbounded UAV (the output's
+    /// address); `user` more user-data words make the push block bigger.
+    fn bounded_pipeline(w: &World, user: u32) -> Pipeline {
+        use crate::shader::dxil::RootViewKind;
+        let root = RootLayout {
+            user_data_words: user,
+            root_views: vec![(0, RootViewKind::Srv), (1, RootViewKind::Uav)],
+            bounded: 0b01,
+            ..Default::default()
+        };
+        assert!(root.robust());
+        let spirv = Arc::new(Spirv {
+            words: super::test_shaders::BOUNDED_READ.to_vec(),
+            wave_size: 0,
+        });
+        let p = w.pool.wait(w.pool.compute(spirv, root)).unwrap();
+        assert!(p.robust, "a pipeline with a bounded view is robust");
+        p
+    }
+
+    /// A zeroed host buffer of 4 KiB whose first words are `words`.
+    fn filled(dev: &Device, words: &[u32]) -> Buf {
+        let b = args_buffer(dev);
+        b.words()[..words.len()].copy_from_slice(words);
+        b
+    }
+
+    const SRC: [u32; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+
+    #[test]
+    fn vk_gpu_a_bounded_root_view_reads_zeros_past_its_range() {
+        // D3, main 12-02: a title root SRV is read through a bounded
+        // storage-buffer descriptor (set 2): the source holds 1..8, the
+        // range is 16 bytes, so the program reads [1, 2, 3, 4, 0, 0, 0, 0];
+        // range 0 reads all zeros.
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let w = world(dev, "bounded-zeros");
+        let cs = bounded_pipeline(&w, 0);
+        let src = filled(dev, &SRC);
+        let out = filled(dev, &[]);
+        for (range, want) in [(16, [1, 2, 3, 4, 0, 0, 0, 0]), (0, [0; 8]), (32, SRC)] {
+            out.words()[..8].fill(0xFFFF_FFFF);
+            let mut r = w.recorder(dev);
+            r.set_pipeline(&cs);
+            r.set_root_view_range(Bind::Compute, Stage::Compute, 0, src.address, range);
+            r.set_root_view(Bind::Compute, Stage::Compute, 1, out.address);
+            r.dispatch(1, 1, 1);
+            let rec = r.finish().unwrap();
+            assert_eq!(
+                rec.counters,
+                ListCounters {
+                    root_view_sets: 1,
+                    root_view_writes: 1,
+                    robust_calls: 1
+                }
+            );
+            w.run(dev, rec);
+            assert_eq!(&out.words()[..8], &want, "range {range}");
+        }
+        dev.free(&src);
+        dev.free(&out);
+        w.end(dev);
+        k.vvl_check().unwrap();
+    }
+
+    #[test]
+    fn vk_gpu_root_view_descriptors_are_written_only_on_change() {
+        // D3, main 12-02: one record per change of a bounded view's (address,
+        // range), not per draw: two dispatches with the same bounded view take
+        // one record; changing only the unbounded view takes none; changing
+        // the bounded view takes the second. Every dispatch is robust.
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let w = world(dev, "bounded-writes");
+        let cs = bounded_pipeline(&w, 0);
+        let other: Vec<u32> = SRC.iter().map(|x| x + 10).collect();
+        let (a, b) = (filled(dev, &SRC), filled(dev, &other));
+        let outs = [filled(dev, &[]), filled(dev, &[]), filled(dev, &[])];
+        let mut r = w.recorder(dev);
+        r.set_pipeline(&cs);
+        let (c, s) = (Bind::Compute, Stage::Compute);
+        r.set_root_view_range(c, s, 0, a.address, 32);
+        r.set_root_view(c, s, 1, outs[0].address);
+        r.dispatch(1, 1, 1);
+        r.dispatch(1, 1, 1);
+        assert_eq!(r.counters.root_view_sets, 1, "the same view twice");
+        r.set_root_view(c, s, 1, outs[1].address);
+        r.dispatch(1, 1, 1);
+        assert_eq!(
+            r.counters.root_view_sets, 1,
+            "only the unbounded view changed"
+        );
+        // The same (address, range) again is no change either.
+        r.set_root_view_range(c, s, 0, a.address, 32);
+        r.dispatch(1, 1, 1);
+        assert_eq!(r.counters.root_view_sets, 1, "set again, unchanged");
+        r.set_root_view(c, s, 1, outs[2].address);
+        r.set_root_view_range(c, s, 0, b.address, 32);
+        r.dispatch(1, 1, 1);
+        let rec = r.finish().unwrap();
+        assert_eq!(
+            rec.counters,
+            ListCounters {
+                root_view_sets: 2,
+                root_view_writes: 2,
+                robust_calls: 5
+            },
+            "robust_calls counts every dispatch"
+        );
+        w.run(dev, rec);
+        assert_eq!(&outs[0].words()[..8], &SRC);
+        assert_eq!(&outs[1].words()[..8], &SRC);
+        assert_eq!(&outs[2].words()[..8], &other[..]);
+        for buf in [&a, &b, &outs[0], &outs[1], &outs[2]] {
+            dev.free(buf);
+        }
+        w.end(dev);
+        k.vvl_check().unwrap();
+    }
+
+    #[test]
+    fn vk_gpu_set_2_survives_a_layout_change() {
+        // D3, main 12-02: a pipeline-layout change (another push size)
+        // disturbs sets 0-2: dispatch A (push 16), then B (push 32, the same
+        // bounded view) re-binds the buffers and set 2's offset, and both
+        // read the right data. B takes no new record: nothing changed.
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let w = world(dev, "bounded-layout");
+        let (a16, b32) = (bounded_pipeline(&w, 0), bounded_pipeline(&w, 4));
+        assert_ne!(a16.layout, b32.layout);
+        assert_eq!((a16.push_bytes, b32.push_bytes), (16, 32));
+        let src = filled(dev, &SRC);
+        let outs = [filled(dev, &[]), filled(dev, &[])];
+        let (c, s) = (Bind::Compute, Stage::Compute);
+        let mut r = w.recorder(dev);
+        r.set_root_view_range(c, s, 0, src.address, 32);
+        r.set_pipeline(&a16);
+        r.set_root_view(c, s, 1, outs[0].address);
+        r.dispatch(1, 1, 1);
+        r.set_pipeline(&b32);
+        r.set_root_view(c, s, 1, outs[1].address);
+        r.dispatch(1, 1, 1);
+        // And back to the first layout.
+        r.set_pipeline(&a16);
+        r.dispatch(1, 1, 1);
+        let rec = r.finish().unwrap();
+        assert_eq!(
+            rec.counters,
+            ListCounters {
+                root_view_sets: 1,
+                root_view_writes: 1,
+                robust_calls: 3
+            }
+        );
+        w.run(dev, rec);
+        assert_eq!(&outs[0].words()[..8], &SRC);
+        assert_eq!(&outs[1].words()[..8], &SRC);
+        for buf in [&src, &outs[0], &outs[1]] {
+            dev.free(buf);
+        }
         w.end(dev);
         k.vvl_check().unwrap();
     }

@@ -568,6 +568,22 @@ pub const WANTED: &[&str] = &[
     "VK_EXT_pipeline_robustness",
 ];
 
+/// The resource descriptor buffers a recording binds at once: the heap and the
+/// bounded root views' set (D3, main 12-02).
+pub const MIN_RESOURCE_DESCRIPTOR_BUFFER_BINDINGS: u32 = 2;
+
+/// The card's `maxResourceDescriptorBufferBindings` (0 when the query fails).
+pub fn max_resource_descriptor_buffer_bindings(
+    instance: &ash::Instance,
+    pdev: vk::PhysicalDevice,
+) -> u32 {
+    let mut props = vk::PhysicalDeviceDescriptorBufferPropertiesEXT::default();
+    let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut props);
+    // SAFETY: a plain query into a valid chain.
+    unsafe { instance.get_physical_device_properties2(pdev, &mut p2) };
+    props.max_resource_descriptor_buffer_bindings
+}
+
 pub struct Options {
     /// Also turn on VK_EXT_descriptor_heap (and its feature).
     pub heap: bool,
@@ -682,6 +698,18 @@ impl Device {
                 })
                 .collect();
         let has = |n: &str| exts.contains(n);
+        // D3: the resource heap and the bounded root views' set are two
+        // resource descriptor buffers (`HeapAddrs::bind_all`).
+        if has("VK_EXT_descriptor_buffer") {
+            let n = max_resource_descriptor_buffer_bindings(&instance, pdev);
+            if n < MIN_RESOURCE_DESCRIPTOR_BUFFER_BINDINGS {
+                return Err(format!(
+                    "unsupported: maxResourceDescriptorBufferBindings is {n}, \
+                     the backend needs {MIN_RESOURCE_DESCRIPTOR_BUFFER_BINDINGS} \
+                     (the heap and the bounded root views)"
+                ));
+            }
+        }
         let mut have_feats = Box::<Feats>::default();
         let head = have_feats.link(&has, o.heap);
         // SAFETY: a valid chain of out structures.
@@ -962,6 +990,11 @@ mod tests {
         assert_eq!(d.feats.core.features.robust_buffer_access, 1);
         assert_eq!(d.feats.robust2.robust_buffer_access2, 1);
         assert_eq!(d.feats.prob.pipeline_robustness, 1);
+        // D3: the heap and the root views' set are two resource buffers.
+        assert!(
+            super::max_resource_descriptor_buffer_bindings(&d.instance, d.pdev)
+                >= super::MIN_RESOURCE_DESCRIPTOR_BUFFER_BINDINGS
+        );
         k.vvl_check().unwrap();
     }
 }

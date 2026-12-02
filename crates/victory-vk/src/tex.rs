@@ -1898,6 +1898,11 @@ mod tests {
                         .name(c"main"),
                 )
                 .layout(layout)];
+            // D3: not robust. The chain is added on the stage (it is only
+            // read by the create call below, while `rob` is alive).
+            let mut rob = crate::shader::pipeline::robustness(false);
+            let mut ci = ci;
+            ci[0].stage.p_next = (&raw mut rob).cast::<std::ffi::c_void>();
             // SAFETY: valid create info; the module is no longer needed after.
             let pipe = unsafe { d.create_compute_pipelines(vk::PipelineCache::null(), &ci, None) }
                 .map_err(|(_, r)| r)

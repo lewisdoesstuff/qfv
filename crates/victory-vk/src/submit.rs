@@ -399,6 +399,12 @@ pub struct SubmitStats {
     pub timeline_waits: u64,
     /// `run_item`s moved to the transfer queue (their queue held title work).
     pub moved_items: u64,
+    /// D3 (main 12-02), summed from the lists' `ListCounters`: set-2
+    /// records taken because a bounded root view changed, the descriptors
+    /// written into them, and the draws and dispatches that ran robust.
+    pub root_view_sets: u64,
+    pub root_view_writes: u64,
+    pub robust_calls: u64,
 }
 
 /// What an item waits for.
@@ -1124,6 +1130,9 @@ impl Submitter {
         let mut st = lock(&sh.st);
         sh.check(&st)?;
         for rec in lists {
+            st.stats.root_view_sets += u64::from(rec.counters.root_view_sets);
+            st.stats.root_view_writes += u64::from(rec.counters.root_view_writes);
+            st.stats.robust_calls += u64::from(rec.counters.robust_calls);
             if rec.segments.is_empty() {
                 sh.arenas.give_back(rec.arena);
                 continue;

@@ -69,6 +69,28 @@ pub const DYNAMIC_STATES: [vk::DynamicState; 6] = [
     vk::DynamicState::DEPTH_BOUNDS,
 ];
 
+/// The robustness a shader stage is made with (D3, main 12-02;
+/// `VK_EXT_pipeline_robustness`). Core robustBufferAccess is on (robustBufferAccess2
+/// needs it), so a stage that doesn't say otherwise is robust everywhere:
+/// every pipeline the crate makes chains this on each stage.
+/// - `robust` (the stage reads a bounded root view: `RootLayout::robust()`):
+///   storage buffers `ROBUST_BUFFER_ACCESS_2` (reads past a bounded
+///   descriptor's range give zeros); uniform buffers, vertex inputs and
+///   images DISABLED.
+/// - else all four DISABLED (ours included: clamp, value writer, prelude,
+///   tex programs, testkit).
+pub fn robustness(robust: bool) -> vk::PipelineRobustnessCreateInfoEXT<'static> {
+    vk::PipelineRobustnessCreateInfoEXT::default()
+        .storage_buffers(if robust {
+            vk::PipelineRobustnessBufferBehaviorEXT::ROBUST_BUFFER_ACCESS_2
+        } else {
+            vk::PipelineRobustnessBufferBehaviorEXT::DISABLED
+        })
+        .uniform_buffers(vk::PipelineRobustnessBufferBehaviorEXT::DISABLED)
+        .vertex_inputs(vk::PipelineRobustnessBufferBehaviorEXT::DISABLED)
+        .images(vk::PipelineRobustnessImageBehaviorEXT::DISABLED)
+}
+
 /// The fixed-function state baked into a graphics pipeline (everything
 /// else is dynamic: [`DYNAMIC_STATES`]).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -186,6 +208,10 @@ pub struct Pipeline {
     /// [`StagePush`] says, **zeros everywhere else**. A stage's static base
     /// word (`RootLayout::static_base_at`, dxil.rs) is one of those zeros.
     pub push_bytes: u32,
+    /// D3: any stage of the program reads a bounded root view, so the draw or
+    /// dispatch runs with robustBufferAccess2 (`robustness(true)` on that
+    /// stage; counted by `ListCounters::robust_calls`).
+    pub robust: bool,
 }
 
 /// A request in the pool.
@@ -369,7 +395,8 @@ struct VertexLib {
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct PreLib {
-    programs: Vec<(Stage, [u8; 32])>,
+    /// Per stage: its program's hash and whether the stage is robust (D3).
+    programs: Vec<(Stage, [u8; 32], bool)>,
     raster: Raster,
     formats: Formats,
     layout: vk::PipelineLayout,
@@ -379,6 +406,8 @@ struct PreLib {
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct FragLib {
     program: Option<[u8; 32]>,
+    /// The fragment stage is robust (D3).
+    robust: bool,
     depth_stencil: DepthStencil,
     samples: vk::SampleCountFlags,
     sample_mask: u32,
@@ -882,6 +911,7 @@ fn run(sh: &Shared, job: Job) {
                     optimised: true,
                     push: j.push,
                     push_bytes: j.push_bytes,
+                    robust: any_robust(&j.push),
                 },
             ),
             // The fast-linked pipeline stays the best one.
@@ -929,10 +959,12 @@ fn build_compute(sh: &Shared, j: &CsJob) -> Result<Pipeline> {
     let wave = j.spirv.wave_size;
     let mut size = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
         .required_subgroup_size(wave);
+    let mut rob = robustness(stage_robust(&j.push, Stage::Compute));
     let mut stage = vk::PipelineShaderStageCreateInfo::default()
         .stage(vk::ShaderStageFlags::COMPUTE)
         .module(module)
-        .name(c"main");
+        .name(c"main")
+        .push_next(&mut rob);
     if wave != 0 {
         stage = stage.push_next(&mut size);
     }
@@ -940,7 +972,8 @@ fn build_compute(sh: &Shared, j: &CsJob) -> Result<Pipeline> {
         .flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT)
         .stage(stage)
         .layout(j.layout)];
-    // SAFETY: a valid create info; `module` and `size` live past the call.
+    // SAFETY: a valid create info; `module`, `size` and `rob` live past the
+    // call.
     let made = unsafe { sh.device.create_compute_pipelines(sh.vk_cache, &ci, None) };
     let pipeline = made
         .map_err(|(_, e)| Error::vk("vkCreateComputePipelines", e))?
@@ -953,7 +986,19 @@ fn build_compute(sh: &Shared, j: &CsJob) -> Result<Pipeline> {
         optimised: true,
         push: j.push,
         push_bytes: j.push_bytes,
+        robust: any_robust(&j.push),
     })
+}
+
+/// Whether `stage`'s program reads a bounded root view (D3): its stage gets
+/// `robustness(true)`.
+fn stage_robust(push: &[StagePush; 6], stage: Stage) -> bool {
+    push[stage as usize].bounded != 0
+}
+
+/// Whether any stage is robust (`Pipeline::robust`).
+fn any_robust(push: &[StagePush; 6]) -> bool {
+    push.iter().any(|p| p.bounded != 0)
 }
 
 /// The flags every library is made with (the optimising link needs the
@@ -980,18 +1025,18 @@ fn build_graphics(sh: &Shared, j: &GfxJob) -> Result<(Pipeline, Vec<vk::Pipeline
             Stage::Vertex | Stage::Geometry | Stage::Mesh | Stage::Amplification
         )
     };
-    let pre_programs: Vec<(Stage, &Spirv)> = j
+    let pre_programs: Vec<(Stage, &Spirv, bool)> = j
         .programs
         .iter()
         .filter(|(s, _)| in_pre(*s))
-        .map(|(s, p)| (*s, &**p))
+        .map(|(s, p)| (*s, &**p, stage_robust(&j.push, *s)))
         .collect();
     if pre_programs.is_empty() {
         return Err(Error::Other(
             "a graphics pipeline needs a pre-rasterization stage".into(),
         ));
     }
-    let mesh = pre_programs.iter().any(|(s, _)| *s == Stage::Mesh);
+    let mesh = pre_programs.iter().any(|(s, _, _)| *s == Stage::Mesh);
     let pixel = j.programs.iter().find(|(s, _)| *s == Stage::Pixel);
 
     let mut libs = Vec::with_capacity(4);
@@ -1007,7 +1052,7 @@ fn build_graphics(sh: &Shared, j: &GfxJob) -> Result<(Pipeline, Vec<vk::Pipeline
     let k = PreLib {
         programs: pre_programs
             .iter()
-            .map(|&(s, p)| (s, spirv_hash(p)))
+            .map(|&(s, p, r)| (s, spirv_hash(p), r))
             .collect(),
         raster: key.raster,
         formats: formats.clone(),
@@ -1017,6 +1062,7 @@ fn build_graphics(sh: &Shared, j: &GfxJob) -> Result<(Pipeline, Vec<vk::Pipeline
     libs.push(lib_of(&sh.libs.pre, k, |k| pre_lib(sh, k, &pre_programs))?);
     let k = FragLib {
         program: pixel.map(|(_, p)| spirv_hash(p)),
+        robust: stage_robust(&j.push, Stage::Pixel),
         depth_stencil: key.depth_stencil,
         samples: key.samples,
         sample_mask: key.sample_mask,
@@ -1046,6 +1092,7 @@ fn build_graphics(sh: &Shared, j: &GfxJob) -> Result<(Pipeline, Vec<vk::Pipeline
         optimised: false,
         push: j.push,
         push_bytes: j.push_bytes,
+        robust: any_robust(&j.push),
     };
     Ok((fast, libs))
 }
@@ -1152,12 +1199,16 @@ fn vertex_lib(sh: &Shared, k: &VertexLib) -> Result<vk::Pipeline> {
     let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states);
     let mut lib = vk::GraphicsPipelineLibraryCreateInfoEXT::default()
         .flags(vk::GraphicsPipelineLibraryFlagsEXT::VERTEX_INPUT_INTERFACE);
+    // Vertex inputs are never robust (D3): the library has no stage to carry
+    // it, so it is chained on the library itself.
+    let mut rob = robustness(false);
     let ci = vk::GraphicsPipelineCreateInfo::default()
         .flags(LIB_FLAGS)
         .vertex_input_state(&vi)
         .input_assembly_state(&ia)
         .dynamic_state(&dynamic)
-        .push_next(&mut lib);
+        .push_next(&mut lib)
+        .push_next(&mut rob);
     create_graphics(sh, &ci)
 }
 
@@ -1172,7 +1223,7 @@ fn stage_flag(s: Stage) -> vk::ShaderStageFlags {
     }
 }
 
-fn pre_lib(sh: &Shared, k: &PreLib, programs: &[(Stage, &Spirv)]) -> Result<vk::Pipeline> {
+fn pre_lib(sh: &Shared, k: &PreLib, programs: &[(Stage, &Spirv, bool)]) -> Result<vk::Pipeline> {
     let r = &k.raster;
     if r.conservative && !sh.conservative {
         return Err(Error::Unsupported(
@@ -1180,13 +1231,16 @@ fn pre_lib(sh: &Shared, k: &PreLib, programs: &[(Stage, &Spirv)]) -> Result<vk::
         ));
     }
     let mut modules = Modules::new(&sh.device);
+    // One robustness structure per stage (D3), alive past the create call.
+    let mut robs: Vec<_> = programs.iter().map(|&(_, _, r)| robustness(r)).collect();
     let mut stages = Vec::with_capacity(programs.len());
-    for &(stage, spirv) in programs {
+    for (&(stage, spirv, _), rob) in programs.iter().zip(robs.iter_mut()) {
         stages.push(
             vk::PipelineShaderStageCreateInfo::default()
                 .stage(stage_flag(stage))
                 .module(modules.make(spirv)?)
-                .name(c"main"),
+                .name(c"main")
+                .push_next(rob),
         );
     }
     let mut conservative = vk::PipelineRasterizationConservativeStateCreateInfoEXT::default()
@@ -1257,13 +1311,16 @@ fn mask_words(samples: vk::SampleCountFlags, mask: u32) -> [u32; 2] {
 
 fn frag_lib(sh: &Shared, k: &FragLib, program: Option<&Spirv>) -> Result<vk::Pipeline> {
     let mut modules = Modules::new(&sh.device);
+    // The fragment stage's robustness (D3), alive past the create call.
+    let mut rob = robustness(k.robust);
     let mut stages = Vec::new();
     if let Some(spirv) = program {
         stages.push(
             vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::FRAGMENT)
                 .module(modules.make(spirv)?)
-                .name(c"main"),
+                .name(c"main")
+                .push_next(&mut rob),
         );
     }
     let d = &k.depth_stencil;
@@ -1979,5 +2036,96 @@ mod tests {
         assert!(Cache::open(&w.dir).unwrap().pipeline_blob().is_some());
         w.end(dev);
         k.vvl_check().unwrap();
+    }
+
+    /// The crate's sources as (name, text): read from `src/` when the tree
+    /// is there (a native build), else the embedded files that make pipelines
+    /// (a test exe built elsewhere).
+    fn crate_sources() -> Vec<(String, String)> {
+        fn walk(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for e in entries.flatten() {
+                let path = e.path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().is_some_and(|x| x == "rs") {
+                    if let Ok(text) = std::fs::read_to_string(&path) {
+                        out.push((path.display().to_string(), text));
+                    }
+                }
+            }
+        }
+        let mut found = Vec::new();
+        walk(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut found,
+        );
+        if found.is_empty() {
+            let embedded = [
+                ("desc/heap.rs", include_str!("../desc/heap.rs")),
+                ("list/indirect.rs", include_str!("../list/indirect.rs")),
+                ("list/mod.rs", include_str!("../list/mod.rs")),
+                ("shader/pipeline.rs", include_str!("pipeline.rs")),
+                ("testkit.rs", include_str!("../testkit.rs")),
+                ("tex.rs", include_str!("../tex.rs")),
+            ];
+            found = embedded
+                .into_iter()
+                .map(|(n, t)| (n.to_owned(), t.to_owned()))
+                .collect();
+        }
+        found
+    }
+
+    #[test]
+    fn vk_cpu_robustness_is_set_per_stage() {
+        // D3, main 12-02: core robustBufferAccess is on (robustBufferAccess2
+        // needs it), so every pipeline must say what each stage is: robust
+        // storage buffers only for a stage that reads a bounded root view,
+        // everything else DISABLED.
+        use vk::{
+            PipelineRobustnessBufferBehaviorEXT as B, PipelineRobustnessImageBehaviorEXT as I,
+        };
+        let r = robustness(true);
+        assert_eq!(r.storage_buffers, B::ROBUST_BUFFER_ACCESS_2);
+        assert_eq!(r.uniform_buffers, B::DISABLED);
+        assert_eq!(r.vertex_inputs, B::DISABLED);
+        assert_eq!(r.images, I::DISABLED);
+        let r = robustness(false);
+        assert_eq!(r.storage_buffers, B::DISABLED);
+        assert_eq!(r.uniform_buffers, B::DISABLED);
+        assert_eq!(r.vertex_inputs, B::DISABLED);
+        assert_eq!(r.images, I::DISABLED);
+
+        // A stage is robust when its program reads a bounded view; the
+        // pipeline is when any stage is.
+        let mut push = [StagePush::default(); 6];
+        assert!(!any_robust(&push));
+        push[Stage::Pixel as usize].bounded = 0b10;
+        assert!(any_robust(&push));
+        assert!(stage_robust(&push, Stage::Pixel));
+        assert!(!stage_robust(&push, Stage::Vertex));
+
+        // Every file that makes pipelines goes through the helper.
+        let mut makers = 0;
+        for (name, text) in crate_sources() {
+            let code: String = text
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            if code.contains("create_compute_pipelines(")
+                || code.contains("create_graphics_pipelines(")
+            {
+                makers += 1;
+                assert!(
+                    code.contains("robustness("),
+                    "{name} makes pipelines without shader::pipeline::robustness"
+                );
+            }
+        }
+        assert!(makers >= 6, "only {makers} pipeline-making files found");
     }
 }
