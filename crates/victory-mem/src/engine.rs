@@ -421,7 +421,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M6: not built yet"]
+    #[ignore = "WP-M5: not built yet"]
     fn a_store_to_a_backed_page_faults_once_and_is_pushed_next_submission() {
         let (e, ops, _) = guarded();
         back_page_0(&e);
@@ -456,7 +456,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M6: not built yet"]
+    #[ignore = "WP-M5: not built yet"]
     fn a_touch_of_a_claimed_page_fetches_through_the_backend_and_write_guards() {
         let (e, ops, runs) = guarded();
         back_page_0(&e);
@@ -479,7 +479,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M6: not built yet"]
+    #[ignore = "WP-M5: not built yet"]
     fn without_a_protector_nothing_is_guarded() {
         let e = engine();
         back_page_0(&e);
