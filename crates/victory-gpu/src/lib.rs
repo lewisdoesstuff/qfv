@@ -448,6 +448,11 @@ mod stale_diag;
 mod switches;
 #[cfg(feature = "vk")]
 mod vkq;
+// P4: the vk side of pipeline states. `vkpipe::graphics` and the PSO's
+// accessors are the seam the P5 recorder calls; until it does, only tests do.
+#[cfg(feature = "vk")]
+#[cfg_attr(not(test), allow(dead_code))]
+mod vkpipe;
 // `VICTORY_T2_CENSUS` (diagnostics): T2's census of tables, kinds and writers.
 #[cfg(all(windows, feature = "diagnostics"))]
 mod t2census;
