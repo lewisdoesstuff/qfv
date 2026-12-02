@@ -476,6 +476,24 @@ mod tests {
         assert_eq!(level_bytes(&f(2), 2048, 2048, 64), 2048 * 2048 * 64 * 16);
     }
 
+    /// vk-lead review 1 (12-02): the X8 sRGB format is sRGB, and an image's
+    /// format list always holds the image's own format (a depth image gets no
+    /// colour list).
+    #[test]
+    fn vk_cpu_review_x8_srgb_and_lists_hold_their_own_format() {
+        assert_eq!(from_dxgi(88).unwrap().vk, F::B8G8R8A8_UNORM);
+        assert_eq!(from_dxgi(93).unwrap().vk, F::B8G8R8A8_SRGB);
+        for dxgi in 1..=115 {
+            let Some(f) = from_dxgi(dxgi) else { continue };
+            let fam = view_family(dxgi);
+            assert!(
+                fam.is_empty() || fam.contains(&f.vk),
+                "DXGI {dxgi}: its list lacks its own {:?}",
+                f.vk
+            );
+        }
+    }
+
     #[test]
     fn vk_gpu_every_mapped_format_is_usable_on_the_card() {
         let Some(k) = crate::testkit::Kit::for_test() else {
