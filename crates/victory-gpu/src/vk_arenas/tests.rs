@@ -428,7 +428,10 @@ fn class_c_bits_that_were_never_placed_replay_as_class_a() {
     a.attach(card.clone());
     let (r, h) = card.lookup(A).unwrap();
     assert_eq!(r, Range::new(A, 64 * MIB));
-    assert_eq!((h.class, h.kind), (Class::InPlace, Kind::PcCached));
+    // Class only: the memory is write-combined, so whether its `Kind` is
+    // `PcCached` is vk-mem's call (copy::plan refuses unbounded copies from
+    // uncached memory by kind).
+    assert_eq!(h.class, Class::InPlace);
     assert!(card.bars().is_empty());
 }
 
@@ -655,10 +658,9 @@ fn class_c_below_min_placed_is_none_and_the_reservation_is_class_a() {
     a.on_committed(at as usize, (16 * MIB) as usize);
     let (r, h) = card.lookup(at).unwrap();
     assert_eq!(r, Range::new(at, 16 * MIB));
-    assert_eq!(
-        (h.class, h.kind, h.offset),
-        (Class::InPlace, Kind::PcCached, 0)
-    );
+    // Class only (see the replay test): the kind of write-combined memory
+    // served as class A is vk-mem's call.
+    assert_eq!((h.class, h.offset), (Class::InPlace, 0));
     assert_eq!(card.resolve_plain(at, 4), Err(Miss::Unbound(h.arena, at)));
     // The boundary itself places.
     assert!(
@@ -935,6 +937,11 @@ fn reuse_over_a_class_c_arena_removes_it_and_retires_the_bar_arena() {
         .place_class_c((64 * MIB) as usize, 4 * GIB as usize, (1usize << 37) - 1)
         .unwrap() as u64;
     let id = card.lookup(at).unwrap().1.arena;
+    // xmem's notices for the placement confirm it (see the test of that name);
+    // only then does a later reservation there mean the title freed it.
+    a.on_reserved(at as usize, (64 * MIB) as usize, C_PROTECT, C_KIND);
+    a.on_committed(at as usize, (64 * MIB) as usize);
+    assert_eq!(card.count(|o| matches!(o, Op::RemoveArena(_))), 0);
     a.on_reserved(at as usize, (64 * MIB) as usize, 0x4, A_RESERVE);
     assert_eq!(card.lookup(at), None);
     assert_eq!(card.count(|o| *o == Op::RemoveArena(id)), 1);
