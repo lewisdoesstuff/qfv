@@ -19,10 +19,25 @@
 //!
 //! Package: WP-07 (CPU only, t3-OK).
 
-use std::path::Path;
+use std::fmt::Write as _;
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use super::dxil::{RootLayout, Spirv, Stage, Target};
-use crate::error::Result;
+use crate::error::{Error, Result};
+
+const KEY_DOMAIN: &[u8] = b"victory-vk shader cache key/1";
+const ENTRY_MAGIC: &[u8] = b"VKSPV\0\0\x01";
+const BLOB_MAGIC: &[u8] = b"VKPCB\0\0\x01";
+const BLOB_NAME: &str = "pipeline.blob";
+/// Windows refuses a rename over a file another thread has open for a
+/// moment, so a failed rename is retried with a short back-off.
+const RENAME_TRIES: u32 = 400;
+const SUM_LEN: usize = 32;
 
 /// A cache key (32 bytes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -36,37 +51,205 @@ impl Key {
         target: &Target,
         converter_rev: &str,
     ) -> Key {
-        todo!("WP-07")
+        let stage_tag = match stage {
+            Stage::Vertex => "vertex",
+            Stage::Pixel => "pixel",
+            Stage::Compute => "compute",
+            Stage::Geometry => "geometry",
+            Stage::Mesh => "mesh",
+            Stage::Amplification => "amplification",
+        };
+        let root_bytes = root.key_bytes();
+        let target_bytes = target.key_bytes();
+        let parts: [&[u8]; 6] = [
+            KEY_DOMAIN,
+            dxil,
+            stage_tag.as_bytes(),
+            root_bytes.as_slice(),
+            target_bytes.as_slice(),
+            converter_rev.as_bytes(),
+        ];
+        let mut h = blake3::Hasher::new();
+        for part in parts {
+            h.update(&(part.len() as u64).to_le_bytes());
+            h.update(part);
+        }
+        Key(*h.finalize().as_bytes())
     }
 }
 
 pub struct Cache {
-    // (implementation: WP-07)
+    dir: PathBuf,
+    /// Serialises this process's renames; readers never take it.
+    rename_lock: Mutex<()>,
+    seq: AtomicU64,
 }
 
 impl Cache {
     /// Opens (or makes) the cache in `dir`.
     pub fn open(dir: &Path) -> Result<Cache> {
-        todo!("WP-07")
+        fs::create_dir_all(dir).map_err(io_err)?;
+        Ok(Cache {
+            dir: dir.to_path_buf(),
+            rename_lock: Mutex::new(()),
+            seq: AtomicU64::new(0),
+        })
     }
 
     pub fn get(&self, key: &Key) -> Option<Spirv> {
-        todo!("WP-07")
+        let bytes = fs::read(self.dir.join(entry_name(key))).ok()?;
+        decode_entry(key, &bytes)
     }
 
     /// Stores `spirv` (atomically: a crash never leaves a torn entry).
     pub fn put(&self, key: &Key, spirv: &Spirv) -> Result<()> {
-        todo!("WP-07")
+        self.write_atomic(&entry_name(key), &encode_entry(key, spirv))
     }
 
     /// The driver pipeline-cache blob saved last run, if any.
     pub fn pipeline_blob(&self) -> Option<Vec<u8>> {
-        todo!("WP-07")
+        let bytes = fs::read(self.dir.join(BLOB_NAME)).ok()?;
+        decode_blob(&bytes)
     }
 
     pub fn save_pipeline_blob(&self, blob: &[u8]) -> Result<()> {
-        todo!("WP-07")
+        self.write_atomic(BLOB_NAME, &encode_blob(blob))
     }
+
+    /// Writes `bytes` to a unique temporary file, then renames it over `name`.
+    fn write_atomic(&self, name: &str, bytes: &[u8]) -> Result<()> {
+        let n = self.seq.fetch_add(1, Ordering::Relaxed);
+        let tmp = self
+            .dir
+            .join(format!("{name}.{}-{n}.tmp", std::process::id()));
+        if let Err(e) = write_file(&tmp, bytes) {
+            let _ = fs::remove_file(&tmp);
+            return Err(io_err(e));
+        }
+        let dst = self.dir.join(name);
+        let _guard = self.rename_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let mut attempt = 0u32;
+        loop {
+            match fs::rename(&tmp, &dst) {
+                Ok(()) => return Ok(()),
+                Err(e) if attempt + 1 >= RENAME_TRIES => {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(io_err(e));
+                }
+                Err(_) => {
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_millis(u64::from(attempt.min(10))));
+                }
+            }
+        }
+    }
+}
+
+fn io_err(e: std::io::Error) -> Error {
+    Error::Other(format!("shader cache: {e}"))
+}
+
+fn write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut f = fs::File::create(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()
+}
+
+fn entry_name(key: &Key) -> String {
+    let mut hex = String::with_capacity(64 + 4);
+    for b in key.0 {
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex.push_str(".spv");
+    hex
+}
+
+/// Appends the checksum over everything before it.
+fn seal(mut body: Vec<u8>) -> Vec<u8> {
+    let sum = blake3::hash(&body);
+    body.extend_from_slice(sum.as_bytes());
+    body
+}
+
+/// The bytes before the checksum, if the checksum matches.
+fn verify(bytes: &[u8]) -> Option<&[u8]> {
+    if bytes.len() < SUM_LEN {
+        return None;
+    }
+    let (body, sum) = bytes.split_at(bytes.len() - SUM_LEN);
+    (blake3::hash(body).as_bytes().as_slice() == sum).then_some(body)
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        if self.0.len() < n {
+            return None;
+        }
+        let (head, tail) = self.0.split_at(n);
+        self.0 = tail;
+        Some(head)
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+
+    fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+}
+
+fn encode_entry(key: &Key, s: &Spirv) -> Vec<u8> {
+    let mut out = Vec::with_capacity(ENTRY_MAGIC.len() + 32 + 12 + 4 * s.words.len() + SUM_LEN);
+    out.extend_from_slice(ENTRY_MAGIC);
+    out.extend_from_slice(&key.0);
+    out.extend_from_slice(&s.wave_size.to_le_bytes());
+    out.extend_from_slice(&(s.words.len() as u64).to_le_bytes());
+    for w in &s.words {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    seal(out)
+}
+
+fn decode_entry(key: &Key, bytes: &[u8]) -> Option<Spirv> {
+    let mut r = Reader(verify(bytes)?);
+    if r.take(ENTRY_MAGIC.len())? != ENTRY_MAGIC {
+        return None;
+    }
+    if r.take(32)? != key.0.as_slice() {
+        return None;
+    }
+    let wave_size = r.u32()?;
+    let n = usize::try_from(r.u64()?).ok()?;
+    let raw = r.take(n.checked_mul(4)?)?;
+    if !r.0.is_empty() {
+        return None;
+    }
+    let words = raw
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    Some(Spirv { words, wave_size })
+}
+
+fn encode_blob(blob: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(BLOB_MAGIC.len() + 8 + blob.len() + SUM_LEN);
+    out.extend_from_slice(BLOB_MAGIC);
+    out.extend_from_slice(&(blob.len() as u64).to_le_bytes());
+    out.extend_from_slice(blob);
+    seal(out)
+}
+
+fn decode_blob(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut r = Reader(verify(bytes)?);
+    if r.take(BLOB_MAGIC.len())? != BLOB_MAGIC {
+        return None;
+    }
+    let n = usize::try_from(r.u64()?).ok()?;
+    let blob = r.take(n)?;
+    r.0.is_empty().then(|| blob.to_vec())
 }
 
 #[cfg(test)]
@@ -120,7 +303,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-07: not built yet"]
     fn vk_cpu_keys_change_with_every_input() {
         let root = root();
         let t = Target::default();
@@ -178,7 +360,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-07: not built yet"]
     fn vk_cpu_put_then_get_round_trips_and_survives_reopen() {
         let d = dir("round");
         let (a, b) = (Key([7; 32]), Key([8; 32]));
@@ -204,7 +385,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-07: not built yet"]
     fn vk_cpu_a_damaged_entry_is_a_miss_never_an_error() {
         let d = dir("damaged");
         let k = Key([3; 32]);
@@ -246,7 +426,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-07: not built yet"]
     fn vk_cpu_many_threads_put_and_get_at_once() {
         let d = dir("threads");
         let c = Arc::new(Cache::open(&d).unwrap());
@@ -282,7 +461,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-07: not built yet"]
     fn vk_cpu_pipeline_blob_round_trips_and_a_damaged_one_is_none() {
         let d = dir("blob");
         let c = Cache::open(&d).unwrap();
