@@ -114,9 +114,18 @@ fn find_type(
     bits: u32,
     want: vk::MemoryPropertyFlags,
 ) -> Option<u32> {
-    (0..mem.memory_type_count).find(|&i| {
-        bits & (1 << i) != 0 && mem.memory_types[i as usize].property_flags.contains(want)
-    })
+    // System memory first: the ReBAR types are host-visible too, but they
+    // are class C's (bar.rs), and staging must not spend them.
+    let fits =
+        |i: u32| bits & (1 << i) != 0 && mem.memory_types[i as usize].property_flags.contains(want);
+    (0..mem.memory_type_count)
+        .find(|&i| {
+            fits(i)
+                && !mem.memory_types[i as usize]
+                    .property_flags
+                    .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+        })
+        .or_else(|| (0..mem.memory_type_count).find(|&i| fits(i)))
 }
 
 impl StagingRing {
