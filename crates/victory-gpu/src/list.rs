@@ -135,6 +135,24 @@ struct List {
     /// its submission takes it.
     #[cfg(windows)]
     lazy: std::sync::atomic::AtomicBool,
+    /// `VICTORY_BACKEND=vk`: the list's recording (`crate::vklist`, P5);
+    /// none when the list was made on another backend.
+    #[cfg(all(windows, feature = "vk"))]
+    vk: Option<std::sync::Mutex<crate::vklist::Side>>,
+}
+
+/// The vk recording of list `this` (locked), when it has one: every list
+/// method under `VICTORY_BACKEND=vk` begins with this, before `defer!`.
+#[cfg(all(windows, feature = "vk"))]
+pub(crate) fn vk_side<'a>(this: This) -> Option<std::sync::MutexGuard<'a, crate::vklist::Side>> {
+    if this.is_null() {
+        return None;
+    }
+    // SAFETY: the title passes one of our lists, alive for the call.
+    let list = unsafe { &*this.cast::<List>() };
+    list.vk
+        .as_ref()
+        .map(|side| side.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// The [`crate::list_defer::Deferred`] of list `this`.
@@ -872,6 +890,8 @@ fn new_list(
         deferred,
         #[cfg(windows)]
         lazy: std::sync::atomic::AtomicBool::new(lazy),
+        #[cfg(all(windows, feature = "vk"))]
+        vk: crate::vklist::new_side(pipeline).map(std::sync::Mutex::new),
     });
     #[cfg(not(windows))]
     let _ = pipeline;
@@ -905,6 +925,13 @@ extern "system" fn list_type(this: This) -> u32 {
     unsafe { (*this.cast::<List>()).kind }
 }
 extern "system" fn close(this: This) -> HRESULT {
+    // Under vk the recording is finished (P5); a failure stays on the list
+    // and its Execute skips it.
+    #[cfg(all(windows, feature = "vk"))]
+    if let Some(mut side) = vk_side(this) {
+        side.close();
+        return S_OK;
+    }
     // `VICTORY_DEFER_LISTS`: the recorded calls and this close go to our
     // threads.
     #[cfg(windows)]
@@ -940,6 +967,17 @@ extern "system" fn close(this: This) -> HRESULT {
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
     if allocator.is_null() {
         return E_INVALIDARG;
+    }
+    // Under vk the old recording is dropped (its arena goes back) and a new
+    // one begins (P5); the upload memory of the old one goes as it does
+    // below.
+    #[cfg(all(windows, feature = "vk"))]
+    if let Some(mut side) = vk_side(this) {
+        side.reset(pipeline);
+        // SAFETY: the title passes one of our lists.
+        let uploads = unsafe { &(*this.cast::<List>()).uploads };
+        uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        return S_OK;
     }
     // `VICTORY_LIST_LAZY`: a recording never closed runs at the reset
     // (`before_reset`), into a host list.
@@ -2001,6 +2039,12 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 };
 
 extern "system" fn set_pipeline(this: This, pipeline: This) {
+    #[cfg(all(windows, feature = "vk"))]
+    if let Some(mut side) = vk_side(this) {
+        crate::pipeline::bound(pipeline);
+        side.set_pipeline(pipeline);
+        return;
+    }
     defer!(this => (); [pipeline]; []; set_pipeline(this, pipeline));
     crate::defer_note!(this, "set_pipeline", [pipeline as usize], []);
     crate::pipeline::bound(pipeline);
@@ -2088,6 +2132,11 @@ mod state {
     }
 
     pub(super) extern "system" fn topology(this: This, topology: u32) {
+        #[cfg(all(windows, feature = "vk"))]
+        if let Some(mut side) = super::vk_side(this) {
+            side.set_topology(topology);
+            return;
+        }
         defer!(this => (); [topology]; []; self::topology(this, topology));
         crate::defer_note!(this, "topology", [topology], []);
         with_state(this, |list, s| s.set_topology(list, topology));
@@ -2097,6 +2146,11 @@ mod state {
         count: u32,
         viewports: *const D3D12_VIEWPORT,
     ) {
+        #[cfg(all(windows, feature = "vk"))]
+        if let Some(mut side) = super::vk_side(this) {
+            side.set_viewports(items(viewports, count));
+            return;
+        }
         defer!(this => (); [count]; [viewports * count]; self::viewports(this, count, viewports));
         crate::defer_note!(this, "viewports", [count], [(viewports, count)]);
         // (Through the draw state, which keeps them for the host list
@@ -2106,11 +2160,22 @@ mod state {
         });
     }
     pub(super) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
+        #[cfg(all(windows, feature = "vk"))]
+        if let Some(mut side) = super::vk_side(this) {
+            side.set_scissors(items(rects, count));
+            return;
+        }
         defer!(this => (); [count]; [rects * count]; scissors(this, count, rects));
         crate::defer_note!(this, "scissors", [count], [(rects, count)]);
         with_state(this, |list, s| s.set_scissors(list, items(rects, count)));
     }
     pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
+        #[cfg(all(windows, feature = "vk"))]
+        if let Some(mut side) = super::vk_side(this) {
+            // SAFETY: the title passes four floats or null.
+            side.set_blend_factor(unsafe { factor.as_ref() });
+            return;
+        }
         defer!(this => (); []; [factor * 1]; blend_factor(this, factor));
         crate::defer_note!(this, "blend_factor", [], [(factor, 1)]);
         with_state(this, |list, s| {
@@ -2119,31 +2184,61 @@ mod state {
         });
     }
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
+        #[cfg(all(windows, feature = "vk"))]
+        if let Some(mut side) = super::vk_side(this) {
+            side.set_stencil_ref(reference);
+            return;
+        }
         defer!(this => (); [reference]; []; stencil_ref(this, reference));
         crate::defer_note!(this, "stencil_ref", [reference], []);
         with_state(this, |list, s| s.set_stencil_ref(list, reference));
     }
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
+        #[cfg(all(windows, feature = "vk"))]
+        if let Some(mut side) = super::vk_side(this) {
+            side.set_depth_bounds(min, max);
+            return;
+        }
         defer!(this => (); [min, max]; []; depth_bounds(this, min, max));
         crate::defer_note!(this, "depth_bounds", [min.to_bits(), max.to_bits()], []);
         with_state(this, |list, s| s.set_depth_bounds(list, min, max));
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
+        #[cfg(all(windows, feature = "vk"))]
+        if let Some(mut side) = super::vk_side(this) {
+            side.set_heaps(items(heaps, count));
+            return;
+        }
         defer!(this => (); [count]; [heaps * count]; self::heaps(this, count, heaps));
         crate::defer_note!(this, "heaps", [count], [(heaps, count)]);
         with_state(this, |_, s| s.set_heaps(items(heaps, count)));
     }
     pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
+        #[cfg(all(windows, feature = "vk"))]
+        if let Some(mut side) = super::vk_side(this) {
+            side.set_table(true, slot, handle);
+            return;
+        }
         defer!(this => (); [slot, handle]; []; compute_table(this, slot, handle));
         crate::defer_note!(this, "compute_table", [slot, handle], []);
         with_state(this, |_, s| s.set_table(true, slot, handle));
     }
     pub(super) extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
+        #[cfg(all(windows, feature = "vk"))]
+        if let Some(mut side) = super::vk_side(this) {
+            side.set_table(false, slot, handle);
+            return;
+        }
         defer!(this => (); [slot, handle]; []; graphics_table(this, slot, handle));
         crate::defer_note!(this, "graphics_table", [slot, handle], []);
         with_state(this, |_, s| s.set_table(false, slot, handle));
     }
     pub(super) extern "system" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
+        #[cfg(all(windows, feature = "vk"))]
+        if let Some(mut side) = super::vk_side(this) {
+            side.set_constants(true, slot, &[value], offset);
+            return;
+        }
         defer!(this => (); [slot, value, offset]; []; compute_constant(this, slot, value, offset));
         crate::defer_note!(this, "compute_constant", [slot, value, offset], []);
         with_state(this, |_, s| s.set_constants(true, slot, &[value], offset));
@@ -2154,6 +2249,11 @@ mod state {
         value: u32,
         offset: u32,
     ) {
+        #[cfg(all(windows, feature = "vk"))]
+        if let Some(mut side) = super::vk_side(this) {
+            side.set_constants(false, slot, &[value], offset);
+            return;
+        }
         defer!(this => (); [slot, value, offset]; []; graphics_constant(this, slot, value, offset));
         crate::defer_note!(this, "graphics_constant", [slot, value, offset], []);
         with_state(this, |_, s| s.set_constants(false, slot, &[value], offset));
@@ -2165,6 +2265,11 @@ mod state {
         values: *const u32,
         offset: u32,
     ) {
+        #[cfg(all(windows, feature = "vk"))]
+        if let Some(mut side) = super::vk_side(this) {
+            side.set_constants(true, slot, items(values, count), offset);
+            return;
+        }
         defer!(this => (); [slot, count, offset]; [values * count]; compute_constants(this, slot, count, values, offset));
         crate::defer_note!(
             this,
@@ -2183,6 +2288,11 @@ mod state {
         values: *const u32,
         offset: u32,
     ) {
+        #[cfg(all(windows, feature = "vk"))]
+        if let Some(mut side) = super::vk_side(this) {
+            side.set_constants(false, slot, items(values, count), offset);
+            return;
+        }
         defer!(this => (); [slot, count, offset]; [values * count]; graphics_constants(this, slot, count, values, offset));
         crate::defer_note!(
             this,
@@ -2196,16 +2306,32 @@ mod state {
     }
     /// Root constant buffer, shader resource and unordered access views.
     pub(super) extern "system" fn compute_view(this: This, slot: u32, address: u64) {
+        #[cfg(all(windows, feature = "vk"))]
+        if let Some(mut side) = super::vk_side(this) {
+            side.set_view(true, slot, address);
+            return;
+        }
         defer!(this => (); [slot, address]; []; compute_view(this, slot, address));
         crate::defer_note!(this, "compute_view", [slot, address], []);
         with_state(this, |_, s| s.set_view(true, slot, address));
     }
     pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
+        #[cfg(all(windows, feature = "vk"))]
+        if let Some(mut side) = super::vk_side(this) {
+            side.set_view(false, slot, address);
+            return;
+        }
         defer!(this => (); [slot, address]; []; graphics_view(this, slot, address));
         crate::defer_note!(this, "graphics_view", [slot, address], []);
         with_state(this, |_, s| s.set_view(false, slot, address));
     }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
+        #[cfg(all(windows, feature = "vk"))]
+        if let Some(mut side) = super::vk_side(this) {
+            // SAFETY: the title passes a view or null.
+            side.set_index_buffer(unsafe { view.as_ref() });
+            return;
+        }
         defer!(this => (); []; [view * 1]; index_buffer(this, view));
         crate::defer_note!(this, "index_buffer", [], [(view, 1)]);
         // SAFETY: the title passes a view or null.
@@ -2217,6 +2343,15 @@ mod state {
         count: u32,
         views: *const VertexView,
     ) {
+        #[cfg(all(windows, feature = "vk"))]
+        if let Some(mut side) = super::vk_side(this) {
+            if views.is_null() {
+                side.clear_vertex_buffers(start, count);
+            } else {
+                side.set_vertex_buffers(start, items(views, count));
+            }
+            return;
+        }
         defer!(this => (); [start, count]; [views * count]; vertex_buffers(this, start, count, views));
         crate::defer_note!(this, "vertex_buffers", [start, count], [(views, count)]);
         with_state(this, |_, s| {
@@ -2236,6 +2371,20 @@ mod state {
         one_range: i32,
         depth: *const u64,
     ) {
+        #[cfg(all(windows, feature = "vk"))]
+        if let Some(mut side) = super::vk_side(this) {
+            let handles: Vec<u64> = if one_range != 0 && !handles.is_null() {
+                // SAFETY: the title passes the first handle.
+                let first = unsafe { *handles };
+                (0..u64::from(count)).map(|i| first + 128 * i).collect()
+            } else {
+                items(handles, count).to_vec()
+            };
+            // SAFETY: the title passes a handle or null.
+            let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
+            side.set_targets(&handles, depth);
+            return;
+        }
         defer!(this => (); [count, one_range]; [handles * (if one_range != 0 { 1 } else { count }), depth * 1]; targets(this, count, handles, one_range, depth));
         crate::defer_note!(
             this,
@@ -2264,6 +2413,17 @@ mod state {
         first: u32,
         first_instance: u32,
     ) {
+        #[cfg(all(windows, feature = "vk"))]
+        if let Some(mut side) = super::vk_side(this) {
+            super::count_draw();
+            side.draw(crate::vklist::Draw::Plain {
+                vertices,
+                instances,
+                first,
+                first_instance,
+            });
+            return;
+        }
         defer!(this => (); [vertices, instances, first, first_instance]; []; draw(this, vertices, instances, first, first_instance));
         crate::defer_note!(
             this,
@@ -2277,6 +2437,12 @@ mod state {
         });
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
+        #[cfg(all(windows, feature = "vk"))]
+        if let Some(mut side) = super::vk_side(this) {
+            super::count_dispatch();
+            side.dispatch(x, y, z);
+            return;
+        }
         defer!(this => (); [x, y, z]; []; dispatch(this, x, y, z));
         crate::defer_note!(this, "dispatch", [x, y, z], []);
         super::count_dispatch();
@@ -2285,6 +2451,16 @@ mod state {
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
+        #[cfg(all(windows, feature = "vk"))]
+        if let Some(mut side) = super::vk_side(this) {
+            super::count_draw();
+            if y * z != 1 {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!(x, y, z, "a mesh dispatch with y or z groups"));
+            }
+            side.draw(crate::vklist::Draw::Mesh { x });
+            return;
+        }
         defer!(this => (); [x, y, z]; []; dispatch_mesh(this, x, y, z));
         crate::defer_note!(this, "dispatch_mesh", [x, y, z], []);
         super::count_draw();
@@ -2304,6 +2480,17 @@ mod state {
         indirect: u64,
         _payload: u64,
     ) {
+        #[cfg(all(windows, feature = "vk"))]
+        if let Some(mut side) = super::vk_side(this) {
+            super::count_draw();
+            if indirect != 0 {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!("indirect mesh dispatches dropped"));
+                return;
+            }
+            side.draw(crate::vklist::Draw::Mesh { x });
+            return;
+        }
         defer!(this => (); [x, _flags, indirect, _payload]; []; dispatch_mesh_x(this, x, _flags, indirect, _payload));
         crate::defer_note!(this, "dispatch_mesh_x", [x, indirect], []);
         super::count_draw();
@@ -2322,6 +2509,18 @@ mod state {
         base: i32,
         first_instance: u32,
     ) {
+        #[cfg(all(windows, feature = "vk"))]
+        if let Some(mut side) = super::vk_side(this) {
+            super::count_draw();
+            side.draw(crate::vklist::Draw::Indexed {
+                indices,
+                instances,
+                first,
+                base,
+                first_instance,
+            });
+            return;
+        }
         defer!(this => (); [indices, instances, first, base, first_instance]; []; draw_indexed(this, indices, instances, first, base, first_instance));
         crate::defer_note!(
             this,

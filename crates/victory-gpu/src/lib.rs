@@ -448,6 +448,10 @@ mod stale_diag;
 mod switches;
 #[cfg(all(windows, feature = "vk"))]
 mod vkdesc;
+// P5: the vk side of the title's command lists (a recording per list,
+// Execute's hand-over to the submitter).
+#[cfg(all(windows, feature = "vk"))]
+mod vklist;
 #[cfg(feature = "vk")]
 mod vkq;
 // P4: the vk side of pipeline states. `vkpipe::graphics` and the PSO's

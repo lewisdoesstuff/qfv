@@ -1,0 +1,3123 @@
+//! The vk side of the title's command lists (`VICTORY_BACKEND=vk`, work
+//! package P5; `victory-notes/vk/WORK-PACKAGES.md`, `frontend-surface-2026-12-02.md`
+//! §3.2 L01-L05, L15, L16, L18-L30).
+//!
+//! `list.rs` calls in here at the start of each list method, before
+//! `defer!`, when the list was made while the vk backend existed: it then
+//! holds a [`Side`], a `victory_vk::list::Recorder` per recording. The
+//! recording is begun at `CreateCommandList[X]` and at `Reset[X]`, finished
+//! at `Close` into a `Recorded` kept on the list, and handed to the
+//! submitter by `ExecuteCommandLists` ([`execute`]).
+//!
+//! What the title sets is kept as it is on D3D12 (`draw::State`): a root
+//! array per bind point (tables hold the handle, constants the values, views
+//! the address), the bound pipeline and heaps. At each dispatch or draw the
+//! stage's user-data words are computed as `draw::State::bind` computes them
+//! (`victory_decode::root`; a table's word is its byte offset in its heap,
+//! which is the vk heap slot times 32: the vk heap's slots are the title
+//! heap's indices, P3), then given to the recorder once per stage together
+//! with the stage's root views.
+//!
+//! Card addresses always go through `Backend::resolve` with the recording's
+//! address snapshot (`Backend::addr`, taken at `begin`).
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+
+use ash::vk;
+use victory_decode::input::{IndexView, RECTANGLES, VertexView};
+use victory_decode::root::{HostWord, Root, UserValue, Wants, host_word, user_value, view_bias};
+use victory_mem::Range;
+use victory_shader::RootType;
+use victory_shader::emit::{
+    HostShader, SLOT_STRIDES, USER_MEMORY_BASE, USER_VIEW_ADDRESS, USER_VIEW_BIAS, UserData,
+};
+use victory_vk::addr::AddrTable;
+use victory_vk::backend::Backend;
+use victory_vk::desc::ViewDesc;
+use victory_vk::desc::heap::STRIDES_BYTES;
+use victory_vk::list::{Bind, ColorTarget, DepthTarget, Recorded, Recorder};
+use victory_vk::shader::dxil::{RootLayout, RootViewKind, Stage};
+use victory_vk::shader::pipeline::{Pipeline, Ticket};
+use victory_vk::submit::QueueKind;
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
+
+use crate::object::This;
+use crate::pipeline::Shader;
+use crate::vk_tex::{TexKey, VkTexture};
+
+/// The longest a recording waits for a pipeline of the compile pool: past it
+/// the recording fails (its list is skipped at Execute).
+const TICKET_LIMIT: Duration = Duration::from_secs(10);
+
+/// The first title root slot that is the host's: slots from here up are
+/// ours (`victory_shader::emit`: `ROOT_CBV0` 224, the strides table 255, the
+/// memory directory 254, ...), no title root parameter.
+const HOST_SLOTS: u8 = 224;
+
+/// The vk backend, when this process runs on it and it was made.
+fn active() -> Option<&'static Backend> {
+    if crate::backend::selected() != crate::backend::Backend::Vk {
+        return None;
+    }
+    crate::backend::vk()
+}
+
+// ---- counters ---------------------------------------------------------
+
+/// Why a draw, a dispatch or a list was skipped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Skip {
+    /// No pipeline is set, or it is not a vk one.
+    NoPipeline,
+    /// The pipeline has no vk pipeline (refused at create, or the compile
+    /// pool failed it).
+    Refused,
+    /// A dispatch with a graphics pipeline, or the reverse.
+    WrongKind,
+    /// The shader finds title memory by address (`SLOT_MEMORY`,
+    /// `USER_MEMORY_BASE`): not supported under vk yet.
+    MemoryPath,
+    /// The shader reads a host-owned root view this build lacks.
+    HostView,
+    /// The recording failed earlier.
+    Failed,
+    /// A draw with no render target and no depth target bound.
+    NoTargets,
+    /// A topology vk has no pipeline class for yet (quads, fans, loops, quad
+    /// strips, patches) or none set.
+    Topology,
+    /// A vertex or index buffer the draw reads is not set or did not resolve.
+    NoBuffers,
+    /// A bound target's format is one the card cannot render to
+    /// (`unrenderable_target`).
+    UnrenderableTarget,
+}
+
+const SKIPS: usize = 10;
+const SKIP_NAMES: [&str; SKIPS] = [
+    "no vk pipeline set",
+    "pipeline refused",
+    "wrong kind of pipeline",
+    "memory directory path",
+    "host-owned root view",
+    "recording failed",
+    "no targets",
+    "topology not supported",
+    "vertex or index buffer missing",
+    "unrenderable_target",
+];
+
+/// What the list side did since the process began.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Counts {
+    /// Lists closed with a recording.
+    pub recorded: u64,
+    /// Lists handed to the submitter.
+    pub executed: u64,
+    /// Dispatches the title recorded (skipped ones too).
+    pub dispatches: u64,
+    /// Draws and mesh dispatches the title recorded (skipped ones too).
+    pub draws: u64,
+    /// Dispatches, draws and mesh dispatches skipped, by [`Skip`].
+    pub skipped: [u64; SKIPS],
+    /// Waits for a pipeline that was not ready.
+    pub waits: u64,
+    /// The longest of them, in microseconds.
+    pub wait_longest_us: u64,
+    /// Lists named by an Execute after one that took their recording.
+    pub twice: u64,
+    /// Lists named by an Execute that were still open.
+    pub not_closed: u64,
+    /// Lists named by an Execute whose recording had failed.
+    pub failed_lists: u64,
+    /// Lists named by an Execute that were made before the backend.
+    pub not_vk: u64,
+    /// Submissions the submitter refused.
+    pub submit_errors: u64,
+    /// Recordings that could not begin.
+    pub begin_errors: u64,
+    /// Shader arguments the title did not set (read as 0).
+    pub unset_args: u64,
+    /// Tables outside the bound heaps (read as 0).
+    pub outside_heaps: u64,
+    /// Buffer-view addresses a shader asked for that were not there.
+    pub no_address: u64,
+    /// Host values this build does not know (read as 0).
+    pub unknown_host: u64,
+    /// Root views the title did not set, bound as nulls.
+    pub unset_views: u64,
+    /// Root views whose address resolved to nothing, bound as nulls.
+    pub view_misses: u64,
+    /// Render target handles with no recorded view (left out of the set).
+    pub null_targets: u64,
+    /// Targets whose texture or view could not be made (left out).
+    pub target_failures: u64,
+    /// Targets whose format has no Vulkan mapping (left out).
+    pub unmapped_formats: u64,
+}
+
+/// The counters of [`Counts`], by place in [`COUNTS`].
+#[derive(Clone, Copy)]
+enum C {
+    NullTargets,
+    TargetFailures,
+    UnmappedFormats,
+    Recorded,
+    Executed,
+    Dispatches,
+    Draws,
+    Waits,
+    WaitLongest,
+    Twice,
+    NotClosed,
+    FailedLists,
+    NotVk,
+    SubmitErrors,
+    BeginErrors,
+    UnsetArgs,
+    OutsideHeaps,
+    NoAddress,
+    UnknownHost,
+    UnsetViews,
+    ViewMisses,
+}
+const COUNTERS: usize = C::ViewMisses as usize + 1;
+
+static COUNTS: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
+static SKIPPED: [AtomicU64; SKIPS] = [const { AtomicU64::new(0) }; SKIPS];
+
+fn count(which: C, n: u64) {
+    COUNTS[which as usize].fetch_add(n, Relaxed);
+}
+
+/// The longest wait so far, as a maximum.
+fn count_longest(us: u64) {
+    COUNTS[C::WaitLongest as usize].fetch_max(us, Relaxed);
+}
+
+/// Counts a skip and says it the first time, per reason.
+fn skip(why: Skip, detail: &str) -> Skip {
+    SKIPPED[why as usize].fetch_add(1, Relaxed);
+    static SAID: [std::sync::atomic::AtomicBool; SKIPS] =
+        [const { std::sync::atomic::AtomicBool::new(false) }; SKIPS];
+    if !SAID[why as usize].swap(true, Relaxed) {
+        tracing::warn!(
+            reason = SKIP_NAMES[why as usize],
+            detail,
+            "vk: a draw or dispatch is skipped (said once per reason)"
+        );
+    }
+    why
+}
+
+/// The counters.
+pub(crate) fn counts() -> Counts {
+    let c = |w: C| COUNTS[w as usize].load(Relaxed);
+    Counts {
+        recorded: c(C::Recorded),
+        executed: c(C::Executed),
+        dispatches: c(C::Dispatches),
+        draws: c(C::Draws),
+        skipped: std::array::from_fn(|i| SKIPPED[i].load(Relaxed)),
+        waits: c(C::Waits),
+        wait_longest_us: c(C::WaitLongest),
+        twice: c(C::Twice),
+        not_closed: c(C::NotClosed),
+        failed_lists: c(C::FailedLists),
+        not_vk: c(C::NotVk),
+        submit_errors: c(C::SubmitErrors),
+        begin_errors: c(C::BeginErrors),
+        unset_args: c(C::UnsetArgs),
+        outside_heaps: c(C::OutsideHeaps),
+        no_address: c(C::NoAddress),
+        unknown_host: c(C::UnknownHost),
+        unset_views: c(C::UnsetViews),
+        view_misses: c(C::ViewMisses),
+        null_targets: c(C::NullTargets),
+        target_failures: c(C::TargetFailures),
+        unmapped_formats: c(C::UnmappedFormats),
+    }
+}
+
+/// The counters as a line, once per 600 frames (at an Execute).
+fn log_now() {
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    let bucket = crate::frame::current() / 600;
+    if bucket == 0 || LOGGED.fetch_max(bucket, Relaxed) >= bucket {
+        return;
+    }
+    let n = counts();
+    tracing::info!(
+        recorded = n.recorded,
+        executed = n.executed,
+        dispatches = n.dispatches,
+        draws = n.draws,
+        skipped = ?n.skipped,
+        waits = n.waits,
+        wait_longest_us = n.wait_longest_us,
+        twice = n.twice,
+        not_closed = n.not_closed,
+        failed_lists = n.failed_lists,
+        not_vk = n.not_vk,
+        submit_errors = n.submit_errors,
+        begin_errors = n.begin_errors,
+        unset_args = n.unset_args,
+        outside_heaps = n.outside_heaps,
+        no_address = n.no_address,
+        unset_views = n.unset_views,
+        view_misses = n.view_misses,
+        null_targets = n.null_targets,
+        target_failures = n.target_failures,
+        unmapped_formats = n.unmapped_formats,
+        "vk lists (per 600 frames)"
+    );
+}
+
+// ---- user data (pure) -------------------------------------------------
+
+/// The user-data words of a stage and what was not as the title should have
+/// set it.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Words {
+    pub words: Vec<u32>,
+    /// Arguments the shader reads that the title did not set (as 0).
+    pub unset: u32,
+    /// Tables outside every bound heap (as 0).
+    pub outside: u32,
+    /// Buffer-view addresses asked for and not there (as 0).
+    pub no_address: u32,
+    /// Host values this build does not know (as 0).
+    pub unknown: u32,
+}
+
+/// The words of `len` dwords of user data a translated stage reads
+/// (`draw::State::user_value` and `host_word`, without the D3D12 host):
+/// `roots` is the title's root array of the stage's bind point,
+/// `heap_start` gives the start of the bound heap that holds a table's
+/// handle, `buffer_address` the title address of the buffer view at a table
+/// entry's handle. `Err` for a shader that finds title memory by address
+/// (`USER_MEMORY_BASE`): not supported under vk.
+pub(crate) fn user_words(
+    user_data: &[UserData],
+    len: usize,
+    roots: &[Root],
+    heap_start: impl Fn(u64) -> Option<u64>,
+    buffer_address: impl Fn(u64) -> Option<u64>,
+) -> Result<Words, Skip> {
+    let mut out = Words {
+        words: vec![0; len],
+        ..Words::default()
+    };
+    for u in user_data {
+        let root = roots.get(usize::from(u.slot));
+        let value = match u.root {
+            RootType::Other(kind) => {
+                let which = match kind {
+                    USER_MEMORY_BASE => return Err(Skip::MemoryPath),
+                    USER_VIEW_BIAS => HostWord::ViewBias,
+                    USER_VIEW_ADDRESS => HostWord::ViewAddressLow,
+                    k if k == USER_VIEW_ADDRESS + 1 => HostWord::ViewAddressHigh,
+                    _ => {
+                        out.unknown += 1;
+                        continue;
+                    }
+                };
+                let found = host_word(which, root, u.dword, || 0, view_bias, &buffer_address);
+                out.no_address += u32::from(found.no_address);
+                found.word
+            }
+            other => {
+                let wants = match other {
+                    RootType::Table => Wants::Table,
+                    RootType::Constants => Wants::Constants,
+                    _ => Wants::Neither,
+                };
+                match user_value(root, wants, u.dword, &heap_start) {
+                    UserValue::Word(w) => w,
+                    UserValue::OutsideHeaps(_) => {
+                        out.outside += 1;
+                        0
+                    }
+                    UserValue::NotSet => {
+                        out.unset += 1;
+                        0
+                    }
+                }
+            }
+        };
+        if let Some(word) = out.words.get_mut(u.index as usize) {
+            *word = value;
+        }
+    }
+    Ok(out)
+}
+
+/// The index of the title's root slot `slot` of `kind` among the stage's
+/// root views (`RootLayout::root_views` order), which is what the recorder
+/// names a root view by.
+pub(crate) fn view_index(root: &RootLayout, slot: u8, kind: RootViewKind) -> Option<u32> {
+    root.root_views
+        .iter()
+        .position(|&(r, k)| r == u32::from(slot) && k == kind)
+        .map(|i| i as u32)
+}
+
+/// What a stage binds besides user data: its root views, by kind.
+fn view_slots(host: &HostShader) -> [(RootViewKind, &[u8]); 3] {
+    [
+        (RootViewKind::Cbv, &host.root_cbvs),
+        (RootViewKind::Srv, &host.root_srvs),
+        (RootViewKind::Uav, &host.root_uavs),
+    ]
+}
+
+/// Whether the stage reads a host-owned root view this build cannot give:
+/// the memory directory is the unsupported path, the others (records, rows,
+/// verification) are options of the D3D12 host that are off. The strides
+/// table (`SLOT_STRIDES`) is ours to give.
+pub(crate) fn host_views(host: &HostShader) -> Result<(), Skip> {
+    for (_, slots) in view_slots(host) {
+        for &slot in slots {
+            if slot < HOST_SLOTS || slot == SLOT_STRIDES {
+                continue;
+            }
+            return Err(
+                if slot == victory_shader::emit::SLOT_MEMORY
+                    || slot == victory_shader::emit::SLOT_FAULTS
+                {
+                    Skip::MemoryPath
+                } else {
+                    Skip::HostView
+                },
+            );
+        }
+    }
+    Ok(())
+}
+
+// ---- the list's side --------------------------------------------------
+
+/// Where a list's recording is.
+enum Phase {
+    /// Recording.
+    Open(Recorder),
+    /// Closed, waiting for its Execute.
+    Closed(Recorded),
+    /// Failed (the reason): skipped at Execute.
+    Failed(String),
+    /// Its recording went to the submitter (or is dropped).
+    Submitted,
+}
+
+/// What an Execute finds on a list: its recording and the textures it holds
+/// (until the recording has run).
+pub(crate) enum Take {
+    Ready(Box<Recorded>, Vec<Arc<VkTexture>>),
+    /// Named again after its recording went.
+    Twice,
+    NotClosed,
+    Failed(String),
+}
+
+/// What the title bound with `OMSetRenderTargets`, as the recorder and the
+/// pipeline key take it.
+#[derive(Default)]
+struct Targets {
+    colors: Vec<ColorTarget>,
+    /// The bound format of each colour slot (a DXGI format as the host has
+    /// it), for the pipeline key.
+    formats: Vec<u32>,
+    depth: Option<DepthTarget>,
+    depth_format: u32,
+    /// The sample count of the bound targets (at least 1).
+    samples: u32,
+    /// A bound target's format cannot be rendered to: draws are skipped.
+    bad: bool,
+}
+
+/// A title list under vk.
+pub(crate) struct Side {
+    b: &'static Backend,
+    /// The address snapshot of this recording.
+    snap: Arc<AddrTable>,
+    phase: Phase,
+    /// The title's root arrays: graphics (0) and compute (1).
+    roots: [Vec<Root>; 2],
+    /// The bound pipeline (a title object's address, 0: none).
+    pipeline: usize,
+    /// The bound heaps (views, samplers): title descriptor heap objects.
+    heaps: [usize; 2],
+    /// Why the recording failed, set by a call and kept for Close.
+    failed: Option<String>,
+    /// The title's topology (0: none set yet).
+    topology: u32,
+    /// The index buffer view and the vertex buffer views the title set.
+    index: IndexView,
+    vertex: [VertexView; 32],
+    targets: Targets,
+    /// The textures this recording names (targets): held until it has run
+    /// or the list is reset (the P2b contract: a list holds its `Arc`s).
+    holds: Vec<Arc<VkTexture>>,
+}
+
+/// A side for a list made now, or `None` when the title's calls do not go to
+/// the vk backend. `pipeline` is the list's initial pipeline.
+pub(crate) fn new_side(pipeline: This) -> Option<Side> {
+    let b = active()?;
+    let mut side = Side {
+        b,
+        snap: b.addr(),
+        phase: Phase::Submitted,
+        roots: [Vec::new(), Vec::new()],
+        pipeline: pipeline as usize,
+        heaps: [0; 2],
+        failed: None,
+        topology: 0,
+        index: IndexView::default(),
+        vertex: [VertexView::default(); 32],
+        targets: Targets::default(),
+        holds: Vec::new(),
+    };
+    side.begin();
+    Some(side)
+}
+
+/// Sets `roots[slot]`, growing the array.
+fn set_root(roots: &mut Vec<Root>, slot: u32, root: Root) {
+    let slot = slot as usize;
+    if roots.len() <= slot {
+        roots.resize(slot + 1, Root::None);
+    }
+    roots[slot] = root;
+}
+
+impl Drop for Side {
+    fn drop(&mut self) {
+        self.discard();
+    }
+}
+
+impl Side {
+    /// Begins a recording (`Recorder::begin`), or fails the list.
+    fn begin(&mut self) {
+        self.snap = self.b.addr();
+        let heaps = self.b.heap.addrs(&self.b.samplers);
+        self.phase = match Recorder::begin(&self.b.dev, &self.b.arenas, &self.b.writer, heaps) {
+            Ok(r) => Phase::Open(r),
+            Err(e) => {
+                count(C::BeginErrors, 1);
+                static SAID: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !SAID.swap(true, Relaxed) {
+                    tracing::error!(error = %e, "vk: a list recording cannot begin");
+                }
+                Phase::Failed(format!("begin: {e}"))
+            }
+        };
+    }
+
+    /// Drops the recording: an open one gives its arena back by
+    /// `Drop for Recorder`, a closed one that was never submitted by us.
+    fn discard(&mut self) {
+        if let Phase::Closed(r) = std::mem::replace(&mut self.phase, Phase::Submitted) {
+            self.b.arenas.give_back(r.arena);
+        }
+        // Never submitted: nothing will use the textures it named.
+        self.holds.clear();
+    }
+
+    /// `Reset[X]`: the old recording is dropped, a new one begins with
+    /// `pipeline` bound and nothing else.
+    pub(crate) fn reset(&mut self, pipeline: This) {
+        self.discard();
+        self.roots = [Vec::new(), Vec::new()];
+        self.heaps = [0; 2];
+        self.pipeline = pipeline as usize;
+        self.failed = None;
+        self.topology = 0;
+        self.index = IndexView::default();
+        self.vertex = [VertexView::default(); 32];
+        self.targets = Targets::default();
+        self.begin();
+    }
+
+    /// `Close`: the recording becomes a `Recorded` (or the list's error).
+    pub(crate) fn close(&mut self) {
+        if !matches!(self.phase, Phase::Open(_)) {
+            // Closed twice, or never begun: what it was stays.
+            return;
+        }
+        let Phase::Open(rec) = std::mem::replace(&mut self.phase, Phase::Submitted) else {
+            return;
+        };
+        if let Some(why) = self.failed.take() {
+            drop(rec);
+            self.phase = Phase::Failed(why);
+            return;
+        }
+        self.phase = match rec.finish() {
+            Ok(r) => {
+                count(C::Recorded, 1);
+                Phase::Closed(r)
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "vk: a list recording cannot finish");
+                Phase::Failed(format!("finish: {e}"))
+            }
+        };
+    }
+
+    /// What `ExecuteCommandLists` takes of this list.
+    pub(crate) fn take(&mut self) -> Take {
+        match std::mem::replace(&mut self.phase, Phase::Submitted) {
+            Phase::Closed(r) => Take::Ready(Box::new(r), std::mem::take(&mut self.holds)),
+            Phase::Submitted => Take::Twice,
+            Phase::Failed(why) => {
+                self.phase = Phase::Failed(why.clone());
+                Take::Failed(why)
+            }
+            Phase::Open(rec) => {
+                self.phase = Phase::Open(rec);
+                Take::NotClosed
+            }
+        }
+    }
+
+    /// `SetPipelineState`.
+    pub(crate) fn set_pipeline(&mut self, pipeline: This) {
+        self.pipeline = pipeline as usize;
+    }
+
+    /// `SetDescriptorHeaps`: the view heap and the sampler heap the title
+    /// binds (the vk heaps are the same two; only the title's heap start is
+    /// needed, for a table's offset).
+    pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
+        self.heaps = [0; 2];
+        for &h in heaps {
+            if !h.is_null() {
+                let samplers = crate::descriptor::heap(h).samplers();
+                self.heaps[usize::from(samplers)] = h as usize;
+            }
+        }
+    }
+
+    pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64) {
+        set_root(
+            &mut self.roots[usize::from(compute)],
+            slot,
+            Root::Table(handle),
+        );
+    }
+
+    pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64) {
+        set_root(
+            &mut self.roots[usize::from(compute)],
+            slot,
+            Root::View(address),
+        );
+    }
+
+    pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
+        let roots = &mut self.roots[usize::from(compute)];
+        let s = slot as usize;
+        if !matches!(roots.get(s), Some(Root::Constants(_))) {
+            set_root(roots, slot, Root::Constants(Vec::new()));
+        }
+        if let Root::Constants(c) = &mut roots[s] {
+            let end = offset as usize + values.len();
+            if c.len() < end {
+                c.resize(end, 0);
+            }
+            c[offset as usize..end].copy_from_slice(values);
+        }
+    }
+
+    /// `Dispatch` / `DispatchX`.
+    pub(crate) fn dispatch(&mut self, x: u32, y: u32, z: u32) {
+        count(C::Dispatches, 1);
+        let Side {
+            b,
+            snap,
+            phase,
+            roots,
+            pipeline,
+            heaps,
+            failed,
+            ..
+        } = self;
+        let b: &'static Backend = *b;
+        let Phase::Open(rec) = phase else {
+            skip(Skip::Failed, "dispatch on a list that is not recording");
+            return;
+        };
+        if failed.is_some() {
+            skip(Skip::Failed, "dispatch after a failure");
+            return;
+        }
+        let this = *pipeline as This;
+        let Some(vk) = crate::pipeline::vk_of(this) else {
+            skip(Skip::NoPipeline, "dispatch");
+            return;
+        };
+        let Some(ticket) = vk.compute_ticket() else {
+            let why = if vk.refused().is_some() {
+                Skip::Refused
+            } else {
+                Skip::WrongKind
+            };
+            skip(
+                why,
+                vk.refused()
+                    .unwrap_or("a dispatch with a graphics pipeline"),
+            );
+            return;
+        };
+        let (Some(root), Some(shader)) = (
+            vk.compute_root(),
+            crate::pipeline::shaders_of(this)
+                .iter()
+                .find(|s| s.stage == "compute"),
+        ) else {
+            skip(Skip::NoPipeline, "a compute pipeline without its shader");
+            return;
+        };
+        let pipe = match wait_ticket(b, ticket) {
+            Ok(p) => p,
+            Err(Wait::Failed(why)) => {
+                skip(Skip::Refused, &why);
+                return;
+            }
+            Err(Wait::TimedOut(why)) => {
+                tracing::error!(%why, "vk: a recording fails");
+                *failed = Some(why);
+                skip(Skip::Failed, "a pipeline did not come");
+                return;
+            }
+        };
+        let args = Args {
+            b,
+            roots: &roots[1],
+            heaps,
+            bind: Bind::Compute,
+        };
+        if let Err(why) = args.bind_stage(snap, rec, Stage::Compute, shader, root) {
+            skip(why, "dispatch");
+            return;
+        }
+        rec.set_pipeline(&pipe);
+        rec.dispatch(x, y, z);
+    }
+
+    /// The recorder, while the recording is open.
+    fn recorder(&mut self) -> Option<&mut Recorder> {
+        match &mut self.phase {
+            Phase::Open(rec) => Some(rec),
+            _ => None,
+        }
+    }
+
+    /// `IASetPrimitiveTopology`: kept for the draws (the recorder is given
+    /// it, as a Vulkan topology, at each draw).
+    pub(crate) fn set_topology(&mut self, topology: u32) {
+        self.topology = topology;
+    }
+
+    /// `RSSetViewports`.
+    pub(crate) fn set_viewports(&mut self, viewports: &[D3D12_VIEWPORT]) {
+        let v: Vec<vk::Viewport> = viewports.iter().map(viewport).collect();
+        if let Some(rec) = self.recorder() {
+            rec.set_viewports(&v);
+        }
+    }
+
+    /// `RSSetScissorRects`.
+    pub(crate) fn set_scissors(&mut self, rects: &[RECT]) {
+        let r: Vec<vk::Rect2D> = rects.iter().map(scissor).collect();
+        if let Some(rec) = self.recorder() {
+            rec.set_scissors(&r);
+        }
+    }
+
+    /// `OMSetBlendFactor` (none given: unchanged).
+    pub(crate) fn set_blend_factor(&mut self, factor: Option<&[f32; 4]>) {
+        if let (Some(f), Some(rec)) = (factor, self.recorder()) {
+            rec.set_blend_factor(*f);
+        }
+    }
+
+    /// `OMSetStencilRef`.
+    pub(crate) fn set_stencil_ref(&mut self, reference: u32) {
+        if let Some(rec) = self.recorder() {
+            rec.set_stencil_ref(reference);
+        }
+    }
+
+    /// `OMSetDepthBounds`.
+    pub(crate) fn set_depth_bounds(&mut self, min: f32, max: f32) {
+        if let Some(rec) = self.recorder() {
+            rec.set_depth_bounds(min, max);
+        }
+    }
+
+    /// `IASetIndexBuffer` (none: cleared).
+    pub(crate) fn set_index_buffer(&mut self, view: Option<&IndexView>) {
+        self.index = view.copied().unwrap_or_default();
+    }
+
+    /// `IASetVertexBuffers` with views.
+    pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
+        for (slot, v) in self.vertex.iter_mut().skip(start as usize).zip(views) {
+            *slot = *v;
+        }
+    }
+
+    /// `IASetVertexBuffers` with none: those slots are cleared.
+    pub(crate) fn clear_vertex_buffers(&mut self, start: u32, count: u32) {
+        for slot in self
+            .vertex
+            .iter_mut()
+            .skip(start as usize)
+            .take(count as usize)
+        {
+            *slot = VertexView::default();
+        }
+    }
+
+    /// `OMSetRenderTargets`: each handle's view record names a resource and a
+    /// slice of it; the texture is made on first use (P2b), the view by the
+    /// view cache, and the recorder is given the set. A target that has no
+    /// record, texture or format is left out and counted, as the D3D12 path
+    /// leaves out one with no record; one the card cannot render to makes the
+    /// draws into the set skip (`Skip::UnrenderableTarget`).
+    pub(crate) fn set_targets(&mut self, handles: &[u64], depth: u64) {
+        let b = self.b;
+        let mut t = Targets::default();
+        let mut made = Vec::new();
+        for &h in handles.iter().take(MAX_COLORS) {
+            let Some(record) = crate::descriptor::rtv_record(h) else {
+                count(C::NullTargets, 1);
+                continue;
+            };
+            match target_view(b, record.resource, record.words(), false) {
+                Ok(m) => {
+                    t.formats.push(m.dxgi);
+                    t.samples = t.samples.max(m.samples);
+                    t.colors.push(ColorTarget {
+                        view: m.view,
+                        image: m.image,
+                        format: m.format,
+                        extent: m.extent,
+                        layers: m.layers,
+                        mip: m.mip,
+                        first_layer: m.first_layer,
+                    });
+                    made.push(m.tex);
+                }
+                Err(e) => e.count(&mut t),
+            }
+        }
+        if let Some(record) = crate::descriptor::dsv_record(depth) {
+            match target_view(b, record.resource, record.words(), true) {
+                Ok(m) => {
+                    let stencil = m.aspect.contains(vk::ImageAspectFlags::STENCIL);
+                    let flags = m.flags;
+                    t.depth_format = m.dxgi;
+                    t.samples = t.samples.max(m.samples);
+                    t.depth = Some(DepthTarget {
+                        view: m.view,
+                        image: m.image,
+                        format: m.format,
+                        extent: m.extent,
+                        layers: m.layers,
+                        mip: m.mip,
+                        first_layer: m.first_layer,
+                        read_only: flags & 1 != 0 && (!stencil || flags & 2 != 0),
+                    });
+                    made.push(m.tex);
+                }
+                Err(e) => e.count(&mut t),
+            }
+        }
+        t.samples = t.samples.max(1);
+        for tex in made {
+            if !self.holds.iter().any(|h| Arc::ptr_eq(h, &tex)) {
+                self.holds.push(tex);
+            }
+        }
+        if !t.bad
+            && let Some(rec) = self.recorder()
+        {
+            rec.set_targets(&t.colors, t.depth);
+        }
+        self.targets = t;
+    }
+
+    /// `DrawInstanced`, `DrawIndexedInstanced`, `DispatchMesh`: the
+    /// pipeline of the bound targets' formats (a ticket of the compile pool,
+    /// waited for), each stage's user data and root views, the vertex and
+    /// index buffers the draw reads, then the draw.
+    pub(crate) fn draw(&mut self, draw: Draw) {
+        count(C::Draws, 1);
+        let Side {
+            b,
+            snap,
+            phase,
+            roots,
+            pipeline,
+            heaps,
+            failed,
+            topology,
+            index,
+            vertex,
+            targets,
+            ..
+        } = self;
+        let b: &'static Backend = *b;
+        let Phase::Open(rec) = phase else {
+            skip(Skip::Failed, "draw on a list that is not recording");
+            return;
+        };
+        if failed.is_some() {
+            skip(Skip::Failed, "draw after a failure");
+            return;
+        }
+        if targets.bad {
+            skip(Skip::UnrenderableTarget, "a draw into a bound target");
+            return;
+        }
+        if targets.colors.is_empty() && targets.depth.is_none() {
+            skip(Skip::NoTargets, "a draw with no target");
+            return;
+        }
+        let this = *pipeline as This;
+        let Some(vk) = crate::pipeline::vk_of(this) else {
+            skip(Skip::NoPipeline, "draw");
+            return;
+        };
+        let stages = vk.stages();
+        if stages.is_empty() {
+            let why = if vk.refused().is_some() {
+                Skip::Refused
+            } else {
+                Skip::WrongKind
+            };
+            skip(
+                why,
+                vk.refused().unwrap_or("a draw with a compute pipeline"),
+            );
+            return;
+        }
+        let mesh = matches!(draw, Draw::Mesh { .. });
+        if stages.iter().any(|s| s.stage == Stage::Mesh) != mesh {
+            skip(Skip::WrongKind, "mesh and vertex pipelines mixed up");
+            return;
+        }
+        let ticket = match crate::vkpipe::graphics(
+            vk,
+            &targets.formats,
+            targets.depth_format,
+            targets.samples,
+        ) {
+            Ok(t) => t,
+            Err(why) => {
+                skip(Skip::Refused, &why);
+                return;
+            }
+        };
+        let pipe = match wait_ticket(b, ticket) {
+            Ok(p) => p,
+            Err(Wait::Failed(why)) => {
+                skip(Skip::Refused, &why);
+                return;
+            }
+            Err(Wait::TimedOut(why)) => {
+                tracing::error!(%why, "vk: a recording fails");
+                *failed = Some(why);
+                skip(Skip::Failed, "a pipeline did not come");
+                return;
+            }
+        };
+        let primitive = if mesh {
+            None
+        } else {
+            match vk_topology(*topology) {
+                Some(t) => Some(t),
+                None => {
+                    skip(Skip::Topology, &format!("topology {}", *topology));
+                    return;
+                }
+            }
+        };
+        let shaders = crate::pipeline::shaders_of(this);
+        let args = Args {
+            b,
+            roots: &roots[0],
+            heaps,
+            bind: Bind::Graphics,
+        };
+        for p in stages {
+            let name = stage_name(p.stage);
+            let Some(shader) = shaders.iter().find(|s| s.stage == name) else {
+                skip(Skip::NoPipeline, "a stage without its shader");
+                return;
+            };
+            if let Err(why) = args.bind_stage(snap, rec, p.stage, shader, &p.root) {
+                skip(why, "draw");
+                return;
+            }
+        }
+        if let Some(primitive) = primitive {
+            // The vertex buffers the input layout reads, and the index
+            // buffer of an indexed draw.
+            let mut used = 0u32;
+            for e in vk.state().map_or(&[][..], |s| &s.inputs[..]) {
+                if e.slot < 32 {
+                    used |= 1 << e.slot;
+                }
+            }
+            for slot in (0..32usize).filter(|s| used & 1 << s != 0) {
+                let v = vertex[slot];
+                let Some(r) = resolve_view(b, snap, v.address, u64::from(v.size)) else {
+                    skip(Skip::NoBuffers, "a vertex buffer the draw reads");
+                    return;
+                };
+                rec.note_named(Range::new(v.address, u64::from(v.size)));
+                rec.set_vertex_buffers(
+                    slot as u32,
+                    &[(r.buffer, r.offset, u64::from(v.size), u64::from(v.stride))],
+                );
+            }
+            if matches!(draw, Draw::Indexed { .. }) {
+                let ty = match index.format {
+                    57 => vk::IndexType::UINT16,
+                    42 => vk::IndexType::UINT32,
+                    _ => {
+                        skip(Skip::NoBuffers, "an index format that is not 16 or 32 bits");
+                        return;
+                    }
+                };
+                let Some(r) = resolve_view(b, snap, index.address, u64::from(index.size)) else {
+                    skip(Skip::NoBuffers, "the index buffer");
+                    return;
+                };
+                rec.note_named(Range::new(index.address, u64::from(index.size)));
+                rec.set_index_buffer(r.buffer, r.offset, u64::from(index.size), ty);
+            }
+            rec.set_topology(primitive);
+        }
+        rec.set_pipeline(&pipe);
+        match draw {
+            Draw::Plain {
+                vertices,
+                instances,
+                first,
+                first_instance,
+            } => rec.draw(vertices, instances, first, first_instance),
+            Draw::Indexed {
+                indices,
+                instances,
+                first,
+                base,
+                first_instance,
+            } => rec.draw_indexed(indices, instances, first, base, first_instance),
+            Draw::Mesh { x } => rec.dispatch_mesh(x, 1, 1),
+        }
+    }
+}
+
+/// A draw the title records.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Draw {
+    Plain {
+        vertices: u32,
+        instances: u32,
+        first: u32,
+        first_instance: u32,
+    },
+    Indexed {
+        indices: u32,
+        instances: u32,
+        first: u32,
+        base: i32,
+        first_instance: u32,
+    },
+    /// `DispatchMesh` with `x` groups (the title's mesh programs take x
+    /// only).
+    Mesh { x: u32 },
+}
+
+/// The most colour targets a set has.
+const MAX_COLORS: usize = 8;
+
+/// The stage's name as `pipeline::Shader` keeps it.
+fn stage_name(stage: Stage) -> &'static str {
+    match stage {
+        Stage::Vertex => "vertex",
+        Stage::Pixel => "pixel",
+        Stage::Geometry => "geometry",
+        Stage::Mesh => "mesh",
+        Stage::Compute => "compute",
+        Stage::Amplification => "amplification",
+    }
+}
+
+/// `[address, address + len)` on the card (`Backend::resolve` on the
+/// recording's snapshot), or a counted miss; `None` for an empty range.
+fn resolve_view(
+    b: &Backend,
+    snap: &mut Arc<AddrTable>,
+    address: u64,
+    len: u64,
+) -> Option<victory_vk::addr::Resolved> {
+    if address == 0 || len == 0 {
+        return None;
+    }
+    match b.resolve(snap, address, Some(len)) {
+        Ok(r) => Some(r),
+        Err(_) => {
+            count(C::ViewMisses, 1);
+            None
+        }
+    }
+}
+
+// ---- fixed state and views (pure) ---------------------------------------
+
+/// A D3D12 viewport as Vulkan has it: a **negative height** (`y` = top +
+/// height), so the translated shaders' y-down convention holds (core since
+/// Vulkan 1.1). The depth range as given.
+pub(crate) fn viewport(v: &D3D12_VIEWPORT) -> vk::Viewport {
+    vk::Viewport {
+        x: v.TopLeftX,
+        y: v.TopLeftY + v.Height,
+        width: v.Width,
+        height: -v.Height,
+        min_depth: v.MinDepth,
+        max_depth: v.MaxDepth,
+    }
+}
+
+/// A D3D12 scissor rectangle as Vulkan has it (an empty or inverted one is
+/// empty).
+pub(crate) fn scissor(r: &RECT) -> vk::Rect2D {
+    vk::Rect2D {
+        offset: vk::Offset2D {
+            x: r.left,
+            y: r.top,
+        },
+        extent: vk::Extent2D {
+            width: (i64::from(r.right) - i64::from(r.left)).max(0) as u32,
+            height: (i64::from(r.bottom) - i64::from(r.top)).max(0) as u32,
+        },
+    }
+}
+
+/// The primitive topology of a title topology, `None` for one vk has no
+/// pipeline for yet: quads, fans, line loops, quad strips (the console's own),
+/// patches, and a topology the title did not set. The console's rectangle
+/// list is drawn as triangles by the pipeline's rectangle geometry stage
+/// (P4).
+pub(crate) fn vk_topology(topology: u32) -> Option<vk::PrimitiveTopology> {
+    use vk::PrimitiveTopology as T;
+    Some(match topology {
+        1 => T::POINT_LIST,
+        2 => T::LINE_LIST,
+        3 => T::LINE_STRIP,
+        4 => T::TRIANGLE_LIST,
+        5 => T::TRIANGLE_STRIP,
+        10 => T::LINE_LIST_WITH_ADJACENCY,
+        11 => T::LINE_STRIP_WITH_ADJACENCY,
+        12 => T::TRIANGLE_LIST_WITH_ADJACENCY,
+        13 => T::TRIANGLE_STRIP_WITH_ADJACENCY,
+        RECTANGLES => T::TRIANGLE_LIST,
+        _ => return None,
+    })
+}
+
+/// The part of a texture a target view covers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Slice {
+    pub mip: u32,
+    pub first: u32,
+    /// `u32::MAX`: all the layers from `first`.
+    pub layers: u32,
+    /// The view is of an array (or of the slices of a 3-D texture).
+    pub array: bool,
+}
+
+/// The slice a render target view description names (D3D12_RENDER_TARGET_VIEW_DESC:
+/// format, dimension, then the dimension's fields).
+pub(crate) fn rtv_slice(w: &[u32; 6]) -> Slice {
+    let one = Slice {
+        mip: 0,
+        first: 0,
+        layers: 1,
+        array: false,
+    };
+    match w[1] {
+        // 1-D and 2-D: a mip.
+        2 | 4 => Slice { mip: w[2], ..one },
+        // Arrays: mip, first, size.
+        3 | 5 => Slice {
+            mip: w[2],
+            first: w[3],
+            layers: w[4],
+            array: true,
+        },
+        // Multisampled array: first, size.
+        7 => Slice {
+            first: w[2],
+            layers: w[3],
+            array: true,
+            ..one
+        },
+        // 3-D: mip, first slice, slice count.
+        8 => Slice {
+            mip: w[2],
+            first: w[3],
+            layers: w[4],
+            array: true,
+        },
+        _ => one,
+    }
+}
+
+/// The slice a depth view description names (D3D12_DEPTH_STENCIL_VIEW_DESC:
+/// format, dimension, flags, then the dimension's fields).
+pub(crate) fn dsv_slice(w: &[u32; 6]) -> Slice {
+    let one = Slice {
+        mip: 0,
+        first: 0,
+        layers: 1,
+        array: false,
+    };
+    match w[1] {
+        1 | 3 => Slice { mip: w[3], ..one },
+        2 | 4 => Slice {
+            mip: w[3],
+            first: w[4],
+            layers: w[5],
+            array: true,
+        },
+        6 => Slice {
+            first: w[3],
+            layers: w[4],
+            array: true,
+            ..one
+        },
+        _ => one,
+    }
+}
+
+/// What can go wrong making a target's view.
+enum TargetErr {
+    /// Not a texture of ours (or no resource): a null target.
+    Gone,
+    /// No texture or no view could be made.
+    Texture,
+    /// The format has no Vulkan mapping.
+    Format,
+    /// The card cannot render to the format.
+    Unrenderable,
+}
+
+impl TargetErr {
+    fn count(&self, t: &mut Targets) {
+        match self {
+            TargetErr::Gone => count(C::NullTargets, 1),
+            TargetErr::Texture => count(C::TargetFailures, 1),
+            TargetErr::Format => count(C::UnmappedFormats, 1),
+            TargetErr::Unrenderable => t.bad = true,
+        }
+    }
+}
+
+/// A target's texture and view.
+struct TargetView {
+    tex: Arc<VkTexture>,
+    view: vk::ImageView,
+    image: vk::Image,
+    format: vk::Format,
+    /// The format as the pipeline key takes it (a DXGI format).
+    dxgi: u32,
+    extent: vk::Extent2D,
+    layers: u32,
+    mip: u32,
+    first_layer: u32,
+    samples: u32,
+    aspect: vk::ImageAspectFlags,
+    /// A depth view's flags (read-only depth, read-only stencil).
+    flags: u32,
+}
+
+/// Whether the card renders to `format` (colour, or depth/stencil) with
+/// optimal tiling; asked once per format.
+fn renderable(b: &Backend, format: vk::Format, depth: bool) -> bool {
+    static KNOWN: std::sync::Mutex<Vec<(i32, bool, bool)>> = std::sync::Mutex::new(Vec::new());
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, _, ok)) = known
+        .iter()
+        .find(|&&(f, d, _)| f == format.as_raw() && d == depth)
+    {
+        return ok;
+    }
+    // SAFETY: a plain query of the physical device the backend made.
+    let props = unsafe {
+        b.dev
+            .instance
+            .get_physical_device_format_properties(b.dev.pdev, format)
+    };
+    let want = if depth {
+        vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT
+    } else {
+        vk::FormatFeatureFlags::COLOR_ATTACHMENT
+    };
+    let ok = props.optimal_tiling_features.contains(want);
+    known.push((format.as_raw(), depth, ok));
+    ok
+}
+
+/// The texture of `resource` (made at its first use, P2b) and a view of the
+/// slice `words` describe (none: the whole texture in its own format).
+/// The view's format is the title's, through `pc_format`: the one the image
+/// was made with (`vk_tex::texture_desc`; no stand-in).
+fn target_view(
+    b: &'static Backend,
+    resource: This,
+    words: Option<[u32; 6]>,
+    depth: bool,
+) -> Result<TargetView, TargetErr> {
+    let (data, rdesc) = crate::resource::texture_memory(resource).ok_or(TargetErr::Gone)?;
+    crate::vk_tex::register();
+    let plain = rdesc.plain();
+    let tex = crate::vk_tex::global()
+        .get_or_create(
+            TexKey::Resource(resource as usize),
+            &plain,
+            data as usize as u64,
+        )
+        .map_err(|e| {
+            tracing::warn!(error = ?e, "vk: no texture for a render target");
+            TargetErr::Texture
+        })?;
+    let own = victory_decode::format::pc_format(plain.format);
+    let w = words.unwrap_or([own, if depth { 3 } else { 4 }, 0, 0, 0, 0]);
+    let dxgi = if w[0] == 0 {
+        own
+    } else {
+        victory_decode::format::pc_format(w[0])
+    };
+    let info = victory_vk::fmt::from_dxgi(dxgi).ok_or(TargetErr::Format)?;
+    if !renderable(b, info.vk, depth) {
+        return Err(TargetErr::Unrenderable);
+    }
+    let slice = if depth { dsv_slice(&w) } else { rtv_slice(&w) };
+    let t = tex.texture();
+    let d = &t.desc;
+    let total = if d.image_type == vk::ImageType::TYPE_3D {
+        d.extent.depth
+    } else {
+        d.layers
+    };
+    let mip = slice.mip.min(d.mips.saturating_sub(1));
+    let first = slice.first.min(total.saturating_sub(1));
+    let room = total - first;
+    let layers = if slice.layers == 0 || slice.layers > room {
+        room
+    } else {
+        slice.layers
+    };
+    let key = ViewDesc {
+        image: t.image,
+        view_type: if slice.array {
+            vk::ImageViewType::TYPE_2D_ARRAY
+        } else {
+            vk::ImageViewType::TYPE_2D
+        },
+        format: info.vk,
+        components: [vk::ComponentSwizzle::IDENTITY; 4],
+        base_mip: mip,
+        mips: 1,
+        base_layer: first,
+        layers,
+        aspect: info.aspect,
+        storage: false,
+        twin: false,
+        ring: None,
+    };
+    let (view, _) = b
+        .views
+        .get(&b.dev, &key, crate::frame::current() as u32)
+        .map_err(|e| {
+            tracing::warn!(error = %e, "vk: no view for a render target");
+            TargetErr::Texture
+        })?;
+    Ok(TargetView {
+        view,
+        image: t.image,
+        format: info.vk,
+        dxgi,
+        extent: vk::Extent2D {
+            width: (d.extent.width >> mip).max(1),
+            height: (d.extent.height >> mip).max(1),
+        },
+        layers,
+        mip,
+        first_layer: first,
+        samples: d.samples.as_raw(),
+        aspect: info.aspect,
+        flags: w[2],
+        tex,
+    })
+}
+
+/// What a stage's arguments are read from.
+struct Args<'a> {
+    b: &'static Backend,
+    /// The title's root array of the stage's bind point.
+    roots: &'a [Root],
+    heaps: &'a [usize; 2],
+    bind: Bind,
+}
+
+impl Args<'_> {
+    /// The start of the bound heap that holds `handle`.
+    fn heap_start(&self, handle: u64) -> Option<u64> {
+        self.heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .map(|&h| crate::descriptor::heap(h as This))
+            .find(|h| h.index(handle).is_some())
+            .map(|h| h.start)
+    }
+
+    /// The title address of the buffer view the descriptor at `entry`
+    /// holds (`victory_decode::view`, as P3 wrote it into the vk heap).
+    fn buffer_address(entry: u64) -> Option<u64> {
+        let view = crate::descriptor::view(entry)?;
+        let buffer_base =
+            |r: usize| crate::resource::buffer_bytes(r as This).map(|(base, _)| base as u64);
+        match crate::vkdesc::plan(&view, buffer_base) {
+            crate::vkdesc::Plan::Buffer { address, .. } => Some(address),
+            _ => None,
+        }
+    }
+
+    /// Gives the recorder everything a stage reads from the title's
+    /// arguments: its user-data words, then its root views. `Err` skips the
+    /// draw or dispatch; nothing was given to the recorder then.
+    fn bind_stage(
+        &self,
+        snap: &mut Arc<AddrTable>,
+        rec: &mut Recorder,
+        stage: Stage,
+        shader: &Shader,
+        layout: &RootLayout,
+    ) -> Result<(), Skip> {
+        let Some(t) = shader.translated() else {
+            return Err(Skip::Refused);
+        };
+        let host = &t.host;
+        host_views(host)?;
+        let words = user_words(
+            &host.user_data,
+            layout.user_data_words as usize,
+            self.roots,
+            |h| self.heap_start(h),
+            Self::buffer_address,
+        )?;
+        count(C::UnsetArgs, u64::from(words.unset));
+        count(C::OutsideHeaps, u64::from(words.outside));
+        count(C::NoAddress, u64::from(words.no_address));
+        count(C::UnknownHost, u64::from(words.unknown));
+        rec.set_user_data(self.bind, stage, 0, &words.words);
+        for (kind, slots) in view_slots(host) {
+            for &slot in slots {
+                let Some(index) = view_index(layout, slot, kind) else {
+                    continue;
+                };
+                if slot >= HOST_SLOTS {
+                    // The strides table (`host_views` let nothing else by).
+                    rec.set_root_view_range(
+                        self.bind,
+                        stage,
+                        index,
+                        self.b.strides.address,
+                        STRIDES_BYTES,
+                    );
+                    continue;
+                }
+                let biased = host
+                    .user_data
+                    .iter()
+                    .any(|u| u.slot == slot && u.root == RootType::Other(USER_VIEW_BIAS));
+                self.bind_view(snap, rec, stage, index, slot, kind, biased);
+            }
+        }
+        Ok(())
+    }
+
+    /// Root view `index` of `stage` (the title's slot `slot`) from the root
+    /// array: resolved to the card, named (and written, for a UAV), or a
+    /// null.
+    fn bind_view(
+        &self,
+        snap: &mut Arc<AddrTable>,
+        rec: &mut Recorder,
+        stage: Stage,
+        index: u32,
+        slot: u8,
+        kind: RootViewKind,
+        biased: bool,
+    ) {
+        let null = |rec: &mut Recorder| match kind {
+            RootViewKind::Cbv => rec.set_root_view(self.bind, stage, index, 0),
+            _ => rec.set_root_view_range(self.bind, stage, index, 0, 0),
+        };
+        let Some(&Root::View(address)) = self.roots.get(usize::from(slot)) else {
+            count(C::UnsetViews, 1);
+            null(rec);
+            return;
+        };
+        let Ok(r) = self.b.resolve(snap, address, None) else {
+            count(C::ViewMisses, 1);
+            null(rec);
+            return;
+        };
+        // A shader that adds the view's bias is given the view from the 16
+        // bytes below its address (`address & !15`); it adds the rest.
+        let bias = if biased { address & 15 } else { 0 };
+        let (at, room) = (r.address - bias, r.room + bias);
+        let named = Range::new(address, r.room);
+        rec.note_named(named);
+        match kind {
+            RootViewKind::Cbv => rec.set_root_view(self.bind, stage, index, at),
+            RootViewKind::Srv => rec.set_root_view_range(self.bind, stage, index, at, room),
+            RootViewKind::Uav => {
+                rec.note_gpu_write(named);
+                rec.set_root_view_range(self.bind, stage, index, at, room);
+            }
+        }
+    }
+}
+
+// ---- pipelines --------------------------------------------------------
+
+/// Why a ticket gave no pipeline.
+enum Wait {
+    /// The pool made none: the pipeline is refused.
+    Failed(String),
+    /// It did not come in time: the recording fails.
+    TimedOut(String),
+}
+
+/// The pipeline of `ticket`, waited for up to [`TICKET_LIMIT`].
+fn wait_ticket(b: &Backend, ticket: Ticket) -> Result<Pipeline, Wait> {
+    let start = Instant::now();
+    let mut waited = false;
+    loop {
+        match b.compile.get(ticket) {
+            Some(Ok(p)) => {
+                if waited {
+                    let us = start.elapsed().as_micros() as u64;
+                    count(C::Waits, 1);
+                    count_longest(us);
+                }
+                return Ok(p);
+            }
+            Some(Err(e)) => return Err(Wait::Failed(e.to_string())),
+            None => {
+                waited = true;
+                if start.elapsed() >= TICKET_LIMIT {
+                    count(C::Waits, 1);
+                    count_longest(start.elapsed().as_micros() as u64);
+                    return Err(Wait::TimedOut(format!(
+                        "no pipeline for ticket {} after {TICKET_LIMIT:?}",
+                        ticket.0
+                    )));
+                }
+                std::thread::sleep(Duration::from_micros(200));
+            }
+        }
+    }
+}
+
+// ---- Execute ----------------------------------------------------------
+
+/// `ExecuteCommandLists[X]` on a queue of `kind`: each list's recording goes
+/// to the submitter, in the title's order. A list that has none (made before
+/// the backend, still open, failed, or named again) is skipped and counted.
+pub(crate) fn execute(b: &'static Backend, kind: QueueKind, lists: &[This]) {
+    let mut recs = Vec::new();
+    let mut holds = Vec::new();
+    for &list in lists {
+        if list.is_null() {
+            continue;
+        }
+        let Some(mut side) = crate::list::vk_side(list) else {
+            count(C::NotVk, 1);
+            continue;
+        };
+        match side.take() {
+            Take::Ready(r, held) => {
+                recs.push(*r);
+                holds.extend(held);
+            }
+            Take::Twice => {
+                count(C::Twice, 1);
+                say_once(
+                    &TWICE_SAID,
+                    "a list executed twice without a Reset is refused",
+                );
+            }
+            Take::NotClosed => {
+                count(C::NotClosed, 1);
+                say_once(&OPEN_SAID, "a list executed while still open is skipped");
+            }
+            Take::Failed(why) => {
+                count(C::FailedLists, 1);
+                tracing::warn!(%why, "vk: a list whose recording failed is skipped");
+            }
+        }
+    }
+    if recs.is_empty() {
+        return;
+    }
+    let n = recs.len() as u64;
+    match b
+        .submit
+        .submit(&b.dev, kind, recs, crate::frame::current() as u32)
+    {
+        Ok(epoch) => {
+            count(C::Executed, n);
+            // The lists hold their textures until what they recorded has
+            // run (the P2b contract); the drop may run under the
+            // submitter's lock, which the textures' dead queue allows.
+            if !holds.is_empty() {
+                b.submit
+                    .retire()
+                    .after(epoch, Box::new(move || drop(holds)));
+            }
+        }
+        Err(e) => {
+            count(C::SubmitErrors, 1);
+            tracing::error!(error = %e, lists = n, "vk: the submitter refused lists");
+        }
+    }
+    log_now();
+}
+
+static TWICE_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static OPEN_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn say_once(flag: &std::sync::atomic::AtomicBool, what: &str) {
+    if !flag.swap(true, Relaxed) {
+        tracing::warn!("vk: {what} (said once)");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::OnceLock;
+
+    use victory_shader::HwStage;
+
+    use super::*;
+    use crate::fence::FENCE_IIDS;
+    use crate::list::{ALLOCATOR_IIDS, LIST_IIDS};
+    use crate::object::{HRESULT, Iid, S_OK, slot};
+    use crate::pipeline::{
+        Bytecode, ComputeHead, PIPELINE_IIDS, StreamDesc, Translated, create_compute,
+        create_stream, prime_translation,
+    };
+    use crate::queue::for_tests::{execute_lists, queue};
+
+    const MIB: usize = 1 << 20;
+
+    // --- fixtures ----------------------------------------------------------------------------
+
+    // DXIL of two tiny compute shaders (SM 6.6), compiled once with the Windows SDK's dxc 1.9
+    // (`-T cs_6_6 -E main`) from this source (ours, not a title's):
+    //
+    //   table: cbuffer UserData : register(b0, space0) { uint4 ud0; uint4 ud1; };
+    //          RWByteAddressBuffer rootDst : register(u2, space1);
+    //          [numthreads(64,1,1)] void main(uint3 t : SV_DispatchThreadID)
+    //          { RWByteAddressBuffer tab = ResourceDescriptorHeap[ud1.x >> 5];
+    //            tab.Store(t.x * 4, t.x * ud0.x + ud0.y);
+    //            rootDst.Store(t.x * 4, ud0.z + t.x); }
+    //   bias:  cbuffer UserData : register(b0, space0) { uint4 ud; };
+    //          ByteAddressBuffer src : register(t3, space1);
+    //          RWByteAddressBuffer dst : register(u2, space1);
+    //          [numthreads(8,1,1)] void main(uint3 t : SV_DispatchThreadID)
+    //          { dst.Store(t.x * 4, src.Load(ud.x + t.x * 4)); }
+    //
+    // The user data is the b0 of space 0, the root views the registers of space 1 by the title's
+    // root slot (`table`: constants in slot 0, a table in slot 1, a UAV in slot 2; `bias`: an SRV
+    // in slot 3 whose address bias is user data 0, a UAV in slot 2): the binding model of
+    // `victory_vk::shader::dxil`.
+    /// 3504 bytes.
+    const CS_TABLE: &str = "\
+        445842433394c372457f1230c63e6b1b01d8958d01000000b00d0000070000003c0000004c0000005c0000006c000000\
+        f40000002c0700004807000053464930080000000000000200000000495347310800000000000000080000004f534731\
+        0800000000000000080000005053563080000000340000000000000000000000000000000000000000000000ffffffff\
+        050000000000000000000000400000000100000001000000010000000200000018000000020000000000000000000000\
+        000000000d00000000000000070000000100000002000000020000000b0000000000000008000000006d61696e000000\
+        000000005354415430060000660005008c0100004458494c0601000010000000180600004243c0de210c000083010000\
+        0b82200002000000130000000781239141c80449061032399201840c250508191e048b628014450242920b42a4103214\
+        3808184b0a32528848901420434688a500193242e4480e909122c4504151818ce183e58a042946065118000008000000\
+        1b8ce0ffffffff074002a80d84f0ffffffff03206d3086ffffffff1f0009a800491800000300000013826042204c0806\
+        00000000892000003300000032224809206485049322a484049322e384a19014124c8a8c0b84a44c10782300250014e6\
+        08c0a00c630c22730408997b86cb9fb08790fc1068868540c19923084a81c648895459c040638c318619c48e1a2e7fc2\
+        1e42f2b98d2a5662f291db46c4186314c20d34e8dd365cfe843d84e4af84e4509140a491f310d184101212c628041a28\
+        923c68b8fc097b08c95f0969439a0111630c530a34e8485407024e93a68812267f85376c22b461880849daa8a2202214\
+        0cc2c308c470882b1151074c0012b4a63d47000a00000000131472c08774608736688779680372c0870daf500e6dd00e\
+        7a500e6d000f7a300772a0077320076d900e71a0077320076d900e78a0077320076d900e7160077a300772d006e93007\
+        72a0077320076d900e7640077a600774d006e6100776a0077320076d600e7320077a300772d006e6600774a007764007\
+        6de00e78a0077160077a300772a007764007439e0008000000000000000000863c04100001000000000000000c791420\
+        00020000000000000018f2304000080000000000000030e4798000180000000000000060c82301011000000000000000\
+        c090a702022000000000000000802c1010000000321e981419114c908c092647c604431a25500c2300455016055406e5\
+        500a25511a8550200518502c9446006a807a8102020222d09e01203e0340790600000000791800006b0000001a034c90\
+        460213448f0c6feced4d0c24c625c745c60646c625e606044526864c06c7ec46e6266543104c1086638230201b848198\
+        200cc906c130288ccd6d1810829820641b0fb9b7373aa239ba09c2a04c1086658290581b1643590666681cc7013604cf\
+        0481d38854cd95c91185d1854d10066603624492610c13b021a0361000540113842de35047063341189a09c2e04c1086\
+        678230401384e49a200cd10461903628049619dac675dec7a18e2c6682304c1b14220c3231d036aef3be0dc3040663b0\
+        61302e32982008c00660c3609cc1196c08d060c33098411a90680b4b739b2074d80461a0360c6d300c1b08830d3e37d8\
+        5098c11a00d61bb048739ba39b9b200c15893437ba39267465785f73746f72652cead2dce8e636207120077390d10153\
+        074c153636bb369734b23237ba294150850ccfc5ae4c6e2eedcd6d4a403421c373b10b63b32b939b121875c8f05ce6d0\
+        c2c8cae49adec8cad8a6044819323c17b9b2b9b73ab9b1b2b9294155890ccf852e0fae2cc8cded8d2e8c2eedcd6d6e8a\
+        40066950870ccfa5cc8d4e2e0fea2dcd8d6e6e4af0065dc8f05cc6deeadce8cae4e6a60475000000791800004c000000\
+        3308801cc4e11c6614013d88433884c38c4280077978077398710ce6000fed100ef4800e330c421ec2c11dcea11c6630\
+        053d88433884831bcc033dc8433d8c033dcc788c7470077b08077948877070077a700376788770208719cc110eec900e\
+        e1300f6e300fe3f00ef0500e3310c41dde211cd8211dc2611e6630893bbc833bd04339b4033cbc833c84033bccf01476\
+        60077b680737688772680737808770908770600776280776f8057678877780875f08877118877298877998812ceef00e\
+        eee00ef5c00eec300362c8a11ce4a11ccca11ce4a11cdc611cca211cc4811dca6106d6904339c84339984339c84339b8\
+        c33894433888033b94c32fbc833cfc823bd4033bb0c30cc421077c70037a288776808719d1430ef8e006e4200ee7e006\
+        f6100ef2c00ee1900fef500ff4000000712000002000000056400d97ef3c3ed034ce044c440834c34218c1365cbef3f8\
+        4240150511950e3094840108988fdcb61974c3e53b8f2f4404301121d00c0bf1450eb321cd8034860968c3e53b8f2f44\
+        04301121d00c0bf1450e1312c06303d870f9cee34780b551454144ece444848fdcb60548c3e53b8f3f1d11010ce2e023\
+        b76d000403200d0000000000484153481400000000000000efb4670eb3ac8fe4f68e48a4aa0e1eaf4458494c60060000\
+        66000500980100004458494c0601000010000000480600004243c0de210c00008f0100000b8220000200000013000000\
+        0781239141c80449061032399201840c250508191e048b628014450242920b42a41032143808184b0a32528848901420\
+        434688a500193242e4480e909122c4504151818ce183e58a0429460651180000080000001b8ce0ffffffff074002a80d\
+        84f0ffffffff03206d3086ffffffff1f0009a800491800000300000013826042204c0806000000008920000033000000\
+        32224809206485049322a484049322e384a19014124c8a8c0b84a44c10782300250014e608c0a00c630c22730408997b\
+        86cb9fb08790fc1068868540c19923084a81c648895459c040638c318619c48e1a2e7fc21e42f2b98d2a5662f291db46\
+        c4186314c20d34e8dd365cfe843d84e4af84e4509140a491f310d184101212c628041a28923c68b8fc097b08c95f0969\
+        439a0111630c530a34e8485407024e93a68812267f85376c22b461880849daa8a22022140cc2c308c470882b1151074c\
+        0012b4a63d47000a00000000131472c08774608736688779680372c0870daf500e6dd00e7a500e6d000f7a300772a007\
+        7320076d900e71a0077320076d900e78a0077320076d900e7160077a300772d006e9300772a0077320076d900e764007\
+        7a600774d006e6100776a0077320076d600e7320077a300772d006e6600774a0077640076de00e78a0077160077a3007\
+        72a007764007439e0000000000000000000000863c04100001000000000000000c79142000020000000000000018f230\
+        4000080000000000000030e4798000180000000000000060c82301011000000000000000c090a7020220000000000000\
+        00802c100c000000321e981419114c908c092647c604431a25500c253102500465514085508001944600a81728202020\
+        02f11900ca330000791800003d0000001a034c90460213448f0c6feced4d0c24c625c745c60646c625e606044526864c\
+        06c7ec46e6266543104c1086638230201b848198200cc9066130288ccd6d18108298200cca04219b084c108665823030\
+        138404dab0280b333483f33c0fb0218026089c3441189a0d8822318a324cc08680da400051054c100480445b589adb04\
+        a18b2608833341189e0dc3360c1b0825d3b80dc585015657858dcdaecd258daccc8d6e4a105421c373b12b939b4b7b73\
+        9b12104dc8f05cecc2d8eccae4a604461d323c9739b430b232b9a637b232b6290152860ccf45ae6ceead4e6eac6c6e4a\
+        50d521c3732973a393cb837a4b73a39b9b127400791800004c0000003308801cc4e11c6614013d88433884c38c428007\
+        7978077398710ce6000fed100ef4800e330c421ec2c11dcea11c6630053d88433884831bcc033dc8433d8c033dcc788c\
+        7470077b08077948877070077a700376788770208719cc110eec900ee1300f6e300fe3f00ef0500e3310c41dde211cd8\
+        211dc2611e6630893bbc833bd04339b4033cbc833c84033bccf0147660077b6807376887726807378087709087706007\
+        76280776f8057678877780875f08877118877298877998812ceef00eeee00ef5c00eec300362c8a11ce4a11ccca11ce4\
+        a11cdc611cca211cc4811dca6106d6904339c84339984339c84339b8c33894433888033b94c32fbc833cfc823bd4033b\
+        b0c30cc421077c70037a288776808719d1430ef8e006e4200ee7e006f6100ef2c00ee1900fef500ff400000071200000\
+        2000000056400d97ef3c3ed034ce044c440834c34218c1365cbef3f84240150511950e3094840108988fdcb61974c3e5\
+        3b8f2f4404301121d00c0bf1450eb321cd8034860968c3e53b8f2f4404301121d00c0bf1450e1312c06303d870f9cee3\
+        4780b551454144ece444848fdcb60548c3e53b8f3f1d11010ce2e023b76d000403200d00612000003c0000001304412c\
+        100000000c0000003466000a76a0ec4a76a030054aa374034aa16807ca12884c091401c539844e9943c81aa27310cb72\
+        7873108aa27c000023060800826050798d9051230608008260507d8eb055230607008260208541141423060600826040\
+        9841d38d181c000882c14306921006a3090150c183230608008260a0a4c1136cdb88c10180201848677005cc88c10180\
+        20183c69701d63309a10001520329a3004250450cb19dc8881038020183070b01dc1277cdf5795c188c1018020183c6f\
+        d03569309a1008153830627000200806521c8481648d18380008820143075f508c813006633006591a20000000000000\
+    ";
+
+    /// 3620 bytes.
+    const CS_BIAS: &str = "\
+        445842438fc53c7b7e5796b3205eeb0bbf6af43f01000000240e0000070000003c0000004c0000005c0000006c000000\
+        0c010000700700008c07000053464930080000000000000000000000495347310800000000000000080000004f534731\
+        0800000000000000080000005053563098000000340000000000000000000000000000000000000000000000ffffffff\
+        050000000000000000000000080000000100000001000000010000000300000018000000020000000000000000000000\
+        000000000d00000000000000040000000100000003000000030000000b00000000000000070000000100000002000000\
+        020000000b0000000000000008000000006d61696e00000000000000535441545c06000066000500970100004458494c\
+        0601000010000000440600004243c0de210c00008e0100000b82200002000000130000000781239141c8044906103239\
+        9201840c250508191e048b628018450242920b42c41032143808184b0a32628848901420434688a500193242e4480e90\
+        1123c4504151818ce183e58a0431460651180000080000001b8ce0ffffffff074002a80d84f0ffffffff03206d3086ff\
+        ffffff1f0009a800491800000300000013826042204c080600000000892000004000000032228809206485041323a484\
+        041323e384a19014124c8c8c0b84c44c1084c1084009000ae608c0a00cc330103147809071cf70f913f610921f02cdb0\
+        102838ca020cc8300cc330180325370d973f610f21f92b21adc4e423b78d8a611886a11ccb800c83311073d470f913f6\
+        1092cf6d54b112938fdc36228661180ae10cc840cf6dc3e54fd84348fe4a480e1509441a390f114d08212161180a810c\
+        4844d241c3e54fd84348fe4a481bd20c881886c19823084a810cd450913510709834459430f91b3611da304484246d54\
+        5110110a06ca4e93a68812267f85376c22b461880849daa8a22022140cb40d2310c321ae44441d300128e8c89b230005\
+        00000000131472c08774608736688779680372c0870daf500e6dd00e7a500e6d000f7a300772a0077320076d900e71a0\
+        077320076d900e78a0077320076d900e7160077a300772d006e9300772a0077320076d900e7640077a600774d006e610\
+        0776a0077320076d600e7320077a300772d006e6600774a0077640076de00e78a0077160077a300772a007764007439e\
+        0008000000000000000000863c04100001000000000000000c79122000040000000000000018f23040000c0000000000\
+        000030e4798000180000000000000060c82301011000000000000000c090c702022000000000000000802c100e000000\
+        321e981419114c908c092647c604431a4aa0184600caa02c8aa040caa1144aa3100aa23ca81a0120b040889b01206f06\
+        80be1900d2660000791800006b0000001a034c90460213448f0c6feced4d0c24c625c745c60646c625e606044526864c\
+        06c7ec46e6266543104c1086638230201b848198200cc906c130288ccd6d181082982068198739b9b109c2a04c108665\
+        436228cbc00c8d016c089c09026771209ba39b200ccc04a1a2362c06140dd2d04cd3046c08a809c28711a99a2b93230a\
+        a30b9b200ccd06c4b02ec318306043906d209e4a032608de45a18e6c8230381384e199200cd0046188362044c718de07\
+        0661b041c0c460c3607063304110800dc086c1300333d8109cc1866128033420d11696e6364100836a8230481b063618\
+        860d84b10661d0061b8a32500360730316696e7374731384612291e646374784ae0cef8bed2d8c8c095d19ded71cdd9b\
+        5c198bba3437bab90d0a1cc4811c0c7330d0c1500743153636bb369734b23237ba294150850ccfc5ae4c6e2eedcd6d4a\
+        403421c373b10b63b32b939b121875c8f05ce6d0c2c8cae49adec8cad8a6044819323c17b9b2b9b73ab9b1b2b9298156\
+        890ccf852e0fae2cc8cded8d2e8c2eedcd6d6e8a30066850870ccfa5cc8d4e2e0fea2dcd8d6e6e4ae0065dc8f05cc6de\
+        eadce8cae4e6a60475000000791800004c0000003308801cc4e11c6614013d88433884c38c4280077978077398710ce6\
+        000fed100ef4800e330c421ec2c11dcea11c6630053d88433884831bcc033dc8433d8c033dcc788c7470077b08077948\
+        877070077a700376788770208719cc110eec900ee1300f6e300fe3f00ef0500e3310c41dde211cd8211dc2611e663089\
+        3bbc833bd04339b4033cbc833c84033bccf0147660077b680737688772680737808770908770600776280776f8057678\
+        877780875f08877118877298877998812ceef00eeee00ef5c00eec300362c8a11ce4a11ccca11ce4a11cdc611cca211c\
+        c4811dca6106d6904339c84339984339c84339b8c33894433888033b94c32fbc833cfc823bd4033bb0c30cc421077c70\
+        037a288776808719d1430ef8e006e4200ee7e006f6100ef2c00ee1900fef500ff4000000712000002000000056400d97\
+        ef3c3ed034ce044c440834c34218c1365cbef3f84240150511950e3094840108988fdcb61974c3e53b8f2f4404301121\
+        d00c0bf1450eb321cd8034860d5cc3e53b8f1f01d646150511950e30f8c86d9b00365cbef3f811606d545110113b3911\
+        e123b76d01d270f9cee34f4744008338f8c86d1b00c1004803000000000000004841534814000000000000001b9bab85\
+        a55e5821854a7b2d55a835ac4458494c9006000066000500a40100004458494c0601000010000000780600004243c0de\
+        210c00009b0100000b82200002000000130000000781239141c80449061032399201840c250508191e048b6280184502\
+        42920b42c41032143808184b0a32628848901420434688a500193242e4480e901123c4504151818ce183e58a04314606\
+        51180000080000001b8ce0ffffffff074002a80d84f0ffffffff03206d3086ffffffff1f0009a8004918000003000000\
+        13826042204c080600000000892000004000000032228809206485041323a484041323e384a19014124c8c8c0b84c44c\
+        1084c1084009000ae608c0a00cc330103147809071cf70f913f610921f02cdb0102838ca020cc8300cc330180325370d\
+        973f610f21f92b21adc4e423b78d8a611886a11ccb800c83311073d470f913f61092cf6d54b112938fdc36228661180a\
+        e10cc840cf6dc3e54fd84348fe4a480e1509441a390f114d08212161180a810c4844d241c3e54fd84348fe4a481bd20c\
+        881886c19823084a810cd450913510709834459430f91b3611da304484246d545110110a06ca4e93a68812267f85376c\
+        22b461880849daa8a22022140cb40d2310c321ae44441d300128e8c89b23000500000000131472c08774608736688779\
+        680372c0870daf500e6dd00e7a500e6d000f7a300772a0077320076d900e71a0077320076d900e78a0077320076d900e\
+        7160077a300772d006e9300772a0077320076d900e7640077a600774d006e6100776a0077320076d600e7320077a3007\
+        72d006e6600774a0077640076de00e78a0077160077a300772a007764007439e0000000000000000000000863c041000\
+        01000000000000000c79122000040000000000000018f23040000c0000000000000030e4798000180000000000000060\
+        c82301011000000000000000c090c702022000000000000000802c100c000000321e981419114c908c092647c604431a\
+        4aa0184a6204a00ccaa2080aa4100a82aa1100020b84b81900fa6600489b010079180000430000001a034c9046021344\
+        8f0c6feced4d0c24c625c745c60646c625e606044526864c06c7ec46e6266543104c1086638230201b848198200cc906\
+        6130288ccd6d18108298200cca0441ab084c1086658230301b126561866670146043f04c10b86982303413842adab028\
+        11334883334d13b021a026081f3541189c0d8862318a325cc08600db404055064c100480445b589adb04010ca409c2f0\
+        4c100668c3f00dc30642e93c30d8506c1ca08541153636bb369734b23237ba294150850ccfc5ae4c6e2eedcd6d4a4034\
+        21c373b10b63b32b939b121875c8f05ce6d0c2c8cae49adec8cad8a6044819323c17b9b2b9b73ab9b1b2b9294156870c\
+        cfa5cc8d4e2e0fea2dcd8d6e6e4a100600000000791800004c0000003308801cc4e11c6614013d88433884c38c428007\
+        7978077398710ce6000fed100ef4800e330c421ec2c11dcea11c6630053d88433884831bcc033dc8433d8c033dcc788c\
+        7470077b08077948877070077a700376788770208719cc110eec900ee1300f6e300fe3f00ef0500e3310c41dde211cd8\
+        211dc2611e6630893bbc833bd04339b4033cbc833c84033bccf0147660077b6807376887726807378087709087706007\
+        76280776f8057678877780875f08877118877298877998812ceef00eeee00ef5c00eec300362c8a11ce4a11ccca11ce4\
+        a11cdc611cca211cc4811dca6106d6904339c84339984339c84339b8c33894433888033b94c32fbc833cfc823bd4033b\
+        b0c30cc421077c70037a288776808719d1430ef8e006e4200ee7e006f6100ef2c00ee1900fef500ff400000071200000\
+        2000000056400d97ef3c3ed034ce044c440834c34218c1365cbef3f84240150511950e3094840108988fdcb61974c3e5\
+        3b8f2f4404301121d00c0bf1450eb321cd8034860d5cc3e53b8f1f01d646150511950e30f8c86d9b00365cbef3f81160\
+        6d545110113b3911e123b76d01d270f9cee34f4744008338f8c86d1b00c100480300000061200000350000001304412c\
+        100000000f00000034cc0094ec40c10e9446e906945d590a942550610a90510223004540d11c42e6cc2130ca1c42a710\
+        3507d134c73707b12c0718cc41288a1206000000230608008260608941346cd78801028020185863200d1e3662800020\
+        080616194c0318642306070082602099c1142423060600826040ac812406230607008260f0a481248cc1684200d42006\
+        57420023060700826020b141863823060a008260c0bc811508dc3406a3090130627000200806d21b700c3462e0002008\
+        06c91c5c81f109dff75966800000000000000000\
+    ";
+
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex"))
+            .collect()
+    }
+
+    fn user(index: u32, slot: u8, root: RootType, dword: u32) -> UserData {
+        UserData {
+            index,
+            slot,
+            root,
+            dword,
+        }
+    }
+
+    /// A translated compute shader of `dxil` with this user data and these root views.
+    fn translated(
+        dxil: Vec<u8>,
+        user_data: Vec<UserData>,
+        srvs: Vec<u8>,
+        uavs: Vec<u8>,
+    ) -> Translated {
+        Translated {
+            host: host_shader(dxil, user_data, srvs, uavs),
+            used: Vec::new(),
+            stores: true,
+            computed: Default::default(),
+        }
+    }
+
+    fn host_shader(
+        dxil: Vec<u8>,
+        user_data: Vec<UserData>,
+        srvs: Vec<u8>,
+        uavs: Vec<u8>,
+    ) -> HostShader {
+        HostShader {
+            stage: HwStage::Cs,
+            dxil,
+            user_data,
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: srvs,
+            root_uavs: uavs,
+            root_indexed_views: Vec::new(),
+            record_srvs: Vec::new(),
+            half_views: Vec::new(),
+        }
+    }
+
+    // --- pure helpers (CPU) ------------------------------------------------------------------
+
+    // P5, vk-lead 12-02: the user-data words of a stage as `draw::State::bind` computes
+    // them: a table is its byte offset in the heap that holds it (0 and a count when it lies in
+    // none), constants are their dwords, an argument the title did not set is 0 and counted,
+    // `ViewBias` is the root view's address & 15, a buffer-view address is the title address of
+    // the view at that table entry (low and high halves), and a shader that finds title memory
+    // by address is refused.
+    #[test]
+    fn vk_cpu_user_words_follow_the_title_roots() {
+        let heap = |h: u64| (0x1000..0x9000).contains(&h).then_some(0x1000);
+        let roots = [
+            Root::Constants(vec![7, 8, 9]),
+            Root::Table(0x1140),
+            Root::View(0x2_0000_0014),
+            Root::Table(0xdead_0000),
+            Root::None,
+        ];
+        let entry = |at: u64| (at == 0x1140 + 3 * 4).then_some(0x1_2345_6780);
+        let data = [
+            user(0, 0, RootType::Constants, 0),
+            user(1, 0, RootType::Constants, 2),
+            user(2, 1, RootType::Table, 0),
+            user(3, 2, RootType::Other(USER_VIEW_BIAS), 0),
+            user(4, 1, RootType::Other(USER_VIEW_ADDRESS), 3),
+            user(5, 1, RootType::Other(USER_VIEW_ADDRESS + 1), 3),
+            // A table outside the bound heaps, an argument not set, a constant past the end.
+            user(6, 3, RootType::Table, 0),
+            user(7, 4, RootType::Constants, 0),
+            user(8, 0, RootType::Constants, 5),
+            // A host value this build does not know.
+            user(9, 0, RootType::Other(0x1ff), 0),
+        ];
+        let w = user_words(&data, 12, &roots, heap, entry).expect("no memory path");
+        assert_eq!(
+            w.words,
+            [7, 9, 0x140, 4, 0x2345_6780, 1, 0, 0, 0, 0, 0, 0],
+            "constants, a table's offset in its heap, the view's bias, its address halves"
+        );
+        assert_eq!(
+            (w.unset, w.outside, w.no_address, w.unknown),
+            (1, 1, 0, 1),
+            "one argument not set, one table outside the heaps, one host value unknown"
+        );
+        // A buffer view that is not there reads 0 and is counted.
+        let none = |_: u64| None;
+        let w = user_words(
+            &[user(0, 1, RootType::Other(USER_VIEW_ADDRESS), 0)],
+            4,
+            &roots,
+            heap,
+            none,
+        )
+        .expect("no memory path");
+        assert_eq!((w.words[0], w.no_address), (0, 1));
+        // The memory directory's base is not supported under vk.
+        assert_eq!(
+            user_words(
+                &[user(0, 0, RootType::Other(USER_MEMORY_BASE), 0)],
+                4,
+                &roots,
+                heap,
+                none
+            ),
+            Err(Skip::MemoryPath)
+        );
+    }
+
+    // P5, vk-lead 12-02: a root view is named to the recorder by its place among the stage's
+    // root views (`RootLayout::root_views`, ordered by register then kind), not by its root slot.
+    #[test]
+    fn vk_cpu_view_index_is_the_place_among_the_root_views() {
+        let layout = RootLayout::for_title(&[1], &[3, 5], &[2], 4, true);
+        assert_eq!(view_index(&layout, 1, RootViewKind::Cbv), Some(0));
+        assert_eq!(view_index(&layout, 2, RootViewKind::Uav), Some(1));
+        assert_eq!(view_index(&layout, 3, RootViewKind::Srv), Some(2));
+        assert_eq!(view_index(&layout, 5, RootViewKind::Srv), Some(3));
+        assert_eq!(
+            view_index(&layout, 2, RootViewKind::Srv),
+            None,
+            "wrong kind"
+        );
+        assert_eq!(
+            view_index(&layout, 9, RootViewKind::Uav),
+            None,
+            "not a view"
+        );
+    }
+
+    // P5, vk-lead 12-02: the host-owned root views a shader may read: the strides table is ours
+    // to give; the memory directory (and the fault notes) are the path vk does not support yet
+    // and skip the draw as such; the other options of the D3D12 host (records, rows) are
+    // skipped as host views.
+    #[test]
+    fn vk_cpu_host_owned_root_views_are_given_or_skipped() {
+        use victory_shader::emit::{SLOT_FAULTS, SLOT_MEMORY, SLOT_RECORDS};
+        let with = |srvs: Vec<u8>, uavs: Vec<u8>| host_shader(Vec::new(), Vec::new(), srvs, uavs);
+        assert_eq!(host_views(&with(vec![3, SLOT_STRIDES], vec![2])), Ok(()));
+        assert_eq!(
+            host_views(&with(vec![SLOT_STRIDES, SLOT_MEMORY], vec![])),
+            Err(Skip::MemoryPath)
+        );
+        assert_eq!(
+            host_views(&with(vec![], vec![SLOT_FAULTS])),
+            Err(Skip::MemoryPath)
+        );
+        assert_eq!(
+            host_views(&with(vec![SLOT_RECORDS], vec![])),
+            Err(Skip::HostView)
+        );
+    }
+
+    // --- under vk, on the card ---------------------------------------------------------------
+
+    /// Runs the test in a child with the vk backend (latched once per
+    /// process). `true` in the child, where the test does its work. Run
+    /// through `gpu-test.sh` (it sets `VICTORY_GPU_LOCK`, which the child
+    /// inherits).
+    fn in_vk(name: &str) -> bool {
+        if crate::backend::selected() == crate::backend::Backend::Vk {
+            return true;
+        }
+        crate::test_child::run_in_child(
+            "vklist",
+            &["vklist::tests::gpu_vk_"],
+            &[("VICTORY_BACKEND", "vk"), ("VICTORY_VK_VVL", "1")],
+            &format!("{name}: the backend is chosen once per process"),
+        );
+        false
+    }
+
+    /// In the child: the vk backend exists, and the arena glue is attached.
+    fn backend() -> &'static Backend {
+        crate::vk_arenas::register();
+        crate::backend::vk().expect("the vk backend is made in the child")
+    }
+
+    fn vvl_clean() {
+        let (errors, _warnings, first) = victory_vk::device::take_messages();
+        assert_eq!(errors, 0, "validation errors: {first:?}");
+    }
+
+    /// 32 MiB of write-watched title memory, a class A reservation the card
+    /// imports when it first names an address in it. Never freed.
+    fn title() -> usize {
+        static AT: OnceLock<usize> = OnceLock::new();
+        *AT.get_or_init(|| {
+            backend();
+            let mem = victory_vk::platform::host_alloc(32 * MIB, true).expect("title memory");
+            assert!(mem.write_watch, "the title's memory is write-watched");
+            let (at, len) = (mem.ptr as usize, mem.len);
+            // Class A: cached private memory, reserved and committed at once.
+            crate::vk_arenas::on_reserved(at, len, 0x2004, 0x3000);
+            crate::vk_arenas::on_committed(at, len);
+            at
+        })
+    }
+
+    /// The title writes `words` at `at`.
+    fn put_words(at: usize, words: &[u32]) {
+        for (i, w) in words.iter().enumerate() {
+            // SAFETY: inside the title memory of `title`, 4-aligned, nothing else uses it.
+            unsafe { ((at + i * 4) as *mut u32).write_volatile(*w) };
+        }
+    }
+
+    /// `n` words at `at`.
+    fn get_words(at: usize, n: usize) -> Vec<u32> {
+        (0..n)
+            // SAFETY: as `put_words`.
+            .map(|i| unsafe { ((at + i * 4) as *const u32).read_volatile() })
+            .collect()
+    }
+
+    fn release(o: This) -> u32 {
+        slot::<extern "system" fn(This) -> u32>(o, 0x10)(o)
+    }
+
+    fn dev() -> This {
+        crate::device::device()
+    }
+
+    /// Whether `done` became true within `limit` (polled).
+    fn within(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+        let start = Instant::now();
+        loop {
+            if done() {
+                return true;
+            }
+            if start.elapsed() >= limit {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// A descriptor heap of the title (shader-visible views placed in title memory).
+    struct TitleHeap {
+        this: This,
+        start: u64,
+    }
+
+    impl TitleHeap {
+        fn handle(&self, i: u32) -> u64 {
+            self.start + u64::from(i) * 32
+        }
+    }
+
+    impl Drop for TitleHeap {
+        fn drop(&mut self) {
+            release(self.this);
+        }
+    }
+
+    /// `CreateDescriptorHeap` through the device's table: `count` shader-visible views placed
+    /// at `at`.
+    fn make_heap(count: u32, at: usize) -> TitleHeap {
+        #[repr(C)]
+        struct Extended {
+            kind: u32,
+            count: u32,
+            flags: u32,
+            nodes: u32,
+            address: u64,
+            size: u64,
+        }
+        let d = Extended {
+            kind: 0,
+            count,
+            flags: 1,
+            nodes: 0,
+            address: at as u64,
+            size: u64::from(count) * 32,
+        };
+        let mut out: This = std::ptr::null();
+        let create = slot::<
+            extern "system" fn(This, *const Extended, *const Iid, *mut This) -> HRESULT,
+        >(dev(), 0x70);
+        assert_eq!(
+            create(dev(), &d, &crate::descriptor::HEAP_IIDS[0], &mut out),
+            S_OK
+        );
+        let start = slot::<extern "system" fn(This) -> u64>(out, 0x48)(out);
+        TitleHeap { this: out, start }
+    }
+
+    /// `CreateUnorderedAccessView` of a raw buffer view of `words` 32-bit words at title address
+    /// `at`, as the title writes it (the placed form, the PC layout of the view).
+    fn create_raw_uav(handle: u64, at: u64, words: u32) {
+        let mut resource = [0u32; 14];
+        resource[0] = 1;
+        resource[4] = 0x10000;
+        let view: [u32; 16] = [
+            0,
+            1,
+            0,
+            0,
+            words,
+            0,
+            0,
+            0,
+            1,
+            0,
+            at as u32,
+            (at >> 32) as u32,
+            0,
+            0,
+            0,
+            0,
+        ];
+        slot::<extern "system" fn(This, *const [u32; 14], *const [u32; 16], u64)>(dev(), 0x238)(
+            dev(),
+            &resource,
+            &view,
+            handle,
+        );
+    }
+
+    /// The compute pipeline the title makes of `container`.
+    fn compute_pso(container: &[u8]) -> This {
+        let head = ComputeHead {
+            root: std::ptr::null(),
+            stage: Bytecode {
+                code: container.as_ptr(),
+                size: container.len(),
+            },
+        };
+        let mut p: This = std::ptr::null();
+        assert_eq!(
+            create_compute(std::ptr::null(), &head, &PIPELINE_IIDS[0], &mut p),
+            S_OK
+        );
+        p
+    }
+
+    // The list's methods, by their slot in the title's (older) list layout.
+    fn allocator() -> This {
+        let mut a: This = std::ptr::null();
+        let create =
+            slot::<extern "system" fn(This, u32, *const Iid, *mut This) -> HRESULT>(dev(), 0x48);
+        assert_eq!(create(dev(), 0, &ALLOCATOR_IIDS[0], &mut a), S_OK);
+        a
+    }
+    fn new_list(allocator: This, pipeline: This) -> This {
+        let mut l: This = std::ptr::null();
+        let create = slot::<
+            extern "system" fn(This, u32, u32, This, This, *const Iid, *mut This) -> HRESULT,
+        >(dev(), 0x60);
+        assert_eq!(
+            create(dev(), 0, 0, allocator, pipeline, &LIST_IIDS[0], &mut l),
+            S_OK
+        );
+        l
+    }
+    fn close(l: This) -> HRESULT {
+        slot::<extern "system" fn(This) -> HRESULT>(l, 0x48)(l)
+    }
+    fn reset(l: This, allocator: This, pipeline: This) -> HRESULT {
+        slot::<extern "system" fn(This, This, This) -> HRESULT>(l, 0x50)(l, allocator, pipeline)
+    }
+    fn dispatch(l: This, x: u32, y: u32, z: u32) {
+        slot::<extern "system" fn(This, u32, u32, u32)>(l, 0x70)(l, x, y, z);
+    }
+    fn set_pipeline(l: This, p: This) {
+        slot::<extern "system" fn(This, This)>(l, 0xc8)(l, p);
+    }
+    fn set_heaps(l: This, heaps: &[This]) {
+        slot::<extern "system" fn(This, u32, *const This)>(l, 0x100)(
+            l,
+            heaps.len() as u32,
+            heaps.as_ptr(),
+        );
+    }
+    fn compute_table(l: This, root: u32, handle: u64) {
+        slot::<extern "system" fn(This, u32, u64)>(l, 0x118)(l, root, handle);
+    }
+    fn compute_constants(l: This, root: u32, values: &[u32]) {
+        slot::<extern "system" fn(This, u32, u32, *const u32, u32)>(l, 0x138)(
+            l,
+            root,
+            values.len() as u32,
+            values.as_ptr(),
+            0,
+        );
+    }
+    fn compute_srv(l: This, root: u32, address: u64) {
+        slot::<extern "system" fn(This, u32, u64)>(l, 0x158)(l, root, address);
+    }
+    fn compute_uav(l: This, root: u32, address: u64) {
+        slot::<extern "system" fn(This, u32, u64)>(l, 0x168)(l, root, address);
+    }
+
+    /// A fence at 0.
+    fn fence() -> This {
+        let mut f: This = std::ptr::null();
+        assert_eq!(
+            crate::fence::create(std::ptr::null(), 0, 0, &FENCE_IIDS[0], &mut f),
+            S_OK
+        );
+        assert!(crate::fence::vk_of(f).is_some(), "a vk fence");
+        f
+    }
+    fn completed(f: This) -> u64 {
+        slot::<extern "system" fn(This) -> u64>(f, 0x40)(f)
+    }
+    fn queue_signal(q: This, f: This, value: u64) -> HRESULT {
+        slot::<extern "system" fn(This, This, u64) -> HRESULT>(q, 0x70)(q, f, value)
+    }
+
+    /// Executes `lists` on a new graphics queue and waits (10 s) for a title fence the queue
+    /// signals behind them.
+    fn run(lists: &[This]) {
+        let (q, f) = (queue(0), fence());
+        execute_lists(q, lists);
+        assert_eq!(queue_signal(q, f, 1), S_OK);
+        assert!(
+            within(Duration::from_secs(10), || completed(f) == 1),
+            "the lists ran and the fence reached 1"
+        );
+        for o in [f, q] {
+            assert_eq!(release(o), 0);
+        }
+    }
+
+    /// Arenas out of the pool: made less free ones. Waits (5 s) for the retire queue to bring
+    /// back what earlier submissions held, so the number is the lists alive now.
+    fn arenas_out(b: &Backend) -> usize {
+        let out = || {
+            let (made, free) = b.arenas.counts();
+            made - free
+        };
+        let _ = within(Duration::from_secs(5), || out() == 0);
+        out()
+    }
+
+    /// `PSO` of the `bias` shader (its translation primed under `name`).
+    fn bias_pso(name: &[u8]) -> This {
+        prime_translation(
+            "compute",
+            name,
+            translated(
+                hex(CS_BIAS),
+                vec![user(0, 3, RootType::Other(USER_VIEW_BIAS), 0)],
+                vec![3],
+                vec![2],
+            ),
+        );
+        compute_pso(name)
+    }
+
+    // P5, vk-lead 12-02: a list made and recorded through the vtables (root constants, a table
+    // whose entry is a UAV in the title's descriptor heap, a root UAV) dispatches a compute PSO
+    // that writes into class A memory through both. Executed on a queue, a title fence behind it
+    // reaches its value, and the bytes the shader wrote are in the title's memory. The user
+    // data is the table's byte offset (heap slot 5 = 160) and the constants; VVL clean.
+    #[test]
+    fn gpu_vk_list_dispatches_with_constants_a_table_and_a_root_uav() {
+        if !in_vk("gpu_vk_list_dispatches_with_constants_a_table_and_a_root_uav") {
+            return;
+        }
+        backend();
+        let base = title();
+        let heap = make_heap(256, base);
+        let (via_table, via_root) = (base + 0x20000, base + 0x30000);
+        put_words(via_table, &[0xdead_beef; 64]);
+        put_words(via_root, &[0xdead_beef; 64]);
+        create_raw_uav(heap.handle(5), via_table as u64, 64);
+
+        let container = b"p5 test container: table, constants and a root UAV".to_vec();
+        prime_translation(
+            "compute",
+            &container,
+            translated(
+                hex(CS_TABLE),
+                vec![
+                    user(0, 0, RootType::Constants, 0),
+                    user(1, 0, RootType::Constants, 1),
+                    user(2, 0, RootType::Constants, 2),
+                    user(4, 1, RootType::Table, 0),
+                ],
+                vec![],
+                vec![2],
+            ),
+        );
+        let pso = compute_pso(&container);
+        let before = counts();
+        let a = allocator();
+        let l = new_list(a, std::ptr::null());
+        set_pipeline(l, pso);
+        set_heaps(l, &[heap.this]);
+        compute_constants(l, 0, &[7, 100, 1000]);
+        compute_table(l, 1, heap.handle(5));
+        compute_uav(l, 2, via_root as u64);
+        dispatch(l, 1, 1, 1);
+        assert_eq!(close(l), S_OK);
+        run(&[l]);
+
+        let want_table: Vec<u32> = (0..64).map(|i| i * 7 + 100).collect();
+        let want_root: Vec<u32> = (0..64).map(|i| 1000 + i).collect();
+        assert_eq!(get_words(via_table, 64), want_table, "through the table");
+        assert_eq!(get_words(via_root, 64), want_root, "through the root UAV");
+        let after = counts();
+        assert_eq!(after.dispatches - before.dispatches, 1);
+        assert_eq!(after.executed - before.executed, 1);
+        assert_eq!(after.skipped, before.skipped, "nothing skipped");
+        assert_eq!(
+            after.unset_args, before.unset_args,
+            "every argument was set"
+        );
+        assert_eq!(after.outside_heaps, before.outside_heaps);
+        assert_eq!(after.view_misses, before.view_misses);
+        for o in [l, a, pso] {
+            assert_eq!(release(o), 0);
+        }
+        drop(heap);
+        vvl_clean();
+    }
+
+    // P5, vk-lead 12-02: a list executed twice without a Reset is refused (counted, nothing
+    // submitted the second time); a Reset then a new recording works and runs; a list released
+    // unsubmitted, open or closed, and one reset while closed, give their arena back to the pool
+    // (`CmdArenaPool::counts`).
+    #[test]
+    fn gpu_vk_a_list_runs_once_per_recording_and_gives_its_arena_back() {
+        if !in_vk("gpu_vk_a_list_runs_once_per_recording_and_gives_its_arena_back") {
+            return;
+        }
+        let b = backend();
+        let base = title();
+        let (src, dst) = (base + 0x40000, base + 0x41000);
+        put_words(src, &(0..32).map(|i| 0x500 + i).collect::<Vec<_>>());
+        put_words(dst, &[0; 8]);
+        let pso = bias_pso(b"p5 test container: bias (twice)");
+        let a = allocator();
+        let record = |l: This| {
+            compute_srv(l, 3, src as u64);
+            compute_uav(l, 2, dst as u64);
+            dispatch(l, 1, 1, 1);
+            assert_eq!(close(l), S_OK);
+        };
+
+        // Released unsubmitted, open then closed: the arena is back at once.
+        assert_eq!(arenas_out(b), 0);
+        let l = new_list(a, pso);
+        assert_eq!(
+            b.arenas.counts().0 - b.arenas.counts().1,
+            1,
+            "a recording holds one"
+        );
+        assert_eq!(release(l), 0);
+        assert_eq!(
+            arenas_out(b),
+            0,
+            "an open list released gives its arena back"
+        );
+        let l = new_list(a, pso);
+        record(l);
+        assert_eq!(
+            b.arenas.counts().0 - b.arenas.counts().1,
+            1,
+            "a closed one still holds it"
+        );
+        assert_eq!(release(l), 0);
+        assert_eq!(
+            arenas_out(b),
+            0,
+            "a closed list released gives its arena back"
+        );
+        // Reset while closed: the old recording goes, a new one holds one arena.
+        let l = new_list(a, pso);
+        record(l);
+        assert_eq!(reset(l, a, pso), S_OK);
+        assert_eq!(
+            b.arenas.counts().0 - b.arenas.counts().1,
+            1,
+            "the reset begins one"
+        );
+        assert_eq!(close(l), S_OK);
+        assert_eq!(release(l), 0);
+        assert_eq!(arenas_out(b), 0, "a reset closed list gave its arena back");
+
+        // Executed: runs once; named again without a Reset it is refused and counted.
+        let before = counts();
+        let l = new_list(a, pso);
+        record(l);
+        run(&[l]);
+        assert_eq!(
+            get_words(dst, 8),
+            (0..8).map(|i| 0x500 + i).collect::<Vec<_>>()
+        );
+        let n = counts();
+        assert_eq!(
+            (n.executed - before.executed, n.twice - before.twice),
+            (1, 0)
+        );
+        let (q, f) = (queue(0), fence());
+        execute_lists(q, &[l]);
+        assert_eq!(queue_signal(q, f, 1), S_OK);
+        assert!(within(Duration::from_secs(10), || completed(f) == 1));
+        let n = counts();
+        assert_eq!(
+            (n.executed - before.executed, n.twice - before.twice),
+            (1, 1),
+            "the second Execute is refused, not run"
+        );
+        // The same list twice in one call: once.
+        // Reset and record again: it runs again.
+        put_words(dst, &[0; 8]);
+        assert_eq!(reset(l, a, pso), S_OK);
+        record(l);
+        run(&[l, l]);
+        let n = counts();
+        assert_eq!(
+            (n.executed - before.executed, n.twice - before.twice),
+            (2, 2),
+            "a recorded list runs, and named twice in a call it runs once"
+        );
+        assert_eq!(
+            get_words(dst, 8),
+            (0..8).map(|i| 0x500 + i).collect::<Vec<_>>()
+        );
+        for o in [l, f, q, a, pso] {
+            assert_eq!(release(o), 0);
+        }
+        vvl_clean();
+    }
+
+    // P5, vk-lead 12-02: `ViewBias` for root views at addresses ending in 4 and c (the RT
+    // builder's counters): the shader is given the view from the 16 bytes below the address
+    // and the bias (4, 12) as user data, and reads the dword the title's address names.
+    #[test]
+    fn gpu_vk_root_views_at_unaligned_addresses_get_their_bias() {
+        if !in_vk("gpu_vk_root_views_at_unaligned_addresses_get_their_bias") {
+            return;
+        }
+        backend();
+        let base = title();
+        let src = base + 0x50000;
+        let (dst1, dst2) = (base + 0x51000, base + 0x52000);
+        put_words(src, &(0..32).map(|i| 0x1000 + i).collect::<Vec<_>>());
+        put_words(dst1, &[0xdead_beef; 8]);
+        put_words(dst2, &[0xdead_beef; 8]);
+        let pso = bias_pso(b"p5 test container: bias");
+        let a = allocator();
+        let l = new_list(a, pso);
+        for (view, dst) in [(src + 4, dst1), (src + 0xc, dst2)] {
+            compute_srv(l, 3, view as u64);
+            compute_uav(l, 2, dst as u64);
+            dispatch(l, 1, 1, 1);
+        }
+        assert_eq!(close(l), S_OK);
+        run(&[l]);
+        assert_eq!(
+            get_words(dst1, 8),
+            (0..8).map(|i| 0x1001 + i).collect::<Vec<_>>(),
+            "a view at an address ending in 4"
+        );
+        assert_eq!(
+            get_words(dst2, 8),
+            (0..8).map(|i| 0x1003 + i).collect::<Vec<_>>(),
+            "a view at an address ending in c"
+        );
+        for o in [l, a, pso] {
+            assert_eq!(release(o), 0);
+        }
+        vvl_clean();
+    }
+
+    // --- P5b: fixed state, targets and draws ---------------------------------------------------
+
+    // DXIL of a vertex and a pixel shader (SM 6.0), compiled once with the Windows SDK's dxc 1.9
+    // (`-T vs_6_0` and `-T ps_6_0`, entry `main`) from this source (ours, not a title's):
+    //
+    //   vs: cbuffer UserData : register(b0, space0) { uint4 ud; };
+    //       float4 main(uint id : SV_VertexID) : SV_Position
+    //       { float x = (id == 1) ? 3.0 : -1.0;
+    //         float y = (ud.x == 0) ? ((id == 2) ? 3.0 : -1.0) : ((id == 2) ? 2.0 : 0.0);
+    //         return float4(x, y, 0.0, 1.0); }
+    //   ps: cbuffer UserData : register(b0, space0) { uint4 ud; };
+    //       float4 main(float4 p : SV_Position) : SV_Target0
+    //       { return float4(asfloat(ud.x), asfloat(ud.y), asfloat(ud.z), asfloat(ud.w)); }
+    //
+    // The vertex shader's triangle covers all of clip space (`ud.x == 0`) or its top half (y from
+    // 0 to 1); no vertex buffer. The pixel shader writes the colour its user data holds.
+    /// 3460 bytes.
+    const VS_TRI: &str = "\
+        44584243fe0bf73da5f98f9b27fa8901b867c5e901000000840d0000070000003c0000004c00000088000000c4000000\
+        6c010000400700005c070000534649300800000001000000000000004953473134000000010000000800000000000000\
+        2800000000000000060000000100000000000000010100000000000053565f5665727465784944004f53473134000000\
+        01000000080000000000000028000000000000000100000003000000000000000f0000000000000053565f506f736974\
+        696f6e0050535630a0000000340000000100000000000000000000000000000000000000ffffffff0100000001010001\
+        01000000000000000000000000000000010000000100000018000000020000000000000000000000000000000d000000\
+        0000000008000000006d61696e0000000100000000000000100000000000000000000000010041010100000000000000\
+        0000000001004403030400000300000000000000000000000000000053544154cc05000060000100730100004458494c\
+        0001000010000000b40500004243c0de210c00006a0100000b82200002000000130000000781239141c8044906103239\
+        9201840c250508191e048b628014450242920b42a41032143808184b0a32528848901420434688a500193242e4480e90\
+        9122c4504151818ce183e58a0429460651180000080000001b8ce0ffffffff074002a80d84f0ffffffff03206d3086ff\
+        ffffff1f0009a800491800000300000013826042204c080600000000892000002000000032224809206485049322a484\
+        049322e384a19014124c8a8c0b84a44c10602300250014e608c0608e0029c6186390416506a018608c410ea1a386cb9f\
+        b087907c6ea38a95987ce4b61131c61844ee192e7fc21e42f243a019160205ab106ab0416d8e2028061b648c47702060\
+        1881180e712522ea800940c1249a03638e001400131472c08774608736688779680372c0870daf500e6dd00e7a500e6d\
+        000f7a300772a0077320076d900e71a0077320076d900e78a0077320076d900e7160077a300772d006e9300772a00773\
+        20076d900e7640077a600774d006e6100776a0077320076d600e7320077a300772d006e6600774a0077640076de00e78\
+        a0077160077a300772a007764007439e0008000000000000000000863c05100001000000000000000c79102000040000\
+        000000000018f23440000c0000000000000030e48180001800000000000000200b0400000f000000321e981419114c90\
+        8c092647c604431a253002500c055206e5500aa55108e55122444aa10446004aa20c0a816e21509d01203bd6101003d1\
+        1900000079180000780000001a034c90460213448f0c6feced4d0c24c625c745c60646c625e606044526864c06c7ec46\
+        e6266543104c1086628230181b8481d820100405bbb909c2706c180e849820541791aab93239a230bab009c2806c4008\
+        65218881013604cd0602001c6082406514eac82608433241189409c2b04c1006668230341b1024928889aaac0d02736d\
+        1808089b2008c00660c3406cdb8680db300c5a3741b0b00dc147a22d2ccd8dcb94d59755991c5d195e12d10481802608\
+        44b42120260884b44190860d0b21066340066560060319106670061b0234e03265f505f536974697f6e6364120a60902\
+        414d10886a8230381b04c90d362c841aac011b94411b0c6d4098c11b6c08e060c3900671004c102e6b8340ccc186420b\
+        033978e8808619db5b18dd1c8b34b739bab909c2f0904873a39ba3319776f6c54646632eedec6b8e6e836207c31de041\
+        1e487a30ec8155858dcdaecd258daccc8d6e4a105421c373b12b939b4b7b739b12104dc8f05cecc2d8eccae4a604451d\
+        323c9739b430b232b9a637b232b6290152860ccf45ae6ceead4e6eac6c6e4ae05422c373a1cb832b0b72737ba30ba34b\
+        7b739b9b22605d1d323c17bbb4b2bb24b229ba30bab229c157870ccfa5cc8d4e2e0fea2dcd8d6e6e4a40075dc8f05cc6\
+        deeadce8cae4e6a6047b0000791800004c0000003308801cc4e11c6614013d88433884c38c4280077978077398710ce6\
+        000fed100ef4800e330c421ec2c11dcea11c6630053d88433884831bcc033dc8433d8c033dcc788c7470077b08077948\
+        877070077a700376788770208719cc110eec900ee1300f6e300fe3f00ef0500e3310c41dde211cd8211dc2611e663089\
+        3bbc833bd04339b4033cbc833c84033bccf0147660077b680737688772680737808770908770600776280776f8057678\
+        877780875f08877118877298877998812ceef00eeee00ef5c00eec300362c8a11ce4a11ccca11ce4a11cdc611cca211c\
+        c4811dca6106d6904339c84339984339c84339b8c33894433888033b94c32fbc833cfc823bd4033bb0c30cc421077c70\
+        037a288776808719d1430ef8e006e4200ee7e006f6100ef2c00ee1900fef500ff4000000712000001400000036b00d97\
+        ef3cbe1050454144a5030c25610002e623b76d04d270f9cee30b11014c440834c34258c0345cbef3f88b030c62f35093\
+        8fdcb60954c3e53b8f2f4d4e44a0d4f450935fdcb601100c8034000000000000484153481400000000000000c5dd6ed0\
+        5b5fbc692d1b1ebfddc3bd2c4458494c2006000060000100880100004458494c0001000010000000080600004243c0de\
+        210c00007f0100000b82200002000000130000000781239141c80449061032399201840c250508191e048b6280144502\
+        42920b42a41032143808184b0a32528848901420434688a500193242e4480e909122c4504151818ce183e58a04294606\
+        51180000080000001b8ce0ffffffff074002a80d84f0ffffffff03206d3086ffffffff1f0009a8004918000003000000\
+        13826042204c080600000000892000002100000032224809206485049322a484049322e384a19014124c8a8c0b84a44c\
+        10642300250014e608c0608e0029c6186390416506a018608c410ea1a386cb9fb087907c6ea38a95987ce4b61131c618\
+        44ee192e7fc21e42f243a019160205ab106ab0416d8e2028061b648c477020601881180e712522ea800940c1249a0363\
+        8e00148600000000131472c08774608736688779680372c0870daf500e6dd00e7a500e6d000f7a300772a0077320076d\
+        900e71a0077320076d900e78a0077320076d900e7160077a300772d006e9300772a0077320076d900e7640077a600774\
+        d006e6100776a0077320076d600e7320077a300772d006e6600774a0077640076de00e78a0077160077a300772a00776\
+        4007439e0000000000000000000000863c05100001000000000000000c79102000040000000000000018f23440000c00\
+        00000000000030e48180001800000000000000200b0400000d000000321e981419114c908c092647c604431a25300250\
+        12c5502065501e444aa10446004aa20c0a816e21901d6b088881ea0c0000000079180000520000001a034c9046021344\
+        8f0c6feced4d0c24c625c745c60646c625e606044526864c06c7ec46e6266543104c1086628230181b848198200cc706\
+        613028d8cd4d100664c38024c404a1a2084c10866403422c0c410c0db02170361000f00013046bda104413040120d116\
+        96e6c665caeacbaa4c8eae0c2f89688240301304a2d910101304c299200cca06411b362c44655d58365c44b66d08382e\
+        53565f506f736974696f6e1304e2992010d00481882608c3b241d0c460c342781f186061308401918dc186800c360c5d\
+        190013844bda201067b0a198283380d0a00a1b9b5d9b4b1a59991bdd9420a84286e76257263797f6e63625209a90e1b9\
+        d885b1d995c94d098c3a64782e7368616465724d6f64656c5382a40c199e8b5cd9dc5b9ddc58d9dc94e0a94386e76297\
+        567697443645174657362588ea90e1b994b9d1c9e541bda5b9d1cd4d09d00000791800004c0000003308801cc4e11c66\
+        14013d88433884c38c4280077978077398710ce6000fed100ef4800e330c421ec2c11dcea11c6630053d88433884831b\
+        cc033dc8433d8c033dcc788c7470077b08077948877070077a700376788770208719cc110eec900ee1300f6e300fe3f0\
+        0ef0500e3310c41dde211cd8211dc2611e6630893bbc833bd04339b4033cbc833c84033bccf0147660077b6807376887\
+        72680737808770908770600776280776f8057678877780875f08877118877298877998812ceef00eeee00ef5c00eec30\
+        0362c8a11ce4a11ccca11ce4a11cdc611cca211cc4811dca6106d6904339c84339984339c84339b8c33894433888033b\
+        94c32fbc833cfc823bd4033bb0c30cc421077c70037a288776808719d1430ef8e006e4200ee7e006f6100ef2c00ee190\
+        0fef500ff4000000712000001400000036b00d97ef3cbe1050454144a5030c25610002e623b76d04d270f9cee30b1101\
+        4c440834c34258c0345cbef3f88b030c62f350938fdcb60954c3e53b8f2f4d4e44a0d4f450935fdcb601100c80340000\
+        612000003a0000001304412c1000000014000000344aa1e40a6106a0ec8a804811d01b01a0334600822088ffc208c018\
+        01088220fe8d11802008926040788c0004411004411004459018230041100441100441fe5fc608401004411004411004\
+        891100002306090082600085c1a37c5f3262900020080645193c6000069833dc108801184c37204b306270002008068d\
+        1940c4188c2604c0704350066030dc60486030ddc02cc174c3a208d30d42405c706ec4200140100c9037e0d6600dc620\
+        19314800100403e40db83558033208460c120004c10079036e0dd6c09a460c120004c10079036e0dd6200c2404000000\
+        00000000\
+    ";
+
+    /// 3180 bytes.
+    const PS_COLOR: &str = "\
+        44584243a5899884f318d440fc43056c5b4728be010000006c0c0000070000003c0000004c00000088000000c4000000\
+        6c010000dc060000f8060000534649300800000000000000000000004953473134000000010000000800000000000000\
+        28000000000000000100000003000000000000000f0000000000000053565f506f736974696f6e004f53473134000000\
+        01000000080000000000000028000000000000004000000003000000000000000f0000000000000053565f5461726765\
+        7400000050535630a0000000340000000000000000000000000000000000000000000000ffffffff0000000001010001\
+        01000000000000000000000000000000010000000100000018000000020000000000000000000000000000000d000000\
+        0000000008000000006d61696e0000000100000000000000100000000000000000000000010044030304000000000000\
+        000000000100441003000000000000000000000000000000000000005354415468050000600000005a0100004458494c\
+        0001000010000000500500004243c0de210c0000510100000b82200002000000130000000781239141c8044906103239\
+        9201840c250508191e048b628014450242920b42a41032143808184b0a32528848901420434688a500193242e4480e90\
+        9122c4504151818ce183e58a0429460651180000060000001b88e0ffffffff0740da6008ffffffff3f00125001000000\
+        49180000020000001382604220000000892000001e00000032224809206485049322a484049322e384a19014124c8a8c\
+        0b84a44c10542300250014e608c0608e009901280618639042e6a8e1f227ec21249fdba86225261fb96d448c3106917b\
+        86cb9fb08790fc1068868540412a041a6ad09a23088aa10619a3911b0818462086435c89883a6002501049a6c1000000\
+        131472c08774608736688779680372c0870daf500e6dd00e7a500e6d000f7a300772a0077320076d900e71a007732007\
+        6d900e78a0077320076d900e7160077a300772d006e9300772a0077320076d900e7640077a600774d006e6100776a007\
+        7320076d600e7320077a300772d006e6600774a0077640076de00e78a0077160077a300772a007764007439e00080000\
+        00000000000000863c06100001000000000000000c79162000040000000000000018f238400008000000000000009005\
+        020000000e000000321e981419114c908c092647c604431a253002500c055206e5500aa55108e541a424caa01046000a\
+        84e40c00cd1900a26319040100000000791800006c0000001a034c90460213448f0c6feced4d0c24c625c745c60646c6\
+        25e606044526864c06c7ec46e6266543104c1006628230141b8481d820100405b8b909c2606c180e8498204c1491aab9\
+        3239a230bab009c2706c400865218881013604cd0602001c6082204d14eac82608033241189209c2a04c108665823030\
+        1b1024928889aaac0d02736d1808089b2008c00660c3406cdb8680db300c5a3741a0aa0dc147a22d2ccd8dcb94d517d4\
+        db5c1a5dda9bdb0481702608c4b32120260804344120a20d0b210663400665600683191067006c08d080c994d5175598\
+        dc5919dd048190260843b34190d860c342a8c118ac41199cc16006c419b4c186c00d360c69f006c086420b0338780016\
+        696e73747334e6d2cebee6e8361072c0067360556163b36b7349232b73a39b120455c8f05ceccae4e6d2dedca6044413\
+        323c17bb3036bb32b9294151870ccf650e2d8cac4caee98dac8c6d4a809421c373912b9b7bab931b2b9b9b123895c8f0\
+        5ce8f2e0ca82dcdcdee8c2e8d2dedce6a6085857870ccfc52eadec2e896c8a2e8cae6c4af0d521c3732973a393cb837a\
+        4b73a39b9b12c04117323c97b1b73a37ba32b9b929c11c00791800004c0000003308801cc4e11c6614013d88433884c3\
+        8c4280077978077398710ce6000fed100ef4800e330c421ec2c11dcea11c6630053d88433884831bcc033dc8433d8c03\
+        3dcc788c7470077b08077948877070077a700376788770208719cc110eec900ee1300f6e300fe3f00ef0500e3310c41d\
+        de211cd8211dc2611e6630893bbc833bd04339b4033cbc833c84033bccf0147660077b68073768877268073780877090\
+        8770600776280776f8057678877780875f08877118877298877998812ceef00eeee00ef5c00eec300362c8a11ce4a11c\
+        cca11ce4a11cdc611cca211cc4811dca6106d6904339c84339984339c84339b8c33894433888033b94c32fbc833cfc82\
+        3bd4033bb0c30cc421077c70037a288776808719d1430ef8e006e4200ee7e006f6100ef2c00ee1900fef500ff4000000\
+        712000001000000026b00d97ef3cbe1050454144a5030c25610002e623b76d03d270f9cee30b11014c440834c3425840\
+        355cbef3f8d2e444044a4d0f35f9c56d1b00c10048030000000000004841534814000000000000005c8971a5eb7e373c\
+        5a754ac3e4b23cd24458494c6c050000600000005b0100004458494c0001000010000000540500004243c0de210c0000\
+        520100000b82200002000000130000000781239141c80449061032399201840c250508191e048b628014450242920b42\
+        a41032143808184b0a32528848901420434688a500193242e4480e909122c4504151818ce183e58a0429460651180000\
+        060000001b88e0ffffffff0740da6008ffffffff3f001250010000004918000002000000138260422000000089200000\
+        1e00000032224809206485049322a484049322e384a19014124c8a8c0b84a44c10542300250014e608c0608e00990128\
+        0618639042e6a8e1f227ec21249fdba86225261fb96d448c3106917b86cb9fb08790fc1068868540412a041a6ad09a23\
+        088aa10619a3911b0818462086435c89883a6002501049a6c1000000131472c08774608736688779680372c0870daf50\
+        0e6dd00e7a500e6d000f7a300772a0077320076d900e71a0077320076d900e78a0077320076d900e7160077a300772d0\
+        06e9300772a0077320076d900e7640077a600774d006e6100776a0077320076d600e7320077a300772d006e6600774a0\
+        077640076de00e78a0077160077a300772a007764007439e0000000000000000000000863c0610000100000000000000\
+        0c79162000040000000000000018f238400008000000000000009005020000000c000000321e981419114c908c092647\
+        c604431a2530025012c5502065501e444aa20c0a6104a04068ce00101dcb200800000000791800004d0000001a034c90\
+        460213448f0c6feced4d0c24c625c745c60646c625e606044526864c06c7ec46e6266543104c1006628230141b848198\
+        200cc606613028c0cd4d108663c38024c4046182084c10066403422c0c410c0db02170361000f00013042ada10441304\
+        0120d11696e6c665caea0bea6d2e8d2eedcd6d82402c130482d910101304a2992010ce8685a8ac0bcb868cd0800dc1c6\
+        64caea8b2a4ceeac8c6e82403c13842199200cca06e103830d0bd1591ea60d19a185c186400c360cdc18001b8a892203\
+        08a8c2c666d7e6924656e646372508aa90e1b9d895c9cda5bdb94d09882664782e76616c7665725302a30e199ecb1c5a\
+        1859995cd31b5919db9420294386e7225736f75627375636372578ea90e1b9d8a595dd25914dd185d1954d09a23a6478\
+        2e656e747279506f696e747353023200791800004c0000003308801cc4e11c6614013d88433884c38c42800779780773\
+        98710ce6000fed100ef4800e330c421ec2c11dcea11c6630053d88433884831bcc033dc8433d8c033dcc788c7470077b\
+        08077948877070077a700376788770208719cc110eec900ee1300f6e300fe3f00ef0500e3310c41dde211cd8211dc261\
+        1e6630893bbc833bd04339b4033cbc833c84033bccf0147660077b680737688772680737808770908770600776280776\
+        f8057678877780875f08877118877298877998812ceef00eeee00ef5c00eec300362c8a11ce4a11ccca11ce4a11cdc61\
+        1cca211cc4811dca6106d6904339c84339984339c84339b8c33894433888033b94c32fbc833cfc823bd4033bb0c30cc4\
+        21077c70037a288776808719d1430ef8e006e4200ee7e006f6100ef2c00ee1900fef500ff40000007120000010000000\
+        26b00d97ef3cbe1050454144a5030c25610002e623b76d03d270f9cee30b11014c440834c3425840355cbef3f8d2e444\
+        044a4d0f35f9c56d1b00c1004803000061200000200000001304412c1000000004000000344aa1e4ca8e48119400b511\
+        00000000230609008260e054c5304dc188c1018020182c571150a309017041d9d18421b8a0ec6842215c507634e1182e\
+        283b6290002008064618405d471d230609008260608401d4754c316290002008064618405dd70c230609008260608401\
+        d47556800000000000000000\
+    ";
+
+    // P5, vk-lead 12-02: a D3D12 viewport is given to Vulkan with a negative height (y = top +
+    // height), the depth range as given; a scissor rectangle is an offset and an extent (empty
+    // for an empty or inverted one).
+    #[test]
+    fn vk_cpu_viewports_have_a_negative_height_and_scissors_are_rectangles() {
+        let v = viewport(&D3D12_VIEWPORT {
+            TopLeftX: 10.0,
+            TopLeftY: 20.0,
+            Width: 640.0,
+            Height: 360.0,
+            MinDepth: 0.25,
+            MaxDepth: 0.75,
+        });
+        assert_eq!(
+            (v.x, v.y, v.width, v.height, v.min_depth, v.max_depth),
+            (10.0, 380.0, 640.0, -360.0, 0.25, 0.75)
+        );
+        let s = scissor(&RECT {
+            left: 1,
+            top: 2,
+            right: 11,
+            bottom: 5,
+        });
+        assert_eq!(
+            (s.offset.x, s.offset.y, s.extent.width, s.extent.height),
+            (1, 2, 10, 3)
+        );
+        let empty = scissor(&RECT {
+            left: 9,
+            top: 9,
+            right: 3,
+            bottom: 9,
+        });
+        assert_eq!((empty.extent.width, empty.extent.height), (0, 0));
+    }
+
+    // P5, vk-lead 12-02: the title's topologies map to Vulkan's; the console's rectangle list is
+    // drawn as triangles by the pipeline's rectangle stage; fans, line loops, quads, quad strips,
+    // patches and a topology never set are refused (skipped with a count).
+    #[test]
+    fn vk_cpu_topologies_map_and_the_unsupported_are_refused() {
+        use vk::PrimitiveTopology as T;
+        assert_eq!(vk_topology(1), Some(T::POINT_LIST));
+        assert_eq!(vk_topology(2), Some(T::LINE_LIST));
+        assert_eq!(vk_topology(3), Some(T::LINE_STRIP));
+        assert_eq!(vk_topology(4), Some(T::TRIANGLE_LIST));
+        assert_eq!(vk_topology(5), Some(T::TRIANGLE_STRIP));
+        assert_eq!(vk_topology(12), Some(T::TRIANGLE_LIST_WITH_ADJACENCY));
+        assert_eq!(vk_topology(RECTANGLES), Some(T::TRIANGLE_LIST));
+        // The console's fan (6), line loop (18), quads (19), quad strip (20); a patch list; none.
+        for t in [6, 18, 19, 20, 33, 0] {
+            assert_eq!(vk_topology(t), None, "topology {t}");
+        }
+    }
+
+    // P5, vk-lead 12-02: the slice of a texture a render target or depth view covers, from the
+    // title's description words (D3D12_RENDER_TARGET_VIEW_DESC / D3D12_DEPTH_STENCIL_VIEW_DESC).
+    #[test]
+    fn vk_cpu_target_view_slices_follow_the_d3d12_descriptions() {
+        let s = |mip, first, layers, array| Slice {
+            mip,
+            first,
+            layers,
+            array,
+        };
+        // Render targets: 2-D (a mip), 2-D array (mip, first, size), multisampled array (first,
+        // size), 3-D (mip, first slice, count), the multisampled and unknown ones (the whole).
+        assert_eq!(rtv_slice(&[28, 4, 3, 0, 0, 0]), s(3, 0, 1, false));
+        assert_eq!(rtv_slice(&[28, 5, 1, 2, 3, 0]), s(1, 2, 3, true));
+        assert_eq!(rtv_slice(&[28, 7, 4, 2, 0, 0]), s(0, 4, 2, true));
+        assert_eq!(rtv_slice(&[28, 8, 2, 5, 7, 0]), s(2, 5, 7, true));
+        assert_eq!(rtv_slice(&[28, 6, 0, 0, 0, 0]), s(0, 0, 1, false));
+        assert_eq!(rtv_slice(&[28, 0, 9, 9, 9, 9]), s(0, 0, 1, false));
+        // Depth views have their flags before the fields.
+        assert_eq!(dsv_slice(&[45, 3, 0, 2, 0, 0]), s(2, 0, 1, false));
+        assert_eq!(dsv_slice(&[45, 4, 0, 1, 2, 3]), s(1, 2, 3, true));
+        assert_eq!(dsv_slice(&[45, 6, 0, 3, 2, 0]), s(0, 3, 2, true));
+        assert_eq!(dsv_slice(&[45, 5, 0, 7, 7, 7]), s(0, 0, 1, false));
+    }
+
+    // --- P5b on the card ------------------------------------------------------------------------
+
+    fn put(buf: &mut [u8], at: usize, v: u32) {
+        buf[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    fn words(w: &[u32]) -> Vec<u8> {
+        w.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    /// A stream of subobjects, each `(type, offset of its data, data)` in a slot of the size
+    /// the title's streams give it.
+    fn stream_of(subs: &[(u32, usize, Vec<u8>)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (kind, at, data) in subs {
+            let (len, _) = crate::pipeline::subobject(*kind).expect("a sized subobject");
+            let mut s = vec![0u8; len];
+            s[..4].copy_from_slice(&kind.to_le_bytes());
+            s[*at..*at + data.len()].copy_from_slice(data);
+            out.extend(s);
+        }
+        out
+    }
+
+    /// A shader subobject's data: the bytecode's pointer and size.
+    fn bytecode(code: &[u8]) -> Vec<u8> {
+        let mut d = (code.as_ptr() as u64).to_le_bytes().to_vec();
+        d.extend((code.len() as u64).to_le_bytes());
+        d
+    }
+
+    /// D3D12_BLEND_DESC with the defaults in all eight targets (blending off, all channels).
+    fn blend_default() -> Vec<u8> {
+        let mut b = vec![0u8; 328];
+        for i in 0..8 {
+            let at = 8 + i * 40;
+            for (field, v) in [(8, 2), (12, 1), (16, 1), (20, 2), (24, 1), (28, 1), (32, 4)] {
+                put(&mut b, at + field, v);
+            }
+            b[at + 36] = 0xf;
+        }
+        b
+    }
+
+    /// D3D12_DEPTH_STENCIL_DESC1 with the depth and stencil tests off.
+    fn depth_off() -> Vec<u8> {
+        let mut b = vec![0u8; 56];
+        put(&mut b, 8, 4);
+        b[16] = 0xff;
+        b[17] = 0xff;
+        for face in 0..2 {
+            for (k, v) in [1u32, 1, 1, 8].into_iter().enumerate() {
+                put(&mut b, 20 + face * 16 + k * 4, v);
+            }
+        }
+        b
+    }
+
+    /// The translation of a stage of `dxil` whose user data are root constants: `user_data`
+    /// is `(root slot, dword)` per user-data word, in order.
+    fn translated_stage(stage: HwStage, dxil: Vec<u8>, user_data: &[(u8, u32)]) -> Translated {
+        Translated {
+            host: HostShader {
+                stage,
+                dxil,
+                user_data: user_data
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &(slot, dword))| user(i as u32, slot, RootType::Constants, dword))
+                    .collect(),
+                samplers: Vec::new(),
+                static_samplers: Vec::new(),
+                root_cbvs: Vec::new(),
+                root_srvs: Vec::new(),
+                root_uavs: Vec::new(),
+                root_indexed_views: Vec::new(),
+                record_srvs: Vec::new(),
+                half_views: Vec::new(),
+            },
+            used: Vec::new(),
+            stores: true,
+            computed: Default::default(),
+        }
+    }
+
+    /// The graphics pipeline the title makes of the triangle shaders: no culling, no depth,
+    /// no blending, a triangle list declared into one RGBA8 target. Root constants: slot 0
+    /// is the vertex shader's `ud.x` (0: covers all, 1: the top half), slot 1 the pixel
+    /// shader's colour (four floats as bits).
+    fn triangle_pso(tag: &str) -> This {
+        let vs = format!("p5 test container: triangle vertex {tag}").into_bytes();
+        let ps = format!("p5 test container: triangle pixel {tag}").into_bytes();
+        prime_translation(
+            "vertex",
+            &vs,
+            translated_stage(HwStage::Vs, hex(VS_TRI), &[(0, 0)]),
+        );
+        prime_translation(
+            "pixel",
+            &ps,
+            translated_stage(
+                HwStage::Ps,
+                hex(PS_COLOR),
+                &[(1, 0), (1, 1), (1, 2), (1, 3)],
+            ),
+        );
+        let raster = words(&[3, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0]);
+        let mut targets = words(&[28, 0, 0, 0, 0, 0, 0, 0]);
+        targets.extend(1u32.to_le_bytes());
+        let stream = stream_of(&[
+            (1, 8, bytecode(&vs)),
+            (2, 8, bytecode(&ps)),
+            (8, 4, blend_default()),
+            (9, 4, u32::MAX.to_le_bytes().to_vec()),
+            (10, 4, raster),
+            (21, 4, depth_off()),
+            (14, 4, 3u32.to_le_bytes().to_vec()),
+            (15, 4, targets),
+            (16, 4, 0u32.to_le_bytes().to_vec()),
+            (17, 4, words(&[1, 0])),
+        ]);
+        let desc = StreamDesc {
+            size: stream.len(),
+            stream: stream.as_ptr(),
+        };
+        let mut p: This = std::ptr::null();
+        assert_eq!(
+            create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p),
+            S_OK
+        );
+        p
+    }
+
+    /// A committed 64 x 64 render target texture of DXGI `format` (the title's
+    /// `CreateCommittedResource`, the description's words).
+    fn render_target(format: u32) -> This {
+        let heap: [u32; 5] = [1, 0, 0, 0, 0];
+        let mut desc = [0u32; 14];
+        desc[0] = 3; // 2-D
+        desc[4] = 64; // width (low word of 64 bits)
+        desc[6] = 64; // height
+        desc[7] = 1 | 1 << 16; // one slice, one mip
+        desc[8] = format;
+        desc[9] = 1; // samples
+        desc[12] = 1; // allow render target
+        let mut out: This = std::ptr::null();
+        let create = slot::<
+            extern "system" fn(
+                This,
+                *const [u32; 5],
+                u32,
+                *const [u32; 14],
+                u32,
+                *const u8,
+                *const Iid,
+                *mut This,
+            ) -> HRESULT,
+        >(dev(), 0xd8);
+        assert_eq!(
+            create(
+                dev(),
+                &heap,
+                0,
+                &desc,
+                0,
+                std::ptr::null(),
+                &crate::resource::PAGEABLE_IIDS[0],
+                &mut out
+            ),
+            S_OK
+        );
+        out
+    }
+
+    /// `CreateRenderTargetView` of `resource` at a descriptor slot of ours (`words`: the
+    /// description, none: the whole texture in its own format); returns the slot's handle.
+    fn make_rtv(resource: This, words: Option<[u32; 6]>, slot_memory: &mut Vec<u8>) -> u64 {
+        slot_memory.resize(256, 0);
+        let handle = slot_memory.as_mut_ptr() as u64;
+        slot::<extern "system" fn(This, This, *const [u32; 6], u64)>(dev(), 0xa0)(
+            dev(),
+            resource,
+            words.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
+            handle,
+        );
+        handle
+    }
+
+    fn set_targets(l: This, handle: &u64) {
+        slot::<extern "system" fn(This, u32, *const u64, i32, *const u64)>(l, 0x190)(
+            l,
+            1,
+            handle,
+            0,
+            std::ptr::null(),
+        );
+    }
+    fn set_topology(l: This, topology: u32) {
+        slot::<extern "system" fn(This, u32)>(l, 0xa0)(l, topology);
+    }
+    fn set_viewport(l: This, v: [f32; 6]) {
+        slot::<extern "system" fn(This, u32, *const [f32; 6])>(l, 0xa8)(l, 1, &v);
+    }
+    fn set_scissor(l: This, r: [i32; 4]) {
+        slot::<extern "system" fn(This, u32, *const [i32; 4])>(l, 0xb0)(l, 1, &r);
+    }
+    fn graphics_constants(l: This, root: u32, values: &[u32]) {
+        slot::<extern "system" fn(This, u32, u32, *const u32, u32)>(l, 0x140)(
+            l,
+            root,
+            values.len() as u32,
+            values.as_ptr(),
+            0,
+        );
+    }
+    fn draw(l: This, vertices: u32) {
+        slot::<extern "system" fn(This, u32, u32, u32, u32)>(l, 0x60)(l, vertices, 1, 0, 0);
+    }
+
+    /// The colour as the pixel shader's user data.
+    fn color(r: f32, g: f32, b: f32, a: f32) -> [u32; 4] {
+        [r.to_bits(), g.to_bits(), b.to_bits(), a.to_bits()]
+    }
+
+    /// Draws into the bound target: a triangle over all of it in `under`, then one over its
+    /// top half in `over`.
+    fn two_triangles(l: This, under: [u32; 4], over: [u32; 4]) {
+        for (variant, colour) in [(0, under), (1, over)] {
+            graphics_constants(l, 0, &[variant]);
+            graphics_constants(l, 1, &colour);
+            draw(l, 3);
+        }
+    }
+
+    /// The 64 x 64 texels of `resource`'s vk texture, read back by a copy once the card is
+    /// idle (the images rest in GENERAL).
+    fn read_back(b: &Backend, resource: This) -> Vec<u8> {
+        let vt = crate::vk_tex::global()
+            .lookup(&TexKey::Resource(resource as usize))
+            .expect("the resource has its vk texture");
+        let image = vt.texture().image;
+        let dev = &b.dev;
+        let len = 64 * 64 * 4;
+        let back = dev
+            .buffer(
+                len,
+                vk::BufferUsageFlags::TRANSFER_DST,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )
+            .expect("a readback buffer");
+        dev.once(|cb| {
+            let region = [vk::BufferImageCopy::default()
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .image_extent(vk::Extent3D {
+                    width: 64,
+                    height: 64,
+                    depth: 1,
+                })];
+            // SAFETY: both live until the wait inside `once`; the image has TRANSFER_SRC.
+            unsafe {
+                dev.device.cmd_copy_image_to_buffer(
+                    cb,
+                    image,
+                    vk::ImageLayout::GENERAL,
+                    back.buffer,
+                    &region,
+                )
+            };
+            dev.host_read_barrier(cb);
+        })
+        .expect("the copy runs (10 s limit)");
+        let out: Vec<u8> = back.words().iter().flat_map(|w| w.to_le_bytes()).collect();
+        dev.free(&back);
+        out
+    }
+
+    /// The four bytes of texel (`x`, `y`).
+    fn texel(image: &[u8], x: usize, y: usize) -> [u8; 4] {
+        let at = (y * 64 + x) * 4;
+        [image[at], image[at + 1], image[at + 2], image[at + 3]]
+    }
+
+    // P5, vk-lead 12-02: a list made through the vtables draws into a P2b texture (a render
+    // target view of a committed texture, made on first use). A triangle over all of clip space
+    // in red, then one over the top half in green; read back by a copy, the top 32 rows are
+    // green and the bottom 32 red (the orientation: the title's clip y up is the image's
+    // row 0, by the viewport's negative height). VVL clean.
+    #[test]
+    fn gpu_vk_a_triangle_into_a_render_target_lands_in_the_right_rows() {
+        if !in_vk("gpu_vk_a_triangle_into_a_render_target_lands_in_the_right_rows") {
+            return;
+        }
+        let b = backend();
+        let (rt, mut rtv_memory) = (render_target(28), Vec::new());
+        let handle = make_rtv(rt, Some([28, 4, 0, 0, 0, 0]), &mut rtv_memory);
+        let pso = triangle_pso("rows");
+        let a = allocator();
+        let l = new_list(a, pso);
+        let before = counts();
+        set_targets(l, &handle);
+        set_viewport(l, [0.0, 0.0, 64.0, 64.0, 0.0, 1.0]);
+        set_scissor(l, [0, 0, 64, 64]);
+        set_topology(l, 4);
+        set_pipeline(l, pso);
+        two_triangles(l, color(1.0, 0.0, 0.0, 1.0), color(0.0, 1.0, 0.0, 1.0));
+        assert_eq!(close(l), S_OK);
+        run(&[l]);
+        let image = read_back(b, rt);
+        let (red, green) = ([255, 0, 0, 255], [0, 255, 0, 255]);
+        for x in [0, 8, 31, 32, 56, 63] {
+            for y in [0, 8, 31] {
+                assert_eq!(texel(&image, x, y), green, "the top half at ({x}, {y})");
+            }
+            for y in [32, 40, 63] {
+                assert_eq!(texel(&image, x, y), red, "the bottom half at ({x}, {y})");
+            }
+        }
+        let after = counts();
+        assert_eq!(after.draws - before.draws, 2);
+        assert_eq!(after.skipped, before.skipped, "nothing skipped");
+        assert_eq!(after.target_failures, before.target_failures);
+        for o in [l, a, pso, rt] {
+            assert_eq!(release(o), 0);
+        }
+        vvl_clean();
+    }
+
+    // P5, vk-lead 12-02: one PSO drawn into two sets of target formats (RGBA8 and BGRA8) asks
+    // the compile pool for two pipelines (P4's cache: a repeat of a set asks for none) and the
+    // pixels are right in both: red is [255, 0, 0, 255] in memory in the first and
+    // [0, 0, 255, 255] in the second.
+    #[test]
+    fn gpu_vk_one_pso_into_two_format_sets_makes_two_pipelines() {
+        if !in_vk("gpu_vk_one_pso_into_two_format_sets_makes_two_pipelines") {
+            return;
+        }
+        let b = backend();
+        let (rgba, bgra) = (render_target(28), render_target(87));
+        let (mut m0, mut m1) = (Vec::new(), Vec::new());
+        // One described, one not (the whole texture in its own format).
+        let (h0, h1) = (
+            make_rtv(rgba, Some([28, 4, 0, 0, 0, 0]), &mut m0),
+            make_rtv(bgra, None, &mut m1),
+        );
+        let pso = triangle_pso("formats");
+        let asks = || crate::pipeline::vk_of(pso).expect("a vk PSO").pool_asks();
+        assert_eq!(asks(), 0, "no pipeline before a draw");
+        let a = allocator();
+        let l = new_list(a, pso);
+        set_viewport(l, [0.0, 0.0, 64.0, 64.0, 0.0, 1.0]);
+        set_scissor(l, [0, 0, 64, 64]);
+        set_topology(l, 4);
+        set_pipeline(l, pso);
+        let (red, blue) = (color(1.0, 0.0, 0.0, 1.0), color(0.0, 0.0, 1.0, 1.0));
+        set_targets(l, &h0);
+        two_triangles(l, red, blue);
+        assert_eq!(asks(), 1, "the first set asked once");
+        set_targets(l, &h1);
+        two_triangles(l, red, blue);
+        assert_eq!(asks(), 2, "the second set asked once more");
+        set_targets(l, &h0);
+        two_triangles(l, red, blue);
+        assert_eq!(asks(), 2, "a repeat of a set asks for nothing");
+        assert_eq!(close(l), S_OK);
+        run(&[l]);
+        let (first, second) = (read_back(b, rgba), read_back(b, bgra));
+        // Red under blue's top half: RGBA memory is r, g, b, a; BGRA's is b, g, r, a.
+        assert_eq!(texel(&first, 8, 8), [0, 0, 255, 255], "RGBA, top");
+        assert_eq!(texel(&first, 8, 56), [255, 0, 0, 255], "RGBA, bottom");
+        assert_eq!(texel(&second, 8, 8), [255, 0, 0, 255], "BGRA, top");
+        assert_eq!(texel(&second, 8, 56), [0, 0, 255, 255], "BGRA, bottom");
+        for o in [l, a, pso, rgba, bgra] {
+            assert_eq!(release(o), 0);
+        }
+        vvl_clean();
+    }
+}

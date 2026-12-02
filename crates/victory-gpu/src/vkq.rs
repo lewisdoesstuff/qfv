@@ -10,9 +10,9 @@
 //! after that never look for the backend again (the title spins on
 //! `GetCompletedValue`).
 //!
-//! What is not here: command lists (P5: `ExecuteCommandLists` counts the
-//! lists and runs nothing), timestamps (P7), page mappings (P2), present
-//! (P8).
+//! `ExecuteCommandLists` hands the lists' recordings to the submitter
+//! (`crate::vklist`, P5). What is not here: timestamps (P7), page mappings
+//! (P2), present (P8).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
@@ -238,12 +238,12 @@ pub(crate) fn note_page_call(q: &QueueVk, pages: crate::vk_pages::Pages) {
     crate::vk_pages::note_page_call(q.kind, held, pages);
 }
 
-/// Lists given to `ExecuteCommandLists[X]` under vk, counted until P5 gives
-/// them a recording.
+/// Lists named by `ExecuteCommandLists[X]` under vk (null entries too).
 static LISTS: AtomicU64 = AtomicU64::new(0);
 
-/// `ExecuteCommandLists[X]`: whether the vk backend took the call (it runs
-/// nothing yet: the lists carry no recording until P5).
+/// `ExecuteCommandLists[X]`: whether the vk backend took the call; the lists
+/// named are counted (null entries too). The recordings go to the submitter
+/// in [`execute_on`].
 pub(crate) fn execute(count: u32, lists: *const This) -> bool {
     if active().is_none() {
         return false;
@@ -251,11 +251,21 @@ pub(crate) fn execute(count: u32, lists: *const This) -> bool {
     if !lists.is_null() {
         LISTS.fetch_add(u64::from(count), Ordering::Relaxed);
     }
-    static SAID: AtomicBool = AtomicBool::new(false);
-    if !SAID.swap(true, Ordering::Relaxed) {
-        tracing::warn!(count, "vk: lists not recorded yet: P5");
-    }
     true
+}
+
+/// `ExecuteCommandLists[X]` on queue `q`: the lists' recordings go to the
+/// submitter in the title's order (`vklist::execute`, P5).
+pub(crate) fn execute_on(q: &QueueVk, count: u32, lists: *const This) {
+    if !execute(count, lists) || lists.is_null() {
+        return;
+    }
+    // SAFETY: the title passes `count` lists.
+    let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+    #[cfg(windows)]
+    crate::vklist::execute(q.b, q.kind, lists);
+    #[cfg(not(windows))]
+    let _ = (q, lists);
 }
 
 /// Lists counted by [`execute`].

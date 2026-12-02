@@ -852,6 +852,14 @@ const RTV_TAG: u32 = u32::from_le_bytes(*b"vRTV");
 const _: () = assert!(size_of::<RtvRecord>() <= 112);
 
 impl RtvRecord {
+    /// P5 (vk): the description words the title gave the view, with the
+    /// format as the title wrote it (no stand-in); `None` when it gave none
+    /// (a null description: the view is of the whole resource).
+    #[cfg(feature = "vk")]
+    pub(crate) fn words(&self) -> Option<[u32; 6]> {
+        (self.described != 0).then_some(self.desc)
+    }
+
     /// The view description in the host's type (the same layout).
     #[cfg(windows)]
     pub(crate) fn desc(
