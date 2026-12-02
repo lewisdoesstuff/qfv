@@ -33,10 +33,10 @@ use std::ffi::CStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
+use ash::vk;
 use victory_decode::pso::{InputElement, PsoState, subobject_len};
 use victory_shader::emit::StaticSampler;
 use victory_shader::{Container, FourCC};
-use victory_vk::ash::vk;
 use victory_vk::backend::Backend;
 use victory_vk::desc::SamplerDesc;
 use victory_vk::shader::cache::Key;
