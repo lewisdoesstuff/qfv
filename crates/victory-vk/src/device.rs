@@ -8,15 +8,21 @@
 //! from run to run (a change re-warms every shader, ~6 min cold). Add to it
 //! only on purpose, and say so in the commit.
 //!
-//! Before workers start (vk-lead, triage F′/D7):
-//! - features become an explicit **allowlist** (`Feats` turns on only named
-//!   features, so a driver update can't change the set; the new extensions'
-//!   features are chained: device fault, custom border colour, pageable
-//!   memory, memory priority);
-//! - the backend loads Vulkan with `VK_LOADER_LAYERS_DISABLE=~implicit~` for
-//!   itself (OBS, Steam and Nsight layers stay out) unless `VICTORY_VK_LAYERS=1`;
-//! - `Device::new` asks for the three queues of one family ([`queues`]) and
-//!   registers the fault source with `sync::set_fault_source`.
+//! Settled 12-02 (triage F′/D7, Neon's re-review):
+//! - features are an explicit **allowlist** ([`Feats::allowed`]): only the
+//!   named features, each only where the card has it. What the card has but
+//!   the list leaves off is in [`Device::dropped_features`] (printed by the
+//!   device test), so a new need is a visible decision, not drift;
+//! - the instance turns on `VK_KHR_surface` (and the platform's surface
+//!   extension) whenever it has them, since `VK_KHR_swapchain` needs it; a
+//!   device whose instance has no surface does not get `VK_KHR_swapchain`;
+//! - [`loader`] sets `VK_LOADER_LAYERS_DISABLE=~implicit~` (OBS, Steam and
+//!   Nsight layers stay out) unless `VICTORY_VK_LAYERS=1` or the variable is
+//!   already set; the validation layer is explicit, so `VICTORY_VK_VVL=1`
+//!   still works;
+//! - [`Device::new`] makes the three queues of one family
+//!   ([`queues::Queues`]) and registers the fault source with
+//!   `sync::set_fault_source`.
 //!
 //! Owner: vk-lead (hard seam: device loss, queue layout). The Win32 surface,
 //! swapchain and timeline-semaphore pieces are in [`crate::submit`] /
@@ -99,6 +105,12 @@ pub struct Feats {
     pub bary: vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR<'static>,
     pub img64: vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT<'static>,
     pub derivs: vk::PhysicalDeviceComputeShaderDerivativesFeaturesNV<'static>,
+    pub fault: vk::PhysicalDeviceFaultFeaturesEXT<'static>,
+    pub border: vk::PhysicalDeviceCustomBorderColorFeaturesEXT<'static>,
+    pub pageable: vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT<'static>,
+    pub priority: vk::PhysicalDeviceMemoryPriorityFeaturesEXT<'static>,
+    pub pos_fetch: vk::PhysicalDeviceRayTracingPositionFetchFeaturesKHR<'static>,
+    pub diag: vk::PhysicalDeviceDiagnosticsConfigFeaturesNV<'static>,
     pub heap: DescriptorHeapFeatures,
 }
 
@@ -178,7 +190,7 @@ impl Feats {
             (&raw mut self.v12).cast(),
             (&raw mut self.v13).cast(),
         ];
-        let opt: [(&str, *mut c_void); 13] = [
+        let opt: [(&str, *mut c_void); 19] = [
             // The KHR extension (promoted from NV: same structure and sType; ash 0.38 names the NV one).
             (
                 "VK_KHR_compute_shader_derivatives",
@@ -214,6 +226,21 @@ impl Feats {
             ),
             ("VK_EXT_mesh_shader", (&raw mut self.mesh).cast()),
             ("VK_KHR_maintenance5", (&raw mut self.maint5).cast()),
+            ("VK_EXT_device_fault", (&raw mut self.fault).cast()),
+            ("VK_EXT_custom_border_color", (&raw mut self.border).cast()),
+            (
+                "VK_EXT_pageable_device_local_memory",
+                (&raw mut self.pageable).cast(),
+            ),
+            ("VK_EXT_memory_priority", (&raw mut self.priority).cast()),
+            (
+                "VK_KHR_ray_tracing_position_fetch",
+                (&raw mut self.pos_fetch).cast(),
+            ),
+            (
+                "VK_NV_device_diagnostics_config",
+                (&raw mut self.diag).cast(),
+            ),
         ];
         for (name, p) in opt {
             if has(name) {
@@ -227,21 +254,218 @@ impl Feats {
         (&raw mut self.core).cast()
     }
 
-    /// Turns off what costs speed or needs other extensions, keeping what
-    /// the backend would use.
-    pub fn sanitize(&mut self) {
-        self.core.features.robust_buffer_access = 0;
-        self.v13.robust_image_access = 0;
-        self.v12.buffer_device_address_capture_replay = 0;
-        self.v12.buffer_device_address_multi_device = 0;
-        self.dbuf.descriptor_buffer_capture_replay = 0;
-        self.accel.acceleration_structure_capture_replay = 0;
-        self.accel.acceleration_structure_host_commands = 0;
-        self.robust2.robust_buffer_access2 = 0;
-        self.robust2.robust_image_access2 = 0;
-        self.mesh.multiview_mesh_shader = 0;
-        self.mesh.primitive_fragment_shading_rate_mesh_shader = 0;
-        self.heap.descriptor_heap_capture_replay = 0;
+    /// The features the backend turns on: exactly the ones named here, each
+    /// only where `have` (what the card reports) has it. Robust access,
+    /// capture/replay, host acceleration-structure commands, multiview mesh
+    /// shaders and shading-rate mesh shaders stay off (speed, or extensions
+    /// we don't enable). Adding a name changes NVIDIA's shader-cache key
+    /// (M0): say so in the commit.
+    pub fn allowed(have: &Feats) -> Box<Feats> {
+        let mut on = Box::<Feats>::default();
+        macro_rules! allow {
+            ($($s:ident . $f:ident),* $(,)?) => { $( on.$s.$f = have.$s.$f; )* };
+        }
+        macro_rules! allow_core {
+            ($($f:ident),* $(,)?) => { $( on.core.features.$f = have.core.features.$f; )* };
+        }
+        allow_core!(
+            full_draw_index_uint32,
+            image_cube_array,
+            independent_blend,
+            geometry_shader,
+            tessellation_shader,
+            sample_rate_shading,
+            dual_src_blend,
+            logic_op,
+            multi_draw_indirect,
+            draw_indirect_first_instance,
+            depth_clamp,
+            depth_bias_clamp,
+            fill_mode_non_solid,
+            depth_bounds,
+            alpha_to_one,
+            multi_viewport,
+            sampler_anisotropy,
+            texture_compression_bc,
+            occlusion_query_precise,
+            pipeline_statistics_query,
+            vertex_pipeline_stores_and_atomics,
+            fragment_stores_and_atomics,
+            shader_image_gather_extended,
+            shader_storage_image_extended_formats,
+            shader_storage_image_multisample,
+            shader_storage_image_read_without_format,
+            shader_storage_image_write_without_format,
+            shader_uniform_buffer_array_dynamic_indexing,
+            shader_sampled_image_array_dynamic_indexing,
+            shader_storage_buffer_array_dynamic_indexing,
+            shader_storage_image_array_dynamic_indexing,
+            shader_clip_distance,
+            shader_cull_distance,
+            shader_float64,
+            shader_int64,
+            shader_int16,
+            shader_resource_residency,
+            shader_resource_min_lod,
+            sparse_binding,
+            sparse_residency_buffer,
+            sparse_residency_image2_d,
+            sparse_residency_image3_d,
+            sparse_residency_aliased,
+            variable_multisample_rate,
+        );
+        allow!(
+            v11.storage_buffer16_bit_access,
+            v11.uniform_and_storage_buffer16_bit_access,
+            v11.storage_push_constant16,
+            v11.storage_input_output16,
+            v11.multiview,
+            v11.variable_pointers_storage_buffer,
+            v11.variable_pointers,
+            v11.shader_draw_parameters,
+            v12.sampler_mirror_clamp_to_edge,
+            v12.draw_indirect_count,
+            v12.storage_buffer8_bit_access,
+            v12.uniform_and_storage_buffer8_bit_access,
+            v12.storage_push_constant8,
+            v12.shader_buffer_int64_atomics,
+            v12.shader_shared_int64_atomics,
+            v12.shader_float16,
+            v12.shader_int8,
+            v12.descriptor_indexing,
+            v12.shader_uniform_texel_buffer_array_dynamic_indexing,
+            v12.shader_storage_texel_buffer_array_dynamic_indexing,
+            v12.shader_uniform_buffer_array_non_uniform_indexing,
+            v12.shader_sampled_image_array_non_uniform_indexing,
+            v12.shader_storage_buffer_array_non_uniform_indexing,
+            v12.shader_storage_image_array_non_uniform_indexing,
+            v12.shader_uniform_texel_buffer_array_non_uniform_indexing,
+            v12.shader_storage_texel_buffer_array_non_uniform_indexing,
+            v12.descriptor_binding_sampled_image_update_after_bind,
+            v12.descriptor_binding_storage_image_update_after_bind,
+            v12.descriptor_binding_storage_buffer_update_after_bind,
+            v12.descriptor_binding_uniform_texel_buffer_update_after_bind,
+            v12.descriptor_binding_storage_texel_buffer_update_after_bind,
+            v12.descriptor_binding_update_unused_while_pending,
+            v12.descriptor_binding_partially_bound,
+            v12.descriptor_binding_variable_descriptor_count,
+            v12.runtime_descriptor_array,
+            v12.sampler_filter_minmax,
+            v12.scalar_block_layout,
+            v12.uniform_buffer_standard_layout,
+            v12.shader_subgroup_extended_types,
+            v12.separate_depth_stencil_layouts,
+            v12.host_query_reset,
+            v12.timeline_semaphore,
+            v12.buffer_device_address,
+            v12.vulkan_memory_model,
+            v12.vulkan_memory_model_device_scope,
+            v12.vulkan_memory_model_availability_visibility_chains,
+            v12.shader_output_viewport_index,
+            v12.shader_output_layer,
+            v12.subgroup_broadcast_dynamic_id,
+            v13.inline_uniform_block,
+            v13.pipeline_creation_cache_control,
+            v13.shader_demote_to_helper_invocation,
+            v13.shader_terminate_invocation,
+            v13.subgroup_size_control,
+            v13.compute_full_subgroups,
+            v13.synchronization2,
+            v13.shader_zero_initialize_workgroup_memory,
+            v13.dynamic_rendering,
+            v13.shader_integer_dot_product,
+            v13.maintenance4,
+            dbuf.descriptor_buffer,
+            dbuf.descriptor_buffer_image_layout_ignored,
+            dbuf.descriptor_buffer_push_descriptors,
+            mutable.mutable_descriptor_type,
+            shader_object.shader_object,
+            gpl.graphics_pipeline_library,
+            accel.acceleration_structure,
+            accel.descriptor_binding_acceleration_structure_update_after_bind,
+            ray_query.ray_query,
+            robust2.null_descriptor,
+            eds3.extended_dynamic_state3_depth_clamp_enable,
+            eds3.extended_dynamic_state3_polygon_mode,
+            eds3.extended_dynamic_state3_rasterization_samples,
+            eds3.extended_dynamic_state3_sample_mask,
+            eds3.extended_dynamic_state3_alpha_to_coverage_enable,
+            eds3.extended_dynamic_state3_alpha_to_one_enable,
+            eds3.extended_dynamic_state3_logic_op_enable,
+            eds3.extended_dynamic_state3_color_blend_enable,
+            eds3.extended_dynamic_state3_color_blend_equation,
+            eds3.extended_dynamic_state3_color_write_mask,
+            eds3.extended_dynamic_state3_depth_clip_enable,
+            eds3.extended_dynamic_state3_provoking_vertex_mode,
+            eds3.extended_dynamic_state3_depth_clip_negative_one_to_one,
+            mesh.task_shader,
+            mesh.mesh_shader,
+            mesh.mesh_shader_queries,
+            maint5.maintenance5,
+            bary.fragment_shader_barycentric,
+            img64.shader_image_int64_atomics,
+            img64.sparse_image_int64_atomics,
+            derivs.compute_derivative_group_quads,
+            derivs.compute_derivative_group_linear,
+            fault.device_fault,
+            fault.device_fault_vendor_binary,
+            border.custom_border_colors,
+            border.custom_border_color_without_format,
+            pageable.pageable_device_local_memory,
+            priority.memory_priority,
+            pos_fetch.ray_tracing_position_fetch,
+            diag.diagnostics_config,
+            heap.descriptor_heap,
+        );
+        on
+    }
+
+    /// Features `have` reports that [`Feats::allowed`] leaves off, as
+    /// `struct.field` (from the structures' `Debug` text).
+    pub fn dropped(have: &Feats, on: &Feats) -> Vec<String> {
+        fn diff(name: &str, a: String, b: String, out: &mut Vec<String>) {
+            for (x, y) in a.lines().zip(b.lines()) {
+                if x != y && !x.contains("p_next") && x.trim_end().ends_with(": 1,") {
+                    let field = x.trim().split(':').next().unwrap_or("?");
+                    out.push(format!("{name}.{field}"));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        macro_rules! each {
+            ($($s:ident),*) => { $( diff(stringify!($s), format!("{:#?}", have.$s), format!("{:#?}", on.$s), &mut out); )* };
+        }
+        diff(
+            "core",
+            format!("{:#?}", have.core.features),
+            format!("{:#?}", on.core.features),
+            &mut out,
+        );
+        each!(
+            v11,
+            v12,
+            v13,
+            dbuf,
+            mutable,
+            shader_object,
+            gpl,
+            accel,
+            ray_query,
+            robust2,
+            eds3,
+            mesh,
+            maint5,
+            bary,
+            img64,
+            derivs,
+            fault,
+            border,
+            pageable,
+            priority,
+            pos_fetch,
+            diag
+        );
+        out
     }
 }
 
@@ -252,6 +476,16 @@ pub fn loader() -> Result<&'static ash::Entry, String> {
     static ENTRY: std::sync::OnceLock<Result<ash::Entry, String>> = std::sync::OnceLock::new();
     ENTRY
         .get_or_init(|| {
+            // Implicit layers (OBS, Steam, Nsight overlays) stay out of the
+            // backend unless asked for; the validation layer is explicit.
+            if std::env::var_os("VK_LOADER_LAYERS_DISABLE").is_none()
+                && !std::env::var("VICTORY_VK_LAYERS").is_ok_and(|v| v == "1")
+            {
+                // SAFETY: done once, before the loader is loaded and before
+                // any Vulkan call reads the environment; nothing else in the
+                // process writes this variable.
+                unsafe { std::env::set_var("VK_LOADER_LAYERS_DISABLE", "~implicit~") };
+            }
             // SAFETY: loads the system's Vulkan loader (vulkan-1.dll / libvulkan.so.1).
             unsafe { ash::Entry::load() }.map_err(|e| format!("no Vulkan loader: {e}"))
         })
@@ -265,14 +499,17 @@ pub struct Device {
     pub pdev: vk::PhysicalDevice,
     pub device: ash::Device,
     pub family: u32,
+    /// The graphics queue (= `queues.graphics`; one-shot submits use it).
     pub queue: vk::Queue,
-    /// A second queue of the same family (sparse binds beside work), if any.
-    pub queue2: Option<vk::Queue>,
+    /// The three queues of [`Device::family`].
+    pub queues: queues::Queues,
     pub props: vk::PhysicalDeviceProperties,
     pub mem: vk::PhysicalDeviceMemoryProperties,
     pub exts: BTreeSet<String>,
     pub enabled: Vec<String>,
     pub feats: Box<Feats>,
+    /// Features the card has that [`Feats::allowed`] leaves off.
+    pub dropped_features: Vec<String>,
     pub vvl: bool,
     messenger: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
     pool: vk::CommandPool,
@@ -339,6 +576,28 @@ impl Device {
             }
             layers.push(layer.as_ptr());
             inst_exts.push(ash::ext::debug_utils::NAME.as_ptr());
+        }
+        // VK_KHR_swapchain needs VK_KHR_surface on the instance (VUID 01840).
+        // SAFETY: plain query.
+        let inst_have: BTreeSet<String> =
+            unsafe { entry.enumerate_instance_extension_properties(None) }
+                .map_err(|e| e.to_string())?
+                .iter()
+                .filter_map(|e| {
+                    e.extension_name_as_c_str()
+                        .ok()
+                        .map(|n| n.to_string_lossy().into_owned())
+                })
+                .collect();
+        let mut surface = false;
+        for &name in
+            std::iter::once(&ash::khr::surface::NAME).chain(crate::platform::surface_extensions())
+        {
+            let n = name.to_string_lossy();
+            if inst_have.contains(n.as_ref()) && !inst_exts.contains(&name.as_ptr()) {
+                inst_exts.push(name.as_ptr());
+                surface |= name == ash::khr::surface::NAME;
+            }
         }
         let app = vk::ApplicationInfo::default()
             .application_name(c"victory")
@@ -407,8 +666,8 @@ impl Device {
                 })
                 .collect();
         let has = |n: &str| exts.contains(n);
-        let mut feats = Box::<Feats>::default();
-        let head = feats.link(&has, o.heap);
+        let mut have_feats = Box::<Feats>::default();
+        let head = have_feats.link(&has, o.heap);
         // SAFETY: a valid chain of out structures.
         unsafe {
             instance.get_physical_device_features2(
@@ -416,11 +675,13 @@ impl Device {
                 &mut *(head as *mut vk::PhysicalDeviceFeatures2<'static>),
             )
         };
-        feats.sanitize();
+        let mut feats = Feats::allowed(&have_feats);
+        let dropped_features = Feats::dropped(&have_feats, &feats);
         let head = feats.link(&has, o.heap);
         let mut enabled: Vec<String> = WANTED
             .iter()
             .filter(|n| has(n))
+            .filter(|n| surface || **n != "VK_KHR_swapchain")
             .map(|s| (*s).to_owned())
             .collect();
         if o.heap && has("VK_EXT_descriptor_heap") {
@@ -431,16 +692,9 @@ impl Device {
             .map(|n| CString::new(n.as_str()).unwrap())
             .collect();
         let name_ptrs: Vec<*const c_char> = names.iter().map(|n| n.as_ptr()).collect();
-        // SAFETY: plain query.
-        let families = unsafe { instance.get_physical_device_queue_family_properties(pdev) };
-        let want =
-            vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE | vk::QueueFlags::SPARSE_BINDING;
-        let family = families
-            .iter()
-            .position(|f| f.queue_flags.contains(want))
-            .ok_or("no graphics+compute+sparse queue family")? as u32;
-        let count = families[family as usize].queue_count.min(2);
-        let prio = [1.0f32, 1.0];
+        let (family, count) =
+            queues::Queues::find(&instance, pdev).map_err(|e| format!("queues: {e}"))?;
+        let prio = [1.0f32; 3];
         let qci = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family)
             .queue_priorities(&prio[..count as usize])];
@@ -451,10 +705,8 @@ impl Device {
         // SAFETY: valid create info; the feature chain lives in `feats`.
         let device = unsafe { instance.create_device(pdev, &dci, None) }
             .map_err(|e| format!("device: {e}"))?;
-        // SAFETY: queues we asked for.
-        let queue = unsafe { device.get_device_queue(family, 0) };
-        // SAFETY: as above.
-        let queue2 = (count > 1).then(|| unsafe { device.get_device_queue(family, 1) });
+        let queues = queues::Queues::get(&device, family, count);
+        let queue = queues.graphics;
         let pci = vk::CommandPoolCreateInfo::default()
             .queue_family_index(family)
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
@@ -469,6 +721,11 @@ impl Device {
             .then(|| ash::khr::acceleration_structure::Device::new(&instance, &device));
         let host_mem = on("VK_EXT_external_memory_host")
             .then(|| ash::ext::external_memory_host::Device::new(&instance, &device));
+        crate::sync::set_fault_source(crate::sync::FaultSource {
+            device: device.clone(),
+            fault: (on("VK_EXT_device_fault") && feats.fault.device_fault != 0)
+                .then(|| ash::ext::device_fault::Device::new(&instance, &device)),
+        });
         Ok(Device {
             entry,
             instance,
@@ -476,12 +733,13 @@ impl Device {
             device,
             family,
             queue,
-            queue2,
+            queues,
             props,
             mem,
             exts,
             enabled,
             feats,
+            dropped_features,
             vvl,
             messenger,
             pool,
@@ -634,6 +892,41 @@ impl Device {
         } else {
             format!("{v:#x}")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::testkit::Kit;
+
+    /// The device comes up VVL-clean with the allowlist, the surface rule and
+    /// the frozen extension set; prints what the card has that the allowlist
+    /// leaves off.
+    #[test]
+    fn vk_gpu_device_is_vvl_clean_with_the_allowlist() {
+        let Some(k) = Kit::for_test() else { return };
+        let d = &k.dev;
+        eprintln!(
+            "{} ({}): enabled {:?}",
+            d.props
+                .device_name_as_c_str()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            d.driver_version(),
+            d.enabled
+        );
+        eprintln!("features the card has, left off: {:?}", d.dropped_features);
+        for n in &d.enabled {
+            assert!(
+                super::WANTED.contains(&n.as_str()) || n == "VK_EXT_descriptor_heap",
+                "{n}"
+            );
+        }
+        assert_eq!(d.feats.v12.timeline_semaphore, 1);
+        assert_eq!(d.feats.v12.buffer_device_address, 1);
+        assert_eq!(d.feats.core.features.robust_buffer_access, 0);
+        assert_eq!(d.feats.robust2.robust_buffer_access2, 0);
+        k.vvl_check().unwrap();
     }
 }
 

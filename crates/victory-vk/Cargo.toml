@@ -18,5 +18,9 @@ victory-mem = { workspace = true }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Memory", "Win32_System_Threading"] }
 
+[target.'cfg(windows)'.dev-dependencies]
+# platform.rs tests: a hidden window for the surface test.
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging"] }
+
 [lints]
 workspace = true

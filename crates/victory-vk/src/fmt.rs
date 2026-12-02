@@ -21,6 +21,16 @@ pub struct FormatInfo {
 
 /// The row for a DXGI format; `None` if the backend has no mapping (the
 /// caller reports it once per format and skips the view, never guesses).
+///
+/// - Typeless formats map to a member of their family (the image is made
+///   with [`view_family`]). Depth-stencil typeless formats and the depth or
+///   stencil read formats (`R32_FLOAT_X8X24_TYPELESS`,
+///   `X24_TYPELESS_G8_UINT`, ...) map to the depth format, with the aspect
+///   the view reads.
+/// - `block_bytes` is the DXGI size (D32S8 is 8 bytes, as the console lays
+///   it out), not the driver's.
+/// - Video, planar and legacy formats (`R1_UNORM`, the 4:2:2 packed ones,
+///   `XR_BIAS`, 100–114, 130–132, sampler feedback) are `None`.
 pub fn from_dxgi(dxgi: u32) -> Option<FormatInfo> {
     todo!("WP-01")
 }
@@ -40,7 +50,161 @@ pub fn level_bytes(f: &FormatInfo, width: u32, height: u32, depth: u32) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use ash::vk::{self, Format as F, ImageAspectFlags as A};
+
     use super::*;
+
+    const C: A = A::COLOR;
+    const DS: A = A::from_raw(A::DEPTH.as_raw() | A::STENCIL.as_raw());
+
+    /// (DXGI, VkFormat, block bytes, block size, aspect): the typed formats,
+    /// pinned.
+    const PINNED: &[(u32, F, u32, (u32, u32), A)] = &[
+        (2, F::R32G32B32A32_SFLOAT, 16, (1, 1), C),
+        (3, F::R32G32B32A32_UINT, 16, (1, 1), C),
+        (4, F::R32G32B32A32_SINT, 16, (1, 1), C),
+        (6, F::R32G32B32_SFLOAT, 12, (1, 1), C),
+        (7, F::R32G32B32_UINT, 12, (1, 1), C),
+        (8, F::R32G32B32_SINT, 12, (1, 1), C),
+        (10, F::R16G16B16A16_SFLOAT, 8, (1, 1), C),
+        (11, F::R16G16B16A16_UNORM, 8, (1, 1), C),
+        (12, F::R16G16B16A16_UINT, 8, (1, 1), C),
+        (13, F::R16G16B16A16_SNORM, 8, (1, 1), C),
+        (14, F::R16G16B16A16_SINT, 8, (1, 1), C),
+        (16, F::R32G32_SFLOAT, 8, (1, 1), C),
+        (17, F::R32G32_UINT, 8, (1, 1), C),
+        (18, F::R32G32_SINT, 8, (1, 1), C),
+        (20, F::D32_SFLOAT_S8_UINT, 8, (1, 1), DS),
+        (24, F::A2B10G10R10_UNORM_PACK32, 4, (1, 1), C),
+        (25, F::A2B10G10R10_UINT_PACK32, 4, (1, 1), C),
+        (26, F::B10G11R11_UFLOAT_PACK32, 4, (1, 1), C),
+        (28, F::R8G8B8A8_UNORM, 4, (1, 1), C),
+        (29, F::R8G8B8A8_SRGB, 4, (1, 1), C),
+        (30, F::R8G8B8A8_UINT, 4, (1, 1), C),
+        (31, F::R8G8B8A8_SNORM, 4, (1, 1), C),
+        (32, F::R8G8B8A8_SINT, 4, (1, 1), C),
+        (34, F::R16G16_SFLOAT, 4, (1, 1), C),
+        (35, F::R16G16_UNORM, 4, (1, 1), C),
+        (36, F::R16G16_UINT, 4, (1, 1), C),
+        (37, F::R16G16_SNORM, 4, (1, 1), C),
+        (38, F::R16G16_SINT, 4, (1, 1), C),
+        (40, F::D32_SFLOAT, 4, (1, 1), A::DEPTH),
+        (41, F::R32_SFLOAT, 4, (1, 1), C),
+        (42, F::R32_UINT, 4, (1, 1), C),
+        (43, F::R32_SINT, 4, (1, 1), C),
+        (45, F::D24_UNORM_S8_UINT, 4, (1, 1), DS),
+        (49, F::R8G8_UNORM, 2, (1, 1), C),
+        (50, F::R8G8_UINT, 2, (1, 1), C),
+        (51, F::R8G8_SNORM, 2, (1, 1), C),
+        (52, F::R8G8_SINT, 2, (1, 1), C),
+        (54, F::R16_SFLOAT, 2, (1, 1), C),
+        (55, F::D16_UNORM, 2, (1, 1), A::DEPTH),
+        (56, F::R16_UNORM, 2, (1, 1), C),
+        (57, F::R16_UINT, 2, (1, 1), C),
+        (58, F::R16_SNORM, 2, (1, 1), C),
+        (59, F::R16_SINT, 2, (1, 1), C),
+        (61, F::R8_UNORM, 1, (1, 1), C),
+        (62, F::R8_UINT, 1, (1, 1), C),
+        (63, F::R8_SNORM, 1, (1, 1), C),
+        (64, F::R8_SINT, 1, (1, 1), C),
+        (65, F::A8_UNORM_KHR, 1, (1, 1), C),
+        (67, F::E5B9G9R9_UFLOAT_PACK32, 4, (1, 1), C),
+        (71, F::BC1_RGBA_UNORM_BLOCK, 8, (4, 4), C),
+        (72, F::BC1_RGBA_SRGB_BLOCK, 8, (4, 4), C),
+        (74, F::BC2_UNORM_BLOCK, 16, (4, 4), C),
+        (75, F::BC2_SRGB_BLOCK, 16, (4, 4), C),
+        (77, F::BC3_UNORM_BLOCK, 16, (4, 4), C),
+        (78, F::BC3_SRGB_BLOCK, 16, (4, 4), C),
+        (80, F::BC4_UNORM_BLOCK, 8, (4, 4), C),
+        (81, F::BC4_SNORM_BLOCK, 8, (4, 4), C),
+        (83, F::BC5_UNORM_BLOCK, 16, (4, 4), C),
+        (84, F::BC5_SNORM_BLOCK, 16, (4, 4), C),
+        (85, F::R5G6B5_UNORM_PACK16, 2, (1, 1), C),
+        (86, F::A1R5G5B5_UNORM_PACK16, 2, (1, 1), C),
+        (87, F::B8G8R8A8_UNORM, 4, (1, 1), C),
+        (91, F::B8G8R8A8_SRGB, 4, (1, 1), C),
+        (95, F::BC6H_UFLOAT_BLOCK, 16, (4, 4), C),
+        (96, F::BC6H_SFLOAT_BLOCK, 16, (4, 4), C),
+        (98, F::BC7_UNORM_BLOCK, 16, (4, 4), C),
+        (99, F::BC7_SRGB_BLOCK, 16, (4, 4), C),
+        (115, F::A4R4G4B4_UNORM_PACK16, 2, (1, 1), C),
+    ];
+
+    /// (DXGI, block bytes, block size, aspect): typeless, X-channel and
+    /// depth/stencil read formats; the VkFormat is the row's choice.
+    const SIZED: &[(u32, u32, (u32, u32), A)] = &[
+        (1, 16, (1, 1), C),
+        (5, 12, (1, 1), C),
+        (9, 8, (1, 1), C),
+        (15, 8, (1, 1), C),
+        (19, 8, (1, 1), DS),
+        (21, 8, (1, 1), A::DEPTH),
+        (22, 8, (1, 1), A::STENCIL),
+        (23, 4, (1, 1), C),
+        (27, 4, (1, 1), C),
+        (33, 4, (1, 1), C),
+        (39, 4, (1, 1), C),
+        (44, 4, (1, 1), DS),
+        (46, 4, (1, 1), A::DEPTH),
+        (47, 4, (1, 1), A::STENCIL),
+        (48, 2, (1, 1), C),
+        (53, 2, (1, 1), C),
+        (60, 1, (1, 1), C),
+        (70, 8, (4, 4), C),
+        (73, 16, (4, 4), C),
+        (76, 16, (4, 4), C),
+        (79, 8, (4, 4), C),
+        (82, 16, (4, 4), C),
+        (88, 4, (1, 1), C),
+        (90, 4, (1, 1), C),
+        (92, 4, (1, 1), C),
+        (93, 4, (1, 1), C),
+        (94, 16, (4, 4), C),
+        (97, 16, (4, 4), C),
+    ];
+
+    /// May be `None` (and outside 1..=115 everything else must be).
+    const UNMAPPED_OK: &[u32] = &[
+        66, 68, 69, 89, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114,
+        130, 131, 132, 189, 190, 191,
+    ];
+
+    /// Typeless (colour) format and the typed members whose formats its list
+    /// must hold.
+    const FAMILIES: &[(u32, &[u32])] = &[
+        (1, &[2, 3, 4]),
+        (5, &[6, 7, 8]),
+        (9, &[10, 11, 12, 13, 14]),
+        (15, &[16, 17, 18]),
+        (23, &[24, 25]),
+        (27, &[28, 29, 30, 31, 32]),
+        (33, &[34, 35, 36, 37, 38]),
+        (39, &[41, 42, 43]),
+        (48, &[49, 50, 51, 52]),
+        (53, &[54, 56, 57, 58, 59]),
+        (60, &[61, 62, 63, 64]),
+        (70, &[71, 72]),
+        (73, &[74, 75]),
+        (76, &[77, 78]),
+        (79, &[80, 81]),
+        (82, &[83, 84]),
+        (90, &[87, 91]),
+        (94, &[95, 96]),
+        (97, &[98, 99]),
+    ];
+
+    const DEPTH_FORMATS: [F; 4] = [
+        F::D32_SFLOAT,
+        F::D16_UNORM,
+        F::D24_UNORM_S8_UINT,
+        F::D32_SFLOAT_S8_UINT,
+    ];
+
+    fn vk_of(dxgi: u32) -> F {
+        from_dxgi(dxgi)
+            .unwrap_or_else(|| panic!("{dxgi} unmapped"))
+            .vk
+    }
 
     #[test]
     #[ignore = "WP-01: not built yet"]
@@ -56,7 +220,125 @@ mod tests {
 
     #[test]
     #[ignore = "WP-01: not built yet"]
+    fn vk_cpu_every_title_format_is_pinned_or_sized() {
+        for &(dxgi, vk, bytes, block, aspect) in PINNED {
+            let f = from_dxgi(dxgi).unwrap_or_else(|| panic!("{dxgi} unmapped"));
+            assert_eq!(f.dxgi, dxgi);
+            assert_eq!(
+                (f.vk, f.block_bytes, f.block, f.aspect),
+                (vk, bytes, block, aspect),
+                "DXGI {dxgi}"
+            );
+        }
+        for &(dxgi, bytes, block, aspect) in SIZED {
+            let f = from_dxgi(dxgi).unwrap_or_else(|| panic!("{dxgi} unmapped"));
+            assert_eq!(f.dxgi, dxgi);
+            assert_ne!(f.vk, F::UNDEFINED, "DXGI {dxgi}");
+            assert_eq!(
+                (f.block_bytes, f.block, f.aspect),
+                (bytes, block, aspect),
+                "DXGI {dxgi}"
+            );
+            if aspect.intersects(A::DEPTH | A::STENCIL) {
+                assert!(DEPTH_FORMATS.contains(&f.vk), "DXGI {dxgi}: {:?}", f.vk);
+            }
+        }
+        assert!(from_dxgi(0).is_none(), "UNKNOWN never maps");
+        for dxgi in 1..=115 {
+            let listed = PINNED.iter().any(|p| p.0 == dxgi) || SIZED.iter().any(|p| p.0 == dxgi);
+            assert!(
+                listed || UNMAPPED_OK.contains(&dxgi),
+                "DXGI {dxgi} is in no list"
+            );
+        }
+        for dxgi in 116..=400 {
+            if !UNMAPPED_OK.contains(&dxgi) {
+                assert!(
+                    from_dxgi(dxgi).is_none(),
+                    "DXGI {dxgi} is no format: no guessing"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "WP-01: not built yet"]
     fn vk_cpu_r32_uint_lists_rgb9e5() {
         assert!(view_family(42).contains(&vk::Format::E5B9G9R9_UFLOAT_PACK32));
+        assert!(view_family(42).contains(&vk::Format::R32_UINT));
+    }
+
+    #[test]
+    #[ignore = "WP-01: not built yet"]
+    fn vk_cpu_typeless_families_hold_every_member_and_one_size() {
+        let size_of = |f: F| PINNED.iter().find(|p| p.1 == f).map(|p| (p.2, p.3));
+        for &(typeless, members) in FAMILIES {
+            let fam = view_family(typeless);
+            assert!(
+                fam.contains(&vk_of(typeless)),
+                "{typeless}: own format not listed"
+            );
+            for &m in members {
+                assert!(fam.contains(&vk_of(m)), "{typeless}: member {m} missing");
+            }
+            let mine = from_dxgi(typeless).map(|f| (f.block_bytes, f.block));
+            for &f in fam {
+                if let Some(s) = size_of(f) {
+                    assert_eq!(Some(s), mine, "{typeless}: {f:?} has another size");
+                }
+                assert!(
+                    !DEPTH_FORMATS.contains(&f),
+                    "{typeless}: a depth format in a colour list"
+                );
+            }
+            let mut uniq = fam.to_vec();
+            uniq.sort_by_key(|f| f.as_raw());
+            uniq.dedup();
+            assert_eq!(uniq.len(), fam.len(), "{typeless}: repeats");
+        }
+    }
+
+    #[test]
+    #[ignore = "WP-01: not built yet"]
+    fn vk_cpu_level_bytes_counts_whole_blocks() {
+        let f = |d| from_dxgi(d).unwrap();
+        assert_eq!(level_bytes(&f(28), 7, 5, 2), 7 * 5 * 2 * 4);
+        assert_eq!(level_bytes(&f(98), 1, 1, 1), 16);
+        assert_eq!(level_bytes(&f(98), 5, 9, 1), 2 * 3 * 16);
+        assert_eq!(level_bytes(&f(71), 4, 4, 1), 8);
+        assert_eq!(level_bytes(&f(71), 4096, 4096, 1), 1024 * 1024 * 8);
+        assert_eq!(level_bytes(&f(6), 3, 1, 1), 36);
+        assert_eq!(level_bytes(&f(20), 16, 16, 1), 16 * 16 * 8);
+        // A large 3D level: no u32 overflow.
+        assert_eq!(level_bytes(&f(2), 2048, 2048, 64), 2048 * 2048 * 64 * 16);
+    }
+
+    #[test]
+    #[ignore = "WP-01: not built yet (vk_gpu; t3-OK)"]
+    fn vk_gpu_every_mapped_format_is_usable_on_the_card() {
+        let Some(k) = crate::testkit::Kit::for_test() else {
+            return;
+        };
+        let d = &k.dev;
+        let mut missing = Vec::new();
+        for dxgi in 1..=115 {
+            let Some(f) = from_dxgi(dxgi) else { continue };
+            // SAFETY: plain query.
+            let p = unsafe {
+                d.instance
+                    .get_physical_device_format_properties(d.pdev, f.vk)
+            };
+            let ok = if f.aspect.intersects(A::DEPTH | A::STENCIL) {
+                p.optimal_tiling_features
+                    .contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT)
+            } else {
+                !(p.optimal_tiling_features | p.buffer_features).is_empty()
+            };
+            if !ok {
+                missing.push((dxgi, f.vk));
+            }
+        }
+        assert!(missing.is_empty(), "not usable on this card: {missing:?}");
+        k.vvl_check().unwrap();
     }
 }

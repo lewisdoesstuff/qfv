@@ -72,15 +72,45 @@ pub struct RootLayout {
     /// D2: VS/MS, GS and PS each have their own user data and root views in
     /// one 256-byte block; compute: 0). Applied by the remap (vk-lead).
     pub push_base: u32,
-    /// Sampler-heap slots of the program's static samplers `s0..` (they are
-    /// entries of the sampler heap, so layouts don't depend on them).
-    pub static_samplers: Vec<u32>,
+    /// The program's static samplers as `(D3D register, sampler-heap slot)`
+    /// (they are entries of the sampler heap, so layouts don't depend on
+    /// them). The slots must be the same from run to run, or the
+    /// translation cache misses: `SamplerHeap` keeps its assignment on disk
+    /// (re-review C-new-4).
+    pub static_samplers: Vec<(u32, u32)>,
 }
 
 impl RootLayout {
     /// Bytes of the push block: addresses, then user data.
     pub fn push_bytes(&self) -> u32 {
         self.root_views.len() as u32 * 8 + self.user_data_words * 4
+    }
+
+    /// Every field, in a fixed byte form, for cache keys. The destructuring
+    /// below names every field, so a new field doesn't compile until it is
+    /// added here (and the cache can't serve stale translations).
+    pub fn key_bytes(&self) -> Vec<u8> {
+        let RootLayout {
+            user_data_words,
+            root_views,
+            push_base,
+            static_samplers,
+        } = self;
+        let mut out = b"RootLayout/1".to_vec();
+        let mut put = |w: u32| out.extend_from_slice(&w.to_le_bytes());
+        put(*user_data_words);
+        put(*push_base);
+        put(root_views.len() as u32);
+        for &(reg, kind) in root_views {
+            put(reg);
+            put(kind as u32);
+        }
+        put(static_samplers.len() as u32);
+        for &(reg, slot) in static_samplers {
+            put(reg);
+            put(slot);
+        }
+        out
     }
 }
 
@@ -93,6 +123,33 @@ pub struct Target {
     pub f64_denorm_preserve: bool,
     pub compute_derivatives_khr: bool,
     pub barycentric_khr: bool,
+}
+
+impl Target {
+    /// Every field, in a fixed byte form, for cache keys (as
+    /// [`RootLayout::key_bytes`]).
+    pub fn key_bytes(&self) -> Vec<u8> {
+        let Target {
+            subgroup_min,
+            subgroup_max,
+            f16_denorm_preserve,
+            f64_denorm_preserve,
+            compute_derivatives_khr,
+            barycentric_khr,
+        } = self;
+        let mut out = b"Target/1".to_vec();
+        for w in [
+            *subgroup_min,
+            *subgroup_max,
+            *f16_denorm_preserve as u32,
+            *f64_denorm_preserve as u32,
+            *compute_derivatives_khr as u32,
+            *barycentric_khr as u32,
+        ] {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out
+    }
 }
 
 impl Default for Target {

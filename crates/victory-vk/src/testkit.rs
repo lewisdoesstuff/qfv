@@ -124,6 +124,46 @@ impl Kit {
         KIT.get_or_init(Kit::new).as_ref().map_err(Clone::clone)
     }
 
+    /// The kit for a `vk_gpu_` test: `None` without the GPU lock (the test
+    /// prints that it skipped and returns; the gates always run with the
+    /// lock), a panic on any other failure.
+    pub fn for_test() -> Option<&'static Kit> {
+        match Kit::shared() {
+            Ok(k) => Some(k),
+            Err(e) if !std::env::var("VICTORY_GPU_LOCK").is_ok_and(|v| v == "1") => {
+                eprintln!("SKIPPED (no GPU lock): {e}");
+                None
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    /// `Err` with the first messages if the validation layer reported an
+    /// error since the last check (or since the device was made). Every
+    /// `vk_gpu_` test ends with it; [`Kit::dispatch`] runs it too. Without
+    /// `VICTORY_VK_VVL=1` there are no messages and it passes.
+    pub fn vvl_check(&self) -> Result<(), String> {
+        let (errors, _warnings, first) = crate::device::take_messages();
+        if errors == 0 {
+            Ok(())
+        } else {
+            Err(format!(
+                "{errors} validation error(s):
+{}",
+                first
+                    .iter()
+                    .filter(|m| m.starts_with("ERROR"))
+                    .take(5)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(
+                        "
+"
+                    )
+            ))
+        }
+    }
+
     /// The card and dxil-spirv. Refuses outside gpu-test.sh.
     pub fn new() -> Result<Kit, String> {
         if !std::env::var("VICTORY_GPU_LOCK").is_ok_and(|v| v == "1") {
@@ -304,7 +344,10 @@ impl Kit {
         let mut owned = Owned::default();
         let r = self.dispatch_inner(p, views, root_views, user_data, groups, &mut owned);
         owned.free(&self.dev);
-        r
+        let checked = self.vvl_check();
+        let r = r?;
+        checked?;
+        Ok(r)
     }
 
     fn dispatch_inner(

@@ -1,12 +1,16 @@
-//! Queue family and queues (WP-04, Haiku). **One family** with graphics,
-//! compute, transfer and sparse binding (NVIDIA family 0), three queues
-//! from it: graphics, compute, transfer/sparse. One family means no queue
-//! ownership transfers and no concurrent sharing anywhere (review C5b).
-//! vk-lead wires it into `Device::new` before workers start.
+//! Queue family and queues. **One family** with graphics, compute, transfer
+//! and sparse binding (NVIDIA family 0), three queues from it: graphics,
+//! compute, transfer/sparse. One family means no queue ownership transfers
+//! and no concurrent sharing anywhere (review C5b). Done by vk-lead (12-02,
+//! before the pilot; was WP-04).
+//!
+//! A software device (lavapipe, `T3_GPU=lvp`) has one queue: there the three
+//! names are the same queue. Validation-only runs work; anything that needs
+//! queues to overlap is not tested there.
 
 use ash::vk;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 
 /// The queues (all of [`Queues::family`]).
 #[derive(Clone, Copy, Debug)]
@@ -16,26 +20,94 @@ pub struct Queues {
     pub compute: vk::Queue,
     /// Sparse binds (and nothing else).
     pub transfer: vk::Queue,
+    /// How many distinct queues there are (3; 1 on a software device).
+    pub count: u32,
 }
 
+/// What every queue of the family must do.
+pub const FLAGS: vk::QueueFlags = vk::QueueFlags::from_raw(
+    vk::QueueFlags::GRAPHICS.as_raw()
+        | vk::QueueFlags::COMPUTE.as_raw()
+        | vk::QueueFlags::TRANSFER.as_raw()
+        | vk::QueueFlags::SPARSE_BINDING.as_raw(),
+);
+
 impl Queues {
-    /// The family to ask for (graphics + compute + transfer + sparse binding,
-    /// at least 3 queues) and how many queues. `Unsupported` if none has all.
+    /// The family to ask for (graphics + compute + transfer + sparse binding)
+    /// and how many queues (3). `Unsupported` if no family has all four, or
+    /// if a hardware device has fewer than 3 queues in it.
     pub fn find(instance: &ash::Instance, pdev: vk::PhysicalDevice) -> Result<(u32, u32)> {
-        todo!("WP-04")
+        // SAFETY: plain queries.
+        let (families, kind) = unsafe {
+            (
+                instance.get_physical_device_queue_family_properties(pdev),
+                instance.get_physical_device_properties(pdev).device_type,
+            )
+        };
+        // GRAPHICS or COMPUTE implies TRANSFER (the spec need not list it).
+        let has = |f: &vk::QueueFamilyProperties| {
+            f.queue_flags.contains(FLAGS & !vk::QueueFlags::TRANSFER)
+        };
+        let family = families.iter().position(has).ok_or(Error::Unsupported(
+            "no graphics+compute+sparse queue family",
+        ))?;
+        let count = families[family].queue_count.min(3);
+        if count < 3 && kind != vk::PhysicalDeviceType::CPU {
+            return Err(Error::Unsupported("fewer than 3 queues in the family"));
+        }
+        Ok((family as u32, count))
     }
 
-    /// The three queues of a device made with `find`'s answer.
-    pub fn get(device: &ash::Device, family: u32) -> Queues {
-        todo!("WP-04")
+    /// The queues of a device made with `find`'s answer (`count` queues of
+    /// `family`); with fewer than 3, the later names reuse the last queue.
+    pub fn get(device: &ash::Device, family: u32, count: u32) -> Queues {
+        // SAFETY: queues the device was made with.
+        let q = |i: u32| unsafe { device.get_device_queue(family, i.min(count.max(1) - 1)) };
+        Queues {
+            family,
+            graphics: q(0),
+            compute: q(1),
+            transfer: q(2),
+            count,
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use ash::vk;
+
+    use super::FLAGS;
+    use crate::testkit::Kit;
+
     #[test]
-    #[ignore = "WP-04: not built yet (vk_gpu; t3-OK)"]
     fn vk_gpu_one_family_has_all_and_three_queues() {
-        todo!("WP-04")
+        let Some(k) = Kit::for_test() else { return };
+        let d = &k.dev;
+        let q = d.queues;
+        assert_eq!(q.family, d.family);
+        assert_eq!(q.graphics, d.queue);
+        // SAFETY: plain queries.
+        let (families, kind) = unsafe {
+            (
+                d.instance
+                    .get_physical_device_queue_family_properties(d.pdev),
+                d.instance
+                    .get_physical_device_properties(d.pdev)
+                    .device_type,
+            )
+        };
+        let flags = families[q.family as usize].queue_flags;
+        assert!(
+            flags.contains(FLAGS & !vk::QueueFlags::TRANSFER),
+            "{flags:?}"
+        );
+        if kind == vk::PhysicalDeviceType::CPU {
+            assert!(q.count >= 1);
+        } else {
+            assert_eq!(q.count, 3);
+            assert!(q.graphics != q.compute && q.compute != q.transfer && q.graphics != q.transfer);
+        }
+        k.vvl_check().unwrap();
     }
 }
