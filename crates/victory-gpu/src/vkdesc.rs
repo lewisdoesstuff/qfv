@@ -1348,6 +1348,9 @@ fn fill(
         null_slot(b, slot, kind, old);
         return Fill::Pending;
     };
+    // WP-M17: a texture a slot names is about to be used (the pressure
+    // eviction's last-use stamp; lock-free, nothing with residency off).
+    crate::vk_tex::note_use(t.texture_id(), crate::frame::current() as u32);
     let texture = t.texture();
     let looked = match look(view_words(view).as_ref(), unordered, &texture.desc)
         .and_then(|l| resident(l, texture.first_level))
@@ -3827,4 +3830,8 @@ mod tests {
         release(c);
         vvl_clean();
     }
+
+    // WP-M17: a slot filled before a grow reads the new image after it (a
+    // class B texture made with only its tail mapped; `slot_after_grow.rs`).
+    mod slot_after_grow;
 }

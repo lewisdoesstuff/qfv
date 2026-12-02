@@ -24,12 +24,14 @@ const LEVEL0: u64 = 256 * 256 * 4;
 const BIG: StepBudget = StepBudget {
     max_items: 100,
     max_time: Duration::from_secs(60),
+    max_grow_bytes: u64::MAX,
 };
 
 fn items(n: usize) -> StepBudget {
     StepBudget {
         max_items: n,
         max_time: Duration::from_secs(60),
+        max_grow_bytes: u64::MAX,
     }
 }
 
@@ -427,6 +429,7 @@ fn the_budget_is_honoured_in_items_and_in_time() {
     let zero = StepBudget {
         max_items: 100,
         max_time: Duration::ZERO,
+        max_grow_bytes: u64::MAX,
     };
     assert_eq!(t.residency_step(zero).grows, 1);
     assert_eq!(t.residency_step(zero).grows, 1);

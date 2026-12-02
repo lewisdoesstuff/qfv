@@ -536,8 +536,12 @@ pub(super) fn mapped(base: usize, len: usize, slice: &Slice, fresh: bool) {
     // for the part of a cut view that stays (`!fresh`): its pages and
     // addresses did not change.
     if let Some((from, n)) = shown {
-        s.engine
-            .mark_textures(Range::new((base + from * PAGE) as u64, (n * PAGE) as u64));
+        let range = Range::new((base + from * PAGE) as u64, (n * PAGE) as u64);
+        s.engine.mark_textures(range);
+        // WP-M17: the textures over these pages have more of themselves
+        // mapped now: the backend's residency step recomputes which levels
+        // are present (a no-op while the feed is off).
+        s.engine.presence_changed(range);
         REMAP_CALLS.fetch_add(1, Ordering::Relaxed);
         REMAP_PAGES.fetch_add(n as u64, Ordering::Relaxed);
     }
@@ -576,6 +580,14 @@ pub(super) fn unmapped(at: usize, size: usize, slice: &Slice, base: usize, end: 
         if va >= base && va < end {
             s.engine.unmap(va as u64);
         }
+    }
+    // WP-M17: the textures over the pages just unmapped have less of
+    // themselves mapped (the residency step recomputes which levels are
+    // present; a no-op while the feed is off).
+    let (lo, hi) = (at.max(base), (at + size).min(end));
+    if hi > lo {
+        s.engine
+            .presence_changed(Range::new(lo as u64, (hi - lo) as u64));
     }
 }
 
@@ -1312,6 +1324,42 @@ mod tests {
         );
         assert_eq!(remap_records(), now, "outside the window");
         assert!(engine.begin_submission(4, &[]).dirty_textures.is_empty());
+        release(&pages, a);
+    }
+
+    /// WP-M17: a map and an unmap of pages under a watched texture queue the
+    /// texture for the residency step's presence recompute (while the engine's
+    /// feed is on); ones outside any texture queue nothing.
+    #[test]
+    fn serial_a_map_and_an_unmap_queue_the_texture_for_the_presence_step() {
+        let (pages, a, engine) = watched_window();
+        let last = a + 2 * PAGE;
+        // Feed off: the unmap queues nothing.
+        assert_eq!(
+            XMemMapPhysicalPages(last as *mut c_void, 1, std::ptr::null()),
+            last as *mut c_void
+        );
+        assert!(engine.take_presence_changed().is_empty());
+        engine.presence.set_on(true);
+        // A map.
+        assert_eq!(
+            XMemMapPhysicalPages(last as *mut c_void, 1, pages[2..].as_ptr()),
+            last as *mut c_void
+        );
+        assert_eq!(engine.take_presence_changed(), vec![TextureId(7)]);
+        // An unmap.
+        assert_eq!(
+            XMemMapPhysicalPages(last as *mut c_void, 1, std::ptr::null()),
+            last as *mut c_void
+        );
+        assert_eq!(engine.take_presence_changed(), vec![TextureId(7)]);
+        // Outside the texture: nothing.
+        let outside = a + 3 * PAGE;
+        assert_eq!(
+            XMemMapPhysicalPages(outside as *mut c_void, 1, pages[3..].as_ptr()),
+            outside as *mut c_void
+        );
+        assert!(engine.take_presence_changed().is_empty());
         release(&pages, a);
     }
 

@@ -160,7 +160,56 @@ pub fn create(
     id: TextureId,
     desc: &TextureDesc,
 ) -> Result<Texture> {
-    let (image, place, info) = make_image(dev, arena, desc, 0)?;
+    create_present(dev, arena, prelude, engine, policy, id, desc, None)
+}
+
+/// Which levels of `desc` the title has present now ([`create_present`]'s
+/// `present`; WP-M17): `Engine::levels_present` over the source's
+/// subresources. `None` for a texture that has no source or that residency
+/// never touches ([`residency_eligible`]): it is made whole.
+pub fn presence(engine: &victory_mem::Engine, desc: &TextureDesc) -> Option<Vec<bool>> {
+    let src = desc.source.as_ref()?;
+    residency_eligible(desc.usage)
+        .then(|| engine.levels_present(src.address, &src.subresources, desc.mips))
+}
+
+/// The finest level a texture of `desc` is made at when the title has
+/// `present` levels: the unbroken present run down to the mip tail
+/// (`victory_mem::resid::wanted_first`), or the tail's first level when the
+/// tail is not all there (the image holds at least the tail; a texture with
+/// nothing mapped gets the tail only). 0 without a source or with `present`
+/// of the wrong length.
+pub fn first_level_for(desc: &TextureDesc, present: &[bool]) -> u32 {
+    let Some(src) = &desc.source else { return 0 };
+    if present.len() != desc.mips as usize || desc.mips == 0 {
+        return 0;
+    }
+    let tail = tail_first(&src.subresources, desc.mips);
+    victory_mem::resid::wanted_first(present, tail)
+        .unwrap_or_else(|| victory_mem::resid::floor_level(desc.mips, tail))
+}
+
+/// [`create`], made at the levels the title has present (WP-M17): the image
+/// holds [`first_level_for`]`(desc, present)..` only, `Texture::first_level`
+/// says so, and the policy is told each level's presence and that it holds
+/// from that level. `present: None` (or one of the wrong length, or a texture
+/// residency never touches) is `create`: every level.
+#[allow(clippy::too_many_arguments)]
+pub fn create_present(
+    dev: &Device,
+    arena: &std::sync::Mutex<ImageArena>,
+    prelude: &crate::sync::Prelude,
+    engine: &victory_mem::Engine,
+    policy: &victory_mem::resid::ResidencyPolicy,
+    id: TextureId,
+    desc: &TextureDesc,
+    present: Option<&[bool]>,
+) -> Result<Texture> {
+    let present = present
+        .filter(|p| p.len() == desc.mips as usize && residency_eligible(desc.usage))
+        .filter(|_| desc.source.is_some());
+    let first = present.map_or(0, |p| first_level_for(desc, p));
+    let (image, place, info) = make_image(dev, arena, desc, first)?;
     // The one UNDEFINED -> GENERAL transition, and the zero fill (block
     // compressed images are filled by their upload instead).
     prelude.add_image(image, image_aspect(info.vk), info.block == (1, 1));
@@ -187,9 +236,10 @@ pub fn create(
                 tail_first(&src.subresources, desc.mips),
             );
             for level in 0..desc.mips {
-                policy.set_present(id, level, true);
+                let there = present.is_none_or(|p| p[level as usize]);
+                policy.set_present(id, level, there);
             }
-            policy.set_resident(id, Some(0));
+            policy.set_resident(id, Some(first));
         }
     }
     Ok(Texture {
@@ -198,7 +248,7 @@ pub fn create(
         format: info.vk,
         desc: desc.clone(),
         place,
-        first_level: 0,
+        first_level: first,
     })
 }
 
@@ -2870,6 +2920,105 @@ mod tests {
         assert!(matches!(rig.engine.owners.owner(pg(1)), Owner::Gpu(_)));
         rig.end(dev, vec![t]);
         k.vvl_check().unwrap();
+    }
+
+    // ---- CPU: presence and the level a texture is made at (WP-M17) ----
+
+    /// A class B texture's subresources: level 0 = 4 pages, level 1 = 2, level
+    /// 2 = 1, levels 3 and 4 the tail (one shared page).
+    fn streamed_subs() -> Vec<(u64, u64)> {
+        vec![
+            (0, 4 * PAGE),
+            (4 * PAGE, 2 * PAGE),
+            (6 * PAGE, PAGE),
+            (7 * PAGE, PAGE),
+            (7 * PAGE, PAGE),
+        ]
+    }
+
+    fn streamed_desc(address: u64) -> TextureDesc {
+        let source = Source {
+            address,
+            tiling: 0,
+            subresources: streamed_subs(),
+        };
+        desc_with(5, 1, Some(source))
+    }
+
+    fn class_b_engine() -> Engine {
+        let window = Range::new(A, 1 << 30);
+        let e = Engine::new(window);
+        e.edit_ranges(|t| {
+            t.insert(
+                window,
+                Home {
+                    class: Class::Section,
+                    kind: Kind::CardOnly,
+                    arena: ArenaId(1),
+                    offset: 0,
+                },
+            )
+            .unwrap()
+        });
+        e
+    }
+
+    fn stream_in(e: &Engine, first: u64, n: u64) {
+        for k in 0..n {
+            let page = PhysPage {
+                section: SectionId(1),
+                page: (first + k) as u32,
+            };
+            e.map(A + (first + k) * PAGE, page);
+        }
+    }
+
+    #[test]
+    fn vk_cpu_presence_is_what_the_page_table_maps_and_only_for_tracked_textures() {
+        let e = class_b_engine();
+        let d = streamed_desc(A);
+        assert_eq!(presence(&e, &d), Some(vec![false; 5]));
+        stream_in(&e, 6, 2); // level 2 and the tail
+        assert_eq!(presence(&e, &d), Some(vec![false, false, true, true, true]));
+        stream_in(&e, 0, 6);
+        assert_eq!(presence(&e, &d), Some(vec![true; 5]));
+        // No source: nothing to follow. A render target is never traced.
+        let mut none = d.clone();
+        none.source = None;
+        assert_eq!(presence(&e, &none), None);
+        let mut rt = d.clone();
+        rt.usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
+        assert_eq!(presence(&e, &rt), None);
+    }
+
+    #[test]
+    fn vk_cpu_a_texture_is_made_at_the_unbroken_present_run() {
+        let d = streamed_desc(A);
+        let first = |p: &[bool]| first_level_for(&d, p);
+        assert_eq!(first(&[true; 5]), 0, "everything mapped: everything");
+        assert_eq!(first(&[false, true, true, true, true]), 1);
+        assert_eq!(first(&[false, false, true, true, true]), 2);
+        // A hole: level 0 present but level 1 not is only a broken run.
+        assert_eq!(first(&[true, false, true, true, true]), 2);
+        assert_eq!(first(&[true, true, false, true, true]), 3);
+        // The tail not whole, or nothing mapped: the tail only (the image holds
+        // at least the tail, a texture with nothing mapped is not refused).
+        assert_eq!(first(&[true, true, true, false, true]), 3);
+        assert_eq!(first(&[false; 5]), 3);
+        // Wrong length, no source: whole.
+        assert_eq!(first(&[true; 4]), 0);
+        let mut none = d.clone();
+        none.source = None;
+        assert_eq!(first_level_for(&none, &[false; 5]), 0);
+        // No tail (every level its own bytes): the last level stands in.
+        let source = Source {
+            address: A,
+            tiling: 0,
+            subresources: vec![(0, 4 * PAGE), (4 * PAGE, 2 * PAGE), (6 * PAGE, PAGE)],
+        };
+        let d3 = desc_with(3, 1, Some(source));
+        assert_eq!(first_level_for(&d3, &[false; 3]), 2);
+        assert_eq!(first_level_for(&d3, &[false, true, true]), 1);
     }
 
     // WP-20b's card tests (`src/tex/tests/residency.rs`): a child of this

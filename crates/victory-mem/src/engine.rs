@@ -82,11 +82,12 @@ use crate::guard::{GuardOp, GuardTable, Hit, UNIT};
 use crate::log::{Producer, TEXTURE_GAP, WriteLog};
 use crate::own::{CopyBackPlan, OwnershipTable, PushPlan};
 use crate::page::{Backing, Bind, PageTable};
+use crate::presence::PresenceFeed;
 use crate::sync::atomic::{AtomicU64, Ordering};
 use crate::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use crate::table::RangeTable;
 use crate::texidx::TextureIndex;
-use crate::{GpuEpoch, PAGE, PhysPage, PhysRange, Range, SectionId, TextureId};
+use crate::{Class, GpuEpoch, PAGE, PhysPage, PhysRange, Range, SectionId, TextureId};
 
 /// How long a toucher waits for another thread's fetch before giving up
 /// (reported as `Touch::Failed`; a lost device releases waiters earlier).
@@ -266,6 +267,9 @@ pub struct Engine {
     pub owners: OwnershipTable,
     pub textures: TextureIndex,
     pub guards: GuardTable,
+    /// WP-M17: the textures xmem's maps and unmaps touched, for the backend's
+    /// residency step (off until it turns it on).
+    pub presence: PresenceFeed,
     id: u64,
     /// The published virtual map; its lock is the publish lock.
     master: Mutex<Arc<RangeTable>>,
@@ -299,6 +303,7 @@ impl Engine {
             owners: OwnershipTable::new(),
             textures: TextureIndex::new(),
             guards: GuardTable::new(),
+            presence: PresenceFeed::new(),
             id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             master: Mutex::new(Arc::new(RangeTable::new())),
             generation: AtomicU64::new(0),
@@ -462,6 +467,57 @@ impl Engine {
         if !found.is_empty() {
             locked(&self.carry).marked.extend(found);
         }
+    }
+
+    /// WP-M17: xmem mapped or unmapped pages in `range`: the textures over it
+    /// are queued for the residency step to recompute their presence (levels
+    /// whose pages are all mapped). Deduped; a no-op while the feed is off
+    /// ([`PresenceFeed::set_on`]). Leaf locks only (the texture index, the
+    /// queue): xmem calls it under its `PHYSICAL` lock.
+    pub fn presence_changed(&self, range: Range) {
+        if range.is_empty() || !self.presence.is_on() {
+            return;
+        }
+        let found = self.textures.over(range);
+        if !found.is_empty() {
+            self.presence.push(found.into_iter().map(|(id, _)| id));
+        }
+    }
+
+    /// The textures [`Engine::presence_changed`] queued since the last take.
+    pub fn take_presence_changed(&self) -> Vec<TextureId> {
+        self.presence.take()
+    }
+
+    /// Which levels of a texture at title `address` are present: level `l` is
+    /// present when every 64 KiB page of every subresource `i` with `i % mips
+    /// == l` (`Source::subresources`, relative to `address`) is mapped in the
+    /// page table. A texture whose home is not a class B section (class A and
+    /// C bytes are the title's own and always there, or no home at all) has
+    /// every level present. Lock-free reads of the page table.
+    pub fn levels_present(
+        &self,
+        address: u64,
+        subresources: &[(u64, u64)],
+        mips: u32,
+    ) -> Vec<bool> {
+        let mut out = vec![true; mips as usize];
+        if mips == 0 || self.with_ranges(|t| t.class_of(address)) != Some(Class::Section) {
+            return out;
+        }
+        for (i, &(offset, len)) in subresources.iter().enumerate() {
+            let level = i % mips as usize;
+            if !out[level] || len == 0 {
+                continue;
+            }
+            let start = address + offset;
+            self.pages.for_each_run(Range::new(start, len), |_, run| {
+                if run.is_none() {
+                    out[level] = false;
+                }
+            });
+        }
+        out
     }
 
     // ---- the submission ---------------------------------------------------
