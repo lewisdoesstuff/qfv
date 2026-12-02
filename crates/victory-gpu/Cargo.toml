@@ -19,6 +19,8 @@ victory-pipeline.workspace = true
 victory-shader.workspace = true
 victory-shader-abi.workspace = true
 victory-vk = { workspace = true, optional = true }
+# S6: `on_vk_engine` names victory-mem's Engine with or without `vk`.
+victory-mem.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

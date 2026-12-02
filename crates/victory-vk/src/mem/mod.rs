@@ -28,12 +28,58 @@ pub mod staging;
 
 pub use coalesce::{BindRun, coalesce};
 
+use ash::vk;
+
 use crate::device::Device;
 
 /// Bytes of one sparse page (the card's sparse block: 64 KiB on NVIDIA).
 pub const SPARSE_PAGE: u64 = 0x1_0000;
 
 /// The budget now (`VK_EXT_memory_budget`, plus the WDDM figure on Windows).
+///
+/// Device = the DEVICE_LOCAL heaps, host = the others. On Windows the card's
+/// budget is the smaller of the Vulkan figure and the WDDM local-segment
+/// budget when both are there; usage always comes from Vulkan. Zero means
+/// no figure (`Budget::reclaim` then does nothing).
 pub fn budget(dev: &Device) -> victory_mem::Budget {
-    todo!("WP-14")
+    // VK_EXT_memory_budget: left at zero if the extension was not enabled.
+    let mut mb = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+    let mut p2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut mb);
+    // SAFETY: a plain query on our physical device; `mb` outlives the call.
+    unsafe {
+        dev.instance
+            .get_physical_device_memory_properties2(dev.pdev, &mut p2)
+    };
+    let mut out = victory_mem::Budget::default();
+    for i in 0..dev.mem.memory_heap_count as usize {
+        let local = dev.mem.memory_heaps[i]
+            .flags
+            .contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
+        if local {
+            out.device_budget += mb.heap_budget[i];
+            out.device_usage += mb.heap_usage[i];
+        } else {
+            out.host_budget += mb.heap_budget[i];
+            out.host_usage += mb.heap_usage[i];
+        }
+    }
+    // The WDDM figure, for the card's own LUID (None off Windows).
+    let mut id = vk::PhysicalDeviceIDProperties::default();
+    let mut p2id = vk::PhysicalDeviceProperties2::default().push_next(&mut id);
+    // SAFETY: a plain query on our physical device; `id` outlives the call.
+    unsafe {
+        dev.instance
+            .get_physical_device_properties2(dev.pdev, &mut p2id)
+    };
+    if id.device_luid_valid == vk::TRUE
+        && let Some(os) = crate::platform::os_budget(id.device_luid)
+        && os.budget > 0
+    {
+        out.device_budget = if out.device_budget == 0 {
+            os.budget
+        } else {
+            out.device_budget.min(os.budget)
+        };
+    }
+    out
 }

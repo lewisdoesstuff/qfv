@@ -37,22 +37,22 @@ static VK: OnceLock<Option<victory_vk::backend::Backend>> = OnceLock::new();
 
 /// Functions given the vk backend's memory engine once it exists (S6:
 /// victory-hle's xmem registers at init, WP-M7). One registered after the
-/// backend exists is called at once; each is called once.
-#[cfg(feature = "vk")]
-type EngineHook = fn(std::sync::Arc<victory_vk::victory_mem::Engine>);
-#[cfg(feature = "vk")]
+/// backend exists is called at once; each is called once. Built with or
+/// without the `vk` feature, so victory-hle needs no feature of its own;
+/// without it (or with D3D12 selected) the hooks are never called.
+pub type EngineHook = fn(std::sync::Arc<victory_mem::Engine>);
 static ENGINE_HOOKS: std::sync::Mutex<Vec<EngineHook>> = std::sync::Mutex::new(Vec::new());
 
 /// Registers `f` to receive the vk memory engine (see [`ENGINE_HOOKS`]).
-#[cfg(feature = "vk")]
 pub fn on_vk_engine(f: EngineHook) {
     let mut hooks = ENGINE_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(feature = "vk")]
     if let Some(Some(b)) = VK.get() {
         drop(hooks);
         f(b.engine.clone());
-    } else {
-        hooks.push(f);
+        return;
     }
+    hooks.push(f);
 }
 
 /// victory-vk's backend (made on first call when `vk` is selected).
