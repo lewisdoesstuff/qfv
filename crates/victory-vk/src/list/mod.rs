@@ -15,6 +15,20 @@
 //! - **Barriers** go through [`crate::sync::Tracker`] (vk-lead).
 //! - The frontend translates title addresses (`addr`), descriptors (`desc`)
 //!   and programs (`shader::pipeline`) before calling; this module only records.
+//! - **What the list touches** (S4, re-review 2 C-new-2.5): the recorder
+//!   sees Vulkan buffers and device addresses, never title ranges, and
+//!   nothing of heap UAVs. So the frontend, which knows the title ranges,
+//!   tells it: [`Recorder::note_named`] for every title range a call names
+//!   (root, vertex, index, copy, indirect, and the declared ranges of heap
+//!   views it binds) and [`Recorder::note_gpu_write`] for every range the
+//!   list may write (UAVs as declared, copy and render destinations).
+//!   Every written range must also be named (S3: an unbacked page written
+//!   by the card would be the shared zero page); `finish` adds them.
+//! - **Value writes** (`write32`/`write64`) are one aligned store by a tiny
+//!   compute dispatch of the [`ValueWriter`] helper (vk-lead), so a 64-bit
+//!   value is never seen torn; the recorder saves and restores the compute
+//!   pipeline and push block around it and suspends/resumes an open render
+//!   pass (`LOAD`).
 //!
 //! Packages: WP-09 (Sonnet: recorder, arenas, segments); WP-10 ([`indirect`]:
 //! vk-lead contract and clamp shader, Haiku the five signatures); queries
@@ -25,6 +39,7 @@ pub mod indirect;
 use ash::vk;
 
 use crate::error::Result;
+use crate::mem::staging::Ticket;
 use crate::shader::dxil::Stage;
 use crate::shader::pipeline::Pipeline;
 use crate::sync::{ConsoleBarrier, Tracker};
@@ -44,6 +59,8 @@ pub struct ColorTarget {
     pub image: vk::Image,
     pub format: vk::Format,
     pub extent: vk::Extent2D,
+    /// Array layers the view covers (`SV_RenderTargetArrayIndex`; 1 usually).
+    pub layers: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +69,7 @@ pub struct DepthTarget {
     pub image: vk::Image,
     pub format: vk::Format,
     pub extent: vk::Extent2D,
+    pub layers: u32,
     pub read_only: bool,
 }
 
@@ -66,13 +84,48 @@ pub struct ValueWait {
 }
 
 /// A console memory-value write (`write32` / `write64`): the producer side
-/// of [`ValueWait`]. Submission matches known writes to waits and turns the
-/// wait into a timeline wait on the writer's queue (review C1d).
+/// of [`ValueWait`]. Submission matches known writes to waits (by title
+/// `address`) and turns the wait into a timeline wait on the writer's queue
+/// (review C1d).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ValueWrite {
+    /// Title address (what waits name).
     pub address: u64,
+    /// Where the card stores it (the frontend's `addr` resolve).
+    pub gpu: vk::DeviceAddress,
     pub value: u64,
     pub wide: bool,
+}
+
+/// The helper compute pipeline for value writes (and the title-fence
+/// stores of `submit`): one invocation, one aligned 32/64-bit store
+/// through a device address, made once per device. Owner: vk-lead.
+pub struct ValueWriter {
+    pub pipeline: vk::Pipeline,
+    pub layout: vk::PipelineLayout,
+}
+
+impl ValueWriter {
+    pub fn new(dev: &crate::device::Device) -> Result<ValueWriter> {
+        todo!("vk-lead")
+    }
+
+    /// Records the store on `cb` (compute bind point; the caller restores
+    /// its own state).
+    pub fn record(
+        &self,
+        dev: &ash::Device,
+        cb: vk::CommandBuffer,
+        gpu: vk::DeviceAddress,
+        value: u64,
+        wide: bool,
+    ) {
+        todo!("vk-lead")
+    }
+
+    pub fn destroy(self, dev: &crate::device::Device) {
+        todo!("vk-lead")
+    }
 }
 
 /// A finished segment.
@@ -91,9 +144,34 @@ pub struct CmdArena {
     // (implementation: WP-09: buffers handed out, free list)
 }
 
-impl CmdArena {
+/// The arenas of one device (owned by the backend; re-review 2 C-new-5):
+/// free arenas wait here, unreset; the retire queue returns used ones.
+pub struct CmdArenaPool {
+    // (implementation: WP-09)
+}
+
+impl CmdArenaPool {
+    pub fn new(dev: &crate::device::Device) -> CmdArenaPool {
+        todo!("WP-09")
+    }
+
     /// Takes a free arena (resetting its pool on this thread) or makes one.
-    pub fn checkout(dev: &crate::device::Device) -> Result<CmdArena> {
+    pub fn checkout(&self, dev: &crate::device::Device) -> Result<CmdArena> {
+        todo!("WP-09")
+    }
+
+    /// An arena whose list has finished on the card (from the retire queue).
+    pub fn give_back(&self, a: CmdArena) {
+        todo!("WP-09")
+    }
+
+    /// (arenas made, arenas free).
+    pub fn counts(&self) -> (usize, usize) {
+        todo!("WP-09")
+    }
+
+    /// Destroys every arena (after a device wait; all must be back).
+    pub fn destroy(self, dev: &crate::device::Device) {
         todo!("WP-09")
     }
 }
@@ -107,8 +185,11 @@ pub struct Recorded {
     /// `victory_mem::OwnershipTable::note_gpu_write` at submit.
     pub gpu_writes: Vec<victory_mem::Range>,
     /// Title ranges the list names (root, vertex, index, copy, indirect
-    /// addresses), for `PageTable::name` (naming-by-bound).
+    /// addresses, bound heap views), for `Engine::begin_submission`
+    /// (naming-by-bound). Holds every `gpu_writes` range too.
     pub named: Vec<victory_mem::Range>,
+    /// Staging-ring space the list uses, committed with the epoch at release.
+    pub staged: Vec<Ticket>,
     /// The command memory, returned by the retire queue after the list ran.
     pub arena: CmdArena,
 }
@@ -120,7 +201,33 @@ pub struct Recorder {
 }
 
 impl Recorder {
-    pub fn begin(dev: &crate::device::Device) -> Result<Recorder> {
+    pub fn begin(
+        dev: &crate::device::Device,
+        arenas: &std::sync::Arc<CmdArenaPool>,
+        writer: &std::sync::Arc<ValueWriter>,
+    ) -> Result<Recorder> {
+        todo!("WP-09")
+    }
+
+    /// The frontend: the list names title range `r` (see the module notes).
+    pub fn note_named(&mut self, r: victory_mem::Range) {
+        todo!("WP-09")
+    }
+
+    /// The frontend: the list may write title range `r` (also named).
+    pub fn note_gpu_write(&mut self, r: victory_mem::Range) {
+        todo!("WP-09")
+    }
+
+    /// Keeps staging space alive until this list's epoch passes.
+    pub fn hold(&mut self, t: Ticket) {
+        todo!("WP-09")
+    }
+
+    /// The command buffer being recorded (for helpers that record directly:
+    /// `tex`, `query`); the recorder's shadowed state is unchanged by them
+    /// only if they restore what they bind.
+    pub fn cb(&self) -> vk::CommandBuffer {
         todo!("WP-09")
     }
 
@@ -272,14 +379,16 @@ impl Recorder {
         todo!("WP-09: self.tracker.barrier(..)")
     }
 
-    /// `write32` / `write64`: the card writes `w.value` at `w.address` at the
-    /// bottom of the pipe (a 32- or 64-bit store, visible to the host).
+    /// `write32` / `write64`: the card writes `w.value` at `w.gpu` after the
+    /// work before it (one aligned store by the [`ValueWriter`], visible to
+    /// the host); recorded in the segment's `writes`.
     pub fn write_value(&mut self, w: ValueWrite) {
         todo!("WP-09")
     }
 
-    /// The card's timestamp into title memory at `address` (64-bit).
-    pub fn write_timestamp(&mut self, address: u64) {
+    /// The card's timestamp (64-bit) into `dst` (the frontend resolved the
+    /// title address): a timestamp query then a copy of its result.
+    pub fn write_timestamp(&mut self, dst: (vk::Buffer, u64)) {
         todo!("WP-09")
     }
 

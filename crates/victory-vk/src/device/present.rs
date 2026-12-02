@@ -7,12 +7,15 @@
 //! scale as the D3D12 path does), present. Frame pacing stays the title's
 //! (2 frames in flight).
 //!
-//! **Two frames in flight** (R13, L24): `present` waits for the frame
-//! timeline value of frame N−2 before it returns. The bench's
-//! `presented()` hook is called after each present.
+//! **Pacing is not here** (re-review 2 E2f): the two frames in flight (R13,
+//! L24: wait for frame N−2's epoch before returning) and the bench's
+//! `presented()` hook live in `Backend::present` (vk-lead), which knows the
+//! timelines and calls into victory-gpu. This module is the swapchain only:
+//! acquire, present, resize.
 //!
-//! Package: WP-17 (needs vk-lead's `device.rs`: `VK_KHR_swapchain` and the
-//! surface extensions; Windows-only tests; flip_tests on Vulkan).
+//! Package: WP-17 (vk-lead's `device.rs` has `VK_KHR_swapchain` and the
+//! surface extensions since 12-02; Windows-only tests; flip_tests on Vulkan
+//! come with integration).
 
 use ash::vk;
 

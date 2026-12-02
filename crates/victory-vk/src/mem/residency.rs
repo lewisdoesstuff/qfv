@@ -1,59 +1,83 @@
-//! Texture residency: levels on demand and eviction under the budget (L6,
-//! L29, L31; review B2b). Package: WP-20 (Sonnet under vk-mem).
+//! Texture residency **mechanism** (S8, accepted 12-02): the policy (which
+//! levels a texture should hold, what to evict, use stamps) is
+//! `victory_mem::resid::ResidencyPolicy`, CPU-tested in victory-mem. This
+//! module carries it out on the card. Package: WP-20b (vk-mem's Sonnet,
+//! victory-vk half; L6, L29, L31; review B2b).
 //!
-//! - **Levels on demand.** A texture over title memory gets only the mip
-//!   levels whose bytes are mapped and written; finer levels arrive later
-//!   (the title streams them in place). Uses the D3D12 path's rule: levels
-//!   are created as one unbroken run down to the mip tail (`TILES_TAIL`).
-//!   With all levels eager, run 361 took +3.6 GB and broke the picture.
-//! - **Use stamps.** A texture is stamped when a submission names one of its
-//!   views; eviction drops the least recently used levels first, off the
-//!   submit path, when `victory_mem::Budget::reclaim` asks.
-//! - **Invalidation.** `victory_mem::log::Drained::dirty_textures` lists
-//!   subresources to re-upload (CPU detile into the staging ring).
+//! - **Grow** ([`Residency::grow`]): a new image with the finer levels (one
+//!   unbroken run down to the mip tail, `TILES_TAIL`), the resident levels
+//!   copied across on the card, the new levels uploaded from title memory
+//!   (CPU detile into the staging ring, as `tex`), the views re-pointed
+//!   (each slot naming the old image gets the new view's bytes), the old
+//!   image retired after `last`.
+//! - **Shrink** ([`Residency::shrink`]): the reverse, for an eviction: the
+//!   slots of dropped levels' views become same-kind nulls first
+//!   (`ViewCache::forget_image` order), then the image is replaced.
+//! - The backend runs the loops (`policy.to_grow`, `policy.pick_evictions`)
+//!   between submissions and calls these per texture; nothing here runs on
+//!   a title thread.
 
-use victory_mem::TextureId;
+use std::sync::Mutex;
 
 use crate::device::Device;
 use crate::error::Result;
+use crate::mem::image_arena::ImageArena;
 
-/// What a texture holds now.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Resident {
-    /// Finest level present (0 = all).
-    pub first_level: u32,
-    pub bytes: u64,
-    pub last_used_frame: u32,
+/// Everything grow and shrink touch, borrowed for one call (re-review 2:
+/// "Residency lacks handles").
+pub struct ResidencyCtx<'a> {
+    pub dev: &'a Device,
+    pub arena: &'a Mutex<ImageArena>,
+    pub prelude: &'a crate::sync::Prelude,
+    pub views: &'a crate::desc::ViewCache,
+    pub heap: &'a crate::desc::Heap,
+    pub retire: &'a crate::submit::Retire,
+    pub ring: &'a crate::mem::staging::StagingRing,
+    pub engine: &'a victory_mem::Engine,
+    pub policy: &'a victory_mem::resid::ResidencyPolicy,
+    /// The last epoch that may still use what is replaced.
+    pub last: victory_mem::GpuEpoch,
+}
+
+/// The card work a grow or shrink recorded, for the next submission.
+pub struct ResidencyWork {
+    pub cb: ash::vk::CommandBuffer,
+    pub staged: Vec<crate::mem::staging::Ticket>,
 }
 
 pub struct Residency {
-    // (implementation: WP-20)
+    // (implementation: WP-20b: its own command pool for grow/shrink copies)
 }
 
 impl Residency {
-    pub fn new() -> Residency {
-        todo!("WP-20")
+    pub fn new(dev: &Device) -> Result<Residency> {
+        todo!("WP-20b")
     }
 
-    /// The title mapped or wrote levels of `t`: grow it to the finest
-    /// unbroken run now present (re-create or promote, keeping views).
-    pub fn levels_arrived(
+    /// Makes `t` hold levels `first..` (the policy's `wanted`), then
+    /// `policy.set_resident`. Returns the card work to submit before any
+    /// list that reads `t`.
+    pub fn grow(
         &mut self,
-        dev: &Device,
-        t: TextureId,
-        finest_written: u32,
-    ) -> Result<()> {
-        todo!("WP-20")
+        cx: &ResidencyCtx<'_>,
+        t: &mut crate::tex::Texture,
+        first: u32,
+    ) -> Result<ResidencyWork> {
+        todo!("WP-20b")
     }
 
-    /// A submission in `frame` names `t`.
-    pub fn stamp(&self, t: TextureId, frame: u32) {
-        todo!("WP-20")
+    /// Makes `t` hold only levels `first..` (an eviction); returns the
+    /// bytes freed and the card work.
+    pub fn shrink(
+        &mut self,
+        cx: &ResidencyCtx<'_>,
+        t: &mut crate::tex::Texture,
+        first: u32,
+    ) -> Result<(u64, ResidencyWork)> {
+        todo!("WP-20b")
     }
 
-    /// Drops levels from the coldest textures until `bytes` are freed (the
-    /// views of dropped levels become same-kind nulls first).
-    pub fn evict(&mut self, dev: &Device, bytes: u64) -> u64 {
-        todo!("WP-20")
+    pub fn destroy(self, dev: &Device) {
+        todo!("WP-20b")
     }
 }

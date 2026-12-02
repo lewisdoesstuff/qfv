@@ -8,14 +8,36 @@
 //!   (review B1; L7/L12: PLACED_SHELLS' use-after-free).
 //! - Views of ring memory get a new address each time the ring moves: a
 //!   view is retired when a newer view overlaps it or it ages out (L12).
+//!   A view of title memory carries its range ([`ViewDesc::ring`]);
+//!   [`ViewCache::retire_overlapping`] and [`ViewCache::age_out`] retire
+//!   them, returning the slots to null first.
+//! - Thread use: title threads call [`ViewCache::get`] and
+//!   [`ViewCache::note_slot`] at once. Hits take no exclusive lock;
+//!   descriptor bytes come back **by value** ([`DescBytes`], 32 bytes), so
+//!   no reference into the cache escapes its lock (re-review 2 E2c).
 //! - Halves twin views (`HALVES_AS_BITS`, L17): whether any live view needs
 //!   one is checked on the house + mission1 `halves::note` logs before WP-06
 //!   starts (triage U3); if so, [`ViewDesc::twin`] asks for the unsigned view.
 
 use ash::vk;
 
+use crate::desc::heap::NullKind;
 use crate::device::Device;
 use crate::error::Result;
+
+/// A descriptor's bytes, copied out (the largest descriptor this card
+/// writes into the heap fits: 16 B mutable stride on NVIDIA; 32 B room).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DescBytes {
+    pub bytes: [u8; 32],
+    pub len: u8,
+}
+
+impl DescBytes {
+    pub fn as_slice(&self) -> &[u8] {
+        &self.bytes[..usize::from(self.len)]
+    }
+}
 
 /// A decoded image view (victory-gpu's console decode → here).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -32,6 +54,9 @@ pub struct ViewDesc {
     pub storage: bool,
     /// The unsigned twin of a 16-bit float/sint view (`HALVES_AS_BITS`).
     pub twin: bool,
+    /// The title range the view reads, for views of ring or streamed memory
+    /// that move (retired by overlap or age); `None` for a fixed image.
+    pub ring: Option<victory_mem::Range>,
 }
 
 /// A sampler, decoded (the content key of a sampler object).
@@ -63,13 +88,27 @@ impl ViewCache {
         todo!("WP-06")
     }
 
-    /// The view for `key` and its descriptor bytes, made on first use.
-    pub fn get(&self, dev: &Device, key: &ViewDesc) -> Result<(vk::ImageView, &[u8])> {
+    /// The view for `key` and its descriptor bytes, made on first use;
+    /// `frame` stamps it for [`ViewCache::age_out`].
+    pub fn get(
+        &self,
+        dev: &Device,
+        key: &ViewDesc,
+        frame: u32,
+    ) -> Result<(vk::ImageView, DescBytes)> {
         todo!("WP-06")
     }
 
-    /// Notes that heap `slot` names a view of `image` (the reverse index).
-    pub fn note_slot(&self, image: vk::Image, slot: u32) {
+    /// Notes that heap `slot` now names a view of `image`, read as `kind`
+    /// (the reverse index; `kind` is the null it gets if the image goes).
+    /// A slot names one thing: noting it again moves it.
+    pub fn note_slot(&self, image: vk::Image, slot: u32, kind: NullKind) {
+        todo!("WP-06")
+    }
+
+    /// `slot` was overwritten with something that is not a view of an image
+    /// (a buffer record, a null, a copy): it leaves the reverse index.
+    pub fn slot_cleared(&self, slot: u32) {
         todo!("WP-06")
     }
 
@@ -78,14 +117,38 @@ impl ViewCache {
         todo!("WP-06")
     }
 
-    /// `image` is going: returns the heap slots that name it (the caller nulls
-    /// them) and hands its views to the retire queue after `last`.
+    /// `image` is going: returns the heap slots that name it with the null
+    /// each needs (the caller writes them *before* anything is destroyed),
+    /// and hands its views to the retire queue after `last`.
     pub fn forget_image(
         &self,
         image: vk::Image,
         retire: &crate::submit::Retire,
         last: victory_mem::GpuEpoch,
-    ) -> Vec<u32> {
+    ) -> Vec<(u32, NullKind)> {
+        todo!("WP-06")
+    }
+
+    /// A new view over `r` was made: every older ring view overlapping `r`
+    /// is retired (its slots returned, to be nulled first, as
+    /// [`ViewCache::forget_image`]).
+    pub fn retire_overlapping(
+        &self,
+        r: victory_mem::Range,
+        retire: &crate::submit::Retire,
+        last: victory_mem::GpuEpoch,
+    ) -> Vec<(u32, NullKind)> {
+        todo!("WP-06")
+    }
+
+    /// Ring views not used since `frame - max_age` are retired (same contract).
+    pub fn age_out(
+        &self,
+        frame: u32,
+        max_age: u32,
+        retire: &crate::submit::Retire,
+        last: victory_mem::GpuEpoch,
+    ) -> Vec<(u32, NullKind)> {
         todo!("WP-06")
     }
 

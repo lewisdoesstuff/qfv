@@ -81,6 +81,9 @@ mod ab;
 /// The host backend seam (`VICTORY_BACKEND=d3d12|vk`).
 #[cfg(windows)]
 mod backend;
+/// S6 (WP-M7): victory-hle receives the vk memory engine through this.
+#[cfg(feature = "vk")]
+pub use backend::on_vk_engine;
 /// The in-game benchmark (`VICTORY_BENCH`); gameinput reads its route pad.
 pub mod bench;
 mod gate;
