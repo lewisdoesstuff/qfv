@@ -65,16 +65,110 @@ impl BarArena {
     pub fn retire(self, retire: &crate::submit::Retire, last: victory_mem::GpuEpoch) {
         todo!("WP-13")
     }
+
+    /// Frees it now (the caller knows the card is done: tests, teardown);
+    /// the title's range is reserved again as it was before `place`.
+    pub fn destroy(self, dev: &Device) {
+        todo!("WP-13")
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    use ash::vk;
+    use victory_mem::ArenaId;
+
+    use super::BarArena;
+    #[cfg(windows)]
+    use super::MIN_PLACED;
+    use crate::testkit::Kit;
+
+    /// A free hole of `len` bytes in this process's address space (reserved,
+    /// then released, so its address is known and free).
+    #[cfg(windows)]
+    fn hole(len: usize) -> u64 {
+        use windows_sys::Win32::System::Memory::{
+            MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree,
+        };
+        // SAFETY: a fresh reservation, released at once.
+        unsafe {
+            let p = VirtualAlloc(std::ptr::null(), len, MEM_RESERVE, PAGE_NOACCESS);
+            assert!(!p.is_null());
+            VirtualFree(p, 0, MEM_RELEASE);
+            p as u64
+        }
+    }
+
     #[test]
     #[ignore = "WP-13: not built yet (vk_gpu; Windows-only)"]
     fn vk_gpu_bar_arena_lands_at_the_address_and_round_trips() {
-        // As victory-vk-probe's place::vk_placed and place::spare: 64 MiB and 2.3 GB
-        // placed, CPU write → card read and card fill → CPU read at the address,
-        // card reads at full speed from the first copy.
-        todo!("WP-13")
+        let Some(k) = Kit::for_test() else { return };
+        let d = &k.dev;
+        #[cfg(not(windows))]
+        {
+            assert!(BarArena::place(d, ArenaId(7), 1 << 36, 64 << 20, 3).is_err());
+            assert!(BarArena::warm(d).is_err());
+        }
+        #[cfg(windows)]
+        {
+            let stall = BarArena::warm(d).unwrap();
+            eprintln!("first-squeeze warm: {stall:?}");
+            let host =
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+            let dst = d
+                .buffer(1 << 20, vk::BufferUsageFlags::TRANSFER_DST, host)
+                .unwrap();
+            for len in [64u64 << 20, 1 << 30] {
+                let at = hole(len as usize);
+                let b = BarArena::place(d, ArenaId(7), at, len, 3).unwrap();
+                assert_eq!((b.at, b.len), (at, len));
+                assert_ne!(b.address, 0);
+                // Zero-filled, and the CPU writes at the title's address.
+                // SAFETY: the arena is mapped at `at`, `len` bytes.
+                let cpu = unsafe { std::slice::from_raw_parts_mut(at as *mut u8, len as usize) };
+                assert!(cpu[..4096].iter().all(|&x| x == 0));
+                assert!(cpu[(len as usize) - 4096..].iter().all(|&x| x == 0));
+                for (i, x) in cpu[0x10_0000..0x20_0000].iter_mut().enumerate() {
+                    *x = (i * 13 + 1) as u8;
+                }
+                // The card reads it; the first copy is not the 230 ms stall.
+                let t = std::time::Instant::now();
+                d.once(|cb| {
+                    let r = [vk::BufferCopy::default()
+                        .src_offset(0x10_0000)
+                        .size(1 << 20)];
+                    // SAFETY: recording; both buffers live.
+                    unsafe { d.device.cmd_copy_buffer(cb, b.buffer, dst.buffer, &r) };
+                    d.host_read_barrier(cb);
+                })
+                .unwrap();
+                assert!(
+                    t.elapsed() < std::time::Duration::from_millis(100),
+                    "{:?}",
+                    t.elapsed()
+                );
+                // SAFETY: mapped, 1 MiB.
+                let got = unsafe { std::slice::from_raw_parts(dst.mapped, 1 << 20) };
+                assert_eq!(got, &cpu[0x10_0000..0x20_0000]);
+                // The card writes; the CPU reads it at the title's address.
+                d.once(|cb| {
+                    // SAFETY: recording; the arena lives.
+                    unsafe {
+                        d.device
+                            .cmd_fill_buffer(cb, b.buffer, 0x30_0000, 4096, 0x5A5A_5A5A)
+                    };
+                    d.host_read_barrier(cb);
+                })
+                .unwrap();
+                assert!(cpu[0x30_0000..0x30_1000].iter().all(|&x| x == 0x5A));
+                b.destroy(d);
+            }
+            // Under MIN_PLACED: refused (the backend serves it as class A).
+            let at = hole(16 << 20);
+            assert!(BarArena::place(d, ArenaId(8), at, MIN_PLACED / 2, 3).is_err());
+            d.free(&dst);
+        }
+        k.vvl_check().unwrap();
     }
 }
