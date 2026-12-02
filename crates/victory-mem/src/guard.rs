@@ -65,7 +65,8 @@
 //! Counters are exact: they change under the same lock as the state.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use crate::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::own::CopyBackPlan;
 use crate::{PhysPage, PhysRange};
