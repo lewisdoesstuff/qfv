@@ -1,0 +1,653 @@
+//! WP-20b phase 1: the step's tests, written before its body
+//! (victory-notes/vk/wp20b-design-2026-12-02.md, "Tests" and calls 1-6).
+//! They go through the [`TexCard`] seam against the fake card of the parent
+//! module (its swap, re-point and retire-replaced are logged; its policy is
+//! the real `ResidencyPolicy`), so they pin what the step asks of the card
+//! and in which order, not how victory-vk or `vkdesc` do it.
+//!
+//! All are `#[ignore]`d and fail on the `todo!("WP-20b")` in
+//! `Textures::note_use` / `residency_step`; run with `--ignored`.
+//!
+//! Setup: a texture of four 256x256 RGBA8 levels whose *image* holds levels
+//! `first..` ([`partial`]; the fake card's `create_first`), with every level
+//! of the title's bytes present (so the policy wants all of them). A "use"
+//! is the recorder's two calls: `policy.stamp` and `Textures::note_use`.
+
+use super::*;
+use crate::vk_tex::{EVICT_MIN_AGE, StepBudget, StepReport};
+
+const MIPS: u16 = 4;
+/// 256x256 RGBA8 level 0, in the fake card's sizes (`width * height * 4`).
+const LEVEL0: u64 = 256 * 256 * 4;
+
+/// More than any test needs.
+const BIG: StepBudget = StepBudget {
+    max_items: 100,
+    max_time: Duration::from_secs(60),
+};
+
+fn items(n: usize) -> StepBudget {
+    StepBudget {
+        max_items: n,
+        max_time: Duration::from_secs(60),
+    }
+}
+
+/// A texture of `MIPS` levels whose image holds levels `first..`.
+fn partial(t: &Textures, card: &FakeCard, n: u64, first: u32) -> Arc<VkTexture> {
+    card.create_first.store(first, Relaxed);
+    let a = t
+        .get_or_create(key(n), &plain(256, 256, RGBA8, MIPS), addr(n))
+        .expect("create");
+    card.create_first.store(0, Relaxed);
+    assert_eq!(a.first_level(), first);
+    a
+}
+
+/// What the recorder does for a texture a list names, at `frame`.
+fn used(t: &Textures, card: &FakeCard, a: &Arc<VkTexture>, frame: u32) {
+    card.policy.stamp(&[a.texture_id()], frame);
+    t.note_use(a);
+}
+
+fn image_of(a: &VkTexture) -> u64 {
+    a.texture().image.as_raw()
+}
+
+fn begins(card: &FakeCard) -> Vec<(TextureId, u32, u32, u64)> {
+    card.log()
+        .into_iter()
+        .filter_map(|op| match op {
+            Op::Begin {
+                id,
+                from,
+                to,
+                image,
+            } => Some((id, from, to, image)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn pos(log: &[Op], what: &str, f: impl Fn(&Op) -> bool) -> usize {
+    log.iter()
+        .position(f)
+        .unwrap_or_else(|| panic!("no {what} in {log:?}"))
+}
+
+/// Subresources uploaded to `image`, in call order.
+fn uploads_to(card: &FakeCard, image: u64) -> Vec<Vec<u32>> {
+    card.uploads_to
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(i, _)| *i == image)
+        .map(|(_, s)| s.clone())
+        .collect()
+}
+
+/// One grow, driven to the end: used at frame 100, phase 1, the copy
+/// reached, phase 2. Returns (old image, new image).
+fn grow_once(t: &Textures, card: &FakeCard, a: &Arc<VkTexture>) -> (u64, u64) {
+    let old = image_of(a);
+    used(t, card, a, 100);
+    let r = t.residency_step(BIG);
+    assert_eq!((r.grows, r.finished), (1, 0), "{r:?}");
+    let new = begins(card).last().expect("a phase 1").3;
+    *card.reached_to.lock().unwrap() = e(10);
+    let r = t.residency_step(BIG);
+    assert_eq!(r.finished, 1, "{r:?}");
+    assert_eq!(image_of(a), new);
+    (old, new)
+}
+
+// ---- phase 2 and the order of things ----
+
+#[test]
+#[ignore = "WP-20b: step body"]
+fn phase_two_waits_for_e_copy() {
+    let (t, card) = setup();
+    let a = partial(&t, &card, 1, 2);
+    let old = image_of(&a);
+    used(&t, &card, &a, 100);
+    // Phase 1: a grow from level 2 to level 0, one swap, the old image kept.
+    let r = t.residency_step(BIG);
+    assert_eq!(
+        r,
+        StepReport {
+            grows: 1,
+            ..Default::default()
+        }
+    );
+    let b = begins(&card);
+    assert_eq!(b.len(), 1);
+    let (id, from, to, new) = b[0];
+    assert_eq!((id, from, to), (a.texture_id(), 2, 0));
+    assert_ne!(new, old);
+    assert_eq!(t.pending_swaps(), 1);
+    assert_eq!(image_of(&a), old, "lists still name the old image");
+    assert_eq!(a.first_level(), 2);
+    // The copy has not been reached (E_copy is e(10)): nothing happens, however
+    // often the step runs.
+    *card.reached_to.lock().unwrap() = e(9);
+    for _ in 0..3 {
+        let r = t.residency_step(BIG);
+        assert_eq!(r.finished, 0, "{r:?}");
+    }
+    assert!(
+        !card
+            .log()
+            .iter()
+            .any(|op| matches!(op, Op::Repoint { .. } | Op::RetireReplaced { .. })),
+        "no re-point and no retire before E_copy: {:?}",
+        card.log()
+    );
+    assert_eq!(image_of(&a), old);
+    // Reached: phase 2.
+    *card.reached_to.lock().unwrap() = e(10);
+    let r = t.residency_step(BIG);
+    assert_eq!(r.finished, 1, "{r:?}");
+    assert_eq!(image_of(&a), new);
+    assert_eq!(a.first_level(), 0);
+    assert_eq!(t.pending_swaps(), 0);
+    // The policy now says what the texture holds.
+    let held = card.policy.resident(a.texture_id()).unwrap();
+    assert_eq!(held.first_level, 0);
+    // And nothing again.
+    assert_eq!(t.residency_step(BIG), StepReport::default());
+    assert_eq!(card.violations.load(Relaxed), 0);
+}
+
+#[test]
+#[ignore = "WP-20b: step body"]
+fn the_repoint_comes_before_the_old_images_retire_and_retire_is_at_last() {
+    let (t, card) = setup();
+    card.set_epoch(5);
+    // A list submitted while the re-point runs moves `submitted()` on.
+    card.repoint_submits.store(true, Relaxed);
+    let a = partial(&t, &card, 1, 3);
+    let (old, new) = grow_once(&t, &card, &a);
+    let log = card.log();
+    let repoint = pos(&log, "Repoint", |op| matches!(op, Op::Repoint { .. }));
+    let last_read = log[repoint..]
+        .iter()
+        .position(|op| *op == Op::Submitted)
+        .expect("`last` is read after the re-point")
+        + repoint;
+    let forget = pos(&log, "ForgetViews", |op| {
+        matches!(op, Op::ForgetViews { .. })
+    });
+    let retire = pos(&log, "RetireReplaced", |op| {
+        matches!(op, Op::RetireReplaced { .. })
+    });
+    assert!(
+        repoint < last_read && last_read < forget && forget <= retire,
+        "re-point, then `last`, then the old image's retire: {log:?}"
+    );
+    // The re-point shows the NEW image; the key is the table's.
+    assert_eq!(
+        log[repoint],
+        Op::Repoint {
+            key: key(1),
+            image: new
+        }
+    );
+    // `last` is the epoch after the re-point's own submission (e(5) -> e(6)),
+    // never one read before it.
+    let last = e(6);
+    assert_eq!(*card.epoch.lock().unwrap(), last);
+    assert_eq!(
+        log[retire],
+        Op::RetireReplaced { image: old, last },
+        "the OLD image, at `last` >= the re-point"
+    );
+    // Exactly the old image retires: the new one is the texture's.
+    assert_eq!(*card.retired_images.lock().unwrap(), vec![(old, last)]);
+    assert_eq!(card.violations.load(Relaxed), 0);
+}
+
+#[test]
+#[ignore = "WP-20b: step body"]
+fn the_old_images_views_retire_at_last_and_the_repoint_makes_fresh_views() {
+    let (t, card) = setup();
+    card.set_epoch(3);
+    let a = partial(&t, &card, 1, 2);
+    let (old, new) = grow_once(&t, &card, &a);
+    let log = card.log();
+    // Views taken through the cache during the re-point are the new image's,
+    // and only those: the old image's cached views are not reused.
+    let made: Vec<u64> = log
+        .iter()
+        .filter_map(|op| match op {
+            Op::NewViews { image } => Some(*image),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !made.is_empty() && made.iter().all(|&i| i == new),
+        "{made:?}"
+    );
+    // The old image's views retire with it, at the one `last`, after the
+    // re-point read it.
+    let last_read = log
+        .iter()
+        .position(|op| *op == Op::Submitted)
+        .expect("last was read");
+    let repoint = pos(&log, "Repoint", |op| matches!(op, Op::Repoint { .. }));
+    assert!(repoint < last_read);
+    let forgets: Vec<(u64, GpuEpoch)> = log
+        .iter()
+        .filter_map(|op| match op {
+            Op::ForgetViews { image, last } => Some((*image, *last)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        forgets,
+        vec![(old, e(3))],
+        "the old image's views, at `last`"
+    );
+    assert!(
+        log.contains(&Op::RetireReplaced {
+            image: old,
+            last: e(3)
+        }),
+        "and the image itself at the same epoch"
+    );
+}
+
+// ---- the dirty-set rule ----
+
+#[test]
+#[ignore = "WP-20b: step body"]
+fn a_dirty_mark_in_the_window_reaches_the_new_image() {
+    let (t, card) = setup();
+    let a = partial(&t, &card, 1, 2);
+    let id = a.texture_id();
+    let (r1, r2) = (sub_range(&a, 1), sub_range(&a, 3));
+    let old = image_of(&a);
+    used(&t, &card, &a, 100);
+    t.residency_step(BIG); // phase 1
+    // The title writes subresource 1 between phase 1 and the re-point: the
+    // release hook uploads it to the image the texture names, the old one.
+    t.on_release_with(&rec(), &[(id, r1)], &mut Vec::new());
+    assert_eq!(uploads_to(&card, old), vec![vec![1]]);
+    *card.reached_to.lock().unwrap() = e(10);
+    t.residency_step(BIG); // phase 2
+    let new = image_of(&a);
+    assert_ne!(new, old);
+    // The copy may have carried the bytes from before that upload: the next
+    // release uploads subresource 1 to the new image, once.
+    t.on_release_with(&rec(), &[], &mut Vec::new());
+    assert_eq!(uploads_to(&card, new), vec![vec![1]], "the mark reached it");
+    t.on_release_with(&rec(), &[], &mut Vec::new());
+    assert_eq!(uploads_to(&card, new).len(), 1, "and only once");
+    // A mark after the swap goes to the new image the ordinary way, with
+    // nothing else added.
+    t.on_release_with(&rec(), &[(id, r2)], &mut Vec::new());
+    assert_eq!(uploads_to(&card, new), vec![vec![1], vec![3]]);
+}
+
+#[test]
+#[ignore = "WP-20b: step body"]
+fn a_mark_made_before_phase_one_and_delivered_after_it_reaches_the_new_image() {
+    // The engine hands a title write to the hook only at a release. A mark
+    // made *before* phase 1 and not yet uploaded is delivered by the first
+    // release after phase 1 (phase 1 ran before any release, then phase 2):
+    // the copy had stale bytes for it, and the hook uploaded it to the old
+    // image. It must reach the new one.
+    let (t, card) = setup();
+    let a = partial(&t, &card, 1, 1);
+    let id = a.texture_id();
+    let made_before = sub_range(&a, 0); // the title wrote it; no release yet
+    let old = image_of(&a);
+    used(&t, &card, &a, 100);
+    t.residency_step(BIG); // phase 1, before any release
+    t.on_release_with(&rec(), &[(id, made_before)], &mut Vec::new()); // first release
+    t.on_release_with(&rec(), &[], &mut Vec::new()); // a second, nothing new
+    assert_eq!(uploads_to(&card, old), vec![vec![0]]);
+    *card.reached_to.lock().unwrap() = e(10);
+    t.residency_step(BIG); // phase 2
+    let new = image_of(&a);
+    t.on_release_with(&rec(), &[], &mut Vec::new());
+    assert_eq!(uploads_to(&card, new), vec![vec![0]]);
+}
+
+#[test]
+#[ignore = "WP-20b: step body"]
+fn not_done_pending_subresources_count_as_outstanding() {
+    let (t, card) = setup();
+    let a = partial(&t, &card, 1, 2);
+    let id = a.texture_id();
+    let old = image_of(&a);
+    // Before phase 1: a release dirties subresource 1; its page is the
+    // card's, so `record_upload` returns it not done. It is pending (retried
+    // at the next release) and the old image does not hold its bytes.
+    *card.not_done.lock().unwrap() = vec![1];
+    t.on_release_with(&rec(), &[(id, sub_range(&a, 1))], &mut Vec::new());
+    card.not_done.lock().unwrap().clear();
+    used(&t, &card, &a, 100);
+    t.residency_step(BIG); // phase 1: the copy carries stale bytes for 1
+    *card.reached_to.lock().unwrap() = e(10);
+    t.residency_step(BIG); // phase 2, no release in between
+    let new = image_of(&a);
+    // The still-outstanding subresource goes to the NEW image: retried
+    // against it, not lost with the old one.
+    t.on_release_with(&rec(), &[], &mut Vec::new());
+    assert_eq!(uploads_to(&card, old), vec![vec![1]], "only the first try");
+    assert_eq!(uploads_to(&card, new), vec![vec![1]]);
+    t.on_release_with(&rec(), &[], &mut Vec::new());
+    assert_eq!(uploads_to(&card, new).len(), 1, "done once");
+}
+
+#[test]
+#[ignore = "WP-20b: step body"]
+fn a_not_done_in_the_window_and_one_phase_one_returned_are_both_outstanding_once() {
+    let (t, card) = setup();
+    let a = partial(&t, &card, 1, 2);
+    let id = a.texture_id();
+    // Phase 1's own uploads leave subresource 2 not done (a full ring).
+    *card.begin_not_done.lock().unwrap() = vec![2];
+    used(&t, &card, &a, 100);
+    t.residency_step(BIG);
+    // In the window, a release dirties 0 and 2 and gets 0 back not done.
+    *card.not_done.lock().unwrap() = vec![0];
+    t.on_release_with(
+        &rec(),
+        &[(id, sub_range(&a, 0)), (id, sub_range(&a, 2))],
+        &mut Vec::new(),
+    );
+    card.not_done.lock().unwrap().clear();
+    *card.reached_to.lock().unwrap() = e(10);
+    t.residency_step(BIG);
+    let new = image_of(&a);
+    // One call to the new image with each subresource once: {0, 2}
+    // (0 and 2 from the window, 0 pending, 2 from phase 1).
+    t.on_release_with(&rec(), &[], &mut Vec::new());
+    assert_eq!(uploads_to(&card, new), vec![vec![0, 2]]);
+    t.on_release_with(&rec(), &[], &mut Vec::new());
+    assert_eq!(uploads_to(&card, new).len(), 1);
+}
+
+// ---- release while pending ----
+
+#[test]
+#[ignore = "WP-20b: step body"]
+fn release_while_pending_retires_both_images() {
+    let (t, card) = setup();
+    let a = partial(&t, &card, 1, 2);
+    let (id, old) = (a.texture_id(), image_of(&a));
+    used(&t, &card, &a, 100);
+    t.residency_step(BIG); // phase 1: the new image exists
+    let new = begins(&card)[0].3;
+    assert_eq!(t.pending_swaps(), 1);
+    card.set_epoch(7);
+    drop(a); // the table's Arc is the only one left
+    assert!(t.release(&key(1), || {}, || {}, || {}));
+    // The pending entry is gone and both images retire at the release's
+    // `last` (e(7)): the current one through the dead queue, the pending
+    // new one by the release.
+    assert_eq!(t.pending_swaps(), 0);
+    let mut got = card.retired_images.lock().unwrap().clone();
+    got.sort_by_key(|&(image, _)| image); // the fake numbers images in order
+    assert_eq!(got, vec![(old, e(7)), (new, e(7))], "{:?}", card.log());
+    let c = t.counters();
+    assert_eq!((c.live, c.dead_depth), (0, 0));
+    // The copy finishing later changes nothing: no re-point of a released
+    // texture, no second retire.
+    *card.reached_to.lock().unwrap() = e(10);
+    assert_eq!(t.residency_step(BIG), StepReport::default());
+    assert!(!card.log().iter().any(|op| matches!(op, Op::Repoint { .. })));
+    assert_eq!(card.retired_images.lock().unwrap().len(), 2);
+    assert_eq!(card.policy.resident(id), None, "the policy forgot it");
+    assert_eq!(card.violations.load(Relaxed), 0);
+}
+
+// ---- the budget, the candidates, the pressure ----
+
+#[test]
+#[ignore = "WP-20b: step body"]
+fn the_budget_is_honoured_in_items_and_in_time() {
+    let (t, card) = setup();
+    let all: Vec<_> = (1..=5).map(|n| partial(&t, &card, n, 2)).collect();
+    for a in &all {
+        used(&t, &card, a, 100);
+    }
+    // Two a call; phase 1s count.
+    assert_eq!(t.residency_step(items(2)).grows, 2);
+    assert_eq!(begins(&card).len(), 2);
+    assert_eq!(t.residency_step(items(2)).grows, 2);
+    assert_eq!(t.residency_step(items(2)).grows, 1);
+    assert_eq!(t.residency_step(items(2)), StepReport::default());
+    assert_eq!(begins(&card).len(), 5);
+    // Phase 2s count too, and come before new work: three finish at two a call.
+    *card.reached_to.lock().unwrap() = e(10);
+    assert_eq!(t.residency_step(items(2)).finished, 2);
+    assert_eq!(t.residency_step(items(2)).finished, 2);
+    assert_eq!(t.residency_step(items(2)).finished, 1);
+    assert_eq!(t.pending_swaps(), 0);
+    // A zero time budget still makes progress: the first item of a call
+    // always runs, the clock is read before each further one.
+    let (t, card) = setup();
+    let all: Vec<_> = (1..=4).map(|n| partial(&t, &card, n, 2)).collect();
+    for a in &all {
+        used(&t, &card, a, 100);
+    }
+    let zero = StepBudget {
+        max_items: 100,
+        max_time: Duration::ZERO,
+    };
+    assert_eq!(t.residency_step(zero).grows, 1);
+    assert_eq!(t.residency_step(zero).grows, 1);
+    assert_eq!(begins(&card).len(), 2);
+}
+
+#[test]
+#[ignore = "WP-20b: step body"]
+fn candidates_are_deduped_and_a_resident_texture_is_not_one() {
+    let (t, card) = setup();
+    let a = partial(&t, &card, 1, 2);
+    let b = partial(&t, &card, 2, 1);
+    let full = partial(&t, &card, 3, 0);
+    for _ in 0..3 {
+        used(&t, &card, &a, 100);
+    }
+    used(&t, &card, &b, 100);
+    used(&t, &card, &full, 100);
+    assert_eq!(t.grow_candidates(), 2, "a once, b once, `full` never");
+    let r = t.residency_step(BIG);
+    assert_eq!(r.grows, 2);
+    assert_eq!(begins(&card).len(), 2, "one swap each");
+    assert_eq!(t.grow_candidates(), 0, "taken out of the set");
+    // A texture with a swap pending is not queued again, however used.
+    used(&t, &card, &a, 101);
+    assert_eq!(t.grow_candidates(), 0);
+    assert_eq!(t.residency_step(BIG), StepReport::default());
+    // Grown, it is resident: still not a candidate.
+    *card.reached_to.lock().unwrap() = e(10);
+    assert_eq!(t.residency_step(BIG).finished, 2);
+    used(&t, &card, &a, 102);
+    assert_eq!(t.grow_candidates(), 0);
+}
+
+#[test]
+#[ignore = "WP-20b: step body"]
+fn a_candidate_that_is_not_fresh_or_has_nothing_to_gain_is_dropped() {
+    let (t, card) = setup();
+    let stale = partial(&t, &card, 1, 2);
+    let held = partial(&t, &card, 2, 2);
+    used(&t, &card, &stale, 10);
+    used(&t, &card, &held, 100);
+    // The title keeps only levels 2.. of `held`: nothing more to grow into.
+    card.policy.set_present(held.texture_id(), 1, false);
+    card.policy.set_present(held.texture_id(), 0, false);
+    assert_eq!(t.grow_candidates(), 2);
+    // The clock is 100 and the window 8 frames: `stale` was last used at 10.
+    let r = t.residency_step(BIG);
+    assert_eq!((r.grows, r.shrinks, r.finished), (0, 0, 0), "{r:?}");
+    assert!(begins(&card).is_empty());
+    assert_eq!(t.grow_candidates(), 0, "both left the set");
+    // Used again, `stale` is a candidate again (its flag was cleared).
+    used(&t, &card, &stale, 101);
+    assert_eq!(t.grow_candidates(), 1);
+    assert_eq!(t.residency_step(BIG).grows, 1);
+}
+
+#[test]
+#[ignore = "WP-20b: step body"]
+fn a_failed_phase_one_leaves_the_texture_as_it_was() {
+    let (t, card) = setup();
+    let a = partial(&t, &card, 1, 2);
+    let old = image_of(&a);
+    used(&t, &card, &a, 100);
+    card.fail_begin.store(true, Relaxed);
+    let r = t.residency_step(BIG);
+    assert_eq!((r.grows, r.failed), (0, 1), "{r:?}");
+    assert_eq!((t.pending_swaps(), t.grow_candidates()), (0, 0));
+    assert_eq!((image_of(&a), a.first_level()), (old, 2));
+    // The next use asks again.
+    card.fail_begin.store(false, Relaxed);
+    used(&t, &card, &a, 101);
+    assert_eq!(t.residency_step(BIG).grows, 1);
+}
+
+#[test]
+#[ignore = "WP-20b: step body"]
+fn shrink_happens_only_under_pressure_and_takes_the_coldest_first() {
+    let (t, card) = setup();
+    let cold = partial(&t, &card, 1, 0);
+    let colder = partial(&t, &card, 2, 0);
+    let warm = partial(&t, &card, 3, 0);
+    // Frames 10, 50 and 200: at clock 200 only the first two are past
+    // EVICT_MIN_AGE; `warm` was just used.
+    assert!(EVICT_MIN_AGE <= 120);
+    card.policy.stamp(&[colder.texture_id()], 10);
+    card.policy.stamp(&[cold.texture_id()], 50);
+    card.policy.stamp(&[warm.texture_id()], 200);
+    // No pressure: nothing, however cold.
+    assert_eq!(card.pressure.load(Relaxed), 0);
+    assert_eq!(t.residency_step(BIG), StepReport::default());
+    assert!(begins(&card).is_empty());
+    // Pressure for one level 0: one swap, of the least recently used.
+    card.pressure.store(LEVEL0, Relaxed);
+    let r = t.residency_step(BIG);
+    assert_eq!((r.shrinks, r.grows), (1, 0), "{r:?}");
+    assert_eq!(
+        begins(&card)
+            .iter()
+            .map(|&(id, from, to, _)| (id, from, to))
+            .collect::<Vec<_>>(),
+        vec![(colder.texture_id(), 0, 1)],
+        "the coldest texture, one level"
+    );
+    // That swap is pending and will free what was asked for: the same
+    // pressure on the next pass starts nothing (no second swap of the same
+    // texture, no over-reclaim while the first is in flight).
+    assert_eq!(t.residency_step(BIG), StepReport::default());
+    assert_eq!(begins(&card).len(), 1);
+    // More pressure than the pending swap covers: the next coldest goes, to
+    // the coarsest level the policy would take it to (below the tail: level
+    // 3 of 4 is the floor), the pending texture is skipped, and the warm
+    // one is never touched.
+    card.pressure.store(1 << 40, Relaxed);
+    let r = t.residency_step(BIG);
+    assert_eq!(r.shrinks, 1, "{r:?}");
+    let b = begins(&card);
+    assert_eq!(b.len(), 2);
+    assert_eq!((b[1].0, b[1].1, b[1].2), (cold.texture_id(), 0, 3));
+    assert!(b.iter().all(|x| x.0 != warm.texture_id()));
+    // Pressure gone: no more.
+    card.pressure.store(0, Relaxed);
+    assert_eq!(t.residency_step(BIG).shrinks, 0);
+    assert_eq!(begins(&card).len(), 2);
+    assert_eq!(card.violations.load(Relaxed), 0);
+}
+
+#[test]
+#[ignore = "WP-20b: step body"]
+fn a_shrink_is_the_same_two_phases_and_the_policy_follows_the_repoint() {
+    let (t, card) = setup();
+    let a = partial(&t, &card, 1, 0);
+    card.policy.stamp(&[a.texture_id()], 10);
+    card.policy
+        .stamp(&[partial(&t, &card, 2, 0).texture_id()], 300);
+    let (old, bytes) = (
+        image_of(&a),
+        card.policy.resident(a.texture_id()).unwrap().bytes,
+    );
+    card.pressure.store(LEVEL0, Relaxed);
+    t.residency_step(BIG);
+    // Phase 1 only: lists and the policy still say level 0.
+    assert_eq!(a.first_level(), 0);
+    assert_eq!(card.policy.resident(a.texture_id()).unwrap().first_level, 0);
+    assert_eq!(image_of(&a), old);
+    card.pressure.store(0, Relaxed);
+    *card.reached_to.lock().unwrap() = e(10);
+    assert_eq!(t.residency_step(BIG).finished, 1);
+    // Re-pointed to the smaller image; the old one retires at `last`; the
+    // policy's resident bytes drop by the level.
+    assert_eq!(a.first_level(), 1);
+    let held = card.policy.resident(a.texture_id()).unwrap();
+    assert_eq!(held.first_level, 1);
+    assert_eq!(held.bytes, bytes - LEVEL0);
+    let log = card.log();
+    let repoint = pos(&log, "Repoint", |op| matches!(op, Op::Repoint { .. }));
+    let retire = pos(&log, "RetireReplaced", |op| {
+        matches!(op, Op::RetireReplaced { .. })
+    });
+    assert!(repoint < retire);
+    assert!(log.contains(&Op::RetireReplaced {
+        image: old,
+        last: e(1)
+    }));
+}
+
+#[test]
+#[ignore = "WP-20b: step body"]
+fn no_lock_of_ours_is_held_over_a_card_call() {
+    // Phase 1 allocates and submits (the arena's and the submitter's locks),
+    // phase 2 re-points and reads `submitted()`: none of it may hold `table`,
+    // `resid` or the dead queue (the fake counts every card call made while
+    // one is held), and a release racing the step must not deadlock.
+    let (t, card) = setup();
+    let ts: Vec<_> = (1..=3).map(|n| partial(&t, &card, n, 2)).collect();
+    for a in &ts {
+        used(&t, &card, a, 100);
+    }
+    let t1 = t.clone();
+    let step = within("the step", move || {
+        t1.residency_step(BIG);
+        t1.residency_step(BIG)
+    });
+    assert_eq!(step.finished, 0);
+    *card.reached_to.lock().unwrap() = e(10);
+    let t2 = t.clone();
+    within("a step and a release", move || {
+        let t3 = t2.clone();
+        let racer = std::thread::spawn(move || {
+            t3.release(&key(2), || {}, || {}, || {});
+        });
+        t2.residency_step(BIG);
+        racer.join().unwrap();
+    });
+    assert_eq!(card.violations.load(Relaxed), 0);
+    drop(ts);
+}
+
+/// Not ignored: the other tests lean on it. `sub_range(&a, i)` dirties only
+/// subresource `i` when no two of the subject's subresources share bytes.
+#[test]
+fn the_residency_subject_has_disjoint_subresources() {
+    let (td, why) = texture_desc(&plain(256, 256, RGBA8, MIPS), A).unwrap();
+    assert_eq!(why, None);
+    let subs = td.source.unwrap().subresources;
+    assert_eq!(subs.len(), MIPS as usize);
+    for (i, a) in subs.iter().enumerate() {
+        for (j, b) in subs.iter().enumerate() {
+            assert!(
+                i == j || a.0 + a.1 <= b.0 || b.0 + b.1 <= a.0,
+                "subresources {i} and {j} overlap: {subs:?}"
+            );
+        }
+    }
+}

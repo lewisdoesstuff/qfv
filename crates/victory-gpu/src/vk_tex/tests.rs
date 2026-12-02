@@ -17,10 +17,11 @@
 //! after wait-quiet; the P2b tests with `--ignored`.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Barrier, Mutex, RwLock, Weak};
 use std::time::Duration;
 
+use ash::vk::Handle as _;
 use victory_decode::texture::{Desc, source_layout};
 
 use super::*;
@@ -36,6 +37,10 @@ fn addr(n: u64) -> u64 {
 fn e(n: u64) -> GpuEpoch {
     GpuEpoch([n, n + 1, n + 2])
 }
+
+// WP-20b: residency grow/shrink through the card seam (`tests/residency.rs`;
+// a child of this module: it uses the fake card's private state).
+mod residency;
 
 // ---- descriptions (the decode tests' helpers) ----
 
@@ -95,12 +100,46 @@ fn buffer(bytes: u64) -> Desc {
 enum Op {
     Create(TextureId),
     Submitted,
-    Retire { id: TextureId, last: GpuEpoch },
-    Upload { id: TextureId, subs: Vec<u32> },
+    Retire {
+        id: TextureId,
+        last: GpuEpoch,
+    },
+    Upload {
+        id: TextureId,
+        subs: Vec<u32>,
+    },
     // The frontend's own steps, logged by the tests' closures.
     RemoveLookups,
     ForgetDescriptors,
     FreeTitleMemory,
+    // WP-20b (`tests/residency.rs`). Images are the fake's own numbers
+    // (`vk::Image::as_raw`), distinct for every texture and every swap.
+    /// Phase 1: a new image made and its copy item submitted.
+    Begin {
+        id: TextureId,
+        from: u32,
+        to: u32,
+        image: u64,
+    },
+    /// `repoint(key, t)` with `t.texture()` the image shown.
+    Repoint {
+        key: TexKey,
+        image: u64,
+    },
+    /// A view of `image` taken through the (fake) view cache: by `repoint`.
+    NewViews {
+        image: u64,
+    },
+    /// The cached views of `image` retire at `last` (`retire_replaced`).
+    ForgetViews {
+        image: u64,
+        last: GpuEpoch,
+    },
+    /// The replaced image itself retires at `last`.
+    RetireReplaced {
+        image: u64,
+        last: GpuEpoch,
+    },
 }
 
 struct FakeCard {
@@ -133,6 +172,31 @@ struct FakeCard {
     expect_gone: Mutex<Option<(TexKey, TextureId)>>,
     /// `forget_watch` calls, with the length of the log at the time.
     watch_forgets: Mutex<Vec<(TextureId, usize)>>,
+    // ---- WP-20b ----
+    /// The real policy (CPU only): `create` tracks and reports every level
+    /// present and resident from `create_first`, as `tex::create` will.
+    policy: victory_mem::resid::ResidencyPolicy,
+    /// The first level `create` makes resident (clamped to the last level).
+    create_first: AtomicU32,
+    /// Fake image numbers, from 1000.
+    next_image: AtomicU64,
+    /// What `pressure()` says.
+    pressure: AtomicU64,
+    /// What `swap_begin` returns as `E_copy` (each call adds one queue-0 step).
+    copy_epoch: Mutex<GpuEpoch>,
+    /// What `reached(e)` compares against.
+    reached_to: Mutex<GpuEpoch>,
+    /// `swap_begin` fails while set.
+    fail_begin: AtomicBool,
+    /// `repoint` moves `submitted()` forward by one, as a list submitted
+    /// during the re-point would.
+    repoint_submits: AtomicBool,
+    /// Every `record_upload`: the image and the subresources asked for.
+    uploads_to: Mutex<Vec<(u64, Vec<u32>)>>,
+    /// Every image retired (`retire` or `retire_replaced`), with `last`.
+    retired_images: Mutex<Vec<(u64, GpuEpoch)>>,
+    /// What `swap_begin`'s own uploads return as not done.
+    begin_not_done: Mutex<Vec<u32>>,
 }
 
 impl FakeCard {
@@ -155,7 +219,22 @@ impl FakeCard {
             not_done: Mutex::new(Vec::new()),
             expect_gone: Mutex::new(None),
             watch_forgets: Mutex::new(Vec::new()),
+            policy: victory_mem::resid::ResidencyPolicy::new(),
+            create_first: AtomicU32::new(0),
+            next_image: AtomicU64::new(1000),
+            pressure: AtomicU64::new(0),
+            copy_epoch: Mutex::new(e(10)),
+            reached_to: Mutex::new(GpuEpoch::default()),
+            fail_begin: AtomicBool::new(false),
+            repoint_submits: AtomicBool::new(false),
+            uploads_to: Mutex::new(Vec::new()),
+            retired_images: Mutex::new(Vec::new()),
+            begin_not_done: Mutex::new(Vec::new()),
         }
+    }
+
+    fn image(&self) -> vk::Image {
+        vk::Image::from_raw(self.next_image.fetch_add(1, Relaxed))
     }
 
     fn push(&self, op: Op) {
@@ -185,6 +264,11 @@ impl FakeCard {
                     Err(std::sync::TryLockError::WouldBlock)
                 )
             {
+                self.violations.fetch_add(1, Relaxed);
+            }
+            // WP-20b: the residency lock is a leaf too: no card call is made
+            // with it held.
+            if !hook && matches!(t.resid.try_lock(), Err(std::sync::TryLockError::WouldBlock)) {
                 self.violations.fetch_add(1, Relaxed);
             }
         }
@@ -218,12 +302,33 @@ impl TexCard for FakeCard {
             return Err("no memory".into());
         }
         self.push(Op::Create(id));
+        // As `tex::create` (and its WP-20b successor): a texture with a
+        // source is tracked, every level present, and resident from the
+        // level this card was told to make.
+        let first = self
+            .create_first
+            .load(Relaxed)
+            .min(desc.mips.saturating_sub(1));
+        if desc.source.is_some() {
+            let sizes: Vec<u64> = (0..desc.mips)
+                .map(|m| {
+                    u64::from((desc.extent.width >> m).max(1) * (desc.extent.height >> m).max(1))
+                        * 4
+                })
+                .collect();
+            self.policy.track(id, &sizes, desc.mips);
+            for m in 0..desc.mips {
+                self.policy.set_present(id, m, true);
+            }
+            self.policy.set_resident(id, Some(first));
+        }
         Ok(tex::Texture {
             id,
-            image: vk::Image::null(),
+            image: self.image(),
             format: vk::Format::R8G8B8A8_UNORM,
             desc: desc.clone(),
             place: null_place(),
+            first_level: first,
         })
     }
 
@@ -232,6 +337,10 @@ impl TexCard for FakeCard {
         // As `tex::retire`: views, then the arena.
         let _views = self.views.lock().unwrap();
         let _images = self.images.lock().unwrap();
+        self.retired_images
+            .lock()
+            .unwrap()
+            .push((t.image.as_raw(), last));
         self.push(Op::Retire { id: t.id, last });
     }
 
@@ -245,6 +354,10 @@ impl TexCard for FakeCard {
         // Called under the submitter's lock, and (by the hook rule) with the
         // table's lock already let go.
         self.probe(true);
+        self.uploads_to
+            .lock()
+            .unwrap()
+            .push((t.image.as_raw(), subresources.to_vec()));
         self.push(Op::Upload {
             id: t.id,
             subs: subresources.to_vec(),
@@ -280,6 +393,88 @@ impl TexCard for FakeCard {
         self.probe(false);
         let at = self.log.lock().unwrap().len();
         self.watch_forgets.lock().unwrap().push((id, at));
+        self.policy.forget(id);
+    }
+
+    fn policy(&self) -> &victory_mem::resid::ResidencyPolicy {
+        &self.policy
+    }
+
+    fn pressure(&self) -> u64 {
+        self.probe(false);
+        self.pressure.load(Relaxed)
+    }
+
+    fn swap_begin(&self, t: &tex::Texture, first: u32) -> Result<Swap, String> {
+        // As the real one: no lock of ours held; the arena's lock for the
+        // image, then the submitter's (`submitted()` for `after`, `run_item`).
+        self.probe(false);
+        {
+            let _images = self.images.lock().unwrap();
+            if self.fail_begin.load(Relaxed) {
+                return Err("no memory".into());
+            }
+        }
+        {
+            let _st = self.st.lock().unwrap();
+        }
+        let image = self.image();
+        let e_copy = *self.copy_epoch.lock().unwrap();
+        self.push(Op::Begin {
+            id: t.id,
+            from: t.first_level,
+            to: first,
+            image: image.as_raw(),
+        });
+        // Levels the new image holds that the old one does not come from the
+        // title (a grow); the subresources are `layer * mips + level`.
+        let mips = t.desc.mips;
+        let n = t
+            .desc
+            .source
+            .as_ref()
+            .map_or(0, |s| s.subresources.len() as u32);
+        let uploaded: Vec<u32> = (0..n)
+            .filter(|i| (first..t.first_level).contains(&(i % mips)))
+            .collect();
+        Ok(Swap {
+            new: tex::Texture {
+                image,
+                first_level: first,
+                ..t.clone()
+            },
+            e_copy,
+            uploaded,
+            not_done: self.begin_not_done.lock().unwrap().clone(),
+        })
+    }
+
+    fn reached(&self, e: GpuEpoch) -> bool {
+        // Lock-free as the real one: no `st`.
+        self.probe(false);
+        e.passed(&self.reached_to.lock().unwrap())
+    }
+
+    fn repoint(&self, key: TexKey, t: &VkTexture) {
+        self.probe(false);
+        let image = t.texture().image.as_raw();
+        self.push(Op::Repoint { key, image });
+        // The view cache: new views for the image the texture names now.
+        self.push(Op::NewViews { image });
+        if self.repoint_submits.load(Relaxed) {
+            let mut ep = self.epoch.lock().unwrap();
+            *ep = e(ep.0[0] + 1);
+        }
+    }
+
+    fn retire_replaced(&self, old: tex::Texture, last: GpuEpoch) {
+        self.probe(false);
+        let _views = self.views.lock().unwrap();
+        let _images = self.images.lock().unwrap();
+        let image = old.image.as_raw();
+        self.retired_images.lock().unwrap().push((image, last));
+        self.push(Op::ForgetViews { image, last });
+        self.push(Op::RetireReplaced { image, last });
     }
 }
 
@@ -307,7 +502,8 @@ fn key(n: u64) -> TexKey {
 
 /// Title bytes of subresource `i` of `t`.
 fn sub_range(t: &VkTexture, i: usize) -> Range {
-    let s = t.texture().desc.source.as_ref().expect("a source");
+    let cur = t.texture();
+    let s = cur.desc.source.as_ref().expect("a source");
     let (off, len) = s.subresources[i];
     Range {
         start: s.address + off,

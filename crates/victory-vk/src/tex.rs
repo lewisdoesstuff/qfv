@@ -98,12 +98,26 @@ pub struct Source {
     pub subresources: Vec<(u64, u64)>,
 }
 
+/// One image of a texture. `Clone` so a texture can be taken apart for the
+/// retire queue; two clones are never both retired.
+#[derive(Clone)]
 pub struct Texture {
     pub id: TextureId,
     pub image: vk::Image,
     pub format: vk::Format,
+    /// The title's description of the whole texture (full extent, all
+    /// `mips`, `Source` of every subresource), whatever the image holds.
     pub desc: TextureDesc,
     pub place: ImagePlace,
+    /// The finest title level the image holds (WP-20b): image mip `m` is
+    /// title level `first_level + m`, its extent `desc.extent >> first_level`
+    /// (min 1), its mip count `desc.mips - first_level`; layers as `desc`.
+    /// 0 for a texture that holds every level (what [`create`] makes).
+    /// `Source::subresources` keeps the title's numbering
+    /// (`layer * desc.mips + level`): [`record_upload`] and the readbacks
+    /// skip a subresource below `first_level` (not held: counted done, nothing
+    /// recorded) and shift the rest by it.
+    pub first_level: u32,
 }
 
 /// Creates texture `id` (image + memory; prelude transition and zero fill
@@ -222,7 +236,29 @@ pub fn create(
         format: info.vk,
         desc: desc.clone(),
         place,
+        first_level: 0,
     })
+}
+
+/// A new image for texture `id` that holds title levels `first..` only
+/// (WP-20b phase 1's allocation; `first < desc.mips`), no engine watch and no
+/// policy entry (the texture already has both: this is its next image, not a
+/// texture). Allocates from `arena` (its lock is taken here, never under the
+/// submitter's) and binds. It is *not* put through the creation prelude: the
+/// swap's own item transitions it to `GENERAL` before its first use
+/// ([`crate::mem::residency`]), because the prelude flushes at the next title
+/// release, which is after the copy.
+///
+/// Image creation is [`create`]'s with the extent and mip count of `first`'s
+/// level (`Texture::first_level`); the body phase factors the shared part out.
+pub fn create_levels(
+    dev: &Device,
+    arena: &std::sync::Mutex<ImageArena>,
+    id: TextureId,
+    desc: &TextureDesc,
+    first: u32,
+) -> Result<Texture> {
+    todo!("WP-20b")
 }
 
 /// The aspects of an image of `format` (a layout transition or a clear of a
@@ -1050,6 +1086,7 @@ mod tests {
             format: vk::Format::R8G8B8A8_UNORM,
             desc: desc_with(mips, layers, Some(source)),
             place: null_place(),
+            first_level: 0,
         }
     }
 
@@ -1668,6 +1705,7 @@ mod tests {
             image: t.image,
             format: t.format,
             place: t.place,
+            first_level: t.first_level,
             desc: TextureDesc {
                 source: Some(dst),
                 ..t.desc.clone()
@@ -2235,6 +2273,7 @@ mod tests {
             image: t.image,
             format: t.format,
             place: t.place,
+            first_level: t.first_level,
             desc: TextureDesc {
                 source: Some(Source {
                     address: copy.address(),
@@ -2311,6 +2350,7 @@ mod tests {
             image: t.image,
             format: t.format,
             place: t.place,
+            first_level: t.first_level,
             desc: bare,
         };
         finish_readback(&rig.engine, &rig.ring, &no_src, b, e(7)).unwrap_err();
@@ -2668,4 +2708,8 @@ mod tests {
         rig.end(dev, vec![t]);
         k.vvl_check().unwrap();
     }
+
+    // WP-20b's card tests (`src/tex/tests/residency.rs`): a child of this
+    // module, because they use its rig and its private fields.
+    mod residency;
 }
