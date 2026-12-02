@@ -1312,6 +1312,82 @@ mod tests {
         release(&pages, a);
     }
 
+    /// P2c, the cost of recording a remap by physical page. A backed page
+    /// shown at `a` (under texture 1) is mapped at a second address (under
+    /// texture 3):
+    /// - the drain marks both textures (it looks at every alias of the
+    ///   page), though one address changed;
+    /// - while the CPU owns the page its whole 64 KiB is pushed to the card
+    ///   (a redundant upload: `XmemRemap` is an inexact producer);
+    /// - once the card owns it, the push is refused: nothing overwrites the
+    ///   card's bytes, and the texture is still marked.
+    #[test]
+    fn serial_a_remap_of_a_backed_page_costs_a_push_only_while_the_cpu_owns_it() {
+        let (pages, at) = pages_and_views(6, 1);
+        let a = at[0] as usize;
+        let engine = Arc::new(Engine::new(Range::new(a as u64, (5 * PAGE) as u64)));
+        attach(engine.clone());
+        let p0 = page_id(pages[0]);
+        let watch = |id, k: usize| {
+            engine.textures.watch(
+                TextureId(id),
+                Range::new((a + k * PAGE) as u64, PAGE as u64),
+            )
+        };
+        watch(1, 0);
+        watch(3, 2);
+        watch(4, 3);
+
+        // Page 0 is backed and CPU-owned.
+        let plan = engine.begin_submission(1, &[Range::new(a as u64, 4)]);
+        assert_eq!(plan.back, vec![p0]);
+        engine.backed(p0, Backing { block: 0, page: 0 });
+        engine.arm(&plan);
+        engine.take_binds();
+
+        // Map it at the third page: texture 1 (its own address) and 3.
+        let map_p0_at = |k: usize| {
+            let to = (a + k * PAGE) as *mut c_void;
+            assert_eq!(XMemMapPhysicalPages(to, 1, pages[..1].as_ptr()), to);
+        };
+        map_p0_at(2);
+        let plan = engine.begin_submission(2, &[]);
+        let pushed: u32 = plan.push.runs.iter().map(|r| r.len).sum();
+        let marked: Vec<u32> = plan.dirty_textures.iter().map(|(t, _)| t.0).collect();
+        eprintln!("cpu-owned remap: pushed {pushed:#x}, textures {marked:?}");
+        assert_eq!(pushed, PAGE as u32, "the whole page, a redundant upload");
+        assert!(plan.push.refused.is_empty());
+        assert_eq!(marked, vec![1, 3], "every alias's texture, not one");
+
+        // The card writes the page: now it owns it.
+        engine.end_submission(&[Range::new(a as u64, 0x40)], GpuEpoch([1, 0, 0]));
+        map_p0_at(3);
+        let plan = engine.begin_submission(3, &[]);
+        let pushed: u32 = plan.push.runs.iter().map(|r| r.len).sum();
+        let marked: Vec<u32> = plan.dirty_textures.iter().map(|(t, _)| t.0).collect();
+        eprintln!(
+            "card-owned remap: pushed {pushed:#x}, refused {}, textures {marked:?}",
+            plan.push.refused.len()
+        );
+        assert_eq!(pushed, 0, "never over the card's bytes");
+        assert_eq!(plan.push.refused.len(), 1);
+        assert_eq!(marked, vec![1, 3, 4]);
+
+        let mut old = 0;
+        for k in 0..6 {
+            // SAFETY: our views, opened again before they go.
+            unsafe {
+                VirtualProtect(
+                    (a + k * PAGE) as *const c_void,
+                    PAGE,
+                    PAGE_READWRITE,
+                    &mut old,
+                )
+            };
+        }
+        release(&pages, a);
+    }
+
     /// Neon 3.3: the handler resolved a fault to page 0, then a remap made
     /// the address show page 1 (here: no-access for reasons of its own).
     /// `settled` must act on what shows there now, and so leave it alone.
