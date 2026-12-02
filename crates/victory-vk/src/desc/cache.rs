@@ -26,11 +26,17 @@
 //! - Descriptor bytes are `vkGetDescriptorEXT` of the view in `GENERAL`
 //!   (sampled or storage image, by [`ViewDesc::storage`]).
 
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+
 use ash::vk;
 
 use crate::desc::heap::NullKind;
 use crate::device::Device;
-use crate::error::Result;
+use crate::error::{Error, Result};
 
 /// A descriptor's bytes, copied out (the largest descriptor this card
 /// writes into the heap fits: 16 B mutable stride on NVIDIA; 32 B room).
@@ -86,13 +92,81 @@ pub struct SamplerDesc {
     pub unnormalized: bool,
 }
 
-pub struct ViewCache {
-    // (implementation: WP-06; sharded map, lock-light hits)
+/// Shards of the view map (hits take one shard's read lock).
+const SHARDS: usize = 16;
+
+/// One live view: its handle, its descriptor bytes and the frame it was last
+/// used in (an atomic, so a hit needs only the shard's read lock).
+struct Entry {
+    view: vk::ImageView,
+    bytes: DescBytes,
+    stamp: AtomicU32,
 }
+
+/// Reverse index: image → {slot: kind}, and slot → image.
+#[derive(Default)]
+struct Index {
+    by_image: HashMap<vk::Image, HashMap<u32, NullKind>>,
+    by_slot: HashMap<u32, vk::Image>,
+}
+
+impl Index {
+    /// Removes `image` from the index, returning its slots and their kinds.
+    fn take_image(&mut self, image: vk::Image) -> Vec<(u32, NullKind)> {
+        let Some(slots) = self.by_image.remove(&image) else {
+            return Vec::new();
+        };
+        for s in slots.keys() {
+            self.by_slot.remove(s);
+        }
+        slots.into_iter().collect()
+    }
+
+    /// Removes `slot` from whichever image names it.
+    fn clear_slot(&mut self, slot: u32) {
+        if let Some(image) = self.by_slot.remove(&slot) {
+            if let Some(m) = self.by_image.get_mut(&image) {
+                m.remove(&slot);
+                if m.is_empty() {
+                    self.by_image.remove(&image);
+                }
+            }
+        }
+    }
+}
+
+pub struct ViewCache {
+    /// Views, sharded by key hash.
+    shards: Box<[RwLock<HashMap<ViewDesc, Entry>>]>,
+    /// Reverse index (image → slots).
+    index: Mutex<Index>,
+    /// Samplers by content (made once per distinct description).
+    samplers: Mutex<HashMap<SamplerDesc, vk::Sampler>>,
+    /// The device's function table, kept for the retire closures (set when
+    /// the first view is made; no view exists before that).
+    dev: OnceLock<Arc<ash::Device>>,
+}
+
+// The cache is shared between title threads and the retire queue.
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<ViewCache>();
+};
 
 impl ViewCache {
     pub fn new() -> ViewCache {
-        todo!("WP-06")
+        ViewCache {
+            shards: (0..SHARDS).map(|_| RwLock::new(HashMap::new())).collect(),
+            index: Mutex::new(Index::default()),
+            samplers: Mutex::new(HashMap::new()),
+            dev: OnceLock::new(),
+        }
+    }
+
+    fn shard(&self, key: &ViewDesc) -> &RwLock<HashMap<ViewDesc, Entry>> {
+        let mut h = DefaultHasher::new();
+        key.hash(&mut h);
+        &self.shards[(h.finish() as usize) % SHARDS]
     }
 
     /// The view for `key` and its descriptor bytes, made on first use;
@@ -103,25 +177,87 @@ impl ViewCache {
         key: &ViewDesc,
         frame: u32,
     ) -> Result<(vk::ImageView, DescBytes)> {
-        todo!("WP-06")
+        if key.twin {
+            return Err(Error::Unsupported("halves twin views (none needed, U3)"));
+        }
+        let shard = self.shard(key);
+        let hit = {
+            let map = shard.read().unwrap_or_else(|e| e.into_inner());
+            map.get(key).map(|e| {
+                e.stamp.store(frame, Ordering::Relaxed);
+                (e.view, e.bytes)
+            })
+        };
+        if let Some(r) = hit {
+            return Ok(r);
+        }
+
+        // A miss: make the view outside any lock, then insert it. If another
+        // thread made the same key first, keep its view and destroy ours.
+        let view = make_view(dev, key)?;
+        let bytes = match descriptor_bytes(dev, view, key.storage) {
+            Ok(b) => b,
+            Err(e) => {
+                // SAFETY: made above and never handed out.
+                unsafe { dev.device.destroy_image_view(view, None) };
+                return Err(e);
+            }
+        };
+        self.dev.get_or_init(|| Arc::new(dev.device.clone()));
+        let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = map.get(key) {
+            e.stamp.store(frame, Ordering::Relaxed);
+            let kept = (e.view, e.bytes);
+            drop(map);
+            // SAFETY: ours, never handed out; the kept view stays.
+            unsafe { dev.device.destroy_image_view(view, None) };
+            return Ok(kept);
+        }
+        map.insert(
+            *key,
+            Entry {
+                view,
+                bytes,
+                stamp: AtomicU32::new(frame),
+            },
+        );
+        Ok((view, bytes))
     }
 
     /// Notes that heap `slot` now names a view of `image`, read as `kind`
     /// (the reverse index; `kind` is the null it gets if the image goes).
     /// A slot names one thing: noting it again moves it.
     pub fn note_slot(&self, image: vk::Image, slot: u32, kind: NullKind) {
-        todo!("WP-06")
+        let mut ix = self.index.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(old) = ix.by_slot.insert(slot, image) {
+            if old != image {
+                if let Some(m) = ix.by_image.get_mut(&old) {
+                    m.remove(&slot);
+                    if m.is_empty() {
+                        ix.by_image.remove(&old);
+                    }
+                }
+            }
+        }
+        ix.by_image.entry(image).or_default().insert(slot, kind);
     }
 
     /// `slot` was overwritten with something that is not a view of an image
     /// (a buffer record, a null, a copy): it leaves the reverse index.
     pub fn slot_cleared(&self, slot: u32) {
-        todo!("WP-06")
+        let mut ix = self.index.lock().unwrap_or_else(|e| e.into_inner());
+        ix.clear_slot(slot);
     }
 
     /// The sampler for `d`, made on first use.
     pub fn sampler(&self, dev: &Device, d: &SamplerDesc) -> Result<vk::Sampler> {
-        todo!("WP-06")
+        let mut map = self.samplers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = map.get(d) {
+            return Ok(*s);
+        }
+        let s = make_sampler(dev, d)?;
+        map.insert(*d, s);
+        Ok(s)
     }
 
     /// `image` is going: returns the heap slots that name it with the null
@@ -133,7 +269,9 @@ impl ViewCache {
         retire: &crate::submit::Retire,
         last: victory_mem::GpuEpoch,
     ) -> Vec<(u32, NullKind)> {
-        todo!("WP-06")
+        let gone = self.drain_views(|k, _| k.image == image);
+        let views = gone.into_iter().map(|(_, v)| v).collect();
+        self.retire_gone(vec![image], views, retire, last)
     }
 
     /// A new view over `r` was made: every older ring view overlapping `r`
@@ -145,7 +283,10 @@ impl ViewCache {
         retire: &crate::submit::Retire,
         last: victory_mem::GpuEpoch,
     ) -> Vec<(u32, NullKind)> {
-        todo!("WP-06")
+        let gone = self.drain_views(|k, _| k.ring.is_some_and(|v| v.intersect(&r).is_some()));
+        let images = gone.iter().map(|(i, _)| *i).collect();
+        let views = gone.into_iter().map(|(_, v)| v).collect();
+        self.retire_gone(images, views, retire, last)
     }
 
     /// Ring views not used since `frame - max_age` are retired (same contract).
@@ -156,17 +297,220 @@ impl ViewCache {
         retire: &crate::submit::Retire,
         last: victory_mem::GpuEpoch,
     ) -> Vec<(u32, NullKind)> {
-        todo!("WP-06")
+        let cutoff = frame.saturating_sub(max_age);
+        let gone =
+            self.drain_views(|k, e| k.ring.is_some() && e.stamp.load(Ordering::Relaxed) < cutoff);
+        let images = gone.iter().map(|(i, _)| *i).collect();
+        let views = gone.into_iter().map(|(_, v)| v).collect();
+        self.retire_gone(images, views, retire, last)
     }
 
     /// (views, samplers) alive.
     pub fn counts(&self) -> (usize, usize) {
-        todo!("WP-06")
+        let views = self
+            .shards
+            .iter()
+            .map(|s| s.read().unwrap_or_else(|e| e.into_inner()).len())
+            .sum();
+        let samplers = self
+            .samplers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        (views, samplers)
     }
 
     pub fn destroy(self, dev: &Device) {
-        todo!("WP-06")
+        for shard in self.shards.into_vec() {
+            let map = shard.into_inner().unwrap_or_else(|e| e.into_inner());
+            for e in map.into_values() {
+                // SAFETY: the caller waited for the device: no work uses it.
+                unsafe { dev.device.destroy_image_view(e.view, None) };
+            }
+        }
+        let samplers = self
+            .samplers
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner());
+        for s in samplers.into_values() {
+            // SAFETY: as above.
+            unsafe { dev.device.destroy_sampler(s, None) };
+        }
     }
+
+    /// Removes every view whose `(image, entry)` matches `pred` from the
+    /// map, returning `(image, view)` for each. Shards with no match are
+    /// skipped without a write lock.
+    fn drain_views(
+        &self,
+        pred: impl Fn(&ViewDesc, &Entry) -> bool,
+    ) -> Vec<(vk::Image, vk::ImageView)> {
+        let mut out = Vec::new();
+        for shard in self.shards.iter() {
+            let any = shard
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|(k, e)| pred(k, e));
+            if !any {
+                continue;
+            }
+            let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
+            map.retain(|k, e| {
+                if pred(k, e) {
+                    out.push((k.image, e.view));
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        out
+    }
+
+    /// Returns the slots of `images` (removing them from the index) and
+    /// hands `views` to the retire queue after `last`, each destroyed then.
+    fn retire_gone(
+        &self,
+        images: Vec<vk::Image>,
+        views: Vec<vk::ImageView>,
+        retire: &crate::submit::Retire,
+        last: victory_mem::GpuEpoch,
+    ) -> Vec<(u32, NullKind)> {
+        let mut slots = Vec::new();
+        {
+            let mut ix = self.index.lock().unwrap_or_else(|e| e.into_inner());
+            let distinct: HashSet<vk::Image> = images.into_iter().collect();
+            for img in distinct {
+                slots.extend(ix.take_image(img));
+            }
+        }
+        if !views.is_empty() {
+            // Views exist only after `get` set the device.
+            let dev = self.dev.get().expect("views exist, so the device is set");
+            for v in views {
+                let d = Arc::clone(dev);
+                retire.after(
+                    last,
+                    Box::new(move || {
+                        // SAFETY: the retire queue runs this after `last` has
+                        // passed on every queue, so the card no longer uses
+                        // the view; the device outlives the cache.
+                        unsafe { d.destroy_image_view(v, None) };
+                    }),
+                );
+            }
+        }
+        slots
+    }
+}
+
+/// A view of `key`'s image, made with `vkCreateImageView`.
+fn make_view(dev: &Device, key: &ViewDesc) -> Result<vk::ImageView> {
+    let ci = vk::ImageViewCreateInfo::default()
+        .image(key.image)
+        .view_type(key.view_type)
+        .format(key.format)
+        .components(vk::ComponentMapping {
+            r: key.components[0],
+            g: key.components[1],
+            b: key.components[2],
+            a: key.components[3],
+        })
+        .subresource_range(
+            vk::ImageSubresourceRange::default()
+                .aspect_mask(key.aspect)
+                .base_mip_level(key.base_mip)
+                .level_count(key.mips)
+                .base_array_layer(key.base_layer)
+                .layer_count(key.layers),
+        );
+    // SAFETY: valid create info; the image is alive (the caller's contract).
+    unsafe { dev.device.create_image_view(&ci, None) }
+        .map_err(|e| Error::vk("vkCreateImageView", e))
+}
+
+/// The descriptor bytes of `view` in `GENERAL`, sampled or storage, from
+/// `vkGetDescriptorEXT`.
+fn descriptor_bytes(dev: &Device, view: vk::ImageView, storage: bool) -> Result<DescBytes> {
+    let dbuf = dev
+        .dbuf
+        .as_ref()
+        .ok_or(Error::Unsupported("VK_EXT_descriptor_buffer"))?;
+    let mut props = vk::PhysicalDeviceDescriptorBufferPropertiesEXT::default();
+    let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut props);
+    // SAFETY: plain query into a valid chain.
+    unsafe {
+        dev.instance
+            .get_physical_device_properties2(dev.pdev, &mut p2)
+    };
+    let info = vk::DescriptorImageInfo::default()
+        .image_view(view)
+        .image_layout(vk::ImageLayout::GENERAL);
+    let (ty, size, data) = if storage {
+        (
+            vk::DescriptorType::STORAGE_IMAGE,
+            props.storage_image_descriptor_size,
+            vk::DescriptorDataEXT {
+                p_storage_image: &info,
+            },
+        )
+    } else {
+        (
+            vk::DescriptorType::SAMPLED_IMAGE,
+            props.sampled_image_descriptor_size,
+            vk::DescriptorDataEXT {
+                p_sampled_image: &info,
+            },
+        )
+    };
+    if size == 0 || size > 32 {
+        return Err(Error::Unsupported("a view descriptor wider than 32 bytes"));
+    }
+    let mut bytes = [0u8; 32];
+    let get = vk::DescriptorGetInfoEXT::default().ty(ty).data(data);
+    // SAFETY: valid get info (`info` is alive here); the slice is the driver's
+    // size for this type, at most 32 bytes.
+    unsafe { dbuf.get_descriptor(&get, &mut bytes[..size]) };
+    Ok(DescBytes {
+        bytes,
+        len: size as u8,
+    })
+}
+
+/// A sampler with every field of `d` (and the reduction and custom border
+/// colour structs when they apply).
+fn make_sampler(dev: &Device, d: &SamplerDesc) -> Result<vk::Sampler> {
+    let mut red = vk::SamplerReductionModeCreateInfo::default().reduction_mode(d.reduction);
+    let mut custom = d.border_rgba.map(|rgba| {
+        vk::SamplerCustomBorderColorCreateInfoEXT::default()
+            .custom_border_color(vk::ClearColorValue {
+                float32: rgba.map(f32::from_bits),
+            })
+            .format(vk::Format::UNDEFINED)
+    });
+    let mut ci = vk::SamplerCreateInfo::default()
+        .mag_filter(d.mag)
+        .min_filter(d.min)
+        .mipmap_mode(d.mip)
+        .address_mode_u(d.address[0])
+        .address_mode_v(d.address[1])
+        .address_mode_w(d.address[2])
+        .mip_lod_bias(f32::from_bits(d.mip_bias))
+        .anisotropy_enable(d.max_anisotropy > 1)
+        .max_anisotropy(d.max_anisotropy as f32)
+        .compare_enable(d.compare.is_some())
+        .compare_op(d.compare.unwrap_or(vk::CompareOp::NEVER))
+        .min_lod(f32::from_bits(d.min_lod))
+        .max_lod(f32::from_bits(d.max_lod))
+        .border_color(d.border)
+        .unnormalized_coordinates(d.unnormalized)
+        .push_next(&mut red);
+    if let Some(c) = custom.as_mut() {
+        ci = ci.push_next(c);
+    }
+    // SAFETY: valid create info; the chained structs live across the call.
+    unsafe { dev.device.create_sampler(&ci, None) }.map_err(|e| Error::vk("vkCreateSampler", e))
 }
 
 impl Default for ViewCache {
@@ -279,7 +623,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-06: not built yet (vk_gpu; t3-OK)"]
     fn vk_gpu_same_key_same_view_and_forget_returns_slots() {
         let Some(k) = Kit::for_test() else { return };
         let dev = &k.dev;
@@ -387,7 +730,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-06: not built yet (vk_gpu; t3-OK)"]
     fn vk_gpu_samplers_dedupe_by_words_and_compare_and_static_slots_persist() {
         // Upstream #1477: two samplers equal but for the comparison are two
         // samplers. Static slots (SamplerHeap, WP-05) stay the same across runs.
@@ -448,7 +790,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-06: not built yet (vk_gpu; t3-OK)"]
     fn vk_gpu_ring_views_retire_by_overlap_and_age() {
         let Some(k) = Kit::for_test() else { return };
         let dev = &k.dev;
@@ -488,7 +829,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-06: not built yet (vk_gpu; t3-OK)"]
     fn vk_gpu_hits_from_many_threads_share_one_view() {
         // Title threads call get at once: one view per key, whoever made it.
         let Some(k) = Kit::for_test() else { return };
