@@ -79,12 +79,11 @@ unsafe impl Send for Backend {}
 unsafe impl Sync for Backend {}
 
 /// A value wait's bytes at title address `at` (`false`: not readable, which
-/// counts as met, as in the D3D12 path). Class B goes through
-/// `Engine::with_page_bytes`; class A and C are read where the title keeps
-/// them. vk-mem owns the class dispatch (asked for `Engine::read_bytes`,
-/// 12-02).
-fn read_title(_engine: &victory_mem::Engine, _at: u64, _out: &mut [u8]) -> bool {
-    todo!("vk-lead: wire Engine::read_bytes (vk-mem) here")
+/// counts as met, as in the D3D12 path): `Engine::read_bytes` (class B
+/// through xmem's section views, A and C where the title keeps them; no
+/// allocation, never faults).
+fn read_title(engine: &victory_mem::Engine, at: u64, out: &mut [u8]) -> bool {
+    engine.read_bytes(at, out)
 }
 
 /// The sparse pool's arena (class B): reserved, so xmem's arena numbers
@@ -185,6 +184,26 @@ impl Backend {
     /// per lookup. When the engine's range snapshot has moved, the table is
     /// rebuilt first (`AddrTable::set_ranges`; arena or placeholder changes
     /// only, so rare).
+    /// An arena's Vulkan object (vk-mem's arena glue: a host import or BAR
+    /// arena made for an xmem arena). Recorders that began before this keep
+    /// their snapshot.
+    pub fn add_arena(&self, id: victory_mem::ArenaId, vk: crate::addr::ArenaVk) {
+        let mut w = self.addr.write().unwrap_or_else(|e| e.into_inner());
+        let mut t = AddrTable::clone(&w);
+        t.add_arena(id, vk);
+        *w = Arc::new(t);
+    }
+
+    /// Forgets an arena's Vulkan object. The glue takes its homes out of the
+    /// range table in the same step and retires the object itself.
+    pub fn remove_arena(&self, id: victory_mem::ArenaId) -> Result<()> {
+        let mut w = self.addr.write().unwrap_or_else(|e| e.into_inner());
+        let mut t = AddrTable::clone(&w);
+        t.remove_arena(id)?;
+        *w = Arc::new(t);
+        Ok(())
+    }
+
     pub fn addr(&self) -> Arc<AddrTable> {
         let now = self.engine.ranges();
         {
