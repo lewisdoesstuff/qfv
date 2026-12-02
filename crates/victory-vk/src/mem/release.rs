@@ -1325,6 +1325,60 @@ pub(crate) mod tests {
         rig.finish();
     }
 
+    // ---- WP-M15: a page below 4 GiB ------------------------------------------
+
+    /// Rung 0's finding (run 1113): the title's 32-bit heap, a placeholder at
+    /// 0x5b030000 (its ring split at 0x5bb30000), is class B like the rest, so a page there is backed,
+    /// filled, pushed to and claimed through the pool at offset `va`.
+    #[test]
+    fn vk_gpu_wp_m15_a_page_below_4_gib_is_backed_filled_pushed_and_claimed() {
+        let Some(k) = Kit::for_test() else { return };
+        // The rig's addresses are its `base` upward; one of the 32-bit heap's.
+        const LOW: u64 = 0x5bb3_0000;
+        let mut rig = Rig::new(k, 60, RING, true);
+        assert!(
+            rig.engine.pages.window().contains(LOW),
+            "page table window {:?} does not cover {LOW:#x}",
+            rig.engine.pages.window()
+        );
+        rig.base = LOW;
+        let mut want = pattern(5, PAGE as usize);
+        let p0 = rig.page_at(0, 0, 5);
+        let named = recorded(&[Range::new(rig.va(0), 0x40)], &[]);
+
+        // Named: backed, bound at its own address, filled from the title.
+        let prep = rig.before(&[&named]);
+        assert_eq!(prep.counters.backed_pages, 1);
+        assert_eq!(prep.counters.binds, 1);
+        assert_eq!(prep.counters.filled_bytes, PAGE);
+        rig.submit(&prep);
+        same(&rig.pool_read(rig.va(0), PAGE), &want, "filled");
+        rig.after(prep, &[&named]);
+
+        // A CPU write is pushed to it.
+        let new = pattern(9, 0x100);
+        rig.bytes.patch(p0, 0x2000, &new);
+        want[0x2000..0x2100].copy_from_slice(&new);
+        rig.engine
+            .record(Range::new(rig.va(0) + 0x2000, 0x100), Producer::Hle);
+        let prep = rig.before(&[&named]);
+        assert_eq!(prep.counters.pushed_bytes, 0x100);
+        rig.submit(&prep);
+        same(&rig.pool_read(rig.va(0), PAGE), &want, "after the push");
+        rig.after(prep, &[&named]);
+
+        // The card writes it: claimed at the epoch.
+        let writes = recorded(
+            &[Range::new(rig.va(0), 0x40)],
+            &[Range::new(rig.va(0) + 0x10, 0x20)],
+        );
+        let prep = rig.before(&[&writes]);
+        rig.submit(&prep);
+        let e = rig.after(prep, &[&writes]);
+        assert_eq!(rig.engine.owners.owner(p0), Owner::Gpu(e));
+        rig.finish();
+    }
+
     // ---- 5: after: claims and the retire queue --------------------------------
 
     #[test]

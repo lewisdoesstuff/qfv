@@ -499,6 +499,7 @@ impl Engine {
             (drained, push)
         };
         let named = self.pages.take_newly_named(frame);
+        let unmapped_named = self.class_b_pages_among(&named.unmapped_at);
         // Parked CPU-owned pages lose their backing now; their pushes are
         // dropped (nothing to push to, and `arm` must not guard them again).
         let gave = self.give_back_parked();
@@ -523,9 +524,35 @@ impl Engine {
             back: named.back,
             dirty_textures,
             homeless: drained.homeless,
-            unmapped_named: named.unmapped,
+            unmapped_named,
             upto: drained.upto,
         }
+    }
+
+    /// How many of the virtual pages `vas` (ascending) lie in a class B home.
+    /// The page table's window covers class A and C memory too (WP-M15: it
+    /// starts at 0), and a name of those has no page to find, rightly: only
+    /// a class B name with nothing mapped is an anomaly (`unmapped_named`,
+    /// a rung-2 criterion). No home at all is the resolver's counter.
+    fn class_b_pages_among(&self, vas: &[u64]) -> u32 {
+        if vas.is_empty() {
+            return 0;
+        }
+        self.with_ranges(|t| {
+            let (mut n, mut last) = (0u32, None::<(Range, bool)>);
+            for &va in vas {
+                let (r, is_b) = match last {
+                    Some((r, b)) if r.contains(va) => (r, b),
+                    _ => match t.lookup(va) {
+                        Some((r, h)) => (r, h.class == crate::Class::Section),
+                        None => (Range::new(va, PAGE), false),
+                    },
+                };
+                last = Some((r, is_b));
+                n += u32::from(is_b);
+            }
+            n
+        })
     }
 
     /// Step 2: `phys` got backing `b`.
@@ -996,6 +1023,47 @@ mod tests {
         let plan = e.begin_submission(2, &[Range::new(A, 4)]);
         assert!(plan.back.is_empty());
         assert_eq!(plan.push.runs.len(), 1);
+    }
+
+    /// WP-M15: the page table's window covers class A, C and no-home
+    /// addresses too; naming those finds no page and is no anomaly. Only a
+    /// class B name with nothing mapped counts in `unmapped_named`.
+    #[test]
+    fn only_a_class_b_name_with_nothing_mapped_is_counted_unmapped() {
+        let e = Engine::new(Range::new(0, 1 << 37));
+        let (a, c, b) = (0x1000_0000u64, 0x1800_0000u64, 0x2000_0000u64);
+        e.edit_ranges(|t| {
+            for (at, class, kind) in [
+                (a, Class::InPlace, Kind::PcCached),
+                (c, Class::CardArena, Kind::CardMapped),
+                (b, Class::Section, Kind::CardOnly),
+            ] {
+                t.insert(
+                    Range::new(at, 64 * PAGE),
+                    Home {
+                        class,
+                        kind,
+                        arena: ArenaId(2),
+                        offset: 0,
+                    },
+                )
+                .unwrap();
+            }
+        });
+        e.map(b, pg(0)); // one class B page mapped; its neighbour is not
+        let nothing = 0x3000_0000u64; // no home at all
+        let named = [
+            Range::new(a, 3 * PAGE),
+            Range::new(c + PAGE, 2 * PAGE),
+            Range::new(nothing, PAGE),
+            Range::new(b, 2 * PAGE),
+        ];
+        let plan = e.begin_submission(1, &named);
+        assert_eq!(plan.back, vec![pg(0)]);
+        assert_eq!(plan.unmapped_named, 1, "only class B's second page");
+        // Class A, C and no-home names alone count nothing.
+        let plan = e.begin_submission(2, &named[..3]);
+        assert_eq!(plan.unmapped_named, 0);
     }
 
     /// P2c: `mark_textures` reports the textures over an address range with
