@@ -435,6 +435,27 @@ impl PageBytes for XPageBytes {
         f(&bytes);
         drop(held);
     }
+
+    /// One page, nothing allocated (`Engine::read_bytes`, polled under the
+    /// submitter's lock): the same section view as `with`.
+    fn read(&self, page: PhysPage, offset: usize, out: &mut [u8]) -> bool {
+        let Some(section) = sections().get(&page.section.0).and_then(Weak::upgrade) else {
+            return false;
+        };
+        let Some(alias) = section.alias() else {
+            return false;
+        };
+        let at = alias + page.page as usize * PAGE;
+        if offset + out.len() > PAGE || !section.commit_in_alias(alias, at, PAGE) {
+            return false;
+        }
+        // SAFETY: our own view of the section, committed over the page and
+        // never protected; `section` keeps it mapped; the range is inside it.
+        unsafe {
+            std::ptr::copy_nonoverlapping((at + offset) as *const u8, out.as_mut_ptr(), out.len())
+        };
+        true
+    }
 }
 
 /// xmem's [`Protector`]: through the resolver, to every title view.
@@ -854,6 +875,31 @@ mod tests {
             seen = b.iter().map(|p| p.map(|p| p.as_ptr() as usize)).collect()
         });
         seen
+    }
+
+    /// `PageBytes::read` (the value-wait reader's path) reads what a title
+    /// view wrote, refuses a range leaving the page, and an unknown section.
+    #[test]
+    fn serial_page_bytes_read_matches_the_title_view() {
+        let (pages, at) = pages_and_views(1, 1);
+        let id = page_id(pages[0]);
+        let want = 0x0102_0304_0506_0708u64.to_le_bytes();
+        // SAFETY: the page is mapped read-write at `at[0]`.
+        unsafe {
+            at[0]
+                .cast::<u8>()
+                .add(0x128)
+                .copy_from_nonoverlapping(want.as_ptr(), 8)
+        };
+        let mut out = [0u8; 8];
+        assert!(XPageBytes.read(id, 0x128, &mut out));
+        assert_eq!(out, want);
+        assert!(!XPageBytes.read(id, PAGE - 4, &mut out), "leaves the page");
+        let unknown = PhysPage {
+            section: SectionId(u32::MAX - 7),
+            page: 0,
+        };
+        assert!(!XPageBytes.read(unknown, 0, &mut out));
     }
 
     /// What a title view writes reads back through `PageBytes`, what

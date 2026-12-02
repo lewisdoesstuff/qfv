@@ -185,6 +185,30 @@ pub trait PageBytes: Send + Sync {
     /// section xmem freed meanwhile, the section closes on the calling
     /// thread, and that calls `Engine::drop_section` (WP-M7b).
     fn with(&self, pages: &[PhysPage], f: &mut dyn FnMut(&[Option<std::ptr::NonNull<u8>>]));
+
+    /// Copies `out.len()` bytes at `offset` of `page` (all inside the page)
+    /// into `out`; false if the page's section is gone. The same rules as
+    /// `with`. The default goes through `with`; xmem's allocates nothing
+    /// (`Engine::read_bytes` is polled under the submitter's lock).
+    fn read(&self, page: PhysPage, offset: usize, out: &mut [u8]) -> bool {
+        debug_assert!(offset + out.len() <= PAGE as usize);
+        let mut done = false;
+        self.with(&[page], &mut |b| {
+            if let Some(p) = b[0] {
+                // SAFETY: `PAGE` bytes from `p` are the page's, live for the
+                // call; the range is inside the page (checked by the caller).
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        p.as_ptr().add(offset),
+                        out.as_mut_ptr(),
+                        out.len(),
+                    )
+                };
+                done = true;
+            }
+        });
+        done
+    }
 }
 
 pub struct Engine {
@@ -524,6 +548,48 @@ impl Engine {
         match self.page_bytes.get() {
             Some(b) => b.with(pages, f),
             None => f(&vec![None; pages.len()]),
+        }
+    }
+
+    /// A few bytes at title address `at` into `out`: the submitter's reader
+    /// for value waits (4 or 8 bytes, under its lock, polled every 1 ms for
+    /// held waits). Class B goes through the page bytes (never the title's
+    /// views, which may be no-access); class A and C are read where the
+    /// title keeps them (mapped while their home is in the table). False
+    /// when `at` has no home, the bytes leave their home or (class B) their
+    /// page, the page isn't mapped or its section is gone. One snapshot
+    /// lookup, no allocation, never a fault. Call it with no engine lock
+    /// held (see [`PageBytes`]).
+    pub fn read_bytes(&self, at: u64, out: &mut [u8]) -> bool {
+        let Some(end) = at.checked_add(out.len() as u64) else {
+            return false;
+        };
+        let class = self.with_ranges(|t| {
+            t.lookup(at)
+                .filter(|(r, _)| end <= r.end)
+                .map(|(_, h)| h.class)
+        });
+        match class {
+            None => false,
+            Some(crate::Class::Section) => {
+                let offset = at % PAGE;
+                if offset + out.len() as u64 > PAGE {
+                    return false;
+                }
+                match (self.pages.phys_at(at), self.page_bytes.get()) {
+                    (Some(page), Some(b)) => b.read(page, offset as usize, out),
+                    _ => false,
+                }
+            }
+            Some(_) => {
+                // SAFETY: a class A or C home is the title's own mapped
+                // memory (host import, or ReBAR at the title's address)
+                // while it is in the range table; `out` doesn't overlap it.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(at as *const u8, out.as_mut_ptr(), out.len())
+                };
+                true
+            }
         }
     }
 
@@ -981,6 +1047,64 @@ mod tests {
         });
         let at = |a: usize| std::ptr::NonNull::new(a as *mut u8);
         assert_eq!(seen, vec![at(0x13_0000), None, at(0x10_0000)]);
+    }
+
+    #[test]
+    fn read_bytes_reads_class_a_in_place_and_class_b_through_page_bytes() {
+        let e = engine();
+        // Class A: a host buffer is its own title memory.
+        let host: Vec<u64> = vec![0x1122_3344_5566_7788, 42];
+        let at = host.as_ptr() as u64;
+        e.edit_ranges(|t| {
+            t.insert(
+                Range::new(at, 16),
+                Home {
+                    class: Class::InPlace,
+                    kind: Kind::PcCached,
+                    arena: ArenaId(2),
+                    offset: 0,
+                },
+            )
+            .unwrap()
+        });
+        let mut out = [0u8; 8];
+        assert!(e.read_bytes(at, &mut out));
+        assert_eq!(u64::from_le_bytes(out), 0x1122_3344_5566_7788);
+        assert!(!e.read_bytes(at + 12, &mut out), "leaves its home");
+        assert!(!e.read_bytes(0x10, &mut out), "homeless");
+        // Class B: page 1 of section 1 at A + PAGE, its bytes in `bytes`.
+        struct Fake(usize);
+        impl PageBytes for Fake {
+            fn with(
+                &self,
+                pages: &[PhysPage],
+                f: &mut dyn FnMut(&[Option<std::ptr::NonNull<u8>>]),
+            ) {
+                let v: Vec<_> = pages
+                    .iter()
+                    .map(|p| {
+                        (p.section == SectionId(1) && p.page == 1)
+                            .then(|| std::ptr::NonNull::new(self.0 as *mut u8).unwrap())
+                    })
+                    .collect();
+                f(&v)
+            }
+        }
+        let mut bytes = vec![0u8; PAGE as usize];
+        bytes[0x18..0x20].copy_from_slice(&7u64.to_le_bytes());
+        e.map(A + PAGE, pg(1));
+        assert!(
+            !e.read_bytes(A + PAGE + 0x18, &mut out),
+            "no page bytes yet"
+        );
+        e.set_page_bytes(Box::new(Fake(bytes.as_mut_ptr() as usize)));
+        assert!(e.read_bytes(A + PAGE + 0x18, &mut out));
+        assert_eq!(u64::from_le_bytes(out), 7);
+        assert!(!e.read_bytes(A + 2 * PAGE - 4, &mut out), "leaves its page");
+        assert!(!e.read_bytes(A + 3 * PAGE, &mut out), "no page mapped");
+        e.map(A + 4 * PAGE, pg(9));
+        assert!(!e.read_bytes(A + 4 * PAGE, &mut out), "section gone");
+        drop(bytes);
     }
 
     #[test]
