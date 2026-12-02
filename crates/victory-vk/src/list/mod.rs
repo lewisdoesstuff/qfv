@@ -37,9 +37,12 @@
 pub mod indirect;
 mod programs;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
 use ash::vk;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::mem::staging::Ticket;
 use crate::shader::dxil::Stage;
 use crate::shader::pipeline::Pipeline;
@@ -213,41 +216,154 @@ pub struct Segment {
     pub writes: Vec<ValueWrite>,
 }
 
+/// Query slots per timestamp pool of an arena.
+const TS_PER_POOL: u32 = 64;
+
 /// Command memory for one recording (see the module notes).
 pub struct CmdArena {
     pub pool: vk::CommandPool,
-    // (implementation: WP-09: buffers handed out, free list)
+    /// Every command buffer made from `pool`; the first `used` are handed out
+    /// in the current recording (a pool reset returns them all).
+    bufs: Vec<vk::CommandBuffer>,
+    used: usize,
+    /// The arena's own timestamp pools ([`Recorder::write_timestamp`]);
+    /// `ts_used` slots are taken in the current recording.
+    ts_pools: Vec<vk::QueryPool>,
+    ts_used: u32,
+}
+
+impl CmdArena {
+    /// The next command buffer of the pool (allocated on first use, reused
+    /// after a pool reset).
+    fn next_cb(&mut self, d: &ash::Device) -> Result<vk::CommandBuffer> {
+        if let Some(&cb) = self.bufs.get(self.used) {
+            self.used += 1;
+            return Ok(cb);
+        }
+        let ci = vk::CommandBufferAllocateInfo::default()
+            .command_pool(self.pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        // SAFETY: our pool, used by this thread alone (module notes).
+        let cb = unsafe { d.allocate_command_buffers(&ci) }
+            .map_err(|r| Error::vk("vkAllocateCommandBuffers", r))?[0];
+        self.bufs.push(cb);
+        self.used += 1;
+        Ok(cb)
+    }
+
+    /// A timestamp query slot not used yet in this recording.
+    fn next_timestamp(&mut self, d: &ash::Device) -> Result<(vk::QueryPool, u32)> {
+        let (pool, slot) = (
+            (self.ts_used / TS_PER_POOL) as usize,
+            self.ts_used % TS_PER_POOL,
+        );
+        if pool == self.ts_pools.len() {
+            let ci = vk::QueryPoolCreateInfo::default()
+                .query_type(vk::QueryType::TIMESTAMP)
+                .query_count(TS_PER_POOL);
+            // SAFETY: a valid create info; destroyed by the arena pool's `destroy`.
+            let qp = unsafe { d.create_query_pool(&ci, None) }
+                .map_err(|r| Error::vk("vkCreateQueryPool (timestamps)", r))?;
+            self.ts_pools.push(qp);
+        }
+        self.ts_used += 1;
+        Ok((self.ts_pools[pool], slot))
+    }
+}
+
+/// A lock that a panicked holder does not poison (the guarded list is
+/// consistent between its statements).
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 /// The arenas of one device (owned by the backend; re-review 2 C-new-5):
 /// free arenas wait here, unreset; the retire queue returns used ones.
 pub struct CmdArenaPool {
-    // (implementation: WP-09)
+    free: Mutex<Vec<CmdArena>>,
+    made: AtomicUsize,
+    /// `vkCmdDrawMeshTasksEXT`, when the card has mesh shaders.
+    mesh: Option<ash::ext::mesh_shader::Device>,
 }
 
 impl CmdArenaPool {
     pub fn new(dev: &crate::device::Device) -> CmdArenaPool {
-        todo!("WP-09")
+        let mesh = (dev.has("VK_EXT_mesh_shader") && dev.feats.mesh.mesh_shader == vk::TRUE)
+            .then(|| ash::ext::mesh_shader::Device::new(&dev.instance, &dev.device));
+        CmdArenaPool {
+            free: Mutex::new(Vec::new()),
+            made: AtomicUsize::new(0),
+            mesh,
+        }
     }
 
     /// Takes a free arena (resetting its pool on this thread) or makes one.
     pub fn checkout(&self, dev: &crate::device::Device) -> Result<CmdArena> {
-        todo!("WP-09")
+        let taken = lock(&self.free).pop();
+        if let Some(mut a) = taken {
+            // SAFETY: the arena came back after its lists finished on the card
+            // and nobody else holds it; the reset is on this thread.
+            let reset = unsafe {
+                dev.device
+                    .reset_command_pool(a.pool, vk::CommandPoolResetFlags::empty())
+            };
+            return match reset {
+                Ok(()) => {
+                    a.used = 0;
+                    a.ts_used = 0;
+                    Ok(a)
+                }
+                Err(r) => {
+                    lock(&self.free).push(a);
+                    Err(Error::vk("vkResetCommandPool", r))
+                }
+            };
+        }
+        let ci = vk::CommandPoolCreateInfo::default()
+            .flags(vk::CommandPoolCreateFlags::TRANSIENT)
+            .queue_family_index(dev.family);
+        // SAFETY: a valid create info; destroyed by `destroy`.
+        let pool = unsafe { dev.device.create_command_pool(&ci, None) }
+            .map_err(|r| Error::vk("vkCreateCommandPool", r))?;
+        self.made.fetch_add(1, Ordering::Relaxed);
+        Ok(CmdArena {
+            pool,
+            bufs: Vec::new(),
+            used: 0,
+            ts_pools: Vec::new(),
+            ts_used: 0,
+        })
     }
 
     /// An arena whose list has finished on the card (from the retire queue).
+    /// It is not reset here: the next owner resets it on its own thread.
     pub fn give_back(&self, a: CmdArena) {
-        todo!("WP-09")
+        lock(&self.free).push(a);
     }
 
     /// (arenas made, arenas free).
     pub fn counts(&self) -> (usize, usize) {
-        todo!("WP-09")
+        (self.made.load(Ordering::Relaxed), lock(&self.free).len())
     }
 
     /// Destroys every arena (after a device wait; all must be back).
     pub fn destroy(self, dev: &crate::device::Device) {
-        todo!("WP-09")
+        let free = std::mem::take(&mut *lock(&self.free));
+        debug_assert_eq!(
+            free.len(),
+            self.made.load(Ordering::Relaxed),
+            "arenas still out at destroy"
+        );
+        for a in free {
+            // SAFETY: idle by the caller's wait; the pool owns its buffers.
+            unsafe {
+                for qp in a.ts_pools {
+                    dev.device.destroy_query_pool(qp, None);
+                }
+                dev.device.destroy_command_pool(a.pool, None);
+            }
+        }
     }
 }
 
@@ -269,6 +385,257 @@ pub struct Recorded {
     pub arena: CmdArena,
 }
 
+/// Dirty bits of the shadowed dynamic state (what the next draw must emit).
+const D_VIEWPORT: u32 = 1;
+const D_SCISSOR: u32 = 2;
+const D_TOPOLOGY: u32 = 4;
+const D_BLEND: u32 = 8;
+const D_STENCIL: u32 = 16;
+const D_BOUNDS: u32 = 32;
+const D_INDEX: u32 = 64;
+const D_VERTEX: u32 = 128;
+const D_ALL: u32 = 255;
+
+/// Index of a [`Bind`] in the shadow's per-bind-point arrays.
+const GFX: usize = 0;
+const CMP: usize = 1;
+
+fn bi(b: Bind) -> usize {
+    match b {
+        Bind::Graphics => GFX,
+        Bind::Compute => CMP,
+    }
+}
+
+/// Most colour targets, vertex-buffer slots (D3D12's limits).
+const MAX_TARGETS: usize = 8;
+const MAX_VERTEX_SLOTS: usize = 32;
+/// Most root views and user-data words one stage can have: the push block is
+/// 256 bytes ([`crate::shader::pipeline::Layouts::plan`]).
+const MAX_VIEWS: usize = 32;
+const MAX_WORDS: usize = 64;
+/// The push block (Vulkan's guaranteed `maxPushConstantsSize`).
+const PUSH_BLOCK: usize = 256;
+
+/// One stage's root arguments as the title set them (raw words; laid out by
+/// the bound pipeline at draw time).
+#[derive(Clone, Copy)]
+struct StageArgs {
+    views: [u64; MAX_VIEWS],
+    words: [u32; MAX_WORDS],
+}
+
+impl Default for StageArgs {
+    fn default() -> Self {
+        StageArgs {
+            views: [0; MAX_VIEWS],
+            words: [0; MAX_WORDS],
+        }
+    }
+}
+
+/// A vertex-buffer view: (buffer, offset, len, stride).
+type VertexView = (vk::Buffer, u64, u64, u64);
+
+/// Everything the recorder shadows, re-emitted at the start of each segment
+/// (review C4b): what the title has set, and what the open command buffer
+/// has been told since its start.
+struct Shadow {
+    // What the title set.
+    pipeline: [Option<Pipeline>; 2],
+    args: [[StageArgs; 6]; 2],
+    colors: Vec<ColorTarget>,
+    depth: Option<DepthTarget>,
+    viewports: Vec<vk::Viewport>,
+    scissors: Vec<vk::Rect2D>,
+    topology: vk::PrimitiveTopology,
+    blend: [f32; 4],
+    stencil_ref: u32,
+    depth_bounds: (f32, f32),
+    index: Option<(vk::Buffer, u64, u64, vk::IndexType)>,
+    vertex: [Option<VertexView>; MAX_VERTEX_SLOTS],
+    // What the open command buffer lacks.
+    /// The bound pipeline of each bind point is not on this command buffer.
+    pipe_dirty: [bool; 2],
+    /// The arguments of a bind point changed since they were last pushed.
+    args_dirty: [bool; 2],
+    /// Whose push block the command buffer's push constants hold (they are
+    /// one block for every bind point).
+    push_owner: Option<usize>,
+    /// The layout the heaps were last bound for, per bind point.
+    heap_layout: [Option<vk::PipelineLayout>; 2],
+    /// `D_*` bits.
+    dirty: u32,
+}
+
+impl Shadow {
+    fn new() -> Shadow {
+        Shadow {
+            pipeline: [None; 2],
+            args: [[StageArgs::default(); 6]; 2],
+            colors: Vec::with_capacity(MAX_TARGETS),
+            depth: None,
+            viewports: Vec::with_capacity(16),
+            scissors: Vec::with_capacity(16),
+            topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+            blend: [1.0; 4],
+            stencil_ref: 0,
+            depth_bounds: (0.0, 1.0),
+            index: None,
+            vertex: [None; MAX_VERTEX_SLOTS],
+            pipe_dirty: [true; 2],
+            args_dirty: [true; 2],
+            push_owner: None,
+            heap_layout: [None; 2],
+            dirty: D_ALL,
+        }
+    }
+
+    /// A new command buffer starts with no state: everything is emitted again
+    /// before the first command that needs it.
+    fn reemit_all(&mut self) {
+        self.pipe_dirty = [true; 2];
+        self.args_dirty = [true; 2];
+        self.push_owner = None;
+        self.heap_layout = [None; 2];
+        self.dirty = D_ALL;
+    }
+}
+
+/// The depth/stencil aspects a format has.
+fn ds_aspects(f: vk::Format) -> vk::ImageAspectFlags {
+    use vk::Format as F;
+    match f {
+        F::D16_UNORM | F::D32_SFLOAT | F::X8_D24_UNORM_PACK32 => vk::ImageAspectFlags::DEPTH,
+        F::D16_UNORM_S8_UINT | F::D24_UNORM_S8_UINT | F::D32_SFLOAT_S8_UINT => {
+            vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
+        }
+        F::S8_UINT => vk::ImageAspectFlags::STENCIL,
+        _ => vk::ImageAspectFlags::empty(),
+    }
+}
+
+/// A colour clear value for `format` from the title's float colour (an integer
+/// format takes the converted value, as D3D12's clear does).
+fn clear_color_value(format: vk::Format, c: [f32; 4]) -> vk::ClearColorValue {
+    use vk::Format as F;
+    match format {
+        F::R8_UINT
+        | F::R8G8_UINT
+        | F::R8G8B8_UINT
+        | F::B8G8R8_UINT
+        | F::R8G8B8A8_UINT
+        | F::B8G8R8A8_UINT
+        | F::A8B8G8R8_UINT_PACK32
+        | F::A2R10G10B10_UINT_PACK32
+        | F::A2B10G10R10_UINT_PACK32
+        | F::R16_UINT
+        | F::R16G16_UINT
+        | F::R16G16B16_UINT
+        | F::R16G16B16A16_UINT
+        | F::R32_UINT
+        | F::R32G32_UINT
+        | F::R32G32B32_UINT
+        | F::R32G32B32A32_UINT => vk::ClearColorValue {
+            uint32: c.map(|x| x as u32),
+        },
+        F::R8_SINT
+        | F::R8G8_SINT
+        | F::R8G8B8_SINT
+        | F::B8G8R8_SINT
+        | F::R8G8B8A8_SINT
+        | F::B8G8R8A8_SINT
+        | F::A8B8G8R8_SINT_PACK32
+        | F::A2R10G10B10_SINT_PACK32
+        | F::A2B10G10R10_SINT_PACK32
+        | F::R16_SINT
+        | F::R16G16_SINT
+        | F::R16G16B16_SINT
+        | F::R16G16B16A16_SINT
+        | F::R32_SINT
+        | F::R32G32_SINT
+        | F::R32G32B32_SINT
+        | F::R32G32B32A32_SINT => vk::ClearColorValue {
+            int32: c.map(|x| x as i32),
+        },
+        _ => vk::ClearColorValue { float32: c },
+    }
+}
+
+/// Begins a dynamic render pass over `colors` and `depth` (`LOAD`, `STORE`,
+/// layout `GENERAL`); returns the render area and layer count.
+fn begin_rendering(
+    d: &ash::Device,
+    cb: vk::CommandBuffer,
+    colors: &[ColorTarget],
+    depth: Option<&DepthTarget>,
+    max_fb: (u32, u32),
+) -> (vk::Rect2D, u32) {
+    let attach = |view: vk::ImageView| {
+        vk::RenderingAttachmentInfo::default()
+            .image_view(view)
+            .image_layout(vk::ImageLayout::GENERAL)
+            .load_op(vk::AttachmentLoadOp::LOAD)
+            .store_op(vk::AttachmentStoreOp::STORE)
+    };
+    let n = colors.len().min(MAX_TARGETS);
+    let mut ca = [vk::RenderingAttachmentInfo::default(); MAX_TARGETS];
+    let (mut w, mut h, mut layers) = (u32::MAX, u32::MAX, u32::MAX);
+    for (slot, c) in ca.iter_mut().zip(&colors[..n]) {
+        *slot = attach(c.view);
+        w = w.min(c.extent.width);
+        h = h.min(c.extent.height);
+        layers = layers.min(c.layers);
+    }
+    let mut aspects = vk::ImageAspectFlags::empty();
+    if let Some(t) = depth {
+        aspects = ds_aspects(t.format);
+        w = w.min(t.extent.width);
+        h = h.min(t.extent.height);
+        layers = layers.min(t.layers);
+    }
+    if w == u32::MAX {
+        // No attachments at all: the card's largest framebuffer.
+        (w, h, layers) = (max_fb.0, max_fb.1, 1);
+    }
+    let area = vk::Rect2D {
+        offset: vk::Offset2D::default(),
+        extent: vk::Extent2D {
+            width: w,
+            height: h,
+        },
+    };
+    let layers = layers.max(1);
+    let da = depth.map(|t| attach(t.view));
+    let mut info = vk::RenderingInfo::default()
+        .render_area(area)
+        .layer_count(layers)
+        .color_attachments(&ca[..n]);
+    if let Some(da) = da.as_ref() {
+        if aspects.contains(vk::ImageAspectFlags::DEPTH) {
+            info = info.depth_attachment(da);
+        }
+        if aspects.contains(vk::ImageAspectFlags::STENCIL) {
+            info = info.stencil_attachment(da);
+        }
+    }
+    // SAFETY: `cb` is recording outside a render pass (the caller's
+    // contract); the views are alive until the list has run (the title keeps
+    // its targets alive).
+    unsafe { d.cmd_begin_rendering(cb, &info) };
+    (area, layers)
+}
+
+/// Returns early from a recording method once an earlier call failed (the
+/// error comes out of `finish`).
+macro_rules! live {
+    ($s:expr) => {
+        if $s.fail.is_some() {
+            return;
+        }
+    };
+}
+
 /// One title list being recorded.
 ///
 /// **The push block** (spec, 12-02): user data and root views are kept per
@@ -286,9 +653,56 @@ pub struct Recorded {
 /// (`CLEAR` never: `LOAD`, store `STORE`), and end at anything that can't
 /// be inside one (copies, dispatches, value writes, barriers, clears of
 /// other images, the segment's end). They are begun again with `LOAD`.
+///
+/// **Emission is lazy.** A new segment marks every shadowed state dirty and
+/// each state is emitted just before the first draw or dispatch that needs
+/// it, so a segment with no draws costs nothing and no state is emitted twice.
 pub struct Recorder {
     pub tracker: Tracker,
-    // (implementation: WP-09: arena, current cb, shadowed state)
+    dev: ash::Device,
+    dbuf: ash::ext::descriptor_buffer::Device,
+    pool: Arc<CmdArenaPool>,
+    writer: Arc<ValueWriter>,
+    heaps: crate::desc::HeapAddrs,
+    /// `None` only after `finish` took it.
+    arena: Option<CmdArena>,
+    cb: vk::CommandBuffer,
+    segments: Vec<Segment>,
+    wait: Option<ValueWait>,
+    writes: Vec<ValueWrite>,
+    clamps: Vec<ClampEntry>,
+    gpu_writes: Vec<victory_mem::Range>,
+    named: Vec<victory_mem::Range>,
+    staged: Vec<Ticket>,
+    st: Shadow,
+    max_fb: (u32, u32),
+    /// The card has `occlusionQueryPrecise`.
+    precise_ok: bool,
+    /// A render pass is open on `cb`, over `pass_area` and `pass_layers`.
+    pass_open: bool,
+    pass_area: vk::Rect2D,
+    pass_layers: u32,
+    open_queries: u32,
+    /// The first failure; later calls do nothing and `finish` returns it.
+    fail: Option<Error>,
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        // A list abandoned without `finish`: its arena is free again (its
+        // buffers were never submitted; the next owner resets the pool).
+        if let Some(a) = self.arena.take() {
+            self.pool.give_back(a);
+        }
+    }
+}
+
+/// Begins `cb` for one use.
+fn begin_cb(d: &ash::Device, cb: vk::CommandBuffer) -> Result<()> {
+    let info =
+        vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+    // SAFETY: `cb` is a fresh or reset buffer of a pool this thread owns.
+    unsafe { d.begin_command_buffer(cb, &info) }.map_err(|r| Error::vk("vkBeginCommandBuffer", r))
 }
 
 impl Recorder {
@@ -298,39 +712,302 @@ impl Recorder {
         writer: &std::sync::Arc<ValueWriter>,
         heaps: crate::desc::HeapAddrs,
     ) -> Result<Recorder> {
-        todo!("WP-09")
+        let Some(dbuf) = dev.dbuf.clone() else {
+            return Err(Error::Unsupported("VK_EXT_descriptor_buffer"));
+        };
+        let mut arena = arenas.checkout(dev)?;
+        let started = arena
+            .next_cb(&dev.device)
+            .and_then(|cb| begin_cb(&dev.device, cb).map(|()| cb));
+        let cb = match started {
+            Ok(cb) => cb,
+            Err(e) => {
+                arenas.give_back(arena);
+                return Err(e);
+            }
+        };
+        let limits = &dev.props.limits;
+        Ok(Recorder {
+            tracker: Tracker::new(),
+            dev: dev.device.clone(),
+            dbuf,
+            pool: arenas.clone(),
+            writer: writer.clone(),
+            heaps,
+            arena: Some(arena),
+            cb,
+            segments: Vec::new(),
+            wait: None,
+            writes: Vec::new(),
+            clamps: Vec::new(),
+            gpu_writes: Vec::new(),
+            named: Vec::new(),
+            staged: Vec::new(),
+            st: Shadow::new(),
+            max_fb: (limits.max_framebuffer_width, limits.max_framebuffer_height),
+            precise_ok: dev.feats.core.features.occlusion_query_precise == vk::TRUE,
+            pass_open: false,
+            pass_area: vk::Rect2D::default(),
+            pass_layers: 1,
+            open_queries: 0,
+            fail: None,
+        })
     }
 
     /// The frontend: the list names title range `r` (see the module notes).
     pub fn note_named(&mut self, r: victory_mem::Range) {
-        todo!("WP-09")
+        self.named.push(r);
     }
 
     /// The frontend: the list may write title range `r` (also named).
     pub fn note_gpu_write(&mut self, r: victory_mem::Range) {
-        todo!("WP-09")
+        self.gpu_writes.push(r);
     }
 
     /// Keeps staging space alive until this list's epoch passes.
     pub fn hold(&mut self, t: Ticket) {
-        todo!("WP-09")
+        self.staged.push(t);
     }
 
     /// The command buffer being recorded (for helpers that record directly:
     /// `tex`, `query`); the recorder's shadowed state is unchanged by them
-    /// only if they restore what they bind.
+    /// only if they restore what they bind. A helper that can't run inside a
+    /// render pass (a query reset or resolve, a copy) is called where no pass
+    /// is open: before the first draw, or right after a copy, barrier, clear
+    /// of other images, value write or `wait_value`.
     pub fn cb(&self) -> vk::CommandBuffer {
-        todo!("WP-09")
+        self.cb
+    }
+
+    /// Ends the open render pass, if any.
+    fn end_pass(&mut self) {
+        if self.pass_open {
+            debug_assert_eq!(
+                self.open_queries, 0,
+                "a render pass break with a query open (vk-lead follow-up)"
+            );
+            // SAFETY: a pass we began on `cb` is open.
+            unsafe { self.dev.cmd_end_rendering(self.cb) };
+            self.pass_open = false;
+        }
+    }
+
+    /// Begins the pass over the shadowed targets (`LOAD`) unless one is open.
+    fn ensure_pass(&mut self) {
+        if self.pass_open {
+            return;
+        }
+        let (area, layers) = begin_rendering(
+            &self.dev,
+            self.cb,
+            &self.st.colors,
+            self.st.depth.as_ref(),
+            self.max_fb,
+        );
+        self.pass_open = true;
+        self.pass_area = area;
+        self.pass_layers = layers;
+    }
+
+    /// Binds the heaps for pipeline `p` unless they are bound for its layout.
+    fn bind_heaps(&mut self, b: usize, p: &Pipeline) {
+        if self.st.heap_layout[b] == Some(p.layout) {
+            return;
+        }
+        self.heaps.bind(&self.dbuf, self.cb, p.layout, p.bind_point);
+        self.st.heap_layout[b] = Some(p.layout);
+        // Binding the descriptor buffers again may disturb the offsets set
+        // for the other bind point: set them again there too.
+        self.st.heap_layout[1 - b] = None;
+    }
+
+    /// Binds `p` on the command buffer unless it is bound.
+    fn bind_pipeline(&mut self, b: usize, p: &Pipeline) {
+        if !self.st.pipe_dirty[b] {
+            return;
+        }
+        // SAFETY: recording; the pipeline is alive until the list has run
+        // (the frontend holds it).
+        unsafe {
+            self.dev
+                .cmd_bind_pipeline(self.cb, p.bind_point, p.pipeline)
+        };
+        self.st.pipe_dirty[b] = false;
+    }
+
+    /// Pushes the whole block of bind point `b` laid out for `p`, unless the
+    /// command buffer already holds it.
+    fn push_block(&mut self, b: usize, p: &Pipeline) {
+        if !self.st.args_dirty[b] && self.st.push_owner == Some(b) {
+            return;
+        }
+        let mut block = [0u8; PUSH_BLOCK];
+        let size = (p.push_bytes as usize).min(PUSH_BLOCK);
+        for (part, sp) in self.st.args[b].iter().zip(&p.push) {
+            let views = usize::from(sp.root_views).min(MAX_VIEWS);
+            let words = usize::from(sp.user_words).min(MAX_WORDS);
+            let base = usize::from(sp.base);
+            if base + views * 8 + words * 4 > size {
+                debug_assert!(false, "a stage part passes the push block");
+                continue;
+            }
+            for (i, v) in part.views[..views].iter().enumerate() {
+                block[base + i * 8..][..8].copy_from_slice(&v.to_le_bytes());
+            }
+            let user = base + views * 8;
+            for (i, w) in part.words[..words].iter().enumerate() {
+                block[user + i * 4..][..4].copy_from_slice(&w.to_le_bytes());
+            }
+        }
+        // SAFETY: recording; `p.layout` has one `ALL` range of at least
+        // `p.push_bytes` bytes (Layouts::for_push_bytes).
+        unsafe {
+            self.dev.cmd_push_constants(
+                self.cb,
+                p.layout,
+                vk::ShaderStageFlags::ALL,
+                0,
+                &block[..size],
+            )
+        };
+        self.st.args_dirty[b] = false;
+        self.st.push_owner = Some(b);
+    }
+
+    /// Everything a draw needs on the command buffer: the pass, pipeline,
+    /// heaps, push block, dynamic state and vertex/index buffers.
+    fn flush_graphics(&mut self, indexed: bool) -> bool {
+        let Some(p) = self.st.pipeline[GFX] else {
+            debug_assert!(false, "a draw without a pipeline");
+            return false;
+        };
+        self.ensure_pass();
+        self.bind_pipeline(GFX, &p);
+        self.bind_heaps(GFX, &p);
+        self.push_block(GFX, &p);
+        let (d, cb) = (&self.dev, self.cb);
+        let st = &mut self.st;
+        let m = st.dirty;
+        // SAFETY: recording; every pipeline has these states dynamic
+        // (`DYNAMIC_STATES`), and the buffers are alive until the list has
+        // run (the frontend names them).
+        unsafe {
+            if m & D_VIEWPORT != 0 && !st.viewports.is_empty() {
+                d.cmd_set_viewport_with_count(cb, &st.viewports);
+            }
+            if m & D_SCISSOR != 0 && !st.scissors.is_empty() {
+                d.cmd_set_scissor_with_count(cb, &st.scissors);
+            }
+            if m & D_TOPOLOGY != 0 {
+                d.cmd_set_primitive_topology(cb, st.topology);
+            }
+            if m & D_BLEND != 0 {
+                d.cmd_set_blend_constants(cb, &st.blend);
+            }
+            if m & D_STENCIL != 0 {
+                d.cmd_set_stencil_reference(
+                    cb,
+                    vk::StencilFaceFlags::FRONT_AND_BACK,
+                    st.stencil_ref,
+                );
+            }
+            if m & D_BOUNDS != 0 {
+                d.cmd_set_depth_bounds(cb, st.depth_bounds.0, st.depth_bounds.1);
+            }
+            st.dirty &= D_INDEX | D_VERTEX;
+            if indexed && st.dirty & D_INDEX != 0 {
+                if let Some((buffer, offset, _len, ty)) = st.index {
+                    d.cmd_bind_index_buffer(cb, buffer, offset, ty);
+                    st.dirty &= !D_INDEX;
+                } else {
+                    debug_assert!(false, "an indexed draw without an index buffer");
+                }
+            }
+            if st.dirty & D_VERTEX != 0 {
+                let mut slot = 0;
+                while slot < MAX_VERTEX_SLOTS {
+                    if st.vertex[slot].is_none() {
+                        slot += 1;
+                        continue;
+                    }
+                    // One call per run of bound slots.
+                    let first = slot;
+                    let mut buffers = [vk::Buffer::null(); MAX_VERTEX_SLOTS];
+                    let mut offsets = [0u64; MAX_VERTEX_SLOTS];
+                    let mut sizes = [0u64; MAX_VERTEX_SLOTS];
+                    let mut strides = [0u64; MAX_VERTEX_SLOTS];
+                    let mut n = 0;
+                    while slot < MAX_VERTEX_SLOTS {
+                        let Some((buffer, offset, len, stride)) = st.vertex[slot] else {
+                            break;
+                        };
+                        buffers[n] = buffer;
+                        offsets[n] = offset;
+                        sizes[n] = if len == 0 { vk::WHOLE_SIZE } else { len };
+                        strides[n] = stride;
+                        n += 1;
+                        slot += 1;
+                    }
+                    d.cmd_bind_vertex_buffers2(
+                        cb,
+                        first as u32,
+                        &buffers[..n],
+                        &offsets[..n],
+                        Some(&sizes[..n]),
+                        Some(&strides[..n]),
+                    );
+                }
+                st.dirty &= !D_VERTEX;
+            }
+        }
+        true
+    }
+
+    /// Everything a dispatch needs: no pass, the pipeline, heaps and push block.
+    fn flush_compute(&mut self) -> bool {
+        let Some(p) = self.st.pipeline[CMP] else {
+            debug_assert!(false, "a dispatch without a pipeline");
+            return false;
+        };
+        self.end_pass();
+        self.bind_pipeline(CMP, &p);
+        self.bind_heaps(CMP, &p);
+        self.push_block(CMP, &p);
+        true
     }
 
     pub fn set_pipeline(&mut self, p: &Pipeline) {
-        todo!("WP-09")
+        let b = bi(match p.bind_point {
+            vk::PipelineBindPoint::COMPUTE => Bind::Compute,
+            _ => Bind::Graphics,
+        });
+        if self.st.pipeline[b] != Some(*p) {
+            self.st.pipeline[b] = Some(*p);
+            self.st.pipe_dirty[b] = true;
+            // Another pipeline: its layout and part offsets may differ.
+            self.st.args_dirty[b] = true;
+        }
     }
 
     /// User-data words of `stage` from `first` (each stage has its own part
     /// of the push block; review D2).
     pub fn set_user_data(&mut self, bind: Bind, stage: Stage, first: u32, words: &[u32]) {
-        todo!("WP-09")
+        let b = bi(bind);
+        let first = first as usize;
+        let end = (first + words.len()).min(MAX_WORDS);
+        debug_assert!(
+            first + words.len() <= MAX_WORDS,
+            "user data past the push block"
+        );
+        if first >= end {
+            return;
+        }
+        let dst = &mut self.st.args[b][stage as usize].words[first..end];
+        let src = &words[..end - first];
+        if dst != src {
+            dst.copy_from_slice(src);
+            self.st.args_dirty[b] = true;
+        }
     }
 
     /// Root view `index` of `stage` (in `RootLayout::root_views` order) = `address`.
@@ -341,35 +1018,83 @@ impl Recorder {
         index: u32,
         address: vk::DeviceAddress,
     ) {
-        todo!("WP-09")
+        let b = bi(bind);
+        debug_assert!(
+            (index as usize) < MAX_VIEWS,
+            "root view past the push block"
+        );
+        let Some(slot) = self.st.args[b][stage as usize]
+            .views
+            .get_mut(index as usize)
+        else {
+            return;
+        };
+        if *slot != address {
+            *slot = address;
+            self.st.args_dirty[b] = true;
+        }
     }
 
     pub fn set_targets(&mut self, colors: &[ColorTarget], depth: Option<DepthTarget>) {
-        todo!("WP-09")
+        debug_assert!(colors.len() <= MAX_TARGETS, "more than 8 colour targets");
+        let colors = &colors[..colors.len().min(MAX_TARGETS)];
+        if self.st.colors == colors && self.st.depth == depth {
+            return;
+        }
+        self.end_pass();
+        self.st.colors.clear();
+        self.st.colors.extend_from_slice(colors);
+        self.st.depth = depth;
     }
 
     pub fn set_viewports(&mut self, v: &[vk::Viewport]) {
-        todo!("WP-09")
+        let same = |a: &vk::Viewport, b: &vk::Viewport| {
+            (a.x, a.y, a.width, a.height, a.min_depth, a.max_depth)
+                == (b.x, b.y, b.width, b.height, b.min_depth, b.max_depth)
+        };
+        if self.st.viewports.len() != v.len()
+            || !self.st.viewports.iter().zip(v).all(|(a, b)| same(a, b))
+        {
+            self.st.viewports.clear();
+            self.st.viewports.extend_from_slice(v);
+            self.st.dirty |= D_VIEWPORT;
+        }
     }
 
     pub fn set_scissors(&mut self, r: &[vk::Rect2D]) {
-        todo!("WP-09")
+        if self.st.scissors != r {
+            self.st.scissors.clear();
+            self.st.scissors.extend_from_slice(r);
+            self.st.dirty |= D_SCISSOR;
+        }
     }
 
     pub fn set_topology(&mut self, t: vk::PrimitiveTopology) {
-        todo!("WP-09")
+        if self.st.topology != t {
+            self.st.topology = t;
+            self.st.dirty |= D_TOPOLOGY;
+        }
     }
 
     pub fn set_blend_factor(&mut self, f: [f32; 4]) {
-        todo!("WP-09")
+        if self.st.blend != f {
+            self.st.blend = f;
+            self.st.dirty |= D_BLEND;
+        }
     }
 
     pub fn set_stencil_ref(&mut self, r: u32) {
-        todo!("WP-09")
+        if self.st.stencil_ref != r {
+            self.st.stencil_ref = r;
+            self.st.dirty |= D_STENCIL;
+        }
     }
 
     pub fn set_depth_bounds(&mut self, min: f32, max: f32) {
-        todo!("WP-09")
+        if self.st.depth_bounds != (min, max) {
+            self.st.depth_bounds = (min, max);
+            self.st.dirty |= D_BOUNDS;
+        }
     }
 
     pub fn set_index_buffer(
@@ -379,16 +1104,37 @@ impl Recorder {
         len: u64,
         ty: vk::IndexType,
     ) {
-        todo!("WP-09")
+        let v = Some((buffer, offset, len, ty));
+        if self.st.index != v {
+            self.st.index = v;
+            self.st.dirty |= D_INDEX;
+        }
     }
 
     /// Vertex buffers from `first`: (buffer, offset, len, stride).
     pub fn set_vertex_buffers(&mut self, first: u32, views: &[(vk::Buffer, u64, u64, u64)]) {
-        todo!("WP-09")
+        let first = first as usize;
+        debug_assert!(
+            first + views.len() <= MAX_VERTEX_SLOTS,
+            "vertex slot past 31"
+        );
+        for (slot, v) in self.st.vertex.iter_mut().skip(first).zip(views) {
+            if *slot != Some(*v) {
+                *slot = Some(*v);
+                self.st.dirty |= D_VERTEX;
+            }
+        }
     }
 
     pub fn draw(&mut self, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) {
-        todo!("WP-09")
+        live!(self);
+        if self.flush_graphics(false) {
+            // SAFETY: recording inside the pass with the state emitted above.
+            unsafe {
+                self.dev
+                    .cmd_draw(self.cb, vertices, instances, first_vertex, first_instance)
+            };
+        }
     }
 
     pub fn draw_indexed(
@@ -399,15 +1145,41 @@ impl Recorder {
         vertex_offset: i32,
         first_instance: u32,
     ) {
-        todo!("WP-09")
+        live!(self);
+        if self.flush_graphics(true) {
+            // SAFETY: recording inside the pass with the state emitted above.
+            unsafe {
+                self.dev.cmd_draw_indexed(
+                    self.cb,
+                    indices,
+                    instances,
+                    first_index,
+                    vertex_offset,
+                    first_instance,
+                )
+            };
+        }
     }
 
     pub fn dispatch(&mut self, x: u32, y: u32, z: u32) {
-        todo!("WP-09")
+        live!(self);
+        if self.flush_compute() {
+            // SAFETY: recording outside a pass with the state emitted above.
+            unsafe { self.dev.cmd_dispatch(self.cb, x, y, z) };
+        }
     }
 
     pub fn dispatch_mesh(&mut self, x: u32, y: u32, z: u32) {
-        todo!("WP-09")
+        live!(self);
+        let Some(mesh) = self.pool.mesh.as_ref() else {
+            debug_assert!(false, "dispatch_mesh on a card without mesh shaders");
+            return;
+        };
+        let mesh = mesh.clone();
+        if self.flush_graphics(false) {
+            // SAFETY: recording inside the pass with the state emitted above.
+            unsafe { mesh.cmd_draw_mesh_tasks(self.cb, x, y, z) };
+        }
     }
 
     /// One title ExecuteIndirect (1:1 `vkCmd*Indirect[Count]`; see [`indirect`]).
@@ -423,11 +1195,32 @@ impl Recorder {
     }
 
     pub fn copy_buffer(&mut self, dst: (vk::Buffer, u64), src: (vk::Buffer, u64), len: u64) {
-        todo!("WP-09")
+        live!(self);
+        self.end_pass();
+        let region = [vk::BufferCopy2::default()
+            .src_offset(src.1)
+            .dst_offset(dst.1)
+            .size(len)];
+        let info = vk::CopyBufferInfo2::default()
+            .src_buffer(src.0)
+            .dst_buffer(dst.0)
+            .regions(&region);
+        // SAFETY: recording outside a pass; the buffers are alive until the
+        // list has run.
+        unsafe { self.dev.cmd_copy_buffer2(self.cb, &info) };
     }
 
     pub fn copy_image(&mut self, dst: vk::Image, src: vk::Image, regions: &[vk::ImageCopy2<'_>]) {
-        todo!("WP-09")
+        live!(self);
+        self.end_pass();
+        let info = vk::CopyImageInfo2::default()
+            .src_image(src)
+            .src_image_layout(vk::ImageLayout::GENERAL)
+            .dst_image(dst)
+            .dst_image_layout(vk::ImageLayout::GENERAL)
+            .regions(regions);
+        // SAFETY: recording outside a pass; the images rest in GENERAL.
+        unsafe { self.dev.cmd_copy_image2(self.cb, &info) };
     }
 
     pub fn copy_buffer_to_image(
@@ -436,7 +1229,15 @@ impl Recorder {
         src: vk::Buffer,
         regions: &[vk::BufferImageCopy2<'_>],
     ) {
-        todo!("WP-09")
+        live!(self);
+        self.end_pass();
+        let info = vk::CopyBufferToImageInfo2::default()
+            .src_buffer(src)
+            .dst_image(dst)
+            .dst_image_layout(vk::ImageLayout::GENERAL)
+            .regions(regions);
+        // SAFETY: recording outside a pass; the image rests in GENERAL.
+        unsafe { self.dev.cmd_copy_buffer_to_image2(self.cb, &info) };
     }
 
     pub fn copy_image_to_buffer(
@@ -445,16 +1246,97 @@ impl Recorder {
         src: vk::Image,
         regions: &[vk::BufferImageCopy2<'_>],
     ) {
-        todo!("WP-09")
+        live!(self);
+        self.end_pass();
+        let info = vk::CopyImageToBufferInfo2::default()
+            .src_image(src)
+            .src_image_layout(vk::ImageLayout::GENERAL)
+            .dst_buffer(dst)
+            .regions(regions);
+        // SAFETY: recording outside a pass; the image rests in GENERAL.
+        unsafe { self.dev.cmd_copy_image_to_buffer2(self.cb, &info) };
     }
 
     /// MSAA resolve (`ResolveSubresource`).
     pub fn resolve(&mut self, dst: vk::Image, src: vk::Image, regions: &[vk::ImageResolve2<'_>]) {
-        todo!("WP-09")
+        live!(self);
+        self.end_pass();
+        let info = vk::ResolveImageInfo2::default()
+            .src_image(src)
+            .src_image_layout(vk::ImageLayout::GENERAL)
+            .dst_image(dst)
+            .dst_image_layout(vk::ImageLayout::GENERAL)
+            .regions(regions);
+        // SAFETY: recording outside a pass; the images rest in GENERAL.
+        unsafe { self.dev.cmd_resolve_image2(self.cb, &info) };
+    }
+
+    /// `ClearRect`s of `rects` over `layers` array layers; no rects: all of `area`.
+    fn clear_rects(area: vk::Rect2D, layers: u32, rects: &[vk::Rect2D]) -> Vec<vk::ClearRect> {
+        let rect = |rect| vk::ClearRect {
+            rect,
+            base_array_layer: 0,
+            layer_count: layers,
+        };
+        if rects.is_empty() {
+            vec![rect(area)]
+        } else {
+            rects.iter().map(|&r| rect(r)).collect()
+        }
     }
 
     pub fn clear_color(&mut self, target: &ColorTarget, rgba: [f32; 4], rects: &[vk::Rect2D]) {
-        todo!("WP-09")
+        live!(self);
+        let value = clear_color_value(target.format, rgba);
+        let own = self.st.colors.iter().position(|c| c.view == target.view);
+        if let Some(i) = own {
+            // One of the pass's own targets: clear inside it.
+            self.ensure_pass();
+            let att = [vk::ClearAttachment::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .color_attachment(i as u32)
+                .clear_value(vk::ClearValue { color: value })];
+            let r = Self::clear_rects(self.pass_area, self.pass_layers, rects);
+            // SAFETY: recording inside the pass; attachment `i` is bound.
+            unsafe { self.dev.cmd_clear_attachments(self.cb, &att, &r) };
+            return;
+        }
+        self.end_pass();
+        if rects.is_empty() {
+            let range = vk::ImageSubresourceRange::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .level_count(1)
+                .layer_count(target.layers);
+            // SAFETY: recording outside a pass; the image rests in GENERAL.
+            unsafe {
+                self.dev.cmd_clear_color_image(
+                    self.cb,
+                    target.image,
+                    vk::ImageLayout::GENERAL,
+                    &value,
+                    &[range],
+                )
+            };
+            return;
+        }
+        // Rects can't be expressed by an image clear: a pass on this target alone.
+        let (area, layers) = begin_rendering(
+            &self.dev,
+            self.cb,
+            std::slice::from_ref(target),
+            None,
+            self.max_fb,
+        );
+        let att = [vk::ClearAttachment::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .color_attachment(0)
+            .clear_value(vk::ClearValue { color: value })];
+        let r = Self::clear_rects(area, layers, rects);
+        // SAFETY: recording inside the pass begun above, which ends here.
+        unsafe {
+            self.dev.cmd_clear_attachments(self.cb, &att, &r);
+            self.dev.cmd_end_rendering(self.cb);
+        }
     }
 
     pub fn clear_depth(
@@ -464,11 +1346,73 @@ impl Recorder {
         stencil: Option<u8>,
         rects: &[vk::Rect2D],
     ) {
-        todo!("WP-09")
+        live!(self);
+        let has = ds_aspects(target.format);
+        let mut aspect = vk::ImageAspectFlags::empty();
+        if depth.is_some() {
+            aspect |= vk::ImageAspectFlags::DEPTH & has;
+        }
+        if stencil.is_some() {
+            aspect |= vk::ImageAspectFlags::STENCIL & has;
+        }
+        if aspect.is_empty() {
+            return;
+        }
+        let value = vk::ClearDepthStencilValue {
+            depth: depth.unwrap_or(0.0),
+            stencil: u32::from(stencil.unwrap_or(0)),
+        };
+        if self.st.depth.is_some_and(|d| d.view == target.view) {
+            self.ensure_pass();
+            let att = [vk::ClearAttachment::default()
+                .aspect_mask(aspect)
+                .clear_value(vk::ClearValue {
+                    depth_stencil: value,
+                })];
+            let r = Self::clear_rects(self.pass_area, self.pass_layers, rects);
+            // SAFETY: recording inside the pass, whose depth target this is.
+            unsafe { self.dev.cmd_clear_attachments(self.cb, &att, &r) };
+            return;
+        }
+        self.end_pass();
+        if rects.is_empty() {
+            let range = vk::ImageSubresourceRange::default()
+                .aspect_mask(aspect)
+                .level_count(1)
+                .layer_count(target.layers);
+            // SAFETY: recording outside a pass; the image rests in GENERAL.
+            unsafe {
+                self.dev.cmd_clear_depth_stencil_image(
+                    self.cb,
+                    target.image,
+                    vk::ImageLayout::GENERAL,
+                    &value,
+                    &[range],
+                )
+            };
+            return;
+        }
+        let (area, layers) = begin_rendering(&self.dev, self.cb, &[], Some(target), self.max_fb);
+        let att = [vk::ClearAttachment::default()
+            .aspect_mask(aspect)
+            .clear_value(vk::ClearValue {
+                depth_stencil: value,
+            })];
+        let r = Self::clear_rects(area, layers, rects);
+        // SAFETY: recording inside the pass begun above, which ends here.
+        unsafe {
+            self.dev.cmd_clear_attachments(self.cb, &att, &r);
+            self.dev.cmd_end_rendering(self.cb);
+        }
     }
 
     pub fn barrier(&mut self, b: &[ConsoleBarrier]) {
-        todo!("WP-09: self.tracker.barrier(..)")
+        live!(self);
+        // A read-to-read barrier records nothing: the pass stays open.
+        if Tracker::dependency(b).is_some() {
+            self.end_pass();
+            self.tracker.barrier(&self.dev, self.cb, b);
+        }
     }
 
     /// `write32` / `write64`: the card writes `w.value` at `w.gpu` after the
@@ -477,18 +1421,123 @@ impl Recorder {
     /// `[address, address + 4 or 8)` goes into `gpu_writes` and `named`.
     /// An open render pass is ended and later begun again with `LOAD`.
     pub fn write_value(&mut self, w: ValueWrite) {
-        todo!("WP-09")
+        live!(self);
+        self.end_pass();
+        // The store comes after the work before it, and orders against the
+        // next store (two writes to one address stay in order) and the work
+        // after it.
+        use vk::AccessFlags2 as A;
+        use vk::PipelineStageFlags2 as S;
+        let before = [vk::MemoryBarrier2::default()
+            .src_stage_mask(S::ALL_COMMANDS)
+            .src_access_mask(A::MEMORY_WRITE)
+            .dst_stage_mask(S::COMPUTE_SHADER)
+            .dst_access_mask(A::SHADER_READ | A::SHADER_WRITE)];
+        let after = [vk::MemoryBarrier2::default()
+            .src_stage_mask(S::COMPUTE_SHADER)
+            .src_access_mask(A::SHADER_WRITE)
+            .dst_stage_mask(S::ALL_COMMANDS)
+            .dst_access_mask(A::MEMORY_READ | A::MEMORY_WRITE)];
+        // SAFETY: recording outside a pass.
+        unsafe {
+            self.dev.cmd_pipeline_barrier2(
+                self.cb,
+                &vk::DependencyInfo::default().memory_barriers(&before),
+            )
+        };
+        self.writer
+            .record(&self.dev, self.cb, w.gpu, w.value, w.wide);
+        // SAFETY: recording outside a pass.
+        unsafe {
+            self.dev.cmd_pipeline_barrier2(
+                self.cb,
+                &vk::DependencyInfo::default().memory_barriers(&after),
+            )
+        };
+        // The helper bound its compute pipeline and layout and pushed its own
+        // block: the title's compute state and push constants are gone.
+        self.st.pipe_dirty[CMP] = true;
+        self.st.heap_layout[CMP] = None;
+        self.st.push_owner = None;
+        self.writes.push(w);
+        // `finish` names every written range.
+        self.gpu_writes.push(victory_mem::Range::new(
+            w.address,
+            if w.wide { 8 } else { 4 },
+        ));
     }
 
     /// The card's timestamp (64-bit) into `dst` (the frontend resolved the
     /// title address): a timestamp query then a copy of its result.
     pub fn write_timestamp(&mut self, dst: (vk::Buffer, u64)) {
-        todo!("WP-09")
+        live!(self);
+        self.end_pass();
+        let Some(arena) = self.arena.as_mut() else {
+            return;
+        };
+        let (qp, slot) = match arena.next_timestamp(&self.dev) {
+            Ok(x) => x,
+            Err(e) => {
+                self.fail = Some(e);
+                return;
+            }
+        };
+        // SAFETY: recording outside a pass; the pool is the arena's, the slot
+        // is used once in this recording, and `dst` has 8 bytes.
+        unsafe {
+            self.dev.cmd_reset_query_pool(self.cb, qp, slot, 1);
+            self.dev
+                .cmd_write_timestamp2(self.cb, vk::PipelineStageFlags2::ALL_COMMANDS, qp, slot);
+            self.dev.cmd_copy_query_pool_results(
+                self.cb,
+                qp,
+                slot,
+                1,
+                dst.0,
+                dst.1,
+                8,
+                vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+            );
+        }
     }
 
     /// Ends the segment; the next waits for `w` and re-emits the state.
     pub fn wait_value(&mut self, w: ValueWait) {
-        todo!("WP-09")
+        live!(self);
+        if let Err(e) = self
+            .close_segment()
+            .and_then(|()| self.open_segment(Some(w)))
+        {
+            self.fail = Some(e);
+        }
+    }
+
+    /// Ends the open pass and command buffer; the segment goes to the list.
+    fn close_segment(&mut self) -> Result<()> {
+        self.end_pass();
+        // SAFETY: `cb` is recording and no pass is open.
+        let ended = unsafe { self.dev.end_command_buffer(self.cb) }
+            .map_err(|r| Error::vk("vkEndCommandBuffer", r));
+        self.segments.push(Segment {
+            cb: self.cb,
+            wait: self.wait.take(),
+            writes: std::mem::take(&mut self.writes),
+        });
+        ended
+    }
+
+    /// Starts the next command buffer, behind `wait`, with no state emitted.
+    fn open_segment(&mut self, wait: Option<ValueWait>) -> Result<()> {
+        let arena = self
+            .arena
+            .as_mut()
+            .ok_or_else(|| Error::Other("recorder already finished".into()))?;
+        let cb = arena.next_cb(&self.dev)?;
+        begin_cb(&self.dev, cb)?;
+        self.cb = cb;
+        self.wait = wait;
+        self.st.reemit_all();
+        Ok(())
     }
 
     /// Begins query `index` (occlusion: `precise` sets `PRECISE`; a binary
@@ -496,15 +1545,60 @@ impl Recorder {
     /// instance that began it; a pass break while a query is open is a
     /// vk-lead follow-up, not WP-09 (`debug_assert!` it doesn't happen).
     pub fn query_begin(&mut self, heap: &crate::query::QueryHeap, index: u32, precise: bool) {
-        todo!("WP-09")
+        live!(self);
+        // The draws that follow are in the pass: begin the query in it too.
+        if !self.st.colors.is_empty() || self.st.depth.is_some() {
+            self.ensure_pass();
+        }
+        let flags = if precise && self.precise_ok && heap.kind == crate::query::QueryKind::Occlusion
+        {
+            vk::QueryControlFlags::PRECISE
+        } else {
+            vk::QueryControlFlags::empty()
+        };
+        // SAFETY: recording; the pool is the heap's, reset by the title's
+        // `record_reset`.
+        unsafe { self.dev.cmd_begin_query(self.cb, heap.pool, index, flags) };
+        self.open_queries += 1;
     }
 
     pub fn query_end(&mut self, heap: &crate::query::QueryHeap, index: u32) {
-        todo!("WP-09")
+        live!(self);
+        debug_assert!(self.open_queries > 0, "query_end without query_begin");
+        // SAFETY: recording; the query was begun on this command buffer.
+        unsafe { self.dev.cmd_end_query(self.cb, heap.pool, index) };
+        self.open_queries = self.open_queries.saturating_sub(1);
     }
 
     pub fn finish(self) -> Result<Recorded> {
-        todo!("WP-09")
+        let mut this = self;
+        this.finish_inner()
+    }
+
+    fn finish_inner(&mut self) -> Result<Recorded> {
+        if let Some(e) = self.fail.take() {
+            return Err(e);
+        }
+        self.close_segment()?;
+        debug_assert_eq!(self.open_queries, 0, "a query left open at the list's end");
+        let mut named = std::mem::take(&mut self.named);
+        let gpu_writes = std::mem::take(&mut self.gpu_writes);
+        // Every written range is named too (S3).
+        named.extend_from_slice(&gpu_writes);
+        named.sort_unstable();
+        named.dedup();
+        let arena = self
+            .arena
+            .take()
+            .ok_or_else(|| Error::Other("recorder already finished".into()))?;
+        Ok(Recorded {
+            segments: std::mem::take(&mut self.segments),
+            clamps: std::mem::take(&mut self.clamps),
+            gpu_writes,
+            named,
+            staged: std::mem::take(&mut self.staged),
+            arena,
+        })
     }
 }
 
@@ -896,7 +1990,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-09: not built yet (vk_gpu; t3-OK)"]
     fn vk_gpu_clear_and_draw_offscreen() {
         // clear_color the left half red, draw the right half; an occlusion query
         // counts the drawn pixels; arenas come back and are reused.
@@ -961,7 +2054,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-09: not built yet (vk_gpu; t3-OK)"]
     fn vk_gpu_state_survives_a_wait_value_split() {
         // Pipeline, push block, viewport and targets set before a wait_value;
         // a draw after it renders the same as one before, and the pass resumes
@@ -997,7 +2089,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-09: not built yet (vk_gpu; t3-OK)"]
     fn vk_gpu_write64_is_never_seen_torn() {
         // Value writes inside an open pass: whole stores (one aligned 64-bit
         // store each, the ValueWriter's), in order, listed in the segment; the
