@@ -161,8 +161,11 @@ const ALL: u16 = u16::MAX;
 const RECHECK: u16 = HOT_RECHECK as u16;
 
 const _: () = assert!(UNITS == 16, "masks are u16");
-const _: () = assert!(HOT_RECHECK >= 1 && HOT_RECHECK <= u16::MAX as u32);
-const _: () = assert!(HOT_WINDOW >= 1 && HOT_HITS >= 1 && HOT_HITS <= HOT_WINDOW);
+const _: () = assert!(HOT_RECHECK >= 1);
+const _: () = assert!(HOT_RECHECK <= u16::MAX as u32);
+const _: () = assert!(HOT_WINDOW >= 1);
+const _: () = assert!(HOT_HITS >= 1);
+const _: () = assert!(HOT_HITS <= HOT_WINDOW);
 
 /// Everything the table knows about one physical page.
 struct PageGuard {
@@ -1125,12 +1128,12 @@ mod tests {
             vec![
                 GuardOp {
                     page: pg(1),
-                    units: (1 << 0) | (1 << 5),
+                    units: 1 | (1 << 5),
                     to: Protect::WriteGuard
                 },
                 GuardOp {
                     page: pg(2),
-                    units: (1 << 0) | (1 << 15),
+                    units: 1 | (1 << 15),
                     to: Protect::WriteGuard
                 },
             ]
@@ -1379,7 +1382,7 @@ mod tests {
             ops,
             vec![GuardOp {
                 page: pg(1),
-                units: (1 << 0) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 9),
+                units: 1 | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 9),
                 to: Protect::WriteGuard
             }]
         );
