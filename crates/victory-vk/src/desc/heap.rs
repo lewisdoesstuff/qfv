@@ -1253,7 +1253,7 @@ impl StridesTable {
 mod tests {
     use super::*;
     use crate::desc::TITLE_SLOTS;
-    use crate::desc::test_shaders::HEAP_READ;
+    use crate::desc::test_shaders::{HEAP_READ, HEAP_STORE};
     use crate::error::Error;
     use crate::testkit::Kit;
     use victory_mem::Range;
@@ -1448,6 +1448,140 @@ mod tests {
         heap.destroy(dev);
         samplers.destroy(dev);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Run 1118 (rung 1): a title compute program stored through heap UAV
+    /// slots the vk heap never got (H08) and the card faulted writing
+    /// 0x0..0x1000. Runs `HEAP_STORE` (not robust, as a title program
+    /// without bounded root views) storing through slot 1000 (an SSBO) and
+    /// 1001 (a storage texel buffer) after `prepare`, and returns whether the
+    /// card finished and what the marker slot holds.
+    fn store_through(k: &Kit, prepare: impl FnOnce(&Heap)) -> (bool, u32) {
+        let dev = &k.dev;
+        let d = &dev.device;
+        let heap = Heap::new(dev, TITLE_SLOTS).unwrap();
+        let dir = cache_dir("store");
+        let samplers = SamplerHeap::new(dev, SAMPLERS, &dir).unwrap();
+        let out = dev.buffer(64, usage(), host()).unwrap();
+        out.words().fill(0);
+        let (ssbo_s, texel_s, out_s) = (1000u32, 1001u32, 1002u32);
+        heap.write_buffer(
+            dev,
+            out_s,
+            &BufferDesc::Storage {
+                address: out.address,
+                len: 64,
+                writable: true,
+            },
+            None,
+        )
+        .unwrap();
+        prepare(&heap);
+        let sets = [heap.set_layout, samplers.set_layout];
+        let push = [vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            .size(3 * 4)];
+        // SAFETY: valid create infos; destroyed below.
+        let layout = unsafe {
+            d.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(&sets)
+                    .push_constant_ranges(&push),
+                None,
+            )
+        }
+        .unwrap();
+        // SAFETY: SPIR-V checked by spirv-val (test_shaders.rs).
+        let module = unsafe {
+            d.create_shader_module(
+                &vk::ShaderModuleCreateInfo::default().code(HEAP_STORE),
+                None,
+            )
+        }
+        .unwrap();
+        let mut ci = [vk::ComputePipelineCreateInfo::default()
+            .flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT)
+            .stage(
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::COMPUTE)
+                    .module(module)
+                    .name(c"main"),
+            )
+            .layout(layout)];
+        // Not robust, as the title's heap-only programs (D3).
+        let mut rob = crate::shader::pipeline::robustness(false);
+        ci[0].stage.p_next = (&raw mut rob).cast::<std::ffi::c_void>();
+        // SAFETY: as above; `rob` is alive for the call.
+        let pipe = unsafe { d.create_compute_pipelines(vk::PipelineCache::null(), &ci, None) }
+            .map_err(|(_, e)| e)
+            .unwrap()[0];
+        // SAFETY: the pipeline holds what it needs.
+        unsafe { d.destroy_shader_module(module, None) };
+        let bytes: Vec<u8> = [ssbo_s, texel_s, out_s]
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect();
+        let ran = dev.once(|cb| {
+            // SAFETY: recording into `cb`; every object is alive until the wait.
+            unsafe { d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe) };
+            heap.bind(dev, &samplers, cb, layout, vk::PipelineBindPoint::COMPUTE);
+            // SAFETY: as above; the range is the layout's.
+            unsafe {
+                d.cmd_push_constants(cb, layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
+                d.cmd_dispatch(cb, 1, 1, 1);
+            }
+            dev.host_read_barrier(cb);
+        });
+        let finished = ran.is_ok();
+        if let Err(e) = &ran {
+            eprintln!("store_through: the dispatch did not finish: {e}");
+        }
+        let marker = out.words()[0];
+        if finished {
+            // SAFETY: idle (`once` waited).
+            unsafe {
+                d.destroy_pipeline(pipe, None);
+                d.destroy_pipeline_layout(layout, None);
+            }
+            dev.free(&out);
+            heap.destroy(dev);
+            samplers.destroy(dev);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        (finished, marker)
+    }
+
+    #[test]
+    fn vk_gpu_a_store_through_a_null_heap_slot_is_dropped() {
+        // vk-lead 12-02 (run 1118): D3D12 null descriptors drop stores; with
+        // nullDescriptor ours must too, also in a program that is not robust.
+        let Some(k) = Kit::for_test() else { return };
+        let (finished, marker) = store_through(&k, |heap| {
+            heap.write_null(1000, NullKind::Storage).unwrap();
+            heap.write_null(1001, NullKind::StorageTexel).unwrap();
+            eprintln!(
+                "null descriptor bytes: storage {:02x?} storage texel {:02x?}",
+                heap.nulls[NullKind::Storage.index()],
+                heap.nulls[NullKind::StorageTexel.index()]
+            );
+        });
+        assert!(finished, "a store through a null slot lost the device");
+        assert_eq!(marker, 0xC0FFEE);
+        k.vvl_check().unwrap();
+    }
+
+    #[test]
+    fn vk_gpu_a_store_through_a_never_written_heap_slot_is_dropped() {
+        // vk-lead 12-02 (run 1118): a slot the heap never wrote (H08: the
+        // title wrote its record as raw bytes nobody saw) must not take the
+        // card down. Run alone: a failure loses the device.
+        let Some(k) = Kit::for_test() else { return };
+        let (finished, marker) = store_through(&k, |_| {});
+        assert!(
+            finished,
+            "a store through a never-written slot lost the device (run 1118)"
+        );
+        assert_eq!(marker, 0xC0FFEE);
     }
 
     #[test]
