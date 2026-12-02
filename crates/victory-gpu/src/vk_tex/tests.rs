@@ -36,25 +36,39 @@ fn addr(n: u64) -> u64 {
 
 /// Host memory the engine's page table does not cover (a class A texture
 /// source: not title memory shown through sections). The window is
-/// `[0, 2^37)` since WP-M15 and a plain `VirtualAlloc` can land inside it, so
-/// allocations that do are kept until one is outside, then freed.
+/// `[0, 2^37)` since WP-M15 and a plain `VirtualAlloc` in this process always
+/// lands inside it, so this asks for an address above it (2^38 and up, the
+/// way a class A reservation sits in the real title); freed with
+/// `host_free` like any `HostAlloc`.
 fn host_alloc_outside_window(
     backend: &victory_vk::backend::Backend,
     size: usize,
 ) -> victory_vk::platform::HostAlloc {
-    let mut misses = Vec::new();
-    let mem = loop {
-        let m = victory_vk::platform::host_alloc(size, false).unwrap();
-        if !backend.engine.pages.window().contains(m.ptr as u64) {
-            break m;
-        }
-        misses.push(m);
-        assert!(misses.len() < 64, "no host buffer outside the pool window");
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
     };
-    for m in misses {
-        victory_vk::platform::host_free(m);
+    let len = size.next_multiple_of(64 << 10);
+    for k in 0..64usize {
+        let hint = (1usize << 38) + k * (1usize << 30);
+        // SAFETY: a plain reservation at a hinted address; null if taken.
+        let p = unsafe {
+            VirtualAlloc(
+                hint as *const _,
+                len,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        if !p.is_null() {
+            assert!(!backend.engine.pages.window().contains(p as u64));
+            return victory_vk::platform::HostAlloc {
+                ptr: p.cast(),
+                len,
+                write_watch: false,
+            };
+        }
     }
-    mem
+    panic!("no host buffer above the pool window");
 }
 
 fn e(n: u64) -> GpuEpoch {
