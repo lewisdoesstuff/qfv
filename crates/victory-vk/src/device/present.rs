@@ -17,11 +17,15 @@
 //! surface extensions since 12-02; Windows-only tests; flip_tests on Vulkan
 //! come with integration).
 
+use ash::khr::{surface, swapchain};
 use ash::vk;
 
 use crate::device::Device;
-use crate::error::Result;
-use crate::platform::Window;
+use crate::error::{Error, Result};
+use crate::platform::{self, Window};
+
+/// Frames in flight (R13): one `acquired` semaphore each.
+const FRAMES: usize = 2;
 
 pub struct Swapchain {
     /// One per swapchain image: signalled when rendering into it is done.
@@ -33,6 +37,10 @@ pub struct Swapchain {
     pub images: Vec<vk::Image>,
     pub format: vk::Format,
     pub extent: vk::Extent2D,
+    /// Frame counter: which `acquired` semaphore the next acquire takes.
+    next: usize,
+    /// Whether vsync was asked for (kept so a re-made swapchain matches).
+    vsync: bool,
 }
 
 impl Swapchain {
@@ -47,12 +55,43 @@ impl Swapchain {
         extent: vk::Extent2D,
         vsync: bool,
     ) -> Result<Swapchain> {
-        todo!("WP-17")
+        // The surface is made first; on any later failure it goes again.
+        let surface = platform::create_surface(&dev.entry, &dev.instance, window)?;
+        match Swapchain::setup(dev, surface, extent, vsync) {
+            Ok(sc) => Ok(sc),
+            Err(e) => {
+                // SAFETY: the surface was made above, and nothing else holds it.
+                unsafe {
+                    surface::Instance::new(&dev.entry, &dev.instance).destroy_surface(surface, None)
+                };
+                Err(e)
+            }
+        }
     }
 
     /// The next image (index) and the semaphore that signals when it's ready.
     pub fn acquire(&mut self, dev: &Device) -> Result<(u32, vk::Semaphore)> {
-        todo!("WP-17")
+        let sem = self.acquired[self.next % self.acquired.len()];
+        self.next = self.next.wrapping_add(1);
+        let loader = swapchain::Device::new(&dev.instance, &dev.device);
+        // SAFETY: the swapchain and the semaphore are ours and live; the
+        // timeout is infinite, so the index returned is ready to draw into.
+        let got =
+            unsafe { loader.acquire_next_image(self.swapchain, u64::MAX, sem, vk::Fence::null()) };
+        match got {
+            Ok((index, _suboptimal)) => Ok((index, sem)),
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                self.recover(dev)?;
+                // SAFETY: as above, on the re-made swapchain. The failed call
+                // did not signal `sem`, so it is free to use again.
+                let (index, _) = unsafe {
+                    loader.acquire_next_image(self.swapchain, u64::MAX, sem, vk::Fence::null())
+                }
+                .map_err(|r| Error::vk("vkAcquireNextImageKHR", r))?;
+                Ok((index, sem))
+            }
+            Err(r) => Err(Error::vk("vkAcquireNextImageKHR", r)),
+        }
     }
 
     /// Presents image `index` once `ready` signals. `SUBOPTIMAL` is `Ok`;
@@ -65,16 +104,248 @@ impl Swapchain {
         index: u32,
         ready: vk::Semaphore,
     ) -> Result<()> {
-        todo!("WP-17")
+        let loader = swapchain::Device::new(&dev.instance, &dev.device);
+        let waits = [ready];
+        let swaps = [self.swapchain];
+        let indices = [index];
+        let info = vk::PresentInfoKHR::default()
+            .wait_semaphores(&waits)
+            .swapchains(&swaps)
+            .image_indices(&indices);
+        // SAFETY: the queue, swapchain, semaphore and index are live, and
+        // `info` and its arrays outlive the call.
+        match unsafe { loader.queue_present(queue, &info) } {
+            Ok(_suboptimal) => Ok(()),
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => self.recover(dev),
+            Err(r) => Err(Error::vk("vkQueuePresentKHR", r)),
+        }
     }
 
     /// Re-makes the swapchain at a new size.
     pub fn resize(&mut self, dev: &Device, extent: vk::Extent2D) -> Result<()> {
-        todo!("WP-17")
+        // SAFETY: a plain wait on our queue; afterwards nothing of ours is in
+        // flight on it, so the old images and semaphores can be replaced.
+        unsafe { dev.device.queue_wait_idle(dev.queue) }
+            .map_err(|r| Error::vk("vkQueueWaitIdle", r))?;
+        self.remake(dev, extent, false)
     }
 
     pub fn destroy(self, dev: &Device) {
-        todo!("WP-17")
+        // SAFETY: a plain wait; afterwards nothing of ours is in flight, so
+        // each object below is freed once, the swapchain before its surface.
+        let _ = unsafe { dev.device.queue_wait_idle(dev.queue) };
+        free_sems(dev, &self.render_done);
+        free_sems(dev, &self.acquired);
+        // SAFETY: as above; these handles are ours and freed only here.
+        unsafe {
+            swapchain::Device::new(&dev.instance, &dev.device)
+                .destroy_swapchain(self.swapchain, None);
+            surface::Instance::new(&dev.entry, &dev.instance).destroy_surface(self.surface, None);
+        }
+    }
+}
+
+impl Swapchain {
+    /// The first swapchain on a surface just made: checks the family can
+    /// present to it, then makes the swapchain and its semaphores.
+    fn setup(
+        dev: &Device,
+        surface: vk::SurfaceKHR,
+        extent: vk::Extent2D,
+        vsync: bool,
+    ) -> Result<Swapchain> {
+        let loader = surface::Instance::new(&dev.entry, &dev.instance);
+        // SAFETY: the physical device and the surface are live; a plain query.
+        let can =
+            unsafe { loader.get_physical_device_surface_support(dev.pdev, dev.family, surface) }
+                .map_err(|r| Error::vk("vkGetPhysicalDeviceSurfaceSupportKHR", r))?;
+        if !can {
+            return Err(Error::Unsupported(
+                "the queue family can't present to the window",
+            ));
+        }
+        let made = make(dev, surface, extent, vsync, vk::SwapchainKHR::null())?;
+        let render_done = sems(dev, made.images.len())?;
+        let acquired = sems(dev, FRAMES)?;
+        Ok(Swapchain {
+            render_done,
+            acquired,
+            surface,
+            swapchain: made.swapchain,
+            images: made.images,
+            format: made.format,
+            extent: made.extent,
+            next: 0,
+            vsync,
+        })
+    }
+
+    /// Re-makes the swapchain at `want` (clamped to the surface's limits),
+    /// passing the old one in and freeing it after. The semaphores are re-made
+    /// when `force_sems` is set or the image count changed. The caller must
+    /// have idled the queue (or the device) first.
+    fn remake(&mut self, dev: &Device, want: vk::Extent2D, force_sems: bool) -> Result<()> {
+        let old = self.swapchain;
+        let made = make(dev, self.surface, want, self.vsync, old)?;
+        // SAFETY: the new swapchain replaces `old`, and the caller idled
+        // everything that could use it, so `old` is freed once, here.
+        unsafe { swapchain::Device::new(&dev.instance, &dev.device).destroy_swapchain(old, None) };
+        if force_sems || made.images.len() != self.render_done.len() {
+            let new = sems(dev, made.images.len())?;
+            free_sems(dev, &self.render_done);
+            self.render_done = new;
+        }
+        self.swapchain = made.swapchain;
+        self.images = made.images;
+        self.format = made.format;
+        self.extent = made.extent;
+        Ok(())
+    }
+
+    /// After out-of-date: idles the device, then re-makes the swapchain at
+    /// the surface's current size (or the last size, if it has none).
+    fn recover(&mut self, dev: &Device) -> Result<()> {
+        // SAFETY: a plain wait; afterwards no submission is pending on the card.
+        unsafe { dev.device.device_wait_idle() }.map_err(|r| Error::vk("vkDeviceWaitIdle", r))?;
+        let loader = surface::Instance::new(&dev.entry, &dev.instance);
+        // SAFETY: the physical device and the surface are live; a plain query.
+        let caps =
+            unsafe { loader.get_physical_device_surface_capabilities(dev.pdev, self.surface) }
+                .map_err(|r| Error::vk("vkGetPhysicalDeviceSurfaceCapabilitiesKHR", r))?;
+        let want = if caps.current_extent.width != u32::MAX {
+            caps.current_extent
+        } else {
+            self.extent
+        };
+        self.remake(dev, want, true)
+    }
+}
+
+/// One swapchain and what it was made with.
+struct Made {
+    swapchain: vk::SwapchainKHR,
+    images: Vec<vk::Image>,
+    format: vk::Format,
+    extent: vk::Extent2D,
+}
+
+/// Makes a swapchain on `surface` at `want` (clamped to the surface's
+/// limits), replacing `old` (null for none).
+fn make(
+    dev: &Device,
+    surface: vk::SurfaceKHR,
+    want: vk::Extent2D,
+    vsync: bool,
+    old: vk::SwapchainKHR,
+) -> Result<Made> {
+    let surfaces = surface::Instance::new(&dev.entry, &dev.instance);
+    let loader = swapchain::Device::new(&dev.instance, &dev.device);
+    // SAFETY (all three queries): the physical device and the surface are
+    // live; plain queries that write only their return values.
+    let caps = unsafe { surfaces.get_physical_device_surface_capabilities(dev.pdev, surface) }
+        .map_err(|r| Error::vk("vkGetPhysicalDeviceSurfaceCapabilitiesKHR", r))?;
+    let formats = unsafe { surfaces.get_physical_device_surface_formats(dev.pdev, surface) }
+        .map_err(|r| Error::vk("vkGetPhysicalDeviceSurfaceFormatsKHR", r))?;
+    let modes = unsafe { surfaces.get_physical_device_surface_present_modes(dev.pdev, surface) }
+        .map_err(|r| Error::vk("vkGetPhysicalDeviceSurfacePresentModesKHR", r))?;
+    let format = pick_format(&formats)?;
+    let mode = pick_mode(&modes, vsync);
+    let usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::COLOR_ATTACHMENT;
+    if !caps.supported_usage_flags.contains(usage) {
+        return Err(Error::Unsupported(
+            "swapchain image usage (copy and colour)",
+        ));
+    }
+    let alpha = [
+        vk::CompositeAlphaFlagsKHR::OPAQUE,
+        vk::CompositeAlphaFlagsKHR::INHERIT,
+        vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED,
+        vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED,
+    ]
+    .into_iter()
+    .find(|a| caps.supported_composite_alpha.contains(*a))
+    .ok_or(Error::Unsupported("swapchain composite alpha"))?;
+    let mut count = caps.min_image_count.max(2);
+    if caps.max_image_count != 0 {
+        count = count.min(caps.max_image_count);
+    }
+    let extent = vk::Extent2D {
+        width: want
+            .width
+            .clamp(caps.min_image_extent.width, caps.max_image_extent.width),
+        height: want
+            .height
+            .clamp(caps.min_image_extent.height, caps.max_image_extent.height),
+    };
+    let info = vk::SwapchainCreateInfoKHR::default()
+        .surface(surface)
+        .min_image_count(count)
+        .image_format(format.format)
+        .image_color_space(format.color_space)
+        .image_extent(extent)
+        .image_array_layers(1)
+        .image_usage(usage)
+        .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .pre_transform(caps.current_transform)
+        .composite_alpha(alpha)
+        .present_mode(mode)
+        .clipped(true)
+        .old_swapchain(old);
+    // SAFETY: the surface and `old` are ours (or null); `info` lives across
+    // the call.
+    let swapchain = unsafe { loader.create_swapchain(&info, None) }
+        .map_err(|r| Error::vk("vkCreateSwapchainKHR", r))?;
+    // SAFETY: `swapchain` was just made and is live.
+    let images = unsafe { loader.get_swapchain_images(swapchain) }
+        .map_err(|r| Error::vk("vkGetSwapchainImagesKHR", r))?;
+    Ok(Made {
+        swapchain,
+        images,
+        format: format.format,
+        extent,
+    })
+}
+
+/// B8G8R8A8 UNORM first, then SRGB, both in the sRGB colour space.
+fn pick_format(formats: &[vk::SurfaceFormatKHR]) -> Result<vk::SurfaceFormatKHR> {
+    [vk::Format::B8G8R8A8_UNORM, vk::Format::B8G8R8A8_SRGB]
+        .into_iter()
+        .find_map(|want| {
+            formats
+                .iter()
+                .find(|f| f.format == want && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR)
+                .copied()
+        })
+        .ok_or(Error::Unsupported("no B8G8R8A8 swapchain format"))
+}
+
+/// FIFO with vsync; else MAILBOX or IMMEDIATE when the surface has them.
+fn pick_mode(modes: &[vk::PresentModeKHR], vsync: bool) -> vk::PresentModeKHR {
+    if vsync {
+        return vk::PresentModeKHR::FIFO;
+    }
+    [vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::IMMEDIATE]
+        .into_iter()
+        .find(|m| modes.contains(m))
+        .unwrap_or(vk::PresentModeKHR::FIFO)
+}
+
+fn sems(dev: &Device, n: usize) -> Result<Vec<vk::Semaphore>> {
+    let info = vk::SemaphoreCreateInfo::default();
+    (0..n)
+        .map(|_| {
+            // SAFETY: a new semaphore, owned by the caller.
+            unsafe { dev.device.create_semaphore(&info, None) }
+                .map_err(|r| Error::vk("vkCreateSemaphore", r))
+        })
+        .collect()
+}
+
+fn free_sems(dev: &Device, sems: &[vk::Semaphore]) {
+    for &s in sems {
+        // SAFETY: the caller idled the queue, so no submission still waits on
+        // or signals `s`; each semaphore is freed once.
+        unsafe { dev.device.destroy_semaphore(s, None) };
     }
 }
 
@@ -84,7 +355,6 @@ mod tests {
     use crate::testkit::Kit;
 
     #[test]
-    #[ignore = "WP-17: not built yet (vk_gpu; Windows presents, t3 checks the refusal)"]
     fn vk_gpu_ten_frames_to_a_hidden_window_with_a_resize() {
         // Acquire, clear, present 10 frames (a resize after the 5th) to a hidden
         // window; no VVL error. Linux: `Unsupported`.
