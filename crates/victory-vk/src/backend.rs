@@ -58,7 +58,8 @@ pub struct Backend {
     pub layouts: Arc<Layouts>,
     pub compile: CompilePool,
     pub cache: Arc<Cache>,
-    pub images: std::sync::Mutex<ImageArena>,
+    /// Shared with the retire closures of textures (`tex::retire`).
+    pub images: Arc<std::sync::Mutex<ImageArena>>,
     pub policy: victory_mem::ResidencyPolicy,
     pub residency: std::sync::Mutex<Residency>,
     pub sparse: Arc<std::sync::Mutex<SparsePool>>,
@@ -77,11 +78,105 @@ unsafe impl Send for Backend {}
 // SAFETY: as above.
 unsafe impl Sync for Backend {}
 
+/// A value wait's bytes at title address `at` (`false`: not readable, which
+/// counts as met, as in the D3D12 path). Class B goes through
+/// `Engine::with_page_bytes`; class A and C are read where the title keeps
+/// them. vk-mem owns the class dispatch (asked for `Engine::read_bytes`,
+/// 12-02).
+fn read_title(_engine: &victory_mem::Engine, _at: u64, _out: &mut [u8]) -> bool {
+    todo!("vk-lead: wire Engine::read_bytes (vk-mem) here")
+}
+
+/// The sparse pool's arena (class B): reserved, so xmem's arena numbers
+/// never take it (`ArenaId(u32::MAX)` is `bar`'s probe arena).
+pub const SPARSE_ARENA: victory_mem::ArenaId = victory_mem::ArenaId(u32::MAX - 1);
+
+/// Bytes per block of the image arena.
+const IMAGE_BLOCK: u64 = 256 << 20;
+
 impl Backend {
     /// Makes the device and every per-device piece (the sparse pool
-    /// pre-touched: 1.47 s once, probe Q2).
+    /// pre-touched: 1.47 s once, probe Q2). Homes (the range table) start
+    /// empty: xmem registers its arenas and placeholders through the
+    /// engine hooks (`on_vk_engine`), and the arena glue adds their Vulkan
+    /// objects to the address table.
     pub fn new(cfg: &Config) -> Result<Backend> {
-        todo!("vk-lead: integration")
+        use crate::error::Error;
+        if cfg.vvl {
+            // Device::new reads it; the frontend's config and the env agree.
+            debug_assert!(std::env::var_os("VICTORY_VK_VVL").is_some_and(|v| v == "1"));
+        }
+        let dev =
+            Arc::new(Device::new(crate::device::Options { heap: false }).map_err(Error::Other)?);
+        let sparse = SparsePool::new(&dev, SPARSE_ARENA)?;
+        let engine = Arc::new(victory_mem::Engine::new(victory_mem::Range::new(
+            crate::mem::sparse::POOL_BASE,
+            crate::mem::sparse::POOL_SIZE,
+        )));
+        let mut addr = AddrTable::new(engine.ranges());
+        addr.add_arena(
+            SPARSE_ARENA,
+            crate::addr::ArenaVk {
+                buffer: sparse.buffer,
+                address: sparse.address,
+                size: crate::mem::sparse::POOL_SIZE,
+            },
+        );
+        let sparse = Arc::new(std::sync::Mutex::new(sparse));
+        let heap = Heap::new(&dev, cfg.heap_slots)?;
+        let samplers = SamplerHeap::new(&dev, cfg.sampler_slots, &cfg.cache_dir)?;
+        let strides = StridesTable::new(&dev)?;
+        let layouts = Arc::new(Layouts::new(&dev, heap.set_layout, samplers.set_layout));
+        let cache = Arc::new(Cache::open(&cfg.cache_dir)?);
+        let compile = CompilePool::new(&dev, layouts.clone(), cache.clone(), cfg.compile_threads)?;
+        let staging = Arc::new(StagingRing::new(&dev, cfg.staging_slab, cfg.staging_slabs)?);
+        let fences = Arc::new(FenceSlab::new(&dev, cfg.fence_slots)?);
+        let prelude = Arc::new(Prelude::default());
+        let arenas = Arc::new(crate::list::CmdArenaPool::new(&dev));
+        let writer = Arc::new(crate::list::ValueWriter::new(&dev)?);
+        let residency = std::sync::Mutex::new(Residency::new(&dev)?);
+        let reader = engine.clone();
+        let submit = Submitter::new(
+            crate::submit::DevRef::Shared(dev.clone()),
+            crate::submit::SubmitDeps {
+                mem: Some(crate::mem::release::MemRelease::new(
+                    engine.clone(),
+                    staging.clone(),
+                    sparse.clone(),
+                )),
+                prelude: prelude.clone(),
+                arenas: arenas.clone(),
+                writer: writer.clone(),
+                slab: fences.clone(),
+                // Value waits read title bytes through the engine (class B
+                // through xmem's section views, never the title's).
+                read: Box::new(move |at, out| read_title(&reader, at, out)),
+                // The texture re-uploads: the tex glue (integration).
+                on_release: None,
+            },
+        )?;
+        Ok(Backend {
+            dev,
+            engine,
+            addr: std::sync::RwLock::new(Arc::new(addr)),
+            heap,
+            samplers,
+            strides,
+            views: ViewCache::new(),
+            layouts,
+            compile,
+            cache,
+            images: Arc::new(std::sync::Mutex::new(ImageArena::new(IMAGE_BLOCK))),
+            policy: victory_mem::ResidencyPolicy::new(),
+            residency,
+            sparse,
+            staging,
+            fences,
+            prelude,
+            arenas,
+            writer,
+            submit,
+        })
     }
 
     /// The current address snapshot. A recorder takes it once at `begin`
@@ -91,7 +186,20 @@ impl Backend {
     /// rebuilt first (`AddrTable::set_ranges`; arena or placeholder changes
     /// only, so rare).
     pub fn addr(&self) -> Arc<AddrTable> {
-        todo!("vk-lead: integration")
+        let now = self.engine.ranges();
+        {
+            let t = self.addr.read().unwrap_or_else(|e| e.into_inner());
+            if std::ptr::eq(t.ranges(), &*now) {
+                return t.clone();
+            }
+        }
+        let mut w = self.addr.write().unwrap_or_else(|e| e.into_inner());
+        if !std::ptr::eq(w.ranges(), &*now) {
+            let mut t = AddrTable::clone(&w);
+            t.set_ranges(now);
+            *w = Arc::new(t);
+        }
+        w.clone()
     }
 
     /// The title's flip: acquire, blit, present (`device::present`), then
