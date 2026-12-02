@@ -17,7 +17,39 @@ pub struct BindRun {
 /// and are as long as possible (no two neighbouring runs could be joined).
 /// No allocation beyond the input's size; O(n log n).
 pub fn coalesce(binds: &[(u64, u32, u64)]) -> Vec<BindRun> {
-    todo!("WP-15")
+    // A stable sort by page keeps equal pages in input order, so the last
+    // bind of a page is the one left after the dedupe below.
+    let mut sorted = binds.to_vec();
+    sorted.sort_by_key(|b| b.0);
+
+    let mut kept: Vec<(u64, u32, u64)> = Vec::with_capacity(sorted.len());
+    for b in sorted {
+        match kept.last_mut() {
+            Some(top) if top.0 == b.0 => *top = b,
+            _ => kept.push(b),
+        }
+    }
+
+    // Pages are now unique and ascending, so a greedy join gives maximal runs.
+    let mut runs: Vec<BindRun> = Vec::new();
+    for (page, memory, at) in kept {
+        if let Some(r) = runs.last_mut() {
+            if r.buffer_page + r.pages == page
+                && r.memory == memory
+                && r.memory_page + r.pages == at
+            {
+                r.pages += 1;
+                continue;
+            }
+        }
+        runs.push(BindRun {
+            buffer_page: page,
+            memory,
+            memory_page: at,
+            pages: 1,
+        });
+    }
+    runs
 }
 
 #[cfg(test)]
@@ -65,7 +97,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-15: not built yet"]
     fn vk_cpu_coalesce_joins_runs_and_keeps_the_last_bind() {
         let binds = [
             (10, 0, 100),
@@ -88,7 +119,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-15: not built yet"]
     fn vk_cpu_coalesce_edge_cases() {
         assert_eq!(coalesce(&[]), vec![]);
         assert_eq!(coalesce(&[(5, 3, 9)]), vec![run(5, 3, 9, 1)]);
@@ -135,7 +165,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-15: not built yet"]
     fn vk_cpu_coalesce_matches_the_model_on_random_binds() {
         // xorshift64*: fixed seeds, no dependency.
         let mut x = 0x9E37_79B9_7F4A_7C15u64;
