@@ -20,7 +20,7 @@ pub mod heap;
 mod test_shaders;
 
 pub use cache::{DescBytes, SamplerDesc, ViewCache, ViewDesc};
-pub use heap::{BufferDesc, Heap, NullKind, SamplerHeap, StridesTable};
+pub use heap::{BufferDesc, Heap, HeapAddrs, NullKind, SamplerHeap, StridesTable};
 
 /// The title's heap size; one host slot per title slot.
 pub const TITLE_SLOTS: u32 = 1_245_184;

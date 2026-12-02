@@ -91,6 +91,43 @@ pub enum NullKind {
     Storage,
 }
 
+/// The two heaps' device addresses: what binding them needs, as a `Copy`
+/// value a recorder keeps (the heaps live in the backend).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeapAddrs {
+    pub resource: vk::DeviceAddress,
+    pub samplers: vk::DeviceAddress,
+}
+
+impl HeapAddrs {
+    /// Binds the resource heap (set 0) and the sampler heap (set 1) for
+    /// `layout` at `bind_point`. After any pipeline-layout change and at the
+    /// start of every command buffer.
+    pub fn bind(
+        &self,
+        dbuf: &ash::ext::descriptor_buffer::Device,
+        cb: vk::CommandBuffer,
+        layout: vk::PipelineLayout,
+        bind_point: vk::PipelineBindPoint,
+    ) {
+        let bindings = [
+            vk::DescriptorBufferBindingInfoEXT::default()
+                .address(self.resource)
+                .usage(vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT),
+            vk::DescriptorBufferBindingInfoEXT::default()
+                .address(self.samplers)
+                .usage(vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT),
+        ];
+        // SAFETY: `cb` is recording; both buffers are alive until the
+        // submission completes (the caller's contract); set 0 is read from
+        // binding 0 and set 1 from binding 1, both at offset 0.
+        unsafe {
+            dbuf.cmd_bind_descriptor_buffers(cb, &bindings);
+            dbuf.cmd_set_descriptor_buffer_offsets(cb, bind_point, layout, 0, &[0, 1], &[0, 0]);
+        }
+    }
+}
+
 /// The resource heap.
 pub struct Heap {
     pub buffer: vk::Buffer,
@@ -597,23 +634,16 @@ impl Heap {
         layout: vk::PipelineLayout,
         bind_point: vk::PipelineBindPoint,
     ) {
-        let Some(dbuf) = dev.dbuf.as_ref() else {
-            return;
-        };
-        let bindings = [
-            vk::DescriptorBufferBindingInfoEXT::default()
-                .address(self.address)
-                .usage(vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT),
-            vk::DescriptorBufferBindingInfoEXT::default()
-                .address(samplers.address)
-                .usage(vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT),
-        ];
-        // SAFETY: `cb` is recording; both buffers are alive until the
-        // submission completes (the caller's contract); set 0 is read from
-        // binding 0 and set 1 from binding 1, both at offset 0.
-        unsafe {
-            dbuf.cmd_bind_descriptor_buffers(cb, &bindings);
-            dbuf.cmd_set_descriptor_buffer_offsets(cb, bind_point, layout, 0, &[0, 1], &[0, 0]);
+        if let Some(dbuf) = dev.dbuf.as_ref() {
+            self.addrs(samplers).bind(dbuf, cb, layout, bind_point);
+        }
+    }
+
+    /// Both heaps' addresses, for a recorder to bind with (vk-lead, 12-02).
+    pub fn addrs(&self, samplers: &SamplerHeap) -> HeapAddrs {
+        HeapAddrs {
+            resource: self.address,
+            samplers: samplers.address,
         }
     }
 

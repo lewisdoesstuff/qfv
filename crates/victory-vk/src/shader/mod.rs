@@ -7,4 +7,4 @@ pub mod dxil;
 pub mod pipeline;
 pub mod reflect;
 #[cfg(test)]
-mod test_shaders;
+pub(crate) mod test_shaders;
