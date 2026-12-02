@@ -633,7 +633,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M5: not built yet"]
     fn a_submission_backs_named_pages_and_binds_every_alias() {
         let e = engine();
         e.map(A, pg(0));
@@ -652,7 +651,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M5: not built yet"]
     fn push_goes_before_the_claim_of_the_same_submission() {
         let e = engine();
         e.map(A, pg(0));
@@ -678,7 +676,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M5: not built yet"]
     fn a_list_executed_again_keeps_its_pages_backed() {
         let e = engine();
         e.map(A, pg(0));
@@ -699,7 +696,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M5: not built yet"]
     fn ranges_snapshots_update_after_an_edit() {
         let e = engine();
         let before = e.ranges();
@@ -771,7 +767,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M5: not built yet"]
     fn a_store_to_a_backed_page_faults_once_and_is_pushed_next_submission() {
         let (e, ops, _) = guarded();
         back_page_0(&e);
@@ -806,7 +801,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M5: not built yet"]
     fn a_touch_of_a_claimed_page_fetches_through_the_backend_and_write_guards() {
         let (e, ops, runs) = guarded();
         back_page_0(&e);
@@ -829,7 +823,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M5: not built yet"]
     fn without_a_protector_nothing_is_guarded() {
         let e = engine();
         back_page_0(&e);
@@ -838,7 +831,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M5: not built yet"]
     fn a_dropped_section_is_forgotten_everywhere() {
         let e = engine();
         e.map(A, pg(3));
@@ -864,6 +856,53 @@ mod tests {
         assert_eq!(plan.free, vec![(pg(3), Backing { block: 0, page: 3 })]);
         assert_eq!(e.take_binds(), vec![Bind { va: A, to: None }]);
         assert!(e.begin_submission(3, &[]).free.is_empty());
+    }
+
+    /// An exact CPU write on a card-owned page, drained and pushed (the page
+    /// is Mixed), then the copy-back of the page: the log no longer holds the
+    /// write, and the copy-back still pushes it first (M2 review).
+    fn mixed_page_0(e: &Engine) -> PhysRange {
+        back_page_0(e);
+        e.end_submission(&[Range::new(A, 0x40)], GpuEpoch([7, 0, 0]));
+        e.record(Range::new(A + 0x100, 0x10), Producer::Hle);
+        let plan = e.begin_submission(2, &[]);
+        let run = PhysRange {
+            page: pg(0),
+            offset: 0x100,
+            len: 0x10,
+        };
+        assert_eq!(plan.push.runs, vec![run]);
+        assert!(matches!(e.owners.owner(pg(0)), crate::own::Owner::Mixed(_)));
+        assert!(e.log.pending_on(&[pg(0)]).is_empty());
+        run
+    }
+
+    #[test]
+    fn a_copy_back_pushes_runs_already_drained_onto_a_mixed_page_first() {
+        let (e, _, _) = guarded();
+        let run = mixed_page_0(&e);
+        match e.on_touch(pg(0), 0x10, false) {
+            Touch::Fetch(p) => assert_eq!(p.push_first, vec![(run, true)]),
+            t => panic!("{t:?}"),
+        }
+        // CPU-owned again: the next submission forgets the run.
+        e.begin_submission(3, &[]);
+        assert!(locked(&e.pushed).is_empty());
+    }
+
+    #[test]
+    fn a_new_claim_drops_the_runs_pushed_before_it() {
+        let (e, _, _) = guarded();
+        mixed_page_0(&e);
+        // The card writes the page again after the push: its bytes win.
+        e.end_submission(&[Range::new(A, 0x40)], GpuEpoch([8, 0, 0]));
+        match e.on_touch(pg(0), 0x10, false) {
+            Touch::Fetch(p) => {
+                assert!(p.push_first.is_empty(), "{p:?}");
+                assert_eq!(p.after, GpuEpoch([8, 0, 0]));
+            }
+            t => panic!("{t:?}"),
+        }
     }
 
     #[test]
@@ -990,6 +1029,33 @@ mod loom_tests {
             e.end_submission(&[Range::new(A, 4)], GpuEpoch([2, 0, 0]));
             toucher.join().unwrap();
             consistent(&e, &os);
+        });
+    }
+
+    /// A drain racing a CPU reader on a card-owned page with an exact CPU
+    /// write logged: the reader's copy-back pushes the write first whether
+    /// the reader ran before the drain (the log has it) or after (the engine
+    /// keeps it), never between the two (M2 review: `pending_on` can't see
+    /// what a drain holds).
+    #[test]
+    fn loom_a_drain_racing_a_reader_keeps_the_write_in_push_first() {
+        loom::model(|| {
+            let (e, _os) = armed();
+            e.end_submission(&[Range::new(A, 4)], GpuEpoch([1, 0, 0]));
+            e.record(Range::new(A + 0x100, 0x10), Producer::Hle);
+            let reader = {
+                let e = e.clone();
+                thread::spawn(move || e.acquire_for_cpu(Range::new(A, 4), false))
+            };
+            let plan = e.begin_submission(2, &[]);
+            let c = reader.join().unwrap();
+            let run = PhysRange {
+                page: PG,
+                offset: 0x100,
+                len: 0x10,
+            };
+            assert_eq!(c.fetch, vec![PG]);
+            assert!(c.push_first.contains(&(run, true)), "{c:?} {plan:?}");
         });
     }
 
