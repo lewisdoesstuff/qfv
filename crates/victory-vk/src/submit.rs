@@ -368,8 +368,9 @@ pub type TitleRead = Box<dyn Fn(u64, &mut [u8]) -> bool + Send + Sync>;
 
 /// The glue's part of a release's prelude command buffer: the texture
 /// re-uploads of `Prepared::dirty_textures` (recorded after the memory
-/// half's copies, before the creation prelude).
-pub type ReleaseHook = Box<dyn Fn(&ash::Device, vk::CommandBuffer, &Prepared) + Send + Sync>;
+/// half's copies, before the creation prelude; their staging tickets go
+/// into `Prepared::uploads`, committed by `MemRelease::after`).
+pub type ReleaseHook = Box<dyn Fn(&ash::Device, vk::CommandBuffer, &mut Prepared) + Send + Sync>;
 
 /// What the submitter works with (the backend's shared pieces). The memory
 /// half of a release (engine, staging, sparse) is vk-mem's
@@ -817,10 +818,10 @@ impl Shared {
                     readers: [(sems[0], q[0].handed), (sems[1], q[1].handed)],
                 }
             };
-            let p = mem.before(dev, &refs, frame, &mut reserve)?;
+            let mut p = mem.before(dev, &refs, frame, &mut reserve)?;
             mem.record(d, pre, &p);
             if let Some(h) = &self.on_release {
-                h(d, pre, &p);
+                h(d, pre, &mut p);
             }
             binds_at = p.binds_at;
             prepared = Some(p);
