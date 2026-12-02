@@ -3,11 +3,13 @@
 //! (`submit::FenceSlab`). Package: WP-12 (t3-OK without write watch;
 //! Windows also with it).
 
+use std::ffi::c_void;
+
 use ash::vk;
 use victory_mem::{ArenaId, Range};
 
 use crate::device::Device;
-use crate::error::Result;
+use crate::error::{Error, Result};
 
 /// A title range imported as card-readable host memory.
 pub struct HostImport {
@@ -28,17 +30,139 @@ impl HostImport {
     /// what the card does with title memory: storage, uniform, index,
     /// vertex, indirect, transfer source and destination, device address.
     pub fn new(dev: &Device, arena: ArenaId, ptr: *mut u8, len: u64) -> Result<HostImport> {
-        todo!("WP-12")
+        let host = dev.host_mem.as_ref().ok_or_else(|| {
+            Error::Other("host import: VK_EXT_external_memory_host is not enabled".into())
+        })?;
+        if len == 0 {
+            return Err(Error::Other("host import: zero length".into()));
+        }
+        // The import alignment the driver requires (4 KiB on NVIDIA).
+        let mut ext = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
+        {
+            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut ext);
+            // SAFETY: plain query on our physical device; `p2` and its chain are live.
+            unsafe {
+                dev.instance
+                    .get_physical_device_properties2(dev.pdev, &mut p2)
+            };
+        }
+        let align = ext.min_imported_host_pointer_alignment;
+        if align == 0 || ptr.is_null() || ptr as u64 % align != 0 || len % align != 0 {
+            return Err(Error::Other(format!(
+                "host import: {:#x} + {len:#x} is not aligned to {align:#x}",
+                ptr as u64
+            )));
+        }
+        // SAFETY: only queried; the pointer is never dereferenced here.
+        let mut hp = vk::MemoryHostPointerPropertiesEXT::default();
+        // SAFETY: the device, the handle type and the pointer are valid for
+        // this query; `hp` is a live out-structure.
+        let r = unsafe {
+            (host.fp().get_memory_host_pointer_properties_ext)(
+                dev.device.handle(),
+                vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT,
+                ptr as *const c_void,
+                &mut hp,
+            )
+        };
+        if r != vk::Result::SUCCESS {
+            return Err(Error::Other(format!(
+                "host import: pointer properties: {r:?}"
+            )));
+        }
+
+        let d = &dev.device;
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::UNIFORM_BUFFER
+            | vk::BufferUsageFlags::INDEX_BUFFER
+            | vk::BufferUsageFlags::VERTEX_BUFFER
+            | vk::BufferUsageFlags::INDIRECT_BUFFER
+            | vk::BufferUsageFlags::TRANSFER_SRC
+            | vk::BufferUsageFlags::TRANSFER_DST
+            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+        let mut ext_buf = vk::ExternalMemoryBufferCreateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
+        let bci = vk::BufferCreateInfo::default()
+            .size(len)
+            .usage(usage)
+            .push_next(&mut ext_buf);
+        // SAFETY: valid create info.
+        let buffer = unsafe { d.create_buffer(&bci, None) }
+            .map_err(|e| Error::Other(format!("host import: buffer: {e}")))?;
+        // SAFETY: our buffer.
+        let req = unsafe { d.get_buffer_memory_requirements(buffer) };
+        // The allocation covers the whole range; a buffer that needs more than
+        // the title's range would read past it, so refuse.
+        if req.size > len {
+            // SAFETY: our buffer, never bound.
+            unsafe { d.destroy_buffer(buffer, None) };
+            return Err(Error::Other(format!(
+                "host import: buffer needs {:#x} bytes, range is {len:#x}",
+                req.size
+            )));
+        }
+        let bits = req.memory_type_bits & hp.memory_type_bits;
+        let ty = dev
+            .memory_type(bits, vk::MemoryPropertyFlags::HOST_VISIBLE)
+            .or_else(|| (bits != 0).then(|| bits.trailing_zeros()));
+        let Some(ty) = ty else {
+            // SAFETY: our buffer, never bound.
+            unsafe { d.destroy_buffer(buffer, None) };
+            return Err(Error::Other("host import: no common memory type".into()));
+        };
+        let mut import = vk::ImportMemoryHostPointerInfoEXT::default()
+            .handle_type(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT)
+            .host_pointer(ptr as *mut c_void);
+        let mut flags =
+            vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let ai = vk::MemoryAllocateInfo::default()
+            .allocation_size(len)
+            .memory_type_index(ty)
+            .push_next(&mut import)
+            .push_next(&mut flags);
+        // SAFETY: valid allocate info; the imported range is ours to pass.
+        let memory = match unsafe { d.allocate_memory(&ai, None) } {
+            Ok(m) => m,
+            Err(e) => {
+                // SAFETY: our buffer, never bound.
+                unsafe { d.destroy_buffer(buffer, None) };
+                return Err(Error::Other(format!("host import: allocate: {e}")));
+            }
+        };
+        // SAFETY: fresh buffer and memory, sizes checked above.
+        if let Err(e) = unsafe { d.bind_buffer_memory(buffer, memory, 0) } {
+            // SAFETY: nothing uses either handle yet.
+            unsafe {
+                d.destroy_buffer(buffer, None);
+                d.free_memory(memory, None);
+            }
+            return Err(Error::Other(format!("host import: bind: {e}")));
+        }
+        // SAFETY: a buffer with device-address usage.
+        let address = unsafe {
+            d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer))
+        };
+        Ok(HostImport {
+            arena,
+            memory,
+            buffer,
+            address,
+            range: Range::new(ptr as u64, len),
+        })
     }
 
     /// Hands the import to the retire queue (freed after `last`).
     pub fn retire(self, retire: &crate::submit::Retire, last: victory_mem::GpuEpoch) {
-        todo!("WP-12")
+        todo!("vk-lead: retire needs a device; comes with the retire queue")
     }
 
     /// Frees it now (the caller knows the card is done: tests, teardown).
     pub fn destroy(self, dev: &Device) {
-        todo!("WP-12")
+        // SAFETY: ours; the caller knows the card is done with both.
+        unsafe {
+            dev.device.destroy_buffer(self.buffer, None);
+            dev.device.free_memory(self.memory, None);
+        }
     }
 }
 
@@ -52,7 +176,6 @@ mod tests {
     use crate::testkit::Kit;
 
     #[test]
-    #[ignore = "WP-12: not built yet (vk_gpu; t3-OK)"]
     fn vk_gpu_host_import_is_read_by_the_card_in_place() {
         let Some(k) = Kit::for_test() else { return };
         let d = &k.dev;
