@@ -29,10 +29,10 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
+use ash::vk;
 use victory_decode::view::{Reduction, Sampler};
 use victory_mem::Range;
 use victory_vk::Format;
-use victory_vk::ash::vk;
 use victory_vk::backend::Backend;
 use victory_vk::desc::{BufferDesc, NullKind, SamplerDesc, TITLE_SLOTS};
 
@@ -1403,16 +1403,27 @@ mod tests {
             uav_words(8, 100, 0, 1, 0, data + 0x4000),
             heap.handle(5),
         );
-        // (A typed buffer view is left out here: the class A arena's buffer
-        // has no texel buffer usage yet, which the validation layer refuses;
-        // `vk_cpu_plan_by_view_kind` has its plan.)
+        // Typed views (R32_FLOAT) over class A: a texel buffer each, shader
+        // and unordered.
+        create_placed(
+            false,
+            buffer_resource(0x10000),
+            srv_words(0, 64, 0, 0, 41, data + 0x8000),
+            heap.handle(6),
+        );
+        create_placed(
+            true,
+            buffer_resource(0x10000),
+            uav_words(0, 32, 0, 0, 41, data + 0xA000),
+            heap.handle(8),
+        );
         // An address the title never reserved.
         create_cbv(heap.handle(7), 0x10, 256);
 
         let got = since(before);
         assert_eq!(
             (got.written, got.nulls, got.resolve_misses),
-            (3, 1, 1),
+            (5, 1, 1),
             "{got:?}"
         );
         assert_eq!(
@@ -1423,18 +1434,24 @@ mod tests {
         assert_eq!(held(3), range(data, 256));
         assert_eq!(held(4), range(data + 0x1000 + 64, 1024));
         assert_eq!(held(5), range(data + 0x4000 + 32, 400));
+        assert_eq!(held(6), range(data + 0x8000, 256));
+        assert_eq!(held(8), range(data + 0xA000, 128));
         assert_eq!(held(7), None, "a miss is a null");
         assert_eq!(kind_at(3), Some(NullKind::Uniform));
         assert_eq!(kind_at(4), Some(NullKind::Storage));
         assert_eq!(kind_at(5), Some(NullKind::Storage));
+        assert_eq!(kind_at(6), Some(NullKind::UniformTexel));
+        assert_eq!(kind_at(8), Some(NullKind::StorageTexel));
         assert_eq!(kind_at(7), Some(NullKind::Uniform));
         assert_eq!(
-            strides_of(b, &[3, 4, 5, 7]),
+            strides_of(b, &[3, 4, 5, 6, 7, 8]),
             vec![
                 (0, 0),
                 (16, data + 0x1000 + 64),
                 (0, data + 0x4000 + 32),
-                (0, 0)
+                (0, data + 0x8000),
+                (0, 0),
+                (0, data + 0xA000)
             ]
         );
 
