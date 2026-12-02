@@ -821,6 +821,7 @@ impl Shared {
                     queue: transfer,
                     semaphore: sems[2],
                     value: q[2].reserved,
+                    prev: 0, // WP-22: vk-lead wires prev / claim_at
                     readers: [(sems[0], q[0].handed), (sems[1], q[1].handed)],
                 }
             };
@@ -935,7 +936,7 @@ impl Shared {
                 .unwrap_or(last);
             let e = epoch_with(st, qi, to);
             let refs: Vec<&Recorded> = starting.iter().map(|id| &st.lists[id].rec).collect();
-            mem.after(p, &refs, e, &self.retire);
+            mem.after(p, &refs, e, e, &self.retire); // WP-22: vk-lead wires prev / claim_at
         }
         self.retire_scratch(sc, epoch_with(st, qi, last));
         // Lists whose last segment went out: everything they hold (command

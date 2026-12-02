@@ -30,6 +30,7 @@
 //! - Sparse buffers take device-local memory only (Q2): cold pages give
 //!   back their backing and become CPU memory again; they don't spill.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use ash::vk;
@@ -46,8 +47,6 @@ pub const POOL_SIZE: u64 = (1 << 37) - POOL_BASE;
 /// Backings per block of device-local memory (64 MiB).
 pub const BLOCK_PAGES: u32 = 1024;
 
-/// Pool pages (64 KiB each).
-const POOL_PAGES: u64 = POOL_SIZE / PAGE;
 /// The pre-touch region: one page in every 2 MiB.
 const REGION: u64 = 2 << 20;
 /// A block's size in bytes.
@@ -67,13 +66,61 @@ pub struct SparsePool {
     blocks: Vec<vk::DeviceMemory>,
     /// Backings free to hand out; the last is the most recently reclaimed.
     free: Vec<Backing>,
-    /// One bit per pool page: bound to real backing now (as of the binds
-    /// queued so far).
-    real: Vec<u64>,
+    /// Which pool pages are bound to which backing (as of the binds queued so
+    /// far): what copies may target, and what makes a bind a remap.
+    bound: Bound,
     /// Queued binds (last bind of a page wins; adjacent runs merged).
     queue: BindQueue,
     /// Whether a queued bind landed on a page that had real backing.
     remap: bool,
+}
+
+/// The pool pages bound to a real backing, as of the binds queued so far (the
+/// flushed ones and those still in the queue: the card sees them all once the
+/// next flush has landed). Both directions, so a bind updates them in O(1)
+/// and [`Bound::target`] needs no allocation. A page absent from `at` shows
+/// the zero page.
+///
+/// This, not the engine's alias list, says where a copy may go: an alias the
+/// engine lists can be mapped but not yet bound, or remapped by a title thread
+/// while a release is under way (Neon, top 4).
+#[derive(Default)]
+struct Bound {
+    /// Pool offset (a multiple of `PAGE`) → the backing bound there.
+    at: HashMap<u64, Backing>,
+    /// The inverse: a backing → the pool offsets bound to it, most recently
+    /// bound last.
+    by: HashMap<Backing, Vec<u64>>,
+}
+
+impl Bound {
+    /// Notes that pool page `off` is bound to `to` from now on (`None`: the
+    /// zero page). Returns whether it was bound to a real backing before.
+    fn set(&mut self, off: u64, to: Option<Backing>) -> bool {
+        let old = match to {
+            Some(b) => self.at.insert(off, b),
+            None => self.at.remove(&off),
+        };
+        if let Some(old) = old {
+            if let Some(v) = self.by.get_mut(&old) {
+                if let Some(i) = v.iter().position(|&x| x == off) {
+                    v.swap_remove(i);
+                }
+                if v.is_empty() {
+                    self.by.remove(&old);
+                }
+            }
+        }
+        if let Some(b) = to {
+            self.by.entry(b).or_default().push(off);
+        }
+        old.is_some()
+    }
+
+    /// A pool offset bound to `b` (any one; the most recently bound).
+    fn target(&self, b: Backing) -> Option<u64> {
+        self.by.get(&b).and_then(|v| v.last().copied())
+    }
 }
 
 /// One queued run: `size` bytes of the pool from the key, onto `memory` from
@@ -328,7 +375,7 @@ impl SparsePool {
             zero,
             blocks: Vec::new(),
             free: Vec::new(),
-            real: vec![0; (POOL_PAGES / 64) as usize],
+            bound: Bound::default(),
             queue: BindQueue::default(),
             remap: false,
         };
@@ -444,22 +491,29 @@ impl SparsePool {
                 b.va.checked_sub(POOL_BASE)
                     .filter(|&o| o < POOL_SIZE && o % PAGE == 0)
                     .unwrap_or_else(|| panic!("sparse bind at {:#x}: not a pool page", b.va));
-            let (word, bit) = ((off / PAGE / 64) as usize, 1u64 << (off / PAGE % 64));
-            if self.real[word] & bit != 0 {
+            if self.bound.set(off, b.to) {
                 self.remap = true;
             }
             let (memory, memory_offset) = match b.to {
-                Some(to) => {
-                    self.real[word] |= bit;
-                    (self.blocks[to.block as usize], u64::from(to.page) * PAGE)
-                }
-                None => {
-                    self.real[word] &= !bit;
-                    (self.zero, 0)
-                }
+                Some(to) => (self.blocks[to.block as usize], u64::from(to.page) * PAGE),
+                None => (self.zero, 0),
             };
             self.queue.set(off, memory, memory_offset);
         }
+    }
+
+    /// A pool offset (title address − `POOL_BASE`) at which `b`'s bytes show
+    /// once the binds queued so far have landed, if any: where a copy to or
+    /// from `b` goes. Only the binds made through [`SparsePool::bind`] count,
+    /// never the engine's alias list. A page's address that was rebound to
+    /// another backing, or to the zero page, is not one.
+    ///
+    /// The caller picks it **after** this release's binds are queued and uses
+    /// it only in the same release (`MemRelease`, under the submitter's
+    /// lock) or inside a copy-back item (same lock, no binds queued): a later
+    /// remap of the address waits for that work as a reader.
+    pub(crate) fn target(&self, b: Backing) -> Option<u64> {
+        self.bound.target(b)
     }
 
     /// Whether binds are queued (the release reserves a transfer value only
@@ -479,15 +533,31 @@ impl SparsePool {
     /// Sends the queued binds in one `vkQueueBindSparse` on `slot.queue`
     /// that signals `slot.value` on `slot.semaphore`: always, even with
     /// nothing queued (the value is reserved). When the batch holds a remap
-    /// it waits on `slot.readers` first; otherwise it waits on nothing.
+    /// it waits on `slot.readers` first; and whenever `slot.prev > 0` it
+    /// waits for the transfer timeline to reach `prev`.
     pub fn flush(&mut self, dev: &Device, slot: &TransferSlot) -> Result<()> {
         let mut binds = Vec::new();
         self.queue.drain_into(&mut binds);
         let bb = [vk::SparseBufferMemoryBindInfo::default()
             .buffer(self.buffer)
             .binds(&binds)];
-        let wait = [slot.readers[0].0, slot.readers[1].0];
-        let wait_values = [slot.readers[0].1, slot.readers[1].1];
+        // What to wait for: the readers of a remap, and always the transfer
+        // timeline's previous value (`prev == 0` is already reached: a
+        // timeline starts at 0), so every operation on the transfer queue
+        // follows the one before it (Neon 2.1).
+        let mut wait = [vk::Semaphore::null(); 3];
+        let mut wait_values = [0u64; 3];
+        let mut n = 0;
+        if self.remap {
+            for (s, v) in slot.readers {
+                (wait[n], wait_values[n]) = (s, v);
+                n += 1;
+            }
+        }
+        if slot.prev > 0 {
+            (wait[n], wait_values[n]) = (slot.semaphore, slot.prev);
+            n += 1;
+        }
         let signal = [slot.semaphore];
         let signal_values = [slot.value];
         let mut timeline =
@@ -496,9 +566,9 @@ impl SparsePool {
         if !binds.is_empty() {
             info = info.buffer_binds(&bb);
         }
-        if self.remap {
-            info = info.wait_semaphores(&wait);
-            timeline = timeline.wait_semaphore_values(&wait_values);
+        if n > 0 {
+            info = info.wait_semaphores(&wait[..n]);
+            timeline = timeline.wait_semaphore_values(&wait_values[..n]);
         }
         let info = [info.push_next(&mut timeline)];
         // SAFETY: our buffer and the memory the binds name (all alive until
@@ -569,6 +639,7 @@ mod tests {
             queue: k.dev.queues.transfer,
             semaphore: t.semaphore,
             value,
+            prev: 0,
             readers: [(g.0.semaphore, g.1), (c.0.semaphore, c.1)],
         }
     }
@@ -774,6 +845,37 @@ mod tests {
         k.vvl_check().unwrap();
     }
 
+    /// WP-M11 (L2): every flush waits for the transfer timeline's previous
+    /// value, a fresh bind too; `prev == 0` waits for nothing.
+    #[test]
+    fn vk_gpu_a_flush_waits_for_the_previous_transfer_value() {
+        let Some(k) = Kit::for_test() else { return };
+        let mut p = pool(k);
+        let (t, g, c) = (
+            Timeline::new(&k.dev).unwrap(),
+            Timeline::new(&k.dev).unwrap(),
+            Timeline::new(&k.dev).unwrap(),
+        );
+        // Value 10 follows 9, which nobody has signalled yet; the bind is
+        // fresh (no remap), so only `prev` can hold it.
+        let mut held = slot(k, &t, 10, (&g, 0), (&c, 0));
+        held.prev = 9;
+        p.flush(&k.dev, &held).unwrap();
+        assert!(
+            !t.wait(&k.dev, 10, SHORT).unwrap(),
+            "a flush ran ahead of the previous transfer value"
+        );
+        signal(k, &t, 9);
+        assert!(t.wait(&k.dev, 10, SECOND).unwrap());
+        // No previous value: nothing to wait for.
+        p.flush(&k.dev, &slot(k, &t, 11, (&g, 0), (&c, 0))).unwrap();
+        assert!(t.wait(&k.dev, 11, SECOND).unwrap());
+        for tl in [t, g, c] {
+            tl.destroy(&k.dev);
+        }
+        k.vvl_check().unwrap();
+    }
+
     #[test]
     fn vk_gpu_a_reclaimed_backing_is_handed_out_before_new_memory() {
         let Some(k) = Kit::for_test() else { return };
@@ -921,6 +1023,63 @@ mod tests {
             tl.destroy(&k.dev);
         }
         k.vvl_check().unwrap();
+    }
+
+    /// WP-M11: the pool's record of which page is bound to which backing.
+    mod bound {
+        use super::*;
+
+        fn b(block: u32, page: u32) -> Backing {
+            Backing { block, page }
+        }
+
+        #[test]
+        fn vk_cpu_a_bound_page_is_a_target_of_its_backing_only() {
+            let mut t = Bound::default();
+            assert_eq!(t.target(b(0, 1)), None, "nothing is bound yet");
+            assert!(!t.set(5 * PAGE, Some(b(0, 1))), "fresh");
+            assert!(!t.set(9 * PAGE, Some(b(0, 2))));
+            assert_eq!(t.target(b(0, 1)), Some(5 * PAGE));
+            assert_eq!(t.target(b(0, 2)), Some(9 * PAGE));
+            assert_eq!(t.target(b(0, 3)), None);
+        }
+
+        #[test]
+        fn vk_cpu_a_rebound_or_zero_bound_page_is_never_a_target() {
+            let mut t = Bound::default();
+            t.set(5 * PAGE, Some(b(0, 1)));
+            t.set(6 * PAGE, Some(b(0, 1)));
+            // Rebound to another backing: no longer one of the first's.
+            assert!(t.set(5 * PAGE, Some(b(0, 2))), "a remap");
+            assert_eq!(t.target(b(0, 1)), Some(6 * PAGE));
+            assert_eq!(t.target(b(0, 2)), Some(5 * PAGE));
+            // Zero-bound: nobody's.
+            assert!(t.set(6 * PAGE, None), "the zero page in place of a backing");
+            assert_eq!(t.target(b(0, 1)), None);
+            // Zero again: nothing was bound there.
+            assert!(!t.set(6 * PAGE, None));
+        }
+
+        #[test]
+        fn vk_cpu_the_last_bind_of_a_page_wins() {
+            let mut t = Bound::default();
+            for (to, want_remap) in [
+                (Some(b(1, 0)), false),
+                (Some(b(1, 1)), true),
+                (Some(b(1, 0)), true),
+                (Some(b(1, 0)), true),
+            ] {
+                assert_eq!(t.set(7 * PAGE, to), want_remap);
+            }
+            assert_eq!(t.target(b(1, 0)), Some(7 * PAGE));
+            assert_eq!(t.target(b(1, 1)), None);
+            // Two pages on one backing: a target is one of them, and it is
+            // one that is still bound there.
+            t.set(8 * PAGE, Some(b(1, 0)));
+            assert!(matches!(t.target(b(1, 0)), Some(o) if o == 7 * PAGE || o == 8 * PAGE));
+            t.set(8 * PAGE, Some(b(1, 5)));
+            assert_eq!(t.target(b(1, 0)), Some(7 * PAGE));
+        }
     }
 
     mod queue {

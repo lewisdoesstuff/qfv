@@ -11,36 +11,45 @@
 //!    - `plan.back` backed from the sparse pool, `engine.backed` for each
 //!      page;
 //!    - `engine.arm(&plan)` **before any byte is copied**;
+//!    - `engine.take_binds()` into the sparse pool (queued, not yet sent);
+//!    - the copy targets, from the **pool's** record of what is bound where
+//!      (`SparsePool::target`), never the engine's alias list: an alias a
+//!      title thread maps or remaps meanwhile is queued for the next release
+//!      and changes nothing here (WP-M11, Neon top 4);
 //!    - the fills (each newly backed page: its current bytes, or zero if
 //!      its section is gone) and the pushes (`plan.push.runs`; a run of
 //!      whole guard units is dropped when `engine.guards.changed` says
 //!      every unit is unchanged) copied into the up staging ring. Title
 //!      bytes are read **only** through `engine.with_page_bytes` (xmem's own
 //!      section views), never at title addresses: a mixed or card-owned
-//!      page is no-access there. A copy targets the page's backing through
-//!      one of its addresses in the pool (`engine.pages.aliases`). An
-//!      `Exhausted` ring never defers a copy (the card would read stale
-//!      bytes): the rest goes into a one-off host-visible buffer, freed
-//!      through `Retire` at the release epoch and counted;
-//!    - `engine.take_binds()` into the sparse pool; if it then has binds
-//!      pending, `reserve` once and `SparsePool::flush` on that slot
-//!      (the transfer queue is touched only here: the submitter's lock
-//!      makes it externally synchronised).
+//!      page is no-access there. The push runs are copied, inside that call
+//!      and nothing else, into a buffer kept between releases (the up ring
+//!      is write-combined: reading it back for the hash is ~100x slower than
+//!      reading ordinary memory); only the runs that changed are then copied
+//!      into the ring. An `Exhausted` ring never defers a copy (the card would
+//!      read stale bytes): the rest goes into a one-off host-visible buffer,
+//!      freed through `Retire` at the release epoch and counted;
+//!    - if the pool has binds pending, `reserve` once and
+//!      `SparsePool::flush` on that slot (the transfer queue is touched
+//!      only here: the submitter's lock makes it externally synchronised).
 //! 2. The submitter records [`MemRelease::record`] (the copies and one
 //!    dependency making them visible to everything after) first in the
 //!    release's prelude command buffer, then the creation prelude, the
 //!    clamps and the lists' segments. Graphics and compute wait on
 //!    [`Prepared::binds_at`] when it is set (fills and pushes go through
 //!    pool addresses the binds just made).
-//! 3. It submits, then [`MemRelease::after`] with `epoch`: the queue's
-//!    reserved value for the **last** segment of those lists (it may still
-//!    be held) and the other queues' last values handed to Vulkan. Step 7:
-//!    `engine.end_submission` with the lists' `gpu_writes`,
-//!    `staging.commit` of this release's tickets (its own and
-//!    [`Prepared::uploads`]), `plan.free` backings and
-//!    overflow buffers through `Retire` at that epoch (the free closure
-//!    calls `SparsePool::reclaim`).
+//! 3. It submits, then [`MemRelease::after`] with two epochs. `claim_at` is
+//!    the queue's reserved value for the **last** segment of those lists (it
+//!    may still be held) and the other queues' last values handed to Vulkan;
+//!    `commit_at` is the same with the value actually handed to Vulkan in this
+//!    step. Step 7: `engine.end_submission` with the lists' `gpu_writes` at
+//!    `claim_at`; at `commit_at`, `staging.commit` of this release's tickets
+//!    (its own and [`Prepared::uploads`]), and `plan.free` backings and
+//!    overflow buffers through `Retire` (the free closure calls
+//!    `SparsePool::reclaim`). [`MemRelease::counters`] adds up every
+//!    release's [`MemCounters`].
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use ash::vk;
@@ -49,7 +58,7 @@ use victory_mem::{Backing, GpuEpoch, PAGE, PhysPage, PhysRange, Range, TextureId
 use crate::device::{Buf, Device};
 use crate::error::{Error, Result};
 use crate::list::Recorded;
-use crate::mem::sparse::{POOL_BASE, POOL_SIZE, SparsePool};
+use crate::mem::sparse::SparsePool;
 use crate::mem::staging::{Direction, StagingRing, Ticket};
 use crate::submit::Retire;
 
@@ -66,6 +75,10 @@ pub struct TransferSlot {
     pub semaphore: vk::Semaphore,
     /// The value the binds signal (reserved by submit: always signalled).
     pub value: u64,
+    /// The previous value handed to the transfer queue (0: none yet, which a
+    /// timeline has already reached). The bind waits for it whether or not it
+    /// is a remap, so everything on the transfer queue runs in order.
+    pub prev: u64,
     /// Graphics and compute: each timeline's semaphore and the last value
     /// already handed to Vulkan when `reserve` was called (never a held or
     /// reserved-only one). A batch holding a remap waits on both.
@@ -139,7 +152,22 @@ pub struct MemRelease {
     engine: Arc<victory_mem::Engine>,
     staging: Arc<StagingRing>,
     sparse: Arc<Mutex<SparsePool>>,
+    totals: Totals,
+    /// The push runs' bytes between the title's views and the ring, kept
+    /// between releases (taken only inside `before`).
+    scratch: Mutex<Scratch>,
 }
+
+/// What a release keeps between calls.
+#[derive(Default)]
+struct Scratch {
+    bytes: Vec<u8>,
+    /// Where each push run starts in `bytes`.
+    at: Vec<usize>,
+}
+
+/// `scratch` keeps at most this much capacity after a release.
+const SCRATCH_KEEP: usize = 4 << 20;
 
 fn lock_pool(m: &Mutex<SparsePool>) -> MutexGuard<'_, SparsePool> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -231,15 +259,36 @@ impl Sink<'_> {
     }
 }
 
-/// The pool offset of `phys`'s first address in the pool window, if it has one.
-fn pool_offset(engine: &victory_mem::Engine, phys: PhysPage) -> Option<u64> {
-    engine
-        .pages
-        .aliases(phys)
-        .into_iter()
-        .find(|va| (POOL_BASE..POOL_BASE + POOL_SIZE).contains(va))
-        .map(|va| va - POOL_BASE)
+macro_rules! totals {
+    ($($f:ident),* $(,)?) => {
+        /// [`MemCounters`] summed over every release, for the frame log.
+        #[derive(Default)]
+        struct Totals { $($f: AtomicU64),* }
+
+        impl Totals {
+            fn add(&self, c: &MemCounters) {
+                $(self.$f.fetch_add(c.$f, Ordering::Relaxed);)*
+            }
+
+            fn get(&self) -> MemCounters {
+                MemCounters { $($f: self.$f.load(Ordering::Relaxed)),* }
+            }
+        }
+    };
 }
+
+totals!(
+    backed_pages,
+    filled_bytes,
+    pushed_bytes,
+    unchanged_bytes,
+    refused_runs,
+    homeless_writes,
+    unmapped_named,
+    gone_pages,
+    overflow_bytes,
+    binds,
+);
 
 impl MemRelease {
     pub fn new(
@@ -251,7 +300,32 @@ impl MemRelease {
             engine,
             staging,
             sparse,
+            totals: Totals::default(),
+            scratch: Mutex::new(Scratch::default()),
         }
+    }
+
+    /// Every release's [`MemCounters`] added up since this was made: what the
+    /// frame log prints (homeless writes, unmapped names, refused runs and
+    /// overflow bytes tell a frontend address bug from a core one).
+    pub fn counters(&self) -> MemCounters {
+        self.totals.get()
+    }
+
+    /// Sends the queued binds, if any, in one flush on a slot from `reserve`;
+    /// the slot's value, if one was reserved.
+    fn flush_binds(
+        &self,
+        dev: &Device,
+        reserve: &mut dyn FnMut() -> TransferSlot,
+    ) -> Result<Option<u64>> {
+        let mut pool = lock_pool(&self.sparse);
+        if !pool.pending() {
+            return Ok(None);
+        }
+        let slot = reserve();
+        pool.flush(dev, &slot)?;
+        Ok(Some(slot.value))
     }
 
     /// Step 1 of the module doc for `lists` (in release order). `reserve`
@@ -292,31 +366,48 @@ impl MemRelease {
         // logged for the next release (module doc).
         engine.arm(&plan);
 
-        // What to copy: each backed page whole, then the push runs. A page
-        // with no address in the pool window cannot be copied to (nothing
-        // names it there): it is left out.
-        let fills: Vec<(PhysPage, u64)> = backed
-            .iter()
-            .filter_map(|&(p, _)| pool_offset(engine, p).map(|o| (p, o)))
-            .collect();
-        let mut at: Option<(PhysPage, Option<u64>)> = None;
-        let mut pushes: Vec<(PhysRange, u64)> = Vec::new();
-        for &run in &plan.push.runs {
-            // Runs come sorted by page: one alias lookup per page.
-            let off = match at {
-                Some((p, off)) if p == run.page => off,
-                _ => {
-                    let off = pool_offset(engine, run.page);
-                    at = Some((run.page, off));
-                    off
-                }
-            };
-            if let Some(off) = off
-                && u64::from(run.offset) + u64::from(run.len) <= PAGE
-            {
-                pushes.push((run, off + u64::from(run.offset)));
+        // The binds, queued into the pool before any copy target is chosen: a
+        // title thread's `map`/`unmap` after `take_binds` waits for the next
+        // release, and the pool's own record of what is bound (not the
+        // engine's alias list) says where each page's bytes show (Neon top 4).
+        let binds = engine.take_binds();
+        counters.binds = binds.len() as u64;
+        // The pushed pages' backings (runs come sorted by page: one lookup
+        // per page; a page whose section just went has none).
+        let mut push_pages: Vec<(PhysPage, Option<Backing>)> = Vec::new();
+        for run in &plan.push.runs {
+            if push_pages.last().map(|p| p.0) != Some(run.page) {
+                push_pages.push((run.page, engine.pages.backing(run.page)));
             }
         }
+        // What to copy: each backed page whole, then the push runs. A page
+        // with no pool address bound to its backing cannot be copied to: it
+        // is left out.
+        let (fills, pushes) = {
+            let mut pool = lock_pool(&self.sparse);
+            pool.bind(&binds);
+            let fills: Vec<(PhysPage, u64)> = backed
+                .iter()
+                .filter_map(|&(p, b)| pool.target(b).map(|o| (p, o)))
+                .collect();
+            let mut pushes: Vec<(PhysRange, u64)> = Vec::with_capacity(plan.push.runs.len());
+            let mut k = 0;
+            let mut off = None;
+            for (i, &run) in plan.push.runs.iter().enumerate() {
+                if i == 0 || run.page != plan.push.runs[i - 1].page {
+                    if i != 0 {
+                        k += 1;
+                    }
+                    off = push_pages[k].1.and_then(|b| pool.target(b));
+                }
+                if let Some(off) = off
+                    && u64::from(run.offset) + u64::from(run.len) <= PAGE
+                {
+                    pushes.push((run, off + u64::from(run.offset)));
+                }
+            }
+            (fills, pushes)
+        };
         let mut pages: Vec<PhysPage> = fills
             .iter()
             .map(|f| f.0)
@@ -337,11 +428,20 @@ impl MemRelease {
         };
         let mut zeros: Vec<u64> = Vec::new();
         let mut gone = vec![false; pages.len()];
-        // The run bytes, copied out of the pages' views: `changed` is the
-        // guard table's, and the callback must not call into the engine.
-        let mut scratch: Vec<u8> = Vec::new();
-        let mut pushed_at: Vec<usize> = Vec::with_capacity(pushes.len());
-        // The one read of title bytes, with no engine lock held.
+        // The run bytes, copied out of the pages' views into a buffer that
+        // lives as long as `self` (no allocation per release): `changed` is
+        // the guard table's, so the callback can't ask it, and the up ring
+        // can't be read back (write-combined: ~0.3 GB/s against ~26, measured
+        // on the 5070 Ti PC; WP-M11 review note).
+        let mut scr = self.scratch.lock().unwrap_or_else(PoisonError::into_inner);
+        let Scratch {
+            bytes: scratch,
+            at: pushed_at,
+        } = &mut *scr;
+        scratch.clear();
+        pushed_at.clear();
+        // The one read of title bytes, with no engine lock held, and nothing
+        // in the callback but copies (it must not call into the engine).
         engine.with_page_bytes(&pages, &mut |ptrs| {
             for (i, &(page, dst)) in fills.iter().enumerate() {
                 let k = pages.binary_search(&page).expect("listed page");
@@ -381,7 +481,8 @@ impl MemRelease {
         pushed_at.push(scratch.len());
 
         // The pushes: the same-value filter first (every run is asked, so a
-        // partial unit forgets its hash), then the copies.
+        // partial unit forgets its hash), then the copies of the runs that
+        // changed (an unchanged run never takes ring space).
         let mut keep: Vec<(usize, u64, u64)> = Vec::new(); // (scratch start, dst, len)
         for (i, &(run, dst)) in pushes.iter().enumerate() {
             let (s, e) = (pushed_at[i], pushed_at[i + 1]);
@@ -400,29 +501,31 @@ impl MemRelease {
             sink.put(dst, &scratch[s..s + len as usize], budget);
             budget -= len.next_multiple_of(ALIGN);
         }
+        // A rare huge push must not pin its buffer for good.
+        if scratch.capacity() > SCRATCH_KEEP {
+            scratch.clear();
+            scratch.shrink_to(SCRATCH_KEEP);
+        }
+        drop(scr);
         counters.overflow_bytes = sink.spilled;
         if let Some(e) = sink.err.take() {
+            // The binds are queued in the pool: send them (the next release
+            // would, but a copy-back before it must not pick an address the
+            // card has not been told about).
+            let _ = self.flush_binds(dev, reserve);
             sink.abort();
             return Err(e);
         }
 
-        // The binds, in one flush (the transfer queue is touched only here).
-        let binds = engine.take_binds();
-        counters.binds = binds.len() as u64;
-        let mut binds_at = None;
-        {
-            let mut pool = lock_pool(&self.sparse);
-            pool.bind(&binds);
-            if pool.pending() {
-                let slot = reserve();
-                if let Err(e) = pool.flush(dev, &slot) {
-                    drop(pool);
-                    sink.abort();
-                    return Err(e);
-                }
-                binds_at = Some(slot.value);
+        // The binds in one flush (the transfer queue is touched only here).
+        let binds_at = match self.flush_binds(dev, reserve) {
+            Ok(at) => at,
+            Err(e) => {
+                sink.abort();
+                return Err(e);
             }
-        }
+        };
+        self.totals.add(&counters);
 
         Ok(Prepared {
             binds_at,
@@ -461,9 +564,10 @@ impl MemRelease {
                 dev.cmd_fill_buffer(cb, p.pool, dst, PAGE, 0);
             }
             let mut i = 0;
+            let mut regions = Vec::new();
             while i < p.copies.len() {
                 let src = p.copies[i].src;
-                let mut regions = Vec::new();
+                regions.clear();
                 while i < p.copies.len() && p.copies[i].src == src {
                     let c = &p.copies[i];
                     regions.push(vk::BufferCopy {
@@ -488,23 +592,39 @@ impl MemRelease {
         };
     }
 
-    /// Step 3 of the module doc, once the release is submitted at `epoch`.
-    pub fn after(&self, p: Prepared, lists: &[&Recorded], epoch: GpuEpoch, retire: &Retire) {
+    /// Step 3 of the module doc, once the release is submitted.
+    ///
+    /// - `claim_at`: the epoch of the lists' last reserved value (it may still
+    ///   be held): `engine.end_submission` claims `gpu_writes` from it. A
+    ///   claim takes the later epoch, so a list released in several steps may
+    ///   call this once per step.
+    /// - `commit_at`: the epoch of what was handed to Vulkan in this step
+    ///   (never a held value): the ring tickets (`Prepared`'s and its
+    ///   `uploads`), the freed backings and the overflow buffers are held until
+    ///   it passes.
+    pub fn after(
+        &self,
+        p: Prepared,
+        lists: &[&Recorded],
+        claim_at: GpuEpoch,
+        commit_at: GpuEpoch,
+        retire: &Retire,
+    ) {
         let writes: Vec<Range> = lists
             .iter()
             .flat_map(|l| l.gpu_writes.iter().copied())
             .collect();
-        self.engine.end_submission(&writes, epoch);
+        self.engine.end_submission(&writes, claim_at);
         let mut tickets = p.tickets;
         tickets.extend_from_slice(&p.uploads);
         if !tickets.is_empty() {
-            self.staging.commit(&tickets, epoch);
+            self.staging.commit(&tickets, commit_at);
         }
         if !p.free.is_empty() {
             let sparse = self.sparse.clone();
             let backings = p.free;
             retire.after(
-                epoch,
+                commit_at,
                 Box::new(move || lock_pool(&sparse).reclaim(&backings)),
             );
         }
@@ -512,7 +632,7 @@ impl MemRelease {
             let device = p.device;
             let bufs = p.overflow;
             retire.after(
-                epoch,
+                commit_at,
                 Box::new(move || {
                     for b in &bufs {
                         // SAFETY: the epoch passed, so the card is done with
@@ -606,9 +726,18 @@ pub(crate) mod tests {
     pub(crate) struct FakeBytes {
         pages: Mutex<HashMap<PhysPage, Box<[u8]>>>,
         events: Arc<Events>,
+        /// Runs once, on the next read of any page, before its bytes are
+        /// handed out: a title thread's `map`/`unmap` landing in the middle
+        /// of a release (the release reads title bytes only through here).
+        hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl FakeBytes {
+        /// Arms the one-shot `hook` (see the field).
+        pub(crate) fn on_next_read(&self, f: impl FnOnce() + Send + 'static) {
+            *self.hook.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(f));
+        }
+
         pub(crate) fn put(&self, page: PhysPage, bytes: Vec<u8>) {
             assert_eq!(bytes.len() as u64, PAGE);
             self.pages
@@ -645,6 +774,15 @@ pub(crate) mod tests {
         fn with(&self, pages: &[PhysPage], f: &mut dyn FnMut(&[Option<NonNull<u8>>])) {
             if !pages.is_empty() {
                 self.0.events.push(Ev::Read(pages.to_vec()));
+                let hook = self
+                    .0
+                    .hook
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
+                if let Some(h) = hook {
+                    h();
+                }
             }
             let ptrs: Vec<Option<NonNull<u8>>> = {
                 let mut m = self.0.pages.lock().unwrap_or_else(PoisonError::into_inner);
@@ -770,6 +908,7 @@ pub(crate) mod tests {
             let bytes = Arc::new(FakeBytes {
                 pages: Mutex::new(HashMap::new()),
                 events: events.clone(),
+                hook: Mutex::new(None),
             });
             engine.set_page_bytes(Box::new(Bytes(bytes.clone())));
             if guards {
@@ -841,12 +980,14 @@ pub(crate) mod tests {
         pub(crate) fn reserve(&self) -> impl FnMut() -> TransferSlot + '_ {
             move || {
                 self.reserves.set(self.reserves.get() + 1);
-                let value = self.last_bind.get() + 1;
+                let prev = self.last_bind.get();
+                let value = prev + 1;
                 self.last_bind.set(value);
                 TransferSlot {
                     queue: self.k.dev.queues.transfer,
                     semaphore: self.t.semaphore,
                     value,
+                    prev,
                     readers: [(self.g.semaphore, 0), (self.c.semaphore, 0)],
                 }
             }
@@ -880,8 +1021,20 @@ pub(crate) mod tests {
         pub(crate) fn after(&self, p: Prepared, lists: &[&Recorded]) -> GpuEpoch {
             self.epoch.set(self.epoch.get() + 1);
             let e = GpuEpoch([self.epoch.get(), 0, 0]);
-            self.rel.after(p, lists, e, &self.retire);
+            self.rel.after(p, lists, e, e, &self.retire);
             e
+        }
+
+        /// Step 3 with its own epochs: claims at `claim_at`, commits at
+        /// `commit_at`.
+        pub(crate) fn after_at(
+            &self,
+            p: Prepared,
+            lists: &[&Recorded],
+            claim_at: GpuEpoch,
+            commit_at: GpuEpoch,
+        ) {
+            self.rel.after(p, lists, claim_at, commit_at, &self.retire);
         }
 
         /// All three steps.
@@ -1350,6 +1503,152 @@ pub(crate) mod tests {
         assert!(rig.retire_through(e) >= 1);
         assert_eq!(rig.retire.pending(), 0);
         rig.staging.cancel(&[hog.ticket]);
+        rig.finish();
+    }
+
+    // ---- 10: counters, epochs, unchanged runs ---------------------------------------
+
+    fn plus(a: MemCounters, b: MemCounters) -> MemCounters {
+        MemCounters {
+            backed_pages: a.backed_pages + b.backed_pages,
+            filled_bytes: a.filled_bytes + b.filled_bytes,
+            pushed_bytes: a.pushed_bytes + b.pushed_bytes,
+            unchanged_bytes: a.unchanged_bytes + b.unchanged_bytes,
+            refused_runs: a.refused_runs + b.refused_runs,
+            homeless_writes: a.homeless_writes + b.homeless_writes,
+            unmapped_named: a.unmapped_named + b.unmapped_named,
+            gone_pages: a.gone_pages + b.gone_pages,
+            overflow_bytes: a.overflow_bytes + b.overflow_bytes,
+            binds: a.binds + b.binds,
+        }
+    }
+
+    /// WP-M11 (Neon 5.1): `after` used to drop `Prepared::counters`.
+    #[test]
+    fn vk_gpu_counters_add_up_over_releases() {
+        let Some(k) = Kit::for_test() else { return };
+        let rig = Rig::new(k, 15, RING, false);
+        assert_eq!(rig.rel.counters(), MemCounters::default());
+        let p0 = rig.page_at(0, 0, 30);
+        let list = recorded(&[Range::new(rig.va(0), 0x40)], &[]);
+        let a = rig.release(&[&list]);
+        rig.bytes.patch(p0, 0x40, &pattern(31, 0x100));
+        rig.engine
+            .record(Range::new(rig.va(0) + 0x40, 0x100), Producer::Hle);
+        // A write nobody can place: the engine reports it as homeless.
+        rig.engine.record(
+            Range::new(POOL_BASE + POOL_SIZE + 0x10_0000, 0x10),
+            Producer::Hle,
+        );
+        let b = rig.release(&[&list]);
+        assert_eq!(a.counters.backed_pages, 1);
+        assert_eq!(a.counters.filled_bytes, PAGE);
+        assert_eq!(b.counters.pushed_bytes, 0x100);
+        assert_eq!(rig.rel.counters(), plus(a.counters, b.counters));
+        rig.finish();
+    }
+
+    /// WP-M11 (L4): a list released in steps claims its writes at the epoch of
+    /// its last (possibly held) value, and its staging pieces and backings go
+    /// at the epoch actually handed over.
+    #[test]
+    fn vk_gpu_after_claims_at_claim_at_and_commits_at_commit_at() {
+        let Some(k) = Kit::for_test() else { return };
+        let rig = Rig::new(k, 16, RING, false);
+        let p0 = rig.page_at(0, 0, 32);
+        let list = recorded(
+            &[Range::new(rig.va(0), 0x40)],
+            &[Range::new(rig.va(0) + 0x10, 0x20)],
+        );
+        let prep = rig.before(&[&list]);
+        rig.submit(&prep);
+        let (claim, commit) = (GpuEpoch([5, 0, 0]), GpuEpoch([2, 0, 0]));
+        rig.after_at(prep, &[&list], claim, commit);
+        assert_eq!(rig.engine.owners.owner(p0), Owner::Gpu(claim));
+        // The ring's pieces wait for `commit`, not for `claim`.
+        let held = rig.staging.counts()[0].0;
+        assert!(held >= PAGE, "the fill's piece is in flight: {held}");
+        rig.staging.recycle(GpuEpoch([1, 0, 0]));
+        assert_eq!(rig.staging.counts()[0].0, held, "recycled before commit_at");
+        rig.staging.recycle(commit);
+        assert_eq!(rig.staging.counts()[0].0, 0, "not recycled at commit_at");
+        rig.finish();
+    }
+
+    /// WP-M11 (Neon 6.1): an unchanged run takes no ring space at all.
+    #[test]
+    fn vk_gpu_an_unchanged_run_takes_no_ring_space() {
+        let Some(k) = Kit::for_test() else { return };
+        let rig = Rig::new(k, 17, RING, false);
+        let p0 = rig.page_at(0, 0, 33);
+        let list = recorded(&[Range::new(rig.va(0), 0x40)], &[]);
+        rig.release(&[&list]);
+        rig.staging.recycle(GpuEpoch([u64::MAX; 3]));
+        let run = Range::new(rig.va(0) + 0x3000, 0x2000);
+        rig.bytes.patch(p0, 0x3000, &pattern(34, 0x2000));
+        rig.engine.record(run, Producer::Hle);
+        rig.release(&[&list]);
+        rig.staging.recycle(GpuEpoch([u64::MAX; 3]));
+        // The same bytes again: whole units, unchanged.
+        rig.engine.record(run, Producer::Hle);
+        let prep = rig.before(&[&list]);
+        assert_eq!(prep.counters.unchanged_bytes, 0x2000);
+        assert_eq!(prep.counters.pushed_bytes, 0);
+        assert_eq!(
+            rig.staging.counts()[0].0,
+            0,
+            "the unchanged run took ring space"
+        );
+        rig.submit(&prep);
+        rig.after(prep, &[&list]);
+        rig.finish();
+    }
+
+    // ---- 9: a title thread remaps an alias while the release reads ----------------
+
+    /// WP-M11 (Neon top 4): the release read `engine.pages.aliases` before it
+    /// took the binds, so an alias remapped in between (here by the page-bytes
+    /// hook, which runs while the release reads title bytes) was bound to the
+    /// zero page by that release's own binds, and the copy through it wrote
+    /// into the zero page that every unbound address shows.
+    #[test]
+    fn vk_gpu_an_alias_remapped_while_the_release_reads_never_reaches_the_zero_page() {
+        let Some(k) = Kit::for_test() else { return };
+        let rig = Rig::new(k, 13, RING, false);
+        let want = pattern(21, PAGE as usize);
+        // Two aliases; the lower one is what a first-alias lookup picks.
+        let p0 = rig.page_at(0, 0, 21);
+        rig.engine.map(rig.va(8), p0);
+        let list = recorded(&[Range::new(rig.va(0), 0x40)], &[]);
+        // Another physical page, never named: it has no backing, so mapping
+        // it at the lower alias queues a bind of that address to the zero page.
+        let other = rig.phys(1);
+        let (engine, lower) = (rig.engine.clone(), rig.va(0));
+        rig.bytes.on_next_read(move || {
+            engine.map(lower, other);
+        });
+        rig.release(&[&list]);
+        // The remap's own bind goes out with the next release.
+        let none = recorded(&[], &[]);
+        rig.release(&[&none]);
+
+        assert_eq!(rig.engine.pages.phys_at(rig.va(0)), Some(other));
+        same(
+            &rig.pool_read(rig.va(0), PAGE),
+            &vec![0; PAGE as usize],
+            "the remapped address shows the zero page",
+        );
+        // A pre-touched address nothing ever bound: the zero page again.
+        same(
+            &rig.pool_read(rig.va(64), PAGE),
+            &vec![0; PAGE as usize],
+            "an unbound address (the zero page itself)",
+        );
+        same(
+            &rig.pool_read(rig.va(8), PAGE),
+            &want,
+            "the page's bytes at the alias that stayed",
+        );
         rig.finish();
     }
 

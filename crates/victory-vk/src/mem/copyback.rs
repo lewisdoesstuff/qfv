@@ -7,11 +7,15 @@
 //!    queue after `plan.after` (clamped by submit to what is already handed
 //!    to Vulkan: held title work hasn't pushed yet, so a copy-back never
 //!    waits behind it; submit moves the item to the transfer queue if
-//!    graphics has held work): first the `plan.push_first` runs (their
+//!    graphics has held work): first the exact `plan.push_first` runs (their
 //!    bytes read now through `engine.with_page_bytes` into the up ring and
-//!    copied to the page's backing), then each `plan.fetch` page copied
-//!    from the pool (one of its pool addresses, `engine.pages.aliases`)
-//!    into the down ring;
+//!    copied to the page's backing; an inexact run is never pushed over the
+//!    card's bytes), then each `plan.fetch` page copied from the pool into
+//!    the down ring. Both go through a pool address chosen **inside** the
+//!    item's record callback (`SparsePool::target`, under the submitter's
+//!    lock, when no release is under way and the pool has no queued binds):
+//!    a remap of that address waits for the item as a reader. Lock order:
+//!    the submitter's lock, then the sparse pool's;
 //! 2. [`SubmitHandle::wait_epoch`] on the item's epoch;
 //! 3. the bytes written into the page through `engine.with_page_bytes`
 //!    (xmem's own section view: never the title's views, which are
@@ -23,12 +27,12 @@
 //! `Engine::acquire_for_cpu` does it itself. A failure (device lost, a
 //! ring that can't take a page) returns false; the engine reports it.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use ash::vk;
 use victory_mem::PAGE;
 
-use crate::mem::sparse::{POOL_BASE, POOL_SIZE};
+use crate::mem::sparse::SparsePool;
 use crate::mem::staging::{Direction, StagingRing, Ticket};
 use crate::submit::{QueueKind, SubmitHandle};
 
@@ -44,7 +48,12 @@ pub struct CopyBack {
     submit: SubmitHandle,
     staging: Arc<StagingRing>,
     engine: Arc<victory_mem::Engine>,
-    /// The sparse pool's buffer (title address − `POOL_BASE` is the offset).
+    /// The sparse pool: which of its addresses show a page's backing. Locked
+    /// only inside `run_item`'s record callback, so the order is always the
+    /// submitter's lock, then this (as in `MemRelease::before`).
+    sparse: Arc<Mutex<SparsePool>>,
+    /// The pool's buffer (title address − `POOL_BASE` is the offset), which
+    /// never changes.
     pool: vk::Buffer,
 }
 
@@ -56,16 +65,6 @@ struct Op {
     dst: vk::Buffer,
     dst_offset: u64,
     len: u64,
-}
-
-/// The pool offset of `phys`'s first address in the pool window, if it has one.
-fn pool_offset(engine: &victory_mem::Engine, phys: victory_mem::PhysPage) -> Option<u64> {
-    engine
-        .pages
-        .aliases(phys)
-        .into_iter()
-        .find(|va| (POOL_BASE..POOL_BASE + POOL_SIZE).contains(va))
-        .map(|va| va - POOL_BASE)
 }
 
 /// One memory dependency between the item's steps.
@@ -87,9 +86,10 @@ fn barrier(
 /// Records `ops`, one `vkCmdCopyBuffer` per run of the same buffer pair.
 fn record_ops(dev: &ash::Device, cb: vk::CommandBuffer, ops: &[Op]) {
     let mut i = 0;
+    let mut regions = Vec::new();
     while i < ops.len() {
         let (src, dst) = (ops[i].src, ops[i].dst);
-        let mut regions = Vec::new();
+        regions.clear();
         while i < ops.len() && ops[i].src == src && ops[i].dst == dst {
             regions.push(vk::BufferCopy {
                 src_offset: ops[i].src_offset,
@@ -109,12 +109,14 @@ impl CopyBack {
         submit: SubmitHandle,
         staging: Arc<StagingRing>,
         engine: Arc<victory_mem::Engine>,
-        pool: vk::Buffer,
+        sparse: Arc<Mutex<SparsePool>>,
     ) -> CopyBack {
+        let pool = sparse.lock().unwrap_or_else(PoisonError::into_inner).buffer;
         CopyBack {
             submit,
             staging,
             engine,
+            sparse,
             pool,
         }
     }
@@ -128,43 +130,36 @@ impl victory_mem::guard::CopyBackExec for CopyBack {
         let engine = &*self.engine;
         let ring = &*self.staging;
 
-        // Where each page's backing is in the pool window. A page nothing
-        // names there can't be copied from (or pushed to).
-        let mut homes: Vec<(victory_mem::PhysPage, u64)> = Vec::with_capacity(plan.fetch.len());
-        for &p in &plan.fetch {
-            match pool_offset(engine, p) {
-                Some(o) => homes.push((p, o)),
-                None => return false,
-            }
+        // A page the card holds no backing for can't be copied from (or
+        // pushed to). Asked again, with the targets, when the item is recorded.
+        if plan
+            .fetch
+            .iter()
+            .any(|&p| engine.pages.backing(p).is_none())
+        {
+            return false;
         }
-        homes.sort_unstable_by_key(|h| h.0);
-        let home = |p: victory_mem::PhysPage| {
-            homes
-                .binary_search_by_key(&p, |h| h.0)
-                .ok()
-                .map(|i| homes[i].1)
-        };
 
         // The ring pieces of the whole item first: up for each push run, down
         // for each fetched page. A ring that can't take them fails the
         // copy-back: nothing is deferred (the card would read stale bytes).
+        // An inexact run (a write the engine can't vouch for, e.g. a guard
+        // fault) never goes over the card's bytes (run 498).
         let mut tickets: Vec<Ticket> = Vec::new();
-        let mut pushes: Vec<(victory_mem::PhysRange, u64, crate::mem::staging::Staged)> =
-            Vec::new();
-        for &(run, _) in &plan.push_first {
-            if run.len == 0 {
+        let mut pushes: Vec<(victory_mem::PhysRange, crate::mem::staging::Staged)> = Vec::new();
+        for &(run, exact) in &plan.push_first {
+            if !exact || run.len == 0 {
                 continue;
             }
-            let at = home(run.page);
             let fits = u64::from(run.offset) + u64::from(run.len) <= PAGE;
-            let (Some(at), true) = (at, fits) else {
+            if !fits || engine.pages.backing(run.page).is_none() {
                 ring.cancel(&tickets);
                 return false;
-            };
+            }
             match ring.take(Direction::Up, u64::from(run.len), ALIGN) {
                 Ok(s) => {
                     tickets.push(s.ticket);
-                    pushes.push((run, at + u64::from(run.offset), s));
+                    pushes.push((run, s));
                 }
                 Err(_) => {
                     ring.cancel(&tickets);
@@ -172,14 +167,12 @@ impl victory_mem::guard::CopyBackExec for CopyBack {
                 }
             }
         }
-        let mut downs: Vec<(u64, crate::mem::staging::Staged)> =
-            Vec::with_capacity(plan.fetch.len());
-        for &p in &plan.fetch {
-            let at = home(p).expect("listed page");
+        let mut downs: Vec<crate::mem::staging::Staged> = Vec::with_capacity(plan.fetch.len());
+        for _ in &plan.fetch {
             match ring.take(Direction::Down, PAGE, ALIGN) {
                 Ok(s) => {
                     tickets.push(s.ticket);
-                    downs.push((at, s));
+                    downs.push(s);
                 }
                 Err(_) => {
                     ring.cancel(&tickets);
@@ -196,7 +189,7 @@ impl victory_mem::guard::CopyBackExec for CopyBack {
             pages.sort_unstable();
             pages.dedup();
             engine.with_page_bytes(&pages, &mut |ptrs| {
-                for (i, (run, _, s)) in pushes.iter().enumerate() {
+                for (i, (run, s)) in pushes.iter().enumerate() {
                     let k = pages.binary_search(&run.page).expect("listed page");
                     if let Some(p) = ptrs[k] {
                         // SAFETY: `PAGE` readable bytes from `p` for the length
@@ -215,34 +208,58 @@ impl victory_mem::guard::CopyBackExec for CopyBack {
                 }
             });
         }
-        // A run whose section is gone has nothing to push (its fetch page is
-        // skipped below as well).
-        let ups: Vec<Op> = pushes
-            .iter()
-            .zip(&copied)
-            .filter(|(_, c)| **c)
-            .map(|((run, dst, s), _)| Op {
-                src: s.buffer,
-                src_offset: s.offset,
-                dst: self.pool,
-                dst_offset: *dst,
-                len: u64::from(run.len),
-            })
-            .collect();
-        let fetches: Vec<Op> = downs
-            .iter()
-            .map(|(at, s)| Op {
-                src: self.pool,
-                src_offset: *at,
-                dst: s.buffer,
-                dst_offset: s.offset,
-                len: PAGE,
-            })
-            .collect();
-
-        // One item on graphics: the pushes, then the pages back.
+        // One item on graphics: the pushes, then the pages back. A run whose
+        // section is gone has nothing to push (its fetch page is skipped
+        // below as well).
         let transfer = vk::PipelineStageFlags2::ALL_TRANSFER;
+        let mut missing = false;
         let mut record = |dev: &ash::Device, cb: vk::CommandBuffer| {
+            // The targets are chosen here, under the submitter's lock: no
+            // release is under way, so the pool holds no queued binds and
+            // nothing changes what its addresses show until this item has
+            // run (a remap waits for it as a reader). The backings first (the
+            // page table's lock is never held under the pool's).
+            let up_backings: Vec<_> = pushes
+                .iter()
+                .map(|(run, _)| engine.pages.backing(run.page))
+                .collect();
+            let fetch_backings: Vec<_> = plan
+                .fetch
+                .iter()
+                .map(|&p| engine.pages.backing(p))
+                .collect();
+            let mut ups: Vec<Op> = Vec::with_capacity(pushes.len());
+            let mut fetches: Vec<Op> = Vec::with_capacity(downs.len());
+            {
+                let pool = self.sparse.lock().unwrap_or_else(PoisonError::into_inner);
+                for (i, (run, s)) in pushes.iter().enumerate() {
+                    if !copied[i] {
+                        continue;
+                    }
+                    match up_backings[i].and_then(|b| pool.target(b)) {
+                        Some(at) => ups.push(Op {
+                            src: s.buffer,
+                            src_offset: s.offset,
+                            dst: self.pool,
+                            dst_offset: at + u64::from(run.offset),
+                            len: u64::from(run.len),
+                        }),
+                        None => missing = true,
+                    }
+                }
+                for (i, s) in downs.iter().enumerate() {
+                    match fetch_backings[i].and_then(|b| pool.target(b)) {
+                        Some(at) => fetches.push(Op {
+                            src: self.pool,
+                            src_offset: at,
+                            dst: s.buffer,
+                            dst_offset: s.offset,
+                            len: PAGE,
+                        }),
+                        None => missing = true,
+                    }
+                }
+            }
             barrier(
                 dev,
                 cb,
@@ -284,6 +301,13 @@ impl victory_mem::guard::CopyBackExec for CopyBack {
                 return false;
             }
         };
+        if missing {
+            // A page had nothing bound to read from or write to when the item
+            // was recorded (its section went, or its backing was reclaimed,
+            // meanwhile): what was recorded is submitted and keeps the pieces.
+            ring.commit(&tickets, epoch);
+            return false;
+        }
         // No lock is held across the wait: this is a faulting title thread.
         if !matches!(self.submit.wait_epoch(epoch, WAIT_NS), Ok(true)) {
             // Submitted: the card may still use the pieces.
@@ -293,7 +317,7 @@ impl victory_mem::guard::CopyBackExec for CopyBack {
 
         // The card's bytes into the pages, through xmem's own section views.
         engine.with_page_bytes(&plan.fetch, &mut |ptrs| {
-            for (p, (_, s)) in ptrs.iter().zip(&downs) {
+            for (p, s) in ptrs.iter().zip(&downs) {
                 if let Some(p) = *p {
                     // SAFETY: `PAGE` writable bytes at `p` for this call; `s.ptr`
                     // has `PAGE` bytes the card finished writing (the epoch
@@ -353,7 +377,7 @@ mod tests {
             sub.handle(),
             rig.staging.clone(),
             rig.engine.clone(),
-            rig.pool_buffer(),
+            rig.pool.clone(),
         );
         (rig, sub, cb)
     }
@@ -442,6 +466,196 @@ mod tests {
             "the page after the copy-back",
         );
         rig.engine.owners.finish_cpu_acquire(&plan.fetch);
+        teardown(k, rig, sub, cb);
+    }
+
+    /// WP-M11 (Neon 3.2): an inexact run (a guard-logged write the engine
+    /// can't vouch for) must never go over a card-owned page's bytes
+    /// (run 498); `push_first` carries it with `exact == false`.
+    #[test]
+    fn vk_gpu_an_inexact_push_first_run_is_not_pushed_over_the_cards_bytes() {
+        let Some(k) = Kit::for_test() else { return };
+        let (rig, sub, cb) = setup(k, 14);
+        let card = pattern(2, PAGE as usize);
+        let p0 = card_owned_page(&rig, 1, &card);
+        // The title's bytes differ at [0x100, 0x110); the plan says that run
+        // is inexact.
+        rig.bytes.patch(p0, 0x100, &pattern(3, 0x10));
+        let mut plan = rig
+            .engine
+            .acquire_for_cpu(Range::new(rig.va(0) + 0x10, 4), false);
+        assert_eq!(plan.fetch, vec![p0]);
+        plan.push_first = vec![(
+            PhysRange {
+                page: p0,
+                offset: 0x100,
+                len: 0x10,
+            },
+            false,
+        )];
+        assert!(cb.copy_back(&plan), "copy_back failed");
+        // Not pushed: the card's bytes come back whole.
+        same(
+            &rig.bytes.get(p0, 0, PAGE as usize),
+            &card,
+            "the page after the copy-back",
+        );
+        rig.engine.owners.finish_cpu_acquire(&plan.fetch);
+        teardown(k, rig, sub, cb);
+    }
+
+    /// A small deterministic generator (xorshift64) for the stress test.
+    struct Xs(u64);
+
+    impl Xs {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+    }
+
+    /// Sets the flag when dropped, so a failed assertion in the driver still
+    /// stops the churn thread (a scope waits for it).
+    struct Stop<'a>(&'a std::sync::atomic::AtomicBool);
+
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// WP-M11 (Neon top 4, the pool-VA race): one thread maps, remaps (to a
+    /// never-backed page, which binds the address to the zero page) and
+    /// unmaps aliases of four pages through the engine without stopping,
+    /// while this thread writes into the pages, releases, and every few
+    /// rounds copies a page back. Each page also has a permanent alias, kept
+    /// *above* the churned addresses so a first-alias lookup lands on a
+    /// churned one. At the end: the zero page reads zero wherever it shows,
+    /// and every page's bytes are at every address it is mapped at. The run
+    /// lasts `VK_STRESS_SECS` seconds (default 3); it prints its counts.
+    #[test]
+    fn vk_gpu_stress_alias_churn_while_releases_and_copy_backs_run() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+        use std::time::{Duration, Instant};
+
+        const PAGES: u32 = 4;
+        const CHURN: u64 = 16;
+        let Some(k) = Kit::for_test() else { return };
+        let (rig, sub, cb) = setup(k, 20);
+        let secs: u64 = std::env::var("VK_STRESS_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(3);
+        let perm = |j: u32| rig.va(70 + u64::from(j));
+        let vas: Vec<u64> = (0..CHURN).map(|i| rig.va(i)).collect();
+        let pages: Vec<victory_mem::PhysPage> = (0..PAGES)
+            .map(|j| rig.page_at(70 + u64::from(j), j, 10 + j as u8))
+            .collect();
+        // Never named: no backing, so mapping it binds an address to zero.
+        let nothing = rig.phys(60);
+        let names: Vec<Range> = (0..PAGES).map(|j| Range::new(perm(j), 0x40)).collect();
+        let list = recorded(&names, &[]);
+        let all = GpuEpoch([u64::MAX; 3]);
+
+        let stop = AtomicBool::new(false);
+        let churned = AtomicU64::new(0);
+        let (mut releases, mut copy_backs) = (0u64, 0u64);
+        std::thread::scope(|s| {
+            let engine = rig.engine.clone();
+            let (vas, pages) = (&vas, &pages);
+            let (stop, churned) = (&stop, &churned);
+            s.spawn(move || {
+                let mut r = Xs(0x9E37_79B9_7F4A_7C15);
+                while !stop.load(Relaxed) {
+                    let va = vas[(r.next() % CHURN) as usize];
+                    match r.next() % 3 {
+                        0 => {
+                            engine.map(va, pages[(r.next() % u64::from(PAGES)) as usize]);
+                        }
+                        1 => {
+                            engine.map(va, nothing);
+                        }
+                        _ => {
+                            engine.unmap(va);
+                        }
+                    }
+                    churned.fetch_add(1, Relaxed);
+                }
+            });
+            let _stop = Stop(stop);
+            let mut r = Xs(0x1234_5678_9ABC_DEF1);
+            let t0 = Instant::now();
+            while t0.elapsed() < Duration::from_secs(secs) {
+                let j = (r.next() % u64::from(PAGES)) as u32;
+                let off = ((r.next() % 0xF00) & !15) as usize;
+                let len = (16 + (r.next() % 0x100) & !15) as usize;
+                rig.bytes.patch(
+                    pages[j as usize],
+                    off,
+                    &pattern((releases % 250) as u8, len),
+                );
+                rig.engine.record(
+                    Range::new(perm(j) + off as u64, len as u64),
+                    victory_mem::Producer::Hle,
+                );
+                let done = rig.release(&[&list]);
+                rig.staging.recycle(all);
+                rig.retire_through(done.epoch);
+                releases += 1;
+                if releases % 8 == 7 {
+                    let at = Range::new(perm(j) + 0x10, 4);
+                    rig.engine.end_submission(&[at], GpuEpoch::default());
+                    let plan = rig.engine.acquire_for_cpu(at, false);
+                    assert_eq!(plan.fetch, vec![pages[j as usize]], "round {releases}");
+                    assert!(cb.copy_back(&plan), "copy_back failed in round {releases}");
+                    rig.engine.owners.finish_cpu_acquire(&plan.fetch);
+                    same(
+                        &rig.bytes.get(pages[j as usize], 0, PAGE as usize),
+                        &rig.pool_read(perm(j), PAGE),
+                        &format!("page {j} after a copy-back in round {releases}"),
+                    );
+                    rig.staging.recycle(all);
+                    copy_backs += 1;
+                }
+            }
+        });
+        eprintln!(
+            "stress: {releases} releases, {copy_backs} copy-backs, {} alias changes in {secs} s",
+            churned.load(Relaxed)
+        );
+
+        // The churn has stopped: carry every queued bind out.
+        let none = recorded(&[], &[]);
+        for _ in 0..2 {
+            let done = rig.release(&[&none]);
+            rig.retire_through(done.epoch);
+        }
+        for (j, &p) in pages.iter().enumerate() {
+            let want = rig.bytes.get(p, 0, PAGE as usize);
+            for va in rig.engine.pages.aliases(p) {
+                same(
+                    &rig.pool_read(va, PAGE),
+                    &want,
+                    &format!("page {j} at its alias {va:#x}"),
+                );
+            }
+        }
+        let zero = vec![0; PAGE as usize];
+        for &va in &vas {
+            if rig.engine.pages.phys_at(va) == Some(nothing) {
+                same(
+                    &rig.pool_read(va, PAGE),
+                    &zero,
+                    &format!("{va:#x}, mapped to a page with no backing"),
+                );
+            }
+        }
+        // Pre-touched pages nothing was ever bound at: the zero page itself.
+        for i in [32, 96, 160] {
+            same(&rig.pool_read(rig.va(i), PAGE), &zero, "the zero page");
+        }
         teardown(k, rig, sub, cb);
     }
 

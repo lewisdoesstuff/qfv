@@ -162,6 +162,14 @@ impl Backend {
                 on_release: None,
             },
         )?;
+        // Copy-back (S9): registered once the submitter exists, so a touch of
+        // a card-owned page reaches the card instead of failing.
+        engine.set_copy_back(Box::new(crate::mem::copyback::CopyBack::new(
+            submit.handle(),
+            staging.clone(),
+            engine.clone(),
+            sparse.clone(),
+        )));
         Ok(Backend {
             dev,
             engine,
