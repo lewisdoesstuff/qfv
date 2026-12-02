@@ -175,10 +175,133 @@ mod imp {
         debug_assert!(ok != 0, "VirtualFree failed");
     }
 
+    use std::ffi::c_void;
+
+    // dxgi.dll's one entry point we need; everything else is COM through
+    // vtables (windows-sys has no DXGI). Vtable slots from dxgi1_4.h, counted
+    // through IUnknown (3), IDXGIObject (4), IDXGIFactory (5), IDXGIFactory1
+    // (2), IDXGIFactory2 (11), IDXGIFactory3 (1), IDXGIAdapter (3),
+    // IDXGIAdapter1 (1), IDXGIAdapter2 (1), IDXGIAdapter3.
+    #[link(name = "dxgi")]
+    unsafe extern "system" {
+        fn CreateDXGIFactory1(riid: *const Guid, factory: *mut *mut c_void) -> i32;
+    }
+
+    const IID_IDXGI_FACTORY4: Guid = Guid {
+        data1: 0x1bc6_ea02,
+        data2: 0xef36,
+        data3: 0x464f,
+        data4: [0xbf, 0x0c, 0x21, 0xca, 0x39, 0xe5, 0x16, 0x8a],
+    };
+    const IID_IDXGI_ADAPTER3: Guid = Guid {
+        data1: 0x6459_67a4,
+        data2: 0x1392,
+        data3: 0x4310,
+        data4: [0xa7, 0x98, 0x80, 0x53, 0xce, 0x3e, 0x93, 0xfd],
+    };
+    /// IUnknown::Release.
+    const SLOT_RELEASE: usize = 2;
+    /// IDXGIFactory4::EnumAdapterByLuid.
+    const SLOT_ENUM_ADAPTER_BY_LUID: usize = 26;
+    /// IDXGIAdapter3::QueryVideoMemoryInfo.
+    const SLOT_QUERY_VIDEO_MEMORY_INFO: usize = 14;
+    /// DXGI_MEMORY_SEGMENT_GROUP_LOCAL.
+    const SEGMENT_GROUP_LOCAL: u32 = 0;
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    /// A LUID as DXGI takes it (by value).
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Luid {
+        low: u32,
+        high: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct VideoMemoryInfo {
+        budget: u64,
+        current_usage: u64,
+        available_for_reservation: u64,
+        current_reservation: u64,
+    }
+
+    type EnumAdapterByLuidFn =
+        unsafe extern "system" fn(*mut c_void, Luid, *const Guid, *mut *mut c_void) -> i32;
+    type QueryVideoMemoryInfoFn =
+        unsafe extern "system" fn(*mut c_void, u32, u32, *mut VideoMemoryInfo) -> i32;
+    type ReleaseFn = unsafe extern "system" fn(*mut c_void) -> u32;
+
+    /// The method in vtable slot `index` of the COM object `obj`, as `F`.
+    ///
+    /// SAFETY: `obj` must be a live COM interface pointer, slot `index` must
+    /// exist on that interface, and `F` must be the function type of that slot.
+    unsafe fn method<F: Copy>(obj: *mut c_void, index: usize) -> F {
+        // SAFETY: a COM object begins with a pointer to its vtable, and the
+        // caller guarantees slot `index` exists in it.
+        let slot = unsafe { *(*(obj as *const *const *const c_void)).add(index) };
+        // SAFETY: `F` is a function pointer type, the same size as `slot`.
+        unsafe { std::mem::transmute_copy::<*const c_void, F>(&slot) }
+    }
+
+    /// Releases one reference to `obj`.
+    ///
+    /// SAFETY: `obj` must be a live COM interface pointer that the caller
+    /// will not use again.
+    unsafe fn release(obj: *mut c_void) {
+        // SAFETY: IUnknown::Release is slot 2 of every DXGI interface.
+        let f: ReleaseFn = unsafe { method(obj, SLOT_RELEASE) };
+        // SAFETY: `obj` is live and this is the last use of it.
+        unsafe { f(obj) };
+    }
+
     pub fn os_budget(luid: [u8; 8]) -> Option<OsBudget> {
-        todo!(
-            "WP-14: IDXGIAdapter3::QueryVideoMemoryInfo (windows-sys has no DXGI: raw COM or skip)"
-        )
+        let luid = Luid {
+            low: u32::from_le_bytes([luid[0], luid[1], luid[2], luid[3]]),
+            high: i32::from_le_bytes([luid[4], luid[5], luid[6], luid[7]]),
+        };
+        let mut factory: *mut c_void = std::ptr::null_mut();
+        // SAFETY: the IID is a static, and `factory` is a valid out pointer.
+        let hr = unsafe { CreateDXGIFactory1(&IID_IDXGI_FACTORY4, &mut factory) };
+        if hr < 0 || factory.is_null() {
+            return None;
+        }
+        let mut adapter: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `factory` is live (created above, released below). The
+        // slot and its signature are IDXGIFactory4::EnumAdapterByLuid's.
+        let hr = unsafe {
+            let f: EnumAdapterByLuidFn = method(factory, SLOT_ENUM_ADAPTER_BY_LUID);
+            f(factory, luid, &IID_IDXGI_ADAPTER3, &mut adapter)
+        };
+        // SAFETY: our reference to the factory; not used after this.
+        unsafe { release(factory) };
+        if hr < 0 || adapter.is_null() {
+            return None;
+        }
+        let mut info = VideoMemoryInfo::default();
+        // SAFETY: `adapter` is a live IDXGIAdapter3 (from EnumAdapterByLuid
+        // with its IID). Node 0 is this adapter's own node; `info` is a valid
+        // out pointer.
+        let hr = unsafe {
+            let f: QueryVideoMemoryInfoFn = method(adapter, SLOT_QUERY_VIDEO_MEMORY_INFO);
+            f(adapter, 0, SEGMENT_GROUP_LOCAL, &mut info)
+        };
+        // SAFETY: our reference to the adapter; not used after this.
+        unsafe { release(adapter) };
+        if hr < 0 {
+            return None;
+        }
+        Some(OsBudget {
+            budget: info.budget,
+            usage: info.current_usage,
+        })
     }
 }
 
