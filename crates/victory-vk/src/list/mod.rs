@@ -1048,6 +1048,11 @@ pub struct Recorder {
     clamps: Vec<ClampEntry>,
     /// The device, for clamp rings and the clamp table.
     dev_ref: DevRef,
+    /// Breadcrumbs (`Device::crumbs`): this recording's sequence number and
+    /// its draws and dispatches so far.
+    crumbs: Option<ash::nv::device_diagnostic_checkpoints::Device>,
+    seq: u32,
+    calls: u32,
     /// The list has recorded something that may write memory (or orders it
     /// after other work) before now: an indirect call's clamp can't be hoisted.
     may_write: bool,
@@ -1082,10 +1087,13 @@ impl Drop for Recorder {
     }
 }
 
-/// Begins `cb` for one use.
+/// Begins `cb`. Not one-time: D3D12 executes a closed list again until it
+/// is reset, even while an earlier execution is in flight (rung 0, run 1113:
+/// the title re-executes one list every frame), so a list's command buffers
+/// are submitted any number of times, also at once (`submit::Executable`).
 fn begin_cb(d: &ash::Device, cb: vk::CommandBuffer) -> Result<()> {
     let info =
-        vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::SIMULTANEOUS_USE);
     // SAFETY: `cb` is a fresh or reset buffer of a pool this thread owns.
     unsafe { d.begin_command_buffer(cb, &info) }.map_err(|r| Error::vk("vkBeginCommandBuffer", r))
 }
@@ -1112,7 +1120,11 @@ impl Recorder {
             }
         };
         let limits = &dev.props.limits;
+        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
         Ok(Recorder {
+            crumbs: dev.crumbs.clone(),
+            seq: SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            calls: 0,
             tracker: Tracker::new(),
             dev: dev.device.clone(),
             dbuf,
@@ -1671,9 +1683,27 @@ impl Recorder {
         }
     }
 
+    /// This recording's sequence number (breadcrumbs name it; the frontend
+    /// logs which title list it is).
+    pub fn seq(&self) -> u32 {
+        self.seq
+    }
+
+    /// A breadcrumb before the next draw or dispatch (`Device::crumbs`).
+    fn crumb(&mut self) {
+        if let Some(c) = &self.crumbs {
+            let m = crate::sync::crumb(self.seq, self.segments.len() as u32, self.calls);
+            // SAFETY: recording; the marker is an opaque value the driver
+            // keeps and never dereferences.
+            unsafe { c.cmd_set_checkpoint(self.cb, m as usize as *const std::ffi::c_void) };
+        }
+        self.calls += 1;
+    }
+
     pub fn draw(&mut self, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) {
         live!(self);
         if self.flush_graphics(false) {
+            self.crumb();
             // SAFETY: recording inside the pass with the state emitted above.
             unsafe {
                 self.dev
@@ -1692,6 +1722,7 @@ impl Recorder {
     ) {
         live!(self);
         if self.flush_graphics(true) {
+            self.crumb();
             // SAFETY: recording inside the pass with the state emitted above.
             unsafe {
                 self.dev.cmd_draw_indexed(
@@ -1710,6 +1741,7 @@ impl Recorder {
         live!(self);
         self.may_write = true;
         if self.flush_compute() {
+            self.crumb();
             // SAFETY: recording outside a pass with the state emitted above.
             unsafe { self.dev.cmd_dispatch(self.cb, x, y, z) };
         }
@@ -1724,6 +1756,7 @@ impl Recorder {
         };
         let mesh = mesh.clone();
         if self.flush_graphics(false) {
+            self.crumb();
             // SAFETY: recording inside the pass with the state emitted above.
             unsafe { mesh.cmd_draw_mesh_tasks(self.cb, x, y, z) };
         }
@@ -1860,6 +1893,7 @@ impl Recorder {
         // The call reads the slot: the count at its start, the records after
         // the header.
         let records = slot_at + indirect::RING_HEADER;
+        self.crumb();
         match kind {
             Indirect::Draw | Indirect::DrawIndexed => {
                 let indexed = kind == Indirect::DrawIndexed;

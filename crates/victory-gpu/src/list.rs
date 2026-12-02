@@ -1200,6 +1200,15 @@ const UAV_BARRIER: Barrier = Barrier {
 
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+    #[cfg(all(windows, feature = "vk"))]
+    if let Some(mut side) = vk_side(this) {
+        if !barriers.is_null() {
+            // SAFETY: the title passes `count` barriers.
+            let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+            side.resource_barriers(barriers.iter().map(Barrier::title));
+        }
+        return 0;
+    }
     defer!(this => 0; [count]; [barriers * count]; barrier(this, count, barriers));
     crate::ei_runs::other();
     // (Counted where it runs, not where a deferred call is queued.)
@@ -1299,6 +1308,11 @@ extern "system" fn copy_buffer_region(
     src_offset: u64,
     len: u64,
 ) {
+    #[cfg(all(windows, feature = "vk"))]
+    if let Some(mut side) = vk_side(this) {
+        side.copy_buffer_region(dst, dst_offset, src, src_offset, len);
+        return;
+    }
     defer!(this => (); [dst, dst_offset, src, src_offset, len]; []; copy_buffer_region(this, dst, dst_offset, src, src_offset, len));
     crate::barrier_census::command();
     crate::ei_runs::other();
@@ -1345,6 +1359,11 @@ fn unlike(dst: This, src: This) -> bool {
 pub(crate) static SELF_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
+    #[cfg(all(windows, feature = "vk"))]
+    if let Some(mut side) = vk_side(this) {
+        side.copy_resource(dst, src);
+        return;
+    }
     defer!(this => (); [dst, src]; []; copy_resource(this, dst, src));
     crate::defer_note!(this, "copy_resource", [dst as usize, src as usize], []);
     crate::barrier_census::command();
@@ -1445,6 +1464,21 @@ extern "system" fn copy_texture_region(
     src: *const CopyLocation,
     source_box: *const [u32; 6],
 ) {
+    #[cfg(all(windows, feature = "vk"))]
+    if let Some(mut side) = vk_side(this) {
+        // SAFETY: the title passes both locations (null is tolerated) and a
+        // box or null.
+        let (dst, src, source_box) = unsafe { (dst.as_ref(), src.as_ref(), source_box.as_ref()) };
+        if let (Some(&dst), Some(&src)) = (dst, src) {
+            let location = |l: CopyLocation| crate::vklist::copies::Location {
+                resource: l.resource,
+                kind: l.kind,
+                footprint: l.footprint,
+            };
+            side.copy_texture_region(location(dst), [x, y, z], location(src), source_box.copied());
+        }
+        return;
+    }
     defer!(this => (); [x, y, z]; [dst * 1, src * 1, source_box * 1]; copy_texture_region(this, dst, x, y, z, src, source_box));
     crate::defer_note!(
         this,
@@ -1711,6 +1745,11 @@ extern "system" fn resolve(
     src_sub: u32,
     format: u32,
 ) {
+    #[cfg(all(windows, feature = "vk"))]
+    if let Some(mut side) = vk_side(this) {
+        side.resolve_subresource(dst, dst_sub, src, src_sub, format);
+        return;
+    }
     defer!(this => (); [dst, dst_sub, src, src_sub, format]; []; resolve(this, dst, dst_sub, src, src_sub, format));
     crate::barrier_census::command();
     crate::ei_runs::other();
@@ -1797,6 +1836,20 @@ pub(crate) struct Rect {
     bottom: i32,
 }
 
+/// `count` of the title's rectangles at `rects` as `RECT`s (same layout);
+/// none when there are none.
+///
+/// # Safety
+/// `rects` is null or points to `count` rectangles, alive for `'a`.
+#[cfg(all(windows, feature = "vk"))]
+unsafe fn rect_slice<'a>(rects: *const Rect, count: u32) -> &'a [windows::Win32::Foundation::RECT] {
+    if rects.is_null() || count == 0 {
+        return &[];
+    }
+    // SAFETY: the caller's contract; the same layout as `RECT`.
+    unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
+}
+
 extern "system" fn clear_rtv(
     this: This,
     handle: u64,
@@ -1804,6 +1857,14 @@ extern "system" fn clear_rtv(
     count: u32,
     rects: *const Rect,
 ) {
+    #[cfg(all(windows, feature = "vk"))]
+    if let Some(mut side) = vk_side(this) {
+        // SAFETY: the title passes four floats (null is tolerated) and
+        // `count` rectangles, laid out as `RECT`s.
+        let (color, rects) = unsafe { (color.as_ref(), rect_slice(rects, count)) };
+        side.clear_rtv(handle, color, rects);
+        return;
+    }
     defer!(this => (); [handle, count]; [color * 1, rects * count]; clear_rtv(this, handle, color, count, rects));
     crate::ei_runs::other();
     crate::defer_note!(
@@ -1862,6 +1923,13 @@ extern "system" fn clear_dsv(
     count: u32,
     rects: *const Rect,
 ) {
+    #[cfg(all(windows, feature = "vk"))]
+    if let Some(mut side) = vk_side(this) {
+        // SAFETY: the title passes `count` rectangles, laid out as `RECT`s.
+        let rects = unsafe { rect_slice(rects, count) };
+        side.clear_dsv(handle, flags, depth, stencil, rects);
+        return;
+    }
     defer!(this => (); [handle, flags, depth, stencil, count]; [rects * count]; clear_dsv(this, handle, flags, depth, stencil, count, rects));
     crate::ei_runs::other();
     crate::defer_note!(
@@ -1914,6 +1982,11 @@ extern "system" fn clear_dsv(
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
+    #[cfg(all(windows, feature = "vk"))]
+    if let Some(mut side) = vk_side(this) {
+        side.copy_memory(dst, src, len);
+        return;
+    }
     defer!(this => (); [dst, src, len, _flags]; []; copy_memory(this, dst, src, len, _flags));
     crate::defer_note!(this, "copy_memory", [dst, src, len], []);
     #[cfg(windows)]
@@ -1956,8 +2029,24 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, _flags: u32) {
 /// resolved.
 extern "system" fn query_mark(_: This, _heap: This, _kind: u32, _index: u32) {}
 
+/// `EndQuery`: [`query_mark`] on the D3D12 path; under vk it ends the query
+/// (an occlusion one) or writes the timestamp (P7).
+extern "system" fn query_end(this: This, heap: This, kind: u32, index: u32) {
+    #[cfg(all(windows, feature = "vk"))]
+    if let Some(mut side) = vk_side(this) {
+        side.query_end(heap, kind, index);
+        return;
+    }
+    query_mark(this, heap, kind, index);
+}
+
 /// `BeginQuery`: as [`query_mark`], counted by type (diagnostics).
 extern "system" fn query_begin(this: This, heap: This, kind: u32, index: u32) {
+    #[cfg(all(windows, feature = "vk"))]
+    if let Some(mut side) = vk_side(this) {
+        side.query_begin(heap, kind, index);
+        return;
+    }
     defer!(this => (); [heap, kind, index]; []; query_begin(this, heap, kind, index));
     crate::defer_note!(this, "query_begin", [heap as usize, kind, index], []);
     #[cfg(feature = "diagnostics")]
@@ -1988,6 +2077,11 @@ extern "system" fn resolve_queries(
     buffer: This,
     offset: u64,
 ) {
+    #[cfg(all(windows, feature = "vk"))]
+    if let Some(mut side) = vk_side(this) {
+        side.resolve_queries(_heap, kind, _first, count, buffer, offset);
+        return;
+    }
     defer!(this => (); [_heap, kind, _first, count, buffer, offset]; []; resolve_queries(this, _heap, kind, _first, count, buffer, offset));
     crate::defer_note!(
         this,
@@ -2595,6 +2689,12 @@ extern "system" fn execute_indirect(
     count: This,
     count_offset: u64,
 ) {
+    #[cfg(all(windows, feature = "vk"))]
+    if let Some(mut side) = vk_side(this) {
+        count_draw();
+        side.execute_indirect(signature, max, arguments, offset, count, count_offset);
+        return;
+    }
     defer!(this => (); [signature, max, arguments, offset, count, count_offset]; []; execute_indirect(this, signature, max, arguments, offset, count, count_offset));
     crate::defer_note!(
         this,
@@ -2867,11 +2967,21 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
         .push((this as usize, wait));
 }
 extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u64) {
+    #[cfg(all(windows, feature = "vk"))]
+    if let Some(mut side) = vk_side(this) {
+        side.wait_value(address, comparison, reference, false);
+        return;
+    }
     defer!(this => (); [address, comparison, reference]; []; wait_value(this, address, comparison, reference));
     crate::defer_note!(this, "wait_value", [address, comparison, reference], []);
     wait_for(this, address, comparison, reference, false);
 }
 extern "system" fn wait_value64(this: This, address: u64, comparison: u32, reference: u64) {
+    #[cfg(all(windows, feature = "vk"))]
+    if let Some(mut side) = vk_side(this) {
+        side.wait_value(address, comparison, reference, true);
+        return;
+    }
     defer!(this => (); [address, comparison, reference]; []; wait_value64(this, address, comparison, reference));
     crate::defer_note!(this, "wait_value64", [address, comparison, reference], []);
     wait_for(this, address, comparison, reference, true);
@@ -2883,6 +2993,11 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
 extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
+    #[cfg(all(windows, feature = "vk"))]
+    if let Some(mut side) = vk_side(this) {
+        side.barrier_groups(count);
+        return;
+    }
     defer!(this => (); [count, _groups]; []; barrier_groups(this, count, _groups));
     crate::defer_note!(this, "barrier_groups", [count], []);
     // Diagnostics: counted, and left out under `VICTORY_BARRIER_TEST=groups`.
@@ -2912,12 +3027,22 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
 /// 64 bits: done when the list has run, as the GPU would. Flag 1 writes the
 /// GPU timestamp instead (64-bit form), flag 2 the system timestamp.
 extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
+    #[cfg(all(windows, feature = "vk"))]
+    if let Some(mut side) = vk_side(this) {
+        side.write32(address, value);
+        return;
+    }
     defer!(this => (); [address, value, _flush, _flags]; []; write32(this, address, value, _flush, _flags));
     crate::defer_note!(this, "write32", [address, value, _flags], []);
     defer_write(this, address, Written::Value(u64::from(value)), 4);
     value_written(this, address, u64::from(value));
 }
 extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
+    #[cfg(all(windows, feature = "vk"))]
+    if let Some(mut side) = vk_side(this) {
+        side.write64(address, value, flags);
+        return;
+    }
     defer!(this => (); [address, value, _flush, flags]; []; write64(this, address, value, _flush, flags));
     crate::defer_note!(this, "write64", [address, value, flags], []);
     const GPU_TIMESTAMP: u32 = 1;
@@ -3064,7 +3189,7 @@ const METHODS: [(usize, *const ()); 52] = [
 /// The rest of [`METHODS`], kept apart only to stay readable.
 const MORE_METHODS: [(usize, *const ()); 9] = [
     (28, query_begin as *const ()),            // 0xe0 BeginQuery
-    (29, query_mark as *const ()),             // 0xe8 EndQuery
+    (29, query_end as *const ()),              // 0xe8 EndQuery
     (30, resolve_queries as *const ()),        // 0xf0
     (78, dispatch_x as *const ()),             // 0x270
     (98, state::dispatch_mesh_x as *const ()), // 0x310

@@ -1,0 +1,368 @@
+//! WP-20b phase 1: the card tests of grow and shrink (`mem/residency.rs`),
+//! written before the body. They pin the design note's GPU list
+//! (victory-notes/vk/wp20b-design-2026-12-02.md, "Tests"):
+//!
+//! - grow from tail-only to full: the new image's levels match the title
+//!   bytes, and the levels the old image held are *copied* (the title's
+//!   bytes of them are poisoned first, so a re-upload would show);
+//! - shrink: the remaining levels are intact, and the new image is smaller;
+//! - a list in flight that reads the old image across the swap sees the
+//!   right bytes, and the old image is destroyed only after `last` (the
+//!   validation layer is the judge: run with `VICTORY_VK_VVL=1`).
+//!
+//! This file is a child of `tex::tests` because it uses that module's rig
+//! (`Rig`, `Subject`, the readback helpers) and their private fields. Card
+//! tests: run through gpu-test.sh (or t3-gpu-test.sh), with
+//! `VICTORY_VK_VVL=1`.
+//!
+//! **No `Submitter` here:** `OneShot` runs the swap's item as a one-shot
+//! command buffer and waits for it, as the rest of this module's tests run
+//! their lists. That orders the item before everything recorded after it on
+//! the one queue, which is what phase 1 needs the real `run_item` to do for
+//! the copy. A test with a real `Submitter` (an item racing a title list on
+//! two queues) belongs to the step's integration tests, after the body.
+
+use std::cell::Cell;
+
+use super::*;
+use crate::mem::residency::{ItemRunner, Residency, ResidencyCtx};
+
+/// `run_item` as a one-shot command buffer, waited for. `epoch` is the
+/// number of items run; `submitted()` is that epoch.
+struct OneShot<'a> {
+    dev: &'a Device,
+    epoch: Cell<u64>,
+}
+
+impl<'a> OneShot<'a> {
+    fn new(dev: &'a Device) -> OneShot<'a> {
+        OneShot {
+            dev,
+            epoch: Cell::new(0),
+        }
+    }
+}
+
+impl ItemRunner for OneShot<'_> {
+    fn submitted(&self) -> GpuEpoch {
+        e(self.epoch.get())
+    }
+
+    fn run_item(
+        &self,
+        after: GpuEpoch,
+        record: &mut dyn FnMut(&ash::Device, vk::CommandBuffer),
+    ) -> Result<GpuEpoch> {
+        assert!(
+            after.passed(&e(self.epoch.get())),
+            "`after` names an epoch that was never handed out: {after:?}"
+        );
+        self.dev
+            .once(|cb| record(&self.dev.device, cb))
+            .map_err(Error::Other)?;
+        self.epoch.set(self.epoch.get() + 1);
+        Ok(e(self.epoch.get()))
+    }
+}
+
+fn ctx<'a>(rig: &'a Rig, dev: &'a Device, run: &'a OneShot<'a>) -> ResidencyCtx<'a> {
+    ResidencyCtx {
+        dev,
+        arena: &rig.arena,
+        views: &rig.views,
+        heap: &rig.heap,
+        retire: &rig.retired,
+        ring: &rig.ring,
+        engine: &rig.engine,
+        policy: &rig.policy,
+        run,
+    }
+}
+
+/// A texture of every level of `s`, uploaded in full.
+fn full_texture(rig: &Rig, dev: &Device, id: u32, s: &Subject) -> Texture {
+    let t = rig.create(dev, id, &s.desc);
+    rig.flush_prelude(dev);
+    let n = s.desc.source.as_ref().unwrap().subresources.len() as u32;
+    let all: Vec<u32> = (0..n).collect();
+    let (rest, tickets) = rig.upload(dev, &t, &all);
+    assert!(rest.is_empty(), "the ring holds it all: {rest:?} came back");
+    rig.release(&tickets);
+    t
+}
+
+/// The subresources of `s` (title numbering) whose level is `from..`.
+fn levels_from(s: &Subject, from: u32) -> Vec<u32> {
+    let mips = s.desc.mips;
+    let n = s.desc.source.as_ref().unwrap().subresources.len() as u32;
+    (0..n).filter(|i| i % mips >= from).collect()
+}
+
+/// Reads `subs` of `t` back (the readbacks recorded first, then `between`
+/// runs, then the list): into a zeroed title buffer laid out as `s`, which
+/// is returned. `between` is where a swap happens "while the list is
+/// recorded and not yet run".
+fn read_back_subs(
+    rig: &Rig,
+    dev: &Device,
+    t: &Texture,
+    s: &Subject,
+    subs: &[u32],
+    between: impl FnOnce(),
+) -> TitleMem {
+    let copy = TitleMem::new(s.layout.size as usize, s.layout.alignment.max(256) as usize);
+    let src = s.desc.source.as_ref().unwrap();
+    // A second `Texture` value over the same image whose source is the copy.
+    let t2 = Texture {
+        id: t.id,
+        image: t.image,
+        format: t.format,
+        place: t.place,
+        first_level: t.first_level,
+        desc: TextureDesc {
+            source: Some(Source {
+                address: copy.address(),
+                ..src.clone()
+            }),
+            ..t.desc.clone()
+        },
+    };
+    let mut rec = rig.recorder(dev);
+    let backs: Vec<Readback> = subs
+        .iter()
+        .map(|&i| record_readback(&mut rec, &rig.ring, t, i).unwrap())
+        .collect();
+    let recorded = rec.finish().unwrap();
+    between();
+    let tickets = rig.run(dev, recorded);
+    rig.release(&tickets);
+    let epoch = e(rig.epoch.get());
+    for b in backs {
+        finish_readback(&rig.engine, &rig.ring, &t2, b, epoch).unwrap();
+    }
+    rig.ring.recycle(epoch);
+    copy
+}
+
+/// `copy` holds `orig`'s bytes for every subresource of `subs`.
+fn assert_bytes(s: &Subject, orig: &[u8], copy: &TitleMem, subs: &[u32], what: &str) {
+    let src = s.desc.source.as_ref().unwrap();
+    for &i in subs {
+        let (off, len) = src.subresources[i as usize];
+        let (off, len) = (off as usize, len as usize);
+        let diff = orig[off..off + len]
+            .iter()
+            .zip(&copy.bytes()[off..off + len])
+            .position(|(a, b)| a != b);
+        assert_eq!(diff, None, "{what}: subresource {i} differs (first byte)");
+    }
+}
+
+/// The title's tail block and everything below the tail, as `Subject`s are
+/// made: 2 layers of 6 levels, a 64 KiB-tiled RGBA8 texture whose levels
+/// from 2 share a tail block.
+fn tiled() -> Subject {
+    subject(formats::Swizzle::SW_64KB_S, 300, 200, 6, 2)
+}
+
+#[test]
+fn vk_gpu_residency_grow_from_tail_only_to_full_uploads_the_new_levels_and_copies_the_old() {
+    let Some(k) = Kit::for_test() else { return };
+    let dev = &k.dev;
+    let rig = Rig::new(dev, "resid-grow", 8 << 20, 2);
+    let mut s = tiled();
+    let src = s.desc.source.clone().unwrap();
+    let orig = s.mem.bytes().to_vec();
+    let tail = crate::tex::tail_first(&src.subresources, s.desc.mips);
+    assert!(
+        tail > 0 && tail < s.desc.mips,
+        "the subject has a tail and finer levels: tail from {tail}"
+    );
+    let run = OneShot::new(dev);
+    let res = Residency::new(dev).unwrap();
+    let cx = ctx(&rig, dev, &run);
+
+    // A texture that holds only its tail (made by a shrink: its levels are
+    // the title's), then the title's tail bytes are poisoned.
+    let full = full_texture(&rig, dev, 1, &s);
+    let tail_only = res.shrink(&cx, &full, tail).unwrap();
+    assert_eq!(tail_only.new.first_level, tail);
+    res.retire_replaced(&cx, full, e(1_000));
+    for i in levels_from(&s, tail) {
+        let (off, len) = src.subresources[i as usize];
+        s.mem.bytes_mut()[off as usize..(off + len) as usize].fill(0xEE);
+    }
+
+    // Grow it to every level: the finer levels come from the title, the
+    // tail from the image that holds it.
+    let grown = res.grow(&cx, &tail_only.new, 0).unwrap();
+    assert_eq!(grown.new.first_level, 0);
+    assert_ne!(grown.new.image, tail_only.new.image, "a new image");
+    let mut up = grown.uploaded.clone();
+    up.sort_unstable();
+    let finer: Vec<u32> = (0..src.subresources.len() as u32)
+        .filter(|i| i % s.desc.mips < tail)
+        .collect();
+    assert_eq!(
+        up, finer,
+        "the levels only the new image holds are uploaded"
+    );
+    assert!(grown.not_done.is_empty(), "{:?}", grown.not_done);
+    assert!(
+        grown.e_copy.passed(&run.submitted()),
+        "the item signalled E_copy and it has been reached (waited)"
+    );
+    // The upload's ring tickets were committed at E_copy: recycling it frees
+    // the ring.
+    rig.ring.recycle(grown.e_copy);
+    assert_eq!(rig.ring.counts()[0].0, 0, "the ring is back after E_copy");
+
+    // Every level of the new image is the original: the finer ones from the
+    // title, the tail from the old image (the title's bytes are poisoned).
+    let all: Vec<u32> = (0..src.subresources.len() as u32).collect();
+    let copy = read_back_subs(&rig, dev, &grown.new, &s, &all, || {});
+    assert_bytes(&s, &orig, &copy, &all, "grown image");
+    assert_eq!(
+        copy.bytes(),
+        &orig[..],
+        "the whole texture, padding included"
+    );
+
+    res.retire_replaced(&cx, tail_only.new, e(1_000));
+    rig.end(dev, vec![grown.new]);
+    k.vvl_check().unwrap();
+}
+
+#[test]
+fn vk_gpu_residency_shrink_keeps_the_remaining_levels_intact_and_frees_the_rest() {
+    let Some(k) = Kit::for_test() else { return };
+    let dev = &k.dev;
+    let rig = Rig::new(dev, "resid-shrink", 8 << 20, 2);
+    let s = tiled();
+    let orig = s.mem.bytes().to_vec();
+    let run = OneShot::new(dev);
+    let res = Residency::new(dev).unwrap();
+    let cx = ctx(&rig, dev, &run);
+
+    let full = full_texture(&rig, dev, 1, &s);
+    let full_bytes = rig.in_use();
+    let kept = levels_from(&s, 2);
+    assert!(!kept.is_empty() && kept.len() < s.desc.mips as usize * 2);
+
+    let smaller = res.shrink(&cx, &full, 2).unwrap();
+    assert_eq!(smaller.new.first_level, 2);
+    assert!(
+        smaller.uploaded.is_empty() && smaller.not_done.is_empty(),
+        "a shrink uploads nothing"
+    );
+    assert!(smaller.new.place.size < full.place.size, "fewer levels");
+    // Until `last`, both images exist.
+    assert!(rig.in_use() > full_bytes, "old and new are both held");
+
+    // The remaining levels are the original.
+    let copy = read_back_subs(&rig, dev, &smaller.new, &s, &kept, || {});
+    assert_bytes(&s, &orig, &copy, &kept, "shrunk image");
+
+    res.retire_replaced(&cx, full, e(1_000));
+    rig.retired.reached(e(1_000));
+    assert!(
+        rig.in_use() < full_bytes,
+        "after `last` only the smaller image is held: {} of {full_bytes}",
+        rig.in_use()
+    );
+    rig.end(dev, vec![smaller.new]);
+    k.vvl_check().unwrap();
+}
+
+#[test]
+fn vk_gpu_residency_a_list_reading_the_old_image_across_the_swap_sees_correct_bytes() {
+    let Some(k) = Kit::for_test() else { return };
+    let dev = &k.dev;
+    let rig = Rig::new(dev, "resid-inflight", 8 << 20, 2);
+    let s = tiled();
+    let src = s.desc.source.clone().unwrap();
+    let orig = s.mem.bytes().to_vec();
+    let tail = crate::tex::tail_first(&src.subresources, s.desc.mips);
+    let run = OneShot::new(dev);
+    let res = Residency::new(dev).unwrap();
+    let cx = ctx(&rig, dev, &run);
+
+    let full = full_texture(&rig, dev, 1, &s);
+    let old = res.shrink(&cx, &full, tail).unwrap().new;
+    res.retire_replaced(&cx, full, e(1_000));
+    let held = levels_from(&s, tail);
+
+    // The list that reads `old` is recorded, then the swap happens (phase 1
+    // and the old image's retirement queued), then the list runs, then the
+    // retire closure: the old image must still be alive and unchanged when
+    // the list runs, and gone only after `last`.
+    let mut grown = None;
+    let copy = read_back_subs(&rig, dev, &old, &s, &held, || {
+        grown = Some(res.grow(&cx, &old, 0).unwrap());
+    });
+    assert_bytes(&s, &orig, &copy, &held, "old image read across the swap");
+    let grown = grown.unwrap();
+
+    // The re-point is the caller's; `last` is read after it, then:
+    let before = rig.in_use();
+    res.retire_replaced(&cx, old, e(500));
+    assert_eq!(rig.in_use(), before, "queued, not destroyed");
+    rig.retired.reached(e(499));
+    assert_eq!(rig.in_use(), before, "one epoch short of `last`");
+    rig.retired.reached(e(500));
+    assert!(rig.in_use() < before, "destroyed once `last` passed");
+
+    // And the new image holds everything.
+    let all: Vec<u32> = (0..src.subresources.len() as u32).collect();
+    let copy = read_back_subs(&rig, dev, &grown.new, &s, &all, || {});
+    assert_bytes(&s, &orig, &copy, &all, "new image");
+    rig.end(dev, vec![grown.new]);
+    k.vvl_check().unwrap();
+}
+
+#[test]
+fn vk_gpu_residency_a_partial_image_skips_levels_below_first_level_in_uploads_and_readbacks() {
+    // WP-20b: `Texture::first_level` shifts the mip index and a subresource
+    // below it is "done" (nothing recorded) for an upload and an error for a
+    // readback.
+    let Some(k) = Kit::for_test() else { return };
+    let dev = &k.dev;
+    let rig = Rig::new(dev, "resid-partial", 8 << 20, 2);
+    let s = tiled();
+    let src = s.desc.source.clone().unwrap();
+    let orig = s.mem.bytes().to_vec();
+    let tail = crate::tex::tail_first(&src.subresources, s.desc.mips);
+    let run = OneShot::new(dev);
+    let res = Residency::new(dev).unwrap();
+    let cx = ctx(&rig, dev, &run);
+
+    let full = full_texture(&rig, dev, 1, &s);
+    let part = res.shrink(&cx, &full, tail).unwrap().new;
+    res.retire_replaced(&cx, full, e(1_000));
+    assert_eq!(part.first_level, tail);
+    let all: Vec<u32> = (0..src.subresources.len() as u32).collect();
+    let held = levels_from(&s, tail);
+    assert!(part.holds(held[0]) && !part.holds(0));
+
+    // Asking for everything: the levels below `first_level` are done, one
+    // staged piece per held subresource, nothing returned.
+    let (rest, tickets) = rig.upload(dev, &part, &all);
+    assert!(rest.is_empty(), "{rest:?}");
+    assert_eq!(tickets.len(), held.len());
+    rig.release(&tickets);
+    // Only below `first_level`: nothing at all.
+    let below: Vec<u32> = all.iter().copied().filter(|i| !part.holds(*i)).collect();
+    let (rest, tickets) = rig.upload(dev, &part, &below);
+    assert!(rest.is_empty() && tickets.is_empty());
+
+    // The held levels read back as the original (the mip shift is right); a
+    // level below is an error, and costs no ring space.
+    let copy = read_back_subs(&rig, dev, &part, &s, &held, || {});
+    assert_bytes(&s, &orig, &copy, &held, "partial image");
+    let mut rec = rig.recorder(dev);
+    assert!(record_readback(&mut rec, &rig.ring, &part, 0).is_err());
+    rig.arenas.give_back(rec.finish().unwrap().arena);
+
+    rig.end(dev, vec![part]);
+    k.vvl_check().unwrap();
+}

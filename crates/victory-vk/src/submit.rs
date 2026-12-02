@@ -459,10 +459,72 @@ struct Waiter {
     wake: Wake,
 }
 
-/// A list the core knows, with what the driver needs of it.
+/// A list the core knows (one execution), with what the driver needs of it.
 struct ListRec {
-    rec: Recorded,
+    rec: Executable,
     frame: u32,
+}
+
+/// A finished list that can be executed any number of times: D3D12 runs a
+/// closed list again until it is reset, also while an earlier execution is
+/// in flight (rung 0, run 1113: the title re-executes a list every frame).
+/// Each execution holds a clone until its last segment's value passes; the
+/// title's list holds one until Reset or Release. The last drop (by then
+/// the card is done with every execution) gives the command memory back,
+/// commits the list's upload tickets at its last execution's epoch (or
+/// cancels them if it never ran) and drops `keep` (the frontend's holds,
+/// e.g. textures the list draws into).
+#[derive(Clone)]
+pub struct Executable(Arc<ExecInner>);
+
+struct ExecInner {
+    /// `None` only inside `drop`.
+    rec: Option<Recorded>,
+    keep: Option<Box<dyn std::any::Any + Send + Sync>>,
+    arenas: Arc<CmdArenaPool>,
+    staging: Option<Arc<crate::mem::staging::StagingRing>>,
+    /// The latest epoch an execution of it signalled (`None`: never ran).
+    last: Mutex<Option<GpuEpoch>>,
+}
+
+impl Executable {
+    pub fn rec(&self) -> &Recorded {
+        self.0
+            .rec
+            .as_ref()
+            .expect("a live Executable has its Recorded")
+    }
+
+    /// Executions given to the submitter that have not passed yet, plus the
+    /// title's own reference (tests).
+    pub fn holders(&self) -> usize {
+        Arc::strong_count(&self.0)
+    }
+
+    fn ran(&self, e: GpuEpoch) {
+        let mut l = lock(&self.0.last);
+        let m = l.get_or_insert(e);
+        for (a, b) in m.0.iter_mut().zip(e.0) {
+            *a = (*a).max(b);
+        }
+    }
+}
+
+impl Drop for ExecInner {
+    fn drop(&mut self) {
+        let Some(rec) = self.rec.take() else {
+            return;
+        };
+        let last = *lock(&self.last);
+        if let Some(ring) = &self.staging {
+            match last {
+                Some(e) => ring.commit(&rec.staged, e),
+                None => ring.cancel(&rec.staged),
+            }
+        }
+        self.arenas.give_back(rec.arena);
+        drop(self.keep.take());
+    }
 }
 
 #[derive(Default)]
@@ -483,6 +545,9 @@ struct State {
     /// bind (rung 0.5, 12-02: graphics 23 waited on transfer 9, which waited
     /// on graphics 23).
     sent: [u64; 3],
+    /// Flips pushed and not yet given to Vulkan, by id (`Work::Present`).
+    presents: HashMap<u64, crate::device::present::PresentOp>,
+    next_present: u64,
 }
 
 /// The epoch of value `v` on queue `qi`: `v` there, and what the other two
@@ -590,6 +655,13 @@ struct Shared {
     /// bytes (core review L6d; `Engine::read_for_wait`). Called by the
     /// watcher off the lock only.
     wait_read: std::sync::OnceLock<TitleRead>,
+    /// The swapchain functions (the first flip loads them).
+    swapchain_fns: std::sync::OnceLock<ash::khr::swapchain::Device>,
+    /// A present found the swapchain suboptimal or out of date.
+    stale: AtomicBool,
+    /// Flips presented, and presents that failed (not lost).
+    flips: AtomicU64,
+    flip_errors: AtomicU64,
 }
 
 impl Shared {
@@ -598,6 +670,52 @@ impl Shared {
             0 => self.queues.graphics,
             1 => self.queues.compute,
             _ => self.queues.transfer,
+        }
+    }
+
+    /// `vkQueuePresentKHR` of `op` on queue `qi` (under the lock, right
+    /// after the submit that signals `op.done`). Suboptimal or out of date
+    /// marks the swapchain stale for the next `Backend::present`; a lost
+    /// device fails the submitter; anything else is counted and skipped.
+    fn queue_present(&self, qi: usize, op: &crate::device::present::PresentOp) -> Result<()> {
+        let fns = self
+            .swapchain_fns
+            .get_or_init(|| ash::khr::swapchain::Device::new(&self.dev.instance, &self.dev.device));
+        let waits = [op.done];
+        let swaps = [op.swapchain];
+        let indices = [op.index];
+        let info = vk::PresentInfoKHR::default()
+            .wait_semaphores(&waits)
+            .swapchains(&swaps)
+            .image_indices(&indices);
+        // SAFETY: the queue is used under the submitter's lock; the swapchain
+        // and the semaphore are live (`Backend::present` re-makes or drops a
+        // swapchain only once its flips have passed), and `info` and its
+        // arrays outlive the call.
+        match unsafe { fns.queue_present(self.queue(qi), &info) } {
+            Ok(false) => {
+                self.flips.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                self.flips.fetch_add(1, Ordering::Relaxed);
+                self.stale.store(true, Ordering::Release);
+                Ok(())
+            }
+            Err(vk::Result::ERROR_DEVICE_LOST) => Err(Error::vk(
+                "vkQueuePresentKHR",
+                vk::Result::ERROR_DEVICE_LOST,
+            )),
+            Err(r) => {
+                self.flip_errors.fetch_add(1, Ordering::Relaxed);
+                self.stale.store(true, Ordering::Release);
+                static SAID: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !SAID.swap(true, Ordering::Relaxed) {
+                    eprintln!("victory-vk: a present failed: {r:?} (said once)");
+                }
+                Ok(())
+            }
         }
     }
 
@@ -741,7 +859,7 @@ impl Shared {
                 sent[qi] < b.items[0].item.value,
                 "this batch is not given to Vulkan yet"
             );
-            let refs: Vec<&Recorded> = seen.iter().map(|id| &lists[id].rec).collect();
+            let refs: Vec<&Recorded> = seen.iter().map(|id| lists[id].rec.rec()).collect();
             let sems = [
                 self.tl[0].semaphore,
                 self.tl[1].semaphore,
@@ -783,7 +901,7 @@ impl Shared {
         for (i, p) in b.items.iter().enumerate() {
             match p.item.work {
                 Work::Segment { list, seg: 0 } => {
-                    if let Some(h) = st.lists[&list].rec.hoisted {
+                    if let Some(h) = st.lists[&list].rec.rec().hoisted {
                         let cb = sc.next(d)?;
                         // Everything before it on the queue (earlier lists of
                         // this batch included) and its wait, before the reads.
@@ -820,6 +938,12 @@ impl Shared {
                     end(d, cb)?;
                     extra[i] = cb;
                 }
+                Work::Present { id } => {
+                    let cb = sc.next(d)?;
+                    crate::device::present::record_flip(d, cb, &st.presents[&id]);
+                    end(d, cb)?;
+                    extra[i] = cb;
+                }
                 _ => {}
             }
         }
@@ -837,6 +961,21 @@ impl Shared {
                 }
             }
             debug_assert!(i == 0 || p.wait.is_none(), "a batch ends before a wait");
+            let mut s = vec![sem(self.tl[qi].semaphore, p.item.value)];
+            if let Work::Present { id } = p.item.work {
+                // The swapchain image is ready (binary; only the blit waits).
+                let op = &st.presents[&id];
+                w.push(
+                    vk::SemaphoreSubmitInfo::default()
+                        .semaphore(op.acquired)
+                        .stage_mask(crate::device::present::FLIP_STAGE),
+                );
+                s.push(
+                    vk::SemaphoreSubmitInfo::default()
+                        .semaphore(op.done)
+                        .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS),
+                );
+            }
             let mut c = Vec::new();
             if i == 0 {
                 c.push(vk::CommandBufferSubmitInfo::default().command_buffer(pre));
@@ -847,12 +986,12 @@ impl Shared {
             if let Work::Segment { list, seg } = p.item.work {
                 c.push(
                     vk::CommandBufferSubmitInfo::default()
-                        .command_buffer(st.lists[&list].rec.segments[seg].cb),
+                        .command_buffer(st.lists[&list].rec.rec().segments[seg].cb),
                 );
             }
             waits.push(w);
             cbs.push(c);
-            signals.push([sem(self.tl[qi].semaphore, p.item.value)]);
+            signals.push(s);
         }
         let infos: Vec<vk::SubmitInfo2> = (0..b.items.len())
             .map(|i| {
@@ -871,6 +1010,14 @@ impl Shared {
             .map_err(|r| Error::vk("vkQueueSubmit2", r))?;
         let last = b.items[b.items.len() - 1].item.value;
         st.sent[qi] = last;
+        // The flips of this batch, in order, behind their blits.
+        for p in &b.items {
+            if let Work::Present { id } = p.item.work
+                && let Some(op) = st.presents.remove(&id)
+            {
+                self.queue_present(qi, &op)?;
+            }
+        }
         if let (Some(p), Some(mem)) = (prepared, &self.mem) {
             // Claimed at the lists' last reserved values (vk-mem 12-02: a
             // copy-back waits for every segment's writes); the release's
@@ -883,7 +1030,7 @@ impl Shared {
                 .max(last);
             let claim_at = epoch_with(st, qi, to);
             let commit_at = epoch_with(st, qi, last);
-            let refs: Vec<&Recorded> = seen.iter().map(|id| &st.lists[id].rec).collect();
+            let refs: Vec<&Recorded> = seen.iter().map(|id| st.lists[id].rec.rec()).collect();
             mem.after(p, &refs, claim_at, commit_at, &self.retire);
         }
         self.retire_scratch(sc, epoch_with(st, qi, last));
@@ -896,13 +1043,11 @@ impl Shared {
                 st.core.forget_list(list);
                 if let Some(l) = st.lists.remove(&list) {
                     let e = epoch_with(st, qi, p.item.value);
-                    let arenas = self.arenas.clone();
-                    let Recorded { arena, staged, .. } = l.rec;
-                    if let Some(ring) = self.staging.get() {
-                        ring.commit(&staged, e);
-                    }
-                    self.retire
-                        .after(e, Box::new(move || arenas.give_back(arena)));
+                    l.rec.ran(e);
+                    // This execution's hold goes once its value passes; the
+                    // last holder's drop returns the memory (`Executable`).
+                    let exec = l.rec;
+                    self.retire.after(e, Box::new(move || drop(exec)));
                 }
             }
         }
@@ -1172,6 +1317,10 @@ impl Submitter {
             staging: std::sync::OnceLock::new(),
             t0: std::time::Instant::now(),
             wait_read: std::sync::OnceLock::new(),
+            swapchain_fns: std::sync::OnceLock::new(),
+            stale: AtomicBool::new(false),
+            flips: AtomicU64::new(0),
+            flip_errors: AtomicU64::new(0),
         });
         let weak = Arc::downgrade(&sh);
         crate::sync::set_fault_dump(Box::new(move || fault_dump(&weak)));
@@ -1227,9 +1376,41 @@ impl Submitter {
     /// module notes).
     pub fn submit(
         &self,
-        _dev: &Device,
+        dev: &Device,
         queue: QueueKind,
         lists: Vec<Recorded>,
+        frame: u32,
+    ) -> Result<GpuEpoch> {
+        let lists = lists
+            .into_iter()
+            .map(|r| self.executable(r, None))
+            .collect();
+        self.execute(dev, queue, lists, frame)
+    }
+
+    /// `rec` as a list that can be executed any number of times, holding
+    /// `keep` until its last execution has passed and every clone is gone.
+    pub fn executable(
+        &self,
+        rec: Recorded,
+        keep: Option<Box<dyn std::any::Any + Send + Sync>>,
+    ) -> Executable {
+        Executable(Arc::new(ExecInner {
+            rec: Some(rec),
+            keep,
+            arenas: self.sh.arenas.clone(),
+            staging: self.sh.staging.get().cloned(),
+            last: Mutex::new(None),
+        }))
+    }
+
+    /// [`Submitter::submit`] of lists that may run again (each element is
+    /// one execution; the same list may appear more than once).
+    pub fn execute(
+        &self,
+        _dev: &Device,
+        queue: QueueKind,
+        lists: Vec<Executable>,
         frame: u32,
     ) -> Result<GpuEpoch> {
         let sh = &*self.sh;
@@ -1237,7 +1418,12 @@ impl Submitter {
         let mut st = lock(&sh.st);
         sh.check(&st)?;
         let now = sh.now_ms();
-        for rec in lists {
+        // Executions with nothing to run: dropped after the lock, as their
+        // drop may be a list's last (it drops the frontend's holds, which
+        // must never run under the submitter's lock).
+        let mut idle = Vec::new();
+        for exec in lists {
+            let rec = exec.rec();
             st.core.stats.root_view_sets += u64::from(rec.counters.root_view_sets);
             st.core.stats.root_view_writes += u64::from(rec.counters.root_view_writes);
             st.core.stats.robust_calls += u64::from(rec.counters.robust_calls);
@@ -1255,20 +1441,69 @@ impl Submitter {
                 .collect();
             match st.core.submit_list(qi, segs, now) {
                 Some((id, _)) => {
-                    st.lists.insert(id, ListRec { rec, frame });
+                    st.lists.insert(id, ListRec { rec: exec, frame });
                 }
-                None => {
-                    // Nothing to run: its tickets were never used.
-                    if let Some(ring) = sh.staging.get() {
-                        ring.cancel(&rec.staged);
-                    }
-                    sh.arenas.give_back(rec.arena);
-                }
+                // Nothing to run: this execution's hold just goes (an
+                // unused list's last drop cancels its tickets).
+                None => idle.push(exec),
             }
         }
         let last = st.core.reserved(qi);
-        sh.pump(&mut st)?;
-        Ok(epoch_with(&st, qi, last))
+        let r = sh.pump(&mut st).map(|_| epoch_with(&st, qi, last));
+        drop(st);
+        drop(idle);
+        r
+    }
+
+    /// The title's flip, in its queue's order (held behind held title work
+    /// like any item): `op`'s blit, then its present (`queue` must be the
+    /// graphics queue: its family presents). `keep` (the source image's
+    /// holds) drops once the flip's value passes. Returns the flip's epoch.
+    pub fn present(
+        &self,
+        queue: QueueKind,
+        op: crate::device::present::PresentOp,
+        keep: Option<Box<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<GpuEpoch> {
+        assert!(
+            matches!(queue, QueueKind::Graphics),
+            "flips go on the graphics queue"
+        );
+        let sh = &*self.sh;
+        let qi = queue as usize;
+        let mut st = lock(&sh.st);
+        sh.check(&st)?;
+        let id = st.next_present;
+        st.next_present += 1;
+        st.presents.insert(id, op);
+        let now = sh.now_ms();
+        let value = st.core.push(qi, None, Work::Present { id }, now);
+        let r = sh.pump(&mut st).map(|_| epoch_with(&st, qi, value));
+        drop(st);
+        if let (Ok(e), Some(k)) = (&r, keep) {
+            sh.retire.after(*e, Box::new(move || drop(k)));
+        }
+        r
+    }
+
+    /// Whether a present since the last call found the swapchain suboptimal
+    /// or out of date (clears it).
+    pub fn take_stale(&self) -> bool {
+        self.sh.stale.swap(false, Ordering::AcqRel)
+    }
+
+    /// Marks the swapchain stale, as a present that found it out of date
+    /// does (`Backend::present` re-makes it next).
+    pub fn mark_stale(&self) {
+        self.sh.stale.store(true, Ordering::Release);
+    }
+
+    /// Flips presented, and presents that failed (not lost).
+    pub fn flips(&self) -> (u64, u64) {
+        (
+            self.sh.flips.load(Ordering::Relaxed),
+            self.sh.flip_errors.load(Ordering::Relaxed),
+        )
     }
 
     /// The title's `Signal(fence, value)` on `queue`: after the work before
@@ -1383,20 +1618,16 @@ impl Submitter {
         for (t, v) in sh.tl.iter().zip(handed) {
             let _ = t.wait(dev, v, 10_000_000_000);
         }
-        {
+        let dead = {
             let mut st = lock(&sh.st);
             st.core.clear();
             sh.publish_held(&st);
-            for (_, l) in std::mem::take(&mut st.lists) {
-                // Never fully submitted: its tickets go back unused, its
-                // command memory is idle (waited above).
-                if let Some(ring) = sh.staging.get() {
-                    ring.cancel(&l.rec.staged);
-                }
-                sh.arenas.give_back(l.rec.arena);
-            }
             st.waiters.clear();
-        }
+            std::mem::take(&mut st.lists)
+        };
+        // Never fully submitted: these executions' holds go (the queues are
+        // idle, waited above), outside the lock as in `execute`.
+        drop(dead);
         sh.retire.run_all();
         for s in std::mem::take(&mut *lock(&sh.scratch)) {
             // SAFETY: idle (waited above); the pool owns its buffers.
@@ -1556,6 +1787,18 @@ impl SubmitHandle {
     pub fn with_queue<R>(&self, queue: QueueKind, f: impl FnOnce(vk::Queue) -> R) -> R {
         let _st = lock(&self.sh.st);
         f(self.sh.queue(queue as usize))
+    }
+
+    /// Runs `f` with the device idle, under the submitter's lock (every
+    /// queue it owns is ours meanwhile): re-making or dropping a swapchain.
+    /// Everything handed to Vulkan waits only on values already handed, so
+    /// the wait ends without the title.
+    pub fn with_idle<R>(&self, f: impl FnOnce() -> R) -> Result<R> {
+        let _st = lock(&self.sh.st);
+        // SAFETY: the submitter's queues are used under this lock only.
+        unsafe { self.sh.dev.device.device_wait_idle() }
+            .map_err(|r| Error::vk("vkDeviceWaitIdle (flip)", r))?;
+        Ok(f())
     }
 }
 

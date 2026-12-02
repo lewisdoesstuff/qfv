@@ -1824,8 +1824,13 @@ extern "system" fn timestamp_frequency(_: This, out: *mut u64) -> HRESULT {
     if out.is_null() {
         return E_INVALIDARG;
     }
+    // Under vk the timestamps are the card's raw ticks (P7): its frequency.
+    #[cfg(all(windows, feature = "vk"))]
+    let frequency = crate::vklist::values::timestamp_frequency().unwrap_or(TIMESTAMP_FREQUENCY);
+    #[cfg(not(all(windows, feature = "vk")))]
+    let frequency = TIMESTAMP_FREQUENCY;
     // SAFETY: checked non-null.
-    unsafe { out.write(TIMESTAMP_FREQUENCY) };
+    unsafe { out.write(frequency) };
     S_OK
 }
 const TIMESTAMP_FREQUENCY: u64 = 100_000_000;

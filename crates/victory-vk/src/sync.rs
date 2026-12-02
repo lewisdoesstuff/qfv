@@ -552,6 +552,21 @@ impl Prelude {
             });
     }
 
+    /// Whether `image`'s creation transition is still waiting for a
+    /// submission's prelude (WP-20b: a swap must not start from an image no
+    /// submission has transitioned). `false` means a batch has recorded it:
+    /// that happened under the submitter's lock, in a submission handed to the
+    /// card before this call returned, so an epoch read from `submitted()`
+    /// *after* it covers the transition. (Taking the transition over instead
+    /// raced a batch's own flush.)
+    pub fn queued(&self, image: vk::Image) -> bool {
+        self.items
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|i| matches!(i, PreludeItem::Image { image: q, .. } if *q == image))
+    }
+
     /// Images and fills waiting for the next submission.
     pub fn pending(&self) -> usize {
         self.items.lock().unwrap_or_else(|e| e.into_inner()).len()
@@ -653,6 +668,64 @@ static REPORT: std::sync::Once = std::sync::Once::new();
 pub struct FaultSource {
     pub device: ash::Device,
     pub fault: Option<ash::ext::device_fault::Device>,
+    /// Breadcrumbs (`Device::crumbs`) and the queues to ask.
+    pub crumbs: Option<(
+        ash::nv::device_diagnostic_checkpoints::Device,
+        [(&'static str, vk::Queue); 3],
+    )>,
+}
+
+/// A breadcrumb's marker: the recording's sequence number (32 bits), its
+/// segment (8) and the draw or dispatch's index in the recording (24).
+pub fn crumb(list: u32, segment: u32, call: u32) -> u64 {
+    (u64::from(list) << 32) | (u64::from(segment & 0xFF) << 24) | u64::from(call & 0xFF_FFFF)
+}
+
+/// [`crumb`]'s parts: (list, segment, call).
+pub fn crumb_parts(m: u64) -> (u32, u32, u32) {
+    (
+        (m >> 32) as u32,
+        ((m >> 24) & 0xFF) as u32,
+        (m & 0xFF_FFFF) as u32,
+    )
+}
+
+/// The breadcrumbs' part of a fault report: per queue, each checkpoint the
+/// driver kept (the stage it reached, then the marker), in its order.
+pub fn describe_crumbs(per_queue: &[(&str, Vec<(vk::PipelineStageFlags, u64)>)]) -> String {
+    let mut out = String::from("victory-vk: breadcrumbs (list seq, segment, call):\n");
+    for (name, points) in per_queue {
+        if points.is_empty() {
+            out += &format!("  {name}: none\n");
+            continue;
+        }
+        for &(stage, m) in points {
+            let (list, seg, call) = crumb_parts(m);
+            out += &format!("  {name}: {stage:?} list {list} segment {seg} call {call}\n");
+        }
+    }
+    out
+}
+
+fn query_crumbs(
+    c: &ash::nv::device_diagnostic_checkpoints::Device,
+    queues: &[(&'static str, vk::Queue); 3],
+) -> String {
+    let mut per = Vec::new();
+    for &(name, q) in queues {
+        // SAFETY: a queue of the lost device; valid after a loss (the
+        // extension's purpose); the vec has the length the driver gave.
+        let points = unsafe {
+            let n = c.get_queue_checkpoint_data_len(q);
+            let mut v = vec![vk::CheckpointDataNV::default(); n];
+            c.get_queue_checkpoint_data(q, &mut v);
+            v.iter()
+                .map(|p| (p.stage, p.p_checkpoint_marker as u64))
+                .collect::<Vec<_>>()
+        };
+        per.push((name, points));
+    }
+    describe_crumbs(&per)
 }
 
 static FAULT_SOURCE: OnceLock<FaultSource> = OnceLock::new();
@@ -767,6 +840,9 @@ fn report_fault() {
         Some(f) => query_fault(&src.device, f),
     };
     let dump = FAULT_DUMP.get().map(|d| d());
+    if let Some((c, queues)) = &src.crumbs {
+        eprint!("{}", query_crumbs(c, queues));
+    }
     eprint!(
         "{}",
         describe_fault(&desc, &addrs, &vendor, binary, dump.as_deref())
@@ -847,6 +923,37 @@ mod tests {
     use super::*;
     use vk::AccessFlags2 as A;
     use vk::PipelineStageFlags2 as S;
+
+    #[test]
+    fn vk_cpu_breadcrumbs_round_trip_and_name_each_queues_last_points() {
+        // BRINGUP "First failing draw": the marker names the recording, its
+        // segment and the call; the report lists them per queue.
+        let m = crumb(0xDEAD_BEEF, 3, 0x12_3456);
+        assert_eq!(crumb_parts(m), (0xDEAD_BEEF, 3, 0x12_3456));
+        assert_eq!(
+            crumb_parts(crumb(7, 0x1FF, 0x1FF_FFFF)),
+            (7, 0xFF, 0xFF_FFFF)
+        );
+        let r = describe_crumbs(&[
+            (
+                "graphics",
+                vec![
+                    (vk::PipelineStageFlags::TOP_OF_PIPE, crumb(41, 0, 9)),
+                    (vk::PipelineStageFlags::BOTTOM_OF_PIPE, crumb(41, 0, 8)),
+                ],
+            ),
+            ("compute", vec![]),
+        ]);
+        assert!(
+            r.contains("graphics: TOP_OF_PIPE list 41 segment 0 call 9"),
+            "{r}"
+        );
+        assert!(
+            r.contains("graphics: BOTTOM_OF_PIPE list 41 segment 0 call 8"),
+            "{r}"
+        );
+        assert!(r.contains("compute: none"), "{r}");
+    }
 
     #[test]
     fn vk_cpu_a_fault_report_names_ranges_vendor_records_and_the_dump() {

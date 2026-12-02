@@ -27,6 +27,130 @@ use crate::platform::{self, Window};
 /// Frames in flight (R13): one `acquired` semaphore each.
 const FRAMES: usize = 2;
 
+/// One flip as the submitter runs it (`Submitter::present`): blit `src`
+/// (the title's back buffer, `GENERAL`) into swapchain image `index`
+/// (`dst`) once `acquired` signals, signal `done`, then present `index`
+/// waiting on `done`.
+#[derive(Clone, Copy, Debug)]
+pub struct PresentOp {
+    pub src: vk::Image,
+    pub src_extent: vk::Extent2D,
+    pub dst: vk::Image,
+    pub dst_extent: vk::Extent2D,
+    /// `LINEAR` when the sizes differ and the source format filters
+    /// linearly; else `NEAREST`.
+    pub filter: vk::Filter,
+    pub swapchain: vk::SwapchainKHR,
+    pub index: u32,
+    pub acquired: vk::Semaphore,
+    pub done: vk::Semaphore,
+}
+
+/// What [`Swapchain::acquire_within`] got.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Acquired {
+    /// The image index and the semaphore that signals when it is ready.
+    Image(u32, vk::Semaphore),
+    /// The swapchain no longer matches the surface: re-make it
+    /// ([`Swapchain::remake_idle`]) and acquire again.
+    OutOfDate,
+    /// No image within the timeout (nothing was signalled).
+    Timeout,
+}
+
+/// The stage the flip's acquire wait blocks, and its barriers start from:
+/// the blit only, so later title work on the queue never waits for the
+/// presentation engine. (12-02: a WRITE_AFTER_PRESENT from sync validation
+/// with `write_barriers = 0` was the layer not processing the flips' blits
+/// once a sparse bind had run in the process, at any stage; the flip test
+/// alone is clean.)
+pub const FLIP_STAGE: vk::PipelineStageFlags2 = vk::PipelineStageFlags2::BLIT;
+
+/// Records the flip's blit of `op` into `cb`: the source's earlier writes
+/// (any stage) made visible to the blit, the swapchain image to
+/// `TRANSFER_DST`, the blit (format conversion and scaling by the card),
+/// the image to `PRESENT_SRC`, and the source's later writers held behind
+/// the blit's reads.
+pub fn record_flip(d: &ash::Device, cb: vk::CommandBuffer, op: &PresentOp) {
+    use vk::AccessFlags2 as A;
+    use vk::PipelineStageFlags2 as S;
+    let range = vk::ImageSubresourceRange::default()
+        .aspect_mask(vk::ImageAspectFlags::COLOR)
+        .level_count(1)
+        .layer_count(1);
+    let before = [vk::MemoryBarrier2::default()
+        .src_stage_mask(S::ALL_COMMANDS)
+        .src_access_mask(A::MEMORY_WRITE)
+        .dst_stage_mask(FLIP_STAGE)
+        .dst_access_mask(A::TRANSFER_READ)];
+    let to_dst = [vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(FLIP_STAGE)
+        .src_access_mask(A::NONE)
+        .dst_stage_mask(FLIP_STAGE)
+        .dst_access_mask(A::TRANSFER_WRITE)
+        .old_layout(vk::ImageLayout::UNDEFINED)
+        .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+        .image(op.dst)
+        .subresource_range(range)];
+    let to_present = [vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(FLIP_STAGE)
+        .src_access_mask(A::TRANSFER_WRITE)
+        .dst_stage_mask(S::NONE)
+        .dst_access_mask(A::NONE)
+        .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+        .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
+        .image(op.dst)
+        .subresource_range(range)];
+    let after = [vk::MemoryBarrier2::default()
+        .src_stage_mask(FLIP_STAGE)
+        .src_access_mask(A::NONE)
+        .dst_stage_mask(S::ALL_COMMANDS)
+        .dst_access_mask(A::NONE)];
+    let corner = |e: vk::Extent2D| {
+        [
+            vk::Offset3D::default(),
+            vk::Offset3D {
+                x: e.width as i32,
+                y: e.height as i32,
+                z: 1,
+            },
+        ]
+    };
+    let layers = vk::ImageSubresourceLayers::default()
+        .aspect_mask(vk::ImageAspectFlags::COLOR)
+        .layer_count(1);
+    let region = [vk::ImageBlit2::default()
+        .src_subresource(layers)
+        .src_offsets(corner(op.src_extent))
+        .dst_subresource(layers)
+        .dst_offsets(corner(op.dst_extent))];
+    let blit = vk::BlitImageInfo2::default()
+        .src_image(op.src)
+        .src_image_layout(vk::ImageLayout::GENERAL)
+        .dst_image(op.dst)
+        .dst_image_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+        .regions(&region)
+        .filter(op.filter);
+    // SAFETY: `cb` is recording; the images are live until the flip's value
+    // passes (the caller keeps the source; the swapchain outlives its
+    // presents, `Backend::present`), and the arrays outlive the calls.
+    unsafe {
+        d.cmd_pipeline_barrier2(
+            cb,
+            &vk::DependencyInfo::default()
+                .memory_barriers(&before)
+                .image_memory_barriers(&to_dst),
+        );
+        d.cmd_blit_image2(cb, &blit);
+        d.cmd_pipeline_barrier2(
+            cb,
+            &vk::DependencyInfo::default()
+                .memory_barriers(&after)
+                .image_memory_barriers(&to_present),
+        );
+    }
+}
+
 pub struct Swapchain {
     /// One per swapchain image: signalled when rendering into it is done.
     pub render_done: Vec<vk::Semaphore>,
@@ -91,6 +215,63 @@ impl Swapchain {
                 Ok((index, sem))
             }
             Err(r) => Err(Error::vk("vkAcquireNextImageKHR", r)),
+        }
+    }
+
+    /// [`Swapchain::acquire`] for the submitter's flips: waits at most
+    /// `timeout_ns`, and never re-makes the swapchain itself (that idles
+    /// queues the submitter owns): out of date is the caller's to handle.
+    /// The `acquired` semaphores turn over only on success, so the one
+    /// handed out was last waited by the flip two acquires ago.
+    pub fn acquire_within(&mut self, dev: &Device, timeout_ns: u64) -> Result<Acquired> {
+        let sem = self.acquired[self.next % self.acquired.len()];
+        let loader = swapchain::Device::new(&dev.instance, &dev.device);
+        // SAFETY: the swapchain and the semaphore are ours and live; the
+        // semaphore has no pending signal or wait (the caller paced to its
+        // last flip's value).
+        let got = unsafe {
+            loader.acquire_next_image(self.swapchain, timeout_ns, sem, vk::Fence::null())
+        };
+        match got {
+            Ok((index, _suboptimal)) => {
+                self.next = self.next.wrapping_add(1);
+                Ok(Acquired::Image(index, sem))
+            }
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Ok(Acquired::OutOfDate),
+            Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) => Ok(Acquired::Timeout),
+            Err(r) => Err(Error::vk("vkAcquireNextImageKHR", r)),
+        }
+    }
+
+    /// Re-makes the swapchain at the surface's current size (`want` when the
+    /// surface leaves it to the swapchain, else the last size). The caller
+    /// has idled the device under the submitter's lock
+    /// (`Submitter::with_idle`) and nothing still names the old images.
+    pub fn remake_idle(&mut self, dev: &Device, want: Option<vk::Extent2D>) -> Result<()> {
+        let loader = surface::Instance::new(&dev.entry, &dev.instance);
+        // SAFETY: the physical device and the surface are live; a plain query.
+        let caps =
+            unsafe { loader.get_physical_device_surface_capabilities(dev.pdev, self.surface) }
+                .map_err(|r| Error::vk("vkGetPhysicalDeviceSurfaceCapabilitiesKHR", r))?;
+        let want = if caps.current_extent.width != u32::MAX {
+            caps.current_extent
+        } else {
+            want.unwrap_or(self.extent)
+        };
+        self.remake(dev, want, true)
+    }
+
+    /// [`Swapchain::destroy`] when the caller has idled the device under the
+    /// submitter's lock (no queue wait of its own).
+    pub fn destroy_idle(self, dev: &Device) {
+        free_sems(dev, &self.render_done);
+        free_sems(dev, &self.acquired);
+        // SAFETY: idle (the caller); these handles are ours and freed only
+        // here, the swapchain before its surface.
+        unsafe {
+            swapchain::Device::new(&dev.instance, &dev.device)
+                .destroy_swapchain(self.swapchain, None);
+            surface::Instance::new(&dev.entry, &dev.instance).destroy_surface(self.surface, None);
         }
     }
 
@@ -265,7 +446,9 @@ fn make(
     .into_iter()
     .find(|a| caps.supported_composite_alpha.contains(*a))
     .ok_or(Error::Unsupported("swapchain composite alpha"))?;
-    let mut count = caps.min_image_count.max(2);
+    // One more than the minimum (at least 3): the title paces two frames in
+    // flight, and a flip held behind title work must not starve the acquire.
+    let mut count = (caps.min_image_count + 1).max(3);
     if caps.max_image_count != 0 {
         count = count.min(caps.max_image_count);
     }

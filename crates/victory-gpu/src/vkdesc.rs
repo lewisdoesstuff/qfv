@@ -21,23 +21,44 @@
 //! zeroing it) writes a null of the kind the shader expects (L14); a slot
 //! that never held anything is left as it is.
 //!
-//! **Seam for P2.** [`texture_view`] is where textures get their image
-//! descriptor; until vk-mem's textures exist it writes nothing, and the slot
-//! gets a null of its kind and a count ([`Counts::textures_pending`]).
+//! **Textures** (P3b). [`texture_view`] gets the texture a record names from
+//! `vk_tex` (`lookup`, else `get_or_create`, keyed by the resource as the
+//! recorder keys it), makes its view with `ViewCache::get` ([`look`] decodes
+//! the record, formats through `pc_format` and `fmt::from_dxgi`, the pair
+//! `vk_tex::texture_desc` made the image with), writes the image descriptor
+//! and notes the slot with `ViewCache::note_slot`. A texture that cannot be
+//! made yet leaves a null of the slot's kind and a count
+//! ([`Counts::textures_pending`]); a record the texture cannot show
+//! ([`TexCounts::unsupported`]) the same.
+//!
+//! **The reverse map** (TexKey → slots, [`Rev`]) holds every slot whose
+//! record names a texture, with the record, and is kept on texture writes,
+//! on the writes that take a slot away (nulls, buffers: before the new
+//! descriptor is stored) and on copies. [`repoint`] re-decodes a key's slots
+//! against a texture's image (WP-20b's grow and shrink): `note_slot` moves to
+//! the new image first, so vk-mem's `forget_image(old)` finds none of them.
+//!
+//! **One sampler mapping.** [`sampler_desc`] (the 13- and 27-word records) and
+//! [`static_sampler_desc`] (the immediate samplers of P4's `vkpipe`) share
+//! the address, comparison and filter decoding.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use ash::vk;
+use victory_decode::format::pc_format;
 use victory_decode::view::{Reduction, Sampler};
 use victory_mem::Range;
+use victory_shader::emit::StaticSampler;
 use victory_vk::Format;
 use victory_vk::backend::Backend;
-use victory_vk::desc::{BufferDesc, NullKind, SamplerDesc, TITLE_SLOTS};
+use victory_vk::desc::{BufferDesc, NullKind, SamplerDesc, TITLE_SLOTS, ViewDesc};
+use victory_vk::{fmt, tex};
 
 use crate::descriptor::{Heap, View};
 use crate::object::This;
+use crate::vk_tex::{TexKey, VkTexture};
 
 /// Sampler slots kept apart for the title's heap (the backend's heap has
 /// 4,096; the title's has 128).
@@ -199,6 +220,8 @@ pub(crate) fn heap_made(at: usize, samplers: bool, count_: u32, tracked: bool) {
     t.seen.iter().for_each(|s| s.store(0, Relaxed));
     if samplers {
         held().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    } else {
+        release_slots();
     }
     tracing::info!(
         kind,
@@ -224,8 +247,27 @@ pub(crate) fn heap_gone(at: usize) {
     let samplers = SAMPLERS_HEAP
         .compare_exchange(at, 0, Relaxed, Relaxed)
         .is_ok();
+    if views {
+        release_slots();
+    }
     if views || samplers {
-        tracing::info!(samplers, counts = ?counts(), "vk: a heap with vk slots is gone");
+        tracing::info!(samplers, counts = ?counts(), textures = ?tex_counts(), "vk: a heap with vk slots is gone");
+    }
+}
+
+/// The view heap's title heap is gone (or a new one takes its claim): its
+/// texture slots read nulls of their kinds, and the reverse map and the view
+/// cache's index let go of them, so a later retire cannot null what another
+/// heap writes there.
+fn release_slots() {
+    let gone = std::mem::take(&mut *rev());
+    if gone.by_slot.is_empty() {
+        return;
+    }
+    let Some(b) = active() else { return };
+    for (slot, n) in gone.by_slot {
+        let _ = b.heap.write_null(slot, image_kind(n.unordered));
+        b.views.slot_cleared(slot);
     }
 }
 
@@ -391,24 +433,67 @@ pub(crate) fn plan(view: &View, buffer_base: impl Fn(usize) -> Option<u64>) -> P
     }
 }
 
-/// The sampler a 13-word description (D3D12's `D3D12_SAMPLER_DESC` layout:
-/// filter, three address modes, LOD bias, anisotropy, comparison function,
-/// border color, LOD range) describes.
-pub(crate) fn sampler_of_d3d(w: &[u32; 13]) -> Sampler {
-    let f = |i: usize| f32::from_bits(w[i]);
-    let filter = w[0];
-    let anisotropic = filter & 0x40 != 0;
-    Sampler {
+/// What a `D3D12_FILTER` says (P3b: the one decoding of its bits, for the
+/// sampler records and the immediate samplers alike): bit 0 the mip filter,
+/// bit 2 magnification, bit 4 minification (linear when set), bit 6
+/// anisotropic, bits 7-8 the reduction.
+struct FilterBits {
+    min_linear: bool,
+    mag_linear: bool,
+    mip_linear: bool,
+    anisotropic: bool,
+    reduction: Reduction,
+}
+
+fn filter_bits(filter: u32) -> FilterBits {
+    FilterBits {
         min_linear: filter & 0x10 != 0,
         mag_linear: filter & 0x04 != 0,
         mip_linear: filter & 0x01 != 0,
-        anisotropic,
+        anisotropic: filter & 0x40 != 0,
         reduction: match (filter >> 7) & 3 {
             1 => Reduction::Comparison,
             2 => Reduction::Minimum,
             3 => Reduction::Maximum,
             _ => Reduction::Standard,
         },
+    }
+}
+
+/// `D3D12_TEXTURE_ADDRESS_MODE` 1-5 (wrap, mirror, clamp, border, mirror
+/// once); `None` for any other number.
+fn address_of(mode: u32) -> Option<vk::SamplerAddressMode> {
+    Some(match mode {
+        1 => vk::SamplerAddressMode::REPEAT,
+        2 => vk::SamplerAddressMode::MIRRORED_REPEAT,
+        3 => vk::SamplerAddressMode::CLAMP_TO_EDGE,
+        4 => vk::SamplerAddressMode::CLAMP_TO_BORDER,
+        5 => vk::SamplerAddressMode::MIRROR_CLAMP_TO_EDGE,
+        _ => return None,
+    })
+}
+
+/// `D3D12_COMPARISON_FUNC` 1-8 (never ... always); `None` for any other
+/// number.
+fn compare_of(function: u32) -> Option<vk::CompareOp> {
+    (1..=8)
+        .contains(&function)
+        .then(|| vk::CompareOp::from_raw(function as i32 - 1))
+}
+
+/// The sampler a 13-word description (D3D12's `D3D12_SAMPLER_DESC` layout:
+/// filter, three address modes, LOD bias, anisotropy, comparison function,
+/// border color, LOD range) describes.
+pub(crate) fn sampler_of_d3d(w: &[u32; 13]) -> Sampler {
+    let f = |i: usize| f32::from_bits(w[i]);
+    let bits = filter_bits(w[0]);
+    let anisotropic = bits.anisotropic;
+    Sampler {
+        min_linear: bits.min_linear,
+        mag_linear: bits.mag_linear,
+        mip_linear: bits.mip_linear,
+        anisotropic,
+        reduction: bits.reduction,
         address: [w[1], w[2], w[3]],
         mip_lod_bias: f(4),
         max_anisotropy: if anisotropic { w[5].clamp(1, 16) } else { 1 },
@@ -436,13 +521,7 @@ fn border_of(rgba: [f32; 4]) -> (vk::BorderColor, Option<[u32; 4]>) {
 /// victory-vk's sampler description of `s` (address modes and comparison
 /// numbered as D3D12 does).
 pub(crate) fn sampler_desc(s: &Sampler) -> SamplerDesc {
-    let address = |m: u32| match m {
-        1 => vk::SamplerAddressMode::REPEAT,
-        2 => vk::SamplerAddressMode::MIRRORED_REPEAT,
-        4 => vk::SamplerAddressMode::CLAMP_TO_BORDER,
-        5 => vk::SamplerAddressMode::MIRROR_CLAMP_TO_EDGE,
-        _ => vk::SamplerAddressMode::CLAMP_TO_EDGE,
-    };
+    let address = |m: u32| address_of(m).unwrap_or(vk::SamplerAddressMode::CLAMP_TO_EDGE);
     let filter = |linear: bool| {
         if linear || s.anisotropic {
             vk::Filter::LINEAR
@@ -474,7 +553,7 @@ pub(crate) fn sampler_desc(s: &Sampler) -> SamplerDesc {
             1
         },
         compare: (s.reduction == Reduction::Comparison)
-            .then(|| vk::CompareOp::from_raw((s.comparison.clamp(1, 8) - 1) as i32)),
+            .then(|| compare_of(s.comparison.clamp(1, 8)).unwrap_or(vk::CompareOp::NEVER)),
         min_lod: s.min_lod.to_bits(),
         max_lod: s.max_lod.to_bits(),
         border: border.0,
@@ -486,6 +565,61 @@ pub(crate) fn sampler_desc(s: &Sampler) -> SamplerDesc {
         },
         unnormalized: false,
     }
+}
+
+/// The Vulkan border color of a `D3D12_STATIC_BORDER_COLOR`: transparent
+/// black, opaque black, opaque white, then the two integer ones.
+fn static_border(color: u32) -> Option<vk::BorderColor> {
+    Some(match color {
+        0 => vk::BorderColor::FLOAT_TRANSPARENT_BLACK,
+        1 => vk::BorderColor::FLOAT_OPAQUE_BLACK,
+        2 => vk::BorderColor::FLOAT_OPAQUE_WHITE,
+        3 => vk::BorderColor::INT_OPAQUE_BLACK,
+        4 => vk::BorderColor::INT_OPAQUE_WHITE,
+        _ => return None,
+    })
+}
+
+/// An immediate sampler (a D3D12 static sampler description) as a Vulkan
+/// sampler: P4's `vkpipe::sampler_desc` calls this. It decodes with the same
+/// pieces as [`sampler_of_d3d`] and [`sampler_desc`] (the filter's bits, the
+/// address modes, the comparison functions) and differs only where a static
+/// sampler differs: a number D3D12 does not define is an error (a dynamic
+/// record's falls back), the border color is the static enumeration and is
+/// kept whether or not an axis uses it, and a comparison function is checked
+/// only for a comparison filter.
+pub(crate) fn static_sampler_desc(s: &StaticSampler) -> Result<SamplerDesc, String> {
+    let unknown = |what: &str, v: u32| Err(format!("{what} {v} has no Vulkan equivalent"));
+    for a in s.address {
+        if address_of(a).is_none() {
+            return unknown("address mode", a);
+        }
+    }
+    let bits = filter_bits(s.filter);
+    if bits.reduction == Reduction::Comparison && compare_of(s.comparison).is_none() {
+        return unknown("comparison function", s.comparison);
+    }
+    let Some(border) = static_border(s.border) else {
+        return unknown("static border colour", s.border);
+    };
+    let sampler = Sampler {
+        min_linear: bits.min_linear,
+        mag_linear: bits.mag_linear,
+        mip_linear: bits.mip_linear,
+        anisotropic: bits.anisotropic,
+        reduction: bits.reduction,
+        address: s.address,
+        mip_lod_bias: s.mip_lod_bias,
+        max_anisotropy: s.max_anisotropy,
+        comparison: s.comparison,
+        border: [0.0; 4],
+        min_lod: s.min_lod,
+        max_lod: s.max_lod,
+    };
+    let mut d = sampler_desc(&sampler);
+    d.border = border;
+    d.border_rgba = None;
+    Ok(d)
 }
 
 /// What names the record `words` for the sync: `key ^ tag * K`, 0 only for
@@ -621,12 +755,776 @@ fn refused(e: &victory_vk::Error) {
     );
 }
 
-/// The seam P2 fills (vk-mem's textures): write the image descriptor of the
-/// texture `view` names (a shader view, or unordered if `unordered`) into
-/// `slot` and note the slot with `ViewCache::note_slot`. True if it did.
-/// Until textures exist: nothing is written.
+// ---- textures (P3b) -----------------------------------------------------
+
+/// What the texture side did since the process began.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TexCounts {
+    /// Image descriptors written (by [`texture_view`] and [`repoint`]).
+    pub views: u64,
+    /// Records of a made texture that it cannot show (a view its flags,
+    /// format or dimension forbid, or the card refused): a null of the slot's
+    /// kind.
+    pub unsupported: u64,
+    /// [`repoint`] calls that found slots, and the slots they rewrote.
+    pub repoints: u64,
+    pub repointed_slots: u64,
+    /// Slots the reverse map holds now.
+    pub mapped: u64,
+    /// Reverse-map entries dropped because their texture was released.
+    pub pruned: u64,
+}
+
+const TEX_N: usize = 5;
+static TEX: [AtomicU64; TEX_N] = [const { AtomicU64::new(0) }; TEX_N];
+const T_VIEWS: usize = 0;
+const T_UNSUPPORTED: usize = 1;
+const T_REPOINTS: usize = 2;
+const T_REPOINTED: usize = 3;
+const T_PRUNED: usize = 4;
+
+fn count_tex(which: usize, n: u64) {
+    TEX[which].fetch_add(n, Relaxed);
+}
+
+/// The texture counters now.
+pub(crate) fn tex_counts() -> TexCounts {
+    let c = |i: usize| TEX[i].load(Relaxed);
+    TexCounts {
+        views: c(T_VIEWS),
+        unsupported: c(T_UNSUPPORTED),
+        repoints: c(T_REPOINTS),
+        repointed_slots: c(T_REPOINTED),
+        mapped: rev().by_slot.len() as u64,
+        pruned: c(T_PRUNED),
+    }
+}
+
+/// How a texture view record sees an image: a `ViewDesc` without the image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Look {
+    pub view_type: vk::ImageViewType,
+    pub format: vk::Format,
+    pub components: [vk::ComponentSwizzle; 4],
+    pub base_mip: u32,
+    pub mips: u32,
+    pub base_layer: u32,
+    pub layers: u32,
+    pub aspect: vk::ImageAspectFlags,
+    pub storage: bool,
+}
+
+impl Look {
+    /// The view cache's key for this look at `image`.
+    pub(crate) fn view_desc(&self, image: vk::Image) -> ViewDesc {
+        ViewDesc {
+            image,
+            view_type: self.view_type,
+            format: self.format,
+            components: self.components,
+            base_mip: self.base_mip,
+            mips: self.mips,
+            base_layer: self.base_layer,
+            layers: self.layers,
+            aspect: self.aspect,
+            storage: self.storage,
+            twin: false,
+            ring: None,
+        }
+    }
+}
+
+/// "All the rest" in a view description's counts.
+const ALL: u32 = u32::MAX;
+
+/// The format `format` (a view description's word 0) names, as the image is
+/// made with it: `vk_tex::texture_desc` takes `pc_format(desc.format)` and
+/// `tex::create` maps it with `fmt::from_dxgi`; a view does the same, and a
+/// description with no format (0) shows the image's own.
+pub(crate) fn view_dxgi(image_dxgi: u32, format: u32) -> u32 {
+    if format == 0 {
+        image_dxgi
+    } else {
+        pc_format(format)
+    }
+}
+
+/// The plane a depth-stencil image's view reads: the depth or the stencil.
+/// `image` and `view` are PC format numbers. `None` for a format the image
+/// does not read as (a colour format of a depth image).
+fn plane_of(image: u32, view: u32) -> Option<vk::ImageAspectFlags> {
+    let depth = vk::ImageAspectFlags::DEPTH;
+    let stencil = vk::ImageAspectFlags::STENCIL;
+    match (image, view) {
+        // D32S8: R32_FLOAT_X8X24 reads depth, X32_G8_UINT stencil.
+        (19..=22, 19..=21) => Some(depth),
+        (19..=22, 22) => Some(stencil),
+        // D32 and D16, read as R32_FLOAT and R16_UNORM.
+        (40, 40 | 41) | (55, 55 | 56) => Some(depth),
+        // D24S8 (the console's 118-120 after `pc_format`): R24_UNORM_X8
+        // reads depth, X24_G8_UINT stencil.
+        (44..=47, 44..=46) => Some(depth),
+        (44..=47, 47) => Some(stencil),
+        _ => None,
+    }
+}
+
+/// The Vulkan format and aspect of a view of an image of `image_dxgi`
+/// (word 0 of the description is `format`).
+fn view_format(
+    image_dxgi: u32,
+    format: u32,
+    unordered: bool,
+) -> Result<(vk::Format, vk::ImageAspectFlags), &'static str> {
+    let image = fmt::from_dxgi(image_dxgi).ok_or("the texture's format has no Vulkan format")?;
+    let view_dxgi = view_dxgi(image_dxgi, format);
+    let view = fmt::from_dxgi(view_dxgi).ok_or("the view's format has no Vulkan format")?;
+    if image.aspect != vk::ImageAspectFlags::COLOR {
+        if unordered {
+            return Err("unordered access to a depth-stencil texture");
+        }
+        // One format, the image's own; the view names the plane.
+        let plane = plane_of(image_dxgi, view_dxgi).ok_or("a colour view of a depth texture")?;
+        return Ok((image.vk, plane));
+    }
+    if view.aspect != vk::ImageAspectFlags::COLOR {
+        return Err("a depth view of a colour texture");
+    }
+    if view.vk != image.vk && !fmt::view_family(image_dxgi).contains(&view.vk) {
+        return Err("a format outside the texture's family");
+    }
+    Ok((view.vk, vk::ImageAspectFlags::COLOR))
+}
+
+/// `D3D12_SHADER_COMPONENT_MAPPING` (word 2 of a shader view): three bits a
+/// component (0-3 a source component, 4 zero, 5 one). A mapping without the
+/// always-set bit (1 << 12) is no mapping: the identity.
+fn components_of(mapping: u32) -> [vk::ComponentSwizzle; 4] {
+    use vk::ComponentSwizzle as C;
+    let mut out = [C::IDENTITY; 4];
+    if mapping & 0x1000 == 0 {
+        return out;
+    }
+    for (k, slot) in out.iter_mut().enumerate() {
+        let m = (mapping >> (3 * k)) & 7;
+        *slot = match m {
+            0..=3 if m as usize == k => C::IDENTITY,
+            0 => C::R,
+            1 => C::G,
+            2 => C::B,
+            3 => C::A,
+            4 => C::ZERO,
+            5 => C::ONE,
+            _ => C::IDENTITY,
+        };
+    }
+    out
+}
+
+/// Whether Vulkan can show `image` as a cube (`tex::create` sets
+/// `CUBE_COMPATIBLE` by this rule).
+fn cube_compatible(image: &tex::TextureDesc) -> bool {
+    image.image_type == vk::ImageType::TYPE_2D
+        && image.samples == vk::SampleCountFlags::TYPE_1
+        && image.layers >= 6
+        && image.extent.width == image.extent.height
+}
+
+/// Decodes a texture view record (`words` the ten words of a shader view:
+/// format, dimension, component mapping, a pad, then the dimension's fields;
+/// of an unordered one: format, dimension, then the fields; none: the
+/// resource's own) against the image `image`: its format, view type, ranges
+/// and aspect. `Err`: a view the image cannot show.
+///
+/// - A shader view needs the texture's sampled flag, an unordered one its
+///   storage flag (and a texture of one sample; never a depth format).
+/// - Counts of -1 and counts past the end take the rest. A count of 0 is no
+///   view. An unordered view names one mip. A cube is six layers of a square
+///   texture; a cube array a multiple of six.
+/// - The plane slice and the minimum LOD clamp are not carried: the format
+///   names the plane, and Vulkan has no clamp per view.
+/// - A 3-D unordered view of part of the slices is refused (Vulkan's storage
+///   view is the whole mip).
+pub(crate) fn look(
+    words: Option<&[u32; 10]>,
+    unordered: bool,
+    image: &tex::TextureDesc,
+) -> Result<Look, &'static str> {
+    use vk::ImageViewType as V;
+    let needed = if unordered {
+        vk::ImageUsageFlags::STORAGE
+    } else {
+        vk::ImageUsageFlags::SAMPLED
+    };
+    if !image.usage.contains(needed) {
+        return Err("the texture's flags forbid this kind of view");
+    }
+    let multisampled = image.samples != vk::SampleCountFlags::TYPE_1;
+    if unordered && multisampled {
+        return Err("unordered access to a multisampled texture");
+    }
+    let (format, aspect) = view_format(image.dxgi, words.map_or(0, |w| w[0]), unordered)?;
+    let three_d = image.image_type == vk::ImageType::TYPE_3D;
+    let dimension = words.map_or(0, |w| w[1]);
+    // The dimension's own fields start at word 4 (shader) or 2 (unordered).
+    let field = |i: usize| words.map_or(0, |w| w[if unordered { 2 } else { 4 } + i]);
+    // (type, first mip, mips, first layer, layers) as asked.
+    let (view_type, base_mip, mips, base_layer, layers) = match (unordered, dimension) {
+        (_, 0) => {
+            let array = image.layers > 1;
+            let ty = match image.image_type {
+                vk::ImageType::TYPE_1D if array => V::TYPE_1D_ARRAY,
+                vk::ImageType::TYPE_1D => V::TYPE_1D,
+                vk::ImageType::TYPE_3D => V::TYPE_3D,
+                _ if array => V::TYPE_2D_ARRAY,
+                _ => V::TYPE_2D,
+            };
+            (ty, 0, if unordered { 1 } else { ALL }, 0, ALL)
+        }
+        (false, 2) => (V::TYPE_1D, field(0), field(1), 0, 1),
+        (false, 3) => (V::TYPE_1D_ARRAY, field(0), field(1), field(2), field(3)),
+        (false, 4) => (V::TYPE_2D, field(0), field(1), 0, 1),
+        (false, 5) => (V::TYPE_2D_ARRAY, field(0), field(1), field(2), field(3)),
+        (false, 6) => (V::TYPE_2D, 0, 1, 0, 1),
+        (false, 7) => (V::TYPE_2D_ARRAY, 0, 1, field(0), field(1)),
+        (false, 8) => (V::TYPE_3D, field(0), field(1), 0, 1),
+        (false, 9) => (V::CUBE, field(0), field(1), 0, 6),
+        (false, 10) => {
+            let cubes = field(3);
+            let layers = if cubes == ALL {
+                ALL
+            } else {
+                cubes.checked_mul(6).ok_or("too many cubes")?
+            };
+            (V::CUBE_ARRAY, field(0), field(1), field(2), layers)
+        }
+        (true, 2) => (V::TYPE_1D, field(0), 1, 0, 1),
+        (true, 3) => (V::TYPE_1D_ARRAY, field(0), 1, field(1), field(2)),
+        (true, 4) => (V::TYPE_2D, field(0), 1, 0, 1),
+        (true, 5) => (V::TYPE_2D_ARRAY, field(0), 1, field(1), field(2)),
+        (true, 8) => {
+            let depth = (image.extent.depth >> field(0).min(31)).max(1);
+            let (first, size) = (field(1), field(2));
+            if first != 0 || (size != ALL && size < depth) {
+                return Err("an unordered view of part of a 3-D texture's slices");
+            }
+            (V::TYPE_3D, field(0), 1, 0, 1)
+        }
+        _ => return Err("not a view of a texture of this kind"),
+    };
+    let wants_ms = if dimension == 0 {
+        multisampled
+    } else {
+        !unordered && matches!(dimension, 6 | 7)
+    };
+    if wants_ms != multisampled {
+        return Err("the view's sample count is not the texture's");
+    }
+    let fits = match view_type {
+        V::TYPE_1D | V::TYPE_1D_ARRAY => image.image_type == vk::ImageType::TYPE_1D,
+        V::TYPE_3D => three_d,
+        _ => image.image_type == vk::ImageType::TYPE_2D,
+    };
+    if !fits {
+        return Err("the view's dimension is not the texture's");
+    }
+    if base_mip >= image.mips || mips == 0 {
+        return Err("a view of mips the texture does not have");
+    }
+    let mips = if mips == ALL {
+        image.mips - base_mip
+    } else {
+        mips.min(image.mips - base_mip)
+    };
+    let (base_layer, layers) = if three_d {
+        (0, 1)
+    } else {
+        if base_layer >= image.layers || layers == 0 {
+            return Err("a view of layers the texture does not have");
+        }
+        let left = image.layers - base_layer;
+        (
+            base_layer,
+            if layers == ALL {
+                left
+            } else {
+                layers.min(left)
+            },
+        )
+    };
+    let layers = match view_type {
+        V::CUBE if layers != 6 => return Err("a cube of other than six faces"),
+        V::CUBE_ARRAY => layers - layers % 6,
+        _ => layers,
+    };
+    if matches!(view_type, V::CUBE | V::CUBE_ARRAY) && (layers == 0 || !cube_compatible(image)) {
+        return Err("a cube of a texture that is no cube");
+    }
+    Ok(Look {
+        view_type,
+        format,
+        components: if unordered {
+            [vk::ComponentSwizzle::IDENTITY; 4]
+        } else {
+            components_of(words.map_or(0, |w| w[2]))
+        },
+        base_mip,
+        mips,
+        base_layer,
+        layers,
+        aspect,
+        storage: unordered,
+    })
+}
+
+// ---- the reverse map ----------------------------------------------------
+
+/// What a texture slot was written with: the record (so [`repoint`] can
+/// decode it again), the texture it names and the image it shows now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Named {
+    key: TexKey,
+    view: View,
+    unordered: bool,
+    /// The `VkTexture` it was made against (0: none was, a null).
+    texture_id: u64,
+    /// The image the heap slot names (`None`: a null of its kind).
+    image: Option<vk::Image>,
+}
+
+/// The slots of one texture key.
+#[derive(Default)]
+struct KeySlots {
+    /// The texture they were written against (0: none yet).
+    id: u64,
+    slots: BTreeSet<u32>,
+    /// How many of them hold a null for want of a texture.
+    pending: u32,
+}
+
+/// TexKey → the slots whose records name it, and each slot's entry. Slots
+/// that name no texture (buffers, nulls without a key) are in neither map.
+#[derive(Default)]
+struct Rev {
+    by_slot: HashMap<u32, Named>,
+    by_key: HashMap<TexKey, KeySlots>,
+    /// The size at which the next sweep of released textures runs.
+    prune_at: usize,
+}
+
+impl Rev {
+    /// `slot` holds `n` now.
+    fn set(&mut self, slot: u32, n: Named) {
+        self.remove(slot);
+        let ent = self.by_key.entry(n.key).or_default();
+        if n.texture_id != 0 {
+            if ent.id != 0 && ent.id != n.texture_id {
+                // Another texture of this key: the slots of the one that went
+                // were nulled when it retired.
+                for s in std::mem::take(&mut ent.slots) {
+                    self.by_slot.remove(&s);
+                }
+                ent.pending = 0;
+            }
+            ent.id = n.texture_id;
+        }
+        ent.slots.insert(slot);
+        ent.pending += u32::from(n.image.is_none());
+        self.by_slot.insert(slot, n);
+    }
+
+    /// `slot` names no texture any more.
+    fn remove(&mut self, slot: u32) -> Option<Named> {
+        let n = self.by_slot.remove(&slot)?;
+        if let Some(ent) = self.by_key.get_mut(&n.key) {
+            ent.slots.remove(&slot);
+            ent.pending = ent.pending.saturating_sub(u32::from(n.image.is_none()));
+            if ent.slots.is_empty() {
+                self.by_key.remove(&n.key);
+            }
+        }
+        Some(n)
+    }
+
+    /// The slots that name `key`, ascending.
+    fn slots_of(&self, key: &TexKey) -> Vec<u32> {
+        self.by_key
+            .get(key)
+            .map(|e| e.slots.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    fn has_pending(&self, key: &TexKey) -> bool {
+        self.by_key.get(key).is_some_and(|e| e.pending > 0)
+    }
+
+    /// What a copy of `count` slots from `from` to `to` does to the map:
+    /// the entries of the sources are copied, the destinations that had one
+    /// and whose source has none lose it. Returns, per destination slot, what
+    /// the view cache's index must do.
+    fn copy(&mut self, to: u32, from: u32, count: u32) -> Vec<IndexOp> {
+        // Sources first: the runs may overlap.
+        let sources: Vec<Option<Named>> = (0..count)
+            .map(|i| self.by_slot.get(&(from + i)).cloned())
+            .collect();
+        let mut effects = Vec::new();
+        for (i, source) in sources.into_iter().enumerate() {
+            let dst = to + i as u32;
+            match source {
+                Some(n) => {
+                    effects.push(match n.image {
+                        Some(image) => IndexOp::Note(image, dst, image_kind(n.unordered)),
+                        None => IndexOp::Clear(dst),
+                    });
+                    self.set(dst, n);
+                }
+                None => {
+                    if self.remove(dst).is_some() {
+                        effects.push(IndexOp::Clear(dst));
+                    }
+                }
+            }
+        }
+        effects
+    }
+
+    /// Drops every entry of `key`.
+    fn drop_key(&mut self, key: &TexKey) -> usize {
+        let Some(ent) = self.by_key.remove(key) else {
+            return 0;
+        };
+        for s in &ent.slots {
+            self.by_slot.remove(s);
+        }
+        ent.slots.len()
+    }
+}
+
+/// What a change of the reverse map asks of the view cache's index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IndexOp {
+    /// The slot names this image now.
+    Note(vk::Image, u32, NullKind),
+    /// The slot names no image.
+    Clear(u32),
+}
+
+fn rev() -> MutexGuard<'static, Rev> {
+    static REV: OnceLock<Mutex<Rev>> = OnceLock::new();
+    REV.get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn image_kind(unordered: bool) -> NullKind {
+    if unordered {
+        NullKind::StorageImage
+    } else {
+        NullKind::SampledImage
+    }
+}
+
+fn is_image_kind(k: NullKind) -> bool {
+    matches!(k, NullKind::SampledImage | NullKind::StorageImage)
+}
+
+/// A slot that held an image is written with something that is not one:
+/// the reverse map and the view cache's index let go of it. Before the new
+/// descriptor is stored (a repoint cannot write an image over it after), and
+/// only for a slot whose kind says it held one.
+fn leave_image(b: &Backend, slot: u32, before: Option<NullKind>) {
+    if before.is_some_and(is_image_kind) {
+        let mut rev = rev();
+        rev.remove(slot);
+        b.views.slot_cleared(slot);
+    }
+}
+
+// ---- texture views -------------------------------------------------------
+
+/// The texture a view record names: its key, description and title address.
+struct Source {
+    key: TexKey,
+    desc: victory_decode::texture::Desc,
+    address: u64,
+}
+
+/// The ten words of a texture view's description (none: the resource's own).
+fn view_words(view: &View) -> Option<[u32; 10]> {
+    match view {
+        View::Shader(_, d) | View::Unordered(_, _, d) => *d,
+        View::Placed(_, _, d) => d[..10].try_into().ok(),
+        _ => None,
+    }
+}
+
+/// The resource `view` is of and how `vk_tex` keys it (the resource, as the
+/// recorder will: [`vk_tex::TexKey::Resource`](crate::vk_tex)). A placed view
+/// names its memory and description: the resource made for that memory
+/// (`resource::texture_at`, made on first use as the D3D12 host does).
+fn texture_source(view: &View) -> Option<Source> {
+    let resource = match view {
+        View::Shader(r, _) | View::Unordered(r, _, _) if *r != 0 => *r,
+        View::Placed(_, resource, desc) if resource[0] != 1 => {
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            crate::resource::texture_at(address, resource)? as usize
+        }
+        _ => return None,
+    };
+    let (data, description) = crate::resource::texture_memory(resource as This)?;
+    Some(Source {
+        key: TexKey::Resource(resource),
+        desc: description.plain(),
+        address: data as u64,
+    })
+}
+
+/// What writing a texture slot came to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fill {
+    /// The image's descriptor.
+    Image(vk::Image),
+    /// No texture could be made: a null.
+    Pending,
+    /// The texture cannot show the record: a null.
+    Unsupported,
+}
+
+/// Logs the first few views a texture cannot show.
+fn say_unsupported(why: &str) {
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    if SEEN.fetch_add(1, Relaxed) < 16 {
+        tracing::warn!(
+            why,
+            "vk: a texture view the texture cannot show (logged for the first 16)"
+        );
+    }
+}
+
+/// A null of `kind` into `slot`, which names no image now.
+fn null_slot(b: &Backend, slot: u32, kind: NullKind, old: &mut Option<Range>) {
+    match b.heap.write_null(slot, kind) {
+        Ok(o) => *old = o,
+        Err(e) => refused(&e),
+    }
+    b.views.slot_cleared(slot);
+}
+
+/// The slot `slot` of the view heap shows `view` of texture `t` (none: no
+/// texture): its image descriptor, noted in the view cache's index first, or
+/// a null of the view's kind. `old` gets the title range the slot named
+/// before (a buffer's: the caller unpins it). The caller holds the reverse
+/// map and the texture alive.
+fn fill(
+    b: &Backend,
+    slot: u32,
+    view: &View,
+    unordered: bool,
+    t: Option<&VkTexture>,
+    old: &mut Option<Range>,
+) -> Fill {
+    let kind = image_kind(unordered);
+    let Some(t) = t else {
+        null_slot(b, slot, kind, old);
+        return Fill::Pending;
+    };
+    let texture = t.texture();
+    let looked = match look(view_words(view).as_ref(), unordered, &texture.desc) {
+        Ok(l) => l,
+        Err(why) => {
+            say_unsupported(why);
+            null_slot(b, slot, kind, old);
+            return Fill::Unsupported;
+        }
+    };
+    // (The frame stamp only ages ring views out; an image's is not one.)
+    let bytes = match b.views.get(&b.dev, &looked.view_desc(texture.image), 0) {
+        Ok((_, bytes)) => bytes,
+        Err(e) => {
+            refused(&e);
+            null_slot(b, slot, kind, old);
+            return Fill::Unsupported;
+        }
+    };
+    // The index first: a slot that named another image moves, so that image's
+    // forget cannot null what is stored next.
+    b.views.note_slot(texture.image, slot, kind);
+    match b.heap.write_image(slot, &bytes) {
+        Ok(o) => {
+            *old = o;
+            Fill::Image(texture.image)
+        }
+        Err(e) => {
+            refused(&e);
+            null_slot(b, slot, kind, old);
+            Fill::Unsupported
+        }
+    }
+}
+
+/// Writes the image descriptor of the texture `view` names (a shader view, or
+/// an unordered one if `unordered`) into `slot` and notes the slot with
+/// `ViewCache::note_slot`; the reverse map keeps the slot under the texture's
+/// key. True if it wrote the descriptor. Otherwise it left a null of the
+/// slot's kind: counted as pending when no texture could be made (the map
+/// keeps the slot, and the next [`repoint`] of the key fills it), as
+/// unsupported when the texture cannot show the record.
 pub(crate) fn texture_view(_b: &Backend, _slot: u32, _view: &View, _unordered: bool) -> bool {
-    false
+    // (The header is P3's, locked; the names are as the body reads them.)
+    let (b, slot, view, unordered) = (_b, _slot, _view, _unordered);
+    let source = texture_source(view);
+    // The texture, made on first use, with no lock of ours held.
+    let texture = source.as_ref().and_then(|s| {
+        crate::vk_tex::register();
+        let table = crate::vk_tex::global();
+        table
+            .lookup(&s.key)
+            .or_else(|| table.get_or_create(s.key, &s.desc, s.address).ok())
+    });
+    let mut old = None;
+    let (filled, adopt) = {
+        let mut rev = rev();
+        let filled = fill(b, slot, view, unordered, texture.as_deref(), &mut old);
+        match &source {
+            Some(s) => rev.set(
+                slot,
+                Named {
+                    key: s.key,
+                    view: view.clone(),
+                    unordered,
+                    texture_id: texture.as_ref().map_or(0, |t| t.id()),
+                    image: match filled {
+                        Fill::Image(i) => Some(i),
+                        _ => None,
+                    },
+                },
+            ),
+            None => {
+                rev.remove(slot);
+            }
+        }
+        // Slots of this texture that waited for it are filled now.
+        let adopt = matches!(filled, Fill::Image(_))
+            && source.as_ref().is_some_and(|s| rev.has_pending(&s.key));
+        (filled, adopt)
+    };
+    if let Some(o) = old {
+        b.engine.unpin(o);
+    }
+    match filled {
+        Fill::Image(_) => count_tex(T_VIEWS, 1),
+        Fill::Pending => count(TEXTURES_PENDING, 1),
+        Fill::Unsupported => count_tex(T_UNSUPPORTED, 1),
+    }
+    if adopt && let (Some(s), Some(t)) = (&source, &texture) {
+        repoint(s.key, t);
+    }
+    prune_if_large();
+    matches!(filled, Fill::Image(_))
+}
+
+/// The texture of `key` is now `t` (WP-20b's grow and shrink: the same
+/// texture on another image; also a texture made after slots named it): every
+/// slot that names the key is decoded again against `t.texture()`. For each,
+/// the view cache's index moves to the new image first, so that
+/// `forget_image` of the old one finds none of them, and then the new
+/// descriptor is stored. A no-op for a key no slot names. The caller keeps `t`
+/// alive; it takes no lock but the reverse map's.
+pub(crate) fn repoint(key: TexKey, t: &VkTexture) {
+    let Some(b) = active() else { return };
+    let mut old = Vec::new();
+    let mut rewritten = 0u64;
+    {
+        let mut rev = rev();
+        let slots = rev.slots_of(&key);
+        if slots.is_empty() {
+            return;
+        }
+        // The key is `t`'s from here (its slots are not another texture's).
+        if let Some(ent) = rev.by_key.get_mut(&key) {
+            ent.id = t.id();
+        }
+        for slot in slots {
+            let Some(n) = rev.by_slot.get(&slot).cloned() else {
+                continue;
+            };
+            let mut o = None;
+            let filled = fill(b, slot, &n.view, n.unordered, Some(t), &mut o);
+            old.extend(o);
+            rev.set(
+                slot,
+                Named {
+                    texture_id: t.id(),
+                    image: match filled {
+                        Fill::Image(i) => Some(i),
+                        _ => None,
+                    },
+                    ..n
+                },
+            );
+            match filled {
+                Fill::Image(_) => count_tex(T_VIEWS, 1),
+                _ => count_tex(T_UNSUPPORTED, 1),
+            }
+            rewritten += 1;
+        }
+    }
+    for o in old {
+        b.engine.unpin(o);
+    }
+    count_tex(T_REPOINTS, 1);
+    count_tex(T_REPOINTED, rewritten);
+}
+
+/// The texture of `key` was released (`Drop for Resource`, step 3 of
+/// [`crate::vk_tex::Textures::release`]): its slots leave the reverse map at
+/// once, so a texture made later under the same key (the resource object's
+/// address is reused) never adopts them, and a swap's `repoint` of the key
+/// finds nothing. The slots themselves are nulled by the texture's retire.
+pub(crate) fn forget_key(key: TexKey) {
+    let dropped = rev().drop_key(&key);
+    count_tex(T_PRUNED, dropped as u64);
+}
+
+/// Sweeps the reverse map of the slots of released textures when it has
+/// doubled since the last sweep: a texture the title released has its slots
+/// nulled by its retire, and nothing else says so here.
+fn prune_if_large() {
+    {
+        let mut rev = rev();
+        if rev.prune_at == 0 {
+            rev.prune_at = 4096;
+        }
+        if rev.by_slot.len() < rev.prune_at {
+            return;
+        }
+    }
+    prune();
+}
+
+/// The sweep: every key whose texture is not the live one of that key any
+/// more loses its slots.
+fn prune() {
+    let keys: Vec<(TexKey, u64)> = rev()
+        .by_key
+        .iter()
+        .filter(|(_, e)| e.id != 0)
+        .map(|(k, e)| (*k, e.id))
+        .collect();
+    let table = crate::vk_tex::global();
+    let dead: Vec<(TexKey, u64)> = keys
+        .into_iter()
+        .filter(|(k, id)| table.lookup(k).is_none_or(|t| t.id() != *id))
+        .collect();
+    let mut rev = rev();
+    let mut dropped = 0;
+    for (k, id) in dead {
+        if rev.by_key.get(&k).is_some_and(|e| e.id == id) {
+            dropped += rev.drop_key(&k);
+        }
+    }
+    rev.prune_at = (rev.by_slot.len() * 2).max(4096);
+    count_tex(T_PRUNED, dropped as u64);
 }
 
 /// A view record `view` (none: the record names no live view) of the view
@@ -642,6 +1540,7 @@ fn write_view(b: &Backend, index: u32, view: Option<View>) {
         // Not a view of ours (never written, or a view that went): the slot
         // reads a null of the kind it held; one that held nothing is left.
         if let Some(kind) = before {
+            leave_image(b, index, before);
             put_null(b, index, kind);
             if is_buffer_view(kind) {
                 b.strides.clear(index);
@@ -651,9 +1550,15 @@ fn write_view(b: &Backend, index: u32, view: Option<View>) {
     };
     let buffer_base =
         |r: usize| crate::resource::buffer_bytes(r as This).map(|(base, _)| base as u64);
+    let planned = plan(&view, buffer_base);
+    // A slot that named an image and is to name something else lets go of
+    // the image first (P3b), before the new descriptor is stored.
+    if !matches!(planned, Plan::Texture { .. } | Plan::Sampler) {
+        leave_image(b, index, before);
+    }
     // The kind the slot holds afterwards, and its strides entry if it is a
     // buffer view.
-    let (now, strides) = match plan(&view, buffer_base) {
+    let (now, strides) = match planned {
         Plan::Cbv { address, size } => {
             let len = u64::from(size);
             let wrote = len > 0
@@ -700,16 +1605,9 @@ fn write_view(b: &Backend, index: u32, view: Option<View>) {
             (kind, Some((stride, address)))
         }
         Plan::Texture { unordered } => {
-            let kind = if unordered {
-                NullKind::StorageImage
-            } else {
-                NullKind::SampledImage
-            };
-            if !texture_view(b, index, &view, unordered) {
-                count(TEXTURES_PENDING, 1);
-                null_of(b, index, kind);
-            }
-            (kind, None)
+            // The image descriptor, or a null of the kind (counted).
+            texture_view(b, index, &view, unordered);
+            (image_kind(unordered), None)
         }
         Plan::Sampler => {
             // A sampler in the view heap: nothing a shader reads there.
@@ -786,6 +1684,22 @@ pub(crate) fn copy_views(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
         return false;
     }
     let Some(b) = active() else { return true };
+    // The runs are inside the heap (what `copy_slots` checks, and the tables'
+    // size) or this is not ours to copy.
+    let slots = u64::from(b.heap.slots);
+    if u64::from(to) + u64::from(count_) > slots || u64::from(from) + u64::from(count_) > slots {
+        return false;
+    }
+    // P3b: when a slot of either run names an image, the reverse map and the
+    // view cache's index follow the copy, and a repoint must not interleave
+    // with it: the map is held across the copy.
+    let t = table(false);
+    let (n, first, second) = (count_ as usize, from as usize, to as usize);
+    let names_image = (0..n).any(|i| {
+        let named = |slot: usize| kind_from(t.kinds[slot].load(Relaxed)).is_some_and(is_image_kind);
+        named(first + i) || named(second + i)
+    });
+    let mut texture_map = names_image.then(rev);
     let Ok(old) = b.heap.copy_slots(to, from, count_) else {
         return false;
     };
@@ -799,10 +1713,16 @@ pub(crate) fn copy_views(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
         b.engine.unpin(r);
     }
     b.strides.copy_slots(to, from, count_);
+    if let Some(map) = texture_map.as_mut() {
+        for op in map.copy(to, from, count_) {
+            match op {
+                IndexOp::Note(image, slot, kind) => b.views.note_slot(image, slot, kind),
+                IndexOp::Clear(slot) => b.views.slot_cleared(slot),
+            }
+        }
+    }
+    drop(texture_map);
     // The slots' kinds and last seen records follow (the bytes are the same).
-    let t = table(false);
-    let (n, first, second) = (count_ as usize, from as usize, to as usize);
-    // (copy_slots checked both runs against the vk heap, which is the table's size)
     let kinds: Vec<u8> = t.kinds[first..first + n]
         .iter()
         .map(|k| k.load(Relaxed))
@@ -839,6 +1759,7 @@ pub(crate) fn sampler_at(index: u32) -> Option<SamplerDesc> {
 mod tests {
     use super::*;
     use crate::object::{HRESULT, Iid, S_OK, slot};
+    use ash::vk::Handle;
     use victory_vk::desc::heap::{ADDRESSES_AT, STRIDES_BYTES};
 
     const MIB: usize = 1 << 20;
@@ -1150,6 +2071,720 @@ mod tests {
             assert_eq!(kind_from(code(k)), Some(k));
         }
         assert!(is_buffer_view(NullKind::Storage) && !is_buffer_view(NullKind::Uniform));
+    }
+
+    // ---- P3b: samplers, formats, texture views, the reverse map (CPU) ----
+
+    /// P4's `vkpipe::sampler_desc` as it was before P3b (its own mapping),
+    /// kept here as the reference the shared function must equal.
+    fn p4_static_sampler(s: &StaticSampler) -> Result<SamplerDesc, ()> {
+        use vk::SamplerAddressMode as A;
+        let address = |v: u32| match v {
+            1 => Ok(A::REPEAT),
+            2 => Ok(A::MIRRORED_REPEAT),
+            3 => Ok(A::CLAMP_TO_EDGE),
+            4 => Ok(A::CLAMP_TO_BORDER),
+            5 => Ok(A::MIRROR_CLAMP_TO_EDGE),
+            _ => Err(()),
+        };
+        let compare_op = |v: u32| match v {
+            1..=8 => Ok(vk::CompareOp::from_raw(v as i32 - 1)),
+            _ => Err(()),
+        };
+        let linear = |bit: u32| {
+            if s.filter >> bit & 1 != 0 {
+                vk::Filter::LINEAR
+            } else {
+                vk::Filter::NEAREST
+            }
+        };
+        let reduction = s.filter >> 7 & 3;
+        let anisotropic = s.filter & 0x40 != 0;
+        Ok(SamplerDesc {
+            mag: linear(2),
+            min: linear(4),
+            mip: if s.filter & 1 != 0 {
+                vk::SamplerMipmapMode::LINEAR
+            } else {
+                vk::SamplerMipmapMode::NEAREST
+            },
+            address: [
+                address(s.address[0])?,
+                address(s.address[1])?,
+                address(s.address[2])?,
+            ],
+            mip_bias: s.mip_lod_bias.to_bits(),
+            max_anisotropy: if anisotropic {
+                s.max_anisotropy.max(1)
+            } else {
+                1
+            },
+            compare: if reduction == 1 {
+                Some(compare_op(s.comparison)?)
+            } else {
+                None
+            },
+            min_lod: s.min_lod.to_bits(),
+            max_lod: s.max_lod.to_bits(),
+            border: match s.border {
+                0 => vk::BorderColor::FLOAT_TRANSPARENT_BLACK,
+                1 => vk::BorderColor::FLOAT_OPAQUE_BLACK,
+                2 => vk::BorderColor::FLOAT_OPAQUE_WHITE,
+                3 => vk::BorderColor::INT_OPAQUE_BLACK,
+                4 => vk::BorderColor::INT_OPAQUE_WHITE,
+                _ => return Err(()),
+            },
+            border_rgba: None,
+            reduction: match reduction {
+                2 => vk::SamplerReductionMode::MIN,
+                3 => vk::SamplerReductionMode::MAX,
+                _ => vk::SamplerReductionMode::WEIGHTED_AVERAGE,
+            },
+            unnormalized: false,
+        })
+    }
+
+    // P3b, vk-lead 12-02: P4's immediate samplers go through the shared
+    // mapping and give what they gave before, over the filters, address modes,
+    // comparison functions, border colors and anisotropy counts of D3D12 (and
+    // refuse what they refused); and a static and a dynamic sampler with the
+    // same state are the same sampler.
+    #[test]
+    fn vk_cpu_static_samplers_share_the_one_mapping() {
+        let filters = [
+            0x00, 0x01, 0x04, 0x05, 0x10, 0x14, 0x15, 0x55, 0x95, 0x115, 0x195, 0x80, 0x100, 0x180,
+        ];
+        let addresses = [
+            [1, 1, 1],
+            [1, 2, 3],
+            [4, 4, 4],
+            [5, 3, 2],
+            [0, 1, 1],
+            [1, 6, 1],
+            [1, 1, 7],
+        ];
+        let mut cases = 0;
+        for filter in filters {
+            for address in addresses {
+                for comparison in [0, 1, 4, 8, 9] {
+                    for border in 0..=5 {
+                        for max_anisotropy in [0, 1, 8, 16] {
+                            let s = StaticSampler {
+                                filter,
+                                address,
+                                mip_lod_bias: -0.5,
+                                max_anisotropy,
+                                comparison,
+                                border,
+                                min_lod: 0.25,
+                                max_lod: 9.0,
+                            };
+                            let shared = static_sampler_desc(&s).map_err(|_| ());
+                            assert_eq!(shared, p4_static_sampler(&s), "{s:?}");
+                            cases += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 14 * 7 * 5 * 6 * 4);
+        // One thing differs, for a filter D3D12 does not define (anisotropic
+        // with the linear bits clear): the anisotropic filter's taps are linear.
+        let odd = StaticSampler {
+            filter: 0x40,
+            address: [1, 1, 1],
+            mip_lod_bias: 0.0,
+            max_anisotropy: 4,
+            comparison: 1,
+            border: 0,
+            min_lod: 0.0,
+            max_lod: 1.0,
+        };
+        let d = static_sampler_desc(&odd).unwrap();
+        assert_eq!(
+            (d.mag, d.min, d.max_anisotropy),
+            (vk::Filter::LINEAR, vk::Filter::LINEAR, 4)
+        );
+        // The 13-word record of the same state: the same sampler, where the
+        // border color is the one the record names or no axis uses it.
+        let fixed: [(u32, [f32; 4]); 3] = [
+            (0, [0.0, 0.0, 0.0, 0.0]),
+            (1, [0.0, 0.0, 0.0, 1.0]),
+            (2, [1.0, 1.0, 1.0, 1.0]),
+        ];
+        for filter in filters {
+            for address in [[1, 2, 3], [4, 1, 1], [5, 5, 4]] {
+                for (border, rgba) in fixed {
+                    let s = StaticSampler {
+                        filter,
+                        address,
+                        mip_lod_bias: 0.5,
+                        max_anisotropy: 8,
+                        comparison: 3,
+                        border,
+                        min_lod: 0.0,
+                        max_lod: 12.0,
+                    };
+                    let mut w = [0u32; 13];
+                    w[0] = filter;
+                    w[1..4].copy_from_slice(&address);
+                    w[4] = 0.5f32.to_bits();
+                    w[5] = 8;
+                    w[6] = 3;
+                    for (i, c) in rgba.iter().enumerate() {
+                        w[7 + i] = c.to_bits();
+                    }
+                    w[12] = 12.0f32.to_bits();
+                    let mut stat = static_sampler_desc(&s).unwrap();
+                    let dynamic = sampler_desc(&sampler_of_d3d(&w));
+                    if !address.contains(&4) {
+                        stat.border = vk::BorderColor::FLOAT_TRANSPARENT_BLACK;
+                    }
+                    assert_eq!(stat, dynamic, "{s:?}");
+                }
+            }
+        }
+    }
+
+    /// A 2-D resource description of the title's: `format`, `mips` and
+    /// `flags`.
+    fn plain_desc(format: u32, mips: u16, flags: u32) -> victory_decode::texture::Desc {
+        victory_decode::texture::Desc {
+            dimension: 3,
+            alignment: 0,
+            width: 64,
+            height: 64,
+            depth_or_array_size: 1,
+            mip_levels: mips,
+            format,
+            sample_count: 1,
+            layout: 0,
+            flags,
+        }
+    }
+
+    // P3b, vk-lead 12-02: a view names its format the way `vk_tex` made the
+    // image with it (`pc_format`, then `fmt::from_dxgi`), never another way:
+    // the console's 118-120 are 45-47 in both, and no format is the image's.
+    #[test]
+    fn vk_cpu_view_formats_are_the_ones_the_image_was_made_with() {
+        for format in [28u32, 29, 40, 45, 53, 67, 86, 98, 115, 118, 119, 120] {
+            let Ok((td, _)) = crate::vk_tex::texture_desc(&plain_desc(format, 1, 0), 0x1000) else {
+                continue;
+            };
+            assert_eq!(td.dxgi, view_dxgi(td.dxgi, format), "format {format}");
+            assert_eq!(td.dxgi, victory_decode::format::pc_format(format));
+            assert_eq!(view_dxgi(td.dxgi, 0), td.dxgi, "no format: the image's own");
+            // The image's Vulkan format is the one a view of it names.
+            let image = fmt::from_dxgi(td.dxgi).expect("a mapped format").vk;
+            let (view, _) = view_format(td.dxgi, format, false).expect("the format's own view");
+            assert_eq!(view, image, "format {format}");
+        }
+        // The console's depth formats stand in as they do for the image.
+        assert_eq!([118, 119, 120].map(|f| view_dxgi(45, f)), [45, 46, 47]);
+    }
+
+    /// A colour image of `dxgi`: 2-D, `size` square, `mips` mips, `layers` layers.
+    fn image_2d(dxgi: u32, size: u32, mips: u32, layers: u32) -> tex::TextureDesc {
+        tex::TextureDesc {
+            dxgi,
+            image_type: vk::ImageType::TYPE_2D,
+            extent: vk::Extent3D {
+                width: size,
+                height: size,
+                depth: 1,
+            },
+            mips,
+            layers,
+            samples: vk::SampleCountFlags::TYPE_1,
+            usage: vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE,
+            source: None,
+        }
+    }
+
+    /// A shader view's ten words: format, dimension, component mapping, a
+    /// pad, then the dimension's fields.
+    fn srv_look(format: u32, dimension: u32, mapping: u32, fields: [u32; 6]) -> [u32; 10] {
+        let mut w = [0u32; 10];
+        w[..4].copy_from_slice(&[format, dimension, mapping, 0]);
+        w[4..].copy_from_slice(&fields);
+        w
+    }
+
+    /// An unordered view's: format, dimension, then the fields.
+    fn uav_look(format: u32, dimension: u32, fields: [u32; 8]) -> [u32; 10] {
+        let mut w = [0u32; 10];
+        w[..2].copy_from_slice(&[format, dimension]);
+        w[2..].copy_from_slice(&fields);
+        w
+    }
+
+    // P3b, vk-lead 12-02: a shader view's record becomes a Vulkan view of the
+    // image: its type, its mips and layers (-1 for the rest, counts past the
+    // end cut, 0 and starts past the end refused), its format within the
+    // image's family and its component mapping.
+    #[test]
+    fn vk_cpu_texture_looks_decode_the_view_records() {
+        use vk::ImageViewType as V;
+        const DEFAULT: u32 = 0x1688;
+        let rgba = image_2d(28, 256, 9, 1);
+        let l = look(
+            Some(&srv_look(28, 4, DEFAULT, [0, ALL, 0, 0, 0, 0])),
+            false,
+            &rgba,
+        )
+        .unwrap();
+        assert_eq!(
+            l,
+            Look {
+                view_type: V::TYPE_2D,
+                format: vk::Format::R8G8B8A8_UNORM,
+                components: [vk::ComponentSwizzle::IDENTITY; 4],
+                base_mip: 0,
+                mips: 9,
+                base_layer: 0,
+                layers: 1,
+                aspect: vk::ImageAspectFlags::COLOR,
+                storage: false
+            }
+        );
+        // The view cache's key is the look, over an image.
+        let key = l.view_desc(vk::Image::from_raw(7));
+        assert_eq!(
+            (key.image.as_raw(), key.mips, key.twin, key.ring),
+            (7, 9, false, None)
+        );
+        // Mips: from 2, three of them; past the end cut; none, or none left, refused.
+        let mips = |first: u32, count: u32| {
+            look(
+                Some(&srv_look(28, 4, DEFAULT, [first, count, 0, 0, 0, 0])),
+                false,
+                &rgba,
+            )
+            .map(|l| (l.base_mip, l.mips))
+        };
+        assert_eq!(mips(2, 3), Ok((2, 3)));
+        assert_eq!(mips(7, 5), Ok((7, 2)));
+        assert!(mips(9, 1).is_err() && mips(0, 0).is_err());
+        // A format of the family: sRGB reads the same image; another family does not.
+        let srgb = look(
+            Some(&srv_look(29, 4, DEFAULT, [0, 1, 0, 0, 0, 0])),
+            false,
+            &rgba,
+        );
+        assert_eq!(srgb.unwrap().format, vk::Format::R8G8B8A8_SRGB);
+        assert!(
+            look(
+                Some(&srv_look(91, 4, DEFAULT, [0, 1, 0, 0, 0, 0])),
+                false,
+                &rgba
+            )
+            .is_err()
+        );
+        assert!(
+            look(
+                Some(&srv_look(56, 4, DEFAULT, [0, 1, 0, 0, 0, 0])),
+                false,
+                &rgba
+            )
+            .is_err()
+        );
+        // Components: the default and none are the identity; a swizzle and
+        // the constants are carried.
+        let comps = |m: u32| {
+            look(Some(&srv_look(28, 4, m, [0, 1, 0, 0, 0, 0])), false, &rgba)
+                .unwrap()
+                .components
+        };
+        use vk::ComponentSwizzle as C;
+        assert_eq!(comps(0), [C::IDENTITY; 4]);
+        assert_eq!(comps(DEFAULT), [C::IDENTITY; 4]);
+        assert_eq!(
+            comps(0x1000 | 3 | 2 << 3 | 1 << 6 | 3 << 9),
+            [C::A, C::B, C::G, C::IDENTITY]
+        );
+        assert_eq!(
+            comps(0x1000 | 1 << 3 | 2 << 6 | 5 << 9),
+            [C::IDENTITY, C::IDENTITY, C::IDENTITY, C::ONE]
+        );
+        // (Component 1 reads source 0, 2 is zero, 3 reads source 0.)
+        assert_eq!(comps(0x1000 | 4 << 6), [C::IDENTITY, C::R, C::ZERO, C::R]);
+        // Arrays: the faces, -1 for the rest, a start past the end, none.
+        let array = image_2d(28, 256, 3, 7);
+        let layers = |first: u32, count: u32| {
+            look(
+                Some(&srv_look(28, 5, DEFAULT, [0, ALL, first, count, 0, 0])),
+                false,
+                &array,
+            )
+            .map(|l| (l.view_type, l.base_layer, l.layers))
+        };
+        assert_eq!(layers(1, 3), Ok((V::TYPE_2D_ARRAY, 1, 3)));
+        assert_eq!(layers(2, ALL), Ok((V::TYPE_2D_ARRAY, 2, 5)));
+        assert_eq!(layers(5, 9), Ok((V::TYPE_2D_ARRAY, 5, 2)));
+        assert!(layers(7, 1).is_err() && layers(0, 0).is_err());
+        // A plain 2-D view of an array shows its first layer.
+        let one = look(
+            Some(&srv_look(28, 4, DEFAULT, [0, ALL, 0, 0, 0, 0])),
+            false,
+            &array,
+        );
+        assert_eq!(one.map(|l| (l.view_type, l.layers)), Ok((V::TYPE_2D, 1)));
+        // Cubes: six faces of a square image, a cube array in whole cubes.
+        let cube = |dimension: u32, fields: [u32; 6], image: &tex::TextureDesc| {
+            look(
+                Some(&srv_look(28, dimension, DEFAULT, fields)),
+                false,
+                image,
+            )
+            .map(|l| (l.view_type, l.base_layer, l.layers))
+        };
+        assert_eq!(cube(9, [0, ALL, 0, 0, 0, 0], &array), Ok((V::CUBE, 0, 6)));
+        assert!(cube(9, [0, ALL, 0, 0, 0, 0], &image_2d(28, 256, 3, 5)).is_err());
+        let wide = tex::TextureDesc {
+            extent: vk::Extent3D {
+                width: 512,
+                height: 256,
+                depth: 1,
+            },
+            ..image_2d(28, 256, 3, 12)
+        };
+        assert!(cube(9, [0, ALL, 0, 0, 0, 0], &wide).is_err(), "not square");
+        assert_eq!(
+            cube(10, [0, ALL, 0, 1, 0, 0], &image_2d(28, 64, 2, 12)),
+            Ok((V::CUBE_ARRAY, 0, 6))
+        );
+        assert_eq!(
+            cube(10, [0, ALL, 0, ALL, 0, 0], &image_2d(28, 64, 2, 14)),
+            Ok((V::CUBE_ARRAY, 0, 12))
+        );
+        // 1-D and 3-D images, and a dimension that is not the image's.
+        let line = tex::TextureDesc {
+            image_type: vk::ImageType::TYPE_1D,
+            extent: vk::Extent3D {
+                width: 64,
+                height: 1,
+                depth: 1,
+            },
+            layers: 4,
+            ..image_2d(28, 64, 7, 4)
+        };
+        assert_eq!(
+            look(
+                Some(&srv_look(28, 3, DEFAULT, [0, ALL, 1, 2, 0, 0])),
+                false,
+                &line
+            )
+            .map(|l| (l.view_type, l.base_layer, l.layers)),
+            Ok((V::TYPE_1D_ARRAY, 1, 2))
+        );
+        assert!(
+            look(
+                Some(&srv_look(28, 4, DEFAULT, [0, 1, 0, 0, 0, 0])),
+                false,
+                &line
+            )
+            .is_err()
+        );
+        let volume = tex::TextureDesc {
+            image_type: vk::ImageType::TYPE_3D,
+            extent: vk::Extent3D {
+                width: 32,
+                height: 32,
+                depth: 32,
+            },
+            layers: 1,
+            ..image_2d(28, 32, 6, 1)
+        };
+        assert_eq!(
+            look(
+                Some(&srv_look(28, 8, DEFAULT, [1, ALL, 0, 0, 0, 0])),
+                false,
+                &volume
+            )
+            .map(|l| (l.view_type, l.base_mip, l.mips, l.layers)),
+            Ok((V::TYPE_3D, 1, 5, 1))
+        );
+        assert!(
+            look(
+                Some(&srv_look(28, 4, DEFAULT, [0, 1, 0, 0, 0, 0])),
+                false,
+                &volume
+            )
+            .is_err()
+        );
+        // Multisampled: the multisample dimensions only, and the other way round.
+        let ms = tex::TextureDesc {
+            samples: vk::SampleCountFlags::TYPE_4,
+            ..image_2d(28, 64, 1, 1)
+        };
+        assert_eq!(
+            look(Some(&srv_look(28, 6, DEFAULT, [0; 6])), false, &ms).map(|l| l.view_type),
+            Ok(V::TYPE_2D)
+        );
+        assert!(
+            look(
+                Some(&srv_look(28, 4, DEFAULT, [0, 1, 0, 0, 0, 0])),
+                false,
+                &ms
+            )
+            .is_err()
+        );
+        assert!(look(Some(&srv_look(28, 6, DEFAULT, [0; 6])), false, &rgba).is_err());
+        assert!(look(Some(&uav_look(28, 4, [0; 8])), true, &ms).is_err());
+        // No description: the resource's own, every mip and layer.
+        assert_eq!(
+            look(None, false, &array).map(|l| (l.view_type, l.mips, l.layers)),
+            Ok((V::TYPE_2D_ARRAY, 3, 7))
+        );
+        assert_eq!(
+            look(None, false, &rgba).map(|l| (l.view_type, l.mips, l.layers)),
+            Ok((V::TYPE_2D, 9, 1))
+        );
+        // A buffer view (dimension 1) or an acceleration structure is no texture view.
+        assert!(look(Some(&srv_look(28, 1, DEFAULT, [0; 6])), false, &rgba).is_err());
+        assert!(look(Some(&srv_look(28, 11, DEFAULT, [0; 6])), false, &rgba).is_err());
+    }
+
+    // P3b, vk-lead 12-02: an unordered view is one mip of a texture that
+    // allows it (a storage format of one sample, whole 3-D slices), with
+    // the identity mapping; a texture's flags decide which views exist.
+    #[test]
+    fn vk_cpu_unordered_texture_looks_are_one_mip_of_a_storage_texture() {
+        use vk::ImageViewType as V;
+        let rgba = image_2d(28, 256, 9, 1);
+        let l = look(
+            Some(&uav_look(28, 4, [3, 0, 0, 0, 0, 0, 0, 0])),
+            true,
+            &rgba,
+        )
+        .unwrap();
+        assert_eq!(
+            (l.view_type, l.base_mip, l.mips, l.layers, l.storage),
+            (V::TYPE_2D, 3, 1, 1, true)
+        );
+        assert_eq!(l.components, [vk::ComponentSwizzle::IDENTITY; 4]);
+        let array = image_2d(28, 64, 4, 6);
+        assert_eq!(
+            look(
+                Some(&uav_look(28, 5, [1, 2, 3, 0, 0, 0, 0, 0])),
+                true,
+                &array
+            )
+            .map(|l| (l.view_type, l.base_mip, l.mips, l.base_layer, l.layers)),
+            Ok((V::TYPE_2D_ARRAY, 1, 1, 2, 3))
+        );
+        // No description: mip 0, every layer.
+        assert_eq!(
+            look(None, true, &array).map(|l| (l.view_type, l.mips, l.layers)),
+            Ok((V::TYPE_2D_ARRAY, 1, 6))
+        );
+        // The flags: no storage, no unordered view; no sampling, no shader view.
+        let sampled_only = tex::TextureDesc {
+            usage: vk::ImageUsageFlags::SAMPLED,
+            ..rgba.clone()
+        };
+        assert!(look(Some(&uav_look(28, 4, [0; 8])), true, &sampled_only).is_err());
+        assert!(
+            look(
+                Some(&srv_look(28, 4, 0x1688, [0, 1, 0, 0, 0, 0])),
+                false,
+                &sampled_only
+            )
+            .is_ok()
+        );
+        let storage_only = tex::TextureDesc {
+            usage: vk::ImageUsageFlags::STORAGE,
+            ..rgba.clone()
+        };
+        assert!(
+            look(
+                Some(&srv_look(28, 4, 0x1688, [0, 1, 0, 0, 0, 0])),
+                false,
+                &storage_only
+            )
+            .is_err()
+        );
+        // A 3-D texture: the whole slices only.
+        let volume = tex::TextureDesc {
+            image_type: vk::ImageType::TYPE_3D,
+            extent: vk::Extent3D {
+                width: 16,
+                height: 16,
+                depth: 16,
+            },
+            layers: 1,
+            ..image_2d(28, 16, 5, 1)
+        };
+        let slices = |mip: u32, first: u32, size: u32| {
+            look(
+                Some(&uav_look(28, 8, [mip, first, size, 0, 0, 0, 0, 0])),
+                true,
+                &volume,
+            )
+            .map(|l| (l.view_type, l.base_mip, l.mips))
+        };
+        assert_eq!(slices(1, 0, ALL), Ok((V::TYPE_3D, 1, 1)));
+        assert_eq!(
+            slices(1, 0, 8),
+            Ok((V::TYPE_3D, 1, 1)),
+            "mip 1 has 8 slices"
+        );
+        assert!(slices(1, 1, ALL).is_err() && slices(0, 0, 4).is_err());
+        // A multisampled dimension, a buffer: not views of ours.
+        assert!(look(Some(&uav_look(28, 6, [0; 8])), true, &rgba).is_err());
+        assert!(look(Some(&uav_look(28, 1, [0; 8])), true, &rgba).is_err());
+    }
+
+    // P3b, vk-lead 12-02: a depth-stencil image is read as the plane the
+    // view's format names (R24_X8 and R32_X8X24 the depth, X24_G8 and X32_G8
+    // the stencil; the console's 119 and 120 after `pc_format`), in the
+    // image's own Vulkan format; no unordered view, no colour format.
+    #[test]
+    fn vk_cpu_depth_stencil_looks_name_their_plane() {
+        use vk::ImageAspectFlags as A;
+        let depth = |dxgi: u32| tex::TextureDesc {
+            usage: vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+            ..image_2d(dxgi, 128, 1, 1)
+        };
+        let plane = |image: u32, view: u32| {
+            look(
+                Some(&srv_look(view, 4, 0x1688, [0, 1, 0, 0, 0, 0])),
+                false,
+                &depth(image),
+            )
+            .map(|l| (l.format, l.aspect))
+        };
+        let d24s8 = vk::Format::D24_UNORM_S8_UINT;
+        assert_eq!(plane(45, 46), Ok((d24s8, A::DEPTH)));
+        assert_eq!(plane(45, 47), Ok((d24s8, A::STENCIL)));
+        // The console's 16-bit depth with stencil is the 24-bit image.
+        assert_eq!(plane(45, 119), Ok((d24s8, A::DEPTH)));
+        assert_eq!(plane(45, 120), Ok((d24s8, A::STENCIL)));
+        assert_eq!(plane(44, 46), Ok((d24s8, A::DEPTH)));
+        let d32s8 = vk::Format::D32_SFLOAT_S8_UINT;
+        assert_eq!(plane(20, 21), Ok((d32s8, A::DEPTH)));
+        assert_eq!(plane(20, 22), Ok((d32s8, A::STENCIL)));
+        assert_eq!(plane(40, 41), Ok((vk::Format::D32_SFLOAT, A::DEPTH)));
+        assert_eq!(plane(40, 40), Ok((vk::Format::D32_SFLOAT, A::DEPTH)));
+        assert_eq!(plane(55, 56), Ok((vk::Format::D16_UNORM, A::DEPTH)));
+        // No format: the image's own, as depth.
+        let own = look(None, false, &depth(45)).unwrap();
+        assert_eq!((own.format, own.aspect), (d24s8, A::DEPTH));
+        // A colour format of a depth image, a depth format of a colour one, a
+        // storage view of depth: refused.
+        assert!(plane(45, 28).is_err() && plane(40, 46).is_err());
+        let colour = image_2d(28, 128, 1, 1);
+        assert!(
+            look(
+                Some(&srv_look(46, 4, 0x1688, [0, 1, 0, 0, 0, 0])),
+                false,
+                &colour
+            )
+            .is_err()
+        );
+        let storage_depth = tex::TextureDesc {
+            usage: vk::ImageUsageFlags::STORAGE,
+            ..depth(45)
+        };
+        assert!(look(Some(&uav_look(46, 4, [0; 8])), true, &storage_depth).is_err());
+        // The R32 typeless family casts (run 1019): R9G9B9E5 and R32_UINT read an R32 image.
+        let r32 = image_2d(39, 16, 1, 1);
+        let cast = |view: u32| {
+            look(
+                Some(&srv_look(view, 4, 0x1688, [0, 1, 0, 0, 0, 0])),
+                false,
+                &r32,
+            )
+            .map(|l| l.format)
+        };
+        assert_eq!(cast(67), Ok(vk::Format::E5B9G9R9_UFLOAT_PACK32));
+        assert_eq!(cast(42), Ok(vk::Format::R32_UINT));
+        assert!(cast(28).is_err());
+    }
+
+    /// A reverse-map entry for the tests: texture `key`, written at `id`,
+    /// showing image `image` (none: a null).
+    fn named(key: usize, id: u64, image: Option<u64>, unordered: bool) -> Named {
+        Named {
+            key: TexKey::Resource(key),
+            view: View::Shader(key, None),
+            unordered,
+            texture_id: id,
+            image: image.map(vk::Image::from_raw),
+        }
+    }
+
+    // P3b, vk-lead 12-02: the reverse map (key -> slots) follows every write
+    // of a texture view, the writes that take a slot away, and copies (which
+    // also tell the view cache's index what to note and clear); a key no slot
+    // names has no slots, which is all `repoint` looks at.
+    #[test]
+    fn vk_cpu_reverse_map_follows_writes_nulls_and_copies() {
+        let (a, b) = (TexKey::Resource(0xa0), TexKey::Resource(0xb0));
+        let mut rev = Rev::default();
+        // Writes: slots of two keys, kept in order; a slot moves keys when rewritten.
+        rev.set(12, named(0xa0, 1, Some(5), false));
+        rev.set(10, named(0xa0, 1, Some(5), true));
+        rev.set(11, named(0xb0, 2, Some(6), false));
+        assert_eq!(rev.slots_of(&a), vec![10, 12]);
+        assert_eq!(rev.slots_of(&b), vec![11]);
+        rev.set(10, named(0xb0, 2, Some(6), false));
+        assert_eq!(rev.slots_of(&a), vec![12]);
+        assert_eq!(rev.slots_of(&b), vec![10, 11]);
+        // Nulls and buffers take slots away; the last one takes the key.
+        assert!(rev.remove(12).is_some() && rev.remove(12).is_none());
+        assert!(rev.slots_of(&a).is_empty() && !rev.by_key.contains_key(&a));
+        // A key nothing names has no slots (`repoint` of it does nothing).
+        assert!(rev.slots_of(&TexKey::Resource(0xdead)).is_empty());
+        // A null written for want of a texture keeps the slot, pending, until
+        // the texture's image is written there.
+        rev.set(20, named(0xa0, 0, None, false));
+        assert!(rev.has_pending(&a) && !rev.has_pending(&b));
+        rev.set(20, named(0xa0, 1, Some(5), false));
+        assert!(!rev.has_pending(&a));
+        // Another texture of the key: the slots of the one that went are not
+        // the new one's.
+        rev.set(21, named(0xa0, 1, Some(5), false));
+        assert_eq!(rev.slots_of(&a), vec![20, 21]);
+        rev.set(22, named(0xa0, 9, Some(7), false));
+        assert_eq!(rev.slots_of(&a), vec![22]);
+        assert_eq!(rev.by_slot.len(), 3, "slots 10, 11 of b and 22 of a");
+
+        // Copies: sources first, so the runs may overlap; each copied image
+        // slot is noted for the view cache, a source with no image clears.
+        let mut rev = Rev::default();
+        rev.set(10, named(0xa0, 1, Some(5), false));
+        rev.set(11, named(0xb0, 2, Some(6), true));
+        let ops = rev.copy(20, 10, 2);
+        assert_eq!(
+            ops,
+            vec![
+                IndexOp::Note(vk::Image::from_raw(5), 20, NullKind::SampledImage),
+                IndexOp::Note(vk::Image::from_raw(6), 21, NullKind::StorageImage)
+            ]
+        );
+        assert_eq!(rev.slots_of(&a), vec![10, 20]);
+        assert_eq!(rev.slots_of(&b), vec![11, 21]);
+        // Overlapping, the destination above the source: 10, 11 go to 11, 12.
+        rev.copy(11, 10, 2);
+        assert_eq!(rev.slots_of(&a), vec![10, 11, 20]);
+        assert_eq!(rev.slots_of(&b), vec![12, 21]);
+        // A destination that held a texture and whose source holds none is let go of.
+        let ops = rev.copy(20, 40, 2);
+        assert_eq!(ops, vec![IndexOp::Clear(20), IndexOp::Clear(21)]);
+        assert_eq!(rev.slots_of(&a), vec![10, 11]);
+        assert_eq!(rev.slots_of(&b), vec![12]);
+        // Copying nothing from nothing does nothing.
+        assert!(rev.copy(100, 200, 5).is_empty());
+        // A pending source copies as pending: its destination clears the index.
+        rev.set(30, named(0xa0, 0, None, false));
+        assert_eq!(rev.copy(31, 30, 1), vec![IndexOp::Clear(31)]);
+        assert!(rev.has_pending(&a));
+        // A released key's slots all go at once.
+        assert_eq!(rev.drop_key(&a), 4);
+        assert!(rev.slots_of(&a).is_empty());
+        assert_eq!(rev.by_slot.len(), 1);
     }
 
     // ---- through the vtables, on the card ----
@@ -1802,6 +3437,344 @@ mod tests {
         let third = make_heap(0, 64, true, Some(base + 0x20000 + 0x10000));
         assert!(claimed(third.at(), false), "a free claim is taken");
         drop((second, third));
+        vvl_clean();
+    }
+
+    // ---- P3b: textures, on the card ----
+
+    /// `CreateCommittedResource` of a 64 x 64 RGBA8 texture of `mips` mips
+    /// with the resource `flags` (4: unordered access), through the device's
+    /// table.
+    fn committed_texture(mips: u16, flags: u32) -> This {
+        let heap = [1u32, 0, 0, 0, 0];
+        let mut desc = [0u32; 14];
+        desc[0] = 3;
+        desc[4] = 64;
+        desc[6] = 64;
+        desc[7] = 1 | u32::from(mips) << 16;
+        desc[8] = 28;
+        desc[9] = 1;
+        desc[12] = flags;
+        let iid = crate::object::guid(
+            0x696442be,
+            0xa72e,
+            0x4059,
+            [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad],
+        );
+        let mut out: This = std::ptr::null();
+        let create = slot::<
+            extern "system" fn(
+                This,
+                *const [u32; 5],
+                u32,
+                *const [u32; 14],
+                u32,
+                *const std::ffi::c_void,
+                *const Iid,
+                *mut This,
+            ) -> HRESULT,
+        >(dev(), 0xd8);
+        assert_eq!(
+            create(dev(), &heap, 0, &desc, 0, std::ptr::null(), &iid, &mut out),
+            S_OK
+        );
+        out
+    }
+
+    fn make_srv(resource: This, words: [u32; 10], handle: u64) {
+        slot::<extern "system" fn(This, This, *const [u32; 10], u64)>(dev(), 0x90)(
+            dev(),
+            resource,
+            &words,
+            handle,
+        );
+    }
+
+    fn make_uav(resource: This, words: [u32; 10], handle: u64) {
+        slot::<extern "system" fn(This, This, This, *const [u32; 10], u64)>(dev(), 0x98)(
+            dev(),
+            resource,
+            std::ptr::null(),
+            &words,
+            handle,
+        );
+    }
+
+    /// The default shader view of a 2-D texture: format 28, mip 0, one mip.
+    fn srv_2d() -> [u32; 10] {
+        srv_look(28, 4, 0x1688, [0, 1, 0, 0, 0, 0])
+    }
+
+    /// The default unordered view of a 2-D texture: format 28, mip 0.
+    fn uav_2d() -> [u32; 10] {
+        uav_look(28, 4, [0; 8])
+    }
+
+    /// The image of the texture the table made for `resource`.
+    fn image_of(resource: This) -> vk::Image {
+        let key = TexKey::Resource(resource as usize);
+        let t = crate::vk_tex::global()
+            .lookup(&key)
+            .expect("the texture was made for its view");
+        t.texture().image
+    }
+
+    /// The prelude (the images' first transition) goes out, and is waited for:
+    /// a texture is not retired with its creation still queued.
+    fn flush_prelude(b: &'static Backend) {
+        use victory_vk::submit::QueueKind;
+        let h = b.submit.handle();
+        let e = h
+            .run_item(
+                QueueKind::Graphics,
+                victory_mem::GpuEpoch::default(),
+                &mut |dev, cb| b.prelude.record(dev, cb),
+            )
+            .expect("the prelude runs");
+        assert!(
+            h.wait_epoch(e, 10_000_000_000).expect("the wait"),
+            "the prelude finished (10 s)"
+        );
+    }
+
+    /// `forget_image` as `tex::retire` calls it, for the slots it names (sorted).
+    fn index_of(b: &Backend, image: vk::Image) -> Vec<(u32, NullKind)> {
+        let mut slots =
+            b.views
+                .forget_image(image, b.submit.retire(), b.submit.handle().submitted());
+        slots.sort_by_key(|&(s, _)| s);
+        slots
+    }
+
+    // P3b, vk-lead 12-02: a committed texture's shader and unordered views,
+    // made through the device's table, write that image's descriptors: each
+    // slot is of its kind, the view cache's index has it (`forget_image` names
+    // the slot and its kind), the reverse map keeps it under the texture's
+    // key, and `textures_pending` does not move. A slot that names an image
+    // and is written with a buffer lets go of the image first; a view the
+    // texture cannot show is a null, counted apart.
+    #[test]
+    fn gpu_vk_texture_views_land_in_the_heap_and_the_view_index() {
+        if !in_vk("gpu_vk_texture_views_land_in_the_heap_and_the_view_index") {
+            return;
+        }
+        let b = backend();
+        let base = title() + 7 * MIB;
+        let heap = make_heap(0, 256, true, Some(base));
+        let data = (base + 0x20000) as u64;
+        let resource = committed_texture(1, 4);
+        let key = TexKey::Resource(resource as usize);
+        // Slot 10 holds a buffer first, so the texture has something to let go of.
+        create_cbv(heap.handle(10), data, 256);
+        assert_eq!(b.heap.title_of(10), range(data, 256));
+        let (before, tex_before) = (counts(), tex_counts());
+        make_srv(resource, srv_2d(), heap.handle(10));
+        make_uav(resource, uav_2d(), heap.handle(11));
+        make_srv(resource, srv_2d(), heap.handle(13));
+        let got = since(before);
+        assert_eq!(
+            (got.textures_pending, got.written, got.nulls, got.refused),
+            (0, 0, 0, 0),
+            "{got:?}"
+        );
+        let tex_got = tex_counts();
+        assert_eq!(tex_got.views - tex_before.views, 3, "{tex_got:?}");
+        assert_eq!(tex_got.unsupported, tex_before.unsupported);
+        assert_eq!(
+            b.heap.title_of(10),
+            None,
+            "the buffer it replaced is let go of"
+        );
+        assert_eq!(kind_at(10), Some(NullKind::SampledImage));
+        assert_eq!(kind_at(11), Some(NullKind::StorageImage));
+        let image = image_of(resource);
+        {
+            let rev = rev();
+            assert_eq!(rev.slots_of(&key), vec![10, 11, 13]);
+            for s in [10, 11, 13] {
+                assert_eq!(rev.by_slot[&s].image, Some(image));
+            }
+        }
+        // A view the texture cannot show: a format of another family. A null
+        // of its kind, kept in the map without an image, counted as unsupported.
+        let before = counts();
+        let unsupported = tex_counts().unsupported;
+        make_srv(
+            resource,
+            srv_look(91, 4, 0x1688, [0, 1, 0, 0, 0, 0]),
+            heap.handle(12),
+        );
+        assert_eq!(since(before).textures_pending, 0);
+        assert_eq!(tex_counts().unsupported, unsupported + 1);
+        assert_eq!(kind_at(12), Some(NullKind::SampledImage));
+        assert_eq!(rev().by_slot[&12].image, None);
+        // The buffer comes back to slot 10: the texture lets go of it.
+        create_cbv(heap.handle(10), data, 256);
+        assert_eq!(b.heap.title_of(10), range(data, 256));
+        assert_eq!(kind_at(10), Some(NullKind::Uniform));
+        assert_eq!(rev().slots_of(&key), vec![11, 12, 13]);
+        // The view cache's index names the slots still on the image, with their
+        // kinds, and not slot 10 or the null at 12.
+        assert_eq!(
+            index_of(b, image),
+            vec![(11, NullKind::StorageImage), (13, NullKind::SampledImage)]
+        );
+        // (`forget_image` is what the texture's retire does; its callers null.)
+        for (s, k) in [(11, NullKind::StorageImage), (13, NullKind::SampledImage)] {
+            let _ = b.heap.write_null(s, k);
+        }
+        flush_prelude(b);
+        drop(heap);
+        release(resource);
+        vvl_clean();
+    }
+
+    // P3b, vk-lead 12-02 (D4): releasing the texture retires it in vk-mem's
+    // order: the slots naming it (the views and a copy of one, which the copy
+    // noted) are the ones `forget_image` returns for nulling before the image
+    // goes, so none of them keeps a descriptor of it, and the reverse map's
+    // entries for the key go with the next sweep. A copy over a slot that held
+    // a texture takes it away.
+    #[test]
+    fn gpu_vk_releasing_a_texture_nulls_its_slots_copies_included() {
+        if !in_vk("gpu_vk_releasing_a_texture_nulls_its_slots_copies_included") {
+            return;
+        }
+        let b = backend();
+        let base = title() + 8 * MIB;
+        let heap = make_heap(0, 256, true, Some(base));
+        let data = (base + 0x20000) as u64;
+        let resource = committed_texture(1, 4);
+        let key = TexKey::Resource(resource as usize);
+        make_srv(resource, srv_2d(), heap.handle(10));
+        make_uav(resource, uav_2d(), heap.handle(11));
+        let image = image_of(resource);
+        flush_prelude(b);
+        // The copy of the two slots, inside the heap: the destinations name
+        // the image too (kinds, the map, the index).
+        let before = counts();
+        copy_simple(2, heap.handle(20), heap.handle(10), 0);
+        let got = since(before);
+        assert_eq!(
+            (got.copied_slots, got.textures_pending, got.written),
+            (2, 0, 0)
+        );
+        assert_eq!(kind_at(20), Some(NullKind::SampledImage));
+        assert_eq!(kind_at(21), Some(NullKind::StorageImage));
+        assert_eq!(rev().slots_of(&key), vec![10, 11, 20, 21]);
+        // A buffer copied over slot 21: the texture lets go of it.
+        create_cbv(heap.handle(30), data, 256);
+        copy_simple(1, heap.handle(21), heap.handle(30), 0);
+        assert_eq!(b.heap.title_of(21), range(data, 256));
+        assert_eq!(rev().slots_of(&key), vec![10, 11, 20]);
+        // The release: the views of the image leave the view cache with it.
+        let views = b.views.counts().0;
+        let retired = crate::vk_tex::counters();
+        let pruned = tex_counts().pruned;
+        release(resource);
+        let after = crate::vk_tex::counters();
+        assert_eq!(after.retired, retired.retired + 1, "{after:?}");
+        assert_eq!(after.dead_depth, 0, "the drain ran in the release");
+        assert_eq!(
+            b.views.counts().0,
+            views - 2,
+            "the image's two views were retired with it"
+        );
+        // `tex::retire` took every slot out of the index (and nulled them): it
+        // has none left to give.
+        assert_eq!(index_of(b, image), vec![]);
+        // The reverse map forgot the key at the release (`forget_key`, step 3
+        // of `Textures::release`, WP-20b), counted with the pruned: no sweep
+        // is needed, and a texture made under the same key adopts nothing.
+        assert!(rev().slots_of(&key).is_empty());
+        assert_eq!(tex_counts().pruned, pruned + 3);
+        prune();
+        assert_eq!(
+            tex_counts().pruned,
+            pruned + 3,
+            "the sweep has nothing left"
+        );
+        drop(heap);
+        vvl_clean();
+    }
+
+    // P3b, vk-lead 12-02 (WP-20b): `repoint` decodes the slots of a key again
+    // against another image: each moves in the view cache's index to the new
+    // image (so the old one's forget finds none), holds the new image's
+    // descriptor, and a slot that waited for a texture (a null) is filled. A
+    // key no slot names is left alone.
+    #[test]
+    fn gpu_vk_repoint_moves_the_slots_to_another_image() {
+        if !in_vk("gpu_vk_repoint_moves_the_slots_to_another_image") {
+            return;
+        }
+        let b = backend();
+        let base = title() + 9 * MIB;
+        let heap = make_heap(0, 256, true, Some(base));
+        let (a, c) = (committed_texture(1, 4), committed_texture(1, 4));
+        let (key_a, key_c) = (TexKey::Resource(a as usize), TexKey::Resource(c as usize));
+        make_srv(a, srv_2d(), heap.handle(20));
+        make_uav(a, uav_2d(), heap.handle(21));
+        make_srv(c, srv_2d(), heap.handle(30));
+        let (image_a, image_c) = (image_of(a), image_of(c));
+        assert_ne!(image_a, image_c);
+        // A slot of `a` that waits for its texture: a null in the map.
+        let waiting = Named {
+            key: key_a,
+            view: View::Shader(a as usize, Some(srv_2d())),
+            unordered: false,
+            texture_id: 0,
+            image: None,
+        };
+        assert!(b.heap.write_null(22, NullKind::SampledImage).is_ok());
+        rev().set(22, waiting);
+        flush_prelude(b);
+
+        let texture_c = crate::vk_tex::global()
+            .lookup(&key_c)
+            .expect("the texture of c");
+        // A key no slot names: nothing happens.
+        let (counted, mapped) = (tex_counts(), rev().by_slot.len());
+        repoint(TexKey::Resource(0xdead_0000), &texture_c);
+        assert_eq!((tex_counts(), rev().by_slot.len()), (counted, mapped));
+        assert_eq!(rev().by_slot[&20].image, Some(image_a));
+        // The slots of `a` go to the image of `c`.
+        repoint(key_a, &texture_c);
+        let counted_after = tex_counts();
+        assert_eq!(counted_after.repoints, counted.repoints + 1);
+        assert_eq!(counted_after.repointed_slots, counted.repointed_slots + 3);
+        {
+            let rev = rev();
+            assert_eq!(rev.slots_of(&key_a), vec![20, 21, 22]);
+            for s in [20, 21, 22] {
+                let n = &rev.by_slot[&s];
+                assert_eq!((n.image, n.texture_id), (Some(image_c), texture_c.id()));
+            }
+        }
+        // The old image's index has none of them; the new one's has them and
+        // its own slot.
+        assert_eq!(index_of(b, image_a), vec![]);
+        assert_eq!(
+            index_of(b, image_c),
+            vec![
+                (20, NullKind::SampledImage),
+                (21, NullKind::StorageImage),
+                (22, NullKind::SampledImage),
+                (30, NullKind::SampledImage)
+            ]
+        );
+        for (s, k) in [
+            (20, NullKind::SampledImage),
+            (21, NullKind::StorageImage),
+            (22, NullKind::SampledImage),
+            (30, NullKind::SampledImage),
+        ] {
+            let _ = b.heap.write_null(s, k);
+        }
+        drop(texture_c);
+        drop(heap);
+        release(a);
+        release(c);
         vvl_clean();
     }
 }
