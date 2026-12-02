@@ -29,8 +29,10 @@
 //!   would then recycle the piece before the CPU has read it. The ticket
 //!   stays in the [`Readback`]; [`finish_readback`] copies the bytes out and
 //!   only then commits it at the epoch the submission passed (the next
-//!   `recycle` frees it), and [`cancel_readback`] gives it back for a
-//!   readback that is never finished (see `mem::staging`).
+//!   `recycle` frees it), and [`cancel_readback`] (never submitted) or
+//!   [`abandon_readback`] (submitted, bytes not wanted) end a readback that
+//!   is never finished. A `Readback` dropped unended is counted
+//!   ([`leaked_readbacks`]) and panics in a debug build (see `mem::staging`).
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
@@ -767,12 +769,43 @@ fn detile_all(shape: &Shape, tiled: &[u8], jobs: &[Job], staged: &[Staged]) -> R
 
 /// A readback in flight: where its bytes land, and the subresource. It owns
 /// its down-ring ticket (uncommitted): end it with [`finish_readback`] or
-/// [`cancel_readback`], or the piece stays taken for good.
-#[must_use = "a readback owns ring space: finish_readback or cancel_readback it"]
+/// [`cancel_readback`] or [`abandon_readback`], or the piece stays taken for
+/// good. Dropping one unended is counted ([`leaked_readbacks`]) and, in a
+/// debug build, panics (`debug_assert!`), so a glue bug fails a test instead
+/// of slowly exhausting the down ring.
+#[must_use = "a readback owns ring space: finish_readback, cancel_readback or abandon_readback it"]
 pub struct Readback {
     pub staged: crate::mem::staging::Staged,
     pub subresource: u32,
     pub row_pitch: u64,
+    /// Set by the calls that end the readback (the ticket is committed or
+    /// cancelled); `Drop` checks it.
+    done: bool,
+}
+
+/// Readbacks dropped without `finish_readback`, `cancel_readback` or
+/// `abandon_readback` (each leaked a down-ring piece), since the process began.
+static LEAKED_READBACKS: AtomicU64 = AtomicU64::new(0);
+
+/// How many readbacks were dropped unended since the process began.
+pub fn leaked_readbacks() -> u64 {
+    LEAKED_READBACKS.load(Ordering::Relaxed)
+}
+
+impl Drop for Readback {
+    fn drop(&mut self) {
+        if !self.done {
+            LEAKED_READBACKS.fetch_add(1, Ordering::Relaxed);
+            // Not while unwinding: a second panic would abort the process
+            // and hide the first one.
+            debug_assert!(
+                std::thread::panicking(),
+                "a Readback of subresource {} was dropped without finish_readback, \
+                 cancel_readback or abandon_readback: its down-ring piece leaks",
+                self.subresource
+            );
+        }
+    }
 }
 
 /// Records a readback of one subresource into the down ring. The ticket stays
@@ -804,6 +837,7 @@ pub fn record_readback(
         staged,
         subresource,
         row_pitch: sub.row_bytes,
+        done: false,
     })
 }
 
@@ -821,21 +855,35 @@ pub fn finish_readback(
     engine: &victory_mem::Engine,
     ring: &crate::mem::staging::StagingRing,
     t: &Texture,
-    r: Readback,
+    mut r: Readback,
     epoch: victory_mem::GpuEpoch,
 ) -> Result<()> {
     let out = copy_out(engine, t, &r);
     ring.commit(&[r.staged.ticket], epoch);
+    r.done = true;
     out
 }
 
 /// Gives back the ring space of a readback that is never finished, at once.
 /// Only when the card is not going to write the piece: the recording was
-/// dropped unsubmitted. For a readback whose list was submitted, commit its
-/// ticket at the list's epoch instead (`ring.commit(&[r.staged.ticket],
-/// epoch)`), so the piece is free only after the card is done with it.
-pub fn cancel_readback(ring: &crate::mem::staging::StagingRing, r: Readback) {
+/// dropped unsubmitted. For a readback whose list was submitted, use
+/// [`abandon_readback`], so the piece is free only after the card is done
+/// with it.
+pub fn cancel_readback(ring: &crate::mem::staging::StagingRing, mut r: Readback) {
     ring.cancel(&[r.staged.ticket]);
+    r.done = true;
+}
+
+/// Ends a readback whose list was submitted but whose bytes are not wanted
+/// (no copy-out): its ticket is committed at `epoch`, the list's, and the
+/// next `ring.recycle(done)` with `done` at or past it frees the piece.
+pub fn abandon_readback(
+    ring: &crate::mem::staging::StagingRing,
+    mut r: Readback,
+    epoch: victory_mem::GpuEpoch,
+) {
+    ring.commit(&[r.staged.ticket], epoch);
+    r.done = true;
 }
 
 /// The copy of [`finish_readback`]: the landed piece into title memory.
@@ -2115,6 +2163,48 @@ mod tests {
         k.vvl_check().unwrap();
     }
 
+    /// A readback over a made-up piece (no card, no ring): only `Drop` and
+    /// its flag are looked at.
+    fn fake_readback() -> Readback {
+        Readback {
+            staged: Staged {
+                ptr: std::ptr::null_mut(),
+                buffer: vk::Buffer::null(),
+                offset: 0,
+                len: 0,
+                ticket: Ticket(1),
+            },
+            subresource: 3,
+            row_pitch: 0,
+            done: false,
+        }
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "dropped without finish_readback")]
+    fn vk_cpu_dropping_an_unfinished_readback_panics_in_debug() {
+        drop(fake_readback());
+    }
+
+    #[test]
+    fn vk_cpu_dropping_an_unfinished_readback_is_counted_and_an_ended_one_is_not() {
+        let before = leaked_readbacks();
+        let r = std::panic::catch_unwind(|| drop(fake_readback()));
+        assert_eq!(
+            r.is_err(),
+            cfg!(debug_assertions),
+            "panics in debug builds only"
+        );
+        assert!(leaked_readbacks() > before, "the leak was counted");
+        // An ended one is quiet; the card tests end theirs with each call
+        // (`finish_readback`, `cancel_readback`, `abandon_readback`) and
+        // would panic here in a debug build if one left its flag unset.
+        let mut ended = fake_readback();
+        ended.done = true;
+        drop(ended);
+    }
+
     #[test]
     fn vk_gpu_readback_piece_is_not_reused_before_finish_readback() {
         // The submitter commits `Recorded::staged` at the list's epoch and the
@@ -2224,6 +2314,16 @@ mod tests {
         assert!(rig.ring.counts()[1].0 > 0, "epoch 6 has not passed 7");
         rig.ring.recycle(e(7));
         assert_eq!(rig.ring.counts()[1].0, 0, "committed even though it failed");
+
+        // Abandoned after a submission: held until the list's epoch passes.
+        let mut rec = rig.recorder(dev);
+        let b = record_readback(&mut rec, &rig.ring, &t, 0).unwrap();
+        rig.arenas.give_back(rec.finish().unwrap().arena);
+        abandon_readback(&rig.ring, b, e(9));
+        rig.ring.recycle(e(8));
+        assert!(rig.ring.counts()[1].0 > 0, "epoch 8 has not passed 9");
+        rig.ring.recycle(e(9));
+        assert_eq!(rig.ring.counts()[1].0, 0, "free once the epoch passed");
         rig.end(dev, vec![t]);
         k.vvl_check().unwrap();
     }
