@@ -193,10 +193,48 @@ fn held() -> &'static Mutex<HashMap<u32, SamplerDesc>> {
     HELD.get_or_init(Mutex::default)
 }
 
+/// The memory engine's CPU watches of the claimed heaps' title memory (H08;
+/// vk-mem WP-M19): (heap, watch), views then samplers.
+static CPU_WATCHES: Mutex<[Option<(usize, victory_mem::engine::CpuWatch)>; 2]> =
+    Mutex::new([None, None]);
+
+fn cpu_watches() -> MutexGuard<'static, [Option<(usize, victory_mem::engine::CpuWatch)>; 2]> {
+    CPU_WATCHES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Appends to `out` the title ranges of the heap at `at` the CPU wrote since
+/// the last call (the engine's CPU watch, H08). `false`: the heap has no
+/// watch (not claimed, tracked by the kernel, or not placed).
+pub(crate) fn take_cpu_writes(at: usize, out: &mut Vec<Range>) -> bool {
+    let Some(b) = active() else { return false };
+    let w = cpu_watches();
+    let Some((_, watch)) = w.iter().flatten().find(|(h, _)| *h == at) else {
+        return false;
+    };
+    // Read the heap's bytes after this returns (vk-mem's contract): a store
+    // before the re-arm is in that read, one after faults into the next take.
+    b.engine.take_cpu_writes(*watch, out);
+    #[cfg(test)]
+    out.append(
+        &mut tests::INJECTED_CPU_WRITES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()),
+    );
+    true
+}
+
 /// A shader-visible heap was made at `at` (`count` descriptors; `tracked`:
-/// its memory is write-watched, so raw record writes are seen). The first
-/// of each kind is victory-vk's heap.
-pub(crate) fn heap_made(at: usize, samplers: bool, count_: u32, tracked: bool) {
+/// its memory is write-watched, so raw record writes are seen; `placed`: the
+/// title memory of a placed heap, its records). The first of each kind is
+/// victory-vk's heap. A claimed placed heap the kernel does not watch gets
+/// the memory engine's CPU watch (H08, run 1118).
+pub(crate) fn heap_made(
+    at: usize,
+    samplers: bool,
+    count_: u32,
+    tracked: bool,
+    placed: Option<Range>,
+) {
     let claim = if samplers {
         &SAMPLERS_HEAP
     } else {
@@ -223,19 +261,28 @@ pub(crate) fn heap_made(at: usize, samplers: bool, count_: u32, tracked: bool) {
     } else {
         release_slots();
     }
+    let watched = match (tracked, placed, active()) {
+        (false, Some(range), Some(b)) => {
+            let w = b.engine.watch_cpu(range);
+            cpu_watches()[usize::from(samplers)] = Some((at, w));
+            true
+        }
+        _ => false,
+    };
     tracing::info!(
         kind,
         count = count_,
         tracked,
+        watched,
         "vk: a shader-visible heap gets vk slots"
     );
-    if !tracked {
+    if !tracked && !watched {
         count(UNTRACKED_HEAPS, 1);
         static SAID: AtomicBool = AtomicBool::new(false);
         once(&SAID, || {
             tracing::warn!(
                 kind,
-                "vk: a shader-visible heap that is not write-watched: records the title copies into it as bytes are not seen"
+                "vk: a shader-visible heap that is not watched: records the title copies into it as bytes are not seen"
             )
         });
     }
@@ -243,6 +290,16 @@ pub(crate) fn heap_made(at: usize, samplers: bool, count_: u32, tracked: bool) {
 
 /// The title heap at `at` is gone.
 pub(crate) fn heap_gone(at: usize) {
+    let gone: Vec<victory_mem::engine::CpuWatch> = cpu_watches()
+        .iter_mut()
+        .filter(|e| e.is_some_and(|(h, _)| h == at))
+        .filter_map(|e| e.take().map(|(_, w)| w))
+        .collect();
+    if let Some(b) = active() {
+        for w in gone {
+            b.engine.unwatch_cpu(w);
+        }
+    }
     let views = VIEWS_HEAP.compare_exchange(at, 0, Relaxed, Relaxed).is_ok();
     let samplers = SAMPLERS_HEAP
         .compare_exchange(at, 0, Relaxed, Relaxed)
@@ -684,6 +741,17 @@ pub(crate) fn sync_record(heap: &Heap, index: u32, record: &[u8]) -> bool {
         return false;
     };
     if seen.load(Relaxed) == fingerprint(words) {
+        // WP-M17: a record the title wrote again names its texture again (the
+        // use stamp is "last named"; the title's per-frame tables re-stamp
+        // what they re-write). Only with residency on: it takes the map's lock.
+        if !heap.samplers() && crate::vk_tex::residency_on() {
+            let id = rev().by_slot.get(&index).map_or(0, |n| n.texture_id);
+            if let Ok(id) = u32::try_from(id)
+                && id != 0
+            {
+                crate::vk_tex::note_use(victory_mem::TextureId(id), crate::frame::current() as u32);
+            }
+        }
         return false;
     }
     count(RAW_SLOTS, 1);
@@ -3315,6 +3383,71 @@ mod tests {
         assert_ne!(sampler_at(5), sampler_at(6));
 
         drop((views, samplers, cpu));
+        vvl_clean();
+    }
+
+    /// Ranges [`take_cpu_writes`] adds to the engine's (the vk child has no
+    /// xmem protector, so its CPU watches are inert): what a fault would
+    /// have reported.
+    pub(super) static INJECTED_CPU_WRITES: Mutex<Vec<Range>> = Mutex::new(Vec::new());
+
+    // vk-lead 12-02 (H08, run 1118): a placed heap in memory the kernel does
+    // not watch (the title's heaps sit in section views) gets the engine's CPU
+    // watch, not the untracked warning; the ranges the watch reports are read
+    // after the take and their records mirrored; a range outside the heap is
+    // cut to it. On the old code the heap was untracked and nothing mirrored.
+    #[test]
+    fn gpu_vk_a_heap_the_kernel_cannot_watch_is_synced_from_the_engines_cpu_watch() {
+        if !in_vk("gpu_vk_a_heap_the_kernel_cannot_watch_is_synced_from_the_engines_cpu_watch") {
+            return;
+        }
+        let b = backend();
+        // Not write-watched: the kernel watch is not there for this heap.
+        let mem = victory_vk::platform::host_alloc(MIB, false).expect("heap memory");
+        let base = mem.ptr as usize;
+        let before = counts();
+        let views = make_heap(0, 256, true, Some(base));
+        assert_eq!(
+            since(before).untracked_heaps,
+            0,
+            "a placed heap the kernel cannot watch is watched by the engine"
+        );
+        let cpu = make_heap(0, 16, false, None);
+        let data = (title() + 0x60000) as u64;
+        create_cbv(cpu.handle(0), data, 256);
+        crate::descriptor::sync_heaps();
+
+        // A raw record and no report: not seen (the watch is the only source).
+        let before = counts();
+        write_raw(views.handle(50), record_at(cpu.handle(0)));
+        crate::descriptor::sync_heaps();
+        assert_eq!(since(before).raw_slots, 0);
+        assert_eq!(b.heap.title_of(50), None);
+
+        // The watch reports the slot's unit (and a range past the heap's end,
+        // which is cut): mirrored.
+        let slot_at = views.handle(50) as u64;
+        INJECTED_CPU_WRITES.lock().unwrap().extend([
+            Range::new(slot_at & !0xfff, 0x1000),
+            Range::new(base as u64 + 256 * 32, 0x1000),
+        ]);
+        let before = counts();
+        crate::descriptor::sync_heaps();
+        let got = since(before);
+        assert_eq!((got.raw_slots, got.written), (1, 1), "{got:?}");
+        assert_eq!(b.heap.title_of(50), range(data, 256));
+
+        // Reported again, unchanged: looked at, not mirrored.
+        INJECTED_CPU_WRITES
+            .lock()
+            .unwrap()
+            .push(Range::new(slot_at & !0xfff, 0x1000));
+        let before = counts();
+        crate::descriptor::sync_heaps();
+        assert_eq!(since(before).raw_slots, 0);
+
+        drop((views, cpu));
+        victory_vk::platform::host_free(mem);
         vvl_clean();
     }
 

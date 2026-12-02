@@ -499,17 +499,37 @@ fn sync_heaps_vk() {
     let _one = SYNCING.lock().unwrap_or_else(|e| e.into_inner());
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     let mut page_bytes: Vec<u8> = Vec::new();
+    let mut cpu_writes: Vec<victory_mem::Range> = Vec::new();
     for &(start, end, at) in heaps.iter() {
         // SAFETY: registered heaps are live (removed when dropped).
         let heap = unsafe { &*(at as *const Heap) };
-        let (Some(written), Some(step)) = (&heap.written, increment(heap.desc.kind)) else {
+        let Some(step) = increment(heap.desc.kind) else {
             continue;
         };
         if !crate::vkdesc::claimed(at, heap.samplers()) {
             continue;
         }
         let step = u64::from(step);
-        for (range_from, range_end) in written.take(start as usize, end as usize) {
+        // The written ranges: the kernel's write watch, or (H08, run 1118:
+        // the title's heaps sit in section views it cannot watch) the memory
+        // engine's CPU watch (vk-mem WP-M19).
+        let ranges: Vec<(usize, usize)> = match &heap.written {
+            Some(written) => written.take(start as usize, end as usize),
+            None => {
+                cpu_writes.clear();
+                if !crate::vkdesc::take_cpu_writes(at, &mut cpu_writes) {
+                    continue;
+                }
+                cpu_writes
+                    .iter()
+                    .filter_map(|r| {
+                        let (from, to) = (r.start.max(start), r.end.min(end));
+                        (from < to).then_some((from as usize, to as usize))
+                    })
+                    .collect()
+            }
+        };
+        for (range_from, range_end) in ranges {
             let mut page = range_from & !(crate::watch::PAGE - 1);
             while page < range_end {
                 let from = page.max(range_from);
@@ -2281,7 +2301,13 @@ pub(crate) extern "system" fn create_heap(
         // first sampler heap are victory-vk's heaps (title slot = vk slot).
         #[cfg(feature = "vk")]
         if crate::vkdesc::selected() {
-            crate::vkdesc::heap_made(at, heap.samplers(), heap.desc.count, heap.written.is_some());
+            crate::vkdesc::heap_made(
+                at,
+                heap.samplers(),
+                heap.desc.count,
+                heap.written.is_some(),
+                placed.then(|| victory_mem::Range::new(start, size)),
+            );
         }
         if let Some(len) = heap.records_len() {
             crate::c4push::register(start, len, crate::c4push::Class::Descriptors);
