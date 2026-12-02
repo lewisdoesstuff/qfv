@@ -842,6 +842,9 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     if pages.is_null() {
         return 0;
     }
+    // The sections the vk backend's readers held on to are let go here, not
+    // on its threads (`engine::empty_graveyard`).
+    engine::empty_graveyard();
     let mut physical = physical();
     for i in 0..n {
         // SAFETY: the title passes `n` page numbers.

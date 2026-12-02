@@ -707,6 +707,13 @@ impl GuardTable {
         differs
     }
 
+    /// `page`'s protection if the table tracks it (an entry exists once the
+    /// page was backed, claimed or had a push hashed), `None` if it never
+    /// did: a protection on a view of such a page is not ours.
+    pub fn tracked(&self, page: PhysPage) -> Option<Protect> {
+        self.lock().pages.get(&page).map(|g| g.protect)
+    }
+
     pub fn protection(&self, page: PhysPage) -> Protect {
         self.lock()
             .pages
@@ -1498,5 +1505,18 @@ mod tests {
         assert_eq!(c.write_faults, 8 * 50 * 16);
         assert_eq!(c.not_ours, 8 * 50 * 16);
         assert_eq!(c.guarded_pages, 8);
+    }
+
+    /// Neon 3.3: a page the table never tracked is not the same as one it
+    /// tracks as open.
+    #[test]
+    fn tracked_tells_an_untracked_page_from_a_forgotten_one() {
+        let g = GuardTable::new();
+        assert_eq!(g.tracked(pg(1)), None);
+        assert_eq!(g.protection(pg(1)), Protect::Open);
+        g.claimed(&[pg(1)]);
+        assert_eq!(g.tracked(pg(1)), Some(Protect::NoAccess));
+        g.forget(&[pg(1)]);
+        assert_eq!(g.tracked(pg(1)), None);
     }
 }

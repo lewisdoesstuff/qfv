@@ -67,7 +67,7 @@
 //! page readable). That lock is never held across a copy-back.
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64 as StdAtomicU64;
 use std::time::Duration;
@@ -109,6 +109,10 @@ struct Carry {
     /// Backing of dropped sections, handed to the backend by the next
     /// `begin_submission` (`SubmissionPlan::free`).
     free: Vec<(PhysPage, Backing)>,
+    /// Sections xmem freed. A section id is never used again, so a page of
+    /// one that is reported backed after the drop (`backed`: the page was in
+    /// the plan's `back` when the section went) is dead on arrival.
+    dropped: HashSet<SectionId>,
 }
 
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -209,6 +213,15 @@ pub trait PageBytes: Send + Sync {
         });
         done
     }
+}
+
+/// Where [`Engine::locate`] found some bytes.
+enum Spot {
+    /// No home, not whole inside it, or a class B page not mapped.
+    Gone,
+    ClassB(PhysPage, usize),
+    /// Class A or C: the title's own memory at its address.
+    InPlace,
 }
 
 pub struct Engine {
@@ -342,6 +355,10 @@ impl Engine {
     /// backend through the next `SubmissionPlan::free`, which is what it
     /// frees (xmem, the caller, has no way to free card memory).
     pub fn drop_section(&self, s: SectionId) -> Vec<(PhysPage, Backing)> {
+        // First: a `backed` that lands from here on frees its backing (it is
+        // checked under the same lock as its `set_backing`), and one that
+        // landed before is found by the drop below.
+        locked(&self.carry).dropped.insert(s);
         let gone = self.pages.drop_section(s);
         self.owners.drop_section(s);
         // The section's views are gone with it: forget the guards without
@@ -364,11 +381,17 @@ impl Engine {
     /// page's other views are: reading the protection and applying it
     /// outside this lock could land after a concurrent claim and leave the
     /// new view readable. `apply` sets the OS protection of the new view
-    /// only: no other lock, no call into the engine. Lock order: xmem's
-    /// `PHYSICAL`, then this.
-    pub fn with_protection(&self, page: PhysPage, apply: impl FnOnce(crate::guard::Protect)) {
+    /// only: no other lock but xmem's view list, no call into the engine.
+    /// `None`: the guard table doesn't track the page (never backed or
+    /// claimed), so any protection on a view of it is the title's own.
+    /// Lock order: xmem's `PHYSICAL`, then this, then xmem's view list.
+    pub fn with_protection(
+        &self,
+        page: PhysPage,
+        apply: impl FnOnce(Option<crate::guard::Protect>),
+    ) {
         let _p = locked(&self.protect);
-        apply(self.guards.protection(page));
+        apply(self.guards.tracked(page));
     }
 
     // ---- names --------------------------------------------------------------
@@ -432,9 +455,18 @@ impl Engine {
     }
 
     /// Step 2: `phys` got backing `b`.
+    ///
+    /// If the page's section was dropped since `begin_submission` put it in
+    /// `plan.back`, the backing is not kept: it goes back to the backend in
+    /// the next plan's `free`, and the page is not armed.
     pub fn backed(&self, phys: PhysPage, b: Backing) {
+        let mut carry = locked(&self.carry);
+        if carry.dropped.contains(&phys.section) {
+            carry.free.push((phys, b));
+            return;
+        }
         self.pages.set_backing(phys, b);
-        locked(&self.carry).backed.push(phys);
+        carry.backed.push(phys);
     }
 
     /// Step 3: arms the guards for this submission's backed pages and
@@ -462,7 +494,10 @@ impl Engine {
     /// `epoch` (class B parts; class A and C need no claim). Claimed pages
     /// become no-access (through the protector).
     pub fn end_submission(&self, gpu_writes: &[Range], epoch: GpuEpoch) {
-        let runs = self.class_b_runs(gpu_writes);
+        let mut runs = self.class_b_runs(gpu_writes);
+        // A page with no backing has nothing on the card to claim: its
+        // copy-back would read the pool's zero page over the CPU's bytes.
+        runs.retain(|r| self.pages.backing(r.page).is_some());
         if runs.is_empty() {
             return;
         }
@@ -561,27 +596,13 @@ impl Engine {
     /// lookup, no allocation, never a fault. Call it with no engine lock
     /// held (see [`PageBytes`]).
     pub fn read_bytes(&self, at: u64, out: &mut [u8]) -> bool {
-        let Some(end) = at.checked_add(out.len() as u64) else {
-            return false;
-        };
-        let class = self.with_ranges(|t| {
-            t.lookup(at)
-                .filter(|(r, _)| end <= r.end)
-                .map(|(_, h)| h.class)
-        });
-        match class {
-            None => false,
-            Some(crate::Class::Section) => {
-                let offset = at % PAGE;
-                if offset + out.len() as u64 > PAGE {
-                    return false;
-                }
-                match (self.pages.phys_at(at), self.page_bytes.get()) {
-                    (Some(page), Some(b)) => b.read(page, offset as usize, out),
-                    _ => false,
-                }
-            }
-            Some(_) => {
+        match self.locate(at, out.len()) {
+            Spot::Gone => false,
+            Spot::ClassB(page, offset) => match self.page_bytes.get() {
+                Some(b) => b.read(page, offset, out),
+                None => false,
+            },
+            Spot::InPlace => {
                 // SAFETY: a class A or C home is the title's own mapped
                 // memory (host import, or ReBAR at the title's address)
                 // while it is in the range table; `out` doesn't overlap it.
@@ -591,6 +612,80 @@ impl Engine {
                 true
             }
         }
+    }
+
+    /// [`read_bytes`](Engine::read_bytes) for a value wait that has to see
+    /// the card's bytes (a title wait on a value a shader writes): when `at`
+    /// is class B on a card-owned page, the page is fetched first, by the
+    /// path of a touch of a no-access page (acquire; the registered
+    /// copy-back; finish the acquire and write-guard the page under the
+    /// protect lock; or wait for the thread that is fetching it), then read.
+    /// False where `read_bytes` is, and when there is no copy-back
+    /// registered or it fails (a failed one leaves the page as the touch
+    /// path does). **It blocks and may run a copy-back**: call it off the
+    /// submitter's lock, with no engine lock held. `read_bytes` is the
+    /// non-blocking one.
+    pub fn read_for_wait(&self, at: u64, out: &mut [u8]) -> bool {
+        match self.locate(at, out.len()) {
+            Spot::ClassB(page, offset) => {
+                let Some(b) = self.page_bytes.get() else {
+                    return false;
+                };
+                if crate::copy::card_owned(self.owners.owner(page)) {
+                    if self.copy_back.get().is_none() {
+                        return false;
+                    }
+                    let protector = self.protector.get().map(|p| &**p);
+                    if !matches!(
+                        self.fetch(page, protector),
+                        Touch::Fetch(_) | Touch::Wait(_)
+                    ) {
+                        return false;
+                    }
+                }
+                b.read(page, offset, out)
+            }
+            _ => self.read_bytes(at, out),
+        }
+    }
+
+    /// Where `len` bytes at title address `at` live.
+    fn locate(&self, at: u64, len: usize) -> Spot {
+        let Some(end) = at.checked_add(len as u64) else {
+            return Spot::Gone;
+        };
+        let class = self.with_ranges(|t| {
+            t.lookup(at)
+                .filter(|(r, _)| end <= r.end)
+                .map(|(_, h)| h.class)
+        });
+        match class {
+            None => Spot::Gone,
+            Some(crate::Class::Section) => {
+                let offset = at % PAGE;
+                if offset + len as u64 > PAGE {
+                    return Spot::Gone;
+                }
+                match self.pages.phys_at(at) {
+                    Some(page) => Spot::ClassB(page, offset as usize),
+                    None => Spot::Gone,
+                }
+            }
+            Some(_) => Spot::InPlace,
+        }
+    }
+
+    /// `page` can't be served any more: opens it for good, in the guard
+    /// table and at every view (the handler's answer to `Touch::Failed`,
+    /// where the thread is resumed on stale bytes and would fault again at
+    /// once). The table forgets the page, so a later claim starts it afresh.
+    /// Under the protect lock, like every other change.
+    pub fn give_up(&self, page: PhysPage) {
+        let Some(protector) = self.protector.get() else {
+            return;
+        };
+        let _p = locked(&self.protect);
+        protector.protect(&self.guards.forget(&[page]));
     }
 
     /// A CPU touch of `page` at `offset` faulted (xmem's handler, title
@@ -624,14 +719,14 @@ impl Engine {
                 // Never hold the protect lock across a copy-back or a wait:
                 // the submitting thread may need it meanwhile.
                 drop(p);
-                self.fetch(page, protector.as_ref())
+                self.fetch(page, Some(protector.as_ref()))
             }
         }
     }
 
     /// The no-access path of `on_touch`: acquire, copy back (or wait for the
     /// thread that does), then write-guard the page.
-    fn fetch(&self, page: PhysPage, protector: &dyn Protector) -> Touch {
+    fn fetch(&self, page: PhysPage, protector: Option<&dyn Protector>) -> Touch {
         let whole = PhysRange {
             page,
             offset: 0,
@@ -658,7 +753,9 @@ impl Engine {
         let ready: Vec<PhysPage> = std::iter::once(page)
             .filter(|p| !crate::copy::card_owned(self.owners.owner(*p)))
             .collect();
-        protector.protect(&self.guards.finish_fetch(&ready));
+        if let Some(protector) = protector {
+            protector.protect(&self.guards.finish_fetch(&ready));
+        }
         if ok {
             Touch::Fetch(plan)
         } else {
@@ -1107,12 +1204,122 @@ mod tests {
         drop(bytes);
     }
 
+    /// Neon 3.4: `drop_section` between `begin_submission` (the page is in
+    /// `plan.back`) and `backed`. The backing of a page whose section is
+    /// gone goes back to the backend; the page is not backed or guarded.
+    #[test]
+    fn a_backing_that_arrives_after_its_section_was_dropped_is_freed() {
+        let (e, _, _) = guarded();
+        e.map(A, pg(0));
+        let plan = e.begin_submission(1, &[Range::new(A, 4)]);
+        assert_eq!(plan.back, vec![pg(0)]);
+        assert!(e.drop_section(SectionId(1)).is_empty()); // not backed yet
+        let b = Backing { block: 0, page: 7 };
+        e.backed(pg(0), b);
+        e.arm(&plan);
+        assert_eq!(e.pages.backing(pg(0)), None);
+        assert_eq!(e.guards.counters().guarded_pages, 0);
+        assert_eq!(e.begin_submission(2, &[]).free, vec![(pg(0), b)]);
+        assert!(e.begin_submission(3, &[]).free.is_empty());
+    }
+
+    /// Neon 3.4: a list's write to a page with no backing claims nothing
+    /// (the copy-back would read the pool's zero page over CPU bytes).
+    #[test]
+    fn a_write_to_an_unbacked_page_is_not_claimed() {
+        let (e, _, _) = guarded();
+        e.map(A, pg(0));
+        e.end_submission(&[Range::new(A, 0x40)], GpuEpoch([1, 0, 0]));
+        assert_eq!(e.owners.owner(pg(0)), crate::own::Owner::Cpu);
+        assert_eq!(e.guards.protection(pg(0)), crate::guard::Protect::Open);
+        assert_eq!(e.guards.counters().guarded_pages, 0);
+    }
+
     #[test]
     fn a_new_view_is_protected_under_the_engines_lock() {
         let e = engine();
         let mut seen = None;
         e.with_protection(pg(5), |p| seen = Some(p));
-        assert_eq!(seen, Some(crate::guard::Protect::Open)); // never guarded
+        // Never tracked: any protection on a view of it is the title's own.
+        assert_eq!(seen, Some(None));
+        e.guards.claimed(&[pg(5)]);
+        e.with_protection(pg(5), |p| seen = Some(p));
+        assert_eq!(seen, Some(Some(crate::guard::Protect::NoAccess)));
+    }
+
+    /// Neon 3.6: the handler's `Touch::Failed` answer.
+    #[test]
+    fn giving_up_a_page_opens_it_in_the_table_and_at_the_protector() {
+        let (e, ops, _) = guarded();
+        back_page_0(&e);
+        e.end_submission(&[Range::new(A, 0x40)], GpuEpoch([7, 0, 0]));
+        assert_eq!(e.guards.protection(pg(0)), Protect::NoAccess);
+        e.give_up(pg(0));
+        assert_eq!(
+            ops.0.lock().unwrap().last(),
+            Some(&GuardOp {
+                page: pg(0),
+                units: 0xFFFF,
+                to: Protect::Open
+            })
+        );
+        assert_eq!(e.guards.tracked(pg(0)), None);
+        assert_eq!(e.guards.counters().guarded_pages, 0);
+        // Nothing of ours any more: a touch is passed on.
+        assert_eq!(e.on_touch(pg(0), 0, true), Touch::NotOurs);
+    }
+
+    /// Page 0 of section 1: a host buffer, and a copy-back that lands 9 in it.
+    struct Landing(Arc<Mutex<Vec<u8>>>, Arc<Mutex<u32>>);
+    impl CopyBackExec for Landing {
+        fn copy_back(&self, _: &CopyBackPlan) -> bool {
+            self.0.lock().unwrap()[0x18..0x20].copy_from_slice(&9u64.to_le_bytes());
+            *self.1.lock().unwrap() += 1;
+            true
+        }
+    }
+    struct Host(Arc<Mutex<Vec<u8>>>);
+    impl PageBytes for Host {
+        fn with(&self, pages: &[PhysPage], f: &mut dyn FnMut(&[Option<std::ptr::NonNull<u8>>])) {
+            let bytes = self.0.lock().unwrap();
+            let at = std::ptr::NonNull::new(bytes.as_ptr() as *mut u8);
+            let v: Vec<_> = pages
+                .iter()
+                .map(|p| if *p == pg(0) { at } else { None })
+                .collect();
+            f(&v)
+        }
+    }
+
+    #[test]
+    fn read_for_wait_fetches_a_claimed_page_before_it_reads() {
+        let e = engine();
+        e.set_protector(Box::new(P(Arc::new(Log::default()))));
+        let bytes = Arc::new(Mutex::new(vec![0u8; PAGE as usize]));
+        bytes.lock().unwrap()[0x18..0x20].copy_from_slice(&1u64.to_le_bytes());
+        e.set_page_bytes(Box::new(Host(bytes.clone())));
+        back_page_0(&e);
+        e.end_submission(&[Range::new(A, 0x40)], GpuEpoch([7, 0, 0]));
+        let mut out = [0u8; 8];
+        // No copy-back registered: false, and the page is still the card's.
+        assert!(!e.read_for_wait(A + 0x18, &mut out));
+        assert!(crate::copy::card_owned(e.owners.owner(pg(0))));
+        let ran = Arc::new(Mutex::new(0));
+        e.set_copy_back(Box::new(Landing(bytes, ran.clone())));
+        // The non-blocking read sees what is there; the waiting one fetches.
+        assert!(e.read_bytes(A + 0x18, &mut out));
+        assert_eq!(u64::from_le_bytes(out), 1);
+        assert!(e.read_for_wait(A + 0x18, &mut out));
+        assert_eq!(u64::from_le_bytes(out), 9);
+        assert_eq!(*ran.lock().unwrap(), 1);
+        assert_eq!(e.owners.owner(pg(0)), crate::own::Owner::Cpu);
+        assert_eq!(e.guards.protection(pg(0)), Protect::WriteGuard);
+        // CPU-owned now: no second copy-back.
+        assert!(e.read_for_wait(A + 0x18, &mut out));
+        assert_eq!(*ran.lock().unwrap(), 1);
+        // Where read_bytes says no, so does it.
+        assert!(!e.read_for_wait(A + PAGE - 4, &mut out));
+        assert!(!e.read_for_wait(0x10, &mut out));
     }
 }
 
@@ -1258,6 +1465,45 @@ mod loom_tests {
             };
             assert_eq!(c.fetch, vec![PG]);
             assert!(c.push_first.contains(&(run, true)), "{c:?} {plan:?}");
+        });
+    }
+
+    /// Neon 3.4: a section dropped while the submitting thread has the page
+    /// in `plan.back` and is about to report its backing. Whichever order
+    /// they land in, the page ends unbacked and the backing is handed back
+    /// exactly once.
+    #[test]
+    fn loom_drop_section_racing_backed_hands_the_backing_back_once() {
+        loom::model(|| {
+            let e = Arc::new(Engine::new(Range::new(A, PAGE)));
+            e.edit_ranges(|t| {
+                t.insert(
+                    Range::new(A, PAGE),
+                    Home {
+                        class: Class::Section,
+                        kind: Kind::CardOnly,
+                        arena: ArenaId(1),
+                        offset: 0,
+                    },
+                )
+                .unwrap()
+            });
+            e.map(A, PG);
+            let plan = e.begin_submission(1, &[Range::new(A, 4)]);
+            assert_eq!(plan.back, vec![PG]);
+            let b = Backing { block: 0, page: 0 };
+            let dropper = {
+                let e = e.clone();
+                thread::spawn(move || {
+                    e.drop_section(SectionId(1));
+                })
+            };
+            e.backed(PG, b);
+            dropper.join().unwrap();
+            assert_eq!(e.pages.backing(PG), None);
+            let free = e.begin_submission(2, &[]).free;
+            assert_eq!(free, vec![(PG, b)]);
+            assert!(e.begin_submission(3, &[]).free.is_empty());
         });
     }
 
