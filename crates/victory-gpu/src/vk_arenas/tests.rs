@@ -2377,8 +2377,9 @@ fn high_band_the_counters_follow_alloc_and_free() {
 #[test]
 fn high_band_only_what_the_card_can_name_is_routed_to_the_region() {
     assert_eq!(
-        vk_heap::route(Path::XMemAllocDefault, true),
-        Route::Region(Purpose::Other)
+        vk_heap::route(xmem(attrs(1), None), true),
+        Route::Region(Purpose::Other),
+        "graphics memory"
     );
     assert_eq!(
         vk_heap::route(Path::CreateHeap, true),
@@ -2395,12 +2396,80 @@ fn high_band_only_what_the_card_can_name_is_routed_to_the_region() {
         "already an XMemVirtualAlloc, already homed"
     );
     for p in [
-        Path::XMemAllocDefault,
+        xmem(attrs(1), None),
+        xmem(attrs(0), Some(Purpose::Buffer)),
         Path::CreateHeap,
         Path::AllocateUpload,
     ] {
         assert_eq!(vk_heap::route(p, false), Route::Rust, "not vk: as before");
     }
+}
+
+/// XMem allocation attributes of the title's D3D allocator with this memory
+/// type (xmem.h: object type 0-13, page size 14-15, allocator id 16-23,
+/// alignment 24-28, memory type 29-32, 32-bit mapping 33).
+fn attrs(memory_type: u64) -> u64 {
+    128 << 16 | 1 << 14 | 16 << 24 | memory_type << 29
+}
+
+fn xmem(attributes: u64, purpose: Option<Purpose>) -> Path {
+    Path::XMemAllocDefault {
+        attributes,
+        purpose,
+    }
+}
+
+/// `XMemAllocDefault` is most of the title's CPU heap: it takes the region
+/// only for a caller that says what it is for, or a graphics memory type
+/// (xmem.h `XALLOC_MEMTYPE_*`: 0 is the cacheable CPU heap, 1-6 and 0xA-0xC
+/// graphics, 7-9 physical).
+#[test]
+fn high_band_the_title_cpu_heap_stays_in_the_rust_heap() {
+    // A cacheable CPU allocation, and the physical types: the Rust heap.
+    for t in [0u64, 7, 8, 9, 0xd, 0xf] {
+        assert_eq!(
+            vk_heap::route(xmem(attrs(t), None), true),
+            Route::Rust,
+            "type {t:#x}"
+        );
+    }
+    // Every graphics type: the region, as `Other` (watched) with no purpose.
+    for t in [1u64, 2, 3, 4, 5, 6, 0xa, 0xb, 0xc] {
+        assert_eq!(
+            vk_heap::route(xmem(attrs(t), None), true),
+            Route::Region(Purpose::Other),
+            "type {t:#x}"
+        );
+    }
+    // A caller that set a purpose (for_resource around the title's hook): its
+    // region, whatever the type.
+    for t in [0u64, 1, 7] {
+        assert_eq!(
+            vk_heap::route(xmem(attrs(t), Some(Purpose::Buffer)), true),
+            Route::Region(Purpose::Buffer)
+        );
+        assert_eq!(
+            vk_heap::route(xmem(attrs(t), Some(Purpose::Other)), true),
+            Route::Region(Purpose::Other)
+        );
+    }
+    // The 32-bit mapping is an XMemVirtualAlloc, already homed.
+    assert_eq!(
+        vk_heap::route(xmem(attrs(1) | 1 << 33, Some(Purpose::Buffer)), true),
+        Route::Rust
+    );
+    assert_eq!(vk_heap::memory_type(attrs(0xa)), 0xa);
+    assert_eq!(vk_heap::memory_type(attrs(0xf) | 1 << 33), 0xf);
+}
+
+#[test]
+fn high_band_harvest_times_are_counted() {
+    let t = vk_heap::HarvestTimes::new();
+    assert_eq!(t.snapshot(), (0, 0, 0));
+    t.record(5);
+    t.record(40);
+    t.record(7);
+    assert_eq!(t.snapshot(), (3, 52, 40), "calls, total µs, longest µs");
 }
 
 #[test]
@@ -2600,7 +2669,25 @@ fn high_band_the_xmem_entry_points_take_the_title_heap_under_vk() {
         );
         return;
     }
-    let at = crate::vk_heap_alloc(0x2_0000, 0x1_0000, 0x1234).expect("heap memory") as u64;
+    // The title's CPU heap (memory type 0) is not taken: the Rust heap answers,
+    // and the probe counts it apart. Its frees take no lock.
+    assert_eq!(crate::vk_heap_alloc(0x2000, 16, attrs(0)), None);
+    crate::vk_heap_fell_back(0x2000, 0x2010fd50000, attrs(0));
+    assert_eq!(vk_heap::probe_counts(vk_heap::Probe::XMemRust), (1, 0x2000));
+    assert_eq!(vk_heap::probe_counts(vk_heap::Probe::XMemRefused), (0, 0));
+    // A graphics allocation that fell back (the heap had no room) is a
+    // refusal, counted apart.
+    crate::vk_heap_fell_back(0x3000, 0x2010fd60000, attrs(1));
+    assert_eq!(
+        vk_heap::probe_counts(vk_heap::Probe::XMemRefused),
+        (1, 0x3000)
+    );
+    // Graphics memory is.
+    let at = crate::vk_heap_alloc(0x2_0000, 0x1_0000, attrs(1)).expect("heap memory") as u64;
+    assert_eq!(
+        vk_heap::probe_counts(vk_heap::Probe::XMemRegion),
+        (1, 0x2_0000)
+    );
     assert!(at >= vk_heap::REGION_LOWEST && at + 0x2_0000 <= vk_heap::REGION_HIGHEST);
     assert_eq!(at % 0x1_0000, 0);
     assert!(vk_heap::owns(at));
@@ -2617,11 +2704,28 @@ fn high_band_the_xmem_entry_points_take_the_title_heap_under_vk() {
     assert!(!crate::vk_heap_free(0x2010fd50000), "a Rust heap address");
     // The purpose a caller names reaches the allocation (buffer slabs and
     // other slabs are different slabs).
-    let other = crate::vk_heap_alloc(0x1_0000, 0x1_0000, 0).expect("heap memory") as u64;
+    let other = crate::vk_heap_alloc(0x1_0000, 0x1_0000, attrs(1)).expect("heap memory") as u64;
     let buffer = vk_heap::with_purpose(Purpose::Buffer, || {
-        crate::vk_heap_alloc(0x1_0000, 0x1_0000, 0).expect("heap memory") as u64
+        // Even a CPU memory type: a call inside `with_purpose` is a resource's.
+        crate::vk_heap_alloc(0x1_0000, 0x1_0000, attrs(0)).expect("heap memory") as u64
     });
-    assert!(other.abs_diff(buffer) >= vk_heap::SLAB, "two slabs");
+    assert!(other.abs_diff(buffer) >= vk_heap::SLAB, "two regions");
+
+    // "Fresh" counts only for a block allocated during this call: the title's
+    // hook may hand out a piece of a block it got earlier (old bytes). Here
+    // `buffer` was fresh (the last block this thread got), then the hook
+    // returns a piece of it for a new resource with no new allocation.
+    assert!(vk_heap::fresh_covers(buffer, 0x1_0000));
+    vk_heap::with_purpose(Purpose::Buffer, || {});
+    assert!(
+        !vk_heap::fresh_covers(buffer, 0x1000),
+        "no allocation in this call: not fresh"
+    );
+    // And an allocation inside the call does count.
+    let again = vk_heap::with_purpose(Purpose::Buffer, || {
+        crate::vk_heap_alloc(0x1_0000, 0x1_0000, attrs(0)).expect("heap memory") as u64
+    });
+    assert!(vk_heap::fresh_covers(again, 0x1_0000));
 }
 
 /// Waits through the glue, as the global heap does.

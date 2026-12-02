@@ -272,10 +272,20 @@ pub fn vk_placeholder_refused(len: usize) {
 pub fn vk_heap_alloc(size: usize, align: usize, attributes: u64) -> Option<usize> {
     #[cfg(feature = "vk")]
     if vk_arenas::active() {
-        let purpose = vk_heap::purpose_now().unwrap_or(vk_heap::Purpose::Other);
+        // Only graphics memory (or a caller that said what it is for) takes
+        // the title heap; the title's CPU heap stays where it was.
+        let vk_heap::Route::Region(purpose) = vk_heap::route(
+            vk_heap::Path::XMemAllocDefault {
+                attributes,
+                purpose: vk_heap::purpose_now(),
+            },
+            true,
+        ) else {
+            return None;
+        };
         let b = vk_heap::alloc(size as u64, align as u64, purpose)?;
         vk_heap::note(
-            vk_heap::Probe::XMemAllocDefault,
+            vk_heap::Probe::XMemRegion,
             size as u64,
             b.at,
             attributes,
@@ -287,14 +297,29 @@ pub fn vk_heap_alloc(size: usize, align: usize, attributes: u64) -> Option<usize
     None
 }
 
-/// xmem: `XMemAllocDefault` under vk got `at` from the Rust heap (the title
-/// heap refused): noted for the probe.
+/// xmem: `XMemAllocDefault` under vk got `at` from the Rust heap: the route
+/// sent it there (the title's CPU heap) or the title heap refused it. Noted
+/// for the probe, apart.
 #[cfg(windows)]
 pub fn vk_heap_fell_back(size: usize, at: usize, attributes: u64) {
     #[cfg(feature = "vk")]
     if vk_arenas::active() {
+        let refused = matches!(
+            vk_heap::route(
+                vk_heap::Path::XMemAllocDefault {
+                    attributes,
+                    purpose: vk_heap::purpose_now(),
+                },
+                true,
+            ),
+            vk_heap::Route::Region(_)
+        );
         vk_heap::note(
-            vk_heap::Probe::XMemAllocDefault,
+            if refused {
+                vk_heap::Probe::XMemRefused
+            } else {
+                vk_heap::Probe::XMemRust
+            },
             size as u64,
             at as u64,
             attributes,

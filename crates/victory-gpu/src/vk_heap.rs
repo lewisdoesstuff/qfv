@@ -150,8 +150,13 @@ pub(crate) struct HeapCounters {
 /// Where a title allocation path gets its memory under vk (`route`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Path {
-    /// `XMemAllocDefault`, the general path.
-    XMemAllocDefault,
+    /// `XMemAllocDefault`, the general path, with the title's allocation
+    /// `attributes` and the purpose a caller set on this thread
+    /// ([`with_purpose`]: `for_resource` around the title's hook).
+    XMemAllocDefault {
+        attributes: u64,
+        purpose: Option<Purpose>,
+    },
     /// `XMemAllocDefault` with the 32-bit attribute (an `XMemVirtualAlloc`).
     XMemAlloc32Bit,
     /// `create_heap`'s `Memory::new`.
@@ -170,16 +175,43 @@ pub(crate) enum Route {
     Rust,
 }
 
+/// The memory type of XMem allocation attributes: bits 29-32 (`xmem.h`,
+/// `XALLOC_ATTRIBUTES`: object type 0-13, page size 14-15, allocator id
+/// 16-23, alignment 24-28, memory type 29-32, 32-bit mapping 33).
+pub(crate) fn memory_type(attributes: u64) -> u32 {
+    (attributes >> 29 & 0xf) as u32
+}
+
+/// Whether a memory type is a graphics type (`XALLOC_MEMTYPE_GRAPHICS_*`:
+/// 1 to 6 and 0xA to 0xC): memory the card may be handed. Not the cacheable
+/// CPU heap (0) and not physical memory (7 to 9).
+pub(crate) fn is_graphics_type(memory_type: u32) -> bool {
+    matches!(memory_type, 1..=6 | 0xa..=0xc)
+}
+
+/// Bit 33 of the attributes: a 32-bit address (an `XMemVirtualAlloc`).
+const ADDRESS_32BIT: u64 = 1 << 33;
+
 /// Which paths use the region: only memory the card can name, and only under
-/// vk. The purpose for `XMemAllocDefault` is the default (`Other`); a caller
-/// that knows better (`for_resource` for a buffer) says so through
-/// [`with_purpose`].
+/// vk. `XMemAllocDefault` is most of the title's CPU heap, which the card
+/// never sees: it takes the region only for a caller that says what it is for
+/// ([`with_purpose`]: `for_resource`), or when the attributes name a graphics
+/// memory type (then `Other`: written by the CPU, perhaps textures'). All the
+/// rest stays in the Rust heap.
 pub(crate) fn route(path: Path, vk: bool) -> Route {
     if !vk {
         return Route::Rust;
     }
     match path {
-        Path::XMemAllocDefault => Route::Region(Purpose::Other),
+        Path::XMemAllocDefault {
+            attributes,
+            purpose,
+        } => match purpose {
+            _ if attributes & ADDRESS_32BIT != 0 => Route::Rust,
+            Some(p) => Route::Region(p),
+            None if is_graphics_type(memory_type(attributes)) => Route::Region(Purpose::Other),
+            None => Route::Rust,
+        },
         Path::CreateHeap | Path::AllocateUpload => Route::Region(Purpose::Buffer),
         Path::XMemAlloc32Bit | Path::DescriptorHeap => Route::Rust,
     }
@@ -393,6 +425,10 @@ struct Inner {
     later: Arc<dyn Later>,
     cfg: Config,
     state: Mutex<State>,
+    /// Each region's `[base, end)`, `[0, 0)` until it is reserved: the
+    /// lock-free "is this ours?" every free asks first (a free of the title's
+    /// CPU memory takes no lock here).
+    bounds: [(AtomicU64, AtomicU64); 2],
 }
 
 impl Inner {
@@ -441,6 +477,9 @@ impl Inner {
             cursor: base,
             free: BTreeMap::new(),
         });
+        let (lo, hi) = &self.bounds[purpose.index()];
+        lo.store(base, Relaxed);
+        hi.store(base + self.cfg.reserve, Relaxed);
         true
     }
 
@@ -543,6 +582,7 @@ impl Heap {
                 later,
                 cfg,
                 state: Mutex::new(State::default()),
+                bounds: [const { (AtomicU64::new(0), AtomicU64::new(0)) }; 2],
             }),
         }
     }
@@ -572,6 +612,10 @@ impl Heap {
     /// done (counted as `foreign_frees` if it lies inside a region).
     pub(crate) fn free(&self, at: u64) -> bool {
         let i = &self.inner;
+        // The title's CPU memory, freed here too: no lock for it.
+        if !self.owns(at) {
+            return false;
+        }
         let live = {
             let mut st = i.lock();
             let Some(live) = st.live.remove(&at) else {
@@ -612,7 +656,10 @@ impl Heap {
 
     /// Whether `at` lies in a region (a block of ours, live or not).
     pub(crate) fn owns(&self, at: u64) -> bool {
-        self.inner.lock().region_of(at)
+        self.inner
+            .bounds
+            .iter()
+            .any(|(lo, hi)| at >= lo.load(Relaxed) && at < hi.load(Relaxed))
     }
 
     pub(crate) fn counters(&self) -> HeapCounters {
@@ -664,6 +711,9 @@ thread_local! {
 /// The purpose the next [`alloc`] on this thread is for (`for_resource`
 /// around the title's hook call): runs `f` with it set.
 pub(crate) fn with_purpose<R>(purpose: Purpose, f: impl FnOnce() -> R) -> R {
+    // "Fresh" counts only for a block allocated during this call: the title's
+    // hook may hand out a piece of a block it got earlier, with old bytes.
+    FRESH.with(|f| f.set(None));
     let before = PURPOSE.with(|p| p.replace(Some(purpose)));
     let r = f();
     PURPOSE.with(|p| p.set(before));
@@ -827,10 +877,52 @@ pub(crate) fn owns(at: u64) -> bool {
 /// writes to the `Other` region, to the engine's texture index. Cheap when
 /// nothing was written.
 pub(crate) fn harvest_writes() {
+    let start = Instant::now();
     if let Some(h) = GLOBAL.get() {
         h.harvest_writes();
     }
+    HARVEST.record(start.elapsed().as_micros() as u64);
     tick();
+}
+
+/// Time spent in [`harvest_writes`]: calls, total and longest, in µs (the
+/// per-minute line; what the write watch costs the title thread).
+pub(crate) struct HarvestTimes {
+    calls: AtomicU64,
+    total_us: AtomicU64,
+    max_us: AtomicU64,
+}
+
+impl HarvestTimes {
+    pub(crate) const fn new() -> HarvestTimes {
+        HarvestTimes {
+            calls: AtomicU64::new(0),
+            total_us: AtomicU64::new(0),
+            max_us: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn record(&self, us: u64) {
+        self.calls.fetch_add(1, Relaxed);
+        self.total_us.fetch_add(us, Relaxed);
+        self.max_us.fetch_max(us, Relaxed);
+    }
+
+    /// `(calls, total µs, longest µs)`.
+    pub(crate) fn snapshot(&self) -> (u64, u64, u64) {
+        (
+            self.calls.load(Relaxed),
+            self.total_us.load(Relaxed),
+            self.max_us.load(Relaxed),
+        )
+    }
+}
+
+static HARVEST: HarvestTimes = HarvestTimes::new();
+
+/// The global instance's harvest times.
+pub(crate) fn harvest_times() -> (u64, u64, u64) {
+    HARVEST.snapshot()
 }
 
 // ---- diagnostics (the probe) ----------------------------------------------------------------
@@ -838,9 +930,14 @@ pub(crate) fn harvest_writes() {
 /// A path memory comes through, for the probe.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Probe {
-    /// `XMemAllocDefault` (the title's hook fell through to it, or the title
-    /// asked for it directly).
-    XMemAllocDefault,
+    /// `XMemAllocDefault` answered from the region (a caller set a purpose,
+    /// or the attributes name a graphics memory type).
+    XMemRegion,
+    /// `XMemAllocDefault` the route sent to the Rust heap: the title's CPU
+    /// heap, as before. The probe shows what stays out of the region.
+    XMemRust,
+    /// `XMemAllocDefault` the route sent to the region and the heap refused.
+    XMemRefused,
     /// What `for_resource` got back from the title's hook.
     ForResource,
     /// `create_heap`.
@@ -849,12 +946,19 @@ pub(crate) enum Probe {
     AllocateUpload,
 }
 
-const PROBES: [&str; 4] = [
-    "XMemAllocDefault",
+const PROBES: [&str; 6] = [
+    "XMemAllocDefault to the region",
+    "XMemAllocDefault to the Rust heap",
+    "XMemAllocDefault refused by the region",
     "for_resource",
     "create_heap",
     "allocate_upload",
 ];
+
+/// `XMemAllocDefault` calls by memory type (bits 29-32) and where they went:
+/// the region, the Rust heap, refused.
+static TYPES: [[AtomicU64; 3]; 16] =
+    [const { [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)] }; 16];
 
 #[derive(Default)]
 struct PathStat {
@@ -868,7 +972,7 @@ struct PathStat {
     logged: AtomicU32,
 }
 
-static STATS: [PathStat; 4] = [const {
+static STATS: [PathStat; 6] = [const {
     PathStat {
         calls: AtomicU64::new(0),
         bytes: AtomicU64::new(0),
@@ -877,7 +981,13 @@ static STATS: [PathStat; 4] = [const {
         high_calls: AtomicU64::new(0),
         logged: AtomicU32::new(0),
     }
-}; 4];
+}; 6];
+
+/// `(calls, bytes)` noted for `path` so far (tests, the minute line).
+pub(crate) fn probe_counts(path: Probe) -> (u64, u64) {
+    let s = &STATS[path as usize];
+    (s.calls.load(Relaxed), s.bytes.load(Relaxed))
+}
 
 /// Notes one allocation that came through `path`: `size` bytes at `at` with
 /// the title's `attributes` (0 where there are none); `region` if the heap
@@ -891,14 +1001,23 @@ pub(crate) fn note(path: Probe, size: u64, at: u64, attributes: u64, region: boo
         s.region_calls.fetch_add(1, Relaxed);
         s.region_bytes.fetch_add(size, Relaxed);
     }
-    let high = at >= REGION_HIGHEST;
-    if high {
+    if at >= REGION_HIGHEST {
         s.high_calls.fetch_add(1, Relaxed);
     }
-    if s.logged.fetch_add(1, Relaxed) < LOGGED {
+    if let Some(i) = match path {
+        Probe::XMemRegion => Some(0),
+        Probe::XMemRust => Some(1),
+        Probe::XMemRefused => Some(2),
+        _ => None,
+    } {
+        TYPES[memory_type(attributes) as usize][i].fetch_add(1, Relaxed);
+    }
+    // (A load first: after the first 16 a hot path pays no more contended adds.)
+    if s.logged.load(Relaxed) < LOGGED && s.logged.fetch_add(1, Relaxed) < LOGGED {
         tracing::info!(
             size,
             attributes = format_args!("{attributes:#x}"),
+            memory_type = memory_type(attributes),
             at = format_args!("{at:#x}"),
             band = format_args!("{:#x}", at >> 32),
             region,
@@ -937,9 +1056,24 @@ fn tick() {
         .collect();
     let heap = GLOBAL.get().map(Heap::counters).unwrap_or_default();
     let glue = crate::vk_arenas::counters();
+    let types: Vec<String> = TYPES
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.iter().any(|c| c.load(Relaxed) > 0))
+        .map(|(i, t)| {
+            format!(
+                "type {i}: {}/{}/{}",
+                t[0].load(Relaxed),
+                t[1].load(Relaxed),
+                t[2].load(Relaxed)
+            )
+        })
+        .collect();
+    let (calls, total, max) = harvest_times();
     tracing::info!(
-        "vk heap (per minute): {} | heap {heap:?} | glue imports {} ({} MB held)",
+        "vk heap (per minute): {} | XMemAllocDefault by memory type (region/Rust/refused): {} | harvest: {calls} calls, {total} us total, {max} us longest | heap {heap:?} | glue imports {} ({} MB held)",
         paths.join("; "),
+        types.join(", "),
         glue.host_imports,
         glue.host_import_bytes >> 20,
     );
