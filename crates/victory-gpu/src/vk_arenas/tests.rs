@@ -1507,6 +1507,154 @@ fn the_global_counters_start_at_zero() {
     assert_eq!(super::counters(), Counters::default());
 }
 
+// ---- WP-M15: placeholders below 4 GiB (rung 0, run 1113) ----
+//
+// The title's 32-bit graphics heap (XMem flags 7, `address_range` gives it
+// `[0, 4 GiB)`) is one 185 MiB host placeholder reserved with kind 0x42000
+// (`MEM_RESERVE | MEM_RESERVE_PLACEHOLDER`, no 64 KiB-page bits) and protect
+// 0x1; run 1113 had it at 0x5b630000, its 0x8404 ring split at 0x5bb30000.
+// Today the glue neither calls it a placeholder (no `PAGES_64K`) nor has a
+// window for it (the pool starts at 2^34). Design:
+// victory-notes/vk/mem-M15-low-placeholders.md (option b: the pool window
+// is `[0, 2^37)`, `POOL_BASE` 0, and a host placeholder is class B whatever
+// its page bits). Every test below is written against `POOL_BASE`, so it
+// holds for whichever way the window is widened.
+
+/// The title's kind and protect for that reservation.
+const HEAP32_KIND: u32 = 0x4_2000;
+const HEAP32_PROTECT: u32 = 0x1;
+/// Run 1113's reservation and the ring's split in it.
+const HEAP32: u64 = 0x5b63_0000;
+const HEAP32_LEN: u64 = 185 * MIB;
+const HEAP32_RING: u64 = 0x5bb3_0000;
+
+/// A pool offset (a function, so an address below `POOL_BASE` fails at run
+/// time, not as a compile-time overflow).
+fn pool_offset(va: u64) -> u64 {
+    va - POOL_BASE
+}
+
+#[test]
+#[ignore = "WP-M15: a 32-bit placeholder (kind 0x42000, below 4 GiB) has no class B home"]
+fn wp_m15_the_32bit_graphics_heap_is_a_class_b_home_through_resolve() {
+    let (a, card) = attached();
+    a.on_reserved(
+        HEAP32 as usize,
+        HEAP32_LEN as usize,
+        HEAP32_PROTECT,
+        HEAP32_KIND,
+    );
+    // The addresses run 1113 logged as homeless: the ring's base, and card
+    // addresses (descriptors, root views) inside the heap.
+    let (r, h) = card
+        .lookup(HEAP32_RING)
+        .expect("the ring's base has no home (run 1113: Homeless(0x5bb30000))");
+    assert_eq!(r, Range::new(HEAP32, HEAP32_LEN));
+    assert_eq!(h, section_home(HEAP32));
+    for addr in [HEAP32_RING, 0x5bb6_ff80, 0x5bb8_ff80, 0x5bc0_ff80] {
+        let got = card
+            .resolve(addr, 0x80)
+            .unwrap_or_else(|m| panic!("{addr:#x}: {m:?}"));
+        assert_eq!(got.arena, SPARSE_ARENA);
+        assert_eq!(got.offset, pool_offset(addr));
+        assert_eq!(got.address, SPARSE_ADDR + pool_offset(addr));
+    }
+    let c = a.counters();
+    assert_eq!((c.window_full, c.placeholder_bytes), (0, HEAP32_LEN));
+    assert!(card.ops().is_empty(), "class B: no card calls");
+}
+
+#[test]
+#[ignore = "WP-M15: a 64 KiB placeholder below 4 GiB is a window-full event, not a home"]
+fn wp_m15_a_64k_placeholder_below_4gib_is_homed_not_window_full() {
+    // A fixed-base or 32-bit placeholder with the 64 KiB-page bits, anywhere
+    // under 4 GiB: homed like one in the pool, nothing counted as full.
+    let (a, card) = attached();
+    let at = 0x2000_0000u64;
+    reserve_placeholder(&a, at, 64 * MIB);
+    assert_eq!(card.lookup(at).expect("no home").1, section_home(at));
+    let c = a.counters();
+    assert_eq!((c.window_full, c.placeholder_bytes), (0, 64 * MIB));
+}
+
+#[test]
+#[ignore = "WP-M15: only 64 KiB-page reservations count as placeholders"]
+fn wp_m15_a_host_placeholder_without_64k_bits_is_class_b_wherever_it_is() {
+    // Kind 0x42000 above 4 GiB and inside the old pool window too: the
+    // classification is `MEM_RESERVE_PLACEHOLDER`, not the page bits.
+    let (a, card) = attached();
+    a.on_reserved(P as usize, (64 * MIB) as usize, HEAP32_PROTECT, HEAP32_KIND);
+    assert_eq!(card.lookup(P).expect("no home").1, section_home(P));
+    assert_eq!(a.counters().placeholder_bytes, 64 * MIB);
+}
+
+#[test]
+fn wp_m15_class_a_below_4gib_stays_class_a() {
+    // Guard for the fix: committed private memory under 4 GiB is still the
+    // title's own (class A, imported lazily), never a pool page.
+    let (a, card) = attached();
+    let at = 0x1000_0000u64;
+    reserve_committed(&a, at, 4 * MIB);
+    let h = card.lookup(at).expect("class A home").1;
+    assert_eq!(h.class, Class::InPlace);
+    assert_ne!(h.arena, SPARSE_ARENA);
+    assert_eq!(a.counters().placeholder_bytes, 0);
+}
+
+#[test]
+#[ignore = "WP-M15: the engine's page table starts at 2^34"]
+fn wp_m15_the_engine_maps_backs_binds_and_claims_a_page_below_4gib() {
+    // Map, push and claim on a page of the heap (the engine half of rung 0's
+    // finding): the page table must cover the low addresses, or the page is
+    // "outside the window" and the card reads nothing there.
+    use victory_mem::{Backing, Owner, PhysPage, SectionId};
+    let (a, card) = attached();
+    a.on_reserved(
+        HEAP32 as usize,
+        HEAP32_LEN as usize,
+        HEAP32_PROTECT,
+        HEAP32_KIND,
+    );
+    let e = &card.engine;
+    assert!(
+        e.pages.window().contains(HEAP32_RING),
+        "page table window {:?} does not cover {HEAP32_RING:#x}",
+        e.pages.window()
+    );
+    let page = PhysPage {
+        section: SectionId(7),
+        page: 3,
+    };
+    let va = HEAP32_RING;
+    assert_eq!(e.map(va, page), None);
+    assert_eq!(e.pages.phys_at(va), Some(page), "mapped");
+    // The card names it: the page is to be backed, and bound at its address.
+    let named = Range::new(va, 0x40);
+    let plan = e.begin_submission(1, &[named]);
+    assert_eq!(plan.back, vec![page], "named: to be backed");
+    assert_eq!(plan.unmapped_named, 0);
+    let backing = Backing { block: 0, page: 5 };
+    e.backed(page, backing);
+    let binds = e.take_binds();
+    assert!(
+        binds
+            .iter()
+            .any(|b| b.va == va && b.to == Some(backing)),
+        "a bind at {va:#x}: {binds:?}"
+    );
+    // A CPU write after the first release is pushed (the page is backed)...
+    e.record(Range::new(va + 0x100, 0x20), victory_mem::Producer::Hle);
+    let plan = e.begin_submission(2, &[named]);
+    assert!(
+        plan.push.runs.iter().any(|r| r.page == page),
+        "pushed: {:?}",
+        plan.push
+    );
+    // ...and the card's write is claimed.
+    e.end_submission(&[named], EPOCH);
+    assert_eq!(e.owners.owner(page), Owner::Gpu(EPOCH));
+}
+
 // ---- the real card ----
 
 #[test]

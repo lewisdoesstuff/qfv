@@ -1072,6 +1072,39 @@ mod tests {
         }
     }
 
+    /// WP-M15: title addresses below 4 GiB (rung 0, run 1113: the title's
+    /// 185 MiB 32-bit heap sits at 0x5b630000).
+    mod low {
+        use victory_mem::{Engine, Range};
+
+        use super::*;
+
+        /// The pool window covers every address the title can have a host
+        /// placeholder at, including the low 4 GiB, and its offsets are the
+        /// addresses themselves (`Home.offset`, `bind`'s offset and the
+        /// parking pages stay as they are).
+        #[test]
+        #[ignore = "WP-M15: the pool window starts at 2^34, so 32-bit title addresses are outside it"]
+        fn vk_cpu_the_pool_window_covers_title_addresses_below_4_gib() {
+            for at in [0x1_0000u64, 0x5b63_0000, 0x5bb3_0000, 0xffff_0000] {
+                assert!(
+                    at >= POOL_BASE && at + PAGE <= POOL_BASE + POOL_SIZE,
+                    "{at:#x} is outside the pool window [{:#x}, {:#x})",
+                    POOL_BASE,
+                    POOL_BASE + POOL_SIZE
+                );
+            }
+            // The upper placeholders stay inside, and the parking pages stay
+            // just past the top: nothing above 2^37 moved.
+            assert_eq!(POOL_BASE + POOL_SIZE, 1 << 37);
+            let e = Engine::new(Range::new(POOL_BASE, POOL_SIZE));
+            assert!(e.pages.window().contains(0x5bb3_0000));
+            assert!(e.pages.window().contains((1 << 37) - PAGE));
+            assert_eq!(e.pages.parking().start, 1 << 37);
+            assert_eq!(BUFFER_SIZE, POOL_SIZE + PARK_SIZE);
+        }
+    }
+
     /// WP-M11: the pool's record of which page is bound to which backing.
     mod bound {
         use super::*;
