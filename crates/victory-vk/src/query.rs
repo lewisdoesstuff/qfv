@@ -28,10 +28,6 @@ pub struct QueryHeap {
 /// `D3D12_QUERY_DATA_PIPELINE_STATISTICS`).
 const STATS_FIELDS: u64 = 11;
 
-/// Field indices 8 and 9 are D3D12's HSInvocations and DSInvocations. Vulkan
-/// has no source for them here, so resolve zeroes them.
-const HS_DS_FIRST: u64 = 8;
-
 impl QueryHeap {
     /// Creates a heap of `count` queries. Pipeline statistics need the
     /// `pipelineStatisticsQuery` and `tessellationShader` features: all eleven
@@ -103,10 +99,12 @@ impl QueryHeap {
     /// order).
     ///
     /// Vulkan writes each query's statistics in ascending bit order, and the
-    /// eleven bits we enable match D3D12's field order slot for slot, except
-    /// that Vulkan's slots 8 and 9 are tessellation counts. Those are zeroed
-    /// after the copy, because D3D12's HS and DS fields have no source here.
-    /// The destination needs `count * 8 * fields` bytes at `dst.1`, with
+    /// eleven bits we enable match D3D12's field order slot for slot: slot 8
+    /// (TESSELLATION_CONTROL_SHADER_PATCHES) is HSInvocations and slot 9
+    /// (TESSELLATION_EVALUATION_SHADER_INVOCATIONS) is DSInvocations, so one
+    /// copy is the whole resolve. Occlusion and binary occlusion share
+    /// `OCCLUSION`; the precision bit is the recorder's, at begin. The
+    /// destination needs `count * 8 * fields` bytes at `dst.1`, with
     /// `TRANSFER_DST`.
     pub fn record_resolve(
         &self,
@@ -134,15 +132,6 @@ impl QueryHeap {
                 vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
             )
         };
-        if self.kind == QueryKind::PipelineStatistics {
-            // The copy's writes must land before the zeroing writes.
-            dev.barrier(cb);
-            for q in 0..u64::from(count) {
-                let at = offset + q * stride + HS_DS_FIRST * 8;
-                // SAFETY: recording; two u64 fields of result `q` in `buffer`.
-                unsafe { dev.device.cmd_fill_buffer(cb, buffer, at, 16, 0) };
-            }
-        }
     }
 
     /// Nanoseconds per timestamp tick.
