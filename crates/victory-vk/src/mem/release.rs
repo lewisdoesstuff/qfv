@@ -17,14 +17,16 @@
 //!      title thread maps or remaps meanwhile is queued for the next release
 //!      and changes nothing here (WP-M11, Neon top 4);
 //!    - the fills (each newly backed page: its current bytes, or zero if
-//!      its section is gone) and the pushes (`plan.push.runs`) copied into
-//!      the up staging ring. Title bytes are read **only** through
-//!      `engine.with_page_bytes` (xmem's own section views), never at title
-//!      addresses: a mixed or card-owned page is no-access there. A push run
-//!      is copied straight into its ring piece, inside that call and nothing
-//!      else; afterwards `engine.guards.changed` is asked of the ring's
-//!      bytes, and a run of whole guard units that is unchanged has its piece
-//!      taken back. An `Exhausted` ring never defers a copy (the card would
+//!      its section is gone) and the pushes (`plan.push.runs`; a run of
+//!      whole guard units is dropped when `engine.guards.changed` says
+//!      every unit is unchanged) copied into the up staging ring. Title
+//!      bytes are read **only** through `engine.with_page_bytes` (xmem's own
+//!      section views), never at title addresses: a mixed or card-owned
+//!      page is no-access there. The push runs are copied, inside that call
+//!      and nothing else, into a buffer kept between releases (the up ring
+//!      is write-combined: reading it back for the hash is ~100x slower than
+//!      reading ordinary memory); only the runs that changed are then copied
+//!      into the ring. An `Exhausted` ring never defers a copy (the card would
 //!      read stale bytes): the rest goes into a one-off host-visible buffer,
 //!      freed through `Retire` at the release epoch and counted;
 //!    - if the pool has binds pending, `reserve` once and
@@ -151,7 +153,21 @@ pub struct MemRelease {
     staging: Arc<StagingRing>,
     sparse: Arc<Mutex<SparsePool>>,
     totals: Totals,
+    /// The push runs' bytes between the title's views and the ring, kept
+    /// between releases (taken only inside `before`).
+    scratch: Mutex<Scratch>,
 }
+
+/// What a release keeps between calls.
+#[derive(Default)]
+struct Scratch {
+    bytes: Vec<u8>,
+    /// Where each push run starts in `bytes`.
+    at: Vec<usize>,
+}
+
+/// `scratch` keeps at most this much capacity after a release.
+const SCRATCH_KEEP: usize = 4 << 20;
 
 fn lock_pool(m: &Mutex<SparsePool>) -> MutexGuard<'_, SparsePool> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -172,40 +188,20 @@ struct Sink<'a> {
     err: Option<Error>,
 }
 
-/// Where a staged piece sits, for taking it back (`Sink::alloc`).
-#[derive(Clone, Copy)]
-struct Piece {
-    /// `len` writable bytes the card will read.
-    ptr: *mut u8,
-    len: u64,
-    /// Its index in `Sink::copies`.
-    copy: usize,
-    /// Its index in `Sink::tickets` (`None`: a one-off buffer's piece).
-    ticket: Option<usize>,
-}
-
 impl Sink<'_> {
     /// Copies `src` (staged now) to pool offset `dst`. `budget` is the padded
     /// size of this piece and every later one of the same step: what a new
     /// overflow buffer must hold.
     fn put(&mut self, dst: u64, src: &[u8], budget: u64) {
-        if let Some(p) = self.alloc(dst, src.len() as u64, budget) {
-            // SAFETY: `p.ptr` has `len` writable bytes (a ring piece we alone
-            // hold until its ticket's epoch passes, or a one-off buffer's);
-            // `src` is a separate allocation or a title page view, never the
-            // ring.
-            unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), p.ptr, src.len()) };
+        if self.err.is_some() || src.is_empty() {
+            return;
         }
-    }
-
-    /// A piece of `len` bytes for the copy to pool offset `dst`, which the
-    /// caller fills (no engine call in between: the callback of
-    /// `with_page_bytes` does). `None` after an error, or for `len == 0`.
-    fn alloc(&mut self, dst: u64, len: u64, budget: u64) -> Option<Piece> {
-        if self.err.is_some() || len == 0 {
-            return None;
-        }
+        let len = src.len() as u64;
         if let Ok(s) = self.ring.take(Direction::Up, len, ALIGN) {
+            // SAFETY: `s.ptr` has `len` writable bytes (a ring piece we alone
+            // hold until its ticket's epoch passes); `src` is a separate
+            // allocation or a title page view, never the ring.
+            unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), s.ptr, src.len()) };
             self.tickets.push(s.ticket);
             self.copies.push(CopyOp {
                 src: s.buffer,
@@ -213,12 +209,7 @@ impl Sink<'_> {
                 dst_offset: dst,
                 len,
             });
-            return Some(Piece {
-                ptr: s.ptr,
-                len,
-                copy: self.copies.len() - 1,
-                ticket: Some(self.tickets.len() - 1),
-            });
+            return;
         }
         let padded = len.next_multiple_of(ALIGN);
         let fits = matches!(self.spill, Some((i, used)) if used + padded <= self.overflow[i].size);
@@ -238,15 +229,17 @@ impl Sink<'_> {
                         "release: overflow buffer of {} bytes: {e}",
                         budget.max(padded)
                     )));
-                    return None;
+                    return;
                 }
             }
         }
-        let (i, used) = self.spill?;
+        let Some((i, used)) = self.spill else { return };
         let buf = &self.overflow[i];
         // SAFETY: the buffer is host-visible and mapped for `size` bytes, and
         // `used + padded <= size` (checked above or by its size).
-        let ptr = unsafe { buf.mapped.add(used as usize) };
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr(), buf.mapped.add(used as usize), src.len())
+        };
         self.copies.push(CopyOp {
             src: buf.buffer,
             src_offset: used,
@@ -255,39 +248,6 @@ impl Sink<'_> {
         });
         self.spill = Some((i, used + padded));
         self.spilled += len;
-        Some(Piece {
-            ptr,
-            len,
-            copy: self.copies.len() - 1,
-            ticket: None,
-        })
-    }
-
-    /// Takes back pieces the caller found it need not copy (`dead`, in the
-    /// order they were made): their copies are not recorded, and the ring
-    /// gives their space back to the next `take` on that slab once all its
-    /// pieces are free.
-    fn drop_pieces(&mut self, dead: &[Piece]) {
-        let mut cancel: Vec<Ticket> = Vec::new();
-        for p in dead {
-            self.copies[p.copy].len = 0;
-            match p.ticket {
-                Some(t) => cancel.push(self.tickets[t]),
-                None => self.spilled -= p.len,
-            }
-        }
-        self.ring.cancel(&cancel);
-        self.copies.retain(|c| c.len != 0);
-        let mut gone = dead.iter().filter_map(|p| p.ticket).peekable();
-        let mut i = 0;
-        self.tickets.retain(|_| {
-            let is_gone = gone.peek() == Some(&i);
-            if is_gone {
-                gone.next();
-            }
-            i += 1;
-            !is_gone
-        });
     }
 
     /// Gives back what a failed `before` took (nothing was recorded yet).
@@ -297,19 +257,6 @@ impl Sink<'_> {
             self.dev.free(b);
         }
     }
-}
-
-/// What the copy of one push run is: nothing yet read, its page's section
-/// gone, or a piece to be checked against the guards' hashes.
-#[derive(Clone, Copy)]
-enum Staged {
-    /// Not read (an error stopped the step).
-    Nothing,
-    /// The page's section was gone.
-    Gone,
-    /// A run of no bytes (nothing to copy, still asked of the guards).
-    Empty,
-    Piece(Piece),
 }
 
 macro_rules! totals {
@@ -354,6 +301,7 @@ impl MemRelease {
             staging,
             sparse,
             totals: Totals::default(),
+            scratch: Mutex::new(Scratch::default()),
         }
     }
 
@@ -480,14 +428,18 @@ impl MemRelease {
         };
         let mut zeros: Vec<u64> = Vec::new();
         let mut gone = vec![false; pages.len()];
-        // Each push run goes straight into its ring piece (one memcpy, here
-        // and nowhere else); whether it changed is asked of the guards after,
-        // on those bytes, and an unchanged run's piece is taken back.
-        let mut staged: Vec<Staged> = vec![Staged::Nothing; pushes.len()];
-        let mut push_budget: u64 = pushes
-            .iter()
-            .map(|p| u64::from(p.0.len).next_multiple_of(ALIGN))
-            .sum();
+        // The run bytes, copied out of the pages' views into a buffer that
+        // lives as long as `self` (no allocation per release): `changed` is
+        // the guard table's, so the callback can't ask it, and the up ring
+        // can't be read back (write-combined: ~0.3 GB/s against ~26, measured
+        // on the 5070 Ti PC; WP-M11 review note).
+        let mut scr = self.scratch.lock().unwrap_or_else(PoisonError::into_inner);
+        let Scratch {
+            bytes: scratch,
+            at: pushed_at,
+        } = &mut *scr;
+        scratch.clear();
+        pushed_at.clear();
         // The one read of title bytes, with no engine lock held, and nothing
         // in the callback but copies (it must not call into the engine).
         engine.with_page_bytes(&pages, &mut |ptrs| {
@@ -507,35 +459,55 @@ impl MemRelease {
                     }
                 }
             }
-            for (i, &(run, dst)) in pushes.iter().enumerate() {
+            for &(run, _) in &pushes {
                 let k = pages.binary_search(&run.page).expect("listed page");
-                let Some(p) = ptrs[k] else {
+                pushed_at.push(scratch.len());
+                if let Some(p) = ptrs[k] {
+                    // SAFETY: as above; `offset + len <= PAGE` was checked.
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(
+                            p.as_ptr().add(run.offset as usize),
+                            run.len as usize,
+                        )
+                    };
+                    scratch.extend_from_slice(bytes);
+                } else {
                     gone[k] = true;
-                    staged[i] = Staged::Gone;
-                    continue;
-                };
-                let padded = u64::from(run.len).next_multiple_of(ALIGN);
-                staged[i] = match sink.alloc(dst, u64::from(run.len), push_budget) {
-                    Some(piece) => {
-                        // SAFETY: as above, `offset + len <= PAGE` was
-                        // checked; `piece.ptr` has `len` bytes only we write.
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                p.as_ptr().add(run.offset as usize),
-                                piece.ptr,
-                                run.len as usize,
-                            )
-                        };
-                        Staged::Piece(piece)
-                    }
-                    None if run.len == 0 => Staged::Empty,
-                    None => Staged::Nothing, // an error: reported below
-                };
-                push_budget -= padded;
+                }
             }
         });
         counters.filled_bytes = (fills.len() as u64) * PAGE;
         counters.gone_pages = gone.iter().filter(|g| **g).count() as u64;
+        pushed_at.push(scratch.len());
+
+        // The pushes: the same-value filter first (every run is asked, so a
+        // partial unit forgets its hash), then the copies of the runs that
+        // changed (an unchanged run never takes ring space).
+        let mut keep: Vec<(usize, u64, u64)> = Vec::new(); // (scratch start, dst, len)
+        for (i, &(run, dst)) in pushes.iter().enumerate() {
+            let (s, e) = (pushed_at[i], pushed_at[i + 1]);
+            if s == e && run.len != 0 {
+                continue; // its page's section was gone
+            }
+            if engine.guards.changed(run, &scratch[s..e]) {
+                counters.pushed_bytes += u64::from(run.len);
+                keep.push((s, dst, u64::from(run.len)));
+            } else {
+                counters.unchanged_bytes += u64::from(run.len);
+            }
+        }
+        let mut budget: u64 = keep.iter().map(|k| k.2.next_multiple_of(ALIGN)).sum();
+        for &(s, dst, len) in &keep {
+            sink.put(dst, &scratch[s..s + len as usize], budget);
+            budget -= len.next_multiple_of(ALIGN);
+        }
+        // A rare huge push must not pin its buffer for good.
+        if scratch.capacity() > SCRATCH_KEEP {
+            scratch.clear();
+            scratch.shrink_to(SCRATCH_KEEP);
+        }
+        drop(scr);
+        counters.overflow_bytes = sink.spilled;
         if let Some(e) = sink.err.take() {
             // The binds are queued in the pool: send them (the next release
             // would, but a copy-back before it must not pick an address the
@@ -544,29 +516,6 @@ impl MemRelease {
             sink.abort();
             return Err(e);
         }
-
-        // The same-value filter (every run is asked, so a partial unit
-        // forgets its hash), on the bytes in the ring.
-        let mut unchanged: Vec<Piece> = Vec::new();
-        for (i, &(run, _)) in pushes.iter().enumerate() {
-            let bytes = match staged[i] {
-                Staged::Nothing | Staged::Gone => continue,
-                Staged::Empty => &[][..],
-                // SAFETY: `len` bytes we just wrote into a piece nobody else
-                // holds (the ring's, or a one-off buffer's).
-                Staged::Piece(p) => unsafe { std::slice::from_raw_parts(p.ptr, p.len as usize) },
-            };
-            if engine.guards.changed(run, bytes) {
-                counters.pushed_bytes += u64::from(run.len);
-            } else {
-                counters.unchanged_bytes += u64::from(run.len);
-                if let Staged::Piece(p) = staged[i] {
-                    unchanged.push(p);
-                }
-            }
-        }
-        sink.drop_pieces(&unchanged);
-        counters.overflow_bytes = sink.spilled;
 
         // The binds in one flush (the transfer queue is touched only here).
         let binds_at = match self.flush_binds(dev, reserve) {
@@ -1626,10 +1575,9 @@ pub(crate) mod tests {
         rig.finish();
     }
 
-    /// WP-M11 (Neon 6.1): an unchanged run's ring piece is taken back inside
-    /// `before`, not left for the epoch to free.
+    /// WP-M11 (Neon 6.1): an unchanged run takes no ring space at all.
     #[test]
-    fn vk_gpu_an_unchanged_runs_ring_piece_is_taken_back() {
+    fn vk_gpu_an_unchanged_run_takes_no_ring_space() {
         let Some(k) = Kit::for_test() else { return };
         let rig = Rig::new(k, 17, RING, false);
         let p0 = rig.page_at(0, 0, 33);
@@ -1649,7 +1597,7 @@ pub(crate) mod tests {
         assert_eq!(
             rig.staging.counts()[0].0,
             0,
-            "the unchanged run still holds its ring piece"
+            "the unchanged run took ring space"
         );
         rig.submit(&prep);
         rig.after(prep, &[&list]);
