@@ -353,8 +353,24 @@ mod tests {
                             let len = MIN_PLACED;
                             let b = {
                                 let _g = pick.lock().unwrap();
-                                let at = hole(len as usize);
-                                BarArena::place_on(d, &h, ArenaId(20 + t), at, len, 3).unwrap()
+                                // `hole` releases its reservation, so another
+                                // allocation (the validation layer's, under
+                                // sync validation) can take the address before
+                                // the map: a fresh hole then. The title's
+                                // addresses stay reserved by xmem, so this
+                                // race is the test's own.
+                                let mut placed = None;
+                                for _ in 0..8 {
+                                    let at = hole(len as usize);
+                                    match BarArena::place_on(d, &h, ArenaId(20 + t), at, len, 3) {
+                                        Ok(b) => {
+                                            placed = Some(b);
+                                            break;
+                                        }
+                                        Err(e) => eprintln!("hole {at:#x} taken: {e}"),
+                                    }
+                                }
+                                placed.expect("a BAR arena placed in one of 8 holes")
                             };
                             // SAFETY: the arena is mapped at `b.at`, `len` bytes.
                             let cpu = unsafe {

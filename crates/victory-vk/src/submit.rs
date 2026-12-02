@@ -1965,6 +1965,8 @@ mod tests {
         // write goes to Vulkan the wait becomes a timeline wait on the
         // writer's queue (no host round trip). The writer is slow (2 GiB of
         // fills first), so memory can't already hold the value.
+        use vk::AccessFlags2 as A;
+        use vk::PipelineStageFlags2 as S;
         let Some(k) = crate::testkit::Kit::for_test() else {
             return;
         };
@@ -1993,7 +1995,17 @@ mod tests {
         )
         .unwrap();
         let fill = |cb: vk::CommandBuffer| {
-            for _ in 0..8 {
+            for i in 0..8 {
+                if i > 0 {
+                    // Each fill after the last (sync validation: two fills
+                    // of one buffer are a write-after-write hazard).
+                    barrier(
+                        d,
+                        cb,
+                        (S::CLEAR, A::TRANSFER_WRITE),
+                        (S::CLEAR, A::TRANSFER_WRITE),
+                    );
+                }
                 // SAFETY: recording; `big` is ours.
                 unsafe { d.cmd_fill_buffer(cb, big.buffer, 0, vk::WHOLE_SIZE, 0x5A5A_5A5A) };
             }
