@@ -1817,11 +1817,13 @@ impl Recorder {
             .src_access_mask(A::MEMORY_WRITE)
             .dst_stage_mask(S::COMPUTE_SHADER)
             .dst_access_mask(A::SHADER_READ | A::SHADER_WRITE)];
+        // Also to the host: the submitter's watcher reads written values in
+        // memory to release held waits (submit.rs).
         let after = [vk::MemoryBarrier2::default()
             .src_stage_mask(S::COMPUTE_SHADER)
             .src_access_mask(A::SHADER_WRITE)
-            .dst_stage_mask(S::ALL_COMMANDS)
-            .dst_access_mask(A::MEMORY_READ | A::MEMORY_WRITE)];
+            .dst_stage_mask(S::ALL_COMMANDS | S::HOST)
+            .dst_access_mask(A::MEMORY_READ | A::MEMORY_WRITE | A::HOST_READ)];
         // SAFETY: recording outside a pass.
         unsafe {
             self.dev.cmd_pipeline_barrier2(
