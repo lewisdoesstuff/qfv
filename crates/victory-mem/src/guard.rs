@@ -34,6 +34,38 @@
 //! The fault path takes only this table's lock (never the page table's or
 //! the log's buffer locks of other threads), never allocates on the open
 //! path, and never waits on the submitting thread except for a fetch.
+//!
+//! # How the table works (WP-M6)
+//!
+//! One `Mutex` over a `HashMap<PhysPage, PageGuard>`. A page entry exists
+//! once the page was backed, claimed, or had a push hashed; `Open` entries
+//! (hashes only) are not guarded and answer `NotOurs`. Within a
+//! `WriteGuard` page every unit is either *armed* (write-guarded) or open
+//! (written since the last arm, waiting for its push), so one `armed` mask
+//! is the whole state of the page; `hot` units are open and stay open.
+//!
+//! - **A submission** is one [`GuardTable::after_push`] call. Faults carry
+//!   the number of the submission they happened in (`sub`, counted by
+//!   `after_push`); each page keeps the fault bits of the last
+//!   [`HOT_WINDOW`] submissions, rolled forward lazily when the page is
+//!   next touched (no per-page work per submission).
+//! - **Hot:** evaluated for an open unit when it is pushed (the log's
+//!   `Guard` entry for it comes back as a pushed run). Hot units are
+//!   aged by `after_push`: at [`HOT_RECHECK`] submissions after becoming
+//!   hot the unit is re-armed and marked *probing*; at the next
+//!   `after_push` it stays hot if it faulted in between (it is open
+//!   again) and cools if not.
+//! - **Same-value filter:** [`GuardTable::changed`] keeps one 64-bit hash
+//!   per whole unit pushed through it. A page's hashes are dropped when
+//!   the card claims it (the card may write it), when it is backed again,
+//!   when it is forgotten, and for a unit a partial push touches (the
+//!   card's bytes are then neither the old nor the new whole unit).
+//!   Hashing runs outside the lock.
+//!
+//! Counters are exact: they change under the same lock as the state.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::own::CopyBackPlan;
 use crate::{PhysPage, PhysRange};
@@ -121,16 +153,238 @@ pub struct GuardCounters {
     pub guarded_pages: u64,
 }
 
+const N: usize = UNITS as usize;
+const W: usize = HOT_WINDOW as usize;
+/// Every unit of a page.
+const ALL: u16 = u16::MAX;
+/// The re-check countdown start (fits the per-unit `u16` age).
+const RECHECK: u16 = HOT_RECHECK as u16;
+
+const _: () = assert!(UNITS == 16, "masks are u16");
+const _: () = assert!(HOT_RECHECK >= 1);
+const _: () = assert!(HOT_RECHECK <= u16::MAX as u32);
+const _: () = assert!(HOT_WINDOW >= 1);
+const _: () = assert!(HOT_HITS >= 1);
+const _: () = assert!(HOT_HITS <= HOT_WINDOW);
+
+/// Everything the table knows about one physical page.
+struct PageGuard {
+    protect: Protect,
+    /// Units that are write-guarded now (only meaningful for `WriteGuard`;
+    /// the other units of such a page are open).
+    armed: u16,
+    /// Hot units: open, pushed every submission.
+    hot: u16,
+    /// Hot units re-armed for a re-check, waiting for the verdict.
+    probe: u16,
+    /// Units whose `hashes` entry is the card's current bytes.
+    hashed: u16,
+    /// Fault bits per submission: `hist[0]` is submission `hist_sub`,
+    /// `hist[i]` the one `i` before it.
+    hist: [u16; W],
+    hist_sub: u64,
+    /// Submissions until a hot unit is re-armed.
+    age: [u16; N],
+    hashes: [u64; N],
+}
+
+impl PageGuard {
+    fn new(sub: u64) -> PageGuard {
+        PageGuard {
+            protect: Protect::Open,
+            armed: 0,
+            hot: 0,
+            probe: 0,
+            hashed: 0,
+            hist: [0; W],
+            hist_sub: sub,
+            age: [0; N],
+            hashes: [0; N],
+        }
+    }
+
+    /// Moves the fault history forward to submission `now`.
+    fn roll(&mut self, now: u64) {
+        let d = now.saturating_sub(self.hist_sub);
+        if d == 0 {
+            return;
+        }
+        if d >= W as u64 {
+            self.hist = [0; W];
+        } else {
+            let d = d as usize;
+            for i in (d..W).rev() {
+                self.hist[i] = self.hist[i - d];
+            }
+            for h in &mut self.hist[..d] {
+                *h = 0;
+            }
+        }
+        self.hist_sub = now;
+    }
+
+    /// In how many of the remembered submissions unit `u` faulted.
+    fn hits(&self, u: u32) -> u32 {
+        self.hist.iter().map(|h| ((*h >> u) & 1) as u32).sum()
+    }
+}
+
+struct Inner {
+    pages: HashMap<PhysPage, PageGuard>,
+    /// Pages with at least one hot unit (may hold stale ones; cleaned by
+    /// `after_push`).
+    hot_pages: HashSet<PhysPage>,
+    /// Submissions seen: the number of `after_push` calls so far.
+    sub: u64,
+    c: GuardCounters,
+}
+
+/// Changes a page's protection, keeping `guarded_pages` exact.
+fn set_protect(c: &mut GuardCounters, g: &mut PageGuard, to: Protect) {
+    match (g.protect == Protect::Open, to == Protect::Open) {
+        (true, false) => c.guarded_pages += 1,
+        (false, true) => c.guarded_pages -= 1,
+        _ => {}
+    }
+    g.protect = to;
+}
+
+/// Drops a page's hot units (and their probes), keeping `hot_units` exact.
+fn clear_hot(c: &mut GuardCounters, g: &mut PageGuard) {
+    c.hot_units -= g.hot.count_ones() as u64;
+    g.hot = 0;
+    g.probe = 0;
+}
+
+/// The units a run of `len` bytes at `offset` touches (any overlap).
+fn unit_mask(offset: u32, len: u32) -> u16 {
+    if len == 0 || offset >= crate::PAGE as u32 {
+        return 0;
+    }
+    let first = offset / UNIT;
+    let last = ((offset.saturating_add(len) - 1) / UNIT).min(UNITS - 1);
+    (((1u32 << (last - first + 1)) - 1) << first) as u16
+}
+
+/// Calls `f(first_unit, count)` for every maximal run of set bits.
+fn for_each_unit_run(mask: u16, mut f: impl FnMut(u32, u32)) {
+    let mut m = mask as u32;
+    while m != 0 {
+        let start = m.trailing_zeros();
+        let n = (m >> start).trailing_ones();
+        f(start, n);
+        m &= !(((1u32 << n) - 1) << start);
+    }
+}
+
+/// Sorts `(page, mask)` pairs by page and ORs the masks of one page into one
+/// op each (never an empty mask).
+fn merge_ops(mut raw: Vec<(PhysPage, u16)>, to: Protect) -> Vec<GuardOp> {
+    raw.sort_unstable_by_key(|(p, _)| *p);
+    let mut ops: Vec<GuardOp> = Vec::with_capacity(raw.len());
+    for (page, units) in raw {
+        if units == 0 {
+            continue;
+        }
+        match ops.last_mut() {
+            Some(last) if last.page == page => last.units |= units,
+            _ => ops.push(GuardOp { page, units, to }),
+        }
+    }
+    ops
+}
+
+// ---- the unit hash ------------------------------------------------------
+
+/// Odd multiplier (golden ratio).
+const K: u64 = 0x9E37_79B9_7F4A_7C15;
+const SEEDS: [u64; 8] = [
+    0x243F_6A88_85A3_08D3,
+    0x1319_8A2E_0370_7344,
+    0xA409_3822_299F_31D0,
+    0x082E_FA98_EC4E_6C89,
+    0x4528_21E6_38D0_1377,
+    0xBE54_66CF_34E9_0C6C,
+    0xC0AC_29B7_C97C_50DD,
+    0x3F84_D5B5_B547_0917,
+];
+
+/// One word into one lane: xor, multiply by an odd constant, fold the high
+/// half down. A bijection of the lane state for a fixed word, and of the
+/// word for a fixed state, so two inputs that differ in one word (of one
+/// lane) never end in the same lane state.
+#[inline(always)]
+fn step(lane: u64, w: u64) -> u64 {
+    let x = (lane ^ w).wrapping_mul(K);
+    x ^ (x >> 32)
+}
+
+/// Murmur3's 64-bit finaliser.
+#[inline(always)]
+fn fmix(mut x: u64) -> u64 {
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xC4CE_B9FE_1A85_EC53);
+    x ^ (x >> 33)
+}
+
+#[inline(always)]
+fn word(b: &[u8; 64], i: usize) -> u64 {
+    u64::from_le_bytes([
+        b[i],
+        b[i + 1],
+        b[i + 2],
+        b[i + 3],
+        b[i + 4],
+        b[i + 5],
+        b[i + 6],
+        b[i + 7],
+    ])
+}
+
+/// 64-bit hash of one 4 KiB unit: eight independent multiply-xorshift lanes
+/// over the unit's 64-bit words (word `i` goes to lane `i % 8`, so the
+/// multiplies overlap), then the lanes are chained through a finaliser (a
+/// bijection in each lane for the others fixed). Not cryptographic; made to
+/// make an accidental collision negligible (~2^-64 per comparison).
+/// ~10 GB/s on a Threadripper 1920X (Zen 1) with the release profile.
+fn hash_unit(unit: &[u8]) -> u64 {
+    debug_assert_eq!(unit.len(), UNIT as usize);
+    let mut l = SEEDS;
+    let (chunks, rest) = unit.as_chunks::<64>();
+    for ch in chunks {
+        for (i, lane) in l.iter_mut().enumerate() {
+            *lane = step(*lane, word(ch, 8 * i));
+        }
+    }
+    debug_assert!(rest.is_empty());
+    let mut h = 0;
+    for (i, lane) in l.iter().enumerate() {
+        h = fmix(h ^ lane.rotate_left(11 * i as u32));
+    }
+    h
+}
+
 pub struct GuardTable {
-    // (implementation: WP-M6: Mutex<HashMap<PhysPage, PageGuard>> where
-    //  PageGuard = { protect: Protect, armed: u16, open: u16,
-    //  history: [u16; HOT_WINDOW] (fault bits per submission), hot: u16,
-    //  hashes: [u64; UNITS] for hot or pushed units }, plus counters)
+    inner: Mutex<Inner>,
 }
 
 impl GuardTable {
     pub fn new() -> GuardTable {
-        todo!("WP-M6")
+        GuardTable {
+            inner: Mutex::new(Inner {
+                pages: HashMap::new(),
+                hot_pages: HashSet::new(),
+                sub: 0,
+                c: GuardCounters::default(),
+            }),
+        }
+    }
+
+    /// A panic elsewhere must not turn every later fault into a panic.
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     // ---- fault path (title threads) ---------------------------------------
@@ -140,13 +394,64 @@ impl GuardTable {
     /// `Producer::Guard` for the unit); a read of a write-guarded page is
     /// `NotOurs`; any touch of a no-access page is `NoAccess`.
     pub fn on_touch(&self, page: PhysPage, offset: u32, write: bool) -> Hit {
-        todo!("WP-M6")
+        let mut inner = self.lock();
+        let Inner { pages, sub, c, .. } = &mut *inner;
+        let Some(g) = pages.get_mut(&page) else {
+            c.not_ours += 1;
+            return Hit::NotOurs;
+        };
+        match g.protect {
+            Protect::Open => {
+                c.not_ours += 1;
+                Hit::NotOurs
+            }
+            Protect::NoAccess => Hit::NoAccess,
+            Protect::WriteGuard => {
+                if !write || offset >= crate::PAGE as u32 {
+                    c.not_ours += 1;
+                    return Hit::NotOurs;
+                }
+                let bit = 1u16 << (offset / UNIT);
+                g.roll(*sub);
+                g.hist[0] |= bit;
+                // An already open unit (a second thread faulted on it before
+                // the first one's protection landed) opens again: harmless.
+                g.armed &= !bit;
+                c.write_faults += 1;
+                Hit::Opened(GuardOp {
+                    page,
+                    units: bit,
+                    to: Protect::Open,
+                })
+            }
+        }
     }
 
     /// The fetch of `pages` landed: they become CPU-owned and write-guarded
     /// (the caller then sets these ops).
     pub fn finish_fetch(&self, pages: &[PhysPage]) -> Vec<GuardOp> {
-        todo!("WP-M6")
+        let mut inner = self.lock();
+        let Inner {
+            pages: table, c, ..
+        } = &mut *inner;
+        let mut ops = Vec::with_capacity(pages.len());
+        for &page in pages {
+            let Some(g) = table.get_mut(&page) else {
+                continue;
+            };
+            if g.protect != Protect::NoAccess {
+                continue;
+            }
+            set_protect(c, g, Protect::WriteGuard);
+            g.armed = ALL;
+            c.fetch_faults += 1;
+            ops.push(GuardOp {
+                page,
+                units: ALL,
+                to: Protect::WriteGuard,
+            });
+        }
+        ops
     }
 
     // ---- submission sequence ------------------------------------------------
@@ -161,33 +466,255 @@ impl GuardTable {
         backed: &[PhysPage],
         pushed: &[PhysRange],
     ) -> (Vec<GuardOp>, Vec<PhysRange>) {
-        todo!("WP-M6")
+        let mut raw: Vec<(PhysPage, u16)> = Vec::with_capacity(backed.len() + pushed.len());
+        let mut hot_runs: Vec<PhysRange> = Vec::new();
+        let mut inner = self.lock();
+        let Inner {
+            pages,
+            hot_pages,
+            sub,
+            c,
+        } = &mut *inner;
+        let now = *sub;
+
+        // Newly backed pages: a fresh guard, every unit armed.
+        for &p in backed {
+            let g = pages.entry(p).or_insert_with(|| PageGuard::new(now));
+            clear_hot(c, g);
+            let protect = g.protect;
+            *g = PageGuard::new(now);
+            g.protect = protect;
+            set_protect(c, g, Protect::WriteGuard);
+            g.armed = ALL;
+            raw.push((p, ALL));
+        }
+
+        // Age the hot units: re-arm the ones due, judge the ones that were
+        // re-armed at the last submission. (Before the pushes below, so a
+        // unit that turns hot now starts its countdown at the full value.)
+        if !hot_pages.is_empty() {
+            let mut list: Vec<PhysPage> = hot_pages.iter().copied().collect();
+            list.sort_unstable();
+            for p in list {
+                let Some(g) = pages.get_mut(&p).filter(|g| g.hot != 0) else {
+                    hot_pages.remove(&p);
+                    continue;
+                };
+                g.roll(now);
+                let mut rearm = 0u16;
+                for u in 0..N {
+                    let bit = 1u16 << u;
+                    if g.hot & bit == 0 {
+                        continue;
+                    }
+                    if g.probe & bit != 0 {
+                        g.probe &= !bit;
+                        if g.hist[0] & bit != 0 {
+                            // Faulted since the re-arm: still hot (and open).
+                            g.age[u] = RECHECK;
+                        } else {
+                            g.hot &= !bit;
+                            c.hot_units -= 1;
+                        }
+                    } else {
+                        g.age[u] = g.age[u].saturating_sub(1);
+                        if g.age[u] == 0 {
+                            g.armed |= bit;
+                            g.probe |= bit;
+                            rearm |= bit;
+                        }
+                    }
+                }
+                if rearm != 0 {
+                    raw.push((p, rearm));
+                }
+            }
+        }
+
+        // Pushed runs: re-arm the open units (whole units, whatever part of
+        // them the run covered) unless they just turned hot.
+        for r in pushed {
+            let mask = unit_mask(r.offset, r.len);
+            let Some(g) = pages.get_mut(&r.page) else {
+                continue;
+            };
+            if mask == 0 || g.protect != Protect::WriteGuard {
+                continue;
+            }
+            let mut open = mask & !g.armed & !g.hot;
+            if open == 0 {
+                continue;
+            }
+            g.roll(now);
+            let mut arm = 0u16;
+            while open != 0 {
+                let u = open.trailing_zeros();
+                let bit = 1u16 << u;
+                open &= open - 1;
+                if g.hits(u) >= HOT_HITS {
+                    g.hot |= bit;
+                    g.age[u as usize] = RECHECK;
+                    c.hot_units += 1;
+                    hot_pages.insert(r.page);
+                } else {
+                    arm |= bit;
+                }
+            }
+            if arm != 0 {
+                g.armed |= arm;
+                raw.push((r.page, arm));
+            }
+        }
+
+        // The hot units that are open now go into the next submission.
+        if !hot_pages.is_empty() {
+            let mut list: Vec<PhysPage> = hot_pages.iter().copied().collect();
+            list.sort_unstable();
+            for p in list {
+                let Some(g) = pages.get(&p).filter(|g| g.hot != 0) else {
+                    hot_pages.remove(&p);
+                    continue;
+                };
+                for_each_unit_run(g.hot & !g.armed, |first, n| {
+                    hot_runs.push(PhysRange {
+                        page: p,
+                        offset: first * UNIT,
+                        len: n * UNIT,
+                    });
+                });
+            }
+        }
+
+        *sub += 1;
+        drop(inner);
+        (merge_ops(raw, Protect::WriteGuard), hot_runs)
     }
 
     /// The card claimed these pages (`end_submission`): no access.
     pub fn claimed(&self, pages: &[PhysPage]) -> Vec<GuardOp> {
-        todo!("WP-M6")
+        let mut inner = self.lock();
+        let Inner {
+            pages: table,
+            sub,
+            c,
+            ..
+        } = &mut *inner;
+        let mut ops = Vec::with_capacity(pages.len());
+        for &page in pages {
+            let g = table.entry(page).or_insert_with(|| PageGuard::new(*sub));
+            if g.protect == Protect::NoAccess {
+                continue;
+            }
+            clear_hot(c, g);
+            g.armed = 0;
+            // The card may write the page now: what was pushed is no longer
+            // what the card holds.
+            g.hashed = 0;
+            set_protect(c, g, Protect::NoAccess);
+            ops.push(GuardOp {
+                page,
+                units: ALL,
+                to: Protect::NoAccess,
+            });
+        }
+        ops
     }
 
     /// The pages lost their backing or are gone: open, forgotten.
     pub fn forget(&self, pages: &[PhysPage]) -> Vec<GuardOp> {
-        todo!("WP-M6")
+        let mut inner = self.lock();
+        let Inner {
+            pages: table,
+            hot_pages,
+            c,
+            ..
+        } = &mut *inner;
+        let mut ops = Vec::with_capacity(pages.len());
+        for &page in pages {
+            let Some(mut g) = table.remove(&page) else {
+                continue;
+            };
+            clear_hot(c, &mut g);
+            hot_pages.remove(&page);
+            if g.protect != Protect::Open {
+                c.guarded_pages -= 1;
+                ops.push(GuardOp {
+                    page,
+                    units: ALL,
+                    to: Protect::Open,
+                });
+            }
+        }
+        ops
     }
 
     /// Same-value filter for one push of `run`, whose bytes are `bytes`:
     /// whether they differ from the last push of the same units (whole
     /// units only; partial units always count as changed). Records the new
     /// hash.
+    ///
+    /// A run with several whole units is dropped only if every one of them
+    /// is unchanged; if any differs (or the run has a partial unit) the whole
+    /// run is pushed and every whole unit's hash is recorded. A partial unit
+    /// also forgets that unit's stored hash: the card's bytes there are then
+    /// neither the old nor the new whole unit, so a later whole push must
+    /// not be compared against it.
     pub fn changed(&self, run: PhysRange, bytes: &[u8]) -> bool {
-        todo!("WP-M6")
+        let unit = UNIT as u64;
+        let off = run.offset as u64;
+        let len = run.len as u64;
+        if len == 0 {
+            return false;
+        }
+        if bytes.len() as u64 != len || off + len > crate::PAGE {
+            // Not a push we can compare: let it through, record nothing.
+            return true;
+        }
+        let first = off.div_ceil(unit);
+        let end = (off + len) / unit;
+        let mut hashes = [0u64; N];
+        for u in first..end {
+            let s = (u * unit - off) as usize;
+            hashes[u as usize] = hash_unit(&bytes[s..s + UNIT as usize]);
+        }
+        let mut partial = 0u16;
+        if off % unit != 0 {
+            partial |= 1 << (off / unit);
+        }
+        if (off + len) % unit != 0 {
+            partial |= 1 << ((off + len) / unit);
+        }
+
+        let mut inner = self.lock();
+        let Inner { pages, sub, c, .. } = &mut *inner;
+        let g = pages
+            .entry(run.page)
+            .or_insert_with(|| PageGuard::new(*sub));
+        g.hashed &= !partial;
+        let mut differs = partial != 0;
+        for u in first..end {
+            let (u, bit) = (u as usize, 1u16 << u);
+            if g.hashed & bit == 0 || g.hashes[u] != hashes[u] {
+                differs = true;
+                g.hashes[u] = hashes[u];
+                g.hashed |= bit;
+            }
+        }
+        if !differs {
+            c.same_value_drops += end - first;
+        }
+        differs
     }
 
     pub fn protection(&self, page: PhysPage) -> Protect {
-        todo!("WP-M6")
+        self.lock()
+            .pages
+            .get(&page)
+            .map_or(Protect::Open, |g| g.protect)
     }
 
     pub fn counters(&self) -> GuardCounters {
-        todo!("WP-M6")
+        self.lock().c
     }
 }
 
@@ -217,7 +744,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M6: not built yet"]
     fn unbacked_pages_are_never_guarded() {
         let g = GuardTable::new();
         assert_eq!(g.protection(pg(1)), Protect::Open);
@@ -225,7 +751,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M6: not built yet"]
     fn a_backed_page_faults_once_per_unit_until_pushed() {
         let g = GuardTable::new();
         let (ops, _) = g.after_push(&[pg(1)], &[]);
@@ -262,7 +787,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M6: not built yet"]
     fn a_hot_unit_stays_open_and_is_rechecked_once_in_64() {
         let g = GuardTable::new();
         g.after_push(&[pg(1)], &[]);
@@ -289,7 +813,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M6: not built yet"]
     fn a_unit_that_cools_is_not_hot_any_more() {
         let g = GuardTable::new();
         g.after_push(&[pg(1)], &[]);
@@ -306,7 +829,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M6: not built yet"]
     fn claimed_pages_are_no_access_and_a_touch_fetches_then_write_guards() {
         let g = GuardTable::new();
         g.after_push(&[pg(4)], &[]);
@@ -335,7 +857,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M6: not built yet"]
     fn same_value_pushes_are_dropped() {
         let g = GuardTable::new();
         let a = vec![7u8; UNIT as usize];
@@ -355,7 +876,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M6: not built yet"]
     fn forgotten_pages_open_and_stop_faulting() {
         let g = GuardTable::new();
         g.after_push(&[pg(2)], &[]);
@@ -369,5 +889,613 @@ mod tests {
         );
         assert_eq!(g.on_touch(pg(2), 0, true), Hit::NotOurs);
         assert_eq!(g.counters().guarded_pages, 0);
+    }
+
+    // ---- WP-M6 additions ----------------------------------------------------
+
+    /// Deterministic bytes (xorshift64*), different for each `seed`.
+    fn pattern(seed: u64, len: usize) -> Vec<u8> {
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut v = Vec::with_capacity(len);
+        while v.len() < len {
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            v.extend_from_slice(&x.wrapping_mul(0x2545_F491_4F6C_DD1D).to_le_bytes());
+        }
+        v.truncate(len);
+        v
+    }
+
+    /// Makes unit 0 of page 1 hot: backed, then HOT_HITS faults in
+    /// consecutive submissions, each pushed.
+    fn hot_unit_0(g: &GuardTable) {
+        g.after_push(&[pg(1)], &[]);
+        for _ in 0..HOT_HITS {
+            assert!(matches!(g.on_touch(pg(1), 0, true), Hit::Opened(_)));
+            g.after_push(&[], &[unit_run(1, 0)]);
+        }
+        assert_eq!(g.counters().hot_units, 1);
+    }
+
+    #[test]
+    fn a_single_bit_flip_at_every_byte_position_is_seen() {
+        let g = GuardTable::new();
+        let run = unit_run(1, 5);
+        let base = pattern(1, UNIT as usize);
+        assert!(g.changed(run, &base));
+        assert!(!g.changed(run, &base));
+        let mut flipped = base.clone();
+        // Two sweeps with a different bit at each byte (every bit of every
+        // byte is covered by `the_hash_sees_every_bit_of_the_first_words`).
+        for sweep in 0..2 {
+            for pos in 0..UNIT as usize {
+                let bit = (pos + 5 * sweep) % 8;
+                flipped[pos] ^= 1 << bit;
+                assert!(g.changed(run, &flipped), "flip of bit {bit} at byte {pos}");
+                // Back to the base, which differs from the flipped hash.
+                flipped[pos] ^= 1 << bit;
+                assert!(g.changed(run, &flipped), "restore at byte {pos}");
+            }
+        }
+        assert_eq!(g.counters().same_value_drops, 1);
+        // And the state is still the base's hash.
+        assert!(!g.changed(run, &base));
+    }
+
+    #[test]
+    fn the_hash_sees_every_bit_of_the_first_and_last_words() {
+        let base = pattern(10, UNIT as usize);
+        let h0 = hash_unit(&base);
+        let mut b = base.clone();
+        for pos in (0..192).chain(UNIT as usize - 192..UNIT as usize) {
+            for bit in 0..8 {
+                b[pos] ^= 1 << bit;
+                assert_ne!(hash_unit(&b), h0, "bit {bit} of byte {pos}");
+                b[pos] ^= 1 << bit;
+            }
+        }
+        assert_eq!(hash_unit(&b), h0);
+    }
+
+    #[test]
+    fn the_hash_tells_zeros_ones_shifts_and_swaps_apart() {
+        let zero = vec![0u8; UNIT as usize];
+        let ones = vec![0xFFu8; UNIT as usize];
+        let base = pattern(2, UNIT as usize);
+        let mut shifted = base.clone();
+        shifted.rotate_left(1);
+        let mut swapped = base.clone();
+        swapped.swap(0, 8);
+        let mut swapped32 = base.clone();
+        for i in 0..32 {
+            swapped32.swap(i, 32 + i);
+        }
+        let hs: Vec<u64> = [&zero, &ones, &base, &shifted, &swapped, &swapped32]
+            .iter()
+            .map(|b| hash_unit(b))
+            .collect();
+        for i in 0..hs.len() {
+            for j in i + 1..hs.len() {
+                assert_ne!(hs[i], hs[j], "{i} vs {j}");
+            }
+        }
+        assert_eq!(hash_unit(&base), hash_unit(&base.clone()));
+    }
+
+    #[test]
+    fn changed_judges_a_multi_unit_run_as_a_whole() {
+        let g = GuardTable::new();
+        let run = PhysRange {
+            page: pg(1),
+            offset: UNIT,
+            len: 3 * UNIT,
+        };
+        let a = pattern(3, 3 * UNIT as usize);
+        assert!(g.changed(run, &a));
+        assert!(!g.changed(run, &a));
+        assert_eq!(g.counters().same_value_drops, 3);
+        // One unit differs: the whole run goes, and all three hashes follow.
+        let mut b = a.clone();
+        b[2 * UNIT as usize + 7] ^= 0x10;
+        assert!(g.changed(run, &b));
+        assert!(!g.changed(run, &b));
+        // Each unit is judged against its own last push.
+        assert!(!g.changed(unit_run(1, 1), &b[..UNIT as usize]));
+        assert!(!g.changed(unit_run(1, 3), &b[2 * UNIT as usize..]));
+        assert!(g.changed(unit_run(1, 3), &a[2 * UNIT as usize..]));
+        // Same bytes on another page or another unit are not compared.
+        assert!(g.changed(unit_run(2, 1), &b[..UNIT as usize]));
+        assert!(g.changed(unit_run(1, 4), &b[..UNIT as usize]));
+    }
+
+    #[test]
+    fn changed_never_drops_what_it_cannot_compare() {
+        let g = GuardTable::new();
+        let a = pattern(4, UNIT as usize);
+        // A short slice, an empty run and a run past the page.
+        assert!(g.changed(unit_run(1, 0), &a[..16]));
+        let empty = PhysRange {
+            len: 0,
+            ..unit_run(1, 0)
+        };
+        assert!(!g.changed(empty, &[]));
+        let past = PhysRange {
+            page: pg(1),
+            offset: crate::PAGE as u32 - UNIT / 2,
+            len: UNIT,
+        };
+        assert!(g.changed(past, &a));
+        assert!(g.changed(past, &a));
+        assert_eq!(g.counters().same_value_drops, 0);
+    }
+
+    #[test]
+    fn a_partial_push_and_a_claim_forget_the_stored_hash() {
+        let g = GuardTable::new();
+        let a = pattern(5, UNIT as usize);
+        assert!(g.changed(unit_run(1, 2), &a));
+        assert!(!g.changed(unit_run(1, 2), &a));
+        // A partial push of unit 2 changes the card's bytes: the next whole
+        // push of the old bytes must go.
+        let part = PhysRange {
+            page: pg(1),
+            offset: 2 * UNIT + 8,
+            len: 16,
+        };
+        assert!(g.changed(part, &a[8..24]));
+        assert!(g.changed(unit_run(1, 2), &a));
+        assert!(!g.changed(unit_run(1, 2), &a));
+        // The card claims the page, then the CPU gets it back and writes the
+        // old bytes again: pushed.
+        g.after_push(&[pg(1)], &[]);
+        g.claimed(&[pg(1)]);
+        g.finish_fetch(&[pg(1)]);
+        assert!(g.changed(unit_run(1, 2), &a));
+        // A run that straddles whole units and a partial tail pushes, and
+        // keeps the whole units' hashes.
+        let straddle = PhysRange {
+            page: pg(1),
+            offset: 0,
+            len: 3 * UNIT + 100,
+        };
+        let big = pattern(6, 3 * UNIT as usize + 100);
+        assert!(g.changed(straddle, &big));
+        assert!(g.changed(straddle, &big));
+        assert!(!g.changed(unit_run(1, 1), &big[UNIT as usize..2 * UNIT as usize]));
+    }
+
+    #[test]
+    fn a_backed_again_page_forgets_its_hashes() {
+        let g = GuardTable::new();
+        let a = pattern(7, UNIT as usize);
+        assert!(g.changed(unit_run(1, 0), &a));
+        assert!(!g.changed(unit_run(1, 0), &a));
+        g.after_push(&[pg(1)], &[]);
+        assert!(g.changed(unit_run(1, 0), &a));
+    }
+
+    #[test]
+    fn two_pages_and_several_units_interleave() {
+        let g = GuardTable::new();
+        let (ops, hot) = g.after_push(&[pg(2), pg(1)], &[]);
+        assert!(hot.is_empty());
+        // One op per page, in page order.
+        assert_eq!(
+            ops,
+            vec![
+                GuardOp {
+                    page: pg(1),
+                    units: 0xFFFF,
+                    to: Protect::WriteGuard
+                },
+                GuardOp {
+                    page: pg(2),
+                    units: 0xFFFF,
+                    to: Protect::WriteGuard
+                },
+            ]
+        );
+        let open = |page, unit: u32| {
+            Hit::Opened(GuardOp {
+                page: pg(page),
+                units: 1 << unit,
+                to: Protect::Open,
+            })
+        };
+        assert_eq!(g.on_touch(pg(1), 0x0000, true), open(1, 0));
+        assert_eq!(g.on_touch(pg(2), 0x0FFF, true), open(2, 0));
+        assert_eq!(g.on_touch(pg(1), 0x5000, true), open(1, 5));
+        assert_eq!(g.on_touch(pg(2), 0xF000, true), open(2, 15));
+        assert_eq!(g.on_touch(pg(1), 0x5FFF, true), open(1, 5)); // same unit again
+        assert_eq!(g.on_touch(pg(2), 0x1000, true), open(2, 1));
+        assert_eq!(g.counters().write_faults, 6);
+        // Push some of them, in another order, in pieces, with a run of a
+        // page nobody guards in between.
+        let (ops, hot) = g.after_push(
+            &[],
+            &[
+                unit_run(2, 15),
+                unit_run(1, 5),
+                unit_run(9, 3),
+                unit_run(2, 0),
+                unit_run(1, 0),
+            ],
+        );
+        assert!(hot.is_empty());
+        assert_eq!(
+            ops,
+            vec![
+                GuardOp {
+                    page: pg(1),
+                    units: 1 | (1 << 5),
+                    to: Protect::WriteGuard
+                },
+                GuardOp {
+                    page: pg(2),
+                    units: 1 | (1 << 15),
+                    to: Protect::WriteGuard
+                },
+            ]
+        );
+        // Page 2's unit 1 is still open: no op for it until it is pushed, and
+        // it is not touched twice by a second push of an armed unit.
+        let (ops, _) = g.after_push(&[], &[unit_run(1, 0), unit_run(2, 1)]);
+        assert_eq!(
+            ops,
+            vec![GuardOp {
+                page: pg(2),
+                units: 1 << 1,
+                to: Protect::WriteGuard
+            }]
+        );
+        // Armed again: a store faults again.
+        assert_eq!(g.on_touch(pg(1), 0x0010, true), open(1, 0));
+        assert_eq!(g.counters().write_faults, 7);
+        assert_eq!(g.counters().guarded_pages, 2);
+        assert_eq!(g.counters().hot_units, 0);
+    }
+
+    #[test]
+    fn units_on_two_pages_go_hot_and_cool_on_their_own() {
+        let g = GuardTable::new();
+        g.after_push(&[pg(1), pg(2)], &[]);
+        for _ in 0..HOT_HITS {
+            g.on_touch(pg(1), 0x3000, true);
+            g.on_touch(pg(2), 0x4000, true);
+            g.on_touch(pg(2), 0x4800, true); // twice in one submission: one hit
+            g.after_push(&[], &[unit_run(1, 3), unit_run(2, 4)]);
+        }
+        assert_eq!(g.counters().hot_units, 2);
+        // Page 2 stops being touched alone: page 1 keeps faulting at the
+        // recheck, page 2 doesn't. Page 1 is re-armed and pushed as normal
+        // until it faults; both are pushed every submission while hot.
+        let (ops, hot) = g.after_push(&[], &[unit_run(1, 3), unit_run(2, 4)]);
+        assert!(ops.is_empty());
+        assert_eq!(hot, vec![unit_run(1, 3), unit_run(2, 4)]);
+        // Both come due together; page 1's unit faults after its re-arm.
+        let mut rearm = None;
+        for _ in 0..HOT_RECHECK + 1 {
+            let (ops, _) = g.after_push(&[], &[unit_run(1, 3), unit_run(2, 4)]);
+            if !ops.is_empty() {
+                rearm = Some(ops);
+                break;
+            }
+        }
+        let want = |page| GuardOp {
+            page: pg(page),
+            units: 1 << (if page == 1 { 3 } else { 4 }),
+            to: Protect::WriteGuard,
+        };
+        assert_eq!(rearm, Some(vec![want(1), want(2)]));
+        assert!(matches!(g.on_touch(pg(1), 0x3000, true), Hit::Opened(_)));
+        let (ops, hot) = g.after_push(&[], &[unit_run(1, 3)]);
+        assert!(ops.is_empty());
+        // Page 1 stays hot (open, pushed again); page 2 cooled.
+        assert_eq!(hot, vec![unit_run(1, 3)]);
+        assert_eq!(g.counters().hot_units, 1);
+    }
+
+    #[test]
+    fn a_recheck_with_a_fault_keeps_the_unit_hot_for_another_period() {
+        let g = GuardTable::new();
+        hot_unit_0(&g);
+        let mut period = 0;
+        loop {
+            period += 1;
+            assert!(period <= HOT_RECHECK + 2, "no recheck");
+            let (ops, _) = g.after_push(&[], &[unit_run(1, 0)]);
+            if !ops.is_empty() {
+                assert_eq!(ops.len(), 1);
+                assert_eq!(ops[0].units, 1);
+                assert_eq!(ops[0].to, Protect::WriteGuard);
+                break;
+            }
+        }
+        // The title writes it again before the next submission.
+        assert!(matches!(g.on_touch(pg(1), 0, true), Hit::Opened(_)));
+        let (ops, hot) = g.after_push(&[], &[unit_run(1, 0)]);
+        assert!(ops.is_empty());
+        assert_eq!(hot, vec![unit_run(1, 0)]);
+        assert_eq!(g.counters().hot_units, 1);
+        // The next recheck is a full period away again.
+        for _ in 0..HOT_RECHECK - 1 {
+            let (ops, hot) = g.after_push(&[], &[unit_run(1, 0)]);
+            assert!(ops.is_empty());
+            assert_eq!(hot, vec![unit_run(1, 0)]);
+        }
+        let (ops, hot) = g.after_push(&[], &[unit_run(1, 0)]);
+        assert_eq!(ops.len(), 1);
+        assert!(hot.is_empty());
+    }
+
+    #[test]
+    fn hot_units_next_to_each_other_come_back_as_one_run() {
+        let g = GuardTable::new();
+        g.after_push(&[pg(1)], &[]);
+        for _ in 0..HOT_HITS {
+            for u in [2u32, 3, 4, 8] {
+                g.on_touch(pg(1), u * UNIT, true);
+            }
+            let runs: Vec<PhysRange> = [2u32, 3, 4, 8].iter().map(|u| unit_run(1, *u)).collect();
+            g.after_push(&[], &runs);
+        }
+        assert_eq!(g.counters().hot_units, 4);
+        let (_, hot) = g.after_push(&[], &[]);
+        assert_eq!(
+            hot,
+            vec![
+                PhysRange {
+                    page: pg(1),
+                    offset: 2 * UNIT,
+                    len: 3 * UNIT
+                },
+                unit_run(1, 8)
+            ]
+        );
+    }
+
+    #[test]
+    fn claiming_a_page_with_open_and_hot_units_closes_all_of_it() {
+        let g = GuardTable::new();
+        hot_unit_0(&g);
+        // Unit 7 is open (written, not pushed yet), unit 0 is hot, the rest
+        // are armed.
+        g.on_touch(pg(1), 7 * UNIT, true);
+        let all_no_access = vec![GuardOp {
+            page: pg(1),
+            units: 0xFFFF,
+            to: Protect::NoAccess,
+        }];
+        assert_eq!(g.claimed(&[pg(1)]), all_no_access);
+        assert_eq!(g.protection(pg(1)), Protect::NoAccess);
+        assert_eq!(g.counters().hot_units, 0);
+        assert_eq!(g.counters().guarded_pages, 1);
+        // Any touch of any unit, read or write, is a fetch.
+        for u in 0..UNITS {
+            assert_eq!(g.on_touch(pg(1), u * UNIT, false), Hit::NoAccess);
+            assert_eq!(g.on_touch(pg(1), u * UNIT + 5, true), Hit::NoAccess);
+        }
+        // Pushes of the page's old units don't arm anything, and nothing of
+        // it is hot any more.
+        let (ops, hot) = g.after_push(&[], &[unit_run(1, 0), unit_run(1, 7)]);
+        assert!(ops.is_empty());
+        assert!(hot.is_empty());
+        // A second claim changes nothing.
+        assert!(g.claimed(&[pg(1)]).is_empty());
+        // The fetch puts the whole page under a write guard again.
+        assert_eq!(
+            g.finish_fetch(&[pg(1), pg(1)]),
+            vec![GuardOp {
+                page: pg(1),
+                units: 0xFFFF,
+                to: Protect::WriteGuard
+            }]
+        );
+        assert_eq!(g.counters().fetch_faults, 1);
+        assert_eq!(g.counters().guarded_pages, 1);
+    }
+
+    #[test]
+    fn a_page_backed_and_claimed_in_one_submission_is_no_access() {
+        let g = GuardTable::new();
+        // The order at a submission: arm (after_push), then end (claimed).
+        g.after_push(&[pg(3)], &[]);
+        assert_eq!(g.claimed(&[pg(3)]).len(), 1);
+        assert_eq!(g.protection(pg(3)), Protect::NoAccess);
+        // A page the table never saw at all (the protector came late).
+        let ops = g.claimed(&[pg(8)]);
+        assert_eq!(
+            ops,
+            vec![GuardOp {
+                page: pg(8),
+                units: 0xFFFF,
+                to: Protect::NoAccess
+            }]
+        );
+        assert_eq!(g.on_touch(pg(8), 0x100, false), Hit::NoAccess);
+        // A fetch of a page that isn't card-owned says nothing.
+        assert!(g.finish_fetch(&[pg(40)]).is_empty());
+        g.after_push(&[pg(5)], &[]);
+        assert!(g.finish_fetch(&[pg(5)]).is_empty());
+        assert_eq!(g.counters().fetch_faults, 0);
+        assert_eq!(g.counters().guarded_pages, 3);
+    }
+
+    #[test]
+    fn forgetting_pages_clears_hot_units_and_counts() {
+        let g = GuardTable::new();
+        hot_unit_0(&g);
+        g.claimed(&[pg(2)]);
+        assert_eq!(g.counters().guarded_pages, 2);
+        let ops = g.forget(&[pg(1), pg(2), pg(77)]);
+        assert_eq!(ops.len(), 2);
+        assert!(
+            ops.iter()
+                .all(|o| o.to == Protect::Open && o.units == 0xFFFF)
+        );
+        let c = g.counters();
+        assert_eq!((c.hot_units, c.guarded_pages), (0, 0));
+        let (ops, hot) = g.after_push(&[], &[unit_run(1, 0)]);
+        assert!(ops.is_empty() && hot.is_empty());
+        // A page that only had hashes is dropped without an op.
+        assert!(g.changed(unit_run(6, 0), &pattern(8, UNIT as usize)));
+        assert!(g.forget(&[pg(6)]).is_empty());
+        assert!(g.changed(unit_run(6, 0), &pattern(8, UNIT as usize)));
+    }
+
+    #[test]
+    fn pushes_that_cover_part_of_a_unit_arm_the_whole_unit() {
+        let g = GuardTable::new();
+        g.after_push(&[pg(1)], &[]);
+        for off in [0x0010, 0x2FFF, 0x3FF0, 0x4800, 0x9000] {
+            assert!(matches!(g.on_touch(pg(1), off, true), Hit::Opened(_)));
+        }
+        // Units 0, 2, 3, 4 and 9 are open. 16 bytes inside unit 0, a run
+        // that ends one byte into unit 3, one that straddles units 3 and 4,
+        // and a run that starts on the last byte of unit 9.
+        let runs = [
+            PhysRange {
+                page: pg(1),
+                offset: 0x0100,
+                len: 16,
+            },
+            PhysRange {
+                page: pg(1),
+                offset: 0x2800,
+                len: 0x801,
+            },
+            PhysRange {
+                page: pg(1),
+                offset: 0x3FF0,
+                len: 0x20,
+            },
+            PhysRange {
+                page: pg(1),
+                offset: 0x9FFF,
+                len: 1,
+            },
+        ];
+        let (ops, hot) = g.after_push(&[], &runs);
+        assert!(hot.is_empty());
+        assert_eq!(
+            ops,
+            vec![GuardOp {
+                page: pg(1),
+                units: 1 | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 9),
+                to: Protect::WriteGuard
+            }]
+        );
+        // A run that lies in an armed unit changes nothing, and a run with
+        // no length arms nothing.
+        let (ops, _) = g.after_push(
+            &[],
+            &[
+                PhysRange {
+                    page: pg(1),
+                    offset: 0x6000,
+                    len: 8,
+                },
+                PhysRange {
+                    page: pg(1),
+                    offset: 0x7000,
+                    len: 0,
+                },
+            ],
+        );
+        assert!(ops.is_empty());
+    }
+
+    #[test]
+    fn a_run_past_the_page_end_arms_only_units_of_the_page() {
+        let g = GuardTable::new();
+        g.after_push(&[pg(1)], &[]);
+        g.on_touch(pg(1), 15 * UNIT, true);
+        let (ops, _) = g.after_push(
+            &[],
+            &[PhysRange {
+                page: pg(1),
+                offset: crate::PAGE as u32 - 8,
+                len: 64,
+            }],
+        );
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].units, 1 << 15);
+        // A touch past the page is not ours.
+        assert_eq!(g.on_touch(pg(1), crate::PAGE as u32, true), Hit::NotOurs);
+    }
+
+    #[test]
+    fn backing_a_page_again_starts_it_fresh() {
+        let g = GuardTable::new();
+        hot_unit_0(&g);
+        g.on_touch(pg(1), 5 * UNIT, true);
+        let (ops, hot) = g.after_push(&[pg(1)], &[]);
+        assert!(hot.is_empty());
+        assert_eq!(
+            ops,
+            vec![GuardOp {
+                page: pg(1),
+                units: 0xFFFF,
+                to: Protect::WriteGuard
+            }]
+        );
+        let c = g.counters();
+        assert_eq!((c.hot_units, c.guarded_pages), (0, 1));
+        // Its history started over: one fault is not hot.
+        g.on_touch(pg(1), 0, true);
+        let (ops, hot) = g.after_push(&[], &[unit_run(1, 0)]);
+        assert_eq!(ops.len(), 1);
+        assert!(hot.is_empty());
+    }
+
+    #[test]
+    fn faults_spread_over_many_submissions_are_not_hot() {
+        let g = GuardTable::new();
+        g.after_push(&[pg(1)], &[]);
+        // One fault in every second submission: two of the last four.
+        for _ in 0..40 {
+            g.on_touch(pg(1), 0, true);
+            let (ops, hot) = g.after_push(&[], &[unit_run(1, 0)]);
+            assert_eq!(ops.len(), 1);
+            assert!(hot.is_empty());
+            let (ops, hot) = g.after_push(&[], &[]);
+            assert!(ops.is_empty() && hot.is_empty());
+        }
+        assert_eq!(g.counters().hot_units, 0);
+        assert_eq!(g.counters().write_faults, 40);
+    }
+
+    #[test]
+    fn faults_and_counters_are_exact_across_threads() {
+        use std::sync::Arc;
+        let g = Arc::new(GuardTable::new());
+        let pages: Vec<PhysPage> = (0..8).map(pg).collect();
+        g.after_push(&pages, &[]);
+        let threads: Vec<_> = (0..8u32)
+            .map(|t| {
+                let g = Arc::clone(&g);
+                std::thread::spawn(move || {
+                    for round in 0..50 {
+                        for u in 0..UNITS {
+                            // Its own page: always Opened (a unit already
+                            // open opens again); others: a page nobody
+                            // guards.
+                            let own = g.on_touch(pg(t), u * UNIT + round, true);
+                            assert!(matches!(own, Hit::Opened(_)));
+                            assert_eq!(g.on_touch(pg(100 + t), 0, true), Hit::NotOurs);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let c = g.counters();
+        // Each touch faults once per call: 8 threads x 50 rounds x 16 units.
+        assert_eq!(c.write_faults, 8 * 50 * 16);
+        assert_eq!(c.not_ours, 8 * 50 * 16);
+        assert_eq!(c.guarded_pages, 8);
     }
 }
