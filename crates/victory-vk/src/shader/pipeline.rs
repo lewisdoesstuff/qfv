@@ -1887,6 +1887,7 @@ mod tests {
                 d.cmd_set_blend_constants(cb, &[0.0; 4]);
                 d.cmd_set_stencil_reference(cb, vk::StencilFaceFlags::FRONT_AND_BACK, 0);
                 d.cmd_set_depth_bounds(cb, 0.0, 1.0);
+                d.cmd_set_primitive_restart_enable(cb, false);
                 d.cmd_push_constants(cb, p.layout, vk::ShaderStageFlags::ALL, 0, &push);
                 d.cmd_draw(cb, 3, 1, 0, 0);
                 d.cmd_end_rendering(cb);
