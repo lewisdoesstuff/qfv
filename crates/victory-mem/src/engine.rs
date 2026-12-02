@@ -26,7 +26,12 @@
 //!    `guards.changed(run, bytes)` first and drops same-value units.
 //! 5. [`take_binds`](Engine::take_binds): the sparse binds, in order (new
 //!    backing at every alias, alias binds from xmem maps, zero binds from
-//!    reclaim).
+//!    reclaim, parking binds for a backing that lost its last address). The
+//!    release uses [`take_binds_resolving`](Engine::take_binds_resolving),
+//!    which also resolves the lists' card-written ranges to physical runs in
+//!    the same hold of the page table's lock, for step 7.
+//!    `begin_submission` has already taken back the backing of CPU-owned
+//!    parked pages ([`SubmissionPlan::free`]; WP-M13).
 //! 6. The backend records: pushes, fills, binds, prelude, then the lists.
 //! 7. [`end_submission`](Engine::end_submission)`(gpu_writes, epoch)`: the
 //!    lists' card-written ranges are claimed from `epoch` (resolved to
@@ -477,7 +482,7 @@ impl Engine {
         if !hot.is_empty() {
             self.log.record_phys(&hot, Producer::Guard);
         }
-        let (drained, push) = {
+        let (drained, mut push) = {
             // One step for CPU readers (see `pushed`).
             let mut pushed = locked(&self.pushed);
             // Drain before the take: writes on pages backed in this
@@ -494,6 +499,12 @@ impl Engine {
             (drained, push)
         };
         let named = self.pages.take_newly_named(frame);
+        // Parked CPU-owned pages lose their backing now; their pushes are
+        // dropped (nothing to push to, and `arm` must not guard them again).
+        let gave = self.give_back_parked();
+        if !gave.is_empty() {
+            push.runs.retain(|r| !gave.contains(&r.page));
+        }
         let (free, marked) = {
             let mut carry = locked(&self.carry);
             (
@@ -528,8 +539,60 @@ impl Engine {
             carry.free.push((phys, b));
             return;
         }
-        self.pages.set_backing(phys, b);
+        if !self.pages.set_backing(phys, b) {
+            // Its last address went between the take and this call: nothing
+            // is bound to `b`, so it can't be filled or read back. Not kept,
+            // not armed; the next plan frees it (WP-M13).
+            carry.free.push((phys, b));
+            return;
+        }
         carry.backed.push(phys);
+    }
+
+    /// The submission's pass over parked backings (WP-M13): a CPU-owned page
+    /// that lost its last title address has no use for its backing (the title
+    /// bytes are the truth; a later naming fills it whole), so it is taken
+    /// back like a reclaimed one: backing to `carry.free`, ownership and
+    /// guards forgotten **and the protector applied** (the page's views
+    /// outside the window stay protected otherwise). Card-owned parked pages
+    /// keep their backing: the card's bytes are in it, and its parking page
+    /// is its address until a title address shows the page again, or the
+    /// budget reclaims it. Only the submitting thread claims a page, and a
+    /// reader fetches only from a card-owned one, so a `Cpu` page read here
+    /// stays CPU-owned until `give_back` (which re-checks that no `map`
+    /// re-aliased it). Returns the pages given back.
+    fn give_back_parked(&self) -> Vec<PhysPage> {
+        if !self.pages.parked_any() {
+            return Vec::new();
+        }
+        let mut gave: Vec<(PhysPage, Backing)> = Vec::new();
+        for p in self.pages.parked_pages() {
+            if crate::copy::card_owned(self.owners.owner(p)) {
+                continue;
+            }
+            if let Some(b) = self.pages.give_back(p) {
+                gave.push((p, b));
+            }
+        }
+        if gave.is_empty() {
+            return Vec::new();
+        }
+        let pages: Vec<PhysPage> = gave.iter().map(|(p, _)| *p).collect();
+        for p in &pages {
+            self.owners.forget_page(*p);
+        }
+        {
+            let _p = locked(&self.protect);
+            let ops = self.guards.forget(&pages);
+            if let Some(protector) = self.protector.get() {
+                protector.protect(&ops);
+            }
+        }
+        let mut carry = locked(&self.carry);
+        carry.backed.retain(|p| !pages.contains(p));
+        carry.hot.retain(|r| !pages.contains(&r.page));
+        carry.free.extend(gave);
+        pages
     }
 
     /// Step 3: arms the guards for this submission's backed pages and
@@ -556,8 +619,29 @@ impl Engine {
     /// Step 7: the submission's card-written title ranges, claimed from
     /// `epoch` (class B parts; class A and C need no claim). Claimed pages
     /// become no-access (through the protector).
+    ///
+    /// This resolves `gpu_writes` through the page table **now**. The release
+    /// does not use it: it resolves at `take_binds` ([`take_binds_resolving`](
+    /// Engine::take_binds_resolving), what the card writes through) and claims
+    /// those runs with [`end_submission_runs`](Engine::end_submission_runs);
+    /// a `map` between the two must not move the claim (WP-M13).
     pub fn end_submission(&self, gpu_writes: &[Range], epoch: GpuEpoch) {
-        let mut runs = self.class_b_runs(gpu_writes);
+        let runs = self.class_b_runs(gpu_writes);
+        self.end_submission_runs(&runs, epoch);
+    }
+
+    /// Step 5 and the resolution for step 7 in one hold of the page table's
+    /// lock: the sparse binds as [`take_binds`](Engine::take_binds), and the
+    /// class B parts of `gpu_writes` as physical runs, resolved against the
+    /// page table those binds describe. Pass the runs to
+    /// [`end_submission_runs`](Engine::end_submission_runs).
+    pub fn take_binds_resolving(&self, gpu_writes: &[Range]) -> (Vec<Bind>, Vec<PhysRange>) {
+        self.pages.take_binds_resolving(gpu_writes)
+    }
+
+    /// Step 7 for runs from [`take_binds_resolving`](Engine::take_binds_resolving).
+    pub fn end_submission_runs(&self, runs: &[PhysRange], epoch: GpuEpoch) {
+        let mut runs = runs.to_vec();
         // A page with no backing has nothing on the card to claim: its
         // copy-back would read the pool's zero page over the CPU's bytes.
         runs.retain(|r| self.pages.backing(r.page).is_some());
@@ -1378,7 +1462,6 @@ mod tests {
     /// its guard is forgotten at every view, so a later naming re-backs it
     /// from the CPU's bytes.
     #[test]
-    #[ignore = "WP-M13: no orphan give-back yet"]
     fn a_cpu_owned_orphans_backing_comes_back_in_a_later_plans_free() {
         let (e, ops, _) = guarded();
         back_page_0(&e);
@@ -1408,7 +1491,6 @@ mod tests {
     /// anchor). Mapping another page there takes the anchor away just as a
     /// remap does, though no alias of the page was shown there.
     #[test]
-    #[ignore = "WP-M13: no orphan give-back yet"]
     fn an_unmapped_then_reused_address_orphans_too() {
         let (e, _, _) = guarded();
         back_page_0(&e);
@@ -1438,7 +1520,6 @@ mod tests {
     /// and `backed`: the backing binds nowhere and would never be filled (no
     /// pool address), so it goes straight back and the page is not armed.
     #[test]
-    #[ignore = "WP-M13: no orphan give-back yet"]
     fn a_page_backed_with_no_alias_is_given_back_at_once() {
         let (e, _, _) = guarded();
         e.map(A, pg(0));
@@ -1470,7 +1551,6 @@ mod tests {
     /// reachable (an address bound to it), so a later copy-back, push or
     /// alias finds it. The submission must not hand it back.
     #[test]
-    #[ignore = "WP-M13: the remap leaves the card-owned backing with no bound address"]
     fn a_card_owned_orphan_stays_backed_and_reachable() {
         let (e, _, _) = guarded();
         back_page_0(&e);
@@ -1486,6 +1566,78 @@ mod tests {
         );
         // Still guarded no-access at every view: a touch fetches it.
         assert_eq!(e.guards.protection(pg(0)), Protect::NoAccess);
+    }
+
+    /// A card-owned orphan stays parked while the card owns it, is taken back
+    /// once a reader fetched it (the CPU bytes are then the truth), and goes
+    /// back to a real address, unparked, if the title maps it again first.
+    #[test]
+    fn a_parked_card_page_is_given_back_after_a_fetch_or_unparked_by_a_map() {
+        let (e, _, _) = guarded();
+        back_page_0(&e);
+        e.end_submission(&[Range::new(A, 0x40)], GpuEpoch([7, 0, 0]));
+        e.map(A, pg(1));
+        assert_eq!(e.pages.counters().parked, 1);
+        assert!(e.begin_submission(2, &[]).free.is_empty());
+        // The title maps it again before anyone fetched it: unparked.
+        e.map(A + PAGE, pg(0));
+        let c = e.pages.counters();
+        assert_eq!((c.parked, c.parked_peak), (0, 1));
+        assert!(e.begin_submission(3, &[]).free.is_empty());
+        // Lose the address again, then a reader fetches the page by its
+        // physical page: CPU-owned, so the next submission takes it back.
+        e.map(A + PAGE, pg(1));
+        assert_eq!(e.pages.counters().parked, 1);
+        let whole = PhysRange {
+            page: pg(0),
+            offset: 0,
+            len: PAGE as u32,
+        };
+        let plan = e.owners.acquire_for_cpu(&[whole], false, &e.log);
+        assert_eq!(plan.fetch, vec![pg(0)]);
+        assert!(e.begin_submission(4, &[]).free.is_empty(), "mid-fetch");
+        e.owners.finish_cpu_acquire(&plan.fetch);
+        assert_eq!(e.begin_submission(5, &[]).free, vec![(pg(0), B0)]);
+        assert_eq!(e.pages.counters().parked, 0);
+        assert!(e.pages.orphans().is_empty());
+    }
+
+    /// CPU writes to a page that is being given back are not pushed (the
+    /// backing is gone) and are not guarded again by `arm`.
+    #[test]
+    fn a_write_to_a_page_being_given_back_is_neither_pushed_nor_guarded() {
+        let (e, _, _) = guarded();
+        back_page_0(&e);
+        e.map(A, pg(1));
+        e.record_phys(
+            &[PhysRange {
+                page: pg(0),
+                offset: 0x100,
+                len: 0x10,
+            }],
+            Producer::Hle,
+        );
+        let plan = e.begin_submission(2, &[]);
+        assert!(plan.push.runs.is_empty(), "{:?}", plan.push.runs);
+        assert_eq!(plan.free, vec![(pg(0), B0)]);
+        e.arm(&plan);
+        assert_eq!(e.guards.counters().guarded_pages, 0);
+        assert_eq!(e.guards.tracked(pg(0)), None);
+    }
+
+    /// The parking pages are outside the window: a map there is ignored and
+    /// no write resolves to one.
+    #[test]
+    fn nothing_resolves_to_a_parking_page() {
+        let e = engine();
+        back_page_0(&e);
+        e.map(A, pg(1));
+        let park = e.pages.parking();
+        assert_eq!(park.start, POOL.end);
+        assert!(e.pages.phys_at(park.start).is_none());
+        assert_eq!(e.map(park.start, pg(0)), None);
+        assert_eq!(e.pages.resolve(park), vec![]);
+        assert!(e.ranges().lookup(park.start).is_none());
     }
 
     #[test]
@@ -1767,7 +1919,6 @@ mod loom_tests {
     /// not freed) or the remap did (the claim found another page there, the
     /// page is CPU-owned and its backing was handed back, exactly once).
     #[test]
-    #[ignore = "WP-M13: a remap leaves the backing with no bound address"]
     fn loom_a_remap_racing_a_claim_and_the_next_begin_never_loses_the_page() {
         loom::model(|| {
             let (e, _os) = armed();
@@ -1802,6 +1953,41 @@ mod loom_tests {
                     assert_eq!(freed, vec![(PG, b)], "freed other than once");
                     assert_eq!(e.owners.owner(PG), crate::own::Owner::Cpu);
                 }
+            }
+        });
+    }
+
+    /// WP-M13: a parked CPU-owned page is mapped again while the submission
+    /// gives it back. Whichever lands first, the page ends either backed with
+    /// its address (not freed) or unbacked with its backing handed back
+    /// exactly once; never backed without an address.
+    #[test]
+    fn loom_a_map_racing_the_give_back_of_a_parked_page_keeps_it_consistent() {
+        loom::model(|| {
+            let (e, _os) = armed();
+            let other = PhysPage {
+                section: SectionId(1),
+                page: 1,
+            };
+            e.map(A, other); // the page is parked, CPU-owned
+            let mapper = {
+                let e = e.clone();
+                thread::spawn(move || {
+                    e.map(A, PG);
+                })
+            };
+            let mut freed = e.begin_submission(2, &[]).free;
+            mapper.join().unwrap();
+            freed.extend(e.begin_submission(3, &[]).free);
+            let b = Backing { block: 0, page: 0 };
+            assert!(e.pages.orphans().is_empty());
+            match e.pages.backing(PG) {
+                Some(_) => {
+                    assert!(freed.is_empty(), "freed but backed: {freed:?}");
+                    assert_eq!(e.pages.phys_at(A), Some(PG));
+                    assert_eq!(e.pages.counters().parked, 0);
+                }
+                None => assert_eq!(freed, vec![(PG, b)], "freed other than once"),
             }
         });
     }

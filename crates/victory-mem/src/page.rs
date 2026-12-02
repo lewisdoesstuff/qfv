@@ -57,6 +57,17 @@
 //! [`drop_section`](PageTable::drop_section)) first queues a zero bind at
 //! every virtual page still bound to it, and its memory may be reused only
 //! after those binds.
+//!
+//! **Parking (WP-M13).** A backed page always has a bound address, or the
+//! pool has no way to push to, fill or read it. A `map` over a virtual page
+//! that was a backing's last bound one (the page shown there, or a ghost an
+//! `unmap` left) queues one more bind in the same batch: the backing at a
+//! *parking page* ([`PARK_PAGES`] of them, just past the window, recycled
+//! when the backing gets a title address again or goes). The engine takes a
+//! CPU-owned parked page's backing back at the next submission
+//! ([`give_back`](PageTable::give_back)); a card-owned one stays parked.
+//! [`set_backing`](PageTable::set_backing) of a page with no alias refuses.
+//! A full parking area leaves the old behaviour (counted, logged).
 
 #[cfg(not(loom))]
 use std::alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error};
@@ -218,9 +229,28 @@ pub struct NewlyNamed {
     pub stamped: u32,
 }
 
+/// Parking pages: pool pages just past the table's window (16384 = 1 GiB of
+/// address space). When a remap takes away a backing's last bound address, the
+/// backing is bound at one of them instead (WP-M13), so `SparsePool::target`
+/// still finds it: pushes, fills and copy-backs keep working, and a card-owned
+/// page's bytes stay reachable. No title address resolves there (outside the
+/// window, the range table and the address table), and the sparse buffer
+/// covers them (`victory-vk`'s `PARK_SIZE`).
+pub const PARK_PAGES: u64 = 16384;
+
+/// How many parking-area-full reports are printed.
+const PARK_FULL_LOGGED: u64 = 16;
+
 /// Exact counters (for the frame log).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PageCounters {
+    /// Backings parked now (no title address bound, one parking address).
+    pub parked: u64,
+    /// The most backings parked at once.
+    pub parked_peak: u64,
+    /// Times a backing lost its last address with no free parking page (the
+    /// backing is then orphaned, as before WP-M13). Should stay 0.
+    pub parking_full: u64,
     /// Virtual pages with a physical page mapped.
     pub mapped: u64,
     /// Physical pages with card backing.
@@ -280,6 +310,8 @@ pub struct PageTable {
     pinned_pages: AtomicU64,
     /// Names that fell (partly) outside the window.
     outside: AtomicU64,
+    /// `inner.parked.len()`, kept for a lock-free check.
+    parked_now: AtomicU64,
     inner: Mutex<Inner>,
 }
 
@@ -310,9 +342,55 @@ struct Inner {
     bound_rev: HashMap<Backing, Vec<u64>>,
     sections: HashMap<SectionId, HashSet<u32>>,
     binds: Vec<Bind>,
+    /// The page each live backing belongs to.
+    page_of: HashMap<Backing, PhysPage>,
+    /// The first parking address (the window's end).
+    park_base: u64,
+    /// Parking pages handed out so far (a bump pointer), and returned ones.
+    park_next: u64,
+    park_free: Vec<u64>,
+    /// Backing → its parking address (a parked backing has no other bound
+    /// address, or is about to be unparked).
+    parked: HashMap<Backing, u64>,
+    park_peak: u64,
+    park_full: u64,
 }
 
 impl Inner {
+    /// Binds `b` at a parking page. False (counted, the first reports
+    /// printed) if none is free: the backing stays orphaned.
+    fn park(&mut self, b: Backing) -> bool {
+        let va = match self.park_free.pop() {
+            Some(va) => va,
+            None if self.park_next < PARK_PAGES => {
+                let va = self.park_base + self.park_next * PAGE;
+                self.park_next += 1;
+                va
+            }
+            None => {
+                self.park_full += 1;
+                if self.park_full <= PARK_FULL_LOGGED {
+                    eprintln!(
+                        "victory-mem: parking area full ({PARK_PAGES} pages): backing {b:?} \
+                         is left with no bound address ({} so far)",
+                        self.park_full
+                    );
+                }
+                return false;
+            }
+        };
+        self.bind(va, Some(b));
+        self.park_peak = self.park_peak.max(self.parked.len() as u64);
+        true
+    }
+
+    /// Gives `b`'s parking page back (a zero bind), if it has one.
+    fn unpark(&mut self, b: Backing) {
+        if let Some(va) = self.parked.get(&b).copied() {
+            self.bind(va, None);
+        }
+    }
+
     /// Whether `phys` still belongs in its section's page set.
     fn fix_member(&mut self, phys: PhysPage) {
         if self.aliases.contains_key(&phys) || self.backed.contains_key(&phys) {
@@ -377,6 +455,18 @@ impl Inner {
                 self.bound.remove(&va);
             }
         }
+        if va >= self.park_base {
+            // A parking page: track who sits there, recycle it when emptied.
+            if let Some(old) = cur {
+                self.parked.remove(&old);
+            }
+            match to {
+                Some(b) => {
+                    self.parked.insert(b, va);
+                }
+                None => self.park_free.push(va),
+            }
+        }
         self.binds.push(Bind { va, to });
     }
 
@@ -384,6 +474,7 @@ impl Inner {
     /// it, in address order. Returns the backing.
     fn forget_backing(&mut self, phys: PhysPage) -> Option<Backing> {
         let info = self.backed.remove(&phys)?;
+        self.page_of.remove(&info.backing);
         let mut vas = self
             .bound_rev
             .get(&info.backing)
@@ -416,8 +507,30 @@ impl PageTable {
             pins: ZeroedArray::new(n),
             pinned_pages: AtomicU64::new(0),
             outside: AtomicU64::new(0),
-            inner: Mutex::new(Inner::default()),
+            parked_now: AtomicU64::new(0),
+            inner: Mutex::new(Inner {
+                park_base: window.end,
+                ..Inner::default()
+            }),
         }
+    }
+
+    /// The parking pages: the `PARK_PAGES` pages just past the window. A
+    /// title address never resolves there; the backend's pool covers them.
+    pub fn parking(&self) -> Range {
+        Range::new(self.window.end, PARK_PAGES * PAGE)
+    }
+
+    /// Mirrors the parked count for the lock-free `parked_any`.
+    fn note_parked(&self, inner: &Inner) {
+        self.parked_now
+            .store(inner.parked.len() as u64, Ordering::Relaxed);
+    }
+
+    /// Whether any backing is parked now (a load: the submission's give-back
+    /// pass skips the page-table lock when not).
+    pub fn parked_any(&self) -> bool {
+        self.parked_now.load(Ordering::Relaxed) != 0
     }
 
     /// The virtual window this table covers.
@@ -519,7 +632,24 @@ impl PageTable {
         }
         inner.add_alias(phys, va);
         let to = inner.backed.get(&phys).map(|b| b.backing);
+        let was = inner.bound.get(&va).copied();
         inner.bind(va, to);
+        // The binding `va` had (the page shown there, or a ghost left by an
+        // unmap) may have been its backing's last bound address: park it at
+        // a parking page in the same batch, so it keeps a target (WP-M13).
+        if let Some(b) = was
+            && to != Some(b)
+            && !inner.bound_rev.contains_key(&b)
+            && inner.page_of.contains_key(&b)
+        {
+            inner.park(b);
+        }
+        // The new page's backing has a real address now: its parking page
+        // (if it was parked) goes back.
+        if let Some(b) = to {
+            inner.unpark(b);
+        }
+        self.note_parked(&inner);
         if self.pins[i].load(Ordering::Acquire) > 0 {
             self.set_named(i, i + 1, true);
         }
@@ -698,12 +828,23 @@ impl PageTable {
     /// Setting a different backing for an already backed page rebinds every
     /// virtual page the old one was bound to as well; freeing the old
     /// backing is the caller's.
-    pub fn set_backing(&self, phys: PhysPage, b: Backing) {
+    ///
+    /// **False, and `b` is not recorded**, when `phys` has no alias now (the
+    /// title unmapped its last address between the take that named it and
+    /// this call) and no earlier backing: nothing would be bound to `b`, so
+    /// it could be neither filled nor read back. The caller frees `b`
+    /// (WP-M13).
+    pub fn set_backing(&self, phys: PhysPage, b: Backing) -> bool {
         let mut inner = self.lock();
+        let mut vas = inner.aliases.get(&phys).cloned().unwrap_or_default();
+        if vas.is_empty() && !inner.backed.contains_key(&phys) {
+            return false;
+        }
         let stamp = inner.frame;
         let prev = inner.backed.insert(phys, BackedInfo { backing: b, stamp });
-        let mut vas = inner.aliases.get(&phys).cloned().unwrap_or_default();
+        inner.page_of.insert(b, phys);
         if let Some(prev) = prev.filter(|p| p.backing != b) {
+            inner.page_of.remove(&prev.backing);
             if let Some(stale) = inner.bound_rev.get(&prev.backing) {
                 vas.extend(stale);
             }
@@ -713,12 +854,62 @@ impl PageTable {
         for va in vas {
             inner.bind(va, Some(b));
         }
+        // A replaced parked backing's parking page was just rebound to `b`.
+        if inner.bound_rev.get(&b).is_some_and(|v| v.len() > 1) {
+            inner.unpark(b);
+        }
         inner.fix_member(phys);
+        self.note_parked(&inner);
+        true
+    }
+
+    /// The pages whose backing is parked (no title address bound to it), in
+    /// no particular order. The engine's give-back pass asks for these each
+    /// submission when [`parked_any`](PageTable::parked_any).
+    pub fn parked_pages(&self) -> Vec<PhysPage> {
+        let inner = self.lock();
+        inner
+            .parked
+            .keys()
+            .filter_map(|b| inner.page_of.get(b).copied())
+            .collect()
+    }
+
+    /// Takes `phys`'s backing back if it is still parked (nothing but its
+    /// parking page bound to it): queues the zero bind of the parking page,
+    /// which goes back to the free list, and returns the backing for the
+    /// backend to free. `None` if a `map` gave the page an address meanwhile
+    /// (or it lost its backing).
+    pub fn give_back(&self, phys: PhysPage) -> Option<Backing> {
+        let mut inner = self.lock();
+        let b = inner.backed.get(&phys)?.backing;
+        let park = inner.parked.get(&b).copied()?;
+        if inner.bound_rev.get(&b).map(Vec::as_slice) != Some(&[park][..]) {
+            return None;
+        }
+        let out = inner.forget_backing(phys);
+        self.note_parked(&inner);
+        out
     }
 
     /// Takes the queued binds, in the order they were queued.
     pub fn take_binds(&self) -> Vec<Bind> {
         std::mem::take(&mut self.lock().binds)
+    }
+
+    /// [`take_binds`](PageTable::take_binds), and in the same hold of the
+    /// table's lock `ranges` resolved to physical runs: what the card will
+    /// write through, given the binds taken (a `map` after this call is for
+    /// the next take). The release claims these runs, not a later resolution
+    /// of the same addresses (WP-M13).
+    pub fn take_binds_resolving(&self, ranges: &[Range]) -> (Vec<Bind>, Vec<PhysRange>) {
+        let mut inner = self.lock();
+        let binds = std::mem::take(&mut inner.binds);
+        let mut runs = Vec::new();
+        for r in ranges {
+            self.for_each_run(*r, |_, run| runs.extend(run));
+        }
+        (binds, runs)
     }
 
     pub fn backing(&self, phys: PhysPage) -> Option<Backing> {
@@ -805,6 +996,7 @@ impl PageTable {
                 out.push((phys, b));
             }
         }
+        self.note_parked(&inner);
         out
     }
 
@@ -834,12 +1026,16 @@ impl PageTable {
                 out.push((phys, b));
             }
         }
+        self.note_parked(&inner);
         out
     }
 
     pub fn counters(&self) -> PageCounters {
         let inner = self.lock();
         PageCounters {
+            parked: inner.parked.len() as u64,
+            parked_peak: inner.park_peak,
+            parking_full: inner.park_full,
             mapped: inner.mapped,
             backed: inner.backed.len() as u64,
             pinned: self.pinned_pages.load(Ordering::Relaxed),
@@ -1045,9 +1241,31 @@ mod tests {
         t.set_backing(p(1, 0), b(1));
         t.take_binds();
         assert_eq!(t.map(A, p(1, 1)), Some(p(1, 0))); // unbacked newcomer
-        assert_eq!(t.take_binds(), vec![Bind { va: A, to: None }]);
+        // The page lost its only address: the backing is parked, in the same
+        // batch, at the first parking page (WP-M13).
+        let park = t.parking().start;
+        assert_eq!(
+            t.take_binds(),
+            vec![
+                Bind { va: A, to: None },
+                Bind {
+                    va: park,
+                    to: Some(b(1))
+                }
+            ]
+        );
         t.map(A + PAGE, p(1, 0));
-        t.take_binds();
+        // An address again: the parking page goes back (zero-bound).
+        assert_eq!(
+            t.take_binds(),
+            vec![
+                Bind {
+                    va: A + PAGE,
+                    to: Some(b(1))
+                },
+                Bind { va: park, to: None }
+            ]
+        );
         assert_eq!(t.map(A, p(1, 0)), Some(p(1, 1))); // backed again
         assert_eq!(
             t.take_binds(),
@@ -1270,7 +1488,6 @@ mod tests {
     /// back through). Few addresses, so a remap often lands on a page's last
     /// one, bound or ghost (unmapped but still bound).
     #[test]
-    #[ignore = "WP-M13: PageTable::map leaves a backing with no bound address (page-table parking not built yet)"]
     fn churn_never_leaves_a_backed_page_without_a_bound_address() {
         let t = PageTable::new(W);
         let mut x = 0x2545_F491_4F6C_DD1Du64;
@@ -1321,6 +1538,142 @@ mod tests {
                 "step {step} ({what} {va:#x} {ph:?}): backed pages with no bound address"
             );
         }
+    }
+}
+
+/// WP-M13: the parking pages.
+#[cfg(all(test, not(loom)))]
+mod parking_tests {
+    use super::*;
+
+    const A: u64 = 1 << 34;
+    const W: Range = Range::new(A, 1 << 30);
+
+    fn page(i: u32) -> PhysPage {
+        PhysPage {
+            section: SectionId(1),
+            page: i,
+        }
+    }
+
+    /// Backs `page(i)` at `A` and remaps `A` to a page with no backing: its
+    /// backing is parked.
+    fn orphan(t: &PageTable, i: u32) {
+        t.map(A, page(i));
+        assert!(t.set_backing(page(i), Backing { block: 0, page: i }));
+        t.map(A, page(u32::MAX - 1));
+        t.take_binds();
+    }
+
+    /// Slots are recycled: more orphans than parking pages, each given back
+    /// (a CPU-owned page's backing goes) or shown again at a title address
+    /// (it is unparked), never runs the area out.
+    #[test]
+    fn parking_pages_are_recycled_so_more_orphans_than_slots_never_run_out() {
+        let t = PageTable::new(W);
+        let n = 2 * PARK_PAGES as u32 + 100;
+        for i in 0..n {
+            orphan(&t, i);
+            assert_eq!(t.counters().parked, 1);
+            if i % 2 == 0 {
+                // Taken back: the parking page is zero-bound and free again.
+                assert_eq!(t.parked_pages(), vec![page(i)]);
+                assert!(t.give_back(page(i)).is_some());
+            } else {
+                // Shown again: unparked by the map.
+                t.map(A + PAGE, page(i));
+            }
+            let binds = t.take_binds();
+            assert!(
+                binds
+                    .iter()
+                    .any(|b| b.va >= t.parking().start && b.to.is_none()),
+                "round {i}: the parking page was not given back: {binds:?}"
+            );
+            let c = t.counters();
+            assert_eq!((c.parked, c.parking_full), (0, 0), "round {i}");
+            // Page `i` goes (its address is reused for the next round).
+            t.clear_backing(&[page(i)]);
+            t.take_binds();
+        }
+        // Only one parking page was ever in use at a time.
+        assert_eq!(t.counters().parked_peak, 1);
+        assert!(t.orphans().is_empty());
+    }
+
+    /// A full parking area is loud and degrades to the old behaviour for that
+    /// page: counted, the backing is left with no bound address.
+    #[test]
+    fn a_full_parking_area_is_counted_and_leaves_the_page_orphaned() {
+        let t = PageTable::new(W);
+        for i in 0..PARK_PAGES as u32 {
+            orphan(&t, i);
+        }
+        let c = t.counters();
+        assert_eq!(
+            (c.parked, c.parked_peak, c.parking_full),
+            (PARK_PAGES, PARK_PAGES, 0)
+        );
+        assert!(t.orphans().is_empty());
+        orphan(&t, PARK_PAGES as u32);
+        let c = t.counters();
+        assert_eq!(c.parking_full, 1);
+        assert_eq!(t.orphans(), vec![page(PARK_PAGES as u32)]);
+        // One goes back: the next orphan is parked again.
+        assert!(t.give_back(page(0)).is_some());
+        orphan(&t, PARK_PAGES as u32 + 1);
+        assert_eq!(t.counters().parking_full, 1);
+        assert_eq!(t.orphans(), vec![page(PARK_PAGES as u32)]);
+    }
+
+    /// The parking pages lie past the window: a title address never resolves
+    /// there, and the table ignores a map there.
+    #[test]
+    fn the_parking_range_is_outside_the_window_and_never_resolves() {
+        let t = PageTable::new(W);
+        let park = t.parking();
+        assert_eq!(park.start, W.end);
+        assert_eq!(park.len(), PARK_PAGES * PAGE);
+        assert!(park.intersect(&W).is_none());
+        orphan(&t, 0);
+        assert_eq!(t.phys_at(park.start), None);
+        assert!(t.resolve(park).is_empty());
+        assert_eq!(t.map(park.start, page(5)), None);
+        assert_eq!(t.phys_at(park.start), None);
+        t.name(park);
+        assert_eq!(t.take_newly_named(1), NewlyNamed::default());
+        assert_eq!(t.counters().outside, 1);
+    }
+
+    /// A page with no address when its backing arrives is not backed (the
+    /// caller frees the backing).
+    #[test]
+    fn a_backing_for_a_page_with_no_alias_is_refused() {
+        let t = PageTable::new(W);
+        assert!(!t.set_backing(page(0), Backing { block: 0, page: 0 }));
+        assert_eq!(t.backing(page(0)), None);
+        assert!(t.take_binds().is_empty());
+    }
+
+    /// `take_binds_resolving` resolves the ranges against the page table its
+    /// binds describe: a `map` after it is for the next take.
+    #[test]
+    fn take_binds_resolving_resolves_with_the_binds_it_takes() {
+        let t = PageTable::new(W);
+        t.map(A, page(0));
+        t.set_backing(page(0), Backing { block: 0, page: 0 });
+        let (binds, runs) = t.take_binds_resolving(&[Range::new(A + 0x10, 8)]);
+        assert_eq!(binds.len(), 1);
+        assert_eq!(
+            runs,
+            vec![PhysRange {
+                page: page(0),
+                offset: 0x10,
+                len: 8
+            }]
+        );
+        t.map(A, page(1));
+        assert_eq!(t.take_binds_resolving(&[]).0.len(), 2, "unbind + park");
     }
 }
 
