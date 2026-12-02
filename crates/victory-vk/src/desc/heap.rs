@@ -801,9 +801,10 @@ impl Heap {
         (end != 0).then_some(victory_mem::Range { start, end })
     }
 
-    /// The 16 bytes last stored in `slot` (its shadow: what the heap holds,
-    /// zeros for a slot never written; `None` past the end). The tests compare
-    /// them with the descriptor of the view a slot should hold.
+    /// The slot's descriptor bytes as the card sees them: the 16 bytes last
+    /// stored in `slot` (its shadow; zeros for a slot never written; `None`
+    /// past the end). A diagnostic and test read (the tests compare them with
+    /// the descriptor of the view a slot should hold); not for hot paths.
     pub fn slot_bytes(&self, slot: u32) -> Option<[u8; 16]> {
         let i = (slot as usize).checked_mul(2)?;
         let lo = self.shadow.get(i)?.load(Ordering::Relaxed);
