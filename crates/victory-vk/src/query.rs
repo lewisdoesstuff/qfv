@@ -87,6 +87,29 @@ impl QueryHeap {
         }
     }
 
+    /// Records making every query available with a result (a heap just
+    /// made): all reset, then each ended with nothing counted (occlusion,
+    /// statistics: 0) or written (timestamps). A resolve copies with
+    /// `WAIT`, so a query the card never ran would otherwise hang it (a
+    /// list that ended it was recorded but never executed). Outside a
+    /// render pass.
+    pub fn record_prime(&self, dev: &Device, cb: vk::CommandBuffer) {
+        let d = &dev.device;
+        // SAFETY: recording outside a render pass; the pool is ours and
+        // every index is inside it; each begin is ended before the next.
+        unsafe {
+            d.cmd_reset_query_pool(cb, self.pool, 0, self.count);
+            for i in 0..self.count {
+                if self.kind == QueryKind::Timestamp {
+                    d.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, self.pool, i);
+                } else {
+                    d.cmd_begin_query(cb, self.pool, i, vk::QueryControlFlags::empty());
+                    d.cmd_end_query(cb, self.pool, i);
+                }
+            }
+        }
+    }
+
     /// Records resetting `count` queries from `first` (before reuse).
     pub fn record_reset(&self, dev: &Device, cb: vk::CommandBuffer, first: u32, count: u32) {
         debug_assert!(first + count <= self.count);

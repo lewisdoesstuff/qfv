@@ -37,6 +37,7 @@ use victory_vk::addr::AddrTable;
 use victory_vk::backend::Backend;
 use victory_vk::list::{Indirect, Recorder, ValueWait, ValueWrite};
 use victory_vk::query::{QueryHeap, QueryKind};
+use victory_vk::submit::{GpuEpoch, QueueKind};
 use victory_vk::sync::ConsoleBarrier;
 
 use super::{Draw, Phase, Side, active};
@@ -367,7 +368,20 @@ impl Heap {
                 Family::Timestamp => QueryKind::Timestamp,
             };
             match QueryHeap::new(&self.b.dev, kind, self.count) {
-                Ok(h) => Some((fam, h)),
+                Ok(h) => {
+                    // Every query available before any list uses the pool
+                    // (`QueryHeap::record_prime`: a resolve of a query the
+                    // card never ran reads 0 instead of hanging the card).
+                    let primed = self.b.submit.handle().run_item(
+                        QueueKind::Graphics,
+                        GpuEpoch::default(),
+                        &mut |_, cb| h.record_prime(&self.b.dev, cb),
+                    );
+                    if let Err(e) = primed {
+                        bad(C::HeapRefused, &e.to_string());
+                    }
+                    Some((fam, h))
+                }
                 Err(e) => {
                     bad(C::HeapRefused, &e.to_string());
                     None
@@ -2255,6 +2269,46 @@ mod tests {
         assert_eq!(after.resets - before.resets, 4);
         assert_eq!(after.unwritten - before.unwritten, 2);
         for o in [a, heap, results] {
+            assert_eq!(release(o), 0);
+        }
+        vvl_clean();
+    }
+    // vk-lead 12-02 (P7 follow-up): a resolve copies with WAIT, so a query that a recorded list
+    // ended but the card never ran (the list was never executed) must still be available: the
+    // pool is primed at creation (`QueryHeap::record_prime`). The resolve finishes and reads the
+    // primed result (occlusion 0; a timestamp, any value but the old bytes). Not run on the
+    // code before: there the copy could wait for ever and hang the card.
+    #[test]
+    fn gpu_vk_a_resolve_of_a_query_no_executed_list_ended_finishes() {
+        if !in_vk("gpu_vk_a_resolve_of_a_query_no_executed_list_ended_finishes") {
+            return;
+        }
+        backend();
+        let base = title();
+        let at = base + 0x9000;
+        put_words(at, &[0xdead_beef; 8]);
+        let results = buffer_at(at, 64);
+        let (occlusion, stamps) = (query_heap(0, 4), query_heap(1, 4));
+        let pso = bias_pso(b"p7 prime container");
+        let a = allocator();
+        // Ended by a recording that never runs.
+        let never = new_list(a, pso);
+        begin_query(never, occlusion, 0, 2);
+        end_query(never, occlusion, 0, 2);
+        end_query(never, stamps, 2, 1);
+        assert_eq!(close(never), S_OK);
+        let l = new_list(a, pso);
+        resolve_query_data(l, occlusion, 0, 2, 1, results, 0);
+        resolve_query_data(l, stamps, 2, 1, 1, results, 8);
+        assert_eq!(close(l), S_OK);
+        run_on(0, &[l]);
+        assert_eq!(get_u64(at), 0, "the primed occlusion result");
+        assert_ne!(
+            get_u64(at + 8),
+            0xdead_beef_dead_beef,
+            "the primed timestamp was copied"
+        );
+        for o in [never, l, a, pso, occlusion, stamps] {
             assert_eq!(release(o), 0);
         }
         vvl_clean();
