@@ -202,6 +202,12 @@ pub struct PageCounters {
 ///   exact for the submit thread, which is the only caller of
 ///   `take_newly_named` (a name racing with a take on another thread is an
 ///   early hint at best, as the contract of `take_newly_named` says).
+///   **`pin` never skips** (vk-mem review): it runs on title threads with
+///   no lock, and a plain load there may still see a bit a concurrent take
+///   has already swapped away; the skip would then lose the pin's name, and
+///   a pinned descriptor's page would never be backed. Its RMW is ordered
+///   against the take's swap, so the bit is seen by that take or left for
+///   the next. `map` may skip: it holds the mutex the take holds.
 /// - Backing, aliases, binds and stamps live in [`Inner`] behind one mutex;
 ///   `take_newly_named` holds it for the whole take, so a `map` cannot
 ///   interleave with the resolution of the pages it names. `name` and `pin`
@@ -406,8 +412,9 @@ impl PageTable {
     }
 
     /// Sets the named bits of pages `[i0, i1)`: each word, then its summary
-    /// bit. See the implementation notes for the skip.
-    fn set_named(&self, i0: usize, i1: usize) {
+    /// bit. See the implementation notes for the skip (`may_skip`: only
+    /// `name` and `map`; `pin` passes false).
+    fn set_named(&self, i0: usize, i1: usize, may_skip: bool) {
         debug_assert!(i0 < i1 && i1 <= self.map.len());
         let (w0, w1) = (i0 / 64, (i1 - 1) / 64);
         for w in w0..=w1 {
@@ -417,7 +424,8 @@ impl PageTable {
             let sum = &self.summary[w / 64];
             let sbit = 1u64 << (w % 64);
             let word = &self.named[w];
-            if word.load(Ordering::Acquire) & mask == mask
+            if may_skip
+                && word.load(Ordering::Acquire) & mask == mask
                 && sum.load(Ordering::Acquire) & sbit != 0
             {
                 continue;
@@ -468,7 +476,7 @@ impl PageTable {
         let to = inner.backed.get(&phys).map(|b| b.backing);
         inner.bind(va, to);
         if self.pins[i].load(Ordering::Acquire) > 0 {
-            self.set_named(i, i + 1);
+            self.set_named(i, i + 1, true);
         }
         old
     }
@@ -536,7 +544,7 @@ impl PageTable {
     pub fn name(&self, range: Range) {
         self.note_outside(range);
         if let Some((i0, i1)) = self.span(range) {
-            self.set_named(i0, i1);
+            self.set_named(i0, i1, true);
         }
     }
 
@@ -553,7 +561,7 @@ impl PageTable {
                 self.pinned_pages.fetch_add(1, Ordering::Relaxed);
             }
         }
-        self.set_named(i0, i1);
+        self.set_named(i0, i1, false);
     }
 
     /// The descriptor that pinned `range` is overwritten or gone. An unpin
