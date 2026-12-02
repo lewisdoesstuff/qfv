@@ -69,20 +69,7 @@ pub(crate) extern "system" fn create(
 /// The D3D12 name of an indirect argument type; `None` for one D3D12 has
 /// not (a console-only kind).
 fn kind_name(kind: u32) -> Option<&'static str> {
-    Some(match kind {
-        0 => "draw",
-        1 => "draw indexed",
-        2 => "dispatch",
-        3 => "vertex buffer view",
-        4 => "index buffer view",
-        5 => "constants",
-        6 => "constant buffer view",
-        7 => "shader resource view",
-        8 => "unordered access view",
-        9 => "dispatch rays",
-        10 => "dispatch mesh",
-        _ => return None,
-    })
+    victory_decode::misc::indirect_kind_name(kind)
 }
 
 /// U7 (redesign-cpu-2026-11-30 §5): each distinct layout the title makes,

@@ -1939,19 +1939,12 @@ extern "system" fn resolve_queries(
         [kind, count, buffer as usize, offset],
         []
     );
-    const OCCLUSION: u32 = 0;
-    const BINARY: u32 = 1;
-    const TIMESTAMP: u32 = 2;
-    const PIPELINE_STATISTICS: u32 = 3;
     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
         return;
     };
-    let (what, bytes) = match kind {
-        OCCLUSION => (Written::Value(1 << 20), 8),
-        BINARY => (Written::Value(1), 8),
-        TIMESTAMP => (Written::GpuTimestamp, 8),
-        PIPELINE_STATISTICS => (Written::Value(0), 88),
-        _ => (Written::Value(0), 16),
+    let (what, bytes) = match victory_decode::misc::resolved(kind) {
+        (victory_decode::misc::Resolved::Value(v), bytes) => (Written::Value(v), bytes),
+        (victory_decode::misc::Resolved::GpuTimestamp, bytes) => (Written::GpuTimestamp, bytes),
     };
     if offset + u64::from(count) * bytes > size {
         return;
@@ -1959,8 +1952,10 @@ extern "system" fn resolve_queries(
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(
         match kind {
-            OCCLUSION | BINARY => crate::copystat::C::QueryResolvedOcclusion,
-            TIMESTAMP => crate::copystat::C::QueryResolvedTimestamp,
+            victory_decode::misc::OCCLUSION | victory_decode::misc::BINARY => {
+                crate::copystat::C::QueryResolvedOcclusion
+            }
+            victory_decode::misc::TIMESTAMP => crate::copystat::C::QueryResolvedTimestamp,
             _ => crate::copystat::C::QueryResolvedOther,
         },
         u64::from(count),
@@ -2407,12 +2402,7 @@ extern "system" fn execute_indirect(
         && (count.is_null() || counter.is_some())
     {
         const DISPATCH: u32 = 2;
-        const DISPATCH_SINGLE: u32 = 105;
-        let kind = if *kind == DISPATCH_SINGLE {
-            DISPATCH
-        } else {
-            *kind
-        };
+        let kind = victory_decode::misc::fold_single_dispatch(*kind);
         // The title ranges its clamp reads (`VICTORY_HOIST_RANGES`).
         let len = u64::from(stride) * u64::from(max.max(1));
         let reads = [
@@ -2569,21 +2559,7 @@ impl ValueWait {
     /// Whether the wait is met with `value` at its address (its low half
     /// for a 32-bit wait).
     pub(crate) fn holds_for(&self, value: u64) -> bool {
-        let (value, reference) = if self.wide {
-            (value, self.reference)
-        } else {
-            (value & 0xFFFF_FFFF, self.reference & 0xFFFF_FFFF)
-        };
-        match self.comparison {
-            1 => false,
-            2 => value < reference,
-            3 => value == reference,
-            4 => value <= reference,
-            5 => value > reference,
-            6 => value != reference,
-            7 => value >= reference,
-            _ => true,
-        }
+        victory_decode::misc::holds(self.comparison, self.reference, value, self.wide)
     }
 }
 
