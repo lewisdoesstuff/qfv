@@ -46,12 +46,21 @@ pub struct ResidencyWork {
 }
 
 pub struct Residency {
-    // (implementation: WP-20b: its own command pool for grow/shrink copies)
+    /// Its own command pool for the grow/shrink copies (one family: no
+    /// ownership transfers). Used by the backend thread only.
+    pool: ash::vk::CommandPool,
+    // (WP-20b: the rest)
 }
 
 impl Residency {
     pub fn new(dev: &Device) -> Result<Residency> {
-        todo!("WP-20b")
+        let ci = ash::vk::CommandPoolCreateInfo::default()
+            .queue_family_index(dev.family)
+            .flags(ash::vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
+        // SAFETY: valid create info; destroyed by `destroy`.
+        let pool = unsafe { dev.device.create_command_pool(&ci, None) }
+            .map_err(|r| crate::error::Error::vk("vkCreateCommandPool (residency)", r))?;
+        Ok(Residency { pool })
     }
 
     /// Makes `t` hold levels `first..` (the policy's `wanted`), then
@@ -78,6 +87,8 @@ impl Residency {
     }
 
     pub fn destroy(self, dev: &Device) {
-        todo!("WP-20b")
+        // SAFETY: ours; the caller waited for the card (teardown), so no
+        // command buffer from it is pending.
+        unsafe { dev.device.destroy_command_pool(self.pool, None) };
     }
 }
