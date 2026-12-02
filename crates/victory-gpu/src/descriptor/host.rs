@@ -2857,7 +2857,7 @@ impl HostHeap {
         let bit = 1u64 << (index % 64);
         let in_spans = word.is_none_or(|w| w.load(std::sync::atomic::Ordering::Acquire) & bit != 0);
         let stale = if placed_view.is_none() && !in_spans && spans_quick() {
-            crate::hot_count::bump(&SPANS_QUICK[0]);
+            SPANS_QUICK[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Vec::new()
         } else {
             use std::sync::atomic::Ordering::{AcqRel, Relaxed};

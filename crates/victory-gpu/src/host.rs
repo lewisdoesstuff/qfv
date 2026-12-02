@@ -3890,7 +3890,7 @@ fn land_relay() -> bool {
     relay() && crate::toggled!("VICTORY_LAND_RELAY", on)
 }
 
-/// `VICTORY_LEAN_LISTS` (toggled!, off by default; an A/B bit; reaudit
+/// `VICTORY_LEAN_LISTS` (toggled!, on by default; `=0` off; reaudit
 /// 12-01, Neon's data-layout audit #5/#7 and the Aspect port check): small
 /// cuts on every list and draw. The pipeline names a list binds are kept
 /// (a `String` each, under a lock) only when something reads them, and
@@ -3898,8 +3898,11 @@ fn land_relay() -> bool {
 /// that uses them; [`HostList::twins_written`] takes the twins' lock only
 /// when a twin was marked since it last looked; `descriptor::Heap::index`
 /// shifts instead of dividing when the descriptor size is a power of two.
+/// Run 1058 (in-run A/B at the house, 3 clean cycles): process thread-ms
+/// -6.7 +-3.4 (defer pool -3.7, other threads -2.1), wall -0.3 +-0.5;
+/// picture clean.
 pub(crate) fn lean_lists() -> bool {
-    crate::toggled!("VICTORY_LEAN_LISTS")
+    crate::toggled!("VICTORY_LEAN_LISTS", on)
 }
 
 /// Resets the host lists of settled flights and keeps them for reuse, as

@@ -182,17 +182,19 @@ pub(crate) fn shader_heap_ranges() -> Vec<(usize, usize)> {
         .collect()
 }
 
-/// `VICTORY_HEAP_SNAP` (toggled!, off by default; an A/B bit; reaudit 12-01,
+/// `VICTORY_HEAP_SNAP` (toggled!, on by default; `=0` off; reaudit 12-01,
 /// Neon's data-layout audit #6): [`shader_slot`] looks in this thread's copy
 /// of the shader-visible heaps' ranges, taken again only when a heap was made
 /// or dropped (`HEAPS_GENERATION`), so neither a hit nor a miss takes
 /// [`SHADER_HEAPS`]' lock. The P2 memo (`front_cache::heap_get`) kept one
 /// heap and so missed every handle of a heap that is not shader-visible
 /// (~80% of lookups at the house, 1040: FRONT_SMALL's second slot changed
-/// nothing), each miss a read lock and a scan that found nothing.
+/// nothing), each miss a read lock and a scan that found nothing. Run 1058
+/// (in-run A/B at the house, 3 clean cycles): process thread-ms -3.4 +-3.3,
+/// wall -0.1 +-0.5 (not worse); picture clean.
 #[cfg(windows)]
 pub(crate) fn heap_snap() -> bool {
-    crate::toggled!("VICTORY_HEAP_SNAP")
+    crate::toggled!("VICTORY_HEAP_SNAP", on)
 }
 
 /// Heaps a thread's snapshot holds; with more, [`snap_find`] reads the list.
@@ -1119,7 +1121,7 @@ fn words_for(view: View) -> [u32; 2] {
                     // numbers (shapes are never removed).
                     let memo = crate::front_cache::on();
                     if memo && let Some(number) = crate::front_cache::shape_get(&shape) {
-                        crate::hot_count::bump(&NAMED_WHOLE[1]);
+                        NAMED_WHOLE[1].fetch_add(1, Relaxed);
                         return placed_words(number, address);
                     }
                     // Nearly every placed view has a shape seen before.
@@ -1129,7 +1131,7 @@ fn words_for(view: View) -> [u32; 2] {
                         if memo {
                             crate::front_cache::shape_put(&shape, number);
                         }
-                        crate::hot_count::bump(&NAMED_WHOLE[1]);
+                        NAMED_WHOLE[1].fetch_add(1, Relaxed);
                         return placed_words(number, address);
                     }
                 }

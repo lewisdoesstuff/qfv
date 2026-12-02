@@ -352,7 +352,7 @@ pub(crate) fn push(this: This, call: impl FnOnce() + Send + 'static) {
     match inner.0.as_mut() {
         Some(recs) => {
             recs.push(call);
-            crate::hot_count::bump(&COUNTS[1]);
+            COUNTS[1].fetch_add(1, Relaxed);
         }
         // Not recording after all (a racing reset): run it now.
         None => {
