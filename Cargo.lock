@@ -784,6 +784,7 @@ dependencies = [
  "victory-formats",
  "victory-gpu",
  "victory-loader",
+ "victory-mem",
  "victory-pe",
  "windows",
  "windows-core",
