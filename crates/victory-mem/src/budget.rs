@@ -32,13 +32,32 @@ impl Budget {
 
     /// What to give back to get under `target` (e.g. 0.90) of the budget,
     /// split by how much of each kind is cold.
+    ///
+    /// `over = device_usage - target * device_budget` (the product rounded
+    /// to whole bytes); nothing when not over, when the budget is 0 (no
+    /// figure: never act on it) or when `target` is NaN. Cold sections are
+    /// taken first (they refill from CPU memory, cheaper than re-uploading
+    /// and re-detiling a level), then cold textures; neither takes more than
+    /// is cold, so under heavy pressure the sum can stay below `over`.
+    /// A `target` below 0 counts as 0.
     pub fn reclaim(
         &self,
         target: f64,
         cold_section_bytes: u64,
         cold_texture_bytes: u64,
     ) -> Reclaim {
-        todo!("WP-20")
+        if self.device_budget == 0 || target.is_nan() {
+            return Reclaim::default();
+        }
+        // `as u64` saturates, so a huge target just means "never over".
+        let allowed = (target.max(0.0) * self.device_budget as f64).round() as u64;
+        let over = self.device_usage.saturating_sub(allowed);
+        let section_bytes = over.min(cold_section_bytes);
+        let texture_bytes = (over - section_bytes).min(cold_texture_bytes);
+        Reclaim {
+            section_bytes,
+            texture_bytes,
+        }
     }
 }
 
@@ -47,7 +66,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "WP-20: not built yet"]
     fn under_target_reclaims_nothing_and_over_takes_cold_first() {
         let b = Budget {
             device_budget: 100,
@@ -66,7 +84,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-20: not built yet"]
     fn cold_sections_go_before_textures_and_never_more_than_is_cold() {
         let b = Budget {
             device_budget: 1000,
@@ -99,5 +116,39 @@ mod tests {
         );
         // No budget figure: nothing (never act on a zero budget).
         assert_eq!(Budget::default().reclaim(0.9, 10, 10), Reclaim::default());
+    }
+
+    #[test]
+    fn odd_targets_and_extremes_do_not_overflow_or_reclaim_wrongly() {
+        let b = Budget {
+            device_budget: u64::MAX,
+            device_usage: u64::MAX,
+            ..Default::default()
+        };
+        // Never more than is cold, whatever is over.
+        assert_eq!(
+            b.reclaim(0.0, u64::MAX, u64::MAX),
+            Reclaim {
+                section_bytes: u64::MAX,
+                texture_bytes: 0
+            }
+        );
+        let b = Budget {
+            device_budget: 100,
+            device_usage: 100,
+            ..Default::default()
+        };
+        assert_eq!(b.reclaim(1.0, 10, 10), Reclaim::default());
+        assert_eq!(b.reclaim(2.0, 10, 10), Reclaim::default());
+        assert_eq!(b.reclaim(f64::NAN, 10, 10), Reclaim::default());
+        // A negative target counts as 0: everything is over, up to the cold.
+        assert_eq!(
+            b.reclaim(-1.0, 60, 60),
+            Reclaim {
+                section_bytes: 60,
+                texture_bytes: 40
+            }
+        );
+        assert!((b.device_fill() - 1.0).abs() < 1e-12);
     }
 }
