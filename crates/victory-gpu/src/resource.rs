@@ -888,7 +888,10 @@ pub(crate) extern "system" fn create_heap(
         size: desc.size,
         alignment: desc.alignment.max(KIB_64),
     };
-    // P2b (D2): `#[cfg(feature = "vk")] if vk_tex::active() { vk_tex::note_heap(desc.size) }`
+    #[cfg(all(windows, feature = "vk"))]
+    if crate::vk_tex::active() {
+        crate::vk_tex::note_heap(desc.size);
+    }
     let memory = match Memory::new(info) {
         Ok(memory) => memory,
         Err(hr) => return hr,
@@ -3698,9 +3701,10 @@ fn hand_out_resource(
 ) -> HRESULT {
     #[cfg(not(windows))]
     let _ = (state, clear);
-    // P2b (R01/R03): under vk the vk texture is made lazily at first use
-    // (`vk_tex::global().get_or_create(TexKey::Resource(at), &desc.plain(), data)`),
-    // not here; `vk_tex::global().drain_dead()` at this `Create*` entry point.
+    // Under vk the vk texture is made lazily at its first use (see
+    // `vk_tex`), not here; this `Create*` entry point retires what died.
+    #[cfg(all(windows, feature = "vk"))]
+    crate::vk_tex::title_entry();
     let resource = Box::new(Resource {
         object: Object::new(&RESOURCE_FUNCTIONS),
         desc,
@@ -3750,16 +3754,10 @@ fn hand_out_resource(
 }
 
 #[cfg(windows)]
-impl Drop for Resource {
-    fn drop(&mut self) {
-        // P2b (R09, D4): under vk this whole body becomes
-        // `vk_tex::global().release(&TexKey::Resource(at), remove_lookups,
-        // forget_descriptors, free_title_memory)`: lookups out
-        // (`textures()`, `PLACED_TEXTURES`, `TARGETS_AT` as `remove_lookups`),
-        // `submitted()`, `descriptor::forget`, drop the Arc, then
-        // `Backing::Committed` frees the title memory.
-        // Out of the table of textures first: the sweep looks at the ones
-        // in it, under its lock.
+impl Resource {
+    /// Takes a texture out of the tables the sweeps and the draws look in
+    /// (`textures()`, `TARGETS_AT`), as its release starts.
+    fn forget_lookups(&self) {
         if self.desc.dimension != BUFFER {
             let address = std::ptr::from_ref::<Resource>(self) as usize;
             crate::texback::released(address);
@@ -3767,12 +3765,49 @@ impl Drop for Resource {
             if !fills(&self.desc) {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
                 let at = self.data() as u64;
-                if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
+                if targets.get(&at) == Some(&address) {
                     targets.remove(&at);
                     targets_at_changes(at).fetch_add(1, std::sync::atomic::Ordering::Release);
                 }
             }
         }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Resource {
+    fn drop(&mut self) {
+        // Under vk (R09, D4): the vk texture's release in D4's order, the
+        // lookups first, the descriptor records after `submitted()`; the
+        // title memory frees when the fields drop after this returns.
+        #[cfg(feature = "vk")]
+        if self.desc.dimension != BUFFER && crate::vk_tex::active() {
+            let at = std::ptr::from_ref::<Resource>(self) as usize;
+            // No D3D12 host copy is made under vk, so none is on the pool.
+            debug_assert!(
+                !self
+                    .host
+                    .made
+                    .get_mut()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .is_some_and(|(h, _)| h.is_pooled())
+            );
+            crate::vk_tex::register();
+            crate::vk_tex::global().release(
+                &crate::vk_tex::TexKey::Resource(at),
+                || self.forget_lookups(),
+                || {
+                    crate::texture::forget(at);
+                    crate::descriptor::forget(at);
+                },
+                || {},
+            );
+            return;
+        }
+        // Out of the table of textures first: the sweep looks at the ones
+        // in it, under its lock.
+        self.forget_lookups();
         let made = self
             .host
             .made
@@ -4109,8 +4144,6 @@ fn texture_at_asked(address: u64, desc: &[u32; 14]) -> Option<This> {
         key[1] = 0;
         key[13] = 0;
     }
-    // P2b (R04): under vk the key is `vk_tex::placed_key(address, desc, *KEPT)`
-    // (the same normalisation, in one place).
     let desc = &key;
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
