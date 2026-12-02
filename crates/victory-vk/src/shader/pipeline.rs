@@ -493,10 +493,15 @@ impl Job {
     }
 }
 
-/// Two queues: workers take a request for a first pipeline before any
-/// optimising link.
+/// Three queues: workers take a request a recording waits for
+/// ([`CompilePool::hurry`]) first, then requests for a first pipeline, then
+/// optimising links.
 #[derive(Default)]
 struct Queues {
+    /// Jobs a recording is waiting for (rung 1, run 1114: a title thread
+    /// waited 10 s for one queued behind the thousands of pipelines the
+    /// title makes at boot).
+    urgent: VecDeque<Job>,
     fast: VecDeque<Job>,
     opt: VecDeque<Job>,
     shutdown: bool,
@@ -582,12 +587,23 @@ impl Shared {
             if q.shutdown {
                 return None;
             }
-            if let Some(j) = q.fast.pop_front().or_else(|| q.opt.pop_front()) {
+            if let Some(j) = q
+                .urgent
+                .pop_front()
+                .or_else(|| q.fast.pop_front())
+                .or_else(|| q.opt.pop_front())
+            {
                 return Some(j);
             }
             q = self.work.wait(q).unwrap_or_else(|p| p.into_inner());
         }
     }
+}
+
+/// Takes the job of `ticket` out of `q`, if it is there.
+fn take_ticket<J>(q: &mut VecDeque<J>, ticket: u64, id: impl Fn(&J) -> u64) -> Option<J> {
+    let at = q.iter().position(|j| id(j) == ticket)?;
+    q.remove(at)
 }
 
 /// The compile pool: worker threads turning SPIR-V into pipelines.
@@ -773,6 +789,21 @@ impl CompilePool {
             return Some(Ok(*p));
         }
         slot.fast.get().cloned()
+    }
+
+    /// Moves `t`'s first-pipeline job ahead of every other queued job: a
+    /// recording on a title thread is waiting for it. `false` if it is not
+    /// queued (being made, made, or an optimising link only).
+    pub fn hurry(&self, t: Ticket) -> bool {
+        let sh = &self.shared;
+        let mut q = lock(&sh.queues);
+        let Some(job) = take_ticket(&mut q.fast, t.0, Job::ticket) else {
+            return false;
+        };
+        q.urgent.push_back(job);
+        drop(q);
+        sh.work.notify_one();
+        true
     }
 
     /// Blocks until `t` is made (for warm / tests; never on a title thread).
@@ -1481,6 +1512,23 @@ fn can_blend(sh: &Shared, format: vk::Format) -> bool {
     props
         .optimal_tiling_features
         .contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND)
+}
+
+#[cfg(test)]
+mod hurry_tests {
+    use super::*;
+
+    // vk-lead 12-02 (rung 1, run 1114): a hurried ticket's job leaves its queue (and only it,
+    // the others keeping their order); one not queued is left alone.
+    #[test]
+    fn vk_cpu_a_hurried_ticket_leaves_its_queue_and_the_rest_keep_their_order() {
+        let mut q: VecDeque<u64> = (0..1000).collect();
+        assert_eq!(take_ticket(&mut q, 934, |&j| j), Some(934));
+        assert_eq!(q.len(), 999);
+        assert!(q.iter().copied().eq((0..1000).filter(|&j| j != 934)));
+        assert_eq!(take_ticket(&mut q, 934, |&j| j), None, "already taken");
+        assert_eq!(take_ticket(&mut q, 5000, |&j| j), None, "never queued");
+    }
 }
 
 #[cfg(test)]

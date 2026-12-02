@@ -86,8 +86,11 @@ pub(crate) mod flip;
 pub(crate) mod values;
 
 /// The longest a recording waits for a pipeline of the compile pool: past it
-/// the recording fails (its list is skipped at Execute).
-const TICKET_LIMIT: Duration = Duration::from_secs(10);
+/// the recording fails (its list is skipped at Execute). The recording runs
+/// on a title thread, and the title's heartbeat watchdog fires at 30 s; the
+/// awaited ticket is hurried ahead of the queue, so a wait this long means a
+/// compile that is itself slow.
+const TICKET_LIMIT: Duration = Duration::from_secs(5);
 
 /// The first title root slot that is the host's: slots from here up are
 /// ours (`victory_shader::emit`: `ROOT_CBV0` 224, the strides table 255, the
@@ -1609,6 +1612,10 @@ fn wait_ticket(b: &Backend, ticket: Ticket) -> Result<Pipeline, Wait> {
             }
             Some(Err(e)) => return Err(Wait::Failed(e.to_string())),
             None => {
+                if !waited {
+                    // Ahead of the title's boot-time pipelines (run 1114).
+                    b.compile.hurry(ticket);
+                }
                 waited = true;
                 if start.elapsed() >= TICKET_LIMIT {
                     count(C::Waits, 1);
