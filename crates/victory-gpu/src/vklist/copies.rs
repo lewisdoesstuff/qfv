@@ -50,7 +50,7 @@ use windows::Win32::Foundation::RECT;
 use super::{Phase, Side, TargetErr, TargetView, target_view};
 use crate::object::This;
 use crate::resource::PlacedFootprint;
-use crate::vk_tex::{TexKey, VkTexture};
+use crate::vk_tex::{TexImage, TexKey, VkTexture};
 
 // ---- counters ---------------------------------------------------------
 
@@ -649,8 +649,9 @@ struct Open<'a> {
     b: &'static Backend,
     snap: &'a mut Arc<AddrTable>,
     rec: &'a mut Recorder,
-    /// The textures the list names: held until its recording has run.
-    holds: &'a mut Vec<Arc<VkTexture>>,
+    /// The textures the list names, at the images it records against
+    /// (WP-20b snapshots): held until its recording has run.
+    holds: &'a mut Vec<super::Held>,
 }
 
 impl Side {
@@ -868,13 +869,16 @@ impl Open<'_> {
             .map_err(|_| Why::Unresolved)
     }
 
-    /// The vk texture of `resource`, held by the list.
-    fn texture(&mut self, resource: This) -> Result<Arc<VkTexture>, Why> {
-        let t = texture_of(resource)?;
-        if !self.holds.iter().any(|h| Arc::ptr_eq(h, &t)) {
-            self.holds.push(t.clone());
+    /// The current image of `resource`'s vk texture, held by the list with
+    /// its texture (WP-20b: the copy records against this very image, which
+    /// a swap may replace meanwhile; one hold per image).
+    fn texture(&mut self, resource: This) -> Result<Arc<TexImage>, Why> {
+        let held = super::Held::new(&texture_of(resource)?);
+        let snap = held.snap.clone();
+        if !self.holds.iter().any(|h| Arc::ptr_eq(&h.snap, &snap)) {
+            self.holds.push(held);
         }
-        Ok(t)
+        Ok(snap)
     }
 
     fn barriers(&mut self, barriers: impl Iterator<Item = TitleBarrier>) {
@@ -942,7 +946,7 @@ impl Open<'_> {
             return self.copy_bytes(to as usize as u64, from as usize as u64, a.min(b));
         }
         let (dt, st) = (self.texture(dst)?, self.texture(src)?);
-        let (d, s) = (dt.texture(), st.texture());
+        let (d, s): (&Texture, &Texture) = (&dt, &st);
         let aspect = aspects_of(s.format);
         if !copy_compatible(s.desc.dxgi, s.format, d.format)
             || aspects_of(d.format) != aspect
@@ -984,7 +988,7 @@ impl Open<'_> {
         source_box: Option<[u32; 6]>,
     ) -> Result<(), Why> {
         let (dt, st) = (self.texture(dst.resource)?, self.texture(src.resource)?);
-        let (d, s) = (dt.texture(), st.texture());
+        let (d, s): (&Texture, &Texture) = (&dt, &st);
         if !copy_compatible(s.desc.dxgi, s.format, d.format) || d.desc.samples != s.desc.samples {
             return Err(Why::Format);
         }
@@ -1047,9 +1051,9 @@ impl Open<'_> {
         texture: This,
         sub_index: u64,
         fp: &Fp,
-    ) -> Result<(Arc<VkTexture>, Sub, vk::ImageAspectFlags, Layout), Why> {
+    ) -> Result<(Arc<TexImage>, Sub, vk::ImageAspectFlags, Layout), Why> {
         let vt = self.texture(texture)?;
-        let t = vt.texture();
+        let t: &Texture = &vt;
         let sub = sub_of(t, sub_index as u32)?;
         let aspects = aspects_of(t.format);
         if aspects.as_raw().count_ones() != 1 {
@@ -1074,7 +1078,7 @@ impl Open<'_> {
         let fp = fp_of(src.footprint);
         let (vt, sub, aspect, layout) =
             self.footprint_side(dst.resource, dst.footprint.offset, &fp)?;
-        let t = vt.texture();
+        let t: &Texture = &vt;
         let subject = Subject {
             extent: mip_extent(t.desc.extent, sub.mip),
             aspect,
@@ -1111,7 +1115,7 @@ impl Open<'_> {
         let fp = fp_of(dst.footprint);
         let (vt, sub, aspect, layout) =
             self.footprint_side(src.resource, src.footprint.offset, &fp)?;
-        let t = vt.texture();
+        let t: &Texture = &vt;
         let subject = Subject {
             extent: mip_extent(t.desc.extent, sub.mip),
             aspect,
@@ -1148,7 +1152,7 @@ impl Open<'_> {
         src_sub: u32,
     ) -> Result<(), Why> {
         let (dt, st) = (self.texture(dst)?, self.texture(src)?);
-        let (d, s) = (dt.texture(), st.texture());
+        let (d, s): (&Texture, &Texture) = (&dt, &st);
         let (ds, ss) = (sub_of(d, dst_sub)?, sub_of(s, src_sub)?);
         if d.format != s.format || aspects_of(d.format) != vk::ImageAspectFlags::COLOR {
             return Err(Why::Format);
@@ -1191,8 +1195,11 @@ impl Open<'_> {
     ) -> Result<TargetView, Why> {
         match target_view(self.b, resource, words, depth) {
             Ok(m) => {
-                if !self.holds.iter().any(|h| Arc::ptr_eq(h, &m.tex)) {
-                    self.holds.push(m.tex.clone());
+                if !self.holds.iter().any(|h| Arc::ptr_eq(&h.snap, &m.snap)) {
+                    self.holds.push(super::Held {
+                        _tex: m.tex.clone(),
+                        snap: m.snap.clone(),
+                    });
                 }
                 Ok(m)
             }
