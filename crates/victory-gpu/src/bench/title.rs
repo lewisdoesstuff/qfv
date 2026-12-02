@@ -69,6 +69,9 @@ const TELEPORT_START: Command = cmd("TELEPORT_START", 0x4509330, 0xA12259A42077D
 const TELEPORT_ON: Command = cmd("TELEPORT_ON", 0x4503460, 0x787C014AF7A11514, 0);
 const TELEPORT_STOP: Command = cmd("TELEPORT_STOP", 0x45093D0, 0xB99FE417F7A7479E, 0);
 const ENTITY_GROUND_LOADED: Command = cmd("ENTITY_GROUND_LOADED", 0x3C0CE60, 0xAD4630A3414E9FF6, 2);
+/// `(entity, on)`: the player takes no harm (a search drop may fall far).
+/// From steenax ef70b7147 commands.rs, checked against the image as the rest.
+const ENTITY_INVINCIBLE: Command = cmd("ENTITY_INVINCIBLE", 0x3C14370, 0x3BD903475A3C78C9, 3);
 const CAMERA_PUT: Command = cmd("CAMERA_PUT", 0x3CD6730, 0x47C2B2F55B844000, 12);
 const CAMERA_ON: Command = cmd("CAMERA_ON", 0x3CD64A0, 0x9EC7FF3778D6A435, 2);
 const CAMERA_DROP: Command = cmd("CAMERA_DROP", 0x3CD00E0, 0x2802AEBAB1981F49, 2);
@@ -91,7 +94,7 @@ struct Camera {
     rest: [u32; 27],
 }
 
-const USED: [Command; 22] = [
+const USED: [Command; 23] = [
     PLAYER,
     ENTITY_PLACE,
     ENTITY_HEADING,
@@ -108,6 +111,7 @@ const USED: [Command; 22] = [
     TELEPORT_ON,
     TELEPORT_STOP,
     ENTITY_GROUND_LOADED,
+    ENTITY_INVINCIBLE,
     CAMERA_PUT,
     CAMERA_ON,
     CAMERA_DROP,
@@ -305,14 +309,23 @@ impl Title {
 
     /// Begins the title's own teleport, which loads the place; what the
     /// player is busy with ends first.
-    fn teleport(&self, p: Entity, to: [f32; 3], heading: f32) {
+    fn teleport(&self, p: Entity, to: [f32; 3], heading: f32, land: Option<u8>) {
         self.call(TASKS_CLEAR, &[p.0, p.1, 0, 0]);
         let mut cells = vec![0];
         cells.extend(vec_cells(to));
         cells.push(u64::from(heading.to_radians().to_bits()));
-        // A car the player sits in comes along; the rest off.
-        cells.extend([1, 0, 0, 0, 0, 0]);
+        // A car the player sits in comes along; the rest off, but for the
+        // route's `land=` flag.
+        let mut flags = [1, 0, 0, 0, 0, 0];
+        if let Some(n) = land {
+            flags[usize::from(n)] = 1;
+        }
+        cells.extend(flags);
         self.call(TELEPORT_START, &cells);
+    }
+
+    fn invincible(&self, p: Entity) {
+        self.call(ENTITY_INVINCIBLE, &[p.0, p.1, 1]);
     }
 
     fn teleporting(&self) -> bool {
@@ -459,10 +472,12 @@ enum Go {
     Asked {
         to: [f32; 3],
         heading: f32,
+        land: Option<u8>,
     },
     Moving {
         to: [f32; 3],
         since: Instant,
+        land: Option<u8>,
     },
     /// The teleport is over: the player's height must hold still (on
     /// ground) before the place counts. Neon's 03:00 review: several stops
@@ -476,6 +491,9 @@ enum Go {
 
 struct Landing {
     to: [f32; 3],
+    /// Put down by the title's `land=` flag: the height asked is not known
+    /// ground, so no drop retry and no floor check.
+    land: Option<u8>,
     heading: f32,
     began: Instant,
     last_look: Instant,
@@ -506,8 +524,8 @@ pub(super) fn origin() -> Option<[f32; 3]> {
     *ORIGIN.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-pub(super) fn ask_go(to: [f32; 3], heading: f32) {
-    *GO.lock().unwrap_or_else(|e| e.into_inner()) = Go::Asked { to, heading };
+pub(super) fn ask_go(to: [f32; 3], heading: f32, land: Option<u8>) {
+    *GO.lock().unwrap_or_else(|e| e.into_inner()) = Go::Asked { to, heading, land };
 }
 
 /// The teleport's outcome once it is over (then idle again).
@@ -569,11 +587,11 @@ fn step_go(t: &Title) {
             let Some(p) = t.player() else { return };
             let at = t.place(p);
             let fell = at[2] < l.to[2] - FELL_M;
-            if fell && !l.dropped {
+            if fell && !l.dropped && l.land.is_none() {
                 // Below the ground: from above, so the fall ends on it.
                 let from = [l.to[0], l.to[1], l.to[2] + DROP_FROM_M];
                 tracing::info!("BENCH_GO state=drop to={} fell_to_z={:.1}", v3(from), at[2]);
-                t.teleport(p, from, l.heading);
+                t.teleport(p, from, l.heading, None);
                 l.dropped = true;
                 l.still_since = now;
                 l.last_z = from[2];
@@ -591,7 +609,7 @@ fn step_go(t: &Title) {
             let off = ((at[0] - l.to[0]).powi(2) + (at[1] - l.to[1]).powi(2)).sqrt();
             // Held still, near the place, and not below the floor it was asked
             // at (a drop may land higher, on a roof or a street).
-            let ok = still && off <= 5.0 && at[2] >= l.to[2] - FELL_M;
+            let ok = still && off <= 5.0 && (l.land.is_some() || at[2] >= l.to[2] - FELL_M);
             *g = Go::Done {
                 ok,
                 what: format!(
@@ -604,7 +622,7 @@ fn step_go(t: &Title) {
                 ),
             };
         }
-        Go::Asked { to, heading } => match t.player() {
+        Go::Asked { to, heading, land } => match t.player() {
             None => {
                 *g = Go::Done {
                     ok: false,
@@ -612,15 +630,22 @@ fn step_go(t: &Title) {
                 }
             }
             Some(p) => {
-                tracing::info!("BENCH_GO state=start to={} heading={heading:.1}", v3(to));
-                t.teleport(p, to, heading);
+                tracing::info!(
+                    "BENCH_GO state=start to={} heading={heading:.1} land={}",
+                    v3(to),
+                    land.unwrap_or(0)
+                );
+                // Every teleport: a fall or a drop is not to end the route.
+                t.invincible(p);
+                t.teleport(p, to, heading, land);
                 *g = Go::Moving {
                     to,
                     since: Instant::now(),
+                    land,
                 };
             }
         },
-        Go::Moving { to, since } => {
+        Go::Moving { to, since, land } => {
             let secs = since.elapsed().as_secs_f32();
             // The title takes a frame or two to begin.
             if secs < 0.5 {
@@ -646,6 +671,7 @@ fn step_go(t: &Title) {
             let now = Instant::now();
             *g = Go::Landing(Landing {
                 to,
+                land,
                 heading: t.heading(p),
                 began: now,
                 last_look: now,

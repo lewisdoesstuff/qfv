@@ -111,6 +111,10 @@ pub struct Place {
     pub at: [f32; 3],
     /// Degrees.
     pub heading: f32,
+    /// `land=<n>` (1-5): the teleport's flag `n` after the car one is set
+    /// (a downtown search, 12-02: which flag puts the player on the ground
+    /// below a place whose height is not known). None: all off, as before.
+    pub land: Option<u8>,
 }
 
 /// `view <name> <x> <y> <z> <pitch> <roll> <yaw> <wide>`: a fixed camera
@@ -314,7 +318,18 @@ pub fn parse(text: &str) -> Result<Route, String> {
                     .parse()
                     .map_err(|_| at(format!("laps: not a count: {n}")))?
             }
-            ("place", [name, more @ ..]) if matches!(more.len(), 4 | 5) => {
+            ("place", [name, more @ ..]) if matches!(more.len(), 4..=6) => {
+                let (land, more) = match more {
+                    [v @ .., last] if last.starts_with("land=") => {
+                        let n: u8 = last[5..]
+                            .parse()
+                            .ok()
+                            .filter(|n| (1..=5).contains(n))
+                            .ok_or_else(|| at(format!("place: land wants 1-5: {last}")))?;
+                        (Some(n), v)
+                    }
+                    v => (None, v),
+                };
                 let (rel, v) = match more {
                     ["rel", v @ ..] => (true, v),
                     v => (false, v),
@@ -328,6 +343,7 @@ pub fn parse(text: &str) -> Result<Route, String> {
                     rel,
                     at: [n(x)?, n(y)?, n(z)?],
                     heading: n(h)?,
+                    land,
                 });
             }
             ("view", [name, more @ ..]) if matches!(more.len(), 7 | 8) => {
@@ -593,6 +609,21 @@ seg a 5"
         assert!(r.places[0].rel && r.views[0].rel && r.places[0].at == [100.0, 0.0, 0.0]);
         assert!(!parse("route x\nplace p 1 2 3 4\nseg a 5").unwrap().places[0].rel);
         assert!(parse("route x\nplace p rel 1 2 3\nseg a 5").is_err());
+        assert_eq!(
+            parse("route x\nplace p 1 2 3 4\nseg a 5").unwrap().places[0].land,
+            None
+        );
+        let r = parse("route x\nplace p rel 1 2 3 4 land=2\nseg a 5").unwrap();
+        assert!(r.places[0].rel && r.places[0].land == Some(2) && r.places[0].heading == 4.0);
+        assert_eq!(
+            parse("route x\nplace p 1 2 3 4 land=1\nseg a 5")
+                .unwrap()
+                .places[0]
+                .land,
+            Some(1)
+        );
+        assert!(parse("route x\nplace p 1 2 3 4 land=6\nseg a 5").is_err());
+        assert!(parse("route x\nplace p 1 2 3 land=1\nseg a 5").is_err());
     }
 
     #[test]

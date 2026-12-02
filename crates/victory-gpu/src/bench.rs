@@ -486,7 +486,7 @@ pub(crate) fn presented() {
                         {
                             title::want_camera(None);
                             match resolve(place.rel, place.at) {
-                                Some(to) => title::ask_go(to, place.heading),
+                                Some(to) => title::ask_go(to, place.heading, place.land),
                                 None => tracing::warn!(
                                     "BENCH_GO state=FAILED why=\"relative place {} but no origin\"",
                                     place.name
