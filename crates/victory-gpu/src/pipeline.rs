@@ -534,6 +534,18 @@ pub(crate) fn vk_of<'a>(this: This) -> Option<&'a crate::vkpipe::VkPso> {
     pipeline(this).vk.as_ref()
 }
 
+/// P5, vk-lead 12-02: the shaders of title pipeline `this`, one per stage it
+/// has (vertex, pixel, geometry, or the one compute shader). Their
+/// translations carry each stage's user-data map, which the vk recorder
+/// (`vklist`) fills per draw and dispatch; `VkPso` holds only the layouts.
+#[cfg(feature = "vk")]
+pub(crate) fn shaders_of<'a>(this: This) -> &'a [Arc<Shader>] {
+    if this.is_null() {
+        return &[];
+    }
+    &pipeline(this).shaders
+}
+
 /// Tests: the translation of a shader the title would pass as `bytes` of
 /// `stage`, as if it had been made (a pipeline created from the same bytes
 /// takes it, without a console container to translate).
