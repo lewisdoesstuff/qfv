@@ -449,6 +449,20 @@ impl Core {
         out
     }
 
+    /// The value waits standing blocked at a queue's head (for the
+    /// watcher's fetch-for-read off the lock, core review L6d).
+    pub fn blocked_heads(&self) -> Vec<ValueWait> {
+        self.q
+            .iter()
+            .filter_map(|q| q.held.front())
+            .filter(|h| h.blocked)
+            .filter_map(|h| match h.cond {
+                Some(Cond::Title(w)) => Some(w),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Every held item, dropped (teardown); the lists they named.
     pub fn clear(&mut self) -> Vec<u64> {
         for q in &mut self.q {

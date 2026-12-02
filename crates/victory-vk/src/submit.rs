@@ -564,6 +564,11 @@ struct Shared {
     staging: std::sync::OnceLock<Arc<crate::mem::staging::StagingRing>>,
     /// The clock of held-item ages (ms since start).
     t0: std::time::Instant,
+    /// The blocking read for a value wait held at a queue's head: a card-
+    /// owned class B page is fetched (copy-back) so memory shows the card's
+    /// bytes (core review L6d; `Engine::read_for_wait`). Called by the
+    /// watcher off the lock only.
+    wait_read: std::sync::OnceLock<TitleRead>,
 }
 
 impl Shared {
@@ -974,7 +979,7 @@ fn watch(sh: Arc<Shared>) {
             }
         };
         sh.fire_waiters();
-        let (busy, handed) = {
+        let (busy, handed, blocked) = {
             let mut st = lock(&sh.st);
             st.core.completed(done.0);
             if st.core.any_held() {
@@ -984,8 +989,23 @@ fn watch(sh: Arc<Shared>) {
             }
             st.kick = false;
             let busy = st.core.any_held() || !st.waiters.is_empty();
-            (busy, st.core.handed())
+            (busy, st.core.handed(), st.core.blocked_heads())
         };
+        // Off the lock: blocked value waits read through the fetch path, so
+        // a card-owned class B page comes back to memory (L6d); the next
+        // pump sees it.
+        if let Some(read) = sh.wait_read.get() {
+            let mut any = false;
+            for w in blocked {
+                let mut raw = [0u8; 8];
+                let n = if w.wide { 8 } else { 4 };
+                any |= read(w.address, &mut raw[..n]) && holds(&w, u64::from_le_bytes(raw));
+            }
+            if any {
+                let mut st = lock(&sh.st);
+                let _ = sh.pump(&mut st);
+            }
+        }
         let timeout = if busy { BUSY_POLL } else { IDLE_POLL };
         let (sems, values): (Vec<_>, Vec<_>) = (0..3)
             .filter(|&i| handed[i] > done.0[i])
@@ -1093,6 +1113,7 @@ impl Submitter {
             slab: deps.slab,
             staging: std::sync::OnceLock::new(),
             t0: std::time::Instant::now(),
+            wait_read: std::sync::OnceLock::new(),
         });
         let weak = Arc::downgrade(&sh);
         crate::sync::set_fault_dump(Box::new(move || fault_dump(&weak)));
@@ -1115,6 +1136,14 @@ impl Submitter {
         let value = st.core.push(qi, cond, work, now);
         self.sh.pump(&mut st)?;
         Ok(epoch_with(&st, qi, value))
+    }
+
+    /// The blocking read the watcher uses, off its lock, for value waits
+    /// held at a queue's head (`Engine::read_for_wait`: it fetches a
+    /// card-owned class B page, so the next look sees the card's write;
+    /// core review L6d). Once (`false` if already set).
+    pub fn set_wait_read(&self, read: TitleRead) -> bool {
+        self.sh.wait_read.set(read).is_ok()
     }
 
     /// Recycles `ring` as the timelines advance and commits each list's
@@ -2041,6 +2070,42 @@ mod tests {
                 .unwrap();
         wait_until("released by the signal", || r.get(8) == 7);
         r.slab.give_back(slot, e, r.s.retire());
+        r.end(dev);
+        k.vvl_check().unwrap();
+    }
+
+    #[test]
+    fn vk_gpu_a_held_value_wait_is_fetched_off_the_lock_and_released() {
+        // Core review L6d (Neon top 5): a class B word the card wrote is
+        // stale in CPU memory until a copy-back. The watcher reads blocked
+        // heads through the fetch path (here a fake that, like a copy-back,
+        // brings the card's 9 into memory), and the next look releases it.
+        let Some(k) = crate::testkit::Kit::for_test() else {
+            return;
+        };
+        let dev = &k.dev;
+        let r = rig(k);
+        let (x, _) = r.at(4);
+        let fetches = Arc::new(AtomicU32::new(0));
+        let (f, mapped) = (fetches.clone(), r.vals.mapped as usize);
+        assert!(r.s.set_wait_read(Box::new(move |at, out| {
+            f.fetch_add(1, Ordering::Relaxed);
+            let i = (at as usize - mapped) / 4;
+            // SAFETY: word `i` of `vals`' mapping (the test's own address).
+            unsafe { std::ptr::write_volatile((mapped as *mut u32).add(i), 9) };
+            out.copy_from_slice(&9u32.to_le_bytes()[..out.len()]);
+            true
+        })));
+        let w = ValueWait {
+            address: x,
+            comparison: 3,
+            reference: 9,
+            wide: false,
+        };
+        let l = waiter_list(&r, dev, w, 8, 7);
+        r.s.submit(dev, QueueKind::Compute, vec![l], 0).unwrap();
+        wait_until("fetched and released", || r.get(8) == 7);
+        assert!(fetches.load(Ordering::Relaxed) >= 1);
         r.end(dev);
         k.vvl_check().unwrap();
     }
