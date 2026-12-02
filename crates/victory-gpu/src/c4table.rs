@@ -103,6 +103,13 @@ pub fn on() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
+        // D3D12 only: under `VICTORY_BACKEND=vk` the C4 table and what
+        // builds on it (C4-3, S3.1, S3.2) are off (rung 0, run 1112: they
+        // armed under vk). xmem's mappings reach the vk engine instead.
+        if crate::backend::selected() == crate::backend::Backend::Vk {
+            tracing::info!("C4-2a page table off under VICTORY_BACKEND=vk (and C4-3, S3.1, S3.2)");
+            return false;
+        }
         // On by default (stage 3's landing, runs 824-830); `=0` turns it off.
         let on = !std::env::var_os("VICTORY_C4_TABLE").is_some_and(|v| v == "0");
         if on {
