@@ -2044,6 +2044,10 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
     if this.is_null() || !align.is_power_of_two() {
         return std::ptr::null_mut();
     }
+    #[cfg(all(windows, feature = "vk"))]
+    if crate::vk_tex::active() {
+        crate::vk_tex::note_allocate_upload(size);
+    }
     let mut block = vec![0u8; len];
     let start = block.as_mut_ptr();
     #[cfg(all(windows, feature = "diagnostics"))]

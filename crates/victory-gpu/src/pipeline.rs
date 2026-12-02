@@ -37,21 +37,21 @@ pub(crate) const PIPELINE_IIDS: [Iid; 4] = [
 
 #[repr(C)]
 pub(crate) struct Bytecode {
-    code: *const u8,
-    size: usize,
+    pub(crate) code: *const u8,
+    pub(crate) size: usize,
 }
 
 #[repr(C)]
 pub(crate) struct GraphicsHead {
-    root: This,
+    pub(crate) root: This,
     /// Vertex, pixel, domain, hull, geometry.
-    stages: [Bytecode; 5],
+    pub(crate) stages: [Bytecode; 5],
 }
 
 #[repr(C)]
 pub(crate) struct ComputeHead {
-    root: This,
-    stage: Bytecode,
+    pub(crate) root: This,
+    pub(crate) stage: Bytecode,
 }
 
 /// A shader container a title passed, shared by every pipeline with the
@@ -517,8 +517,43 @@ struct Pipeline {
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
+    /// Under `VICTORY_BACKEND=vk`: its translated stages and compile-pool
+    /// tickets (`vkpipe`); none when this PSO was made on another backend.
+    #[cfg(feature = "vk")]
+    vk: Option<crate::vkpipe::VkPso>,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
+
+/// The vk side of the title's pipeline `this` (`None`: not made under vk).
+#[cfg(feature = "vk")]
+#[cfg_attr(not(test), allow(dead_code))] // P5's recorder is its caller
+pub(crate) fn vk_of<'a>(this: This) -> Option<&'a crate::vkpipe::VkPso> {
+    if this.is_null() {
+        return None;
+    }
+    pipeline(this).vk.as_ref()
+}
+
+/// Tests: the translation of a shader the title would pass as `bytes` of
+/// `stage`, as if it had been made (a pipeline created from the same bytes
+/// takes it, without a console container to translate).
+#[cfg(all(test, windows, feature = "vk"))]
+pub(crate) fn prime_translation(stage: &'static str, bytes: &[u8], t: Translated) {
+    let _ = shader(stage, bytes)
+        .translated
+        .get_or_init(|| Some(Arc::new(t)));
+}
+
+/// Tests: what the D3D12 path keeps of the stream's graphics state, as its
+/// `describe()` text.
+#[cfg(all(test, windows, feature = "vk"))]
+pub(crate) fn d3d12_description(this: This) -> Option<String> {
+    pipeline(this)
+        .host
+        .graphics
+        .as_deref()
+        .map(|g| g.describe())
+}
 
 /// Stage names, in description order.
 const GRAPHICS_STAGES: [&str; 5] = ["vertex", "pixel", "domain", "hull", "geometry"];
@@ -685,10 +720,14 @@ fn copy(stage: &'static str, code: &Bytecode) -> Option<Arc<Shader>> {
 fn hand_out(
     shaders: Vec<Arc<Shader>>,
     #[cfg(windows)] graphics: Option<Box<host::GraphicsState>>,
+    #[cfg(feature = "vk")] vk_state: Option<victory_decode::pso::PsoState>,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
     tracing::trace!(?shaders, "pipeline state");
+    // Under vk: translated at create, compute pipelines asked for at once.
+    #[cfg(feature = "vk")]
+    let vk = crate::vkpipe::make(&shaders, vk_state);
     #[cfg(windows)]
     let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
     #[cfg(all(windows, feature = "diagnostics"))]
@@ -711,6 +750,8 @@ fn hand_out(
         host,
         #[cfg(windows)]
         builder,
+        #[cfg(feature = "vk")]
+        vk,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
@@ -734,6 +775,9 @@ pub(crate) extern "system" fn create_graphics(
         shaders,
         #[cfg(windows)]
         None,
+        // The plain description carries no state (as on the D3D12 host).
+        #[cfg(feature = "vk")]
+        None,
         iid,
         out,
     )
@@ -753,6 +797,8 @@ pub(crate) extern "system" fn create_compute(
     hand_out(
         copy("compute", &desc.stage).into_iter().collect(),
         #[cfg(windows)]
+        None,
+        #[cfg(feature = "vk")]
         None,
         iid,
         out,
@@ -778,14 +824,14 @@ pub(crate) extern "system" fn create_compute_x(
 /// type then its data, padded to 8 bytes.
 #[repr(C)]
 pub(crate) struct StreamDesc {
-    size: usize,
-    stream: *const u8,
+    pub(crate) size: usize,
+    pub(crate) stream: *const u8,
 }
 
 /// A subobject type's size (type included), and the stage it is if it is a
 /// shader. The console numbers amplification and mesh shaders 23 and 24
 /// (PC: 24 and 25); its own types from 25 on are not sized yet.
-fn subobject(kind: u32) -> Option<(usize, Option<&'static str>)> {
+pub(crate) fn subobject(kind: u32) -> Option<(usize, Option<&'static str>)> {
     let stage = |name| Some((24, Some(name)));
     match kind {
         1 => stage("vertex"),
@@ -863,10 +909,17 @@ pub(crate) extern "system" fn create_stream(
             );
         });
     }
+    // Under vk the same stream's state, read by victory-decode.
+    #[cfg(feature = "vk")]
+    // SAFETY: the stream the title passes, `size` bytes of subobjects.
+    let vk_state = crate::vkpipe::wanted()
+        .then(|| unsafe { crate::vkpipe::read_stream(desc.stream, desc.size) });
     hand_out(
         shaders,
         #[cfg(windows)]
         Some(Box::new(graphics)),
+        #[cfg(feature = "vk")]
+        vk_state,
         iid,
         out,
     )
