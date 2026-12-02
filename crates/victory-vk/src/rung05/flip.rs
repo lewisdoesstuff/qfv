@@ -156,6 +156,18 @@ fn vk_gpu_flips_go_through_the_submitter_held_paced_and_after_a_remake() {
         (flips0 + 6, errors0),
         "six presents, none failed"
     );
+    // The capture of the presented source (B07): the cleared colour, every
+    // texel (unorm rounding may differ by one).
+    let bytes = b.read_back(image, extent, 4, last).unwrap();
+    assert_eq!(bytes.len(), (extent.width * extent.height * 4) as usize);
+    let want = [51u8, 153, 230, 255];
+    assert!(
+        bytes
+            .chunks(4)
+            .all(|t| t.iter().zip(want).all(|(&g, w)| g.abs_diff(w) <= 1)),
+        "the read-back source is the cleared colour: first texel {:?}",
+        &bytes[..4]
+    );
 
     // Held: a flip behind a title value wait is not presented until it is met.
     let slot = b.fences.take(0).unwrap();

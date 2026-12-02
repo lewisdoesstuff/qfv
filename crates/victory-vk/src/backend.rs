@@ -456,4 +456,103 @@ impl Backend {
         }
         Ok(Presented::Queued(e))
     }
+
+    /// The first mip and layer of `image` (colour, `GENERAL`, `texel` bytes
+    /// per texel) as tight rows, copied once `after` has passed: a capture
+    /// of the presented picture (B07) passes the flip's epoch. Waits at most
+    /// 10 s for the copy; the read-back buffer goes once the copy has
+    /// passed, also when the wait ran out.
+    pub fn read_back(
+        &self,
+        image: vk::Image,
+        extent: vk::Extent2D,
+        texel: u32,
+        after: crate::submit::GpuEpoch,
+    ) -> Result<Vec<u8>> {
+        use crate::error::Error;
+        use vk::AccessFlags2 as A;
+        use vk::PipelineStageFlags2 as S;
+        let len = u64::from(extent.width) * u64::from(extent.height) * u64::from(texel);
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let buf = self
+            .dev
+            .buffer(
+                len,
+                vk::BufferUsageFlags::TRANSFER_DST,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )
+            .map_err(Error::Other)?;
+        let h = self.submit.handle();
+        let ran = h.run_item(QueueKind::Graphics, after, &mut |d, cb| {
+            let before = [vk::MemoryBarrier2::default()
+                .src_stage_mask(S::ALL_COMMANDS)
+                .src_access_mask(A::MEMORY_WRITE)
+                .dst_stage_mask(S::COPY)
+                .dst_access_mask(A::TRANSFER_READ)];
+            let done = [vk::MemoryBarrier2::default()
+                .src_stage_mask(S::COPY)
+                .src_access_mask(A::TRANSFER_WRITE)
+                .dst_stage_mask(S::HOST)
+                .dst_access_mask(A::HOST_READ)];
+            let region = [vk::BufferImageCopy::default()
+                .image_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .layer_count(1),
+                )
+                .image_extent(vk::Extent3D {
+                    width: extent.width,
+                    height: extent.height,
+                    depth: 1,
+                })];
+            // SAFETY: recording the item's buffer; the image is the caller's
+            // and live until the item passes, the buffer ours.
+            unsafe {
+                d.cmd_pipeline_barrier2(
+                    cb,
+                    &vk::DependencyInfo::default().memory_barriers(&before),
+                );
+                d.cmd_copy_image_to_buffer(
+                    cb,
+                    image,
+                    vk::ImageLayout::GENERAL,
+                    buf.buffer,
+                    &region,
+                );
+                d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&done));
+            }
+        });
+        let e = match ran {
+            Ok(e) => e,
+            Err(err) => {
+                // Never recorded or never submitted: nothing uses the buffer.
+                self.dev.free(&buf);
+                return Err(err);
+            }
+        };
+        let passed = h.wait_epoch(e, 10_000_000_000);
+        let copied = matches!(passed, Ok(true));
+        let out = match passed {
+            // SAFETY: the copy has passed and the mapping is host-coherent,
+            // `len` bytes.
+            Ok(true) => {
+                Ok(unsafe { std::slice::from_raw_parts(buf.mapped, len as usize) }.to_vec())
+            }
+            Ok(false) => Err(Error::Other(
+                "read_back: the copy did not pass in 10 s".into(),
+            )),
+            Err(err) => Err(err),
+        };
+        if copied {
+            self.dev.free(&buf);
+        } else {
+            let dev = self.dev.clone();
+            self.submit
+                .retire()
+                .after(e, Box::new(move || dev.free(&buf)));
+        }
+        out
+    }
 }
