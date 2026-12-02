@@ -280,14 +280,7 @@ impl SparsePool {
 
         let d = &dev.device;
         // A title buffer's usage (the same set as `HostImport`).
-        let usage = vk::BufferUsageFlags::STORAGE_BUFFER
-            | vk::BufferUsageFlags::UNIFORM_BUFFER
-            | vk::BufferUsageFlags::INDEX_BUFFER
-            | vk::BufferUsageFlags::VERTEX_BUFFER
-            | vk::BufferUsageFlags::INDIRECT_BUFFER
-            | vk::BufferUsageFlags::TRANSFER_SRC
-            | vk::BufferUsageFlags::TRANSFER_DST
-            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+        let usage = super::TITLE_BUFFER_USAGE;
         let bci = vk::BufferCreateInfo::default()
             .size(POOL_SIZE)
             .flags(
