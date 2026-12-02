@@ -20,10 +20,44 @@
 //! `ACCELERATION_STRUCTURE_KHR` when the device has ray query (8 B on
 //! NVIDIA, inside the 16 B stride; re-review 2 L13 follow-up).
 
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
 use ash::vk;
 
-use crate::device::Device;
-use crate::error::Result;
+use crate::device::{Buf, Device};
+use crate::error::{Error, Result};
+
+/// The heap's slot stride, and the room a slot's shadow has.
+const SLOT_BYTES: u64 = 16;
+
+/// `n` zeroed atomics (a `calloc`, no per-element loop: the shadow is
+/// ~40 MB for the title's heap).
+fn zeroed_atomics(n: usize) -> Box<[AtomicU64]> {
+    let mut v = std::mem::ManuallyDrop::new(vec![0u64; n]);
+    let (ptr, len, cap) = (v.as_mut_ptr(), v.len(), v.capacity());
+    // SAFETY: `AtomicU64` has the size, alignment and bit validity of `u64`;
+    // the allocation came from a `Vec<u64>` and ownership moves whole.
+    unsafe { Vec::from_raw_parts(ptr.cast::<AtomicU64>(), len, cap) }.into_boxed_slice()
+}
+
+/// The descriptor-buffer properties the heaps need.
+fn dbuf_props(dev: &Device) -> vk::PhysicalDeviceDescriptorBufferPropertiesEXT<'static> {
+    let mut props = vk::PhysicalDeviceDescriptorBufferPropertiesEXT::default();
+    let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut props);
+    // SAFETY: plain query into a valid chain.
+    unsafe {
+        dev.instance
+            .get_physical_device_properties2(dev.pdev, &mut p2)
+    };
+    props.p_next = std::ptr::null_mut();
+    props
+}
+
+fn buf_err(e: String) -> Error {
+    Error::Other(e)
+}
 
 /// What a buffer descriptor is (no view object; written from an address).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -68,12 +102,297 @@ pub struct Heap {
     /// the heap's stride and its layout agree; [`crate::shader::pipeline::Layouts`]
     /// takes it.
     pub set_layout: vk::DescriptorSetLayout,
-    // (implementation: WP-05; mapped pointer, CPU shadow)
+    /// The heap's memory (host visible, write-combined: written, never read).
+    buf: Buf,
+    /// Byte offset of binding 0 in the buffer.
+    base: usize,
+    /// CPU shadow: two words per slot (the slot's 16 bytes).
+    shadow: Box<[AtomicU64]>,
+    /// Title range per slot: start, end (`end == 0`: none).
+    titles: Box<[AtomicU64]>,
+    /// One precomputed null per [`NullKind`] (indexed by `NullKind::index`).
+    nulls: [[u8; 16]; 6],
+    /// Descriptor sizes of the buffer types, from the driver.
+    sizes: BufferSizes,
+    /// Bytes of an acceleration-structure descriptor (0: not in the list).
+    accel_size: usize,
 }
+
+/// Descriptor sizes of the buffer types.
+#[derive(Clone, Copy)]
+struct BufferSizes {
+    sampled: usize,
+    storage_image: usize,
+    uniform: usize,
+    storage: usize,
+    uniform_texel: usize,
+    storage_texel: usize,
+}
+
+impl NullKind {
+    const ALL: [NullKind; 6] = [
+        NullKind::SampledImage,
+        NullKind::StorageImage,
+        NullKind::UniformTexel,
+        NullKind::StorageTexel,
+        NullKind::Uniform,
+        NullKind::Storage,
+    ];
+
+    fn index(self) -> usize {
+        self as usize
+    }
+
+    fn descriptor_type(self) -> vk::DescriptorType {
+        match self {
+            NullKind::SampledImage => vk::DescriptorType::SAMPLED_IMAGE,
+            NullKind::StorageImage => vk::DescriptorType::STORAGE_IMAGE,
+            NullKind::UniformTexel => vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
+            NullKind::StorageTexel => vk::DescriptorType::STORAGE_TEXEL_BUFFER,
+            NullKind::Uniform => vk::DescriptorType::UNIFORM_BUFFER,
+            NullKind::Storage => vk::DescriptorType::STORAGE_BUFFER,
+        }
+    }
+}
+
+/// The six view types of the heap's mutable list.
+const VIEW_TYPES: [vk::DescriptorType; 6] = [
+    vk::DescriptorType::SAMPLED_IMAGE,
+    vk::DescriptorType::STORAGE_IMAGE,
+    vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
+    vk::DescriptorType::STORAGE_TEXEL_BUFFER,
+    vk::DescriptorType::UNIFORM_BUFFER,
+    vk::DescriptorType::STORAGE_BUFFER,
+];
 
 impl Heap {
     pub fn new(dev: &Device, slots: u32) -> Result<Heap> {
-        todo!("WP-05")
+        let dbuf = dev
+            .dbuf
+            .as_ref()
+            .ok_or(Error::Unsupported("VK_EXT_descriptor_buffer"))?;
+        if dev.feats.robust2.null_descriptor == 0 {
+            return Err(Error::Unsupported("robustness2 nullDescriptor"));
+        }
+        if slots == 0 {
+            return Err(Error::Exhausted("descriptor heap slots"));
+        }
+        let props = dbuf_props(dev);
+        let sizes = BufferSizes {
+            sampled: props.sampled_image_descriptor_size,
+            storage_image: props.storage_image_descriptor_size,
+            uniform: props.uniform_buffer_descriptor_size,
+            storage: props.storage_buffer_descriptor_size,
+            uniform_texel: props.uniform_texel_buffer_descriptor_size,
+            storage_texel: props.storage_texel_buffer_descriptor_size,
+        };
+        // The acceleration structure joins the list when the device has ray
+        // query and its descriptor fits the stride.
+        let accel_size = props.acceleration_structure_descriptor_size;
+        let with_accel = dev.feats.ray_query.ray_query != 0
+            && dev.accel.is_some()
+            && accel_size > 0
+            && accel_size as u64 <= SLOT_BYTES;
+        let mut types: Vec<vk::DescriptorType> = VIEW_TYPES.to_vec();
+        if with_accel {
+            types.push(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR);
+        }
+        let widest = [
+            sizes.sampled,
+            sizes.storage_image,
+            sizes.uniform_texel,
+            sizes.storage_texel,
+            sizes.uniform,
+            sizes.storage,
+            if with_accel { accel_size } else { 0 },
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(0) as u64;
+        if widest > SLOT_BYTES {
+            return Err(Error::Unsupported("a heap descriptor wider than 16 bytes"));
+        }
+        let stride = widest.max(1);
+
+        let d = &dev.device;
+        let lists = [vk::MutableDescriptorTypeListEXT::default().descriptor_types(&types)];
+        let mut m =
+            vk::MutableDescriptorTypeCreateInfoEXT::default().mutable_descriptor_type_lists(&lists);
+        let binding = [vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::MUTABLE_EXT)
+            .descriptor_count(slots)
+            .stage_flags(vk::ShaderStageFlags::ALL)];
+        // SAFETY: valid create info; destroyed in `destroy` (or below on error).
+        let set_layout = unsafe {
+            d.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default()
+                    .flags(vk::DescriptorSetLayoutCreateFlags::DESCRIPTOR_BUFFER_EXT)
+                    .bindings(&binding)
+                    .push_next(&mut m),
+                None,
+            )
+        }
+        .map_err(|e| Error::vk("vkCreateDescriptorSetLayout", e))?;
+        // SAFETY: our layout.
+        let (layout_size, base) = unsafe {
+            (
+                dbuf.get_descriptor_set_layout_size(set_layout),
+                dbuf.get_descriptor_set_layout_binding_offset(set_layout, 0),
+            )
+        };
+        let undo = |e: Error| {
+            // SAFETY: made above, unused.
+            unsafe { d.destroy_descriptor_set_layout(set_layout, None) };
+            e
+        };
+        if layout_size < base + u64::from(slots) * stride {
+            return Err(undo(Error::Unsupported(
+                "the heap's layout is smaller than slots times the stride",
+            )));
+        }
+        let buf = dev
+            .buffer(
+                layout_size.max(64),
+                vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )
+            .map_err(|e| undo(buf_err(e)))?;
+        // Every allocation is zero-filled before first use.
+        // SAFETY: mapped, `buf.size` bytes, ours.
+        unsafe { std::ptr::write_bytes(buf.mapped, 0, buf.size as usize) };
+
+        let mut heap = Heap {
+            address: buf.address,
+            buffer: buf.buffer,
+            slots,
+            stride,
+            set_layout,
+            buf,
+            base: base as usize,
+            shadow: zeroed_atomics(slots as usize * 2),
+            titles: zeroed_atomics(slots as usize * 2),
+            nulls: [[0; 16]; 6],
+            sizes,
+            accel_size: if with_accel { accel_size } else { 0 },
+        };
+        for kind in NullKind::ALL {
+            let mut tmp = [0u8; 16];
+            heap.null_bytes(dev, kind, &mut tmp);
+            heap.nulls[kind.index()] = tmp;
+        }
+        Ok(heap)
+    }
+
+    /// The driver's null descriptor of `kind`.
+    fn null_bytes(&self, dev: &Device, kind: NullKind, out: &mut [u8; 16]) {
+        let Some(dbuf) = dev.dbuf.as_ref() else {
+            return;
+        };
+        // A null view (robustness2 nullDescriptor).
+        let info = vk::DescriptorImageInfo::default()
+            .image_view(vk::ImageView::null())
+            .image_layout(if kind == NullKind::SampledImage {
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+            } else {
+                vk::ImageLayout::GENERAL
+            });
+        let (data, size) = match kind {
+            NullKind::SampledImage => (
+                vk::DescriptorDataEXT {
+                    p_sampled_image: &info,
+                },
+                self.sizes.sampled,
+            ),
+            NullKind::StorageImage => (
+                vk::DescriptorDataEXT {
+                    p_storage_image: &info,
+                },
+                self.sizes.storage_image,
+            ),
+            // A null pointer is the null descriptor of a buffer type.
+            NullKind::UniformTexel => (
+                vk::DescriptorDataEXT {
+                    p_uniform_texel_buffer: std::ptr::null(),
+                },
+                self.sizes.uniform_texel,
+            ),
+            NullKind::StorageTexel => (
+                vk::DescriptorDataEXT {
+                    p_storage_texel_buffer: std::ptr::null(),
+                },
+                self.sizes.storage_texel,
+            ),
+            NullKind::Uniform => (
+                vk::DescriptorDataEXT {
+                    p_uniform_buffer: std::ptr::null(),
+                },
+                self.sizes.uniform,
+            ),
+            NullKind::Storage => (
+                vk::DescriptorDataEXT {
+                    p_storage_buffer: std::ptr::null(),
+                },
+                self.sizes.storage,
+            ),
+        };
+        let get = vk::DescriptorGetInfoEXT::default()
+            .ty(kind.descriptor_type())
+            .data(data);
+        // SAFETY: valid get info (the image info above is alive here); `size`
+        // is the driver's size for this type and fits `out`.
+        unsafe { dbuf.get_descriptor(&get, &mut out[..size.min(16)]) };
+    }
+
+    /// Stores 16 bytes into `slot`'s shadow and into the heap.
+    #[inline]
+    fn store(&self, slot: u32, bytes: &[u8; 16]) {
+        let lo = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        let hi = u64::from_le_bytes(bytes[8..].try_into().unwrap());
+        let i = slot as usize * 2;
+        self.shadow[i].store(lo, Ordering::Relaxed);
+        self.shadow[i + 1].store(hi, Ordering::Relaxed);
+        self.store_heap(slot, lo, hi);
+    }
+
+    /// Writes a slot's two words to the heap's memory (only).
+    #[inline]
+    fn store_heap(&self, slot: u32, lo: u64, hi: u64) {
+        let at = self.base + slot as usize * self.stride as usize;
+        // SAFETY: `slot < slots` (callers check), and the layout is at least
+        // `base + slots * stride` bytes, inside the mapped buffer; the
+        // mapping is 16-aligned and `stride` is a whole number of bytes.
+        // Title threads write disjoint slots; the stores are atomic words.
+        unsafe {
+            let p = self.buf.mapped.add(at);
+            if self.stride == SLOT_BYTES {
+                AtomicU64::from_ptr(p.cast::<u64>()).store(lo, Ordering::Relaxed);
+                AtomicU64::from_ptr(p.add(8).cast::<u64>()).store(hi, Ordering::Relaxed);
+            } else {
+                let mut b = [0u8; 16];
+                b[..8].copy_from_slice(&lo.to_le_bytes());
+                b[8..].copy_from_slice(&hi.to_le_bytes());
+                std::ptr::copy_nonoverlapping(b.as_ptr(), p, self.stride as usize);
+            }
+        }
+    }
+
+    /// Replaces `slot`'s title range, returning the old one.
+    #[inline]
+    fn swap_title(&self, slot: u32, new: Option<victory_mem::Range>) -> Option<victory_mem::Range> {
+        let i = slot as usize * 2;
+        let (s, e) = new.map_or((0, 0), |r| (r.start, r.end));
+        let end = self.titles[i + 1].swap(e, Ordering::Relaxed);
+        let start = self.titles[i].swap(s, Ordering::Relaxed);
+        (end != 0).then_some(victory_mem::Range { start, end })
+    }
+
+    fn check(&self, slot: u32) -> Result<()> {
+        if slot < self.slots {
+            Ok(())
+        } else {
+            Err(Error::Exhausted("descriptor heap slots"))
+        }
     }
 
     /// A buffer descriptor into `slot`; `title` is the title range it views
@@ -86,7 +405,79 @@ impl Heap {
         d: &BufferDesc,
         title: Option<victory_mem::Range>,
     ) -> Result<Option<victory_mem::Range>> {
-        todo!("WP-05")
+        self.check(slot)?;
+        let dbuf = dev
+            .dbuf
+            .as_ref()
+            .ok_or(Error::Unsupported("VK_EXT_descriptor_buffer"))?;
+        let mut tmp = [0u8; 16];
+        match *d {
+            BufferDesc::Cbv { address, len } if len > 0 => {
+                let info = vk::DescriptorAddressInfoEXT::default()
+                    .address(address)
+                    .range(len);
+                let get = vk::DescriptorGetInfoEXT::default()
+                    .ty(vk::DescriptorType::UNIFORM_BUFFER)
+                    .data(vk::DescriptorDataEXT {
+                        p_uniform_buffer: &info,
+                    });
+                // SAFETY: valid get info; the slice is the driver's size, at most 16.
+                unsafe { dbuf.get_descriptor(&get, &mut tmp[..self.sizes.uniform]) };
+            }
+            BufferDesc::Cbv { .. } => tmp = self.nulls[NullKind::Uniform.index()],
+            BufferDesc::Storage { address, len, .. } if len > 0 => {
+                let info = vk::DescriptorAddressInfoEXT::default()
+                    .address(address)
+                    .range(len);
+                let get = vk::DescriptorGetInfoEXT::default()
+                    .ty(vk::DescriptorType::STORAGE_BUFFER)
+                    .data(vk::DescriptorDataEXT {
+                        p_storage_buffer: &info,
+                    });
+                // SAFETY: as above.
+                unsafe { dbuf.get_descriptor(&get, &mut tmp[..self.sizes.storage]) };
+            }
+            BufferDesc::Storage { .. } => tmp = self.nulls[NullKind::Storage.index()],
+            BufferDesc::Texel {
+                address,
+                len,
+                format,
+                writable,
+            } => {
+                if len == 0 || format == vk::Format::UNDEFINED {
+                    let kind = if writable {
+                        NullKind::StorageTexel
+                    } else {
+                        NullKind::UniformTexel
+                    };
+                    tmp = self.nulls[kind.index()];
+                } else {
+                    let info = vk::DescriptorAddressInfoEXT::default()
+                        .address(address)
+                        .range(len)
+                        .format(format);
+                    if writable {
+                        let get = vk::DescriptorGetInfoEXT::default()
+                            .ty(vk::DescriptorType::STORAGE_TEXEL_BUFFER)
+                            .data(vk::DescriptorDataEXT {
+                                p_storage_texel_buffer: &info,
+                            });
+                        // SAFETY: as above.
+                        unsafe { dbuf.get_descriptor(&get, &mut tmp[..self.sizes.storage_texel]) };
+                    } else {
+                        let get = vk::DescriptorGetInfoEXT::default()
+                            .ty(vk::DescriptorType::UNIFORM_TEXEL_BUFFER)
+                            .data(vk::DescriptorDataEXT {
+                                p_uniform_texel_buffer: &info,
+                            });
+                        // SAFETY: as above.
+                        unsafe { dbuf.get_descriptor(&get, &mut tmp[..self.sizes.uniform_texel]) };
+                    }
+                }
+            }
+        }
+        self.store(slot, &tmp);
+        Ok(self.swap_title(slot, title))
     }
 
     /// An image view's descriptor into `slot` (bytes cached by `ViewCache`,
@@ -97,7 +488,17 @@ impl Heap {
         slot: u32,
         bytes: &crate::desc::DescBytes,
     ) -> Result<Option<victory_mem::Range>> {
-        todo!("WP-05")
+        self.check(slot)?;
+        let b = bytes.as_slice();
+        if b.len() > SLOT_BYTES as usize {
+            return Err(Error::Unsupported(
+                "a view descriptor wider than the heap stride",
+            ));
+        }
+        let mut tmp = [0u8; 16];
+        tmp[..b.len()].copy_from_slice(b);
+        self.store(slot, &tmp);
+        Ok(self.swap_title(slot, None))
     }
 
     /// An acceleration structure (ray query) into `slot`.
@@ -107,14 +508,33 @@ impl Heap {
         slot: u32,
         address: vk::DeviceAddress,
     ) -> Result<Option<victory_mem::Range>> {
-        todo!("WP-05 (used after M2: WP-16)")
+        self.check(slot)?;
+        if self.accel_size == 0 {
+            return Err(Error::Unsupported("acceleration structures in the heap"));
+        }
+        let dbuf = dev
+            .dbuf
+            .as_ref()
+            .ok_or(Error::Unsupported("VK_EXT_descriptor_buffer"))?;
+        let get = vk::DescriptorGetInfoEXT::default()
+            .ty(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
+            .data(vk::DescriptorDataEXT {
+                acceleration_structure: address,
+            });
+        let mut tmp = [0u8; 16];
+        // SAFETY: valid get info; the slice is the driver's size, at most 16.
+        unsafe { dbuf.get_descriptor(&get, &mut tmp[..self.accel_size]) };
+        self.store(slot, &tmp);
+        Ok(self.swap_title(slot, None))
     }
 
     /// A null of `kind` into `slot` (the precomputed bytes; no device).
     /// Returns the title range the slot held before. `Exhausted` past the
     /// end.
     pub fn write_null(&self, slot: u32, kind: NullKind) -> Result<Option<victory_mem::Range>> {
-        todo!("WP-05")
+        self.check(slot)?;
+        self.store(slot, &self.nulls[kind.index()]);
+        Ok(self.swap_title(slot, None))
     }
 
     /// The title copied `count` records from `src` to `dst`: copy the slots
@@ -123,12 +543,49 @@ impl Heap {
     /// caller pins the copies' ranges again (they are now named twice).
     /// `Exhausted` if either run passes the end (nothing copied).
     pub fn copy_slots(&self, dst: u32, src: u32, count: u32) -> Result<Vec<victory_mem::Range>> {
-        todo!("WP-05")
+        let slots = u64::from(self.slots);
+        if u64::from(dst) + u64::from(count) > slots || u64::from(src) + u64::from(count) > slots {
+            return Err(Error::Exhausted("descriptor heap slots"));
+        }
+        let mut held = Vec::new();
+        let one = |i: u32| {
+            let (d, s) = (dst + i, src + i);
+            let (a, b) = (s as usize * 2, d as usize * 2);
+            let lo = self.shadow[a].load(Ordering::Relaxed);
+            let hi = self.shadow[a + 1].load(Ordering::Relaxed);
+            let start = self.titles[a].load(Ordering::Relaxed);
+            let end = self.titles[a + 1].load(Ordering::Relaxed);
+            self.shadow[b].store(lo, Ordering::Relaxed);
+            self.shadow[b + 1].store(hi, Ordering::Relaxed);
+            self.store_heap(d, lo, hi);
+            let old_end = self.titles[b + 1].swap(end, Ordering::Relaxed);
+            let old_start = self.titles[b].swap(start, Ordering::Relaxed);
+            (old_end != 0).then_some(victory_mem::Range {
+                start: old_start,
+                end: old_end,
+            })
+        };
+        if dst <= src || u64::from(dst) >= u64::from(src) + u64::from(count) {
+            // Forward is safe: a slot is read before the run reaches it.
+            for i in 0..count {
+                held.extend(one(i));
+            }
+        } else {
+            // The runs overlap with `dst` above `src`: copy from the end.
+            for i in (0..count).rev() {
+                held.extend(one(i));
+            }
+            held.reverse();
+        }
+        Ok(held)
     }
 
     /// The title range `slot` names (`None`: not a buffer over title memory).
     pub fn title_of(&self, slot: u32) -> Option<victory_mem::Range> {
-        todo!("WP-05")
+        let i = (slot as usize).checked_mul(2)?;
+        let end = self.titles.get(i + 1)?.load(Ordering::Relaxed);
+        let start = self.titles[i].load(Ordering::Relaxed);
+        (end != 0).then_some(victory_mem::Range { start, end })
     }
 
     /// Binds the resource heap (set 0) and the sampler heap (set 1).
@@ -140,11 +597,33 @@ impl Heap {
         layout: vk::PipelineLayout,
         bind_point: vk::PipelineBindPoint,
     ) {
-        todo!("WP-05")
+        let Some(dbuf) = dev.dbuf.as_ref() else {
+            return;
+        };
+        let bindings = [
+            vk::DescriptorBufferBindingInfoEXT::default()
+                .address(self.address)
+                .usage(vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT),
+            vk::DescriptorBufferBindingInfoEXT::default()
+                .address(samplers.address)
+                .usage(vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT),
+        ];
+        // SAFETY: `cb` is recording; both buffers are alive until the
+        // submission completes (the caller's contract); set 0 is read from
+        // binding 0 and set 1 from binding 1, both at offset 0.
+        unsafe {
+            dbuf.cmd_bind_descriptor_buffers(cb, &bindings);
+            dbuf.cmd_set_descriptor_buffer_offsets(cb, bind_point, layout, 0, &[0, 1], &[0, 0]);
+        }
     }
 
     pub fn destroy(self, dev: &Device) {
-        todo!("WP-05")
+        // SAFETY: the caller's contract: no work uses the heap any more.
+        unsafe {
+            dev.device
+                .destroy_descriptor_set_layout(self.set_layout, None)
+        };
+        dev.free(&self.buf);
     }
 }
 
@@ -165,17 +644,245 @@ pub struct SamplerHeap {
     /// Set 1's layout: binding 0, `slots` × `SAMPLER`,
     /// `DESCRIPTOR_BUFFER_EXT`, every stage. Made by `new`.
     pub set_layout: vk::DescriptorSetLayout,
-    // (implementation: WP-05)
+    buf: Buf,
+    /// Byte offset of binding 0 in the buffer, and bytes per slot.
+    base: usize,
+    stride: usize,
+    /// One past the highest slot the title wrote.
+    title_top: AtomicU32,
+    /// The lowest static slot (`slots` when there is none); title writes
+    /// stay below it.
+    static_low: AtomicU32,
+    statics: Mutex<StaticSamplers>,
+}
+
+/// The kept static-sampler assignment.
+struct StaticSamplers {
+    /// Sampler → (slot, written to the heap in this run).
+    map: HashMap<crate::desc::SamplerDesc, (u32, bool)>,
+    /// The lowest assigned slot (`slots` when none).
+    low: u32,
+    /// `static-samplers.bin`, opened for appending (`None`: it could not
+    /// be; the assignment then lasts only for this run).
+    file: Option<std::fs::File>,
+    warned: bool,
+}
+
+/// `static-samplers.bin`: `MAGIC`, `VERSION`, then records of [`RECORD_WORDS`]
+/// little-endian `u32`s (the sampler's fields, then its slot).
+const FILE_MAGIC: u32 = u32::from_le_bytes(*b"VKSS");
+const FILE_VERSION: u32 = 1;
+const RECORD_WORDS: usize = 20;
+
+fn encode_sampler(d: &crate::desc::SamplerDesc, slot: u32) -> [u32; RECORD_WORDS] {
+    let rgba = d.border_rgba.unwrap_or([0; 4]);
+    [
+        d.mag.as_raw() as u32,
+        d.min.as_raw() as u32,
+        d.mip.as_raw() as u32,
+        d.address[0].as_raw() as u32,
+        d.address[1].as_raw() as u32,
+        d.address[2].as_raw() as u32,
+        d.mip_bias,
+        d.max_anisotropy,
+        d.compare.map_or(0, |c| c.as_raw() as u32 + 1),
+        d.min_lod,
+        d.max_lod,
+        d.border.as_raw() as u32,
+        u32::from(d.border_rgba.is_some()),
+        rgba[0],
+        rgba[1],
+        rgba[2],
+        rgba[3],
+        d.reduction.as_raw() as u32,
+        u32::from(d.unnormalized),
+        slot,
+    ]
+}
+
+fn decode_sampler(w: &[u32; RECORD_WORDS]) -> (crate::desc::SamplerDesc, u32) {
+    let d = crate::desc::SamplerDesc {
+        mag: vk::Filter::from_raw(w[0] as i32),
+        min: vk::Filter::from_raw(w[1] as i32),
+        mip: vk::SamplerMipmapMode::from_raw(w[2] as i32),
+        address: [
+            vk::SamplerAddressMode::from_raw(w[3] as i32),
+            vk::SamplerAddressMode::from_raw(w[4] as i32),
+            vk::SamplerAddressMode::from_raw(w[5] as i32),
+        ],
+        mip_bias: w[6],
+        max_anisotropy: w[7],
+        compare: (w[8] != 0).then(|| vk::CompareOp::from_raw(w[8] as i32 - 1)),
+        min_lod: w[9],
+        max_lod: w[10],
+        border: vk::BorderColor::from_raw(w[11] as i32),
+        border_rgba: (w[12] != 0).then_some([w[13], w[14], w[15], w[16]]),
+        reduction: vk::SamplerReductionMode::from_raw(w[17] as i32),
+        unnormalized: w[18] != 0,
+    };
+    (d, w[19])
+}
+
+impl StaticSamplers {
+    /// Loads the kept assignment (records past the heap, repeats and a torn
+    /// tail are dropped) and rewrites the file when anything was dropped.
+    fn load(slots: u32, path: &std::path::Path) -> StaticSamplers {
+        let mut map = HashMap::new();
+        let mut low = slots;
+        let mut kept: Vec<u8> = [FILE_MAGIC, FILE_VERSION]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let bytes = std::fs::read(path).unwrap_or_default();
+        if bytes.len() >= 8
+            && bytes[..4] == FILE_MAGIC.to_le_bytes()
+            && bytes[4..8] == FILE_VERSION.to_le_bytes()
+        {
+            for rec in bytes[8..].chunks_exact(RECORD_WORDS * 4) {
+                let mut w = [0u32; RECORD_WORDS];
+                for (o, c) in w.iter_mut().zip(rec.chunks_exact(4)) {
+                    *o = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                }
+                let (d, slot) = decode_sampler(&w);
+                let taken = map.values().any(|&(s, _)| s == slot);
+                if slot < slots && !taken && !map.contains_key(&d) {
+                    map.insert(d, (slot, false));
+                    low = low.min(slot);
+                    kept.extend_from_slice(rec);
+                }
+            }
+        }
+        if kept != bytes {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(path, &kept);
+        }
+        let file = std::fs::OpenOptions::new().append(true).open(path).ok();
+        StaticSamplers {
+            map,
+            low,
+            file,
+            warned: false,
+        }
+    }
+
+    fn append(&mut self, d: &crate::desc::SamplerDesc, slot: u32) {
+        use std::io::Write;
+        let rec: Vec<u8> = encode_sampler(d, slot)
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let ok = self
+            .file
+            .as_mut()
+            .is_some_and(|f| f.write_all(&rec).and_then(|()| f.flush()).is_ok());
+        if !ok && !self.warned {
+            // The slot stands for this run; the next run may assign it
+            // differently (a translation-cache miss, nothing worse).
+            self.warned = true;
+            eprintln!("victory-vk: static-samplers.bin could not be written");
+        }
+    }
 }
 
 impl SamplerHeap {
     /// `cache_dir`: where the static-sampler assignment is kept.
     pub fn new(dev: &Device, slots: u32, cache_dir: &std::path::Path) -> Result<SamplerHeap> {
-        todo!("WP-05")
+        let dbuf = dev
+            .dbuf
+            .as_ref()
+            .ok_or(Error::Unsupported("VK_EXT_descriptor_buffer"))?;
+        if slots == 0 {
+            return Err(Error::Exhausted("sampler heap slots"));
+        }
+        let stride = dbuf_props(dev).sampler_descriptor_size.max(1);
+        let d = &dev.device;
+        let binding = [vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::SAMPLER)
+            .descriptor_count(slots)
+            .stage_flags(vk::ShaderStageFlags::ALL)];
+        // SAFETY: valid create info; destroyed in `destroy` (or below on error).
+        let set_layout = unsafe {
+            d.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default()
+                    .flags(vk::DescriptorSetLayoutCreateFlags::DESCRIPTOR_BUFFER_EXT)
+                    .bindings(&binding),
+                None,
+            )
+        }
+        .map_err(|e| Error::vk("vkCreateDescriptorSetLayout", e))?;
+        // SAFETY: our layout.
+        let (layout_size, base) = unsafe {
+            (
+                dbuf.get_descriptor_set_layout_size(set_layout),
+                dbuf.get_descriptor_set_layout_binding_offset(set_layout, 0),
+            )
+        };
+        let undo = |e: Error| {
+            // SAFETY: made above, unused.
+            unsafe { d.destroy_descriptor_set_layout(set_layout, None) };
+            e
+        };
+        if layout_size < base + u64::from(slots) * stride as u64 {
+            return Err(undo(Error::Unsupported(
+                "the sampler heap's layout is smaller than slots times the stride",
+            )));
+        }
+        let buf = dev
+            .buffer(
+                layout_size.max(64),
+                vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )
+            .map_err(|e| undo(buf_err(e)))?;
+        // SAFETY: mapped, `buf.size` bytes, ours.
+        unsafe { std::ptr::write_bytes(buf.mapped, 0, buf.size as usize) };
+        let statics = StaticSamplers::load(slots, &cache_dir.join("static-samplers.bin"));
+        Ok(SamplerHeap {
+            buffer: buf.buffer,
+            address: buf.address,
+            slots,
+            set_layout,
+            base: base as usize,
+            stride: stride as usize,
+            title_top: AtomicU32::new(0),
+            static_low: AtomicU32::new(slots),
+            statics: Mutex::new(statics),
+            buf,
+        })
+    }
+
+    /// Writes `sampler`'s descriptor at `slot` (no range check).
+    fn write_raw(&self, dev: &Device, slot: u32, sampler: vk::Sampler) -> Result<()> {
+        let dbuf = dev
+            .dbuf
+            .as_ref()
+            .ok_or(Error::Unsupported("VK_EXT_descriptor_buffer"))?;
+        let get = vk::DescriptorGetInfoEXT::default()
+            .ty(vk::DescriptorType::SAMPLER)
+            .data(vk::DescriptorDataEXT {
+                p_sampler: &sampler,
+            });
+        let at = self.base + slot as usize * self.stride;
+        // SAFETY: `slot < slots` (callers check) and the layout is at least
+        // `base + slots * stride` bytes, inside the mapped buffer; slots
+        // written at once are different ones.
+        let dst = unsafe { std::slice::from_raw_parts_mut(self.buf.mapped.add(at), self.stride) };
+        // SAFETY: valid get info; `dst` is the driver's descriptor size.
+        unsafe { dbuf.get_descriptor(&get, dst) };
+        Ok(())
     }
 
     pub fn write(&self, dev: &Device, slot: u32, sampler: vk::Sampler) -> Result<()> {
-        todo!("WP-05")
+        // The title's samplers stay below the static ones (a static slot is
+        // taken only above `title_top`, see `static_slot`).
+        if slot >= self.static_low.load(Ordering::Relaxed) {
+            return Err(Error::Exhausted("sampler heap slots"));
+        }
+        self.title_top.fetch_max(slot + 1, Ordering::Relaxed);
+        self.write_raw(dev, slot, sampler)
     }
 
     /// The slot of a static sampler: the kept assignment, or the next free
@@ -187,11 +894,37 @@ impl SamplerHeap {
         cache: &crate::desc::ViewCache,
         d: &crate::desc::SamplerDesc,
     ) -> Result<u32> {
-        todo!("WP-05")
+        let mut st = self.statics.lock().unwrap_or_else(|e| e.into_inner());
+        let known = st.map.get(d).copied();
+        if let Some((slot, true)) = known {
+            return Ok(slot);
+        }
+        let sampler = cache.sampler(dev, d)?;
+        if let Some((slot, false)) = known {
+            // Assigned by an earlier run: the descriptor is written now.
+            self.write_raw(dev, slot, sampler)?;
+            st.map.insert(*d, (slot, true));
+            return Ok(slot);
+        }
+        let slot = match st.low.checked_sub(1) {
+            Some(s) if s >= self.title_top.load(Ordering::Relaxed) => s,
+            _ => return Err(Error::Exhausted("sampler heap slots")),
+        };
+        self.write_raw(dev, slot, sampler)?;
+        st.append(d, slot);
+        st.low = slot;
+        self.static_low.store(slot, Ordering::Relaxed);
+        st.map.insert(*d, (slot, true));
+        Ok(slot)
     }
 
     pub fn destroy(self, dev: &Device) {
-        todo!("WP-05")
+        // SAFETY: the caller's contract: no work uses the heap any more.
+        unsafe {
+            dev.device
+                .destroy_descriptor_set_layout(self.set_layout, None)
+        };
+        dev.free(&self.buf);
     }
 }
 
@@ -209,7 +942,7 @@ impl SamplerHeap {
 pub struct StridesTable {
     pub buffer: vk::Buffer,
     pub address: vk::DeviceAddress,
-    // (implementation: WP-05)
+    buf: Buf,
 }
 
 /// Entries in each table (victory-shader `SLOT_STRIDES_COUNT`).
@@ -221,25 +954,90 @@ pub const STRIDES_BYTES: u64 = ADDRESSES_AT + (STRIDES_COUNT as u64) * 8;
 
 impl StridesTable {
     pub fn new(dev: &Device) -> Result<StridesTable> {
-        todo!("WP-05")
+        let buf = dev
+            .buffer(
+                STRIDES_BYTES,
+                vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::TRANSFER_SRC
+                    | vk::BufferUsageFlags::TRANSFER_DST,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )
+            .map_err(buf_err)?;
+        // Every allocation is zero-filled before first use.
+        // SAFETY: mapped, `STRIDES_BYTES` bytes, ours.
+        unsafe { std::ptr::write_bytes(buf.mapped, 0, STRIDES_BYTES as usize) };
+        Ok(StridesTable {
+            buffer: buf.buffer,
+            address: buf.address,
+            buf,
+        })
+    }
+
+    /// The stride word of `slot`.
+    fn stride_word(&self, slot: u32) -> &AtomicU32 {
+        debug_assert!(slot < STRIDES_COUNT);
+        // SAFETY: `slot < STRIDES_COUNT` (callers check), so the word is
+        // inside the first 8 MiB of the mapped buffer; the mapping is 4-aligned
+        // and lives as long as `self`. Atomic stores keep title threads that
+        // write one slot at once race-free.
+        unsafe { AtomicU32::from_ptr(self.buf.mapped.cast::<u32>().add(slot as usize)) }
+    }
+
+    /// The title-address word of `slot`.
+    fn address_word(&self, slot: u32) -> &AtomicU64 {
+        debug_assert!(slot < STRIDES_COUNT);
+        // SAFETY: as `stride_word`: inside the table at `ADDRESSES_AT`
+        // (8 MiB, so 8-aligned).
+        unsafe {
+            AtomicU64::from_ptr(
+                self.buf
+                    .mapped
+                    .add(ADDRESSES_AT as usize)
+                    .cast::<u64>()
+                    .add(slot as usize),
+            )
+        }
     }
 
     pub fn set(&self, slot: u32, stride: u32, title_address: u64) {
-        todo!("WP-05")
+        if slot >= STRIDES_COUNT {
+            return;
+        }
+        self.stride_word(slot).store(stride, Ordering::Relaxed);
+        self.address_word(slot)
+            .store(title_address, Ordering::Relaxed);
     }
 
     /// A slot that is no longer a buffer reads 0 stride, 0 address.
     pub fn clear(&self, slot: u32) {
-        todo!("WP-05")
+        self.set(slot, 0, 0);
     }
 
     /// Mirrors [`Heap::copy_slots`] (a copied buffer record keeps its stride).
     pub fn copy_slots(&self, dst: u32, src: u32, count: u32) {
-        todo!("WP-05")
+        // Whatever fits in the table (a title slot is below it).
+        let room = STRIDES_COUNT - dst.max(src).min(STRIDES_COUNT);
+        let count = count.min(room);
+        let one = |i: u32| {
+            let (d, s) = (dst + i, src + i);
+            self.stride_word(d).store(
+                self.stride_word(s).load(Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
+            self.address_word(d).store(
+                self.address_word(s).load(Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
+        };
+        if dst <= src || u64::from(dst) >= u64::from(src) + u64::from(count) {
+            (0..count).for_each(one);
+        } else {
+            (0..count).rev().for_each(one);
+        }
     }
 
     pub fn destroy(self, dev: &Device) {
-        todo!("WP-05")
+        dev.free(&self.buf);
     }
 }
 
@@ -275,7 +1073,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-05: not built yet (vk_gpu; t3-OK)"]
     fn vk_gpu_buffer_descriptors_and_nulls_are_read_through_the_heap() {
         // A compute program reading a raw SRV, a CBV and a typed SRV at heap slots
         // 1,245,180.. (the top, as probe Q5), a null of each kind reading zero, and a
@@ -441,7 +1238,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-05: not built yet (vk_gpu; t3-OK)"]
     fn vk_gpu_a_million_writes_and_100k_slot_copies_with_times() {
         // The title's table fillers write and copy records at this rate. Times are
         // printed; their bounds hold on Windows only (t3's card is another one).
@@ -519,7 +1315,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-05: not built yet (vk_gpu; t3-OK)"]
     fn vk_gpu_strides_table_has_the_shaders_layout() {
         // victory-shader's t255: [u32; 1<<21] strides at 0, [u64; 1<<21] title
         // addresses at 8 MiB (re-review 2 D6). Read back by copy.
