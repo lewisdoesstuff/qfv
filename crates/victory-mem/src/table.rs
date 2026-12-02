@@ -2,6 +2,10 @@
 //! counters. The one place "what is this address?" is answered (rule 3:
 //! never `VirtualQuery` on a path that runs per frame).
 
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
 use crate::{Class, Home, Kind, Range};
 
 /// An arena: one backing object (a class C piece, a sparse pool buffer, an
@@ -47,20 +51,65 @@ pub enum TableError {
 /// and `lookups` live in one counter bank shared (`Arc`) by every clone, so
 /// a count made through an old snapshot is not lost. Updating the bank never
 /// takes a lock a lookup could wait on.
+///
+/// **Home offsets follow the range.** A home's `offset` is the offset of its
+/// range's *start*, so every part this table returns or keeps after a cut
+/// ([`remove`](RangeTable::remove), [`overlapping`](RangeTable::overlapping),
+/// [`crate::units`]) carries the home with `offset` moved by the distance
+/// from the original start. `lookup` returns the whole entry, unmoved.
 #[derive(Clone, Debug, Default)]
 pub struct RangeTable {
-    // (implementation: WP-M1; entries: a sorted Vec<(Range, Home)>;
-    //  bank: Arc<CounterBank> shared by clones)
+    /// Sorted by `start`, pairwise disjoint, none empty.
+    entries: Vec<(Range, Home)>,
+    /// `committed`/`written`/`lookups`, shared by every clone.
+    bank: Arc<CounterBank>,
+}
+
+/// One arena's atomic counters in the bank.
+#[derive(Debug, Default)]
+struct Slot {
+    committed: AtomicU64,
+    written: AtomicU64,
+    lookups: AtomicU64,
+}
+
+/// The counters that survive republishing. The mutex guards only the
+/// arena → slot map and is taken by writers of the bank (`note_*`,
+/// `set_committed`) and by `counters` readers; `lookup` never touches the
+/// bank. The counts themselves are atomics.
+#[derive(Debug, Default)]
+struct CounterBank {
+    slots: Mutex<HashMap<ArenaId, Arc<Slot>>>,
+}
+
+impl CounterBank {
+    fn lock(&self) -> MutexGuard<'_, HashMap<ArenaId, Arc<Slot>>> {
+        self.slots.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The slot of `arena`, made if it is new.
+    fn slot(&self, arena: ArenaId) -> Arc<Slot> {
+        self.lock().entry(arena).or_default().clone()
+    }
+}
+
+/// `home` for the part of an entry that starts `by` bytes after the entry's
+/// own start.
+fn moved(home: Home, by: u64) -> Home {
+    Home {
+        offset: home.offset + by,
+        ..home
+    }
 }
 
 impl RangeTable {
     pub fn new() -> RangeTable {
-        todo!("WP-M1")
+        RangeTable::default()
     }
 
     /// Number of homes.
     pub fn len(&self) -> usize {
-        todo!("WP-M1")
+        self.entries.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -69,23 +118,97 @@ impl RangeTable {
 
     /// Adds a home for `range`. Refuses overlap (one home per address).
     pub fn insert(&mut self, range: Range, home: Home) -> Result<(), TableError> {
-        todo!("WP-M1")
+        if range.is_empty() {
+            return Err(TableError::Empty);
+        }
+        // The first entry that ends after `range` starts; it is the only
+        // candidate to overlap (entries are disjoint and sorted).
+        let at = self.entries.partition_point(|(r, _)| r.end <= range.start);
+        if let Some((existing, _)) = self.entries.get(at) {
+            if existing.start < range.end {
+                return Err(TableError::Overlap {
+                    new: range,
+                    existing: *existing,
+                });
+            }
+        }
+        self.entries.insert(at, (range, home));
+        Ok(())
     }
 
     /// Removes every home inside `range` (cutting homes that straddle its
     /// ends); returns the removed parts.
+    ///
+    /// Each kept part keeps its `Home` with `offset` moved by the cut (the
+    /// right-hand part of a straddling home starts later in the arena); each
+    /// returned part likewise carries the offset of its own start.
     pub fn remove(&mut self, range: Range) -> Vec<(Range, Home)> {
-        todo!("WP-M1")
+        let mut gone = Vec::new();
+        if range.is_empty() {
+            return gone;
+        }
+        let lo = self.entries.partition_point(|(r, _)| r.end <= range.start);
+        let hi = lo + self.entries[lo..].partition_point(|(r, _)| r.start < range.end);
+        if lo == hi {
+            return gone;
+        }
+        // At most two parts survive: the left of the first, the right of
+        // the last.
+        let mut kept: Vec<(Range, Home)> = Vec::with_capacity(2);
+        for &(r, h) in &self.entries[lo..hi] {
+            let cut = Range {
+                start: r.start.max(range.start),
+                end: r.end.min(range.end),
+            };
+            if r.start < cut.start {
+                kept.push((
+                    Range {
+                        start: r.start,
+                        end: cut.start,
+                    },
+                    h,
+                ));
+            }
+            gone.push((cut, moved(h, cut.start - r.start)));
+            if cut.end < r.end {
+                kept.push((
+                    Range {
+                        start: cut.end,
+                        end: r.end,
+                    },
+                    moved(h, cut.end - r.start),
+                ));
+            }
+        }
+        self.entries.splice(lo..hi, kept);
+        gone
     }
 
     /// The home of `addr`, with the whole range that home covers.
     pub fn lookup(&self, addr: u64) -> Option<(Range, Home)> {
-        todo!("WP-M1")
+        let after = self.entries.partition_point(|(r, _)| r.start <= addr);
+        let (r, h) = *self.entries.get(after.checked_sub(1)?)?;
+        r.contains(addr).then_some((r, h))
     }
 
-    /// The homes overlapping `range`, in address order, each clipped to it.
+    /// The homes overlapping `range`, in address order, each clipped to it
+    /// (with the home's `offset` moved to the clipped part's start).
     pub fn overlapping(&self, range: Range) -> Vec<(Range, Home)> {
-        todo!("WP-M1")
+        if range.is_empty() {
+            return Vec::new();
+        }
+        let lo = self.entries.partition_point(|(r, _)| r.end <= range.start);
+        self.entries[lo..]
+            .iter()
+            .take_while(|(r, _)| r.start < range.end)
+            .map(|&(r, h)| {
+                let part = Range {
+                    start: r.start.max(range.start),
+                    end: r.end.min(range.end),
+                };
+                (part, moved(h, part.start - r.start))
+            })
+            .collect()
     }
 
     /// The class of `addr` (a lookup that keeps only the class).
@@ -99,30 +222,69 @@ impl RangeTable {
     }
 
     /// One arena's counters.
+    ///
+    /// `mapped` is summed over this snapshot's entries (a walk of the table:
+    /// for the frame log, not for a per-draw path).
     pub fn counters(&self, arena: ArenaId) -> ArenaCounters {
-        todo!("WP-M1")
+        let mapped = self
+            .entries
+            .iter()
+            .filter(|(_, h)| h.arena == arena)
+            .map(|(r, _)| r.len())
+            .sum();
+        let mut c = ArenaCounters {
+            mapped,
+            ..ArenaCounters::default()
+        };
+        if let Some(slot) = self.bank.lock().get(&arena) {
+            c.committed = slot.committed.load(Ordering::Relaxed);
+            c.written = slot.written.load(Ordering::Relaxed);
+            c.lookups = slot.lookups.load(Ordering::Relaxed);
+        }
+        c
     }
 
-    /// Every arena's counters (for the frame log and `vram_meter`).
+    /// Every arena's counters (for the frame log and `vram_meter`): each
+    /// arena that has a home in this snapshot or any count in the bank, by
+    /// arena id.
     pub fn all_counters(&self) -> Vec<(ArenaId, ArenaCounters)> {
-        todo!("WP-M1")
+        let mut all: BTreeMap<ArenaId, ArenaCounters> = BTreeMap::new();
+        for (r, h) in &self.entries {
+            all.entry(h.arena).or_default().mapped += r.len();
+        }
+        for (arena, slot) in self.bank.lock().iter() {
+            let c = all.entry(*arena).or_default();
+            c.committed = slot.committed.load(Ordering::Relaxed);
+            c.written = slot.written.load(Ordering::Relaxed);
+            c.lookups = slot.lookups.load(Ordering::Relaxed);
+        }
+        all.into_iter().collect()
     }
 
     /// Counts bytes moved into `arena` (the write log's drain calls it).
     pub fn note_written(&self, arena: ArenaId, bytes: u64) {
-        todo!("WP-M1")
+        self.bank
+            .slot(arena)
+            .written
+            .fetch_add(bytes, Ordering::Relaxed);
     }
 
     /// Adds `n` lookups of `arena`, counted per thread by the reader (e.g.
     /// `AddrTable`'s thread-local tally) and merged here off the hot path.
     pub fn note_lookups(&self, arena: ArenaId, n: u64) {
-        todo!("WP-M1")
+        self.bank
+            .slot(arena)
+            .lookups
+            .fetch_add(n, Ordering::Relaxed);
     }
 
     /// Sets the bytes of `arena`'s backing committed now (the backend's
     /// allocator knows; e.g. backed class B pages × 64 KiB).
     pub fn set_committed(&self, arena: ArenaId, bytes: u64) {
-        todo!("WP-M1")
+        self.bank
+            .slot(arena)
+            .committed
+            .store(bytes, Ordering::Relaxed);
     }
 }
 
@@ -145,7 +307,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M1: not built yet"]
     fn one_home_per_address() {
         let mut t = RangeTable::new();
         t.insert(
@@ -162,7 +323,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M1: not built yet"]
     fn remove_cuts_straddling_homes_and_counters_stay_exact() {
         let mut t = RangeTable::new();
         t.insert(Range::new(0, 0x30_000), home(1, Class::InPlace))
@@ -179,7 +339,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M1: not built yet"]
     fn units_never_straddle_a_kind_boundary() {
         let mut t = RangeTable::new();
         t.insert(Range::new(0, 0x10_000), home(1, Class::CardArena))
@@ -197,7 +356,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M1: not built yet"]
     fn a_clone_is_a_snapshot_but_shares_the_counter_bank() {
         let mut t = RangeTable::new();
         t.insert(Range::new(0, 0x10_000), home(1, Class::InPlace))
@@ -217,7 +375,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M1: not built yet"]
     fn overlapping_clips_and_keeps_address_order() {
         let mut t = RangeTable::new();
         t.insert(Range::new(0x30_000, 0x10_000), home(3, Class::Section))
@@ -231,10 +388,65 @@ mod tests {
         assert_eq!(o[1].1.arena, ArenaId(3));
     }
 
+    #[test]
+    fn cut_parts_carry_the_offset_of_their_own_start() {
+        let mut t = RangeTable::new();
+        let mut h = home(1, Class::InPlace);
+        h.offset = 0x100_000;
+        t.insert(Range::new(0x40_000, 0x30_000), h).unwrap();
+        let gone = t.remove(Range::new(0x50_000, 0x10_000));
+        assert_eq!(gone[0].1.offset, 0x110_000);
+        assert_eq!(t.lookup(0x40_000).unwrap().1.offset, 0x100_000);
+        assert_eq!(t.lookup(0x60_000).unwrap().1.offset, 0x120_000);
+        let o = t.overlapping(Range::new(0x68_000, 0x4_000));
+        assert_eq!(o[0].0, Range::new(0x68_000, 0x4_000));
+        assert_eq!(o[0].1.offset, 0x128_000);
+        let u = crate::units(&t, Range::new(0x44_000, 0x4_000)).unwrap();
+        assert_eq!(u[0].home.offset, 0x104_000);
+    }
+
+    #[test]
+    fn units_reports_a_gap_in_the_middle_and_empty_ranges() {
+        let mut t = RangeTable::new();
+        t.insert(Range::new(0, 0x10_000), home(1, Class::InPlace))
+            .unwrap();
+        t.insert(Range::new(0x30_000, 0x10_000), home(2, Class::InPlace))
+            .unwrap();
+        assert_eq!(
+            crate::units(&t, Range::new(0x8_000, 0x40_000)),
+            Err(Range::new(0x10_000, 0x20_000))
+        );
+        assert_eq!(
+            crate::units(&t, Range::new(0x20_000, 0x20_000)),
+            Err(Range::new(0x20_000, 0x10_000))
+        );
+        assert_eq!(crate::units(&t, Range::new(0x5_000, 0)), Ok(vec![]));
+        assert_eq!(
+            t.insert(Range::new(0x50_000, 0), home(3, Class::InPlace)),
+            Err(TableError::Empty)
+        );
+        assert!(t.remove(Range::new(0x10_000, 0x20_000)).is_empty());
+    }
+
+    #[test]
+    fn all_counters_lists_arenas_by_id_with_bank_only_arenas() {
+        let mut t = RangeTable::new();
+        t.insert(Range::new(0, 0x10_000), home(5, Class::InPlace))
+            .unwrap();
+        t.insert(Range::new(0x10_000, 0x8_000), home(2, Class::InPlace))
+            .unwrap();
+        t.note_written(ArenaId(9), 4);
+        let all = t.all_counters();
+        let ids: Vec<u32> = all.iter().map(|(a, _)| a.0).collect();
+        assert_eq!(ids, vec![2, 5, 9]);
+        assert_eq!(all[0].1.mapped, 0x8_000);
+        assert_eq!(all[2].1.written, 4);
+        assert_eq!(all[2].1.mapped, 0);
+    }
+
     /// 100k random inserts and removes against a naive byte-page model
     /// (WP-M1's own test).
     #[test]
-    #[ignore = "WP-M1: not built yet"]
     fn random_inserts_and_removes_match_a_naive_model() {
         const G: u64 = 0x1000; // model granule
         let mut t = RangeTable::new();

@@ -58,7 +58,87 @@
 //! every virtual page still bound to it, and its memory may be reused only
 //! after those binds.
 
+use std::alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error};
+use std::collections::{HashMap, HashSet};
+use std::ops::Deref;
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
 use crate::{PAGE, PhysPage, PhysRange, Range, SectionId};
+
+/// Marker: the all-zero bit pattern is a valid value of the type (so a zeroed
+/// allocation of it is initialised).
+///
+/// # Safety
+/// Implement only for types whose all-zero bytes are a valid value and which
+/// are not zero-sized.
+unsafe trait ZeroValid {}
+// SAFETY: an atomic integer has the layout of its integer; 0 is a valid one.
+unsafe impl ZeroValid for AtomicU64 {}
+// SAFETY: as above.
+unsafe impl ZeroValid for AtomicU32 {}
+
+/// A fixed-length array allocated with `alloc_zeroed`: no per-element
+/// constructor runs, so the OS maps zero pages lazily and an untouched page
+/// of the table costs no memory (the 14 MiB map of a 112 GiB window).
+struct ZeroedArray<T: ZeroValid> {
+    ptr: NonNull<T>,
+    len: usize,
+}
+
+impl<T: ZeroValid> ZeroedArray<T> {
+    fn new(len: usize) -> ZeroedArray<T> {
+        assert!(len > 0, "empty page table array");
+        let layout = Layout::array::<T>(len).expect("page table array too large");
+        // SAFETY: `layout` has a non-zero size (`len > 0`, `T` is not zero-sized).
+        let raw = unsafe { alloc_zeroed(layout) }.cast::<T>();
+        let Some(ptr) = NonNull::new(raw) else {
+            handle_alloc_error(layout)
+        };
+        ZeroedArray { ptr, len }
+    }
+}
+
+impl<T: ZeroValid> Deref for ZeroedArray<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        // SAFETY: `ptr` is an allocation of `len` zeroed `T`s made by `new`
+        // and live until `drop`; all-zero is a valid `T` (`ZeroValid`); only
+        // shared references are handed out (`T` is an atomic).
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+impl<T: ZeroValid> Drop for ZeroedArray<T> {
+    fn drop(&mut self) {
+        let layout = Layout::array::<T>(self.len).expect("layout was valid in new");
+        // SAFETY: allocated in `new` with this same layout, freed once.
+        unsafe { dealloc(self.ptr.as_ptr().cast::<u8>(), layout) }
+    }
+}
+
+// SAFETY: the array owns its allocation, like a `Box<[T]>`.
+unsafe impl<T: ZeroValid + Send> Send for ZeroedArray<T> {}
+// SAFETY: it hands out only `&[T]`, like a `Box<[T]>`.
+unsafe impl<T: ZeroValid + Sync> Sync for ZeroedArray<T> {}
+
+/// `PhysPage` as one word: `(section + 1) << 32 | page`; 0 = unmapped.
+fn encode(p: PhysPage) -> u64 {
+    ((u64::from(p.section.0) + 1) << 32) | u64::from(p.page)
+}
+
+fn decode(v: u64) -> Option<PhysPage> {
+    (v != 0).then(|| PhysPage {
+        section: SectionId(((v >> 32) - 1) as u32),
+        page: v as u32,
+    })
+}
+
+/// Bits `lo..=hi` of a word (`lo <= hi <= 63`).
+fn bit_mask(lo: usize, hi: usize) -> u64 {
+    (u64::MAX >> (63 - (hi - lo))) << lo
+}
 
 /// The card backing of a physical page (backend-defined: block + page).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -109,27 +189,257 @@ pub struct PageCounters {
 
 /// Class B's page table. See the module doc for which methods are
 /// lock-free.
+///
+/// **Implementation notes.**
+/// - A map entry is written with `Release` (under the mutex) and read with
+///   `Acquire`; a named bit and its summary bit are set with `AcqRel`
+///   read-modify-writes. `name` sets the word first and the summary second;
+///   `take_newly_named` swaps the summary to 0 first and then each word it
+///   named: a bit set concurrently is either seen by this take or leaves its
+///   summary bit set for the next one. No bit is lost.
+/// - `name` skips its read-modify-writes when the word bits *and* the
+///   summary bit are already set (a pure read of two shared lines). That is
+///   exact for the submit thread, which is the only caller of
+///   `take_newly_named` (a name racing with a take on another thread is an
+///   early hint at best, as the contract of `take_newly_named` says).
+///   **`pin` never skips** (vk-mem review): it runs on title threads with
+///   no lock, and a plain load there may still see a bit a concurrent take
+///   has already swapped away; the skip would then lose the pin's name, and
+///   a pinned descriptor's page would never be backed. Its RMW is ordered
+///   against the take's swap, so the bit is seen by that take or left for
+///   the next. `map` may skip: it holds the mutex the take holds.
+/// - Backing, aliases, binds and stamps live in [`Inner`] behind one mutex;
+///   `take_newly_named` holds it for the whole take, so a `map` cannot
+///   interleave with the resolution of the pages it names. `name` and `pin`
+///   never take it.
+/// - `map` names a pinned address *after* its `Release` store of the entry,
+///   and `pin` raises the pin count *before* it names: a take that sees a
+///   pin's named bit sees the entry of every map that finished before it,
+///   and a map that finishes after the take sees the pin (the mutex orders
+///   the two), so a pinned page is never named without its entry nor mapped
+///   without its name.
+/// - `cold` scans every backed page (O(backed pages)): it is called under
+///   memory pressure, not per frame.
+/// - `unpin` and `pin` over a range do one atomic per virtual page.
 pub struct PageTable {
-    // (implementation: WP-M1)
-    // - window: Range
-    // - map: Box<[AtomicU64]>, named: Box<[AtomicU64]>, summary: Box<[AtomicU64]>,
-    //   pins: Box<[AtomicU32]>, outside: AtomicU64
-    // - inner: Mutex<Inner> { aliases by PhysPage, backing + last-named frame
-    //   by PhysPage, which backing each virtual page is bound to (and the
-    //   reverse, for clear_backing), per-section index for drop_section,
-    //   the bind queue }
+    window: Range,
+    /// `n` words, [`encode`]d physical pages; 0 = unmapped.
+    map: ZeroedArray<AtomicU64>,
+    /// `n` bits: named since the last take.
+    named: ZeroedArray<AtomicU64>,
+    /// One bit per word of `named`: that word may have a bit set.
+    summary: ZeroedArray<AtomicU64>,
+    /// Pin counts per virtual page.
+    pins: ZeroedArray<AtomicU32>,
+    /// Virtual pages with a pin count above 0.
+    pinned_pages: AtomicU64,
+    /// Names that fell (partly) outside the window.
+    outside: AtomicU64,
+    inner: Mutex<Inner>,
+}
+
+/// A physical page's card backing and when it was last named.
+struct BackedInfo {
+    backing: Backing,
+    /// The frame of the take that last named it.
+    stamp: u32,
+}
+
+/// The cold-path state, behind the table's mutex. Invariants:
+/// - `aliases[p]` is the sorted list of virtual pages whose map entry is `p`
+///   (no empty lists);
+/// - `bound[va]` and `bound_rev[b]` are each other's inverse and hold the
+///   backing every virtual page is bound to as of the queued binds (absent =
+///   the zero page);
+/// - `sections[s]` holds the pages of section `s` that have an alias or a
+///   backing (no empty sets).
+#[derive(Default)]
+struct Inner {
+    /// The frame of the latest take (stamps `set_backing`).
+    frame: u32,
+    /// Virtual pages with an entry in `map`.
+    mapped: u64,
+    aliases: HashMap<PhysPage, Vec<u64>>,
+    backed: HashMap<PhysPage, BackedInfo>,
+    bound: HashMap<u64, Backing>,
+    bound_rev: HashMap<Backing, Vec<u64>>,
+    sections: HashMap<SectionId, HashSet<u32>>,
+    binds: Vec<Bind>,
+}
+
+impl Inner {
+    /// Whether `phys` still belongs in its section's page set.
+    fn fix_member(&mut self, phys: PhysPage) {
+        if self.aliases.contains_key(&phys) || self.backed.contains_key(&phys) {
+            self.sections
+                .entry(phys.section)
+                .or_default()
+                .insert(phys.page);
+        } else if let Some(set) = self.sections.get_mut(&phys.section) {
+            set.remove(&phys.page);
+            if set.is_empty() {
+                self.sections.remove(&phys.section);
+            }
+        }
+    }
+
+    fn add_alias(&mut self, phys: PhysPage, va: u64) {
+        let v = self.aliases.entry(phys).or_default();
+        if let Err(at) = v.binary_search(&va) {
+            v.insert(at, va);
+        }
+        self.sections
+            .entry(phys.section)
+            .or_default()
+            .insert(phys.page);
+    }
+
+    fn remove_alias(&mut self, phys: PhysPage, va: u64) {
+        let Some(v) = self.aliases.get_mut(&phys) else {
+            return;
+        };
+        if let Ok(at) = v.binary_search(&va) {
+            v.remove(at);
+        }
+        if v.is_empty() {
+            self.aliases.remove(&phys);
+            self.fix_member(phys);
+        }
+    }
+
+    /// Queues "bind `va` to `to`" unless it is bound so already.
+    fn bind(&mut self, va: u64, to: Option<Backing>) {
+        let cur = self.bound.get(&va).copied();
+        if cur == to {
+            return;
+        }
+        if let Some(old) = cur {
+            if let Some(v) = self.bound_rev.get_mut(&old) {
+                if let Some(at) = v.iter().position(|&x| x == va) {
+                    v.swap_remove(at);
+                }
+                if v.is_empty() {
+                    self.bound_rev.remove(&old);
+                }
+            }
+        }
+        match to {
+            Some(b) => {
+                self.bound.insert(va, b);
+                self.bound_rev.entry(b).or_default().push(va);
+            }
+            None => {
+                self.bound.remove(&va);
+            }
+        }
+        self.binds.push(Bind { va, to });
+    }
+
+    /// Forgets `phys`'s backing and zero-binds every virtual page bound to
+    /// it, in address order. Returns the backing.
+    fn forget_backing(&mut self, phys: PhysPage) -> Option<Backing> {
+        let info = self.backed.remove(&phys)?;
+        let mut vas = self
+            .bound_rev
+            .get(&info.backing)
+            .cloned()
+            .unwrap_or_default();
+        vas.sort_unstable();
+        for va in vas {
+            self.bind(va, None);
+        }
+        self.fix_member(phys);
+        Some(info.backing)
+    }
 }
 
 impl PageTable {
     /// A table for the virtual `window` (both ends 64 KiB aligned; the
     /// sparse pool's title range). Panics on an unaligned or empty window.
     pub fn new(window: Range) -> PageTable {
-        todo!("WP-M1")
+        assert!(
+            !window.is_empty() && window.start % PAGE == 0 && window.end % PAGE == 0,
+            "page table window must be 64 KiB aligned and non-empty: {window:?}"
+        );
+        let n = usize::try_from(window.len() / PAGE).expect("window too large");
+        let words = n.div_ceil(64);
+        PageTable {
+            window,
+            map: ZeroedArray::new(n),
+            named: ZeroedArray::new(words),
+            summary: ZeroedArray::new(words.div_ceil(64)),
+            pins: ZeroedArray::new(n),
+            pinned_pages: AtomicU64::new(0),
+            outside: AtomicU64::new(0),
+            inner: Mutex::new(Inner::default()),
+        }
     }
 
     /// The virtual window this table covers.
     pub fn window(&self) -> Range {
-        todo!("WP-M1")
+        self.window
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The index of the virtual page holding `va`, if inside the window.
+    fn index(&self, va: u64) -> Option<usize> {
+        self.window
+            .contains(va)
+            .then(|| ((va - self.window.start) / PAGE) as usize)
+    }
+
+    /// The title address of virtual page `i`.
+    fn va_of(&self, i: usize) -> u64 {
+        self.window.start + i as u64 * PAGE
+    }
+
+    /// The pages `[i0, i1)` of the window that `range` touches.
+    fn span(&self, range: Range) -> Option<(usize, usize)> {
+        let c = range.intersect(&self.window)?;
+        let i0 = ((c.start - self.window.start) / PAGE) as usize;
+        let i1 = (c.end - self.window.start).div_ceil(PAGE) as usize;
+        Some((i0, i1))
+    }
+
+    /// Counts a name (or pin) of `range` that reaches outside the window.
+    fn note_outside(&self, range: Range) {
+        if !range.is_empty() && (range.start < self.window.start || range.end > self.window.end) {
+            self.outside.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Sets the named bits of pages `[i0, i1)`: each word, then its summary
+    /// bit. See the implementation notes for the skip (`may_skip`: only
+    /// `name` and `map`; `pin` passes false).
+    fn set_named(&self, i0: usize, i1: usize, may_skip: bool) {
+        debug_assert!(i0 < i1 && i1 <= self.map.len());
+        let (w0, w1) = (i0 / 64, (i1 - 1) / 64);
+        for w in w0..=w1 {
+            let lo = if w == w0 { i0 % 64 } else { 0 };
+            let hi = if w == w1 { (i1 - 1) % 64 } else { 63 };
+            let mask = bit_mask(lo, hi);
+            let sum = &self.summary[w / 64];
+            let sbit = 1u64 << (w % 64);
+            let word = &self.named[w];
+            if may_skip
+                && word.load(Ordering::Acquire) & mask == mask
+                && sum.load(Ordering::Acquire) & sbit != 0
+            {
+                continue;
+            }
+            word.fetch_or(mask, Ordering::AcqRel);
+            if sum.load(Ordering::Acquire) & sbit == 0 {
+                sum.fetch_or(sbit, Ordering::AcqRel);
+            }
+        }
+    }
+
+    /// Whether virtual page `i` has a named bit set.
+    fn is_named(&self, i: usize) -> bool {
+        self.named[i / 64].load(Ordering::Acquire) & (1u64 << (i % 64)) != 0
     }
 
     // ---- xmem (any thread, cold path) ------------------------------------
@@ -141,22 +451,56 @@ impl PageTable {
     /// Queues a bind at `va` if `phys` is backed (to its backing), or if
     /// `va` is bound to another backing (to the zero page). If `va` is
     /// pinned, sets its named bit, so the next take backs `phys`.
+    ///
+    /// A `va` outside the window is ignored (returns `None`: class A and C
+    /// addresses have no page table entries). Panics on
+    /// `SectionId(u32::MAX)` (it has no encoding).
     pub fn map(&self, va: u64, phys: PhysPage) -> Option<PhysPage> {
-        todo!("WP-M1")
+        assert!(
+            phys.section.0 != u32::MAX,
+            "SectionId(u32::MAX) cannot be mapped"
+        );
+        debug_assert!(va % PAGE == 0, "map at an unaligned address {va:#x}");
+        let i = self.index(va)?;
+        let va = self.va_of(i);
+        let mut inner = self.lock();
+        // Writers of `map` hold the mutex, so a plain load sees the latest.
+        let old = decode(self.map[i].load(Ordering::Relaxed));
+        self.map[i].store(encode(phys), Ordering::Release);
+        match old {
+            Some(o) if o == phys => {}
+            Some(o) => inner.remove_alias(o, va),
+            None => inner.mapped += 1,
+        }
+        inner.add_alias(phys, va);
+        let to = inner.backed.get(&phys).map(|b| b.backing);
+        inner.bind(va, to);
+        if self.pins[i].load(Ordering::Acquire) > 0 {
+            self.set_named(i, i + 1, true);
+        }
+        old
     }
 
     /// xmem unmapped the virtual page `va`; returns what showed there.
     /// Queues no bind (the binding stays until the backing goes or `va` is
     /// mapped again; nothing names an unmapped page).
     pub fn unmap(&self, va: u64) -> Option<PhysPage> {
-        todo!("WP-M1")
+        let i = self.index(va)?;
+        let va = self.va_of(i);
+        let mut inner = self.lock();
+        let old = decode(self.map[i].load(Ordering::Relaxed))?;
+        self.map[i].store(0, Ordering::Release);
+        inner.mapped -= 1;
+        inner.remove_alias(old, va);
+        Some(old)
     }
 
     // ---- lock-free, any thread -------------------------------------------
 
     /// The physical page at `va`, if mapped (record-time resolution).
     pub fn phys_at(&self, va: u64) -> Option<PhysPage> {
-        todo!("WP-M1")
+        let i = self.index(va)?;
+        decode(self.map[i].load(Ordering::Acquire))
     }
 
     /// Calls `f` for each 64 KiB piece of `range` inside the window, in
@@ -164,36 +508,87 @@ impl PageTable {
     /// is mapped, `(va, None)` where none is. Parts of `range` outside the
     /// window are skipped. No allocation (the write log's record path).
     pub fn for_each_run(&self, range: Range, f: impl FnMut(u64, Option<PhysRange>)) {
-        todo!("WP-M1")
+        let mut f = f;
+        let Some(c) = range.intersect(&self.window) else {
+            return;
+        };
+        let mut i = ((c.start - self.window.start) / PAGE) as usize;
+        let mut at = c.start;
+        while at < c.end {
+            let va = self.va_of(i);
+            let end = c.end.min(va + PAGE);
+            let run = decode(self.map[i].load(Ordering::Acquire)).map(|page| PhysRange {
+                page,
+                offset: (at - va) as u32,
+                len: (end - at) as u32,
+            });
+            f(va, run);
+            at = end;
+            i += 1;
+        }
     }
 
     /// `range` as physical runs (one per mapped page touched; unmapped
     /// pieces left out). Allocates: for tests and cold paths.
     pub fn resolve(&self, range: Range) -> Vec<PhysRange> {
-        todo!("WP-M1")
+        let mut out = Vec::new();
+        self.for_each_run(range, |_, run| out.extend(run));
+        out
     }
 
     /// The card names `range` for one use (any thread; sets bits only).
     /// Parts outside the window are counted in `outside` and ignored.
+    ///
+    /// `outside` counts names (one per call that reaches outside the
+    /// window), not pages.
     pub fn name(&self, range: Range) {
-        todo!("WP-M1")
+        self.note_outside(range);
+        if let Some((i0, i1)) = self.span(range) {
+            self.set_named(i0, i1, true);
+        }
     }
 
     /// A heap descriptor names `range` for as long as it lives: counts +1 on
     /// every virtual page it touches and names them.
     pub fn pin(&self, range: Range) {
-        todo!("WP-M1")
+        self.note_outside(range);
+        let Some((i0, i1)) = self.span(range) else {
+            return;
+        };
+        // Count first, name second (see the implementation notes).
+        for pin in &self.pins[i0..i1] {
+            if pin.fetch_add(1, Ordering::AcqRel) == 0 {
+                self.pinned_pages.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        self.set_named(i0, i1, false);
     }
 
     /// The descriptor that pinned `range` is overwritten or gone. An unpin
     /// below 0 is a caller bug: debug builds panic, release saturates at 0.
     pub fn unpin(&self, range: Range) {
-        todo!("WP-M1")
+        let Some((i0, i1)) = self.span(range) else {
+            return;
+        };
+        for (k, pin) in self.pins[i0..i1].iter().enumerate() {
+            match pin.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_sub(1)) {
+                Ok(1) => {
+                    self.pinned_pages.fetch_sub(1, Ordering::Relaxed);
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    if cfg!(debug_assertions) {
+                        panic!("unpin below 0 at {:#x}", self.va_of(i0 + k));
+                    }
+                }
+            }
+        }
     }
 
     /// Whether the virtual page holding `va` is pinned.
     pub fn pinned(&self, va: u64) -> bool {
-        todo!("WP-M1")
+        self.index(va)
+            .is_some_and(|i| self.pins[i].load(Ordering::Acquire) > 0)
     }
 
     // ---- submission sequence ---------------------------------------------
@@ -212,29 +607,82 @@ impl PageTable {
     ///
     /// Cost: proportional to the summary words plus the named words, not to
     /// the window.
+    ///
+    /// `stamped` counts distinct physical pages, as `back` does. A named
+    /// virtual page with nothing mapped is counted in `unmapped` and its
+    /// name is dropped (a later map names it again only if it is pinned).
     pub fn take_newly_named(&self, frame: u32) -> NewlyNamed {
-        todo!("WP-M1")
+        let mut inner = self.lock();
+        inner.frame = frame;
+        let mut out = NewlyNamed::default();
+        let mut seen: HashSet<PhysPage> = HashSet::new();
+        for (sw, sum) in self.summary.iter().enumerate() {
+            // Summary first, then the words it names (no lost bit).
+            let mut s = sum.swap(0, Ordering::AcqRel);
+            while s != 0 {
+                let w = sw * 64 + s.trailing_zeros() as usize;
+                s &= s - 1;
+                let mut bits = self.named[w].swap(0, Ordering::AcqRel);
+                while bits != 0 {
+                    let i = w * 64 + bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let Some(phys) = decode(self.map[i].load(Ordering::Acquire)) else {
+                        out.unmapped += 1;
+                        continue;
+                    };
+                    if !seen.insert(phys) {
+                        continue;
+                    }
+                    match inner.backed.get_mut(&phys) {
+                        Some(info) => {
+                            info.stamp = frame;
+                            out.stamped += 1;
+                        }
+                        None => out.back.push(phys),
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Records the backing made for `phys` (stamped with the frame of the
     /// take that asked for it) and queues a bind at every virtual page
     /// `phys` shows at.
+    ///
+    /// Setting a different backing for an already backed page rebinds every
+    /// virtual page the old one was bound to as well; freeing the old
+    /// backing is the caller's.
     pub fn set_backing(&self, phys: PhysPage, b: Backing) {
-        todo!("WP-M1")
+        let mut inner = self.lock();
+        let stamp = inner.frame;
+        let prev = inner.backed.insert(phys, BackedInfo { backing: b, stamp });
+        let mut vas = inner.aliases.get(&phys).cloned().unwrap_or_default();
+        if let Some(prev) = prev.filter(|p| p.backing != b) {
+            if let Some(stale) = inner.bound_rev.get(&prev.backing) {
+                vas.extend(stale);
+            }
+            vas.sort_unstable();
+            vas.dedup();
+        }
+        for va in vas {
+            inner.bind(va, Some(b));
+        }
+        inner.fix_member(phys);
     }
 
     /// Takes the queued binds, in the order they were queued.
     pub fn take_binds(&self) -> Vec<Bind> {
-        todo!("WP-M1")
+        std::mem::take(&mut self.lock().binds)
     }
 
     pub fn backing(&self, phys: PhysPage) -> Option<Backing> {
-        todo!("WP-M1")
+        self.lock().backed.get(&phys).map(|i| i.backing)
     }
 
     /// Every virtual page `phys` shows at now, ascending.
     pub fn aliases(&self, phys: PhysPage) -> Vec<u64> {
-        todo!("WP-M1")
+        self.lock().aliases.get(&phys).cloned().unwrap_or_default()
     }
 
     /// Up to `limit` backed physical pages last named before
@@ -242,8 +690,33 @@ impl PageTable {
     /// first, never one with a pinned alias. The budget reclaims their
     /// backing (after `OwnershipTable::split_reclaim`: card-owned pages are
     /// copied back first).
+    ///
+    /// Cost: a scan of every backed page (and its aliases) under the mutex,
+    /// O(backed). Called under memory pressure, not per frame. A stamp ahead
+    /// of `now` (half the clock or more) is not cold.
     pub fn cold(&self, now: u32, frames: u32, limit: usize) -> Vec<PhysPage> {
-        todo!("WP-M1")
+        if limit == 0 {
+            return Vec::new();
+        }
+        let inner = self.lock();
+        let mut cold: Vec<(u32, PhysPage)> = inner
+            .backed
+            .iter()
+            .filter_map(|(phys, info)| {
+                let age = now.wrapping_sub(info.stamp);
+                if age <= frames || age >= 0x8000_0000 {
+                    return None;
+                }
+                let pinned = inner
+                    .aliases
+                    .get(phys)
+                    .is_some_and(|vas| vas.iter().any(|&va| self.pinned(va)));
+                (!pinned).then_some((age, *phys))
+            })
+            .collect();
+        cold.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        cold.truncate(limit);
+        cold.into_iter().map(|(_, phys)| phys).collect()
     }
 
     /// Forgets the backing of `pages` (budget reclaim). Skips pages that
@@ -253,7 +726,24 @@ impl PageTable {
     /// backend frees them after those binds and after the last submission
     /// that could read them. The pages become CPU memory until named again.
     pub fn clear_backing(&self, pages: &[PhysPage]) -> Vec<(PhysPage, Backing)> {
-        todo!("WP-M1")
+        let mut inner = self.lock();
+        let mut out = Vec::new();
+        for &phys in pages {
+            if !inner.backed.contains_key(&phys) {
+                continue;
+            }
+            let needed = inner.aliases.get(&phys).is_some_and(|vas| {
+                vas.iter()
+                    .any(|&va| self.pinned(va) || self.index(va).is_some_and(|i| self.is_named(i)))
+            });
+            if needed {
+                continue;
+            }
+            if let Some(b) = inner.forget_backing(phys) {
+                out.push((phys, b));
+            }
+        }
+        out
     }
 
     /// xmem freed section `s`: unmaps its pages everywhere, forgets them,
@@ -261,11 +751,38 @@ impl PageTable {
     /// pages for the backend to free (as `clear_backing`). The caller also
     /// calls `OwnershipTable::drop_section`.
     pub fn drop_section(&self, s: SectionId) -> Vec<(PhysPage, Backing)> {
-        todo!("WP-M1")
+        let mut inner = self.lock();
+        let Some(pages) = inner.sections.remove(&s) else {
+            return Vec::new();
+        };
+        let mut pages: Vec<u32> = pages.into_iter().collect();
+        pages.sort_unstable();
+        let mut out = Vec::new();
+        for page in pages {
+            let phys = PhysPage { section: s, page };
+            if let Some(vas) = inner.aliases.remove(&phys) {
+                for va in vas {
+                    if let Some(i) = self.index(va) {
+                        self.map[i].store(0, Ordering::Release);
+                        inner.mapped -= 1;
+                    }
+                }
+            }
+            if let Some(b) = inner.forget_backing(phys) {
+                out.push((phys, b));
+            }
+        }
+        out
     }
 
     pub fn counters(&self) -> PageCounters {
-        todo!("WP-M1")
+        let inner = self.lock();
+        PageCounters {
+            mapped: inner.mapped,
+            backed: inner.backed.len() as u64,
+            pinned: self.pinned_pages.load(Ordering::Relaxed),
+            outside: self.outside.load(Ordering::Relaxed),
+        }
     }
 }
 
@@ -292,7 +809,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M1: not built yet"]
     fn aliases_share_one_backing_and_binds_come_only_from_the_queue() {
         let t = PageTable::new(W);
         assert_eq!(t.map(A, p(1, 7)), None);
@@ -317,7 +833,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M1: not built yet"]
     fn a_momentary_map_resolves_at_record_time() {
         let t = PageTable::new(W);
         t.map(A + 0x10_0000, p(2, 1));
@@ -335,7 +850,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M1: not built yet"]
     fn for_each_run_splits_at_pages_and_reports_holes() {
         let t = PageTable::new(W);
         t.map(A, p(1, 0));
@@ -373,7 +887,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M1: not built yet"]
     fn only_named_pages_ask_for_backing_once() {
         let t = PageTable::new(W);
         t.map(A, p(1, 0));
@@ -391,7 +904,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M1: not built yet"]
     fn cold_skips_pinned_and_recently_named_pages() {
         let t = PageTable::new(W);
         for i in 0..3u32 {
@@ -412,7 +924,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M1: not built yet"]
     fn clear_backing_zero_binds_every_bound_alias_and_renaming_backs_again() {
         let t = PageTable::new(W);
         t.map(A, p(1, 0));
@@ -441,7 +952,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M1: not built yet"]
     fn clear_backing_skips_pinned_and_freshly_named_pages() {
         let t = PageTable::new(W);
         t.map(A, p(1, 0));
@@ -456,7 +966,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M1: not built yet"]
     fn a_page_mapped_at_a_pinned_address_is_named_by_the_map() {
         let t = PageTable::new(W);
         t.pin(Range::new(A, PAGE));
@@ -466,7 +975,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M1: not built yet"]
     fn a_remap_over_a_bound_page_binds_the_new_page_or_zero() {
         let t = PageTable::new(W);
         t.map(A, p(1, 0));
@@ -489,7 +997,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M1: not built yet"]
     fn drop_section_forgets_every_page_and_returns_backing() {
         let t = PageTable::new(W);
         t.map(A, p(7, 0));
@@ -510,7 +1017,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M1: not built yet"]
     fn names_from_many_threads_during_maps_are_all_taken() {
         use std::sync::Arc;
         let t = Arc::new(PageTable::new(W));
@@ -531,9 +1037,116 @@ mod tests {
         assert_eq!(t.take_newly_named(1).back.len(), 4096);
     }
 
+    #[test]
+    fn names_across_word_and_summary_boundaries_are_all_taken_in_order() {
+        let t = PageTable::new(Range::new(A, 1 << 32)); // 65,536 pages
+        let pages = [0u64, 63, 64, 4095, 4096, 4097, 20_000, 65_535];
+        for &i in &pages {
+            t.map(A + i * PAGE, p(1, i as u32));
+        }
+        // One long name over a boundary, plus single names.
+        t.name(Range::new(A + 4094 * PAGE + 5, 4 * PAGE));
+        for &i in &[0u64, 63, 64, 20_000, 65_535] {
+            t.name(Range::new(A + i * PAGE, 1));
+        }
+        let n = t.take_newly_named(1);
+        let want: Vec<PhysPage> = [0u32, 63, 64, 4095, 4096, 4097, 20_000, 65_535]
+            .iter()
+            .map(|&i| p(1, i))
+            .collect();
+        assert_eq!(n.back, want);
+        assert_eq!(n.unmapped, 2); // pages 4094 and 4098 have no mapping
+        assert_eq!(t.take_newly_named(2), NewlyNamed::default());
+        // Naming again after the take is not skipped.
+        t.name(Range::new(A + 4095 * PAGE, 1));
+        assert_eq!(t.take_newly_named(3).back, vec![p(1, 4095)]);
+    }
+
+    #[test]
+    fn pin_counts_nest_and_a_second_name_of_a_backed_page_stamps_it() {
+        let t = PageTable::new(W);
+        t.map(A, p(1, 0));
+        t.pin(Range::new(A, 2 * PAGE));
+        t.pin(Range::new(A, 1));
+        assert!(t.pinned(A) && t.pinned(A + PAGE) && !t.pinned(A + 2 * PAGE));
+        assert_eq!(t.counters().pinned, 2);
+        t.unpin(Range::new(A, 1));
+        assert!(t.pinned(A));
+        t.unpin(Range::new(A, 2 * PAGE));
+        assert!(!t.pinned(A) && !t.pinned(A + PAGE));
+        assert_eq!(t.counters().pinned, 0);
+        let n = t.take_newly_named(5);
+        assert_eq!((n.back.len(), n.unmapped), (1, 1)); // pinning named both
+        t.set_backing(p(1, 0), b(1));
+        t.name(Range::new(A, 1));
+        t.name(Range::new(A + 5, 1));
+        let n = t.take_newly_named(6);
+        assert_eq!((n.back.len(), n.stamped), (0, 1));
+        // The stamp is now 6: not cold at 10 with a 5-frame limit.
+        assert_eq!(t.cold(10, 5, 4), Vec::<PhysPage>::new());
+        assert_eq!(t.cold(12, 5, 4), vec![p(1, 0)]);
+    }
+
+    #[test]
+    fn cold_follows_the_wrapping_frame_clock() {
+        let t = PageTable::new(W);
+        t.map(A, p(1, 0));
+        t.name(Range::new(A, 1));
+        t.take_newly_named(u32::MAX - 2);
+        t.set_backing(p(1, 0), b(0));
+        assert!(t.cold(u32::MAX - 1, 4, 4).is_empty());
+        assert_eq!(t.cold(5, 4, 4), vec![p(1, 0)]); // age 8 across the wrap
+        assert!(t.cold(u32::MAX - 10, 4, 4).is_empty()); // a stamp from the future
+    }
+
+    #[test]
+    fn replacing_a_backing_rebinds_aliases_and_stale_pages() {
+        let t = PageTable::new(W);
+        t.map(A, p(1, 0));
+        t.map(A + PAGE, p(1, 0));
+        t.set_backing(p(1, 0), b(1));
+        t.unmap(A + PAGE); // stays bound to b(1)
+        t.take_binds();
+        t.set_backing(p(1, 0), b(2));
+        let mut binds = t.take_binds();
+        binds.sort_by_key(|x| x.va);
+        assert_eq!(
+            binds,
+            vec![
+                Bind {
+                    va: A,
+                    to: Some(b(2))
+                },
+                Bind {
+                    va: A + PAGE,
+                    to: Some(b(2))
+                }
+            ]
+        );
+        // A map of the same page at the same address queues nothing new.
+        t.map(A, p(1, 0));
+        assert!(t.take_binds().is_empty());
+    }
+
+    #[test]
+    fn unaligned_names_and_outside_pins_are_handled() {
+        let t = PageTable::new(W);
+        // A name straddling the window's start counts once as outside.
+        t.map(A, p(1, 0));
+        t.name(Range::new(A - 8, 16));
+        assert_eq!(t.counters().outside, 1);
+        assert_eq!(t.take_newly_named(1).back, vec![p(1, 0)]);
+        // Maps and pins outside the window are ignored.
+        assert_eq!(t.map(0x4000_0000, p(1, 1)), None);
+        t.pin(Range::new(0x4000_0000, PAGE));
+        assert_eq!(t.counters().pinned, 0);
+        assert_eq!(t.counters().outside, 2);
+        t.name(Range::new(A, 0)); // empty: nothing
+        assert_eq!(t.take_newly_named(2), NewlyNamed::default());
+    }
+
     /// 100k random operations against a naive model (WP-M1's own test).
     #[test]
-    #[ignore = "WP-M1: not built yet"]
     fn random_ops_match_a_naive_model() {
         use std::collections::{BTreeMap, BTreeSet};
         let t = PageTable::new(W);

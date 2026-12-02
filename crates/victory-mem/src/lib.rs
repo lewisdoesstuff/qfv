@@ -206,6 +206,32 @@ pub struct Unit {
 /// Cuts `range` into units at every home boundary of `table` (rule 1).
 /// A part of `range` with no home is returned in `Err` (a move of it is a
 /// bug the caller reports; nothing is guessed).
+///
+/// Each unit's `home.offset` is the offset of *that unit's* start (the home
+/// of a clipped part is moved like [`RangeTable::overlapping`] does). The gap
+/// returned is the whole stretch up to the next home, or to the end of
+/// `range` if no home follows. An empty `range` has no units.
 pub fn units(table: &RangeTable, range: Range) -> Result<Vec<Unit>, Range> {
-    todo!("WP-M1")
+    let mut out = Vec::new();
+    if range.is_empty() {
+        return Ok(out);
+    }
+    let mut cursor = range.start;
+    for (part, home) in table.overlapping(range) {
+        if part.start > cursor {
+            return Err(Range {
+                start: cursor,
+                end: part.start,
+            });
+        }
+        out.push(Unit { range: part, home });
+        cursor = part.end;
+    }
+    if cursor < range.end {
+        return Err(Range {
+            start: cursor,
+            end: range.end,
+        });
+    }
+    Ok(out)
 }
