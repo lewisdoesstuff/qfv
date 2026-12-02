@@ -834,6 +834,14 @@ fn query_fault(device: &ash::Device, f: &ash::ext::device_fault::Device) -> Faul
     )
 }
 
+pub fn is_lost() -> bool {
+    LOST.load(Ordering::Acquire)
+}
+
+pub fn lost_at() -> Option<&'static str> {
+    FIRST_LOST.get().copied()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
