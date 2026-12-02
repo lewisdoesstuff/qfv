@@ -53,3 +53,55 @@ mod imp {
         None
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg(not(windows))]
+    fn linux_stubs_answer_none() {
+        let x = 0u64;
+        let at = &x as *const u64 as u64;
+        assert_eq!(region_of(at), None);
+        assert_eq!(written_pages(at, 8, false), None);
+    }
+
+    /// WP-M4: write watch sees exactly the pages written, and a reset clears it.
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "WP-M4: not built yet"]
+    fn write_watch_sees_exactly_three_written_pages() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000; // not in windows-sys
+        const LEN: usize = 16 * 4096;
+        // SAFETY: a fresh private allocation, freed below.
+        let base = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                LEN,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as *mut u8;
+        assert!(!base.is_null());
+        let b = base as u64;
+        assert_eq!(written_pages(b, LEN as u64, true), Some(vec![]));
+        for page in [1usize, 5, 9] {
+            // SAFETY: inside the committed range.
+            unsafe { base.add(page * 4096 + 7).write_volatile(1) };
+        }
+        assert_eq!(
+            written_pages(b, LEN as u64, true),
+            Some(vec![b + 4096, b + 5 * 4096, b + 9 * 4096])
+        );
+        assert_eq!(written_pages(b, LEN as u64, false), Some(vec![]));
+        let r = region_of(b + 4096).unwrap();
+        assert!(r.committed);
+        assert!(r.base <= b + 4096 && b + 4096 < r.base + r.size);
+        // SAFETY: allocated above.
+        unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) };
+    }
+}
