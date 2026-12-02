@@ -1077,6 +1077,26 @@ pub(crate) fn look(
     })
 }
 
+/// `l` (a look at the texture's title levels) at an image that holds the
+/// levels from `first` on (WP-20b shrink: image level 0 is title mip
+/// `first`). A sampled view's mips shift down by `first`; one that asks for
+/// finer levels than the image holds starts at the finest it holds (as a
+/// minimum-LOD clamp would), and one that asks only for levels it lacks
+/// sees that finest level alone. An unordered view of a level the image
+/// lacks is refused: its writes would land on another level.
+pub(crate) fn resident(mut l: Look, first: u32) -> Result<Look, &'static str> {
+    if l.base_mip >= first {
+        l.base_mip -= first;
+        return Ok(l);
+    }
+    if l.storage {
+        return Err("an unordered view of a level the card does not hold (shrunk)");
+    }
+    l.mips = (l.base_mip + l.mips).saturating_sub(first).max(1);
+    l.base_mip = 0;
+    Ok(l)
+}
+
 // ---- the reverse map ----------------------------------------------------
 
 /// What a texture slot was written with: the record (so [`repoint`] can
@@ -1329,7 +1349,9 @@ fn fill(
         return Fill::Pending;
     };
     let texture = t.texture();
-    let looked = match look(view_words(view).as_ref(), unordered, &texture.desc) {
+    let looked = match look(view_words(view).as_ref(), unordered, &texture.desc)
+        .and_then(|l| resident(l, texture.first_level))
+    {
         Ok(l) => l,
         Err(why) => {
             say_unsupported(why);
@@ -1765,6 +1787,34 @@ mod tests {
     const MIB: usize = 1 << 20;
 
     // ---- pure helpers (CPU) ----
+
+    // vk-lead 12-02 (WP-20b follow-up): a view at a shrunk image (levels from `first` on): mips
+    // shift down; a view of finer levels starts at the finest held; only-missing levels see the
+    // finest held alone; an unordered view of a missing level is refused; unshrunk is unchanged.
+    #[test]
+    fn vk_cpu_views_of_a_shrunk_texture_start_at_its_first_held_level() {
+        let l = |base_mip, mips, storage| Look {
+            view_type: vk::ImageViewType::TYPE_2D,
+            format: vk::Format::R8G8B8A8_UNORM,
+            components: [vk::ComponentSwizzle::IDENTITY; 4],
+            base_mip,
+            mips,
+            base_layer: 0,
+            layers: 1,
+            aspect: vk::ImageAspectFlags::COLOR,
+            storage,
+        };
+        let at = |base, mips, storage, first| {
+            resident(l(base, mips, storage), first).map(|r| (r.base_mip, r.mips))
+        };
+        // A 10-mip texture.
+        assert_eq!(at(0, 10, false, 0), Ok((0, 10)), "not shrunk");
+        assert_eq!(at(3, 7, false, 2), Ok((1, 7)), "shifted");
+        assert_eq!(at(0, 10, false, 2), Ok((0, 8)), "from the finest held");
+        assert_eq!(at(1, 2, false, 4), Ok((0, 1)), "only missing levels");
+        assert_eq!(at(4, 1, true, 4), Ok((0, 1)), "unordered at a held level");
+        assert!(at(1, 1, true, 4).is_err(), "unordered at a missing level");
+    }
 
     // P3, vk-lead 12-02: the 13-word sampler description is D3D12's
     // D3D12_SAMPLER_DESC: 0x55 is the anisotropic filter, bit 7 a comparison
