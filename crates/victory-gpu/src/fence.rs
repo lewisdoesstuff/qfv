@@ -33,11 +33,22 @@ struct Fence {
     /// For [`pace`]: when each wait above was asked for.
     #[cfg(all(windows, feature = "diagnostics"))]
     asked: Mutex<Vec<pace::Asked>>,
+    /// `VICTORY_BACKEND=vk`: the fence's slot in the backend's slab
+    /// (`crate::vkq`). `None` on D3D12.
+    #[cfg(feature = "vk")]
+    vk: Option<crate::vkq::FenceVk>,
 }
 
 fn fence<'a>(this: This) -> &'a Fence {
     // SAFETY: called from fence methods only.
     unsafe { &*this.cast::<Fence>() }
+}
+
+/// The fence's vk side (`None`: a D3D12 fence, or not one of ours made while
+/// the vk backend existed).
+#[cfg(feature = "vk")]
+pub(crate) fn vk_of<'a>(this: This) -> Option<&'a crate::vkq::FenceVk> {
+    fence(this).vk.as_ref()
 }
 
 pub(crate) extern "system" fn create(
@@ -47,6 +58,11 @@ pub(crate) extern "system" fn create(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    #[cfg(feature = "vk")]
+    let vk = match crate::vkq::new_fence(initial) {
+        Ok(vk) => vk,
+        Err(hr) => return hr,
+    };
     tracing::debug!(initial, flags, "fence");
     let fence = Box::new(Fence {
         object: Object::new(&FUNCTIONS),
@@ -55,6 +71,8 @@ pub(crate) extern "system" fn create(
         waiters: Mutex::new(Vec::new()),
         #[cfg(all(windows, feature = "diagnostics"))]
         asked: Mutex::new(Vec::new()),
+        #[cfg(feature = "vk")]
+        vk,
     });
     object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
 }
@@ -108,9 +126,17 @@ impl Drop for Kept {
     }
 }
 pub(crate) extern "system" fn completed(this: This) -> u64 {
+    #[cfg(feature = "vk")]
+    if let Some(vk) = &fence(this).vk {
+        return vk.value();
+    }
     fence(this).value.load(Ordering::Acquire)
 }
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
+    #[cfg(feature = "vk")]
+    if let Some(vk) = &fence(this).vk {
+        return vk.set_event_on_completion(value, event);
+    }
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     if fence.value.load(Ordering::Acquire) >= value {
@@ -156,6 +182,9 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
 /// Moves the fence to `value` and sets the events that waited for it.
 pub(crate) fn set(this: This, value: u64) {
     let fence = fence(this);
+    // A vk fence moves through the backend's `cpu_signal` and the card.
+    #[cfg(feature = "vk")]
+    debug_assert!(fence.vk.is_none(), "fence::set reached with a vk fence");
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     fence.value.store(value, Ordering::Release);
     #[cfg(windows)]
@@ -171,6 +200,10 @@ pub(crate) fn set(this: This, value: u64) {
     });
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
+    #[cfg(feature = "vk")]
+    if let Some(vk) = &fence(this).vk {
+        return vk.cpu_signal(value);
+    }
     set(this, value);
     // A queue may have waited for it: what it held runs now.
     #[cfg(windows)]
@@ -183,6 +216,10 @@ extern "system" fn creation_flags(this: This) -> u32 {
 }
 /// Where the value lives (GPU addresses are CPU addresses).
 extern "system" fn gpu_address(this: This) -> u64 {
+    #[cfg(feature = "vk")]
+    if let Some(vk) = &fence(this).vk {
+        return vk.address();
+    }
     (&raw const fence(this).value) as u64
 }
 

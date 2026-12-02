@@ -38,6 +38,10 @@ struct Queue {
     /// reached, in order; it runs when the fence gets there.
     #[cfg(windows)]
     held: std::sync::Mutex<Vec<Held>>,
+    /// `VICTORY_BACKEND=vk`: the queue's side in the backend (`crate::vkq`).
+    /// `None` on D3D12.
+    #[cfg(feature = "vk")]
+    vk: Option<crate::vkq::QueueVk>,
 }
 const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 
@@ -1391,6 +1395,8 @@ pub(crate) extern "system" fn create(
         desc,
         #[cfg(windows)]
         held: Default::default(),
+        #[cfg(feature = "vk")]
+        vk: crate::vkq::new_queue(desc.kind),
     });
     object::hand_out(QUEUE, queue, iid, &QUEUE_IIDS, out)
 }
@@ -1437,6 +1443,11 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     )
 }
 extern "system" fn release(this: This) -> u32 {
+    // Under vk the backend owns the queues: nothing is held here.
+    #[cfg(feature = "vk")]
+    if queue(this).vk.is_some() {
+        return object::release_boxed::<Queue>(this);
+    }
     // The last reference: submissions made on the queue are in its line
     // (`VICTORY_ECL_ASYNC`), what the line holds runs, and the queue leaves
     // the waiting list; then a run of the lines that took the list before
@@ -1462,6 +1473,12 @@ extern "system" fn release(this: This) -> u32 {
 /// Runs the lists' host lists and waits for them (decision 0007). A queue
 /// that waits for a fence keeps them until the fence is reached.
 extern "system" fn execute(this: This, count: u32, lists: *const This) {
+    // Under vk, before the relay, the deferred lists and the host: the lists
+    // carry no recording until P5, so they are counted and nothing runs.
+    #[cfg(feature = "vk")]
+    if !this.is_null() && queue(this).vk.is_some() && crate::vkq::execute(count, lists) {
+        return;
+    }
     #[cfg(windows)]
     let started = std::time::Instant::now();
     execute_now(this, count, lists);
@@ -1683,6 +1700,14 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
     }
+    // Under vk this comes before every D3D12 line below: the signal is
+    // ordered behind the queue's work on the card, never set at the call.
+    #[cfg(feature = "vk")]
+    if !this.is_null() {
+        if let Some(vk) = &queue(this).vk {
+            return crate::vkq::signal(vk, fence, value);
+        }
+    }
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::fence::pace::signal_called(fence as usize, value);
     #[cfg(windows)]
@@ -1724,6 +1749,13 @@ pub(crate) fn signal_for_test(this: This, fence: This, value: u64) -> HRESULT {
 extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
+    }
+    // Under vk the queue holds what it is given next on the card.
+    #[cfg(feature = "vk")]
+    if !this.is_null() {
+        if let Some(vk) = &queue(this).vk {
+            return crate::vkq::wait(vk, fence, value);
+        }
     }
     #[cfg(windows)]
     if !this.is_null() {

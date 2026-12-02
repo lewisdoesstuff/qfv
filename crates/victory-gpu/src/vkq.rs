@@ -1,0 +1,590 @@
+//! The vk side of the title's fences and queues (`VICTORY_BACKEND=vk`, work
+//! package P1; `victory-notes/vk/WORK-PACKAGES.md`, `frontend-surface-2026-12-02.md`
+//! §3.3, §3.4).
+//!
+//! `fence.rs` and `queue.rs` call in here at the start of each entry point,
+//! before any D3D12 line, when the object they were called on is a vk one:
+//! a fence made while the vk backend existed holds a [`FenceVk`] (a slot of
+//! the backend's title-fence slab), a queue a [`QueueVk`] (its
+//! `submit::QueueKind`). Both are made once, at creation, so the calls
+//! after that never look for the backend again (the title spins on
+//! `GetCompletedValue`).
+//!
+//! What is not here: command lists (P5: `ExecuteCommandLists` counts the
+//! lists and runs nothing), timestamps (P7), page mappings (P2), present
+//! (P8).
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
+use std::sync::{Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use victory_vk::backend::Backend;
+use victory_vk::submit::{FenceSlot, GpuEpoch, QueueKind};
+
+use crate::object::{E_OUTOFMEMORY, HRESULT, S_OK, This};
+
+/// `E_FAIL`: a fence or queue the vk backend does not know.
+pub(crate) const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
+
+/// How often a blocking `SetEventOnCompletion` says it is still waiting.
+const WAIT_SAYS: Duration = Duration::from_secs(2);
+
+/// The vk backend, when this process runs on it and it was made.
+fn active() -> Option<&'static Backend> {
+    if crate::backend::selected() != crate::backend::Backend::Vk {
+        return None;
+    }
+    crate::backend::vk()
+}
+
+/// A title fence under vk: a slot of the backend's slab and the epoch of the
+/// fence's last queue signal.
+pub(crate) struct FenceVk {
+    b: &'static Backend,
+    slot: FenceSlot,
+    /// The latest epoch a queue `Signal` of this fence was given: the slot
+    /// is reused only once every queue has passed it.
+    last: Mutex<GpuEpoch>,
+}
+
+/// A slot for a new fence at `initial`: `Ok(None)` when the title's calls do
+/// not go to the vk backend (this process is on D3D12, or the backend was
+/// not made), `Err` when the slab is empty.
+pub(crate) fn new_fence(initial: u64) -> Result<Option<FenceVk>, HRESULT> {
+    let Some(b) = active() else {
+        return Ok(None);
+    };
+    match b.fences.take(initial) {
+        Ok(slot) => Ok(Some(FenceVk {
+            b,
+            slot,
+            last: Mutex::new(GpuEpoch::default()),
+        })),
+        Err(e) => {
+            tracing::error!(error = %e, "vk: no slot for a new fence");
+            Err(E_OUTOFMEMORY)
+        }
+    }
+}
+
+impl FenceVk {
+    /// `GetCompletedValue`.
+    pub(crate) fn value(&self) -> u64 {
+        self.slot.value()
+    }
+
+    /// `GetGPUVirtualAddress`: where the title reads the 8-byte value (the
+    /// slot's host mapping; the card writes it through `slot.gpu`).
+    pub(crate) fn address(&self) -> u64 {
+        self.slot.cpu as usize as u64
+    }
+
+    /// The CPU `Signal`: stores the value, lets held queue work go and wakes
+    /// waiters.
+    pub(crate) fn cpu_signal(&self, value: u64) -> HRESULT {
+        self.b.submit.cpu_signal(&self.slot, value);
+        S_OK
+    }
+
+    /// A queue signal of this fence was given `epoch`.
+    fn signalled_at(&self, epoch: GpuEpoch) {
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        *last = last.max(&epoch);
+    }
+
+    /// `SetEventOnCompletion`. With an event: it is set once the value is
+    /// reached (at once if it is). With a null event the call blocks until
+    /// it is reached (D3D12's contract), saying so every 2 s.
+    pub(crate) fn set_event_on_completion(
+        &self,
+        value: u64,
+        event: *mut std::ffi::c_void,
+    ) -> HRESULT {
+        if !event.is_null() {
+            self.b
+                .submit
+                .on_completion(&self.slot, value, event as usize);
+            return S_OK;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.b.submit.on_completion_fn(
+            &self.slot,
+            value,
+            Box::new(move || {
+                let _ = tx.send(());
+            }),
+        );
+        let started = Instant::now();
+        loop {
+            match rx.recv_timeout(WAIT_SAYS) {
+                Ok(()) => return S_OK,
+                Err(RecvTimeoutError::Timeout) => tracing::warn!(
+                    value,
+                    now = self.slot.value(),
+                    waited_s = started.elapsed().as_secs(),
+                    "vk: a fence wait without an event is still blocked"
+                ),
+                Err(RecvTimeoutError::Disconnected) => {
+                    tracing::error!(value, "vk: the fence wait was dropped");
+                    return E_FAIL;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for FenceVk {
+    /// The title's last reference: the slot is reused once the fence's last
+    /// signal has passed on every queue.
+    fn drop(&mut self) {
+        let last = *self.last.lock().unwrap_or_else(|e| e.into_inner());
+        self.b
+            .fences
+            .give_back(self.slot, last, self.b.submit.retire());
+    }
+}
+
+/// A title queue under vk.
+pub(crate) struct QueueVk {
+    b: &'static Backend,
+    kind: QueueKind,
+}
+
+/// The vk queue of a title queue of D3D12 list type `kind`: `None` when the
+/// title's calls do not go to the vk backend.
+pub(crate) fn new_queue(kind: u32) -> Option<QueueVk> {
+    let b = active()?;
+    Some(QueueVk {
+        b,
+        kind: map_kind(kind),
+    })
+}
+
+/// 0 (direct) is the graphics queue, 2 compute; the copy queue (1 as the
+/// surface note has it, 3 as D3D12 numbers it) goes to the transfer queue.
+/// The title is not seen to make one, so it is said once.
+fn map_kind(kind: u32) -> QueueKind {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    match kind {
+        0 => QueueKind::Graphics,
+        2 => QueueKind::Compute,
+        other => {
+            if !SAID.swap(true, Ordering::Relaxed) {
+                tracing::info!(kind = other, "vk: a queue that is not direct or compute");
+            }
+            if other == 1 || other == 3 {
+                QueueKind::Transfer
+            } else {
+                QueueKind::Graphics
+            }
+        }
+    }
+}
+
+/// The fence's vk side, or the failure to hand back: a fence made before the
+/// backend existed is not one the backend can signal or wait for.
+fn fence_of<'a>(fence: This, what: &str) -> Result<&'a FenceVk, HRESULT> {
+    crate::fence::vk_of(fence).ok_or_else(|| {
+        tracing::error!(what, "vk: a fence that is not a vk fence");
+        E_FAIL
+    })
+}
+
+/// Queue `Signal` / `SignalX`: after what the queue holds before it, the
+/// card stores the value in the fence's slot.
+pub(crate) fn signal(q: &QueueVk, fence: This, value: u64) -> HRESULT {
+    let f = match fence_of(fence, "Signal") {
+        Ok(f) => f,
+        Err(hr) => return hr,
+    };
+    match q
+        .b
+        .submit
+        .signal_title_fence(&q.b.dev, q.kind, &f.slot, value)
+    {
+        Ok(epoch) => {
+            f.signalled_at(epoch);
+            S_OK
+        }
+        Err(e) => {
+            tracing::error!(error = %e, value, "vk: queue Signal failed");
+            E_FAIL
+        }
+    }
+}
+
+/// Queue `Wait`: the queue holds what it is given next until the fence
+/// reaches the value.
+pub(crate) fn wait(q: &QueueVk, fence: This, value: u64) -> HRESULT {
+    let f = match fence_of(fence, "Wait") {
+        Ok(f) => f,
+        Err(hr) => return hr,
+    };
+    match q.b.submit.wait_title_fence(q.kind, &f.slot, value) {
+        Ok(()) => S_OK,
+        Err(e) => {
+            tracing::error!(error = %e, value, "vk: queue Wait failed");
+            E_FAIL
+        }
+    }
+}
+
+/// Lists given to `ExecuteCommandLists[X]` under vk, counted until P5 gives
+/// them a recording.
+static LISTS: AtomicU64 = AtomicU64::new(0);
+
+/// `ExecuteCommandLists[X]`: whether the vk backend took the call (it runs
+/// nothing yet: the lists carry no recording until P5).
+pub(crate) fn execute(count: u32, lists: *const This) -> bool {
+    if active().is_none() {
+        return false;
+    }
+    if !lists.is_null() {
+        LISTS.fetch_add(u64::from(count), Ordering::Relaxed);
+    }
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        tracing::warn!(count, "vk: lists not recorded yet: P5");
+    }
+    true
+}
+
+/// Lists counted by [`execute`].
+#[cfg(test)]
+fn lists_counted() -> u64 {
+    LISTS.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::c_void;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+    use super::*;
+    use crate::fence::FENCE_IIDS;
+    use crate::object::slot;
+    use crate::queue::for_tests::{execute_lists, queue};
+
+    /// Runs the test in a child with the vk backend (it is latched once per
+    /// process). `true` in the child, where the test does its work. Run
+    /// through `gpu-test.sh` (it sets `VICTORY_GPU_LOCK`, which the child
+    /// inherits).
+    fn in_vk(name: &str) -> bool {
+        if crate::backend::selected() == crate::backend::Backend::Vk {
+            return true;
+        }
+        crate::test_child::run_in_child(
+            "vkq",
+            &["vkq::tests::gpu_vk_"],
+            &[("VICTORY_BACKEND", "vk"), ("VICTORY_VK_VVL", "1")],
+            &format!("{name}: the backend is chosen once per process"),
+        );
+        false
+    }
+
+    /// In the child: the vk backend exists, so fences and queues are vk ones.
+    fn backend() -> &'static Backend {
+        crate::backend::vk().expect("the vk backend is made in the child")
+    }
+
+    /// The validation layer saw nothing wrong.
+    fn vvl_clean() {
+        let (errors, _warnings, first) = victory_vk::device::take_messages();
+        assert_eq!(errors, 0, "validation errors: {first:?}");
+    }
+
+    fn fence(initial: u64) -> This {
+        let mut f = std::ptr::null();
+        assert_eq!(
+            crate::fence::create(std::ptr::null(), initial, 0, &FENCE_IIDS[0], &mut f),
+            S_OK
+        );
+        assert!(crate::fence::vk_of(f).is_some(), "a vk fence");
+        f
+    }
+
+    // The old layouts (the title's newer ones are not on in a test process).
+    fn completed(f: This) -> u64 {
+        slot::<extern "system" fn(This) -> u64>(f, 0x40)(f)
+    }
+    fn on_completion(f: This, value: u64, event: *mut c_void) -> HRESULT {
+        slot::<extern "system" fn(This, u64, *mut c_void) -> HRESULT>(f, 0x48)(f, value, event)
+    }
+    fn cpu_signal(f: This, value: u64) -> HRESULT {
+        slot::<extern "system" fn(This, u64) -> HRESULT>(f, 0x50)(f, value)
+    }
+    fn address_of(f: This) -> u64 {
+        slot::<extern "system" fn(This) -> u64>(f, 0x60)(f)
+    }
+    fn release(o: This) -> u32 {
+        slot::<extern "system" fn(This) -> u32>(o, 0x10)(o)
+    }
+    fn queue_signal(q: This, f: This, value: u64) -> HRESULT {
+        slot::<extern "system" fn(This, This, u64) -> HRESULT>(q, 0x70)(q, f, value)
+    }
+    fn queue_wait(q: This, f: This, value: u64) -> HRESULT {
+        slot::<extern "system" fn(This, This, u64) -> HRESULT>(q, 0x78)(q, f, value)
+    }
+    fn queue_signal_x(q: This, f: This, value: u64) -> HRESULT {
+        slot::<extern "system" fn(This, This, u64, *const u8, *const u8) -> HRESULT>(q, 0x100)(
+            q,
+            f,
+            value,
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    }
+
+    /// What the title reads at the fence's address.
+    fn read_at(address: u64) -> u64 {
+        // SAFETY: the fence's slot, 8-aligned, alive while the fence is.
+        unsafe { (*(address as *const AtomicU64)).load(Ordering::Acquire) }
+    }
+
+    /// A manual-reset event.
+    fn event() -> *mut c_void {
+        // SAFETY: a plain unnamed event.
+        let e = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        assert!(!e.is_null());
+        e
+    }
+    fn is_set(e: *mut c_void, ms: u32) -> bool {
+        // SAFETY: our event.
+        unsafe { WaitForSingleObject(e, ms) == WAIT_OBJECT_0 }
+    }
+    fn close(e: *mut c_void) {
+        // SAFETY: our event, not waited for any more.
+        unsafe { CloseHandle(e) };
+    }
+
+    /// Whether `done` became true within `limit` (polled).
+    fn within(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+        let start = Instant::now();
+        loop {
+            if done() {
+                return true;
+            }
+            if start.elapsed() >= limit {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Whether `held` stayed true for all of `span`.
+    fn stays(span: Duration, mut held: impl FnMut() -> bool) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < span {
+            if !held() {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        held()
+    }
+
+    /// `SetEventOnCompletion(value, null)` on another thread: its result
+    /// arrives on the channel when the call returns.
+    fn blocking_wait(f: This, value: u64) -> mpsc::Receiver<HRESULT> {
+        let (tx, rx) = mpsc::channel();
+        let at = f as usize;
+        std::thread::spawn(move || {
+            let _ = tx.send(on_completion(at as This, value, std::ptr::null_mut()));
+        });
+        rx
+    }
+
+    // P1, main 12-02: a fence under vk reads its value from the slab slot,
+    // at the address the title gets; events fire for the values they were
+    // registered for and for no others; an event-less wait blocks until a CPU
+    // signal reaches it.
+    #[test]
+    fn gpu_vk_fence_values_events_and_address() {
+        if !in_vk("gpu_vk_fence_values_events_and_address") {
+            return;
+        }
+        backend();
+        let f = fence(1);
+        assert_eq!(completed(f), 1);
+        let at = address_of(f);
+        assert_ne!(at, 0);
+        assert_eq!(read_at(at), 1, "the title reads the value at the address");
+
+        let (e5, e9) = (event(), event());
+        assert_eq!(on_completion(f, 5, e5), S_OK);
+        assert_eq!(on_completion(f, 9, e9), S_OK);
+        assert!(!is_set(e5, 50) && !is_set(e9, 0), "neither is reached yet");
+        assert_eq!(cpu_signal(f, 5), S_OK);
+        assert!(is_set(e5, 1000), "the event for 5 fires on a signal of 5");
+        assert!(!is_set(e9, 200), "the event for 9 does not");
+        assert_eq!(completed(f), 5);
+        assert_eq!(read_at(at), 5);
+
+        // A value already reached sets the event at once.
+        let again = event();
+        assert_eq!(on_completion(f, 5, again), S_OK);
+        assert!(is_set(again, 1000));
+
+        // No event: blocks until the value is reached.
+        let reached = blocking_wait(f, 5);
+        assert_eq!(
+            reached.recv_timeout(Duration::from_secs(2)),
+            Ok(S_OK),
+            "a value already reached returns at once"
+        );
+        let blocked = blocking_wait(f, 7);
+        assert_eq!(
+            blocked.recv_timeout(Duration::from_millis(200)),
+            Err(RecvTimeoutError::Timeout),
+            "the wait for 7 blocks while the fence is at 5"
+        );
+        assert_eq!(cpu_signal(f, 7), S_OK);
+        assert_eq!(
+            blocked.recv_timeout(Duration::from_secs(2)),
+            Ok(S_OK),
+            "the wait for 7 returns after a signal of 7"
+        );
+        assert!(!is_set(e9, 0));
+        assert_eq!(cpu_signal(f, 9), S_OK);
+        assert!(is_set(e9, 1000), "the event for 9 fires on 9");
+
+        for e in [e5, e9, again] {
+            close(e);
+        }
+        assert_eq!(release(f), 0);
+        vvl_clean();
+    }
+
+    // P1, main 12-02, the fallback check: a queue that waits for F1 >= 1 and
+    // then signals F2 = 1 must not set F2 before F1 is signalled. Either
+    // D3D12 fallback (`fence::signal` at the call, an early `S_OK` of `wait`)
+    // would have F2 at 1 at once.
+    #[test]
+    fn gpu_vk_queue_signal_is_ordered_behind_a_wait() {
+        if !in_vk("gpu_vk_queue_signal_is_ordered_behind_a_wait") {
+            return;
+        }
+        backend();
+        let q = queue(0);
+        let (f1, f2) = (fence(0), fence(0));
+        let event = event();
+        assert_eq!(on_completion(f2, 1, event), S_OK);
+        assert_eq!(queue_wait(q, f1, 1), S_OK);
+        assert_eq!(queue_signal(q, f2, 1), S_OK);
+        assert!(
+            stays(Duration::from_millis(200), || completed(f2) == 0),
+            "F2 stays 0 while the queue waits for F1"
+        );
+        assert!(!is_set(event, 0), "F2's event does not fire");
+        assert_eq!(cpu_signal(f1, 1), S_OK);
+        assert!(
+            within(Duration::from_secs(1), || completed(f2) == 1),
+            "F2 reaches 1 after F1's signal"
+        );
+        assert!(is_set(event, 1000), "and its event fires");
+
+        close(event);
+        for o in [f1, f2, q] {
+            assert_eq!(release(o), 0);
+        }
+        vvl_clean();
+    }
+
+    // P1, main 12-02: two queues order work between themselves through a
+    // title fence. Compute waits for F >= 3 and then signals G = 1, and is
+    // given the work before graphics signals F: G stays 0 until F is 3.
+    #[test]
+    fn gpu_vk_two_queues_signal_and_wait() {
+        if !in_vk("gpu_vk_two_queues_signal_and_wait") {
+            return;
+        }
+        backend();
+        let (graphics, compute) = (queue(0), queue(2));
+        let (f, g) = (fence(0), fence(0));
+        assert_eq!(queue_wait(compute, f, 3), S_OK);
+        assert_eq!(queue_signal(compute, g, 1), S_OK);
+        assert!(
+            stays(Duration::from_millis(200), || completed(g) == 0),
+            "G stays 0 while compute waits for F"
+        );
+        // SignalX on the graphics queue, behind nothing.
+        assert_eq!(queue_signal_x(graphics, f, 3), S_OK);
+        assert!(
+            within(Duration::from_secs(2), || completed(f) == 3),
+            "graphics sets F to 3"
+        );
+        assert!(
+            within(Duration::from_secs(2), || completed(g) == 1),
+            "compute passes its wait and sets G"
+        );
+
+        // The lists of ExecuteCommandLists are counted and nothing runs.
+        let before = lists_counted();
+        let lists = [std::ptr::null::<crate::object::Object>(); 2];
+        execute_lists(graphics, &lists);
+        assert_eq!(lists_counted() - before, 2);
+
+        for o in [f, g, graphics, compute] {
+            assert_eq!(release(o), 0);
+        }
+        vvl_clean();
+    }
+
+    // P1, main 12-02: a fence's slot goes back to the slab once its signal
+    // has passed, so creating and releasing twice the slab's size, each
+    // signalled, never runs it dry.
+    #[test]
+    fn gpu_vk_released_fence_slots_come_back() {
+        if !in_vk("gpu_vk_released_fence_slots_come_back") {
+            return;
+        }
+        let b = backend();
+        let q = queue(0);
+        // The slots of the earlier tests' fences may still be on their way
+        // back: wait until the count stops moving.
+        let mut start = b.fences.free();
+        assert!(
+            within(Duration::from_secs(5), || {
+                std::thread::sleep(Duration::from_millis(100));
+                let now = b.fences.free();
+                let settled = now == start;
+                start = now;
+                settled
+            }),
+            "the free slots settle"
+        );
+        assert!(start >= 64, "a slab of {start} slots");
+        // Rounds of 1024 (or a quarter of the slab): the slots of a round
+        // come back before the next one needs them.
+        let round = (start / 4).clamp(1, 1024);
+        let mut made = 0;
+        while made < 2 * start {
+            let fences: Vec<This> = (0..round).map(|_| fence(0)).collect();
+            for &f in &fences {
+                assert_eq!(queue_signal(q, f, 1), S_OK);
+            }
+            assert!(
+                within(Duration::from_secs(10), || fences
+                    .iter()
+                    .all(|&f| completed(f) == 1)),
+                "the round's signals reach the fences"
+            );
+            for f in fences {
+                assert_eq!(release(f), 0);
+            }
+            made += round;
+            assert!(
+                within(Duration::from_secs(2), || b.fences.free() >= start),
+                "round {}: {} of {start} slots are free",
+                made / round,
+                b.fences.free()
+            );
+        }
+        assert!(made >= 2 * start);
+        assert_eq!(release(q), 0);
+        vvl_clean();
+    }
+}
