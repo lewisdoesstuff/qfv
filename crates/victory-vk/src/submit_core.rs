@@ -66,6 +66,8 @@ pub(crate) enum Work {
     Signal { slot: FenceSlot, value: u64 },
     /// A queue-level wait with nothing else.
     Nothing,
+    /// The title's flip `id` (the driver keeps what it blits and presents).
+    Present { id: u64 },
 }
 
 /// One title operation on a queue, with its reserved timeline value.
@@ -305,7 +307,7 @@ impl Core {
                         at: it.value,
                     });
             }
-            Work::Nothing => {}
+            Work::Nothing | Work::Present { .. } => {}
         }
     }
 

@@ -8,6 +8,8 @@
 
 use std::sync::Arc;
 
+use ash::vk;
+
 use crate::addr::AddrTable;
 use crate::desc::{Heap, SamplerHeap, StridesTable, ViewCache};
 use crate::device::Device;
@@ -18,7 +20,7 @@ use crate::mem::sparse::SparsePool;
 use crate::mem::staging::StagingRing;
 use crate::shader::cache::Cache;
 use crate::shader::pipeline::{CompilePool, Layouts};
-use crate::submit::{FenceSlab, Submitter};
+use crate::submit::{FenceSlab, QueueKind, Submitter};
 use crate::sync::Prelude;
 
 /// Start-up settings (from the frontend's env and config).
@@ -72,6 +74,56 @@ pub struct Backend {
     pub arenas: Arc<crate::list::CmdArenaPool>,
     pub writer: Arc<crate::list::ValueWriter>,
     pub submit: Submitter,
+    /// The title's window and its flips (`attach_window`, `present`).
+    pub flip: std::sync::Mutex<Option<Flip>>,
+}
+
+/// How long `present` waits for frame N-2 (pacing) or for every flip (a
+/// re-make) before it skips the flip.
+const FLIP_WAIT_NS: u64 = 5_000_000_000;
+/// How long `present` waits for a swapchain image.
+const ACQUIRE_NS: u64 = 2_000_000_000;
+
+/// The swapchain on the title's window and its flips in flight.
+pub struct Flip {
+    sc: crate::device::present::Swapchain,
+    /// The epochs of the last flips (at most 2: R13's frames in flight).
+    frames: std::collections::VecDeque<crate::submit::GpuEpoch>,
+    /// A re-make is due (a present found the swapchain out of date, or one
+    /// that was due could not wait for the flips in flight).
+    stale: bool,
+    /// Per source format: (blit source, linear filter).
+    formats: std::collections::HashMap<i32, (bool, bool)>,
+}
+
+impl Flip {
+    /// The swapchain's images' size and format.
+    pub fn extent(&self) -> vk::Extent2D {
+        self.sc.extent
+    }
+
+    pub fn format(&self) -> vk::Format {
+        self.sc.format
+    }
+}
+
+/// The title's back buffer for a flip: an image in `GENERAL` (its first
+/// mip and layer is shown), and what keeps it alive until the flip has run.
+pub struct FlipSource {
+    pub image: vk::Image,
+    pub extent: vk::Extent2D,
+    pub format: vk::Format,
+    pub keep: Option<Box<dyn std::any::Any + Send + Sync>>,
+}
+
+/// What `present` did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Presented {
+    /// The flip is queued (held behind held title work, if any); it passes
+    /// at this epoch.
+    Queued(crate::submit::GpuEpoch),
+    /// Not shown, and why (nothing was acquired or submitted).
+    Skipped(&'static str),
 }
 
 // SAFETY: the raw pointers inside (mapped heaps, slabs) point at memory that
@@ -199,6 +251,7 @@ impl Backend {
             arenas,
             writer,
             submit,
+            flip: std::sync::Mutex::new(None),
         })
     }
 
@@ -264,11 +317,143 @@ impl Backend {
         self.submit.set_release_hook(hook)
     }
 
-    /// The title's flip: acquire, blit, present (`device::present`), then
-    /// the pacing (R13: wait for frame N−2's epoch) and the bench's
-    /// `presented()` hook (re-review 2 E2f: pacing lives here, not in the
-    /// swapchain).
-    pub fn present(&self, frame: u32) -> Result<()> {
-        todo!("vk-lead: integration")
+    /// The swapchain on the title's window (`extent` when the surface leaves
+    /// the size to it). A swapchain already attached is dropped first, once
+    /// its flips have passed (the device idled under the submitter's lock).
+    pub fn attach_window(
+        &self,
+        window: crate::platform::Window,
+        extent: vk::Extent2D,
+        vsync: bool,
+    ) -> Result<()> {
+        let mut g = self.flip.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(old) = g.take() {
+            let dev = &self.dev;
+            self.submit
+                .handle()
+                .with_idle(|| old.sc.destroy_idle(dev))?;
+        }
+        let sc = crate::device::present::Swapchain::new(&self.dev, window, extent, vsync)?;
+        *g = Some(Flip {
+            sc,
+            frames: std::collections::VecDeque::new(),
+            stale: false,
+            formats: std::collections::HashMap::new(),
+        });
+        Ok(())
+    }
+
+    /// Drops the swapchain (the title's window goes), once its flips have
+    /// passed (the device idled under the submitter's lock).
+    pub fn detach_window(&self) -> Result<()> {
+        let mut g = self.flip.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(old) = g.take() {
+            let dev = &self.dev;
+            self.submit
+                .handle()
+                .with_idle(|| old.sc.destroy_idle(dev))?;
+        }
+        Ok(())
+    }
+
+    /// The title's flip of `src` (frame `frame`), in the graphics queue's
+    /// order: the pacing (R13: frame N-2's flip has passed before N
+    /// acquires, which also frees the acquire semaphore N reuses), a re-make
+    /// if a present found the swapchain out of date, the acquire, then the
+    /// blit and present as one submitter item (held behind held title work
+    /// like any item; `Submitter::present`). The bench's `presented()` hook
+    /// is the caller's (re-review 2 E2f: pacing lives here, not in the
+    /// swapchain). Never blocks without a limit: a wait that runs out skips
+    /// the flip.
+    pub fn present(&self, frame: u32, src: FlipSource) -> Result<Presented> {
+        use crate::device::present::{Acquired, PresentOp};
+        let mut g = self.flip.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(f) = g.as_mut() else {
+            return Ok(Presented::Skipped("no window"));
+        };
+        let h = self.submit.handle();
+        while f.frames.len() >= 2 {
+            if !h.wait_epoch(f.frames[0], FLIP_WAIT_NS)? {
+                return Ok(Presented::Skipped("frame N-2 did not pass"));
+            }
+            f.frames.pop_front();
+        }
+        if self.submit.take_stale() {
+            f.stale = true;
+        }
+        let (blit_src, linear) = *f.formats.entry(src.format.as_raw()).or_insert_with(|| {
+            // SAFETY: a plain query of the physical device.
+            let p = unsafe {
+                self.dev
+                    .instance
+                    .get_physical_device_format_properties(self.dev.pdev, src.format)
+            };
+            let o = p.optimal_tiling_features;
+            (
+                o.contains(vk::FormatFeatureFlags::BLIT_SRC),
+                o.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR),
+            )
+        });
+        if !blit_src {
+            return Ok(Presented::Skipped(
+                "the back buffer's format cannot be blitted",
+            ));
+        }
+        let mut tries = 0;
+        let (index, acquired) = loop {
+            if f.stale {
+                // Nothing may still name the old images: every flip passes
+                // first.
+                if let Some(&last) = f.frames.back()
+                    && !h.wait_epoch(last, FLIP_WAIT_NS)?
+                {
+                    return Ok(Presented::Skipped("the flips in flight did not pass"));
+                }
+                let (dev, sc) = (&self.dev, &mut f.sc);
+                self.submit
+                    .handle()
+                    .with_idle(|| sc.remake_idle(dev, Some(src.extent)))??;
+                f.frames.clear();
+                f.stale = false;
+            }
+            match f.sc.acquire_within(&self.dev, ACQUIRE_NS)? {
+                Acquired::Image(i, s) => break (i, s),
+                Acquired::OutOfDate if tries == 0 => {
+                    tries += 1;
+                    f.stale = true;
+                }
+                Acquired::OutOfDate => {
+                    return Ok(Presented::Skipped("the swapchain stays out of date"));
+                }
+                Acquired::Timeout => return Ok(Presented::Skipped("no swapchain image in time")),
+            }
+        };
+        let dst_extent = f.sc.extent;
+        let same = src.extent == dst_extent;
+        let op = PresentOp {
+            src: src.image,
+            src_extent: src.extent,
+            dst: f.sc.images[index as usize],
+            dst_extent,
+            filter: if !same && linear {
+                vk::Filter::LINEAR
+            } else {
+                vk::Filter::NEAREST
+            },
+            swapchain: f.sc.swapchain,
+            index,
+            acquired,
+            done: f.sc.render_done[index as usize],
+        };
+        let e = self.submit.present(QueueKind::Graphics, op, src.keep)?;
+        f.frames.push_back(e);
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!(
+                "victory-vk: first flip queued (frame {frame}, {}x{}, {:?})",
+                dst_extent.width, dst_extent.height, f.sc.format
+            );
+        }
+        Ok(Presented::Queued(e))
     }
 }

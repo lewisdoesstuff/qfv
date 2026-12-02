@@ -545,6 +545,9 @@ struct State {
     /// bind (rung 0.5, 12-02: graphics 23 waited on transfer 9, which waited
     /// on graphics 23).
     sent: [u64; 3],
+    /// Flips pushed and not yet given to Vulkan, by id (`Work::Present`).
+    presents: HashMap<u64, crate::device::present::PresentOp>,
+    next_present: u64,
 }
 
 /// The epoch of value `v` on queue `qi`: `v` there, and what the other two
@@ -652,6 +655,13 @@ struct Shared {
     /// bytes (core review L6d; `Engine::read_for_wait`). Called by the
     /// watcher off the lock only.
     wait_read: std::sync::OnceLock<TitleRead>,
+    /// The swapchain functions (the first flip loads them).
+    swapchain_fns: std::sync::OnceLock<ash::khr::swapchain::Device>,
+    /// A present found the swapchain suboptimal or out of date.
+    stale: AtomicBool,
+    /// Flips presented, and presents that failed (not lost).
+    flips: AtomicU64,
+    flip_errors: AtomicU64,
 }
 
 impl Shared {
@@ -660,6 +670,52 @@ impl Shared {
             0 => self.queues.graphics,
             1 => self.queues.compute,
             _ => self.queues.transfer,
+        }
+    }
+
+    /// `vkQueuePresentKHR` of `op` on queue `qi` (under the lock, right
+    /// after the submit that signals `op.done`). Suboptimal or out of date
+    /// marks the swapchain stale for the next `Backend::present`; a lost
+    /// device fails the submitter; anything else is counted and skipped.
+    fn queue_present(&self, qi: usize, op: &crate::device::present::PresentOp) -> Result<()> {
+        let fns = self
+            .swapchain_fns
+            .get_or_init(|| ash::khr::swapchain::Device::new(&self.dev.instance, &self.dev.device));
+        let waits = [op.done];
+        let swaps = [op.swapchain];
+        let indices = [op.index];
+        let info = vk::PresentInfoKHR::default()
+            .wait_semaphores(&waits)
+            .swapchains(&swaps)
+            .image_indices(&indices);
+        // SAFETY: the queue is used under the submitter's lock; the swapchain
+        // and the semaphore are live (`Backend::present` re-makes or drops a
+        // swapchain only once its flips have passed), and `info` and its
+        // arrays outlive the call.
+        match unsafe { fns.queue_present(self.queue(qi), &info) } {
+            Ok(false) => {
+                self.flips.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                self.flips.fetch_add(1, Ordering::Relaxed);
+                self.stale.store(true, Ordering::Release);
+                Ok(())
+            }
+            Err(vk::Result::ERROR_DEVICE_LOST) => Err(Error::vk(
+                "vkQueuePresentKHR",
+                vk::Result::ERROR_DEVICE_LOST,
+            )),
+            Err(r) => {
+                self.flip_errors.fetch_add(1, Ordering::Relaxed);
+                self.stale.store(true, Ordering::Release);
+                static SAID: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !SAID.swap(true, Ordering::Relaxed) {
+                    eprintln!("victory-vk: a present failed: {r:?} (said once)");
+                }
+                Ok(())
+            }
         }
     }
 
@@ -882,6 +938,12 @@ impl Shared {
                     end(d, cb)?;
                     extra[i] = cb;
                 }
+                Work::Present { id } => {
+                    let cb = sc.next(d)?;
+                    crate::device::present::record_flip(d, cb, &st.presents[&id]);
+                    end(d, cb)?;
+                    extra[i] = cb;
+                }
                 _ => {}
             }
         }
@@ -899,6 +961,21 @@ impl Shared {
                 }
             }
             debug_assert!(i == 0 || p.wait.is_none(), "a batch ends before a wait");
+            let mut s = vec![sem(self.tl[qi].semaphore, p.item.value)];
+            if let Work::Present { id } = p.item.work {
+                // The swapchain image is ready (binary; only the blit waits).
+                let op = &st.presents[&id];
+                w.push(
+                    vk::SemaphoreSubmitInfo::default()
+                        .semaphore(op.acquired)
+                        .stage_mask(crate::device::present::FLIP_STAGE),
+                );
+                s.push(
+                    vk::SemaphoreSubmitInfo::default()
+                        .semaphore(op.done)
+                        .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS),
+                );
+            }
             let mut c = Vec::new();
             if i == 0 {
                 c.push(vk::CommandBufferSubmitInfo::default().command_buffer(pre));
@@ -914,7 +991,7 @@ impl Shared {
             }
             waits.push(w);
             cbs.push(c);
-            signals.push([sem(self.tl[qi].semaphore, p.item.value)]);
+            signals.push(s);
         }
         let infos: Vec<vk::SubmitInfo2> = (0..b.items.len())
             .map(|i| {
@@ -933,6 +1010,14 @@ impl Shared {
             .map_err(|r| Error::vk("vkQueueSubmit2", r))?;
         let last = b.items[b.items.len() - 1].item.value;
         st.sent[qi] = last;
+        // The flips of this batch, in order, behind their blits.
+        for p in &b.items {
+            if let Work::Present { id } = p.item.work
+                && let Some(op) = st.presents.remove(&id)
+            {
+                self.queue_present(qi, &op)?;
+            }
+        }
         if let (Some(p), Some(mem)) = (prepared, &self.mem) {
             // Claimed at the lists' last reserved values (vk-mem 12-02: a
             // copy-back waits for every segment's writes); the release's
@@ -1232,6 +1317,10 @@ impl Submitter {
             staging: std::sync::OnceLock::new(),
             t0: std::time::Instant::now(),
             wait_read: std::sync::OnceLock::new(),
+            swapchain_fns: std::sync::OnceLock::new(),
+            stale: AtomicBool::new(false),
+            flips: AtomicU64::new(0),
+            flip_errors: AtomicU64::new(0),
         });
         let weak = Arc::downgrade(&sh);
         crate::sync::set_fault_dump(Box::new(move || fault_dump(&weak)));
@@ -1364,6 +1453,57 @@ impl Submitter {
         drop(st);
         drop(idle);
         r
+    }
+
+    /// The title's flip, in its queue's order (held behind held title work
+    /// like any item): `op`'s blit, then its present (`queue` must be the
+    /// graphics queue: its family presents). `keep` (the source image's
+    /// holds) drops once the flip's value passes. Returns the flip's epoch.
+    pub fn present(
+        &self,
+        queue: QueueKind,
+        op: crate::device::present::PresentOp,
+        keep: Option<Box<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<GpuEpoch> {
+        assert!(
+            matches!(queue, QueueKind::Graphics),
+            "flips go on the graphics queue"
+        );
+        let sh = &*self.sh;
+        let qi = queue as usize;
+        let mut st = lock(&sh.st);
+        sh.check(&st)?;
+        let id = st.next_present;
+        st.next_present += 1;
+        st.presents.insert(id, op);
+        let now = sh.now_ms();
+        let value = st.core.push(qi, None, Work::Present { id }, now);
+        let r = sh.pump(&mut st).map(|_| epoch_with(&st, qi, value));
+        drop(st);
+        if let (Ok(e), Some(k)) = (&r, keep) {
+            sh.retire.after(*e, Box::new(move || drop(k)));
+        }
+        r
+    }
+
+    /// Whether a present since the last call found the swapchain suboptimal
+    /// or out of date (clears it).
+    pub fn take_stale(&self) -> bool {
+        self.sh.stale.swap(false, Ordering::AcqRel)
+    }
+
+    /// Marks the swapchain stale, as a present that found it out of date
+    /// does (`Backend::present` re-makes it next).
+    pub fn mark_stale(&self) {
+        self.sh.stale.store(true, Ordering::Release);
+    }
+
+    /// Flips presented, and presents that failed (not lost).
+    pub fn flips(&self) -> (u64, u64) {
+        (
+            self.sh.flips.load(Ordering::Relaxed),
+            self.sh.flip_errors.load(Ordering::Relaxed),
+        )
     }
 
     /// The title's `Signal(fence, value)` on `queue`: after the work before
@@ -1647,6 +1787,18 @@ impl SubmitHandle {
     pub fn with_queue<R>(&self, queue: QueueKind, f: impl FnOnce(vk::Queue) -> R) -> R {
         let _st = lock(&self.sh.st);
         f(self.sh.queue(queue as usize))
+    }
+
+    /// Runs `f` with the device idle, under the submitter's lock (every
+    /// queue it owns is ours meanwhile): re-making or dropping a swapchain.
+    /// Everything handed to Vulkan waits only on values already handed, so
+    /// the wait ends without the title.
+    pub fn with_idle<R>(&self, f: impl FnOnce() -> R) -> Result<R> {
+        let _st = lock(&self.sh.st);
+        // SAFETY: the submitter's queues are used under this lock only.
+        unsafe { self.sh.dev.device.device_wait_idle() }
+            .map_err(|r| Error::vk("vkDeviceWaitIdle (flip)", r))?;
+        Ok(f())
     }
 }
 

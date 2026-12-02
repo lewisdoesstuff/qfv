@@ -13,3 +13,4 @@
 #[cfg(test)]
 mod core;
 pub(crate) mod fixture;
+mod flip;
