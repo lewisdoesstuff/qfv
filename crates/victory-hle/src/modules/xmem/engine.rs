@@ -569,21 +569,29 @@ impl State {
     /// one if the access is allowed now (another thread opened the unit
     /// since), or if this view's protection is stricter than the engine's
     /// for the page (a view mapped while the page changed hands). Then the
-    /// thread just retries; false if the access is really not allowed.
+    /// thread just retries. The engine's protection is read and this view's
+    /// fix-up applied under the engine's protect lock (`with_protection`):
+    /// read outside it, a claim's no-access could land in between and the
+    /// fix-up would open a card-owned page. If the page changed hands since
+    /// `on_touch` (now no-access, or write-guarded for a write) the thread
+    /// retries too, and its next fault takes the fetch or open path.
     fn settled(&self, addr: usize, page: PhysPage, write: bool) -> bool {
         if allowed(addr, write) {
             return true;
         }
-        let want = match (self.engine.guards.protection(page), write) {
-            (Protect::Open, _) => Protect::Open,
-            (Protect::WriteGuard, false) => Protect::WriteGuard,
-            _ => return false,
-        };
-        set_protection(&Seg {
-            at: addr & !(UNIT as usize - 1),
-            len: UNIT as usize,
-            view: 0,
-            prot: os_protection(want),
+        self.engine.with_protection(page, |now| {
+            let want = match (now, write) {
+                (Protect::Open, _) => Protect::Open,
+                (Protect::WriteGuard, false) => Protect::WriteGuard,
+                // Moved since `on_touch`: the retry faults into the engine.
+                _ => return,
+            };
+            set_protection(&Seg {
+                at: addr & !(UNIT as usize - 1),
+                len: UNIT as usize,
+                view: 0,
+                prot: os_protection(want),
+            });
         });
         true
     }
