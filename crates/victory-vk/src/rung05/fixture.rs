@@ -1152,7 +1152,7 @@ mod tests {
     #[ignore = "WP-M15: the pool window starts at 2^34, so an alias below 4 GiB has no page table entry"]
     fn vk_gpu_rung05_wp_m15_the_card_reads_a_page_through_an_alias_below_4_gib() {
         // Rung 0's finding (run 1113): the title's 32-bit heap sits at
-        // 0x5b630000, its ring split at 0x5bb30000. A page shown there, and
+        // 0x5b030000, its ring split at 0x5bb30000. A page shown there, and
         // at the fixture's own two aliases, reads the same bytes on the card
         // through each: the low alias is one more name of the page (a class
         // B home at pool offset `va`, as the glue makes it).
@@ -1185,7 +1185,9 @@ mod tests {
         let rb = f.host_buf(2 * PAGE, vk::BufferUsageFlags::TRANSFER_DST);
         {
             let mut snap = f.snapshot();
-            let low = f.resolve(&mut snap, LOW, PAGE).expect("resolve below 4 GiB");
+            let low = f
+                .resolve(&mut snap, LOW, PAGE)
+                .expect("resolve below 4 GiB");
             assert_eq!((low.arena, low.offset), (SPARSE_ARENA, pool_offset(LOW)));
             let high = f.resolve(&mut snap, f.alias(0, 0), PAGE).unwrap();
             let mut rec = f.recorder();

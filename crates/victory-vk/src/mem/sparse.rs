@@ -1073,7 +1073,7 @@ mod tests {
     }
 
     /// WP-M15: title addresses below 4 GiB (rung 0, run 1113: the title's
-    /// 185 MiB 32-bit heap sits at 0x5b630000).
+    /// 185 MiB 32-bit heap sits at 0x5b030000, its ring split at 0x5bb30000).
     mod low {
         use victory_mem::{Engine, Range};
 
@@ -1086,7 +1086,7 @@ mod tests {
         #[test]
         #[ignore = "WP-M15: the pool window starts at 2^34, so 32-bit title addresses are outside it"]
         fn vk_cpu_the_pool_window_covers_title_addresses_below_4_gib() {
-            for at in [0x1_0000u64, 0x5b63_0000, 0x5bb3_0000, 0xffff_0000] {
+            for at in [0x1_0000u64, 0x5b03_0000, 0x5bb3_0000, 0xffff_0000] {
                 assert!(
                     at >= POOL_BASE && at + PAGE <= POOL_BASE + POOL_SIZE,
                     "{at:#x} is outside the pool window [{:#x}, {:#x})",

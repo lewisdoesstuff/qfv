@@ -1512,7 +1512,8 @@ fn the_global_counters_start_at_zero() {
 // The title's 32-bit graphics heap (XMem flags 7, `address_range` gives it
 // `[0, 4 GiB)`) is one 185 MiB host placeholder reserved with kind 0x42000
 // (`MEM_RESERVE | MEM_RESERVE_PLACEHOLDER`, no 64 KiB-page bits) and protect
-// 0x1; run 1113 had it at 0x5b630000, its 0x8404 ring split at 0x5bb30000.
+// 0x1; run 1113 had its 0x8404 ring split at 0x5bb30000, so (the ring sits
+// 11 MiB into it, run 905's layout) the heap at 0x5b030000.
 // Today the glue neither calls it a placeholder (no `PAGES_64K`) nor has a
 // window for it (the pool starts at 2^34). Design:
 // victory-notes/vk/mem-M15-low-placeholders.md (option b: the pool window
@@ -1524,7 +1525,7 @@ fn the_global_counters_start_at_zero() {
 const HEAP32_KIND: u32 = 0x4_2000;
 const HEAP32_PROTECT: u32 = 0x1;
 /// Run 1113's reservation and the ring's split in it.
-const HEAP32: u64 = 0x5b63_0000;
+const HEAP32: u64 = 0x5b03_0000;
 const HEAP32_LEN: u64 = 185 * MIB;
 const HEAP32_RING: u64 = 0x5bb3_0000;
 
@@ -1637,9 +1638,7 @@ fn wp_m15_the_engine_maps_backs_binds_and_claims_a_page_below_4gib() {
     e.backed(page, backing);
     let binds = e.take_binds();
     assert!(
-        binds
-            .iter()
-            .any(|b| b.va == va && b.to == Some(backing)),
+        binds.iter().any(|b| b.va == va && b.to == Some(backing)),
         "a bind at {va:#x}: {binds:?}"
     );
     // A CPU write after the first release is pushed (the page is backed)...
