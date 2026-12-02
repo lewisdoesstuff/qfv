@@ -18,6 +18,10 @@ use ash::vk;
 use crate::error::Error;
 use crate::error::Result;
 
+/// Allocation grain: the Windows allocation granularity, and the alignment
+/// and rounding [`HostAlloc`] promises.
+const GRAIN: usize = 64 * 1024;
+
 /// A window to present to (Win32: HWND + HINSTANCE).
 #[derive(Clone, Copy, Debug)]
 pub struct Window {
@@ -122,17 +126,53 @@ mod imp {
         instance: &ash::Instance,
         window: Window,
     ) -> Result<vk::SurfaceKHR> {
-        todo!("WP-03")
+        let loader = ash::khr::win32_surface::Instance::new(entry, instance);
+        let info = vk::Win32SurfaceCreateInfoKHR::default()
+            .hinstance(window.hinstance as usize as _)
+            .hwnd(window.hwnd as usize as _);
+        // SAFETY: `entry` and `instance` are live (the caller holds them) and
+        // `info` lives across the call. The window handles are the caller's;
+        // they must outlive the surface, whose owner destroys it first.
+        unsafe { loader.create_win32_surface(&info, None) }
+            .map_err(|r| crate::error::Error::vk("vkCreateWin32SurfaceKHR", r))
     }
 
     pub fn host_alloc(len: usize, watch: bool) -> Result<HostAlloc> {
-        todo!(
-            "WP-03: VirtualAlloc(MEM_RESERVE|MEM_COMMIT|MEM_WRITE_WATCH if watch, PAGE_READWRITE)"
-        )
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+        };
+        // MEM_WRITE_WATCH (winnt.h value; not in windows-sys 0.61).
+        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+        if len == 0 {
+            return Err(crate::error::Error::Other("host_alloc: zero bytes".into()));
+        }
+        let len = len
+            .checked_next_multiple_of(GRAIN)
+            .ok_or(crate::error::Error::Exhausted("host address space"))?;
+        let mut kind = MEM_RESERVE | MEM_COMMIT;
+        if watch {
+            kind |= MEM_WRITE_WATCH;
+        }
+        // SAFETY: a new region at no fixed address, `len` bytes, read-write.
+        // The returned pointer is checked for null before any use.
+        let p = unsafe { VirtualAlloc(std::ptr::null(), len, kind, PAGE_READWRITE) };
+        if p.is_null() {
+            return Err(crate::error::Error::Exhausted("host memory (VirtualAlloc)"));
+        }
+        Ok(HostAlloc {
+            ptr: p.cast(),
+            len,
+            write_watch: watch,
+        })
     }
 
     pub fn host_free(a: HostAlloc) {
-        todo!("WP-03")
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+        // SAFETY: `a.ptr` is the base of the region `host_alloc` reserved, and
+        // `a` is consumed here, so the region is released once. MEM_RELEASE
+        // takes size 0 (the whole region).
+        let ok = unsafe { VirtualFree(a.ptr.cast(), 0, MEM_RELEASE) };
+        debug_assert!(ok != 0, "VirtualFree failed");
     }
 
     pub fn os_budget(luid: [u8; 8]) -> Option<OsBudget> {
@@ -155,11 +195,39 @@ mod imp {
     }
 
     pub fn host_alloc(len: usize, watch: bool) -> Result<HostAlloc> {
-        todo!("WP-03: std::alloc::alloc_zeroed, Layout align 64 KiB; write_watch always false")
+        use std::alloc::{Layout, alloc_zeroed};
+        // Linux has no write watch: the request is ignored, and `write_watch`
+        // says so.
+        let _ = watch;
+        if len == 0 {
+            return Err(Error::Other("host_alloc: zero bytes".into()));
+        }
+        let len = len
+            .checked_next_multiple_of(GRAIN)
+            .ok_or(Error::Exhausted("host address space"))?;
+        let layout = Layout::from_size_align(len, GRAIN)
+            .map_err(|_| Error::Exhausted("host address space"))?;
+        // SAFETY: `layout` has a nonzero size (`len` >= 1 after rounding) and
+        // a power-of-two alignment. The pointer is checked for null below.
+        let ptr = unsafe { alloc_zeroed(layout) };
+        if ptr.is_null() {
+            return Err(Error::Exhausted("host memory"));
+        }
+        Ok(HostAlloc {
+            ptr,
+            len,
+            write_watch: false,
+        })
     }
 
     pub fn host_free(a: HostAlloc) {
-        todo!("WP-03: std::alloc::dealloc with the same Layout")
+        use std::alloc::{Layout, dealloc};
+        // `host_alloc` rounded `a.len` to GRAIN, so this is the layout it used.
+        let layout = Layout::from_size_align(a.len, GRAIN)
+            .expect("host_free: layout that host_alloc accepted");
+        // SAFETY: `a.ptr` came from `alloc_zeroed` with this same layout, and
+        // `a` is consumed here, so it is freed once.
+        unsafe { dealloc(a.ptr, layout) };
     }
 
     pub fn os_budget(_: [u8; 8]) -> Option<OsBudget> {
@@ -174,7 +242,6 @@ mod tests {
     const GRAIN: usize = 64 * 1024;
 
     #[test]
-    #[ignore = "WP-03: not built yet"]
     fn vk_cpu_host_alloc_is_aligned_rounded_zeroed_and_frees() {
         for len in [1, 4096, 100_000, GRAIN, GRAIN + 1, 32 << 20] {
             let a = host_alloc(len, false).unwrap();
@@ -201,7 +268,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-03: not built yet"]
     fn vk_cpu_host_alloc_refuses_zero_bytes() {
         assert!(host_alloc(0, false).is_err());
         assert!(host_alloc(0, true).is_err());
@@ -210,7 +276,6 @@ mod tests {
     /// Windows: write watch is on when asked, and sees exactly the pages
     /// written. Linux: there is none; `write_watch` says so.
     #[test]
-    #[ignore = "WP-03: not built yet"]
     fn vk_cpu_write_watch_when_asked() {
         let a = host_alloc(16 * 4096, true).unwrap();
         #[cfg(not(windows))]
@@ -270,7 +335,6 @@ mod tests {
     /// Windows: a surface for a (hidden) window, which the device's queue
     /// family can present to. Linux: `Unsupported`.
     #[test]
-    #[ignore = "WP-03: not built yet (vk_gpu; Windows and t3)"]
     fn vk_gpu_surface_for_a_hidden_window() {
         let Some(k) = crate::testkit::Kit::for_test() else {
             return;
