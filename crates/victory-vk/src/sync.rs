@@ -695,6 +695,31 @@ pub fn crumb(list: u32, segment: u32, call: u32) -> u64 {
     (u64::from(list) << 32) | (u64::from(segment & 0xFF) << 24) | u64::from(call & 0xFF_FFFF)
 }
 
+/// The breadcrumbs' tags: (marker, tag) for the latest draws and dispatches,
+/// the tag being what the frontend named the call by (its shader's hash;
+/// rung 1, run 1117: a loss in "compute list 4221 segment 1 call 3" named no
+/// shader). Kept only with breadcrumbs on.
+static CRUMB_TAGS: std::sync::Mutex<std::collections::VecDeque<(u64, u64)>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// How many tagged calls are kept (the in-flight work of a few frames).
+const CRUMB_TAGS_KEPT: usize = 1 << 16;
+
+/// Breadcrumb `marker`'s call is named `tag`.
+pub fn tag_crumb(marker: u64, tag: u64) {
+    let mut q = CRUMB_TAGS.lock().unwrap_or_else(|e| e.into_inner());
+    if q.len() == CRUMB_TAGS_KEPT {
+        q.pop_front();
+    }
+    q.push_back((marker, tag));
+}
+
+/// The tag of breadcrumb `marker`'s call, the latest if it was recorded twice.
+pub fn crumb_tag(marker: u64) -> Option<u64> {
+    let q = CRUMB_TAGS.lock().unwrap_or_else(|e| e.into_inner());
+    q.iter().rev().find(|e| e.0 == marker).map(|e| e.1)
+}
+
 /// [`crumb`]'s parts: (list, segment, call).
 pub fn crumb_parts(m: u64) -> (u32, u32, u32) {
     (
@@ -705,8 +730,12 @@ pub fn crumb_parts(m: u64) -> (u32, u32, u32) {
 }
 
 /// The breadcrumbs' part of a fault report: per queue, each checkpoint the
-/// driver kept (the stage it reached, then the marker), in its order.
-pub fn describe_crumbs(per_queue: &[(&str, Vec<(vk::PipelineStageFlags, u64)>)]) -> String {
+/// driver kept (the stage it reached, then the marker, then the call's tag
+/// from `tag`), in its order.
+pub fn describe_crumbs(
+    per_queue: &[(&str, Vec<(vk::PipelineStageFlags, u64)>)],
+    tag: impl Fn(u64) -> Option<u64>,
+) -> String {
     let mut out = String::from("victory-vk: breadcrumbs (list seq, segment, call):\n");
     for (name, points) in per_queue {
         if points.is_empty() {
@@ -715,7 +744,11 @@ pub fn describe_crumbs(per_queue: &[(&str, Vec<(vk::PipelineStageFlags, u64)>)])
         }
         for &(stage, m) in points {
             let (list, seg, call) = crumb_parts(m);
-            out += &format!("  {name}: {stage:?} list {list} segment {seg} call {call}\n");
+            out += &format!("  {name}: {stage:?} list {list} segment {seg} call {call}");
+            match tag(m) {
+                Some(t) => out += &format!(" shader {t:016x}\n"),
+                None => out += " (no tag)\n",
+            }
         }
     }
     out
@@ -739,7 +772,7 @@ fn query_crumbs(
         };
         per.push((name, points));
     }
-    describe_crumbs(&per)
+    describe_crumbs(&per, crumb_tag)
 }
 
 static FAULT_SOURCE: OnceLock<FaultSource> = OnceLock::new();
@@ -948,25 +981,44 @@ mod tests {
             crumb_parts(crumb(7, 0x1FF, 0x1FF_FFFF)),
             (7, 0xFF, 0xFF_FFFF)
         );
-        let r = describe_crumbs(&[
-            (
-                "graphics",
-                vec![
-                    (vk::PipelineStageFlags::TOP_OF_PIPE, crumb(41, 0, 9)),
-                    (vk::PipelineStageFlags::BOTTOM_OF_PIPE, crumb(41, 0, 8)),
-                ],
-            ),
-            ("compute", vec![]),
-        ]);
+        // Run 1117: each point also names its call's shader (its tag).
+        let r = describe_crumbs(
+            &[
+                (
+                    "graphics",
+                    vec![
+                        (vk::PipelineStageFlags::TOP_OF_PIPE, crumb(41, 0, 9)),
+                        (vk::PipelineStageFlags::BOTTOM_OF_PIPE, crumb(41, 0, 8)),
+                    ],
+                ),
+                ("compute", vec![]),
+            ],
+            |m| (m == crumb(41, 0, 9)).then_some(0x25c5_ee50_63e1_a41f),
+        );
         assert!(
-            r.contains("graphics: TOP_OF_PIPE list 41 segment 0 call 9"),
+            r.contains("graphics: TOP_OF_PIPE list 41 segment 0 call 9 shader 25c5ee5063e1a41f"),
             "{r}"
         );
         assert!(
-            r.contains("graphics: BOTTOM_OF_PIPE list 41 segment 0 call 8"),
+            r.contains("graphics: BOTTOM_OF_PIPE list 41 segment 0 call 8 (no tag)"),
             "{r}"
         );
         assert!(r.contains("compute: none"), "{r}");
+    }
+
+    #[test]
+    fn vk_cpu_a_breadcrumbs_tag_is_its_latest_and_old_ones_go() {
+        // Run 1117: a tag per call, the latest for a marker recorded twice (a
+        // list recorded again), and only the newest CRUMB_TAGS_KEPT kept.
+        let base = crumb(0xFFFF_FF00, 0, 0);
+        tag_crumb(base, 1);
+        tag_crumb(base, 2);
+        assert_eq!(crumb_tag(base), Some(2));
+        for i in 0..CRUMB_TAGS_KEPT as u64 {
+            tag_crumb(crumb(0xFFFF_FF01, 0, i as u32), i);
+        }
+        assert_eq!(crumb_tag(base), None, "pushed out");
+        assert_eq!(crumb_tag(crumb(0xFFFF_FF01, 0, 5)), Some(5));
     }
 
     #[test]
