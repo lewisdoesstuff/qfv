@@ -48,6 +48,9 @@ use crate::object::This;
 use crate::pipeline::Shader;
 use crate::vk_tex::{TexKey, VkTexture};
 
+/// Copies, clears, resolves and barriers (P6).
+pub(crate) mod copies;
+
 /// The longest a recording waits for a pipeline of the compile pool: past it
 /// the recording fails (its list is skipped at Execute).
 const TICKET_LIMIT: Duration = Duration::from_secs(10);
