@@ -56,6 +56,7 @@ pub mod log;
 pub mod own;
 pub mod page;
 pub mod platform;
+pub mod presence;
 pub mod resid;
 pub(crate) mod sync;
 // Loom models written ahead of their packages (main 12-02; t3, --cfg loom).
@@ -66,7 +67,7 @@ mod loom_own;
 pub mod table;
 pub mod texidx;
 
-pub use budget::Budget;
+pub use budget::{Budget, Headroom, Watermarks};
 pub use copy::{CopyPlan, Refused};
 pub use engine::{Engine, SubmissionPlan};
 pub use log::{Drained, Producer, WriteLog};

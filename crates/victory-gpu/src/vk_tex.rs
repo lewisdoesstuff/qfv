@@ -139,8 +139,31 @@
 //!   `DeadQueue::q`: map operations only, never across a card call or a drop
 //!   of the last Arc.
 //! - **Switch:** `VICTORY_VK_RESIDENCY=1` enables the step in [`title_entry`]
-//!   (off until measured; `pressure()` is 0 until the budget feed exists, so
-//!   today only a texture noted by `note_use` after a manual shrink grows).
+//!   and, with it, everything below (off until a house run shows a VRAM
+//!   saving, the wall not worse and a clean picture).
+//!
+//! # Residency able to go live (WP-M17; `vk/wp-m17-residency-live-2026-12-02.md`)
+//!
+//! Three feeds drive the step (switch above; each is a no-op without it):
+//!
+//! - **Presence** (`vk_tex/presence.rs`): the title streams its own textures,
+//!   so the levels it has *mapped* are the levels to hold. Created at the
+//!   present run (`TexCard::presence` then `tex::create_present`); xmem's maps
+//!   and unmaps queue the textures over them (`Engine::presence_changed`); the
+//!   step recomputes those only, grows at once when finer levels are mapped
+//!   (no stamp gate), shrinks when they are unmapped after
+//!   [`presence::SHRINK_FRAMES`] frames (a remap that comes first cancels it).
+//!   Grows go through [`StepBudget`]'s item, time and byte caps; the backlog
+//!   is counted and logged (once a second at most).
+//! - **Budget** (`vk_tex/feed.rs`): the device-local heap's
+//!   `VK_EXT_memory_budget` figures, read at most every 250 ms, through the
+//!   watermarks (`VICTORY_VK_RES_HIGH`/`_LOW`, default 92 % and 85 %): above
+//!   high the pressure is usage minus low; a grow needs usage plus its bytes
+//!   at or under low. A pressure shrink's bytes stay counted as freed for a
+//!   second after it finishes (the reading is not instant).
+//! - **Use** ([`note_use`]): vkdesc's slot writes and a list's holds stamp the
+//!   policy lock-free; pressure eviction takes the oldest stamp first. A
+//!   title map of a texture's pages stamps it too.
 //!
 //! The vk texture of a resource is made lazily at its first use by the
 //! recorder or the descriptor code (P3, P5):
@@ -164,6 +187,10 @@ use victory_mem::{GpuEpoch, Range, TextureId};
 use victory_vk::mem::residency::Swap;
 use victory_vk::mem::staging::Ticket;
 use victory_vk::tex;
+
+mod feed;
+mod presence;
+use presence::Grow;
 
 // ---- the description ------------------------------------------------------
 
@@ -369,8 +396,15 @@ pub(crate) struct Rec<'a> {
 /// What the textures need from the Vulkan side. [`BackendTexCard`] is the
 /// real one; the tests implement a fake.
 pub(crate) trait TexCard: Send + Sync + 'static {
-    /// `tex::create` (prelude transition and engine watch included).
-    fn create(&self, id: TextureId, desc: &tex::TextureDesc) -> Result<tex::Texture, String>;
+    /// `tex::create_present` (prelude transition and engine watch included):
+    /// the image holds the levels the title has `present` (WP-M17); `None`
+    /// is every level (residency off, or a texture it does not follow).
+    fn create(
+        &self,
+        id: TextureId,
+        desc: &tex::TextureDesc,
+        present: Option<&[bool]>,
+    ) -> Result<tex::Texture, String>;
     /// `tex::retire`: views and heap slots first, the image and its place
     /// after `last`.
     fn retire(&self, t: tex::Texture, last: GpuEpoch);
@@ -404,10 +438,54 @@ pub(crate) trait TexCard: Send + Sync + 'static {
     /// writes it; it takes only its own internal lock.
     fn policy(&self) -> &victory_mem::resid::ResidencyPolicy;
 
-    /// Bytes of texture levels to give back now (`Budget::reclaim`'s
-    /// `texture_bytes` for the current snapshot and target): 0 = no
+    /// Bytes of texture levels to give back now (`Budget::headroom`'s
+    /// `pressure`: above the high watermark, usage minus the low one): 0 = no
     /// pressure, so no shrink. Takes no submitter lock.
     fn pressure(&self) -> u64;
+
+    // ---- WP-M17: residency able to go live ----
+
+    /// Which levels of `desc` the title has present now (`tex::presence`:
+    /// every 64 KiB page of the level's source range mapped); `None` for a
+    /// texture residency does not follow (no source, a render or storage
+    /// usage). Lock-free reads of the page table.
+    fn presence(&self, desc: &tex::TextureDesc) -> Option<Vec<bool>> {
+        let _ = desc;
+        None
+    }
+
+    /// The textures xmem's maps and unmaps touched since the last call
+    /// (`Engine::take_presence_changed`).
+    fn take_presence_changed(&self) -> Vec<TextureId> {
+        Vec::new()
+    }
+
+    /// Turns the engine's presence feed on or off (it queues only while on).
+    fn presence_feed(&self, on: bool) {
+        let _ = on;
+    }
+
+    /// Bytes a grow may add now: the device-local heap's low watermark minus
+    /// its usage (`Budget::headroom`'s `room`); `u64::MAX` without a budget
+    /// figure. Takes no submitter lock.
+    fn grow_room(&self) -> u64 {
+        u64::MAX
+    }
+
+    /// The last budget reading, for the counters (zero without one).
+    fn reading(&self) -> feed::Reading {
+        feed::Reading::default()
+    }
+
+    /// The frame the step's hysteresis counts in (`frame::current()`).
+    fn frame(&self) -> u32 {
+        0
+    }
+
+    /// Milliseconds on a monotonic clock (the ledger of shrinks in flight).
+    fn now_ms(&self) -> u64 {
+        feed::now_ms()
+    }
 
     /// Phase 1: a new image of `t`'s texture holding levels `first..`, and the
     /// copy item (`Residency::grow` when `first < t.first_level`, `shrink`
@@ -438,21 +516,70 @@ pub(crate) trait TexCard: Send + Sync + 'static {
 /// The real card, over the process's backend.
 pub(crate) struct BackendTexCard {
     backend: &'static victory_vk::backend::Backend,
+    /// The device-local heap's budget, read at most every 250 ms.
+    feed: feed::BudgetFeed,
+    /// The gpu tests' frame clock (`u64::MAX`: the process's `frame::current`).
+    #[cfg(test)]
+    frame_override: AtomicU64,
 }
 
 impl BackendTexCard {
     pub(crate) fn new(backend: &'static victory_vk::backend::Backend) -> BackendTexCard {
-        BackendTexCard { backend }
+        BackendTexCard {
+            backend,
+            feed: feed::BudgetFeed::new(
+                Box::new(move || victory_vk::mem::budget(&backend.dev)),
+                feed::BudgetFeed::marks_from_env(),
+            ),
+            #[cfg(test)]
+            frame_override: AtomicU64::new(u64::MAX),
+        }
+    }
+
+    /// A test's own frame number for the presence shrink's hysteresis.
+    #[cfg(test)]
+    pub(crate) fn set_frame(&self, frame: u32) {
+        self.frame_override.store(u64::from(frame), Relaxed);
     }
 }
 
 impl TexCard for BackendTexCard {
-    fn create(&self, id: TextureId, desc: &tex::TextureDesc) -> Result<tex::Texture, String> {
+    fn create(
+        &self,
+        id: TextureId,
+        desc: &tex::TextureDesc,
+        present: Option<&[bool]>,
+    ) -> Result<tex::Texture, String> {
         let b = self.backend;
-        tex::create(
-            &b.dev, &b.images, &b.prelude, &b.engine, &b.policy, id, desc,
+        tex::create_present(
+            &b.dev, &b.images, &b.prelude, &b.engine, &b.policy, id, desc, present,
         )
         .map_err(|e| e.to_string())
+    }
+    fn presence(&self, desc: &tex::TextureDesc) -> Option<Vec<bool>> {
+        tex::presence(&self.backend.engine, desc)
+    }
+    fn take_presence_changed(&self) -> Vec<TextureId> {
+        self.backend.engine.take_presence_changed()
+    }
+    fn presence_feed(&self, on: bool) {
+        self.backend.engine.presence.set_on(on);
+    }
+    fn grow_room(&self) -> u64 {
+        self.feed.poll(feed::now_ms()).headroom.room
+    }
+    fn reading(&self) -> feed::Reading {
+        self.feed.poll(feed::now_ms())
+    }
+    fn frame(&self) -> u32 {
+        #[cfg(test)]
+        {
+            let f = self.frame_override.load(Relaxed);
+            if f != u64::MAX {
+                return f as u32;
+            }
+        }
+        crate::frame::current() as u32
     }
     fn retire(&self, t: tex::Texture, last: GpuEpoch) {
         let b = self.backend;
@@ -505,10 +632,9 @@ impl TexCard for BackendTexCard {
         &self.backend.policy
     }
     fn pressure(&self) -> u64 {
-        // WP-20b: the budget snapshot (VK_EXT_memory_budget) through
-        // `Budget::reclaim(target, cold_sections, cold_textures).texture_bytes`.
-        // Until that feed exists there is no pressure, so nothing shrinks.
-        0
+        // WP-M17: the device-local heap's budget (VK_EXT_memory_budget, and
+        // the WDDM figure when it is smaller), through the watermarks.
+        self.feed.poll(feed::now_ms()).headroom.pressure
     }
     fn swap_begin(&self, t: &tex::Texture, first: u32) -> Result<Swap, String> {
         let b = self.backend;
@@ -841,13 +967,49 @@ pub struct Counters {
     /// target or storage image (residency only touches sampled-only textures;
     /// the policy forgets the texture, so it is not offered again).
     pub swap_refused_usage: u64,
-    /// Steps that asked for the pressure and got 0 (no shrink was possible):
-    /// with `pressure() = 0` until the budget feed exists, this is every step.
+    /// Steps that asked for the pressure and got 0 (no pressure shrink was
+    /// possible).
     pub pressure_zero_steps: u64,
+    // ---- WP-M17: residency able to go live ----
+    /// Textures whose presence the step recomputed (a map or unmap of their
+    /// pages, or the one check after the create).
+    pub presence_recomputed: u64,
+    /// Presence grows queued (the title mapped finer levels) and shrinks
+    /// started (it unmapped them and they stayed unmapped for the hysteresis).
+    pub presence_grows_queued: u64,
+    pub presence_shrinks_started: u64,
+    /// Presence shrinks that were waiting out the hysteresis when the levels
+    /// came back mapped (a streamer's churn the wait absorbed).
+    pub presence_shrinks_cancelled: u64,
+    /// Steps that ended with presence grows still waiting (the byte, count
+    /// or time cap, or no room), and the longest waiting list seen.
+    pub presence_backlog_steps: u64,
+    pub presence_backlog_max: u64,
+    /// The newest budget reading (bytes, the device-local heap): its budget,
+    /// its usage, and the pressure it gave.
+    pub budget_bytes: u64,
+    pub usage_bytes: u64,
+    pub pressure_bytes: u64,
+    /// Steps that found pressure above zero.
+    pub steps_under_pressure: u64,
+    /// Grows put off because usage plus their bytes would pass the low
+    /// watermark (counted once per step and texture; retried later).
+    pub grows_deferred_headroom: u64,
 }
 
 #[derive(Default)]
 struct Counts {
+    presence_recomputed: AtomicU64,
+    presence_grows_queued: AtomicU64,
+    presence_shrinks_started: AtomicU64,
+    presence_shrinks_cancelled: AtomicU64,
+    presence_backlog_steps: AtomicU64,
+    presence_backlog_max: AtomicU64,
+    budget_bytes: AtomicU64,
+    usage_bytes: AtomicU64,
+    pressure_bytes: AtomicU64,
+    steps_under_pressure: AtomicU64,
+    grows_deferred_headroom: AtomicU64,
     retired_replaced: AtomicU64,
     swaps_grown: AtomicU64,
     swaps_shrunk: AtomicU64,
@@ -889,6 +1051,14 @@ pub(crate) struct Textures {
     /// call): the sequence a swap's window starts after.
     hook_seq: AtomicU64,
     counts: Counts,
+    /// WP-M17: the presence feed is on (`VICTORY_VK_RESIDENCY=1`): a texture
+    /// is made at the levels the title has mapped and the step follows maps
+    /// and unmaps. Off, a texture holds every level from create.
+    presence_on: AtomicBool,
+    /// The presence-shrink hysteresis in frames (0: [`presence::SHRINK_FRAMES`]).
+    shrink_frames: AtomicU32,
+    /// When the presence backlog was last logged (`card.now_ms()`, 0: never).
+    backlog_logged_ms: AtomicU64,
 }
 
 // ---- residency (WP-20b) ---------------------------------------------------------
@@ -902,13 +1072,20 @@ pub(crate) struct Textures {
 pub(crate) struct StepBudget {
     pub max_items: usize,
     pub max_time: Duration,
+    /// WP-M17: the bytes of levels the grows of one call may add (the
+    /// uploads' detile runs on the title thread). The first grow of a call
+    /// always runs, whatever its size, as the first item does for the time.
+    pub max_grow_bytes: u64,
 }
 
 impl StepBudget {
-    /// The design note's call 5: ≤ 0.2 ms or 4 textures a call.
+    /// The design note's call 5: ≤ 0.2 ms or 4 textures a call; and 8 MiB of
+    /// new levels (a 2048² BC7 level 0 is 4 MiB; a burst of the title mapping
+    /// hundreds of textures then takes a few frames, not one long one).
     pub(crate) const DEFAULT: StepBudget = StepBudget {
         max_items: 4,
         max_time: Duration::from_micros(200),
+        max_grow_bytes: 8 << 20,
     };
 }
 
@@ -982,6 +1159,17 @@ struct Resid {
     grow: Vec<TextureId>,
     /// Swaps in flight, oldest first; at most one per texture.
     pending: Vec<Pending>,
+    /// WP-M17 (`vk_tex/presence.rs`): textures whose presence is to be
+    /// recomputed at the next step (the engine's feed, drained into here, and
+    /// each new texture once).
+    recompute: BTreeSet<TextureId>,
+    /// Presence grows: the title mapped finer levels, oldest first.
+    presence_grow: Vec<TextureId>,
+    /// Presence shrinks waiting out the hysteresis, by texture.
+    shrink_wait: HashMap<TextureId, presence::ShrinkWait>,
+    /// Bytes pressure shrinks freed, finished within the last second: they
+    /// have not shown in the budget reading yet.
+    freed_recent: Vec<(u64, u64)>,
 }
 
 impl Textures {
@@ -1045,6 +1233,15 @@ impl Textures {
                 // caller's Arc is the only one and retires at its drop.
                 (_, false) => {}
             }
+            drop(table);
+            // WP-M17: a map that landed between the presence read before the
+            // create and the engine's watch (made by the create) was not
+            // queued: the step checks every new texture once.
+            if let (Ok(a), true) = (&made, ours)
+                && self.presence_on.load(Relaxed)
+            {
+                lock(&self.resid).recompute.insert(a.texture_id());
+            }
             made
         })
         .clone()
@@ -1064,10 +1261,18 @@ impl Textures {
         })?;
         let id = self.next_id.fetch_add(1, Relaxed) + 1;
         let engine_id = u32::try_from(id).map_err(|_| CreateError::IdsExhausted)?;
-        let made = card.create(TextureId(engine_id), &td).map_err(|e| {
-            self.counts.create_failed.fetch_add(1, Relaxed);
-            CreateError::Card(e)
-        })?;
+        // WP-M17: made at the levels the title has mapped, not all of them.
+        let present = if self.presence_on.load(Relaxed) {
+            card.presence(&td)
+        } else {
+            None
+        };
+        let made = card
+            .create(TextureId(engine_id), &td, present.as_deref())
+            .map_err(|e| {
+                self.counts.create_failed.fetch_add(1, Relaxed);
+                CreateError::Card(e)
+            })?;
         if let Some(reason) = why {
             self.counts.no_source[reason.index()].fetch_add(1, Relaxed);
         }
@@ -1192,6 +1397,9 @@ impl Textures {
         let pending_swap = held
             .as_ref()
             .and_then(|a| self.take_pending(a.texture_id()));
+        if let Some(a) = &held {
+            self.forget_presence(a.texture_id());
+        }
         // 1b, 2. The engine and the policy stop watching it now (the title
         // memory may be reused before the deferred retire); then `last`.
         // `submitted()` takes the submitter's lock: nothing of ours is held.
@@ -1448,6 +1656,13 @@ impl Textures {
         let may = |done: usize| {
             done < budget.max_items && (done == 0 || start.elapsed() < budget.max_time)
         };
+        // The budget, read once a step (the card's reading is at most 250 ms
+        // old): the pressure to free, and the room a grow may take.
+        let pressure = card.pressure();
+        let mut room = card.grow_room();
+        self.note_budget(card, pressure);
+        // Bytes the grows of this call have added (the cap in `budget`).
+        let mut spent = 0u64;
 
         // 1. Phase 2 for the swaps whose copy the card has finished.
         let ready: Vec<(TextureId, GpuEpoch)> = lock(&self.resid)
@@ -1467,6 +1682,16 @@ impl Textures {
                 rep.finished += 1;
             }
             done += 1;
+        }
+
+        // 1b. Presence (WP-M17): what the title mapped and unmapped since the
+        // last step, recomputed for those textures only; then the grows it
+        // asked for, which come before the use-driven ones.
+        if self.presence_on.load(Relaxed) {
+            self.presence_recompute(card, &start, budget.max_time);
+            self.presence_grows(
+                card, &may, &mut done, &mut spent, &mut room, budget, &mut rep,
+            );
         }
 
         // 2. Grow: the recorder's candidates, through the policy.
@@ -1489,7 +1714,15 @@ impl Textures {
                         back.push(id); // still a candidate, flag kept
                         continue;
                     }
-                    let started = self.start_swap(card, id, to, 0);
+                    let started = match self.try_grow(card, id, to, budget, &mut spent, &mut room) {
+                        Grow::Started(s) => s,
+                        // No room under the low watermark, or the byte cap:
+                        // still a candidate, flag kept.
+                        Grow::Cap | Grow::NoRoom => {
+                            back.push(id);
+                            continue;
+                        }
+                    };
                     match started {
                         // Not this step: still a candidate, flag kept.
                         Started::Waits => {
@@ -1516,14 +1749,20 @@ impl Textures {
             }
         }
 
-        // 3. Shrink, only under pressure.
+        // 3a. Presence shrinks (WP-M17): the title unmapped the levels and
+        // they stayed unmapped for the hysteresis. No pressure needed.
+        if self.presence_on.load(Relaxed) && may(done) {
+            self.presence_shrinks(card, &may, &mut done, &mut rep);
+        }
+
+        // 3. Shrink under pressure.
         if may(done) {
-            let pressure = card.pressure();
             if pressure == 0 {
                 self.counts.pressure_zero_steps.fetch_add(1, Relaxed);
             } else {
-                // Shrinks in flight already free their bytes.
-                let covered: u64 = lock(&self.resid).pending.iter().map(|p| p.freed).sum();
+                // Shrinks in flight, and the ones finished a moment ago (the
+                // reading has not seen their bytes go), already free theirs.
+                let covered = self.covered_pressure(card);
                 let want = pressure.saturating_sub(covered);
                 if want > 0 {
                     let now = card.policy().clock();
@@ -1699,6 +1938,9 @@ impl Textures {
         // it come what the hook handled after the copy was ordered and what
         // phase 1 itself left not done.
         if let Some(p) = self.take_pending(id) {
+            // A pressure shrink's bytes are still in the budget reading for a
+            // moment: the ledger keeps them "covered" ([`RETIRE_LAG_MS`]).
+            self.note_freed(card, p.freed);
             let mut outstanding = p.window;
             outstanding.extend(p.not_done);
             if !outstanding.is_empty() {
@@ -1710,6 +1952,12 @@ impl Textures {
         }
         card.policy().set_resident(id, Some(to));
         self.counts.swaps_finished.fetch_add(1, Relaxed);
+        // The title may have mapped or unmapped more while the swap ran (the
+        // step compared its presence with the image of that time): look once
+        // more, with the image it has now.
+        if self.presence_on.load(Relaxed) {
+            lock(&self.resid).recompute.insert(id);
+        }
         true
     }
 
@@ -1752,6 +2000,17 @@ impl Textures {
             swap_not_done: c.swap_not_done.load(Relaxed),
             swap_refused_usage: c.swap_refused_usage.load(Relaxed),
             pressure_zero_steps: c.pressure_zero_steps.load(Relaxed),
+            presence_recomputed: c.presence_recomputed.load(Relaxed),
+            presence_grows_queued: c.presence_grows_queued.load(Relaxed),
+            presence_shrinks_started: c.presence_shrinks_started.load(Relaxed),
+            presence_shrinks_cancelled: c.presence_shrinks_cancelled.load(Relaxed),
+            presence_backlog_steps: c.presence_backlog_steps.load(Relaxed),
+            presence_backlog_max: c.presence_backlog_max.load(Relaxed),
+            budget_bytes: c.budget_bytes.load(Relaxed),
+            usage_bytes: c.usage_bytes.load(Relaxed),
+            pressure_bytes: c.pressure_bytes.load(Relaxed),
+            steps_under_pressure: c.steps_under_pressure.load(Relaxed),
+            grows_deferred_headroom: c.grows_deferred_headroom.load(Relaxed),
         }
     }
 }
@@ -1794,12 +2053,26 @@ pub fn title_entry() {
     }
 }
 
-/// `VICTORY_VK_RESIDENCY=1`: the residency step runs from [`title_entry`].
-/// Off until measured: nothing makes a texture non-resident while
-/// `pressure()` is 0, so it does nothing yet, and a swap is a cost.
+/// `VICTORY_VK_RESIDENCY=1`: the residency step runs from [`title_entry`], a
+/// texture is made at the levels the title has mapped, the step follows the
+/// title's maps and unmaps, and the device-local budget drives the pressure
+/// shrink (WP-M17). Off (the default): every texture holds every level from
+/// create and nothing swaps.
 fn residency_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_VK_RESIDENCY").is_ok_and(|v| v == "1"))
+}
+
+/// A use of texture `id` in `frame`, for the pressure eviction's order (the
+/// policy's last-use stamp): vkdesc's `fill` calls it for each texture view
+/// it writes into a slot, and a list's `Held::new` for each texture it holds.
+/// **Lock-free**: loads and stores on the policy's use table, no lock and no
+/// table lookup, so it is safe on any title thread. Nothing under D3D12, with
+/// residency off, or before the backend exists.
+pub fn note_use(id: TextureId, frame: u32) {
+    if residency_on() {
+        global().note_use_id(id, frame);
+    }
 }
 
 /// The backend exists: the table gets its card and the release hook goes in.
@@ -1807,6 +2080,12 @@ pub fn attach(backend: &'static victory_vk::backend::Backend) {
     let t = global();
     if !t.attach(Arc::new(BackendTexCard::new(backend))) {
         tracing::warn!("vk_tex: a card was already attached");
+    }
+    if residency_on() {
+        t.set_presence(true);
+        if let Some(n) = presence::shrink_frames_from_env() {
+            t.set_shrink_frames(n);
+        }
     }
     if !backend.set_release_hook(t.release_hook()) {
         tracing::warn!("vk_tex: the release hook was already set; textures will not re-upload");

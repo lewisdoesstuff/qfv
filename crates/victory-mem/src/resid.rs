@@ -86,7 +86,7 @@ impl Tex {
     /// First level of what is never evicted and must be present to hold
     /// anything: the tail, or the last level when there is no tail.
     fn floor(&self) -> u32 {
-        self.tail_first.min(self.levels().saturating_sub(1))
+        floor_level(self.levels(), self.tail_first)
     }
 
     fn bytes_from(&self, first: u32) -> u64 {
@@ -96,16 +96,34 @@ impl Tex {
     }
 
     fn wanted(&self) -> Option<u32> {
-        let floor = self.floor() as usize;
-        if self.present.is_empty() || !self.present[floor..].iter().all(|&p| p) {
-            return None;
-        }
-        let mut l = floor;
-        while l > 0 && self.present[l - 1] {
-            l -= 1;
-        }
-        Some(l as u32)
+        wanted_first(&self.present, self.tail_first)
     }
+}
+
+/// The first level of what is never evicted and must be present to hold
+/// anything, for a texture of `levels` levels whose tail starts at
+/// `tail_first`: the tail, or the last level when there is none (a
+/// `tail_first` past the end is clamped to it). 0 for no levels.
+pub fn floor_level(levels: u32, tail_first: u32) -> u32 {
+    tail_first.min(levels.saturating_sub(1))
+}
+
+/// The finest level a texture should hold given which levels' bytes are
+/// `present`: the start of the unbroken present run that reaches the end of
+/// the chain from the tail's first level. `None` while any level of the tail
+/// is missing, or with no levels. The policy's `wanted` and
+/// `victory_vk::tex::create_present` (which needs the answer before the
+/// policy knows the texture) are this function.
+pub fn wanted_first(present: &[bool], tail_first: u32) -> Option<u32> {
+    let floor = floor_level(present.len() as u32, tail_first) as usize;
+    if present.is_empty() || !present[floor..].iter().all(|&p| p) {
+        return None;
+    }
+    let mut l = floor;
+    while l > 0 && present[l - 1] {
+        l -= 1;
+    }
+    Some(l as u32)
 }
 
 #[derive(Default)]
@@ -118,11 +136,28 @@ struct Inner {
     any_stamp: bool,
 }
 
+/// Slots of the lock-free use table (WP-M17): a power of two.
+const USE_SLOTS: usize = 1 << 16;
+
 pub struct ResidencyPolicy {
     inner: Mutex<Inner>,
     /// Textures `to_grow_among` has examined, all-time. A counter, not a
     /// log: the test of "no full scan" reads the difference around a call.
     grow_visited: AtomicU64,
+    /// **The lock-free use stamps** ([`ResidencyPolicy::note_use`], WP-M17):
+    /// one word per slot, `frame << 32 | texture id`, the slot being the id's
+    /// low bits. The recorder stamps a texture per descriptor written, on
+    /// every title thread, so a store must not take `inner`. A slot belongs
+    /// to the id it names: a reader for another id finds it "not stamped
+    /// here" (the locked stamp, if any, is what remains), and a later id
+    /// overwrites an earlier one that shared its slot. A collision therefore
+    /// only makes the evicted-first side older, never a texture look newer
+    /// than it is, and ids are never reused, so a slot is never stale for the
+    /// id it names. 0 = empty (id 0 is never stamped).
+    uses: Box<[AtomicU64]>,
+    /// The newest frame `note_use` named, with bit 32 set once it has named
+    /// one (the lock-free half of `Inner::clock`).
+    fast_clock: AtomicU64,
 }
 
 /// Is `a` the same frame as `b` or later, on the wrapping clock?
@@ -130,18 +165,55 @@ fn at_or_after(a: u32, b: u32) -> bool {
     a.wrapping_sub(b) <= i32::MAX as u32
 }
 
+/// The later of two frames on the wrapping clock.
+fn later(a: u32, b: u32) -> u32 {
+    if at_or_after(a, b) { a } else { b }
+}
+
+fn use_slot(t: TextureId) -> usize {
+    t.0 as usize & (USE_SLOTS - 1)
+}
+
 impl ResidencyPolicy {
     pub fn new() -> ResidencyPolicy {
         ResidencyPolicy {
             inner: Mutex::new(Inner::default()),
             grow_visited: AtomicU64::new(0),
+            uses: (0..USE_SLOTS).map(|_| AtomicU64::new(0)).collect(),
+            fast_clock: AtomicU64::new(0),
+        }
+    }
+
+    /// The frame `note_use` last named for `t`, if its slot still has it.
+    fn fast_use(&self, t: TextureId) -> Option<u32> {
+        let w = self.uses[use_slot(t)].load(Ordering::Relaxed);
+        (w != 0 && w as u32 == t.0).then_some((w >> 32) as u32)
+    }
+
+    /// `t`'s last use: the later of the locked stamp and the lock-free one.
+    fn last_use(&self, t: TextureId, tex: &Tex) -> Option<u32> {
+        let slow = tex.stamped.then_some(tex.last_used);
+        match (slow, self.fast_use(t)) {
+            (Some(a), Some(b)) => Some(later(a, b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// The newest frame either kind of stamp named, if any.
+    fn clock_of(&self, g: &Inner) -> Option<u32> {
+        let w = self.fast_clock.load(Ordering::Relaxed);
+        let fast = (w >> 32 != 0).then_some(w as u32);
+        match (g.any_stamp.then_some(g.clock), fast) {
+            (Some(a), Some(b)) => Some(later(a, b)),
+            (a, b) => a.or(b),
         }
     }
 
     /// The newest frame any stamp named (what `to_grow` and the backend's
     /// residency step measure ages against); 0 before the first stamp.
     pub fn clock(&self) -> u32 {
-        self.lock().clock
+        let g = self.lock();
+        self.clock_of(&g).unwrap_or(0)
     }
 
     /// Textures [`ResidencyPolicy::to_grow_among`] has examined since the
@@ -224,8 +296,55 @@ impl ResidencyPolicy {
         Some(Resident {
             first_level: tex.resident_first?,
             bytes: tex.resident_bytes,
-            last_used_frame: tex.last_used,
+            last_used_frame: self.last_use(t, tex).unwrap_or(tex.last_used),
         })
+    }
+
+    /// A use of `t` in `frame`, from any thread, **without a lock** (loads
+    /// and stores only; vk-lead's condition for the recorder's and the
+    /// descriptor writer's per-texture call). Same meaning as [`stamp`]: an
+    /// older frame never moves the last use back, an untracked id is ignored
+    /// when read. Races between two threads can lose one of two stamps that
+    /// name nearly the same frame, which only makes a use look a frame older.
+    ///
+    /// [`stamp`]: ResidencyPolicy::stamp
+    pub fn note_use(&self, t: TextureId, frame: u32) {
+        if t.0 == 0 {
+            return;
+        }
+        let slot = &self.uses[use_slot(t)];
+        let cur = slot.load(Ordering::Relaxed);
+        // Same texture, same or a newer frame already there: nothing to store
+        // (the common case: the same texture named again within a frame).
+        let newer = cur as u32 != t.0
+            || (frame != (cur >> 32) as u32 && at_or_after(frame, (cur >> 32) as u32));
+        if newer {
+            slot.store((u64::from(frame) << 32) | u64::from(t.0), Ordering::Relaxed);
+        }
+        let c = self.fast_clock.load(Ordering::Relaxed);
+        if c >> 32 == 0 || (frame != c as u32 && at_or_after(frame, c as u32)) {
+            self.fast_clock
+                .store((1 << 32) | u64::from(frame), Ordering::Relaxed);
+        }
+    }
+
+    /// The level `t`'s image should be made at (or swapped to) given what the
+    /// title has present: [`wanted`](ResidencyPolicy::wanted), or the tail's
+    /// first level while the tail is not whole (the image holds at least the
+    /// tail, whatever the title has mapped). `None`: not tracked.
+    pub fn target(&self, t: TextureId) -> Option<u32> {
+        let g = self.lock();
+        let tex = g.textures.get(&t)?;
+        Some(tex.wanted().unwrap_or_else(|| tex.floor()))
+    }
+
+    /// Bytes of levels `first..` of `t` (`None`: not tracked). What a grow to
+    /// `first` costs is `bytes_from(first) - bytes_from(held)`.
+    pub fn bytes_from(&self, t: TextureId, first: u32) -> Option<u64> {
+        self.lock()
+            .textures
+            .get(&t)
+            .map(|tex| tex.bytes_from(first))
     }
 
     /// A submission in `frame` named these textures' views.
@@ -266,10 +385,13 @@ impl ResidencyPolicy {
         candidates: &[TextureId],
     ) -> Vec<(TextureId, u32)> {
         let g = self.lock();
-        if limit == 0 || !g.any_stamp || !at_or_after(g.clock, since) {
+        let Some(clock) = self.clock_of(&g) else {
+            return Vec::new();
+        };
+        if limit == 0 || !at_or_after(clock, since) {
             return Vec::new();
         }
-        let window = g.clock.wrapping_sub(since);
+        let window = clock.wrapping_sub(since);
         let mut seen = std::collections::HashSet::with_capacity(candidates.len());
         let mut hits: Vec<(u32, TextureId, u32)> = Vec::new();
         for &id in candidates {
@@ -280,10 +402,10 @@ impl ResidencyPolicy {
             let Some(tex) = g.textures.get(&id) else {
                 continue;
             };
-            if !tex.stamped {
-                continue;
-            }
-            let age = g.clock.wrapping_sub(tex.last_used);
+            let Some(last_used) = self.last_use(id, tex) else {
+                continue; // never stamped
+            };
+            let age = clock.wrapping_sub(last_used);
             if age > window {
                 continue; // last used before `since`
             }
@@ -317,8 +439,8 @@ impl ResidencyPolicy {
             if first >= tex.floor() {
                 continue; // nothing but the tail
             }
-            let age = if tex.stamped {
-                let age = now.wrapping_sub(tex.last_used);
+            let age = if let Some(last_used) = self.last_use(id, tex) {
+                let age = now.wrapping_sub(last_used);
                 if age < min_age || age > i32::MAX as u32 {
                     continue; // used lately (or stamped ahead of `now`)
                 }
@@ -693,6 +815,164 @@ mod tests {
             assert!(p.to_grow_among(0, 100, &[]).is_empty());
             assert_eq!(p.grow_visited(), before);
         }
+    }
+
+    // ---- WP-M17: the lock-free use stamp, the target, the bytes ----
+
+    /// Runs `f` on another thread while this one holds the policy's lock:
+    /// it returns only if `f` takes no lock the policy holds.
+    fn while_locked(
+        p: &std::sync::Arc<ResidencyPolicy>,
+        f: impl FnOnce(&ResidencyPolicy) + Send + 'static,
+    ) {
+        let guard = p.lock();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let q = p.clone();
+        let h = std::thread::spawn(move || {
+            f(&q);
+            let _ = tx.send(());
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(5));
+        drop(guard);
+        h.join().unwrap();
+        got.expect("note_use blocked on the policy's lock");
+    }
+
+    #[test]
+    fn note_use_takes_no_lock_and_stamps() {
+        let p = std::sync::Arc::new(ResidencyPolicy::new());
+        all_present_and_resident(&p, T);
+        while_locked(&p, |p| p.note_use(T, 40));
+        assert_eq!(p.resident(T).unwrap().last_used_frame, 40);
+        assert_eq!(p.clock(), 40);
+        // An older stamp never moves the use back; a newer one does.
+        p.note_use(T, 30);
+        assert_eq!(p.resident(T).unwrap().last_used_frame, 40);
+        p.note_use(T, 45);
+        assert_eq!(p.resident(T).unwrap().last_used_frame, 45);
+        assert_eq!(p.clock(), 45);
+        // Mixed with the locked stamp: the later of the two.
+        p.stamp(&[T], 50);
+        assert_eq!(p.resident(T).unwrap().last_used_frame, 50);
+        p.note_use(T, 48);
+        assert_eq!(p.resident(T).unwrap().last_used_frame, 50);
+        // An untracked id and id 0 are ignored, never a panic.
+        p.note_use(TextureId(777), 60);
+        p.note_use(TextureId(0), 60);
+        assert_eq!(p.resident(TextureId(777)), None);
+    }
+
+    #[test]
+    fn noted_uses_decide_the_eviction_order() {
+        let p = ResidencyPolicy::new();
+        let (v, w) = (TextureId(3), TextureId(4));
+        for t in [T, U, v, w] {
+            all_present_and_resident(&p, t);
+        }
+        p.note_use(U, 50);
+        p.note_use(T, 10);
+        p.note_use(v, 30);
+        // `w` was never used: the oldest of all, then T (10), v (30), U (50).
+        let order: Vec<TextureId> = p
+            .pick_evictions(200, 20, 1000)
+            .into_iter()
+            .map(|e| e.texture)
+            .fold(Vec::new(), |mut acc, t| {
+                if acc.last() != Some(&t) {
+                    acc.push(t);
+                }
+                acc
+            });
+        assert_eq!(order, vec![w, T, v, U]);
+        // A fresh use protects: U at 190 is younger than min_age 20 at now 200.
+        p.note_use(T, 190);
+        let hit: Vec<TextureId> = p
+            .pick_evictions(200, 20, 1000)
+            .into_iter()
+            .map(|e| e.texture)
+            .collect();
+        assert!(!hit.contains(&T));
+    }
+
+    #[test]
+    fn noted_uses_make_a_grow_candidate_fresh() {
+        let p = ResidencyPolicy::new();
+        let all = evicted_ones(&p, 2); // stamped 10, 11; resident from 2
+        assert!(p.to_grow_among(20, 10, &all).is_empty());
+        p.note_use(all[0], 25);
+        assert_eq!(p.to_grow_among(20, 10, &all), vec![(all[0], 0)]);
+        assert_eq!(p.clock(), 25);
+    }
+
+    #[test]
+    fn two_ids_in_one_slot_never_borrow_each_others_stamp() {
+        let p = ResidencyPolicy::new();
+        let far = TextureId(T.0 + (1 << 16)); // the same slot as T
+        all_present_and_resident(&p, T);
+        all_present_and_resident(&p, far);
+        p.note_use(T, 10);
+        p.note_use(far, 90); // takes the slot
+        assert_eq!(p.resident(far).unwrap().last_used_frame, 90);
+        // T's own use is lost to the collision, but it never reads far's 90.
+        assert_ne!(p.resident(T).unwrap().last_used_frame, 90);
+        // The locked stamp is what remains of T.
+        p.stamp(&[T], 12);
+        assert_eq!(p.resident(T).unwrap().last_used_frame, 12);
+    }
+
+    #[test]
+    fn note_use_wraps_with_the_frame_clock() {
+        let p = ResidencyPolicy::new();
+        all_present_and_resident(&p, T);
+        all_present_and_resident(&p, U);
+        p.note_use(T, u32::MAX - 5);
+        p.note_use(U, 3);
+        assert_eq!(p.clock(), 3);
+        let e = p.pick_evictions(10, 10, 1);
+        assert_eq!(e[0].texture, T, "older across the wrap goes first");
+    }
+
+    #[test]
+    fn the_target_is_the_wanted_run_or_the_tail() {
+        let p = ResidencyPolicy::new();
+        assert_eq!(p.target(T), None, "untracked");
+        tracked(&p, T); // levels 0..5, tail from 3
+        assert_eq!(p.target(T), Some(3), "nothing present: the tail floor");
+        p.set_present(T, 3, true);
+        assert_eq!(p.target(T), Some(3), "half a tail: still only the tail");
+        p.set_present(T, 4, true);
+        assert_eq!(p.target(T), Some(3));
+        p.set_present(T, 2, true);
+        assert_eq!(p.target(T), Some(2));
+        p.set_present(T, 0, true); // broken run
+        assert_eq!(p.target(T), Some(2));
+        p.set_present(T, 1, true);
+        assert_eq!(p.target(T), Some(0));
+        // No tail: the last level stands in for one.
+        p.track(U, &[8, 4, 2], 3);
+        assert_eq!(p.target(U), Some(2));
+    }
+
+    #[test]
+    fn the_free_run_functions_agree_with_the_policy() {
+        assert_eq!(wanted_first(&[], 0), None);
+        assert_eq!(wanted_first(&[true, true, false, true, true], 3), Some(3));
+        assert_eq!(wanted_first(&[true, true, true, true, true], 3), Some(0));
+        assert_eq!(wanted_first(&[false, true, true, true, false], 3), None);
+        assert_eq!(floor_level(5, 3), 3);
+        assert_eq!(floor_level(3, 3), 2, "no tail: the last level");
+        assert_eq!(floor_level(3, 9), 2, "a tail past the end is clamped");
+        assert_eq!(floor_level(0, 0), 0);
+    }
+
+    #[test]
+    fn bytes_from_sums_the_levels_held_from_a_level() {
+        let p = ResidencyPolicy::new();
+        tracked(&p, T); // 64, 16, 4, 1, 1
+        assert_eq!(p.bytes_from(T, 0), Some(86));
+        assert_eq!(p.bytes_from(T, 2), Some(6));
+        assert_eq!(p.bytes_from(T, 5), Some(0));
+        assert_eq!(p.bytes_from(U, 0), None, "untracked");
     }
 
     #[test]

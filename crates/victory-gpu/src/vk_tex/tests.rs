@@ -78,6 +78,9 @@ fn e(n: u64) -> GpuEpoch {
 // WP-20b: residency grow/shrink through the card seam (`tests/residency.rs`;
 // a child of this module: it uses the fake card's private state).
 mod residency;
+// WP-M17: residency able to go live: the presence feed, the budget feed, the
+// use stamps (`tests/presence.rs`).
+mod presence;
 
 // ---- descriptions (the decode tests' helpers) ----
 
@@ -241,11 +244,63 @@ struct FakeCard {
     /// Run once inside `swap_begin`, with nothing held (a release hook call
     /// that lands while phase 1 is under way).
     during_begin: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    // ---- WP-M17 (`tests/presence.rs`) ----
+    /// The engine: it watches each texture's source range and queues what
+    /// `presence_changed` finds, as the real one does for xmem's hooks.
+    engine: victory_mem::Engine,
+    /// Which levels of the texture at a source address the title has mapped
+    /// now (a test's script; no entry: every level). `presence()` reads it.
+    scripted: Mutex<std::collections::HashMap<u64, Vec<bool>>>,
+    /// What `frame()` and `now_ms()` say.
+    frame: AtomicU32,
+    clock_ms: AtomicU64,
+    /// What `grow_room()` says unless `use_feed` is set.
+    room: AtomicU64,
+    /// The driver's figures, which the feed reads: its budget and usage.
+    budget_bytes: Arc<AtomicU64>,
+    usage_bytes: Arc<AtomicU64>,
+    /// `pressure()` and `grow_room()` come from the real feed (the 250 ms
+    /// rate limit and the watermarks) over `budget_bytes` and `usage_bytes`.
+    use_feed: AtomicBool,
+    feed: feed::BudgetFeed,
+    /// Reads of the budget the feed made.
+    feed_reads: Arc<AtomicU64>,
+    /// Presence calls and the engine feed's switch, as the textures made them.
+    presence_calls: AtomicU64,
 }
 
 impl FakeCard {
     fn new() -> FakeCard {
+        let budget_bytes = Arc::new(AtomicU64::new(0));
+        let usage_bytes = Arc::new(AtomicU64::new(0));
+        let feed_reads = Arc::new(AtomicU64::new(0));
+        let read = {
+            let (b, u, n) = (
+                budget_bytes.clone(),
+                usage_bytes.clone(),
+                feed_reads.clone(),
+            );
+            Box::new(move || {
+                n.fetch_add(1, Relaxed);
+                victory_mem::Budget {
+                    device_budget: b.load(Relaxed),
+                    device_usage: u.load(Relaxed),
+                    ..Default::default()
+                }
+            })
+        };
         FakeCard {
+            engine: victory_mem::Engine::new(Range::new(0, 1 << 37)),
+            scripted: Mutex::new(Default::default()),
+            frame: AtomicU32::new(0),
+            clock_ms: AtomicU64::new(1_000),
+            room: AtomicU64::new(u64::MAX),
+            budget_bytes,
+            usage_bytes,
+            use_feed: AtomicBool::new(false),
+            feed: feed::BudgetFeed::new(read, victory_mem::Watermarks::DEFAULT),
+            feed_reads,
+            presence_calls: AtomicU64::new(0),
             log: Mutex::new(Vec::new()),
             st: Mutex::new(()),
             images: Mutex::new(()),
@@ -332,7 +387,12 @@ fn null_place() -> victory_vk::mem::image_arena::ImagePlace {
 }
 
 impl TexCard for FakeCard {
-    fn create(&self, id: TextureId, desc: &tex::TextureDesc) -> Result<tex::Texture, String> {
+    fn create(
+        &self,
+        id: TextureId,
+        desc: &tex::TextureDesc,
+        present: Option<&[bool]>,
+    ) -> Result<tex::Texture, String> {
         self.probe(false);
         self.creating.store(true, Relaxed);
         let delay = *self.create_delay.lock().unwrap();
@@ -352,10 +412,34 @@ impl TexCard for FakeCard {
         // As `tex::create` (and its WP-20b successor): a texture with a
         // source is tracked, every level present, and resident from the
         // level this card was told to make.
+        // WP-M17: the levels the title has present decide the first one (the
+        // fake tracks no mip tail: the last level stands in for one), unless
+        // a test asked for more with `create_first`.
+        let from_presence = present
+            .filter(|p| p.len() == desc.mips as usize && desc.source.is_some())
+            .map_or(0, |p| {
+                victory_mem::resid::wanted_first(p, desc.mips)
+                    .unwrap_or_else(|| victory_mem::resid::floor_level(desc.mips, desc.mips))
+            });
         let first = self
             .create_first
             .load(Relaxed)
+            .max(from_presence)
             .min(desc.mips.saturating_sub(1));
+        // As `tex::create`: the watch covers every byte of every subresource.
+        if let Some(src) = &desc.source {
+            let start = src.subresources.iter().map(|s| s.0).min();
+            let end = src.subresources.iter().map(|s| s.0 + s.1).max();
+            if let (Some(start), Some(end)) = (start, end) {
+                self.engine.textures.watch(
+                    id,
+                    Range {
+                        start: src.address + start,
+                        end: src.address + end,
+                    },
+                );
+            }
+        }
         // WP-M16: only sampled-only textures are tracked (a test sets
         // `track_any_usage` to make the policy hold one anyway, which the
         // step must still refuse).
@@ -370,7 +454,8 @@ impl TexCard for FakeCard {
                 .collect();
             self.policy.track(id, &sizes, desc.mips);
             for m in 0..desc.mips {
-                self.policy.set_present(id, m, true);
+                self.policy
+                    .set_present(id, m, present.is_none_or(|p| p[m as usize]));
             }
             self.policy.set_resident(id, Some(first));
         }
@@ -445,7 +530,51 @@ impl TexCard for FakeCard {
         self.probe(false);
         let at = self.log.lock().unwrap().len();
         self.watch_forgets.lock().unwrap().push((id, at));
+        self.engine.textures.forget(id);
         self.policy.forget(id);
+    }
+
+    fn presence(&self, desc: &tex::TextureDesc) -> Option<Vec<bool>> {
+        self.presence_calls.fetch_add(1, Relaxed);
+        let src = desc.source.as_ref()?;
+        tex::residency_eligible(desc.usage).then(|| {
+            self.scripted
+                .lock()
+                .unwrap()
+                .get(&src.address)
+                .cloned()
+                .unwrap_or_else(|| vec![true; desc.mips as usize])
+        })
+    }
+
+    fn take_presence_changed(&self) -> Vec<TextureId> {
+        self.engine.take_presence_changed()
+    }
+
+    fn presence_feed(&self, on: bool) {
+        self.engine.presence.set_on(on);
+    }
+
+    fn grow_room(&self) -> u64 {
+        if self.use_feed.load(Relaxed) {
+            return self.feed.poll(self.clock_ms.load(Relaxed)).headroom.room;
+        }
+        self.room.load(Relaxed)
+    }
+
+    fn reading(&self) -> feed::Reading {
+        if self.use_feed.load(Relaxed) {
+            return self.feed.poll(self.clock_ms.load(Relaxed));
+        }
+        feed::Reading::default()
+    }
+
+    fn frame(&self) -> u32 {
+        self.frame.load(Relaxed)
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.clock_ms.load(Relaxed)
     }
 
     fn prelude_queued(&self, _image: vk::Image) -> bool {
@@ -459,6 +588,13 @@ impl TexCard for FakeCard {
 
     fn pressure(&self) -> u64 {
         self.probe(false);
+        if self.use_feed.load(Relaxed) {
+            return self
+                .feed
+                .poll(self.clock_ms.load(Relaxed))
+                .headroom
+                .pressure;
+        }
         self.pressure.load(Relaxed)
     }
 
@@ -1671,7 +1807,10 @@ fn real_backend() -> &'static victory_vk::backend::Backend {
         crate::gate::card("vk_tex");
         let dir: &'static tempfile::TempDir = Box::leak(Box::new(tempfile::tempdir().unwrap()));
         let cfg = victory_vk::backend::Config {
-            vvl: false,
+            // `VICTORY_VK_VVL=1` (the validation layer, which `Device::new`
+            // reads itself) and the config agree; the gpu tests that check
+            // for validation errors read them with `take_messages`.
+            vvl: std::env::var("VICTORY_VK_VVL").is_ok_and(|v| v == "1"),
             heap_slots: victory_vk::desc::TITLE_SLOTS,
             sampler_slots: 4096,
             compile_threads: 1,
@@ -1773,7 +1912,7 @@ fn create_and_upload(
         "the host buffer fell in the pool window"
     );
     let td = make_desc(desc, address);
-    let t = card.create(TextureId(n), &td).unwrap();
+    let t = card.create(TextureId(n), &td, None).unwrap();
     assert_ne!(t.image, vk::Image::null());
     assert_eq!(backend.engine.textures.len() > 0, td.source.is_some());
     let h = backend.submit.handle();
@@ -1847,7 +1986,7 @@ fn gpu_vk_tex_card_creates_and_uploads_hand_built_descs_on_the_real_backend() {
             usage: usage_of_by_hand(d.flags),
             source: None,
         };
-        match card.create(TextureId(100 + n as u32), &td) {
+        match card.create(TextureId(100 + n as u32), &td, None) {
             Ok(t) => {
                 if d.format == 118 {
                     // Console D16 + S8 (the title's 2560x1440 depth target)
@@ -1964,7 +2103,7 @@ fn gpu_vk_tex_forget_watch_stops_the_engine_and_policy_and_retire_after_it_is_ha
     let mem = host_alloc_outside_window(backend, size);
     let address = mem.ptr as u64;
     let id = TextureId(200);
-    let t = card.create(id, &by_hand(&d, address)).unwrap();
+    let t = card.create(id, &by_hand(&d, address), None).unwrap();
     assert_eq!(backend.engine.textures.len(), 1);
     assert_eq!(backend.policy.wanted(id), Some(0));
     card.forget_watch(id);
@@ -1972,7 +2111,9 @@ fn gpu_vk_tex_forget_watch_stops_the_engine_and_policy_and_retire_after_it_is_ha
     assert_eq!(backend.policy.wanted(id), None);
     // The range goes to a new texture (as freed title memory would); the
     // dead one's retire leaves that watch alone.
-    let again = card.create(TextureId(201), &by_hand(&d, address)).unwrap();
+    let again = card
+        .create(TextureId(201), &by_hand(&d, address), None)
+        .unwrap();
     // The creation prelude goes out before the images are retired (it names
     // them: a later test's release would otherwise record dead images).
     let h = backend.submit.handle();

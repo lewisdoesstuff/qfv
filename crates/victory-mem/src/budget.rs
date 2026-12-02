@@ -20,7 +20,82 @@ pub struct Reclaim {
     pub texture_bytes: u64,
 }
 
+/// The two lines of the device-local heap (WP-M17 §2), fractions of the
+/// budget: above `high` the backend frees down to `low`; grows are allowed
+/// only while usage plus their bytes stays at or under `low`. The gap between
+/// the lines is the hysteresis: no grow/shrink ping-pong around one line.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Watermarks {
+    pub high: f64,
+    pub low: f64,
+}
+
+impl Watermarks {
+    /// 92 % and 85 % (on the 16 GB card's ~15.1 GB budget: ~13.9 and ~12.8 GB).
+    pub const DEFAULT: Watermarks = Watermarks {
+        high: 0.92,
+        low: 0.85,
+    };
+
+    /// The lines from `VICTORY_VK_RES_HIGH` and `VICTORY_VK_RES_LOW` (percent
+    /// of the budget, e.g. `"92"`). A missing one keeps its default; the pair
+    /// must satisfy `0 < low <= high <= 100`, or both are the defaults.
+    pub fn from_percent(high: Option<&str>, low: Option<&str>) -> Watermarks {
+        // A missing value is the default; text that is not a percent in
+        // `(0, 100]` poisons the pair.
+        let one = |s: Option<&str>, default: f64| -> Option<f64> {
+            match s {
+                None => Some(default),
+                Some(s) => {
+                    let p: f64 = s.trim().parse().ok()?;
+                    (p.is_finite() && p > 0.0 && p <= 100.0).then_some(p / 100.0)
+                }
+            }
+        };
+        match (
+            one(high, Watermarks::DEFAULT.high),
+            one(low, Watermarks::DEFAULT.low),
+        ) {
+            (Some(high), Some(low)) if low <= high => Watermarks { high, low },
+            _ => Watermarks::DEFAULT,
+        }
+    }
+}
+
+/// What the budget says about the device-local heap now.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Headroom {
+    /// Bytes to free: above `high`, usage minus `low`; else 0.
+    pub pressure: u64,
+    /// Bytes a grow may add: `low` minus usage, 0 at or above it.
+    /// `u64::MAX` when there is no budget figure (never act on a zero one).
+    pub room: u64,
+}
+
 impl Budget {
+    /// The pressure and the room for grows under `w`, on the device-local
+    /// heap: `high` and `low` are fractions of `device_budget`, rounded to
+    /// whole bytes. No budget figure (0): no pressure and unlimited room
+    /// (never act on a zero budget, as [`Budget::reclaim`]).
+    pub fn headroom(&self, w: &Watermarks) -> Headroom {
+        if self.device_budget == 0 || w.high.is_nan() || w.low.is_nan() {
+            return Headroom {
+                pressure: 0,
+                room: u64::MAX,
+            };
+        }
+        let line = |f: f64| (f.max(0.0) * self.device_budget as f64).round() as u64;
+        let (high, low) = (line(w.high), line(w.low));
+        Headroom {
+            pressure: if self.device_usage > high {
+                self.device_usage - low.min(self.device_usage)
+            } else {
+                0
+            },
+            room: low.saturating_sub(self.device_usage),
+        }
+    }
+
     /// Fraction of the card budget in use.
     pub fn device_fill(&self) -> f64 {
         if self.device_budget == 0 {
@@ -116,6 +191,119 @@ mod tests {
         );
         // No budget figure: nothing (never act on a zero budget).
         assert_eq!(Budget::default().reclaim(0.9, 10, 10), Reclaim::default());
+    }
+
+    fn heap(budget: u64, usage: u64) -> Budget {
+        Budget {
+            device_budget: budget,
+            device_usage: usage,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn headroom_has_pressure_above_high_and_room_below_low() {
+        let w = Watermarks::DEFAULT;
+        // 1000 budget: low line 850, high line 920.
+        assert_eq!(
+            heap(1000, 800).headroom(&w),
+            Headroom {
+                pressure: 0,
+                room: 50
+            }
+        );
+        // Between the lines: no pressure, no room (a grow waits).
+        for usage in [850, 851, 900, 920] {
+            assert_eq!(
+                heap(1000, usage).headroom(&w),
+                Headroom {
+                    pressure: 0,
+                    room: 0
+                },
+                "usage {usage}"
+            );
+        }
+        // Above high: free down to the low line.
+        assert_eq!(
+            heap(1000, 921).headroom(&w),
+            Headroom {
+                pressure: 71,
+                room: 0
+            }
+        );
+        assert_eq!(heap(1000, 1000).headroom(&w).pressure, 150);
+        // Over the whole budget is the same, no overflow.
+        assert_eq!(heap(1000, 5000).headroom(&w).pressure, 4150);
+        // No budget figure: never act on it, grow freely.
+        assert_eq!(
+            heap(0, 123).headroom(&w),
+            Headroom {
+                pressure: 0,
+                room: u64::MAX
+            }
+        );
+    }
+
+    #[test]
+    fn the_lines_follow_the_budget_of_the_card() {
+        let w = Watermarks::DEFAULT;
+        let gb = 1u64 << 30;
+        // The 5070 Ti: a ~15.1 GB budget. Pressure only above ~13.9 GB.
+        let b = 15 * gb + gb / 10;
+        assert_eq!(heap(b, 13 * gb).headroom(&w).pressure, 0);
+        assert!(heap(b, 14 * gb).headroom(&w).pressure > 0);
+        let h = heap(b, 14 * gb).headroom(&w);
+        // It frees down to the low line, ~12.8 GB: about 1.2 GB.
+        assert!(h.pressure > gb && h.pressure < gb * 13 / 10, "{h:?}");
+    }
+
+    #[test]
+    fn the_lines_come_from_percent_strings_or_fall_back() {
+        let d = Watermarks::DEFAULT;
+        assert_eq!(Watermarks::from_percent(None, None), d);
+        assert_eq!(
+            Watermarks::from_percent(Some("95"), Some("80")),
+            Watermarks {
+                high: 0.95,
+                low: 0.80
+            }
+        );
+        // One override keeps the other's default.
+        assert_eq!(
+            Watermarks::from_percent(Some("97"), None),
+            Watermarks {
+                high: 0.97,
+                low: 0.85
+            }
+        );
+        assert_eq!(
+            Watermarks::from_percent(None, Some("70")),
+            Watermarks {
+                high: 0.92,
+                low: 0.70
+            }
+        );
+        // Bad input: both defaults (low above high, zero, over 100, text).
+        for (h, l) in [
+            (Some("80"), Some("90")),
+            (Some("0"), None),
+            (Some("120"), None),
+            (Some("abc"), None),
+            (None, Some("-5")),
+            (Some(""), Some("")),
+            (Some("NaN"), None),
+            (None, Some("95")), // low above the default high
+        ] {
+            assert_eq!(Watermarks::from_percent(h, l), d, "{h:?} {l:?}");
+        }
+        // Equal lines are allowed (no hysteresis band).
+        assert_eq!(
+            Watermarks::from_percent(Some("90"), Some("90")),
+            Watermarks {
+                high: 0.9,
+                low: 0.9
+            }
+        );
     }
 
     #[test]
