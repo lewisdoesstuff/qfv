@@ -1119,7 +1119,7 @@ fn gpu_vk_tex_residency_refuses_a_storage_texture_through_the_real_card() {
         ..plain(256, 256, RGBA8, 4)
     };
     let size = victory_decode::texture::layout(&d).unwrap().size as usize;
-    let mem = victory_vk::platform::host_alloc(size, false).unwrap();
+    let mem = host_alloc_outside_window(backend, size);
     let address = mem.ptr as u64;
     let vt = t.get_or_create(key(1), &d, address).expect("create");
     let id = vt.texture_id();
