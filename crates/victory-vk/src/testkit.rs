@@ -291,10 +291,13 @@ impl Kit {
         .map_err(|e| e.to_string())?;
         let mut size = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
             .required_subgroup_size(wave_size);
+        // The kit's programs read the heap and raw addresses: not robust (D3).
+        let mut rob = crate::shader::pipeline::robustness(false);
         let mut stage = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::COMPUTE)
             .module(module)
-            .name(c"main");
+            .name(c"main")
+            .push_next(&mut rob);
         if wave_size != 0 {
             stage = stage.push_next(&mut size);
         }

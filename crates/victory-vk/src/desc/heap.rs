@@ -222,7 +222,25 @@ impl HeapAddrs {
         bind_point: vk::PipelineBindPoint,
         root_view_sets: vk::DeviceAddress,
     ) {
-        todo!("WP-21")
+        let bindings = [
+            vk::DescriptorBufferBindingInfoEXT::default()
+                .address(self.resource)
+                .usage(vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT),
+            vk::DescriptorBufferBindingInfoEXT::default()
+                .address(self.samplers)
+                .usage(vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT),
+            vk::DescriptorBufferBindingInfoEXT::default()
+                .address(root_view_sets)
+                .usage(vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT),
+        ];
+        // SAFETY: `cb` is recording; the three buffers are alive until the
+        // submission completes (the caller's contract); set 0 is read from
+        // binding 0 and set 1 from binding 1, both at offset 0. Set 2's
+        // offset is `set_root_views`'s.
+        unsafe {
+            dbuf.cmd_bind_descriptor_buffers(cb, &bindings);
+            dbuf.cmd_set_descriptor_buffer_offsets(cb, bind_point, layout, 0, &[0, 1], &[0, 0]);
+        }
     }
 
     /// D3 (WP-21): set 2 at `offset` in buffer 2 (bound by `bind_all`),
@@ -236,7 +254,15 @@ impl HeapAddrs {
         bind_point: vk::PipelineBindPoint,
         offset: u64,
     ) {
-        todo!("WP-21")
+        debug_assert!(
+            self.root_views.align == 0 || offset % self.root_views.align == 0,
+            "a root-view set's offset is a multiple of descriptorBufferOffsetAlignment"
+        );
+        // SAFETY: `cb` is recording and `bind_all` bound buffer 2 (the
+        // caller's contract); `offset` is aligned and inside it.
+        unsafe {
+            dbuf.cmd_set_descriptor_buffer_offsets(cb, bind_point, layout, 2, &[2], &[offset]);
+        }
     }
 
     /// Binds the resource heap (set 0) and the sampler heap (set 1) for
@@ -1379,6 +1405,11 @@ mod tests {
                     .name(c"main"),
             )
             .layout(layout)];
+        // D3: not robust. The chain is added on the stage (it is only read
+        // by the create call below, while `rob` is alive).
+        let mut rob = crate::shader::pipeline::robustness(false);
+        let mut ci = ci;
+        ci[0].stage.p_next = (&raw mut rob).cast::<std::ffi::c_void>();
         // SAFETY: as above.
         let pipe = unsafe { d.create_compute_pipelines(vk::PipelineCache::null(), &ci, None) }
             .map_err(|(_, e)| e)
