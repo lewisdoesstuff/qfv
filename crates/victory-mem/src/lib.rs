@@ -1,7 +1,15 @@
 //! victory-mem: the backend-agnostic memory engine (redesign Stage 1; used
 //! by D3D12 and by victory-vk). Interface only: every body is `todo!()`
 //! until its work package lands (victory-notes/vk/WORK-PACKAGES.md).
-//! Revised after Neon's review (vk/review-triage-2026-12-02.md, A1-A5).
+//! Revised after Neon's review (vk/review-triage-2026-12-02.md, A1-A5) and
+//! re-review (vk/review-neon-design-2-2026-12-02.md, C-new-1/2; vk-mem's
+//! signature pass, vk/mem-signatures-2026-12-02.md).
+//!
+//! **Pieces.** [`RangeTable`] (virtual map), [`PageTable`] (class B physical
+//! pages, naming, backing, binds), [`TextureIndex`] (textures by virtual
+//! range), [`WriteLog`] (producer writes), [`OwnershipTable`] (card/CPU
+//! ownership, copy-back), [`copy::plan`], [`Budget`], and [`Engine`], which
+//! holds them and owns the order they are used in at a submission.
 //!
 //! **Two layers.**
 //! 1. **Virtual map** ([`RangeTable`]): title virtual range → [`Home`] (class,
@@ -13,8 +21,9 @@
 //! 2. **Physical pages** ([`page::PageTable`]): for class B, which physical
 //!    section page ([`PhysPage`]) shows at each 64 KiB virtual page, its
 //!    aliases, its card backing (only once the card names it:
-//!    naming-by-bound), its owner ([`own`]) and the textures over it.
-//!    Writes, alias dedup, backing and copy-back go by physical page.
+//!    naming-by-bound) and its owner ([`own`]). Writes, alias dedup,
+//!    backing and copy-back go by physical page. Textures are watched by
+//!    virtual range ([`texidx`]), for every class.
 //!
 //! **One home per byte.** A class A or C byte has exactly one home. A class B
 //! physical page has one card backing, shared by every alias. Nothing is
@@ -41,18 +50,22 @@
 
 pub mod budget;
 pub mod copy;
+pub mod engine;
 pub mod log;
 pub mod own;
 pub mod page;
 pub mod platform;
 pub mod table;
+pub mod texidx;
 
 pub use budget::Budget;
 pub use copy::{CopyPlan, Refused};
-pub use log::{Producer, WriteLog};
-pub use own::OwnershipTable;
-pub use page::PageTable;
+pub use engine::{Engine, SubmissionPlan};
+pub use log::{Drained, Producer, WriteLog};
+pub use own::{CopyBackPlan, Owner, OwnershipTable, PushPlan, Reclaimable};
+pub use page::{Backing, Bind, NewlyNamed, PageTable};
 pub use table::{ArenaCounters, ArenaId, RangeTable};
+pub use texidx::TextureIndex;
 
 /// The title's 64 KiB page (the console's mapping granule).
 pub const PAGE: u64 = 0x1_0000;

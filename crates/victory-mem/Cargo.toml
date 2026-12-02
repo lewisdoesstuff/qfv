@@ -1,6 +1,6 @@
 [package]
 name = "victory-mem"
-description = "The backend-agnostic memory engine: one home per title address, the producer write log, the hot set."
+description = "The backend-agnostic memory engine: one home per title address, the physical page table with naming-by-bound, the producer write log, page ownership and copy-back, the budget."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

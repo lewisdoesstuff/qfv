@@ -36,18 +36,35 @@ pub enum TableError {
 ///
 /// The virtual map (layer 1): it changes only when an arena or a section
 /// placeholder is made or goes (64 KiB page maps go to `PageTable`), so
-/// readers use an immutable snapshot: the owner publishes a new
-/// `Arc<RangeTable>` on change and recording threads read the current one
-/// with no lock (review G1: no `RwLock` and no shared atomic per lookup).
-/// This type does no locking of its own.
-#[derive(Debug, Default)]
+/// readers use an immutable snapshot: the owner clones the current table,
+/// edits the clone and publishes it as a new `Arc<RangeTable>`
+/// (`Engine::edit_ranges`); recording and writing threads read the current
+/// one with no lock (review G1: no `RwLock` and no shared atomic per
+/// lookup). Lookups take `&self` and touch no shared state.
+///
+/// **Counters survive republishing** (review re-2, G1/WP-02): `mapped` is
+/// computed from the entries of the snapshot asked; `committed`, `written`
+/// and `lookups` live in one counter bank shared (`Arc`) by every clone, so
+/// a count made through an old snapshot is not lost. Updating the bank never
+/// takes a lock a lookup could wait on.
+#[derive(Clone, Debug, Default)]
 pub struct RangeTable {
-    // (implementation: WP-M1; a sorted Vec<(Range, Home)> or a B-tree)
+    // (implementation: WP-M1; entries: a sorted Vec<(Range, Home)>;
+    //  bank: Arc<CounterBank> shared by clones)
 }
 
 impl RangeTable {
     pub fn new() -> RangeTable {
         todo!("WP-M1")
+    }
+
+    /// Number of homes.
+    pub fn len(&self) -> usize {
+        todo!("WP-M1")
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     /// Adds a home for `range`. Refuses overlap (one home per address).
@@ -93,6 +110,18 @@ impl RangeTable {
 
     /// Counts bytes moved into `arena` (the write log's drain calls it).
     pub fn note_written(&self, arena: ArenaId, bytes: u64) {
+        todo!("WP-M1")
+    }
+
+    /// Adds `n` lookups of `arena`, counted per thread by the reader (e.g.
+    /// `AddrTable`'s thread-local tally) and merged here off the hot path.
+    pub fn note_lookups(&self, arena: ArenaId, n: u64) {
+        todo!("WP-M1")
+    }
+
+    /// Sets the bytes of `arena`'s backing committed now (the backend's
+    /// allocator knows; e.g. backed class B pages × 64 KiB).
+    pub fn set_committed(&self, arena: ArenaId, bytes: u64) {
         todo!("WP-M1")
     }
 }
@@ -165,5 +194,88 @@ mod tests {
             crate::units(&t, Range::new(0x18_000, 0x10_000)),
             Err(Range::new(0x20_000, 0x8_000))
         );
+    }
+
+    #[test]
+    #[ignore = "WP-M1: not built yet"]
+    fn a_clone_is_a_snapshot_but_shares_the_counter_bank() {
+        let mut t = RangeTable::new();
+        t.insert(Range::new(0, 0x10_000), home(1, Class::InPlace))
+            .unwrap();
+        let old = t.clone();
+        t.insert(Range::new(0x10_000, 0x10_000), home(1, Class::InPlace))
+            .unwrap();
+        assert!(old.lookup(0x18_000).is_none()); // the snapshot didn't change
+        assert_eq!(old.counters(ArenaId(1)).mapped, 0x10_000);
+        assert_eq!(t.counters(ArenaId(1)).mapped, 0x20_000);
+        old.note_written(ArenaId(1), 100); // counted through the old snapshot
+        old.note_lookups(ArenaId(1), 7);
+        t.set_committed(ArenaId(1), 0x10_000);
+        let c = t.counters(ArenaId(1));
+        assert_eq!((c.written, c.lookups, c.committed), (100, 7, 0x10_000));
+        assert_eq!(old.counters(ArenaId(1)).written, 100);
+    }
+
+    #[test]
+    #[ignore = "WP-M1: not built yet"]
+    fn overlapping_clips_and_keeps_address_order() {
+        let mut t = RangeTable::new();
+        t.insert(Range::new(0x30_000, 0x10_000), home(3, Class::Section))
+            .unwrap();
+        t.insert(Range::new(0x10_000, 0x10_000), home(1, Class::InPlace))
+            .unwrap();
+        let o = t.overlapping(Range::new(0x18_000, 0x20_000));
+        assert_eq!(o.len(), 2);
+        assert_eq!(o[0].0, Range::new(0x18_000, 0x8_000));
+        assert_eq!(o[1].0, Range::new(0x30_000, 0x8_000));
+        assert_eq!(o[1].1.arena, ArenaId(3));
+    }
+
+    /// 100k random inserts and removes against a naive byte-page model
+    /// (WP-M1's own test).
+    #[test]
+    #[ignore = "WP-M1: not built yet"]
+    fn random_inserts_and_removes_match_a_naive_model() {
+        const G: u64 = 0x1000; // model granule
+        let mut t = RangeTable::new();
+        let mut model: Vec<Option<u32>> = vec![None; 1024]; // granule → arena
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut rnd = |m: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % m
+        };
+        for step in 0..100_000u32 {
+            let start = rnd(1000);
+            let len = 1 + rnd(24);
+            let r = Range::new(start * G, len * G);
+            let span = start as usize..(start + len) as usize;
+            if rnd(2) == 0 {
+                let arena = 1 + rnd(5) as u32;
+                let free = model[span.clone()].iter().all(Option::is_none);
+                let got = t.insert(r, home(arena, Class::InPlace));
+                assert_eq!(got.is_ok(), free, "insert at step {step}");
+                if free {
+                    model[span].iter_mut().for_each(|g| *g = Some(arena));
+                }
+            } else {
+                let gone = t.remove(r);
+                let want: u64 =
+                    model[span.clone()].iter().filter(|g| g.is_some()).count() as u64 * G;
+                assert_eq!(gone.iter().map(|(r, _)| r.len()).sum::<u64>(), want);
+                model[span].iter_mut().for_each(|g| *g = None);
+            }
+            let probe = rnd(1024);
+            assert_eq!(
+                t.lookup(probe * G).map(|(_, h)| h.arena.0),
+                model[probe as usize],
+                "lookup at step {step}"
+            );
+        }
+        for a in 1..=5u32 {
+            let want = model.iter().filter(|g| **g == Some(a)).count() as u64 * G;
+            assert_eq!(t.counters(ArenaId(a)).mapped, want);
+        }
     }
 }
