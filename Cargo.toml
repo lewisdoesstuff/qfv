@@ -49,6 +49,8 @@ walkdir = "2.5.1"
 tempfile = "3.27.0"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
+# Vulkan bindings (MIT OR Apache-2.0; no build script; loads vulkan-1.dll at run time). For the Vulkan backend work.
+ash = "0.38.0"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

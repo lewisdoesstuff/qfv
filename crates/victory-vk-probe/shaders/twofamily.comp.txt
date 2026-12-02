@@ -1,0 +1,23 @@
+#version 460
+// The two descriptor families of the plan in one dispatch: images through a
+// descriptor buffer (set 0, binding 0: a mutable-type array read as sampled
+// images), buffers through device addresses only (no descriptor). Each lane
+// reads texel (0,0) of image (i % n) and writes it to out[i].
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) uniform texture2D images[];
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Out { uvec4 v[]; };
+layout(push_constant) uniform P {
+    uint64_t out_addr;
+    uint count;
+    uint images;
+} p;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.count) return;
+    vec4 t = texelFetch(images[nonuniformEXT(i % p.images)], ivec2(0, 0), 0);
+    Out(p.out_addr).v[i] = uvec4(round(t * 255.0));
+}

@@ -1,0 +1,11 @@
+#version 460
+// Recording bench vertex stage: no vertex input; a small triangle placed by
+// push constants (16 dwords for this stage, as the D3D12 bench's root constants).
+layout(push_constant) uniform P {
+    vec4 k[4];   // vertex constants (16 dwords)
+    vec4 q[4];   // pixel constants (16 dwords)
+} p;
+void main() {
+    vec2 c = vec2(float(gl_VertexIndex & 1), float(gl_VertexIndex >> 1));
+    gl_Position = vec4(c * 0.01 + p.k[0].xy, 0.5, 1.0);
+}
