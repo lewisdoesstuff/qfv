@@ -1476,6 +1476,12 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     // Under vk a title-thread entry point: retire the textures that died.
     #[cfg(all(windows, feature = "vk"))]
     crate::vk_tex::title_entry();
+    // And the CPU's writes to the title heap's texture memory reach the
+    // engine's texture index (WP-M18).
+    #[cfg(all(windows, feature = "vk"))]
+    if crate::vk_tex::active() {
+        crate::vk_heap::harvest_writes();
+    }
     // Under vk, before the relay, the deferred lists and the host: the
     // lists' recordings go to the submitter (P5).
     #[cfg(feature = "vk")]

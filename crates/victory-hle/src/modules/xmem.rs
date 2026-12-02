@@ -429,12 +429,23 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     let Some(layout) = layout(size, attributes) else {
         return std::ptr::null_mut();
     };
-    // shortcut: the host heap's addresses lie above 2^40, unlike the
-    // console's; nothing seen builds ray-tracing structures in this memory
-    // (the title uses its GPU heap). Sub-allocate from a
-    // reservation below 2^40 if one does.
-    // SAFETY: the layout has a non-zero size.
-    let block = unsafe { alloc(layout) };
+    // Under `VICTORY_BACKEND=vk` the block comes from the title heap (WP-M18):
+    // below 2^40 and homed for the card. The host heap's addresses lie above
+    // 2^40, unlike the console's, and nothing homes them.
+    // shortcut (D3D12 and a refused vk request): the host heap's addresses
+    // lie above 2^40; nothing seen builds ray-tracing structures in this
+    // memory (the title uses its GPU heap).
+    let block = match victory_gpu::vk_heap_alloc(layout.size(), layout.align(), attributes) {
+        Some(at) => at as *mut u8,
+        None => {
+            // SAFETY: the layout has a non-zero size.
+            let block = unsafe { alloc(layout) };
+            if !block.is_null() {
+                victory_gpu::vk_heap_fell_back(layout.size(), block as usize, attributes);
+            }
+            block
+        }
+    };
     if block.is_null() {
         return block.cast();
     }
@@ -463,6 +474,10 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
         }
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
+        // A block of the title heap (vk) goes back there.
+        if victory_gpu::vk_heap_free(user.sub(align) as usize) {
+            return;
+        }
         dealloc(
             user.sub(align),
             Layout::from_size_align_unchecked(size, align),

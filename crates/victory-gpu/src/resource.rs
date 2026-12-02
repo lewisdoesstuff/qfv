@@ -750,6 +750,10 @@ pub(crate) struct Memory {
     /// Set when the memory came from the title's allocator, with these
     /// allocation attributes (it goes back there).
     attributes: Option<u64>,
+    /// Set when the memory is a block of the vk title heap (WP-M18): it goes
+    /// back there.
+    #[allow(dead_code)]
+    heap: bool,
 }
 
 pub type AllocRoutine = extern "system" fn(usize, u64) -> *mut c_void;
@@ -798,22 +802,98 @@ fn resource_attributes(info: AllocationInfo, heap_kind: u32) -> u64 {
 impl Memory {
     /// A committed resource's memory: from the title's allocator if the
     /// runtime named one, else our own; zeroed either way.
-    fn for_resource(info: AllocationInfo, heap_kind: u32) -> Result<Memory, HRESULT> {
+    fn for_resource(info: AllocationInfo, heap_kind: u32, buffer: bool) -> Result<Memory, HRESULT> {
         let Some(&(alloc, _)) = ALLOCATOR.get() else {
             return Memory::new(info);
         };
         let layout = Layout::from_size_align(info.size as usize, info.alignment as usize)
             .map_err(|_| E_INVALIDARG)?;
         let attributes = resource_attributes(info, heap_kind);
-        let ptr =
-            NonNull::new(alloc(layout.size(), attributes).cast::<u8>()).ok_or(E_OUTOFMEMORY)?;
-        // SAFETY: the allocator handed out `size` bytes.
-        unsafe { ptr.as_ptr().write_bytes(0, layout.size()) };
+        // Under vk the hook may fall through to `XMemAllocDefault`, which
+        // takes the title heap's memory: for a buffer (the card names it) or
+        // other memory (a texture's bytes), WP-M18.
+        #[cfg(all(windows, feature = "vk"))]
+        let vk = crate::vk_tex::active();
+        #[cfg(all(windows, feature = "vk"))]
+        let raw = if vk {
+            let purpose = if buffer {
+                crate::vk_heap::Purpose::Buffer
+            } else {
+                crate::vk_heap::Purpose::Other
+            };
+            crate::vk_heap::with_purpose(purpose, || alloc(layout.size(), attributes))
+        } else {
+            alloc(layout.size(), attributes)
+        };
+        #[cfg(not(all(windows, feature = "vk")))]
+        let raw = {
+            let _ = buffer;
+            alloc(layout.size(), attributes)
+        };
+        let ptr = NonNull::new(raw.cast::<u8>()).ok_or(E_OUTOFMEMORY)?;
+        // A block of the title heap that was never used is zero already:
+        // touching all of it would make every page resident.
+        #[cfg(all(windows, feature = "vk"))]
+        let fresh = vk && {
+            crate::vk_heap::note(
+                crate::vk_heap::Probe::ForResource,
+                layout.size() as u64,
+                ptr.as_ptr() as u64,
+                attributes,
+                crate::vk_heap::owns(ptr.as_ptr() as u64),
+            );
+            crate::vk_heap::fresh_covers(ptr.as_ptr() as u64, layout.size() as u64)
+        };
+        #[cfg(not(all(windows, feature = "vk")))]
+        let fresh = false;
+        if !fresh {
+            // SAFETY: the allocator handed out `size` bytes.
+            unsafe { ptr.as_ptr().write_bytes(0, layout.size()) };
+        }
         Ok(Memory {
             ptr,
             layout,
             attributes: Some(attributes),
+            heap: false,
         })
+    }
+
+    /// A heap's memory (`create_heap`): under vk a block of the title heap
+    /// (the card names placed buffers in it), else `Memory::new`.
+    fn for_heap(info: AllocationInfo) -> Result<Memory, HRESULT> {
+        #[cfg(all(windows, feature = "vk"))]
+        if crate::vk_tex::active() && info.size > 0 {
+            let layout = Layout::from_size_align(info.size as usize, info.alignment as usize)
+                .map_err(|_| E_INVALIDARG)?;
+            if let Some(b) =
+                crate::vk_heap::alloc(info.size, info.alignment, crate::vk_heap::Purpose::Buffer)
+                && let Some(ptr) = NonNull::new(b.at as *mut u8)
+            {
+                if !b.fresh {
+                    // SAFETY: the heap handed out `size` bytes.
+                    unsafe { ptr.as_ptr().write_bytes(0, layout.size()) };
+                }
+                crate::vk_heap::note(crate::vk_heap::Probe::CreateHeap, info.size, b.at, 0, true);
+                return Ok(Memory {
+                    ptr,
+                    layout,
+                    attributes: None,
+                    heap: true,
+                });
+            }
+        }
+        let memory = Memory::new(info)?;
+        #[cfg(all(windows, feature = "vk"))]
+        if crate::vk_tex::active() {
+            crate::vk_heap::note(
+                crate::vk_heap::Probe::CreateHeap,
+                info.size,
+                memory.address(),
+                0,
+                false,
+            );
+        }
+        Ok(memory)
     }
 
     /// `size` zeroed bytes aligned to `alignment` (a power of two).
@@ -844,6 +924,7 @@ impl Memory {
             ptr,
             layout,
             attributes: None,
+            heap: false,
         })
     }
 }
@@ -852,8 +933,14 @@ impl Drop for Memory {
     fn drop(&mut self) {
         match (self.attributes, ALLOCATOR.get()) {
             (Some(attributes), Some(&(_, free))) => free(self.ptr.as_ptr().cast(), attributes),
-            // SAFETY: allocated in `new` with this layout.
-            _ => unsafe { dealloc(self.ptr.as_ptr(), self.layout) },
+            _ => {
+                #[cfg(all(windows, feature = "vk"))]
+                if self.heap && crate::vk_heap::free(self.ptr.as_ptr() as u64) {
+                    return;
+                }
+                // SAFETY: allocated in `new` with this layout.
+                unsafe { dealloc(self.ptr.as_ptr(), self.layout) }
+            }
         }
     }
 }
@@ -892,7 +979,7 @@ pub(crate) extern "system" fn create_heap(
     if crate::vk_tex::active() {
         crate::vk_tex::note_heap(desc.size);
     }
-    let memory = match Memory::new(info) {
+    let memory = match Memory::for_heap(info) {
         Ok(memory) => memory,
         Err(hr) => return hr,
     };
@@ -3875,7 +3962,7 @@ pub(crate) extern "system" fn create_committed(
         heap = heap.kind,
         "committed resource"
     );
-    let memory = match Memory::for_resource(info, heap.kind) {
+    let memory = match Memory::for_resource(info, heap.kind, desc.dimension == BUFFER) {
         Ok(memory) => memory,
         Err(hr) => return hr,
     };
