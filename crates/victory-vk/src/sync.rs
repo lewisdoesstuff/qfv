@@ -749,8 +749,9 @@ fn c_text(raw: &[std::ffi::c_char]) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-/// Asks the driver for the fault (VK_EXT_device_fault) and writes the
-/// report with the submitter's dump. Never panics: a failure to ask is part
+/// Asks the driver for the fault (VK_EXT_device_fault; only valid on a lost
+/// device, VUID-vkGetDeviceFaultInfoEXT-device-07336, so no card test can
+/// call it) and writes the report with the submitter's dump. Never panics: a failure to ask is part
 /// of the report.
 fn report_fault() {
     let Some(src) = FAULT_SOURCE.get() else {
@@ -833,25 +834,6 @@ fn query_fault(device: &ash::Device, f: &ash::ext::device_fault::Device) -> Faul
     )
 }
 
-/// Tests: the report a live device gives now (no fault: an empty report).
-#[cfg(test)]
-pub(crate) fn fault_report_now() -> Option<String> {
-    let src = FAULT_SOURCE.get()?;
-    let (desc, addrs, vendor, binary) = match &src.fault {
-        None => return None,
-        Some(f) => query_fault(&src.device, f),
-    };
-    Some(describe_fault(&desc, &addrs, &vendor, binary, None))
-}
-
-pub fn is_lost() -> bool {
-    LOST.load(Ordering::Acquire)
-}
-
-pub fn lost_at() -> Option<&'static str> {
-    FIRST_LOST.get().copied()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -893,20 +875,6 @@ mod tests {
         assert!(r.contains("vendor binary: 4096 bytes"), "{r}");
         assert!(r.ends_with("queue 0 handed 9 completed 7\n"), "{r}");
         assert!(describe_fault("x", &[], &[], 0, None).contains("no submitter dump"));
-    }
-
-    #[test]
-    fn vk_gpu_asking_a_live_device_for_its_fault_gives_an_empty_report() {
-        // Core review L1: the query itself is sound (VVL clean) on a device
-        // that has no fault.
-        let Some(k) = crate::testkit::Kit::for_test() else {
-            return;
-        };
-        if let Some(r) = fault_report_now() {
-            assert!(!r.contains("address"), "{r}");
-            assert!(!r.contains("vkGetDeviceFaultInfoEXT"), "{r}");
-        }
-        k.vvl_check().unwrap();
     }
 
     #[test]
