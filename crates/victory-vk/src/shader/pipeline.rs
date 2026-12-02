@@ -57,16 +57,21 @@ fn round_push(bytes: u32) -> u32 {
 
 /// The dynamic state of every graphics pipeline: what the title sets per
 /// draw (viewports, scissors, topology within its class, blend factor,
-/// stencil reference, depth bounds). The recorder sets each before a draw.
-/// A key with vertex input adds `VERTEX_INPUT_BINDING_STRIDE` (strides come
-/// with `vkCmdBindVertexBuffers2`); nothing else is dynamic.
-pub const DYNAMIC_STATES: [vk::DynamicState; 6] = [
+/// stencil reference, depth bounds), and primitive restart, which the
+/// recorder sets per draw to `Pipeline::strip_cut` on a strip topology only
+/// (D3D12 cuts strips only; restart on a list needs
+/// primitiveTopologyListRestart, VUID-…-topology-06252: P4's finding,
+/// p4-sonnet 12-02). The recorder sets each before a draw. A key with vertex
+/// input adds `VERTEX_INPUT_BINDING_STRIDE` (strides come with
+/// `vkCmdBindVertexBuffers2`); nothing else is dynamic.
+pub const DYNAMIC_STATES: [vk::DynamicState; 7] = [
     vk::DynamicState::VIEWPORT_WITH_COUNT,
     vk::DynamicState::SCISSOR_WITH_COUNT,
     vk::DynamicState::PRIMITIVE_TOPOLOGY,
     vk::DynamicState::BLEND_CONSTANTS,
     vk::DynamicState::STENCIL_REFERENCE,
     vk::DynamicState::DEPTH_BOUNDS,
+    vk::DynamicState::PRIMITIVE_RESTART_ENABLE,
 ];
 
 /// The robustness a shader stage is made with (D3, main 12-02;
@@ -212,6 +217,9 @@ pub struct Pipeline {
     /// dispatch runs with robustBufferAccess2 (`robustness(true)` on that
     /// stage; counted by `ListCounters::robust_calls`).
     pub robust: bool,
+    /// `GraphicsKey::strip_cut`: the recorder enables primitive restart for
+    /// a draw on a strip topology (dynamic state; false for compute).
+    pub strip_cut: bool,
 }
 
 /// A request in the pool.
@@ -390,7 +398,6 @@ struct Formats {
 struct VertexLib {
     attrs: Vec<VertexAttr>,
     topology: vk::PrimitiveTopology,
-    restart: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -467,6 +474,7 @@ struct OptJob {
     push: [StagePush; 6],
     push_bytes: u32,
     layout: vk::PipelineLayout,
+    strip_cut: bool,
 }
 
 enum Job {
@@ -897,6 +905,7 @@ fn run(sh: &Shared, job: Job) {
                     push: j.push,
                     push_bytes: j.push_bytes,
                     layout: j.layout,
+                    strip_cut: j.key.strip_cut,
                 }));
             }
             Err(e) => sh.publish(j.ticket, Err(e)),
@@ -912,6 +921,7 @@ fn run(sh: &Shared, job: Job) {
                     push: j.push,
                     push_bytes: j.push_bytes,
                     robust: any_robust(&j.push),
+                    strip_cut: j.strip_cut,
                 },
             ),
             // The fast-linked pipeline stays the best one.
@@ -987,6 +997,7 @@ fn build_compute(sh: &Shared, j: &CsJob) -> Result<Pipeline> {
         push: j.push,
         push_bytes: j.push_bytes,
         robust: any_robust(&j.push),
+        strip_cut: false,
     })
 }
 
@@ -1045,7 +1056,6 @@ fn build_graphics(sh: &Shared, j: &GfxJob) -> Result<(Pipeline, Vec<vk::Pipeline
         let k = VertexLib {
             attrs: key.vertex_input.clone(),
             topology: key.topology_class,
-            restart: key.strip_cut,
         };
         libs.push(lib_of(&sh.libs.vertex, k, |k| vertex_lib(sh, k))?);
     }
@@ -1093,6 +1103,7 @@ fn build_graphics(sh: &Shared, j: &GfxJob) -> Result<(Pipeline, Vec<vk::Pipeline
         push: j.push,
         push_bytes: j.push_bytes,
         robust: any_robust(&j.push),
+        strip_cut: key.strip_cut,
     };
     Ok((fast, libs))
 }
@@ -1194,7 +1205,8 @@ fn vertex_lib(sh: &Shared, k: &VertexLib) -> Result<vk::Pipeline> {
     }
     let ia = vk::PipelineInputAssemblyStateCreateInfo::default()
         .topology(k.topology)
-        .primitive_restart_enable(k.restart);
+        // Dynamic (`DYNAMIC_STATES`): set per draw by the recorder.
+        .primitive_restart_enable(false);
     let states = dynamic_states(!k.attrs.is_empty());
     let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states);
     let mut lib = vk::GraphicsPipelineLibraryCreateInfoEXT::default()
