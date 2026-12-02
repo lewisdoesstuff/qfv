@@ -792,6 +792,9 @@ struct Shadow {
     /// ring), and the (layout, offset) set 2 was last set to, per bind point.
     rv_buf: Option<vk::DeviceAddress>,
     rv_bound: [Option<(vk::PipelineLayout, u64)>; 2],
+    /// Primitive restart as last set on the command buffer (dynamic:
+    /// `Pipeline::strip_cut` on a strip topology only).
+    restart: Option<bool>,
     /// `D_*` bits.
     dirty: u32,
 }
@@ -817,6 +820,7 @@ impl Shadow {
             heap_layout: [None; 2],
             rv_buf: None,
             rv_bound: [None; 2],
+            restart: None,
             dirty: D_ALL,
         }
     }
@@ -830,8 +834,24 @@ impl Shadow {
         self.heap_layout = [None; 2];
         self.rv_buf = None;
         self.rv_bound = [None; 2];
+        self.restart = None;
         self.dirty = D_ALL;
     }
+}
+
+/// Whether a draw on `t` restarts at the strip cut index: D3D12 cuts strips
+/// only (a list ignores the cut value), and restart on a list topology needs
+/// primitiveTopologyListRestart (VUID-…-topology-06252; P4, 12-02).
+fn restarts(strip_cut: bool, t: vk::PrimitiveTopology) -> bool {
+    use vk::PrimitiveTopology as T;
+    strip_cut
+        && matches!(
+            t,
+            T::LINE_STRIP
+                | T::TRIANGLE_STRIP
+                | T::LINE_STRIP_WITH_ADJACENCY
+                | T::TRIANGLE_STRIP_WITH_ADJACENCY
+        )
 }
 
 /// The depth/stencil aspects a format has.
@@ -1379,6 +1399,11 @@ impl Recorder {
             }
             if m & D_TOPOLOGY != 0 {
                 d.cmd_set_primitive_topology(cb, st.topology);
+            }
+            let restart = restarts(p.strip_cut, st.topology);
+            if st.restart != Some(restart) {
+                d.cmd_set_primitive_restart_enable(cb, restart);
+                st.restart = Some(restart);
             }
             if m & D_BLEND != 0 {
                 d.cmd_set_blend_constants(cb, &st.blend);
@@ -2870,6 +2895,74 @@ mod tests {
             d.destroy_image_view(view, None);
             d.destroy_image(image, None);
             d.free_memory(mem, None);
+        }
+        w.end(dev);
+        k.vvl_check().unwrap();
+    }
+
+    #[test]
+    fn vk_cpu_restart_is_on_for_cut_strips_only() {
+        // D3D12 applies the strip cut to strips only (P4, p4-sonnet 12-02).
+        use vk::PrimitiveTopology as T;
+        for t in [
+            T::LINE_STRIP,
+            T::TRIANGLE_STRIP,
+            T::TRIANGLE_STRIP_WITH_ADJACENCY,
+        ] {
+            assert!(restarts(true, t), "{t:?}");
+            assert!(!restarts(false, t), "{t:?}");
+        }
+        for t in [T::POINT_LIST, T::LINE_LIST, T::TRIANGLE_LIST, T::PATCH_LIST] {
+            assert!(!restarts(true, t), "{t:?}");
+        }
+    }
+
+    #[test]
+    fn vk_gpu_a_strip_cut_pipeline_draws_a_list_without_restart() {
+        // P4's finding (p4-sonnet 12-02): a PSO with a strip cut and a
+        // triangle topology type baked primitive restart into a list
+        // topology (VUID-VkPipelineInputAssemblyStateCreateInfo-topology-06252
+        // without primitiveTopologyListRestart). Restart is dynamic now and
+        // off for lists: the same draw as `vk_gpu_clear_and_draw_offscreen`'s
+        // right half, VVL clean.
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let w = world(dev, "cut");
+        let spirv = |words: &[u32]| {
+            Arc::new(Spirv {
+                words: words.to_vec(),
+                wave_size: 0,
+            })
+        };
+        let root = |user, base| RootLayout {
+            user_data_words: user,
+            push_base: base,
+            ..Default::default()
+        };
+        let mut cut_key = key();
+        cut_key.strip_cut = true;
+        let cut = w
+            .pool
+            .wait(w.pool.graphics(
+                &cut_key,
+                vec![
+                    (Stage::Vertex, spirv(TRI_VERT), root(2, 0)),
+                    (Stage::Pixel, spirv(TRI_FRAG), root(4, 16)),
+                ],
+            ))
+            .unwrap();
+        assert!(cut.strip_cut);
+        let mut r = w.recorder(dev);
+        setup(&mut r, &w, (W / 2) as i32);
+        r.set_pipeline(&cut);
+        r.draw(3, 1, 0, 0);
+        let rec = r.finish().unwrap();
+        w.run(dev, rec);
+        let p = w.pixels(dev);
+        for y in 0..H {
+            for x in W / 2..W {
+                assert!(drawn(&p, x, y), "drawn ({x},{y})");
+            }
         }
         w.end(dev);
         k.vvl_check().unwrap();
