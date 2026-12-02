@@ -1663,6 +1663,22 @@ pub(crate) struct Plane {
     count: u32,
     resources: *const This,
 }
+/// Plane 0's first resource, as the D3D12 path decodes it (P8); `None` when
+/// the title lists none.
+#[cfg(all(windows, feature = "vk"))]
+fn first_resource(planes: u32, plane_parameters: *const Plane) -> Option<This> {
+    if planes == 0 {
+        return None;
+    }
+    // SAFETY: the title passes `planes` plane descriptions.
+    let plane = unsafe { plane_parameters.as_ref() }?;
+    if plane.count == 0 || plane.resources.is_null() {
+        return None;
+    }
+    // SAFETY: the plane lists `count` resources.
+    Some(unsafe { *plane.resources })
+}
+
 /// Says once for each count of planes a present carries how many there
 /// are and how many resources each lists, with the first plane's first
 /// resource's size: whether the title lays an interface plane over the
@@ -1952,6 +1968,13 @@ fn present_now(this: This, planes: u32, plane_parameters: *const Plane) -> HRESU
         Ordering::Relaxed,
     );
     planes_seen(planes, plane_parameters);
+    // Under vk none of the D3D12 host runs below (no held-work release, no
+    // `Host::present`, no shot, renderdoc, dump or reload): the flip and the
+    // capture are `vklist::flip`'s (P8).
+    #[cfg(all(windows, feature = "vk"))]
+    let on_vk = !this.is_null() && queue(this).vk.is_some();
+    #[cfg(all(windows, not(feature = "vk")))]
+    let on_vk = false;
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::copystat::present_begins();
     #[cfg(all(windows, feature = "diagnostics"))]
@@ -1970,7 +1993,8 @@ fn present_now(this: This, planes: u32, plane_parameters: *const Plane) -> HRESU
     // cinematic at ~6 fps): 34 presents ran the old way. Only after
     // `BEHIND_ANYWAY_MOST` in a row does one run the old way.
     #[cfg(windows)]
-    let anyway = present_behind()
+    let anyway = !on_vk
+        && present_behind()
         && crate::ecl_async::on()
         && !await_presents_shown()
         && (PRESENTS_BEHIND_ANYWAY.fetch_add(1, Ordering::Relaxed) < BEHIND_ANYWAY_MOST || {
@@ -1984,7 +2008,8 @@ fn present_now(this: This, planes: u32, plane_parameters: *const Plane) -> HRESU
     // With `present_behind`: the frame is shown by our thread, behind what
     // the queue holds, and nothing is run or waited for here.
     #[cfg(windows)]
-    let sent_behind = present_behind() && send_behind(this, planes, plane_parameters, anyway);
+    let sent_behind =
+        !on_vk && present_behind() && send_behind(this, planes, plane_parameters, anyway);
     #[cfg(windows)]
     if anyway && sent_behind {
         PRESENT_WAITS[3].fetch_add(1, Ordering::Relaxed);
@@ -1994,7 +2019,7 @@ fn present_now(this: This, planes: u32, plane_parameters: *const Plane) -> HRESU
     // Submissions sent to the card and not waited for are settled first,
     // and what that frees runs in its own order, before anything is forced.
     #[cfg(windows)]
-    if sent_behind {
+    if sent_behind || on_vk {
     } else if crate::host::late() && !crate::host::late_free_present() {
         // (With `behind`: what the queues hold runs here first, and what
         // it sent is settled with the rest.)
@@ -2012,7 +2037,7 @@ fn present_now(this: This, planes: u32, plane_parameters: *const Plane) -> HRESU
     // shortcut: what a queue still holds at a present runs now, whatever
     // its fence: a wait is not kept across frames.
     #[cfg(windows)]
-    if !sent_behind {
+    if !sent_behind && !on_vk {
         release_held(forces());
     }
     #[cfg(windows)]
@@ -2036,10 +2061,17 @@ fn present_now(this: This, planes: u32, plane_parameters: *const Plane) -> HRESU
             static DRAWN: AtomicU64 = AtomicU64::new(0);
             static DISPATCHED: AtomicU64 = AtomicU64::new(0);
             let since = |last: &AtomicU64, now: u64| now - last.swap(now, Ordering::Relaxed);
-            (
-                since(&DRAWN, crate::draw::drawn()),
-                since(&DISPATCHED, crate::draw::dispatched()),
-            )
+            // Under vk the draws and dispatches recorded (P8), not those run
+            // on a host.
+            #[cfg(feature = "vk")]
+            let (now_drawn, now_dispatched) = if on_vk {
+                crate::vklist::flip::run_counts()
+            } else {
+                (crate::draw::drawn(), crate::draw::dispatched())
+            };
+            #[cfg(not(feature = "vk"))]
+            let (now_drawn, now_dispatched) = (crate::draw::drawn(), crate::draw::dispatched());
+            (since(&DRAWN, now_drawn), since(&DISPATCHED, now_dispatched))
         };
         #[cfg(not(windows))]
         let (drawn, dispatched) = (0, 0);
@@ -2059,20 +2091,36 @@ fn present_now(this: This, planes: u32, plane_parameters: *const Plane) -> HRESU
     }
     #[cfg(all(windows, feature = "diagnostics"))]
     {
-        crate::capture::frame_drew(frame, crate::draw::drawn());
-        crate::renderdoc::frame_drew(frame, crate::draw::drawn());
-        crate::shot::present(frame, crate::draw::drawn());
-        if crate::capture::listed(frame) {
-            crate::capture::dump_targets(frame);
+        // (Under vk only the `capture-now` trigger runs: P8.)
+        if !on_vk {
+            crate::capture::frame_drew(frame, crate::draw::drawn());
+            crate::renderdoc::frame_drew(frame, crate::draw::drawn());
+            crate::shot::present(frame, crate::draw::drawn());
+            if crate::capture::listed(frame) {
+                crate::capture::dump_targets(frame);
+            }
         }
         crate::capture::poll_trigger(frame);
-        crate::reload::poll(frame);
+        if !on_vk {
+            crate::reload::poll(frame);
+        }
     }
     // Release builds: `capture-now` alone (a picture after a timed run).
     #[cfg(all(windows, not(feature = "diagnostics")))]
     crate::capture::poll_trigger(frame);
+    // Under vk: plane 0's first resource is flipped into the title's window
+    // behind the queue's held work, and saved if the frame is captured (P8).
+    #[cfg(all(windows, feature = "vk"))]
+    if on_vk {
+        crate::vklist::flip::present(
+            queue(this).kind == 0,
+            frame,
+            first_resource(planes, plane_parameters),
+        );
+    }
     #[cfg(windows)]
     if !sent_behind
+        && !on_vk
         && planes > 0
         // SAFETY: the title passes `planes` plane descriptions.
         && let Some(plane) = unsafe { plane_parameters.as_ref() }

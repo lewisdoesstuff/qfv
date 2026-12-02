@@ -1,0 +1,968 @@
+//! PresentX under vk (`VICTORY_BACKEND=vk`, work package P8;
+//! `victory-notes/vk/WORK-PACKAGES.md`, `frontend-surface-2026-12-02.md` §3.8
+//! P01-P03 and §3.9 B01, B07).
+//!
+//! `queue.rs`'s `present_now` calls [`present`] on a vk queue instead of the
+//! D3D12 host (no held-work release, no `Host::present`, no shot, renderdoc,
+//! dump or reload). The backend-independent parts of the present keep
+//! running there: `FRAMES`, the power-of-two line, the frame log, `ab`,
+//! `bench` and `samestores`.
+//!
+//! The flip: plane 0's first resource is the title's back buffer. Its vk
+//! texture (the one the lists drew into: [`crate::vk_tex`]) becomes a
+//! `FlipSource` of its own level-0 extent and format, and `Backend::present`
+//! queues the blit and the present on the graphics queue behind whatever the
+//! queue holds (the submitter orders it, as any item). The source texture
+//! rests in `GENERAL`, as every image does; the flip's item keeps the
+//! `Arc<VkTexture>` until it has run.
+//!
+//! The window is made at the first flip (`host::window`: the D3D12 presenter's
+//! own, at the source's size) and handed to `Backend::attach_window` with the
+//! D3D12 presenter's vsync choice (`Present(0, 0)`: off).
+//!
+//! The capture (B07): at the frames `crate::capture::wanted` names (the
+//! `capture-now` trigger, `VICTORY_CAPTURE_FRAMES`, and in diagnostics builds
+//! the power-of-two frames), the source is read back once the flip's epoch
+//! has passed, converted to RGBA8 and saved as the D3D12 path saves it
+//! (`capture::save`: `frame-<n>.png` in the capture folder, at half size).
+//!
+//! Frame pacing (P03) stays shared; R13's two frames in flight are in
+//! `Backend::present`.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use ash::vk;
+use victory_vk::backend::{Backend, FlipSource, Presented};
+use victory_vk::platform::Window;
+use victory_vk::submit::GpuEpoch;
+
+use crate::object::This;
+use crate::vk_tex::{TexKey, VkTexture};
+
+/// The D3D12 presenter's vsync choice: `Present(0, 0)`, not synchronised.
+const VSYNC: bool = false;
+
+/// Frames between two tries to attach the window after a failure.
+const RETRY_FRAMES: u64 = 300;
+
+// ---- counters ---------------------------------------------------------
+
+/// A tally of reasons: how often each was given, and whether this was the
+/// first time (so it is said once).
+struct Reasons(Mutex<Vec<(&'static str, u64)>>);
+
+impl Reasons {
+    const fn new() -> Reasons {
+        Reasons(Mutex::new(Vec::new()))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Vec<(&'static str, u64)>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Counts `why`; `true` the first time it is given.
+    fn add(&self, why: &'static str) -> bool {
+        let mut v = self.lock();
+        match v.iter_mut().find(|(w, _)| *w == why) {
+            Some((_, n)) => {
+                *n += 1;
+                false
+            }
+            None => {
+                v.push((why, 1));
+                true
+            }
+        }
+    }
+
+    fn list(&self) -> Vec<(&'static str, u64)> {
+        self.lock().clone()
+    }
+}
+
+/// Flips queued (`Presented::Queued`).
+static QUEUED: AtomicU64 = AtomicU64::new(0);
+/// Presents on a queue that is not the direct one.
+static NOT_GRAPHICS: AtomicU64 = AtomicU64::new(0);
+/// Window or attach failures.
+static WINDOW_ERRORS: AtomicU64 = AtomicU64::new(0);
+/// `Backend::present` errors.
+static FLIP_ERRORS: AtomicU64 = AtomicU64::new(0);
+/// Captures saved.
+static SAVED: AtomicU64 = AtomicU64::new(0);
+/// Presents not shown, by reason.
+static SKIPS: Reasons = Reasons::new();
+/// Captures not saved, by reason.
+static NOT_SAVED: Reasons = Reasons::new();
+
+/// What the flip side did since the process began.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Counts {
+    /// Flips queued.
+    pub queued: u64,
+    /// Presents skipped (the frame not shown), by reason.
+    pub skipped: Vec<(&'static str, u64)>,
+    /// Presents on a queue that is not the direct one.
+    pub not_graphics: u64,
+    /// Failures to make or attach the window.
+    pub window_errors: u64,
+    /// `Backend::present` errors.
+    pub flip_errors: u64,
+    /// Captures saved.
+    pub captures_saved: u64,
+    /// Captures not saved, by reason.
+    pub captures_skipped: Vec<(&'static str, u64)>,
+}
+
+pub(crate) fn counts() -> Counts {
+    Counts {
+        queued: QUEUED.load(Relaxed),
+        skipped: SKIPS.list(),
+        not_graphics: NOT_GRAPHICS.load(Relaxed),
+        window_errors: WINDOW_ERRORS.load(Relaxed),
+        flip_errors: FLIP_ERRORS.load(Relaxed),
+        captures_saved: SAVED.load(Relaxed),
+        captures_skipped: NOT_SAVED.list(),
+    }
+}
+
+/// Counts a present that was not shown and says why the first time.
+fn skip(why: &'static str) {
+    if SKIPS.add(why) {
+        tracing::warn!(why, "vk: a present is not shown (said once per reason)");
+    }
+}
+
+/// Counts a capture that was not saved and says why the first time.
+fn not_saved(why: &'static str) {
+    if NOT_SAVED.add(why) {
+        tracing::warn!(why, "vk: a frame is not saved (said once per reason)");
+    }
+}
+
+/// The counters as a line, with `vklist`'s once per 600 frames.
+pub(crate) fn log_line() {
+    let n = counts();
+    let (flips, flip_failures) = super::active().map_or((0, 0), |b| b.submit.flips());
+    tracing::info!(
+        queued = n.queued,
+        presented = flips,
+        failed = flip_failures,
+        skipped = ?n.skipped,
+        not_graphics = n.not_graphics,
+        window_errors = n.window_errors,
+        flip_errors = n.flip_errors,
+        captures_saved = n.captures_saved,
+        captures_skipped = ?n.captures_skipped,
+        "vk flips (per 600 frames)"
+    );
+}
+
+/// The draws and dispatches the title recorded so far (what the
+/// power-of-two line calls `drawn` and `dispatched` under vk: nothing runs
+/// on a host).
+pub(crate) fn run_counts() -> (u64, u64) {
+    let c = super::counts();
+    (c.draws, c.dispatches)
+}
+
+// ---- the window -------------------------------------------------------
+
+/// The title's window of ours, once made, and whether the swapchain is on it.
+struct Win {
+    /// `(hwnd, hinstance)`, once made.
+    window: Option<(isize, isize)>,
+    attached: bool,
+    /// The frame from which a failed attach is tried again.
+    retry_at: u64,
+}
+
+static WINDOW: Mutex<Win> = Mutex::new(Win {
+    window: None,
+    attached: false,
+    retry_at: 0,
+});
+
+/// A window at the source's size, with its module's `HINSTANCE`.
+fn make_window(width: u32, height: u32) -> Option<(isize, isize)> {
+    #[cfg(test)]
+    if HIDDEN.load(Relaxed) {
+        return tests::hidden_window(width, height);
+    }
+    match crate::host::window(width, height) {
+        Ok(hwnd) => Some((hwnd.0 as isize, module())),
+        Err(e) => {
+            tracing::warn!(error = %e, "vk: no window for the flip");
+            None
+        }
+    }
+}
+
+/// This process's module handle (the `HINSTANCE` of the window class).
+fn module() -> isize {
+    // SAFETY: a plain query of the process's own module.
+    unsafe {
+        windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()) as isize
+    }
+}
+
+/// The swapchain is on the title's window: made at the first flip, attached
+/// at the source's size; a failure is counted, said, and tried again
+/// [`RETRY_FRAMES`] later (the window is kept).
+fn ensure_window(b: &Backend, frame: u64, extent: vk::Extent2D) -> bool {
+    let mut w = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+    if w.attached {
+        return true;
+    }
+    if frame < w.retry_at {
+        return false;
+    }
+    w.retry_at = frame + RETRY_FRAMES;
+    let (hwnd, hinstance) = match w.window {
+        Some(made) => made,
+        None => match make_window(extent.width, extent.height) {
+            Some(made) => {
+                w.window = Some(made);
+                made
+            }
+            None => {
+                WINDOW_ERRORS.fetch_add(1, Relaxed);
+                return false;
+            }
+        },
+    };
+    match b.attach_window(Window { hwnd, hinstance }, extent, VSYNC) {
+        Ok(()) => {
+            w.attached = true;
+            tracing::info!(
+                width = extent.width,
+                height = extent.height,
+                frame,
+                "vk: presenting to a window"
+            );
+            true
+        }
+        Err(e) => {
+            WINDOW_ERRORS.fetch_add(1, Relaxed);
+            tracing::warn!(error = %e, "vk: the swapchain could not be made; trying again later");
+            false
+        }
+    }
+}
+
+// ---- the present ------------------------------------------------------
+
+/// PresentX on a title queue (`graphics`: the direct queue), frame `frame`
+/// (1-based, `FRAMES`), showing `resource`, plane 0's first. Called by
+/// `queue::present_now` on a vk queue, after the frame count and before the
+/// after-present hooks. Never blocks without a limit: `Backend::present`
+/// skips a flip whose waits run out, and the capture's read-back waits 10 s
+/// at most (only on a captured frame).
+pub(crate) fn present(graphics: bool, frame: u64, resource: Option<This>) {
+    let Some(b) = super::active() else {
+        return;
+    };
+    if !graphics {
+        if NOT_GRAPHICS.fetch_add(1, Relaxed) == 0 {
+            tracing::warn!(
+                "vk: a present on a queue that is not the direct one is skipped (said once)"
+            );
+        }
+        return;
+    }
+    let Some(resource) = resource else {
+        skip("the present lists no resource");
+        return;
+    };
+    let Some(t) = texture_of(resource) else {
+        skip("the first resource is not a texture the card made");
+        return;
+    };
+    let queued = flip(b, frame, &t);
+    if crate::capture::wanted(frame) {
+        // A frame that was not queued is still read back, behind what the
+        // graphics queue holds (no epoch to wait for).
+        capture(b, &t, queued.unwrap_or_default(), frame);
+    }
+}
+
+/// The vk texture of a title texture (made at its first use, P2b: the one
+/// the lists drew into).
+fn texture_of(resource: This) -> Option<Arc<VkTexture>> {
+    let (data, desc) = crate::resource::texture_memory(resource)?;
+    crate::vk_tex::register();
+    crate::vk_tex::global()
+        .get_or_create(
+            TexKey::Resource(resource as usize),
+            &desc.plain(),
+            data as usize as u64,
+        )
+        .map_err(|e| tracing::warn!(error = ?e, "vk: no texture for a present"))
+        .ok()
+}
+
+/// The source's level-0 extent.
+fn extent_of(t: &VkTexture) -> vk::Extent2D {
+    let e = t.texture().desc.extent;
+    vk::Extent2D {
+        width: e.width,
+        height: e.height,
+    }
+}
+
+/// Whether the source is one flat image of one sample: what a blit takes.
+fn flat(t: &VkTexture) -> bool {
+    let d = &t.texture().desc;
+    d.image_type == vk::ImageType::TYPE_2D && d.samples == vk::SampleCountFlags::TYPE_1
+}
+
+/// Queues the flip of `t`; its epoch if it was queued.
+fn flip(b: &Backend, frame: u64, t: &Arc<VkTexture>) -> Option<GpuEpoch> {
+    if !flat(t) {
+        skip("the source is not a flat single-sample image");
+        return None;
+    }
+    let tex = t.texture();
+    let extent = extent_of(t);
+    if !ensure_window(b, frame, extent) {
+        skip("no window");
+        return None;
+    }
+    let src = FlipSource {
+        image: tex.image,
+        extent,
+        format: tex.format,
+        keep: Some(Box::new(t.clone())),
+    };
+    match b.present(frame as u32, src) {
+        Ok(Presented::Queued(epoch)) => {
+            QUEUED.fetch_add(1, Relaxed);
+            Some(epoch)
+        }
+        Ok(Presented::Skipped(why)) => {
+            skip(why);
+            None
+        }
+        Err(e) => {
+            FLIP_ERRORS.fetch_add(1, Relaxed);
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::warn!(error = %e, frame, "vk: a present failed (said once)");
+            }
+            None
+        }
+    }
+}
+
+// ---- the capture ------------------------------------------------------
+
+/// Bytes a texel of `format` takes in a read-back, for the formats the
+/// capture converts: R8G8B8A8, B8G8R8A8 (UNORM and sRGB), R10G10B10A2 and
+/// R16G16B16A16_FLOAT. Any other is not saved.
+fn texel_bytes(format: vk::Format) -> Option<u32> {
+    use vk::Format as F;
+    match format {
+        F::R8G8B8A8_UNORM
+        | F::R8G8B8A8_SRGB
+        | F::B8G8R8A8_UNORM
+        | F::B8G8R8A8_SRGB
+        | F::A2B10G10R10_UNORM_PACK32 => Some(4),
+        F::R16G16B16A16_SFLOAT => Some(8),
+        _ => None,
+    }
+}
+
+/// A half float as a float.
+fn half_to_f32(h: u16) -> f32 {
+    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exponent = i32::from((h >> 10) & 0x1f);
+    let mantissa = f32::from(h & 0x3ff);
+    match exponent {
+        0 => sign * mantissa * 2f32.powi(-24),
+        0x1f if mantissa == 0.0 => sign * f32::INFINITY,
+        0x1f => f32::NAN,
+        e => sign * (1.0 + mantissa / 1024.0) * 2f32.powi(e - 15),
+    }
+}
+
+/// A float in `[0, 1]` as 8 bits (rounded; anything else clamped, NaN 0).
+fn unorm8(v: f32) -> u8 {
+    if v.is_nan() {
+        0
+    } else {
+        (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+    }
+}
+
+/// The tight rows `bytes` of texels of `format` as RGBA8 (R8G8B8A8) rows; `None` for a format
+/// the capture does not convert.
+fn to_rgba8(format: vk::Format, bytes: &[u8]) -> Option<Vec<u8>> {
+    use vk::Format as F;
+    let texel = texel_bytes(format)? as usize;
+    let texels = bytes.chunks_exact(texel);
+    Some(match format {
+        F::R8G8B8A8_UNORM | F::R8G8B8A8_SRGB => bytes[..texels.len() * 4].to_vec(),
+        F::B8G8R8A8_UNORM | F::B8G8R8A8_SRGB => {
+            texels.flat_map(|t| [t[2], t[1], t[0], t[3]]).collect()
+        }
+        F::A2B10G10R10_UNORM_PACK32 => texels
+            .flat_map(|t| {
+                let v = u32::from_le_bytes([t[0], t[1], t[2], t[3]]);
+                let ten = |shift: u32| (((v >> shift) & 0x3ff) * 255 + 511) / 1023;
+                [
+                    ten(0) as u8,
+                    ten(10) as u8,
+                    ten(20) as u8,
+                    ((v >> 30) * 85) as u8,
+                ]
+            })
+            .collect(),
+        F::R16G16B16A16_SFLOAT => texels
+            .flat_map(|t| {
+                let c =
+                    |i: usize| unorm8(half_to_f32(u16::from_le_bytes([t[2 * i], t[2 * i + 1]])));
+                [c(0), c(1), c(2), c(3)]
+            })
+            .collect(),
+        _ => return None,
+    })
+}
+
+/// Reads `t` back once `after` has passed and saves it as the D3D12 path
+/// saves a frame (`frame-<frame>.png`).
+fn capture(b: &Backend, t: &VkTexture, after: GpuEpoch, frame: u64) {
+    let tex = t.texture();
+    let extent = extent_of(t);
+    let (width, height) = (extent.width, extent.height);
+    if !flat(t) || width == 0 || height == 0 {
+        not_saved("the source is not a flat single-sample image");
+        return;
+    }
+    let Some(texel) = texel_bytes(tex.format) else {
+        not_saved("the source's format is not converted");
+        return;
+    };
+    let bytes = match b.read_back(tex.image, extent, texel, after) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            tracing::warn!(error = %e, frame, "vk: the frame could not be read back");
+            not_saved("the read-back failed");
+            return;
+        }
+    };
+    let Some(rgba) = to_rgba8(tex.format, &bytes) else {
+        not_saved("the source's format is not converted");
+        return;
+    };
+    if rgba.len() != width as usize * height as usize * 4 {
+        not_saved("the read-back is short");
+        return;
+    }
+    crate::capture::save(frame, width, height, width as usize * 4, false, &rgba);
+    SAVED.fetch_add(1, Relaxed);
+    #[cfg(test)]
+    tests::keep(frame, width, height, rgba);
+}
+
+/// Tests only: the window is hidden, never shown on the desktop.
+#[cfg(test)]
+static HIDDEN: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::fence::FENCE_IIDS;
+    use crate::list::{ALLOCATOR_IIDS, LIST_IIDS};
+    use crate::object::{HRESULT, Iid, S_OK, slot};
+    use crate::queue::for_tests::{execute_lists, queue};
+
+    // --- pure helpers (CPU) ------------------------------------------------------------------
+
+    // P8, vk-lead 12-02: the capture converts the four families the entry names to RGBA8 and
+    // nothing else: 8-bit RGBA as it is, BGRA with red and blue swapped (both UNORM and sRGB, the
+    // stored values are kept), 10:10:10:2 with each channel scaled to 8 bits (alpha 2 bits →
+    // 0, 85, 170, 255), and half floats clamped to [0, 1] and rounded (NaN 0).
+    #[test]
+    fn vk_cpu_the_capture_converts_four_source_formats_to_rgba8() {
+        use vk::Format as F;
+        let rgba = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        assert_eq!(to_rgba8(F::R8G8B8A8_UNORM, &rgba), Some(rgba.to_vec()));
+        assert_eq!(to_rgba8(F::R8G8B8A8_SRGB, &rgba), Some(rgba.to_vec()));
+        assert_eq!(
+            to_rgba8(F::B8G8R8A8_UNORM, &[10, 20, 30, 40]),
+            Some(vec![30, 20, 10, 40])
+        );
+        assert_eq!(
+            to_rgba8(F::B8G8R8A8_SRGB, &[10, 20, 30, 40]),
+            Some(vec![30, 20, 10, 40])
+        );
+        // R 1023, G 512, B 0, A 3: red full, green just over half, alpha full.
+        let packed: u32 = 1023 | 512 << 10 | 3 << 30;
+        assert_eq!(
+            to_rgba8(F::A2B10G10R10_UNORM_PACK32, &packed.to_le_bytes()),
+            Some(vec![255, 128, 0, 255])
+        );
+        let low: u32 = 1 << 20 | 1 << 30; // B 1 of 1023 → 0, A 1 → 85
+        assert_eq!(
+            to_rgba8(F::A2B10G10R10_UNORM_PACK32, &low.to_le_bytes()),
+            Some(vec![0, 0, 0, 85])
+        );
+        let halves = |h: [u16; 8]| -> Vec<u8> { h.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        // 1.0, 0.5, 0, 2.0 and -1.0, NaN, +inf, 0.3333.
+        let texels = halves([
+            0x3c00, 0x3800, 0x0000, 0x4000, 0xbc00, 0x7e00, 0x7c00, 0x3555,
+        ]);
+        assert_eq!(
+            to_rgba8(F::R16G16B16A16_SFLOAT, &texels),
+            Some(vec![255, 128, 0, 255, 0, 0, 255, 85])
+        );
+        // A format the capture does not convert is not saved.
+        for f in [F::R8G8B8A8_UINT, F::D32_SFLOAT, F::R16G16B16A16_UNORM] {
+            assert_eq!(texel_bytes(f), None, "{f:?}");
+            assert_eq!(to_rgba8(f, &rgba), None, "{f:?}");
+        }
+        assert_eq!(texel_bytes(F::R16G16B16A16_SFLOAT), Some(8));
+        assert_eq!(texel_bytes(F::B8G8R8A8_UNORM), Some(4));
+    }
+
+    // P8, vk-lead 12-02: a reason is counted every time it is given and is new only the first
+    // time (so it is said once); reasons are kept apart.
+    #[test]
+    fn vk_cpu_present_skips_are_counted_by_reason_and_new_once() {
+        let r = Reasons::new();
+        assert!(r.add("no window"));
+        assert!(!r.add("no window"));
+        assert!(r.add("the source is multisampled"));
+        assert!(!r.add("no window"));
+        assert_eq!(
+            r.list(),
+            [("no window", 3), ("the source is multisampled", 1)]
+        );
+    }
+
+    // P8, vk-lead 12-02: half floats read as the format says: signed zero, subnormals, the
+    // normal range, infinities and NaN.
+    #[test]
+    fn vk_cpu_half_floats_read_back_exactly() {
+        assert_eq!(half_to_f32(0x3c00), 1.0);
+        assert_eq!(half_to_f32(0xc000), -2.0);
+        assert_eq!(half_to_f32(0x3555), 0.333_251_95);
+        assert_eq!(half_to_f32(0x0001), 2f32.powi(-24));
+        assert_eq!(half_to_f32(0x7bff), 65504.0);
+        assert!(half_to_f32(0x7c00).is_infinite());
+        assert!(half_to_f32(0x7e00).is_nan());
+        assert_eq!(half_to_f32(0x8000).to_bits(), (-0.0f32).to_bits());
+        assert_eq!(unorm8(0.5), 128);
+        assert_eq!((unorm8(-3.0), unorm8(7.0), unorm8(f32::NAN)), (0, 255, 0));
+    }
+
+    // --- under vk, on the card ---------------------------------------------------------------
+
+    /// What the capture saved last (the test hook of `capture`).
+    static LAST: Mutex<Option<(u64, u32, u32, Vec<u8>)>> = Mutex::new(None);
+
+    pub(super) fn keep(frame: u64, width: u32, height: u32, rgba: Vec<u8>) {
+        *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some((frame, width, height, rgba));
+    }
+
+    /// A window of the STATIC class, never shown (no `WS_VISIBLE`), as the core's flip test makes.
+    pub(super) fn hidden_window(width: u32, height: u32) -> Option<(isize, isize)> {
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW,
+        };
+        use windows::core::w;
+        // SAFETY: plain Win32 calls; the window is ours, never shown, and goes with the process.
+        unsafe {
+            let instance = GetModuleHandleW(None).ok()?;
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("victory P8 test (hidden)"),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                width as i32,
+                height as i32,
+                None,
+                None,
+                Some(instance.into()),
+                None,
+            )
+            .ok()?;
+            Some((hwnd.0 as isize, instance.0 as isize))
+        }
+    }
+
+    /// Runs the test in a child of its own with the vk backend (latched once per process) and
+    /// `env` besides. `true` in the child, where the test does its work. Run through
+    /// `gpu-test.sh` (it sets `VICTORY_GPU_LOCK`, which the child inherits).
+    fn in_vk(extra: &[(&str, &str)], name: &str) -> bool {
+        if crate::backend::selected() == crate::backend::Backend::Vk {
+            return true;
+        }
+        let mut env = vec![("VICTORY_BACKEND", "vk"), ("VICTORY_VK_VVL", "1")];
+        env.extend_from_slice(extra);
+        crate::test_child::run_self_in_child(
+            &env,
+            &format!("{name}: the backend is chosen once per process"),
+        );
+        false
+    }
+
+    /// In the child: the vk backend exists and the arena glue is attached; the flip's window is
+    /// hidden.
+    fn backend() -> &'static Backend {
+        HIDDEN.store(true, Relaxed);
+        crate::vk_arenas::register();
+        crate::backend::vk().expect("the vk backend is made in the child")
+    }
+
+    fn vvl_clean() {
+        let (errors, _warnings, first) = victory_vk::device::take_messages();
+        assert_eq!(errors, 0, "validation errors: {first:?}");
+    }
+
+    fn release(o: This) -> u32 {
+        slot::<extern "system" fn(This) -> u32>(o, 0x10)(o)
+    }
+
+    fn dev() -> This {
+        crate::device::device()
+    }
+
+    /// Whether `done` became true within `limit` (polled).
+    fn within(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+        let start = Instant::now();
+        loop {
+            if done() {
+                return true;
+            }
+            if start.elapsed() >= limit {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Whether `held` stayed true for all of `span`.
+    fn stays(span: Duration, mut held: impl FnMut() -> bool) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < span {
+            if !held() {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
+
+    fn allocator() -> This {
+        let mut a: This = std::ptr::null();
+        let create =
+            slot::<extern "system" fn(This, u32, *const Iid, *mut This) -> HRESULT>(dev(), 0x48);
+        assert_eq!(create(dev(), 0, &ALLOCATOR_IIDS[0], &mut a), S_OK);
+        a
+    }
+
+    fn new_list(allocator: This) -> This {
+        let mut l: This = std::ptr::null();
+        let create = slot::<
+            extern "system" fn(This, u32, u32, This, This, *const Iid, *mut This) -> HRESULT,
+        >(dev(), 0x60);
+        assert_eq!(
+            create(
+                dev(),
+                0,
+                0,
+                allocator,
+                std::ptr::null(),
+                &LIST_IIDS[0],
+                &mut l
+            ),
+            S_OK
+        );
+        l
+    }
+
+    fn close(l: This) {
+        assert_eq!(
+            slot::<extern "system" fn(This) -> HRESULT>(l, 0x48)(l),
+            S_OK
+        );
+    }
+
+    fn fence(initial: u64) -> This {
+        let mut f: This = std::ptr::null();
+        assert_eq!(
+            crate::fence::create(std::ptr::null(), initial, 0, &FENCE_IIDS[0], &mut f),
+            S_OK
+        );
+        assert!(crate::fence::vk_of(f).is_some(), "a vk fence");
+        f
+    }
+
+    fn cpu_signal(f: This, value: u64) -> HRESULT {
+        slot::<extern "system" fn(This, u64) -> HRESULT>(f, 0x50)(f, value)
+    }
+
+    fn queue_wait(q: This, f: This, value: u64) -> HRESULT {
+        slot::<extern "system" fn(This, This, u64) -> HRESULT>(q, 0x78)(q, f, value)
+    }
+
+    /// A committed render target of `format` (28: R8G8B8A8_UNORM), one level, one layer.
+    fn render_target(format: u32, width: u32, height: u32) -> This {
+        let heap: [u32; 5] = [1, 0, 0, 0, 0];
+        let mut desc = [0u32; 14];
+        desc[0] = 3;
+        desc[4] = width;
+        desc[6] = height;
+        desc[7] = 1 | 1 << 16;
+        desc[8] = format;
+        desc[9] = 1;
+        desc[12] = 1; // render target
+        let mut out: This = std::ptr::null();
+        let create = slot::<
+            extern "system" fn(
+                This,
+                *const [u32; 5],
+                u32,
+                *const [u32; 14],
+                u32,
+                *const u8,
+                *const Iid,
+                *mut This,
+            ) -> HRESULT,
+        >(dev(), 0xd8);
+        assert_eq!(
+            create(
+                dev(),
+                &heap,
+                0,
+                &desc,
+                0,
+                std::ptr::null(),
+                &crate::resource::PAGEABLE_IIDS[0],
+                &mut out
+            ),
+            S_OK
+        );
+        out
+    }
+
+    /// A render target view (device 0xa0) at a descriptor slot of ours.
+    fn render_target_view(resource: This, memory: &mut Vec<u8>) -> u64 {
+        memory.resize(256, 0);
+        let handle = memory.as_mut_ptr() as u64;
+        slot::<extern "system" fn(This, This, *const [u32; 6], u64)>(dev(), 0xa0)(
+            dev(),
+            resource,
+            std::ptr::null(),
+            handle,
+        );
+        handle
+    }
+
+    fn clear_rtv(l: This, handle: u64, color: [f32; 4]) {
+        slot::<extern "system" fn(This, u64, *const [f32; 4], u32, *const [i32; 4])>(l, 0x1a0)(
+            l,
+            handle,
+            &color,
+            0,
+            std::ptr::null(),
+        );
+    }
+
+    /// A closed list that clears the target of `view` to `color` (the view's memory is the
+    /// caller's); the list and its allocator.
+    fn clear_list(view: u64, color: [f32; 4]) -> (This, This) {
+        let a = allocator();
+        let l = new_list(a);
+        clear_rtv(l, view, color);
+        close(l);
+        (a, l)
+    }
+
+    /// The title's plane: frame token, then the resources.
+    #[repr(C)]
+    struct Plane {
+        token: u64,
+        count: u32,
+        resources: *const This,
+    }
+
+    /// PresentX (queue 0xf0) of one plane listing `resource`.
+    fn present_x(q: This, resource: This) -> HRESULT {
+        let list = [resource];
+        let plane = Plane {
+            token: 0,
+            count: 1,
+            resources: list.as_ptr(),
+        };
+        slot::<extern "system" fn(This, u32, *const Plane, *const u8) -> HRESULT>(q, 0xf0)(
+            q,
+            1,
+            &plane,
+            std::ptr::null(),
+        )
+    }
+
+    /// The clear colour of 0.2, 0.6, 0.9, 1.0 as 8-bit texels.
+    const CLEARED: [u8; 4] = [51, 153, 230, 255];
+
+    // P8, vk-lead 12-02: a render target cleared by a list (P6) and presented by PresentX on the
+    // direct queue, through the vtables: the submitter's flips go up by one per present with no
+    // failure, the window was made hidden, and the frame named in `VICTORY_CAPTURE_FRAMES` is
+    // saved: the capture's pixels are the clear colour (every texel, ±1 for rounding) and the
+    // file is `frame-2.png` in the capture folder at half the source's size. VVL clean.
+    #[test]
+    fn gpu_vk_present_x_flips_a_cleared_target_and_captures_its_pixels() {
+        let dir = tempfile::tempdir().expect("a capture folder");
+        let folder = dir.path().to_str().expect("a utf-8 path").to_owned();
+        if !in_vk(
+            &[
+                ("VICTORY_CAPTURE", &folder),
+                ("VICTORY_CAPTURE_FRAMES", "2"),
+            ],
+            "gpu_vk_present_x_flips_a_cleared_target_and_captures_its_pixels",
+        ) {
+            return;
+        }
+        let b = backend();
+        let (width, height) = (128, 96);
+        let rt = render_target(28, width, height);
+        let mut memory = Vec::new();
+        let view = render_target_view(rt, &mut memory);
+        let (a, l) = clear_list(view, [0.2, 0.6, 0.9, 1.0]);
+        let q = queue(0);
+        execute_lists(q, &[l]);
+        let (flips0, errors0) = b.submit.flips();
+        // Frame 1, then frame 2 (the one that is saved).
+        assert_eq!(present_x(q, rt), S_OK);
+        assert_eq!(present_x(q, rt), S_OK);
+        assert!(
+            within(Duration::from_secs(10), || b.submit.flips().0 >= flips0 + 2),
+            "both flips were presented: {:?}",
+            b.submit.flips()
+        );
+        assert_eq!(b.submit.flips(), (flips0 + 2, errors0), "none failed");
+        let n = counts();
+        assert_eq!(n.queued, 2, "two flips queued: {n:?}");
+        assert!(n.skipped.is_empty(), "nothing skipped: {n:?}");
+        assert!(n.captures_saved >= 1, "the named frame was saved: {n:?}");
+        assert!(n.captures_skipped.is_empty(), "{n:?}");
+        assert!(
+            WINDOW.lock().unwrap().attached,
+            "the swapchain is on the (hidden) window"
+        );
+        // The capture's pixels: the last saved is frame 2 (diagnostics builds also save frame 1).
+        let (frame, w, h, rgba) = LAST.lock().unwrap().clone().expect("a capture was kept");
+        assert_eq!((frame, w, h), (2, width, height));
+        assert_eq!(rgba.len(), (width * height * 4) as usize);
+        for (i, t) in rgba.chunks(4).enumerate() {
+            assert!(
+                t.iter()
+                    .zip(CLEARED)
+                    .all(|(&g, want)| g.abs_diff(want) <= 1),
+                "texel {i} is the clear colour: {t:?}"
+            );
+        }
+        // The file the D3D12 path would save: frame-2.png at half size.
+        let png = std::fs::read(dir.path().join("frame-2.png")).expect("frame-2.png was saved");
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        let dim = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap());
+        assert_eq!((dim(16), dim(20)), (width / 2, height / 2), "IHDR");
+        vvl_clean();
+        b.detach_window().expect("detach");
+        for o in [l, a, rt, q] {
+            assert_eq!(release(o), 0);
+        }
+        vvl_clean();
+    }
+
+    // P8, vk-lead 12-02: a present behind a held Wait on its queue is not shown until the fence
+    // is signalled. The queue waits for F ≥ 1, then runs a clear list; PresentX returns at once
+    // (the flip is queued, held) but the submitter's flips stay put for 300 ms; a CPU signal of
+    // F = 1 lets the clear and the flip through and the flip is presented. VVL clean.
+    #[test]
+    fn gpu_vk_a_present_behind_a_held_wait_is_shown_once_the_fence_is_signalled() {
+        if !in_vk(
+            &[],
+            "gpu_vk_a_present_behind_a_held_wait_is_shown_once_the_fence_is_signalled",
+        ) {
+            return;
+        }
+        let b = backend();
+        let rt = render_target(28, 64, 64);
+        let mut memory = Vec::new();
+        let view = render_target_view(rt, &mut memory);
+        let (a, l) = clear_list(view, [0.2, 0.6, 0.9, 1.0]);
+        let (q, f) = (queue(0), fence(0));
+        let (flips0, errors0) = b.submit.flips();
+        assert_eq!(queue_wait(q, f, 1), S_OK);
+        execute_lists(q, &[l]);
+        let asked = Instant::now();
+        assert_eq!(present_x(q, rt), S_OK);
+        assert!(
+            asked.elapsed() < Duration::from_secs(5),
+            "PresentX does not wait for the held queue"
+        );
+        assert_eq!(counts().queued, 1, "the flip is queued, held");
+        assert!(
+            stays(Duration::from_millis(300), || b.submit.flips().0 == flips0),
+            "not shown while the queue's Wait is unmet"
+        );
+        assert_eq!(cpu_signal(f, 1), S_OK);
+        assert!(
+            within(Duration::from_secs(10), || b.submit.flips().0 == flips0 + 1),
+            "shown once the fence is signalled: {:?}",
+            b.submit.flips()
+        );
+        assert_eq!(b.submit.flips(), (flips0 + 1, errors0));
+        vvl_clean();
+        b.detach_window().expect("detach");
+        for o in [f, l, a, rt, q] {
+            assert_eq!(release(o), 0);
+        }
+        vvl_clean();
+    }
+
+    // P8, vk-lead 12-02: a present on a compute queue is skipped and counted, with no window
+    // made and no flip: the counter of presents not on the direct queue goes up by one and the
+    // submitter's flips stay put.
+    #[test]
+    fn gpu_vk_a_present_on_a_compute_queue_is_skipped_and_counted() {
+        if !in_vk(
+            &[],
+            "gpu_vk_a_present_on_a_compute_queue_is_skipped_and_counted",
+        ) {
+            return;
+        }
+        let b = backend();
+        let rt = render_target(28, 64, 64);
+        let q = queue(2);
+        let flips0 = b.submit.flips();
+        let before = counts();
+        assert_eq!(present_x(q, rt), S_OK);
+        let after = counts();
+        assert_eq!(after.not_graphics - before.not_graphics, 1);
+        assert_eq!(after.queued, before.queued, "no flip queued");
+        assert!(
+            stays(Duration::from_millis(300), || b.submit.flips() == flips0),
+            "nothing presented"
+        );
+        let w = WINDOW.lock().unwrap();
+        assert!(
+            w.window.is_none() && !w.attached,
+            "no window was made for a skipped present"
+        );
+        drop(w);
+        vvl_clean();
+        for o in [rt, q] {
+            assert_eq!(release(o), 0);
+        }
+    }
+}
