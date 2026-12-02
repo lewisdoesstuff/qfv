@@ -2285,7 +2285,9 @@ mod tests {
         let b = dev
             .buffer(
                 4096,
-                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+                vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::TRANSFER_SRC
+                    | vk::BufferUsageFlags::TRANSFER_DST,
                 host(),
             )
             .unwrap();
