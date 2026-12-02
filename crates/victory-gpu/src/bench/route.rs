@@ -105,6 +105,9 @@ pub struct Seg {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Place {
     pub name: String,
+    /// `place <name> rel ...`: `at` is an offset from where the player
+    /// stood when the holds began (at the world).
+    pub rel: bool,
     pub at: [f32; 3],
     /// Degrees.
     pub heading: f32,
@@ -115,6 +118,8 @@ pub struct Place {
 #[derive(Clone, Debug, PartialEq)]
 pub struct View {
     pub name: String,
+    /// As [`Place::rel`].
+    pub rel: bool,
     pub at: [f32; 3],
     pub towards: [f32; 3],
     pub wide: f32,
@@ -309,18 +314,36 @@ pub fn parse(text: &str) -> Result<Route, String> {
                     .parse()
                     .map_err(|_| at(format!("laps: not a count: {n}")))?
             }
-            ("place", [name, x, y, z, h]) => {
+            ("place", [name, more @ ..]) if matches!(more.len(), 4 | 5) => {
+                let (rel, v) = match more {
+                    ["rel", v @ ..] => (true, v),
+                    v => (false, v),
+                };
+                let [x, y, z, h] = v else {
+                    return Err(at("place wants <name> [rel] x y z heading".into()));
+                };
                 let n = |s: &str| number(s, "place").map_err(at).map(|v| v as f32);
                 r.places.push(Place {
                     name: name.to_string(),
+                    rel,
                     at: [n(x)?, n(y)?, n(z)?],
                     heading: n(h)?,
                 });
             }
-            ("view", [name, x, y, z, p, ro, ya, w]) => {
+            ("view", [name, more @ ..]) if matches!(more.len(), 7 | 8) => {
+                let (rel, v) = match more {
+                    ["rel", v @ ..] => (true, v),
+                    v => (false, v),
+                };
+                let [x, y, z, p, ro, ya, w] = v else {
+                    return Err(at(
+                        "view wants <name> [rel] x y z pitch roll yaw wide".into()
+                    ));
+                };
                 let n = |s: &str| number(s, "view").map_err(at).map(|v| v as f32);
                 r.views.push(View {
                     name: name.to_string(),
+                    rel,
                     at: [n(x)?, n(y)?, n(z)?],
                     towards: [n(p)?, n(ro)?, n(ya)?],
                     wide: n(w)?,
@@ -563,6 +586,13 @@ seg a 5"
         assert!(parse("route x\nseg a 5 go=nowhere").is_err());
         assert!(parse("route x\nseg a 5 cam=nothing").is_err());
         assert!(parse("route x\nplace p 1 2 3\nseg a 5").is_err());
+        let r = parse(
+            "route x\nplace p rel 100 0 0 90\nview v rel 0 0 30 -30 0 0 60\nseg a 5 go=p cam=v",
+        )
+        .unwrap();
+        assert!(r.places[0].rel && r.views[0].rel && r.places[0].at == [100.0, 0.0, 0.0]);
+        assert!(!parse("route x\nplace p 1 2 3 4\nseg a 5").unwrap().places[0].rel);
+        assert!(parse("route x\nplace p rel 1 2 3\nseg a 5").is_err());
     }
 
     #[test]

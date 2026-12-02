@@ -456,14 +456,56 @@ pub(super) struct Cam {
 /// The teleport under way (P2).
 enum Go {
     Idle,
-    Asked { to: [f32; 3], heading: f32 },
-    Moving { to: [f32; 3], since: Instant },
-    Done { ok: bool, what: String },
+    Asked {
+        to: [f32; 3],
+        heading: f32,
+    },
+    Moving {
+        to: [f32; 3],
+        since: Instant,
+    },
+    /// The teleport is over: the player's height must hold still (on
+    /// ground) before the place counts. Neon's 03:00 review: several stops
+    /// ended below the ground (z -3 to -298) after a clean read-back.
+    Landing(Landing),
+    Done {
+        ok: bool,
+        what: String,
+    },
 }
+
+struct Landing {
+    to: [f32; 3],
+    heading: f32,
+    began: Instant,
+    last_look: Instant,
+    last_z: f32,
+    still_since: Instant,
+    /// Teleported again from above after a fall.
+    dropped: bool,
+    ground: bool,
+}
+
+/// A place holds when the player's height moves less than this...
+const STILL_M: f32 = 0.1;
+/// ... for this long.
+const STILL_S: f32 = 1.5;
+/// A fall this far below the asked height: teleported again from above.
+const FELL_M: f32 = 3.0;
+const DROP_FROM_M: f32 = 60.0;
+const LANDING_MAX_S: f32 = 25.0;
 
 static GO: Mutex<Go> = Mutex::new(Go::Idle);
 
 /// The bench asks for the player at `to`, facing `heading` degrees.
+/// Where the player stood when the holds began (relative places and
+/// views are offsets from it).
+static ORIGIN: Mutex<Option<[f32; 3]>> = Mutex::new(None);
+
+pub(super) fn origin() -> Option<[f32; 3]> {
+    *ORIGIN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub(super) fn ask_go(to: [f32; 3], heading: f32) {
     *GO.lock().unwrap_or_else(|e| e.into_inner()) = Go::Asked { to, heading };
 }
@@ -518,6 +560,50 @@ fn step_go(t: &Title) {
     let Ok(mut g) = GO.try_lock() else { return };
     match *g {
         Go::Idle | Go::Done { .. } => {}
+        Go::Landing(ref mut l) => {
+            let now = Instant::now();
+            if (now - l.last_look).as_secs_f32() < 0.2 {
+                return;
+            }
+            l.last_look = now;
+            let Some(p) = t.player() else { return };
+            let at = t.place(p);
+            let fell = at[2] < l.to[2] - FELL_M;
+            if fell && !l.dropped {
+                // Below the ground: from above, so the fall ends on it.
+                let from = [l.to[0], l.to[1], l.to[2] + DROP_FROM_M];
+                tracing::info!("BENCH_GO state=drop to={} fell_to_z={:.1}", v3(from), at[2]);
+                t.teleport(p, from, l.heading);
+                l.dropped = true;
+                l.still_since = now;
+                l.last_z = from[2];
+                return;
+            }
+            if (at[2] - l.last_z).abs() > STILL_M {
+                l.still_since = now;
+            }
+            l.last_z = at[2];
+            let still = (now - l.still_since).as_secs_f32() >= STILL_S && !t.teleporting();
+            let secs = (now - l.began).as_secs_f32();
+            if !still && secs < LANDING_MAX_S {
+                return;
+            }
+            let off = ((at[0] - l.to[0]).powi(2) + (at[1] - l.to[1]).powi(2)).sqrt();
+            // Held still, near the place, and not below the floor it was asked
+            // at (a drop may land higher, on a roof or a street).
+            let ok = still && off <= 5.0 && at[2] >= l.to[2] - FELL_M;
+            *g = Go::Done {
+                ok,
+                what: format!(
+                    "place={} heading={:.1} off_m={off:.1} ground={} dropped={} still={} secs={secs:.1}",
+                    v3(at),
+                    t.heading(p),
+                    u8::from(l.ground),
+                    u8::from(l.dropped),
+                    u8::from(still)
+                ),
+            };
+        }
         Go::Asked { to, heading } => match t.player() {
             None => {
                 *g = Go::Done {
@@ -557,18 +643,17 @@ fn step_go(t: &Title) {
             if !ground && secs < 30.0 {
                 return;
             }
-            let at = t.place(p);
-            let off = ((at[0] - to[0]).powi(2) + (at[1] - to[1]).powi(2)).sqrt();
-            let ok = off <= 5.0 && (at[2] - to[2]).abs() <= 25.0;
-            *g = Go::Done {
-                ok,
-                what: format!(
-                    "place={} heading={:.1} off_m={off:.1} ground={} secs={secs:.1}",
-                    v3(at),
-                    t.heading(p),
-                    u8::from(ground)
-                ),
-            };
+            let now = Instant::now();
+            *g = Go::Landing(Landing {
+                to,
+                heading: t.heading(p),
+                began: now,
+                last_look: now,
+                last_z: t.place(p)[2],
+                still_since: now,
+                dropped: false,
+                ground,
+            });
         }
     }
 }
@@ -662,6 +747,9 @@ fn hold(t: &Title) {
     h.last = Some(now);
     if !h.resolved {
         h.resolved = true;
+        if let Some(p) = t.player() {
+            *ORIGIN.lock().unwrap_or_else(|e| e.into_inner()) = Some(t.place(p));
+        }
         h.clock = b.route.hold_clock.map(|c| match c {
             ClockHold::Keep => t.clock(),
             ClockHold::At(hh, mm) => (hh, mm),
@@ -698,8 +786,10 @@ fn hold(t: &Title) {
         t.set_clock(hh, mm);
         h.clock_sets += 1;
     }
+    // Both sides of the blend: a save that starts mid-change (run 1066:
+    // 0x065b91ae to 0xffc32da9 for its whole run) is set to the one weather.
     if let Some(w) = h.weather
-        && t.weather().1 != w
+        && t.weather() != (w, w)
     {
         t.set_weather(w);
         h.weather_sets += 1;
