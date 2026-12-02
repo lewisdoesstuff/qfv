@@ -234,6 +234,8 @@ struct FakeCard {
     retired_images: Mutex<Vec<(u64, GpuEpoch)>>,
     /// What `swap_begin`'s own uploads return as not done.
     begin_not_done: Mutex<Vec<u32>>,
+    /// `create` tracks a texture whatever its usage (see `create`).
+    track_any_usage: AtomicBool,
     /// What `prelude_queued` says (every image's creation transition).
     prelude_queued: AtomicBool,
     /// Run once inside `swap_begin`, with nothing held (a release hook call
@@ -272,6 +274,7 @@ impl FakeCard {
             uploads_to: Mutex::new(Vec::new()),
             retired_images: Mutex::new(Vec::new()),
             begin_not_done: Mutex::new(Vec::new()),
+            track_any_usage: AtomicBool::new(false),
             during_begin: Mutex::new(None),
             prelude_queued: AtomicBool::new(false),
         }
@@ -353,7 +356,12 @@ impl TexCard for FakeCard {
             .create_first
             .load(Relaxed)
             .min(desc.mips.saturating_sub(1));
-        if desc.source.is_some() {
+        // WP-M16: only sampled-only textures are tracked (a test sets
+        // `track_any_usage` to make the policy hold one anyway, which the
+        // step must still refuse).
+        if desc.source.is_some()
+            && (self.track_any_usage.load(Relaxed) || tex::residency_eligible(desc.usage))
+        {
             let sizes: Vec<u64> = (0..desc.mips)
                 .map(|m| {
                     u64::from((desc.extent.width >> m).max(1) * (desc.extent.height >> m).max(1))

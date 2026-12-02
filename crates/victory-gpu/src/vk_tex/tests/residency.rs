@@ -994,3 +994,164 @@ fn a_shrink_waits_for_the_prelude_too() {
     card.prelude_queued.store(false, Relaxed);
     assert_eq!(t.residency_step(BIG).shrinks, 1);
 }
+
+// ---- WP-M16: residency only touches sampled-only textures ----
+
+/// A texture with a source and unordered-access usage (flags bit 2), as the
+/// title's UAV textures with an addressable layout are, that the policy
+/// tracks anyway (the fake's `track_any_usage`): what a step must refuse.
+/// The image holds levels `first..`.
+fn storage(t: &Textures, card: &FakeCard, n: u64, first: u32) -> Arc<VkTexture> {
+    let d = Desc {
+        flags: 4,
+        ..plain(256, 256, RGBA8, MIPS)
+    };
+    card.create_first.store(first, Relaxed);
+    card.track_any_usage.store(true, Relaxed);
+    let a = t.get_or_create(key(n), &d, addr(n)).expect("create");
+    card.track_any_usage.store(false, Relaxed);
+    card.create_first.store(0, Relaxed);
+    let cur = a.texture();
+    assert!(cur.desc.source.is_some());
+    assert!(cur.desc.usage.contains(vk::ImageUsageFlags::STORAGE));
+    assert!(
+        card.policy.wanted(a.texture_id()).is_some(),
+        "the policy tracks it (the case the step must still refuse)"
+    );
+    a
+}
+
+/// No re-point, no new views, no phase 1: nothing was done to the slots.
+fn assert_no_swap_traffic(card: &FakeCard) {
+    let log = card.log();
+    assert!(begins(card).is_empty(), "no phase 1: {log:?}");
+    assert!(
+        !log.iter()
+            .any(|op| matches!(op, Op::Repoint { .. } | Op::NewViews { .. })),
+        "no repoint: {log:?}"
+    );
+}
+
+#[test]
+fn a_grow_of_a_storage_texture_is_refused_counted_and_not_retried() {
+    let (t, card) = setup();
+    let a = storage(&t, &card, 1, 2);
+    let (img, first) = (image_of(&a), a.first_level());
+    used(&t, &card, &a, 100);
+    assert_eq!(t.grow_candidates(), 1);
+    let r = t.residency_step(BIG);
+    assert_eq!(
+        (r.grows, r.shrinks, r.failed, r.refused),
+        (0, 0, 0, 1),
+        "{r:?}"
+    );
+    let c = t.counters();
+    assert_eq!(
+        (c.swap_refused_usage, c.swaps_failed, c.swaps_grown),
+        (1, 0, 0)
+    );
+    assert_no_swap_traffic(&card);
+    assert_eq!((image_of(&a), a.first_level()), (img, first));
+    assert_eq!((t.pending_swaps(), t.grow_candidates()), (0, 0));
+    // Not retried: the policy let the texture go, so the next use and the
+    // next steps ask for nothing and count nothing more.
+    assert_eq!(card.policy.wanted(a.texture_id()), None);
+    for frame in 101..104 {
+        used(&t, &card, &a, frame);
+        let r = t.residency_step(BIG);
+        assert_eq!(r, StepReport::default(), "frame {frame}");
+    }
+    assert_eq!(t.counters().swap_refused_usage, 1);
+    assert_no_swap_traffic(&card);
+    assert_eq!(card.violations.load(Relaxed), 0);
+    invariant(&t.counters());
+}
+
+#[test]
+fn a_shrink_of_a_storage_texture_is_refused_counted_and_leaves_its_slots_alone() {
+    let (t, card) = setup();
+    let cold = storage(&t, &card, 1, 0);
+    let warm = partial(&t, &card, 2, 0);
+    card.policy.stamp(&[cold.texture_id()], 10);
+    card.policy.stamp(&[warm.texture_id()], 300);
+    card.pressure.store(LEVEL0, Relaxed);
+    let (img, first) = (image_of(&cold), cold.first_level());
+    let r = t.residency_step(BIG);
+    assert_eq!(
+        (r.shrinks, r.grows, r.failed, r.refused),
+        (0, 0, 0, 1),
+        "{r:?}"
+    );
+    let c = t.counters();
+    assert_eq!(
+        (c.swap_refused_usage, c.swaps_failed, c.swaps_shrunk),
+        (1, 0, 0)
+    );
+    // The slots were not touched: no re-point (so no new views, nothing
+    // named a new image), the image and its first level are as they were,
+    // and the card was never asked for a swap.
+    assert_no_swap_traffic(&card);
+    assert_eq!((image_of(&cold), cold.first_level()), (img, first));
+    assert_eq!(t.pending_swaps(), 0);
+    assert_eq!(card.policy.wanted(cold.texture_id()), None, "forgotten");
+    // The pressure stays, and nothing is retried or taken instead (the
+    // sampled one was just used).
+    for _ in 0..3 {
+        assert_eq!(t.residency_step(BIG), StepReport::default());
+    }
+    assert_eq!(t.counters().swap_refused_usage, 1);
+    assert_no_swap_traffic(&card);
+    assert_eq!(card.violations.load(Relaxed), 0);
+    invariant(&t.counters());
+}
+
+#[test]
+fn gpu_vk_tex_residency_refuses_a_storage_texture_through_the_real_card() {
+    // The real half: `tex::create` does not track a storage texture, a swap
+    // asked for anyway is refused by the step before the prelude check (and
+    // counted), and the card's own `swap_begin` refuses it too.
+    let backend = real_backend();
+    let t = Textures::new();
+    let card: Arc<dyn TexCard> = Arc::new(BackendTexCard::new(backend));
+    t.attach(card.clone());
+    let d = Desc {
+        flags: 4,
+        ..plain(256, 256, RGBA8, 4)
+    };
+    let size = victory_decode::texture::layout(&d).unwrap().size as usize;
+    let mem = host_alloc_outside_window(backend, size);
+    let address = mem.ptr as u64;
+    let vt = t.get_or_create(key(1), &d, address).expect("create");
+    let id = vt.texture_id();
+    assert!(
+        vt.texture()
+            .desc
+            .usage
+            .contains(vk::ImageUsageFlags::STORAGE)
+    );
+    assert_eq!(card.policy().wanted(id), None, "not tracked");
+    assert!(card.policy().resident(id).is_none());
+
+    let first = image_of(&vt);
+    assert!(backend.prelude.queued(vt.texture().image));
+    assert!(matches!(t.start_swap(&*card, id, 2, 0), Started::Refused));
+    assert!(matches!(t.start_swap(&*card, id, 2, 0), Started::Refused));
+    let c = t.counters();
+    assert_eq!(c.swap_refused_usage, 2);
+    assert_eq!(
+        (c.swap_waits_prelude, c.swaps_failed, c.swaps_shrunk),
+        (0, 0, 0)
+    );
+    assert_eq!(t.pending_swaps(), 0);
+    let err = card
+        .swap_begin(&vt.texture(), 2)
+        .err()
+        .expect("the card refuses it as well");
+    assert!(err.contains("usage"), "{err}");
+    assert_eq!((image_of(&vt), vt.first_level()), (first, 0));
+
+    drop(vt);
+    assert!(t.release(&key(1), || {}, || {}, || {}));
+    victory_vk::platform::host_free(mem);
+    invariant(&t.counters());
+}
