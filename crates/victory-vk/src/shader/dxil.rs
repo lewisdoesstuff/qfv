@@ -113,6 +113,39 @@ pub const ROOT_VIEW_SET: u32 = 2;
 pub const ROOT_VIEW_BINDINGS: u32 = 32;
 
 impl RootLayout {
+    /// The layout dxil-spirv translates a title program for (frontend
+    /// surface E5): its user data (at least one word), then its root views
+    /// by (register, kind), as victory-shader's host side orders them
+    /// (`host::root_signature_for`). `bounded`: the title's root SRV/UAVs
+    /// read through bounded descriptors (D3, main 12-02); every one of them
+    /// then sets its bit.
+    pub fn for_title(
+        root_cbvs: &[u8],
+        root_srvs: &[u8],
+        root_uavs: &[u8],
+        user_data_words: u32,
+        bounded: bool,
+    ) -> RootLayout {
+        let mut views: Vec<(u32, RootViewKind)> = root_cbvs
+            .iter()
+            .map(|&r| (u32::from(r), RootViewKind::Cbv))
+            .chain(root_srvs.iter().map(|&r| (u32::from(r), RootViewKind::Srv)))
+            .chain(root_uavs.iter().map(|&r| (u32::from(r), RootViewKind::Uav)))
+            .collect();
+        views.sort_unstable();
+        views.dedup();
+        let mut root = RootLayout {
+            user_data_words: user_data_words.max(1),
+            root_views: views,
+            ..Default::default()
+        };
+        if bounded {
+            root.bounded = u32::MAX;
+            root.bounded = root.bounded_views();
+        }
+        root
+    }
+
     /// Whether the stage reads a bounded root view: it is made robust
     /// (`VK_EXT_pipeline_robustness`, storage buffers), every other stage
     /// has robustness disabled.
@@ -818,6 +851,27 @@ mod tests {
         };
         assert_eq!(root_view(&r, &b, RootViewKind::Srv), Some(1));
         assert_eq!(root_view(&r, &b, RootViewKind::Uav), None);
+    }
+
+    #[test]
+    fn vk_cpu_a_title_root_layout_orders_views_and_bounds_srvs_and_uavs() {
+        // Frontend surface E5 (as victory-shader's test_host built it) and
+        // D3 (main 12-02): every title root SRV/UAV is bounded, CBVs never.
+        let r = RootLayout::for_title(&[2, 0], &[1, 1], &[0], 0, true);
+        assert_eq!(r.user_data_words, 1, "at least one word");
+        assert_eq!(
+            r.root_views,
+            vec![
+                (0, RootViewKind::Cbv),
+                (0, RootViewKind::Uav),
+                (1, RootViewKind::Srv),
+                (2, RootViewKind::Cbv),
+            ]
+        );
+        assert_eq!(r.bounded, 0b0110);
+        assert!(r.robust());
+        let plain = RootLayout::for_title(&[2, 0], &[1, 1], &[0], 5, false);
+        assert_eq!((plain.bounded, plain.user_data_words), (0, 5));
     }
 
     #[test]
