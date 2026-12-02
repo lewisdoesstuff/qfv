@@ -946,6 +946,7 @@ impl Open<'_> {
             return self.copy_bytes(to as usize as u64, from as usize as u64, a.min(b));
         }
         let (dt, st) = (self.texture(dst)?, self.texture(src)?);
+        super::flip::note_copy(u64::from(dt.id.0));
         let (d, s): (&Texture, &Texture) = (&dt, &st);
         let aspect = aspects_of(s.format);
         if !copy_compatible(s.desc.dxgi, s.format, d.format)
@@ -988,6 +989,7 @@ impl Open<'_> {
         source_box: Option<[u32; 6]>,
     ) -> Result<(), Why> {
         let (dt, st) = (self.texture(dst.resource)?, self.texture(src.resource)?);
+        super::flip::note_copy(u64::from(dt.id.0));
         let (d, s): (&Texture, &Texture) = (&dt, &st);
         if !copy_compatible(s.desc.dxgi, s.format, d.format) || d.desc.samples != s.desc.samples {
             return Err(Why::Format);
@@ -1078,6 +1080,7 @@ impl Open<'_> {
         let fp = fp_of(src.footprint);
         let (vt, sub, aspect, layout) =
             self.footprint_side(dst.resource, dst.footprint.offset, &fp)?;
+        super::flip::note_copy(u64::from(vt.id.0));
         let t: &Texture = &vt;
         let subject = Subject {
             extent: mip_extent(t.desc.extent, sub.mip),
@@ -1152,6 +1155,7 @@ impl Open<'_> {
         src_sub: u32,
     ) -> Result<(), Why> {
         let (dt, st) = (self.texture(dst)?, self.texture(src)?);
+        super::flip::note_copy(u64::from(dt.id.0));
         let (d, s): (&Texture, &Texture) = (&dt, &st);
         let (ds, ss) = (sub_of(d, dst_sub)?, sub_of(s, src_sub)?);
         if d.format != s.format || aspects_of(d.format) != vk::ImageAspectFlags::COLOR {
@@ -1219,6 +1223,13 @@ impl Open<'_> {
         let record = crate::descriptor::rtv_record(handle).ok_or(Why::NoTarget)?;
         let color = color.ok_or(Why::Bounds)?;
         let m = self.target(record.resource, record.words(), false)?;
+        super::flip::note_clear(&super::flip::Target {
+            id: u64::from(m.tex.texture_id().0),
+            resource: record.resource as usize,
+            address: m.address,
+            extent: (m.extent.width, m.extent.height),
+            dxgi: m.dxgi,
+        });
         let cut = clamp_rects(rects, m.extent);
         if !rects.is_empty() && cut.is_empty() {
             return Err(Why::Empty);

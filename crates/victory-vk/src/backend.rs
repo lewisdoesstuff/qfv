@@ -92,6 +92,9 @@ pub struct Flip {
     /// A re-make is due (a present found the swapchain out of date, or one
     /// that was due could not wait for the flips in flight).
     stale: bool,
+    /// The window's surface is gone (run 1116: at the run's exit the window
+    /// went; every later re-make failed). No more flips on this window.
+    lost: bool,
     /// Per source format: (blit source, linear filter).
     formats: std::collections::HashMap<i32, (bool, bool)>,
 }
@@ -338,6 +341,7 @@ impl Backend {
             sc,
             frames: std::collections::VecDeque::new(),
             stale: false,
+            lost: false,
             formats: std::collections::HashMap::new(),
         });
         Ok(())
@@ -370,6 +374,15 @@ impl Backend {
         let mut g = self.flip.lock().unwrap_or_else(|e| e.into_inner());
         let Some(f) = g.as_mut() else {
             return Ok(Presented::Skipped("no window"));
+        };
+        if f.lost {
+            return Ok(Presented::Skipped("the window's surface is gone"));
+        }
+        let lost = |e: &crate::error::Error| {
+            matches!(
+                e,
+                crate::error::Error::Vk(_, vk::Result::ERROR_SURFACE_LOST_KHR)
+            )
         };
         let h = self.submit.handle();
         while f.frames.len() >= 2 {
@@ -410,13 +423,29 @@ impl Backend {
                     return Ok(Presented::Skipped("the flips in flight did not pass"));
                 }
                 let (dev, sc) = (&self.dev, &mut f.sc);
-                self.submit
+                match self
+                    .submit
                     .handle()
-                    .with_idle(|| sc.remake_idle(dev, Some(src.extent)))??;
+                    .with_idle(|| sc.remake_idle(dev, Some(src.extent)))?
+                {
+                    Ok(()) => {}
+                    Err(e) if lost(&e) => {
+                        f.lost = true;
+                        return Ok(Presented::Skipped("the window's surface is gone"));
+                    }
+                    Err(e) => return Err(e),
+                }
                 f.frames.clear();
                 f.stale = false;
             }
-            match f.sc.acquire_within(&self.dev, ACQUIRE_NS)? {
+            let got = match f.sc.acquire_within(&self.dev, ACQUIRE_NS) {
+                Err(e) if lost(&e) => {
+                    f.lost = true;
+                    return Ok(Presented::Skipped("the window's surface is gone"));
+                }
+                other => other?,
+            };
+            match got {
                 Acquired::Image(i, s) => break (i, s),
                 Acquired::OutOfDate if tries == 0 => {
                     tries += 1;

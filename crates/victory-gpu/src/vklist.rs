@@ -473,6 +473,8 @@ pub(crate) enum Take {
 #[derive(Default)]
 struct Targets {
     colors: Vec<ColorTarget>,
+    /// The colour targets as the flip diagnostics count them (run 1116).
+    notes: Vec<flip::Target>,
     /// The bound format of each colour slot (a DXGI format as the host has
     /// it), for the pipeline key.
     formats: Vec<u32>,
@@ -871,6 +873,13 @@ impl Side {
             };
             match target_view(b, record.resource, record.words(), false) {
                 Ok(m) => {
+                    t.notes.push(flip::Target {
+                        id: u64::from(m.tex.texture_id().0),
+                        resource: record.resource as usize,
+                        address: m.address,
+                        extent: (m.extent.width, m.extent.height),
+                        dxgi: m.dxgi,
+                    });
                     t.formats.push(m.dxgi);
                     t.samples = t.samples.max(m.samples);
                     t.colors.push(ColorTarget {
@@ -1102,6 +1111,7 @@ impl Side {
             Draw::Mesh { x } => rec.dispatch_mesh(x, 1, 1),
             Draw::Indirect(call) => call.record(rec),
         }
+        flip::note_draw(&targets.notes);
     }
 }
 
@@ -1317,6 +1327,8 @@ impl TargetErr {
 /// A target's texture and view.
 struct TargetView {
     tex: Arc<VkTexture>,
+    /// The title memory of the texture (the flip diagnostics, run 1116).
+    address: u64,
     /// The image `view` and `image` are of (held by the list: see [`Held`]).
     snap: Arc<TexImage>,
     view: vk::ImageView,
@@ -1437,6 +1449,7 @@ fn target_view(
             TargetErr::Texture
         })?;
     Ok(TargetView {
+        address: data as usize as u64,
         view,
         image: t.image,
         format: info.vk,
