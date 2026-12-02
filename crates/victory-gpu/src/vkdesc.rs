@@ -1476,6 +1476,16 @@ pub(crate) fn repoint(key: TexKey, t: &VkTexture) {
     count_tex(T_REPOINTED, rewritten);
 }
 
+/// The texture of `key` was released (`Drop for Resource`, step 3 of
+/// [`crate::vk_tex::Textures::release`]): its slots leave the reverse map at
+/// once, so a texture made later under the same key (the resource object's
+/// address is reused) never adopts them, and a swap's `repoint` of the key
+/// finds nothing. The slots themselves are nulled by the texture's retire.
+pub(crate) fn forget_key(key: TexKey) {
+    let dropped = rev().drop_key(&key);
+    count_tex(T_PRUNED, dropped as u64);
+}
+
 /// Sweeps the reverse map of the slots of released textures when it has
 /// doubled since the last sweep: a texture the title released has its slots
 /// nulled by its retire, and nothing else says so here.
@@ -3660,6 +3670,7 @@ mod tests {
         // The release: the views of the image leave the view cache with it.
         let views = b.views.counts().0;
         let retired = crate::vk_tex::counters();
+        let pruned = tex_counts().pruned;
         release(resource);
         let after = crate::vk_tex::counters();
         assert_eq!(after.retired, retired.retired + 1, "{after:?}");
@@ -3672,12 +3683,17 @@ mod tests {
         // `tex::retire` took every slot out of the index (and nulled them): it
         // has none left to give.
         assert_eq!(index_of(b, image), vec![]);
-        // The reverse map does not know the texture went until it is swept.
-        assert_eq!(rev().slots_of(&key), vec![10, 11, 20]);
-        let pruned = tex_counts().pruned;
-        prune();
+        // The reverse map forgot the key at the release (`forget_key`, step 3
+        // of `Textures::release`, WP-20b), counted with the pruned: no sweep
+        // is needed, and a texture made under the same key adopts nothing.
         assert!(rev().slots_of(&key).is_empty());
         assert_eq!(tex_counts().pruned, pruned + 3);
+        prune();
+        assert_eq!(
+            tex_counts().pruned,
+            pruned + 3,
+            "the sweep has nothing left"
+        );
         drop(heap);
         vvl_clean();
     }

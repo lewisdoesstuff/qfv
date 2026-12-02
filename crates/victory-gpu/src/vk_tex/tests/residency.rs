@@ -839,3 +839,94 @@ fn a_list_that_recorded_against_the_old_image_keeps_it_alive_until_it_retires() 
         last: e(3)
     }));
 }
+
+// ---- the real card ----
+
+#[test]
+fn gpu_vk_tex_residency_shrinks_and_grows_a_table_texture_through_the_real_card() {
+    // The seam's real half: `swap_begin` over a `SubmitHandle` item, `reached`,
+    // the swap, `retire_replaced` through the dead queue and the retire queue,
+    // `policy.set_resident`; vkdesc's `repoint` of a key no slot names is a
+    // no-op here (its own tests move slots). The mechanism's bytes are
+    // checked by victory-vk's `vk_gpu_residency_` tests.
+    use victory_vk::submit::QueueKind;
+    let backend = real_backend();
+    let t = Textures::new();
+    let card: Arc<dyn TexCard> = Arc::new(BackendTexCard::new(backend));
+    t.attach(card.clone());
+    let h = backend.submit.handle();
+    let d = plain(256, 256, RGBA8, 4);
+    let size = victory_decode::texture::layout(&d).unwrap().size as usize;
+    let mem = victory_vk::platform::host_alloc(size, false).unwrap();
+    let address = mem.ptr as u64;
+    // SAFETY: our own committed memory, `size` bytes.
+    unsafe { std::ptr::write_bytes(mem.ptr, 0x5a, size) };
+    let vt = t.get_or_create(key(1), &d, address).expect("create");
+    let id = vt.texture_id();
+    h.run_item(QueueKind::Graphics, GpuEpoch::default(), &mut |dev, cb| {
+        backend.prelude.record(dev, cb)
+    })
+    .unwrap();
+    let dirty = [(
+        id,
+        Range {
+            start: address,
+            end: address + size as u64,
+        },
+    )];
+    let mut tickets = Vec::new();
+    let epoch = h
+        .run_item(QueueKind::Graphics, GpuEpoch::default(), &mut |dev, cb| {
+            t.on_release_with(
+                &Rec {
+                    device: Some(dev),
+                    cb,
+                },
+                &dirty,
+                &mut tickets,
+            )
+        })
+        .unwrap();
+    backend.staging.commit(&tickets, epoch);
+    assert!(h.wait_epoch(epoch, 10_000_000_000).unwrap());
+    backend.staging.recycle(epoch);
+
+    let wait_copy = |t: &Textures| {
+        let e = lock(&t.resid).pending[0].e_copy;
+        assert!(h.wait_epoch(e, 10_000_000_000).unwrap());
+        assert!(card.reached(e), "the lock-free check agrees");
+    };
+    let first = image_of(&vt);
+    // Shrink to level 2.
+    assert!(matches!(t.start_swap(&*card, id, 2, 0), Started::Yes));
+    assert_eq!(t.pending_swaps(), 1);
+    wait_copy(&t);
+    assert!(t.finish_swap(&*card, id));
+    let second = image_of(&vt);
+    assert_ne!(second, first);
+    assert_eq!(vt.first_level(), 2);
+    assert_eq!(card.policy().resident(id).unwrap().first_level, 2);
+    // Grow back to level 0: levels 0 and 1 come from the title.
+    assert!(matches!(t.start_swap(&*card, id, 0, 0), Started::Yes));
+    wait_copy(&t);
+    assert!(t.finish_swap(&*card, id));
+    assert_eq!(vt.first_level(), 0);
+    assert_ne!(image_of(&vt), second);
+    assert_eq!(card.policy().resident(id).unwrap().first_level, 0);
+    // Both replaced images are on the dead queue (the step drains it; this
+    // test drove the phases by hand); each retires once its `last` passes
+    // (the watcher thread runs the retire queue).
+    assert_eq!(t.drain_dead(), 0);
+    let t0 = std::time::Instant::now();
+    while backend.submit.retire().pending() > 0 && t0.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let c = t.counters();
+    assert_eq!((c.swaps_shrunk, c.swaps_grown, c.swaps_finished), (1, 1, 2));
+    assert_eq!(c.retired_replaced, 2);
+    assert_eq!(c.swaps_failed, 0);
+    drop(vt);
+    assert!(t.release(&key(1), || {}, || {}, || {}));
+    victory_vk::platform::host_free(mem);
+    invariant(&t.counters());
+}

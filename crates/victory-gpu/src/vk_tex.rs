@@ -105,20 +105,27 @@
 //!   2. `TexCard::repoint(key, &VkTexture)`: every slot that names the
 //!      texture is re-decoded against the new image, with new views taken
 //!      through the view cache (never the old image's);
-//!   3. `last = submitted()`, read after the re-point;
-//!   4. `TexCard::retire_replaced(old, last)`: the old image and its cached
-//!      views retire at `last`;
-//!   5. the dirty set of the new image is made (below) and
+//!   3. `last = submitted()`, read after the re-point, stored in the old
+//!      image ([`TexImage`]); the step lets go of it. The old image retires
+//!      when its last holder does (a list that recorded against it holds a
+//!      snapshot, `vklist::Held`): the final drop pushes it on the dead queue
+//!      and [`Textures::drain_dead`] calls `TexCard::retire_replaced(old,
+//!      max(last, the holders' `used_until`))`: its cached views and the image;
+//!   4. the dirty set of the new image is made (below) and
 //!      `policy.set_resident`.
 //! - **The dirty-set rule.** The hook uploads title writes to whichever image
-//!   the texture names when it runs, so between phase 1 and the swap it
-//!   uploads to the *old* image after (or racing) the copy. At the swap, the
-//!   new image's outstanding set is therefore the old image's outstanding set
-//!   (`table.pending[id]`: not-done subresources count) ∪ every subresource
-//!   the hook handled for the texture since phase 1 ([`Pending::window`]), and
-//!   it goes into `table.pending[id]` so the next release uploads it to the
-//!   new image. A mark made before phase 1 and delivered by the first release
-//!   after it is in the window by construction.
+//!   the texture names when it runs, so some of its uploads to the *old*
+//!   image are not in what the copy carries. Every hook call has a sequence
+//!   number (`hook_seq`); phase 1 reads the counter *before* the card call
+//!   (which reads `submitted()`), so every call numbered up to it is a
+//!   release already handed, whose uploads the copy waits for. The pending
+//!   entry is made before the card call; hook calls numbered above `seq0`
+//!   note the subresources they handled into its window ([`Pending::window`]),
+//!   before they take the image. At the swap the new image's outstanding set
+//!   is the old image's outstanding set (`table.pending[id]`: not-done
+//!   subresources count) ∪ the window ∪ what phase 1 itself left not done, and
+//!   goes into `table.pending[id]` so the next release uploads it to the new
+//!   image. (Phase 1 is never deferred for held releases: holds are common.)
 //! - **Release while pending:** the pending entry is dropped and its new image
 //!   retires at the release's `last` (`retire_replaced`); the old (current)
 //!   image retires through the dead queue as before. A phase 2 that finds its
@@ -132,7 +139,8 @@
 //!   `DeadQueue::q`: map operations only, never across a card call or a drop
 //!   of the last Arc.
 //! - **Switch:** `VICTORY_VK_RESIDENCY=1` enables the step in [`title_entry`]
-//!   (off until the body is in and measured).
+//!   (off until measured; `pressure()` is 0 until the budget feed exists, so
+//!   today only a texture noted by `note_use` after a manual shrink grows).
 //!
 //! The vk texture of a resource is made lazily at its first use by the
 //! recorder or the descriptor code (P3, P5):
@@ -513,10 +521,10 @@ impl TexCard for BackendTexCard {
         self.backend.submit.handle().reached(e)
     }
     fn repoint(&self, key: TexKey, t: &VkTexture) {
-        // WP-20b: vkdesc::repoint(key, t)  (vk-lead's P3 follow-up: the
-        // TexKey -> slots reverse map). Until it lands a swap would leave
-        // the slots on the old image, so the step stays off by default.
-        let _ = (key, t);
+        // Every slot that names the key is decoded again against
+        // `t.texture()` (the new image; the first-level offset of the views
+        // is vkdesc's), the view cache's index moved first.
+        crate::vkdesc::repoint(key, t);
     }
     fn retire_replaced(&self, old: tex::Texture, last: GpuEpoch) {
         let b = self.backend;
@@ -1711,8 +1719,8 @@ pub fn title_entry() {
 }
 
 /// `VICTORY_VK_RESIDENCY=1`: the residency step runs from [`title_entry`].
-/// Off until `vkdesc::repoint` and the step's body are in and measured (a
-/// swap without a re-point would leave the slots on the old image).
+/// Off until measured: nothing makes a texture non-resident while
+/// `pressure()` is 0, so it does nothing yet, and a swap is a cost.
 fn residency_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_VK_RESIDENCY").is_ok_and(|v| v == "1"))
