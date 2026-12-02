@@ -59,6 +59,8 @@ pub mod platform;
 pub mod resid;
 pub(crate) mod sync;
 // Loom models written ahead of their packages (main 12-02; t3, --cfg loom).
+#[cfg(test)]
+mod cpuwatch_tests;
 #[cfg(all(test, loom))]
 mod loom_log;
 #[cfg(all(test, loom))]

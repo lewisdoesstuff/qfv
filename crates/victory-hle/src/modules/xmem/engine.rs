@@ -25,7 +25,11 @@
 //!   first in line). An access violation at a title view is resolved to
 //!   `(PhysPage, offset)` ([`phys_of`]) and handed to `Engine::on_touch`. On
 //!   anything but `Touch::NotOurs` the thread resumes and retries the
-//!   access; on `NotOurs` the fault goes on to the next handler.
+//!   access; on `NotOurs` the fault goes on to the next handler. A page in a
+//!   CPU watch (`Engine::watch_cpu`, WP-M19: the title's descriptor heaps)
+//!   is tracked by the guard table like a backed page, so it is ours here
+//!   too: new views of it are protected (`guard_new_view`), a stale fault is
+//!   settled (`settled`), and a store answers `Touch::Watched`.
 //!
 //! Rules for the handler (lessons: TITLE-GUARDS.md, run 661; vk-lead
 //! 12-02):
@@ -718,7 +722,9 @@ unsafe extern "system" fn on_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
             s.engine.give_up(page);
             EXCEPTION_CONTINUE_EXECUTION
         }
-        Touch::Opened(_) | Touch::Fetch(_) | Touch::Wait(_) => EXCEPTION_CONTINUE_EXECUTION,
+        Touch::Opened(_) | Touch::Watched(_) | Touch::Fetch(_) | Touch::Wait(_) => {
+            EXCEPTION_CONTINUE_EXECUTION
+        }
     }
 }
 
@@ -1459,6 +1465,257 @@ mod tests {
         assert_eq!(engine.guards.tracked(phys), None, "given up in the table");
         assert_eq!(os_prot(a), PAGE_READWRITE);
         release(&pages, a);
+    }
+
+    // ---- CPU watches on real views (WP-M19) -------------------------------------
+
+    /// Maps every view of `n` pages away and frees the pages (the end of a
+    /// test that made `pages_and_views`).
+    fn release_views(pages: &[usize], views: &[usize]) {
+        detach();
+        let mut old = 0;
+        for &v in views {
+            // SAFETY: our views; opened again before they go.
+            unsafe {
+                VirtualProtect(
+                    v as *const c_void,
+                    pages.len() * PAGE,
+                    PAGE_READWRITE,
+                    &mut old,
+                )
+            };
+            assert_eq!(
+                XMemMapPhysicalPages(v as *mut c_void, pages.len(), std::ptr::null()),
+                v as *mut c_void
+            );
+        }
+        assert_eq!(XMemFreePhysicalPages(pages.len(), pages.as_ptr()), 1);
+    }
+
+    /// A title-style store of one byte at `at + 8`.
+    fn store(at: usize, v: u8) {
+        // SAFETY: a mapped view of ours; the handler opens a guarded unit.
+        unsafe { (at as *mut u8).add(8).write_volatile(v) };
+    }
+
+    /// `Engine::watch_cpu` on real views, real faults and real protections:
+    /// - the watched pages are read-only at every view (an alias too), the
+    ///   others are untouched;
+    /// - a store through either view faults once, is reported by the next
+    ///   take at the watched address, and the take guards the unit again;
+    /// - a unit written in two takes stays open: 200 more stores take no
+    ///   fault, and a store of the same bytes is not reported;
+    /// - a remap (`XMemMapPhysicalPages` over a watched page) is followed:
+    ///   reported once, the new page guarded at all its views, the old one
+    ///   let go;
+    /// - `unwatch_cpu` opens everything.
+    #[test]
+    fn serial_a_cpu_watch_hears_title_stores_at_every_view_and_hot_units_take_no_faults() {
+        let (pages, at) = pages_and_views(4, 2);
+        let (a, b) = (at[0] as usize, at[1] as usize);
+        let engine = Arc::new(Engine::new(Range::new(a as u64, (4 * PAGE) as u64)));
+        attach(engine.clone());
+        let w = engine.watch_cpu(Range::new((a + PAGE) as u64, (2 * PAGE) as u64));
+        let unit = |view: usize, page: usize, u: usize| view + page * PAGE + u * UNIT as usize;
+        let range = |page: usize, u: usize| Range::new(unit(a, page, u) as u64, UNIT as u64);
+        let take = || {
+            let mut out = Vec::new();
+            engine.take_cpu_writes(w, &mut out);
+            out
+        };
+        let faults = || engine.cpu_watch_counters().faults;
+
+        // Watched pages: read-only at both views; the others: untouched.
+        for v in [a, b] {
+            assert_eq!(os_prot(unit(v, 1, 0)), PAGE_READONLY);
+            assert_eq!(os_prot(unit(v, 2, 15)), PAGE_READONLY);
+            assert_eq!(os_prot(unit(v, 0, 0)), PAGE_READWRITE);
+            assert_eq!(os_prot(unit(v, 3, 0)), PAGE_READWRITE);
+        }
+
+        // Stores through both views; stores outside the watch are free.
+        store(unit(a, 1, 3), 1);
+        assert_eq!(faults(), 1);
+        for v in [a, b] {
+            assert_eq!(
+                os_prot(unit(v, 1, 3)),
+                PAGE_READWRITE,
+                "opened at both views"
+            );
+        }
+        store(unit(b, 2, 5), 2);
+        store(unit(a, 0, 1), 3);
+        store(unit(b, 3, 1), 4);
+        assert_eq!(faults(), 2);
+        assert_eq!(take(), vec![range(1, 3), range(2, 5)]);
+        assert_eq!(take(), vec![]);
+        for v in [a, b] {
+            assert_eq!(os_prot(unit(v, 1, 3)), PAGE_READONLY, "armed again");
+        }
+
+        // A unit written in two takes stays open.
+        store(unit(a, 1, 3), 5);
+        assert_eq!(take(), vec![range(1, 3)]);
+        store(unit(b, 1, 3), 6);
+        assert_eq!(take(), vec![range(1, 3)]);
+        assert_eq!(engine.cpu_watch_counters().hot_units, 1);
+        let before = faults();
+        for i in 0..200u8 {
+            store(unit(if i % 2 == 0 { a } else { b }, 1, 3), 10 + i);
+            assert_eq!(take(), vec![range(1, 3)], "store {i}");
+        }
+        assert_eq!(faults(), before, "a hot unit takes no fault");
+        assert_eq!(os_prot(unit(a, 1, 3)), PAGE_READWRITE);
+        // The same bytes again: not reported.
+        store(unit(a, 1, 3), 10 + 199);
+        assert_eq!(take(), vec![]);
+        assert!(engine.cpu_watch_counters().hashed_bytes >= 200 * u64::from(UNIT));
+
+        // A remap: page 3 now shows where page 1 did.
+        let mid = a + PAGE;
+        assert_eq!(
+            XMemMapPhysicalPages(mid as *mut c_void, 1, pages[3..].as_ptr()),
+            mid as *mut c_void
+        );
+        assert_eq!(
+            take(),
+            vec![Range::new(mid as u64, PAGE as u64)],
+            "the remapped page, once"
+        );
+        assert_eq!(take(), vec![]);
+        assert_eq!(engine.cpu_watch_counters().hot_units, 0);
+        // The new page is guarded at every view; the old page, still shown at
+        // `b`, is let go.
+        for v in [a, b] {
+            assert_eq!(os_prot(unit(v, 3, 0)), PAGE_READONLY);
+        }
+        assert_eq!(os_prot(unit(b, 1, 0)), PAGE_READWRITE);
+        let f = faults();
+        store(unit(b, 1, 3), 1);
+        assert_eq!(faults(), f, "the old page is nobody's now");
+        // A store to the new page through its other view is reported at the
+        // watched address.
+        store(unit(b, 3, 4), 1);
+        assert_eq!(faults(), f + 1);
+        assert_eq!(take(), vec![range(1, 4)]);
+
+        engine.unwatch_cpu(w);
+        for v in [a, b] {
+            for p in 0..4 {
+                assert_eq!(os_prot(unit(v, p, 0)), PAGE_READWRITE);
+                assert_eq!(os_prot(unit(v, p, 15)), PAGE_READWRITE);
+            }
+        }
+        assert_eq!(take(), vec![]);
+        release_views(&pages, &[a, b]);
+    }
+
+    /// Costs of a CPU watch on real faults (run by hand, `--ignored
+    /// --nocapture`): 10,000 scattered units (every other unit of 1,250
+    /// pages), then a 460 KiB contiguous ring written every frame.
+    #[test]
+    #[ignore = "bench: prints numbers"]
+    fn serial_bench_cpu_watch_costs() {
+        use std::time::Instant;
+        let us = |d: std::time::Duration| d.as_secs_f64() * 1e6;
+        // ---- 10,000 scattered units -----------------------------------------
+        let n = 1250;
+        let (pages, at) = pages_and_views(n, 1);
+        let a = at[0] as usize;
+        let engine = Arc::new(Engine::new(Range::new(a as u64, (n * PAGE) as u64)));
+        attach(engine.clone());
+        let t0 = Instant::now();
+        let w = engine.watch_cpu(Range::new(a as u64, (n * PAGE) as u64));
+        eprintln!(
+            "scattered: watch of {} pages ({} MiB): {:.0} us",
+            n,
+            n * PAGE >> 20,
+            us(t0.elapsed())
+        );
+        let units: Vec<usize> = (0..n * 8)
+            .map(|k| a + (k / 8) * PAGE + (k % 8) * 2 * UNIT as usize)
+            .collect();
+        let take = || {
+            let mut out = Vec::new();
+            let t = Instant::now();
+            engine.take_cpu_writes(w, &mut out);
+            (out.len(), t.elapsed())
+        };
+        for round in 0..5 {
+            let f0 = engine.cpu_watch_counters().faults;
+            let t = Instant::now();
+            for (i, &u) in units.iter().enumerate() {
+                store(u, (round * 7 + i) as u8);
+            }
+            let stores = t.elapsed();
+            let faults = engine.cpu_watch_counters().faults - f0;
+            let (ranges, took) = take();
+            let c = engine.cpu_watch_counters();
+            eprintln!(
+                "scattered round {round}: {} stores {:.0} us, {} faults ({:.1} us/fault); take {:.0} us -> {} ranges; hot {}",
+                units.len(),
+                us(stores),
+                faults,
+                if faults > 0 {
+                    us(stores) / faults as f64
+                } else {
+                    0.0
+                },
+                us(took),
+                ranges,
+                c.hot_units
+            );
+        }
+        let (ranges, took) = take();
+        eprintln!(
+            "scattered idle take (hash {} hot units): {:.0} us -> {} ranges",
+            engine.cpu_watch_counters().hot_units,
+            us(took),
+            ranges
+        );
+        let t = Instant::now();
+        engine.unwatch_cpu(w);
+        eprintln!("scattered unwatch: {:.0} us", us(t.elapsed()));
+        release_views(&pages, &[a]);
+
+        // ---- a 460 KiB contiguous ring ---------------------------------------
+        let n = 16;
+        let (pages, at) = pages_and_views(n, 1);
+        let a = at[0] as usize;
+        let engine = Arc::new(Engine::new(Range::new(a as u64, (n * PAGE) as u64)));
+        attach(engine.clone());
+        let ring = Range::new((a + 3 * PAGE) as u64, 460 * 1024);
+        let w = engine.watch_cpu(ring);
+        let ring_units = 460 * 1024 / UNIT as usize;
+        for frame in 0..14 {
+            let f0 = engine.cpu_watch_counters().faults;
+            let t = Instant::now();
+            for k in 0..ring_units {
+                store(ring.start as usize + k * UNIT as usize, (frame + k) as u8);
+            }
+            let stores = t.elapsed();
+            let faults = engine.cpu_watch_counters().faults - f0;
+            let mut out = Vec::new();
+            let t = Instant::now();
+            engine.take_cpu_writes(w, &mut out);
+            let took = t.elapsed();
+            eprintln!(
+                "ring frame {frame}: {} stores {:.0} us, {} faults ({:.1} us/fault); take {:.0} us -> {} ranges, hot {}",
+                ring_units,
+                us(stores),
+                faults,
+                if faults > 0 {
+                    us(stores) / faults as f64
+                } else {
+                    0.0
+                },
+                us(took),
+                out.len(),
+                engine.cpu_watch_counters().hot_units
+            );
+        }
+        engine.unwatch_cpu(w);
+        release_views(&pages, &[a]);
     }
 
     /// Neon 3.5: the last hold on a section that xmem freed meanwhile is

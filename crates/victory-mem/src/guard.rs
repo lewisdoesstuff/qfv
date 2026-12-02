@@ -71,6 +71,9 @@ use crate::sync::{Mutex, MutexGuard, PoisonError};
 use crate::own::CopyBackPlan;
 use crate::{PhysPage, PhysRange};
 
+mod watch;
+pub use watch::CpuWatchCounters;
+
 /// The guard unit (the OS page).
 pub const UNIT: u32 = 0x1000;
 /// Units per 64 KiB physical page.
@@ -106,6 +109,10 @@ pub struct GuardOp {
 pub enum Hit {
     /// A write to a write-guarded unit: open these units.
     Opened(GuardOp),
+    /// A write to a unit of a page in a CPU watch (WP-M19; `watch.rs`):
+    /// open the units; `push` says whether the caller also logs the unit
+    /// for the card (a page the card backed or claimed).
+    Watched { op: GuardOp, push: bool },
     /// A touch of a no-access (card-owned) page: fetch it.
     NoAccess,
     /// Not guarded by us.
@@ -120,6 +127,9 @@ pub enum Hit {
 pub enum Touch {
     /// A write to a write-guarded unit: logged and opened.
     Opened(GuardOp),
+    /// A write to a page in a CPU watch (WP-M19): the unit is opened and
+    /// recorded in the watch (and logged too if the card has the page).
+    Watched(GuardOp),
     /// A touch of a card-owned page: this copy-back ran and landed; the
     /// page is CPU-owned and write-guarded.
     Fetch(CopyBackPlan),
@@ -187,6 +197,13 @@ struct PageGuard {
     /// Submissions until a hot unit is re-armed.
     age: [u16; N],
     hashes: [u64; N],
+    /// Units in a CPU watch (WP-M19, `watch.rs`): their faults are recorded
+    /// there. `armed` stays the OS truth for every unit.
+    watched: u16,
+    /// The card has backed or claimed the page: its units' writes are pushed
+    /// too. A page with `watched != 0` and `!card` is guarded for the watch
+    /// alone (never backed, never pushed).
+    card: bool,
 }
 
 impl PageGuard {
@@ -201,6 +218,8 @@ impl PageGuard {
             hist_sub: sub,
             age: [0; N],
             hashes: [0; N],
+            watched: 0,
+            card: false,
         }
     }
 
@@ -238,6 +257,8 @@ struct Inner {
     /// Submissions seen: the number of `after_push` calls so far.
     sub: u64,
     c: GuardCounters,
+    /// The CPU watches (WP-M19).
+    watch: watch::WatchSet,
 }
 
 /// Changes a page's protection, keeping `guarded_pages` exact.
@@ -350,7 +371,7 @@ fn word(b: &[u8; 64], i: usize) -> u64 {
 /// bijection in each lane for the others fixed). Not cryptographic; made to
 /// make an accidental collision negligible (~2^-64 per comparison).
 /// ~10 GB/s on a Threadripper 1920X (Zen 1) with the release profile.
-fn hash_unit(unit: &[u8]) -> u64 {
+pub(crate) fn hash_unit(unit: &[u8]) -> u64 {
     debug_assert_eq!(unit.len(), UNIT as usize);
     let mut l = SEEDS;
     let (chunks, rest) = unit.as_chunks::<64>();
@@ -379,6 +400,7 @@ impl GuardTable {
                 hot_pages: HashSet::new(),
                 sub: 0,
                 c: GuardCounters::default(),
+                watch: watch::WatchSet::default(),
             }),
         }
     }
@@ -396,7 +418,13 @@ impl GuardTable {
     /// `NotOurs`; any touch of a no-access page is `NoAccess`.
     pub fn on_touch(&self, page: PhysPage, offset: u32, write: bool) -> Hit {
         let mut inner = self.lock();
-        let Inner { pages, sub, c, .. } = &mut *inner;
+        let Inner {
+            pages,
+            sub,
+            c,
+            watch,
+            ..
+        } = &mut *inner;
         let Some(g) = pages.get_mut(&page) else {
             c.not_ours += 1;
             return Hit::NotOurs;
@@ -413,17 +441,36 @@ impl GuardTable {
                     return Hit::NotOurs;
                 }
                 let bit = 1u16 << (offset / UNIT);
-                g.roll(*sub);
-                g.hist[0] |= bit;
                 // An already open unit (a second thread faulted on it before
                 // the first one's protection landed) opens again: harmless.
                 g.armed &= !bit;
-                c.write_faults += 1;
-                Hit::Opened(GuardOp {
+                let op = GuardOp {
                     page,
                     units: bit,
                     to: Protect::Open,
-                })
+                };
+                if g.watched != 0 {
+                    // A page in a CPU watch (WP-M19). A watched unit is
+                    // recorded there; any other unit of a watch-only page is
+                    // just opened (nothing of it is ours to record).
+                    if g.watched & bit != 0 {
+                        watch.fault(page, offset);
+                    } else if !g.card {
+                        watch.c.collateral_faults += 1;
+                    }
+                    if g.watched & bit != 0 || !g.card {
+                        if g.card {
+                            g.roll(*sub);
+                            g.hist[0] |= bit;
+                            c.write_faults += 1;
+                        }
+                        return Hit::Watched { op, push: g.card };
+                    }
+                }
+                g.roll(*sub);
+                g.hist[0] |= bit;
+                c.write_faults += 1;
+                Hit::Opened(op)
             }
         }
     }
@@ -433,7 +480,10 @@ impl GuardTable {
     pub fn finish_fetch(&self, pages: &[PhysPage]) -> Vec<GuardOp> {
         let mut inner = self.lock();
         let Inner {
-            pages: table, c, ..
+            pages: table,
+            c,
+            watch,
+            ..
         } = &mut *inner;
         let mut ops = Vec::with_capacity(pages.len());
         for &page in pages {
@@ -445,6 +495,7 @@ impl GuardTable {
             }
             set_protect(c, g, Protect::WriteGuard);
             g.armed = ALL;
+            watch.rearmed(page, ALL);
             c.fetch_faults += 1;
             ops.push(GuardOp {
                 page,
@@ -475,6 +526,7 @@ impl GuardTable {
             hot_pages,
             sub,
             c,
+            watch,
         } = &mut *inner;
         let now = *sub;
 
@@ -482,9 +534,16 @@ impl GuardTable {
         for &p in backed {
             let g = pages.entry(p).or_insert_with(|| PageGuard::new(now));
             clear_hot(c, g);
-            let protect = g.protect;
+            let (protect, watched) = (g.protect, g.watched);
             *g = PageGuard::new(now);
             g.protect = protect;
+            // A CPU watch on the page goes on (the card path now also
+            // pushes its writes); the card touching it is counted.
+            g.watched = watched;
+            g.card = true;
+            if watched != 0 {
+                watch.c.claimed += 1;
+            }
             set_protect(c, g, Protect::WriteGuard);
             g.armed = ALL;
             raw.push((p, ALL));
@@ -586,6 +645,10 @@ impl GuardTable {
             }
         }
 
+        // Every arm above is the OS truth for a watched unit too.
+        for &(p, m) in &raw {
+            watch.rearmed(p, m);
+        }
         *sub += 1;
         drop(inner);
         (merge_ops(raw, Protect::WriteGuard), hot_runs)
@@ -598,6 +661,7 @@ impl GuardTable {
             pages: table,
             sub,
             c,
+            watch,
             ..
         } = &mut *inner;
         let mut ops = Vec::with_capacity(pages.len());
@@ -605,6 +669,10 @@ impl GuardTable {
             let g = table.entry(page).or_insert_with(|| PageGuard::new(*sub));
             if g.protect == Protect::NoAccess {
                 continue;
+            }
+            g.card = true;
+            if g.watched != 0 {
+                watch.c.claimed += 1;
             }
             clear_hot(c, g);
             g.armed = 0;
@@ -621,13 +689,15 @@ impl GuardTable {
         ops
     }
 
-    /// The pages lost their backing or are gone: open, forgotten.
+    /// The pages are gone (or are given up): open, forgotten. A CPU watch
+    /// that showed one of them no longer has a page there.
     pub fn forget(&self, pages: &[PhysPage]) -> Vec<GuardOp> {
         let mut inner = self.lock();
         let Inner {
             pages: table,
             hot_pages,
             c,
+            watch,
             ..
         } = &mut *inner;
         let mut ops = Vec::with_capacity(pages.len());
@@ -635,6 +705,9 @@ impl GuardTable {
             let Some(mut g) = table.remove(&page) else {
                 continue;
             };
+            if g.watched != 0 {
+                watch.unlink_page(page);
+            }
             clear_hot(c, &mut g);
             hot_pages.remove(&page);
             if g.protect != Protect::Open {

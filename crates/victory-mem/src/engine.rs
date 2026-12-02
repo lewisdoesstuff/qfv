@@ -46,6 +46,19 @@
 //! [`CopyBackExec`] and waits. Without a registered protector (tests,
 //! Linux), nothing is guarded and `on_touch` answers `NotOurs`.
 //!
+//! **CPU watches** (title threads, WP-M19): [`watch_cpu`](Engine::watch_cpu),
+//! [`take_cpu_writes`](Engine::take_cpu_writes) and
+//! [`unwatch_cpu`](Engine::unwatch_cpu) tell the title's own writes to a
+//! class B range (the shader-visible descriptor heaps: written with no API
+//! call, where the kernel's write watch can't reach). The range's physical
+//! pages are write-guarded as above but never backed or pushed; a fault is
+//! recorded in the watch (`Touch::Watched`), and a take reports the dirty
+//! 4 KiB units as title ranges. Hot units stay open and are hashed at each
+//! take. The watch follows [`map`](Engine::map)/[`unmap`](Engine::unmap) of
+//! the address. Design and the no-lost-write argument: `guard/watch.rs`.
+//! Locks: only `protect` and the guard table (below), never a backend lock;
+//! the page bytes are read with none held.
+//!
 //! **Writers** (any thread): [`record`](Engine::record) and
 //! [`record_phys`](Engine::record_phys). **xmem** (any thread):
 //! [`map`](Engine::map), [`unmap`](Engine::unmap),
@@ -251,6 +264,10 @@ pub trait PageBytes: Send + Sync {
     }
 }
 
+/// A CPU watch (WP-M19): handle of one watched title range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CpuWatch(u32);
+
 /// Where [`Engine::locate`] found some bytes.
 enum Spot {
     /// No home, not whole inside it, or a class B page not mapped.
@@ -375,12 +392,26 @@ impl Engine {
         self.log.record_phys(runs, producer)
     }
 
+    /// Maps `phys` at the 64 KiB page `va` (xmem, under its `PHYSICAL`
+    /// lock). A CPU watch over `va` follows it: the new page is guarded, the
+    /// old one let go, the units there reported dirty once (WP-M19; a look at
+    /// one lock when no watch exists).
     pub fn map(&self, va: u64, phys: PhysPage) -> Option<PhysPage> {
-        self.pages.map(va, phys)
+        let old = self.pages.map(va, phys);
+        // Only a map the page table took (inside its window) is followed.
+        if self.pages.phys_at(va) == Some(phys) {
+            self.follow_cpu_watches(va, Some(phys));
+        }
+        old
     }
 
+    /// Unmaps the 64 KiB page `va` (as [`map`](Engine::map)).
     pub fn unmap(&self, va: u64) -> Option<PhysPage> {
-        self.pages.unmap(va)
+        let old = self.pages.unmap(va);
+        if old.is_some() {
+            self.follow_cpu_watches(va, None);
+        }
+        old
     }
 
     /// xmem freed a section: page table and ownership forget it; returns the
@@ -402,6 +433,9 @@ impl Engine {
         let pages: Vec<PhysPage> = gone.iter().map(|(p, _)| *p).collect();
         {
             let _p = locked(&self.protect);
+            // Pages under a CPU watch that never had backing are not in
+            // `gone`: the watches let go of every page of the section.
+            self.guards.watch_drop_section(s);
             self.guards.forget(&pages);
         }
         let mut carry = locked(&self.carry);
@@ -610,7 +644,8 @@ impl Engine {
         }
         {
             let _p = locked(&self.protect);
-            let ops = self.guards.forget(&pages);
+            // A page under a CPU watch stays guarded for it.
+            let ops = self.guards.unback(&pages);
             if let Some(protector) = self.protector.get() {
                 protector.protect(&ops);
             }
@@ -889,6 +924,18 @@ impl Engine {
                 protector.protect(&[op]);
                 Touch::Opened(op)
             }
+            Hit::Watched { op, push } => {
+                if push {
+                    let unit = PhysRange {
+                        page,
+                        offset: offset / UNIT * UNIT,
+                        len: UNIT,
+                    };
+                    self.log.record_phys(&[unit], Producer::Guard);
+                }
+                protector.protect(&[op]);
+                Touch::Watched(op)
+            }
             Hit::NoAccess => {
                 // Never hold the protect lock across a copy-back or a wait:
                 // the submitting thread may need it meanwhile.
@@ -947,6 +994,160 @@ impl Engine {
         self.acquire(&runs, overwrite)
     }
 
+    // ---- CPU watches (WP-M19) -------------------------------------------------
+
+    /// Watches the title's own writes to `range` (rounded out to 4 KiB
+    /// units; a title range the kernel's write watch can't cover: class B,
+    /// section views). Its physical pages are write-guarded through the
+    /// protector, never backed and never pushed; a write faults into
+    /// [`on_touch`](Engine::on_touch), which records the unit for
+    /// [`take_cpu_writes`](Engine::take_cpu_writes). The watch follows the
+    /// title address when the title remaps pages ([`map`](Engine::map),
+    /// [`unmap`](Engine::unmap)). Without a registered protector, or for an
+    /// empty range, the handle is inert.
+    ///
+    /// **Locks.** Title threads, no backend lock. Takes only the engine's
+    /// `protect` lock and the guard table's, in the usual order (xmem
+    /// `PHYSICAL` → `protect` → table → xmem's views, inside the protector).
+    pub fn watch_cpu(&self, range: Range) -> CpuWatch {
+        let Some(protector) = self.protector.get() else {
+            return CpuWatch(0);
+        };
+        if range.is_empty() {
+            return CpuWatch(0);
+        }
+        let _p = locked(&self.protect);
+        let (id, ops) = self.guards.watch_add(range, &self.pages);
+        protector.protect(&ops);
+        CpuWatch(id)
+    }
+
+    /// Ends a watch: its pages are opened and its state dropped (a page the
+    /// card backed or claimed stays guarded as the card path has it). A
+    /// dead or inert handle is ignored. Locks as [`watch_cpu`](Engine::watch_cpu).
+    pub fn unwatch_cpu(&self, w: CpuWatch) {
+        let Some(protector) = self.protector.get() else {
+            return;
+        };
+        if w.0 == 0 {
+            return;
+        }
+        let _p = locked(&self.protect);
+        protector.protect(&self.guards.watch_remove(w.0));
+    }
+
+    /// Appends to `out` the title ranges written since the last take, in
+    /// address order (adjacent 4 KiB units merged, clipped to the watched
+    /// range), and re-arms them. The caller reads the bytes **after** this
+    /// returns: a store before the re-arm is in what it reads, one after
+    /// faults and is in the next take.
+    ///
+    /// **Hot units.** A unit written in two consecutive takes stays open
+    /// (no re-guard, no fault on the next write); every take hashes every
+    /// open unit and reports it only if the bytes changed; one unchanged for
+    /// 8 takes is re-guarded (and looked at once more, so a store that beats
+    /// the protection is still reported). See `guard/watch.rs`.
+    ///
+    /// **Locks.** Title threads, no backend lock: the engine's `protect`
+    /// lock and the guard table's, per chunk of 128 units, never across the
+    /// hashing (the page bytes are read with no engine lock held).
+    pub fn take_cpu_writes(&self, w: CpuWatch, out: &mut Vec<Range>) {
+        let Some(protector) = self.protector.get() else {
+            return;
+        };
+        if w.0 == 0 {
+            return;
+        }
+        // 1: hash the open units, with no lock held.
+        let Some(hot) = self.guards.watch_hot(w.0) else {
+            return;
+        };
+        let hashes = self.hash_units(&hot.units);
+        let hashed = hashes.iter().filter(|h| h.1.is_some()).count() as u64;
+        // 2: decide and re-arm, a chunk at a time.
+        let Some(mut take) = self.guards.watch_take_begin(w.0, hot.epoch, hashes, hashed) else {
+            return;
+        };
+        loop {
+            let more = {
+                let _p = locked(&self.protect);
+                let Some((ops, more)) = self.guards.watch_take_chunk(&mut take) else {
+                    return;
+                };
+                protector.protect(&ops);
+                more
+            };
+            if !more {
+                break;
+            }
+        }
+        // 3: look again at what was kept open or re-guarded, after the
+        // re-arms, then report.
+        let Some(late_units) = self.guards.watch_resolve(&mut take) else {
+            return;
+        };
+        let late = self.hash_units(&late_units);
+        self.guards.watch_take_finish(take, &late, out);
+    }
+
+    /// The exact counters of the CPU watches.
+    pub fn cpu_watch_counters(&self) -> crate::guard::CpuWatchCounters {
+        self.guards.cpu_watch_counters()
+    }
+
+    /// Hashes 4 KiB units of title memory through the page bytes
+    /// (`(unit id, page, offset in page)`, a unit whose page has no bytes
+    /// gets `None`). No engine lock may be held ([`PageBytes`]).
+    fn hash_units(&self, units: &[(u32, PhysPage, u32)]) -> Vec<(u32, Option<u64>)> {
+        if units.is_empty() {
+            return Vec::new();
+        }
+        let mut pages: Vec<PhysPage> = units.iter().map(|u| u.1).collect();
+        pages.sort_unstable();
+        pages.dedup();
+        let mut out = Vec::with_capacity(units.len());
+        self.with_page_bytes(&pages, &mut |ptrs| {
+            for &(id, page, off) in units {
+                let hash = pages
+                    .binary_search(&page)
+                    .ok()
+                    .and_then(|k| ptrs.get(k).copied().flatten())
+                    .map(|p| {
+                        // SAFETY: `PAGE` bytes from `p` are the page's, live
+                        // for this call (`PageBytes::with`); the unit is
+                        // inside the page. The title may be writing it: a
+                        // torn read hashes to something else and the next
+                        // take sees the final bytes.
+                        let bytes = unsafe {
+                            std::slice::from_raw_parts(p.as_ptr().add(off as usize), UNIT as usize)
+                        };
+                        crate::guard::hash_unit(bytes)
+                    });
+                out.push((id, hash));
+            }
+        });
+        // A source that never called back leaves the units unhashed.
+        if out.len() != units.len() {
+            return units.iter().map(|u| (u.0, None)).collect();
+        }
+        out
+    }
+
+    /// Follows the watches over the 64 KiB page at `va` to what shows there
+    /// now (`new`; `None`: unmapped). Under the protect lock (it applies OS
+    /// changes), called by `map`/`unmap` after the page table changed; a
+    /// look at the table's lock when there is no watch.
+    fn follow_cpu_watches(&self, va: u64, new: Option<PhysPage>) {
+        if !self.guards.has_cpu_watches() {
+            return;
+        }
+        let Some(protector) = self.protector.get() else {
+            return;
+        };
+        let _p = locked(&self.protect);
+        protector.protect(&self.guards.watch_remap(va, new));
+    }
+
     // ---- budget -------------------------------------------------------------
 
     /// Under pressure: up to `limit` cold pages (not named for `frames`
@@ -968,7 +1169,7 @@ impl Engine {
         }
         // Unbacked pages are CPU memory again: no guard.
         let _p = locked(&self.protect);
-        let ops = self.guards.forget(&pages);
+        let ops = self.guards.unback(&pages);
         if let Some(protector) = self.protector.get() {
             protector.protect(&ops);
         }
