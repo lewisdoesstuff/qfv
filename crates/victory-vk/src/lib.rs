@@ -32,6 +32,8 @@ pub mod mem;
 pub mod platform;
 pub mod query;
 pub mod rt;
+#[cfg(test)]
+pub(crate) mod rung05;
 pub mod shader;
 pub mod submit;
 pub(crate) mod submit_core;
