@@ -72,14 +72,7 @@ impl HostImport {
         }
 
         let d = &dev.device;
-        let usage = vk::BufferUsageFlags::STORAGE_BUFFER
-            | vk::BufferUsageFlags::UNIFORM_BUFFER
-            | vk::BufferUsageFlags::INDEX_BUFFER
-            | vk::BufferUsageFlags::VERTEX_BUFFER
-            | vk::BufferUsageFlags::INDIRECT_BUFFER
-            | vk::BufferUsageFlags::TRANSFER_SRC
-            | vk::BufferUsageFlags::TRANSFER_DST
-            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+        let usage = super::TITLE_BUFFER_USAGE;
         let mut ext_buf = vk::ExternalMemoryBufferCreateInfo::default()
             .handle_types(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
         let bci = vk::BufferCreateInfo::default()
@@ -186,6 +179,36 @@ mod tests {
     use super::HostImport;
     use crate::platform::{host_alloc, host_free};
     use crate::testkit::Kit;
+
+    #[test]
+    fn vk_gpu_typed_views_over_a_host_import_are_valid() {
+        // P3's finding (p3-sonnet 12-02): a typed SRV/UAV over a class A
+        // import failed VUID-VkDescriptorGetInfoEXT-type-12222 (the buffer
+        // lacked UNIFORM_TEXEL_BUFFER / STORAGE_TEXEL_BUFFER usage).
+        let Some(k) = Kit::for_test() else { return };
+        let d = &k.dev;
+        let a = host_alloc(1 << 20, false).unwrap();
+        let imp = HostImport::new(d, ArenaId(11), a.ptr, a.len as u64).unwrap();
+        let heap = crate::desc::Heap::new(d, 16).unwrap();
+        for (slot, writable) in [(0, false), (1, true)] {
+            heap.write_buffer(
+                d,
+                slot,
+                &crate::desc::BufferDesc::Texel {
+                    address: imp.address + 0x1000,
+                    len: 4096,
+                    format: vk::Format::R32_UINT,
+                    writable,
+                },
+                None,
+            )
+            .unwrap();
+        }
+        heap.destroy(d);
+        imp.destroy(d);
+        host_free(a);
+        k.vvl_check().unwrap();
+    }
 
     #[test]
     fn vk_gpu_host_import_is_read_by_the_card_in_place() {

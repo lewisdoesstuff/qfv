@@ -3236,7 +3236,8 @@ mod tests {
         }
         host::fill_index::FORCE.store(true, Relaxed);
         let mut slots = vec![0u64; 4 * 16];
-        let at = |i: usize| slots.as_ptr() as u64 + 32 * i as u64;
+        let base = slots.as_mut_ptr() as u64;
+        let at = |i: usize| base + 32 * i as u64;
         let buffer = crate::resource::test_buffer(65536);
         let desc: [u32; 10] = [0, 1, 0x1688, 0, 0, 0, 1024, 4, 0, 0];
         create_srv(std::ptr::null(), buffer, &desc, at(1));

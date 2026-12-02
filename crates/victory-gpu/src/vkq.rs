@@ -230,6 +230,14 @@ pub(crate) fn wait(q: &QueueVk, fence: This, value: u64) -> HRESULT {
     }
 }
 
+/// `CopyPageMappingsBatchX` on this queue (P2c): counted, and counted as
+/// held when the queue holds title work now (lock-free, may be one push or
+/// pump stale). The map itself is the caller's, as on D3D12.
+pub(crate) fn note_page_call(q: &QueueVk, pages: crate::vk_pages::Pages) {
+    let held = q.b.submit.handle().held(q.kind);
+    crate::vk_pages::note_page_call(q.kind, held, pages);
+}
+
 /// Lists given to `ExecuteCommandLists[X]` under vk, counted until P5 gives
 /// them a recording.
 static LISTS: AtomicU64 = AtomicU64::new(0);
@@ -528,6 +536,77 @@ mod tests {
         assert_eq!(lists_counted() - before, 2);
 
         for o in [f, g, graphics, compute] {
+            assert_eq!(release(o), 0);
+        }
+        vvl_clean();
+    }
+
+    // P2c (vk-mem, D1): a page-mapping call is counted, and counted as held
+    // when the calling queue holds work (a wait not yet met, a signal behind
+    // it). The map itself goes to the runtime's mapper as before.
+    #[test]
+    fn gpu_vk_page_calls_count_the_ones_that_land_while_the_queue_holds_work() {
+        use crate::queue::for_tests::copy_pages;
+        use crate::vk_pages::counters;
+        if !in_vk("gpu_vk_page_calls_count_the_ones_that_land_while_the_queue_holds_work") {
+            return;
+        }
+        static MAPS: AtomicU64 = AtomicU64::new(0);
+        fn mapper(_to: u64, _from: u64, _len: u64) -> bool {
+            MAPS.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+        let b = backend();
+        crate::resource::use_page_mapper(mapper);
+        let (pool, to) = (0x2_0000_0000, 0x4_0000_0000);
+        let q = queue(0);
+        let (f1, f2) = (fence(0), fence(0));
+        let c0 = counters();
+
+        // Nothing held: a call that maps 2 pages and unmaps 1.
+        assert!(!b.submit.handle().held(QueueKind::Graphics));
+        assert_eq!(
+            copy_pages(q, &[(to, &[(0, 0, 2), (2, 0, 1)])], pool, 4),
+            S_OK
+        );
+        let c1 = counters();
+        assert_eq!(c1.calls - c0.calls, 1);
+        assert_eq!(c1.calls_held - c0.calls_held, 0, "the queue held nothing");
+        assert_eq!(c1.pages_mapped - c0.pages_mapped, 2);
+        assert_eq!(c1.pages_unmapped - c0.pages_unmapped, 1);
+        assert_eq!(MAPS.load(Ordering::Relaxed), 2, "the mapper still ran");
+
+        // A wait not yet met and a signal behind it: the queue holds work.
+        assert_eq!(queue_wait(q, f1, 1), S_OK);
+        assert_eq!(queue_signal(q, f2, 1), S_OK);
+        assert!(
+            within(Duration::from_secs(1), || b
+                .submit
+                .handle()
+                .held(QueueKind::Graphics)),
+            "the signal is held behind the wait"
+        );
+        assert_eq!(
+            copy_pages(q, &[(to, &[(1, 3, 5)]), (to, &[(2, 0, 3)])], pool, 4),
+            S_OK
+        );
+        let c2 = counters();
+        assert_eq!(c2.calls - c1.calls, 1);
+        assert_eq!(c2.calls_held - c1.calls_held, 1, "a call while held");
+        assert_eq!(c2.pages_mapped - c1.pages_mapped, 5);
+        assert_eq!(c2.pages_unmapped - c1.pages_unmapped, 3);
+
+        // Released: the queue holds nothing, the next call is not held.
+        assert_eq!(cpu_signal(f1, 1), S_OK);
+        assert!(within(Duration::from_secs(2), || completed(f2) == 1));
+        assert!(within(Duration::from_secs(1), || !b
+            .submit
+            .handle()
+            .held(QueueKind::Graphics)));
+        assert_eq!(copy_pages(q, &[(to, &[(0, 0, 1)])], pool, 4), S_OK);
+        assert_eq!(counters().calls_held, c2.calls_held);
+
+        for o in [f1, f2, q] {
             assert_eq!(release(o), 0);
         }
         vvl_clean();

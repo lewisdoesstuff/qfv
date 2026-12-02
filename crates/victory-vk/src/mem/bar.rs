@@ -258,16 +258,9 @@ impl Drop for Made<'_> {
 /// The arena's buffer (all of it, never split) and the ReBAR memory type
 /// (`DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT`, on the biggest heap).
 fn prepare(dev: &Device, len: u64) -> Result<(vk::Buffer, u32)> {
-    let bci = vk::BufferCreateInfo::default().size(len).usage(
-        vk::BufferUsageFlags::TRANSFER_SRC
-            | vk::BufferUsageFlags::TRANSFER_DST
-            | vk::BufferUsageFlags::STORAGE_BUFFER
-            | vk::BufferUsageFlags::UNIFORM_BUFFER
-            | vk::BufferUsageFlags::INDEX_BUFFER
-            | vk::BufferUsageFlags::VERTEX_BUFFER
-            | vk::BufferUsageFlags::INDIRECT_BUFFER
-            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
-    );
+    let bci = vk::BufferCreateInfo::default()
+        .size(len)
+        .usage(super::TITLE_BUFFER_USAGE);
     // SAFETY: valid create info; a fresh buffer.
     let buffer = unsafe { dev.device.create_buffer(&bci, None) }
         .map_err(|r| Error::vk("vkCreateBuffer", r))?;

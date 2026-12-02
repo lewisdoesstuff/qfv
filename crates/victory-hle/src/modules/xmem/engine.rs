@@ -62,7 +62,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::{
     Arc, LazyLock, Mutex, MutexGuard, Once, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
     Weak,
@@ -70,7 +70,7 @@ use std::sync::{
 
 use victory_mem::engine::{PageBytes, Protector, Touch};
 use victory_mem::guard::{GuardOp, Protect, UNIT};
-use victory_mem::{Engine, PhysPage, PhysRange, Producer, SectionId};
+use victory_mem::{Engine, PhysPage, PhysRange, Producer, Range, SectionId};
 use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
 use windows_sys::Win32::System::Diagnostics::Debug::{
     AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
@@ -480,6 +480,21 @@ impl Protector for XProtector {
 
 // ---- the feed (called by xmem, under `PHYSICAL`) ---------------------------
 
+/// `mapped` calls that marked textures over newly shown pages
+/// (`Engine::mark_textures`), and the pages they marked (P2c / D1).
+static REMAP_CALLS: AtomicU64 = AtomicU64::new(0);
+static REMAP_PAGES: AtomicU64 = AtomicU64::new(0);
+
+/// `(calls, pages)` marked as remaps so far (tests; the house report
+/// reads it once one exists).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn remap_records() -> (u64, u64) {
+    (
+        REMAP_CALLS.load(Ordering::Relaxed),
+        REMAP_PAGES.load(Ordering::Relaxed),
+    )
+}
+
 /// A view of `len` bytes at `base` now shows `slice` and the pages after
 /// it. `fresh`: the engine's page table does not know them there yet (false
 /// for the part of a view that stays when `unmap` cuts it: the engine's
@@ -491,6 +506,11 @@ pub(super) fn mapped(base: usize, len: usize, slice: &Slice, fresh: bool) {
     };
     let (section, first) = (id_of(&slice.section), slice.index as u32);
     s.views.insert(base, len, section, first);
+    // The pages this call newly shows inside the engine's window (P2c / D1;
+    // the window is one run of addresses, so these are contiguous): the
+    // bytes at those addresses are new, whatever the card holds for a
+    // texture over them.
+    let mut shown: Option<(usize, usize)> = None; // (first page index, count)
     for k in 0..len.div_ceil(PAGE) {
         let (at, page) = (
             base + k * PAGE,
@@ -501,8 +521,25 @@ pub(super) fn mapped(base: usize, len: usize, slice: &Slice, fresh: bool) {
         );
         if fresh {
             s.engine.map(at as u64, page);
+            if s.engine.pages.phys_at(at as u64) == Some(page) {
+                shown = Some(match shown {
+                    Some((from, n)) => (from, n + 1),
+                    None => (k, 1),
+                });
+            }
         }
         guard_new_view(&s.engine, page, at);
+    }
+    // One mark a call, by address: the textures over these addresses
+    // re-upload. No write is recorded: the card's bytes are what they were,
+    // and textures over other aliases of the same pages are left alone. Not
+    // for the part of a cut view that stays (`!fresh`): its pages and
+    // addresses did not change.
+    if let Some((from, n)) = shown {
+        s.engine
+            .mark_textures(Range::new((base + from * PAGE) as u64, (n * PAGE) as u64));
+        REMAP_CALLS.fetch_add(1, Ordering::Relaxed);
+        REMAP_PAGES.fetch_add(n as u64, Ordering::Relaxed);
     }
 }
 
@@ -759,7 +796,7 @@ mod tests {
     use std::sync::Mutex;
     use victory_mem::engine::{CopyBackExec, Touch};
     use victory_mem::own::CopyBackPlan;
-    use victory_mem::{Backing, GpuEpoch, Range};
+    use victory_mem::{Backing, GpuEpoch, Range, TextureId};
     use windows_sys::Win32::System::Memory::VirtualProtect;
 
     /// The backend's copy-back, faked: it "lands" bytes 0xAB over the first
@@ -1191,6 +1228,165 @@ mod tests {
         let a = a as *mut c_void;
         assert_eq!(XMemMapPhysicalPages(a, pages.len(), std::ptr::null()), a);
         assert_eq!(XMemFreePhysicalPages(pages.len(), pages.as_ptr()), 1);
+    }
+
+    /// Four pages shown at one view; the engine's window is the first
+    /// three (the fourth is a spare to map in, outside the window), a
+    /// texture watches the window, and a first submission has drained
+    /// whatever the setup logged.
+    fn watched_window() -> (Vec<usize>, usize, Arc<Engine>) {
+        let (pages, at) = pages_and_views(4, 1);
+        let a = at[0] as usize;
+        let engine = Arc::new(Engine::new(Range::new(a as u64, (3 * PAGE) as u64)));
+        attach(engine.clone());
+        engine
+            .textures
+            .watch(TextureId(7), Range::new(a as u64, (3 * PAGE) as u64));
+        let first = engine.begin_submission(1, &[]);
+        assert!(first.dirty_textures.is_empty(), "attach logs no write");
+        (pages, a, engine)
+    }
+
+    /// P2c (D1): a remap shows other pages at an address: a texture over the
+    /// address re-uploads. Cutting the view around the remapped page leaves
+    /// the rest of it alone (its pages and addresses did not change), so
+    /// only the remapped page's bytes are dirty.
+    #[test]
+    fn serial_a_remap_marks_the_texture_over_it_dirty_and_a_cut_leaves_the_rest() {
+        let (pages, a, engine) = watched_window();
+        let mid = a + PAGE;
+        // Page 3 shows at the middle of the view (page 1 leaves it; the
+        // view is cut in three, two of them put back by `map_view(.., false)`).
+        assert_eq!(
+            XMemMapPhysicalPages(mid as *mut c_void, 1, pages[3..].as_ptr()),
+            mid as *mut c_void
+        );
+        assert_eq!(
+            engine.pages.phys_at(mid as u64),
+            Some(page_id(pages[3])),
+            "the engine's table shows it"
+        );
+        let plan = engine.begin_submission(2, &[]);
+        assert_eq!(
+            plan.dirty_textures,
+            vec![(TextureId(7), Range::new(mid as u64, PAGE as u64))],
+            "the remapped page, not what stayed of the view"
+        );
+        // Nothing more is marked: the next plan is empty.
+        let plan = engine.begin_submission(3, &[]);
+        assert!(plan.dirty_textures.is_empty());
+        release(&pages, a);
+    }
+
+    /// P2c (D1), the choice for a first map: pages mapped where nothing
+    /// showed (an `XMemMapPhysicalPages` of untouched pages) mark their
+    /// textures too. xmem unmaps a range before it maps it, so the feed cannot tell a
+    /// first map from a remap, and the title streams into pool pages (a drain
+    /// may run in between) before it maps them under a texture.
+    #[test]
+    fn serial_a_first_map_marks_the_texture_over_it_dirty() {
+        let (pages, a, engine) = watched_window();
+        let last = a + 2 * PAGE;
+        assert_eq!(
+            XMemMapPhysicalPages(last as *mut c_void, 1, std::ptr::null()),
+            last as *mut c_void
+        );
+        engine.begin_submission(2, &[]); // the unmap logs nothing that matters
+        let before = remap_records();
+        assert_eq!(
+            XMemMapPhysicalPages(last as *mut c_void, 1, pages[2..].as_ptr()),
+            last as *mut c_void
+        );
+        assert_eq!(
+            engine.begin_submission(3, &[]).dirty_textures,
+            vec![(TextureId(7), Range::new(last as u64, PAGE as u64))]
+        );
+        let now = remap_records();
+        assert_eq!((now.0 - before.0, now.1 - before.1), (1, 1), "calls, pages");
+        // A map outside the engine's window marks nothing (no page table
+        // entry there).
+        let outside = a + 3 * PAGE;
+        assert_eq!(
+            XMemMapPhysicalPages(outside as *mut c_void, 1, pages[3..].as_ptr()),
+            outside as *mut c_void
+        );
+        assert_eq!(remap_records(), now, "outside the window");
+        assert!(engine.begin_submission(4, &[]).dirty_textures.is_empty());
+        release(&pages, a);
+    }
+
+    /// P2c, the cost of a remap. A backed page shown at `a` (under texture
+    /// 1) is mapped at a second address (under texture 3), then at a third
+    /// (texture 4):
+    /// - only the texture over the address that changed is marked, never the
+    ///   one over the page's other aliases;
+    /// - nothing is pushed, whoever owns the page (the card's bytes are what
+    ///   they were), and nothing is refused: no write was logged.
+    #[test]
+    fn serial_a_remap_of_a_backed_page_marks_only_its_address_and_pushes_nothing() {
+        let (pages, at) = pages_and_views(6, 1);
+        let a = at[0] as usize;
+        let engine = Arc::new(Engine::new(Range::new(a as u64, (5 * PAGE) as u64)));
+        attach(engine.clone());
+        let p0 = page_id(pages[0]);
+        let watch = |id, k: usize| {
+            engine.textures.watch(
+                TextureId(id),
+                Range::new((a + k * PAGE) as u64, PAGE as u64),
+            )
+        };
+        watch(1, 0);
+        watch(3, 2);
+        watch(4, 3);
+
+        // Page 0 is backed and CPU-owned.
+        let plan = engine.begin_submission(1, &[Range::new(a as u64, 4)]);
+        assert_eq!(plan.back, vec![p0]);
+        engine.backed(p0, Backing { block: 0, page: 0 });
+        engine.arm(&plan);
+        engine.take_binds();
+
+        // Map it at the third page: texture 3 only.
+        let map_p0_at = |k: usize| {
+            let to = (a + k * PAGE) as *mut c_void;
+            assert_eq!(XMemMapPhysicalPages(to, 1, pages[..1].as_ptr()), to);
+        };
+        map_p0_at(2);
+        let plan = engine.begin_submission(2, &[]);
+        let pushed: u32 = plan.push.runs.iter().map(|r| r.len).sum();
+        let marked: Vec<u32> = plan.dirty_textures.iter().map(|(t, _)| t.0).collect();
+        eprintln!("cpu-owned remap: pushed {pushed:#x}, textures {marked:?}");
+        assert_eq!(pushed, 0, "no upload of the page");
+        assert!(plan.push.refused.is_empty());
+        assert_eq!(marked, vec![3], "not texture 1, over another alias");
+
+        // The card writes the page: now it owns it.
+        engine.end_submission(&[Range::new(a as u64, 0x40)], GpuEpoch([1, 0, 0]));
+        map_p0_at(3);
+        let plan = engine.begin_submission(3, &[]);
+        let pushed: u32 = plan.push.runs.iter().map(|r| r.len).sum();
+        let marked: Vec<u32> = plan.dirty_textures.iter().map(|(t, _)| t.0).collect();
+        eprintln!(
+            "card-owned remap: pushed {pushed:#x}, refused {}, textures {marked:?}",
+            plan.push.refused.len()
+        );
+        assert_eq!(pushed, 0, "never over the card's bytes");
+        assert!(plan.push.refused.is_empty());
+        assert_eq!(marked, vec![4]);
+
+        let mut old = 0;
+        for k in 0..6 {
+            // SAFETY: our views, opened again before they go.
+            unsafe {
+                VirtualProtect(
+                    (a + k * PAGE) as *const c_void,
+                    PAGE,
+                    PAGE_READWRITE,
+                    &mut old,
+                )
+            };
+        }
+        release(&pages, a);
     }
 
     /// Neon 3.3: the handler resolved a fault to page 0, then a remap made

@@ -32,6 +32,23 @@ pub use coalesce::{BindRun, coalesce};
 
 use ash::vk;
 
+/// Every buffer over title memory (class A imports, class B's sparse pool,
+/// class C BAR arenas): any title view may name it. The texel usages are for
+/// typed SRVs/UAVs (VUID-VkDescriptorGetInfoEXT-type-12222; P3's finding,
+/// p3-sonnet 12-02).
+pub const TITLE_BUFFER_USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(
+    vk::BufferUsageFlags::STORAGE_BUFFER.as_raw()
+        | vk::BufferUsageFlags::UNIFORM_BUFFER.as_raw()
+        | vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER.as_raw()
+        | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER.as_raw()
+        | vk::BufferUsageFlags::INDEX_BUFFER.as_raw()
+        | vk::BufferUsageFlags::VERTEX_BUFFER.as_raw()
+        | vk::BufferUsageFlags::INDIRECT_BUFFER.as_raw()
+        | vk::BufferUsageFlags::TRANSFER_SRC.as_raw()
+        | vk::BufferUsageFlags::TRANSFER_DST.as_raw()
+        | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS.as_raw(),
+);
+
 use crate::device::Device;
 
 /// Bytes of one sparse page (the card's sparse block: 64 KiB on NVIDIA).
