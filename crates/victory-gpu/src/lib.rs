@@ -407,6 +407,8 @@ mod spread;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod stale_diag;
 mod switches;
+#[cfg(feature = "vk")]
+mod vkq;
 // `VICTORY_T2_CENSUS` (diagnostics): T2's census of tables, kinds and writers.
 #[cfg(all(windows, feature = "diagnostics"))]
 mod t2census;
