@@ -1,0 +1,763 @@
+//! The bench's world holds (P1): the title's clock and weather held still
+//! by calling the title's own script commands on a title thread, after its
+//! script runs (`victory_loader::after_scripts`). Route lines
+//! `hold-clock <HH:MM|keep>` and `hold-weather <NAME|0x<hash>|keep>`; off
+//! without them. Every hold reads its effect back (`BENCH_HOLD ... ok=`).
+//!
+//! The command table, the frame layout, the weather tables and the hold
+//! method (the title's own clock stop belongs to a script, so the clock is
+//! set back whenever it moved) are from steenax (gitlab.com/Steenax6/victory,
+//! ef70b7147: `crates/victory-game/src/director/commands.rs`,
+//! `apps/victory/src/director/title.rs`, GPL-3.0; its addresses and
+//! command numbers from modpapi/scripthook-vi `nativedb/db`, CC BY 4.0).
+//! Only the commands below; each is called only if its 64-bit number
+//! stands in its code (checked at start), so another build calls nothing.
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+
+use super::route::{ClockHold, WeatherHold};
+
+/// Image words the title keeps its state in (1.0.2.1).
+const PLAYER_OBJECT: usize = 0xab56e38;
+const HOUR: usize = 0xab5cdd0;
+const MINUTE: usize = 0xab5cdd4;
+/// 1 while the title runs its scripts of a frame.
+const SCRIPTS_RUN: usize = 0xab7f998;
+/// Weathers the title takes another one for (pairs of hashes), and all it
+/// has (the hash first in each): how many, and where.
+const WEATHER_PAIRS: (usize, usize) = (0xab45ed4, 0xab45ed8);
+const WEATHERS: (usize, usize) = (0xab45e80, 0xab45eb8);
+const WEATHER_SIZE: usize = 0x38;
+
+/// One of the title's commands: image offset, the number in its code, the
+/// argument cells it takes.
+#[derive(Clone, Copy, Debug)]
+struct Command {
+    name: &'static str,
+    rva: usize,
+    id: u64,
+    argc: usize,
+}
+
+const fn cmd(name: &'static str, rva: usize, id: u64, argc: usize) -> Command {
+    Command {
+        name,
+        rva,
+        id,
+        argc,
+    }
+}
+
+const PLAYER: Command = cmd("PLAYER", 0x4504480, 0x6471F11FF69D8A77, 0);
+const ENTITY_PLACE: Command = cmd("ENTITY_PLACE", 0x3C09D00, 0x6C660BB25792A0F9, 3);
+const ENTITY_HEADING: Command = cmd("ENTITY_HEADING", 0x3C09ED0, 0x91D0AAF83DCF226A, 2);
+const CLOCK_SET: Command = cmd("CLOCK_SET", 0x3CD69A0, 0x04D21127C5AD3A60, 4);
+const WEATHER_SET: Command = cmd("WEATHER_SET", 0x3E920D0, 0x01F6A4A5A6E8B0E5, 7);
+const WEATHER_NEXT: Command = cmd("WEATHER_NEXT", 0x3E86810, 0x09D5557CAEFDE2C9, 0);
+const WEATHER_BEFORE: Command = cmd("WEATHER_BEFORE", 0x3E86EC0, 0x4358CD16B414BD51, 0);
+const RAIN: Command = cmd("RAIN", 0x3E87050, 0x3ECFDDB46CE4A0B3, 0);
+const SEEN_FROM: Command = cmd("SEEN_FROM", 0x3CD2F10, 0x13D4BE90ACAD1FDA, 0);
+const SEEN_TOWARDS: Command = cmd("SEEN_TOWARDS", 0x3CD3090, 0x7A22D9359FD97A42, 1);
+const SEEN_WIDE: Command = cmd("SEEN_WIDE", 0x3CD2FD0, 0xE1AF7095FB508868, 0);
+
+// P2: the player put somewhere (the title's own teleport, which loads the
+// place), and a fixed script camera.
+const TASKS_CLEAR: Command = cmd("TASKS_CLEAR", 0x44BD5C0, 0x834CDF67555CB075, 4);
+const TELEPORT_START: Command = cmd("TELEPORT_START", 0x4509330, 0xA12259A42077DD3A, 10);
+const TELEPORT_ON: Command = cmd("TELEPORT_ON", 0x4503460, 0x787C014AF7A11514, 0);
+const TELEPORT_STOP: Command = cmd("TELEPORT_STOP", 0x45093D0, 0xB99FE417F7A7479E, 0);
+const ENTITY_GROUND_LOADED: Command = cmd("ENTITY_GROUND_LOADED", 0x3C0CE60, 0xAD4630A3414E9FF6, 2);
+const CAMERA_PUT: Command = cmd("CAMERA_PUT", 0x3CD6730, 0x47C2B2F55B844000, 12);
+const CAMERA_ON: Command = cmd("CAMERA_ON", 0x3CD64A0, 0x9EC7FF3778D6A435, 2);
+const CAMERA_DROP: Command = cmd("CAMERA_DROP", 0x3CD00E0, 0x2802AEBAB1981F49, 2);
+const CAMERAS_SHOWN: Command = cmd("CAMERAS_SHOWN", 0x3CD5EE0, 0x1B6BD1B0CCD7EE98, 6);
+const FOCUS_PUT: Command = cmd("FOCUS_PUT", 0x446A220, 0x99BABF1DDA091077, 4);
+const FOCUS_FREE: Command = cmd("FOCUS_FREE", 0x445C750, 0x1B6C104179335083, 0);
+
+/// The routine the title's command for a new camera calls, `(&Camera,
+/// kind, active)`: a camera of no script. And the lock every command takes.
+const NEW_CAMERA: usize = 0x5a733a0;
+const LOCK: usize = 0xaad44e0;
+const LOCK_TAKE: usize = 0x4b40;
+const LOCK_GIVE: usize = 0x4d9dab0;
+
+/// What [`NEW_CAMERA`] fills in; the number is -1 if there is none.
+#[repr(C, align(16))]
+struct Camera {
+    head: [u32; 4],
+    number: i32,
+    rest: [u32; 27],
+}
+
+const USED: [Command; 22] = [
+    PLAYER,
+    ENTITY_PLACE,
+    ENTITY_HEADING,
+    CLOCK_SET,
+    WEATHER_SET,
+    WEATHER_NEXT,
+    WEATHER_BEFORE,
+    RAIN,
+    SEEN_FROM,
+    SEEN_TOWARDS,
+    SEEN_WIDE,
+    TASKS_CLEAR,
+    TELEPORT_START,
+    TELEPORT_ON,
+    TELEPORT_STOP,
+    ENTITY_GROUND_LOADED,
+    CAMERA_PUT,
+    CAMERA_ON,
+    CAMERA_DROP,
+    CAMERAS_SHOWN,
+    FOCUS_PUT,
+    FOCUS_FREE,
+];
+
+/// How far into a command's code its number stands at most.
+const ID_WITHIN: usize = 0x180;
+
+/// Weather names worth trying (another title's; whether this title has them is
+/// what the first `BENCH_HOLD` line says).
+const WEATHER_NAMES: [&str; 15] = [
+    "CLEAR",
+    "EXTRASUNNY",
+    "CLOUDS",
+    "OVERCAST",
+    "RAIN",
+    "CLEARING",
+    "THUNDER",
+    "SMOG",
+    "FOGGY",
+    "NEUTRAL",
+    "SNOW",
+    "SNOWLIGHT",
+    "BLIZZARD",
+    "XMAS",
+    "HALLOWEEN",
+];
+
+/// The title's hash of a name (letters as lower case).
+pub fn hash(name: &str) -> u32 {
+    let mut h = 0u32;
+    for b in name.bytes() {
+        h = h.wrapping_add(u32::from(b.to_ascii_lowercase()));
+        h = h.wrapping_add(h << 10);
+        h ^= h >> 6;
+    }
+    h = h.wrapping_add(h << 3);
+    h ^= h >> 11;
+    h.wrapping_add(h << 15)
+}
+
+/// Whether `code` (from a command's start) holds its number.
+fn is_at(c: &Command, code: &[u8]) -> bool {
+    code.windows(8).any(|w| w == c.id.to_le_bytes())
+}
+
+/// What a command is handed.
+#[repr(C)]
+struct Frame {
+    args: *mut u64,
+    ret: *mut u64,
+    argc: i32,
+    retc: i32,
+}
+
+type Entity = (u64, u64);
+
+/// A place or direction in two argument cells.
+fn vec_cells(v: [f32; 3]) -> [u64; 2] {
+    [
+        u64::from(v[0].to_bits()) | u64::from(v[1].to_bits()) << 32,
+        u64::from(v[2].to_bits()),
+    ]
+}
+
+fn vec_of(ret: [u64; 4]) -> [f32; 3] {
+    [
+        f32::from_bits(ret[0] as u32),
+        f32::from_bits((ret[0] >> 32) as u32),
+        f32::from_bits(ret[1] as u32),
+    ]
+}
+
+/// The title's image base once its commands were checked; 0 before.
+static BASE: AtomicUsize = AtomicUsize::new(0);
+
+struct Title {
+    base: usize,
+}
+
+impl Title {
+    fn call(&self, c: Command, cells: &[u64]) -> [u64; 4] {
+        assert_eq!(cells.len(), c.argc, "{}", c.name);
+        // Room for a command that writes more cells than it is said to.
+        let mut args = [0u64; 32];
+        let mut ret = [0u64; 32];
+        args[..cells.len()].copy_from_slice(cells);
+        let mut frame = Frame {
+            args: args.as_mut_ptr(),
+            ret: ret.as_mut_ptr(),
+            argc: c.argc as i32,
+            retc: 4,
+        };
+        // SAFETY: the command's number was found in its code ([`check`]),
+        // it is of this type, the frame's arrays outlive the call, and this
+        // is a title thread between two script runs.
+        unsafe {
+            let f: unsafe extern "system-unwind" fn(*mut Frame) =
+                std::mem::transmute(self.base + c.rva);
+            f(&mut frame);
+        }
+        [ret[0], ret[1], ret[2], ret[3]]
+    }
+
+    fn word(&self, rva: usize) -> u32 {
+        // SAFETY: a word of the title's data in the checked image.
+        unsafe { ((self.base + rva) as *const u32).read_volatile() }
+    }
+
+    /// The table of `size`d entries the title counts and points to there,
+    /// the first `N` words of each; none if it is empty or absurd.
+    fn table<const N: usize>(&self, (count, at): (usize, usize), size: usize) -> Vec<[u32; N]> {
+        let count = self.word(count) as usize;
+        // SAFETY: as in `word`.
+        let at = unsafe { ((self.base + at) as *const usize).read_volatile() };
+        if at == 0 || count > 1024 {
+            return Vec::new();
+        }
+        // SAFETY: the title's own routine walks these entries the same
+        // way; they are loaded once, before there is a player.
+        (0..count)
+            .map(|i| unsafe { ((at + i * size) as *const [u32; N]).read_unaligned() })
+            .collect()
+    }
+
+    fn weathers(&self) -> Vec<u32> {
+        self.table::<1>(WEATHERS, WEATHER_SIZE)
+            .into_iter()
+            .map(|[h]| h)
+            .collect()
+    }
+
+    /// The weather the title takes for `hash`; none if it has none.
+    fn weather_meant(&self, hash: u32) -> Option<u32> {
+        let mut meant = hash;
+        for [from, to] in self.table::<2>(WEATHER_PAIRS, 8) {
+            if from == meant {
+                meant = to;
+            }
+        }
+        self.weathers().contains(&meant).then_some(meant)
+    }
+
+    fn has_player(&self) -> bool {
+        // SAFETY: as in `word`.
+        unsafe { ((self.base + PLAYER_OBJECT) as *const usize).read_volatile() != 0 }
+    }
+
+    fn player(&self) -> Option<Entity> {
+        if !self.has_player() {
+            return None;
+        }
+        let r = self.call(PLAYER, &[]);
+        ((r[0], r[1]) != (0, 0)).then_some((r[0], r[1]))
+    }
+
+    fn place(&self, e: Entity) -> [f32; 3] {
+        vec_of(self.call(ENTITY_PLACE, &[e.0, e.1, 0]))
+    }
+
+    fn heading(&self, e: Entity) -> f32 {
+        f32::from_bits(self.call(ENTITY_HEADING, &[e.0, e.1])[0] as u32).to_degrees()
+    }
+
+    fn clock(&self) -> (u8, u8) {
+        (self.word(HOUR) as u8, self.word(MINUTE) as u8)
+    }
+
+    fn set_clock(&self, hour: u8, minute: u8) {
+        self.call(CLOCK_SET, &[u64::from(hour), u64::from(minute), 0, 0]);
+    }
+
+    /// The weathers it goes from and to.
+    fn weather(&self) -> (u32, u32) {
+        let next = self.call(WEATHER_NEXT, &[])[0] as u32;
+        (self.call(WEATHER_BEFORE, &[])[0] as u32, next)
+    }
+
+    /// At once, and kept.
+    fn set_weather(&self, hash: u32) {
+        let f = |v: f32| u64::from(v.to_bits());
+        self.call(WEATHER_SET, &[u64::from(hash), 1, 1, 0, f(0.0), 0, 1]);
+    }
+
+    fn rain(&self) -> f32 {
+        f32::from_bits(self.call(RAIN, &[])[0] as u32)
+    }
+
+    fn flag(&self, c: Command, cells: &[u64]) -> bool {
+        self.call(c, cells)[0] as u32 != 0
+    }
+
+    /// Begins the title's own teleport, which loads the place; what the
+    /// player is busy with ends first.
+    fn teleport(&self, p: Entity, to: [f32; 3], heading: f32) {
+        self.call(TASKS_CLEAR, &[p.0, p.1, 0, 0]);
+        let mut cells = vec![0];
+        cells.extend(vec_cells(to));
+        cells.push(u64::from(heading.to_radians().to_bits()));
+        // A car the player sits in comes along; the rest off.
+        cells.extend([1, 0, 0, 0, 0, 0]);
+        self.call(TELEPORT_START, &cells);
+    }
+
+    fn teleporting(&self) -> bool {
+        self.flag(TELEPORT_ON, &[])
+    }
+
+    fn ground_loaded(&self, p: Entity) -> bool {
+        self.flag(ENTITY_GROUND_LOADED, &[p.0, p.1])
+    }
+
+    /// A script camera, shown from here on; its number.
+    fn make_camera(&self, v: &Cam) -> Result<i32, String> {
+        let mut made = Camera {
+            head: [0; 4],
+            number: -1,
+            rest: [0; 27],
+        };
+        // SAFETY: the title's routines of these types on the checked build,
+        // on a title thread after its scripts; `made` outlives the call and
+        // is larger than what is filled in. The lock is given back.
+        unsafe {
+            let take: unsafe extern "system-unwind" fn(usize) =
+                std::mem::transmute(self.base + LOCK_TAKE);
+            let give: unsafe extern "system-unwind" fn(usize) =
+                std::mem::transmute(self.base + LOCK_GIVE);
+            let new: unsafe extern "system-unwind" fn(*mut Camera, u32, bool) -> *mut Camera =
+                std::mem::transmute(self.base + NEW_CAMERA);
+            take(self.base + LOCK);
+            new(&mut made, hash("DEFAULT_SCRIPTED_CAMERA"), true);
+            give(self.base + LOCK);
+        }
+        let _ = (made.head, made.rest);
+        if made.number == -1 {
+            return Err("the title made no camera".into());
+        }
+        self.put_camera(made.number, v);
+        self.call(CAMERA_ON, &[made.number as u32 as u64, 1]);
+        self.show_cameras(true);
+        Ok(made.number)
+    }
+
+    fn show_cameras(&self, on: bool) {
+        self.call(CAMERAS_SHOWN, &[u64::from(on), 0, 0, 1, 0, 0]);
+    }
+
+    fn put_camera(&self, camera: i32, v: &Cam) {
+        let mut cells = vec![camera as u32 as u64];
+        cells.extend(vec_cells(v.at));
+        cells.extend(vec_cells(v.towards.map(f32::to_radians)));
+        cells.push(u64::from(v.wide.to_bits()));
+        cells.extend([0, 0, 0, 2, 1, 0]);
+        self.call(CAMERA_PUT, &cells);
+    }
+
+    fn drop_camera(&self, camera: i32) {
+        self.show_cameras(false);
+        self.call(CAMERA_DROP, &[camera as u32 as u64, 1]);
+        self.call(FOCUS_FREE, &[]);
+    }
+
+    /// The world is loaded around `at` instead of around the player.
+    fn focus(&self, at: [f32; 3]) {
+        let mut cells = vec_cells(at).to_vec();
+        cells.extend(vec_cells([0.0; 3]));
+        self.call(FOCUS_PUT, &cells);
+    }
+
+    /// Where the picture is seen from, towards (degrees), and how wide.
+    fn view(&self) -> ([f32; 3], [f32; 3], f32) {
+        let towards = vec_of(self.call(SEEN_TOWARDS, &[2])).map(f32::to_degrees);
+        (
+            vec_of(self.call(SEEN_FROM, &[])),
+            towards,
+            f32::from_bits(self.call(SEEN_WIDE, &[])[0] as u32),
+        )
+    }
+}
+
+/// Every command used stands where the table says, in the image at `base`
+/// (`size` bytes); then the holds may start.
+pub fn check(base: usize, size: usize) -> Result<(), String> {
+    for c in &USED {
+        if c.rva + ID_WITHIN > size {
+            return Err(format!("{} is outside the image", c.name));
+        }
+        // SAFETY: inside the mapped image, its code (read only).
+        let code = unsafe { std::slice::from_raw_parts((base + c.rva) as *const u8, ID_WITHIN) };
+        if !is_at(c, code) {
+            return Err(format!("{} is not where it should be", c.name));
+        }
+    }
+    BASE.store(base, Relaxed);
+    Ok(())
+}
+
+/// What became of [`check`] and the hook (run.rs).
+pub fn said(r: Result<(), String>) {
+    match r {
+        Ok(()) => tracing::info!(
+            "BENCH_HOLD state=ready commands={} (after the title's script runs)",
+            USED.len()
+        ),
+        Err(e) => {
+            BASE.store(0, Relaxed);
+            tracing::warn!("BENCH_HOLD state=FAILED why={e:?}: no clock or weather hold");
+        }
+    }
+}
+
+struct Hold {
+    resolved: bool,
+    clock: Option<(u8, u8)>,
+    weather: Option<u32>,
+    last: Option<Instant>,
+    report: Option<Instant>,
+    clock_sets: u32,
+    weather_sets: u32,
+}
+
+static HOLD: Mutex<Hold> = Mutex::new(Hold {
+    resolved: false,
+    clock: None,
+    weather: None,
+    last: None,
+    report: None,
+    clock_sets: 0,
+    weather_sets: 0,
+});
+/// One title thread at a time.
+static TURN: Mutex<()> = Mutex::new(());
+
+/// A fixed camera's place, direction (pitch, roll, yaw in degrees) and
+/// opening.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Cam {
+    pub(super) at: [f32; 3],
+    pub(super) towards: [f32; 3],
+    pub(super) wide: f32,
+}
+
+/// The teleport under way (P2).
+enum Go {
+    Idle,
+    Asked { to: [f32; 3], heading: f32 },
+    Moving { to: [f32; 3], since: Instant },
+    Done { ok: bool, what: String },
+}
+
+static GO: Mutex<Go> = Mutex::new(Go::Idle);
+
+/// The bench asks for the player at `to`, facing `heading` degrees.
+pub(super) fn ask_go(to: [f32; 3], heading: f32) {
+    *GO.lock().unwrap_or_else(|e| e.into_inner()) = Go::Asked { to, heading };
+}
+
+/// The teleport's outcome once it is over (then idle again).
+pub(super) fn go_result() -> Option<(bool, String)> {
+    let mut g = GO.lock().unwrap_or_else(|e| e.into_inner());
+    if let Go::Done { ok, what } = &*g {
+        let r = (*ok, what.clone());
+        *g = Go::Idle;
+        return Some(r);
+    }
+    None
+}
+
+/// Whether the hook can run commands at all (the checks passed).
+pub(super) fn ready() -> bool {
+    BASE.load(Relaxed) != 0
+}
+
+struct CamHold {
+    want: Option<Cam>,
+    camera: Option<i32>,
+    since: Option<Instant>,
+    checked: bool,
+    seldom: Option<Instant>,
+}
+
+static CAM: Mutex<CamHold> = Mutex::new(CamHold {
+    want: None,
+    camera: None,
+    since: None,
+    checked: false,
+    seldom: None,
+});
+
+/// The bench wants this fixed camera from now on (none: the game's own).
+pub(super) fn want_camera(v: Option<Cam>) {
+    let mut c = CAM.lock().unwrap_or_else(|e| e.into_inner());
+    if c.want != v {
+        c.want = v;
+        c.checked = false;
+        c.since = Some(Instant::now());
+    }
+}
+
+fn v3(a: [f32; 3]) -> String {
+    format!("{:.2},{:.2},{:.2}", a[0], a[1], a[2])
+}
+
+fn step_go(t: &Title) {
+    let Ok(mut g) = GO.try_lock() else { return };
+    match *g {
+        Go::Idle | Go::Done { .. } => {}
+        Go::Asked { to, heading } => match t.player() {
+            None => {
+                *g = Go::Done {
+                    ok: false,
+                    what: "no player".into(),
+                }
+            }
+            Some(p) => {
+                tracing::info!("BENCH_GO state=start to={} heading={heading:.1}", v3(to));
+                t.teleport(p, to, heading);
+                *g = Go::Moving {
+                    to,
+                    since: Instant::now(),
+                };
+            }
+        },
+        Go::Moving { to, since } => {
+            let secs = since.elapsed().as_secs_f32();
+            // The title takes a frame or two to begin.
+            if secs < 0.5 {
+                return;
+            }
+            let Some(p) = t.player() else { return };
+            if t.teleporting() {
+                if secs > 60.0 {
+                    t.call(TELEPORT_STOP, &[]);
+                    *g = Go::Done {
+                        ok: false,
+                        what: format!(
+                            "the title's teleport did not end in 60 s (stopped); secs={secs:.1}"
+                        ),
+                    };
+                }
+                return;
+            }
+            let ground = t.ground_loaded(p);
+            if !ground && secs < 30.0 {
+                return;
+            }
+            let at = t.place(p);
+            let off = ((at[0] - to[0]).powi(2) + (at[1] - to[1]).powi(2)).sqrt();
+            let ok = off <= 5.0 && (at[2] - to[2]).abs() <= 25.0;
+            *g = Go::Done {
+                ok,
+                what: format!(
+                    "place={} heading={:.1} off_m={off:.1} ground={} secs={secs:.1}",
+                    v3(at),
+                    t.heading(p),
+                    u8::from(ground)
+                ),
+            };
+        }
+    }
+}
+
+fn step_camera(t: &Title) {
+    let Ok(mut c) = CAM.try_lock() else { return };
+    match (c.want, c.camera) {
+        (Some(v), None) => match t.make_camera(&v) {
+            Ok(n) => {
+                c.camera = Some(n);
+                tracing::info!(
+                    "BENCH_CAM state=made camera={n} at={} towards={}",
+                    v3(v.at),
+                    v3(v.towards)
+                );
+            }
+            Err(e) => {
+                tracing::warn!("BENCH_CAM state=FAILED why={e:?}");
+                c.want = None;
+            }
+        },
+        (Some(v), Some(n)) => {
+            t.put_camera(n, &v);
+            t.focus(v.at);
+            let now = Instant::now();
+            if c.seldom.is_some_and(|s| now - s < HOLD_EVERY) {
+                return;
+            }
+            c.seldom = Some(now);
+            let (seen, towards, wide) = t.view();
+            let off = ((seen[0] - v.at[0]).powi(2)
+                + (seen[1] - v.at[1]).powi(2)
+                + (seen[2] - v.at[2]).powi(2))
+            .sqrt();
+            // The title's scripts turn script cameras off at the end of a scene.
+            if off > 5.0 {
+                t.show_cameras(true);
+            }
+            if !c.checked && c.since.is_some_and(|s| now - s > Duration::from_secs(1)) {
+                c.checked = true;
+                tracing::info!(
+                    "BENCH_CAM state=check ok={} off_m={off:.2} seen_from={} towards={} wide={wide:.1}",
+                    u8::from(off <= 1.0),
+                    v3(seen),
+                    v3(towards)
+                );
+            }
+        }
+        (None, Some(n)) => {
+            t.drop_camera(n);
+            c.camera = None;
+            tracing::info!("BENCH_CAM state=dropped camera={n}");
+        }
+        (None, None) => {}
+    }
+}
+
+const HOLD_EVERY: Duration = Duration::from_millis(500);
+const REPORT_EVERY: Duration = Duration::from_secs(5);
+
+/// On a title thread, after its outermost script run.
+pub fn after_script() {
+    let base = BASE.load(Relaxed);
+    if base == 0 || super::WORLD_US.load(Relaxed) == 0 {
+        return;
+    }
+    let t = Title { base };
+    if t.word(SCRIPTS_RUN) as u8 != 1 || !t.has_player() {
+        return;
+    }
+    let Ok(_turn) = TURN.try_lock() else { return };
+    // A panic must not unwind into the title.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        step_go(&t);
+        step_camera(&t);
+        hold(&t);
+    }));
+}
+
+fn hhmm((h, m): (u8, u8)) -> String {
+    format!("{h:02}:{m:02}")
+}
+
+fn hold(t: &Title) {
+    let Some(b) = super::bench() else { return };
+    let Ok(mut h) = HOLD.try_lock() else { return };
+    let now = Instant::now();
+    if h.last.is_some_and(|l| now - l < HOLD_EVERY) {
+        return;
+    }
+    h.last = Some(now);
+    if !h.resolved {
+        h.resolved = true;
+        h.clock = b.route.hold_clock.map(|c| match c {
+            ClockHold::Keep => t.clock(),
+            ClockHold::At(hh, mm) => (hh, mm),
+        });
+        let (from, to) = t.weather();
+        let asked = b.route.hold_weather.as_ref().map(|w| match w {
+            WeatherHold::Keep => Some(to),
+            WeatherHold::Name(n) => t.weather_meant(hash(n)),
+            WeatherHold::Hash(x) => t.weather_meant(*x),
+        });
+        h.weather = asked.flatten();
+        let names: Vec<&str> = WEATHER_NAMES
+            .iter()
+            .copied()
+            .filter(|n| t.weather_meant(hash(n)).is_some())
+            .collect();
+        let all: Vec<String> = t.weathers().iter().map(|w| format!("{w:#010x}")).collect();
+        tracing::info!(
+            "BENCH_HOLD state=start clock_was={} weather_was={from:#010x}/{to:#010x} hold_clock={} hold_weather={} weather_names={} weathers={}",
+            hhmm(t.clock()),
+            h.clock.map_or("-".into(), hhmm),
+            match (&b.route.hold_weather, h.weather) {
+                (None, _) => "-".to_string(),
+                (Some(_), Some(w)) => format!("{w:#010x}"),
+                (Some(_), None) => "FAILED(no such weather)".to_string(),
+            },
+            names.join("+"),
+            all.join("+")
+        );
+    }
+    if let Some((hh, mm)) = h.clock
+        && t.clock() != (hh, mm)
+    {
+        t.set_clock(hh, mm);
+        h.clock_sets += 1;
+    }
+    if let Some(w) = h.weather
+        && t.weather().1 != w
+    {
+        t.set_weather(w);
+        h.weather_sets += 1;
+    }
+    if h.report.is_some_and(|r| now - r < REPORT_EVERY) {
+        return;
+    }
+    h.report = Some(now);
+    let clock = t.clock();
+    let (from, to) = t.weather();
+    let ok_clock = h.clock.is_none_or(|c| c == clock);
+    let ok_weather = h.weather.is_none_or(|w| w == to && w == from);
+    let (place, heading) = t
+        .player()
+        .map_or(([f32::NAN; 3], f32::NAN), |p| (t.place(p), t.heading(p)));
+    let (from_at, towards, wide) = t.view();
+    let v = |a: [f32; 3]| format!("{:.2},{:.2},{:.2}", a[0], a[1], a[2]);
+    tracing::info!(
+        "BENCH_HOLD state=hold ok={} clock={} weather={from:#010x}/{to:#010x} rain={:.2} clock_sets={} weather_sets={} place={} heading={heading:.1} view_from={} view_towards={} view_wide={wide:.1}",
+        u8::from(ok_clock && ok_weather),
+        hhmm(clock),
+        t.rain(),
+        h.clock_sets,
+        h.weather_sets,
+        v(place),
+        v(from_at),
+        v(towards),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_hash_as_the_title_hashes_them() {
+        assert_eq!(hash(""), 0);
+        assert_eq!(hash("a"), 0xca2e_9442);
+        assert_eq!(hash("ABC"), hash("abc"));
+    }
+
+    #[test]
+    fn a_command_is_found_by_its_number() {
+        let mut code = vec![0u8; 64];
+        code[20..28].copy_from_slice(&PLAYER.id.to_le_bytes());
+        assert!(is_at(&PLAYER, &code));
+        assert!(!is_at(&CLOCK_SET, &code));
+        for (i, c) in USED.iter().enumerate() {
+            assert!(
+                USED[..i].iter().all(|o| o.rva != c.rva && o.id != c.id),
+                "{}",
+                c.name
+            );
+        }
+    }
+
+    #[test]
+    fn nothing_holds_without_a_checked_image() {
+        after_script();
+    }
+}

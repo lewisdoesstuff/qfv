@@ -145,6 +145,63 @@ fn fallback(keys: &[KeyState]) -> PadState {
     }
 }
 
+/// The bench route's pad (`VICTORY_BENCH`) over a reading: its buttons
+/// added, and its sticks and triggers wherever it holds them off centre.
+fn bench_overlay(pad: &mut PadState, route: Option<victory_gpu::bench::Pad>) {
+    use victory_gpu::bench::buttons as b;
+    let Some(r) = route else { return };
+    for (bit, button) in [
+        (b::UP, UP),
+        (b::DOWN, DOWN),
+        (b::LEFT, LEFT),
+        (b::RIGHT, RIGHT),
+        (b::A, A),
+        (b::B, B),
+        (b::X, X),
+        (b::Y, Y),
+    ] {
+        if r.buttons & bit != 0 {
+            pad.buttons |= button;
+        }
+    }
+    for (v, r) in [
+        (&mut pad.left_trigger, r.left_trigger),
+        (&mut pad.right_trigger, r.right_trigger),
+        (&mut pad.left_x, r.left_x),
+        (&mut pad.left_y, r.left_y),
+        (&mut pad.right_x, r.right_x),
+        (&mut pad.right_y, r.right_y),
+    ] {
+        if r != 0.0 {
+            *v = r;
+        }
+    }
+}
+
+#[test]
+fn the_bench_route_drives_the_pad() {
+    use victory_gpu::bench::{Pad, buttons};
+    let mut pad = PadState {
+        buttons: A,
+        left_x: 1.0,
+        ..Default::default()
+    };
+    bench_overlay(&mut pad, None);
+    assert_eq!(pad.buttons, A);
+    let route = Pad {
+        buttons: buttons::RIGHT | buttons::Y,
+        right_x: -0.4,
+        left_trigger: 0.5,
+        ..Default::default()
+    };
+    bench_overlay(&mut pad, Some(route));
+    assert_eq!(pad.buttons, A | RIGHT | Y);
+    assert_eq!(
+        (pad.left_x, pad.right_x, pad.left_trigger, pad.right_y),
+        (1.0, -0.4, 0.5, 0.0)
+    );
+}
+
 #[repr(C)]
 struct Table<const N: usize>([*const (); N]);
 // SAFETY: function addresses only.
@@ -463,10 +520,21 @@ impl State {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         let any_pad = pads.iter().any(Option::is_some);
+        // `VICTORY_BENCH`: the route's pad over the first real pad, or
+        // over the stand-in pad when there is none (None without it).
+        let route = victory_gpu::bench::route_pad();
+        let mut pads = pads;
+        if let Some(pad) = pads[0].as_mut() {
+            bench_overlay(pad, route);
+        }
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys)));
+        let fallback = (!any_pad).then(|| {
+            let mut pad = fallback(&keys);
+            bench_overlay(&mut pad, route);
+            Value::Pad(pad)
+        });
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
