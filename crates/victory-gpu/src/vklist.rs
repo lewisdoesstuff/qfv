@@ -64,6 +64,9 @@ pub(crate) struct Held {
 impl Held {
     /// Holds `tex` and the image it has now.
     pub(crate) fn new(tex: &Arc<VkTexture>) -> Held {
+        // WP-M17: a list that holds a texture uses it (the pressure
+        // eviction's last-use stamp; lock-free, nothing with residency off).
+        crate::vk_tex::note_use(tex.texture_id(), crate::frame::current() as u32);
         Held {
             snap: tex.texture(),
             _tex: tex.clone(),
