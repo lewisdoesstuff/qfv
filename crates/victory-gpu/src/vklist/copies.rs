@@ -358,8 +358,7 @@ pub(crate) fn whole_regions(
 }
 
 /// A title footprint, field for field as `resource::PlacedFootprint`
-/// keeps it (that type's fields are private to `resource.rs`; both are
-/// `repr(C)` and the sizes are compared by [`fp_of`]).
+/// keeps it.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Fp {
@@ -373,9 +372,14 @@ pub(crate) struct Fp {
 
 /// The fields of `f`.
 pub(crate) fn fp_of(f: PlacedFootprint) -> Fp {
-    // SAFETY: both are `repr(C)` with the same fields in the same order
-    // (`resource.rs`: u64, then five u32); `transmute` checks the sizes.
-    unsafe { std::mem::transmute::<PlacedFootprint, Fp>(f) }
+    Fp {
+        offset: f.offset,
+        format: f.format,
+        width: f.width,
+        height: f.height,
+        depth: f.depth,
+        row_pitch: f.row_pitch,
+    }
 }
 
 /// A texel block's shape and size.
@@ -1747,8 +1751,14 @@ mod tests {
             depth: 3,
             row_pitch: 256,
         };
-        // SAFETY: both `repr(C)`, 32 bytes (the transmute checks it).
-        let placed = unsafe { std::mem::transmute::<Fp, PlacedFootprint>(fp) };
+        let placed = PlacedFootprint {
+            offset: fp.offset,
+            format: fp.format,
+            width: fp.width,
+            height: fp.height,
+            depth: fp.depth,
+            row_pitch: fp.row_pitch,
+        };
         assert_eq!(placed.offset, 512);
         assert_eq!(fp_of(placed), fp);
         assert_eq!(

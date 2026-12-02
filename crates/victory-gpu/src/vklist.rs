@@ -49,10 +49,10 @@ use crate::object::This;
 use crate::pipeline::Shader;
 use crate::vk_tex::{TexKey, VkTexture};
 
-/// Value writes and waits, ExecuteIndirect and queries (P7).
-pub(crate) mod values;
 /// Copies, clears, resolves and barriers (P6).
 pub(crate) mod copies;
+/// Value writes and waits, ExecuteIndirect and queries (P7).
+pub(crate) mod values;
 
 /// The longest a recording waits for a pipeline of the compile pool: past it
 /// the recording fails (its list is skipped at Execute).
