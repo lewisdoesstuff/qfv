@@ -801,6 +801,19 @@ impl Heap {
         (end != 0).then_some(victory_mem::Range { start, end })
     }
 
+    /// The 16 bytes last stored in `slot` (its shadow: what the heap holds,
+    /// zeros for a slot never written; `None` past the end). The tests compare
+    /// them with the descriptor of the view a slot should hold.
+    pub fn slot_bytes(&self, slot: u32) -> Option<[u8; 16]> {
+        let i = (slot as usize).checked_mul(2)?;
+        let lo = self.shadow.get(i)?.load(Ordering::Relaxed);
+        let hi = self.shadow.get(i + 1)?.load(Ordering::Relaxed);
+        let mut out = [0u8; 16];
+        out[..8].copy_from_slice(&lo.to_le_bytes());
+        out[8..].copy_from_slice(&hi.to_le_bytes());
+        Some(out)
+    }
+
     /// Binds the resource heap (set 0) and the sampler heap (set 1).
     pub fn bind(
         &self,

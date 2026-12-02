@@ -3830,4 +3830,8 @@ mod tests {
         release(c);
         vvl_clean();
     }
+
+    // WP-M17: a slot filled before a grow reads the new image after it (a
+    // class B texture made with only its tail mapped; `slot_after_grow.rs`).
+    mod slot_after_grow;
 }

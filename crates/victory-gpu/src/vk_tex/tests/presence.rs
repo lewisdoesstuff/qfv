@@ -849,6 +849,40 @@ fn note_use_stamps_the_policy_and_pressure_eviction_picks_the_oldest_stamp() {
 }
 
 #[test]
+fn a_big_texture_goes_before_a_small_older_one_and_gets_one_shrink() {
+    // A stamp is "last named", so a slot written once and sampled ever since
+    // looks old: the shrink that frees more comes first, age breaks ties.
+    let (t, card) = presence_setup();
+    let big = made(&t, &card, 1, [true; 4]); // 256x256: 344064 bytes above the tail
+    let small = t
+        .get_or_create(key(2), &plain(64, 64, RGBA8, MIPS), addr(2))
+        .expect("create"); // 64x64: 21504
+    t.note_use_id(small.texture_id(), 10);
+    t.note_use_id(big.texture_id(), 50);
+    t.note_use_id(TextureId(4242), 500);
+    card.pressure.store(BYTES[0], Relaxed);
+    assert_eq!(t.residency_step(BIG).shrinks, 1);
+    assert_eq!(begins(&card), vec![(big.texture_id(), 0, 1)]);
+    finish_all(&t, &card);
+    // More pressure than the big one has to give: both, big first, one swap
+    // each (to the coarsest level named).
+    let (t, card) = presence_setup();
+    let big = made(&t, &card, 1, [true; 4]);
+    let small = t
+        .get_or_create(key(2), &plain(64, 64, RGBA8, MIPS), addr(2))
+        .expect("create");
+    t.note_use_id(small.texture_id(), 10);
+    t.note_use_id(big.texture_id(), 50);
+    t.note_use_id(TextureId(4242), 500);
+    card.pressure.store(u64::MAX / 2, Relaxed);
+    assert_eq!(t.residency_step(BIG).shrinks, 2);
+    assert_eq!(
+        begins(&card),
+        vec![(big.texture_id(), 0, 3), (small.texture_id(), 0, 3)]
+    );
+}
+
+#[test]
 fn a_use_stamped_by_note_use_makes_a_candidate_fresh() {
     let (t, card) = presence_setup();
     card.create_first.store(2, Relaxed);

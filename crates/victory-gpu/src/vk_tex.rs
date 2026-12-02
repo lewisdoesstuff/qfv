@@ -133,8 +133,10 @@
 //! - **Candidates, not a scan.** [`Textures::note_use`] (P5's recorder, at
 //!   record time) puts a texture that is not fully resident into the grow set,
 //!   deduped by [`VkTexture`]'s flag; `policy.to_grow_among` takes the set.
-//!   Shrink candidates are `policy.pick_evictions` (LRU by stamp), asked for
-//!   only when `TexCard::pressure()` says the budget is over its line.
+//!   Shrink candidates are `policy.pick_evictions` (the shrink that frees the
+//!   most first, among textures not named for `EVICT_MIN_AGE` frames; oldest
+//!   stamp breaks ties; one swap per texture), asked for only when
+//!   `TexCard::pressure()` says the budget is over its line.
 //! - **Locks:** `resid` (the grow set and the pending list) is a leaf like
 //!   `DeadQueue::q`: map operations only, never across a card call or a drop
 //!   of the last Arc.
@@ -162,8 +164,13 @@
 //!   at or under low. A pressure shrink's bytes stay counted as freed for a
 //!   second after it finishes (the reading is not instant).
 //! - **Use** ([`note_use`]): vkdesc's slot writes and a list's holds stamp the
-//!   policy lock-free; pressure eviction takes the oldest stamp first. A
-//!   title map of a texture's pages stamps it too.
+//!   policy lock-free. **A stamp means "last named"** (a slot write, a
+//!   re-write seen unchanged, a list hold, a title map of the texture's
+//!   pages), not "last sampled": a bindless slot written once and sampled for
+//!   hundreds of frames keeps an old stamp. So pressure eviction does not
+//!   order by age alone: the shrink that frees the most comes first, among
+//!   textures older than `EVICT_MIN_AGE`, and age breaks ties. A title map
+//!   of a texture's pages stamps it too.
 //!
 //! The vk texture of a resource is made lazily at its first use by the
 //! recorder or the descriptor code (P3, P5):

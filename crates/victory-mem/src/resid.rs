@@ -10,11 +10,18 @@
 //!   With every level eager, run 361 took +3.6 GB and broke the picture.
 //! - **Use stamps:** a submission that names a texture's view stamps it with
 //!   the frame. Stamping is batched (one lock per submission, not per
-//!   view).
-//! - **Eviction:** drops the finest resident levels of the least recently
-//!   used textures, never one used within `min_age` frames and never the
-//!   tail, until enough bytes are freed. A texture with dropped levels
-//!   grows back when it is used again ([`ResidencyPolicy::to_grow`]).
+//!   view). **A stamp means "last named", not "last sampled"**: a slot write,
+//!   a re-write seen unchanged, a list hold, a title map of the texture's
+//!   pages. A bindless slot written once and sampled for hundreds of frames
+//!   keeps an old stamp, so a stamp says little about what is hot, only that
+//!   a texture never named for a long time is cold. Nothing here orders by
+//!   age alone because of that.
+//! - **Eviction:** drops the finest resident levels of textures not named
+//!   within `min_age` frames, never the tail, until enough bytes are freed:
+//!   the texture a shrink frees the most from first, equal sizes oldest
+//!   first, one shrink per texture ([`ResidencyPolicy::pick_evictions`]). A
+//!   texture with dropped levels grows back when it is named again
+//!   ([`ResidencyPolicy::to_grow_among`]).
 //!
 //! Internal mutex; every method `&self`.
 //!
@@ -420,18 +427,27 @@ impl ResidencyPolicy {
     }
 
     /// Picks drops that free at least `bytes` (or everything allowed):
-    /// textures not used within `min_age` frames of `now`, least recently
-    /// used first; from each, its finest levels one at a time down to (not
-    /// including) the tail. Does not change state: the backend calls
-    /// `set_resident` as it carries each out.
+    /// textures not used within `min_age` frames of `now`; from each, its
+    /// finest levels one at a time down to (not including) the tail. Does not
+    /// change state: the backend calls `set_resident` as it carries each out.
+    ///
+    /// **Order (WP-M17).** A stamp is only "last named" (see the module doc),
+    /// so age alone must not decide: a slot written once and sampled for
+    /// hundreds of frames looks old. Among the textures older than `min_age`,
+    /// the one a shrink frees the most from (its resident bytes above the
+    /// tail) goes first; equal sizes go oldest first (a never-stamped texture
+    /// is the oldest), then by id. Each texture appears once, in a run of
+    /// consecutive evictions (its levels), so the backend makes one shrink of
+    /// it, to the coarsest level named.
     pub fn pick_evictions(&self, now: u32, min_age: u32, bytes: u64) -> Vec<Eviction> {
         let mut out = Vec::new();
         if bytes == 0 {
             return out;
         }
         let g = self.lock();
-        // (age, id): never-stamped textures are the oldest of all.
-        let mut eligible: Vec<(u64, TextureId, &Tex)> = Vec::new();
+        // (age, id, freeable bytes): never-stamped textures are the oldest of
+        // all.
+        let mut eligible: Vec<(u64, TextureId, &Tex, u64)> = Vec::new();
         for (&id, tex) in &g.textures {
             let Some(first) = tex.resident_first else {
                 continue;
@@ -448,11 +464,18 @@ impl ResidencyPolicy {
             } else {
                 u64::MAX
             };
-            eligible.push((age, id, tex));
+            // What one shrink of it frees at most: the levels held above the
+            // tail (`first < floor` here).
+            let freeable: u64 = tex.level_bytes[first as usize..tex.floor() as usize]
+                .iter()
+                .sum();
+            eligible.push((age, id, tex, freeable));
         }
-        eligible.sort_unstable_by_key(|&(age, id, _)| (std::cmp::Reverse(age), id));
+        eligible.sort_unstable_by_key(|&(age, id, _, freeable)| {
+            (std::cmp::Reverse(freeable), std::cmp::Reverse(age), id)
+        });
         let mut freed = 0u64;
-        'textures: for (_, id, tex) in eligible {
+        'textures: for (_, id, tex, _) in eligible {
             let first = tex.resident_first.unwrap_or(0);
             for level in first..tex.floor() {
                 let b = tex.level_bytes[level as usize];
@@ -892,6 +915,44 @@ mod tests {
             .map(|e| e.texture)
             .collect();
         assert!(!hit.contains(&T));
+    }
+
+    #[test]
+    fn a_big_old_texture_goes_before_a_small_older_one() {
+        // A stamp is "last named": the small texture named long ago may be the
+        // hot one a slot has sampled ever since. The shrink that frees more
+        // comes first; equal sizes keep the oldest first.
+        let p = ResidencyPolicy::new();
+        let (big, small, twin) = (TextureId(5), TextureId(6), TextureId(7));
+        all_present_and_resident(&p, big); // freeable 64 + 16 + 4 = 84
+        p.track(small, &[8, 4, 2, 1, 1], 3); // freeable 14
+        p.track(twin, &[8, 4, 2, 1, 1], 3); // freeable 14
+        for t in [small, twin] {
+            for l in 0..5 {
+                p.set_present(t, l, true);
+            }
+            p.set_resident(t, Some(0));
+        }
+        p.note_use(small, 10);
+        p.note_use(twin, 20);
+        p.note_use(big, 50);
+        p.note_use(TextureId(900), 500);
+        // Enough to need more than the big one: big, then the two small ones
+        // oldest first; each texture is one run of consecutive evictions.
+        let e = p.pick_evictions(500, 20, 1000);
+        let order: Vec<TextureId> = e.iter().map(|e| e.texture).collect();
+        let mut runs = order.clone();
+        runs.dedup();
+        assert_eq!(runs, vec![big, small, twin], "{order:?}");
+        assert_eq!(order.iter().filter(|&&t| t == big).count(), 3);
+        // Needing little: the big one alone, whatever the small one's age.
+        let e = p.pick_evictions(500, 20, 10);
+        assert_eq!(e.iter().map(|e| e.texture).collect::<Vec<_>>(), vec![big]);
+        // The small texture's stamp does not matter more than the size.
+        p.note_use(small, 5);
+        let e = p.pick_evictions(500, 20, 100);
+        let first = e[0].texture;
+        assert_eq!(first, big);
     }
 
     #[test]
