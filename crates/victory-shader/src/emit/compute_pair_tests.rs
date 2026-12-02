@@ -8,7 +8,7 @@
 
 use std::collections::HashSet;
 
-use super::host::{Dispatch, Host, Root, View};
+use super::test_host::{Dispatch, Root, TestHost as Host, View};
 use super::{HostShader, lower, validator};
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,

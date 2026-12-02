@@ -33,6 +33,8 @@ blake3.workspace = true
 
 [dev-dependencies]
 blake3.workspace = true
+# The Vulkan test kit (valu/wave64/compute-pair suites on Vulkan; see emit/test_host.rs).
+victory-vk.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
 windows = { workspace = true, features = [

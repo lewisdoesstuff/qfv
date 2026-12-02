@@ -6,7 +6,7 @@
 //! near `1.0`, turn-range reduction for `v_sin_*`/`v_cos_*`, and the LDS
 //! float atomics `ds_min_f32`/`ds_max_f32`.
 
-use super::host::{Dispatch, Host, Root, View};
+use super::test_host::{Dispatch, Root, TestHost as Host, View};
 use super::{HostShader, lower, validator};
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
@@ -1929,8 +1929,7 @@ fn gpu_host_float_forms_give_the_spelled_out_bits() {
 /// moves no halves names nothing.
 #[test]
 fn gpu_halves_go_through_a_table_as_they_are_and_name_their_views() {
-    use super::host::Stride;
-    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_UINT;
+    use super::test_host::{Format, Stride};
     /// MUBUF `op vdata, vaddr, s[srsrc:srsrc+3], 0 idxen`.
     const fn mubuf_idxen(op: u32, vdata: u8, vaddr: u8, srsrc: u8) -> [u32; 2] {
         [
@@ -2072,7 +2071,7 @@ fn gpu_halves_go_through_a_table_as_they_are_and_name_their_views() {
                     views: &[
                         View::Buffer {
                             data: &data,
-                            stride: Stride::Format(DXGI_FORMAT_R16G16B16A16_UINT, 8),
+                            stride: Stride::Format(Format::R16G16B16A16_UINT, 8),
                         },
                         View::HalfUintUav(THREADS),
                     ],
@@ -2211,8 +2210,7 @@ fn half_places_are_the_descriptors_the_program_loads() {
 /// out of, as hundreds of the title's pixel programs do).
 #[test]
 fn gpu_a_format_load_read_as_halves_loads_the_integer() {
-    use super::host::Stride;
-    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16_UINT;
+    use super::test_host::{Format, Stride};
     /// MUBUF `op vdata, vaddr, s[srsrc:srsrc+3], 0 idxen`.
     const fn mubuf_idxen(op: u32, vdata: u8, vaddr: u8, srsrc: u8) -> [u32; 2] {
         [
@@ -2389,7 +2387,7 @@ fn gpu_a_format_load_read_as_halves_loads_the_integer() {
                         views: &[
                             View::Buffer {
                                 data: &data,
-                                stride: Stride::Format(DXGI_FORMAT_R16_UINT, 2),
+                                stride: Stride::Format(Format::R16_UINT, 2),
                             },
                             View::RawUav(1),
                         ],

@@ -97,7 +97,7 @@
 mod bitcode;
 #[cfg(all(test, windows))]
 mod choice_tests;
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod compute_pair_tests;
 mod container;
 #[cfg(all(test, windows))]
@@ -142,13 +142,31 @@ mod split_tests;
 mod threading;
 #[cfg(windows)]
 pub mod validator;
-#[cfg(all(test, windows))]
+/// No dxil.dll off Windows: the suites' optional DXIL validation is skipped.
+#[cfg(all(test, not(windows)))]
+pub mod validator {
+    pub struct Validator;
+    impl Validator {
+        pub fn default_path() -> Option<std::path::PathBuf> {
+            None
+        }
+        pub fn load(_path: Option<&std::path::Path>) -> Result<Self, String> {
+            Err("no DXIL validator on this platform".into())
+        }
+        pub fn validate(&mut self, _container: &mut [u8]) -> Result<(), String> {
+            Ok(())
+        }
+    }
+}
+#[cfg(test)]
+mod test_host;
+#[cfg(test)]
 mod valu_tests;
 mod water_tile_slots;
 #[cfg(all(test, windows))]
 mod waterfall_tests;
 mod wave;
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod wave64_tests;
 
 use crate::dxbc::{Container, FourCC};

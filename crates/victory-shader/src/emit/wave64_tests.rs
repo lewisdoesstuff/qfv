@@ -5,7 +5,7 @@
 
 use std::collections::HashSet;
 
-use super::host::{Dispatch, Host, Root, View};
+use super::test_host::{Dispatch, Root, TestHost as Host, View};
 use super::{HostShader, lower, validator};
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
@@ -790,7 +790,7 @@ fn gpu_size_fields_of_descriptors_nothing_reads_through_come_from_the_host_view(
                     View::RawUav(4),
                     View::Buffer {
                         data: &records,
-                        stride: super::host::Stride::Raw,
+                        stride: super::test_host::Stride::Raw,
                     },
                     View::Texture(4, 2, &texels),
                 ],

@@ -1,0 +1,13 @@
+[package]
+name = "victory-mem"
+description = "The backend-agnostic memory engine: one home per title address, the producer write log, the hot set."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

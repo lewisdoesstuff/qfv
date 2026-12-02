@@ -765,6 +765,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "victory-mem"
+version = "0.1.0"
+
+[[package]]
 name = "victory-pe"
 version = "0.1.0"
 dependencies = [
@@ -789,6 +793,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "thiserror",
+ "victory-vk",
  "windows",
  "windows-sys",
  "zlib-rs",
@@ -810,6 +815,16 @@ dependencies = [
  "victory-shader",
  "victory-shader-abi",
  "zlib-rs",
+]
+
+[[package]]
+name = "victory-vk"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "libloading",
+ "victory-mem",
+ "windows-sys",
 ]
 
 [[package]]

@@ -25,6 +25,8 @@ victory-shader-abi = { path = "crates/victory-shader-abi" }
 victory-formats = { path = "crates/victory-formats" }
 victory-pipeline = { path = "crates/victory-pipeline" }
 victory-game = { path = "crates/victory-game" }
+victory-mem = { path = "crates/victory-mem" }
+victory-vk = { path = "crates/victory-vk" }
 
 # External crates
 anyhow = "1.0.104"
@@ -51,6 +53,8 @@ tempfile = "3.27.0"
 opus-pure = "0.2.4"
 # Vulkan bindings (MIT OR Apache-2.0; no build script; loads vulkan-1.dll at run time). For the Vulkan backend work.
 ash = "0.38.0"
+# Run-time loading of dxil-spirv's C library (ISC; LoadLibraryExW only). Already in the lock through ash.
+libloading = "0.8.9"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
