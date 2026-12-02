@@ -61,7 +61,7 @@ unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
 # Set by tools/rbuild.sh with RB_PGO=gen:<dir> (the PGO-instrumented build):
 # the profile is written before the title's process ends (lifecycle::end).
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(victory_pgo)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(victory_pgo)', 'cfg(loom)'] }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

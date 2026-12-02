@@ -9,6 +9,17 @@ publish.workspace = true
 
 [dependencies]
 
+# Model-checked tests of the concurrent parts (`crate::sync`), built only with
+# RUSTFLAGS="--cfg loom" natively on t3 (main 12-02). Audited 12-02 (vk-mem):
+# loom 0.7.3, generator 0.8.11 (0.8.13 needs Rust 1.95), scoped-tls 1.0.1 and
+# rustversion 1.0.23 are new. No network use. loom reads LOOM_* env vars and,
+# only when asked, a checkpoint file; generator aborts on stack overflow;
+# rustversion's build script runs `$RUSTC --version` and writes the answer to
+# OUT_DIR. The rest of the tree (tracing-subscriber, regex-automata, ...) was
+# already in Cargo.lock.
+[target.'cfg(loom)'.dependencies]
+loom = "0.7"
+
 [target.'cfg(windows)'.dependencies]
 # platform.rs (WP-M4): VirtualQuery, GetWriteWatch.
 windows-sys = { workspace = true, features = ["Win32_System_Memory"] }

@@ -57,6 +57,7 @@ pub mod own;
 pub mod page;
 pub mod platform;
 pub mod resid;
+pub(crate) mod sync;
 pub mod table;
 pub mod texidx;
 

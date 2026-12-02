@@ -58,13 +58,15 @@
 //! every virtual page still bound to it, and its memory may be reused only
 //! after those binds.
 
+#[cfg(not(loom))]
 use std::alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error};
 use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
+#[cfg(not(loom))]
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use crate::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use crate::sync::{Mutex, MutexGuard, PoisonError};
 use crate::{PAGE, PhysPage, PhysRange, Range, SectionId};
 
 /// Marker: the all-zero bit pattern is a valid value of the type (so a zeroed
@@ -73,20 +75,59 @@ use crate::{PAGE, PhysPage, PhysRange, Range, SectionId};
 /// # Safety
 /// Implement only for types whose all-zero bytes are a valid value and which
 /// are not zero-sized.
+#[cfg(not(loom))]
 unsafe trait ZeroValid {}
 // SAFETY: an atomic integer has the layout of its integer; 0 is a valid one.
+#[cfg(not(loom))]
 unsafe impl ZeroValid for AtomicU64 {}
 // SAFETY: as above.
+#[cfg(not(loom))]
 unsafe impl ZeroValid for AtomicU32 {}
+
+/// Under loom the atomics are loom's (zeroed bytes are not one of them):
+/// the arrays are built element by element, and the models are tiny.
+#[cfg(loom)]
+trait ZeroValid {
+    fn zero() -> Self;
+}
+#[cfg(loom)]
+impl ZeroValid for AtomicU64 {
+    fn zero() -> Self {
+        AtomicU64::new(0)
+    }
+}
+#[cfg(loom)]
+impl ZeroValid for AtomicU32 {
+    fn zero() -> Self {
+        AtomicU32::new(0)
+    }
+}
+#[cfg(loom)]
+struct ZeroedArray<T: ZeroValid>(Box<[T]>);
+#[cfg(loom)]
+impl<T: ZeroValid> ZeroedArray<T> {
+    fn new(len: usize) -> ZeroedArray<T> {
+        ZeroedArray((0..len).map(|_| T::zero()).collect())
+    }
+}
+#[cfg(loom)]
+impl<T: ZeroValid> Deref for ZeroedArray<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        &self.0
+    }
+}
 
 /// A fixed-length array allocated with `alloc_zeroed`: no per-element
 /// constructor runs, so the OS maps zero pages lazily and an untouched page
 /// of the table costs no memory (the 14 MiB map of a 112 GiB window).
+#[cfg(not(loom))]
 struct ZeroedArray<T: ZeroValid> {
     ptr: NonNull<T>,
     len: usize,
 }
 
+#[cfg(not(loom))]
 impl<T: ZeroValid> ZeroedArray<T> {
     fn new(len: usize) -> ZeroedArray<T> {
         assert!(len > 0, "empty page table array");
@@ -100,6 +141,7 @@ impl<T: ZeroValid> ZeroedArray<T> {
     }
 }
 
+#[cfg(not(loom))]
 impl<T: ZeroValid> Deref for ZeroedArray<T> {
     type Target = [T];
     fn deref(&self) -> &[T] {
@@ -110,6 +152,7 @@ impl<T: ZeroValid> Deref for ZeroedArray<T> {
     }
 }
 
+#[cfg(not(loom))]
 impl<T: ZeroValid> Drop for ZeroedArray<T> {
     fn drop(&mut self) {
         let layout = Layout::array::<T>(self.len).expect("layout was valid in new");
@@ -119,8 +162,10 @@ impl<T: ZeroValid> Drop for ZeroedArray<T> {
 }
 
 // SAFETY: the array owns its allocation, like a `Box<[T]>`.
+#[cfg(not(loom))]
 unsafe impl<T: ZeroValid + Send> Send for ZeroedArray<T> {}
 // SAFETY: it hands out only `&[T]`, like a `Box<[T]>`.
+#[cfg(not(loom))]
 unsafe impl<T: ZeroValid + Sync> Sync for ZeroedArray<T> {}
 
 /// `PhysPage` as one word: `(section + 1) << 32 | page`; 0 = unmapped.
@@ -1200,5 +1245,72 @@ mod tests {
             t.take_binds();
         }
         assert_eq!(t.counters().mapped, map.len() as u64);
+    }
+}
+
+/// Model-checked tests (loom, t3 only; see `crate::sync`).
+#[cfg(all(test, loom))]
+mod loom_tests {
+    use super::*;
+    use crate::sync::{Arc, thread};
+
+    const A: u64 = 1 << 34;
+    const W: Range = Range::new(A, PAGE);
+
+    fn p() -> PhysPage {
+        PhysPage {
+            section: SectionId(1),
+            page: 0,
+        }
+    }
+
+    /// Regression for the pin/take race (vk-mem review of WP-M1, db304be03):
+    /// the submit thread takes a named page, backs it and reclaims it while a
+    /// title thread pins it. Whatever the interleaving (and whatever stale
+    /// value the pin's thread may read), a pinned page ends backed or named
+    /// for the next take. With `pin` skipping its read-modify-write on a
+    /// stale "already named" read, loom finds an execution where it is
+    /// neither.
+    #[test]
+    fn loom_a_pin_racing_take_and_reclaim_is_never_lost() {
+        loom::model(|| {
+            let t = Arc::new(PageTable::new(W));
+            t.map(A, p());
+            t.name(Range::new(A, 4));
+            let submit = {
+                let t = t.clone();
+                thread::spawn(move || {
+                    for q in t.take_newly_named(1).back {
+                        t.set_backing(q, Backing { block: 0, page: 0 });
+                    }
+                    t.clear_backing(&[p()]);
+                })
+            };
+            t.pin(Range::new(A, 4));
+            submit.join().unwrap();
+            let next = t.take_newly_named(2);
+            assert!(
+                t.backing(p()).is_some() || next.back.contains(&p()),
+                "a pinned page lost both its backing and its name"
+            );
+        });
+    }
+
+    /// Names from another thread during a take: each lands in this take or
+    /// the next (no bit is lost between the word and its summary).
+    #[test]
+    fn loom_a_name_racing_a_take_lands_in_this_take_or_the_next() {
+        loom::model(|| {
+            let t = Arc::new(PageTable::new(W));
+            t.map(A, p());
+            let namer = {
+                let t = t.clone();
+                thread::spawn(move || t.pin(Range::new(A, 4)))
+            };
+            let first = t.take_newly_named(1);
+            namer.join().unwrap();
+            let second = t.take_newly_named(2);
+            assert_eq!(first.back.len() + second.back.len(), 1);
+        });
     }
 }
