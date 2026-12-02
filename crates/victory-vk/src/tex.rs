@@ -21,16 +21,48 @@
 //!   with the residency policy; `retire` forgets both. A submission's
 //!   `SubmissionPlan::dirty_textures` gives `(TextureId, title Range)`;
 //!   [`dirty_subresources`] maps the bytes to the subresources to re-upload.
-//! - **Staging epochs:** uploads and readbacks take ring space with a
-//!   ticket and hand it to the recorder (`Recorder::hold`); the submitter
-//!   commits it with the epoch at release (see `mem::staging`).
+//! - **Staging epochs:** uploads take ring space with tickets pushed onto
+//!   the caller's list (the glue's `ReleaseHook` puts them in
+//!   `Prepared::uploads`; `MemRelease::after` commits them at the release
+//!   epoch); readbacks hand theirs to the recorder (`Recorder::hold`), and
+//!   the submitter commits them at release (see `mem::staging`).
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ash::vk;
-use victory_mem::TextureId;
+use victory_formats::texture as formats;
+use victory_mem::log::Producer;
+use victory_mem::{Owner, PAGE, PhysPage, PhysRange, Range, TextureId};
 
 use crate::device::Device;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::mem::image_arena::{ImageArena, ImagePlace};
+use crate::mem::staging::{Direction, Staged, Ticket};
+
+/// Where in a staging slab a subresource starts. 256 is the usual optimal
+/// buffer-copy offset alignment and a multiple of every element size here.
+const STAGE_ALIGN: u64 = 256;
+
+/// The thread's scratch for class B bytes is dropped after a use above this
+/// size (a huge texture must not pin its memory for the life of the thread).
+const SCRATCH_KEEP: usize = 128 << 20;
+
+/// Subresources `record_upload` returned as not done because a page they
+/// touch is owned by the card (WP-11b: the card-side copy), and because a page
+/// they touch has nothing mapped.
+static NOT_DONE_CARD_OWNED: AtomicU64 = AtomicU64::new(0);
+static NOT_DONE_UNMAPPED: AtomicU64 = AtomicU64::new(0);
+
+/// `(card-owned, unmapped)`: how many subresources `record_upload` has
+/// returned as not done for each reason, since the process began.
+pub fn not_done_counts() -> (u64, u64) {
+    (
+        NOT_DONE_CARD_OWNED.load(Ordering::Relaxed),
+        NOT_DONE_UNMAPPED.load(Ordering::Relaxed),
+    )
+}
 
 /// What the frontend asks for (decoded from the title's resource desc).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -82,7 +114,152 @@ pub fn create(
     id: TextureId,
     desc: &TextureDesc,
 ) -> Result<Texture> {
-    todo!("WP-11")
+    let info = crate::fmt::from_dxgi(desc.dxgi)
+        .ok_or(Error::Unsupported("DXGI format with no Vulkan mapping"))?;
+    if desc.mips == 0 || desc.layers == 0 {
+        return Err(Error::Other("texture with no mips or no layers".into()));
+    }
+    let three_d = desc.image_type == vk::ImageType::TYPE_3D;
+    let layers = if three_d { 1 } else { desc.layers };
+    let usage = desc.usage | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+
+    // Every format a view of this image may use, the image's own among them.
+    let mut list: Vec<vk::Format> = crate::fmt::view_family(desc.dxgi).to_vec();
+    if !list.is_empty() && !list.contains(&info.vk) {
+        list.push(info.vk);
+    }
+    let mut flags = vk::ImageCreateFlags::empty();
+    if !list.is_empty() {
+        flags |= vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE;
+    }
+    if desc.image_type == vk::ImageType::TYPE_2D
+        && desc.samples == vk::SampleCountFlags::TYPE_1
+        && layers >= 6
+        && desc.extent.width == desc.extent.height
+    {
+        flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
+    }
+    let mut format_list = vk::ImageFormatListCreateInfo::default().view_formats(&list);
+    let mut ci = vk::ImageCreateInfo::default()
+        .flags(flags)
+        .image_type(desc.image_type)
+        .format(info.vk)
+        .extent(desc.extent)
+        .mip_levels(desc.mips)
+        .array_layers(layers)
+        .samples(desc.samples)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(usage)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .initial_layout(vk::ImageLayout::UNDEFINED);
+    if !list.is_empty() {
+        ci = ci.push_next(&mut format_list);
+    }
+    let d = &dev.device;
+    // SAFETY: a valid create info (the format list outlives the call); the
+    // image is destroyed below on failure or by `retire`.
+    let image = unsafe { d.create_image(&ci, None) }.map_err(|r| Error::vk("create_image", r))?;
+    // SAFETY: our image.
+    let req = unsafe { d.get_image_memory_requirements(image) };
+    let place = match arena
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .alloc(dev, req)
+    {
+        Ok(p) => p,
+        Err(e) => {
+            // SAFETY: made above, never used.
+            unsafe { d.destroy_image(image, None) };
+            return Err(e);
+        }
+    };
+    // SAFETY: a fresh image and a place from its own requirements.
+    if let Err(r) = unsafe { d.bind_image_memory(image, place.memory, place.offset) } {
+        arena
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .free(d, place);
+        // SAFETY: made above, never used.
+        unsafe { d.destroy_image(image, None) };
+        return Err(Error::vk("bind_image_memory", r));
+    }
+    // The one UNDEFINED -> GENERAL transition, and the zero fill (block
+    // compressed images are filled by their upload instead).
+    prelude.add_image(image, image_aspect(info.vk), info.block == (1, 1));
+
+    if let Some(src) = &desc.source {
+        // The watch covers every byte of every subresource.
+        let start = src.subresources.iter().map(|s| s.0).min();
+        let end = src.subresources.iter().map(|s| s.0 + s.1).max();
+        if let (Some(start), Some(end)) = (start, end) {
+            engine.textures.watch(
+                id,
+                Range {
+                    start: src.address + start,
+                    end: src.address + end,
+                },
+            );
+        }
+        policy.track(
+            id,
+            &level_sizes(desc, &info),
+            tail_first(&src.subresources, desc.mips),
+        );
+        for level in 0..desc.mips {
+            policy.set_present(id, level, true);
+        }
+    }
+    Ok(Texture {
+        id,
+        image,
+        format: info.vk,
+        desc: desc.clone(),
+        place,
+    })
+}
+
+/// The aspects of an image of `format` (a layout transition or a clear of a
+/// depth-stencil image names both).
+fn image_aspect(format: vk::Format) -> vk::ImageAspectFlags {
+    match format {
+        vk::Format::D32_SFLOAT_S8_UINT | vk::Format::D24_UNORM_S8_UINT => {
+            vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
+        }
+        vk::Format::D32_SFLOAT | vk::Format::D16_UNORM => vk::ImageAspectFlags::DEPTH,
+        _ => vk::ImageAspectFlags::COLOR,
+    }
+}
+
+/// Bytes of each level on the card, all layers.
+fn level_sizes(desc: &TextureDesc, info: &crate::fmt::FormatInfo) -> Vec<u64> {
+    let layers = if desc.image_type == vk::ImageType::TYPE_3D {
+        1
+    } else {
+        u64::from(desc.layers)
+    };
+    (0..desc.mips)
+        .map(|m| {
+            let at = |v: u32| (v >> m.min(31)).max(1);
+            let depth = if desc.image_type == vk::ImageType::TYPE_3D {
+                at(desc.extent.depth)
+            } else {
+                1
+            };
+            crate::fmt::level_bytes(info, at(desc.extent.width), at(desc.extent.height), depth)
+                * layers
+        })
+        .collect()
+}
+
+/// The first level of the mip tail: the first mip that shares its bytes with
+/// the next one (the tail mips all own the one tail block). `mips`: none.
+fn tail_first(subresources: &[(u64, u64)], mips: u32) -> u32 {
+    (0..mips.saturating_sub(1))
+        .find(|&m| {
+            let at = |i: u32| subresources.get(i as usize).map(|s| s.0);
+            at(m).is_some() && at(m) == at(m + 1)
+        })
+        .unwrap_or(mips)
 }
 
 /// Retires `t`: every heap slot naming it gets a same-kind null first, the
@@ -100,13 +277,286 @@ pub fn retire(
     retire: &crate::submit::Retire,
     last: victory_mem::GpuEpoch,
 ) {
-    todo!("WP-11")
+    // The heap slots first: a descriptor must never name an image on its way
+    // out. Each gets a null of its own kind (the program would misread another).
+    for (slot, kind) in views.forget_image(t.image, retire, last) {
+        // A slot the heap no longer has holds nothing of ours: nothing to null.
+        let _ = heap.write_null(slot, kind);
+    }
+    engine.textures.forget(t.id);
+    policy.forget(t.id);
+    // After the view closures `forget_image` queued (same epoch, pushed
+    // first): the image, then its place.
+    let (d, arena) = (dev.device.clone(), std::sync::Arc::clone(arena));
+    let (image, place) = (t.image, t.place);
+    retire.after(
+        last,
+        Box::new(move || {
+            // SAFETY: the retire queue runs this once `last` has passed on
+            // every queue, so no work of ours uses the image; the views are
+            // gone (queued before this), the device outlives the queue.
+            unsafe { d.destroy_image(image, None) };
+            arena
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .free(&d, place);
+        }),
+    );
 }
 
 /// The subresources of `t` whose title bytes overlap `r` (a dirty range from
 /// the engine), in subresource order. Any count (no 64-entry mask).
 pub fn dirty_subresources(t: &Texture, r: victory_mem::Range) -> Vec<u32> {
-    todo!("WP-11")
+    let Some(src) = &t.desc.source else {
+        return Vec::new();
+    };
+    src.subresources
+        .iter()
+        .enumerate()
+        .filter(|&(_, &(off, len))| {
+            let start = src.address.saturating_add(off);
+            let own = Range {
+                start,
+                end: start.saturating_add(len),
+            };
+            own.intersect(&r).is_some()
+        })
+        .map(|(i, _)| i as u32)
+        .collect()
+}
+
+/// The console layout of `t`'s title bytes and its element size.
+struct Shape {
+    layout: formats::Layout,
+}
+
+fn shape(t: &Texture, src: &Source) -> Result<Shape> {
+    let d = &t.desc;
+    // The depth-stencil formats keep stencil in a plane of its own on the
+    // console; no copy of them yet.
+    let f = formats::format(d.dxgi)
+        .filter(|f| !f.stencil)
+        .ok_or(Error::Unsupported("title layout of this texture format"))?;
+    let (dimension, depth) = match d.image_type {
+        vk::ImageType::TYPE_1D => (formats::Dimension::Tex1d, d.layers),
+        vk::ImageType::TYPE_3D => (formats::Dimension::Tex3d, d.extent.depth),
+        _ => (formats::Dimension::Tex2d, d.layers),
+    };
+    let layout = formats::Layout::new(&formats::Desc {
+        dimension,
+        width: d.extent.width,
+        height: d.extent.height,
+        depth,
+        mips: d.mips,
+        element_bytes: f.bytes,
+        block: f.block,
+        samples: d.samples.as_raw(),
+        swizzle: formats::Swizzle(src.tiling),
+    })
+    .map_err(|e| Error::Other(format!("title layout of texture {:?}: {e:?}", t.id)))?;
+    if !layout.addressable() {
+        return Err(Error::Unsupported("title tiling mode with no addressing"));
+    }
+    Ok(Shape { layout })
+}
+
+/// One subresource: its place in the title's bytes and its Vulkan extent.
+struct Sub {
+    layer: u32,
+    mip: u32,
+    /// The Vulkan level's size in texels.
+    extent: vk::Extent3D,
+    /// Tight rows of the staged copy.
+    row_bytes: u64,
+    rows: u64,
+    depth: u64,
+    /// The title bytes it owns.
+    range: Range,
+}
+
+impl Sub {
+    fn bytes(&self) -> u64 {
+        self.row_bytes * self.rows * self.depth
+    }
+
+    fn region(
+        &self,
+        buffer_offset: u64,
+        aspect: vk::ImageAspectFlags,
+    ) -> vk::BufferImageCopy2<'static> {
+        vk::BufferImageCopy2::default()
+            .buffer_offset(buffer_offset)
+            .image_subresource(
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(aspect)
+                    .mip_level(self.mip)
+                    .base_array_layer(self.layer)
+                    .layer_count(1),
+            )
+            .image_extent(self.extent)
+    }
+}
+
+fn sub_of(t: &Texture, src: &Source, shape: &Shape, index: u32) -> Result<Sub> {
+    let (off, len) = *src.subresources.get(index as usize).ok_or_else(|| {
+        Error::Other(format!(
+            "texture {:?} has no subresource {index} ({} in its source)",
+            t.id,
+            src.subresources.len()
+        ))
+    })?;
+    let (layer, mip) = (index / t.desc.mips, index % t.desc.mips);
+    let three_d = t.desc.image_type == vk::ImageType::TYPE_3D;
+    let level = shape
+        .layout
+        .mips
+        .get(mip as usize)
+        .filter(|_| layer < if three_d { 1 } else { t.desc.layers })
+        .ok_or_else(|| Error::Other(format!("subresource {index} is outside the texture")))?;
+    let at = |v: u32| (v >> mip.min(31)).max(1);
+    let depth = if three_d { at(t.desc.extent.depth) } else { 1 };
+    let start = src
+        .address
+        .checked_add(off)
+        .ok_or_else(|| Error::Other("title address overflow".into()))?;
+    let end = start
+        .checked_add(len)
+        .ok_or_else(|| Error::Other("title address overflow".into()))?;
+    Ok(Sub {
+        layer,
+        mip,
+        extent: vk::Extent3D {
+            width: at(t.desc.extent.width),
+            height: at(t.desc.extent.height),
+            depth,
+        },
+        row_bytes: u64::from(level.width) * u64::from(shape.layout.desc.element_bytes),
+        rows: u64::from(level.height),
+        depth: u64::from(level.depth),
+        range: Range { start, end },
+    })
+}
+
+/// The bytes of a title texture at `address`, as the layout reads them.
+///
+/// # Safety
+/// `address..address + len` is readable in this process (class A or C
+/// memory: title memory is mapped at its own addresses) for as long as the
+/// slice is used, and nothing writes it meanwhile.
+unsafe fn title_bytes<'a>(address: u64, len: u64) -> &'a [u8] {
+    // SAFETY: the caller's contract.
+    unsafe { std::slice::from_raw_parts(address as usize as *const u8, len as usize) }
+}
+
+/// One 64 KiB virtual page's share of a class B range.
+struct Piece {
+    /// The page's title address.
+    va: u64,
+    /// The bytes `from..to` of the page.
+    from: usize,
+    to: usize,
+    phys: Option<PhysPage>,
+}
+
+/// `range` (inside the page table's window) cut at its virtual pages, with
+/// the physical page each shows (`None`: nothing mapped).
+fn pieces(engine: &victory_mem::Engine, range: Range) -> Result<Vec<Piece>> {
+    let w = engine.pages.window();
+    if range.start < w.start || range.end > w.end {
+        return Err(Error::Other(
+            "a class B subresource reaches outside the page table".into(),
+        ));
+    }
+    let mut out = Vec::new();
+    let mut va = range.start & !(PAGE - 1);
+    while va < range.end {
+        out.push(Piece {
+            va,
+            from: (range.start.max(va) - va) as usize,
+            to: (range.end.min(va + PAGE) - va) as usize,
+            phys: engine.pages.phys_at(va),
+        });
+        va += PAGE;
+    }
+    Ok(out)
+}
+
+/// Every mapped page of `pieces` once: their virtual pages (ascending) and
+/// physical pages.
+fn distinct_pages(pieces: &[&Piece]) -> (Vec<u64>, Vec<PhysPage>) {
+    let map: BTreeMap<u64, PhysPage> = pieces
+        .iter()
+        .filter_map(|p| p.phys.map(|phys| (p.va, phys)))
+        .collect();
+    map.into_iter().unzip()
+}
+
+/// Copies the bytes of `pieces` between the section pages (`ptrs`, in the
+/// order of `vas`) and `scratch` (where title address `base` is byte 0): into
+/// the scratch, or `to_pages` back. False if a page's section is gone or a
+/// piece lies outside the scratch (that piece is skipped).
+fn move_pieces(
+    ptrs: &[Option<std::ptr::NonNull<u8>>],
+    vas: &[u64],
+    pieces: &[&Piece],
+    base: u64,
+    scratch: &mut [u8],
+    to_pages: bool,
+) -> bool {
+    let mut whole = true;
+    for p in pieces.iter().filter(|p| p.phys.is_some()) {
+        let len = p.to - p.from;
+        let at = (p.va + p.from as u64 - base) as usize;
+        let ptr = vas
+            .binary_search(&p.va)
+            .ok()
+            .and_then(|k| ptrs.get(k).copied().flatten());
+        let (Some(ptr), true) = (ptr, at.checked_add(len).is_some_and(|e| e <= scratch.len()))
+        else {
+            whole = false;
+            continue;
+        };
+        // SAFETY: `PageBytes` makes `PAGE` bytes from `ptr` readable and
+        // writable for the duration of the call this runs in, and `from + len
+        // <= to <= PAGE`; the scratch range was checked above; the two are
+        // different allocations.
+        unsafe {
+            let page = ptr.as_ptr().add(p.from);
+            let mine = scratch.as_mut_ptr().add(at);
+            if to_pages {
+                std::ptr::copy_nonoverlapping(mine, page, len);
+            } else {
+                std::ptr::copy_nonoverlapping(page, mine, len);
+            }
+        }
+    }
+    whole
+}
+
+thread_local! {
+    static SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` on this thread's scratch of at least `len` bytes (not cleared:
+/// only what `f` puts there is read back).
+fn with_scratch<R>(len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    let mut v = SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    if v.len() < len {
+        // Zeroed pages the OS hands out lazily: only touched bytes cost.
+        v = vec![0u8; len];
+    }
+    let r = f(&mut v[..len]);
+    if v.len() <= SCRATCH_KEEP {
+        SCRATCH.with(|s| *s.borrow_mut() = v);
+    }
+    r
+}
+
+/// One subresource on its way into the ring.
+struct Job {
+    index: u32,
+    sub: Sub,
+    pieces: Vec<Piece>,
 }
 
 /// Detiles `subresources` of `t` from title memory into the staging ring and
@@ -126,6 +576,11 @@ pub fn dirty_subresources(t: &Texture, r: victory_mem::Range) -> Vec<u32> {
 /// would deadlock. Class A and C bytes stay at the address. A subresource
 /// touching a card-owned class B page (owner not CPU) is returned as not
 /// done and counted: the card-side copy is WP-11b.
+///
+/// **Barriers.** When anything is staged: one barrier before the copies
+/// (all commands' writes → transfer writes, whose execution dependency orders
+/// the copies after earlier work on the queue that may still read the image:
+/// write-after-read) and one after (transfer writes → every later command).
 pub fn record_upload(
     d: &ash::Device,
     cb: vk::CommandBuffer,
@@ -135,7 +590,174 @@ pub fn record_upload(
     subresources: &[u32],
     tickets: &mut Vec<crate::mem::staging::Ticket>,
 ) -> Result<Vec<u32>> {
-    todo!("WP-11")
+    let Some(src) = &t.desc.source else {
+        return Err(Error::Other(format!(
+            "texture {:?} has no title source to upload",
+            t.id
+        )));
+    };
+    let mut seen = HashSet::new();
+    let asked: Vec<u32> = subresources
+        .iter()
+        .copied()
+        .filter(|i| seen.insert(*i))
+        .collect();
+    if asked.is_empty() {
+        return Ok(Vec::new());
+    }
+    let shape = shape(t, src)?;
+    let class_b = engine.pages.window().contains(src.address);
+
+    // Which can be read now: a class B subresource on a page the card owns
+    // (or with nothing mapped) is left for a later call.
+    let mut jobs = Vec::with_capacity(asked.len());
+    for &index in &asked {
+        let sub = sub_of(t, src, &shape, index)?;
+        let pieces = if class_b {
+            let pieces = pieces(engine, sub.range)?;
+            if pieces.iter().any(|p| p.phys.is_none()) {
+                NOT_DONE_UNMAPPED.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            let on_card = |p: &Piece| {
+                p.phys
+                    .is_some_and(|ph| engine.owners.owner(ph) != Owner::Cpu)
+            };
+            if pieces.iter().any(on_card) {
+                NOT_DONE_CARD_OWNED.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            pieces
+        } else {
+            Vec::new()
+        };
+        jobs.push(Job { index, sub, pieces });
+    }
+
+    // Ring space, in order, until it runs out.
+    let mut staged: Vec<Staged> = Vec::with_capacity(jobs.len());
+    for job in &jobs {
+        match ring.take(Direction::Up, job.sub.bytes(), STAGE_ALIGN) {
+            Ok(s) => staged.push(s),
+            Err(Error::Exhausted(_)) => break,
+            Err(e) => {
+                cancel(ring, &staged);
+                return Err(e);
+            }
+        }
+    }
+    jobs.truncate(staged.len());
+
+    // The title's bytes, detiled straight into the slabs.
+    let size = shape.layout.size;
+    let detiled = if class_b {
+        let mine: Vec<&Piece> = jobs.iter().flat_map(|j| j.pieces.iter()).collect();
+        let (vas, pages) = distinct_pages(&mine);
+        with_scratch(size as usize, |scratch| {
+            let mut whole = true;
+            engine.with_page_bytes(&pages, &mut |ptrs| {
+                whole = move_pieces(ptrs, &vas, &mine, src.address, scratch, false);
+            });
+            if !whole {
+                return Err(Error::Other(
+                    "a title page vanished during an upload".into(),
+                ));
+            }
+            detile_all(&shape, scratch, &jobs, &staged)
+        })
+    } else {
+        // SAFETY: class A or C title memory at its own address (the
+        // module's contract), `size` bytes of the texture it is.
+        let tiled = unsafe { title_bytes(src.address, size) };
+        detile_all(&shape, tiled, &jobs, &staged)
+    };
+    if let Err(e) = detiled {
+        cancel(ring, &staged);
+        return Err(e);
+    }
+
+    // One barrier before the copies, the copies (one call per run of pieces
+    // of one slab), then one barrier after.
+    if !staged.is_empty() {
+        // Write-after-read: earlier work on this queue may still be sampling
+        // the image the copies overwrite, and submission order alone doesn't
+        // wait for it. A texture-only release has no other barrier before
+        // this point (the release's own leading barrier exists only when it
+        // has copies of its own; vk-lead, WP-11 review).
+        let before = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
+        // SAFETY: recording into `cb`.
+        unsafe {
+            d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&before))
+        };
+        let aspect = image_aspect(t.format);
+        let mut k = 0;
+        while k < staged.len() {
+            let buffer = staged[k].buffer;
+            let mut j = k;
+            while j < staged.len() && staged[j].buffer == buffer {
+                j += 1;
+            }
+            let regions: Vec<_> = (k..j)
+                .map(|x| jobs[x].sub.region(staged[x].offset, aspect))
+                .collect();
+            let info = vk::CopyBufferToImageInfo2::default()
+                .src_buffer(buffer)
+                .dst_image(t.image)
+                .dst_image_layout(vk::ImageLayout::GENERAL)
+                .regions(&regions);
+            // SAFETY: `cb` is recording outside a pass (the caller's
+            // contract); the slab and the image are alive until the submission
+            // that carries the tickets has run.
+            unsafe { d.cmd_copy_buffer_to_image2(cb, &info) };
+            k = j;
+        }
+        let barrier = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+        // SAFETY: recording into `cb`.
+        unsafe {
+            d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&barrier))
+        };
+        tickets.extend(staged.iter().map(|s| s.ticket));
+    }
+
+    let done: HashSet<u32> = jobs.iter().map(|j| j.index).collect();
+    Ok(asked.into_iter().filter(|i| !done.contains(i)).collect())
+}
+
+/// Gives back ring space taken for a call that failed before recording.
+fn cancel(ring: &crate::mem::staging::StagingRing, staged: &[Staged]) {
+    let tickets: Vec<Ticket> = staged.iter().map(|s| s.ticket).collect();
+    ring.cancel(&tickets);
+}
+
+/// Detiles each job's subresource from `tiled` (the whole texture, as the
+/// layout reads it) into its staged piece.
+fn detile_all(shape: &Shape, tiled: &[u8], jobs: &[Job], staged: &[Staged]) -> Result<()> {
+    for (job, s) in jobs.iter().zip(staged) {
+        let sub = &job.sub;
+        // SAFETY: `s` is a ring piece of `sub.bytes()` bytes that nothing
+        // else touches until its ticket is committed and its epoch passes.
+        let linear = unsafe { std::slice::from_raw_parts_mut(s.ptr, s.len as usize) };
+        shape
+            .layout
+            .detile(
+                tiled,
+                sub.mip,
+                sub.layer,
+                linear,
+                sub.row_bytes as usize,
+                (sub.row_bytes * sub.rows) as usize,
+            )
+            .map_err(|e| Error::Other(format!("detile of subresource {}: {e:?}", job.index)))?;
+    }
+    Ok(())
 }
 
 /// A readback in flight: where its bytes land, and the subresource.
@@ -154,7 +776,25 @@ pub fn record_readback(
     t: &Texture,
     subresource: u32,
 ) -> Result<Readback> {
-    todo!("WP-11")
+    let Some(src) = &t.desc.source else {
+        return Err(Error::Other(format!(
+            "texture {:?} has no title source to read back into",
+            t.id
+        )));
+    };
+    let sub = sub_of(t, src, &shape(t, src)?, subresource)?;
+    let staged = ring.take(Direction::Down, sub.bytes(), STAGE_ALIGN)?;
+    rec.copy_image_to_buffer(
+        staged.buffer,
+        t.image,
+        &[sub.region(staged.offset, image_aspect(t.format))],
+    );
+    rec.hold(staged.ticket);
+    Ok(Readback {
+        staged,
+        subresource,
+        row_pitch: sub.row_bytes,
+    })
 }
 
 /// Writes a landed readback into the title's memory (re-tiled as the
@@ -162,7 +802,80 @@ pub fn record_readback(
 /// `engine.with_page_bytes` (class A and C at the address), and the write is
 /// logged as `Producer::Hle` so the pages are pushed back to the card.
 pub fn finish_readback(engine: &victory_mem::Engine, t: &Texture, r: &Readback) -> Result<()> {
-    todo!("WP-11")
+    let Some(src) = &t.desc.source else {
+        return Err(Error::Other(format!(
+            "texture {:?} has no title source to write back to",
+            t.id
+        )));
+    };
+    let shape = shape(t, src)?;
+    let sub = sub_of(t, src, &shape, r.subresource)?;
+    let row = r.row_pitch as usize;
+    let depth_pitch = row * sub.rows as usize;
+    let need = (sub.depth - 1) * depth_pitch as u64 + (sub.rows - 1) * r.row_pitch + sub.row_bytes;
+    if r.row_pitch < sub.row_bytes || r.staged.len < need {
+        return Err(Error::Other(format!(
+            "readback of subresource {} is smaller than its rows",
+            r.subresource
+        )));
+    }
+    // SAFETY: a piece of the down ring of `staged.len` bytes the card has
+    // finished writing (the caller waited for its epoch); not reused until
+    // its ticket's epoch has passed.
+    let linear = unsafe { std::slice::from_raw_parts(r.staged.ptr, r.staged.len as usize) };
+    let tile = |tiled: &mut [u8]| {
+        shape
+            .layout
+            .tile(tiled, sub.mip, sub.layer, linear, row, depth_pitch)
+            .map_err(|e| Error::Other(format!("tile of subresource {}: {e:?}", r.subresource)))
+    };
+    let size = shape.layout.size;
+
+    if !engine.pages.window().contains(src.address) {
+        // SAFETY: class A or C title memory at its own address, `size`
+        // bytes of the texture, written only by us here (the module's contract).
+        let tiled = unsafe {
+            std::slice::from_raw_parts_mut(src.address as usize as *mut u8, size as usize)
+        };
+        return tile(tiled);
+    }
+
+    // Class B: read-modify-write of the subresource's own bytes (the padding
+    // and the tail mips that share its block keep what the pages hold), all
+    // inside one hold on the pages.
+    let all = pieces(engine, sub.range)?;
+    let mine: Vec<&Piece> = all.iter().filter(|p| p.phys.is_some()).collect();
+    let (vas, pages) = distinct_pages(&mine);
+    let mut outcome = Ok(());
+    let mut whole = true;
+    with_scratch(size as usize, |scratch| {
+        engine.with_page_bytes(&pages, &mut |ptrs| {
+            whole = move_pieces(ptrs, &vas, &mine, src.address, scratch, false);
+            outcome = tile(scratch);
+            if whole && outcome.is_ok() {
+                move_pieces(ptrs, &vas, &mine, src.address, scratch, true);
+            }
+        });
+    });
+    outcome?;
+    if !whole {
+        return Err(Error::Other(
+            "a title page vanished during a readback".into(),
+        ));
+    }
+    // Logged after the hold is let go (the log is the engine's).
+    let runs: Vec<PhysRange> = mine
+        .iter()
+        .filter_map(|p| {
+            p.phys.map(|page| PhysRange {
+                page,
+                offset: p.from as u32,
+                len: (p.to - p.from) as u32,
+            })
+        })
+        .collect();
+    engine.log.record_phys(&runs, Producer::Hle);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -288,7 +1001,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-11: not built yet"]
     fn vk_cpu_dirty_bytes_inside_one_subresource_name_only_it() {
         let t = array_of_reversed_chains();
         assert_eq!(
@@ -310,7 +1022,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-11: not built yet"]
     fn vk_cpu_dirty_range_spanning_several_lists_them_in_subresource_order() {
         let t = array_of_reversed_chains();
         // Bytes run tail, mip 1, mip 0 (2, 1, 0); the answer is index order.
@@ -328,7 +1039,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-11: not built yet"]
     fn vk_cpu_dirty_range_touching_none_is_empty() {
         let t = cpu_tex(A, 2, 1, &[(0x1000, 0x100), (0x3000, 0x100)]);
         assert!(dirty(&t, 0x2000, 0x2100).is_empty(), "in the gap");
@@ -343,7 +1053,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-11: not built yet"]
     fn vk_cpu_dirty_exact_edges_are_not_touches() {
         // Three subresources, the first two adjacent, a gap, the third.
         let t = cpu_tex(
@@ -385,7 +1094,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-11: not built yet"]
     fn vk_cpu_dirty_has_no_64_subresource_limit() {
         // 130 subresources of 0x100 bytes, back to back from 0x1000.
         let subs: Vec<(u64, u64)> = (0..130).map(|i| (0x1000 + i * 0x100, 0x100)).collect();
@@ -406,7 +1114,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-11: not built yet"]
     fn vk_cpu_dirty_mips_sharing_bytes_are_all_reported() {
         // Tail mips share one block: three subresources own the same bytes.
         let t = cpu_tex(
@@ -425,7 +1132,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-11: not built yet"]
     fn vk_cpu_dirty_without_a_source_is_empty() {
         let mut t = cpu_tex(A, 1, 1, &[(0, 0x1000)]);
         t.desc.source = None;
@@ -1262,7 +1968,6 @@ mod tests {
     // ---- GPU tests --------------------------------------------------------------
 
     #[test]
-    #[ignore = "WP-11: not built yet (vk_gpu; t3-OK)"]
     fn vk_gpu_r32_uint_texture_reads_as_rgb9e5() {
         // Run 1019: an R32_UINT texture the title reads as R9G9B9E5. `create`
         // lists the cast family, so a view in the other format is legal and
@@ -1335,7 +2040,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-11: not built yet (vk_gpu; t3-OK)"]
     fn vk_gpu_upload_and_readback_round_trip_linear_and_tiled() {
         // Title bytes -> detile -> staging ring -> image -> down ring -> re-tile
         // -> title bytes, for a linear texture and a 64 KiB-tiled one, each an
@@ -1372,7 +2076,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-11: not built yet (vk_gpu; t3-OK)"]
     fn vk_gpu_create_registers_the_source_range_and_retire_forgets_it() {
         let Some(k) = Kit::for_test() else { return };
         let dev = &k.dev;
@@ -1446,7 +2149,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-11: not built yet (vk_gpu; t3-OK)"]
     fn vk_gpu_upload_past_an_almost_full_ring_returns_the_rest_and_a_later_call_finishes() {
         // One 64 KiB slab with 56 KiB taken: the 16 KiB first mip (and with it
         // some others) cannot be staged. The call returns them (`Ok`, not an
@@ -1500,7 +2202,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-11: not built yet (vk_gpu; t3-OK)"]
     fn vk_gpu_retire_nulls_its_heap_slots_first_and_frees_after_last() {
         let Some(k) = Kit::for_test() else { return };
         let dev = &k.dev;
@@ -1592,7 +2293,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-11: not built yet (vk_gpu; t3-OK)"]
     fn vk_gpu_class_b_source_is_read_and_written_through_page_bytes_only() {
         // A class B texture's bytes are in section pages the engine hands out
         // (`with_page_bytes`); its title address is not dereferenceable here,
@@ -1660,7 +2360,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-11: not built yet (vk_gpu; t3-OK)"]
     fn vk_gpu_class_b_subresources_on_a_card_owned_page_come_back_not_done_and_unread() {
         // Page 1 of the source is claimed by the card: every subresource with
         // a byte on it is returned as not done, the others are uploaded, and
