@@ -143,15 +143,1288 @@ pub fn finish_readback(t: &Texture, r: &Readback) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    //! WP-11's tests, written before its body (phase 1). Conventions the tests
+    //! rely on, where the module doc leaves room (each is also listed for
+    //! vk-mem in the hand-over notes):
+    //!
+    //! - `Source::address` is an address readable and writable in this process
+    //!   (title memory is mapped at its own addresses); the tests give it a
+    //!   host buffer.
+    //! - `Source::subresources[i].0` is relative to `Source::address`;
+    //!   subresource `i` is `layer * mips + mip`.
+    //! - `Source::tiling` is the `victory_formats::texture::Swizzle` number.
+    //! - `create` makes every level in `desc.mips` of a texture (the residency
+    //!   policy's levels-on-demand shrink comes later, WP-20) and adds
+    //!   `TRANSFER_SRC | TRANSFER_DST` itself or finds them in `desc.usage`
+    //!   (the tests pass them).
+    //! - A subresource's entry in `Source::subresources` is the whole byte
+    //!   extent it owns in title memory: tail mips all own the tail block.
+
+    use std::sync::{Arc, Mutex};
+
+    use victory_formats::texture as formats;
+    use victory_mem::resid::ResidencyPolicy;
+    use victory_mem::{Engine, GpuEpoch, Range};
+
+    use super::*;
+    use crate::desc::{BufferDesc, Heap, NullKind, SamplerHeap, ViewCache, ViewDesc};
+    use crate::list::{CmdArenaPool, Recorded, Recorder, ValueWriter};
+    use crate::mem::staging::{Direction, StagingRing, Ticket};
+    use crate::submit::Retire;
+    use crate::sync::{ConsoleBarrier, Prelude};
+    use crate::testkit::Kit;
+
+    fn e(n: u64) -> GpuEpoch {
+        GpuEpoch([n, 0, 0])
+    }
+
+    // ---- CPU: `dirty_subresources` ------------------------------------------
+
+    fn null_place() -> ImagePlace {
+        ImagePlace {
+            memory: vk::DeviceMemory::null(),
+            offset: 0,
+            size: 0,
+            block: 0,
+        }
+    }
+
+    fn desc_with(mips: u32, layers: u32, source: Option<Source>) -> TextureDesc {
+        TextureDesc {
+            dxgi: 28,
+            image_type: vk::ImageType::TYPE_2D,
+            extent: vk::Extent3D {
+                width: 64,
+                height: 64,
+                depth: 1,
+            },
+            mips,
+            layers,
+            samples: vk::SampleCountFlags::TYPE_1,
+            usage: vk::ImageUsageFlags::SAMPLED,
+            source,
+        }
+    }
+
+    /// A texture value with null Vulkan handles: all `dirty_subresources` reads
+    /// is the source.
+    fn cpu_tex(address: u64, mips: u32, layers: u32, subs: &[(u64, u64)]) -> Texture {
+        let source = Source {
+            address,
+            tiling: 0,
+            subresources: subs.to_vec(),
+        };
+        Texture {
+            id: TextureId(7),
+            image: vk::Image::null(),
+            format: vk::Format::R8G8B8A8_UNORM,
+            desc: desc_with(mips, layers, Some(source)),
+            place: null_place(),
+        }
+    }
+
+    /// Subresources `[a + from, a + to)` touches.
+    fn dirty(t: &Texture, from: u64, to: u64) -> Vec<u32> {
+        let a = t.desc.source.as_ref().unwrap().address;
+        dirty_subresources(
+            t,
+            Range {
+                start: a + from,
+                end: a + to,
+            },
+        )
+    }
+
+    const A: u64 = 0x2_0000_0000;
+
+    /// Two array layers of three mips, the console's way round: in each layer
+    /// the tail mip is at offset 0 and mip 0 last, so byte order is the
+    /// reverse of subresource order inside a layer. Index = layer * 3 + mip.
+    fn array_of_reversed_chains() -> Texture {
+        cpu_tex(
+            A,
+            3,
+            2,
+            &[
+                (0x2_0000, 0x2_0000), // layer 0, mip 0
+                (0x1_0000, 0x1_0000), // mip 1
+                (0, 0x1_0000),        // mip 2 (the tail)
+                (0x6_0000, 0x2_0000), // layer 1, mip 0
+                (0x5_0000, 0x1_0000),
+                (0x4_0000, 0x1_0000),
+            ],
+        )
+    }
+
+    #[test]
+    #[ignore = "WP-11: not built yet"]
+    fn vk_cpu_dirty_bytes_inside_one_subresource_name_only_it() {
+        let t = array_of_reversed_chains();
+        assert_eq!(
+            dirty(&t, 0x1_8000, 0x1_8010),
+            vec![1],
+            "inside layer 0 mip 1"
+        );
+        assert_eq!(
+            dirty(&t, 0x7_0000, 0x7_0004),
+            vec![3],
+            "inside layer 1 mip 0"
+        );
+        assert_eq!(dirty(&t, 0, 1), vec![2], "the first byte of the tail");
+        assert_eq!(
+            dirty(&t, 0x2_0000, 0x4_0000),
+            vec![0],
+            "exactly one subresource's bytes"
+        );
+    }
+
+    #[test]
+    #[ignore = "WP-11: not built yet"]
+    fn vk_cpu_dirty_range_spanning_several_lists_them_in_subresource_order() {
+        let t = array_of_reversed_chains();
+        // Bytes run tail, mip 1, mip 0 (2, 1, 0); the answer is index order.
+        assert_eq!(dirty(&t, 0x8000, 0x2_8000), vec![0, 1, 2]);
+        // Across the layer boundary: layer 0 mip 0, then layer 1's tail and mip 1.
+        assert_eq!(dirty(&t, 0x3_8000, 0x5_8000), vec![0, 4, 5]);
+        // The whole texture.
+        assert_eq!(
+            dirty(&t, 0, 0x8_0000),
+            vec![0, 1, 2, 3, 4, 5],
+            "every subresource, once each"
+        );
+        // A range larger than the texture on both sides.
+        assert_eq!(dirty(&t, 0, 0x100_0000).len(), 6);
+    }
+
+    #[test]
+    #[ignore = "WP-11: not built yet"]
+    fn vk_cpu_dirty_range_touching_none_is_empty() {
+        let t = cpu_tex(A, 2, 1, &[(0x1000, 0x100), (0x3000, 0x100)]);
+        assert!(dirty(&t, 0x2000, 0x2100).is_empty(), "in the gap");
+        assert!(dirty(&t, 0x4000, 0x5000).is_empty(), "past the last");
+        assert!(dirty(&t, 0, 0x800).is_empty(), "before the first");
+        assert!(dirty(&t, 0x1010, 0x1010).is_empty(), "an empty range");
+        // Another address range of title memory altogether.
+        let far = dirty_subresources(&t, Range::new(0x9_0000_0000, 0x1000));
+        assert!(far.is_empty(), "far away");
+        let below = dirty_subresources(&t, Range::new(0x1000, 0x1000));
+        assert!(below.is_empty(), "offsets are relative to the address");
+    }
+
+    #[test]
+    #[ignore = "WP-11: not built yet"]
+    fn vk_cpu_dirty_exact_edges_are_not_touches() {
+        // Three subresources, the first two adjacent, a gap, the third.
+        let t = cpu_tex(
+            A,
+            3,
+            1,
+            &[(0x1000, 0x1000), (0x2000, 0x1000), (0x4000, 0x1000)],
+        );
+        assert!(
+            dirty(&t, 0, 0x1000).is_empty(),
+            "ends where the first starts"
+        );
+        assert_eq!(dirty(&t, 0x1000, 0x2000), vec![0], "exactly the first");
+        assert!(
+            dirty(&t, 0x3000, 0x4000).is_empty(),
+            "starts where the second ends, ends where the third starts"
+        );
+        assert!(
+            dirty(&t, 0x5000, 0x6000).is_empty(),
+            "starts where the last ends"
+        );
+        // One byte over each edge does touch.
+        assert_eq!(dirty(&t, 0x1fff, 0x2001), vec![0, 1], "one byte each side");
+        assert_eq!(
+            dirty(&t, 0x2fff, 0x3000),
+            vec![1],
+            "the last byte of the second"
+        );
+        assert_eq!(
+            dirty(&t, 0x3fff, 0x4001),
+            vec![2],
+            "the first byte of the third"
+        );
+        assert_eq!(
+            dirty(&t, 0x4fff, 0x5001),
+            vec![2],
+            "the last byte of the third"
+        );
+    }
+
+    #[test]
+    #[ignore = "WP-11: not built yet"]
+    fn vk_cpu_dirty_has_no_64_subresource_limit() {
+        // 130 subresources of 0x100 bytes, back to back from 0x1000.
+        let subs: Vec<(u64, u64)> = (0..130).map(|i| (0x1000 + i * 0x100, 0x100)).collect();
+        let t = cpu_tex(A, 130, 1, &subs);
+        assert_eq!(
+            dirty(&t, 0x1000 + 100 * 0x100 + 8, 0x1000 + 100 * 0x100 + 9),
+            vec![100]
+        );
+        let want: Vec<u32> = (63..=70).collect();
+        let at = |i: u64| 0x1000 + i * 0x100;
+        assert_eq!(
+            dirty(&t, at(63) + 0xff, at(70) + 1),
+            want,
+            "across the 64th"
+        );
+        assert_eq!(dirty(&t, at(128), at(130)), vec![128, 129]);
+        assert_eq!(dirty(&t, 0, 0x10_0000).len(), 130);
+    }
+
+    #[test]
+    #[ignore = "WP-11: not built yet"]
+    fn vk_cpu_dirty_mips_sharing_bytes_are_all_reported() {
+        // Tail mips share one block: three subresources own the same bytes.
+        let t = cpu_tex(
+            A,
+            4,
+            1,
+            &[(0x1000, 0x4000), (0, 0x1000), (0, 0x1000), (0, 0x1000)],
+        );
+        assert_eq!(dirty(&t, 0x10, 0x14), vec![1, 2, 3], "the shared block");
+        assert_eq!(
+            dirty(&t, 0x1000, 0x1004),
+            vec![0],
+            "the block's end is not a touch"
+        );
+        assert_eq!(dirty(&t, 0xfff, 0x1001), vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    #[ignore = "WP-11: not built yet"]
+    fn vk_cpu_dirty_without_a_source_is_empty() {
+        let mut t = cpu_tex(A, 1, 1, &[(0, 0x1000)]);
+        t.desc.source = None;
+        assert!(dirty_subresources(&t, Range::new(A, 0x1000)).is_empty());
+    }
+
+    // ---- GPU: the rig ---------------------------------------------------------
+
+    fn host() -> vk::MemoryPropertyFlags {
+        vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT
+    }
+
+    fn all_uses() -> vk::ImageUsageFlags {
+        vk::ImageUsageFlags::SAMPLED
+            | vk::ImageUsageFlags::TRANSFER_SRC
+            | vk::ImageUsageFlags::TRANSFER_DST
+    }
+
+    /// The title's page-table window for the engine.
+    const POOL: u64 = 0x40_0000_0000;
+
+    /// What one test needs around the textures: the memory side (arena,
+    /// engine, policy, ring), the descriptor side (heap, view cache), the
+    /// retire queue and a recorder's world. Submits `Recorded` lists itself
+    /// as the list tests do (no `Submitter` yet), committing ring tickets
+    /// with epochs of its own.
+    struct Rig {
+        dir: std::path::PathBuf,
+        heap: Heap,
+        samplers: SamplerHeap,
+        views: ViewCache,
+        arena: Mutex<ImageArena>,
+        prelude: Prelude,
+        engine: Engine,
+        policy: ResidencyPolicy,
+        retired: Retire,
+        ring: StagingRing,
+        arenas: Arc<CmdArenaPool>,
+        writer: Arc<ValueWriter>,
+        epoch: std::cell::Cell<u64>,
+    }
+
+    impl Rig {
+        fn new(dev: &Device, tag: &str, slab: u64, max_slabs: u32) -> Rig {
+            let dir = std::env::temp_dir().join(format!("vk-tex-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let heap = Heap::new(dev, 256).unwrap();
+            let samplers = SamplerHeap::new(dev, 16, &dir).unwrap();
+            Rig {
+                dir,
+                heap,
+                samplers,
+                views: ViewCache::new(),
+                arena: Mutex::new(ImageArena::new(16 << 20)),
+                prelude: Prelude::default(),
+                engine: Engine::new(Range::new(POOL, 64 << 20)),
+                policy: ResidencyPolicy::new(),
+                retired: Retire::new(),
+                ring: StagingRing::new(dev, slab, max_slabs).unwrap(),
+                arenas: Arc::new(CmdArenaPool::new(dev)),
+                writer: Arc::new(ValueWriter::new(dev).unwrap()),
+                epoch: std::cell::Cell::new(0),
+            }
+        }
+
+        fn create(&self, dev: &Device, id: u32, desc: &TextureDesc) -> Texture {
+            super::create(
+                dev,
+                &self.arena,
+                &self.prelude,
+                &self.engine,
+                &self.policy,
+                TextureId(id),
+                desc,
+            )
+            .unwrap()
+        }
+
+        /// Runs the creation prelude (transition to GENERAL, zero fill) on the card.
+        fn flush_prelude(&self, dev: &Device) {
+            dev.once(|cb| self.prelude.record(&dev.device, cb)).unwrap();
+        }
+
+        fn retire(&self, t: Texture, last: u64) {
+            super::retire(
+                t,
+                &self.views,
+                &self.heap,
+                &self.arena,
+                &self.engine,
+                &self.policy,
+                &self.retired,
+                e(last),
+            );
+        }
+
+        /// Bytes of arena places in use.
+        fn in_use(&self) -> u64 {
+            self.arena.lock().unwrap().counters().1
+        }
+
+        /// A recorder whose first command is a full barrier, so the writes of
+        /// every earlier (waited-for) submission are visible to it.
+        fn recorder(&self, dev: &Device) -> Recorder {
+            let mut r = Recorder::begin(
+                dev,
+                &self.arenas,
+                &self.writer,
+                self.heap.addrs(&self.samplers),
+            )
+            .unwrap();
+            r.barrier(&[ConsoleBarrier::Global {
+                sync_before: 0,
+                sync_after: 0,
+                access_before: 0,
+                access_after: 0,
+            }]);
+            r
+        }
+
+        /// Submits the segments in order (their waits are met), waits, hands the
+        /// arena back and makes the card's writes visible to the host. Returns
+        /// the ring tickets the list held (not yet committed).
+        fn run(&self, dev: &Device, rec: Recorded) -> Vec<Ticket> {
+            let d = &dev.device;
+            let cbs: Vec<_> = rec
+                .segments
+                .iter()
+                .map(|s| vk::CommandBufferSubmitInfo::default().command_buffer(s.cb))
+                .collect();
+            // SAFETY: recorded, ended command buffers of ours; waited below.
+            unsafe {
+                let fence = d
+                    .create_fence(&vk::FenceCreateInfo::default(), None)
+                    .unwrap();
+                d.queue_submit2(
+                    dev.queue,
+                    &[vk::SubmitInfo2::default().command_buffer_infos(&cbs)],
+                    fence,
+                )
+                .unwrap();
+                d.wait_for_fences(&[fence], true, u64::MAX).unwrap();
+                d.destroy_fence(fence, None);
+            }
+            let Recorded { staged, arena, .. } = rec;
+            self.arenas.give_back(arena);
+            dev.once(|cb| dev.host_read_barrier(cb)).unwrap();
+            staged
+        }
+
+        /// The submission carrying `tickets` was released and its epoch passed.
+        fn release(&self, tickets: &[Ticket]) {
+            let n = self.epoch.get() + 1;
+            self.epoch.set(n);
+            self.ring.commit(tickets, e(n));
+            self.ring.recycle(e(n));
+        }
+
+        /// Retires `textures` (last use long past), checks nothing leaked, and
+        /// destroys everything.
+        fn end(self, dev: &Device, textures: Vec<Texture>) {
+            for t in textures {
+                self.retire(t, 1_000);
+            }
+            // SAFETY: every submission of ours was waited for.
+            unsafe { dev.device.device_wait_idle() }.unwrap();
+            self.retired.reached(e(1_000));
+            assert_eq!(self.retired.pending(), 0, "every retired closure ran");
+            assert_eq!(self.in_use(), 0, "every arena place was freed");
+            assert_eq!(
+                self.arenas.counts().0,
+                self.arenas.counts().1,
+                "every command arena is back"
+            );
+            let Rig {
+                dir,
+                heap,
+                samplers,
+                views,
+                ring,
+                arenas,
+                writer,
+                ..
+            } = self;
+            ring.destroy(dev);
+            Arc::into_inner(arenas).unwrap().destroy(dev);
+            Arc::into_inner(writer).unwrap().destroy(dev);
+            views.destroy(dev);
+            heap.destroy(dev);
+            samplers.destroy(dev);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Title memory for a test: a host buffer at an aligned address.
+    struct TitleMem {
+        v: Vec<u8>,
+        at: usize,
+        len: usize,
+    }
+
+    impl TitleMem {
+        fn new(len: usize, align: usize) -> TitleMem {
+            let v = vec![0u8; len + align];
+            let at = (v.as_ptr() as usize).next_multiple_of(align) - v.as_ptr() as usize;
+            TitleMem { v, at, len }
+        }
+
+        fn address(&self) -> u64 {
+            self.v.as_ptr() as u64 + self.at as u64
+        }
+
+        fn bytes(&self) -> &[u8] {
+            &self.v[self.at..self.at + self.len]
+        }
+
+        fn bytes_mut(&mut self) -> &mut [u8] {
+            let (at, len) = (self.at, self.len);
+            &mut self.v[at..at + len]
+        }
+    }
+
+    /// A texture's title bytes as the console lays them out (made by
+    /// `victory-formats`' own `tile`), and the desc that names them.
+    struct Subject {
+        desc: TextureDesc,
+        layout: formats::Layout,
+        mem: TitleMem,
+    }
+
+    fn pattern(layer: u32, mip: u32, i: usize) -> u8 {
+        ((layer as usize * 977 + mip as usize * 131 + i * 31 + (i >> 8) * 7) % 251 + 1) as u8
+    }
+
+    /// An RGBA8 2D texture of `layers` layers and `mips` mips in swizzle mode
+    /// `sw`, every texel byte distinct-looking and non-zero. Subresource `i` is
+    /// `layer * mips + mip`; its entry is the extent it owns in its slice (a
+    /// mip owns the bytes up to the next larger offset; the tail mips own
+    /// the tail block).
+    fn subject(sw: formats::Swizzle, width: u32, height: u32, mips: u32, layers: u32) -> Subject {
+        let layout = formats::Layout::new(&formats::Desc {
+            dimension: formats::Dimension::Tex2d,
+            width,
+            height,
+            depth: layers,
+            mips,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: sw,
+        })
+        .unwrap();
+        assert!(layout.addressable(), "a mode victory-formats can tile");
+        let mut mem = TitleMem::new(layout.size as usize, layout.alignment.max(256) as usize);
+        let mut subs = Vec::new();
+        for layer in 0..layers {
+            for mip in 0..mips {
+                let m = &layout.mips[mip as usize];
+                let row = m.width as usize * 4;
+                let rows = m.height as usize;
+                let linear: Vec<u8> = (0..row * rows).map(|i| pattern(layer, mip, i)).collect();
+                layout
+                    .tile(mem.bytes_mut(), mip, layer, &linear, row, row * rows)
+                    .unwrap();
+                let next = layout
+                    .mips
+                    .iter()
+                    .map(|o| o.offset)
+                    .filter(|&o| o > m.offset)
+                    .min()
+                    .unwrap_or(layout.slice_size);
+                subs.push((
+                    u64::from(layer) * layout.slice_size + m.offset,
+                    next - m.offset,
+                ));
+            }
+        }
+        let desc = TextureDesc {
+            dxgi: 28,
+            image_type: vk::ImageType::TYPE_2D,
+            extent: vk::Extent3D {
+                width,
+                height,
+                depth: 1,
+            },
+            mips,
+            layers,
+            samples: vk::SampleCountFlags::TYPE_1,
+            usage: all_uses(),
+            source: Some(Source {
+                address: mem.address(),
+                tiling: sw.0,
+                subresources: subs,
+            }),
+        };
+        Subject { desc, layout, mem }
+    }
+
+    /// Reads every subresource of `t` back through the down ring and writes
+    /// it, re-tiled, into a second zeroed title buffer (a second `Texture`
+    /// value over the same image whose `Source` points there); the bytes must
+    /// equal `s`'s, padding included (the padding is zero in both).
+    fn read_back_and_compare(rig: &Rig, dev: &Device, t: &Texture, s: &Subject) {
+        let src = s.desc.source.as_ref().unwrap();
+        let n = src.subresources.len() as u32;
+        let copy = TitleMem::new(s.layout.size as usize, s.layout.alignment.max(256) as usize);
+        let t2 = Texture {
+            id: t.id,
+            image: t.image,
+            format: t.format,
+            place: t.place,
+            desc: TextureDesc {
+                source: Some(Source {
+                    address: copy.address(),
+                    ..src.clone()
+                }),
+                ..t.desc.clone()
+            },
+        };
+        let mut rec = rig.recorder(dev);
+        let backs: Vec<Readback> = (0..n)
+            .map(|i| record_readback(&mut rec, &rig.ring, t, i).unwrap())
+            .collect();
+        let recorded = rec.finish().unwrap();
+        for (i, b) in backs.iter().enumerate() {
+            assert_eq!(b.subresource, i as u32);
+            assert!(
+                recorded.staged.contains(&b.staged.ticket),
+                "readback {i}: its ticket went to the recorder (hold)"
+            );
+        }
+        let tickets = rig.run(dev, recorded);
+        for b in &backs {
+            finish_readback(&t2, b).unwrap();
+        }
+        rig.release(&tickets);
+        let (want, got) = (s.mem.bytes(), copy.bytes());
+        let diff = want.iter().zip(got).position(|(a, b)| a != b);
+        assert_eq!(
+            diff, None,
+            "title bytes differ after the round trip (first at {diff:?})"
+        );
+    }
+
+    // ---- GPU: reading heap slots ------------------------------------------------
+
+    /// Reads texels (0,0)..(1,1) of the image at heap slot `float_s` as float
+    /// RGB (out words 0..12), of the one at `uint_s` as `uint` (words 12..16),
+    /// and texel (0,0) of the storage image at `image_s` (word 16), into the
+    /// storage buffer at `out_s`. The GLSL (set 0 binding 0 is the heap, as
+    /// in desc/test_shaders.rs; compiled with glslang 16.1 from
+    /// `~/vb/vktools/native/bin/glslang -V --target-env vulkan1.3 -x`, checked
+    /// with `spirv-val --target-env vulkan1.3`):
+    ///
+    /// ```glsl
+    /// #version 460
+    /// #extension GL_EXT_samplerless_texture_functions : require
+    /// #extension GL_EXT_nonuniform_qualifier : require
+    /// layout(local_size_x = 1) in;
+    /// layout(set = 0, binding = 0) uniform texture2D sampledf[];
+    /// layout(set = 0, binding = 0) uniform utexture2D sampledu[];
+    /// layout(set = 0, binding = 0, r32ui) uniform readonly uimage2D simage[];
+    /// layout(set = 0, binding = 0, std430) buffer Out { uint o[]; } outb[];
+    /// layout(push_constant) uniform P { uint float_s, uint_s, image_s, out_s; } p;
+    /// void main() {
+    ///     for (uint i = 0; i < 4; i++) {
+    ///         ivec2 at = ivec2(int(i & 1u), int(i >> 1));
+    ///         vec4 f = texelFetch(sampledf[p.float_s], at, 0);
+    ///         outb[p.out_s].o[i * 3 + 0] = floatBitsToUint(f.x);
+    ///         outb[p.out_s].o[i * 3 + 1] = floatBitsToUint(f.y);
+    ///         outb[p.out_s].o[i * 3 + 2] = floatBitsToUint(f.z);
+    ///         outb[p.out_s].o[12 + i] = texelFetch(sampledu[p.uint_s], at, 0).x;
+    ///     }
+    ///     outb[p.out_s].o[16] = imageLoad(simage[p.image_s], ivec2(0)).x;
+    /// }
+    /// ```
+    const CAST_READ: &[u32] = &[
+        0x07230203, 0x00010600, 0x0008000b, 0x00000081, 0x00000000, 0x00020011, 0x00000001,
+        0x00020011, 0x000014b6, 0x0006000b, 0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e,
+        0x00000000, 0x0003000e, 0x00000000, 0x00000001, 0x000a000f, 0x00000005, 0x00000004,
+        0x6e69616d, 0x00000000, 0x00000027, 0x0000002a, 0x00000038, 0x00000061, 0x00000074,
+        0x00060010, 0x00000004, 0x00000011, 0x00000001, 0x00000001, 0x00000001, 0x00030003,
+        0x00000002, 0x000001cc, 0x00080004, 0x455f4c47, 0x6e5f5458, 0x6e756e6f, 0x726f6669,
+        0x75715f6d, 0x66696c61, 0x00726569, 0x000b0004, 0x455f4c47, 0x735f5458, 0x6c706d61,
+        0x656c7265, 0x745f7373, 0x75747865, 0x665f6572, 0x74636e75, 0x736e6f69, 0x00000000,
+        0x00040005, 0x00000004, 0x6e69616d, 0x00000000, 0x00030005, 0x00000008, 0x00000069,
+        0x00030005, 0x00000016, 0x00007461, 0x00030005, 0x00000023, 0x00000066, 0x00050005,
+        0x00000027, 0x706d6173, 0x6664656c, 0x00000000, 0x00030005, 0x00000028, 0x00000050,
+        0x00050006, 0x00000028, 0x00000000, 0x616f6c66, 0x00735f74, 0x00050006, 0x00000028,
+        0x00000001, 0x746e6975, 0x0000735f, 0x00050006, 0x00000028, 0x00000002, 0x67616d69,
+        0x00735f65, 0x00050006, 0x00000028, 0x00000003, 0x5f74756f, 0x00000073, 0x00030005,
+        0x0000002a, 0x00000070, 0x00030005, 0x00000035, 0x0074754f, 0x00040006, 0x00000035,
+        0x00000000, 0x0000006f, 0x00040005, 0x00000038, 0x6274756f, 0x00000000, 0x00050005,
+        0x00000061, 0x706d6173, 0x7564656c, 0x00000000, 0x00040005, 0x00000074, 0x616d6973,
+        0x00006567, 0x00040047, 0x00000027, 0x00000021, 0x00000000, 0x00040047, 0x00000027,
+        0x00000022, 0x00000000, 0x00030047, 0x00000028, 0x00000002, 0x00050048, 0x00000028,
+        0x00000000, 0x00000023, 0x00000000, 0x00050048, 0x00000028, 0x00000001, 0x00000023,
+        0x00000004, 0x00050048, 0x00000028, 0x00000002, 0x00000023, 0x00000008, 0x00050048,
+        0x00000028, 0x00000003, 0x00000023, 0x0000000c, 0x00040047, 0x00000034, 0x00000006,
+        0x00000004, 0x00030047, 0x00000035, 0x00000002, 0x00050048, 0x00000035, 0x00000000,
+        0x00000023, 0x00000000, 0x00040047, 0x00000038, 0x00000021, 0x00000000, 0x00040047,
+        0x00000038, 0x00000022, 0x00000000, 0x00040047, 0x00000061, 0x00000021, 0x00000000,
+        0x00040047, 0x00000061, 0x00000022, 0x00000000, 0x00030047, 0x00000074, 0x00000018,
+        0x00040047, 0x00000074, 0x00000021, 0x00000000, 0x00040047, 0x00000074, 0x00000022,
+        0x00000000, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00040015,
+        0x00000006, 0x00000020, 0x00000000, 0x00040020, 0x00000007, 0x00000007, 0x00000006,
+        0x0004002b, 0x00000006, 0x00000009, 0x00000000, 0x0004002b, 0x00000006, 0x00000010,
+        0x00000004, 0x00020014, 0x00000011, 0x00040015, 0x00000013, 0x00000020, 0x00000001,
+        0x00040017, 0x00000014, 0x00000013, 0x00000002, 0x00040020, 0x00000015, 0x00000007,
+        0x00000014, 0x0004002b, 0x00000006, 0x00000018, 0x00000001, 0x0004002b, 0x00000013,
+        0x0000001c, 0x00000001, 0x00030016, 0x00000020, 0x00000020, 0x00040017, 0x00000021,
+        0x00000020, 0x00000004, 0x00040020, 0x00000022, 0x00000007, 0x00000021, 0x00090019,
+        0x00000024, 0x00000020, 0x00000001, 0x00000000, 0x00000000, 0x00000000, 0x00000001,
+        0x00000000, 0x0003001d, 0x00000025, 0x00000024, 0x00040020, 0x00000026, 0x00000000,
+        0x00000025, 0x0004003b, 0x00000026, 0x00000027, 0x00000000, 0x0006001e, 0x00000028,
+        0x00000006, 0x00000006, 0x00000006, 0x00000006, 0x00040020, 0x00000029, 0x00000009,
+        0x00000028, 0x0004003b, 0x00000029, 0x0000002a, 0x00000009, 0x0004002b, 0x00000013,
+        0x0000002b, 0x00000000, 0x00040020, 0x0000002c, 0x00000009, 0x00000006, 0x00040020,
+        0x0000002f, 0x00000000, 0x00000024, 0x0003001d, 0x00000034, 0x00000006, 0x0003001e,
+        0x00000035, 0x00000034, 0x0003001d, 0x00000036, 0x00000035, 0x00040020, 0x00000037,
+        0x0000000c, 0x00000036, 0x0004003b, 0x00000037, 0x00000038, 0x0000000c, 0x0004002b,
+        0x00000013, 0x00000039, 0x00000003, 0x0004002b, 0x00000006, 0x0000003d, 0x00000003,
+        0x00040020, 0x00000040, 0x00000007, 0x00000020, 0x00040020, 0x00000044, 0x0000000c,
+        0x00000006, 0x0004002b, 0x00000006, 0x00000053, 0x00000002, 0x0004002b, 0x00000006,
+        0x0000005b, 0x0000000c, 0x00090019, 0x0000005e, 0x00000006, 0x00000001, 0x00000000,
+        0x00000000, 0x00000000, 0x00000001, 0x00000000, 0x0003001d, 0x0000005f, 0x0000005e,
+        0x00040020, 0x00000060, 0x00000000, 0x0000005f, 0x0004003b, 0x00000060, 0x00000061,
+        0x00000000, 0x00040020, 0x00000064, 0x00000000, 0x0000005e, 0x00040017, 0x00000068,
+        0x00000006, 0x00000004, 0x0004002b, 0x00000013, 0x00000070, 0x00000010, 0x00090019,
+        0x00000071, 0x00000006, 0x00000001, 0x00000000, 0x00000000, 0x00000000, 0x00000002,
+        0x00000021, 0x0003001d, 0x00000072, 0x00000071, 0x00040020, 0x00000073, 0x00000000,
+        0x00000072, 0x0004003b, 0x00000073, 0x00000074, 0x00000000, 0x0004002b, 0x00000013,
+        0x00000075, 0x00000002, 0x00040020, 0x00000078, 0x00000000, 0x00000071, 0x0005002c,
+        0x00000014, 0x0000007b, 0x0000002b, 0x0000002b, 0x00040017, 0x0000007f, 0x00000006,
+        0x00000003, 0x0006002c, 0x0000007f, 0x00000080, 0x00000018, 0x00000018, 0x00000018,
+        0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200f8, 0x00000005,
+        0x0004003b, 0x00000007, 0x00000008, 0x00000007, 0x0004003b, 0x00000015, 0x00000016,
+        0x00000007, 0x0004003b, 0x00000022, 0x00000023, 0x00000007, 0x0003003e, 0x00000008,
+        0x00000009, 0x000200f9, 0x0000000a, 0x000200f8, 0x0000000a, 0x000400f6, 0x0000000c,
+        0x0000000d, 0x00000000, 0x000200f9, 0x0000000e, 0x000200f8, 0x0000000e, 0x0004003d,
+        0x00000006, 0x0000000f, 0x00000008, 0x000500b0, 0x00000011, 0x00000012, 0x0000000f,
+        0x00000010, 0x000400fa, 0x00000012, 0x0000000b, 0x0000000c, 0x000200f8, 0x0000000b,
+        0x0004003d, 0x00000006, 0x00000017, 0x00000008, 0x000500c7, 0x00000006, 0x00000019,
+        0x00000017, 0x00000018, 0x0004007c, 0x00000013, 0x0000001a, 0x00000019, 0x0004003d,
+        0x00000006, 0x0000001b, 0x00000008, 0x000500c2, 0x00000006, 0x0000001d, 0x0000001b,
+        0x0000001c, 0x0004007c, 0x00000013, 0x0000001e, 0x0000001d, 0x00050050, 0x00000014,
+        0x0000001f, 0x0000001a, 0x0000001e, 0x0003003e, 0x00000016, 0x0000001f, 0x00050041,
+        0x0000002c, 0x0000002d, 0x0000002a, 0x0000002b, 0x0004003d, 0x00000006, 0x0000002e,
+        0x0000002d, 0x00050041, 0x0000002f, 0x00000030, 0x00000027, 0x0000002e, 0x0004003d,
+        0x00000024, 0x00000031, 0x00000030, 0x0004003d, 0x00000014, 0x00000032, 0x00000016,
+        0x0007005f, 0x00000021, 0x00000033, 0x00000031, 0x00000032, 0x00000002, 0x0000002b,
+        0x0003003e, 0x00000023, 0x00000033, 0x00050041, 0x0000002c, 0x0000003a, 0x0000002a,
+        0x00000039, 0x0004003d, 0x00000006, 0x0000003b, 0x0000003a, 0x0004003d, 0x00000006,
+        0x0000003c, 0x00000008, 0x00050084, 0x00000006, 0x0000003e, 0x0000003c, 0x0000003d,
+        0x00050080, 0x00000006, 0x0000003f, 0x0000003e, 0x00000009, 0x00050041, 0x00000040,
+        0x00000041, 0x00000023, 0x00000009, 0x0004003d, 0x00000020, 0x00000042, 0x00000041,
+        0x0004007c, 0x00000006, 0x00000043, 0x00000042, 0x00070041, 0x00000044, 0x00000045,
+        0x00000038, 0x0000003b, 0x0000002b, 0x0000003f, 0x0003003e, 0x00000045, 0x00000043,
+        0x00050041, 0x0000002c, 0x00000046, 0x0000002a, 0x00000039, 0x0004003d, 0x00000006,
+        0x00000047, 0x00000046, 0x0004003d, 0x00000006, 0x00000048, 0x00000008, 0x00050084,
+        0x00000006, 0x00000049, 0x00000048, 0x0000003d, 0x00050080, 0x00000006, 0x0000004a,
+        0x00000049, 0x00000018, 0x00050041, 0x00000040, 0x0000004b, 0x00000023, 0x00000018,
+        0x0004003d, 0x00000020, 0x0000004c, 0x0000004b, 0x0004007c, 0x00000006, 0x0000004d,
+        0x0000004c, 0x00070041, 0x00000044, 0x0000004e, 0x00000038, 0x00000047, 0x0000002b,
+        0x0000004a, 0x0003003e, 0x0000004e, 0x0000004d, 0x00050041, 0x0000002c, 0x0000004f,
+        0x0000002a, 0x00000039, 0x0004003d, 0x00000006, 0x00000050, 0x0000004f, 0x0004003d,
+        0x00000006, 0x00000051, 0x00000008, 0x00050084, 0x00000006, 0x00000052, 0x00000051,
+        0x0000003d, 0x00050080, 0x00000006, 0x00000054, 0x00000052, 0x00000053, 0x00050041,
+        0x00000040, 0x00000055, 0x00000023, 0x00000053, 0x0004003d, 0x00000020, 0x00000056,
+        0x00000055, 0x0004007c, 0x00000006, 0x00000057, 0x00000056, 0x00070041, 0x00000044,
+        0x00000058, 0x00000038, 0x00000050, 0x0000002b, 0x00000054, 0x0003003e, 0x00000058,
+        0x00000057, 0x00050041, 0x0000002c, 0x00000059, 0x0000002a, 0x00000039, 0x0004003d,
+        0x00000006, 0x0000005a, 0x00000059, 0x0004003d, 0x00000006, 0x0000005c, 0x00000008,
+        0x00050080, 0x00000006, 0x0000005d, 0x0000005b, 0x0000005c, 0x00050041, 0x0000002c,
+        0x00000062, 0x0000002a, 0x0000001c, 0x0004003d, 0x00000006, 0x00000063, 0x00000062,
+        0x00050041, 0x00000064, 0x00000065, 0x00000061, 0x00000063, 0x0004003d, 0x0000005e,
+        0x00000066, 0x00000065, 0x0004003d, 0x00000014, 0x00000067, 0x00000016, 0x0007005f,
+        0x00000068, 0x00000069, 0x00000066, 0x00000067, 0x00002002, 0x0000002b, 0x00050051,
+        0x00000006, 0x0000006a, 0x00000069, 0x00000000, 0x00070041, 0x00000044, 0x0000006b,
+        0x00000038, 0x0000005a, 0x0000002b, 0x0000005d, 0x0003003e, 0x0000006b, 0x0000006a,
+        0x000200f9, 0x0000000d, 0x000200f8, 0x0000000d, 0x0004003d, 0x00000006, 0x0000006c,
+        0x00000008, 0x00050080, 0x00000006, 0x0000006d, 0x0000006c, 0x0000001c, 0x0003003e,
+        0x00000008, 0x0000006d, 0x000200f9, 0x0000000a, 0x000200f8, 0x0000000c, 0x00050041,
+        0x0000002c, 0x0000006e, 0x0000002a, 0x00000039, 0x0004003d, 0x00000006, 0x0000006f,
+        0x0000006e, 0x00050041, 0x0000002c, 0x00000076, 0x0000002a, 0x00000075, 0x0004003d,
+        0x00000006, 0x00000077, 0x00000076, 0x00050041, 0x00000078, 0x00000079, 0x00000074,
+        0x00000077, 0x0004003d, 0x00000071, 0x0000007a, 0x00000079, 0x00060062, 0x00000068,
+        0x0000007c, 0x0000007a, 0x0000007b, 0x00002000, 0x00050051, 0x00000006, 0x0000007d,
+        0x0000007c, 0x00000000, 0x00070041, 0x00000044, 0x0000007e, 0x00000038, 0x0000006f,
+        0x0000002b, 0x00000070, 0x0003003e, 0x0000007e, 0x0000007d, 0x000100fd, 0x00010038,
+    ];
+
+    /// The slots of `CAST_READ`'s reads and where its output goes.
+    struct Reader {
+        out: crate::device::Buf,
+        pipe: vk::Pipeline,
+        layout: vk::PipelineLayout,
+        out_slot: u32,
+    }
+
+    impl Reader {
+        /// Makes the program, an output buffer and its heap slot `out_slot`.
+        fn new(dev: &Device, rig: &Rig, out_slot: u32) -> Reader {
+            let d = &dev.device;
+            let out = dev
+                .buffer(256, vk::BufferUsageFlags::STORAGE_BUFFER, host())
+                .unwrap();
+            out.words().fill(0);
+            rig.heap
+                .write_buffer(
+                    dev,
+                    out_slot,
+                    &BufferDesc::Storage {
+                        address: out.address,
+                        len: 256,
+                        writable: true,
+                    },
+                    None,
+                )
+                .unwrap();
+            let sets = [rig.heap.set_layout, rig.samplers.set_layout];
+            let push = [vk::PushConstantRange::default()
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                .size(16)];
+            // SAFETY: valid create infos; destroyed in `destroy`.
+            let layout = unsafe {
+                d.create_pipeline_layout(
+                    &vk::PipelineLayoutCreateInfo::default()
+                        .set_layouts(&sets)
+                        .push_constant_ranges(&push),
+                    None,
+                )
+            }
+            .unwrap();
+            // SAFETY: SPIR-V checked by spirv-val (see `CAST_READ`).
+            let module = unsafe {
+                d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(CAST_READ), None)
+            }
+            .unwrap();
+            let ci = [vk::ComputePipelineCreateInfo::default()
+                .flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT)
+                .stage(
+                    vk::PipelineShaderStageCreateInfo::default()
+                        .stage(vk::ShaderStageFlags::COMPUTE)
+                        .module(module)
+                        .name(c"main"),
+                )
+                .layout(layout)];
+            // SAFETY: valid create info; the module is no longer needed after.
+            let pipe = unsafe { d.create_compute_pipelines(vk::PipelineCache::null(), &ci, None) }
+                .map_err(|(_, r)| r)
+                .unwrap()[0];
+            // SAFETY: the pipeline holds what it needs.
+            unsafe { d.destroy_shader_module(module, None) };
+            Reader {
+                out,
+                pipe,
+                layout,
+                out_slot,
+            }
+        }
+
+        /// One dispatch: the 17 output words.
+        fn read(
+            &self,
+            dev: &Device,
+            rig: &Rig,
+            float_s: u32,
+            uint_s: u32,
+            image_s: u32,
+        ) -> Vec<u32> {
+            let d = &dev.device;
+            let words = [float_s, uint_s, image_s, self.out_slot];
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            self.out.words().fill(0);
+            dev.once(|cb| {
+                // Earlier submissions' writes (the uploads) before the reads.
+                dev.barrier(cb);
+                // SAFETY: recording into `cb`; every object is alive until the wait.
+                unsafe { d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipe) };
+                rig.heap.bind(
+                    dev,
+                    &rig.samplers,
+                    cb,
+                    self.layout,
+                    vk::PipelineBindPoint::COMPUTE,
+                );
+                // SAFETY: as above; the range is the layout's.
+                unsafe {
+                    d.cmd_push_constants(cb, self.layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
+                    d.cmd_dispatch(cb, 1, 1, 1);
+                }
+                dev.host_read_barrier(cb);
+            })
+            .unwrap();
+            self.out.words()[..17].to_vec()
+        }
+
+        fn destroy(self, dev: &Device) {
+            // SAFETY: idle (`once` waited); ours.
+            unsafe {
+                dev.device.destroy_pipeline(self.pipe, None);
+                dev.device.destroy_pipeline_layout(self.layout, None);
+            }
+            dev.free(&self.out);
+        }
+    }
+
+    /// A 2x2 `R32_UINT` texture with no title bytes (its texels are written by
+    /// `fill_2x2`).
+    fn r32_desc(usage: vk::ImageUsageFlags) -> TextureDesc {
+        TextureDesc {
+            dxgi: 42,
+            image_type: vk::ImageType::TYPE_2D,
+            extent: vk::Extent3D {
+                width: 2,
+                height: 2,
+                depth: 1,
+            },
+            mips: 1,
+            layers: 1,
+            samples: vk::SampleCountFlags::TYPE_1,
+            usage,
+            source: None,
+        }
+    }
+
+    /// Writes `texels` (row by row) into mip 0 of the 2x2 texture `t` with a
+    /// buffer copy of the test's own (no `tex` upload involved); the image is
+    /// in `GENERAL` after the creation prelude.
+    fn fill_2x2(dev: &Device, t: &Texture, texels: [u32; 4]) {
+        let stage = dev
+            .buffer(512, vk::BufferUsageFlags::TRANSFER_SRC, host())
+            .unwrap();
+        let w = stage.words();
+        w.fill(0);
+        // Rows are 256 bytes apart in the staging buffer (`buffer_row_length`).
+        (w[0], w[1], w[64], w[65]) = (texels[0], texels[1], texels[2], texels[3]);
+        let region = [vk::BufferImageCopy::default()
+            .buffer_row_length(64)
+            .image_subresource(
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .layer_count(1),
+            )
+            .image_extent(vk::Extent3D {
+                width: 2,
+                height: 2,
+                depth: 1,
+            })];
+        dev.once(|cb| {
+            // SAFETY: recording; the buffer and the image (in GENERAL) are alive until the wait.
+            unsafe {
+                dev.device.cmd_copy_buffer_to_image(
+                    cb,
+                    stage.buffer,
+                    t.image,
+                    vk::ImageLayout::GENERAL,
+                    &region,
+                )
+            };
+            dev.barrier(cb);
+        })
+        .unwrap();
+        dev.free(&stage);
+    }
+
+    /// A view of `image` over mip 0, layer 0, in `format`.
+    fn view_desc(image: vk::Image, format: vk::Format, storage: bool) -> ViewDesc {
+        ViewDesc {
+            image,
+            view_type: vk::ImageViewType::TYPE_2D,
+            format,
+            components: [vk::ComponentSwizzle::IDENTITY; 4],
+            base_mip: 0,
+            mips: 1,
+            base_layer: 0,
+            layers: 1,
+            aspect: vk::ImageAspectFlags::COLOR,
+            storage,
+            twin: false,
+            ring: None,
+        }
+    }
+
+    /// A view of `t` written to heap `slot` and noted in the view cache as `kind`.
+    fn put_view(
+        dev: &Device,
+        rig: &Rig,
+        t: &Texture,
+        format: vk::Format,
+        storage: bool,
+        slot: u32,
+        kind: NullKind,
+    ) {
+        let (_, bytes) = rig
+            .views
+            .get(dev, &view_desc(t.image, format, storage), 1)
+            .unwrap();
+        rig.heap.write_image(slot, &bytes).unwrap();
+        rig.views.note_slot(t.image, slot, kind);
+    }
+
+    // ---- GPU tests --------------------------------------------------------------
+
     #[test]
     #[ignore = "WP-11: not built yet (vk_gpu; t3-OK)"]
     fn vk_gpu_r32_uint_texture_reads_as_rgb9e5() {
-        todo!("WP-11")
+        // Run 1019: an R32_UINT texture the title reads as R9G9B9E5. `create`
+        // lists the cast family, so a view in the other format is legal and
+        // decodes the same bits.
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let rig = Rig::new(dev, "cast", 1 << 20, 1);
+        let t = rig.create(
+            dev,
+            1,
+            &r32_desc(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST),
+        );
+        assert_eq!(t.format, vk::Format::R32_UINT);
+        assert!(rig.prelude.pending() >= 1, "the creation prelude is queued");
+        rig.flush_prelude(dev);
+
+        // RGB9E5: bits 0..9 red, 9..18 green, 18..27 blue (mantissas over
+        // 512), 27..32 the exponent, bias 15.
+        let rgb9e5 = |exp: u32, r: u32, g: u32, b: u32| (exp << 27) | (b << 18) | (g << 9) | r;
+        let texels = [
+            rgb9e5(15, 256, 128, 384), // 0.5, 0.25, 0.75
+            rgb9e5(16, 256, 128, 384), // twice that
+            rgb9e5(0, 0, 0, 0),
+            rgb9e5(15, 511, 1, 0),
+        ];
+        let decode = |bits: u32| -> [f32; 3] {
+            let exp = (bits >> 27) as i32 - 24;
+            let m = |shift: u32| ((bits >> shift) & 0x1ff) as f32 * 2f32.powi(exp);
+            [m(0), m(9), m(18)]
+        };
+        fill_2x2(dev, &t, texels);
+
+        let rd = Reader::new(dev, &rig, 4);
+        put_view(
+            dev,
+            &rig,
+            &t,
+            vk::Format::E5B9G9R9_UFLOAT_PACK32,
+            false,
+            1,
+            NullKind::SampledImage,
+        );
+        put_view(
+            dev,
+            &rig,
+            &t,
+            vk::Format::R32_UINT,
+            false,
+            2,
+            NullKind::SampledImage,
+        );
+        rig.heap.write_null(3, NullKind::StorageImage).unwrap();
+        let got = rd.read(dev, &rig, 1, 2, 3);
+        for (i, &bits) in texels.iter().enumerate() {
+            let want = decode(bits);
+            for c in 0..3 {
+                assert_eq!(
+                    f32::from_bits(got[i * 3 + c]),
+                    want[c],
+                    "texel {i} channel {c} through the RGB9E5 view"
+                );
+            }
+            assert_eq!(got[12 + i], bits, "texel {i} through the R32_UINT view");
+        }
+        assert_eq!(decode(texels[0]), [0.5, 0.25, 0.75], "the test's decode");
+        assert_eq!(decode(texels[3]), [511.0 / 512.0, 1.0 / 512.0, 0.0]);
+        rd.destroy(dev);
+        rig.end(dev, vec![t]);
+        k.vvl_check().unwrap();
     }
 
     #[test]
     #[ignore = "WP-11: not built yet (vk_gpu; t3-OK)"]
     fn vk_gpu_upload_and_readback_round_trip_linear_and_tiled() {
-        todo!("WP-11")
+        // Title bytes -> detile -> staging ring -> image -> down ring -> re-tile
+        // -> title bytes, for a linear texture and a 64 KiB-tiled one, each an
+        // array of two chains of several mips (the tiled one has a mip tail and
+        // more than one block). The second title buffer equals the first.
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let rig = Rig::new(dev, "roundtrip", 4 << 20, 2);
+        let cases = [
+            subject(formats::Swizzle::LINEAR, 33, 17, 4, 2),
+            subject(formats::Swizzle::SW_64KB_S, 300, 200, 6, 2),
+        ];
+        let mut textures = Vec::new();
+        for (n, s) in cases.iter().enumerate() {
+            let t = rig.create(dev, n as u32 + 1, &s.desc);
+            rig.flush_prelude(dev);
+            let count = s.desc.source.as_ref().unwrap().subresources.len() as u32;
+            let all: Vec<u32> = (0..count).collect();
+            let mut rec = rig.recorder(dev);
+            let rest = record_upload(&mut rec, &rig.ring, &t, &all).unwrap();
+            assert!(
+                rest.is_empty(),
+                "case {n}: the ring holds it all, got {rest:?} back"
+            );
+            let recorded = rec.finish().unwrap();
+            assert!(
+                !recorded.staged.is_empty(),
+                "case {n}: the upload's tickets went to the recorder (hold)"
+            );
+            let tickets = rig.run(dev, recorded);
+            rig.release(&tickets);
+            read_back_and_compare(&rig, dev, &t, s);
+            textures.push(t);
+        }
+        rig.end(dev, textures);
+        k.vvl_check().unwrap();
+    }
+
+    #[test]
+    #[ignore = "WP-11: not built yet (vk_gpu; t3-OK)"]
+    fn vk_gpu_create_registers_the_source_range_and_retire_forgets_it() {
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let rig = Rig::new(dev, "register", 1 << 20, 1);
+        let s = subject(formats::Swizzle::LINEAR, 33, 17, 4, 2);
+        let src = s.desc.source.clone().unwrap();
+        let mips = s.desc.mips;
+        let with_source = TextureId(1);
+        let plain = TextureId(2);
+        let present = |id: TextureId| {
+            for l in 0..mips {
+                rig.policy.set_present(id, l, true);
+            }
+        };
+
+        let t = rig.create(dev, 1, &s.desc);
+        assert!(rig.prelude.pending() >= 1, "the creation prelude is queued");
+        assert_eq!(rig.engine.textures.len(), 1);
+        // The engine reports the id over every subresource's bytes (the watch
+        // covers them all), and not below the texture.
+        for (i, &(off, len)) in src.subresources.iter().enumerate() {
+            let r = Range::new(src.address + off, len);
+            assert_eq!(
+                rig.engine.textures.over(r),
+                vec![(with_source, r)],
+                "subresource {i}"
+            );
+        }
+        let end = src.subresources.iter().map(|&(o, l)| o + l).max().unwrap();
+        assert!(
+            rig.engine
+                .textures
+                .over(Range::new(src.address - 4096, 4096))
+                .is_empty(),
+            "nothing watched below the texture"
+        );
+        assert!(
+            rig.engine
+                .textures
+                .over(Range::new(src.address + end + (1 << 20), 4096))
+                .is_empty(),
+            "nothing watched far above it"
+        );
+        // The residency policy tracks its levels: all present, it wants the
+        // finest. An id it was never told about wants nothing.
+        present(with_source);
+        assert_eq!(rig.policy.wanted(with_source), Some(0));
+        present(plain);
+        assert_eq!(rig.policy.wanted(plain), None);
+
+        // A texture without a Source registers nothing, with either.
+        let mut no_source = s.desc.clone();
+        no_source.source = None;
+        let t2 = rig.create(dev, 2, &no_source);
+        rig.flush_prelude(dev);
+        assert_eq!(
+            rig.engine.textures.len(),
+            1,
+            "no watch for a texture with no Source"
+        );
+        present(plain);
+        assert_eq!(rig.policy.wanted(plain), None, "no levels tracked for it");
+        rig.retire(t2, 3);
+        assert_eq!(rig.engine.textures.len(), 1, "retiring it leaves the other");
+        assert_eq!(rig.policy.wanted(with_source), Some(0));
+
+        // Retire forgets both at once, long before the image goes.
+        rig.retire(t, 7);
+        assert!(rig.engine.textures.is_empty());
+        let r = Range::new(src.address, 1);
+        assert!(rig.engine.textures.over(r).is_empty());
+        present(with_source);
+        assert_eq!(rig.policy.wanted(with_source), None, "the policy forgot it");
+        assert!(
+            rig.in_use() > 0,
+            "the image's place is not freed before `last`"
+        );
+        rig.end(dev, vec![]);
+        k.vvl_check().unwrap();
+    }
+
+    #[test]
+    #[ignore = "WP-11: not built yet (vk_gpu; t3-OK)"]
+    fn vk_gpu_upload_past_an_almost_full_ring_returns_the_rest_and_a_later_call_finishes() {
+        // One 64 KiB slab with 56 KiB taken: the 16 KiB first mip (and with it
+        // some others) cannot be staged. The call returns them (`Ok`, not an
+        // error), the ring counts a refusal, and once the filler and the
+        // first batch are released a second call stages the rest.
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let rig = Rig::new(dev, "exhaust", 64 << 10, 1);
+        let s = subject(formats::Swizzle::LINEAR, 64, 64, 4, 1);
+        let t = rig.create(dev, 1, &s.desc);
+        rig.flush_prelude(dev);
+        let all: Vec<u32> = (0..4).collect();
+
+        let filler = rig.ring.take(Direction::Up, 56 << 10, 256).unwrap();
+        let before = rig.ring.counts()[0].1;
+        let mut rec = rig.recorder(dev);
+        let rest = record_upload(&mut rec, &rig.ring, &t, &all).unwrap();
+        assert!(!rest.is_empty(), "8 KiB of ring cannot take a 16 KiB mip");
+        assert!(
+            rest.contains(&0),
+            "the 16 KiB mip is among those not done: {rest:?}"
+        );
+        let mut sorted = rest.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), rest.len(), "each at most once: {rest:?}");
+        assert!(
+            rest.iter().all(|i| all.contains(i)),
+            "only ones asked for: {rest:?}"
+        );
+        assert!(
+            rig.ring.counts()[0].1 > before,
+            "the ring refused (Exhausted, counted)"
+        );
+        let first = rec.finish().unwrap();
+        let done = all.len() - rest.len();
+        assert_eq!(
+            first.staged.is_empty(),
+            done == 0,
+            "tickets exactly when something was staged ({done} done)"
+        );
+        let tickets = rig.run(dev, first);
+        rig.release(&tickets);
+        rig.ring.cancel(&[filler.ticket]);
+
+        let mut rec = rig.recorder(dev);
+        let rest2 = record_upload(&mut rec, &rig.ring, &t, &rest).unwrap();
+        assert!(rest2.is_empty(), "the later call finishes them: {rest2:?}");
+        let second = rec.finish().unwrap();
+        assert!(!second.staged.is_empty());
+        let tickets = rig.run(dev, second);
+        rig.release(&tickets);
+        // Every subresource made it, the early ones and the late ones.
+        read_back_and_compare(&rig, dev, &t, &s);
+        rig.end(dev, vec![t]);
+        k.vvl_check().unwrap();
+    }
+
+    #[test]
+    #[ignore = "WP-11: not built yet (vk_gpu; t3-OK)"]
+    fn vk_gpu_retire_nulls_its_heap_slots_first_and_frees_after_last() {
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let rig = Rig::new(dev, "retire", 1 << 20, 1);
+        let usage = vk::ImageUsageFlags::SAMPLED
+            | vk::ImageUsageFlags::STORAGE
+            | vk::ImageUsageFlags::TRANSFER_DST;
+        let t = rig.create(dev, 1, &r32_desc(usage));
+        rig.flush_prelude(dev);
+        const V: u32 = 0xA1B2_C3D4;
+        fill_2x2(dev, &t, [V, 0, 0, 0]);
+
+        // Slot 1 reads the texture as a sampled image, slot 2 as a storage
+        // image; slot 3 is a null sampled image the program reads as floats.
+        let rd = Reader::new(dev, &rig, 4);
+        put_view(
+            dev,
+            &rig,
+            &t,
+            vk::Format::R32_UINT,
+            false,
+            1,
+            NullKind::SampledImage,
+        );
+        put_view(
+            dev,
+            &rig,
+            &t,
+            vk::Format::R32_UINT,
+            true,
+            2,
+            NullKind::StorageImage,
+        );
+        rig.heap.write_null(3, NullKind::SampledImage).unwrap();
+        let live = rd.read(dev, &rig, 3, 1, 2);
+        assert_eq!((live[12], live[16]), (V, V), "both slots read the texel");
+        assert_eq!(rig.views.counts().0, 2, "two views of the image");
+
+        let size = t.place.size;
+        assert!(size > 0);
+        let held = rig.in_use();
+        assert!(held >= size);
+        rig.retire(t, 5);
+
+        // Back from `retire`, nothing has run on the card side yet: the slots
+        // already read as nulls (of their own kinds: the program would
+        // misread a null of another), the image's place is still held.
+        let gone = rd.read(dev, &rig, 3, 1, 2);
+        assert_eq!(
+            (gone[12], gone[16]),
+            (0, 0),
+            "both slots were nulled before the image goes"
+        );
+        assert_eq!(rig.views.counts().0, 0, "the image's views left the cache");
+        assert!(
+            rig.retired.pending() > 0,
+            "the image and its views wait for `last`"
+        );
+        assert_eq!(rig.in_use(), held, "the place is still held");
+        assert_eq!(rig.retired.reached(e(4)), 0, "epoch 4 has not passed 5");
+        assert_eq!(rig.in_use(), held, "still held at epoch 4");
+        assert!(rig.retired.reached(e(5)) >= 1, "epoch 5 has");
+        assert_eq!(rig.retired.pending(), 0);
+        assert_eq!(rig.in_use(), held - size, "the place is free after `last`");
+        rd.destroy(dev);
+        rig.end(dev, vec![]);
+        k.vvl_check().unwrap();
     }
 }
