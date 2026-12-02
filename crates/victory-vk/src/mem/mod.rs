@@ -20,8 +20,10 @@
 
 pub mod bar;
 pub mod coalesce;
+pub mod copyback;
 pub mod host_import;
 pub mod image_arena;
+pub mod release;
 pub mod residency;
 pub mod sparse;
 pub mod staging;

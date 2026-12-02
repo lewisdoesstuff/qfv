@@ -44,7 +44,8 @@
 //!   `SetEventOnCompletion` events: from the timeline when the value's
 //!   signal epoch is known, else by watching the slot (a wait registered
 //!   before its `Signal`).
-//! - **Copy-backs** (S9): [`CopyBack`] is the engine's `CopyBackExec`: one
+//! - **Copy-backs** (S9): `mem::copyback::CopyBack` (vk-mem, through
+//!   [`SubmitHandle`]) is the engine's `CopyBackExec`: one
 //!   card item on the graphics queue, ordered after every submission that
 //!   holds pushes for those pages: `push_first` runs, then the fetch pages
 //!   into the down ring; wait for `after` and the copy; write the bytes into
@@ -234,11 +235,11 @@ impl FenceSlab {
     }
 }
 
-/// What the submitter works with (the backend's shared pieces).
+/// What the submitter works with (the backend's shared pieces). The memory
+/// half of a release (engine, staging, sparse) is vk-mem's
+/// [`crate::mem::release::MemRelease`].
 pub struct SubmitDeps {
-    pub engine: Arc<victory_mem::Engine>,
-    pub staging: Arc<crate::mem::staging::StagingRing>,
-    pub sparse: Arc<std::sync::Mutex<crate::mem::sparse::SparsePool>>,
+    pub mem: crate::mem::release::MemRelease,
     pub prelude: Arc<crate::sync::Prelude>,
     pub arenas: Arc<CmdArenaPool>,
     pub writer: Arc<ValueWriter>,
@@ -317,9 +318,9 @@ impl Submitter {
         todo!("vk-lead (hard seam)")
     }
 
-    /// The engine's copy-back executor (registered once with
-    /// `engine.set_copy_back`).
-    pub fn copy_back(&self) -> CopyBack {
+    /// A handle on the submitter's queues for work outside the title's
+    /// order (copy-back, S9: `mem::copyback::CopyBack::new`).
+    pub fn handle(&self) -> SubmitHandle {
         todo!("vk-lead (hard seam)")
     }
 
@@ -329,13 +330,35 @@ impl Submitter {
     }
 }
 
-/// S9: the engine's `CopyBackExec` (see the module notes).
-pub struct CopyBack {
-    // (vk-lead: a handle to the submitter's queue state)
+/// The submitter's queues, shared (cheap to clone): what copy-back needs.
+#[derive(Clone)]
+pub struct SubmitHandle {
+    // (vk-lead: an Arc of the submitter's queue state)
 }
 
-impl victory_mem::guard::CopyBackExec for CopyBack {
-    fn copy_back(&self, plan: &victory_mem::own::CopyBackPlan) -> bool {
+impl SubmitHandle {
+    /// One card item outside the title's order: `record` fills a command
+    /// buffer, submitted on `queue` once every queue has reached `after`
+    /// (a timeline wait, no host wait). Returns the epoch it signals. Safe
+    /// from a title thread; it never waits for held title work.
+    pub fn run_item(
+        &self,
+        dev: &Device,
+        queue: QueueKind,
+        after: GpuEpoch,
+        record: &mut dyn FnMut(vk::CommandBuffer),
+    ) -> Result<GpuEpoch> {
+        todo!("vk-lead (hard seam)")
+    }
+
+    /// Blocks until every queue reaches `e` (`Ok(false)` on timeout).
+    pub fn wait_epoch(&self, dev: &Device, e: GpuEpoch, timeout_ns: u64) -> Result<bool> {
+        todo!("vk-lead (hard seam)")
+    }
+
+    /// The epoch every queue has submitted up to (reserved values included):
+    /// what copy-back orders after when the engine names no epoch.
+    pub fn submitted(&self) -> GpuEpoch {
         todo!("vk-lead (hard seam)")
     }
 }
