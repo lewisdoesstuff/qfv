@@ -55,6 +55,7 @@ pub mod log;
 pub mod own;
 pub mod page;
 pub mod platform;
+pub mod resid;
 pub mod table;
 pub mod texidx;
 
@@ -64,6 +65,7 @@ pub use engine::{Engine, SubmissionPlan};
 pub use log::{Drained, Producer, WriteLog};
 pub use own::{CopyBackPlan, Owner, OwnershipTable, PushPlan, Reclaimable};
 pub use page::{Backing, Bind, NewlyNamed, PageTable};
+pub use resid::ResidencyPolicy;
 pub use table::{ArenaCounters, ArenaId, RangeTable};
 pub use texidx::TextureIndex;
 

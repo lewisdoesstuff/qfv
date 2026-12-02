@@ -64,4 +64,40 @@ mod tests {
         assert_eq!(r.section_bytes + r.texture_bytes, 9);
         assert!(r.section_bytes <= 5);
     }
+
+    #[test]
+    #[ignore = "WP-20: not built yet"]
+    fn cold_sections_go_before_textures_and_never_more_than_is_cold() {
+        let b = Budget {
+            device_budget: 1000,
+            device_usage: 1000,
+            ..Default::default()
+        };
+        // 100 over 0.9: sections first (they refill from CPU memory, which
+        // is cheaper than re-uploading and re-detiling a level).
+        assert_eq!(
+            b.reclaim(0.9, 300, 300),
+            Reclaim {
+                section_bytes: 100,
+                texture_bytes: 0
+            }
+        );
+        assert_eq!(
+            b.reclaim(0.9, 30, 300),
+            Reclaim {
+                section_bytes: 30,
+                texture_bytes: 70
+            }
+        );
+        // Not enough cold memory: give back all of it, no more.
+        assert_eq!(
+            b.reclaim(0.9, 10, 20),
+            Reclaim {
+                section_bytes: 10,
+                texture_bytes: 20
+            }
+        );
+        // No budget figure: nothing (never act on a zero budget).
+        assert_eq!(Budget::default().reclaim(0.9, 10, 10), Reclaim::default());
+    }
 }
