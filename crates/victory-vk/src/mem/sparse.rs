@@ -70,10 +70,103 @@ pub struct SparsePool {
     /// One bit per pool page: bound to real backing now (as of the binds
     /// queued so far).
     real: Vec<u64>,
-    /// Queued binds, in order (adjacent runs merged).
-    queue: Vec<vk::SparseMemoryBind>,
+    /// Queued binds (last bind of a page wins; adjacent runs merged).
+    queue: BindQueue,
     /// Whether a queued bind landed on a page that had real backing.
     remap: bool,
+}
+
+/// One queued run: `size` bytes of the pool from the key, onto `memory` from
+/// `memory_offset`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Run {
+    size: u64,
+    memory: vk::DeviceMemory,
+    memory_offset: u64,
+}
+
+/// The binds of one batch, as disjoint runs by pool offset. A bind of a page
+/// that a queued run covers replaces that page's part of it (the run splits),
+/// so the batch holds at most one bind per page and the order in which the
+/// card applies them doesn't matter.
+#[derive(Default)]
+struct BindQueue {
+    runs: std::collections::BTreeMap<u64, Run>,
+}
+
+impl BindQueue {
+    fn is_empty(&self) -> bool {
+        self.runs.is_empty()
+    }
+
+    /// Queues pool page `off` (a multiple of `PAGE`) onto `memory` at
+    /// `memory_offset`, replacing an earlier bind of that page.
+    fn set(&mut self, off: u64, memory: vk::DeviceMemory, memory_offset: u64) {
+        // Cut the page out of the run that covers it, if any.
+        if let Some((&start, &run)) = self.runs.range(..=off).next_back() {
+            let end = start + run.size;
+            if end > off {
+                self.runs.remove(&start);
+                if start < off {
+                    self.runs.insert(
+                        start,
+                        Run {
+                            size: off - start,
+                            ..run
+                        },
+                    );
+                }
+                if off + PAGE < end {
+                    self.runs.insert(
+                        off + PAGE,
+                        Run {
+                            size: end - off - PAGE,
+                            memory_offset: run.memory_offset + (off + PAGE - start),
+                            ..run
+                        },
+                    );
+                }
+            }
+        }
+        // Join the runs before and after when they continue onto the same
+        // backing.
+        let mut start = off;
+        let mut new = Run {
+            size: PAGE,
+            memory,
+            memory_offset,
+        };
+        if let Some((&s, &p)) = self.runs.range(..off).next_back() {
+            if s + p.size == off && p.memory == memory && p.memory_offset + p.size == memory_offset
+            {
+                self.runs.remove(&s);
+                start = s;
+                new = Run {
+                    size: p.size + PAGE,
+                    ..p
+                };
+            }
+        }
+        if let Some(&n) = self.runs.get(&(off + PAGE)) {
+            if n.memory == memory && memory_offset + PAGE == n.memory_offset {
+                self.runs.remove(&(off + PAGE));
+                new.size += n.size;
+            }
+        }
+        self.runs.insert(start, new);
+    }
+
+    /// Moves the runs, by address, into `out` as Vulkan binds.
+    fn drain_into(&mut self, out: &mut Vec<vk::SparseMemoryBind>) {
+        out.clear();
+        out.extend(std::mem::take(&mut self.runs).into_iter().map(|(off, r)| {
+            vk::SparseMemoryBind::default()
+                .resource_offset(off)
+                .size(r.size)
+                .memory(r.memory)
+                .memory_offset(r.memory_offset)
+        }));
+    }
 }
 
 /// `vkAllocateMemory` with the device-address flag every pool allocation
@@ -236,7 +329,7 @@ impl SparsePool {
             blocks: Vec::new(),
             free: Vec::new(),
             real: vec![0; (POOL_PAGES / 64) as usize],
-            queue: Vec::new(),
+            queue: BindQueue::default(),
             remap: false,
         };
         // From here `pool` owns the handles: an error path destroys it.
@@ -340,9 +433,11 @@ impl SparsePool {
         Ok(())
     }
 
-    /// Queues the engine's binds, in order (a later bind of an address wins).
-    /// `to: None` binds the zero page. Whether a bind is a remap is judged
-    /// against the binds queued before it.
+    /// Queues the engine's binds, in order. A later bind of a page replaces
+    /// an earlier queued one of it, in the same call or an earlier one (the
+    /// batch holds one bind per page). `to: None` binds the zero page.
+    /// Whether a bind is a remap is judged per page against the binds queued
+    /// before it.
     pub fn bind(&mut self, binds: &[Bind]) {
         for b in binds {
             let off =
@@ -363,23 +458,7 @@ impl SparsePool {
                     (self.zero, 0)
                 }
             };
-            // A run of consecutive pages onto consecutive backing is one bind.
-            if let Some(last) = self.queue.last_mut() {
-                if last.memory == memory
-                    && last.resource_offset + last.size == off
-                    && last.memory_offset + last.size == memory_offset
-                {
-                    last.size += PAGE;
-                    continue;
-                }
-            }
-            self.queue.push(
-                vk::SparseMemoryBind::default()
-                    .resource_offset(off)
-                    .size(PAGE)
-                    .memory(memory)
-                    .memory_offset(memory_offset),
-            );
+            self.queue.set(off, memory, memory_offset);
         }
     }
 
@@ -402,9 +481,11 @@ impl SparsePool {
     /// nothing queued (the value is reserved). When the batch holds a remap
     /// it waits on `slot.readers` first; otherwise it waits on nothing.
     pub fn flush(&mut self, dev: &Device, slot: &TransferSlot) -> Result<()> {
+        let mut binds = Vec::new();
+        self.queue.drain_into(&mut binds);
         let bb = [vk::SparseBufferMemoryBindInfo::default()
             .buffer(self.buffer)
-            .binds(&self.queue)];
+            .binds(&binds)];
         let wait = [slot.readers[0].0, slot.readers[1].0];
         let wait_values = [slot.readers[0].1, slot.readers[1].1];
         let signal = [slot.semaphore];
@@ -412,7 +493,7 @@ impl SparsePool {
         let mut timeline =
             vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&signal_values);
         let mut info = vk::BindSparseInfo::default().signal_semaphores(&signal);
-        if !self.queue.is_empty() {
+        if !binds.is_empty() {
             info = info.buffer_binds(&bb);
         }
         if self.remap {
@@ -429,7 +510,6 @@ impl SparsePool {
         };
         // Sent or failed, the batch is spent (the value is reserved either
         // way; a failure is fatal to the release).
-        self.queue.clear();
         self.remap = false;
         sent.map_err(|r| Error::vk("vkQueueBindSparse", r))
     }
@@ -723,5 +803,233 @@ mod tests {
         assert_eq!(seen.len(), n, "a backing was handed out twice");
         p.reclaim(&seen);
         k.vvl_check().unwrap();
+    }
+
+    /// WP-M8b: within one batch the later bind of a page wins, whether the
+    /// earlier one stands alone or sits inside a merged run.
+    #[test]
+    fn vk_gpu_a_later_bind_in_the_same_batch_wins() {
+        let Some(k) = Kit::for_test() else { return };
+        let mut p = pool(k);
+        let (t, g, c) = (
+            Timeline::new(&k.dev).unwrap(),
+            Timeline::new(&k.dev).unwrap(),
+            Timeline::new(&k.dev).unwrap(),
+        );
+        // Plenty of backings, so four of them are consecutive pages of a block.
+        let got: Vec<Backing> = p
+            .back(
+                &k.dev,
+                &(0..2 * BLOCK_PAGES).map(|i| page(7, i)).collect::<Vec<_>>(),
+            )
+            .unwrap()
+            .into_iter()
+            .map(|(_, b)| b)
+            .collect();
+        let set: std::collections::HashSet<(u32, u32)> =
+            got.iter().map(|b| (b.block, b.page)).collect();
+        let first = got
+            .iter()
+            .find(|b| (1..4).all(|i| set.contains(&(b.block, b.page + i))))
+            .expect("four consecutive backings");
+        let run: Vec<Backing> = (0..4)
+            .map(|i| Backing {
+                block: first.block,
+                page: first.page + i,
+            })
+            .collect();
+        let others: Vec<Backing> = got.iter().copied().filter(|b| !run.contains(b)).collect();
+        let (d, e0, e1) = (others[0], others[1], others[2]);
+
+        // Mark every backing through addresses of its own.
+        let (a, b, v) = (
+            POOL_BASE + (13 << 30),
+            POOL_BASE + (14 << 30),
+            POOL_BASE + (15 << 30),
+        );
+        let marks: Vec<(Backing, u32)> = run
+            .iter()
+            .copied()
+            .zip(0x100..)
+            .chain([(d, 0xD0), (e0, 0xE0), (e1, 0xE1)])
+            .collect();
+        let binds: Vec<Bind> = marks
+            .iter()
+            .enumerate()
+            .map(|(i, &(to, _))| Bind {
+                va: a + i as u64 * 2 * PAGE,
+                to: Some(to),
+            })
+            .collect();
+        p.bind(&binds);
+        p.flush(&k.dev, &slot(k, &t, 1, (&g, 0), (&c, 0))).unwrap();
+        assert!(t.wait(&k.dev, 1, SECOND).unwrap());
+        for (bind, &(_, w)) in binds.iter().zip(&marks) {
+            fill(k, &p, bind.va + 0x100, 16, w);
+        }
+
+        // One batch: the four-page run, its third page rebound to `d`; and
+        // a page bound to `e0`, then to `e1`.
+        let run_binds: Vec<Bind> = (0..4)
+            .map(|i| Bind {
+                va: b + i * PAGE,
+                to: Some(run[i as usize]),
+            })
+            .collect();
+        p.bind(&run_binds);
+        assert_eq!(p.queue.runs.len(), 1, "the run merged");
+        p.bind(&[
+            Bind {
+                va: b + 2 * PAGE,
+                to: Some(d),
+            },
+            Bind {
+                va: v,
+                to: Some(e0),
+            },
+            Bind {
+                va: v,
+                to: Some(e1),
+            },
+        ]);
+        // [c0 c1] [d] [c3] and [e1]: nothing of the replaced binds is left.
+        assert_eq!(p.queue.runs.len(), 4);
+        p.flush(&k.dev, &slot(k, &t, 2, (&g, 0), (&c, 0))).unwrap();
+        assert!(t.wait(&k.dev, 2, SECOND).unwrap());
+        for (i, w) in [0x100, 0x101, 0xD0, 0x103].into_iter().enumerate() {
+            assert_eq!(
+                read(k, &p, b + i as u64 * PAGE + 0x100, 16),
+                word(w, 4),
+                "page {i} of the run"
+            );
+        }
+        assert_eq!(read(k, &p, v + 0x100, 16), word(0xE1, 4), "bound twice");
+
+        // Back to the zero page and release.
+        let zero: Vec<Bind> = binds
+            .iter()
+            .map(|x| x.va)
+            .chain((0..4).map(|i| b + i * PAGE))
+            .chain([v])
+            .map(|va| Bind { va, to: None })
+            .collect();
+        p.bind(&zero);
+        p.flush(&k.dev, &slot(k, &t, 3, (&g, 0), (&c, 0))).unwrap();
+        assert!(t.wait(&k.dev, 3, SECOND).unwrap());
+        p.reclaim(&got);
+        for tl in [t, g, c] {
+            tl.destroy(&k.dev);
+        }
+        k.vvl_check().unwrap();
+    }
+
+    mod queue {
+        use ash::vk::Handle;
+
+        use super::*;
+
+        fn mem(n: u64) -> vk::DeviceMemory {
+            vk::DeviceMemory::from_raw(n)
+        }
+
+        /// (offset, size, memory, memory offset) of each run, in pages.
+        fn runs(q: &BindQueue) -> Vec<(u64, u64, u64, u64)> {
+            q.runs
+                .iter()
+                .map(|(&o, r)| {
+                    (
+                        o / PAGE,
+                        r.size / PAGE,
+                        r.memory.as_raw(),
+                        r.memory_offset / PAGE,
+                    )
+                })
+                .collect()
+        }
+
+        fn set(q: &mut BindQueue, page: u64, memory: u64, at: u64) {
+            q.set(page * PAGE, mem(memory), at * PAGE);
+        }
+
+        #[test]
+        fn vk_cpu_the_later_bind_of_a_page_replaces_the_earlier() {
+            let mut q = BindQueue::default();
+            set(&mut q, 5, 1, 10);
+            set(&mut q, 5, 2, 20);
+            assert_eq!(runs(&q), [(5, 1, 2, 20)]);
+            set(&mut q, 5, 1, 10);
+            set(&mut q, 9, 1, 3);
+            set(&mut q, 5, 3, 0);
+            assert_eq!(runs(&q), [(5, 1, 3, 0), (9, 1, 1, 3)]);
+        }
+
+        #[test]
+        fn vk_cpu_a_page_inside_a_merged_run_splits_it() {
+            let mut q = BindQueue::default();
+            for i in 0..5 {
+                set(&mut q, 100 + i, 1, 40 + i);
+            }
+            assert_eq!(runs(&q), [(100, 5, 1, 40)]);
+            set(&mut q, 102, 2, 7);
+            assert_eq!(runs(&q), [(100, 2, 1, 40), (102, 1, 2, 7), (103, 2, 1, 43)]);
+        }
+
+        #[test]
+        fn vk_cpu_a_page_at_either_end_of_a_run_shortens_it() {
+            let mut q = BindQueue::default();
+            for i in 0..4 {
+                set(&mut q, 10 + i, 1, i);
+            }
+            set(&mut q, 10, 2, 50);
+            set(&mut q, 13, 2, 90);
+            assert_eq!(runs(&q), [(10, 1, 2, 50), (11, 2, 1, 1), (13, 1, 2, 90)]);
+        }
+
+        #[test]
+        fn vk_cpu_rebinding_the_same_backing_joins_the_run_again() {
+            let mut q = BindQueue::default();
+            for i in 0..4 {
+                set(&mut q, 10 + i, 1, i);
+            }
+            set(&mut q, 11, 2, 9);
+            assert_eq!(runs(&q).len(), 3);
+            set(&mut q, 11, 1, 1);
+            assert_eq!(runs(&q), [(10, 4, 1, 0)]);
+        }
+
+        #[test]
+        fn vk_cpu_pages_bound_out_of_order_still_merge() {
+            let mut q = BindQueue::default();
+            set(&mut q, 3, 1, 13);
+            set(&mut q, 1, 1, 11);
+            set(&mut q, 2, 1, 12);
+            set(&mut q, 0, 1, 10);
+            assert_eq!(runs(&q), [(0, 4, 1, 10)]);
+            // Another memory object or a gap in the backing doesn't merge.
+            set(&mut q, 4, 2, 14);
+            set(&mut q, 5, 2, 16);
+            assert_eq!(runs(&q), [(0, 4, 1, 10), (4, 1, 2, 14), (5, 1, 2, 16)]);
+        }
+
+        #[test]
+        fn vk_cpu_draining_hands_out_binds_by_address_and_empties() {
+            let mut q = BindQueue::default();
+            set(&mut q, 8, 1, 0);
+            set(&mut q, 2, 1, 5);
+            let mut out = Vec::new();
+            q.drain_into(&mut out);
+            assert!(q.is_empty());
+            let got: Vec<(u64, u64, u64)> = out
+                .iter()
+                .map(|b| {
+                    (
+                        b.resource_offset / PAGE,
+                        b.size / PAGE,
+                        b.memory_offset / PAGE,
+                    )
+                })
+                .collect();
+            assert_eq!(got, [(2, 1, 5), (8, 1, 0)]);
+        }
     }
 }
