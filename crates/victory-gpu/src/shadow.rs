@@ -7240,6 +7240,18 @@ pub(crate) fn lookup_line(frames: f64) {
         u8::from(lookup_front()),
         found[1]
     );
+    let s = SPAN_COUNTS
+        .each_ref()
+        .map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+    if lookup_spans() || s.iter().any(|&v| v > 0.0) {
+        tracing::info!(
+            "asks for a buffer's host copy per frame by span (VICTORY_LOOKUP_SPANS={}): {:.0} answered by a kept span (before the memory above), of those from the tables {:.0} kept by span, {:.0} with none (a first copy, a buffer sharing its start, a window a buffer reaches into)",
+            u8::from(lookup_spans()),
+            s[0],
+            s[1],
+            s[2]
+        );
+    }
     let c = CHANGES
         .each_ref()
         .map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
@@ -7408,6 +7420,185 @@ thread_local! {
 /// Since the last frame line: asks answered by [`Front`].
 pub(crate) static FRONT_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// `VICTORY_LOOKUP_SPANS` (on by default, `=0` off; in-run A/B; Neon's
+/// layout audit #2, 12-01; run 1049: pool -5.6 +-5.4 thread-ms, 6/6
+/// cycles, wall null, table asks ~17k -> ~1.7k a frame): a thread keeps its last few answers by the span of asks each
+/// one answers, not by the exact (address, length, kind) asked ([`Front`],
+/// [`FOUND`]). Run 1034: of ~105k asks a frame, ~18k missed both and took
+/// the copy tables' lock alone (`buffers`) for a key they had not seen,
+/// with ~1.2 table changes a frame: a new constant offset in a buffer or
+/// window the thread had just found is the same answer.
+///
+/// The span of an answer is what the tables would answer the same:
+/// - a title buffer found at `start` (no other buffer of that start the
+///   scan looks at first): asks from `start` up to the next buffer's start
+///   that end within it;
+/// - a window of memory outside buffers (whole 4 MiB windows, `!fine`, no
+///   buffer over the window): asks with the same window.
+///
+/// Kept as from a count of table changes, and kept past changes that did
+/// not touch the span ([`untouched`]), as the replay cache keeps answers.
+fn lookup_spans() -> bool {
+    crate::toggled!("VICTORY_LOOKUP_SPANS", on)
+}
+
+/// What asks an answer of the tables answers the same: see [`lookup_spans`].
+#[derive(Clone, Copy)]
+struct SpanInfo {
+    /// Asks from `lo` (inclusive) to `hi` (exclusive) ending at `end_max`
+    /// at most, for a buffer; for a window, asks with this window.
+    lo: u64,
+    hi: u64,
+    end_max: u64,
+    window: Option<(u64, u64)>,
+}
+
+impl SpanInfo {
+    fn answers(&self, address: u64, end: u64) -> bool {
+        match self.window {
+            Some(w) => window_of(address, end, WINDOW) == w,
+            None => self.lo <= address && address < self.hi && end <= self.end_max,
+        }
+    }
+
+    /// The title memory a change must not touch for the answer to stand.
+    fn touch(&self) -> (u64, u64) {
+        (self.lo, self.end_max)
+    }
+}
+
+/// [`SpanInfo`] of a title buffer the scan found at `key` (ending at
+/// `end`): none if another buffer of the same start comes first in the
+/// scan's order (an ask with another end could find that one).
+fn buffer_span(
+    map: &BTreeMap<(u64, usize), Entry>,
+    key: (u64, usize),
+    end: u64,
+) -> Option<SpanInfo> {
+    if key.1 != usize::MAX
+        && map
+            .range((key.0, key.1 + 1)..=(key.0, usize::MAX))
+            .next()
+            .is_some()
+    {
+        return None;
+    }
+    let next = map
+        .range((key.0.saturating_add(1), 0)..)
+        .next()
+        .map_or(u64::MAX, |(k, _)| k.0);
+    Some(SpanInfo {
+        lo: key.0,
+        hi: next.min(end),
+        end_max: end,
+        window: None,
+    })
+}
+
+/// [`SpanInfo`] of the window an ask outside buffers gets (whole windows
+/// only): none if a buffer the scan looks at begins in the window or
+/// reaches into it.
+fn window_span(map: &BTreeMap<(u64, usize), Entry>, address: u64, end: u64) -> Option<SpanInfo> {
+    if fine() {
+        return None;
+    }
+    let (start, len) = window_of(address, end, WINDOW);
+    let stop = start.checked_add(len)?;
+    for (&(s, _), e) in map.range(..(stop, 0)).rev().take(64) {
+        if s >= start || e.end > start {
+            return None;
+        }
+    }
+    Some(SpanInfo {
+        lo: start,
+        hi: stop,
+        end_max: stop,
+        window: Some((start, len)),
+    })
+}
+
+/// A kept answer: its span, the copy (weakly), and the count it is from.
+struct Span {
+    info: SpanInfo,
+    shadow: std::sync::Weak<Shadow>,
+    from: u64,
+}
+
+/// Places in a thread's [`Spans`].
+const SPAN_PLACES: usize = 8;
+
+/// A thread's latest answers by span, replaced in turn.
+struct Spans {
+    at: [Option<Span>; SPAN_PLACES],
+    next: usize,
+}
+
+impl Spans {
+    const fn new() -> Self {
+        Spans {
+            at: [const { None }; SPAN_PLACES],
+            next: 0,
+        }
+    }
+
+    /// The copy a kept span answers the ask with, as the tables would
+    /// under `changes`, and the memory it stands on.
+    fn get(&mut self, changes: u64, address: u64, end: u64) -> Option<(Arc<Shadow>, (u64, u64))> {
+        for place in &mut self.at {
+            let Some(span) = place else { continue };
+            if !span.info.answers(address, end) {
+                continue;
+            }
+            let touch = span.info.touch();
+            if span.from != changes {
+                if !untouched(span.from, changes, touch.0, touch.1) {
+                    *place = None;
+                    continue;
+                }
+                span.from = changes;
+            }
+            return span.shadow.upgrade().map(|s| (s, touch));
+        }
+        None
+    }
+
+    fn put(&mut self, changes: u64, info: SpanInfo, shadow: &Arc<Shadow>) {
+        self.at[self.next] = Some(Span {
+            info,
+            shadow: Arc::downgrade(shadow),
+            from: changes,
+        });
+        self.next = (self.next + 1) % SPAN_PLACES;
+    }
+}
+
+thread_local! {
+    static SPANS: std::cell::RefCell<Spans> = const { std::cell::RefCell::new(Spans::new()) };
+    /// The span of the answer [`lookup_tables`] last gave on this thread.
+    static SPAN_OUT: std::cell::Cell<Option<SpanInfo>> = const { std::cell::Cell::new(None) };
+}
+
+/// Since the last frame line: asks answered by a kept span, answers of the
+/// tables kept by span, and answers with none.
+pub(crate) static SPAN_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// [`lookup_tables`] found its answer over `info` (spans on).
+fn span_out(info: Option<SpanInfo>) {
+    SPAN_OUT.with(|s| s.set(info));
+}
+
+/// Notes an ask of a window handed out (as `loose` notes one).
+fn note_window_ask(shadow: &Shadow, address: u64, len: u64) {
+    if shadow.window {
+        shadow.used.store(crate::host::moment(), Ordering::Relaxed);
+        shadow.asked[0].fetch_min(address, Ordering::Relaxed);
+        shadow.asked[1].fetch_max(address.saturating_add(len.max(1)), Ordering::Relaxed);
+        if len <= 1 {
+            shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::upload_watch::at_record(address);
@@ -7415,6 +7606,24 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         return lookup_tables(address, len, any);
     }
     let changes = TABLES_CHANGED.load(Ordering::Acquire);
+    // `VICTORY_LOOKUP_SPANS`: a kept answer whose span holds the ask, with
+    // the count looked at again after the copy is taken (as below).
+    let spans = lookup_spans();
+    if spans {
+        let end = address.saturating_add(len.max(1));
+        if let Some((shadow, touch)) = SPANS.with(|s| s.borrow_mut().get(changes, address, end))
+            && untouched(
+                changes,
+                TABLES_CHANGED.load(Ordering::SeqCst),
+                touch.0,
+                touch.1,
+            )
+        {
+            crate::hot_count::add(&SPAN_COUNTS[0], 1);
+            note_window_ask(&shadow, address, len);
+            return Some(shadow);
+        }
+    }
     // `VICTORY_REPLAY_CACHE` (#2): an answer kept past changes of the
     // tables that did not touch the asked memory; the memory hashed quickly.
     let ranged = crate::replay_cache::on();
@@ -7458,19 +7667,24 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         } else if front {
             FRONT.with(|f| f.borrow_mut().put(changes, key, &shadow));
         }
-        if shadow.window {
-            // As `loose` notes an ask of a window it hands out.
-            shadow.used.store(crate::host::moment(), Ordering::Relaxed);
-            shadow.asked[0].fetch_min(address, Ordering::Relaxed);
-            shadow.asked[1].fetch_max(address.saturating_add(len.max(1)), Ordering::Relaxed);
-            if len <= 1 {
-                shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
-            }
-        }
+        // As `loose` notes an ask of a window it hands out.
+        note_window_ask(&shadow, address, len);
         return Some(shadow);
     }
     crate::hot_count::add(&LOOKUPS[1], 1);
+    if spans {
+        span_out(None);
+    }
     let shadow = lookup_tables(address, len, any)?;
+    if spans {
+        match SPAN_OUT.with(std::cell::Cell::take) {
+            Some(info) => {
+                crate::hot_count::add(&SPAN_COUNTS[1], 1);
+                SPANS.with(|s| s.borrow_mut().put(changes, info, &shadow));
+            }
+            None => crate::hot_count::add(&SPAN_COUNTS[2], 1),
+        }
+    }
     FOUND.with(|f| {
         let f = &mut *f.borrow_mut();
         // (from the count read before the tables were: a change since
@@ -7500,6 +7714,7 @@ fn lookup_tables(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
     // A copy made already is found under the shared lock; one to make (or
     // none) as before, under the lock alone, looked for again.
+    let spans = lookup_spans();
     if buffers_read() {
         let map = BUFFERS.read().unwrap_or_else(|e| e.into_inner());
         let found = map
@@ -7507,14 +7722,22 @@ fn lookup_tables(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             .rev()
             .take(64)
             .find(|(_, e)| e.end >= end)
-            .map(|(_, e)| e.shadow.clone());
+            .map(|(k, e)| (*k, e.end, e.shadow.clone()));
         match found {
-            Some(Some(shadow)) => return Some(shadow),
+            Some((key, found_end, Some(shadow))) => {
+                if spans {
+                    span_out(buffer_span(&map, key, found_end));
+                }
+                return Some(shadow);
+            }
             None => {
+                if spans {
+                    span_out(window_span(&map, address, end));
+                }
                 drop(map);
                 return loose(address, end, len <= 1, any);
             }
-            Some(None) => {}
+            Some((_, _, None)) => {}
         }
     }
     let mut map = buffers();
@@ -7526,6 +7749,9 @@ fn lookup_tables(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         .take(64)
         .find(|(_, e)| e.end >= end)
     else {
+        if spans {
+            span_out(window_span(&map, address, end));
+        }
         drop(map);
         return loose(address, end, len <= 1, any);
     };
@@ -7657,7 +7883,11 @@ fn lookup_tables(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         }
         entry.shadow = Some(shadow);
     }
-    entry.shadow.clone()
+    let (found, found_end) = (entry.shadow.clone(), entry.end);
+    if spans {
+        span_out(buffer_span(&map, key, found_end));
+    }
+    found
 }
 
 /// Titles also use memory outside any buffer object as GPU memory (
@@ -8423,5 +8653,103 @@ mod slice_cut_tests {
         for &c in &cuts[1..threads] {
             assert_eq!((start + c) % piece, 0, "{c:#x}");
         }
+    }
+}
+
+/// `VICTORY_LOOKUP_SPANS`: the span an answer of the tables is kept by
+/// answers exactly the asks the tables' scan would answer the same.
+#[cfg(test)]
+mod span_tests {
+    use super::{BTreeMap, Entry, WINDOW, buffer_span, window_span};
+
+    fn map(entries: &[((u64, usize), u64)]) -> BTreeMap<(u64, usize), Entry> {
+        entries
+            .iter()
+            .map(|&(k, end)| (k, Entry { end, shadow: None }))
+            .collect()
+    }
+
+    /// The scan `lookup_tables` makes: the first of the 64 buffers that
+    /// start at or below the ask, from the highest, that holds its end.
+    fn scan(m: &BTreeMap<(u64, usize), Entry>, address: u64, end: u64) -> Option<(u64, usize)> {
+        m.range(..=(address, usize::MAX))
+            .rev()
+            .take(64)
+            .find(|(_, e)| e.end >= end)
+            .map(|(k, _)| *k)
+    }
+
+    #[test]
+    fn a_buffer_span_answers_what_the_scan_answers_the_same() {
+        // An outer buffer, one nested in it, a third after a gap.
+        let m = map(&[
+            ((0x1_0000, 1), 0x9_0000),
+            ((0x4_0000, 2), 0x5_0000),
+            ((0xa_0000, 3), 0xb_0000),
+        ]);
+        let mut checked = 0;
+        for &(address, len) in &[
+            (0x1_0100, 0x40),
+            (0x2_0000, 0x100),
+            (0x3_ff00, 0x100),
+            (0x4_0010, 0x10),
+            (0x4_ff00, 0x100),
+            (0x5_0000, 0x10),
+            (0x8_fff0, 0x10),
+        ] {
+            let end = address + len;
+            let Some(key) = scan(&m, address, end) else {
+                continue;
+            };
+            let span = buffer_span(&m, key, m[&key].end).expect("a span");
+            // Every ask the span answers, the scan answers with the same buffer.
+            for probe in (0..0xc_0000u64).step_by(0x800) {
+                for plen in [1u64, 0x10, 0x100, 0x4000] {
+                    if span.answers(probe, probe + plen) {
+                        assert_eq!(
+                            scan(&m, probe, probe + plen),
+                            Some(key),
+                            "{probe:#x}+{plen:#x} under {key:?}"
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 100);
+        // The outer buffer's span stops at the nested one's start.
+        let outer = buffer_span(&m, (0x1_0000, 1), 0x9_0000).unwrap();
+        assert!(outer.answers(0x3_ff00, 0x4_0000));
+        assert!(!outer.answers(0x4_0000, 0x4_0010));
+    }
+
+    #[test]
+    fn a_buffer_sharing_its_start_and_scanned_first_gives_no_span() {
+        let m = map(&[((0x1_0000, 1), 0x2_0000), ((0x1_0000, 2), 0x1_8000)]);
+        // An ask ending past 0x1_8000 finds (0x1_0000, 1); a shorter one would
+        // find (0x1_0000, 2) first: no span for the first.
+        assert_eq!(scan(&m, 0x1_0000, 0x1_9000), Some((0x1_0000, 1)));
+        assert!(buffer_span(&m, (0x1_0000, 1), 0x2_0000).is_none());
+        assert!(buffer_span(&m, (0x1_0000, 2), 0x1_8000).is_some());
+    }
+
+    #[test]
+    fn a_window_span_needs_no_buffer_over_the_window() {
+        let w = WINDOW;
+        let m = map(&[((w * 3 + 0x100, 1), w * 3 + 0x200)]);
+        // Window 1: clear.
+        let span = window_span(&m, w + 0x40, w + 0x80).expect("a span");
+        assert!(span.answers(w + 0x10_0000, w + 0x10_0100));
+        assert!(!span.answers(w * 2 + 0x10, w * 2 + 0x20));
+        for probe in (w..2 * w).step_by(0x1_0000) {
+            if span.answers(probe, probe + 0x10) {
+                assert_eq!(scan(&m, probe, probe + 0x10), None);
+            }
+        }
+        // Window 3 holds a buffer: no span.
+        assert!(window_span(&m, w * 3 + 0x1000, w * 3 + 0x1010).is_none());
+        // A buffer below that reaches into window 2: no span.
+        let m = map(&[((w * 2 - 0x100, 1), w * 2 + 0x100)]);
+        assert!(window_span(&m, w * 2 + 0x1000, w * 2 + 0x1010).is_none());
     }
 }

@@ -452,14 +452,16 @@ pub(crate) struct State {
     host_heaps: [usize; 2],
     /// Tables made afresh in this list: (table, slot count, hash of the
     /// contents) → first dynamic slot, and with
-    /// `crate::once_per_list::table_hash` the records, compared on a hit.
-    fresh_tables: std::collections::HashMap<(u64, u32, u128), (u32, Vec<[u32; 3]>)>,
+    /// `crate::once_per_list::table_hash` the records, compared on a hit;
+    /// and the table's [`Settled`] tag (`VICTORY_AGAIN_SETTLED`).
+    fresh_tables:
+        std::collections::HashMap<(u64, u32, u128), (u32, Vec<[u32; 3]>, Option<Settled>)>,
     /// `fresh_tables` with `VICTORY_TABLES_TIGHT` ([`tables_tight`]): the
     /// same, hashed by a mix of the key's words (its third is a content
     /// hash already) rather than SipHash.
     fresh_tight: std::collections::HashMap<
         (u64, u32, u128),
-        (u32, Vec<[u32; 3]>),
+        (u32, Vec<[u32; 3]>, Option<Settled>),
         std::hash::BuildHasherDefault<TightHash>,
     >,
     /// Of them, large ones by table (`VICTORY_LARGE_TABLES=1`): the records
@@ -3364,13 +3366,13 @@ impl State {
                 let _site = crate::readable_once::at_site(1);
                 match &mut into {
                     Into::List(list) => {
-                        readable(list, sampled.kind, view, Some(index));
+                        readable(list, sampled.kind, view, Some(index), None);
                     }
                     Into::Ahead(batch) => {
                         let Some(list) = batch.list() else {
                             return;
                         };
-                        readable(list, sampled.kind, view, Some(index));
+                        readable(list, sampled.kind, view, Some(index), None);
                         if let (Some(handle), Some((_, key))) = (heap.record(index), &record) {
                             batch.publish(index, handle, *key);
                         }
@@ -4227,7 +4229,15 @@ impl State {
         if let Some(view) = made {
             #[cfg(feature = "diagnostics")]
             let _site = crate::readable_once::at_site(4);
-            readable(list, u.kind, &view, Some(index));
+            readable(
+                list,
+                u.kind,
+                &view,
+                Some(index),
+                Some(crate::descriptor::record_key(
+                    crate::descriptor::record_words(handle),
+                )),
+            );
             // `VICTORY_DRAW_LOG_CHECK`: the walk's read, for the card's marks.
             crate::record_textures::walked(&view);
             // Up to date by this draw: not the texture pass's to make.
@@ -4784,28 +4794,60 @@ impl State {
             } else {
                 self.fresh_tables.get(&key)
             };
-            let hit = found
-                .filter(|(_, was)| !quick || *was == *records)
-                .map(|&(first, _)| first)
-                .or_else(|| {
-                    let made = self.large_tables.get(&table).filter(|_| large)?;
-                    crate::large_tables::shared(made, &records[..read as usize])
-                });
+            let found = found.filter(|(_, was, _)| !quick || *was == *records);
+            // `VICTORY_AGAIN_SETTLED`: the tag the table settled with, from
+            // the value the lookup loaded (none for large tables' sharing).
+            let tag = found.and_then(|&(_, _, tag)| tag);
+            let cached = found.is_some();
+            let hit = found.map(|&(first, _, _)| first).or_else(|| {
+                let made = self.large_tables.get(&table).filter(|_| large)?;
+                crate::large_tables::shared(made, &records[..read as usize])
+            });
             drop(key_span);
             if let Some(first) = hit {
                 budget!(TabHit);
                 let resolved = fc_replay.then(|| self.resolved.entry(key).or_default());
                 let title_first = heap.index(table).filter(|first| first + n <= host.slots());
-                table_again(
-                    list,
-                    table,
-                    n,
-                    entries,
-                    &selected,
-                    resolved,
-                    &records,
-                    title_first,
-                );
+                let settling =
+                    (settled_on() && cached).then(|| Settled::now(list, entries, &selected));
+                let skip = match (settling, tag) {
+                    (Some(now), Some(was)) => settled_match(&now, &was),
+                    (Some(_), None) => {
+                        settled_count(SettledCount::NoTag);
+                        false
+                    }
+                    _ => false,
+                };
+                if skip && !settled_verify() {
+                    settled_count(SettledCount::Skipped);
+                    table_again_constants(list, table, n, resolved, &records);
+                } else {
+                    let pure = settling.map(|_| PURE.replace(true));
+                    table_again(
+                        list,
+                        table,
+                        n,
+                        entries,
+                        &selected,
+                        resolved,
+                        &records,
+                        title_first,
+                    );
+                    if let Some(before) = pure {
+                        let pure = PURE.replace(before);
+                        if skip {
+                            // Verify: the skipped calls would all have
+                            // passed over.
+                            settled_count(if pure {
+                                SettledCount::Verified
+                            } else {
+                                SettledCount::Mismatch
+                            });
+                        } else {
+                            self.settle(key, tight, list, settling, pure);
+                        }
+                    }
+                }
                 made.push((slot, host.table_offset(first)));
                 continue;
             }
@@ -4843,7 +4885,11 @@ impl State {
                     false
                 };
             if keep && large {
-                let value = (base, if quick { records.to_vec() } else { Vec::new() });
+                let value = (
+                    base,
+                    if quick { records.to_vec() } else { Vec::new() },
+                    None,
+                );
                 if tight {
                     self.fresh_tight.insert(key, value);
                 } else {
@@ -4854,7 +4900,7 @@ impl State {
                     .or_default()
                     .push((records.keep(), first));
             } else if keep {
-                let value = (base, if quick { records.keep() } else { Vec::new() });
+                let value = (base, if quick { records.keep() } else { Vec::new() }, None);
                 if tight {
                     self.fresh_tight.insert(key, value);
                 } else {
@@ -4950,7 +4996,11 @@ impl State {
                         );
                     }
                 }
-                match crate::descriptor::view(table + u64::from(k) * 32) {
+                // (With the view's 8-byte key, of the same read of the slot:
+                // `VICTORY_TABLE_KEY8`'s kept views are found by it.)
+                let keyed = crate::descriptor::view_keyed(table + u64::from(k) * 32);
+                let key = keyed.as_ref().map(|(key, _)| *key);
+                match keyed.map(|(_, view)| view) {
                     Some(View::Constant(address, size)) => {
                         // Read where it is, in the queue's order
                         // (`crate::cbv_in_place`); else filled.
@@ -5030,6 +5080,7 @@ impl State {
                                         index,
                                         &view,
                                         table + u64::from(k) * 32,
+                                        key,
                                     )
                                 }));
                         if !kept {
@@ -5045,7 +5096,8 @@ impl State {
                             budget!(TabFillReadable);
                             #[cfg(feature = "diagnostics")]
                             let _site = crate::readable_once::at_site(2);
-                            let ready = readable(list, kind, &view, title_first.map(|t| t + k));
+                            let ready =
+                                readable(list, kind, &view, title_first.map(|t| t + k), key);
                             // `VICTORY_FILL_CURRENT`: the entry stands for
                             // it in this list until a state moves.
                             if ready
@@ -6019,7 +6071,15 @@ fn record_table(
                         budget!(TabRecordReadable);
                         #[cfg(feature = "diagnostics")]
                         let _site = crate::readable_once::at_site(5);
-                        readable(list, kind, &view, Some(title + k));
+                        readable(
+                            list,
+                            kind,
+                            &view,
+                            Some(title + k),
+                            Some(crate::descriptor::record_key(
+                                crate::descriptor::record_words(handle),
+                            )),
+                        );
                     }
                     if crate::descriptor::host::is_texture_view(&view) {
                         host.texture_slot_tabled(title + k, matches!(kind, Some(Some(_))));
@@ -6060,6 +6120,7 @@ fn table_again(
     let _site = crate::readable_once::at_site(3);
     // `VICTORY_REPLAY_CACHE` (#1): slot `k`'s view from the table's kept
     // ones (still named by the slot's words), else looked up as before.
+    table_again_constants(list, table, n, resolved.as_deref_mut(), records);
     let mut view_of = |k: u32, then: &mut dyn FnMut(&View)| match resolved.as_deref_mut() {
         Some(r) => {
             if let Some(view) = r.view(table, k) {
@@ -6072,6 +6133,86 @@ fn table_again(
             }
         }
     };
+    for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
+        // (A slot's handle: `table_offset_dwords` counts 4-byte words, 8 a
+        // slot; entries name slot starts.)
+        if u.table_offset_dwords % 8 != 0 {
+            if let Some(view) =
+                crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
+            {
+                readable(list, u.kind, &view, None, None);
+            }
+            continue;
+        }
+        let k = u.table_offset_dwords / 8;
+        let key = records
+            .get(k as usize)
+            .filter(|_| records.len() == n as usize)
+            .map(|&words| crate::descriptor::record_key(words));
+        view_of(k, &mut |view| {
+            readable(list, u.kind, view, title_first.map(|t| t + k), key);
+        });
+    }
+    for &k in selected {
+        if entries.iter().any(|u| u.table_offset_dwords / 8 == k) {
+            continue;
+        }
+        let key = records
+            .get(k as usize)
+            .filter(|_| records.len() == n as usize)
+            .map(|&words| crate::descriptor::record_key(words));
+        view_of(k, &mut |view| {
+            if let Some(kind) = view_kind(view) {
+                readable(list, kind, view, title_first.map(|t| t + k), key);
+            }
+        });
+    }
+}
+
+impl State {
+    /// `VICTORY_AGAIN_SETTLED`: the table under `key` settles with the tag
+    /// taken before its views were done (`settling`), if every call was a
+    /// pure pass and no state moved meanwhile.
+    fn settle(
+        &mut self,
+        key: (u64, u32, u128),
+        tight: bool,
+        list: &HostList,
+        settling: Option<Settled>,
+        pure: bool,
+    ) {
+        let Some(tag) = settling else {
+            return;
+        };
+        if !pure {
+            settled_count(SettledCount::RefusedImpure);
+            return;
+        }
+        if list.state_moves() != tag.moves {
+            settled_count(SettledCount::RefusedMoved);
+            return;
+        }
+        let value = if tight {
+            self.fresh_tight.get_mut(&key)
+        } else {
+            self.fresh_tables.get_mut(&key)
+        };
+        if let Some(value) = value {
+            value.2 = Some(tag);
+            settled_count(SettledCount::Settled);
+        }
+    }
+}
+
+/// [`table_again`]'s constants: those read in place refreshed for this
+/// draw (a copy step may have come between).
+fn table_again_constants(
+    list: &HostList,
+    table: u64,
+    n: u32,
+    mut resolved: Option<&mut crate::replay_cache::Resolved>,
+    records: &[[u32; 3]],
+) {
     // `VICTORY_AGAIN_RECORDS` ([`again_records`]): the constants from the
     // records this bind read, not a look at every slot.
     if again_records() && records.len() == n as usize {
@@ -6080,41 +6221,168 @@ fn table_again(
                 crate::cbv_in_place::again(list, address, size);
             }
         }
+        return;
+    }
+    for k in 0..n {
+        let constant = match resolved.as_deref_mut() {
+            Some(r) => match r.view(table, k) {
+                Some(&View::Constant(address, size)) => Some((address, size)),
+                _ => None,
+            },
+            None => match crate::descriptor::view(table + u64::from(k) * 32) {
+                Some(View::Constant(address, size)) => Some((address, size)),
+                _ => None,
+            },
+        };
+        if let Some((address, size)) = constant {
+            crate::cbv_in_place::again(list, address, size);
+        }
+    }
+}
+
+/// `VICTORY_AGAIN_SETTLED` (toggled!, off; cpath/step2-readable-design-2026-12-01.md
+/// part A; in-run A/B): a table this list bound again with the same records
+/// ([`table_again`]) skips its views (the decode and [`readable`] for each
+/// entry and selected slot) when its last [`table_again`] found every one
+/// of them done already (a pure pass: nothing noted, refreshed, moved or
+/// hoisted) and nothing that decides those answers changed since: the
+/// list's memo generation (reset, hand-over, a title copy, a step of ours),
+/// the copy tables' count, the list's state moves, the draw's tested depth
+/// and the shader's entries ([`Settled`]). Its constants are refreshed as
+/// before. Each skipped call would pass over again: a buffer's "seen" holds
+/// under the same generation and tables' count, and a texture's pass needs
+/// only the list's state moves to equal those at its note, which they did
+/// at the tag and have not moved since.
+/// `VICTORY_AGAIN_SETTLED_VERIFY=1`: on a matching tag the views are done
+/// all the same and a call that was not a pure pass is counted (must be 0).
+fn settled_on() -> bool {
+    crate::toggled!("VICTORY_AGAIN_SETTLED")
+}
+
+fn settled_verify() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AGAIN_SETTLED_VERIFY").is_some_and(|v| v == "1"))
+}
+
+thread_local! {
+    /// While [`table_again`]'s views are done for `VICTORY_AGAIN_SETTLED`:
+    /// cleared by any [`readable`] call that was not a pure pass.
+    static PURE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// A [`readable`] call did something (noted, refreshed, moved a state,
+/// hoisted a range, read the tested depth): its table does not settle.
+fn impure() {
+    PURE.set(false);
+}
+
+/// What a table's views were found done under ([`settled_on`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Settled {
+    /// `HostList::readable_gen`.
+    generation: u64,
+    /// `crate::shadow::tables_count`.
+    tables: u64,
+    /// `HostList::state_moves`.
+    moves: u64,
+    /// The draw's tested depth (`TESTED_DEPTH`).
+    tested: usize,
+    /// The shader's entries and selected slots of the table, folded.
+    shape: u64,
+}
+
+impl Settled {
+    fn now(list: &HostList, entries: &[&UsedResource], selected: &[u32]) -> Settled {
+        use std::hash::{Hash, Hasher};
+        let mut h = crate::readable_once::Quick::default();
+        for u in entries {
+            u.table_offset_dwords.hash(&mut h);
+            u.kind.hash(&mut h);
+        }
+        h.write_u64(u64::MAX);
+        for k in selected {
+            h.write_u32(*k);
+        }
+        Settled {
+            generation: list.readable_gen(),
+            tables: crate::shadow::tables_count(),
+            moves: list.state_moves(),
+            tested: TESTED_DEPTH.get().0,
+            shape: h.finish(),
+        }
+    }
+}
+
+/// Whether `now` matches the tag `was`, counted by the first field that
+/// differs.
+fn settled_match(now: &Settled, was: &Settled) -> bool {
+    let reason = if now.generation != was.generation {
+        SettledCount::Generation
+    } else if now.tables != was.tables {
+        SettledCount::Tables
+    } else if now.moves != was.moves {
+        SettledCount::Moves
+    } else if now.tested != was.tested {
+        SettledCount::Tested
+    } else if now.shape != was.shape {
+        SettledCount::Shape
     } else {
-        for k in 0..n {
-            view_of(k, &mut |view| {
-                if let View::Constant(address, size) = *view {
-                    crate::cbv_in_place::again(list, address, size);
-                }
-            });
-        }
+        return true;
+    };
+    settled_count(reason);
+    false
+}
+
+#[derive(Clone, Copy)]
+enum SettledCount {
+    Skipped,
+    NoTag,
+    Generation,
+    Tables,
+    Moves,
+    Tested,
+    Shape,
+    Settled,
+    RefusedImpure,
+    RefusedMoved,
+    Verified,
+    Mismatch,
+}
+
+static SETTLED_COUNTS: [std::sync::atomic::AtomicU64; 12] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 12];
+
+fn settled_count(c: SettledCount) {
+    crate::hot_count::add(&SETTLED_COUNTS[c as usize], 1);
+}
+
+/// The line, per frame (with the switch on).
+pub(crate) fn settled_line(frames: f64) {
+    let c: [f64; 12] = std::array::from_fn(|i| {
+        SETTLED_COUNTS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames
+    });
+    if c.iter().all(|&x| x == 0.0) {
+        return;
     }
-    for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
-        // (A slot's handle: `table_offset_dwords` counts 4-byte words, 8 a
-        // slot; entries name slot starts.)
-        if u.table_offset_dwords % 8 != 0 {
-            if let Some(view) =
-                crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
-            {
-                readable(list, u.kind, &view, None);
-            }
-            continue;
-        }
-        let k = u.table_offset_dwords / 8;
-        view_of(k, &mut |view| {
-            readable(list, u.kind, view, title_first.map(|t| t + k));
-        });
-    }
-    for &k in selected {
-        if entries.iter().any(|u| u.table_offset_dwords / 8 == k) {
-            continue;
-        }
-        view_of(k, &mut |view| {
-            if let Some(kind) = view_kind(view) {
-                readable(list, kind, view, title_first.map(|t| t + k));
-            }
-        });
-    }
+    tracing::info!(
+        "tables bound again by their list, per frame (VICTORY_AGAIN_SETTLED={}): {:.0} skipped their views as settled; \
+         not: {:.0} no tag, changed since the tag: generation {:.0}, tables {:.0}, state moves {:.0}, tested depth {:.0}, \
+         entries {:.0}; {:.0} tables settled, {:.0} refused (a call did something), {:.0} refused (a state moved); \
+         verify: {:.0} matched and passed, {:.0} MISMATCHED",
+        u8::from(settled_on()),
+        c[0],
+        c[1],
+        c[2],
+        c[3],
+        c[4],
+        c[5],
+        c[6],
+        c[7],
+        c[8],
+        c[9],
+        c[10],
+        c[11],
+    );
 }
 
 /// `VICTORY_AGAIN_RECORDS` (toggled!, on; `=0` off; run 983: pool -5.7
@@ -6144,10 +6412,10 @@ pub(crate) fn record_view_readable(
     kind: ResourceType,
 ) {
     crate::descriptor::host::record_views::note_read(list, handle);
-    if let Some(view) = crate::descriptor::view(handle) {
+    if let Some((key, view)) = crate::descriptor::view_keyed(handle) {
         #[cfg(feature = "diagnostics")]
         let _site = crate::readable_once::at_site(4);
-        readable(list, kind, &view, Some(index));
+        readable(list, kind, &view, Some(index), Some(key));
         if crate::descriptor::host::is_texture_view(&view) {
             host.texture_slot_tabled(index, true);
         } else {
@@ -6214,8 +6482,17 @@ fn depth_state(texture: &ID3D12Resource, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_
 /// this list at its state count (`readable_once`'s pass-over would pass it
 /// next time): `fill_index`'s stamp may stand for it.
 /// `at`: the view's title slot, if known (`crate::readable_once`'s stamp:
-/// only which entry to look at, never an answer by itself).
-fn readable(list: &HostList, kind: ResourceType, view: &View, at: Option<u32>) -> bool {
+/// only which entry to look at, never an answer by itself). `key`: the
+/// [`crate::descriptor::record_key`] of the record words the view was read
+/// from, if the caller has them (`VICTORY_SEEN_WORDS`: the list's memo
+/// keys on it).
+fn readable(
+    list: &HostList,
+    kind: ResourceType,
+    view: &View,
+    at: Option<u32>,
+    key: Option<u64>,
+) -> bool {
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
@@ -6224,9 +6501,14 @@ fn readable(list: &HostList, kind: ResourceType, view: &View, at: Option<u32>) -
     let unordered = kind == ResourceType::Uav;
     let once = (crate::readable_once::on() && crate::readable_once::buffer_view(view))
         .then(crate::shadow::tables_count);
+    // `VICTORY_SEEN_WORDS`: the memo by the record words.
+    let key = key.filter(|_| crate::readable_once::seen_words());
     // `VICTORY_READABLE_STAMP`: the thread's stamp first, then the memo
     // (and the stamp learns what the memo said).
     let seen = once.is_some_and(|tables| {
+        if let Some(key) = key {
+            return list.readable_seen_key(unordered, key, tables);
+        }
         crate::readable_once::stamp_seen(list, at, unordered, view, tables) || {
             let seen = crate::readable_once::buffer_seen(list, unordered, view, tables);
             if seen {
@@ -6243,6 +6525,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View, at: Option<u32>) -
     // run the clamps of indirect dispatches after this writer ahead of it,
     // on the arguments an earlier writer left: run 732's hang.)
     if seen && unordered && (STORES.get() || !write_skip()) {
+        impure();
         // `VICTORY_HOIST_RANGES`: with its range, so draws whose records
         // lie elsewhere still hoist.
         match crate::indirect_hoist::ranges_on()
@@ -6260,6 +6543,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View, at: Option<u32>) -
     // what shaders write through unordered access goes back to it after.
     if !seen && let Some((shadow, address, len)) = crate::readable_once::stamp_copy(at, view, once)
     {
+        impure();
         shadow.refresh(list, address, len);
         // Whether a second time would note nothing: the refresh is noted
         // once until the list's refreshes are emptied, and so is the
@@ -6280,8 +6564,12 @@ fn readable(list: &HostList, kind: ResourceType, view: &View, at: Option<u32>) -
             }
         }
         if let Some(tables) = once.filter(|_| done) {
-            crate::readable_once::buffer_note(list, unordered, view, tables);
-            crate::readable_once::stamp_learn(list, at, unordered, view, tables);
+            if let Some(key) = key {
+                list.readable_note_key(unordered, key, tables);
+            } else {
+                crate::readable_once::buffer_note(list, unordered, view, tables);
+                crate::readable_once::stamp_learn(list, at, unordered, view, tables);
+            }
             buffer_noted = true;
         }
     }
@@ -6296,6 +6584,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View, at: Option<u32>) -
             let (tested, _) = TESTED_DEPTH.get();
             let state = if tested != 0 && tested == *resource {
                 TESTED_DEPTH.set((tested, true));
+                impure();
                 DEPTH_READ | SHADER_RESOURCE
             } else {
                 SHADER_RESOURCE
@@ -6351,10 +6640,15 @@ fn readable(list: &HostList, kind: ResourceType, view: &View, at: Option<u32>) -
             if let Some((t, stored)) = described
                 && crate::texture::title_written(t, Some(stored))
             {
+                impure();
                 crate::texture::upload(list, *resource as This, t);
             }
             // A depth texture shaders also write: what they wrote, first.
-            list.twin_use(*resource as This, false, false);
+            // (`VICTORY_AGAIN_SETTLED`: an alias, a cast or a twin is done
+            // again at every read; a state moved shows in the list's moves.)
+            if list.twin_use(*resource as This, false, false) || aliased || alias.is_some() {
+                impure();
+            }
             crate::list::ensure_state(list, read, state);
             if passed {
                 if alias.is_some() || cast.is_some() || list.state_moves() != moves {
@@ -6383,6 +6677,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View, at: Option<u32>) -
             buffer_ready || ((passed || noted) && state == SHADER_RESOURCE)
         }
         (View::Unordered(resource, _, _), ResourceType::Uav) => {
+            impure();
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(*resource as This);
             // Some compute-written textures are also read by the title CPU.
@@ -6696,7 +6991,7 @@ mod tests {
         STORES.set(true);
         // W1 in the first part: its write declared, nothing hoisted after it.
         let first = host.new_list().expect("a host list");
-        readable(&first, ResourceType::Uav, &view, None);
+        readable(&first, ResourceType::Uav, &view, None, None);
         assert!(
             !crate::indirect_hoist::hoists(&first),
             "W1's write stops the first part's hoisting"
@@ -6709,7 +7004,7 @@ mod tests {
             "a fresh part hoists until a write"
         );
         // W2 in the second part, through the same view, then EI2.
-        readable(&second, ResourceType::Uav, &view, None);
+        readable(&second, ResourceType::Uav, &view, None, None);
         assert!(
             !crate::indirect_hoist::hoists(&second),
             "W2's write must stop the second part's hoisting (EI2's clamp after W2)"

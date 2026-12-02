@@ -169,7 +169,21 @@ pub(crate) struct Seen {
     views: [HashSet<View, BuildHasherDefault<Quick>>; 2],
     /// The same by 128-bit fingerprint ([`compact`]).
     ids: [HashSet<u128, BuildHasherDefault<Low>>; 2],
+    /// The same by the view's record words ([`seen_words`]).
+    words: [HashSet<u64, BuildHasherDefault<Quick>>; 2],
     tables: u64,
+}
+
+/// `VICTORY_SEEN_WORDS` (toggled!, off; Neon's layout audit #1, 12-01;
+/// in-run A/B): [`Seen`] keeps a buffer view by the 8-byte key of the
+/// record words that name it (`crate::descriptor::record_key`: they name
+/// one view, `descriptor::view_at` decodes them) where
+/// the caller read them, instead of the whole `View` (128 bytes a key,
+/// hashed word by word, compared whole). And a list's memo keeps its room
+/// across resets like the list's other containers (`Recycle`), not let go
+/// and grown again at every reset.
+pub(crate) fn seen_words() -> bool {
+    crate::toggled!("VICTORY_SEEN_WORDS")
 }
 
 /// Whether [`Seen`] keeps a view by a 128-bit fingerprint of its words
@@ -261,11 +275,56 @@ pub(crate) fn buffer_view(view: &View) -> bool {
 }
 
 impl Seen {
+    /// [`Self::seen`] by the view's record words ([`seen_words`]).
+    pub(crate) fn seen_key(&mut self, unordered: bool, key: u64, tables: u64) -> bool {
+        if self.tables != tables {
+            self.forget();
+            self.tables = tables;
+            return false;
+        }
+        let found = self.words[usize::from(unordered)].contains(&key);
+        if found {
+            crate::hot_count::add(&COUNTS[0], 1);
+        }
+        found
+    }
+
+    /// [`Self::note`] by the view's record words ([`seen_words`]).
+    pub(crate) fn note_key(&mut self, unordered: bool, key: u64, tables: u64) {
+        if self.tables != tables {
+            self.forget();
+            self.tables = tables;
+        }
+        if self.words[usize::from(unordered)].insert(key) {
+            crate::hot_count::add(&COUNTS[1], 1);
+        }
+    }
+
+    /// Emptied, its room kept (a list's reset, [`seen_words`]).
+    pub(crate) fn clear(&mut self) {
+        self.forget();
+        self.tables = 0;
+    }
+
+    /// The most room any of its sets holds.
+    pub(crate) fn capacity(&self) -> usize {
+        self.views
+            .iter()
+            .map(HashSet::capacity)
+            .chain(self.ids.iter().map(HashSet::capacity))
+            .chain(self.words.iter().map(HashSet::capacity))
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Whether `view` was made readable as `unordered` under `tables` (the
     /// tables' count now). A count that moved forgets everything.
     pub(crate) fn seen(&mut self, unordered: bool, view: &View, tables: u64) -> bool {
         if self.tables != tables {
-            if self.views.iter().any(|v| !v.is_empty()) || self.ids.iter().any(|v| !v.is_empty()) {
+            if self.views.iter().any(|v| !v.is_empty())
+                || self.ids.iter().any(|v| !v.is_empty())
+                || self.words.iter().any(|v| !v.is_empty())
+            {
                 crate::hot_count::add(&COUNTS[2], 1);
             }
             self.forget();
@@ -308,6 +367,9 @@ impl Seen {
         }
         for ids in &mut self.ids {
             ids.clear();
+        }
+        for words in &mut self.words {
+            words.clear();
         }
     }
 }

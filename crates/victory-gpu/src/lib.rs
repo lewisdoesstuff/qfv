@@ -240,6 +240,9 @@ mod slot_rewrite_tests;
 #[cfg(all(feature = "mimalloc", not(all(windows, feature = "diagnostics"))))]
 #[global_allocator]
 static HEAP: heap::Chosen = heap::Chosen;
+/// `VICTORY_ALLOC_PROFILE=N`: a sampled heap profile (reaudit 12-01).
+#[cfg(all(windows, feature = "mimalloc", not(feature = "diagnostics")))]
+mod alloc_profile;
 #[cfg(windows)]
 mod desc_cache;
 pub mod descriptor;
