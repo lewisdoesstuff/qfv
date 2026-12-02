@@ -49,6 +49,9 @@ use crate::object::This;
 use crate::pipeline::Shader;
 use crate::vk_tex::{TexKey, VkTexture};
 
+/// Value writes and waits, ExecuteIndirect and queries (P7).
+pub(crate) mod values;
+
 /// The longest a recording waits for a pipeline of the compile pool: past it
 /// the recording fails (its list is skipped at Execute).
 const TICKET_LIMIT: Duration = Duration::from_secs(10);
@@ -468,6 +471,8 @@ pub(crate) struct Side {
     holds: Vec<Arc<VkTexture>>,
     /// An Execute took this recording already.
     ran: bool,
+    /// What the value, indirect and query calls keep (P7).
+    values: values::State,
 }
 
 /// A side for a list made now, or `None` when the title's calls do not go to
@@ -488,6 +493,7 @@ pub(crate) fn new_side(pipeline: This) -> Option<Side> {
         targets: Targets::default(),
         holds: Vec::new(),
         ran: false,
+        values: values::State::default(),
     };
     side.begin();
     Some(side)
@@ -550,6 +556,7 @@ impl Side {
         self.index = IndexView::default();
         self.vertex = [VertexView::default(); 32];
         self.targets = Targets::default();
+        self.values = values::State::default();
         self.begin();
     }
 
@@ -642,6 +649,12 @@ impl Side {
     /// `Dispatch` / `DispatchX`.
     pub(crate) fn dispatch(&mut self, x: u32, y: u32, z: u32) {
         count(C::Dispatches, 1);
+        self.dispatch_as(|rec| rec.dispatch(x, y, z));
+    }
+
+    /// A dispatch whose last call is `record`, made once the pipeline and the
+    /// arguments are bound (P7: an indirect one).
+    fn dispatch_as(&mut self, record: impl FnOnce(&mut Recorder)) {
         let Side {
             b,
             snap,
@@ -712,7 +725,7 @@ impl Side {
             return;
         }
         rec.set_pipeline(&pipe);
-        rec.dispatch(x, y, z);
+        record(rec);
     }
 
     /// The recorder, while the recording is open.
@@ -914,7 +927,7 @@ impl Side {
             );
             return;
         }
-        let mesh = matches!(draw, Draw::Mesh { .. });
+        let mesh = draw.is_mesh();
         if stages.iter().any(|s| s.stage == Stage::Mesh) != mesh {
             skip(Skip::WrongKind, "mesh and vertex pipelines mixed up");
             return;
@@ -994,7 +1007,7 @@ impl Side {
                     &[(r.buffer, r.offset, u64::from(v.size), u64::from(v.stride))],
                 );
             }
-            if matches!(draw, Draw::Indexed { .. }) {
+            if draw.is_indexed() {
                 let ty = match index.format {
                     57 => vk::IndexType::UINT16,
                     42 => vk::IndexType::UINT32,
@@ -1028,6 +1041,7 @@ impl Side {
                 first_instance,
             } => rec.draw_indexed(indices, instances, first, base, first_instance),
             Draw::Mesh { x } => rec.dispatch_mesh(x, 1, 1),
+            Draw::Indirect(call) => call.record(rec),
         }
     }
 }
@@ -1051,6 +1065,8 @@ pub(crate) enum Draw {
     /// `DispatchMesh` with `x` groups (the title's mesh programs take x
     /// only).
     Mesh { x: u32 },
+    /// `ExecuteIndirect` of a draw, indexed draw or mesh signature (P7).
+    Indirect(values::Call),
 }
 
 /// The most colour targets a set has.
@@ -1599,6 +1615,7 @@ pub(crate) fn execute(b: &'static Backend, kind: QueueKind, lists: &[This]) {
         }
     }
     log_now();
+    values::log_now();
 }
 
 static OPEN_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
