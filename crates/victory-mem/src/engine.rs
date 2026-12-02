@@ -109,10 +109,22 @@ struct Carry {
     /// Backing of dropped sections, handed to the backend by the next
     /// `begin_submission` (`SubmissionPlan::free`).
     free: Vec<(PhysPage, Backing)>,
-    /// Sections xmem freed. A section id is never used again, so a page of
-    /// one that is reported backed after the drop (`backed`: the page was in
-    /// the plan's `back` when the section went) is dead on arrival.
-    dropped: HashSet<SectionId>,
+    /// Sections xmem freed since the latest `begin_submission` began, and
+    /// during the one before it. A section id is never used again, so a
+    /// page of one that is reported backed after the drop (`backed`: the
+    /// page was in the plan's `back` when the section went) is dead on
+    /// arrival. Two generations, not one set for the life of the process:
+    /// `begin_submission` N+1 moves `dropped_now` to `dropped_prev` as it
+    /// starts, `backed` checks both, and the ids of the generation before go.
+    /// The submitter runs `begin_submission` → `backed` → `arm` in turn, so
+    /// a page can be in `back` of submission N only if its section's drop
+    /// began after N's rotation (it is in `dropped_now` through N's `backed`)
+    /// or while N+1's was running (`drop_section` records the id before it
+    /// reaches the page table, so a page N+1 takes can still be dead: the id
+    /// is in `dropped_now` during N+1 and in `dropped_prev` during N+2's
+    /// `backed`, and goes at N+3). That is the window the sets must cover.
+    dropped_now: HashSet<SectionId>,
+    dropped_prev: HashSet<SectionId>,
 }
 
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -358,7 +370,7 @@ impl Engine {
         // First: a `backed` that lands from here on frees its backing (it is
         // checked under the same lock as its `set_backing`), and one that
         // landed before is found by the drop below.
-        locked(&self.carry).dropped.insert(s);
+        locked(&self.carry).dropped_now.insert(s);
         let gone = self.pages.drop_section(s);
         self.owners.drop_section(s);
         // The section's views are gone with it: forget the guards without
@@ -421,7 +433,12 @@ impl Engine {
             self.pages.name(*r);
         }
         // Hot units stay open, so their writes are pushed every submission.
-        let hot = std::mem::take(&mut locked(&self.carry).hot);
+        let hot = {
+            let mut carry = locked(&self.carry);
+            // The generations of dropped sections (`Carry::dropped_now`).
+            carry.dropped_prev = std::mem::take(&mut carry.dropped_now);
+            std::mem::take(&mut carry.hot)
+        };
         if !hot.is_empty() {
             self.log.record_phys(&hot, Producer::Guard);
         }
@@ -461,7 +478,7 @@ impl Engine {
     /// the next plan's `free`, and the page is not armed.
     pub fn backed(&self, phys: PhysPage, b: Backing) {
         let mut carry = locked(&self.carry);
-        if carry.dropped.contains(&phys.section) {
+        if carry.dropped_now.contains(&phys.section) || carry.dropped_prev.contains(&phys.section) {
             carry.free.push((phys, b));
             return;
         }
@@ -1221,6 +1238,28 @@ mod tests {
         assert_eq!(e.guards.counters().guarded_pages, 0);
         assert_eq!(e.begin_submission(2, &[]).free, vec![(pg(0), b)]);
         assert!(e.begin_submission(3, &[]).free.is_empty());
+    }
+
+    /// The dropped-section ids are kept for two submissions, no longer: a
+    /// drop is caught by a `backed` in the submission it began in and in the
+    /// next one, and the set is empty after two more `begin_submission`s.
+    #[test]
+    fn dropped_sections_are_remembered_for_two_submissions_only() {
+        let (e, _, _) = guarded();
+        e.map(A, pg(0));
+        let plan = e.begin_submission(1, &[Range::new(A, 4)]);
+        e.drop_section(SectionId(1));
+        // A second submission starts before the page's backing is reported.
+        e.begin_submission(2, &[]);
+        let b = Backing { block: 0, page: 7 };
+        e.backed(pg(0), b);
+        e.arm(&plan);
+        assert_eq!(e.pages.backing(pg(0)), None);
+        assert_eq!(e.begin_submission(3, &[]).free, vec![(pg(0), b)]);
+        // Not remembered after two more.
+        e.begin_submission(4, &[]);
+        let carry = locked(&e.carry);
+        assert!(carry.dropped_now.is_empty() && carry.dropped_prev.is_empty());
     }
 
     /// Neon 3.4: a list's write to a page with no backing claims nothing

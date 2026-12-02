@@ -604,20 +604,15 @@ static GRAVEYARD_FULL: AtomicBool = AtomicBool::new(false);
 
 /// Hands holds on sections over to xmem to let go.
 fn bury(held: impl IntoIterator<Item = Arc<Section>>) {
-    let mut extra = Vec::new();
-    {
-        let mut grave = GRAVEYARD.lock().unwrap_or_else(PoisonError::into_inner);
-        for section in held {
-            if grave.iter().any(|g| Arc::ptr_eq(g, &section)) {
-                // Not the last hold: the graveyard has one.
-                extra.push(section);
-            } else {
-                grave.push(section);
-                GRAVEYARD_FULL.store(true, Ordering::Release);
-            }
+    let mut grave = GRAVEYARD.lock().unwrap_or_else(PoisonError::into_inner);
+    for section in held {
+        // A duplicate is let go here, nothing allocated: the graveyard has
+        // a hold of it, so this is never the last one and closes nothing.
+        if !grave.iter().any(|g| Arc::ptr_eq(g, &section)) {
+            grave.push(section);
+            GRAVEYARD_FULL.store(true, Ordering::Release);
         }
     }
-    drop(extra);
 }
 
 /// Lets go of the buried holds (called by xmem's map, unmap and free).
