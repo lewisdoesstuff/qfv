@@ -142,7 +142,7 @@ impl ImageArena {
     }
 
     /// Returns a place (called by the retire queue, after the image's last use).
-    pub fn free(&mut self, dev: &Device, place: ImagePlace) {
+    pub fn free(&mut self, dev: &ash::Device, place: ImagePlace) {
         let bi = place.block as usize;
         let b = self
             .blocks
@@ -204,10 +204,10 @@ fn allocate(dev: &Device, ty: u32, bytes: u64) -> Result<vk::DeviceMemory> {
 }
 
 /// Frees memory that no live place uses (the caller waited for their last use).
-fn release(dev: &Device, memory: vk::DeviceMemory) {
+fn release(dev: &ash::Device, memory: vk::DeviceMemory) {
     // SAFETY: `memory` came from `allocate`, its block is empty, and it is
     // released once because the block is removed from the arena here.
-    unsafe { dev.device.free_memory(memory, None) };
+    unsafe { dev.free_memory(memory, None) };
 }
 
 /// Takes `size` bytes at an `align`-aligned offset out of the first free range
@@ -338,7 +338,7 @@ mod tests {
                 live.push(p);
             } else {
                 let i = (next() % live.len() as u64) as usize;
-                arena.free(d, live.swap_remove(i));
+                arena.free(&d.device, live.swap_remove(i));
             }
             let (_, used) = arena.counters();
             let want: u64 = live.iter().map(|p| p.size).sum();
@@ -358,7 +358,7 @@ mod tests {
         assert!(big.size >= 40 << 20);
         live.push(big);
         for p in live.drain(..) {
-            arena.free(d, p);
+            arena.free(&d.device, p);
         }
         let (from_driver, used) = arena.counters();
         assert_eq!(used, 0);

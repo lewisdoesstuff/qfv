@@ -1,5 +1,5 @@
 //! vk_tex: textures and targets. Package: WP-11 (Haiku; needs WP-01, WP-06,
-//! WP-09, WP-14, WP-19). Residency (levels on demand, eviction): WP-20.
+//! WP-09, WP-14, WP-19). Residency (levels on demand, eviction): WP-20b.
 //!
 //! - **Creation**: `VK_KHR_image_format_list` + `MUTABLE_FORMAT` +
 //!   `EXTENDED_USAGE` with the cast family from [`crate::fmt::view_family`]
@@ -53,7 +53,9 @@ pub struct TextureDesc {
 pub struct Source {
     pub address: u64,
     pub tiling: u32,
-    /// Byte offset and size of each subresource in title memory.
+    /// Byte offset and size of each subresource in title memory. The offset
+    /// is relative to [`Source::address`]. Subresource `i` is
+    /// `layer * mips + mip`.
     pub subresources: Vec<(u64, u64)>,
 }
 
@@ -67,8 +69,10 @@ pub struct Texture {
 
 /// Creates texture `id` (image + memory; prelude transition and zero fill
 /// queued; its title range watched by the engine and its levels tracked by
-/// the residency policy, if it has a [`Source`]). Only the levels the
-/// policy wants are made (levels on demand).
+/// the residency policy, if it has a [`Source`]). Every level of
+/// `desc.mips` is made, and each is reported present to the policy
+/// (`set_present`): levels on demand (making fewer, growing later) move to
+/// WP-20b.
 pub fn create(
     dev: &Device,
     arena: &std::sync::Mutex<ImageArena>,
@@ -82,13 +86,15 @@ pub fn create(
 }
 
 /// Retires `t`: every heap slot naming it gets a same-kind null first, the
-/// engine and policy forget it, and the image and its arena place are
-/// freed after `last`.
+/// engine watch and the policy entry are dropped at once, and the image and
+/// its arena place are freed after `last` by a [`crate::submit::Retire`]
+/// closure that holds a clone of `dev.device` and of `arena`.
 pub fn retire(
     t: Texture,
+    dev: &Device,
     views: &crate::desc::ViewCache,
     heap: &crate::desc::Heap,
-    arena: &std::sync::Mutex<ImageArena>,
+    arena: &std::sync::Arc<std::sync::Mutex<ImageArena>>,
     engine: &victory_mem::Engine,
     policy: &victory_mem::resid::ResidencyPolicy,
     retire: &crate::submit::Retire,
@@ -107,9 +113,18 @@ pub fn dirty_subresources(t: &Texture, r: victory_mem::Range) -> Vec<u32> {
 /// records the copies on `rec` (the ring tickets go to `rec.hold`). An
 /// `Exhausted` ring returns the subresources not done, for the next
 /// submission.
+///
+/// **Where the bytes are read.** Class B source bytes (title addresses in
+/// the engine's page-table window) are read only through
+/// `engine.with_page_bytes`, never at title addresses: this runs inside the
+/// release under the submitter's lock, where a fault on a card-owned page
+/// would deadlock. Class A and C bytes stay at the address. A subresource
+/// touching a card-owned class B page (owner not CPU) is returned as not
+/// done and counted: the card-side copy is WP-11b.
 pub fn record_upload(
     rec: &mut crate::list::Recorder,
     ring: &crate::mem::staging::StagingRing,
+    engine: &victory_mem::Engine,
     t: &Texture,
     subresources: &[u32],
 ) -> Result<Vec<u32>> {
@@ -136,8 +151,10 @@ pub fn record_readback(
 }
 
 /// Writes a landed readback into the title's memory (re-tiled as the
-/// texture's `Source` says).
-pub fn finish_readback(t: &Texture, r: &Readback) -> Result<()> {
+/// texture's `Source` says). Class B bytes are written only through
+/// `engine.with_page_bytes` (class A and C at the address), and the write is
+/// logged as `Producer::Hle` so the pages are pushed back to the card.
+pub fn finish_readback(engine: &victory_mem::Engine, t: &Texture, r: &Readback) -> Result<()> {
     todo!("WP-11")
 }
 
@@ -147,24 +164,31 @@ mod tests {
     //! rely on, where the module doc leaves room (each is also listed for
     //! vk-mem in the hand-over notes):
     //!
-    //! - `Source::address` is an address readable and writable in this process
-    //!   (title memory is mapped at its own addresses); the tests give it a
-    //!   host buffer.
+    //! - A class A or C `Source::address` is an address readable and writable
+    //!   in this process (title memory is mapped at its own addresses); those
+    //!   tests give it a host buffer outside the engine's page-table window.
+    //!   A class B one is an address inside the window, mapped to physical
+    //!   pages with `engine.map`; it is *not* dereferenceable (a direct read
+    //!   faults), and its bytes live in pages a fake `PageBytes` hands out.
     //! - `Source::subresources[i].0` is relative to `Source::address`;
     //!   subresource `i` is `layer * mips + mip`.
     //! - `Source::tiling` is the `victory_formats::texture::Swizzle` number.
-    //! - `create` makes every level in `desc.mips` of a texture (the residency
-    //!   policy's levels-on-demand shrink comes later, WP-20) and adds
-    //!   `TRANSFER_SRC | TRANSFER_DST` itself or finds them in `desc.usage`
-    //!   (the tests pass them).
+    //! - `create` makes every level in `desc.mips` of a texture and reports
+    //!   each present to the residency policy (levels on demand are WP-20b),
+    //!   and adds `TRANSFER_SRC | TRANSFER_DST` itself or finds them in
+    //!   `desc.usage` (the tests pass them).
     //! - A subresource's entry in `Source::subresources` is the whole byte
     //!   extent it owns in title memory: tail mips all own the tail block.
 
     use std::sync::{Arc, Mutex};
 
     use victory_formats::texture as formats;
+    use victory_mem::engine::PageBytes;
     use victory_mem::resid::ResidencyPolicy;
-    use victory_mem::{Engine, GpuEpoch, Range};
+    use victory_mem::{
+        ArenaId, Class, Engine, GpuEpoch, Home, Kind, Owner, PAGE, PhysPage, PhysRange, Range,
+        SectionId,
+    };
 
     use super::*;
     use crate::desc::{BufferDesc, Heap, NullKind, SamplerHeap, ViewCache, ViewDesc};
@@ -426,7 +450,7 @@ mod tests {
         heap: Heap,
         samplers: SamplerHeap,
         views: ViewCache,
-        arena: Mutex<ImageArena>,
+        arena: Arc<Mutex<ImageArena>>,
         prelude: Prelude,
         engine: Engine,
         policy: ResidencyPolicy,
@@ -434,7 +458,82 @@ mod tests {
         ring: StagingRing,
         arenas: Arc<CmdArenaPool>,
         writer: Arc<ValueWriter>,
+        /// The class B section bytes the engine reads through.
+        fake: Arc<FakePages>,
         epoch: std::cell::Cell<u64>,
+    }
+
+    /// The title's xmem section 1, faked: `PAGES` pages of host memory (leaked:
+    /// tests are short), and a log of every page the engine was asked for.
+    struct FakePages {
+        base: usize,
+        asked: Mutex<Vec<PhysPage>>,
+    }
+
+    const PAGES: u32 = 64;
+
+    struct FakeBytes(Arc<FakePages>);
+
+    impl PageBytes for FakeBytes {
+        fn with(&self, pages: &[PhysPage], f: &mut dyn FnMut(&[Option<std::ptr::NonNull<u8>>])) {
+            self.0.asked.lock().unwrap().extend_from_slice(pages);
+            let v: Vec<_> = pages
+                .iter()
+                .map(|p| {
+                    (p.section == SectionId(1) && p.page < PAGES).then(|| {
+                        std::ptr::NonNull::new(
+                            (self.0.base + p.page as usize * PAGE as usize) as *mut u8,
+                        )
+                        .unwrap()
+                    })
+                })
+                .collect();
+            f(&v)
+        }
+    }
+
+    fn pg(page: u32) -> PhysPage {
+        PhysPage {
+            section: SectionId(1),
+            page,
+        }
+    }
+
+    impl FakePages {
+        fn new() -> FakePages {
+            let mem = vec![0u8; PAGES as usize * PAGE as usize].leak();
+            FakePages {
+                base: mem.as_mut_ptr() as usize,
+                asked: Mutex::new(Vec::new()),
+            }
+        }
+
+        /// `len` bytes from `at` (section 1's pages are contiguous here).
+        fn read(&self, at: u64, len: usize) -> Vec<u8> {
+            // SAFETY: inside the leaked buffer (the callers stay under `PAGES`);
+            // no engine call is writing it while a test reads.
+            unsafe { std::slice::from_raw_parts((self.base + at as usize) as *const u8, len) }
+                .to_vec()
+        }
+
+        fn write(&self, at: u64, bytes: &[u8]) {
+            // SAFETY: as `read`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    (self.base + at as usize) as *mut u8,
+                    bytes.len(),
+                )
+            };
+        }
+
+        /// Every page the engine has been asked for so far, sorted, once each.
+        fn asked(&self) -> Vec<PhysPage> {
+            let mut v = self.asked.lock().unwrap().clone();
+            v.sort();
+            v.dedup();
+            v
+        }
     }
 
     impl Rig {
@@ -444,14 +543,31 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             let heap = Heap::new(dev, 256).unwrap();
             let samplers = SamplerHeap::new(dev, 16, &dir).unwrap();
+            // The pool window is class B; section 1's bytes come from `fake`.
+            let engine = Engine::new(Range::new(POOL, 64 << 20));
+            engine.edit_ranges(|t| {
+                t.insert(
+                    Range::new(POOL, 64 << 20),
+                    Home {
+                        class: Class::Section,
+                        kind: Kind::CardOnly,
+                        arena: ArenaId(1),
+                        offset: 0,
+                    },
+                )
+                .unwrap()
+            });
+            let fake = Arc::new(FakePages::new());
+            engine.set_page_bytes(Box::new(FakeBytes(fake.clone())));
             Rig {
                 dir,
                 heap,
                 samplers,
                 views: ViewCache::new(),
-                arena: Mutex::new(ImageArena::new(16 << 20)),
+                arena: Arc::new(Mutex::new(ImageArena::new(16 << 20))),
                 prelude: Prelude::default(),
-                engine: Engine::new(Range::new(POOL, 64 << 20)),
+                engine,
+                fake,
                 policy: ResidencyPolicy::new(),
                 retired: Retire::new(),
                 ring: StagingRing::new(dev, slab, max_slabs).unwrap(),
@@ -479,9 +595,10 @@ mod tests {
             dev.once(|cb| self.prelude.record(&dev.device, cb)).unwrap();
         }
 
-        fn retire(&self, t: Texture, last: u64) {
+        fn retire(&self, dev: &Device, t: Texture, last: u64) {
             super::retire(
                 t,
+                dev,
                 &self.views,
                 &self.heap,
                 &self.arena,
@@ -558,7 +675,7 @@ mod tests {
         /// destroys everything.
         fn end(self, dev: &Device, textures: Vec<Texture>) {
             for t in textures {
-                self.retire(t, 1_000);
+                self.retire(dev, t, 1_000);
             }
             // SAFETY: every submission of ours was waited for.
             unsafe { dev.device.device_wait_idle() }.unwrap();
@@ -700,18 +817,36 @@ mod tests {
     /// equal `s`'s, padding included (the padding is zero in both).
     fn read_back_and_compare(rig: &Rig, dev: &Device, t: &Texture, s: &Subject) {
         let src = s.desc.source.as_ref().unwrap();
-        let n = src.subresources.len() as u32;
         let copy = TitleMem::new(s.layout.size as usize, s.layout.alignment.max(256) as usize);
+        read_back_into(
+            rig,
+            dev,
+            t,
+            Source {
+                address: copy.address(),
+                ..src.clone()
+            },
+        );
+        let (want, got) = (s.mem.bytes(), copy.bytes());
+        let diff = want.iter().zip(got).position(|(a, b)| a != b);
+        assert_eq!(
+            diff, None,
+            "title bytes differ after the round trip (first at {diff:?})"
+        );
+    }
+
+    /// Reads every subresource of `t` back and `finish_readback`s each into
+    /// `dst` (a second `Texture` value over the same image whose `Source` is
+    /// `dst`).
+    fn read_back_into(rig: &Rig, dev: &Device, t: &Texture, dst: Source) {
+        let n = dst.subresources.len() as u32;
         let t2 = Texture {
             id: t.id,
             image: t.image,
             format: t.format,
             place: t.place,
             desc: TextureDesc {
-                source: Some(Source {
-                    address: copy.address(),
-                    ..src.clone()
-                }),
+                source: Some(dst),
                 ..t.desc.clone()
             },
         };
@@ -729,15 +864,9 @@ mod tests {
         }
         let tickets = rig.run(dev, recorded);
         for b in &backs {
-            finish_readback(&t2, b).unwrap();
+            finish_readback(&rig.engine, &t2, b).unwrap();
         }
         rig.release(&tickets);
-        let (want, got) = (s.mem.bytes(), copy.bytes());
-        let diff = want.iter().zip(got).position(|(a, b)| a != b);
-        assert_eq!(
-            diff, None,
-            "title bytes differ after the round trip (first at {diff:?})"
-        );
     }
 
     // ---- GPU: reading heap slots ------------------------------------------------
@@ -1195,7 +1324,7 @@ mod tests {
             let count = s.desc.source.as_ref().unwrap().subresources.len() as u32;
             let all: Vec<u32> = (0..count).collect();
             let mut rec = rig.recorder(dev);
-            let rest = record_upload(&mut rec, &rig.ring, &t, &all).unwrap();
+            let rest = record_upload(&mut rec, &rig.ring, &rig.engine, &t, &all).unwrap();
             assert!(
                 rest.is_empty(),
                 "case {n}: the ring holds it all, got {rest:?} back"
@@ -1222,14 +1351,8 @@ mod tests {
         let rig = Rig::new(dev, "register", 1 << 20, 1);
         let s = subject(formats::Swizzle::LINEAR, 33, 17, 4, 2);
         let src = s.desc.source.clone().unwrap();
-        let mips = s.desc.mips;
         let with_source = TextureId(1);
         let plain = TextureId(2);
-        let present = |id: TextureId| {
-            for l in 0..mips {
-                rig.policy.set_present(id, l, true);
-            }
-        };
 
         let t = rig.create(dev, 1, &s.desc);
         assert!(rig.prelude.pending() >= 1, "the creation prelude is queued");
@@ -1259,11 +1382,10 @@ mod tests {
                 .is_empty(),
             "nothing watched far above it"
         );
-        // The residency policy tracks its levels: all present, it wants the
-        // finest. An id it was never told about wants nothing.
-        present(with_source);
+        // `create` tracked its levels with the residency policy and reported
+        // every one present (no `set_present` of the test's): the policy
+        // wants the finest. An id it was never told about wants nothing.
         assert_eq!(rig.policy.wanted(with_source), Some(0));
-        present(plain);
         assert_eq!(rig.policy.wanted(plain), None);
 
         // A texture without a Source registers nothing, with either.
@@ -1276,18 +1398,16 @@ mod tests {
             1,
             "no watch for a texture with no Source"
         );
-        present(plain);
         assert_eq!(rig.policy.wanted(plain), None, "no levels tracked for it");
-        rig.retire(t2, 3);
+        rig.retire(dev, t2, 3);
         assert_eq!(rig.engine.textures.len(), 1, "retiring it leaves the other");
         assert_eq!(rig.policy.wanted(with_source), Some(0));
 
         // Retire forgets both at once, long before the image goes.
-        rig.retire(t, 7);
+        rig.retire(dev, t, 7);
         assert!(rig.engine.textures.is_empty());
         let r = Range::new(src.address, 1);
         assert!(rig.engine.textures.over(r).is_empty());
-        present(with_source);
         assert_eq!(rig.policy.wanted(with_source), None, "the policy forgot it");
         assert!(
             rig.in_use() > 0,
@@ -1315,7 +1435,7 @@ mod tests {
         let filler = rig.ring.take(Direction::Up, 56 << 10, 256).unwrap();
         let before = rig.ring.counts()[0].1;
         let mut rec = rig.recorder(dev);
-        let rest = record_upload(&mut rec, &rig.ring, &t, &all).unwrap();
+        let rest = record_upload(&mut rec, &rig.ring, &rig.engine, &t, &all).unwrap();
         assert!(!rest.is_empty(), "8 KiB of ring cannot take a 16 KiB mip");
         assert!(
             rest.contains(&0),
@@ -1345,7 +1465,7 @@ mod tests {
         rig.ring.cancel(&[filler.ticket]);
 
         let mut rec = rig.recorder(dev);
-        let rest2 = record_upload(&mut rec, &rig.ring, &t, &rest).unwrap();
+        let rest2 = record_upload(&mut rec, &rig.ring, &rig.engine, &t, &rest).unwrap();
         assert!(rest2.is_empty(), "the later call finishes them: {rest2:?}");
         let second = rec.finish().unwrap();
         assert!(!second.staged.is_empty());
@@ -1401,7 +1521,7 @@ mod tests {
         assert!(size > 0);
         let held = rig.in_use();
         assert!(held >= size);
-        rig.retire(t, 5);
+        rig.retire(dev, t, 5);
 
         // Back from `retire`, nothing has run on the card side yet: the slots
         // already read as nulls (of their own kinds: the program would
@@ -1425,6 +1545,153 @@ mod tests {
         assert_eq!(rig.in_use(), held - size, "the place is free after `last`");
         rd.destroy(dev);
         rig.end(dev, vec![]);
+        k.vvl_check().unwrap();
+    }
+
+    // ---- GPU: class B sources ---------------------------------------------------
+
+    /// Maps `n` pages of section 1 from `first` at `va` (class B).
+    fn map_pages(rig: &Rig, va: u64, first: u32, n: u32) {
+        for i in 0..n {
+            rig.engine.map(va + u64::from(i) * PAGE, pg(first + i));
+        }
+    }
+
+    /// Puts `s`'s title bytes into section 1 from page `first` and maps them
+    /// at `va`; returns the `Source` that names them there. `va` is not an
+    /// address of this process: only `with_page_bytes` reaches the bytes.
+    fn put_class_b(rig: &Rig, s: &Subject, va: u64, first: u32) -> Source {
+        rig.fake.write(u64::from(first) * PAGE, s.mem.bytes());
+        map_pages(rig, va, first, s.layout.size.div_ceil(PAGE) as u32);
+        Source {
+            address: va,
+            ..s.desc.source.clone().unwrap()
+        }
+    }
+
+    #[test]
+    #[ignore = "WP-11: not built yet (vk_gpu; t3-OK)"]
+    fn vk_gpu_class_b_source_is_read_and_written_through_page_bytes_only() {
+        // A class B texture's bytes are in section pages the engine hands out
+        // (`with_page_bytes`); its title address is not dereferenceable here,
+        // so any direct read or write would fault. The round trip lands in
+        // other pages, and the write-back is logged as `Producer::Hle`
+        // (so the pages are pushed back to the card).
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let rig = Rig::new(dev, "classb", 4 << 20, 1);
+        // 92160 bytes of title memory: two pages, with a mip across the seam.
+        let s = subject(formats::Swizzle::LINEAR, 64, 64, 4, 3);
+        let pages = s.layout.size.div_ceil(PAGE) as u32;
+        assert_eq!(pages, 2);
+        let (src_va, dst_va) = (POOL + 0x10_0000, POOL + 0x20_0000);
+        let src = put_class_b(&rig, &s, src_va, 0);
+        map_pages(&rig, dst_va, 32, pages);
+        let mut desc = s.desc.clone();
+        desc.source = Some(src.clone());
+        let t = rig.create(dev, 1, &desc);
+        rig.flush_prelude(dev);
+        assert_eq!(
+            rig.engine.textures.over(Range::new(src_va, 1)),
+            vec![(TextureId(1), Range::new(src_va, 1))],
+            "watched at its class B address"
+        );
+
+        let all: Vec<u32> = (0..src.subresources.len() as u32).collect();
+        let mut rec = rig.recorder(dev);
+        let rest = record_upload(&mut rec, &rig.ring, &rig.engine, &t, &all).unwrap();
+        assert!(rest.is_empty(), "nothing is card-owned: {rest:?}");
+        let tickets = rig.run(dev, rec.finish().unwrap());
+        rig.release(&tickets);
+        let asked = rig.fake.asked();
+        assert!(!asked.is_empty(), "the bytes were read through page bytes");
+        assert!(
+            asked
+                .iter()
+                .all(|p| p.section == SectionId(1) && p.page < pages),
+            "only the source's pages were asked for: {asked:?}"
+        );
+
+        let dst = Source {
+            address: dst_va,
+            ..src.clone()
+        };
+        read_back_into(&rig, dev, &t, dst);
+        let got = rig.fake.read(32 * PAGE, s.layout.size as usize);
+        let diff = got.iter().zip(s.mem.bytes()).position(|(a, b)| a != b);
+        assert_eq!(
+            diff, None,
+            "the destination pages hold the bytes (first diff at {diff:?})"
+        );
+        let dst_pages: Vec<PhysPage> = (32..32 + pages).map(pg).collect();
+        let logged = rig.engine.log.pending_on(&dst_pages);
+        assert!(
+            !logged.is_empty(),
+            "the write-back was logged for the pages"
+        );
+        assert!(logged.iter().all(|(r, _)| dst_pages.contains(&r.page)));
+        let src_pages: Vec<PhysPage> = (0..pages).map(pg).collect();
+        assert!(
+            rig.engine.log.pending_on(&src_pages).is_empty(),
+            "nothing was written to the source's pages"
+        );
+        rig.end(dev, vec![t]);
+        k.vvl_check().unwrap();
+    }
+
+    #[test]
+    #[ignore = "WP-11: not built yet (vk_gpu; t3-OK)"]
+    fn vk_gpu_class_b_subresources_on_a_card_owned_page_come_back_not_done_and_unread() {
+        // Page 1 of the source is claimed by the card: every subresource with
+        // a byte on it is returned as not done, the others are uploaded, and
+        // the card-owned page's bytes are never asked for (a fault there
+        // would deadlock the release). Its page 0 is untouched.
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let rig = Rig::new(dev, "cardowned", 4 << 20, 1);
+        let s = subject(formats::Swizzle::LINEAR, 64, 64, 4, 3);
+        let src_va = POOL + 0x10_0000;
+        let src = put_class_b(&rig, &s, src_va, 0);
+        let mut desc = s.desc.clone();
+        desc.source = Some(src.clone());
+        let t = rig.create(dev, 1, &desc);
+        rig.flush_prelude(dev);
+
+        rig.engine.owners.note_gpu_write(
+            &[PhysRange {
+                page: pg(1),
+                offset: 0,
+                len: PAGE as u32,
+            }],
+            e(9),
+        );
+        assert!(matches!(rig.engine.owners.owner(pg(1)), Owner::Gpu(_)));
+        assert_eq!(rig.engine.owners.owner(pg(0)), Owner::Cpu);
+        let on_page_1 = |&(off, len): &(u64, u64)| off + len > PAGE && off < 2 * PAGE;
+        let want: Vec<u32> = (0..src.subresources.len() as u32)
+            .filter(|&i| on_page_1(&src.subresources[i as usize]))
+            .collect();
+        assert!(
+            !want.is_empty() && want.len() < src.subresources.len(),
+            "some subresources on the card's page, some not: {want:?}"
+        );
+
+        let all: Vec<u32> = (0..src.subresources.len() as u32).collect();
+        let mut rec = rig.recorder(dev);
+        let mut rest = record_upload(&mut rec, &rig.ring, &rig.engine, &t, &all).unwrap();
+        rest.sort_unstable();
+        assert_eq!(rest, want, "the subresources touching the card-owned page");
+        assert!(
+            !rig.fake.asked().contains(&pg(1)),
+            "the card-owned page's bytes were never read: {:?}",
+            rig.fake.asked()
+        );
+        let first = rec.finish().unwrap();
+        assert!(!first.staged.is_empty(), "the others were staged");
+        let tickets = rig.run(dev, first);
+        rig.release(&tickets);
+        assert!(matches!(rig.engine.owners.owner(pg(1)), Owner::Gpu(_)));
+        rig.end(dev, vec![t]);
         k.vvl_check().unwrap();
     }
 }
