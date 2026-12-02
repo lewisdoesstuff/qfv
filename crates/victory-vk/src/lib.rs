@@ -40,3 +40,5 @@ pub mod tex;
 
 pub use ash::vk::Format;
 pub use error::{Error, Result};
+/// The memory engine crate, so users of the seam name the same types.
+pub use victory_mem;

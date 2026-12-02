@@ -765,6 +765,7 @@ dependencies = [
  "tracing",
  "twox-hash",
  "victory-formats",
+ "victory-mem",
  "victory-pipeline",
  "victory-shader",
  "victory-shader-abi",
@@ -784,6 +785,7 @@ dependencies = [
  "victory-formats",
  "victory-gpu",
  "victory-loader",
+ "victory-mem",
  "victory-pe",
  "windows",
  "windows-core",
@@ -869,6 +871,7 @@ dependencies = [
  "ash",
  "blake3",
  "libloading",
+ "victory-formats",
  "victory-mem",
  "windows-sys",
 ]

@@ -16,8 +16,10 @@
 
 pub mod cache;
 pub mod heap;
+#[cfg(test)]
+mod test_shaders;
 
-pub use cache::{SamplerDesc, ViewCache, ViewDesc};
+pub use cache::{DescBytes, SamplerDesc, ViewCache, ViewDesc};
 pub use heap::{BufferDesc, Heap, NullKind, SamplerHeap, StridesTable};
 
 /// The title's heap size; one host slot per title slot.

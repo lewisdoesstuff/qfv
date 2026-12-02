@@ -32,6 +32,9 @@ use windows_sys::core::BOOL;
 
 use crate::{HleModule, hle_export};
 
+// The vk backend's memory engine: feed, guards, fault handler (WP-M7).
+#[allow(dead_code)] // skeleton: goes when WP-M7 wires it in
+mod engine;
 mod ring;
 
 const MIB: usize = 1 << 20;

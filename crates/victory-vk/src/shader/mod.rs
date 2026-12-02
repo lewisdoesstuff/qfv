@@ -6,3 +6,5 @@ pub mod cache;
 pub mod dxil;
 pub mod pipeline;
 pub mod reflect;
+#[cfg(test)]
+mod test_shaders;

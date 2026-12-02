@@ -7,15 +7,36 @@
 //! The resource interface is OURS, set by explicit remap callbacks (the
 //! library's CLI defaults are not used):
 //! - user data (`b0` in USER_DATA_SPACE) -> push constants, after the root
-//!   descriptors: push block = `[u64 address; root_descriptors][u32; words]`;
+//!   descriptors: a stage's part of the push block, at
+//!   [`RootLayout::push_base`], is `[u64 address; root views][u32; user
+//!   data]`, then one zero word if it has static samplers;
 //! - root CBV/SRV/UAV (`b/t/u<i>` in ROOT_CBV_SPACE) -> device addresses in
 //!   the push block, in [`RootLayout::root_views`] order;
 //! - the SM 6.6 view heap (ResourceDescriptorHeap) -> set [`HEAP_SET`]
 //!   binding 0, one mutable descriptor array (raw/structured buffers as
 //!   SSBOs, typed buffers as texel buffers, textures as images, CBVs as UBOs);
 //! - the sampler heap -> set [`SAMPLER_HEAP_SET`] binding 0;
-//! - immediate samplers `s<n>` in SAMPLER_SPACE -> set [`STATIC_SAMPLER_SET`]
-//!   binding n.
+//! - immediate samplers `s<n>` in SAMPLER_SPACE -> fixed slots of the
+//!   sampler heap ([`RootLayout::static_samplers`]; review D2), so no
+//!   pipeline layout depends on them.
+//!
+//! **Per-stage push parts** (task 2). dxil-spirv puts every root
+//! descriptor at the start of the push block and the root constants after
+//! them. A stage whose part starts at `push_base` gets `push_base / 8`
+//! padding root descriptors ahead of its own, so its addresses land at
+//! `push_base` and its user data right after them: the [`StagePush`] layout
+//! (`shader/pipeline.rs`) with nothing moved at record time.
+//!
+//! **Static samplers** (task 2). dxil-spirv places a register binding in a
+//! heap only as `push[root constant] + heap_root_offset`; it has no
+//! constant-only form for a register (only SM 6.6 heap handles, which take
+//! no offset). So a stage with static samplers has one more root constant
+//! after its user data, the **static base word**, which the recorder
+//! always writes as 0. Each `s<n>` reads `0 + slot`, where the slot is its
+//! entry in `static_samplers`. A register not in the list fails the
+//! conversion.
+//!
+//! [`StagePush`]: crate::shader::pipeline::StagePush
 //!
 //! M0 conditions 3-4 are converter options here: no compute derivatives in
 //! mesh/task shaders (`meshAndTaskShaderDerivatives` is false on 621.40), and
@@ -30,10 +51,8 @@ use std::path::{Path, PathBuf};
 
 /// Descriptor set of the view heap (set 0 binding 0).
 pub const HEAP_SET: u32 = 0;
-/// Descriptor set of the sampler heap (binding 0).
+/// Descriptor set of the sampler heap (binding 0), static samplers included.
 pub const SAMPLER_HEAP_SET: u32 = 1;
-/// Descriptor set of immediate (static) samplers, binding = register.
-pub const STATIC_SAMPLER_SET: u32 = 2;
 
 /// victory-shader's register spaces (victory_shader::emit::shader.rs; kept
 /// as numbers so this crate does not depend on the translator).
@@ -70,20 +89,36 @@ pub struct RootLayout {
     pub root_views: Vec<(u32, RootViewKind)>,
     /// Byte offset of this stage's part of the pipeline's push block (review
     /// D2: VS/MS, GS and PS each have their own user data and root views in
-    /// one 256-byte block; compute: 0). Applied by the remap (vk-lead).
+    /// one 256-byte block; compute: 0). A multiple of 8. Applied by the
+    /// remap as padding root descriptors (module doc).
     pub push_base: u32,
     /// The program's static samplers as `(D3D register, sampler-heap slot)`
     /// (they are entries of the sampler heap, so layouts don't depend on
     /// them). The slots must be the same from run to run, or the
     /// translation cache misses: `SamplerHeap` keeps its assignment on disk
-    /// (re-review C-new-4).
+    /// (re-review C-new-4). Non-empty: the stage's part ends with the
+    /// static base word (module doc).
     pub static_samplers: Vec<(u32, u32)>,
 }
 
 impl RootLayout {
-    /// Bytes of the push block: addresses, then user data.
+    /// Bytes of this stage's part of the push block (from `push_base`):
+    /// addresses, user data, then the static base word if any.
     pub fn push_bytes(&self) -> u32 {
-        self.root_views.len() as u32 * 8 + self.user_data_words * 4
+        self.root_views.len() as u32 * 8 + self.root_constant_words() * 4
+    }
+
+    /// The root constants dxil-spirv is told about: the user data, plus the
+    /// static base word when there are static samplers.
+    pub fn root_constant_words(&self) -> u32 {
+        self.user_data_words + u32::from(!self.static_samplers.is_empty())
+    }
+
+    /// Byte offset of the static base word from `push_base` (the recorder
+    /// writes 0 there); `None` without static samplers.
+    pub fn static_base_at(&self) -> Option<u32> {
+        (!self.static_samplers.is_empty())
+            .then(|| self.root_views.len() as u32 * 8 + self.user_data_words * 4)
     }
 
     /// Every field, in a fixed byte form, for cache keys. The destructuring
@@ -96,7 +131,8 @@ impl RootLayout {
             push_base,
             static_samplers,
         } = self;
-        let mut out = b"RootLayout/1".to_vec();
+        // /2: push padding and static samplers in the sampler heap (task 2).
+        let mut out = b"RootLayout/2".to_vec();
         let mut put = |w: u32| out.extend_from_slice(&w.to_le_bytes());
         put(*user_data_words);
         put(*push_base);
@@ -394,6 +430,12 @@ impl Library {
         target: &Target,
     ) -> Result<Spirv, String> {
         let a = &self.api;
+        if root.push_base % 8 != 0 {
+            return Err(format!(
+                "push_base {} is not a multiple of 8 (padding is whole root descriptors)",
+                root.push_base
+            ));
+        }
         let ctx = Remap { root, stage };
         // SAFETY: calls into the library with live pointers; every object made here is freed
         // here; the callbacks' userdata (`ctx`) outlives the converter.
@@ -417,8 +459,8 @@ impl Library {
             (a.sampler)(conv, remap_sampler, user);
             (a.uav)(conv, remap_uav, user);
             (a.cbv)(conv, remap_cbv, user);
-            (a.words)(conv, root.user_data_words);
-            (a.descriptors)(conv, root.root_views.len() as u32);
+            (a.words)(conv, root.root_constant_words());
+            (a.descriptors)(conv, pad(root) + root.root_views.len() as u32);
             let opts_bool = [
                 OptBool {
                     ty: OPT_DEMOTE,
@@ -531,6 +573,12 @@ fn is_global_heap(b: &D3dBinding) -> bool {
     b.register_index == u32::MAX && b.register_space == u32::MAX && b.range_size == u32::MAX
 }
 
+/// Padding root descriptors ahead of a stage's own (module doc).
+fn pad(root: &RootLayout) -> u32 {
+    root.push_base / 8
+}
+
+/// The root descriptor index of a root view: padding, then its position.
 fn root_view(r: &Remap<'_>, b: &D3dBinding, kind: RootViewKind) -> Option<u32> {
     if b.register_space != ROOT_CBV_SPACE {
         return None;
@@ -539,7 +587,28 @@ fn root_view(r: &Remap<'_>, b: &D3dBinding, kind: RootViewKind) -> Option<u32> {
         .root_views
         .iter()
         .position(|&(reg, k)| reg == b.register_index && k == kind)
-        .map(|i| i as u32)
+        .map(|i| pad(r.root) + i as u32)
+}
+
+/// A static sampler's binding: the sampler heap at its kept slot, read as
+/// `push[static base word] + slot` (module doc). `None`: not in the list.
+fn static_sampler(r: &Remap<'_>, b: &D3dBinding) -> Option<VkBinding> {
+    let &(_, slot) = r
+        .root
+        .static_samplers
+        .iter()
+        .find(|&&(reg, _)| reg == b.register_index)?;
+    Some(VkBinding {
+        set: SAMPLER_HEAP_SET,
+        binding: 0,
+        // Root constant index (dxil-spirv adds the root descriptor count).
+        root_constant_index: r.root.user_data_words,
+        bindless: Bindless {
+            heap_root_offset: slot,
+            use_heap: 1,
+        },
+        descriptor_type: DESC_IDENTITY,
+    })
 }
 
 fn heap_binding(set: u32, b: &D3dBinding, ssbo: bool) -> VkBinding {
@@ -649,23 +718,21 @@ unsafe extern "C" fn remap_cbv(
 }
 
 unsafe extern "C" fn remap_sampler(
-    _user: *mut c_void,
+    user: *mut c_void,
     d3d: *const D3dBinding,
     vk: *mut VkBinding,
 ) -> Bool {
     // SAFETY: as remap_srv.
-    let (b, out) = unsafe { (&*d3d, &mut *vk) };
+    let (r, b, out) = unsafe { (&*user.cast::<Remap<'_>>(), &*d3d, &mut *vk) };
     if is_global_heap(b) {
         *out = heap_binding(SAMPLER_HEAP_SET, b, false);
         return 1;
     }
-    if b.register_space == SAMPLER_SPACE {
-        *out = VkBinding {
-            set: STATIC_SAMPLER_SET,
-            binding: b.register_index,
-            ..Default::default()
-        };
-        return 1;
+    if b.register_space == SAMPLER_SPACE && b.range_size == 1 {
+        if let Some(v) = static_sampler(r, b) {
+            *out = v;
+            return 1;
+        }
     }
     0
 }
@@ -706,5 +773,109 @@ mod tests {
         };
         assert_eq!(root_view(&r, &b, RootViewKind::Srv), Some(1));
         assert_eq!(root_view(&r, &b, RootViewKind::Uav), None);
+    }
+
+    fn binding(space: u32, reg: u32) -> D3dBinding {
+        D3dBinding {
+            stage: 4,
+            kind: 0,
+            resource_index: 0,
+            register_space: space,
+            register_index: reg,
+            range_size: 1,
+            alignment: 0,
+        }
+    }
+
+    #[test]
+    fn vk_cpu_a_stage_part_at_push_base_follows_padding_descriptors() {
+        // PS part at byte 64 of the pipeline's block: 8 padding root descriptors,
+        // then its own; its user data follows its addresses.
+        let root = RootLayout {
+            user_data_words: 2,
+            root_views: vec![(0, RootViewKind::Cbv), (1, RootViewKind::Srv)],
+            push_base: 64,
+            ..Default::default()
+        };
+        assert_eq!(pad(&root), 8);
+        let r = Remap {
+            root: &root,
+            stage: Stage::Pixel,
+        };
+        assert_eq!(
+            root_view(&r, &binding(ROOT_CBV_SPACE, 0), RootViewKind::Cbv),
+            Some(8)
+        );
+        assert_eq!(
+            root_view(&r, &binding(ROOT_CBV_SPACE, 1), RootViewKind::Srv),
+            Some(9)
+        );
+        // From push_base: two addresses, two user words; no static base word.
+        assert_eq!(root.push_bytes(), 2 * 8 + 2 * 4);
+        assert_eq!(root.root_constant_words(), 2);
+        assert_eq!(root.static_base_at(), None);
+    }
+
+    #[test]
+    fn vk_cpu_static_samplers_are_sampler_heap_slots_after_the_base_word() {
+        let root = RootLayout {
+            user_data_words: 3,
+            root_views: vec![(0, RootViewKind::Cbv)],
+            push_base: 16,
+            static_samplers: vec![(0, 2040), (5, 2047)],
+        };
+        // The base word follows the user data and is counted in the stage's part.
+        assert_eq!(root.root_constant_words(), 4);
+        assert_eq!(root.push_bytes(), 8 + 4 * 4);
+        assert_eq!(root.static_base_at(), Some(8 + 3 * 4));
+        let r = Remap {
+            root: &root,
+            stage: Stage::Pixel,
+        };
+        let user = (&raw const r).cast_mut().cast::<c_void>();
+        let mut out = VkBinding::default();
+        // SAFETY: the callback's contract: our userdata and valid in/out structures.
+        let ok = unsafe { remap_sampler(user, &binding(SAMPLER_SPACE, 5), &mut out) };
+        assert_eq!(ok, 1);
+        assert_eq!((out.set, out.binding), (SAMPLER_HEAP_SET, 0));
+        // dxil-spirv reads push member (root descriptors + this), i.e. the base word.
+        assert_eq!(out.root_constant_index, root.user_data_words);
+        assert_eq!(
+            (out.bindless.heap_root_offset, out.bindless.use_heap),
+            (2047, 1)
+        );
+        assert_eq!(out.descriptor_type, DESC_IDENTITY);
+        // A register the layout doesn't list fails the conversion.
+        let mut out = VkBinding::default();
+        // SAFETY: as above.
+        assert_eq!(
+            unsafe { remap_sampler(user, &binding(SAMPLER_SPACE, 1), &mut out) },
+            0
+        );
+        // The SM 6.6 sampler heap is unchanged by any of this.
+        let heap = D3dBinding {
+            register_space: u32::MAX,
+            register_index: u32::MAX,
+            range_size: u32::MAX,
+            ..binding(0, 0)
+        };
+        let mut out = VkBinding::default();
+        // SAFETY: as above.
+        assert_eq!(unsafe { remap_sampler(user, &heap, &mut out) }, 1);
+        assert_eq!(
+            (
+                out.set,
+                out.bindless.use_heap,
+                out.bindless.heap_root_offset
+            ),
+            (SAMPLER_HEAP_SET, 1, 0)
+        );
+    }
+
+    #[test]
+    fn vk_cpu_root_layout_key_changes_with_the_binding_model() {
+        // Translations cached under the set-2 static samplers must miss.
+        let k = RootLayout::default().key_bytes();
+        assert!(k.starts_with(b"RootLayout/2"));
     }
 }
