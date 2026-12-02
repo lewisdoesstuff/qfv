@@ -145,7 +145,10 @@ pub struct Pipeline {
     pub optimised: bool,
     /// Per stage, indexed by `Stage as usize` (absent stages: default).
     pub push: [StagePush; 6],
-    /// Bytes of the whole push block (the layout's size).
+    /// Bytes of the whole push block (the layout's size). The recorder
+    /// pushes all of it each time: root view addresses and user data where
+    /// [`StagePush`] says, **zeros everywhere else**. A stage's static base
+    /// word (`RootLayout::static_base_at`, dxil.rs) is one of those zeros.
     pub push_bytes: u32,
 }
 
@@ -154,19 +157,33 @@ pub struct Pipeline {
 pub struct Ticket(pub u64);
 
 /// Pipeline layouts, one per push-block size.
+#[allow(dead_code)] // vk-lead: the fields are read by WP-08 (for_push_bytes, destroy); drop this then.
 pub struct Layouts {
-    // (implementation: WP-08)
+    /// The device the layouts are made on (vk-lead).
+    device: ash::Device,
+    /// Sets 0 and 1: `Heap::set_layout` and `SamplerHeap::set_layout`
+    /// (owned by the heaps; not destroyed here).
+    sets: [vk::DescriptorSetLayout; 2],
+    /// The layouts made so far, by push-block size (WP-08: `for_push_bytes`
+    /// fills it, `destroy` empties it).
+    by_size: std::sync::Mutex<std::collections::HashMap<u32, vk::PipelineLayout>>,
 }
 
 impl Layouts {
     /// Layouts over set 0 (the heap) and set 1 (the sampler heap, static
-    /// samplers included). Owner: vk-lead (with the multi-stage remap).
+    /// samplers included): pass `heap.set_layout` and
+    /// `samplers.set_layout`. No layout is made until asked for. Owner:
+    /// vk-lead (with the multi-stage remap, dxil.rs).
     pub fn new(
         dev: &Device,
         heap: vk::DescriptorSetLayout,
         samplers: vk::DescriptorSetLayout,
     ) -> Layouts {
-        todo!("vk-lead")
+        Layouts {
+            device: dev.device.clone(),
+            sets: [heap, samplers],
+            by_size: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
     }
 
     /// The layout whose push block is `bytes` long (rounded up to 16; at
@@ -176,8 +193,10 @@ impl Layouts {
     }
 
     /// The push block a set of stages needs: each stage's [`StagePush`]
-    /// from its `RootLayout` (`push_base`, root views, user data) and the
-    /// total. `Other` if two stages' parts overlap.
+    /// from its `RootLayout` (`base` = `push_base`, root views, user data)
+    /// and the total, which is the end of the last part. A stage's part is
+    /// `RootLayout::push_bytes` long, including its static base word.
+    /// `Other` if two stages' parts overlap or the total passes 256.
     pub fn plan(programs: &[(Stage, &RootLayout)]) -> Result<([StagePush; 6], u32)> {
         todo!("WP-08")
     }
