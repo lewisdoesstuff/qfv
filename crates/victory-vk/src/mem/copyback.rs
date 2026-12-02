@@ -55,13 +55,11 @@ impl victory_mem::guard::CopyBackExec for CopyBack {
 /// (`mem::release::tests::Rig`: the engine, fake title bytes, ring and the one
 /// shared sparse pool).
 ///
-/// A `SubmitHandle` comes only from `Submitter::new(..).handle()`, so these
-/// need the submitter's deps to be buildable (`CmdArenaPool::new`, WP-09;
-/// `FenceSlab::new`, vk-lead) and `SubmitHandle`'s bodies (vk-lead).
+/// A `SubmitHandle` comes only from `Submitter::new(..).handle()`.
 ///
 /// The page is claimed with `engine.end_submission(.., GpuEpoch::default())`
-/// and not through `MemRelease::after`: `run_item` waits on the *submitter's*
-/// timelines for `plan.after`, and the rig's epochs are not theirs.
+/// and not through `MemRelease::after`: `run_item` clamps `after` to what the
+/// *submitter's* timelines have handed out, and the rig's epochs are not theirs.
 #[cfg(test)]
 mod tests {
     use victory_mem::guard::CopyBackExec;
@@ -71,29 +69,29 @@ mod tests {
     use crate::list::{CmdArenaPool, ValueWriter};
     use crate::mem::release::MemRelease;
     use crate::mem::release::tests::{RING, Rig, pattern, recorded, same};
-    use crate::submit::{FenceSlab, SubmitDeps, Submitter};
+    use crate::submit::{DevRef, FenceSlab, SubmitDeps, Submitter};
     use crate::sync::Prelude;
     use crate::testkit::Kit;
 
     /// A rig, the submitter over it (its own `MemRelease` on the rig's
     /// engine, ring and pool) and the copy-back on the submitter's handle.
-    ///
-    /// NOTE for vk-mem: `CopyBack::new` takes no `Device`, and
-    /// `SubmitHandle::run_item` / `wait_epoch` take `&Device` (the recording
-    /// callback gets only the command buffer, but `cmd_copy_buffer` needs the
-    /// `ash::Device`). The tests build it as the signature says; the body
-    /// needs a device from somewhere (a field on `SubmitHandle`, or a new
-    /// `CopyBack::new` argument).
+    /// `read` only matters for value waits (false counts as met).
     fn setup(k: &'static Kit, slot: u64) -> (Rig, Submitter, CopyBack) {
         let rig = Rig::new(k, slot, RING, false);
         let deps = SubmitDeps {
-            mem: MemRelease::new(rig.engine.clone(), rig.staging.clone(), rig.pool.clone()),
+            mem: Some(MemRelease::new(
+                rig.engine.clone(),
+                rig.staging.clone(),
+                rig.pool.clone(),
+            )),
             prelude: Arc::new(Prelude::default()),
             arenas: Arc::new(CmdArenaPool::new(&k.dev)),
             writer: Arc::new(ValueWriter::new(&k.dev).unwrap()),
             slab: Arc::new(FenceSlab::new(&k.dev, 16).unwrap()),
+            read: Box::new(|_, _| false),
+            on_release: None,
         };
-        let sub = Submitter::new(&k.dev, k.dev.queues, deps).unwrap();
+        let sub = Submitter::new(DevRef::Static(&k.dev), deps).unwrap();
         let cb = CopyBack::new(
             sub.handle(),
             rig.staging.clone(),
@@ -123,7 +121,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M9: not built yet; needs SubmitHandle bodies (vk_gpu; t3-OK)"]
+    #[ignore = "WP-M9c: not built yet (vk_gpu; t3-OK)"]
     fn vk_gpu_a_copy_back_lands_the_cards_bytes_in_the_page() {
         let Some(k) = Kit::for_test() else { return };
         let (rig, sub, cb) = setup(k, 10);
@@ -154,7 +152,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M9: not built yet; needs SubmitHandle bodies (vk_gpu; t3-OK)"]
+    #[ignore = "WP-M9c: not built yet (vk_gpu; t3-OK)"]
     fn vk_gpu_push_first_runs_reach_the_card_before_the_fetch_is_read() {
         let Some(k) = Kit::for_test() else { return };
         let (rig, sub, cb) = setup(k, 11);
@@ -193,7 +191,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M9: not built yet; needs SubmitHandle bodies (vk_gpu; t3-OK)"]
+    #[ignore = "WP-M9c: not built yet (vk_gpu; t3-OK)"]
     fn vk_gpu_copy_back_leaves_the_page_fetching_for_its_caller_to_finish() {
         let Some(k) = Kit::for_test() else { return };
         let (rig, sub, cb) = setup(k, 12);

@@ -304,19 +304,15 @@ pub(crate) mod tests {
     /// A list that names `named` and writes `gpu_writes` (the frontend names
     /// every written range too), with no segments: `before` and `after` read
     /// only `named` and `gpu_writes`.
-    ///
-    /// NOTE for vk-mem: `CmdArena` has one field today; when WP-09 gives it
-    /// more, this is the one line to change.
     pub(crate) fn recorded(named: &[Range], gpu_writes: &[Range]) -> Recorded {
         Recorded {
             segments: vec![],
             clamps: vec![],
+            hoisted: None,
             gpu_writes: gpu_writes.to_vec(),
             named: named.iter().chain(gpu_writes).copied().collect(),
             staged: vec![],
-            arena: CmdArena {
-                pool: vk::CommandPool::null(),
-            },
+            arena: CmdArena::detached(),
         }
     }
 
