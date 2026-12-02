@@ -510,13 +510,7 @@ impl TexCard for BackendTexCard {
         .map_err(|e| e.to_string())
     }
     fn reached(&self, e: GpuEpoch) -> bool {
-        // WP-20b: vk-lead may give `SubmitHandle` a cached `reached`; a
-        // zero-timeout semaphore wait takes none of our locks either.
-        self.backend
-            .submit
-            .handle()
-            .wait_epoch(e, 0)
-            .unwrap_or(false)
+        self.backend.submit.handle().reached(e)
     }
     fn repoint(&self, key: TexKey, t: &VkTexture) {
         // WP-20b: vkdesc::repoint(key, t)  (vk-lead's P3 follow-up: the
