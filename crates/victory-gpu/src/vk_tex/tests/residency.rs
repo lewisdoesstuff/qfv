@@ -792,3 +792,50 @@ fn the_counters_show_swaps_and_the_missing_pressure_feed() {
     assert_eq!(t.counters().pressure_zero_steps, 3);
     invariant(&t.counters());
 }
+
+#[test]
+fn a_list_that_recorded_against_the_old_image_keeps_it_alive_until_it_retires() {
+    // P5's `Held`: the list holds the texture and the image snapshot it
+    // recorded against. The swap re-points the texture and reads `last`, but
+    // the old image stays until the list's epoch has passed and the hold
+    // drops, then retires at the later of `last` and the list's epoch.
+    let (t, card) = setup();
+    card.set_epoch(3);
+    let a = partial(&t, &card, 1, 2);
+    let old = image_of(&a);
+    let held = crate::vklist::Held::new(&a);
+    used(&t, &card, &a, 100);
+    t.residency_step(BIG);
+    *card.reached_to.lock().unwrap() = e(10);
+    assert_eq!(t.residency_step(BIG).finished, 1);
+    assert_ne!(image_of(&a), old, "new lists name the new image");
+    assert!(
+        !card
+            .log()
+            .iter()
+            .any(|op| matches!(op, Op::RetireReplaced { .. })),
+        "the recorded list still reads the old one"
+    );
+    // The Execute: submitted at e(20); the retire queue drops the hold once
+    // that has passed.
+    held.used_until(e(20));
+    drop(held);
+    t.drain_dead();
+    assert!(card.log().contains(&Op::RetireReplaced {
+        image: old,
+        last: e(20)
+    }));
+    // A list reset (never submitted) says nothing: retires at the stored last.
+    let b = partial(&t, &card, 2, 2);
+    let old_b = image_of(&b);
+    let never_run = crate::vklist::Held::new(&b);
+    used(&t, &card, &b, 101);
+    t.residency_step(BIG);
+    t.residency_step(BIG);
+    drop(never_run);
+    t.drain_dead();
+    assert!(card.log().contains(&Op::RetireReplaced {
+        image: old_b,
+        last: e(3)
+    }));
+}
