@@ -459,10 +459,72 @@ struct Waiter {
     wake: Wake,
 }
 
-/// A list the core knows, with what the driver needs of it.
+/// A list the core knows (one execution), with what the driver needs of it.
 struct ListRec {
-    rec: Recorded,
+    rec: Executable,
     frame: u32,
+}
+
+/// A finished list that can be executed any number of times: D3D12 runs a
+/// closed list again until it is reset, also while an earlier execution is
+/// in flight (rung 0, run 1113: the title re-executes a list every frame).
+/// Each execution holds a clone until its last segment's value passes; the
+/// title's list holds one until Reset or Release. The last drop (by then
+/// the card is done with every execution) gives the command memory back,
+/// commits the list's upload tickets at its last execution's epoch (or
+/// cancels them if it never ran) and drops `keep` (the frontend's holds,
+/// e.g. textures the list draws into).
+#[derive(Clone)]
+pub struct Executable(Arc<ExecInner>);
+
+struct ExecInner {
+    /// `None` only inside `drop`.
+    rec: Option<Recorded>,
+    keep: Option<Box<dyn std::any::Any + Send + Sync>>,
+    arenas: Arc<CmdArenaPool>,
+    staging: Option<Arc<crate::mem::staging::StagingRing>>,
+    /// The latest epoch an execution of it signalled (`None`: never ran).
+    last: Mutex<Option<GpuEpoch>>,
+}
+
+impl Executable {
+    pub fn rec(&self) -> &Recorded {
+        self.0
+            .rec
+            .as_ref()
+            .expect("a live Executable has its Recorded")
+    }
+
+    /// Executions given to the submitter that have not passed yet, plus the
+    /// title's own reference (tests).
+    pub fn holders(&self) -> usize {
+        Arc::strong_count(&self.0)
+    }
+
+    fn ran(&self, e: GpuEpoch) {
+        let mut l = lock(&self.0.last);
+        let m = l.get_or_insert(e);
+        for (a, b) in m.0.iter_mut().zip(e.0) {
+            *a = (*a).max(b);
+        }
+    }
+}
+
+impl Drop for ExecInner {
+    fn drop(&mut self) {
+        let Some(rec) = self.rec.take() else {
+            return;
+        };
+        let last = *lock(&self.last);
+        if let Some(ring) = &self.staging {
+            match last {
+                Some(e) => ring.commit(&rec.staged, e),
+                None => ring.cancel(&rec.staged),
+            }
+        }
+        self.arenas.give_back(rec.arena);
+        drop(self.keep.take());
+    }
 }
 
 #[derive(Default)]
@@ -741,7 +803,7 @@ impl Shared {
                 sent[qi] < b.items[0].item.value,
                 "this batch is not given to Vulkan yet"
             );
-            let refs: Vec<&Recorded> = seen.iter().map(|id| &lists[id].rec).collect();
+            let refs: Vec<&Recorded> = seen.iter().map(|id| lists[id].rec.rec()).collect();
             let sems = [
                 self.tl[0].semaphore,
                 self.tl[1].semaphore,
@@ -783,7 +845,7 @@ impl Shared {
         for (i, p) in b.items.iter().enumerate() {
             match p.item.work {
                 Work::Segment { list, seg: 0 } => {
-                    if let Some(h) = st.lists[&list].rec.hoisted {
+                    if let Some(h) = st.lists[&list].rec.rec().hoisted {
                         let cb = sc.next(d)?;
                         // Everything before it on the queue (earlier lists of
                         // this batch included) and its wait, before the reads.
@@ -847,7 +909,7 @@ impl Shared {
             if let Work::Segment { list, seg } = p.item.work {
                 c.push(
                     vk::CommandBufferSubmitInfo::default()
-                        .command_buffer(st.lists[&list].rec.segments[seg].cb),
+                        .command_buffer(st.lists[&list].rec.rec().segments[seg].cb),
                 );
             }
             waits.push(w);
@@ -883,7 +945,7 @@ impl Shared {
                 .max(last);
             let claim_at = epoch_with(st, qi, to);
             let commit_at = epoch_with(st, qi, last);
-            let refs: Vec<&Recorded> = seen.iter().map(|id| &st.lists[id].rec).collect();
+            let refs: Vec<&Recorded> = seen.iter().map(|id| st.lists[id].rec.rec()).collect();
             mem.after(p, &refs, claim_at, commit_at, &self.retire);
         }
         self.retire_scratch(sc, epoch_with(st, qi, last));
@@ -896,13 +958,11 @@ impl Shared {
                 st.core.forget_list(list);
                 if let Some(l) = st.lists.remove(&list) {
                     let e = epoch_with(st, qi, p.item.value);
-                    let arenas = self.arenas.clone();
-                    let Recorded { arena, staged, .. } = l.rec;
-                    if let Some(ring) = self.staging.get() {
-                        ring.commit(&staged, e);
-                    }
-                    self.retire
-                        .after(e, Box::new(move || arenas.give_back(arena)));
+                    l.rec.ran(e);
+                    // This execution's hold goes once its value passes; the
+                    // last holder's drop returns the memory (`Executable`).
+                    let exec = l.rec;
+                    self.retire.after(e, Box::new(move || drop(exec)));
                 }
             }
         }
@@ -1227,9 +1287,41 @@ impl Submitter {
     /// module notes).
     pub fn submit(
         &self,
-        _dev: &Device,
+        dev: &Device,
         queue: QueueKind,
         lists: Vec<Recorded>,
+        frame: u32,
+    ) -> Result<GpuEpoch> {
+        let lists = lists
+            .into_iter()
+            .map(|r| self.executable(r, None))
+            .collect();
+        self.execute(dev, queue, lists, frame)
+    }
+
+    /// `rec` as a list that can be executed any number of times, holding
+    /// `keep` until its last execution has passed and every clone is gone.
+    pub fn executable(
+        &self,
+        rec: Recorded,
+        keep: Option<Box<dyn std::any::Any + Send + Sync>>,
+    ) -> Executable {
+        Executable(Arc::new(ExecInner {
+            rec: Some(rec),
+            keep,
+            arenas: self.sh.arenas.clone(),
+            staging: self.sh.staging.get().cloned(),
+            last: Mutex::new(None),
+        }))
+    }
+
+    /// [`Submitter::submit`] of lists that may run again (each element is
+    /// one execution; the same list may appear more than once).
+    pub fn execute(
+        &self,
+        _dev: &Device,
+        queue: QueueKind,
+        lists: Vec<Executable>,
         frame: u32,
     ) -> Result<GpuEpoch> {
         let sh = &*self.sh;
@@ -1237,7 +1329,12 @@ impl Submitter {
         let mut st = lock(&sh.st);
         sh.check(&st)?;
         let now = sh.now_ms();
-        for rec in lists {
+        // Executions with nothing to run: dropped after the lock, as their
+        // drop may be a list's last (it drops the frontend's holds, which
+        // must never run under the submitter's lock).
+        let mut idle = Vec::new();
+        for exec in lists {
+            let rec = exec.rec();
             st.core.stats.root_view_sets += u64::from(rec.counters.root_view_sets);
             st.core.stats.root_view_writes += u64::from(rec.counters.root_view_writes);
             st.core.stats.robust_calls += u64::from(rec.counters.robust_calls);
@@ -1255,20 +1352,18 @@ impl Submitter {
                 .collect();
             match st.core.submit_list(qi, segs, now) {
                 Some((id, _)) => {
-                    st.lists.insert(id, ListRec { rec, frame });
+                    st.lists.insert(id, ListRec { rec: exec, frame });
                 }
-                None => {
-                    // Nothing to run: its tickets were never used.
-                    if let Some(ring) = sh.staging.get() {
-                        ring.cancel(&rec.staged);
-                    }
-                    sh.arenas.give_back(rec.arena);
-                }
+                // Nothing to run: this execution's hold just goes (an
+                // unused list's last drop cancels its tickets).
+                None => idle.push(exec),
             }
         }
         let last = st.core.reserved(qi);
-        sh.pump(&mut st)?;
-        Ok(epoch_with(&st, qi, last))
+        let r = sh.pump(&mut st).map(|_| epoch_with(&st, qi, last));
+        drop(st);
+        drop(idle);
+        r
     }
 
     /// The title's `Signal(fence, value)` on `queue`: after the work before
@@ -1383,20 +1478,16 @@ impl Submitter {
         for (t, v) in sh.tl.iter().zip(handed) {
             let _ = t.wait(dev, v, 10_000_000_000);
         }
-        {
+        let dead = {
             let mut st = lock(&sh.st);
             st.core.clear();
             sh.publish_held(&st);
-            for (_, l) in std::mem::take(&mut st.lists) {
-                // Never fully submitted: its tickets go back unused, its
-                // command memory is idle (waited above).
-                if let Some(ring) = sh.staging.get() {
-                    ring.cancel(&l.rec.staged);
-                }
-                sh.arenas.give_back(l.rec.arena);
-            }
             st.waiters.clear();
-        }
+            std::mem::take(&mut st.lists)
+        };
+        // Never fully submitted: these executions' holds go (the queues are
+        // idle, waited above), outside the lock as in `execute`.
+        drop(dead);
         sh.retire.run_all();
         for s in std::mem::take(&mut *lock(&sh.scratch)) {
             // SAFETY: idle (waited above); the pool owns its buffers.

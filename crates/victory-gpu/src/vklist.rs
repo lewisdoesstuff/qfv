@@ -37,9 +37,10 @@ use victory_vk::addr::AddrTable;
 use victory_vk::backend::Backend;
 use victory_vk::desc::ViewDesc;
 use victory_vk::desc::heap::STRIDES_BYTES;
-use victory_vk::list::{Bind, ColorTarget, DepthTarget, Recorded, Recorder};
+use victory_vk::list::{Bind, ColorTarget, DepthTarget, Recorder};
 use victory_vk::shader::dxil::{RootLayout, RootViewKind, Stage};
 use victory_vk::shader::pipeline::{Pipeline, Ticket};
+use victory_vk::submit::Executable;
 use victory_vk::submit::QueueKind;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
@@ -56,8 +57,7 @@ use crate::vk_tex::{TexImage, TexKey, VkTexture};
 /// its lists).
 pub(crate) struct Held {
     /// Only held: the texture outlives the list.
-    #[allow(dead_code)]
-    tex: Arc<VkTexture>,
+    _tex: Arc<VkTexture>,
     snap: Arc<TexImage>,
 }
 
@@ -66,7 +66,7 @@ impl Held {
     pub(crate) fn new(tex: &Arc<VkTexture>) -> Held {
         Held {
             snap: tex.texture(),
-            tex: tex.clone(),
+            _tex: tex.clone(),
         }
     }
 
@@ -157,7 +157,8 @@ pub(crate) struct Counts {
     pub waits: u64,
     /// The longest of them, in microseconds.
     pub wait_longest_us: u64,
-    /// Lists named by an Execute after one that took their recording.
+    /// Executions of a list whose recording already ran or is running
+    /// (D3D12 runs a closed list again until it is reset; rung 0, run 1113).
     pub twice: u64,
     /// Lists named by an Execute that were still open.
     pub not_closed: u64,
@@ -434,22 +435,26 @@ pub(crate) fn host_views(host: &HostShader) -> Result<(), Skip> {
 enum Phase {
     /// Recording.
     Open(Recorder),
-    /// Closed, waiting for its Execute.
-    Closed(Recorded),
+    /// Closed: executed any number of times until Reset or Release. The
+    /// `Executable` holds the recording's textures (`keep`) until the list
+    /// lets go of it and every execution has passed.
+    Closed(Executable),
     /// Failed (the reason): skipped at Execute.
     Failed(String),
-    /// Its recording went to the submitter (or is dropped).
+    /// Between recordings (only inside `discard` and `begin`).
     Submitted,
 }
 
-/// What an Execute finds on a list: its recording and the textures it holds
-/// (until the recording has run).
+/// What an Execute finds on a list: one execution of its recording, and
+/// whether an earlier Execute already ran it.
 pub(crate) enum Take {
-    Ready(Box<Recorded>, Vec<Held>),
-    /// Named again after its recording went.
-    Twice,
+    /// One execution, whether an earlier Execute already ran it, and the
+    /// holds of the closed recording (for `used_until` at each Execute).
+    Ready(Executable, bool, Arc<[Held]>),
     NotClosed,
     Failed(String),
+    /// No recording (only between `discard` and `begin`).
+    Gone,
 }
 
 /// What the title bound with `OMSetRenderTargets`, as the recorder and the
@@ -490,8 +495,15 @@ pub(crate) struct Side {
     targets: Targets,
     /// The textures this recording names (targets): held until it has run
     /// or the list is reset (the P2b contract: a list holds its `Arc`s), with
-    /// the image snapshot each was recorded against (WP-20b).
+    /// the image snapshot each was recorded against (WP-20b). At Close they
+    /// move into the `Executable` and `closed`.
     holds: Vec<Held>,
+    /// The closed recording's holds, shared with its `Executable`s: Execute
+    /// tells each snapshot the epoch of every execution. Cleared at Reset and
+    /// Release.
+    closed: Arc<[Held]>,
+    /// An Execute took this recording already.
+    ran: bool,
 }
 
 /// A side for a list made now, or `None` when the title's calls do not go to
@@ -511,6 +523,8 @@ pub(crate) fn new_side(pipeline: This) -> Option<Side> {
         vertex: [VertexView::default(); 32],
         targets: Targets::default(),
         holds: Vec::new(),
+        closed: Arc::from(Vec::new()),
+        ran: false,
     };
     side.begin();
     Some(side)
@@ -535,6 +549,8 @@ impl Side {
     /// Begins a recording (`Recorder::begin`), or fails the list.
     fn begin(&mut self) {
         self.snap = self.b.addr();
+        self.ran = false;
+        self.closed = Arc::from(Vec::new());
         let heaps = self.b.heap.addrs(&self.b.samplers);
         self.phase = match Recorder::begin(&self.b.dev, &self.b.arenas, &self.b.writer, heaps) {
             Ok(r) => Phase::Open(r),
@@ -551,12 +567,12 @@ impl Side {
     }
 
     /// Drops the recording: an open one gives its arena back by
-    /// `Drop for Recorder`, a closed one that was never submitted by us.
+    /// `Drop for Recorder`; a closed one lets go of its `Executable`, whose
+    /// last holder (this, or the last execution still running) gives the
+    /// arena and the textures back.
     fn discard(&mut self) {
-        if let Phase::Closed(r) = std::mem::replace(&mut self.phase, Phase::Submitted) {
-            self.b.arenas.give_back(r.arena);
-        }
-        // Never submitted: nothing will use the textures it named.
+        drop(std::mem::replace(&mut self.phase, Phase::Submitted));
+        // An open recording's: nothing will use the textures it named.
         self.holds.clear();
     }
 
@@ -592,7 +608,9 @@ impl Side {
         self.phase = match rec.finish() {
             Ok(r) => {
                 count(C::Recorded, 1);
-                Phase::Closed(r)
+                let holds: Arc<[Held]> = std::mem::take(&mut self.holds).into();
+                self.closed = holds.clone();
+                Phase::Closed(self.b.submit.executable(r, Some(Box::new(holds))))
             }
             Err(e) => {
                 tracing::error!(error = %e, "vk: a list recording cannot finish");
@@ -603,17 +621,15 @@ impl Side {
 
     /// What `ExecuteCommandLists` takes of this list.
     pub(crate) fn take(&mut self) -> Take {
-        match std::mem::replace(&mut self.phase, Phase::Submitted) {
-            Phase::Closed(r) => Take::Ready(Box::new(r), std::mem::take(&mut self.holds)),
-            Phase::Submitted => Take::Twice,
-            Phase::Failed(why) => {
-                self.phase = Phase::Failed(why.clone());
-                Take::Failed(why)
-            }
-            Phase::Open(rec) => {
-                self.phase = Phase::Open(rec);
-                Take::NotClosed
-            }
+        match &self.phase {
+            Phase::Closed(e) => Take::Ready(
+                e.clone(),
+                std::mem::replace(&mut self.ran, true),
+                self.closed.clone(),
+            ),
+            Phase::Failed(why) => Take::Failed(why.clone()),
+            Phase::Open(_) => Take::NotClosed,
+            Phase::Submitted => Take::Gone,
         }
     }
 
@@ -846,7 +862,7 @@ impl Side {
                         first_layer: m.first_layer,
                     });
                     made.push(Held {
-                        tex: m.tex,
+                        _tex: m.tex,
                         snap: m.snap,
                     });
                 }
@@ -871,7 +887,7 @@ impl Side {
                         read_only: flags & 1 != 0 && (!stencil || flags & 2 != 0),
                     });
                     made.push(Held {
-                        tex: m.tex,
+                        _tex: m.tex,
                         snap: m.snap,
                     });
                 }
@@ -1594,7 +1610,7 @@ fn wait_ticket(b: &Backend, ticket: Ticket) -> Result<Pipeline, Wait> {
 /// the backend, still open, failed, or named again) is skipped and counted.
 pub(crate) fn execute(b: &'static Backend, kind: QueueKind, lists: &[This]) {
     let mut recs = Vec::new();
-    let mut holds = Vec::new();
+    let mut holds: Vec<Arc<[Held]>> = Vec::new();
     for &list in lists {
         if list.is_null() {
             continue;
@@ -1604,17 +1620,14 @@ pub(crate) fn execute(b: &'static Backend, kind: QueueKind, lists: &[This]) {
             continue;
         };
         match side.take() {
-            Take::Ready(r, held) => {
-                recs.push(*r);
-                holds.extend(held);
+            Take::Ready(e, again, h) => {
+                if again {
+                    count(C::Twice, 1);
+                }
+                recs.push(e);
+                holds.push(h);
             }
-            Take::Twice => {
-                count(C::Twice, 1);
-                say_once(
-                    &TWICE_SAID,
-                    "a list executed twice without a Reset is refused",
-                );
-            }
+            Take::Gone => count(C::NotClosed, 1),
             Take::NotClosed => {
                 count(C::NotClosed, 1);
                 say_once(&OPEN_SAID, "a list executed while still open is skipped");
@@ -1629,25 +1642,20 @@ pub(crate) fn execute(b: &'static Backend, kind: QueueKind, lists: &[This]) {
         return;
     }
     let n = recs.len() as u64;
+    // Each execution holds its list's `Executable` (and so its textures,
+    // the P2b contract) until it has run.
     match b
         .submit
-        .submit(&b.dev, kind, recs, crate::frame::current() as u32)
+        .execute(&b.dev, kind, recs, crate::frame::current() as u32)
     {
         Ok(epoch) => {
             count(C::Executed, n);
-            // The lists hold their textures until what they recorded has
-            // run (the P2b contract); the drop may run under the
-            // submitter's lock, which the textures' dead queue allows.
-            if !holds.is_empty() {
-                // The images the lists recorded against retire at the later
-                // of their `last` and this epoch, if a swap replaced them
-                // meanwhile (WP-20b).
-                for h in &holds {
-                    h.used_until(epoch);
-                }
-                b.submit
-                    .retire()
-                    .after(epoch, Box::new(move || drop(holds)));
+            // The images the lists recorded against retire (if a swap
+            // replaced them) at the later of their `last` and the latest
+            // epoch of any execution (WP-20b): `used_until` keeps the max, and
+            // the last `Executable` clone drops once every execution passed.
+            for h in holds.iter().flat_map(|l| l.iter()) {
+                h.used_until(epoch);
             }
         }
         Err(e) => {
@@ -1658,7 +1666,6 @@ pub(crate) fn execute(b: &'static Backend, kind: QueueKind, lists: &[This]) {
     log_now();
 }
 
-static TWICE_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static OPEN_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn say_once(flag: &std::sync::atomic::AtomicBool, what: &str) {
@@ -2393,13 +2400,15 @@ mod tests {
         vvl_clean();
     }
 
-    // P5, vk-lead 12-02: a list executed twice without a Reset is refused (counted, nothing
-    // submitted the second time); a Reset then a new recording works and runs; a list released
-    // unsubmitted, open or closed, and one reset while closed, give their arena back to the pool
-    // (`CmdArenaPool::counts`).
+    // P5, vk-lead 12-02 (re-execution, rung 0 run 1113): a closed list runs again on every
+    // Execute until it is reset, reading the title's memory as it is then (the second run sees
+    // the new source); named twice in one call it runs twice; a Reset then a new recording runs;
+    // a list released unsubmitted, open or closed, one reset while closed, and one released
+    // while its executions are in flight, give their arena back (`CmdArenaPool::counts`). The
+    // old code refused the second Execute (dst kept the first source).
     #[test]
-    fn gpu_vk_a_list_runs_once_per_recording_and_gives_its_arena_back() {
-        if !in_vk("gpu_vk_a_list_runs_once_per_recording_and_gives_its_arena_back") {
+    fn gpu_vk_a_closed_list_runs_again_until_reset_and_gives_its_arena_back() {
+        if !in_vk("gpu_vk_a_closed_list_runs_again_until_reset_and_gives_its_arena_back") {
             return;
         }
         let b = backend();
@@ -2456,7 +2465,8 @@ mod tests {
         assert_eq!(release(l), 0);
         assert_eq!(arenas_out(b), 0, "a reset closed list gave its arena back");
 
-        // Executed: runs once; named again without a Reset it is refused and counted.
+        // Executed: runs; executed again without a Reset it runs again (counted), reading
+        // the source as it is now.
         let before = counts();
         let l = new_list(a, pso);
         record(l);
@@ -2470,33 +2480,51 @@ mod tests {
             (n.executed - before.executed, n.twice - before.twice),
             (1, 0)
         );
-        let (q, f) = (queue(0), fence());
-        execute_lists(q, &[l]);
-        assert_eq!(queue_signal(q, f, 1), S_OK);
-        assert!(within(Duration::from_secs(10), || completed(f) == 1));
+        put_words(src, &(0..32).map(|i| 0x900 + i).collect::<Vec<_>>());
+        run(&[l]);
+        assert_eq!(
+            get_words(dst, 8),
+            (0..8).map(|i| 0x900 + i).collect::<Vec<_>>(),
+            "the second Execute ran the list again"
+        );
         let n = counts();
         assert_eq!(
             (n.executed - before.executed, n.twice - before.twice),
-            (1, 1),
-            "the second Execute is refused, not run"
+            (2, 1)
         );
-        // The same list twice in one call: once.
-        // Reset and record again: it runs again.
+        assert_eq!(
+            b.arenas.counts().0 - b.arenas.counts().1,
+            1,
+            "executed, the list still holds its one arena"
+        );
+        // The same list twice in one call: twice. Reset and record again first.
         put_words(dst, &[0; 8]);
+        put_words(src, &(0..32).map(|i| 0x500 + i).collect::<Vec<_>>());
         assert_eq!(reset(l, a, pso), S_OK);
         record(l);
         run(&[l, l]);
         let n = counts();
         assert_eq!(
             (n.executed - before.executed, n.twice - before.twice),
-            (2, 2),
-            "a recorded list runs, and named twice in a call it runs once"
+            (4, 2),
+            "a recorded list runs, and named twice in a call it runs twice"
         );
         assert_eq!(
             get_words(dst, 8),
             (0..8).map(|i| 0x500 + i).collect::<Vec<_>>()
         );
-        for o in [l, f, q, a, pso] {
+        // Released while executions are in flight: the arena comes back once they pass.
+        let (q, f) = (queue(0), fence());
+        execute_lists(q, &[l, l, l]);
+        assert_eq!(queue_signal(q, f, 1), S_OK);
+        assert_eq!(release(l), 0);
+        assert!(within(Duration::from_secs(10), || completed(f) == 1));
+        assert_eq!(
+            arenas_out(b),
+            0,
+            "a list released in flight gives its arena back after its last execution"
+        );
+        for o in [f, q, a, pso] {
             assert_eq!(release(o), 0);
         }
         vvl_clean();
