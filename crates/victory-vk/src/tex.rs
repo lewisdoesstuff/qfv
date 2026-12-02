@@ -576,6 +576,11 @@ struct Job {
 /// would deadlock. Class A and C bytes stay at the address. A subresource
 /// touching a card-owned class B page (owner not CPU) is returned as not
 /// done and counted: the card-side copy is WP-11b.
+///
+/// **Barriers.** When anything is staged: one barrier before the copies
+/// (all commands' writes → transfer writes, whose execution dependency orders
+/// the copies after earlier work on the queue that may still read the image:
+/// write-after-read) and one after (transfer writes → every later command).
 pub fn record_upload(
     d: &ash::Device,
     cb: vk::CommandBuffer,
@@ -671,8 +676,23 @@ pub fn record_upload(
         return Err(e);
     }
 
-    // The copies, one call per run of pieces of one slab, then one barrier.
+    // One barrier before the copies, the copies (one call per run of pieces
+    // of one slab), then one barrier after.
     if !staged.is_empty() {
+        // Write-after-read: earlier work on this queue may still be sampling
+        // the image the copies overwrite, and submission order alone doesn't
+        // wait for it. A texture-only release has no other barrier before
+        // this point (the release's own leading barrier exists only when it
+        // has copies of its own; vk-lead, WP-11 review).
+        let before = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
+        // SAFETY: recording into `cb`.
+        unsafe {
+            d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&before))
+        };
         let aspect = image_aspect(t.format);
         let mut k = 0;
         while k < staged.len() {
