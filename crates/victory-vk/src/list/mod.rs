@@ -249,6 +249,25 @@ const RING_MIN: u64 = 1 << 20;
 const TABLE_MIN: u64 = 4096;
 
 impl CmdArena {
+    /// An arena with no pool, for tests that build a [`Recorded`] by hand
+    /// and never record or submit it (vk-mem's release tests). Never give
+    /// it back to a pool.
+    #[cfg(test)]
+    #[allow(dead_code)] // until WP-M9's tests (mem::release) land
+    pub(crate) fn detached() -> CmdArena {
+        CmdArena {
+            pool: vk::CommandPool::null(),
+            bufs: Vec::new(),
+            used: 0,
+            ts_pools: Vec::new(),
+            ts_used: 0,
+            rings: Vec::new(),
+            ring_at: 0,
+            table: None,
+            table_rows: 0,
+        }
+    }
+
     /// A slot of `max_count` records of `stride` bytes in the current clamp
     /// ring, moving on to the next ring (made at `max(1 MiB, the slot)` when
     /// there is none) when it is full: (the ring's buffer, the slot's offset
