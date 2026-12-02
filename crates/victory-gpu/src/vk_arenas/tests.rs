@@ -2738,7 +2738,6 @@ impl Later for ViaGlue {
 }
 
 #[test]
-#[ignore = "WP-M18: a card test, written but not yet run (rung 1 held the card)"]
 fn gpu_vk_heap_slabs_and_dedicated_blocks_import_on_the_real_backend() {
     // The real `HostImport` over the heap's own memory (real `VirtualAlloc2`
     // regions below 2^40): a buffer slab imports once however many buffers
