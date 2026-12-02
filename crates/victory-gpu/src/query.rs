@@ -29,6 +29,20 @@ pub(crate) struct Desc {
 struct Heap {
     object: Object,
     desc: Desc,
+    /// `VICTORY_BACKEND=vk`: the heap's pool and which queries have ended (P7);
+    /// none when the title's calls go to another backend.
+    #[cfg(all(windows, feature = "vk"))]
+    vk: Option<crate::vklist::values::Heap>,
+}
+
+/// The vk side of query heap `this`, when it has one.
+#[cfg(all(windows, feature = "vk"))]
+pub(crate) fn vk_heap<'a>(this: This) -> Option<&'a crate::vklist::values::Heap> {
+    if this.is_null() {
+        return None;
+    }
+    // SAFETY: the title passes one of our heaps, alive for the call.
+    unsafe { &*this.cast::<Heap>() }.vk.as_ref()
 }
 
 /// Device method.
@@ -46,6 +60,8 @@ pub(crate) extern "system" fn create(
     let heap = Box::new(Heap {
         object: Object::new(&FUNCTIONS),
         desc,
+        #[cfg(all(windows, feature = "vk"))]
+        vk: crate::vklist::values::new_heap(desc.count),
     });
     object::hand_out(QUERY_HEAP, heap, iid, &HEAP_IIDS, out)
 }
