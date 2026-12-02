@@ -34,6 +34,29 @@ fn addr(n: u64) -> u64 {
     A + n * 0x1000_0000
 }
 
+/// Host memory the engine's page table does not cover (a class A texture
+/// source: not title memory shown through sections). The window is
+/// `[0, 2^37)` since WP-M15 and a plain `VirtualAlloc` can land inside it, so
+/// allocations that do are kept until one is outside, then freed.
+fn host_alloc_outside_window(
+    backend: &victory_vk::backend::Backend,
+    size: usize,
+) -> victory_vk::platform::HostAlloc {
+    let mut misses = Vec::new();
+    let mem = loop {
+        let m = victory_vk::platform::host_alloc(size, false).unwrap();
+        if !backend.engine.pages.window().contains(m.ptr as u64) {
+            break m;
+        }
+        misses.push(m);
+        assert!(misses.len() < 64, "no host buffer outside the pool window");
+    };
+    for m in misses {
+        victory_vk::platform::host_free(m);
+    }
+    mem
+}
+
 fn e(n: u64) -> GpuEpoch {
     GpuEpoch([n, n + 1, n + 2])
 }
@@ -1675,7 +1698,7 @@ fn create_and_upload(
 ) {
     use victory_vk::submit::QueueKind;
     let size = victory_decode::texture::layout(desc).unwrap().size as usize;
-    let mem = victory_vk::platform::host_alloc(size, false).unwrap();
+    let mem = host_alloc_outside_window(backend, size);
     let address = mem.ptr as u64;
     assert!(
         !backend.engine.pages.window().contains(address),
@@ -1814,7 +1837,7 @@ fn gpu_vk_tex_title_descs_through_the_table_and_the_hook_on_the_real_backend() {
         n += 1;
         eprintln!("case {name}");
         let size = victory_decode::texture::layout(&d).unwrap().size as usize;
-        let mem = victory_vk::platform::host_alloc(size, false).unwrap();
+        let mem = host_alloc_outside_window(backend, size);
         let address = mem.ptr as u64;
         let vt = match t.get_or_create(key(n), &d, address) {
             Ok(vt) => vt,
@@ -1870,7 +1893,7 @@ fn gpu_vk_tex_forget_watch_stops_the_engine_and_policy_and_retire_after_it_is_ha
     let card = BackendTexCard::new(backend);
     let d = plain(256, 256, RGBA8, 0);
     let size = victory_decode::texture::layout(&d).unwrap().size as usize;
-    let mem = victory_vk::platform::host_alloc(size, false).unwrap();
+    let mem = host_alloc_outside_window(backend, size);
     let address = mem.ptr as u64;
     let id = TextureId(200);
     let t = card.create(id, &by_hand(&d, address)).unwrap();
