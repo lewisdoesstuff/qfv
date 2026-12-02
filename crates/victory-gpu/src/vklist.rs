@@ -47,7 +47,36 @@ use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
 use crate::object::This;
 use crate::pipeline::Shader;
-use crate::vk_tex::{TexKey, VkTexture};
+use crate::vk_tex::{TexImage, TexKey, VkTexture};
+
+/// A texture a recording names, with the image it recorded against (WP-20b).
+/// A swap (grow or shrink) can replace the texture's image while the list is
+/// still to run; the snapshot keeps the image the recording used alive until
+/// the list's epoch has passed, whatever was re-pointed meanwhile. The
+/// list's `Arc<VkTexture>` stays (the P2b contract: the texture outlives
+/// its lists).
+pub(crate) struct Held {
+    /// Only held: the texture outlives the list.
+    _tex: Arc<VkTexture>,
+    snap: Arc<TexImage>,
+}
+
+impl Held {
+    /// Holds `tex` and the image it has now.
+    pub(crate) fn new(tex: &Arc<VkTexture>) -> Held {
+        Held {
+            snap: tex.texture(),
+            _tex: tex.clone(),
+        }
+    }
+
+    /// The recording was handed to the submitter and signals `epoch`: the
+    /// image is retired at the later of that and the stored `last` when the
+    /// last holder lets go (after the epoch has passed).
+    pub(crate) fn used_until(&self, epoch: victory_vk::submit::GpuEpoch) {
+        self.snap.used_until(epoch);
+    }
+}
 
 /// Copies, clears, resolves and barriers (P6).
 pub(crate) mod copies;
@@ -424,7 +453,9 @@ enum Phase {
 /// What an Execute finds on a list: one execution of its recording, and
 /// whether an earlier Execute already ran it.
 pub(crate) enum Take {
-    Ready(Executable, bool),
+    /// One execution, whether an earlier Execute already ran it, and the
+    /// holds of the closed recording (for `used_until` at each Execute).
+    Ready(Executable, bool, Arc<[Held]>),
     NotClosed,
     Failed(String),
     /// No recording (only between `discard` and `begin`).
@@ -468,9 +499,14 @@ pub(crate) struct Side {
     vertex: [VertexView; 32],
     targets: Targets,
     /// The textures this recording names (targets): held until it has run
-    /// or the list is reset (the P2b contract: a list holds its `Arc`s).
-    /// At Close they move into the `Executable`.
-    holds: Vec<Arc<VkTexture>>,
+    /// or the list is reset (the P2b contract: a list holds its `Arc`s), with
+    /// the image snapshot each was recorded against (WP-20b). At Close they
+    /// move into the `Executable` and `closed`.
+    holds: Vec<Held>,
+    /// The closed recording's holds, shared with its `Executable`s: Execute
+    /// tells each snapshot the epoch of every execution. Cleared at Reset and
+    /// Release.
+    closed: Arc<[Held]>,
     /// An Execute took this recording already.
     ran: bool,
     /// What the value, indirect and query calls keep (P7).
@@ -494,6 +530,7 @@ pub(crate) fn new_side(pipeline: This) -> Option<Side> {
         vertex: [VertexView::default(); 32],
         targets: Targets::default(),
         holds: Vec::new(),
+        closed: Arc::from(Vec::new()),
         ran: false,
         values: values::State::default(),
     };
@@ -521,6 +558,7 @@ impl Side {
     fn begin(&mut self) {
         self.snap = self.b.addr();
         self.ran = false;
+        self.closed = Arc::from(Vec::new());
         let heaps = self.b.heap.addrs(&self.b.samplers);
         self.phase = match Recorder::begin(&self.b.dev, &self.b.arenas, &self.b.writer, heaps) {
             Ok(r) => Phase::Open(r),
@@ -579,7 +617,8 @@ impl Side {
         self.phase = match rec.finish() {
             Ok(r) => {
                 count(C::Recorded, 1);
-                let holds = std::mem::take(&mut self.holds);
+                let holds: Arc<[Held]> = std::mem::take(&mut self.holds).into();
+                self.closed = holds.clone();
                 Phase::Closed(self.b.submit.executable(r, Some(Box::new(holds))))
             }
             Err(e) => {
@@ -592,7 +631,11 @@ impl Side {
     /// What `ExecuteCommandLists` takes of this list.
     pub(crate) fn take(&mut self) -> Take {
         match &self.phase {
-            Phase::Closed(e) => Take::Ready(e.clone(), std::mem::replace(&mut self.ran, true)),
+            Phase::Closed(e) => Take::Ready(
+                e.clone(),
+                std::mem::replace(&mut self.ran, true),
+                self.closed.clone(),
+            ),
             Phase::Failed(why) => Take::Failed(why.clone()),
             Phase::Open(_) => Take::NotClosed,
             Phase::Submitted => Take::Gone,
@@ -833,7 +876,10 @@ impl Side {
                         mip: m.mip,
                         first_layer: m.first_layer,
                     });
-                    made.push(m.tex);
+                    made.push(Held {
+                        _tex: m.tex,
+                        snap: m.snap,
+                    });
                 }
                 Err(e) => e.count(&mut t),
             }
@@ -855,15 +901,20 @@ impl Side {
                         first_layer: m.first_layer,
                         read_only: flags & 1 != 0 && (!stencil || flags & 2 != 0),
                     });
-                    made.push(m.tex);
+                    made.push(Held {
+                        _tex: m.tex,
+                        snap: m.snap,
+                    });
                 }
                 Err(e) => e.count(&mut t),
             }
         }
         t.samples = t.samples.max(1);
-        for tex in made {
-            if !self.holds.iter().any(|h| Arc::ptr_eq(h, &tex)) {
-                self.holds.push(tex);
+        for held in made {
+            // One hold per image: a texture swapped between two recordings of
+            // the same list is held at both images.
+            if !self.holds.iter().any(|h| Arc::ptr_eq(&h.snap, &held.snap)) {
+                self.holds.push(held);
             }
         }
         if !t.bad
@@ -1260,6 +1311,8 @@ impl TargetErr {
 /// A target's texture and view.
 struct TargetView {
     tex: Arc<VkTexture>,
+    /// The image `view` and `image` are of (held by the list: see [`Held`]).
+    snap: Arc<TexImage>,
     view: vk::ImageView,
     image: vk::Image,
     format: vk::Format,
@@ -1393,6 +1446,7 @@ fn target_view(
         aspect: info.aspect,
         flags: w[2],
         tex,
+        snap: t,
     })
 }
 
@@ -1574,6 +1628,7 @@ fn wait_ticket(b: &Backend, ticket: Ticket) -> Result<Pipeline, Wait> {
 /// the backend, still open, failed, or named again) is skipped and counted.
 pub(crate) fn execute(b: &'static Backend, kind: QueueKind, lists: &[This]) {
     let mut recs = Vec::new();
+    let mut holds: Vec<Arc<[Held]>> = Vec::new();
     for &list in lists {
         if list.is_null() {
             continue;
@@ -1583,11 +1638,12 @@ pub(crate) fn execute(b: &'static Backend, kind: QueueKind, lists: &[This]) {
             continue;
         };
         match side.take() {
-            Take::Ready(e, again) => {
+            Take::Ready(e, again, h) => {
                 if again {
                     count(C::Twice, 1);
                 }
                 recs.push(e);
+                holds.push(h);
             }
             Take::Gone => count(C::NotClosed, 1),
             Take::NotClosed => {
@@ -1610,7 +1666,16 @@ pub(crate) fn execute(b: &'static Backend, kind: QueueKind, lists: &[This]) {
         .submit
         .execute(&b.dev, kind, recs, crate::frame::current() as u32)
     {
-        Ok(_) => count(C::Executed, n),
+        Ok(epoch) => {
+            count(C::Executed, n);
+            // The images the lists recorded against retire (if a swap
+            // replaced them) at the later of their `last` and the latest
+            // epoch of any execution (WP-20b): `used_until` keeps the max, and
+            // the last `Executable` clone drops once every execution passed.
+            for h in holds.iter().flat_map(|l| l.iter()) {
+                h.used_until(epoch);
+            }
+        }
         Err(e) => {
             count(C::SubmitErrors, 1);
             tracing::error!(error = %e, lists = n, "vk: the submitter refused lists");

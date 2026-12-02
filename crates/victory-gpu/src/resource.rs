@@ -3800,6 +3800,7 @@ impl Drop for Resource {
                 || {
                     crate::texture::forget(at);
                     crate::descriptor::forget(at);
+                    crate::vkdesc::forget_key(crate::vk_tex::TexKey::Resource(at));
                 },
                 || {},
             );

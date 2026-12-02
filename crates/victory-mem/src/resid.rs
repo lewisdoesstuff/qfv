@@ -38,6 +38,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::TextureId;
 
@@ -119,6 +120,9 @@ struct Inner {
 
 pub struct ResidencyPolicy {
     inner: Mutex<Inner>,
+    /// Textures `to_grow_among` has examined, all-time. A counter, not a
+    /// log: the test of "no full scan" reads the difference around a call.
+    grow_visited: AtomicU64,
 }
 
 /// Is `a` the same frame as `b` or later, on the wrapping clock?
@@ -130,7 +134,21 @@ impl ResidencyPolicy {
     pub fn new() -> ResidencyPolicy {
         ResidencyPolicy {
             inner: Mutex::new(Inner::default()),
+            grow_visited: AtomicU64::new(0),
         }
+    }
+
+    /// The newest frame any stamp named (what `to_grow` and the backend's
+    /// residency step measure ages against); 0 before the first stamp.
+    pub fn clock(&self) -> u32 {
+        self.lock().clock
+    }
+
+    /// Textures [`ResidencyPolicy::to_grow_among`] has examined since the
+    /// policy was made (WP-20b: a call must cost the candidates, never every
+    /// tracked texture).
+    pub fn grow_visited(&self) -> u64 {
+        self.grow_visited.load(Ordering::Relaxed)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -228,17 +246,40 @@ impl ResidencyPolicy {
         }
     }
 
-    /// Textures used since `since` (wrapping frame clock) that hold coarser
+    /// Which of `candidates` should grow (WP-20b, vk-lead's call 6; this
+    /// replaced the scan over every tracked texture). `candidates` are the
+    /// textures the recorder noted as used while not fully resident. Returns
+    /// those used since `since` (wrapping frame clock) that hold coarser
     /// levels than `wanted` (or nothing while something is wanted): `(t,
-    /// wanted first level)`, up to `limit`, most recently used first.
-    pub fn to_grow(&self, since: u32, limit: usize) -> Vec<(TextureId, u32)> {
+    /// wanted first level)`, up to `limit`, most recently used first (then
+    /// id). An id twice in `candidates` counts once; one that is not
+    /// tracked, never stamped, used before `since`, with nothing wanted, or
+    /// already holding what is wanted is left out.
+    ///
+    /// Examines only the candidates (each distinct one bumps
+    /// [`ResidencyPolicy::grow_visited`] once): the cost is the set's size,
+    /// whatever is tracked.
+    pub fn to_grow_among(
+        &self,
+        since: u32,
+        limit: usize,
+        candidates: &[TextureId],
+    ) -> Vec<(TextureId, u32)> {
         let g = self.lock();
         if limit == 0 || !g.any_stamp || !at_or_after(g.clock, since) {
             return Vec::new();
         }
         let window = g.clock.wrapping_sub(since);
+        let mut seen = std::collections::HashSet::with_capacity(candidates.len());
         let mut hits: Vec<(u32, TextureId, u32)> = Vec::new();
-        for (&id, tex) in &g.textures {
+        for &id in candidates {
+            if !seen.insert(id) {
+                continue;
+            }
+            self.grow_visited.fetch_add(1, Ordering::Relaxed);
+            let Some(tex) = g.textures.get(&id) else {
+                continue;
+            };
             if !tex.stamped {
                 continue;
             }
@@ -332,6 +373,12 @@ mod tests {
         p.track(t, &LEVELS, 3);
     }
 
+    /// What the old scan answered, for the two textures these tests use:
+    /// every one of them is a candidate.
+    fn grow(p: &ResidencyPolicy, since: u32, limit: usize) -> Vec<(TextureId, u32)> {
+        p.to_grow_among(since, limit, &[T, U])
+    }
+
     #[test]
     fn wanted_is_the_unbroken_run_down_to_a_whole_tail() {
         let p = ResidencyPolicy::new();
@@ -404,11 +451,11 @@ mod tests {
             p.set_present(T, l, true);
         }
         p.set_resident(T, Some(2)); // evicted earlier
-        assert!(p.to_grow(5, 10).is_empty()); // not used since frame 5
+        assert!(grow(&p, 5, 10).is_empty()); // not used since frame 5
         p.stamp(&[T], 7);
-        assert_eq!(p.to_grow(5, 10), vec![(T, 0)]);
+        assert_eq!(grow(&p, 5, 10), vec![(T, 0)]);
         p.set_resident(T, Some(0));
-        assert!(p.to_grow(5, 10).is_empty());
+        assert!(grow(&p, 5, 10).is_empty());
     }
 
     fn all_present_and_resident(p: &ResidencyPolicy, t: TextureId) {
@@ -455,11 +502,11 @@ mod tests {
         }
         p.stamp(&[T], u32::MAX - 1);
         p.stamp(&[U], 2);
-        assert_eq!(p.to_grow(u32::MAX - 3, 10), vec![(U, 0), (T, 0)]);
-        assert_eq!(p.to_grow(0, 10), vec![(U, 0)]);
-        assert_eq!(p.to_grow(u32::MAX - 3, 1), vec![(U, 0)]);
+        assert_eq!(grow(&p, u32::MAX - 3, 10), vec![(U, 0), (T, 0)]);
+        assert_eq!(grow(&p, 0, 10), vec![(U, 0)]);
+        assert_eq!(grow(&p, u32::MAX - 3, 1), vec![(U, 0)]);
         // `since` ahead of the clock matches nothing.
-        assert!(p.to_grow(3, 10).is_empty());
+        assert!(grow(&p, 3, 10).is_empty());
         // An older stamp arriving late does not move the last use back.
         p.stamp(&[U], u32::MAX - 100);
         assert_eq!(p.resident(U).unwrap().last_used_frame, 2);
@@ -476,7 +523,7 @@ mod tests {
         assert_eq!(p.wanted(T), None);
         assert_eq!(p.resident(T), None);
         assert_eq!(p.resident_bytes(), 0);
-        assert!(p.to_grow(0, 10).is_empty());
+        assert!(grow(&p, 0, 10).is_empty());
         // Forget, then the same id again: fresh, and the old state is gone.
         all_present_and_resident(&p, T);
         p.forget(T);
@@ -492,7 +539,7 @@ mod tests {
         tracked(&p, T);
         assert_eq!(p.wanted(T), None);
         assert_eq!(p.resident(T), None);
-        assert!(p.to_grow(0, 10).is_empty());
+        assert!(grow(&p, 0, 10).is_empty());
     }
 
     #[test]
@@ -538,7 +585,7 @@ mod tests {
         p.set_resident(U, Some(0));
         assert_eq!(p.resident(U), None);
         p.stamp(&[U], 1);
-        assert!(p.to_grow(0, 10).is_empty());
+        assert!(grow(&p, 0, 10).is_empty());
     }
 
     #[test]
@@ -550,6 +597,111 @@ mod tests {
         let e = p.pick_evictions(150, 10, 1);
         assert_eq!(e[0].texture, T);
         p.set_resident(T, Some(2));
-        assert!(p.to_grow(0, 10).is_empty()); // T was never used
+        assert!(grow(&p, 0, 10).is_empty()); // T was never used
+    }
+
+    // ---- WP-20b: the grow candidate set (ignored until the body) ----
+
+    /// `n` textures, all present, resident from level 2 (so each wants a
+    /// grow), ids `10..10 + n`, stamped at frame `10 + i`.
+    fn evicted_ones(p: &ResidencyPolicy, n: u32) -> Vec<TextureId> {
+        (0..n)
+            .map(|i| {
+                let t = TextureId(10 + i);
+                tracked(p, t);
+                for l in 0..5 {
+                    p.set_present(t, l, true);
+                }
+                p.set_resident(t, Some(2));
+                p.stamp(&[t], 10 + i);
+                t
+            })
+            .collect()
+    }
+
+    #[test]
+    fn to_grow_among_answers_for_the_candidates_only() {
+        let p = ResidencyPolicy::new();
+        let all = evicted_ones(&p, 6);
+        let cand = [all[1], all[4], all[2]];
+        // Most recently used first (4, 2, 1), whatever order they were noted.
+        assert_eq!(
+            p.to_grow_among(0, 10, &cand),
+            vec![(all[4], 0), (all[2], 0), (all[1], 0)]
+        );
+        // `limit` cuts that list.
+        assert_eq!(p.to_grow_among(0, 2, &cand), vec![(all[4], 0), (all[2], 0)]);
+        assert!(p.to_grow_among(0, 0, &cand).is_empty());
+        assert!(p.to_grow_among(0, 10, &[]).is_empty());
+    }
+
+    #[test]
+    fn to_grow_among_skips_those_that_hold_what_is_wanted_and_the_unused() {
+        // Stamps 10..17; since 12 keeps all[2..8].
+        let p = ResidencyPolicy::new();
+        let all = evicted_ones(&p, 8);
+        p.set_resident(all[3], Some(0)); // holds all it wants: no grow
+        p.set_present(all[5], 1, false); // wants only level 2: already there
+        p.set_present(all[5], 0, false);
+        assert_eq!(
+            p.to_grow_among(12, 100, &all),
+            vec![(all[7], 0), (all[6], 0), (all[4], 0), (all[2], 0)]
+        );
+    }
+
+    #[test]
+    fn to_grow_among_leaves_out_what_it_should() {
+        let p = ResidencyPolicy::new();
+        let all = evicted_ones(&p, 3);
+        let unstamped = TextureId(50);
+        tracked(&p, unstamped);
+        for l in 0..5 {
+            p.set_present(unstamped, l, true);
+        }
+        let unknown = TextureId(99);
+        let cand = [all[0], unstamped, unknown, all[1], all[1]];
+        // `since` 11: all[0] (stamped 10) is older; the unstamped and the
+        // untracked have no use; all[1] twice counts once.
+        assert_eq!(p.to_grow_among(11, 10, &cand), vec![(all[1], 0)]);
+        // A candidate that already holds what is wanted is left out.
+        p.set_resident(all[1], Some(0));
+        assert!(p.to_grow_among(11, 10, &cand).is_empty());
+    }
+
+    #[test]
+    fn to_grow_among_costs_the_candidates_not_the_tracked_set() {
+        // The "no full scan" check without a clock: how many textures the
+        // call examined, with a small and with a large tracked set.
+        for tracked_n in [8u32, 20_000] {
+            let p = ResidencyPolicy::new();
+            let all = evicted_ones(&p, tracked_n);
+            let cand = [all[0], all[3], all[7]];
+            let before = p.grow_visited();
+            let got = p.to_grow_among(0, 100, &cand);
+            assert_eq!(got.len(), 3);
+            assert_eq!(
+                p.grow_visited() - before,
+                3,
+                "{tracked_n} tracked: examined the candidates only"
+            );
+            // A repeated id is examined once.
+            let before = p.grow_visited();
+            p.to_grow_among(0, 100, &[all[0], all[0], all[0]]);
+            assert_eq!(p.grow_visited() - before, 1);
+            // No candidates, nothing examined.
+            let before = p.grow_visited();
+            assert!(p.to_grow_among(0, 100, &[]).is_empty());
+            assert_eq!(p.grow_visited(), before);
+        }
+    }
+
+    #[test]
+    fn clock_is_the_newest_stamp() {
+        let p = ResidencyPolicy::new();
+        assert_eq!(p.clock(), 0);
+        let all = evicted_ones(&p, 3); // stamped 10, 11, 12
+        assert_eq!(p.clock(), 12);
+        p.stamp(&[all[0]], 5); // a late, older stamp
+        assert_eq!(p.clock(), 12);
     }
 }
