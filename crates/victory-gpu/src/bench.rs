@@ -113,6 +113,18 @@ fn micros(at: Instant) -> u64 {
 static WORLD_US: AtomicU64 = AtomicU64::new(0);
 static START_US: AtomicU64 = AtomicU64::new(0);
 static DONE_US: AtomicU64 = AtomicU64::new(0);
+/// The engine clock at the route's start, ms plus one (0: wall clock).
+static START_ENGINE: AtomicU64 = AtomicU64::new(0);
+
+/// Seconds into the route: wall seconds since its start, or with
+/// `clock sim` the title's engine clock since then.
+fn route_s(wall_s: f64) -> f64 {
+    let start = START_ENGINE.load(Relaxed);
+    match (start, title_u32(TIMERS[ENGINE_TIMER])) {
+        (0, _) | (_, None) => wall_s,
+        (start, Some(now)) => f64::from(now.wrapping_sub((start - 1) as u32)) / 1000.0,
+    }
+}
 
 /// What the route holds on the pad now, for gameinput's poll: the route's
 /// sticks and buttons while it runs, keepalive taps from the world on.
@@ -132,7 +144,7 @@ pub fn route_pad() -> Option<Pad> {
     let anchor = if start != 0 { start } else { world };
     if start != 0
         && DONE_US.load(Relaxed) == 0
-        && let Some(p) = b.route.pad(since(start), b.laps)
+        && let Some(p) = b.route.pad(route_s(since(start)), b.laps)
     {
         pad = p;
     }
@@ -363,12 +375,22 @@ pub(crate) fn presented() {
             let ready = since >= r.start_s && (!r.steady || steady(means));
             if ready || since >= r.max_s {
                 s.start = Some(now);
+                if b.route.clock == route::Clock::Sim
+                    && let Some(e) = title_u32(TIMERS[ENGINE_TIMER])
+                {
+                    START_ENGINE.store(u64::from(e) + 1, Relaxed);
+                }
                 START_US.store(micros(now), Relaxed);
                 tracing::info!(
-                    "BENCH_START route={} hash={:016x} save={} clock=wall laps={} lap_s={:.1} ab={} present={presents} world_s={since:.1} steady={} engine_ms={}",
+                    "BENCH_START route={} hash={:016x} save={} clock={} laps={} lap_s={:.1} ab={} present={presents} world_s={since:.1} steady={} engine_ms={}",
                     r.name,
                     r.hash,
                     r.save,
+                    if START_ENGINE.load(Relaxed) != 0 {
+                        "sim"
+                    } else {
+                        "wall"
+                    },
                     b.laps,
                     r.lap_s(),
                     b.ab.as_deref().unwrap_or("-"),
@@ -380,7 +402,7 @@ pub(crate) fn presented() {
         }
         Stage::Route(seg) => {
             let start = s.start.unwrap_or(now);
-            let t = (now - start).as_secs_f64();
+            let t = route_s((now - start).as_secs_f64());
             let at = b.route.at(t, b.laps);
             let same =
                 matches!((&*seg, at), (Some(g), Some(a)) if g.at.lap == a.lap && g.at.seg == a.seg);

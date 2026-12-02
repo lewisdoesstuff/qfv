@@ -96,6 +96,10 @@ pub struct Seg {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Clock {
     Wall,
+    /// The title's engine clock (its time step is clamped at low frame
+    /// rates, run 1061: 0.9 of wall at 16 fps, 0.4 under 12), so a slow
+    /// exe still drives the same route in game time.
+    Sim,
 }
 
 /// `hold-clock`: the title's clock held at a time, or where it was at the
@@ -232,11 +236,7 @@ pub fn parse(text: &str) -> Result<Route, String> {
                 r.max_s = r.max_s.max(r.start_s);
             }
             ("clock", ["wall"]) => r.clock = Clock::Wall,
-            ("clock", [other]) => {
-                return Err(at(format!(
-                    "clock {other}: only wall exists so far (sim waits for the engine-clock reading)"
-                )));
-            }
+            ("clock", ["sim"]) => r.clock = Clock::Sim,
             ("keepalive", ["off"]) => r.keepalive = None,
             ("keepalive", [kind, period]) => {
                 let taps = match *kind {
@@ -489,7 +489,11 @@ seg a 5"
         assert!(parse("route x\nseg a 5 RX=1.5").is_err());
         assert!(parse("route x\nseg a 5 LT=-0.5").is_err());
         assert!(parse("route x\nseg a 5 Q=1").is_err());
-        assert!(parse("route x\nclock sim\nseg a 5").is_err());
+        assert!(parse("route x\nclock game\nseg a 5").is_err());
+        assert_eq!(
+            parse("route x\nclock sim\nseg a 5").unwrap().clock,
+            Clock::Sim
+        );
         assert!(parse("route x\nstart 90\nseg a 5").is_err());
         assert!(parse("route x\nfly away\nseg a 5").is_err());
         assert!(parse("route x\nseg a 5 buttons=Start").is_err());
