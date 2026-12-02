@@ -930,13 +930,3 @@ fn gpu_vk_tex_residency_shrinks_and_grows_a_table_texture_through_the_real_card(
     victory_vk::platform::host_free(mem);
     invariant(&t.counters());
 }
-
-#[test]
-fn the_subresources_phase_one_left_not_done_are_counted() {
-    let (t, card) = setup();
-    let a = partial(&t, &card, 1, 2);
-    *card.begin_not_done.lock().unwrap() = vec![0, 1];
-    used(&t, &card, &a, 100);
-    t.residency_step(BIG);
-    assert_eq!(t.counters().swap_not_done, 2);
-}

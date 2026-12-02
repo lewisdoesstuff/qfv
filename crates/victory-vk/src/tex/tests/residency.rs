@@ -70,7 +70,6 @@ fn ctx<'a>(rig: &'a Rig, dev: &'a Device, run: &'a OneShot<'a>) -> ResidencyCtx<
         dev,
         arena: &rig.arena,
         views: &rig.views,
-        prelude: &rig.prelude,
         heap: &rig.heap,
         retire: &rig.retired,
         ring: &rig.ring,
@@ -365,51 +364,5 @@ fn vk_gpu_residency_a_partial_image_skips_levels_below_first_level_in_uploads_an
     rig.arenas.give_back(rec.finish().unwrap().arena);
 
     rig.end(dev, vec![part]);
-    k.vvl_check().unwrap();
-}
-
-#[test]
-fn vk_gpu_residency_a_swap_before_the_creation_transition_takes_it_over() {
-    // The texture is made and swapped before any release flushed the
-    // prelude: the old image is still UNDEFINED. The swap's item takes the
-    // transition (and the zero fill) out of the prelude and records it first,
-    // so the copy never reads an uninitialised image (VVL is the judge) and
-    // the new image holds the zeros. A flush that came first is left alone.
-    let Some(k) = Kit::for_test() else { return };
-    let dev = &k.dev;
-    let rig = Rig::new(dev, "resid-prelude", 8 << 20, 2);
-    let s = tiled();
-    let src = s.desc.source.clone().unwrap();
-    let tail = crate::tex::tail_first(&src.subresources, s.desc.mips);
-    let run = OneShot::new(dev);
-    let res = Residency::new(dev).unwrap();
-    let cx = ctx(&rig, dev, &run);
-    let held = levels_from(&s, tail);
-
-    // Not flushed: the item owns the transition.
-    let fresh = rig.create(dev, 1, &s.desc);
-    assert_eq!(rig.prelude.pending(), 1);
-    let a = res.shrink(&cx, &fresh, tail).unwrap();
-    assert_eq!(rig.prelude.pending(), 0, "the swap took it over");
-    let copy = read_back_subs(&rig, dev, &a.new, &s, &held, || {});
-    for &i in &held {
-        let (off, len) = src.subresources[i as usize];
-        let (off, len) = (off as usize, len as usize);
-        assert!(
-            copy.bytes()[off..off + len].iter().all(|&b| b == 0),
-            "subresource {i}: the zero fill came across"
-        );
-    }
-    res.retire_replaced(&cx, fresh, e(1_000));
-
-    // Flushed first: nothing to take, the flush is what the copy waits for.
-    let flushed = rig.create(dev, 2, &s.desc);
-    rig.flush_prelude(dev);
-    assert_eq!(rig.prelude.pending(), 0);
-    let b = res.shrink(&cx, &flushed, tail).unwrap();
-    assert_eq!(rig.prelude.pending(), 0);
-    res.retire_replaced(&cx, flushed, e(1_000));
-    res.retire_replaced(&cx, a.new, e(1_000));
-    rig.end(dev, vec![b.new]);
     k.vvl_check().unwrap();
 }
