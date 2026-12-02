@@ -115,6 +115,24 @@ fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Sorts runs by page and offset and merges the ones that overlap or touch
+/// on one page (never across a gap: run 498).
+fn merge_runs(v: &mut Vec<PhysRange>) {
+    v.sort_unstable_by_key(|r| (r.page, r.offset));
+    let mut w = 0;
+    for i in 0..v.len() {
+        let r = v[i];
+        if w > 0 && v[w - 1].page == r.page && r.offset <= v[w - 1].offset + v[w - 1].len {
+            let l = &mut v[w - 1];
+            l.len = (l.offset + l.len).max(r.offset + r.len) - l.offset;
+        } else {
+            v[w] = r;
+            w += 1;
+        }
+    }
+    v.truncate(w);
+}
+
 /// What the backend does at the start of a submission.
 #[derive(Debug, Default)]
 pub struct SubmissionPlan {
@@ -168,6 +186,16 @@ pub struct Engine {
     /// Serialises guard-table changes with their protector calls (module doc).
     protect: Mutex<()>,
     carry: Mutex<Carry>,
+    /// Exact CPU runs pushed onto card-owned (mixed) pages since each page's
+    /// last claim, merged per page. A copy-back of such a page pushes them
+    /// again first (`push_first`, from the current title bytes, which are
+    /// still the truth there). The drained log no longer holds them, and the
+    /// card may not have run their push yet when the copy-back's card work
+    /// runs, so this works whatever the card's queue order. The lock also
+    /// makes drain → `plan_push` one step for CPU readers, so a reader finds
+    /// every write either in the log (`pending_on`) or here, never between
+    /// the two (M2 review). Lock order: `pushed` before `protect`.
+    pushed: Mutex<Vec<PhysRange>>,
 }
 
 impl Engine {
@@ -187,6 +215,7 @@ impl Engine {
             copy_back: OnceLock::new(),
             protect: Mutex::new(()),
             carry: Mutex::new(Carry::default()),
+            pushed: Mutex::new(Vec::new()),
         }
     }
 
@@ -330,11 +359,22 @@ impl Engine {
         if !hot.is_empty() {
             self.log.record_phys(&hot, Producer::Guard);
         }
-        // Drain before the take: writes on pages backed in this submission
-        // are in the fill (it reads current bytes), so dropping them is right.
-        let drained = self.with_ranges(|t| self.log.drain(t, &self.pages, &self.textures));
-        // Before any claim of this submission (end_submission): run 942.
-        let push = self.owners.plan_push(&drained.pushes);
+        let (drained, push) = {
+            // One step for CPU readers (see `pushed`).
+            let mut pushed = locked(&self.pushed);
+            // Drain before the take: writes on pages backed in this
+            // submission are in the fill (it reads current bytes), so
+            // dropping them is right.
+            let drained = self.with_ranges(|t| self.log.drain(t, &self.pages, &self.textures));
+            // Before any claim of this submission (end_submission): run 942.
+            let push = self.owners.plan_push(&drained.pushes);
+            // Runs on card-owned pages are exact (`plan_push` refuses the
+            // rest there). Pages that became CPU-owned (fetched) drop out.
+            pushed.extend_from_slice(&push.runs);
+            pushed.retain(|r| crate::copy::card_owned(self.owners.owner(r.page)));
+            merge_runs(&mut pushed);
+            (drained, push)
+        };
         let named = self.pages.take_newly_named(frame);
         let free = std::mem::take(&mut locked(&self.carry).free);
         SubmissionPlan {
@@ -383,20 +423,48 @@ impl Engine {
         if runs.is_empty() {
             return;
         }
+        let pages: Vec<PhysPage> = runs
+            .iter()
+            .map(|r| r.page)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        // A claim supersedes the runs pushed onto its pages: the copy-back
+        // waits for this epoch, after this submission's pushes ran. Under
+        // the same lock as the claim, so a reader sees the old owner with
+        // its runs or the new owner without them.
+        let mut pushed = locked(&self.pushed);
+        pushed.retain(|r| pages.binary_search(&r.page).is_err());
         let protector = self.protector.get();
         // Claim and protect together (module doc): a fault on another thread
         // sees either the old state with its protection or the new one.
         let _p = protector.map(|_| locked(&self.protect));
         self.owners.note_gpu_write(&runs, epoch);
         if let Some(protector) = protector {
-            let pages: Vec<PhysPage> = runs
-                .iter()
-                .map(|r| r.page)
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
             protector.protect(&self.guards.claimed(&pages));
         }
+        drop(_p);
+        drop(pushed);
+    }
+
+    /// `owners.acquire_for_cpu`, plus the runs pushed onto the fetched pages
+    /// since their claim (see `pushed`), in `push_first`.
+    fn acquire(&self, runs: &[PhysRange], overwrite: bool) -> CopyBackPlan {
+        let pushed = locked(&self.pushed);
+        let mut plan = self.owners.acquire_for_cpu(runs, overwrite, &self.log);
+        let before = plan.push_first.len();
+        plan.push_first.extend(
+            pushed
+                .iter()
+                .filter(|r| plan.fetch.contains(&r.page))
+                .map(|r| (*r, true)),
+        );
+        if plan.push_first.len() > before {
+            plan.push_first
+                .sort_unstable_by_key(|(r, exact)| (r.page, !*exact, r.offset, r.len));
+            plan.push_first.dedup();
+        }
+        plan
     }
 
     /// The class B parts of `ranges` as physical runs, resolved now
@@ -465,7 +533,7 @@ impl Engine {
             offset: 0,
             len: PAGE as u32,
         };
-        let plan = self.owners.acquire_for_cpu(&[whole], false, &self.log);
+        let plan = self.acquire(&[whole], false);
         if !plan.wait.is_empty() {
             let landed = self.owners.wait_fetched(&plan.wait, FETCH_WAIT);
             return if landed {
@@ -501,7 +569,7 @@ impl Engine {
     /// here).
     pub fn acquire_for_cpu(&self, range: Range, overwrite: bool) -> CopyBackPlan {
         let runs = self.class_b_runs(&[range]);
-        self.owners.acquire_for_cpu(&runs, overwrite, &self.log)
+        self.acquire(&runs, overwrite)
     }
 
     // ---- budget -------------------------------------------------------------
