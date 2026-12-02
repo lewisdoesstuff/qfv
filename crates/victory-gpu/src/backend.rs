@@ -106,6 +106,16 @@ pub(crate) fn vk() -> Option<&'static victory_vk::backend::Backend> {
         match std::panic::catch_unwind(|| victory_vk::backend::Backend::new(&cfg)) {
             Ok(Ok(b)) => {
                 set_host_wave(&b);
+                // Runs 1116/1117: the rung exe went out without the library;
+                // every pipeline whose SPIR-V was not cached was refused, said
+                // only per PSO among the first 16 warnings. Say it once, loudly.
+                if let Err(e) = victory_vk::shader::dxil::Library::shared() {
+                    tracing::error!(
+                        error = %e,
+                        "vk: no dxil-spirv: every pipeline whose SPIR-V is not cached is refused \
+                         (dxil-spirv-c-shared.dll beside the exe, or VICTORY_DXIL_SPIRV)"
+                    );
+                }
                 Some(b)
             }
             Ok(Err(e)) => {

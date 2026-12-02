@@ -1053,6 +1053,9 @@ pub struct Recorder {
     crumbs: Option<ash::nv::device_diagnostic_checkpoints::Device>,
     seq: u32,
     calls: u32,
+    /// What the next draws and dispatches are named by in the breadcrumbs'
+    /// tags (`sync::tag_crumb`; [`Self::tag_calls`]).
+    call_tag: u64,
     /// The list has recorded something that may write memory (or orders it
     /// after other work) before now: an indirect call's clamp can't be hoisted.
     may_write: bool,
@@ -1125,6 +1128,7 @@ impl Recorder {
             crumbs: dev.crumbs.clone(),
             seq: SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             calls: 0,
+            call_tag: 0,
             tracker: Tracker::new(),
             dev: dev.device.clone(),
             dbuf,
@@ -1689,6 +1693,18 @@ impl Recorder {
         self.seq
     }
 
+    /// Whether breadcrumbs are on (`Device::crumbs`): only then is
+    /// [`Self::tag_calls`] worth calling.
+    pub fn crumbs_on(&self) -> bool {
+        self.crumbs.is_some()
+    }
+
+    /// The next draws and dispatches are named `tag` in a fault report's
+    /// breadcrumbs (the frontend gives its shader's hash).
+    pub fn tag_calls(&mut self, tag: u64) {
+        self.call_tag = tag;
+    }
+
     /// A breadcrumb before the next draw or dispatch (`Device::crumbs`).
     fn crumb(&mut self) {
         if let Some(c) = &self.crumbs {
@@ -1696,6 +1712,7 @@ impl Recorder {
             // SAFETY: recording; the marker is an opaque value the driver
             // keeps and never dereferences.
             unsafe { c.cmd_set_checkpoint(self.cb, m as usize as *const std::ffi::c_void) };
+            crate::sync::tag_crumb(m, self.call_tag);
         }
         self.calls += 1;
     }

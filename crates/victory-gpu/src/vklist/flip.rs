@@ -383,7 +383,9 @@ pub(crate) fn present(graphics: bool, frame: u64, resource: Option<This>) {
     if crate::capture::wanted(frame) {
         // A frame that was not queued is still read back, behind what the
         // graphics queue holds (no epoch to wait for).
-        capture(b, &t, queued.unwrap_or_default(), frame);
+        let after = queued.unwrap_or_default();
+        capture(b, &t, after, frame);
+        capture_targets(b, after, frame, t.id());
     }
 }
 
@@ -534,37 +536,112 @@ fn to_rgba8(format: vk::Format, bytes: &[u8]) -> Option<Vec<u8>> {
 /// Reads `t` back once `after` has passed and saves it as the D3D12 path
 /// saves a frame (`frame-<frame>.png`).
 fn capture(b: &Backend, t: &VkTexture, after: GpuEpoch, frame: u64) {
+    let Some(rgba) = read_rgba(b, t, after, frame) else {
+        return;
+    };
+    let extent = extent_of(t);
+    let (width, height) = (extent.width, extent.height);
+    say_texels(&format!("frame-{frame}"), &rgba);
+    crate::capture::save(frame, width, height, width as usize * 4, false, &rgba);
+    SAVED.fetch_add(1, Relaxed);
+    #[cfg(test)]
+    tests::keep(frame, width, height, rgba);
+}
+
+/// `t`'s first level as RGBA8 once `after` has passed, or `None` (said
+/// once per reason).
+fn read_rgba(b: &Backend, t: &VkTexture, after: GpuEpoch, frame: u64) -> Option<Vec<u8>> {
     let tex = t.texture();
     let extent = extent_of(t);
     let (width, height) = (extent.width, extent.height);
     if !flat(t) || width == 0 || height == 0 {
         not_saved("the source is not a flat single-sample image");
-        return;
+        return None;
     }
     let Some(texel) = texel_bytes(tex.format) else {
         not_saved("the source's format is not converted");
-        return;
+        return None;
     };
     let bytes = match b.read_back(tex.image, extent, texel, after) {
         Ok(bytes) => bytes,
         Err(e) => {
             tracing::warn!(error = %e, frame, "vk: the frame could not be read back");
             not_saved("the read-back failed");
-            return;
+            return None;
         }
     };
     let Some(rgba) = to_rgba8(tex.format, &bytes) else {
         not_saved("the source's format is not converted");
-        return;
+        return None;
     };
     if rgba.len() != width as usize * height as usize * 4 {
         not_saved("the read-back is short");
-        return;
+        return None;
     }
-    crate::capture::save(frame, width, height, width as usize * 4, false, &rgba);
-    SAVED.fetch_add(1, Relaxed);
-    #[cfg(test)]
-    tests::keep(frame, width, height, rgba);
+    Some(rgba)
+}
+
+/// Of RGBA8 texels: how many in a thousand have some colour, and how many
+/// some alpha.
+fn texel_share(rgba: &[u8]) -> (u64, u64) {
+    let n = (rgba.len() / 4) as u64;
+    if n == 0 {
+        return (0, 0);
+    }
+    let (mut colour, mut alpha) = (0u64, 0u64);
+    for p in rgba.chunks_exact(4) {
+        colour += u64::from(p[0] | p[1] | p[2] != 0);
+        alpha += u64::from(p[3] != 0);
+    }
+    (colour * 1000 / n, alpha * 1000 / n)
+}
+
+/// Logs what a read-back holds (run 1117: the presented texture read all
+/// zeros, alpha too).
+fn say_texels(name: &str, rgba: &[u8]) {
+    let (colour, alpha) = texel_share(rgba);
+    tracing::info!(
+        name,
+        colour_per_mille = colour,
+        alpha_per_mille = alpha,
+        "vk: a read-back's texels"
+    );
+}
+
+/// Run 1117: the presented texture reads zero though drawn into every frame.
+/// The three targets drawn most (other than it) are read back beside it as
+/// `frame-<n>-t<id>.png`, to tell a black scene from a pass that lost it.
+/// Looked up by engine id: a target released since is not read.
+fn capture_targets(b: &Backend, after: GpuEpoch, frame: u64, me: u64) {
+    let picks: Vec<u64> = {
+        let w = writes();
+        let Some(m) = w.as_ref() else {
+            return;
+        };
+        let mut v: Vec<(u64, u64)> = m
+            .iter()
+            .filter(|(id, e)| **id != me && e.0.is_some())
+            .map(|(id, e)| (*id, e.1[0]))
+            .collect();
+        v.sort_by_key(|e| std::cmp::Reverse(e.1));
+        v.into_iter().take(3).map(|e| e.0).collect()
+    };
+    for id in picks {
+        let Ok(tid) = u32::try_from(id) else {
+            continue;
+        };
+        let Some(t) = crate::vk_tex::global().by_id(victory_mem::TextureId(tid)) else {
+            tracing::info!(frame, id, "vk: a drawn target is gone; not read back");
+            continue;
+        };
+        let Some(rgba) = read_rgba(b, &t, after, frame) else {
+            continue;
+        };
+        let name = format!("frame-{frame}-t{id}");
+        say_texels(&name, &rgba);
+        let e = extent_of(&t);
+        crate::capture::save_as(&name, e.width, e.height, e.width as usize * 4, false, &rgba);
+    }
 }
 
 /// Tests only: the window is hidden, never shown on the desktop.
@@ -582,6 +659,16 @@ mod tests {
     use crate::queue::for_tests::{execute_lists, queue};
 
     // --- pure helpers (CPU) ------------------------------------------------------------------
+
+    // vk-lead 12-02 (run 1117): a read-back's share of texels with colour and with alpha, per
+    // mille; black with alpha is colourless, a colour with alpha 0 has no alpha.
+    #[test]
+    fn vk_cpu_a_read_backs_share_of_colour_and_alpha() {
+        assert_eq!(texel_share(&[]), (0, 0));
+        assert_eq!(texel_share(&[0, 0, 0, 0, 0, 0, 0, 255]), (0, 500));
+        assert_eq!(texel_share(&[0, 9, 0, 0, 0, 0, 0, 0]), (500, 0));
+        assert_eq!(texel_share(&[1, 1, 1, 1, 1, 1, 1, 1]), (1000, 1000));
+    }
 
     // P8, vk-lead 12-02: the capture converts the four families the entry names to RGBA8 and
     // nothing else: 8-bit RGBA as it is, BGRA with red and blue swapped (both UNORM and sRGB, the

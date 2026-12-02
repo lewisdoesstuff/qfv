@@ -1517,6 +1517,11 @@ impl Args<'_> {
         };
         let host = &t.host;
         host_views(host)?;
+        if rec.crumbs_on() {
+            // Run 1117: a fault report names the call's shader (for a draw,
+            // its last bound stage's).
+            rec.tag_calls(u64::from_str_radix(&shader.hash, 16).unwrap_or(0));
+        }
         let words = user_words(
             &host.user_data,
             layout.user_data_words as usize,
