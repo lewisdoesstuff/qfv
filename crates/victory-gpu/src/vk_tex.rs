@@ -1285,6 +1285,13 @@ impl Textures {
         }
         self.counts.created.fetch_add(1, Relaxed);
         self.dead.live.fetch_add(1, Relaxed);
+        // WP-M18b: over the title heap's unwatched Buffer region, the CPU's
+        // texel writes are never seen: counted and logged.
+        crate::vk_heap::note_texture(
+            address,
+            victory_decode::texture::footprint(desc).map_or(0, |a| a.size),
+            desc.format as u32,
+        );
         Ok(Arc::new(VkTexture {
             id,
             key,

@@ -1456,6 +1456,40 @@ fn lazy_create_happens_once_under_races() {
     // free is pinned by the single-thread tests.)
 }
 
+/// WP-M18b: a texture whose source lies in the title heap's `Buffer` region
+/// (`create_heap` memory, a buffer block) gets no write watch, so its CPU
+/// writes read stale: counted, with the bytes it covers. One over the watched
+/// `Other` region, or at any other address, is not.
+#[test]
+fn a_texture_over_unwatched_title_heap_memory_is_counted() {
+    use crate::vk_heap::{self, Purpose};
+    let (t, _card) = setup();
+    let desc = plain(64, 64, RGBA8, 1);
+    let size = victory_decode::texture::footprint(&desc)
+        .expect("a layout")
+        .size;
+    let buffer = vk_heap::alloc(0x10_0000, 0x1_0000, Purpose::Buffer).expect("heap memory");
+    let other = vk_heap::alloc(0x10_0000, 0x1_0000, Purpose::Other).expect("heap memory");
+    let before = vk_heap::unwatched_textures();
+    // Over Buffer-region memory: counted.
+    t.get_or_create(key(1), &desc, buffer.at).expect("made");
+    assert_eq!(
+        vk_heap::unwatched_textures(),
+        (before.0 + 1, before.1 + size)
+    );
+    // Over the watched region, a class A address elsewhere: not.
+    t.get_or_create(key(2), &desc, other.at).expect("made");
+    t.get_or_create(key(3), &desc, addr(3)).expect("made");
+    assert_eq!(
+        vk_heap::unwatched_textures(),
+        (before.0 + 1, before.1 + size)
+    );
+    // A second texture over the same block counts too (each is a texture).
+    t.get_or_create(key(4), &plain(32, 32, RGBA8, 1), buffer.at + 0x8_0000)
+        .expect("made");
+    assert_eq!(vk_heap::unwatched_textures().0, before.0 + 2);
+}
+
 #[test]
 fn a_failed_creation_is_counted_not_cached_and_can_be_asked_again() {
     let (t, card) = setup();

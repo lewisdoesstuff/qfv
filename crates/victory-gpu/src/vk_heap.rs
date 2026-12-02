@@ -656,10 +656,16 @@ impl Heap {
 
     /// Whether `at` lies in a region (a block of ours, live or not).
     pub(crate) fn owns(&self, at: u64) -> bool {
-        self.inner
-            .bounds
-            .iter()
-            .any(|(lo, hi)| at >= lo.load(Relaxed) && at < hi.load(Relaxed))
+        self.purpose_of(at).is_some()
+    }
+
+    /// The region `at` lies in, if any (lock-free): the `Buffer` region is
+    /// not write-watched, the `Other` one is.
+    pub(crate) fn purpose_of(&self, at: u64) -> Option<Purpose> {
+        [Purpose::Buffer, Purpose::Other].into_iter().find(|p| {
+            let (lo, hi) = &self.inner.bounds[p.index()];
+            at >= lo.load(Relaxed) && at < hi.load(Relaxed)
+        })
     }
 
     pub(crate) fn counters(&self) -> HeapCounters {
@@ -920,6 +926,64 @@ impl HarvestTimes {
 
 static HARVEST: HarvestTimes = HarvestTimes::new();
 
+/// Textures created over memory the write watch doesn't cover (WP-M18b): the
+/// title heap's `Buffer` region (`create_heap` memory, a `for_resource`
+/// buffer block). A CPU write to such a texture's source bytes is never seen,
+/// so it would read stale: counted, and the first 16 logged.
+pub(crate) struct UnwatchedTextures {
+    count: AtomicU64,
+    bytes: AtomicU64,
+    logged: AtomicU32,
+}
+
+impl UnwatchedTextures {
+    pub(crate) const fn new() -> UnwatchedTextures {
+        UnwatchedTextures {
+            count: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+            logged: AtomicU32::new(0),
+        }
+    }
+
+    /// A texture of `size` bytes in console `format` was made over `at`:
+    /// counted if `at` lies in `heap`'s `Buffer` region. Whether it was.
+    pub(crate) fn note(&self, heap: &Heap, at: u64, size: u64, format: u32) -> bool {
+        if heap.purpose_of(at) != Some(Purpose::Buffer) {
+            return false;
+        }
+        self.count.fetch_add(1, Relaxed);
+        self.bytes.fetch_add(size, Relaxed);
+        if self.logged.load(Relaxed) < LOGGED && self.logged.fetch_add(1, Relaxed) < LOGGED {
+            tracing::info!(
+                at = format_args!("{at:#x}"),
+                size,
+                format,
+                "vk heap: a texture over unwatched title-heap memory (the Buffer region): the CPU's writes to it are not seen"
+            );
+        }
+        true
+    }
+
+    /// `(textures, bytes)`.
+    pub(crate) fn snapshot(&self) -> (u64, u64) {
+        (self.count.load(Relaxed), self.bytes.load(Relaxed))
+    }
+}
+
+static UNWATCHED: UnwatchedTextures = UnwatchedTextures::new();
+
+/// Call site (vk_tex: a texture was made whose source starts at `at`).
+pub(crate) fn note_texture(at: u64, size: u64, format: u32) -> bool {
+    GLOBAL
+        .get()
+        .is_some_and(|h| UNWATCHED.note(h, at, size, format))
+}
+
+/// `(textures, bytes)` made over unwatched title-heap memory so far.
+pub(crate) fn unwatched_textures() -> (u64, u64) {
+    UNWATCHED.snapshot()
+}
+
 /// The global instance's harvest times.
 pub(crate) fn harvest_times() -> (u64, u64, u64) {
     HARVEST.snapshot()
@@ -1070,10 +1134,12 @@ fn tick() {
         })
         .collect();
     let (calls, total, max) = harvest_times();
+    let (unwatched, unwatched_bytes) = unwatched_textures();
     tracing::info!(
-        "vk heap (per minute): {} | XMemAllocDefault by memory type (region/Rust/refused): {} | harvest: {calls} calls, {total} us total, {max} us longest | heap {heap:?} | glue imports {} ({} MB held)",
+        "vk heap (per minute): {} | XMemAllocDefault by memory type (region/Rust/refused): {} | harvest: {calls} calls, {total} us total, {max} us longest | textures over unwatched memory (Buffer region): {unwatched} ({} MB) | heap {heap:?} | glue imports {} ({} MB held)",
         paths.join("; "),
         types.join(", "),
+        unwatched_bytes >> 20,
         glue.host_imports,
         glue.host_import_bytes >> 20,
     );

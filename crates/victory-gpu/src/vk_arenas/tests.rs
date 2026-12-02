@@ -2472,6 +2472,32 @@ fn high_band_harvest_times_are_counted() {
     assert_eq!(t.snapshot(), (3, 52, 40), "calls, total µs, longest µs");
 }
 
+/// WP-M18b: which region an address is in, lock-free; a texture over the
+/// unwatched `Buffer` region is counted, one over `Other`, class B, a class A
+/// reservation elsewhere or the Rust heap is not.
+#[test]
+fn high_band_a_texture_over_buffer_region_memory_is_counted_and_others_are_not() {
+    let (heap, _arenas, _card, _space, _later) = heap();
+    let counted = vk_heap::UnwatchedTextures::new();
+    // Before any region exists nothing is ours, so nothing is counted.
+    assert_eq!(heap.purpose_of(A), None);
+    assert!(!counted.note(&heap, A + 0x1000, 0x4000, 28));
+    let buf = heap.alloc(BUF, ALIGN, Purpose::Buffer).expect("room");
+    let other = heap.alloc(BUF, ALIGN, Purpose::Other).expect("room");
+    assert_eq!(heap.purpose_of(buf.at), Some(Purpose::Buffer));
+    assert_eq!(heap.purpose_of(other.at), Some(Purpose::Other));
+    for at in [A, P, 0x2010fd50000] {
+        assert_eq!(heap.purpose_of(at), None, "{at:#x}");
+    }
+    assert!(counted.note(&heap, buf.at + 0x1000, 0x4000, 28));
+    assert!(counted.note(&heap, buf.at, 0x2_0000, 71));
+    assert!(!counted.note(&heap, other.at, 0x4000, 28), "watched");
+    assert!(!counted.note(&heap, P, 0x4000, 28), "class B");
+    assert!(!counted.note(&heap, A, 0x4000, 28), "a class A reservation");
+    assert!(!counted.note(&heap, 0x2010fd50000, 0x4000, 28), "Rust heap");
+    assert_eq!(counted.snapshot(), (2, 0x4000 + 0x2_0000));
+}
+
 #[test]
 fn high_band_threads_allocating_and_freeing_agree_with_the_counters() {
     let (heap, _arenas, _card, _space, later) = heap();
