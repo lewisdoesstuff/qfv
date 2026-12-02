@@ -550,6 +550,20 @@ struct State {
     next_present: u64,
 }
 
+/// Debug builds: a timeline wait about to be given to Vulkan is on a value
+/// already given to Vulkan on its queue (a `vkQueueSubmit2` that returned,
+/// or a bind). Every handed submission then completes without the title or
+/// a later submission: the invariant behind rung 0.5's deadlock fix (a bind
+/// waited on the very batch that waited on it). Sync validation cannot see
+/// it once a sparse bind ran (12-02), so the submitter checks it itself.
+fn given(st: &State, q: usize, v: u64) {
+    debug_assert!(
+        v <= st.sent[q],
+        "a wait on queue {q} value {v}, beyond what Vulkan has there ({})",
+        st.sent[q]
+    );
+}
+
 /// The epoch of value `v` on queue `qi`: `v` there, and what the other two
 /// queues have handed to Vulkan (the guarantee to vk-mem, 12-02).
 fn epoch_with(st: &State, qi: usize, v: u64) -> GpuEpoch {
@@ -954,9 +968,11 @@ impl Shared {
             let mut w = Vec::new();
             if i == 0 {
                 if let Some(v) = binds_at {
+                    given(st, 2, v);
                     w.push(sem(self.tl[2].semaphore, v));
                 }
                 if let Some((q, v)) = p.wait {
+                    given(st, q, v);
                     w.push(sem(self.tl[q].semaphore, v));
                 }
             }
@@ -1714,7 +1730,10 @@ impl SubmitHandle {
         let waits: Vec<_> = p
             .waits
             .iter()
-            .map(|&(i, v)| sem(sh.tl[i].semaphore, v))
+            .map(|&(i, v)| {
+                given(&st, i, v);
+                sem(sh.tl[i].semaphore, v)
+            })
             .collect();
         let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
         let signal = [sem(sh.tl[qi].semaphore, value)];
@@ -1807,6 +1826,26 @@ mod tests {
     use super::*;
     use crate::list::ValueWrite;
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    // vk-lead 12-02: the wait check (`given`): a wait on a value Vulkan has is fine; one beyond
+    // it (rung 0.5's deadlock shape) is caught in debug builds.
+    #[test]
+    fn vk_cpu_a_wait_beyond_what_vulkan_has_is_caught() {
+        let st = State {
+            sent: [5, 0, 3],
+            ..State::default()
+        };
+        given(&st, 0, 5);
+        given(&st, 2, 3);
+        if cfg!(debug_assertions) {
+            let beyond =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| given(&st, 2, 4)));
+            assert!(
+                beyond.is_err(),
+                "a wait on transfer 4 with 3 given is caught"
+            );
+        }
+    }
 
     #[test]
     fn vk_cpu_retire_runs_what_passed_in_order_and_everything_at_the_end() {
