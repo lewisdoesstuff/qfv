@@ -62,7 +62,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use std::sync::{
     Arc, LazyLock, Mutex, MutexGuard, Once, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
     Weak,
@@ -287,19 +287,7 @@ impl Views {
     }
 
     fn resolve(&self, addr: usize) -> Option<(PhysPage, u32)> {
-        let r = self.read();
-        let (&base, view) = r.views.range(..=addr).next_back()?;
-        let within = addr - base;
-        if within >= view.len {
-            return None;
-        }
-        Some((
-            PhysPage {
-                section: view.section,
-                page: view.first + (within / PAGE) as u32,
-            },
-            (within % PAGE) as u32,
-        ))
+        self.read().resolve(addr)
     }
 
     /// Sets each op's protection on its units at every view that shows the
@@ -344,6 +332,22 @@ impl Views {
 }
 
 impl Resolver {
+    /// The page `addr` shows, and the offset in it.
+    fn resolve(&self, addr: usize) -> Option<(PhysPage, u32)> {
+        let (&base, view) = self.views.range(..=addr).next_back()?;
+        let within = addr - base;
+        if within >= view.len {
+            return None;
+        }
+        Some((
+            PhysPage {
+                section: view.section,
+                page: view.first + (within / PAGE) as u32,
+            },
+            (within % PAGE) as u32,
+        ))
+    }
+
     /// The ranges `op` covers, one per run of its units at each view.
     fn segments(&self, op: &GuardOp, mut f: impl FnMut(Seg)) {
         let Some(shown) = self.shown.get(&op.page) else {
@@ -405,8 +409,8 @@ fn set_protection(seg: &Seg) {
 /// xmem's [`PageBytes`]: the pages' bytes through the sections' own views
 /// (`Section::alias`), which no protection ever touches. No `PHYSICAL`, no
 /// engine call. The sections are held for the whole call, so none closes
-/// meanwhile (one freed by the last of these holds is freed on this thread,
-/// after `f`).
+/// meanwhile; the holds are then handed to xmem to let go ([`bury`]), so a
+/// section xmem freed meanwhile never closes on the caller's thread.
 struct XPageBytes;
 
 impl PageBytes for XPageBytes {
@@ -433,7 +437,7 @@ impl PageBytes for XPageBytes {
             })
             .collect();
         f(&bytes);
-        drop(held);
+        bury(held.into_iter().flatten());
     }
 
     /// One page, nothing allocated (`Engine::read_bytes`, polled under the
@@ -442,19 +446,26 @@ impl PageBytes for XPageBytes {
         let Some(section) = sections().get(&page.section.0).and_then(Weak::upgrade) else {
             return false;
         };
-        let Some(alias) = section.alias() else {
-            return false;
-        };
-        let at = alias + page.page as usize * PAGE;
-        if offset + out.len() > PAGE || !section.commit_in_alias(alias, at, PAGE) {
-            return false;
-        }
-        // SAFETY: our own view of the section, committed over the page and
-        // never protected; `section` keeps it mapped; the range is inside it.
-        unsafe {
-            std::ptr::copy_nonoverlapping((at + offset) as *const u8, out.as_mut_ptr(), out.len())
-        };
-        true
+        let done = (|| {
+            let alias = section.alias()?;
+            let at = alias + page.page as usize * PAGE;
+            if offset + out.len() > PAGE || !section.commit_in_alias(alias, at, PAGE) {
+                return None;
+            }
+            // SAFETY: our own view of the section, committed over the page
+            // and never protected; `section` keeps it mapped; the range is
+            // inside it.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    (at + offset) as *const u8,
+                    out.as_mut_ptr(),
+                    out.len(),
+                )
+            };
+            Some(())
+        })();
+        bury([section]);
+        done.is_some()
     }
 }
 
@@ -474,6 +485,7 @@ impl Protector for XProtector {
 /// for the part of a view that stays when `unmap` cuts it: the engine's
 /// mapping of those pages never changed, only the OS view did).
 pub(super) fn mapped(base: usize, len: usize, slice: &Slice, fresh: bool) {
+    empty_graveyard();
     let Some(s) = state() else {
         return;
     };
@@ -501,7 +513,7 @@ pub(super) fn mapped(base: usize, len: usize, slice: &Slice, fresh: bool) {
 /// us under its protect lock, so a claim made meanwhile cannot slip past.
 fn guard_new_view(engine: &Engine, page: PhysPage, at: usize) {
     engine.with_protection(page, |now| {
-        if now != Protect::Open {
+        if let Some(now @ (Protect::WriteGuard | Protect::NoAccess)) = now {
             set_protection(&Seg {
                 at,
                 len: PAGE,
@@ -516,6 +528,7 @@ fn guard_new_view(engine: &Engine, page: PhysPage, at: usize) {
 /// `[base, end)` are unmapped for good (the rest of the view is mapped again
 /// by [`mapped`]).
 pub(super) fn unmapped(at: usize, size: usize, slice: &Slice, base: usize, end: usize) {
+    empty_graveyard();
     let Some(s) = state() else {
         return;
     };
@@ -578,6 +591,43 @@ pub(super) fn dropped(section: &Section) {
     }
 }
 
+/// Sections [`XPageBytes`] was the last to hold: they close on xmem's own
+/// threads, not on a caller of `PageBytes` (the submitter, under its lock):
+/// closing one runs `Engine::drop_section`, `UnmapViewOfFile` and
+/// `CloseHandle`. Distinct sections only, so it holds at most one hold of
+/// each. A leaf lock.
+static GRAVEYARD: Mutex<Vec<Arc<Section>>> = Mutex::new(Vec::new());
+
+/// Whether [`GRAVEYARD`] may hold something (read first, so xmem's calls
+/// cost a load when it is empty).
+static GRAVEYARD_FULL: AtomicBool = AtomicBool::new(false);
+
+/// Hands holds on sections over to xmem to let go.
+fn bury(held: impl IntoIterator<Item = Arc<Section>>) {
+    let mut grave = GRAVEYARD.lock().unwrap_or_else(PoisonError::into_inner);
+    for section in held {
+        // A duplicate is let go here, nothing allocated: the graveyard has
+        // a hold of it, so this is never the last one and closes nothing.
+        if !grave.iter().any(|g| Arc::ptr_eq(g, &section)) {
+            grave.push(section);
+            GRAVEYARD_FULL.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// Lets go of the buried holds (called by xmem's map, unmap and free).
+pub(super) fn empty_graveyard() {
+    if !GRAVEYARD_FULL.load(Ordering::Acquire) {
+        return;
+    }
+    let dead = {
+        let mut grave = GRAVEYARD.lock().unwrap_or_else(PoisonError::into_inner);
+        GRAVEYARD_FULL.store(false, Ordering::Release);
+        std::mem::take(&mut *grave)
+    };
+    drop(dead);
+}
+
 // ---- the fault handler ---------------------------------------------------------
 
 fn install_handler() {
@@ -625,13 +675,10 @@ unsafe extern "system" fn on_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
             }
         }
         Touch::Failed => {
-            // Resumed on stale bytes (device loss): open the page everywhere
-            // or the thread would fault again at once.
-            s.views.protect(&[GuardOp {
-                page,
-                units: u16::MAX,
-                to: Protect::Open,
-            }]);
+            // Resumed on stale bytes (device loss, a wait that timed out):
+            // the engine opens the page everywhere and forgets it, or the
+            // thread would fault again at once.
+            s.engine.give_up(page);
             EXCEPTION_CONTINUE_EXECUTION
         }
         Touch::Opened(_) | Touch::Fetch(_) | Touch::Wait(_) => EXCEPTION_CONTINUE_EXECUTION,
@@ -643,23 +690,41 @@ impl State {
     /// one if the access is allowed now (another thread opened the unit
     /// since), or if this view's protection is stricter than the engine's
     /// for the page (a view mapped while the page changed hands). Then the
-    /// thread just retries. The engine's protection is read and this view's
-    /// fix-up applied under the engine's protect lock (`with_protection`):
-    /// read outside it, a claim's no-access could land in between and the
-    /// fix-up would open a card-owned page. If the page changed hands since
-    /// `on_touch` (now no-access, or write-guarded for a write) the thread
-    /// retries too, and its next fault takes the fetch or open path.
+    /// thread just retries (true). False: the fault is not ours, because
+    /// the guard table never tracked the page, so a protection on its view
+    /// is the title's own.
+    ///
+    /// The engine's protection is read and this view's fix-up applied under
+    /// the engine's protect lock (`with_protection`): read outside it, a
+    /// claim's no-access could land in between and the fix-up would open a
+    /// card-owned page. The view list is held (read) across the fix-up too,
+    /// and `addr` is resolved again under it: a remap since `on_touch`
+    /// (`phys_of`) may show another page there now, whose protection is not
+    /// ours to set; the thread then retries and faults on what is there. If
+    /// the page changed hands since `on_touch` (now no-access, or
+    /// write-guarded for a write) the thread retries too, and its next
+    /// fault takes the fetch or open path. Lock order: the engine's
+    /// protect lock, then the view list (the protector's).
     fn settled(&self, addr: usize, page: PhysPage, write: bool) -> bool {
         if allowed(addr, write) {
             return true;
         }
+        let mut ours = false;
         self.engine.with_protection(page, |now| {
+            let Some(now) = now else {
+                return;
+            };
+            ours = true;
             let want = match (now, write) {
                 (Protect::Open, _) => Protect::Open,
                 (Protect::WriteGuard, false) => Protect::WriteGuard,
                 // Moved since `on_touch`: the retry faults into the engine.
                 _ => return,
             };
+            let views = self.views.read();
+            if views.resolve(addr).map(|(p, _)| p) != Some(page) {
+                return;
+            }
             set_protection(&Seg {
                 at: addr & !(UNIT as usize - 1),
                 len: UNIT as usize,
@@ -667,7 +732,7 @@ impl State {
                 prot: os_protection(want),
             });
         });
-        true
+        ours
     }
 }
 
@@ -1081,5 +1146,144 @@ mod tests {
         assert_eq!(XMemMapPhysicalPages(b, 1, std::ptr::null()), b);
         assert_eq!(XMemMapPhysicalPages(a, 2, std::ptr::null()), a);
         assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+    }
+
+    /// The OS protection at `at`.
+    fn os_prot(at: usize) -> u32 {
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        unsafe { VirtualQuery(at as *const c_void, &mut info, size_of_val(&info)) };
+        info.Protect
+    }
+
+    fn set_os_prot(at: usize, prot: u32) {
+        let mut old = 0;
+        // SAFETY: a view of ours.
+        assert_ne!(
+            unsafe { VirtualProtect(at as *const c_void, UNIT as usize, prot, &mut old) },
+            0
+        );
+    }
+
+    /// `n` pages shown at one view, an engine whose window is that view,
+    /// attached.
+    fn attached(n: usize) -> (Vec<usize>, usize, Arc<Engine>) {
+        let (pages, at) = pages_and_views(n, 1);
+        let a = at[0] as usize;
+        let engine = Arc::new(Engine::new(Range::new(a as u64, (n * PAGE) as u64)));
+        attach(engine.clone());
+        (pages, a, engine)
+    }
+
+    fn release(pages: &[usize], a: usize) {
+        let mut old = 0;
+        // SAFETY: our view, opened again before it goes.
+        unsafe {
+            VirtualProtect(
+                a as *const c_void,
+                pages.len() * PAGE,
+                PAGE_READWRITE,
+                &mut old,
+            )
+        };
+        detach();
+        let a = a as *mut c_void;
+        assert_eq!(XMemMapPhysicalPages(a, pages.len(), std::ptr::null()), a);
+        assert_eq!(XMemFreePhysicalPages(pages.len(), pages.as_ptr()), 1);
+    }
+
+    /// Neon 3.3: the handler resolved a fault to page 0, then a remap made
+    /// the address show page 1 (here: no-access for reasons of its own).
+    /// `settled` must act on what shows there now, and so leave it alone.
+    #[test]
+    fn serial_settled_leaves_an_address_that_shows_another_page_now() {
+        let (pages, a, engine) = attached(2);
+        let (p0, p1) = (page_id(pages[0]), page_id(pages[1]));
+        assert_eq!(engine.guards.tracked(p1), None);
+        // Page 0 is tracked and write-guarded.
+        engine.guards.claimed(&[p0]);
+        engine.guards.finish_fetch(&[p0]);
+        assert_eq!(engine.guards.protection(p0), Protect::WriteGuard);
+        let at = a + PAGE; // shows page 1
+        set_os_prot(at, PAGE_NOACCESS);
+        let s = state().unwrap();
+        assert!(s.settled(at, p0, false), "retry");
+        assert_eq!(os_prot(at), PAGE_NOACCESS, "what shows there now is not p0");
+        release(&pages, a);
+    }
+
+    /// Neon 3.3: a protection the title set on a view of a page the guard
+    /// table has never tracked is the title's own; the fault goes on.
+    #[test]
+    fn serial_settled_passes_on_a_protection_the_title_set() {
+        let (pages, a, engine) = attached(1);
+        let p = page_id(pages[0]);
+        set_os_prot(a, PAGE_NOACCESS);
+        let s = state().unwrap();
+        assert!(!s.settled(a, p, false), "not ours: search on");
+        assert_eq!(os_prot(a), PAGE_NOACCESS);
+        // A tracked, write-guarded page with a stale no-access view: fixed.
+        engine.guards.claimed(&[p]);
+        engine.guards.finish_fetch(&[p]);
+        assert!(s.settled(a, p, false));
+        assert_eq!(os_prot(a), PAGE_READONLY);
+        release(&pages, a);
+    }
+
+    /// Neon 3.6: a failed copy-back resumes the thread on stale bytes; the
+    /// engine's table and the OS views both say open afterwards.
+    #[test]
+    fn serial_a_failed_fetch_gives_the_page_up_in_the_table_too() {
+        struct Failing;
+        impl CopyBackExec for Failing {
+            fn copy_back(&self, _: &CopyBackPlan) -> bool {
+                false
+            }
+        }
+        let (pages, a, engine) = (|| {
+            let (pages, at) = pages_and_views(1, 1);
+            let a = at[0] as usize;
+            let engine = Arc::new(Engine::new(Range::new(a as u64, PAGE as u64)));
+            engine.set_copy_back(Box::new(Failing));
+            attach(engine.clone());
+            (pages, a, engine)
+        })();
+        let phys = page_id(pages[0]);
+        let plan = engine.begin_submission(1, &[Range::new(a as u64, 4)]);
+        assert_eq!(plan.back, vec![phys]);
+        engine.backed(phys, Backing { block: 0, page: 0 });
+        engine.arm(&plan);
+        engine.take_binds();
+        engine.end_submission(&[Range::new(a as u64, 0x40)], GpuEpoch([1, 0, 0]));
+        assert_eq!(os_prot(a), PAGE_NOACCESS);
+        // SAFETY: our view; the handler fetches (fails) and resumes us.
+        let got = unsafe { (a as *const u8).read_volatile() };
+        assert_eq!(got, 0);
+        assert_eq!(engine.guards.tracked(phys), None, "given up in the table");
+        assert_eq!(os_prot(a), PAGE_READWRITE);
+        release(&pages, a);
+    }
+
+    /// Neon 3.5: the last hold on a section that xmem freed meanwhile is
+    /// not let go on the thread that reads through `PageBytes`.
+    #[test]
+    fn serial_a_section_freed_during_a_read_closes_on_xmems_thread() {
+        let (pages, at) = pages_and_views(1, 1);
+        let a = at[0] as *mut c_void;
+        let id = page_id(pages[0]);
+        XPageBytes.with(&[id], &mut |_| {
+            assert_eq!(XMemMapPhysicalPages(a, 1, std::ptr::null()), a);
+            assert_eq!(XMemFreePhysicalPages(1, pages.as_ptr()), 1);
+        });
+        assert!(
+            sections().contains_key(&id.section.0),
+            "closed on the reader's thread"
+        );
+        // The next xmem call lets it go; nothing reads it after.
+        empty_graveyard();
+        assert!(!sections().contains_key(&id.section.0), "closed by xmem");
+        let mut out = [0u8; 8];
+        assert!(!XPageBytes.read(id, 0, &mut out));
     }
 }
