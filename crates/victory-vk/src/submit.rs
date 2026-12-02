@@ -73,38 +73,126 @@ pub enum QueueKind {
 /// A timeline semaphore and its values.
 pub struct Timeline {
     pub semaphore: vk::Semaphore,
-    // (vk-lead)
 }
 
 impl Timeline {
+    /// A timeline semaphore at 0.
     pub fn new(dev: &Device) -> Result<Timeline> {
-        todo!("vk-lead (hard seam)")
+        let mut ty = vk::SemaphoreTypeCreateInfo::default()
+            .semaphore_type(vk::SemaphoreType::TIMELINE)
+            .initial_value(0);
+        // SAFETY: valid create info; destroyed by `destroy`.
+        let semaphore = unsafe {
+            dev.device
+                .create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None)
+        }
+        .map_err(|r| crate::error::Error::vk("vkCreateSemaphore (timeline)", r))?;
+        Ok(Timeline { semaphore })
     }
 
     pub fn completed(&self, dev: &Device) -> Result<u64> {
-        todo!("vk-lead (hard seam)")
+        // SAFETY: our semaphore.
+        unsafe { dev.device.get_semaphore_counter_value(self.semaphore) }
+            .map_err(|r| crate::error::Error::vk("vkGetSemaphoreCounterValue", r))
     }
 
     /// Blocks until `value` (with a timeout; device loss is noticed here).
+    /// `Ok(false)` on timeout.
     pub fn wait(&self, dev: &Device, value: u64, timeout_ns: u64) -> Result<bool> {
-        todo!("vk-lead (hard seam)")
+        let sems = [self.semaphore];
+        let values = [value];
+        let info = vk::SemaphoreWaitInfo::default()
+            .semaphores(&sems)
+            .values(&values);
+        // SAFETY: our semaphore; `info`'s arrays outlive the call.
+        match unsafe { dev.device.wait_semaphores(&info, timeout_ns) } {
+            Ok(()) => Ok(true),
+            Err(vk::Result::TIMEOUT) => Ok(false),
+            Err(r) => Err(crate::error::Error::vk("vkWaitSemaphores", r)),
+        }
+    }
+
+    pub fn destroy(self, dev: &Device) {
+        // SAFETY: ours; no wait or signal is pending (the caller waited).
+        unsafe { dev.device.destroy_semaphore(self.semaphore, None) };
     }
 }
 
+type RetireFn = Box<dyn FnOnce() + Send>;
+
 /// Deferred destruction, run once every queue passes an epoch.
+///
+/// Task 3 (12-02): a mutex-guarded list. The watcher thread (with
+/// `Submitter`) calls [`Retire::reached`] as the timelines move; tests and
+/// teardown call [`Retire::run_all`] after a device wait. A closure runs
+/// outside the lock, and may call [`Retire::after`] again.
+#[derive(Default)]
 pub struct Retire {
-    // (vk-lead: per-epoch lists, run by the watcher thread)
+    pending: std::sync::Mutex<Vec<(GpuEpoch, RetireFn)>>,
+    done: std::sync::Mutex<GpuEpoch>,
 }
 
 impl Retire {
+    pub fn new() -> Retire {
+        Retire::default()
+    }
+
     /// Runs `f` (on the watcher thread) once `after` has passed on every queue.
-    pub fn after(&self, after: GpuEpoch, f: Box<dyn FnOnce() + Send>) {
-        todo!("vk-lead (hard seam)")
+    pub fn after(&self, after: GpuEpoch, f: RetireFn) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((after, f));
     }
 
     /// The epoch every queue has reached.
     pub fn done(&self) -> GpuEpoch {
-        todo!("vk-lead (hard seam)")
+        *self.done.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Every queue has reached `reached` (the watcher): runs what passed.
+    /// Returns how many ran.
+    pub fn reached(&self, reached: GpuEpoch) -> usize {
+        let done = {
+            let mut d = self.done.lock().unwrap_or_else(|e| e.into_inner());
+            *d = d.max(&reached);
+            *d
+        };
+        let ready: Vec<RetireFn> = {
+            let mut p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let (ready, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut *p)
+                .into_iter()
+                .partition(|(e, _)| e.passed(&done));
+            *p = wait;
+            ready.into_iter().map(|(_, f)| f).collect()
+        };
+        let n = ready.len();
+        for f in ready {
+            f();
+        }
+        n
+    }
+
+    /// Runs everything (the caller waited for the device: tests, teardown).
+    /// Returns how many ran.
+    pub fn run_all(&self) -> usize {
+        let mut n = 0;
+        loop {
+            let ready =
+                std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()));
+            if ready.is_empty() {
+                return n;
+            }
+            n += ready.len();
+            for (_, f) in ready {
+                f();
+            }
+        }
+    }
+
+    /// Closures not yet run.
+    pub fn pending(&self) -> usize {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 }
 
@@ -249,5 +337,85 @@ pub struct CopyBack {
 impl victory_mem::guard::CopyBackExec for CopyBack {
     fn copy_back(&self, plan: &victory_mem::own::CopyBackPlan) -> bool {
         todo!("vk-lead (hard seam)")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[test]
+    fn vk_cpu_retire_runs_what_passed_in_order_and_everything_at_the_end() {
+        let r = Arc::new(Retire::new());
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let note = |tag: u32| {
+            let log = log.clone();
+            Box::new(move || log.lock().unwrap().push(tag)) as Box<dyn FnOnce() + Send>
+        };
+        r.after(GpuEpoch([5, 0, 0]), note(1));
+        r.after(GpuEpoch([3, 2, 0]), note(2));
+        r.after(GpuEpoch([0, 0, 9]), note(3));
+        assert_eq!(r.pending(), 3);
+        // Graphics at 4, compute at 2: only [3, 2, 0] passed.
+        assert_eq!(r.reached(GpuEpoch([4, 2, 0])), 1);
+        assert_eq!(*log.lock().unwrap(), vec![2]);
+        // `done` never goes back.
+        r.reached(GpuEpoch([1, 1, 0]));
+        assert_eq!(r.done(), GpuEpoch([4, 2, 0]));
+        assert_eq!(r.reached(GpuEpoch([5, 2, 0])), 1);
+        assert_eq!(*log.lock().unwrap(), vec![2, 1]);
+        // A closure may retire more; run_all (after a device wait) runs it too.
+        let r2 = r.clone();
+        let n = Arc::new(AtomicU32::new(0));
+        let n2 = n.clone();
+        r.after(
+            GpuEpoch([100, 0, 0]),
+            Box::new(move || {
+                let n3 = n2.clone();
+                r2.after(
+                    GpuEpoch([200, 0, 0]),
+                    Box::new(move || {
+                        n3.fetch_add(1, Ordering::Relaxed);
+                    }),
+                );
+                n2.fetch_add(1, Ordering::Relaxed);
+            }),
+        );
+        assert_eq!(
+            r.run_all(),
+            3,
+            "[0,0,9], the nested one's parent, then the nested one"
+        );
+        assert_eq!(n.load(Ordering::Relaxed), 2);
+        assert_eq!(r.pending(), 0);
+        assert_eq!(*log.lock().unwrap(), vec![2, 1, 3]);
+    }
+
+    #[test]
+    fn vk_gpu_timeline_counts_waits_and_times_out() {
+        let Some(k) = crate::testkit::Kit::for_test() else {
+            return;
+        };
+        let dev = &k.dev;
+        let t = Timeline::new(dev).unwrap();
+        assert_eq!(t.completed(dev).unwrap(), 0);
+        assert!(!t.wait(dev, 1, 1_000_000).unwrap(), "times out at 0");
+        // SAFETY: our semaphore; a host signal moving it forward.
+        unsafe {
+            dev.device
+                .signal_semaphore(
+                    &vk::SemaphoreSignalInfo::default()
+                        .semaphore(t.semaphore)
+                        .value(7),
+                )
+                .unwrap()
+        };
+        assert_eq!(t.completed(dev).unwrap(), 7);
+        assert!(t.wait(dev, 5, 0).unwrap());
+        assert!(t.wait(dev, 7, 0).unwrap());
+        assert!(!t.wait(dev, 8, 0).unwrap());
+        t.destroy(dev);
+        k.vvl_check().unwrap();
     }
 }

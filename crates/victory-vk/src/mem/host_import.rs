@@ -3,11 +3,13 @@
 //! (`submit::FenceSlab`). Package: WP-12 (t3-OK without write watch;
 //! Windows also with it).
 
+use std::ffi::c_void;
+
 use ash::vk;
 use victory_mem::{ArenaId, Range};
 
 use crate::device::Device;
-use crate::error::Result;
+use crate::error::{Error, Result};
 
 /// A title range imported as card-readable host memory.
 pub struct HostImport {
@@ -16,31 +18,230 @@ pub struct HostImport {
     pub buffer: vk::Buffer,
     pub address: vk::DeviceAddress,
     /// The imported range (aligned to `minImportedHostPointerAlignment`,
-    /// 4 KiB on NVIDIA; asserted). The buffer ends on a guard page (review
-    /// D3): reads past the range stay inside the import.
+    /// 4 KiB on NVIDIA). No guard page past it (D3, open: the next page
+    /// isn't ours to import).
     pub range: Range,
 }
 
 impl HostImport {
-    /// Imports `[ptr, ptr + len)`. Nothing is copied; the title keeps writing it.
+    /// Imports `[ptr, ptr + len)`. Nothing is copied; the title keeps writing
+    /// it. `ptr` and `len` must be multiples of the import alignment (`Other`
+    /// otherwise; nothing is rounded silently). The buffer's usage covers
+    /// what the card does with title memory: storage, uniform, index,
+    /// vertex, indirect, transfer source and destination, device address.
     pub fn new(dev: &Device, arena: ArenaId, ptr: *mut u8, len: u64) -> Result<HostImport> {
-        todo!("WP-12")
+        let host = dev.host_mem.as_ref().ok_or_else(|| {
+            Error::Other("host import: VK_EXT_external_memory_host is not enabled".into())
+        })?;
+        if len == 0 {
+            return Err(Error::Other("host import: zero length".into()));
+        }
+        // The import alignment the driver requires (4 KiB on NVIDIA).
+        let mut ext = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
+        {
+            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut ext);
+            // SAFETY: plain query on our physical device; `p2` and its chain are live.
+            unsafe {
+                dev.instance
+                    .get_physical_device_properties2(dev.pdev, &mut p2)
+            };
+        }
+        let align = ext.min_imported_host_pointer_alignment;
+        if align == 0 || ptr.is_null() || ptr as u64 % align != 0 || len % align != 0 {
+            return Err(Error::Other(format!(
+                "host import: {:#x} + {len:#x} is not aligned to {align:#x}",
+                ptr as u64
+            )));
+        }
+        // SAFETY: only queried; the pointer is never dereferenced here.
+        let mut hp = vk::MemoryHostPointerPropertiesEXT::default();
+        // SAFETY: the device, the handle type and the pointer are valid for
+        // this query; `hp` is a live out-structure.
+        let r = unsafe {
+            (host.fp().get_memory_host_pointer_properties_ext)(
+                dev.device.handle(),
+                vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT,
+                ptr as *const c_void,
+                &mut hp,
+            )
+        };
+        if r != vk::Result::SUCCESS {
+            return Err(Error::Other(format!(
+                "host import: pointer properties: {r:?}"
+            )));
+        }
+
+        let d = &dev.device;
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::UNIFORM_BUFFER
+            | vk::BufferUsageFlags::INDEX_BUFFER
+            | vk::BufferUsageFlags::VERTEX_BUFFER
+            | vk::BufferUsageFlags::INDIRECT_BUFFER
+            | vk::BufferUsageFlags::TRANSFER_SRC
+            | vk::BufferUsageFlags::TRANSFER_DST
+            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+        let mut ext_buf = vk::ExternalMemoryBufferCreateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
+        let bci = vk::BufferCreateInfo::default()
+            .size(len)
+            .usage(usage)
+            .push_next(&mut ext_buf);
+        // SAFETY: valid create info.
+        let buffer = unsafe { d.create_buffer(&bci, None) }
+            .map_err(|e| Error::Other(format!("host import: buffer: {e}")))?;
+        // SAFETY: our buffer.
+        let req = unsafe { d.get_buffer_memory_requirements(buffer) };
+        // The allocation covers the whole range; a buffer that needs more than
+        // the title's range would read past it, so refuse.
+        if req.size > len {
+            // SAFETY: our buffer, never bound.
+            unsafe { d.destroy_buffer(buffer, None) };
+            return Err(Error::Other(format!(
+                "host import: buffer needs {:#x} bytes, range is {len:#x}",
+                req.size
+            )));
+        }
+        let bits = req.memory_type_bits & hp.memory_type_bits;
+        let ty = dev
+            .memory_type(bits, vk::MemoryPropertyFlags::HOST_VISIBLE)
+            .or_else(|| (bits != 0).then(|| bits.trailing_zeros()));
+        let Some(ty) = ty else {
+            // SAFETY: our buffer, never bound.
+            unsafe { d.destroy_buffer(buffer, None) };
+            return Err(Error::Other("host import: no common memory type".into()));
+        };
+        let mut import = vk::ImportMemoryHostPointerInfoEXT::default()
+            .handle_type(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT)
+            .host_pointer(ptr as *mut c_void);
+        let mut flags =
+            vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let ai = vk::MemoryAllocateInfo::default()
+            .allocation_size(len)
+            .memory_type_index(ty)
+            .push_next(&mut import)
+            .push_next(&mut flags);
+        // SAFETY: valid allocate info; the imported range is ours to pass.
+        let memory = match unsafe { d.allocate_memory(&ai, None) } {
+            Ok(m) => m,
+            Err(e) => {
+                // SAFETY: our buffer, never bound.
+                unsafe { d.destroy_buffer(buffer, None) };
+                return Err(Error::Other(format!("host import: allocate: {e}")));
+            }
+        };
+        // SAFETY: fresh buffer and memory, sizes checked above.
+        if let Err(e) = unsafe { d.bind_buffer_memory(buffer, memory, 0) } {
+            // SAFETY: nothing uses either handle yet.
+            unsafe {
+                d.destroy_buffer(buffer, None);
+                d.free_memory(memory, None);
+            }
+            return Err(Error::Other(format!("host import: bind: {e}")));
+        }
+        // SAFETY: a buffer with device-address usage.
+        let address = unsafe {
+            d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer))
+        };
+        Ok(HostImport {
+            arena,
+            memory,
+            buffer,
+            address,
+            range: Range::new(ptr as u64, len),
+        })
     }
 
     /// Hands the import to the retire queue (freed after `last`).
-    pub fn retire(self, retire: &crate::submit::Retire, last: victory_mem::GpuEpoch) {
-        todo!("WP-12")
+    pub fn retire(self, dev: &Device, retire: &crate::submit::Retire, last: victory_mem::GpuEpoch) {
+        let device = dev.device.clone();
+        let (buffer, memory) = (self.buffer, self.memory);
+        retire.after(
+            last,
+            Box::new(move || {
+                // SAFETY: ours; `last` has passed on every queue, so the card
+                // is done with both; each is freed once (`self` was consumed).
+                unsafe {
+                    device.destroy_buffer(buffer, None);
+                    device.free_memory(memory, None);
+                }
+            }),
+        );
+    }
+
+    /// Frees it now (the caller knows the card is done: tests, teardown).
+    pub fn destroy(self, dev: &Device) {
+        // SAFETY: ours; the caller knows the card is done with both.
+        unsafe {
+            dev.device.destroy_buffer(self.buffer, None);
+            dev.device.free_memory(self.memory, None);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use ash::vk;
+    use victory_mem::{ArenaId, Range};
+
+    use super::HostImport;
+    use crate::platform::{host_alloc, host_free};
+    use crate::testkit::Kit;
+
     #[test]
-    #[ignore = "WP-12: not built yet (vk_gpu; t3-OK)"]
     fn vk_gpu_host_import_is_read_by_the_card_in_place() {
-        // Import a 1 MiB page-aligned host allocation (platform::host_alloc), write
-        // a pattern on the CPU, copy it on the card into a device buffer, read back:
-        // equal. Write again without re-import: the card sees it.
-        todo!("WP-12")
+        let Some(k) = Kit::for_test() else { return };
+        let d = &k.dev;
+        let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let dst = d
+            .buffer(0x1_0000, vk::BufferUsageFlags::TRANSFER_DST, host)
+            .unwrap();
+        // With and without write watch (Linux has none; Windows both).
+        for watch in [false, true] {
+            let a = host_alloc(1 << 20, watch).unwrap();
+            // SAFETY: ours, `len` bytes.
+            let title = unsafe { std::slice::from_raw_parts_mut(a.ptr, a.len) };
+            for (i, b) in title.iter_mut().enumerate() {
+                *b = (i * 7 + 3) as u8;
+            }
+            let imp = HostImport::new(d, ArenaId(9), a.ptr, a.len as u64).unwrap();
+            assert_eq!(imp.range, Range::new(a.ptr as u64, a.len as u64));
+            assert_ne!(imp.address, 0);
+            let copy = |from: u64| {
+                d.once(|cb| {
+                    let r = [vk::BufferCopy::default().src_offset(from).size(0x1_0000)];
+                    // SAFETY: recording; both buffers live.
+                    unsafe { d.device.cmd_copy_buffer(cb, imp.buffer, dst.buffer, &r) };
+                    d.host_read_barrier(cb);
+                })
+                .unwrap();
+                // SAFETY: mapped, 64 KiB.
+                unsafe { std::slice::from_raw_parts(dst.mapped, 0x1_0000) }.to_vec()
+            };
+            // The card reads the title's bytes where they are.
+            assert_eq!(copy(0x1_0000), title[0x1_0000..0x2_0000]);
+            // A title write after the import is seen with no copy step.
+            title[0x3_0000..0x3_0010].fill(0xEE);
+            assert_eq!(copy(0x3_0000), title[0x3_0000..0x4_0000]);
+            // The card writes into the import; the title sees it in place.
+            d.once(|cb| {
+                // SAFETY: recording; the import lives.
+                unsafe {
+                    d.device
+                        .cmd_fill_buffer(cb, imp.buffer, 0x5_0000, 4096, 0xA5A5_A5A5)
+                };
+                d.host_read_barrier(cb);
+            })
+            .unwrap();
+            assert!(title[0x5_0000..0x5_1000].iter().all(|&b| b == 0xA5));
+            assert_eq!(title[0x5_1000], ((0x5_1000 * 7 + 3) & 0xFF) as u8);
+            // A pointer off the import alignment is refused, not rounded.
+            // SAFETY: inside our allocation (never dereferenced here).
+            let odd = unsafe { a.ptr.add(100) };
+            assert!(HostImport::new(d, ArenaId(10), odd, 4096).is_err());
+            imp.destroy(d);
+            host_free(a);
+        }
+        d.free(&dst);
+        k.vvl_check().unwrap();
     }
 }

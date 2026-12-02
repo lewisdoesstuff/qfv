@@ -12,7 +12,7 @@
 
 use crate::own::{Owner, OwnershipTable};
 use crate::page::PageTable;
-use crate::{Kind, PhysRange, Range, RangeTable, Unit};
+use crate::{Class, Kind, PAGE, PhysRange, Range, RangeTable, Unit, units};
 
 /// Largest copy out of card/uncached memory one request may make (a frame's
 /// worth at ~76 MB/s CPU read speed is ~1 MiB; larger needs a card copy).
@@ -77,7 +77,87 @@ pub fn plan(
     purpose: Purpose,
     written: bool,
 ) -> Result<CopyPlan, Refused> {
-    todo!("WP-M3")
+    let mut plan = CopyPlan::default();
+    let parts = units(table, src).map_err(Refused::Homeless)?;
+    for unit in parts {
+        match unit.home.class {
+            // A: the title's own cached pages, read in place.
+            Class::InPlace => {
+                plan.slow_read += slow_bytes(&unit);
+                plan.units.push(unit);
+            }
+            // C: a slow read of card memory, only when something wrote it.
+            Class::CardArena => {
+                if !written {
+                    return Err(Refused::Unbounded(unit.range));
+                }
+                plan.slow_read += slow_bytes(&unit);
+                plan.units.push(unit);
+            }
+            // B: the title's CPU bytes are current unless the card owns the
+            // page; those runs are fetched (a card copy), never read.
+            Class::Section => {
+                if let Some(gap) = class_b_runs(pages, own, &unit, &mut plan.fetch) {
+                    return Err(Refused::Homeless(gap));
+                }
+                if purpose == Purpose::Staging {
+                    plan.units.push(unit);
+                }
+            }
+        }
+    }
+    if plan.slow_read > MAX_SLOW_READ {
+        return Err(Refused::SlowReadTooBig {
+            range: src,
+            bytes: plan.slow_read,
+        });
+    }
+    Ok(plan)
+}
+
+/// The bytes of `unit` the CPU reads from card or uncached memory.
+fn slow_bytes(unit: &Unit) -> u64 {
+    if slow_for_cpu(unit.home.kind) {
+        unit.range.len()
+    } else {
+        0
+    }
+}
+
+/// Walks the class B `unit` by physical page: card-owned runs go to
+/// `fetch`. Returns the first stretch with no page mapped, if any (a part of
+/// the unit outside the page table's window counts as unmapped).
+fn class_b_runs(
+    pages: &PageTable,
+    own: &OwnershipTable,
+    unit: &Unit,
+    fetch: &mut Vec<PhysRange>,
+) -> Option<Range> {
+    let mut next = unit.range.start; // everything before it was seen
+    let mut homeless: Option<Range> = None;
+    let mut note_gap = |start: u64, end: u64| {
+        if start >= end {
+            return;
+        }
+        match &mut homeless {
+            None => homeless = Some(Range { start, end }),
+            Some(h) if h.end == start => h.end = end,
+            Some(_) => {}
+        }
+    };
+    pages.for_each_run(unit.range, |va, run| {
+        let start = va.max(unit.range.start);
+        note_gap(next, start); // a skipped stretch before this piece
+        let end = (va + PAGE).min(unit.range.end);
+        match run {
+            None => note_gap(start, end),
+            Some(r) if card_owned(own.owner(r.page)) => fetch.push(r),
+            Some(_) => {}
+        }
+        next = end;
+    });
+    note_gap(next, unit.range.end); // a stretch after the last piece
+    homeless
 }
 
 /// Whether the CPU reading `kind` is a slow read (card or write-combined).
@@ -141,7 +221,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M3: not built yet"]
     fn big_or_unwritten_reads_of_card_memory_are_refused() {
         let w = world();
         let go = |r, written| plan(&w.t, &w.pages, &w.own, r, Purpose::CpuRead, written);
@@ -159,7 +238,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M3: not built yet"]
     fn class_a_reads_in_place_and_a_straddle_is_cut_at_the_kind_boundary() {
         let w = world();
         let p = plan(
@@ -178,7 +256,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M3: not built yet"]
     fn class_b_reads_fetch_only_card_owned_runs() {
         let w = world();
         w.own.note_gpu_write(

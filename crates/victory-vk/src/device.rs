@@ -860,6 +860,21 @@ impl Device {
         Ok(())
     }
 
+    /// Makes every write before visible to the host (tests read mapped or
+    /// imported memory after `once`).
+    pub fn host_read_barrier(&self, cb: vk::CommandBuffer) {
+        let mb = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+            .dst_access_mask(vk::AccessFlags2::HOST_READ)];
+        // SAFETY: recording command buffer.
+        unsafe {
+            self.device
+                .cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&mb))
+        };
+    }
+
     /// A global memory barrier (all writes before, all access after).
     pub fn barrier(&self, cb: vk::CommandBuffer) {
         let mb = [vk::MemoryBarrier2::default()

@@ -103,7 +103,7 @@ pub fn place<T>(
 ) -> Result<T> {
     #[cfg(windows)]
     {
-        todo!("WP-13: squeeze_sparing + placed, from victory-gpu/src/squeeze.rs")
+        imp::place(at, len, spare, tries, make)
     }
     #[cfg(not(windows))]
     {
@@ -175,10 +175,301 @@ mod imp {
         debug_assert!(ok != 0, "VirtualFree failed");
     }
 
+    use std::ffi::c_void;
+
+    // dxgi.dll's one entry point we need; everything else is COM through
+    // vtables (windows-sys has no DXGI). Vtable slots from dxgi1_4.h, counted
+    // through IUnknown (3), IDXGIObject (4), IDXGIFactory (5), IDXGIFactory1
+    // (2), IDXGIFactory2 (11), IDXGIFactory3 (1), IDXGIAdapter (3),
+    // IDXGIAdapter1 (1), IDXGIAdapter2 (1), IDXGIAdapter3.
+    #[link(name = "dxgi")]
+    unsafe extern "system" {
+        fn CreateDXGIFactory1(riid: *const Guid, factory: *mut *mut c_void) -> i32;
+    }
+
+    const IID_IDXGI_FACTORY4: Guid = Guid {
+        data1: 0x1bc6_ea02,
+        data2: 0xef36,
+        data3: 0x464f,
+        data4: [0xbf, 0x0c, 0x21, 0xca, 0x39, 0xe5, 0x16, 0x8a],
+    };
+    const IID_IDXGI_ADAPTER3: Guid = Guid {
+        data1: 0x6459_67a4,
+        data2: 0x1392,
+        data3: 0x4310,
+        data4: [0xa7, 0x98, 0x80, 0x53, 0xce, 0x3e, 0x93, 0xfd],
+    };
+    /// IUnknown::Release.
+    const SLOT_RELEASE: usize = 2;
+    /// IDXGIFactory4::EnumAdapterByLuid.
+    const SLOT_ENUM_ADAPTER_BY_LUID: usize = 26;
+    /// IDXGIAdapter3::QueryVideoMemoryInfo.
+    const SLOT_QUERY_VIDEO_MEMORY_INFO: usize = 14;
+    /// DXGI_MEMORY_SEGMENT_GROUP_LOCAL.
+    const SEGMENT_GROUP_LOCAL: u32 = 0;
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    /// A LUID as DXGI takes it (by value).
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Luid {
+        low: u32,
+        high: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct VideoMemoryInfo {
+        budget: u64,
+        current_usage: u64,
+        available_for_reservation: u64,
+        current_reservation: u64,
+    }
+
+    type EnumAdapterByLuidFn =
+        unsafe extern "system" fn(*mut c_void, Luid, *const Guid, *mut *mut c_void) -> i32;
+    type QueryVideoMemoryInfoFn =
+        unsafe extern "system" fn(*mut c_void, u32, u32, *mut VideoMemoryInfo) -> i32;
+    type ReleaseFn = unsafe extern "system" fn(*mut c_void) -> u32;
+
+    /// The method in vtable slot `index` of the COM object `obj`, as `F`.
+    ///
+    /// SAFETY: `obj` must be a live COM interface pointer, slot `index` must
+    /// exist on that interface, and `F` must be the function type of that slot.
+    unsafe fn method<F: Copy>(obj: *mut c_void, index: usize) -> F {
+        // SAFETY: a COM object begins with a pointer to its vtable, and the
+        // caller guarantees slot `index` exists in it.
+        let slot = unsafe { *(*(obj as *const *const *const c_void)).add(index) };
+        // SAFETY: `F` is a function pointer type, the same size as `slot`.
+        unsafe { std::mem::transmute_copy::<*const c_void, F>(&slot) }
+    }
+
+    /// Releases one reference to `obj`.
+    ///
+    /// SAFETY: `obj` must be a live COM interface pointer that the caller
+    /// will not use again.
+    unsafe fn release(obj: *mut c_void) {
+        // SAFETY: IUnknown::Release is slot 2 of every DXGI interface.
+        let f: ReleaseFn = unsafe { method(obj, SLOT_RELEASE) };
+        // SAFETY: `obj` is live and this is the last use of it.
+        unsafe { f(obj) };
+    }
+
+    /// Top of the user address space (64 KiB aligned), as in victory-gpu's
+    /// `squeeze.rs`.
+    const TOP: u64 = 0x7FFF_FFFE_0000;
+
+    /// Free ranges of the user address space in `[from, to)`, 64 KiB
+    /// aligned, as `(base, size)`.
+    fn free_ranges(from: u64, to: u64) -> Vec<(u64, u64)> {
+        use windows_sys::Win32::System::Memory::{
+            MEM_FREE, MEMORY_BASIC_INFORMATION, VirtualQuery,
+        };
+        const G: u64 = GRAIN as u64;
+        let mut out = Vec::new();
+        let mut at = from;
+        while at < to {
+            // SAFETY: an all-zero MEMORY_BASIC_INFORMATION is a valid value
+            // (plain integers and pointers).
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: a plain query into a structure of ours, of the size we
+            // pass; `at` need not be committed.
+            let got = unsafe {
+                VirtualQuery(
+                    at as usize as *const std::ffi::c_void,
+                    &mut info,
+                    size_of::<MEMORY_BASIC_INFORMATION>(),
+                )
+            };
+            if got == 0 || info.RegionSize == 0 {
+                break;
+            }
+            let base = info.BaseAddress as usize as u64;
+            let end = base.saturating_add(info.RegionSize as u64).min(to);
+            if info.State == MEM_FREE {
+                let b = (base + G - 1) & !(G - 1);
+                let e = end & !(G - 1);
+                if e > b {
+                    out.push((b, e - b));
+                }
+            }
+            at = base.saturating_add(info.RegionSize as u64);
+        }
+        out
+    }
+
+    /// Reserves `[base, base + size)`, halving on refusal (another thread
+    /// may have taken part of it since the query). Pieces under `least` are
+    /// left free.
+    fn reserve(base: u64, size: u64, least: u64, kept: &mut Vec<usize>) {
+        use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc};
+        const G: u64 = GRAIN as u64;
+        if size < least.max(G) {
+            return;
+        }
+        // SAFETY: reserving free address space with no access; a refusal
+        // returns null and changes nothing.
+        let p = unsafe {
+            VirtualAlloc(
+                base as usize as *const std::ffi::c_void,
+                size as usize,
+                MEM_RESERVE,
+                PAGE_NOACCESS,
+            )
+        };
+        if !p.is_null() {
+            kept.push(p as usize);
+            return;
+        }
+        if size <= G {
+            return;
+        }
+        let half = (size / 2).next_multiple_of(G);
+        if half >= size {
+            return;
+        }
+        reserve(base, half, least, kept);
+        reserve(base + half, size - half, least, kept);
+    }
+
+    /// Reservations made by [`squeeze_sparing`], released when dropped.
+    struct Squeezed {
+        kept: Vec<usize>,
+    }
+
+    impl Drop for Squeezed {
+        fn drop(&mut self) {
+            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            for &p in &self.kept {
+                // SAFETY: `p` is the base of a reservation `reserve` made and
+                // nothing else frees; MEM_RELEASE takes size 0.
+                unsafe { VirtualFree(p as *mut std::ffi::c_void, 0, MEM_RELEASE) };
+            }
+        }
+    }
+
+    /// Reserves every free range that could hold `least` bytes, except the
+    /// hole `[at, at + len)`; the pieces beside the hole are reserved
+    /// whatever their size (else the mapping could start just before it).
+    /// `spare` bytes (less than `len`) stay free at the start of the first
+    /// free range away from the hole that has room for them: too small for
+    /// the mapping, room for what the driver needs while it makes the memory
+    /// (probe Q1: without them the card's first reads stall ~230 ms).
+    fn squeeze_sparing(at: u64, len: u64, least: u64, spare: u64) -> Squeezed {
+        const G: u64 = GRAIN as u64;
+        let mut spare = spare.next_multiple_of(G);
+        let mut kept = Vec::new();
+        let (hb, he) = (at, at + len);
+        for (b, s) in free_ranges(G, TOP) {
+            let e = b + s;
+            let holds_hole = hb < e && he > b;
+            if s < least && !holds_hole {
+                continue;
+            }
+            if !holds_hole {
+                if spare > 0 && s > spare + G {
+                    reserve(b + spare, s - spare, G, &mut kept);
+                    spare = 0;
+                } else {
+                    reserve(b, s, least, &mut kept);
+                }
+            } else {
+                if hb > b {
+                    reserve(b, hb - b, G, &mut kept);
+                }
+                if e > he {
+                    reserve(he, e - he, G, &mut kept);
+                }
+            }
+        }
+        Squeezed { kept }
+    }
+
+    pub fn place<T>(
+        at: u64,
+        len: u64,
+        spare: u64,
+        tries: u32,
+        make: &mut dyn FnMut() -> Result<(T, u64)>,
+    ) -> Result<T> {
+        const G: u64 = GRAIN as u64;
+        if at % G != 0 || len == 0 || len % G != 0 || at.checked_add(len).is_none_or(|e| e > TOP) {
+            return Err(crate::error::Error::Other(format!(
+                "place: {at:#x} + {len:#x} is not a 64 KiB aligned range of the user address space"
+            )));
+        }
+        let squeezed = squeeze_sparing(at, len, len, spare.min(len.saturating_sub(G)));
+        // Results that landed elsewhere: kept (their addresses stay taken)
+        // until the squeeze is gone, then dropped.
+        let mut aside = Vec::new();
+        let mut outcome = Err(crate::error::Error::Unsupported(
+            "memory did not land at the requested address",
+        ));
+        for _ in 0..tries {
+            match make() {
+                Ok((x, p)) if p == at => {
+                    outcome = Ok(x);
+                    break;
+                }
+                Ok((x, _)) => aside.push(x),
+                Err(e) => {
+                    outcome = Err(e);
+                    break;
+                }
+            }
+        }
+        drop(squeezed);
+        drop(aside);
+        outcome
+    }
+
     pub fn os_budget(luid: [u8; 8]) -> Option<OsBudget> {
-        todo!(
-            "WP-14: IDXGIAdapter3::QueryVideoMemoryInfo (windows-sys has no DXGI: raw COM or skip)"
-        )
+        let luid = Luid {
+            low: u32::from_le_bytes([luid[0], luid[1], luid[2], luid[3]]),
+            high: i32::from_le_bytes([luid[4], luid[5], luid[6], luid[7]]),
+        };
+        let mut factory: *mut c_void = std::ptr::null_mut();
+        // SAFETY: the IID is a static, and `factory` is a valid out pointer.
+        let hr = unsafe { CreateDXGIFactory1(&IID_IDXGI_FACTORY4, &mut factory) };
+        if hr < 0 || factory.is_null() {
+            return None;
+        }
+        let mut adapter: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `factory` is live (created above, released below). The
+        // slot and its signature are IDXGIFactory4::EnumAdapterByLuid's.
+        let hr = unsafe {
+            let f: EnumAdapterByLuidFn = method(factory, SLOT_ENUM_ADAPTER_BY_LUID);
+            f(factory, luid, &IID_IDXGI_ADAPTER3, &mut adapter)
+        };
+        // SAFETY: our reference to the factory; not used after this.
+        unsafe { release(factory) };
+        if hr < 0 || adapter.is_null() {
+            return None;
+        }
+        let mut info = VideoMemoryInfo::default();
+        // SAFETY: `adapter` is a live IDXGIAdapter3 (from EnumAdapterByLuid
+        // with its IID). Node 0 is this adapter's own node; `info` is a valid
+        // out pointer.
+        let hr = unsafe {
+            let f: QueryVideoMemoryInfoFn = method(adapter, SLOT_QUERY_VIDEO_MEMORY_INFO);
+            f(adapter, 0, SEGMENT_GROUP_LOCAL, &mut info)
+        };
+        // SAFETY: our reference to the adapter; not used after this.
+        unsafe { release(adapter) };
+        if hr < 0 {
+            return None;
+        }
+        Some(OsBudget {
+            budget: info.budget,
+            usage: info.current_usage,
+        })
     }
 }
 

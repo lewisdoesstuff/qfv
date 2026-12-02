@@ -14,10 +14,13 @@
 //! that is dropped unsubmitted gives its space back with
 //! [`StagingRing::cancel`].
 
+use std::collections::HashMap;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
 use ash::vk;
 
-use crate::device::Device;
-use crate::error::Result;
+use crate::device::{Buf, Device};
+use crate::error::{Error, Result};
 
 /// A claim on ring space until its submission's epoch passes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -33,6 +36,11 @@ pub struct Staged {
     pub ticket: Ticket,
 }
 
+// SAFETY: `ptr` points into a host-mapped slab owned by the `StagingRing` that
+// handed it out. The ring keeps that mapping until `destroy`, and no two live
+// pieces overlap, so the holder may write the piece from another thread.
+unsafe impl Send for Staged {}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction {
     /// CPU writes, card reads (write-combined).
@@ -41,14 +49,176 @@ pub enum Direction {
     Down,
 }
 
+fn dir_index(dir: Direction) -> usize {
+    match dir {
+        Direction::Up => 0,
+        Direction::Down => 1,
+    }
+}
+
+/// One mapped buffer, filled from the front by a bump pointer. Its space is
+/// reused only once no piece of it is pending (taken, or committed and not
+/// yet passed).
+struct Slab {
+    buf: Buf,
+    /// Bytes handed out from the front of the slab.
+    used: u64,
+    /// Pieces of this slab not yet freed.
+    pending: u32,
+}
+
+struct Piece {
+    /// Index into `Inner::slabs`.
+    dir: usize,
+    slab: usize,
+    len: u64,
+    /// Set by `commit`: the epoch after which the piece is free.
+    epoch: Option<victory_mem::GpuEpoch>,
+}
+
+/// Ring state. One lock covers both directions: `commit`, `cancel` and
+/// `recycle` take tickets that name no direction, and each call is short.
+#[derive(Default)]
+struct Inner {
+    /// Slabs per direction, indexed by [`dir_index`].
+    slabs: [Vec<Slab>; 2],
+    /// Pieces taken and not yet freed, by ticket.
+    pieces: HashMap<u64, Piece>,
+    /// The last ticket handed out.
+    last: u64,
+    /// Bytes of pieces taken and not yet freed, per direction.
+    in_use: [u64; 2],
+    /// `Exhausted` refusals, per direction.
+    refused: [u64; 2],
+}
+
 pub struct StagingRing {
-    // (implementation: WP-19)
+    /// A handle copy of the device the ring was made on (slabs are made on
+    /// demand, and `take` has no device argument). The device must outlive
+    /// the ring.
+    device: ash::Device,
+    mem: vk::PhysicalDeviceMemoryProperties,
+    slab: u64,
+    max_slabs: u32,
+    inner: Mutex<Inner>,
+}
+
+/// Frees the space of a piece that is no longer pending.
+fn release(slabs: &mut [Vec<Slab>; 2], in_use: &mut [u64; 2], p: &Piece) {
+    slabs[p.dir][p.slab].pending -= 1;
+    in_use[p.dir] -= p.len;
+}
+
+fn find_type(
+    mem: &vk::PhysicalDeviceMemoryProperties,
+    bits: u32,
+    want: vk::MemoryPropertyFlags,
+) -> Option<u32> {
+    // System memory first: the ReBAR types are host-visible too, but they
+    // are class C's (bar.rs), and staging must not spend them.
+    let fits =
+        |i: u32| bits & (1 << i) != 0 && mem.memory_types[i as usize].property_flags.contains(want);
+    (0..mem.memory_type_count)
+        .find(|&i| {
+            fits(i)
+                && !mem.memory_types[i as usize]
+                    .property_flags
+                    .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+        })
+        .or_else(|| (0..mem.memory_type_count).find(|&i| fits(i)))
 }
 
 impl StagingRing {
     /// `slab` bytes per slab, at most `max_slabs` slabs per direction.
     pub fn new(dev: &Device, slab: u64, max_slabs: u32) -> Result<StagingRing> {
-        todo!("WP-19")
+        if slab == 0 {
+            return Err(Error::Other("staging slab of 0 bytes".into()));
+        }
+        Ok(StagingRing {
+            device: dev.device.clone(),
+            mem: dev.mem,
+            slab,
+            max_slabs,
+            inner: Mutex::new(Inner::default()),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// One mapped buffer of `self.slab` bytes. Up slabs are write-combined;
+    /// down slabs are host-cached (coherent where the memory has it).
+    fn make_slab(&self, dir: Direction) -> Result<Buf> {
+        use vk::MemoryPropertyFlags as M;
+        let wants = match dir {
+            Direction::Up => vec![M::HOST_VISIBLE | M::HOST_COHERENT],
+            Direction::Down => vec![
+                M::HOST_VISIBLE | M::HOST_CACHED | M::HOST_COHERENT,
+                M::HOST_VISIBLE | M::HOST_CACHED,
+            ],
+        };
+        let d = &self.device;
+        let bci = vk::BufferCreateInfo::default().size(self.slab).usage(
+            vk::BufferUsageFlags::TRANSFER_SRC
+                | vk::BufferUsageFlags::TRANSFER_DST
+                | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+        );
+        // SAFETY: valid create info on the device the ring was made on.
+        let buffer = unsafe { d.create_buffer(&bci, None) }
+            .map_err(|r| Error::vk("create_buffer (staging)", r))?;
+        // SAFETY: our buffer.
+        let req = unsafe { d.get_buffer_memory_requirements(buffer) };
+        let Some(ty) = wants
+            .iter()
+            .find_map(|w| find_type(&self.mem, req.memory_type_bits, *w))
+        else {
+            // SAFETY: the buffer is ours and unused.
+            unsafe { d.destroy_buffer(buffer, None) };
+            return Err(Error::Unsupported("host-visible staging memory"));
+        };
+        let mut flags =
+            vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let ai = vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size)
+            .memory_type_index(ty)
+            .push_next(&mut flags);
+        // SAFETY: valid allocate info.
+        let memory = match unsafe { d.allocate_memory(&ai, None) } {
+            Ok(m) => m,
+            Err(r) => {
+                // SAFETY: the buffer is ours and unused.
+                unsafe { d.destroy_buffer(buffer, None) };
+                return Err(Error::vk("allocate_memory (staging)", r));
+            }
+        };
+        // SAFETY: fresh buffer and memory of matching requirements; the
+        // memory is host-visible, so the mapping is valid.
+        let mapped = unsafe { d.bind_buffer_memory(buffer, memory, 0) }.and_then(|()| unsafe {
+            d.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
+        });
+        let mapped = match mapped {
+            Ok(p) => p as *mut u8,
+            Err(r) => {
+                // SAFETY: the buffer and memory are ours and unused.
+                unsafe {
+                    d.destroy_buffer(buffer, None);
+                    d.free_memory(memory, None);
+                }
+                return Err(Error::vk("bind or map (staging)", r));
+            }
+        };
+        // SAFETY: a buffer with device-address usage.
+        let address = unsafe {
+            d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer))
+        };
+        Ok(Buf {
+            buffer,
+            memory,
+            mapped,
+            address,
+            size: self.slab,
+        })
     }
 
     /// `len` bytes aligned to `align`. `Exhausted` (counted) when every slab
@@ -56,40 +226,266 @@ impl StagingRing {
     /// submissions, it never blocks a title thread. Many threads may take
     /// at once.
     pub fn take(&self, dir: Direction, len: u64, align: u64) -> Result<Staged> {
-        todo!("WP-19")
+        if len == 0 || len > self.slab {
+            return Err(Error::Other(format!(
+                "staging piece of {len} bytes in {}-byte slabs",
+                self.slab
+            )));
+        }
+        let d = dir_index(dir);
+        let align = align.max(1);
+        let mut guard = self.lock();
+        let Inner {
+            slabs,
+            pieces,
+            last,
+            in_use,
+            refused,
+        } = &mut *guard;
+        let mut spot = None;
+        for (i, s) in slabs[d].iter_mut().enumerate() {
+            if s.pending == 0 {
+                // Nothing in it is pending: start again at the front.
+                s.used = 0;
+            }
+            let off = s.used.div_ceil(align) * align;
+            if off + len <= self.slab {
+                s.used = off + len;
+                s.pending += 1;
+                spot = Some((i, off));
+                break;
+            }
+        }
+        let (i, offset) = match spot {
+            Some(s) => s,
+            None if slabs[d].len() < self.max_slabs as usize => {
+                let buf = self.make_slab(dir)?;
+                slabs[d].push(Slab {
+                    buf,
+                    used: len,
+                    pending: 1,
+                });
+                (slabs[d].len() - 1, 0)
+            }
+            None => {
+                refused[d] += 1;
+                return Err(Error::Exhausted("staging slabs"));
+            }
+        };
+        *last += 1;
+        let ticket = *last;
+        pieces.insert(
+            ticket,
+            Piece {
+                dir: d,
+                slab: i,
+                len,
+                epoch: None,
+            },
+        );
+        in_use[d] += len;
+        let buf = &slabs[d][i].buf;
+        Ok(Staged {
+            // SAFETY: `offset + len <= self.slab`, and the slab is mapped for
+            // its whole size, so the pointer lies inside that mapping.
+            ptr: unsafe { buf.mapped.add(offset as usize) },
+            buffer: buf.buffer,
+            offset,
+            len,
+            ticket: Ticket(ticket),
+        })
     }
 
     /// The submission carrying `tickets` was released to a queue and ends at
-    /// `epoch`.
+    /// `epoch`. A ticket committed again keeps the later epoch. Unknown
+    /// tickets are ignored.
     pub fn commit(&self, tickets: &[Ticket], epoch: victory_mem::GpuEpoch) {
-        todo!("WP-19")
+        let mut guard = self.lock();
+        for t in tickets {
+            if let Some(p) = guard.pieces.get_mut(&t.0) {
+                p.epoch = Some(match p.epoch {
+                    Some(old) => old.max(&epoch),
+                    None => epoch,
+                });
+            }
+        }
     }
 
-    /// `tickets` will never be submitted: their space is free now.
+    /// `tickets` will never be submitted: their space is free now. A ticket
+    /// that was committed is left alone: the card may still use its space.
     pub fn cancel(&self, tickets: &[Ticket]) {
-        todo!("WP-19")
+        let mut guard = self.lock();
+        let Inner {
+            slabs,
+            pieces,
+            in_use,
+            ..
+        } = &mut *guard;
+        for t in tickets {
+            if matches!(pieces.get(&t.0), Some(p) if p.epoch.is_none()) {
+                if let Some(p) = pieces.remove(&t.0) {
+                    release(slabs, in_use, &p);
+                }
+            }
+        }
     }
 
     /// Frees the committed pieces whose epochs `done` has passed.
     pub fn recycle(&self, done: victory_mem::GpuEpoch) {
-        todo!("WP-19")
+        let mut guard = self.lock();
+        let Inner {
+            slabs,
+            pieces,
+            in_use,
+            ..
+        } = &mut *guard;
+        pieces.retain(|_, p| {
+            let passed = matches!(p.epoch, Some(e) if e.passed(&done));
+            if passed {
+                release(slabs, in_use, p);
+            }
+            !passed
+        });
     }
 
-    /// (bytes taken and not yet free, `Exhausted` refusals) per direction.
+    /// (bytes taken and not yet free, `Exhausted` refusals), indexed
+    /// `[Up, Down]`.
     pub fn counts(&self) -> [(u64, u64); 2] {
-        todo!("WP-19")
+        let st = self.lock();
+        [(st.in_use[0], st.refused[0]), (st.in_use[1], st.refused[1])]
     }
 
+    /// Frees every slab. The card must be idle: nothing may still read or
+    /// write the ring (the caller waits first).
     pub fn destroy(self, dev: &Device) {
-        todo!("WP-19")
+        let inner = self
+            .inner
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        for slab in inner.slabs.into_iter().flatten() {
+            dev.free(&slab.buf);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use ash::vk;
+    use victory_mem::GpuEpoch;
+
+    use super::{Direction, Staged, StagingRing};
+    use crate::error::Error;
+    use crate::testkit::Kit;
+
+    fn e(v: u64) -> GpuEpoch {
+        GpuEpoch([v, 0, 0])
+    }
+
     #[test]
-    #[ignore = "WP-19: not built yet (vk_gpu; t3-OK)"]
     fn vk_gpu_ring_recycles_by_epoch_and_refuses_when_full() {
-        todo!("WP-19")
+        let Some(k) = Kit::for_test() else { return };
+        let d = &k.dev;
+        let ring = StagingRing::new(d, 1 << 20, 2).unwrap();
+        // Up → card → Down round trip.
+        let up = ring.take(Direction::Up, 4096, 256).unwrap();
+        let down = ring.take(Direction::Down, 4096, 256).unwrap();
+        for s in [&up, &down] {
+            assert_eq!(s.offset % 256, 0);
+            assert!(s.len >= 4096);
+        }
+        // SAFETY: ours, 4096 bytes.
+        let w = unsafe { std::slice::from_raw_parts_mut(up.ptr, 4096) };
+        for (i, b) in w.iter_mut().enumerate() {
+            *b = (i ^ 0x5A) as u8;
+        }
+        d.once(|cb| {
+            let r = [vk::BufferCopy::default()
+                .src_offset(up.offset)
+                .dst_offset(down.offset)
+                .size(4096)];
+            // SAFETY: recording; ring buffers live.
+            unsafe { d.device.cmd_copy_buffer(cb, up.buffer, down.buffer, &r) };
+            d.host_read_barrier(cb);
+        })
+        .unwrap();
+        // SAFETY: ours, 4096 bytes.
+        let r = unsafe { std::slice::from_raw_parts(down.ptr, 4096) };
+        assert_eq!(r, &w[..]);
+        ring.commit(&[up.ticket, down.ticket], e(1));
+
+        // Fill the Up direction (2 slabs of 1 MiB): then it refuses, counted.
+        let mut held: Vec<Staged> = Vec::new();
+        let err = loop {
+            match ring.take(Direction::Up, 256 << 10, 256) {
+                Ok(s) => held.push(s),
+                Err(e) => break e,
+            }
+            assert!(held.len() <= 8, "more than 2 MiB handed out");
+        };
+        assert!(matches!(err, Error::Exhausted(_)), "{err}");
+        assert!(
+            held.len() >= 6,
+            "only {} pieces of 256 KiB from 2 MiB",
+            held.len()
+        );
+        assert!(ring.counts()[0].1 >= 1, "refusal not counted");
+        // Pieces in flight never overlap.
+        for (i, a) in held.iter().enumerate() {
+            for b in &held[i + 1..] {
+                if a.buffer == b.buffer {
+                    assert!(a.offset + a.len <= b.offset || b.offset + b.len <= a.offset);
+                }
+            }
+        }
+        // Uncommitted space is never recycled, however late the epoch.
+        ring.recycle(e(1_000));
+        assert!(ring.take(Direction::Up, 256 << 10, 256).is_err());
+        // Committed at 5: not free at 4, free at 5.
+        let tickets: Vec<_> = held.iter().map(|s| s.ticket).collect();
+        ring.commit(&tickets, e(5));
+        ring.recycle(e(4));
+        assert!(ring.take(Direction::Up, 256 << 10, 256).is_err());
+        ring.recycle(e(5));
+        let again = ring.take(Direction::Up, 256 << 10, 256).unwrap();
+        // Cancelled space is free at once.
+        let in_use = ring.counts()[0].0;
+        ring.cancel(&[again.ticket]);
+        assert!(ring.counts()[0].0 < in_use);
+        // The Down direction is separate: still has room.
+        assert!(ring.take(Direction::Down, 256 << 10, 256).is_ok());
+
+        // Many threads taking at once get disjoint space.
+        let ring = std::sync::Arc::new(ring);
+        let got: Vec<(u64, u64, u64)> = std::thread::scope(|s| {
+            let hs: Vec<_> = (0..8)
+                .map(|_| {
+                    let ring = &ring;
+                    s.spawn(move || {
+                        let mut v = Vec::new();
+                        for _ in 0..16 {
+                            if let Ok(p) = ring.take(Direction::Down, 4096, 64) {
+                                v.push((ash::vk::Handle::as_raw(p.buffer), p.offset, p.len));
+                            }
+                        }
+                        v
+                    })
+                })
+                .collect();
+            hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
+        });
+        assert!(!got.is_empty());
+        for (i, a) in got.iter().enumerate() {
+            for b in &got[i + 1..] {
+                if a.0 == b.0 {
+                    assert!(a.1 + a.2 <= b.1 || b.1 + b.2 <= a.1, "overlap {a:?} {b:?}");
+                }
+            }
+        }
+        // SAFETY: no other user is left (threads joined).
+        let ring = std::sync::Arc::try_unwrap(ring).ok().unwrap();
+        // SAFETY: the card is idle (`once` waits).
+        unsafe { d.device.device_wait_idle() }.unwrap();
+        ring.destroy(d);
+        k.vvl_check().unwrap();
     }
 }
