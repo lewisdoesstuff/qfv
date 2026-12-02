@@ -573,6 +573,9 @@ struct Shared {
     /// Per queue: title items held there (holdback FIFO non-empty), stored
     /// under `st` after every pump; `SubmitHandle::held` reads it lock-free.
     held_now: [AtomicBool; 3],
+    /// Per queue: the highest completed value seen (stored by every
+    /// `completed` query; `SubmitHandle::reached` reads it lock-free).
+    done: [AtomicU64; 3],
     scratch: Arc<Mutex<Vec<Scratch>>>,
     stop: AtomicBool,
     /// Value waits on a fence's address read its slot (core review L6c).
@@ -610,8 +613,9 @@ impl Shared {
 
     fn completed(&self) -> Result<GpuEpoch> {
         let mut e = [0; 3];
-        for (v, t) in e.iter_mut().zip(&self.tl) {
+        for ((v, t), d) in e.iter_mut().zip(&self.tl).zip(&self.done) {
             *v = t.completed(&self.dev)?;
+            d.fetch_max(*v, Ordering::AcqRel);
         }
         Ok(GpuEpoch(e))
     }
@@ -1161,6 +1165,7 @@ impl Submitter {
                 hook
             },
             held_now: Default::default(),
+            done: Default::default(),
             scratch: Arc::new(Mutex::new(Vec::new())),
             stop: AtomicBool::new(false),
             slab: deps.slab,
@@ -1504,6 +1509,20 @@ impl SubmitHandle {
     }
 
     /// Blocks until every queue reaches `e` (`Ok(false)` on timeout).
+    /// Whether every queue has completed `e` (WP-20b's phase 2 check).
+    /// Lock-free: the completed values the watcher and earlier queries saw,
+    /// and on a miss one `vkGetSemaphoreCounterValue` per queue (never the
+    /// submitter's lock). A lost device reads as not reached.
+    pub fn reached(&self, e: GpuEpoch) -> bool {
+        let seen = |sh: &Shared| {
+            sh.done
+                .iter()
+                .zip(e.0)
+                .all(|(d, v)| d.load(Ordering::Acquire) >= v)
+        };
+        seen(&self.sh) || (self.sh.completed().is_ok() && seen(&self.sh))
+    }
+
     pub fn wait_epoch(&self, e: GpuEpoch, timeout_ns: u64) -> Result<bool> {
         let sems = [
             self.sh.tl[0].semaphore,
@@ -1920,6 +1939,30 @@ mod tests {
             !r.h.held(QueueKind::Graphics),
             "stored by the pump that released it, before the card ran it"
         );
+        r.end(dev);
+        k.vvl_check().unwrap();
+    }
+
+    #[test]
+    fn vk_gpu_reached_is_lock_free_and_follows_the_timelines() {
+        // WP-20b (vk-mem 12-02): phase 2 asks `reached(E_copy)` at title
+        // entry points, never under the submitter's lock.
+        let Some(k) = crate::testkit::Kit::for_test() else {
+            return;
+        };
+        let dev = &k.dev;
+        let r = rig(k);
+        let e =
+            r.h.run_item(QueueKind::Compute, GpuEpoch::default(), &mut |_, _| {})
+                .unwrap();
+        assert!(!r.h.reached(GpuEpoch([0, e.0[1] + 5, 0])), "not yet given");
+        assert!(r.h.wait_epoch(e, 5 * SECOND).unwrap());
+        // Held lock: `reached` still answers (it never takes `st`).
+        {
+            let _st = lock(&r.s.sh.st);
+            assert!(r.h.reached(e));
+        }
+        assert!(r.h.reached(GpuEpoch::default()));
         r.end(dev);
         k.vvl_check().unwrap();
     }
