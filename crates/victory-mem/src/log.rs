@@ -19,8 +19,14 @@
 //! **Cost** (run 727 lost 30 ms of wall to one mutex): `record` appends to a
 //! per-thread buffer (a thread-local slot; its lock is taken only by its
 //! own thread and, briefly, by `drain`/`pending_on`) and takes one global
-//! sequence number (`fetch_add`). No global lock, no allocation in the
-//! steady state, no hashing.
+//! sequence number (`fetch_add`, on its own cache lines: the one contended
+//! word). No global lock, no allocation in the steady state (buffers keep
+//! their capacity across drains), no hashing. A store that overlaps or
+//! touches the thread's previous entry (same page, same exactness) widens it
+//! instead of adding one, so the log grows with the bytes written and a drain
+//! can't fall behind a writer that never stops. A thread's first record to a
+//! log takes the registry lock once; a thread that exits leaves its buffer in
+//! the registry, so its writes are still drained (then the buffer is freed).
 //!
 //! **Drain** (submitting thread): swaps every thread's buffer, then
 //! - class B runs on **backed** pages become pushes, deduped and coalesced
@@ -33,10 +39,14 @@
 //!   texture, merged;
 //! - bytes moved are counted on the arena (`RangeTable::note_written`).
 
+use std::cell::RefCell;
+
 use crate::page::PageTable;
-use crate::table::RangeTable;
+use crate::sync::atomic::{AtomicU64, Ordering};
+use crate::sync::{Arc, Mutex, MutexGuard, thread_local};
+use crate::table::{ArenaId, RangeTable};
 use crate::texidx::TextureIndex;
-use crate::{PhysPage, PhysRange, Range, TextureId};
+use crate::{Class, PAGE, PhysPage, PhysRange, Range, TextureId};
 
 /// Who wrote.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -93,14 +103,380 @@ pub struct Drained {
     pub upto: u64,
 }
 
+/// Dirty parts of one texture closer than this are one report.
+const TEXTURE_GAP: u64 = 4096;
+
+thread_local! {
+    /// This thread's buffer in each log it has recorded to (usually one),
+    /// keyed by the log's token: a thread's cached buffers never mix two
+    /// logs. The slot holds a clone of the token, so the token's address
+    /// can't be reused by a new log while the slot lives; a slot whose log
+    /// is gone (the token's only holder is the slot) is pruned when the
+    /// thread registers with another log.
+    static SLOTS: RefCell<Vec<(Arc<()>, Arc<Buffer>)>> = RefCell::new(Vec::new());
+}
+
+fn relock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    // Nothing below leaves a buffer half edited when it panics (an entry is
+    // pushed whole), so a poisoned lock is still good.
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What one record logged.
+#[derive(Clone, Copy, Debug)]
+enum Body {
+    /// A class B run on a physical page, resolved at record time. The arena
+    /// is the home's, known to `record` and not to `record_phys`.
+    Phys(PhysRange, Option<ArenaId>),
+    /// A class A or C part: nothing moves, textures over it are dirtied.
+    Virt(Range),
+    /// No home, or class B with no page mapped.
+    Homeless(Range),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Entry {
+    seq: u64,
+    producer: Producer,
+    body: Body,
+}
+
+/// One thread's entries. The lock is the thread's own; `drain` and
+/// `pending_on` take it briefly.
+struct Buffer {
+    entries: Mutex<Vec<Entry>>,
+}
+
+/// A class B run with the page it lies on, for grouping.
+#[derive(Clone, Copy)]
+struct Item {
+    page: PhysPage,
+    exact: bool,
+    start: u64,
+    end: u64,
+    arena: Option<ArenaId>,
+}
+
+impl Item {
+    fn new(run: PhysRange, producer: Producer, arena: Option<ArenaId>) -> Item {
+        Item {
+            page: run.page,
+            exact: producer.exact(),
+            start: u64::from(run.offset),
+            end: u64::from(run.offset) + u64::from(run.len),
+            arena,
+        }
+    }
+}
+
+/// Sorts items by page, exact before inexact, then offset: the order of
+/// [`Drained::pushes`].
+fn sort_items(items: &mut [Item]) {
+    items.sort_unstable_by_key(|i| (i.page, !i.exact, i.start));
+}
+
+/// The maximal runs of `group` (one page, sorted by `sort_items`): runs of
+/// one exactness that overlap or touch merge, a gap never does.
+fn merge_group(group: &[Item], out: &mut Vec<(PhysRange, bool)>) {
+    let mut cur: Option<Item> = None;
+    let flush = |c: Item, out: &mut Vec<(PhysRange, bool)>| {
+        out.push((
+            PhysRange {
+                page: c.page,
+                offset: c.start as u32,
+                len: (c.end - c.start) as u32,
+            },
+            c.exact,
+        ));
+    };
+    for it in group {
+        match &mut cur {
+            Some(c) if c.exact == it.exact && it.start <= c.end => c.end = c.end.max(it.end),
+            _ => {
+                if let Some(c) = cur.replace(*it) {
+                    flush(c, out);
+                }
+            }
+        }
+    }
+    if let Some(c) = cur {
+        flush(c, out);
+    }
+}
+
+/// Sorts `v` by start and merges ranges that overlap or touch.
+fn union_ranges(v: &mut Vec<Range>) {
+    v.sort_unstable();
+    let mut w = 0;
+    for i in 0..v.len() {
+        if w > 0 && v[i].start <= v[w - 1].end {
+            v[w - 1].end = v[w - 1].end.max(v[i].end);
+        } else {
+            v[w] = v[i];
+            w += 1;
+        }
+    }
+    v.truncate(w);
+}
+
+/// A run of unresolved bytes being built (consecutive holes are one
+/// homeless entry).
+struct Hole(Option<Range>);
+
+impl Hole {
+    fn add(&mut self, out: &mut Vec<Entry>, seq: u64, producer: Producer, r: Range) {
+        match &mut self.0 {
+            Some(h) if h.end == r.start => h.end = r.end,
+            _ => {
+                self.flush(out, seq, producer);
+                self.0 = Some(r);
+            }
+        }
+    }
+
+    fn flush(&mut self, out: &mut Vec<Entry>, seq: u64, producer: Producer) {
+        if let Some(h) = self.0.take() {
+            out.push(Entry {
+                seq,
+                producer,
+                body: Body::Homeless(h),
+            });
+        }
+    }
+}
+
+/// Appends a class B run, or widens the buffer's last entry when this run
+/// overlaps or touches it (same page, same exactness, same arena): a stream
+/// of neighbouring stores is one entry, so the log grows with the bytes
+/// written, not with the stores, and a drain can't fall behind a writer.
+fn push_phys(
+    out: &mut Vec<Entry>,
+    seq: u64,
+    producer: Producer,
+    run: PhysRange,
+    arena: Option<ArenaId>,
+) {
+    if let Some(Entry {
+        producer: last_producer,
+        body: Body::Phys(l, l_arena),
+        ..
+    }) = out.last_mut()
+    {
+        let (ls, le) = (u64::from(l.offset), u64::from(l.offset) + u64::from(l.len));
+        let (rs, re) = (
+            u64::from(run.offset),
+            u64::from(run.offset) + u64::from(run.len),
+        );
+        let same =
+            l.page == run.page && *l_arena == arena && last_producer.exact() == producer.exact();
+        if same && rs <= le && re >= ls {
+            l.offset = ls.min(rs) as u32;
+            l.len = (le.max(re) - ls.min(rs)) as u32;
+            return;
+        }
+    }
+    out.push(Entry {
+        seq,
+        producer,
+        body: Body::Phys(run, arena),
+    });
+}
+
+/// Appends a class A or C part, widening the last entry when this one
+/// overlaps or touches it (see [`push_phys`]).
+fn push_virt(out: &mut Vec<Entry>, seq: u64, producer: Producer, part: Range) {
+    if let Some(Entry {
+        body: Body::Virt(l),
+        ..
+    }) = out.last_mut()
+    {
+        let touches = part.start <= l.end && part.end >= l.start;
+        if touches {
+            l.start = l.start.min(part.start);
+            l.end = l.end.max(part.end);
+            return;
+        }
+    }
+    out.push(Entry {
+        seq,
+        producer,
+        body: Body::Virt(part),
+    });
+}
+
+/// Cuts `range` at homes and appends its entries (no allocation unless
+/// `out` grows, or a write has no home: the rare path).
+fn resolve(
+    out: &mut Vec<Entry>,
+    seq: u64,
+    producer: Producer,
+    ranges: &RangeTable,
+    pages: &PageTable,
+    range: Range,
+) {
+    let mut at = range.start;
+    while at < range.end {
+        let Some((home_range, home)) = ranges.lookup(at) else {
+            // No home at `at`: homeless up to the next home (or the end).
+            let end = ranges
+                .overlapping(Range {
+                    start: at,
+                    end: range.end,
+                })
+                .first()
+                .map_or(range.end, |&(r, _)| r.start);
+            out.push(Entry {
+                seq,
+                producer,
+                body: Body::Homeless(Range { start: at, end }),
+            });
+            at = end;
+            continue;
+        };
+        let part = Range {
+            start: at,
+            end: home_range.end.min(range.end),
+        };
+        at = part.end;
+        if home.class != Class::Section {
+            push_virt(out, seq, producer, part);
+            continue;
+        }
+        // Class B: physical runs now. Pieces with no page mapped, and parts
+        // the page table's window doesn't cover, are holes.
+        let mut cursor = part.start;
+        let mut hole = Hole(None);
+        pages.for_each_run(part, |va, run| {
+            let start = va.max(part.start);
+            let end = (va + PAGE).min(part.end);
+            if start > cursor {
+                hole.add(
+                    out,
+                    seq,
+                    producer,
+                    Range {
+                        start: cursor,
+                        end: start,
+                    },
+                );
+            }
+            match run {
+                Some(r) => {
+                    hole.flush(out, seq, producer);
+                    push_phys(out, seq, producer, r, Some(home.arena));
+                }
+                None => hole.add(out, seq, producer, Range { start, end }),
+            }
+            cursor = end;
+        });
+        if cursor < part.end {
+            hole.add(
+                out,
+                seq,
+                producer,
+                Range {
+                    start: cursor,
+                    end: part.end,
+                },
+            );
+        }
+        hole.flush(out, seq, producer);
+    }
+}
+
+/// Pads its contents to their own cache lines (128 bytes: the spatial
+/// prefetcher pairs lines).
+#[repr(align(128))]
+struct Padded<T>(T);
+
 /// A multi-producer log. See the module doc for costs.
+///
+/// **Structure.** Each recording thread owns a buffer (`Arc<Buffer>`): the
+/// log's `registry` holds one reference, the thread's `SLOTS` cache the
+/// other. The registry is locked when a thread first records to this log and
+/// by `drain`/`pending_on`; never on the record path after that. A thread
+/// that exits drops its cache reference only, so its buffer stays in the
+/// registry and is drained as usual; `drain` takes such a buffer one last
+/// time (the registry holds the only reference: nothing can append again)
+/// and forgets it.
+///
+/// **Lock order** (one way): `drain` state → registry → one buffer. `record`
+/// takes one buffer and nothing else (its first call to a log takes the
+/// registry, with no buffer held).
 pub struct WriteLog {
-    // (implementation: WP-M2)
+    /// Names this log in the threads' caches (by address; see `SLOTS`).
+    token: Arc<()>,
+    /// The one contended word: every record bumps it. On its own cache
+    /// lines, so reading `token` (every record) doesn't miss on a line the
+    /// other threads keep taking.
+    seq: Padded<AtomicU64>,
+    registry: Mutex<Vec<Arc<Buffer>>>,
+    /// Held for the length of a `drain`; the vector is what the drain swaps
+    /// into a buffer in place of its entries, so a steady state reuses the
+    /// capacity.
+    drain: Mutex<Vec<Entry>>,
 }
 
 impl WriteLog {
     pub fn new() -> WriteLog {
-        todo!("WP-M2")
+        WriteLog {
+            token: Arc::new(()),
+            seq: Padded(AtomicU64::new(0)),
+            registry: Mutex::new(Vec::new()),
+            drain: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// A new buffer, registered with this log.
+    fn register(&self) -> Arc<Buffer> {
+        let b = Arc::new(Buffer {
+            entries: Mutex::new(Vec::new()),
+        });
+        relock(&self.registry).push(b.clone());
+        b
+    }
+
+    /// Runs `f` on the calling thread's buffer, registering one on the
+    /// thread's first record to this log.
+    fn with_buffer<R>(&self, f: impl FnOnce(&Buffer) -> R) -> R {
+        let mut f = Some(f);
+        let hit = SLOTS.try_with(|cell| {
+            if let Some((_, b)) = cell
+                .borrow()
+                .iter()
+                .find(|(t, _)| Arc::ptr_eq(t, &self.token))
+            {
+                return f.take().map(|f| f(b));
+            }
+            let b = self.register();
+            {
+                let mut slots = cell.borrow_mut();
+                slots.retain(|(t, _)| Arc::strong_count(t) > 1);
+                slots.push((self.token.clone(), b.clone()));
+            }
+            f.take().map(|f| f(&b))
+        });
+        match hit {
+            Ok(Some(r)) => r,
+            // Thread-local storage is gone (a record from a destructor at
+            // thread exit): a buffer for this one call. `drain` takes it.
+            _ => {
+                let b = self.register();
+                (f.take().expect("the closure runs once"))(&b)
+            }
+        }
+    }
+
+    fn append(&self, fill: impl FnOnce(&mut Vec<Entry>, u64)) -> u64 {
+        self.with_buffer(|buf| {
+            let mut g = relock(&buf.entries);
+            // The number is taken under the buffer lock: a drain that has
+            // read a number >= this one finds the entry once it gets the
+            // lock (see `Drained::upto`).
+            let seq = self.seq.0.fetch_add(1, Ordering::SeqCst) + 1;
+            fill(&mut g, seq);
+            seq
+        })
     }
 
     /// Notes one write of title virtual `range` (any thread). Class B parts
@@ -113,13 +489,17 @@ impl WriteLog {
         range: Range,
         producer: Producer,
     ) -> u64 {
-        todo!("WP-M2")
+        self.append(|out, seq| resolve(out, seq, producer, ranges, pages, range))
     }
 
     /// Notes a write already known by physical page (xmem knows the
     /// section page it is mapping or unmapping).
     pub fn record_phys(&self, runs: &[PhysRange], producer: Producer) -> u64 {
-        todo!("WP-M2")
+        self.append(|out, seq| {
+            for &r in runs.iter().filter(|r| r.len > 0) {
+                push_phys(out, seq, producer, r, None);
+            }
+        })
     }
 
     /// Takes every write so far (see the module doc).
@@ -129,7 +509,119 @@ impl WriteLog {
         pages: &PageTable,
         textures: &TextureIndex,
     ) -> Drained {
-        todo!("WP-M2")
+        // One drain at a time; the lock also holds the spare vector.
+        let mut spare = relock(&self.drain);
+        // Read first, then swap: a write numbered <= `upto` took its number
+        // under its buffer lock, so the swap below waits for it and finds it.
+        let upto = self.seq.0.load(Ordering::SeqCst);
+
+        let mut items: Vec<Item> = Vec::new();
+        let mut tex: Vec<Range> = Vec::new();
+        let mut homeless: Vec<(u64, Range, Producer)> = Vec::new();
+        {
+            let mut registry = relock(&self.registry);
+            registry.retain_mut(|buf| {
+                // Decide first whether the thread is gone: the registry
+                // holds the only reference, so nothing can append again, and
+                // `get_mut` (an acquire) makes everything the thread
+                // appended visible. Checking after the swap would be wrong
+                // (a thread can append and exit between the two; found by
+                // loom). A gone buffer is taken one last time and dropped.
+                let gone = Arc::get_mut(buf).is_some();
+                // The buffer gets the spare (empty, with capacity) and we
+                // read what it held: the thread's lock is held for a swap.
+                std::mem::swap(&mut *relock(&buf.entries), &mut *spare);
+                for e in spare.drain(..) {
+                    match e.body {
+                        Body::Phys(r, arena) => items.push(Item::new(r, e.producer, arena)),
+                        Body::Virt(r) => tex.push(r),
+                        Body::Homeless(r) => homeless.push((e.seq, r, e.producer)),
+                    }
+                }
+                !gone
+            });
+        }
+
+        sort_items(&mut items);
+        let want_tex = !textures.is_empty();
+        let mut pushes: Vec<(PhysRange, bool)> = Vec::new();
+        let mut written: Vec<(ArenaId, u64)> = Vec::new();
+        let mut spans: Vec<Range> = Vec::new();
+        let mut i = 0;
+        while i < items.len() {
+            let page = items[i].page;
+            let n = items[i..].iter().take_while(|it| it.page == page).count();
+            let group = &items[i..i + n];
+            i += n;
+            let mut aliases: Option<Vec<u64>> = None;
+            if pages.backing(page).is_some() {
+                let first = pushes.len();
+                merge_group(group, &mut pushes);
+                let bytes: u64 = pushes[first..].iter().map(|(r, _)| u64::from(r.len)).sum();
+                let mut arena = group.iter().find_map(|it| it.arena);
+                if arena.is_none() {
+                    let list = aliases.insert(pages.aliases(page));
+                    arena = list
+                        .iter()
+                        .find_map(|&va| ranges.lookup(va).map(|(_, h)| h.arena));
+                }
+                if let Some(a) = arena {
+                    match written.iter_mut().find(|(id, _)| *id == a) {
+                        Some((_, b)) => *b += bytes,
+                        None => written.push((a, bytes)),
+                    }
+                }
+            }
+            if want_tex {
+                // The bytes of the page written, by any producer, at every
+                // alias of the page now.
+                spans.clear();
+                spans.extend(group.iter().map(|it| Range {
+                    start: it.start,
+                    end: it.end,
+                }));
+                union_ranges(&mut spans);
+                let list = aliases.get_or_insert_with(|| pages.aliases(page));
+                for &va in list.iter() {
+                    tex.extend(spans.iter().map(|s| Range {
+                        start: va + s.start,
+                        end: va + s.end,
+                    }));
+                }
+            }
+        }
+        for (arena, bytes) in written {
+            ranges.note_written(arena, bytes);
+        }
+
+        let mut dirty_textures: Vec<(TextureId, Range)> = Vec::new();
+        if want_tex {
+            // The written bytes themselves are united first (touching or
+            // overlapping only), then looked up; the 4 KiB merge is per
+            // texture, on what each texture reports.
+            union_ranges(&mut tex);
+            let mut found: Vec<(TextureId, Range)> = Vec::new();
+            for r in tex {
+                found.extend(textures.over(r));
+            }
+            found.sort_unstable_by_key(|(id, r)| (*id, r.start, r.end));
+            for (id, r) in found {
+                match dirty_textures.last_mut() {
+                    Some((last_id, last)) if *last_id == id && r.start < last.end + TEXTURE_GAP => {
+                        last.end = last.end.max(r.end);
+                    }
+                    _ => dirty_textures.push((id, r)),
+                }
+            }
+        }
+
+        homeless.sort_by_key(|h| h.0); // stable: record order
+        Drained {
+            pushes,
+            dirty_textures,
+            homeless: homeless.into_iter().map(|(_, r, p)| (r, p)).collect(),
+            upto,
+        }
     }
 
     /// The class B runs logged on `pages` and not yet drained, with
@@ -138,12 +630,40 @@ impl WriteLog {
     /// copy-back so the copy-back can't overwrite them). Cost: the logged
     /// entries, not the pages.
     pub fn pending_on(&self, pages: &[PhysPage]) -> Vec<(PhysRange, bool)> {
-        todo!("WP-M2")
+        if pages.is_empty() {
+            return Vec::new();
+        }
+        let mut wanted = pages.to_vec();
+        wanted.sort_unstable();
+        wanted.dedup();
+        let mut items: Vec<Item> = Vec::new();
+        {
+            let registry = relock(&self.registry);
+            for buf in registry.iter() {
+                let entries = relock(&buf.entries);
+                items.extend(entries.iter().filter_map(|e| match e.body {
+                    Body::Phys(r, arena) if wanted.binary_search(&r.page).is_ok() => {
+                        Some(Item::new(r, e.producer, arena))
+                    }
+                    _ => None,
+                }));
+            }
+        }
+        sort_items(&mut items);
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < items.len() {
+            let page = items[i].page;
+            let n = items[i..].iter().take_while(|it| it.page == page).count();
+            merge_group(&items[i..i + n], &mut out);
+            i += n;
+        }
+        out
     }
 
     /// The last sequence number handed out.
     pub fn seq(&self) -> u64 {
-        todo!("WP-M2")
+        self.seq.0.load(Ordering::SeqCst)
     }
 }
 
@@ -220,7 +740,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M2: not built yet"]
     fn writes_through_two_aliases_push_one_page() {
         let log = WriteLog::new();
         let w = world();
@@ -243,7 +762,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M2: not built yet"]
     fn a_write_through_a_momentary_view_survives_its_unmap() {
         let log = WriteLog::new();
         let w = world();
@@ -260,7 +778,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M2: not built yet"]
     fn unbacked_pages_push_nothing_and_holes_are_homeless() {
         let log = WriteLog::new();
         let w = world();
@@ -279,7 +796,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M2: not built yet"]
     fn exact_and_inexact_runs_stay_apart() {
         let log = WriteLog::new();
         let w = world();
@@ -303,7 +819,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M2: not built yet"]
     fn class_a_and_c_writes_dirty_their_textures_and_push_nothing() {
         let log = WriteLog::new();
         let w = world();
@@ -330,7 +845,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M2: not built yet"]
     fn a_class_b_write_through_any_alias_dirties_the_texture_at_another() {
         let log = WriteLog::new();
         let w = world();
@@ -353,7 +867,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M2: not built yet"]
     fn pending_on_sees_undrained_runs_without_taking_them() {
         let log = WriteLog::new();
         let w = world();
@@ -383,7 +896,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M2: not built yet"]
     fn record_from_many_threads_loses_nothing() {
         let log = std::sync::Arc::new(WriteLog::new());
         let w = std::sync::Arc::new(world());
@@ -412,7 +924,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M2: not built yet"]
     fn records_during_a_drain_land_in_this_drain_or_the_next() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let log = std::sync::Arc::new(WriteLog::new());
@@ -441,6 +952,181 @@ mod tests {
         // Once the writer has stopped, one drain is current to its last write.
         assert_eq!(last.upto, n);
         assert!(w.drain(&log).pushes.is_empty());
+    }
+
+    fn run(page: PhysPage, offset: u32, len: u32) -> PhysRange {
+        PhysRange { page, offset, len }
+    }
+
+    #[test]
+    fn a_write_across_a_page_boundary_through_an_alias_pushes_both_pages() {
+        let log = WriteLog::new();
+        let w = world();
+        // Page 2 shows right after the alias of page 0 (A + 16 MiB), and is
+        // backed too.
+        w.pages.map(A + 0x101_0000, ph(2));
+        w.pages.set_backing(ph(2), Backing { block: 0, page: 2 });
+        w.pages.take_binds();
+        w.tex
+            .watch(TextureId(5), Range::new(A + 0x100_0000, 0x2_0000));
+        // 0x100 bytes either side of the boundary, written through the alias.
+        w.rec(
+            &log,
+            Range::new(A + 0x100_FF00, 0x200),
+            Producer::TitleHook(9),
+        );
+        let d = w.drain(&log);
+        assert_eq!(
+            d.pushes,
+            vec![
+                (run(ph(0), 0xFF00, 0x100), true),
+                (run(ph(2), 0, 0x100), true)
+            ]
+        );
+        // The texture lies at the alias of page 0 and at the (only) view of
+        // page 2: the two pieces touch and are one report.
+        assert_eq!(
+            d.dirty_textures,
+            vec![(TextureId(5), Range::new(A + 0x100_FF00, 0x200))]
+        );
+        assert!(d.homeless.is_empty());
+        assert_eq!(w.ranges.counters(ArenaId(3)).written, 0x200);
+    }
+
+    #[test]
+    fn a_write_from_class_a_into_class_b_is_cut_at_the_home_boundary() {
+        let log = WriteLog::new();
+        let mut w = world();
+        // Class A ends where the class B window begins.
+        let below = Range::new(A - 0x1000, 0x1000);
+        w.ranges
+            .insert(
+                below,
+                Home {
+                    class: Class::InPlace,
+                    kind: Kind::PcCached,
+                    arena: ArenaId(1),
+                    offset: 0,
+                },
+            )
+            .unwrap();
+        w.tex.watch(TextureId(1), below);
+        w.tex.watch(TextureId(2), Range::new(A, 0x1000));
+        w.rec(&log, Range::new(A - 0x100, 0x200), Producer::Hle);
+        let d = w.drain(&log);
+        assert_eq!(d.pushes, vec![(run(ph(0), 0, 0x100), true)]);
+        assert_eq!(
+            d.dirty_textures,
+            vec![
+                (TextureId(1), Range::new(A - 0x100, 0x100)),
+                (TextureId(2), Range::new(A, 0x100)),
+            ]
+        );
+        assert!(d.homeless.is_empty());
+        // Only the class B part moved: class A's bytes are the title's own.
+        assert_eq!(w.ranges.counters(ArenaId(3)).written, 0x100);
+        assert_eq!(w.ranges.counters(ArenaId(1)).written, 0);
+    }
+
+    #[test]
+    fn writes_of_a_thread_that_exited_before_the_drain_are_drained() {
+        let log = std::sync::Arc::new(WriteLog::new());
+        let w = std::sync::Arc::new(world());
+        {
+            let (log, w) = (log.clone(), w.clone());
+            std::thread::spawn(move || {
+                w.rec(&log, Range::new(A + 0x40, 0x40), Producer::Hle);
+                w.rec(&log, Range::new(CLASS_A.start, 0x10), Producer::Hle);
+            })
+            .join()
+            .unwrap();
+        }
+        // The thread is gone; its writes are still pending and still drain.
+        assert_eq!(
+            log.pending_on(&[ph(0)]),
+            vec![(run(ph(0), 0x40, 0x40), true)]
+        );
+        w.tex.watch(TextureId(4), Range::new(CLASS_A.start, 0x1000));
+        let d = w.drain(&log);
+        assert_eq!(d.upto, 2);
+        assert_eq!(d.pushes, vec![(run(ph(0), 0x40, 0x40), true)]);
+        assert_eq!(
+            d.dirty_textures,
+            vec![(TextureId(4), Range::new(CLASS_A.start, 0x10))]
+        );
+        // Its emptied buffer is forgotten (only this test's thread could
+        // still hold one, and it has recorded nothing).
+        assert_eq!(log.registry.lock().unwrap().len(), 0);
+        assert!(w.drain(&log).pushes.is_empty());
+    }
+
+    #[test]
+    fn neighbouring_stores_are_one_log_entry() {
+        // The log grows with the bytes written, not with the stores: a
+        // stream of touching stores is one entry, so a drain can't fall
+        // behind a writer that never stops.
+        let log = WriteLog::new();
+        let w = world();
+        for n in 0..512u64 {
+            w.rec(&log, Range::new(A + n * 0x80, 0x80), Producer::Hle);
+        }
+        w.rec(&log, Range::new(A + 0x1_0000, 0x10), Producer::Hle); // another page
+        let held: usize = log
+            .registry
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|b| b.entries.lock().unwrap().len())
+            .sum();
+        assert_eq!(held, 2);
+        assert_eq!(log.seq(), 513);
+        let d = w.drain(&log);
+        assert_eq!(d.upto, 513);
+        assert_eq!(d.pushes, vec![(run(ph(0), 0, 0x1_0000), true)]);
+    }
+
+    #[test]
+    fn two_logs_on_one_thread_do_not_mix() {
+        let (one, two) = (WriteLog::new(), WriteLog::new());
+        let w = world();
+        w.rec(&one, Range::new(A, 0x10), Producer::Hle);
+        w.rec(&two, Range::new(A + 0x100, 0x10), Producer::Hle);
+        w.rec(&one, Range::new(A + 0x10, 0x10), Producer::Hle);
+        assert_eq!(w.drain(&one).pushes, vec![(run(ph(0), 0, 0x20), true)]);
+        assert_eq!(w.drain(&two).pushes, vec![(run(ph(0), 0x100, 0x10), true)]);
+        assert_eq!((one.seq(), two.seq()), (2, 1));
+    }
+
+    #[test]
+    fn a_gap_before_a_home_is_homeless_up_to_the_home() {
+        let log = WriteLog::new();
+        let w = world();
+        // 0x2000 bytes below the window (no home), then 0x40 inside it.
+        let s = w.rec(&log, Range::new(A - 0x2000, 0x2040), Producer::Hle);
+        assert_eq!(s, 1);
+        // An empty write takes a number and logs nothing.
+        assert_eq!(w.rec(&log, Range::new(A, 0), Producer::Hle), 2);
+        let d = w.drain(&log);
+        assert_eq!(d.upto, 2);
+        assert_eq!(
+            d.homeless,
+            vec![(Range::new(A - 0x2000, 0x2000), Producer::Hle)]
+        );
+        assert_eq!(d.pushes, vec![(run(ph(0), 0, 0x40), true)]);
+    }
+
+    #[test]
+    fn a_class_b_write_over_unmapped_pages_is_one_homeless_range() {
+        let log = WriteLog::new();
+        let w = world();
+        // Pages 3..5 past the mapped ones: two unmapped pages, one report.
+        w.rec(&log, Range::new(A + 0x3_FFF0, 0x1_0020), Producer::Hle);
+        let d = w.drain(&log);
+        assert!(d.pushes.is_empty());
+        assert_eq!(
+            d.homeless,
+            vec![(Range::new(A + 0x3_FFF0, 0x1_0020), Producer::Hle)]
+        );
     }
 
     /// 1M records from 8 threads; prints ns per record (numbers only count
