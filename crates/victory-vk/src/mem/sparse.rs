@@ -44,6 +44,15 @@ use crate::mem::release::TransferSlot;
 pub const POOL_BASE: u64 = 1 << 34;
 /// The pool buffer's size (covers title addresses up to 2^37).
 pub const POOL_SIZE: u64 = (1 << 37) - POOL_BASE;
+/// The parking pages (WP-M13): pool offsets `POOL_SIZE..POOL_SIZE +
+/// PARK_SIZE`, title addresses `POOL_BASE + POOL_SIZE..`. A backing that lost
+/// its last title address is bound there (the engine's `PageTable` queues it),
+/// so `target` still finds it. No title address, arena or descriptor reaches
+/// them: the engine's window, the range table and the address table
+/// (`ArenaVk::size`) all stop at `POOL_SIZE`.
+pub const PARK_SIZE: u64 = victory_mem::page::PARK_PAGES * PAGE;
+/// The sparse buffer's size: the pool and the parking pages.
+const BUFFER_SIZE: u64 = POOL_SIZE + PARK_SIZE;
 /// Backings per block of device-local memory (64 MiB).
 pub const BLOCK_PAGES: u32 = 1024;
 
@@ -271,9 +280,9 @@ impl SparsePool {
                 "sparse pool (needs residencyNonResidentStrict: unbound reads must be zero)",
             ));
         }
-        if dev.props.limits.sparse_address_space_size < POOL_SIZE {
+        if dev.props.limits.sparse_address_space_size < BUFFER_SIZE {
             return Err(Error::Other(format!(
-                "sparse pool: the card's sparse address space is {:#x} bytes, the pool needs {POOL_SIZE:#x}",
+                "sparse pool: the card's sparse address space is {:#x} bytes, the pool needs {BUFFER_SIZE:#x}",
                 dev.props.limits.sparse_address_space_size
             )));
         }
@@ -282,7 +291,7 @@ impl SparsePool {
         // A title buffer's usage (the same set as `HostImport`).
         let usage = super::TITLE_BUFFER_USAGE;
         let bci = vk::BufferCreateInfo::default()
-            .size(POOL_SIZE)
+            .size(BUFFER_SIZE)
             .flags(
                 vk::BufferCreateFlags::SPARSE_BINDING
                     | vk::BufferCreateFlags::SPARSE_RESIDENCY
@@ -388,7 +397,7 @@ impl SparsePool {
     /// one `vkQueueBindSparse` on the transfer queue, waited for.
     fn pretouch(&self, dev: &Device) -> Result<()> {
         let d = &dev.device;
-        let regions = POOL_SIZE / REGION;
+        let regions = BUFFER_SIZE / REGION;
         let binds: Vec<vk::SparseMemoryBind> = (0..regions)
             .map(|r| {
                 vk::SparseMemoryBind::default()
@@ -482,7 +491,7 @@ impl SparsePool {
         for b in binds {
             let off =
                 b.va.checked_sub(POOL_BASE)
-                    .filter(|&o| o < POOL_SIZE && o % PAGE == 0)
+                    .filter(|&o| o < BUFFER_SIZE && o % PAGE == 0)
                     .unwrap_or_else(|| panic!("sparse bind at {:#x}: not a pool page", b.va));
             if self.bound.set(off, b.to) {
                 self.remap = true;
@@ -1016,6 +1025,51 @@ mod tests {
             tl.destroy(&k.dev);
         }
         k.vvl_check().unwrap();
+    }
+
+    /// WP-M13: where the parking pages lie.
+    mod parking {
+        use victory_mem::{ArenaId, Class, Engine, Home, Kind, Range};
+
+        use super::*;
+
+        /// The parking pages are the buffer's own, past the pool window the
+        /// engine, the range table and the address table cover: no title
+        /// address resolves to one, and every fixture window (the rung-05
+        /// ones at (64 + slot) GiB, the rig's at 20 + slot GiB) is below.
+        #[test]
+        fn vk_cpu_the_parking_pages_lie_past_every_title_window() {
+            let e = Engine::new(Range::new(POOL_BASE, POOL_SIZE));
+            e.edit_ranges(|t| {
+                t.insert(
+                    Range::new(POOL_BASE, POOL_SIZE),
+                    Home {
+                        class: Class::Section,
+                        kind: Kind::CardOnly,
+                        arena: ArenaId(9),
+                        offset: 0,
+                    },
+                )
+                .unwrap()
+            });
+            let park = e.pages.parking();
+            assert_eq!(park, Range::new(POOL_BASE + POOL_SIZE, PARK_SIZE));
+            assert_eq!(BUFFER_SIZE, POOL_SIZE + PARK_SIZE);
+            // Past the pool window, which ends at 2^37; the fixtures' windows
+            // are in it, with room to spare for their sizes.
+            assert_eq!(park.start, 1 << 37);
+            for slot in 0..64u64 {
+                for base in [(64 + slot) << 30, POOL_BASE + ((20 + slot) << 30)] {
+                    assert!(base + (1 << 30) <= park.start, "{base:#x}");
+                }
+            }
+            assert!(e.ranges().lookup(park.start).is_none());
+            assert!(e.ranges().lookup(park.end - 1).is_none());
+            assert_eq!(e.pages.phys_at(park.start), None);
+            // A bind there lands inside the buffer; one past it does not.
+            assert!(park.end - POOL_BASE <= BUFFER_SIZE);
+            assert_eq!(park.end - POOL_BASE, BUFFER_SIZE);
+        }
     }
 
     /// WP-M11: the pool's record of which page is bound to which backing.
