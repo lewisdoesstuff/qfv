@@ -2638,7 +2638,7 @@ impl Drop for Recycle {
         }
         macro_rules! free {
             ($f:ident) => {
-                drop(std::mem::take(&mut d.$f));
+                let _ = std::mem::take(&mut d.$f);
             };
         }
         // Every field, in declaration order.
