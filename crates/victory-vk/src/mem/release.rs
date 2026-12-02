@@ -29,10 +29,21 @@ use crate::mem::sparse::SparsePool;
 use crate::mem::staging::StagingRing;
 use crate::submit::Retire;
 
-/// A transfer-queue timeline value for sparse binds: the queue, its
-/// timeline semaphore and the value to signal. Submit hands one out only
-/// when asked, and makes the release's graphics/compute work wait on it.
-pub type TransferSlot = (vk::Queue, vk::Semaphore, u64);
+/// A transfer-queue timeline value for sparse binds. Submit hands one out
+/// only when asked (`SparsePool::pending`), and makes the release's
+/// graphics/compute work wait on it. (Agreed vk-mem ↔ vk-lead 12-02.)
+#[derive(Clone, Copy, Debug)]
+pub struct TransferSlot {
+    pub queue: vk::Queue,
+    /// The transfer timeline.
+    pub semaphore: vk::Semaphore,
+    /// The value the binds signal (reserved by submit: always signalled).
+    pub value: u64,
+    /// Graphics and compute: each timeline's semaphore and the last value
+    /// already handed to Vulkan (never a held or reserved-only one). A batch
+    /// holding a remap waits on both.
+    pub readers: [(vk::Semaphore, u64); 2],
+}
 
 /// What `before` prepared for `record` and `after`.
 pub struct Prepared {
