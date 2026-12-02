@@ -108,8 +108,8 @@ pub fn from_dxgi(dxgi: u32) -> Option<FormatInfo> {
         85 => (F::R5G6B5_UNORM_PACK16, 2, (1, 1), C),
         86 => (F::A1R5G5B5_UNORM_PACK16, 2, (1, 1), C),
         // B8G8R8X8 reads as B8G8R8A8 (the X byte is ignored by the card).
-        87 | 88 | 90 | 93 => (F::B8G8R8A8_UNORM, 4, (1, 1), C),
-        91 | 92 => (F::B8G8R8A8_SRGB, 4, (1, 1), C),
+        87 | 88 | 90 | 92 => (F::B8G8R8A8_UNORM, 4, (1, 1), C),
+        91 | 93 => (F::B8G8R8A8_SRGB, 4, (1, 1), C),
         94 | 95 => (F::BC6H_UFLOAT_BLOCK, 16, (4, 4), C),
         96 => (F::BC6H_SFLOAT_BLOCK, 16, (4, 4), C),
         97 | 98 => (F::BC7_UNORM_BLOCK, 16, (4, 4), C),
@@ -194,7 +194,8 @@ pub fn view_family(dxgi: u32) -> &'static [vk::Format] {
         33..=38 => R16G16,
         39 | 41..=43 | 67 => R32_CAST,
         48..=52 => R8G8,
-        53..=59 => R16,
+        // 55 is D16_UNORM: depth formats get no list.
+        53 | 54 | 56..=59 => R16,
         60..=64 => R8,
         70..=72 => BC1,
         73..=75 => BC2,
