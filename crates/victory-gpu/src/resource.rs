@@ -3753,10 +3753,11 @@ fn hand_out_resource(
 impl Drop for Resource {
     fn drop(&mut self) {
         // P2b (R09, D4): under vk this whole body becomes
-        // `vk_tex::global().release(&TexKey::Resource(at), forget_descriptors,
-        // free_title_memory)`: lookups out (this table, `PLACED_TEXTURES`,
-        // `TARGETS_AT`), `submitted()`, `descriptor::forget`, drop the Arc,
-        // then `Backing::Committed` frees the title memory.
+        // `vk_tex::global().release(&TexKey::Resource(at), remove_lookups,
+        // forget_descriptors, free_title_memory)`: lookups out
+        // (`textures()`, `PLACED_TEXTURES`, `TARGETS_AT` as `remove_lookups`),
+        // `submitted()`, `descriptor::forget`, drop the Arc, then
+        // `Backing::Committed` frees the title memory.
         // Out of the table of textures first: the sweep looks at the ones
         // in it, under its lock.
         if self.desc.dimension != BUFFER {

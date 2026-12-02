@@ -57,9 +57,9 @@
 //!
 //! [`Textures::release`] does, in this order:
 //!
-//! 1. take the texture out of every lookup (the key table, the hook's id
-//!    table; the caller's own `PLACED_TEXTURES` and `TARGETS_AT` entries go
-//!    in the same step on its side);
+//! 1. take the texture out of every lookup: the caller's `remove_lookups`
+//!    (`PLACED_TEXTURES`, `TARGETS_AT`, the table of textures), then the key
+//!    table and the hook's id table;
 //! 2. `last = card.submitted()`. It comes after 1, so no new list names the
 //!    texture and no later release hook finds it. A hook that already found
 //!    it ran under `st`, which `submitted()` takes, so its upload is in the
@@ -480,16 +480,21 @@ impl Textures {
     }
 
     /// Release (R09) of the texture of `key`, in D4's order (module doc).
-    /// `forget_descriptors` is step 3 and `free_title_memory` step 5, the
-    /// frontend's own; both run even when `key` has no texture (a resource
-    /// no draw ever used). Returns whether there was one.
+    /// The three closures are the frontend's own steps: `remove_lookups` is
+    /// step 1's part that is not ours (`PLACED_TEXTURES`, `TARGETS_AT`, the
+    /// table of textures: it runs first, then this table and the id lookup
+    /// are emptied of the key; all before `submitted()`),
+    /// `forget_descriptors` step 3 and `free_title_memory` step 5. All three
+    /// run, in that order, even when `key` has no texture (a resource no draw
+    /// ever used). Returns whether there was one.
     pub(crate) fn release(
         &self,
         key: &TexKey,
+        remove_lookups: impl FnOnce(),
         forget_descriptors: impl FnOnce(),
         free_title_memory: impl FnOnce(),
     ) -> bool {
-        let _ = (key, forget_descriptors, free_title_memory);
+        let _ = (key, remove_lookups, forget_descriptors, free_title_memory);
         todo!("P2b")
     }
 

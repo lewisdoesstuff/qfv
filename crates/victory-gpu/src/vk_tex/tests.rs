@@ -99,6 +99,7 @@ enum Op {
     Retire { id: TextureId, last: GpuEpoch },
     Upload { id: TextureId, subs: Vec<u32> },
     // The frontend's own steps, logged by the tests' closures.
+    RemoveLookups,
     ForgetDescriptors,
     FreeTitleMemory,
 }
@@ -588,7 +589,7 @@ fn ids_are_never_reused() {
         }
         // Release them all: their ids are never given out again.
         for i in 0..4 {
-            assert!(t.release(&key(round * 10 + i), || {}, || {}));
+            assert!(t.release(&key(round * 10 + i), || {}, || {}, || {}));
         }
         drop(made);
         t.drain_dead();
@@ -638,7 +639,7 @@ fn a_drop_under_held_foreign_locks_pushes_and_takes_nothing_else() {
     drop(a);
     // Release: the frontend's Arc goes, the list's stays, so no retire yet.
     card.set_epoch(5);
-    assert!(t.release(&key(1), || {}, || {}));
+    assert!(t.release(&key(1), || {}, || {}, || {}));
     assert!(!card.log().iter().any(|op| matches!(op, Op::Retire { .. })));
     // The last Arc drops where a `Retire` closure drops it: under the
     // submitter's lock, with the backend's other locks held by this thread
@@ -671,7 +672,7 @@ fn the_drain_retires_at_the_last_stored_at_release() {
     let list = a.clone();
     drop(a);
     card.set_epoch(5);
-    t.release(&key(1), || {}, || {});
+    t.release(&key(1), || {}, || {}, || {});
     // Work submitted after the release moves the submitted epoch on; the
     // retire is still at the epoch of the release.
     card.set_epoch(9);
@@ -734,9 +735,10 @@ fn release_runs_in_the_order_of_d4() {
     drop(a);
     card.set_epoch(5);
     *card.expect_gone.lock().unwrap() = Some((key(1), id));
-    let (c1, c2) = (card.clone(), card.clone());
+    let (c0, c1, c2) = (card.clone(), card.clone(), card.clone());
     let had = t.release(
         &key(1),
+        move || c0.push(Op::RemoveLookups),
         move || c1.push(Op::ForgetDescriptors),
         move || c2.push(Op::FreeTitleMemory),
     );
@@ -745,7 +747,10 @@ fn release_runs_in_the_order_of_d4() {
         card.log(),
         vec![
             Op::Create(id),
-            // 1 (out of every lookup, checked inside `submitted`), 2:
+            // 1: the frontend's own lookups (PLACED_TEXTURES, TARGETS_AT,
+            // the table of textures), and ours (the key table and the
+            // hook's id lookup, checked inside `submitted`); then 2:
+            Op::RemoveLookups,
             Op::Submitted,
             // 3:
             Op::ForgetDescriptors,
@@ -773,6 +778,7 @@ fn the_title_memory_is_freed_after_the_retire_is_queued() {
     t.release(
         &key(1),
         || {},
+        || {},
         move || {
             let retired = c.log().iter().any(|op| matches!(op, Op::Retire { .. }));
             assert!(
@@ -790,7 +796,7 @@ fn the_title_memory_is_freed_after_the_retire_is_queued() {
     // `submitted()` ordered every hook upload before it.
     let list = make(&t, 2);
     let c = card.clone();
-    t.release(&key(2), || {}, move || c.push(Op::FreeTitleMemory));
+    t.release(&key(2), || {}, || {}, move || c.push(Op::FreeTitleMemory));
     let log = card.log();
     assert!(
         !log.iter()
@@ -808,14 +814,22 @@ fn the_title_memory_is_freed_after_the_retire_is_queued() {
 #[ignore = "P2b: release is todo"]
 fn release_of_a_resource_no_draw_used_still_runs_the_frontends_steps() {
     let (t, card) = setup();
-    let (c1, c2) = (card.clone(), card.clone());
+    let (c0, c1, c2) = (card.clone(), card.clone(), card.clone());
     let had = t.release(
         &key(77),
+        move || c0.push(Op::RemoveLookups),
         move || c1.push(Op::ForgetDescriptors),
         move || c2.push(Op::FreeTitleMemory),
     );
     assert!(!had);
-    assert_eq!(card.log(), vec![Op::ForgetDescriptors, Op::FreeTitleMemory]);
+    assert_eq!(
+        card.log(),
+        vec![
+            Op::RemoveLookups,
+            Op::ForgetDescriptors,
+            Op::FreeTitleMemory
+        ]
+    );
 }
 
 // ---- the release hook ----
@@ -828,12 +842,12 @@ fn the_hook_skips_unknown_or_forgotten_ids_and_counts_them() {
     let gone = make(&t, 2);
     let (gone_id, gone_range) = (gone.texture_id(), sub_range(&gone, 0));
     drop(gone);
-    t.release(&key(2), || {}, || {});
+    t.release(&key(2), || {}, || {}, || {});
     // A third, released while a list still holds its Arc: the Weak is alive,
     // but a released texture must get no upload (its image dies at `last`,
     // which a later release's upload could outlive).
     let held = make(&t, 3);
-    t.release(&key(3), || {}, || {});
+    t.release(&key(3), || {}, || {}, || {});
     let dirty = [
         (TextureId(9999), Range::new(addr(1), 16)), // never made
         (gone_id, gone_range),                      // forgotten
@@ -1134,8 +1148,8 @@ fn counters_count_creates_retires_reasons_hook_heaps_uploads_and_the_dead_queue(
     // The dead queue: a list holds the depth texture across its release.
     let list = depth.clone();
     drop((sampled, depth, planes, slabs));
-    t.release(&key(1), || {}, || {}); // the frontend's Arc was the last
-    t.release(&key(2), || {}, || {}); // `list` still holds it
+    t.release(&key(1), || {}, || {}, || {}); // the frontend's Arc was the last
+    t.release(&key(2), || {}, || {}, || {}); // `list` still holds it
     let c = t.counters();
     assert_eq!((c.live, c.retired, c.dead_depth), (3, 1, 0));
     invariant(&c);
@@ -1173,8 +1187,8 @@ fn counters_count_creates_retires_reasons_hook_heaps_uploads_and_the_dead_queue(
     assert_eq!((c.heap_calls, c.heap_bytes), (2, 33 * MIB));
     assert_eq!((c.upload_calls, c.upload_bytes), (3, 3 * 0x280));
     // All-time counters never go down: releasing the rest.
-    t.release(&key(3), || {}, || {});
-    t.release(&key(4), || {}, || {});
+    t.release(&key(3), || {}, || {}, || {});
+    t.release(&key(4), || {}, || {}, || {});
     drop(known);
     t.drain_dead();
     let c = t.counters();
@@ -1377,10 +1391,22 @@ fn gpu_vk_tex_card_creates_and_uploads_hand_built_descs_on_the_real_backend() {
             source: None,
         };
         match card.create(TextureId(100 + n as u32), &td) {
-            Ok(t) => card.retire(t, GpuEpoch::default()),
-            // A console-only format number with no Vulkan twin: tex::create
-            // says so; `get_or_create` counts it under `create_failed`.
-            Err(e) => eprintln!("  not made: {e}"),
+            Ok(t) => {
+                assert_ne!(
+                    d.format, 118,
+                    "{name}: console 118 has no Vulkan mapping yet"
+                );
+                card.retire(t, GpuEpoch::default());
+            }
+            // Console 118 (D16 + S8, the title's 2560x1440 depth target) has
+            // no entry in victory-vk's `fmt::from_dxgi`: a known gap (a
+            // victory-vk change, reported to vk-mem). `get_or_create`
+            // counts such a refusal under `create_failed`. When victory-vk
+            // maps it, this assert flips and the case above takes over.
+            Err(e) => {
+                assert_eq!(d.format, 118, "{name}: refused: {e}");
+                assert!(e.contains("no Vulkan mapping"), "{name}: {e}");
+            }
         }
     }
 }
@@ -1418,7 +1444,8 @@ fn gpu_vk_tex_title_descs_through_the_table_and_the_hook_on_the_real_backend() {
         let address = mem.ptr as u64;
         let vt = match t.get_or_create(key(n), &d, address) {
             Ok(vt) => vt,
-            Err(CreateError::Card(e)) => {
+            // Only the console format victory-vk cannot map yet (118).
+            Err(CreateError::Card(e)) if d.format == 118 => {
                 eprintln!("  not made: {e}");
                 victory_vk::platform::host_free(mem);
                 continue;
@@ -1458,7 +1485,7 @@ fn gpu_vk_tex_title_descs_through_the_table_and_the_hook_on_the_real_backend() {
             backend.staging.recycle(epoch);
         }
         drop(vt);
-        assert!(t.release(&key(n), || {}, || {}));
+        assert!(t.release(&key(n), || {}, || {}, || {}));
         victory_vk::platform::host_free(mem);
     }
     let c = t.counters();
