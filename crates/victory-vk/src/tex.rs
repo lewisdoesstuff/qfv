@@ -110,9 +110,14 @@ pub fn dirty_subresources(t: &Texture, r: victory_mem::Range) -> Vec<u32> {
 }
 
 /// Detiles `subresources` of `t` from title memory into the staging ring and
-/// records the copies on `rec` (the ring tickets go to `rec.hold`). An
-/// `Exhausted` ring returns the subresources not done, for the next
-/// submission.
+/// records the copies into `cb`. An `Exhausted` ring returns the
+/// subresources not done, for the next submission.
+///
+/// The caller guarantees `cb` is recording, outside a render pass (the
+/// release's prelude command buffer). The copies are made visible to every
+/// later command by one barrier at the end of this call. Each ring ticket
+/// taken is pushed onto `tickets`; the caller commits them at the release
+/// epoch (`MemRelease::after`).
 ///
 /// **Where the bytes are read.** Class B source bytes (title addresses in
 /// the engine's page-table window) are read only through
@@ -122,11 +127,13 @@ pub fn dirty_subresources(t: &Texture, r: victory_mem::Range) -> Vec<u32> {
 /// touching a card-owned class B page (owner not CPU) is returned as not
 /// done and counted: the card-side copy is WP-11b.
 pub fn record_upload(
-    rec: &mut crate::list::Recorder,
+    d: &ash::Device,
+    cb: vk::CommandBuffer,
     ring: &crate::mem::staging::StagingRing,
     engine: &victory_mem::Engine,
     t: &Texture,
     subresources: &[u32],
+    tickets: &mut Vec<crate::mem::staging::Ticket>,
 ) -> Result<Vec<u32>> {
     todo!("WP-11")
 }
@@ -661,6 +668,30 @@ mod tests {
             self.arenas.give_back(arena);
             dev.once(|cb| dev.host_read_barrier(cb)).unwrap();
             staged
+        }
+
+        /// `record_upload` of `subs` into a one-shot command buffer (as the
+        /// release's prelude one), run and waited for. Returns what was not
+        /// done and the ring tickets taken (not yet committed).
+        fn upload(&self, dev: &Device, t: &Texture, subs: &[u32]) -> (Vec<u32>, Vec<Ticket>) {
+            let mut tickets = Vec::new();
+            let mut rest = Vec::new();
+            dev.once(|cb| {
+                // Earlier waited-for submissions' writes before the copies.
+                dev.barrier(cb);
+                rest = record_upload(
+                    &dev.device,
+                    cb,
+                    &self.ring,
+                    &self.engine,
+                    t,
+                    subs,
+                    &mut tickets,
+                )
+                .unwrap();
+            })
+            .unwrap();
+            (rest, tickets)
         }
 
         /// The submission carrying `tickets` was released and its epoch passed.
@@ -1323,18 +1354,15 @@ mod tests {
             rig.flush_prelude(dev);
             let count = s.desc.source.as_ref().unwrap().subresources.len() as u32;
             let all: Vec<u32> = (0..count).collect();
-            let mut rec = rig.recorder(dev);
-            let rest = record_upload(&mut rec, &rig.ring, &rig.engine, &t, &all).unwrap();
+            let (rest, tickets) = rig.upload(dev, &t, &all);
             assert!(
                 rest.is_empty(),
                 "case {n}: the ring holds it all, got {rest:?} back"
             );
-            let recorded = rec.finish().unwrap();
             assert!(
-                !recorded.staged.is_empty(),
-                "case {n}: the upload's tickets went to the recorder (hold)"
+                !tickets.is_empty(),
+                "case {n}: the upload's ring tickets came back for the caller to commit"
             );
-            let tickets = rig.run(dev, recorded);
             rig.release(&tickets);
             read_back_and_compare(&rig, dev, &t, s);
             textures.push(t);
@@ -1434,8 +1462,7 @@ mod tests {
 
         let filler = rig.ring.take(Direction::Up, 56 << 10, 256).unwrap();
         let before = rig.ring.counts()[0].1;
-        let mut rec = rig.recorder(dev);
-        let rest = record_upload(&mut rec, &rig.ring, &rig.engine, &t, &all).unwrap();
+        let (rest, tickets) = rig.upload(dev, &t, &all);
         assert!(!rest.is_empty(), "8 KiB of ring cannot take a 16 KiB mip");
         assert!(
             rest.contains(&0),
@@ -1453,23 +1480,18 @@ mod tests {
             rig.ring.counts()[0].1 > before,
             "the ring refused (Exhausted, counted)"
         );
-        let first = rec.finish().unwrap();
         let done = all.len() - rest.len();
         assert_eq!(
-            first.staged.is_empty(),
+            tickets.is_empty(),
             done == 0,
             "tickets exactly when something was staged ({done} done)"
         );
-        let tickets = rig.run(dev, first);
         rig.release(&tickets);
         rig.ring.cancel(&[filler.ticket]);
 
-        let mut rec = rig.recorder(dev);
-        let rest2 = record_upload(&mut rec, &rig.ring, &rig.engine, &t, &rest).unwrap();
+        let (rest2, tickets) = rig.upload(dev, &t, &rest);
         assert!(rest2.is_empty(), "the later call finishes them: {rest2:?}");
-        let second = rec.finish().unwrap();
-        assert!(!second.staged.is_empty());
-        let tickets = rig.run(dev, second);
+        assert!(!tickets.is_empty());
         rig.release(&tickets);
         // Every subresource made it, the early ones and the late ones.
         read_back_and_compare(&rig, dev, &t, &s);
@@ -1598,10 +1620,8 @@ mod tests {
         );
 
         let all: Vec<u32> = (0..src.subresources.len() as u32).collect();
-        let mut rec = rig.recorder(dev);
-        let rest = record_upload(&mut rec, &rig.ring, &rig.engine, &t, &all).unwrap();
+        let (rest, tickets) = rig.upload(dev, &t, &all);
         assert!(rest.is_empty(), "nothing is card-owned: {rest:?}");
-        let tickets = rig.run(dev, rec.finish().unwrap());
         rig.release(&tickets);
         let asked = rig.fake.asked();
         assert!(!asked.is_empty(), "the bytes were read through page bytes");
@@ -1677,8 +1697,7 @@ mod tests {
         );
 
         let all: Vec<u32> = (0..src.subresources.len() as u32).collect();
-        let mut rec = rig.recorder(dev);
-        let mut rest = record_upload(&mut rec, &rig.ring, &rig.engine, &t, &all).unwrap();
+        let (mut rest, tickets) = rig.upload(dev, &t, &all);
         rest.sort_unstable();
         assert_eq!(rest, want, "the subresources touching the card-owned page");
         assert!(
@@ -1686,9 +1705,7 @@ mod tests {
             "the card-owned page's bytes were never read: {:?}",
             rig.fake.asked()
         );
-        let first = rec.finish().unwrap();
-        assert!(!first.staged.is_empty(), "the others were staged");
-        let tickets = rig.run(dev, first);
+        assert!(!tickets.is_empty(), "the others were staged");
         rig.release(&tickets);
         assert!(matches!(rig.engine.owners.owner(pg(1)), Owner::Gpu(_)));
         rig.end(dev, vec![t]);
