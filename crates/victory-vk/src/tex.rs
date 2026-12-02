@@ -24,8 +24,13 @@
 //! - **Staging epochs:** uploads take ring space with tickets pushed onto
 //!   the caller's list (the glue's `ReleaseHook` puts them in
 //!   `Prepared::uploads`; `MemRelease::after` commits them at the release
-//!   epoch); readbacks hand theirs to the recorder (`Recorder::hold`), and
-//!   the submitter commits them at release (see `mem::staging`).
+//!   epoch). A readback's down ticket is *not* given to the recorder: the
+//!   recorder's tickets are committed at the list's epoch, and the watcher
+//!   would then recycle the piece before the CPU has read it. The ticket
+//!   stays in the [`Readback`]; [`finish_readback`] copies the bytes out and
+//!   only then commits it at the epoch the submission passed (the next
+//!   `recycle` frees it), and [`cancel_readback`] gives it back for a
+//!   readback that is never finished (see `mem::staging`).
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
@@ -760,16 +765,22 @@ fn detile_all(shape: &Shape, tiled: &[u8], jobs: &[Job], staged: &[Staged]) -> R
     Ok(())
 }
 
-/// A readback in flight: where its bytes land, and the subresource.
+/// A readback in flight: where its bytes land, and the subresource. It owns
+/// its down-ring ticket (uncommitted): end it with [`finish_readback`] or
+/// [`cancel_readback`], or the piece stays taken for good.
+#[must_use = "a readback owns ring space: finish_readback or cancel_readback it"]
 pub struct Readback {
     pub staged: crate::mem::staging::Staged,
     pub subresource: u32,
     pub row_pitch: u64,
 }
 
-/// Records a readback of one subresource into the down ring (the ticket
-/// goes to `rec.hold`). When the submission's epoch has passed, the caller
-/// re-tiles [`Readback::staged`] into title memory with [`finish_readback`].
+/// Records a readback of one subresource into the down ring. The ticket stays
+/// in the returned [`Readback`], not in the recorder (`Recorder::hold` would
+/// let the watcher recycle the piece at the list's epoch, before the CPU has
+/// read it). When the submission's epoch has passed, the caller re-tiles
+/// [`Readback::staged`] into title memory with [`finish_readback`]. If the
+/// recording is dropped unsubmitted, use [`cancel_readback`].
 pub fn record_readback(
     rec: &mut crate::list::Recorder,
     ring: &crate::mem::staging::StagingRing,
@@ -789,7 +800,6 @@ pub fn record_readback(
         t.image,
         &[sub.region(staged.offset, image_aspect(t.format))],
     );
-    rec.hold(staged.ticket);
     Ok(Readback {
         staged,
         subresource,
@@ -801,7 +811,35 @@ pub fn record_readback(
 /// texture's `Source` says). Class B bytes are written only through
 /// `engine.with_page_bytes` (class A and C at the address), and the write is
 /// logged as `Producer::Hle` so the pages are pushed back to the card.
-pub fn finish_readback(engine: &victory_mem::Engine, t: &Texture, r: &Readback) -> Result<()> {
+///
+/// `epoch` is the epoch of the submission that carried the readback: it must
+/// have passed (the caller waited for it), or the card may still be writing
+/// the piece. The readback's ticket is committed at `epoch` after the bytes
+/// are copied out, on success and on error alike, so the next
+/// `ring.recycle(done)` with `done` at or past `epoch` frees the piece.
+pub fn finish_readback(
+    engine: &victory_mem::Engine,
+    ring: &crate::mem::staging::StagingRing,
+    t: &Texture,
+    r: Readback,
+    epoch: victory_mem::GpuEpoch,
+) -> Result<()> {
+    let out = copy_out(engine, t, &r);
+    ring.commit(&[r.staged.ticket], epoch);
+    out
+}
+
+/// Gives back the ring space of a readback that is never finished, at once.
+/// Only when the card is not going to write the piece: the recording was
+/// dropped unsubmitted. For a readback whose list was submitted, commit its
+/// ticket at the list's epoch instead (`ring.commit(&[r.staged.ticket],
+/// epoch)`), so the piece is free only after the card is done with it.
+pub fn cancel_readback(ring: &crate::mem::staging::StagingRing, r: Readback) {
+    ring.cancel(&[r.staged.ticket]);
+}
+
+/// The copy of [`finish_readback`]: the landed piece into title memory.
+fn copy_out(engine: &victory_mem::Engine, t: &Texture, r: &Readback) -> Result<()> {
     let Some(src) = &t.desc.source else {
         return Err(Error::Other(format!(
             "texture {:?} has no title source to write back to",
@@ -1595,15 +1633,17 @@ mod tests {
         for (i, b) in backs.iter().enumerate() {
             assert_eq!(b.subresource, i as u32);
             assert!(
-                recorded.staged.contains(&b.staged.ticket),
-                "readback {i}: its ticket went to the recorder (hold)"
+                !recorded.staged.contains(&b.staged.ticket),
+                "readback {i}: its ticket stayed with the readback (no hold)"
             );
         }
         let tickets = rig.run(dev, recorded);
-        for b in &backs {
-            finish_readback(&rig.engine, &t2, b).unwrap();
-        }
         rig.release(&tickets);
+        let epoch = e(rig.epoch.get());
+        for b in backs {
+            finish_readback(&rig.engine, &rig.ring, &t2, b, epoch).unwrap();
+        }
+        rig.ring.recycle(epoch);
     }
 
     // ---- GPU: reading heap slots ------------------------------------------------
@@ -2072,6 +2112,119 @@ mod tests {
             textures.push(t);
         }
         rig.end(dev, textures);
+        k.vvl_check().unwrap();
+    }
+
+    #[test]
+    fn vk_gpu_readback_piece_is_not_reused_before_finish_readback() {
+        // The submitter commits `Recorded::staged` at the list's epoch and the
+        // watcher recycles at it. A readback's down piece must not be in that
+        // list: with the epoch passed and the ring recycled, another take must
+        // still not get the piece until `finish_readback` has copied it out
+        // (WP-M12; the as-built review's Top 1).
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let slab: u64 = 64 << 10;
+        let rig = Rig::new(dev, "rbheld", slab, 1);
+        let s = subject(formats::Swizzle::LINEAR, 33, 17, 1, 1);
+        let src = s.desc.source.clone().unwrap();
+        let t = rig.create(dev, 1, &s.desc);
+        rig.flush_prelude(dev);
+        let (rest, tickets) = rig.upload(dev, &t, &[0]);
+        assert!(rest.is_empty());
+        rig.release(&tickets);
+
+        let copy = TitleMem::new(s.layout.size as usize, s.layout.alignment.max(256) as usize);
+        let t2 = Texture {
+            id: t.id,
+            image: t.image,
+            format: t.format,
+            place: t.place,
+            desc: TextureDesc {
+                source: Some(Source {
+                    address: copy.address(),
+                    ..src
+                }),
+                ..t.desc.clone()
+            },
+        };
+        let mut rec = rig.recorder(dev);
+        let b = record_readback(&mut rec, &rig.ring, &t, 0).unwrap();
+        let held = rig.run(dev, rec.finish().unwrap());
+        // The submission is released and its epoch has passed.
+        rig.release(&held);
+        let epoch = e(rig.epoch.get());
+
+        // The whole slab is free only if the readback's piece was let go.
+        match rig.ring.take(Direction::Down, slab, 1) {
+            Err(Error::Exhausted(_)) => {}
+            Ok(again) => {
+                rig.ring.cancel(&[again.ticket]);
+                panic!("the readback's piece was handed out again before finish_readback");
+            }
+            Err(err) => panic!("{err}"),
+        }
+        assert!(rig.ring.counts()[1].0 > 0, "the readback's piece is held");
+
+        finish_readback(&rig.engine, &rig.ring, &t2, b, epoch).unwrap();
+        // Committed at a passed epoch: held until the next recycle, then free.
+        assert!(rig.ring.counts()[1].0 > 0, "not freed before a recycle");
+        rig.ring.recycle(epoch);
+        assert_eq!(rig.ring.counts()[1].0, 0, "freed by the recycle");
+        let again = rig.ring.take(Direction::Down, slab, 1).unwrap();
+        rig.ring.cancel(&[again.ticket]);
+        // The first mip of the title bytes came back whole.
+        let (off, len) = s.desc.source.as_ref().unwrap().subresources[0];
+        assert_eq!(
+            &copy.bytes()[off as usize..(off + len) as usize],
+            &s.mem.bytes()[off as usize..(off + len) as usize]
+        );
+        rig.end(dev, vec![t]);
+        k.vvl_check().unwrap();
+    }
+
+    #[test]
+    fn vk_gpu_cancel_readback_frees_the_piece_and_a_failed_finish_still_releases_it() {
+        // A readback never finished (its recording dropped unsubmitted) gives
+        // its space back at once; one whose copy-out fails (no title source)
+        // still commits its ticket, so it is not leaked.
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let slab: u64 = 64 << 10;
+        let rig = Rig::new(dev, "rbcancel", slab, 1);
+        let s = subject(formats::Swizzle::LINEAR, 33, 17, 1, 1);
+        let t = rig.create(dev, 1, &s.desc);
+        rig.flush_prelude(dev);
+
+        let mut rec = rig.recorder(dev);
+        let b = record_readback(&mut rec, &rig.ring, &t, 0).unwrap();
+        let Recorded { staged, arena, .. } = rec.finish().unwrap();
+        rig.arenas.give_back(arena);
+        assert!(staged.is_empty(), "the recorder holds no readback ticket");
+        assert!(rig.ring.counts()[1].0 > 0);
+        cancel_readback(&rig.ring, b);
+        assert_eq!(rig.ring.counts()[1].0, 0, "cancelled space is free at once");
+
+        // A failing finish: the texture handed to it has no source.
+        let mut rec = rig.recorder(dev);
+        let b = record_readback(&mut rec, &rig.ring, &t, 0).unwrap();
+        rig.arenas.give_back(rec.finish().unwrap().arena);
+        let mut bare = t.desc.clone();
+        bare.source = None;
+        let no_src = Texture {
+            id: t.id,
+            image: t.image,
+            format: t.format,
+            place: t.place,
+            desc: bare,
+        };
+        finish_readback(&rig.engine, &rig.ring, &no_src, b, e(7)).unwrap_err();
+        assert!(rig.ring.counts()[1].0 > 0, "held until its epoch passes");
+        rig.ring.recycle(e(6));
+        assert!(rig.ring.counts()[1].0 > 0, "epoch 6 has not passed 7");
+        rig.ring.recycle(e(7));
+        assert_eq!(rig.ring.counts()[1].0, 0, "committed even though it failed");
+        rig.end(dev, vec![t]);
         k.vvl_check().unwrap();
     }
 
