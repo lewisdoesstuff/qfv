@@ -4781,7 +4781,10 @@ pub fn title_memory_reserved(at: usize, len: usize, protect: u32, kind: u32) {
     if len == 0 {
         return;
     }
-    // WP-M10 (body phase): under vk, `vk_arenas::on_reserved(at, len, protect, kind)` goes here.
+    #[cfg(feature = "vk")]
+    if crate::vk_arenas::active() {
+        crate::vk_arenas::on_reserved(at, len, protect, kind);
+    }
     crate::hints::reserved(at, len, protect, kind);
     crate::writeback::reservation(at, len, protect);
     // Views the write watch refused there are gone, and cold guards.
@@ -5749,7 +5752,10 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// this and [`title_memory_remapped`] are the only ways a block noted
 /// uncommitted is asked about again.
 pub fn title_memory_committed(at: usize, len: usize) {
-    // WP-M10 (body phase): under vk, `vk_arenas::on_committed(at, len)` goes here.
+    #[cfg(feature = "vk")]
+    if crate::vk_arenas::active() {
+        crate::vk_arenas::on_committed(at, len);
+    }
     crate::hints::committed(at, len);
     lock_site!(TITLE);
     if len == 0 || absent_mode() == 0 {

@@ -142,7 +142,11 @@ pub fn place<T>(
 /// is `Unsupported`. Package: WP-M10 (Q4, vk-mem's class C glue; built on
 /// the private `free_ranges`).
 pub fn target(len: u64, lowest: u64, highest: u64) -> Option<u64> {
-    todo!("WP-M10")
+    #[cfg(windows)]
+    let free = imp::free_ranges(lowest, highest);
+    #[cfg(not(windows))]
+    let free = Vec::new();
+    pick_target(&free, len, lowest, highest)
 }
 
 /// [`target`]'s choice over a list of free ranges `(base, size)` as
@@ -151,10 +155,16 @@ pub fn target(len: u64, lowest: u64, highest: u64) -> Option<u64> {
 /// platform-neutral part, so Linux tests it: a candidate lies wholly inside
 /// one free range *and* inside `[lowest, highest)`; its base is `lowest`
 /// rounded up to 64 KiB at the least.
-// Skeleton: `target` calls it on Windows once its body lands.
-#[allow(dead_code)]
 pub(crate) fn pick_target(free: &[(u64, u64)], len: u64, lowest: u64, highest: u64) -> Option<u64> {
-    todo!("WP-M10")
+    const G: u64 = GRAIN as u64;
+    if len == 0 {
+        return None;
+    }
+    free.iter().find_map(|&(base, size)| {
+        let start = base.max(lowest).checked_next_multiple_of(G)?;
+        let end = base.saturating_add(size).min(highest);
+        (start.checked_add(len)? <= end).then_some(start)
+    })
 }
 
 #[cfg(windows)]
@@ -312,7 +322,7 @@ mod imp {
 
     /// Free ranges of the user address space in `[from, to)`, 64 KiB
     /// aligned, as `(base, size)`.
-    fn free_ranges(from: u64, to: u64) -> Vec<(u64, u64)> {
+    pub(super) fn free_ranges(from: u64, to: u64) -> Vec<(u64, u64)> {
         use windows_sys::Win32::System::Memory::{
             MEM_FREE, MEMORY_BASIC_INFORMATION, VirtualQuery,
         };
@@ -614,7 +624,6 @@ mod tests {
     /// `target`'s choice is a 64 KiB aligned base whose whole range lies in
     /// one free range and in the window (the platform-neutral part).
     #[test]
-    #[ignore = "WP-M10: not built yet"]
     fn vk_cpu_pick_target_gives_an_aligned_range_inside_one_free_range() {
         let free = [(MIB, 64 * MIB)];
         let t = pick_target(&free, 4 * MIB, 0, 1 << 40).unwrap();
@@ -635,7 +644,6 @@ mod tests {
     /// The window clips the free ranges, at both ends (`highest` exclusive),
     /// including a first free range that begins below `lowest`.
     #[test]
-    #[ignore = "WP-M10: not built yet"]
     fn vk_cpu_pick_target_stays_inside_the_window() {
         let free = [(0, 256 * MIB)];
         let (lo, hi) = (32 * MIB, 40 * MIB);
@@ -664,7 +672,6 @@ mod tests {
     /// we hold entirely is full (`None`); `len` over what is free is `None`.
     #[cfg(windows)]
     #[test]
-    #[ignore = "WP-M10: not built yet"]
     fn vk_cpu_target_is_free_aligned_inside_the_window_or_none() {
         use windows_sys::Win32::System::Memory::{
             MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree,
@@ -709,7 +716,6 @@ mod tests {
     /// Linux has no address-space map: `None`, as `place` is `Unsupported`.
     #[cfg(not(windows))]
     #[test]
-    #[ignore = "WP-M10: not built yet"]
     fn vk_cpu_target_is_none_without_an_address_space_map() {
         assert_eq!(target(4 * MIB, 0, 1 << 40), None);
     }

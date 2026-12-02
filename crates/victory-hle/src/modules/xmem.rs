@@ -136,9 +136,16 @@ fn virtual_alloc(
     if !base.is_null() {
         victory_gpu::title_memory_within_hint(base as usize, size, protect, kind);
     }
-    let (lowest, uncapped) = address_range(flags);
-    // WP-M10 (body phase): under vk, a placeholder's window is `vk_arenas::placeholder_window(lowest, highest)`.
-    let highest = table_capped(uncapped);
+    let (mut lowest, uncapped) = address_range(flags);
+    let mut highest = table_capped(uncapped);
+    // Under `VICTORY_BACKEND=vk` a placeholder is reserved in the sparse
+    // pool's window (`[2^34, 2^37)`): its class B home is its offset there.
+    if kind & PAGES_64K == PAGES_64K
+        && kind & MEM_COMMIT == 0
+        && let Some(window) = victory_gpu::vk_placeholder_window(lowest, highest)
+    {
+        (lowest, highest) = window;
+    }
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
         HighestEndingAddress: highest as *mut c_void,
@@ -220,7 +227,6 @@ fn virtual_alloc(
         };
     if at.is_null() {
         at = allocate(&mut parameter);
-        // WP-M10 (body phase): under vk, a null `at` for a placeholder calls `vk_arenas::placeholder_refused(size)`.
     }
     // No room under C4's cap: as asked, and the range stays out of the
     // table (counted by it, as any above its span).
@@ -229,6 +235,9 @@ fn virtual_alloc(
         parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
         at = allocate(&mut parameter);
         victory_gpu::c4_table_over_cap(size, !at.is_null());
+    }
+    if at.is_null() && constrained && placeholder {
+        victory_gpu::vk_placeholder_refused(size);
     }
     if base.is_null() && !at.is_null() {
         victory_gpu::title_memory_reserved(at as usize, size, asked_protect, asked_kind);
