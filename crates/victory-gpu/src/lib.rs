@@ -227,6 +227,10 @@ mod vk_arenas;
 #[cfg(all(windows, feature = "vk"))]
 #[cfg_attr(not(test), allow(dead_code))]
 mod vk_tex;
+// Page-mapping call counters under vk (P2c, Q09's held-work trigger).
+#[cfg(feature = "vk")]
+#[cfg_attr(not(test), allow(dead_code))]
+mod vk_pages;
 
 /// xmem, for a placeholder reservation under `VICTORY_BACKEND=vk`: the
 /// inclusive address window to ask Windows for (the pool window

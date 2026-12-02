@@ -2148,7 +2148,7 @@ const PAGE: u64 = 64 << 10;
 /// one constant page or of unmapped pages). Done at once: every earlier
 /// submission has run.
 extern "system" fn copy_page_mappings(
-    _: This,
+    this: This,
     count: u32,
     batches: *const PageBatch,
     pool: u64,
@@ -2170,6 +2170,13 @@ extern "system" fn copy_page_mappings(
         // SAFETY: the title passes `count` batches.
         unsafe { std::slice::from_raw_parts(batches, count as usize) }
     });
+    // Under vk, before the map work: does the queue hold work the map
+    // would reach (Q09: the page table changes at the call, the binds at
+    // the next release)? Counted, not ordered differently.
+    #[cfg(feature = "vk")]
+    note_vk_pages(this, batches, pool_pages);
+    #[cfg(not(feature = "vk"))]
+    let _ = this;
     let mut ok = true;
     for b in batches.into_iter().flatten() {
         if b.ranges.is_null() {
@@ -2199,6 +2206,29 @@ extern "system" fn copy_page_mappings(
         });
     }
     S_OK
+}
+
+/// P2c: a page-mapping call on a vk queue, counted ([`crate::vk_pages`]).
+#[cfg(feature = "vk")]
+fn note_vk_pages(this: This, batches: Option<&[PageBatch]>, pool_pages: u32) {
+    if this.is_null() {
+        return;
+    }
+    let Some(vk) = &queue(this).vk else {
+        return;
+    };
+    let mut pages = crate::vk_pages::Pages::default();
+    for b in batches.into_iter().flatten() {
+        if b.ranges.is_null() {
+            continue;
+        }
+        // SAFETY: each batch holds `count` ranges.
+        let ranges = unsafe { std::slice::from_raw_parts(b.ranges, b.count as usize) };
+        for r in ranges {
+            pages.add(r.kind, r.start, r.count, pool_pages);
+        }
+    }
+    crate::vkq::note_page_call(vk, pages);
 }
 
 extern "system" fn desc(this: This, out: *mut QueueDesc) {
@@ -2285,6 +2315,35 @@ pub(crate) mod for_tests {
 
     pub(crate) fn signal_fence(q: This, fence: This, value: u64) -> HRESULT {
         signal(q, fence, value)
+    }
+
+    /// `CopyPageMappingsBatchX` with batches of `(destination, ranges as
+    /// (kind, start, count))`.
+    #[cfg(feature = "vk")]
+    pub(crate) fn copy_pages(
+        q: This,
+        batches: &[(u64, &[(u32, u32, u32)])],
+        pool: u64,
+        pool_pages: u32,
+    ) -> HRESULT {
+        let ranges: Vec<Vec<PageRange>> = batches
+            .iter()
+            .map(|(_, rs)| {
+                rs.iter()
+                    .map(|&(kind, start, count)| PageRange { kind, start, count })
+                    .collect()
+            })
+            .collect();
+        let list: Vec<PageBatch> = batches
+            .iter()
+            .zip(&ranges)
+            .map(|((destination, _), rs)| PageBatch {
+                destination: *destination,
+                count: rs.len() as u32,
+                ranges: rs.as_ptr(),
+            })
+            .collect();
+        copy_page_mappings(q, list.len() as u32, list.as_ptr(), pool, pool_pages, 0)
     }
 }
 
