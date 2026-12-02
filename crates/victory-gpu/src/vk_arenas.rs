@@ -195,10 +195,17 @@ impl Card for BackendCard {
         Ok(self.keep(vk, Object::Import(imp)))
     }
     fn place_bar(&self, arena: ArenaId, at: u64, len: u64) -> Result<Made, String> {
-        // WP-22: place_on (BarArena::place zero-fills with dev.once on the
-        // graphics queue, which races the submitter).
-        let bar = victory_vk::mem::bar::BarArena::place(&self.backend.dev, arena, at, len, 3)
-            .map_err(|e| e.to_string())?;
+        // Zero-filled through the submitter (core review L9: `place`'s
+        // dev.once would race its queue use).
+        let bar = victory_vk::mem::bar::BarArena::place_on(
+            &self.backend.dev,
+            &self.backend.submit.handle(),
+            arena,
+            at,
+            len,
+            3,
+        )
+        .map_err(|e| e.to_string())?;
         let vk = ArenaVk {
             buffer: bar.buffer,
             address: bar.address,
