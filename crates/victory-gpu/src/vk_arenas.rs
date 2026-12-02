@@ -69,7 +69,7 @@
 //! `vk_placeholder_window` / `vk_placeholder_refused` in lib.rs).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 
 use victory_mem::{ArenaId, Class, Engine, GpuEpoch, Home, Kind, Range};
@@ -401,6 +401,57 @@ struct State {
     logged_imports: HashSet<u64>,
     logged_orphan_commit: bool,
     window_logged: u32,
+    /// Objects to retire when the lock is dropped (see [`State::release`]).
+    retiring: Vec<u64>,
+}
+
+/// The state lock. Dropping it releases the lock first, then retires what
+/// was released under it, at one `latest_epoch()` taken after: a later epoch
+/// is only safer. No call that takes the submitter's lock (`latest_epoch`,
+/// `retire`) runs under the state lock: a recorder holding the submitter's
+/// lock can enter the unbound hook (which takes the state lock).
+struct Locked<'a> {
+    st: Option<MutexGuard<'a, State>>,
+    owner: &'a Arenas,
+}
+
+impl std::ops::Deref for Locked<'_> {
+    type Target = State;
+    fn deref(&self) -> &State {
+        self.st.as_deref().expect("locked")
+    }
+}
+
+impl std::ops::DerefMut for Locked<'_> {
+    fn deref_mut(&mut self) -> &mut State {
+        self.st.as_deref_mut().expect("locked")
+    }
+}
+
+impl Locked<'_> {
+    /// Waits for an import to end (the lock is released while waiting).
+    fn wait(&mut self) {
+        if let Some(g) = self.st.take() {
+            self.st = Some(self.owner.done.wait(g).unwrap_or_else(|e| e.into_inner()));
+        }
+    }
+}
+
+impl Drop for Locked<'_> {
+    fn drop(&mut self) {
+        let Some(mut st) = self.st.take() else {
+            return;
+        };
+        let handles = std::mem::take(&mut st.retiring);
+        let card = st.card.clone();
+        drop(st);
+        if let (false, Some(card)) = (handles.is_empty(), card) {
+            let last = card.latest_epoch();
+            for h in handles {
+                card.retire(h, last);
+            }
+        }
+    }
 }
 
 impl State {
@@ -463,13 +514,15 @@ impl State {
         }
     }
 
-    /// The card's object for `arena` goes: unregistered, then retired at the
-    /// latest submitted epoch (the card may still read it until then).
-    fn release(&self, card: &Arc<dyn Card>, arena: ArenaId, handle: u64) {
+    /// The card's object for `arena` goes: unregistered now, retired once the
+    /// lock is dropped (the card may still read it until then): the epoch
+    /// and `Retire` take the submitter's lock, which is never taken under
+    /// this one ([`Locked`]).
+    fn release(&mut self, card: &Arc<dyn Card>, arena: ArenaId, handle: u64) {
         if let Err(e) = card.remove_arena(arena) {
             tracing::error!(arena = arena.0, "vk arenas: remove_arena: {e}");
         }
-        card.retire(handle, card.latest_epoch());
+        self.retiring.push(handle);
     }
 
     /// Takes a class A arena's import away (growth: the next naming imports
@@ -548,6 +601,8 @@ pub(crate) struct Arenas {
     state: Mutex<State>,
     /// Signalled when an import ends (a waiting `on_unbound` looks again).
     done: Condvar,
+    /// The class C search fell back to the placeholder window (logged once).
+    window_fallback_logged: AtomicBool,
 }
 
 impl Arenas {
@@ -568,14 +623,19 @@ impl Arenas {
                 logged_imports: HashSet::new(),
                 logged_orphan_commit: false,
                 window_logged: 0,
+                retiring: Vec::new(),
             }),
             done: Condvar::new(),
+            window_fallback_logged: AtomicBool::new(false),
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, State> {
+    fn lock(&self) -> Locked<'_> {
         // A panic under the lock (the id assert) leaves the record usable.
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+        Locked {
+            st: Some(self.state.lock().unwrap_or_else(|e| e.into_inner())),
+            owner: self,
+        }
     }
 
     /// A reservation `[at, at + len)` with the title's `protect` and `kind`.
@@ -702,7 +762,23 @@ impl Arenas {
         }
         let from = (lowest as u64).max(4 << 30);
         let to = (highest as u64).saturating_add(1).min(POOL_END);
-        let Some(at) = card.target(len, from, to) else {
+        // Below the pool window first: the window `[2^34, 2^37)` is what
+        // placeholders need. Only if nothing is free there, inside it.
+        let below = (from < POOL_BASE)
+            .then(|| card.target(len, from, to.min(POOL_BASE)))
+            .flatten();
+        let inside = || {
+            let lo = from.max(POOL_BASE);
+            let found = (lo < to).then(|| card.target(len, lo, to)).flatten();
+            if found.is_some() && !self.window_fallback_logged.swap(true, Relaxed) {
+                tracing::warn!(
+                    size,
+                    "vk arenas: no free range for class C below 2^34; placed inside the placeholder window (logged once)"
+                );
+            }
+            found
+        };
+        let Some(at) = below.or_else(inside) else {
             tracing::warn!(
                 size,
                 "vk arenas: no free range for class C; reserved as before"
@@ -803,7 +879,7 @@ impl Arenas {
                 return bound;
             }
             if st.in_flight.contains(&id) {
-                st = self.done.wait(st).unwrap_or_else(|e| e.into_inner());
+                st.wait();
                 continue;
             }
             if extent == 0 {
@@ -845,10 +921,15 @@ impl Arenas {
                         && rec.extent().next_multiple_of(IMPORT_ALIGN) == len
                 });
             if !still {
+                // Retired with the lock dropped (the epoch and `Retire`
+                // take the submitter's lock); then looked at again.
+                let gone = st.arena_at.get(&id) != Some(&at);
+                drop(st);
                 card.retire(made.handle, card.latest_epoch());
-                if st.arena_at.get(&id) != Some(&at) {
+                if gone {
                     return None;
                 }
+                st = self.lock();
                 continue;
             }
             card.add_arena(id, made.vk);

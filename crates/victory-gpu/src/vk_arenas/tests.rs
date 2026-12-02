@@ -78,6 +78,14 @@ struct FakeCard {
     /// `remove_arena` calls for an arena with no object (the real one errs).
     remove_errors: AtomicU64,
     hooked: AtomicBool,
+    /// The glue under test, for the lock probe.
+    probe: Mutex<std::sync::Weak<Arenas>>,
+    /// Calls that take the submitter's lock in the real card (`latest_epoch`,
+    /// `retire`) made while the glue's state lock was held.
+    lock_violations: AtomicU64,
+    epoch_calls: AtomicU64,
+    /// `target` finds nothing in a window that starts below this.
+    target_floor: AtomicU64,
 }
 
 impl FakeCard {
@@ -109,7 +117,21 @@ impl FakeCard {
             next_handle: AtomicU64::new(1),
             remove_errors: AtomicU64::new(0),
             hooked: AtomicBool::new(false),
+            probe: Mutex::new(std::sync::Weak::new()),
+            lock_violations: AtomicU64::new(0),
+            epoch_calls: AtomicU64::new(0),
+            target_floor: AtomicU64::new(0),
         })
+    }
+
+    /// Notes (and counts) a call that takes the submitter's lock in the
+    /// real card, made while the glue's state lock is held on this thread.
+    fn probe_state_lock(&self) {
+        if let Some(a) = self.probe.lock().unwrap().upgrade()
+            && matches!(a.state.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+        {
+            self.lock_violations.fetch_add(1, Relaxed);
+        }
     }
 
     fn push(&self, op: Op) {
@@ -216,7 +238,7 @@ impl Card for FakeCard {
             lowest,
             highest,
         });
-        if self.no_target.load(Relaxed) {
+        if self.no_target.load(Relaxed) || lowest < self.target_floor.load(Relaxed) {
             return None;
         }
         Some(lowest.next_multiple_of(64 << 10))
@@ -264,9 +286,12 @@ impl Card for FakeCard {
         }
     }
     fn latest_epoch(&self) -> GpuEpoch {
+        self.probe_state_lock();
+        self.epoch_calls.fetch_add(1, Relaxed);
         EPOCH
     }
     fn retire(&self, handle: u64, last: GpuEpoch) {
+        self.probe_state_lock();
         self.push(Op::Retire { handle, last });
     }
     fn set_unbound_hook(&self, hook: UnboundHook) -> bool {
@@ -279,6 +304,7 @@ impl Card for FakeCard {
 fn attached() -> (Arc<Arenas>, Arc<FakeCard>) {
     let card = FakeCard::new();
     let arenas = Arc::new(Arenas::new());
+    *card.probe.lock().unwrap() = Arc::downgrade(&arenas);
     arenas.attach(card.clone());
     (arenas, card)
 }
@@ -1329,6 +1355,150 @@ fn a_class_a_home_is_pc_cached_whatever_the_bits() {
             (Class::InPlace, Kind::PcCached, 0)
         );
     }
+}
+
+#[test]
+fn reuse_retires_everything_it_removed_at_one_epoch_after_the_lock_is_dropped() {
+    // `latest_epoch` and `retire` take the submitter's lock in the real card:
+    // never under the glue's state lock (a recorder holding the submitter's
+    // lock enters the unbound hook, which takes the state lock).
+    let (a, card) = attached();
+    reserve_committed(&a, A, 16 * MIB);
+    reserve_committed(&a, A + 16 * MIB, 16 * MIB);
+    card.resolve(A, 4).unwrap();
+    card.resolve(A + 16 * MIB, 4).unwrap();
+    let bar = a
+        .place_class_c((64 * MIB) as usize, 4 * GIB as usize, (1usize << 37) - 1)
+        .unwrap() as u64;
+    let epochs = card.epoch_calls.load(Relaxed);
+    // One reservation over both imported homes.
+    a.on_reserved(A as usize, (32 * MIB) as usize, 0x4, A_RESERVE);
+    let mut retired = card.retired();
+    retired.sort_by_key(|r| r.0);
+    assert_eq!(retired, vec![(1, EPOCH), (2, EPOCH)]);
+    assert_eq!(
+        card.epoch_calls.load(Relaxed) - epochs,
+        1,
+        "one epoch for all"
+    );
+    // A class C arena (confirmed, then reused).
+    a.on_reserved(bar as usize, (64 * MIB) as usize, C_PROTECT, C_KIND);
+    a.on_reserved(bar as usize, (64 * MIB) as usize, 0x4, A_RESERVE);
+    assert_eq!(card.retired().len(), 3);
+    assert_eq!(card.lock_violations.load(Relaxed), 0);
+}
+
+#[test]
+fn growth_retires_the_old_import_after_the_lock_is_dropped() {
+    let (a, card) = attached();
+    a.on_reserved(A as usize, (64 * MIB) as usize, A_PROTECT, A_RESERVE);
+    a.on_committed(A as usize, (4 * MIB) as usize);
+    card.resolve(A, 4).unwrap();
+    let epochs = card.epoch_calls.load(Relaxed);
+    a.on_committed((A + 4 * MIB) as usize, (4 * MIB) as usize);
+    assert_eq!(card.retired(), vec![(1, EPOCH)]);
+    assert_eq!(card.epoch_calls.load(Relaxed) - epochs, 1);
+    assert_eq!(card.lock_violations.load(Relaxed), 0);
+}
+
+#[test]
+fn a_stale_import_is_retired_after_the_lock_is_dropped() {
+    // The reservation is reused while its import runs (the discarded path),
+    // and grown while it runs (discarded, then imported again).
+    let (a, card) = attached();
+    card.set_import_delay(Duration::from_millis(200));
+    a.on_reserved(A as usize, (64 * MIB) as usize, A_PROTECT, A_RESERVE);
+    a.on_committed(A as usize, (4 * MIB) as usize);
+    let t = {
+        let card = card.clone();
+        std::thread::spawn(move || card.resolve(A + 0x10, 16).is_ok())
+    };
+    while card.imports().is_empty() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    a.on_committed((A + 4 * MIB) as usize, (4 * MIB) as usize);
+    assert!(t.join().unwrap(), "imported again at the grown extent");
+    let imports = card.imports();
+    assert_eq!(
+        imports.iter().map(|i| i.2).collect::<Vec<_>>(),
+        vec![4 * MIB, 8 * MIB]
+    );
+    // The first object was retired, never registered.
+    assert_eq!(card.retired(), vec![(1, EPOCH)]);
+    assert_eq!(card.count(|o| matches!(o, Op::AddArena(_))), 1);
+    assert_eq!(card.lock_violations.load(Relaxed), 0);
+    assert_eq!(a.counters().host_imports, 1);
+}
+
+#[test]
+fn class_c_is_searched_below_the_placeholder_window_first() {
+    let (a, card) = attached();
+    let at = a
+        .place_class_c((64 * MIB) as usize, 4 * GIB as usize, (1usize << 37) - 1)
+        .unwrap() as u64;
+    let asks: Vec<_> = card
+        .ops()
+        .into_iter()
+        .filter_map(|o| match o {
+            Op::Target {
+                lowest, highest, ..
+            } => Some((lowest, highest)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(asks.len(), 1, "found below the window: no second ask");
+    assert!(asks[0].1 <= POOL_BASE, "{asks:?}");
+    assert!(at + 64 * MIB <= POOL_BASE);
+}
+
+#[test]
+fn class_c_falls_back_to_the_placeholder_window_only_when_nothing_is_free_below() {
+    let (a, card) = attached();
+    card.target_floor.store(POOL_BASE, Relaxed);
+    let at = a
+        .place_class_c((64 * MIB) as usize, 4 * GIB as usize, (1usize << 37) - 1)
+        .unwrap() as u64;
+    let asks: Vec<_> = card
+        .ops()
+        .into_iter()
+        .filter_map(|o| match o {
+            Op::Target {
+                lowest, highest, ..
+            } => Some((lowest, highest)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(asks.len(), 2, "{asks:?}");
+    assert!(asks[0].1 <= POOL_BASE, "the first ask is below the window");
+    assert!(asks[1].0 >= POOL_BASE && asks[1].1 <= POOL_END, "{asks:?}");
+    assert!(at >= POOL_BASE && at + 64 * MIB <= POOL_END);
+    // Nothing free anywhere: still None.
+    card.no_target.store(true, Relaxed);
+    assert_eq!(
+        a.place_class_c((64 * MIB) as usize, 4 * GIB as usize, (1usize << 37) - 1),
+        None
+    );
+}
+
+#[test]
+fn class_c_asked_only_inside_the_window_when_the_title_allows_nothing_below() {
+    // `lowest` already at the window: one ask, inside it, never above the
+    // window's end or the title's own highest.
+    let (a, card) = attached();
+    let (lo, hi) = (POOL_BASE as usize, (1usize << 36) - 1);
+    let at = a.place_class_c((64 * MIB) as usize, lo, hi).unwrap() as u64;
+    let asks: Vec<_> = card
+        .ops()
+        .into_iter()
+        .filter_map(|o| match o {
+            Op::Target {
+                lowest, highest, ..
+            } => Some((lowest, highest)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(asks, vec![(POOL_BASE, 1 << 36)]);
+    assert!(at >= POOL_BASE);
 }
 
 #[test]
