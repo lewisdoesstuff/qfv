@@ -39,6 +39,8 @@ pub mod sync;
 pub mod testkit;
 pub mod tex;
 
+/// For the frontend (victory-gpu under feature vk).
+pub use ash;
 pub use ash::vk::Format;
 pub use error::{Error, Result};
 /// The memory engine crate, so users of the seam name the same types.
