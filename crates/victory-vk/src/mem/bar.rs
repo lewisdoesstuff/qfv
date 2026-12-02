@@ -163,8 +163,10 @@ impl BarArena {
         todo!("vk-lead: retire needs a device; comes with the retire queue")
     }
 
-    /// Frees it now (the caller knows the card is done: tests, teardown);
-    /// the title's range is reserved again as it was before `place`.
+    /// Frees it now (the caller knows the card is done: tests, teardown).
+    /// The title's range is then free address space: the caller (xmem,
+    /// WP-M7) puts back its own reservation or placeholder, as with D3D12's
+    /// `place_at`.
     pub fn destroy(self, dev: &Device) {
         // SAFETY: ours, and the caller says the card is done with them.
         // Freeing the memory unmaps it, so `[at, at + len)` is free again
