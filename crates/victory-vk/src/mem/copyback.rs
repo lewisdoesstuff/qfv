@@ -26,12 +26,82 @@
 use std::sync::Arc;
 
 use ash::vk;
+use victory_mem::PAGE;
 
-use crate::mem::staging::StagingRing;
-use crate::submit::SubmitHandle;
+use crate::mem::sparse::{POOL_BASE, POOL_SIZE};
+use crate::mem::staging::{Direction, StagingRing, Ticket};
+use crate::submit::{QueueKind, SubmitHandle};
+
+/// Ring pieces start on this boundary (as the release's).
+const ALIGN: u64 = 16;
+
+/// How long the title thread waits for the card. The threads waiting on its
+/// fetch give up after 10 s (`Engine`'s `FETCH_WAIT`), so this is shorter:
+/// the fetcher reports the failure first.
+const WAIT_NS: u64 = 8_000_000_000;
 
 pub struct CopyBack {
-    // (WP-M9)
+    submit: SubmitHandle,
+    staging: Arc<StagingRing>,
+    engine: Arc<victory_mem::Engine>,
+    /// The sparse pool's buffer (title address − `POOL_BASE` is the offset).
+    pool: vk::Buffer,
+}
+
+/// One buffer-to-buffer copy of the item.
+#[derive(Clone, Copy)]
+struct Op {
+    src: vk::Buffer,
+    src_offset: u64,
+    dst: vk::Buffer,
+    dst_offset: u64,
+    len: u64,
+}
+
+/// The pool offset of `phys`'s first address in the pool window, if it has one.
+fn pool_offset(engine: &victory_mem::Engine, phys: victory_mem::PhysPage) -> Option<u64> {
+    engine
+        .pages
+        .aliases(phys)
+        .into_iter()
+        .find(|va| (POOL_BASE..POOL_BASE + POOL_SIZE).contains(va))
+        .map(|va| va - POOL_BASE)
+}
+
+/// One memory dependency between the item's steps.
+fn barrier(
+    dev: &ash::Device,
+    cb: vk::CommandBuffer,
+    src: (vk::PipelineStageFlags2, vk::AccessFlags2),
+    dst: (vk::PipelineStageFlags2, vk::AccessFlags2),
+) {
+    let mb = [vk::MemoryBarrier2::default()
+        .src_stage_mask(src.0)
+        .src_access_mask(src.1)
+        .dst_stage_mask(dst.0)
+        .dst_access_mask(dst.1)];
+    // SAFETY: `cb` is recording.
+    unsafe { dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&mb)) };
+}
+
+/// Records `ops`, one `vkCmdCopyBuffer` per run of the same buffer pair.
+fn record_ops(dev: &ash::Device, cb: vk::CommandBuffer, ops: &[Op]) {
+    let mut i = 0;
+    while i < ops.len() {
+        let (src, dst) = (ops[i].src, ops[i].dst);
+        let mut regions = Vec::new();
+        while i < ops.len() && ops[i].src == src && ops[i].dst == dst {
+            regions.push(vk::BufferCopy {
+                src_offset: ops[i].src_offset,
+                dst_offset: ops[i].dst_offset,
+                size: ops[i].len,
+            });
+            i += 1;
+        }
+        // SAFETY: `cb` is recording; the buffers live until the item's epoch
+        // passes (the pool for good, the ring pieces through their tickets).
+        unsafe { dev.cmd_copy_buffer(cb, src, dst, &regions) };
+    }
 }
 
 impl CopyBack {
@@ -41,13 +111,200 @@ impl CopyBack {
         engine: Arc<victory_mem::Engine>,
         pool: vk::Buffer,
     ) -> CopyBack {
-        todo!("WP-M9")
+        CopyBack {
+            submit,
+            staging,
+            engine,
+            pool,
+        }
     }
 }
 
 impl victory_mem::guard::CopyBackExec for CopyBack {
     fn copy_back(&self, plan: &victory_mem::own::CopyBackPlan) -> bool {
-        todo!("WP-M9")
+        if plan.fetch.is_empty() {
+            return true;
+        }
+        let engine = &*self.engine;
+        let ring = &*self.staging;
+
+        // Where each page's backing is in the pool window. A page nothing
+        // names there can't be copied from (or pushed to).
+        let mut homes: Vec<(victory_mem::PhysPage, u64)> = Vec::with_capacity(plan.fetch.len());
+        for &p in &plan.fetch {
+            match pool_offset(engine, p) {
+                Some(o) => homes.push((p, o)),
+                None => return false,
+            }
+        }
+        homes.sort_unstable_by_key(|h| h.0);
+        let home = |p: victory_mem::PhysPage| {
+            homes
+                .binary_search_by_key(&p, |h| h.0)
+                .ok()
+                .map(|i| homes[i].1)
+        };
+
+        // The ring pieces of the whole item first: up for each push run, down
+        // for each fetched page. A ring that can't take them fails the
+        // copy-back: nothing is deferred (the card would read stale bytes).
+        let mut tickets: Vec<Ticket> = Vec::new();
+        let mut pushes: Vec<(victory_mem::PhysRange, u64, crate::mem::staging::Staged)> =
+            Vec::new();
+        for &(run, _) in &plan.push_first {
+            if run.len == 0 {
+                continue;
+            }
+            let at = home(run.page);
+            let fits = u64::from(run.offset) + u64::from(run.len) <= PAGE;
+            let (Some(at), true) = (at, fits) else {
+                ring.cancel(&tickets);
+                return false;
+            };
+            match ring.take(Direction::Up, u64::from(run.len), ALIGN) {
+                Ok(s) => {
+                    tickets.push(s.ticket);
+                    pushes.push((run, at + u64::from(run.offset), s));
+                }
+                Err(_) => {
+                    ring.cancel(&tickets);
+                    return false;
+                }
+            }
+        }
+        let mut downs: Vec<(u64, crate::mem::staging::Staged)> =
+            Vec::with_capacity(plan.fetch.len());
+        for &p in &plan.fetch {
+            let at = home(p).expect("listed page");
+            match ring.take(Direction::Down, PAGE, ALIGN) {
+                Ok(s) => {
+                    tickets.push(s.ticket);
+                    downs.push((at, s));
+                }
+                Err(_) => {
+                    ring.cancel(&tickets);
+                    return false;
+                }
+            }
+        }
+
+        // The push runs' current bytes into the up pieces: the one read of
+        // title bytes, with no lock held, and nothing else in the callback.
+        let mut copied = vec![false; pushes.len()];
+        if !pushes.is_empty() {
+            let mut pages: Vec<victory_mem::PhysPage> = pushes.iter().map(|p| p.0.page).collect();
+            pages.sort_unstable();
+            pages.dedup();
+            engine.with_page_bytes(&pages, &mut |ptrs| {
+                for (i, (run, _, s)) in pushes.iter().enumerate() {
+                    let k = pages.binary_search(&run.page).expect("listed page");
+                    if let Some(p) = ptrs[k] {
+                        // SAFETY: `PAGE` readable bytes from `p` for the length
+                        // of this call, `offset + len <= PAGE` was checked, and
+                        // `s.ptr` has `len` writable bytes (a ring piece we
+                        // alone hold); the two never overlap.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                p.as_ptr().add(run.offset as usize),
+                                s.ptr,
+                                run.len as usize,
+                            )
+                        };
+                        copied[i] = true;
+                    }
+                }
+            });
+        }
+        // A run whose section is gone has nothing to push (its fetch page is
+        // skipped below as well).
+        let ups: Vec<Op> = pushes
+            .iter()
+            .zip(&copied)
+            .filter(|(_, c)| **c)
+            .map(|((run, dst, s), _)| Op {
+                src: s.buffer,
+                src_offset: s.offset,
+                dst: self.pool,
+                dst_offset: *dst,
+                len: u64::from(run.len),
+            })
+            .collect();
+        let fetches: Vec<Op> = downs
+            .iter()
+            .map(|(at, s)| Op {
+                src: self.pool,
+                src_offset: *at,
+                dst: s.buffer,
+                dst_offset: s.offset,
+                len: PAGE,
+            })
+            .collect();
+
+        // One item on graphics: the pushes, then the pages back.
+        let transfer = vk::PipelineStageFlags2::ALL_TRANSFER;
+        let mut record = |dev: &ash::Device, cb: vk::CommandBuffer| {
+            barrier(
+                dev,
+                cb,
+                (
+                    vk::PipelineStageFlags2::ALL_COMMANDS,
+                    vk::AccessFlags2::MEMORY_WRITE,
+                ),
+                (
+                    transfer,
+                    vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE,
+                ),
+            );
+            if !ups.is_empty() {
+                record_ops(dev, cb, &ups);
+                // The pushed bytes are in the pool before they are read back.
+                barrier(
+                    dev,
+                    cb,
+                    (transfer, vk::AccessFlags2::TRANSFER_WRITE),
+                    (transfer, vk::AccessFlags2::TRANSFER_READ),
+                );
+            }
+            record_ops(dev, cb, &fetches);
+            barrier(
+                dev,
+                cb,
+                (transfer, vk::AccessFlags2::TRANSFER_WRITE),
+                (vk::PipelineStageFlags2::HOST, vk::AccessFlags2::HOST_READ),
+            );
+        };
+        let epoch = match self
+            .submit
+            .run_item(QueueKind::Graphics, plan.after, &mut record)
+        {
+            Ok(e) => e,
+            Err(_) => {
+                // Never submitted: the pieces are free.
+                ring.cancel(&tickets);
+                return false;
+            }
+        };
+        // No lock is held across the wait: this is a faulting title thread.
+        if !matches!(self.submit.wait_epoch(epoch, WAIT_NS), Ok(true)) {
+            // Submitted: the card may still use the pieces.
+            ring.commit(&tickets, epoch);
+            return false;
+        }
+
+        // The card's bytes into the pages, through xmem's own section views.
+        engine.with_page_bytes(&plan.fetch, &mut |ptrs| {
+            for (p, (_, s)) in ptrs.iter().zip(&downs) {
+                if let Some(p) = *p {
+                    // SAFETY: `PAGE` writable bytes at `p` for this call; `s.ptr`
+                    // has `PAGE` bytes the card finished writing (the epoch
+                    // passed, the item ended in a host-read barrier); distinct
+                    // allocations.
+                    unsafe { std::ptr::copy_nonoverlapping(s.ptr, p.as_ptr(), PAGE as usize) };
+                }
+            }
+        });
+        ring.commit(&tickets, epoch);
+        true
     }
 }
 
@@ -121,7 +378,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M9c: not built yet (vk_gpu; t3-OK)"]
     fn vk_gpu_a_copy_back_lands_the_cards_bytes_in_the_page() {
         let Some(k) = Kit::for_test() else { return };
         let (rig, sub, cb) = setup(k, 10);
@@ -152,7 +408,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M9c: not built yet (vk_gpu; t3-OK)"]
     fn vk_gpu_push_first_runs_reach_the_card_before_the_fetch_is_read() {
         let Some(k) = Kit::for_test() else { return };
         let (rig, sub, cb) = setup(k, 11);
@@ -191,7 +446,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M9c: not built yet (vk_gpu; t3-OK)"]
     fn vk_gpu_copy_back_leaves_the_page_fetching_for_its_caller_to_finish() {
         let Some(k) = Kit::for_test() else { return };
         let (rig, sub, cb) = setup(k, 12);
