@@ -464,6 +464,14 @@ enum Go {
 static GO: Mutex<Go> = Mutex::new(Go::Idle);
 
 /// The bench asks for the player at `to`, facing `heading` degrees.
+/// Where the player stood when the holds began (relative places and
+/// views are offsets from it).
+static ORIGIN: Mutex<Option<[f32; 3]>> = Mutex::new(None);
+
+pub(super) fn origin() -> Option<[f32; 3]> {
+    *ORIGIN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub(super) fn ask_go(to: [f32; 3], heading: f32) {
     *GO.lock().unwrap_or_else(|e| e.into_inner()) = Go::Asked { to, heading };
 }
@@ -662,6 +670,9 @@ fn hold(t: &Title) {
     h.last = Some(now);
     if !h.resolved {
         h.resolved = true;
+        if let Some(p) = t.player() {
+            *ORIGIN.lock().unwrap_or_else(|e| e.into_inner()) = Some(t.place(p));
+        }
         h.clock = b.route.hold_clock.map(|c| match c {
             ClockHold::Keep => t.clock(),
             ClockHold::At(hh, mm) => (hh, mm),
@@ -698,8 +709,10 @@ fn hold(t: &Title) {
         t.set_clock(hh, mm);
         h.clock_sets += 1;
     }
+    // Both sides of the blend: a save that starts mid-change (run 1066:
+    // 0x065b91ae to 0xffc32da9 for its whole run) is set to the one weather.
     if let Some(w) = h.weather
-        && t.weather().1 != w
+        && t.weather() != (w, w)
     {
         t.set_weather(w);
         h.weather_sets += 1;

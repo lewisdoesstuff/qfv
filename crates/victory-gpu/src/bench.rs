@@ -485,7 +485,13 @@ pub(crate) fn presented() {
                         #[cfg(windows)]
                         {
                             title::want_camera(None);
-                            title::ask_go(place.at, place.heading);
+                            match resolve(place.rel, place.at) {
+                                Some(to) => title::ask_go(to, place.heading),
+                                None => tracing::warn!(
+                                    "BENCH_GO state=FAILED why=\"relative place {} but no origin\"",
+                                    place.name
+                                ),
+                            }
                         }
                         tracing::info!(
                             "BENCH_GO state=asked lap={} seg={} place={} present={presents}",
@@ -561,6 +567,17 @@ fn look(g: &mut Segment) {
     g.vram_end = m[0];
 }
 
+/// A place or view's world position: as given, or (`rel`) offset from
+/// where the player stood when the holds began.
+#[cfg(windows)]
+fn resolve(rel: bool, at: [f32; 3]) -> Option<[f32; 3]> {
+    if !rel {
+        return Some(at);
+    }
+    let o = title::origin()?;
+    Some([o[0] + at[0], o[1] + at[1], o[2] + at[2]])
+}
+
 /// Whether the title's commands can be called (P1/P2 hook ready).
 fn title_ready() -> bool {
     #[cfg(windows)]
@@ -572,13 +589,13 @@ fn title_ready() -> bool {
 fn open(b: &Bench, at: route::At, now: Instant, start: Instant, presents: u64) -> Segment {
     #[cfg(windows)]
     if title_ready() {
-        title::want_camera(b.route.segs[at.seg].cam.map(|v| {
+        title::want_camera(b.route.segs[at.seg].cam.and_then(|v| {
             let v = &b.route.views[v];
-            title::Cam {
-                at: v.at,
+            Some(title::Cam {
+                at: resolve(v.rel, v.at)?,
                 towards: v.towards,
                 wide: v.wide,
-            }
+            })
         }));
     }
     if at.seg == 0
