@@ -675,8 +675,173 @@ pub fn lost(call: &'static str) {
     LOST.store(true, Ordering::Release);
 }
 
+/// What the submitter adds to a fault report (its timelines and held
+/// queues); set by `Submitter::new`. It must not block: the thread that hit
+/// the loss may hold the submitter's lock.
+pub type FaultDump = Box<dyn Fn() -> String + Send + Sync>;
+
+static FAULT_DUMP: OnceLock<FaultDump> = OnceLock::new();
+
+/// Registers the submitter's part of the fault report (once).
+pub fn set_fault_dump(d: FaultDump) {
+    let _ = FAULT_DUMP.set(d);
+}
+
+/// One reported fault address: its kind (`VkDeviceFaultAddressTypeEXT`),
+/// address and precision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FaultAddress {
+    pub kind: i32,
+    pub address: u64,
+    pub precision: u64,
+}
+
+/// The fault report's text (core review L1; BRINGUP rungs 0-2): the
+/// driver's description, its fault addresses (as ranges: the precision is
+/// a power of two the address is rounded to), vendor records, the vendor
+/// binary's size, and the submitter's dump.
+pub fn describe_fault(
+    description: &str,
+    addresses: &[FaultAddress],
+    vendor: &[(String, u64, u64)],
+    binary_bytes: u64,
+    dump: Option<&str>,
+) -> String {
+    use std::fmt::Write;
+    let mut out = format!("victory-vk: device fault: {description}\n");
+    for a in addresses {
+        let kind = match a.kind {
+            1 => "read invalid",
+            2 => "write invalid",
+            3 => "execute invalid",
+            4 => "instruction pointer unknown",
+            5 => "instruction pointer invalid",
+            6 => "instruction pointer fault",
+            _ => "none",
+        };
+        let p = a.precision.max(1);
+        let lo = a.address & !(p - 1);
+        let _ = writeln!(
+            out,
+            "  address {kind}: {lo:#x}..{:#x}",
+            lo.saturating_add(p)
+        );
+    }
+    for (d, code, data) in vendor {
+        let _ = writeln!(out, "  vendor: {d} code {code:#x} data {data:#x}");
+    }
+    if binary_bytes > 0 {
+        let _ = writeln!(out, "  vendor binary: {binary_bytes} bytes (not kept)");
+    }
+    match dump {
+        Some(d) => out.push_str(d),
+        None => out.push_str("  (no submitter dump)\n"),
+    }
+    out
+}
+
+fn c_text(raw: &[std::ffi::c_char]) -> String {
+    let bytes: Vec<u8> = raw
+        .iter()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c as u8)
+        .collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Asks the driver for the fault (VK_EXT_device_fault) and writes the
+/// report with the submitter's dump. Never panics: a failure to ask is part
+/// of the report.
 fn report_fault() {
-    todo!("vk-lead: vkGetDeviceFaultInfoEXT, NV checkpoints, in-flight submissions")
+    let Some(src) = FAULT_SOURCE.get() else {
+        return;
+    };
+    let (desc, addrs, vendor, binary) = match &src.fault {
+        None => (
+            "no VK_EXT_device_fault on this device".to_string(),
+            vec![],
+            vec![],
+            0,
+        ),
+        Some(f) => query_fault(&src.device, f),
+    };
+    let dump = FAULT_DUMP.get().map(|d| d());
+    eprint!(
+        "{}",
+        describe_fault(&desc, &addrs, &vendor, binary, dump.as_deref())
+    );
+}
+
+type FaultInfo = (String, Vec<FaultAddress>, Vec<(String, u64, u64)>, u64);
+
+fn query_fault(device: &ash::Device, f: &ash::ext::device_fault::Device) -> FaultInfo {
+    let get = f.fp().get_device_fault_info_ext;
+    let mut counts = vk::DeviceFaultCountsEXT::default();
+    // SAFETY: the first call fills the counts only (null info).
+    let r = unsafe { get(device.handle(), &mut counts, std::ptr::null_mut()) };
+    if r != vk::Result::SUCCESS && r != vk::Result::INCOMPLETE {
+        return (
+            format!("vkGetDeviceFaultInfoEXT (counts): {r:?}"),
+            vec![],
+            vec![],
+            0,
+        );
+    }
+    let binary = counts.vendor_binary_size;
+    // The vendor binary isn't kept (nothing of it is read here).
+    counts.vendor_binary_size = 0;
+    let mut addr =
+        vec![vk::DeviceFaultAddressInfoEXT::default(); counts.address_info_count as usize];
+    let mut vend = vec![vk::DeviceFaultVendorInfoEXT::default(); counts.vendor_info_count as usize];
+    let mut info = vk::DeviceFaultInfoEXT {
+        p_address_infos: addr.as_mut_ptr(),
+        p_vendor_infos: vend.as_mut_ptr(),
+        ..Default::default()
+    };
+    // SAFETY: the arrays have the counts' lengths and outlive the call; the
+    // binary size is 0, so no binary pointer is read.
+    let r = unsafe { get(device.handle(), &mut counts, &mut info) };
+    if r != vk::Result::SUCCESS && r != vk::Result::INCOMPLETE {
+        return (
+            format!("vkGetDeviceFaultInfoEXT: {r:?}"),
+            vec![],
+            vec![],
+            binary,
+        );
+    }
+    addr.truncate(counts.address_info_count as usize);
+    vend.truncate(counts.vendor_info_count as usize);
+    (
+        c_text(&info.description),
+        addr.iter()
+            .map(|a| FaultAddress {
+                kind: a.address_type.as_raw(),
+                address: a.reported_address,
+                precision: a.address_precision,
+            })
+            .collect(),
+        vend.iter()
+            .map(|v| {
+                (
+                    c_text(&v.description),
+                    v.vendor_fault_code,
+                    v.vendor_fault_data,
+                )
+            })
+            .collect(),
+        binary,
+    )
+}
+
+/// Tests: the report a live device gives now (no fault: an empty report).
+#[cfg(test)]
+pub(crate) fn fault_report_now() -> Option<String> {
+    let src = FAULT_SOURCE.get()?;
+    let (desc, addrs, vendor, binary) = match &src.fault {
+        None => return None,
+        Some(f) => query_fault(&src.device, f),
+    };
+    Some(describe_fault(&desc, &addrs, &vendor, binary, None))
 }
 
 pub fn is_lost() -> bool {
@@ -692,6 +857,57 @@ mod tests {
     use super::*;
     use vk::AccessFlags2 as A;
     use vk::PipelineStageFlags2 as S;
+
+    #[test]
+    fn vk_cpu_a_fault_report_names_ranges_vendor_records_and_the_dump() {
+        // Core review L1 (Neon 1.1): the first device loss writes a report
+        // instead of panicking on a todo!.
+        let r = describe_fault(
+            "page fault",
+            &[
+                FaultAddress {
+                    kind: 1,
+                    address: 0x1234_5678,
+                    precision: 0x1000,
+                },
+                FaultAddress {
+                    kind: 6,
+                    address: 0x40,
+                    precision: 0,
+                },
+            ],
+            &[("mmu".into(), 0x7, 0x99)],
+            4096,
+            Some("  queue 0 handed 9 completed 7\n"),
+        );
+        assert!(r.contains("device fault: page fault"), "{r}");
+        assert!(
+            r.contains("address read invalid: 0x12345000..0x12346000"),
+            "{r}"
+        );
+        assert!(
+            r.contains("address instruction pointer fault: 0x40..0x41"),
+            "{r}"
+        );
+        assert!(r.contains("vendor: mmu code 0x7 data 0x99"), "{r}");
+        assert!(r.contains("vendor binary: 4096 bytes"), "{r}");
+        assert!(r.ends_with("queue 0 handed 9 completed 7\n"), "{r}");
+        assert!(describe_fault("x", &[], &[], 0, None).contains("no submitter dump"));
+    }
+
+    #[test]
+    fn vk_gpu_asking_a_live_device_for_its_fault_gives_an_empty_report() {
+        // Core review L1: the query itself is sound (VVL clean) on a device
+        // that has no fault.
+        let Some(k) = crate::testkit::Kit::for_test() else {
+            return;
+        };
+        if let Some(r) = fault_report_now() {
+            assert!(!r.contains("address"), "{r}");
+            assert!(!r.contains("vkGetDeviceFaultInfoEXT"), "{r}");
+        }
+        k.vvl_check().unwrap();
+    }
 
     #[test]
     fn vk_cpu_states_are_the_headers() {

@@ -170,6 +170,9 @@ impl Backend {
             engine.clone(),
             sparse.clone(),
         )));
+        // The ring recycles as the timelines advance; lists' upload tickets
+        // commit at their epochs (core review L18 / M1).
+        submit.set_staging(staging.clone());
         Ok(Backend {
             dev,
             engine,
