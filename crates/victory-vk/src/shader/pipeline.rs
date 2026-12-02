@@ -792,18 +792,18 @@ impl CompilePool {
     }
 
     /// Moves `t`'s first-pipeline job ahead of every other queued job: a
-    /// recording on a title thread is waiting for it. `false` if it is not
-    /// queued (being made, made, or an optimising link only).
-    pub fn hurry(&self, t: Ticket) -> bool {
+    /// recording on a title thread is waiting for it. Its place in the
+    /// first-pipeline queue it left (0: next), or `None` if it is not queued
+    /// (being made, made, or an optimising link only).
+    pub fn hurry(&self, t: Ticket) -> Option<usize> {
         let sh = &self.shared;
         let mut q = lock(&sh.queues);
-        let Some(job) = take_ticket(&mut q.fast, t.0, Job::ticket) else {
-            return false;
-        };
+        let at = q.fast.iter().position(|j| j.ticket() == t.0)?;
+        let job = take_ticket(&mut q.fast, t.0, Job::ticket)?;
         q.urgent.push_back(job);
         drop(q);
         sh.work.notify_one();
-        true
+        Some(at)
     }
 
     /// Blocks until `t` is made (for warm / tests; never on a title thread).

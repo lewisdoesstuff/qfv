@@ -1600,6 +1600,10 @@ enum Wait {
 fn wait_ticket(b: &Backend, ticket: Ticket) -> Result<Pipeline, Wait> {
     let start = Instant::now();
     let mut waited = false;
+    // Where the hurried ticket stood in the queue (main 12-02: a wait over
+    // 1 s is logged with it, to judge hurrying against deferring the draw).
+    let mut place = None;
+    let mut said = false;
     loop {
         match b.compile.get(ticket) {
             Some(Ok(p)) => {
@@ -1607,6 +1611,14 @@ fn wait_ticket(b: &Backend, ticket: Ticket) -> Result<Pipeline, Wait> {
                     let us = start.elapsed().as_micros() as u64;
                     count(C::Waits, 1);
                     count_longest(us);
+                    if said {
+                        tracing::warn!(
+                            ticket = ticket.0,
+                            queued_at = ?place,
+                            ms = us / 1000,
+                            "vk: a recording's pipeline came after a long wait"
+                        );
+                    }
                 }
                 return Ok(p);
             }
@@ -1614,9 +1626,17 @@ fn wait_ticket(b: &Backend, ticket: Ticket) -> Result<Pipeline, Wait> {
             None => {
                 if !waited {
                     // Ahead of the title's boot-time pipelines (run 1114).
-                    b.compile.hurry(ticket);
+                    place = b.compile.hurry(ticket);
                 }
                 waited = true;
+                if !said && start.elapsed() >= Duration::from_secs(1) {
+                    said = true;
+                    tracing::warn!(
+                        ticket = ticket.0,
+                        queued_at = ?place,
+                        "vk: a recording has waited 1 s for a pipeline (a title thread)"
+                    );
+                }
                 if start.elapsed() >= TICKET_LIMIT {
                     count(C::Waits, 1);
                     count_longest(start.elapsed().as_micros() as u64);
@@ -2083,6 +2103,19 @@ mod tests {
     }
 
     /// In the child: the vk backend exists, and the arena glue is attached.
+    // vk-lead 12-02 (rung 1, run 1114): the vk backend gives the translator its host wave (the
+    // card's widest subgroup), as the D3D12 host does at its device; it was 0 under vk, so console
+    // wave64 compute programs never got their 32-lane forms. Fails on the code before (0).
+    #[test]
+    fn gpu_vk_the_backend_gives_the_translator_its_host_wave() {
+        if !in_vk("gpu_vk_the_backend_gives_the_translator_its_host_wave") {
+            return;
+        }
+        backend();
+        let lanes = crate::host::HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(lanes == 32 || lanes == 64, "host wave {lanes}");
+    }
+
     fn backend() -> &'static Backend {
         crate::vk_arenas::register();
         crate::backend::vk().expect("the vk backend is made in the child")
