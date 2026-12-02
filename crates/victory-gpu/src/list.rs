@@ -182,13 +182,27 @@ pub(crate) fn begin_as_for_test(this: This, recording: bool) {
 
 /// A block of upload memory (`allocate_upload`), kept by its list until
 /// its submission has run or its reset.
-pub(crate) struct Upload(#[allow(dead_code)] Vec<u8>);
+/// Under vk the block is the title heap's (`heap`: its address, WP-M18),
+/// below 2^40 and homed for the card; it goes back there when dropped.
+pub(crate) struct Upload {
+    #[allow(dead_code)]
+    block: Vec<u8>,
+    #[allow(dead_code)]
+    heap: Option<u64>,
+}
 
-/// Diagnostics: the block is gone (`crate::upload_watch`).
-#[cfg(all(windows, feature = "diagnostics"))]
 impl Drop for Upload {
     fn drop(&mut self) {
-        crate::upload_watch::freed(self.0.as_ptr() as usize);
+        // Diagnostics: the block is gone (`crate::upload_watch`).
+        #[cfg(all(windows, feature = "diagnostics"))]
+        crate::upload_watch::freed(
+            self.heap
+                .map_or(self.block.as_ptr() as usize, |a| a as usize),
+        );
+        #[cfg(all(windows, feature = "vk"))]
+        if let Some(at) = self.heap {
+            crate::vk_heap::free(at);
+        }
     }
 }
 
@@ -2185,6 +2199,28 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
     #[cfg(all(windows, feature = "vk"))]
     if crate::vk_tex::active() {
         crate::vk_tex::note_allocate_upload(size);
+        // The title heap's memory, below 2^40 and homed (WP-M18); zero as
+        // the vector would be.
+        if let Some(b) = crate::vk_heap::alloc(size, align as u64, crate::vk_heap::Purpose::Buffer)
+        {
+            if !b.fresh {
+                // SAFETY: the heap handed out `size` bytes at `b.at`.
+                unsafe { (b.at as *mut u8).write_bytes(0, size as usize) };
+            }
+            crate::vk_heap::note(crate::vk_heap::Probe::AllocateUpload, size, b.at, 0, true);
+            #[cfg(feature = "diagnostics")]
+            crate::upload_watch::made(b.at as usize, (b.at + b.len) as usize, this as usize);
+            // SAFETY: the title passes one of our lists.
+            let uploads = unsafe { &(*this.cast::<List>()).uploads };
+            uploads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(Upload {
+                    block: Vec::new(),
+                    heap: Some(b.at),
+                });
+            return b.at as *mut u8;
+        }
     }
     let mut block = vec![0u8; len];
     let start = block.as_mut_ptr();
@@ -2198,7 +2234,7 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
     uploads
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push(Upload(block));
+        .push(Upload { block, heap: None });
     at
 }
 

@@ -1,0 +1,1080 @@
+//! Title-visible memory under the Vulkan backend (`VICTORY_BACKEND=vk`):
+//! package WP-M18 (vk-mem). Spec: victory-notes/vk/mem-M18-high-band.md.
+//!
+//! # Why
+//!
+//! Memory the title gets from `XMemAllocDefault` (and `Memory::new` for heaps,
+//! `allocate_upload`) lay in the Rust heap, above 2^41, and nothing told the
+//! arena glue about it, so a buffer there resolved to `Miss::Homeless` and the
+//! card couldn't read it (run 1117: copy sources and descriptors at 0x201…).
+//! Those addresses also break the 40-bit rule (research §2a).
+//!
+//! # What
+//!
+//! Under vk, those paths allocate from regions reserved once in
+//! `[2^37, 2^40)` (above the class B window, below 2^40), one per
+//! [`Purpose`], carved into slabs of [`SLAB`] bytes. Each slab is committed
+//! whole and reported to the glue as one class A reservation
+//! (`Arenas::on_reserved` + `on_committed`), so the glue's lazy `HostImport`
+//! covers it once, with no growth churn. A block bigger than [`DEDICATED`]
+//! gets a reservation of its own. Buffers and other memory live in separate
+//! slabs, so naming a buffer never pins the texture bytes of another
+//! allocation. A freed block returns to its slab's free list only once the
+//! card has passed the epoch of the free ([`Later::after_latest`], over
+//! `Retire::after`); a dedicated block's home goes at once and its import is
+//! retired at that epoch.
+//!
+//! # The CPU's writes
+//!
+//! Nothing under vk fed the engine's write log with the CPU's writes to
+//! class A memory (only DirectStorage and copy-back call `Engine::record`;
+//! the D3D12 write watch doesn't run), so a texture whose source bytes are
+//! class A never learned they changed. The `Other` region (where textures
+//! live) is reserved with `MEM_WRITE_WATCH`; [`harvest_writes`], once per
+//! `ExecuteCommandLists` on the title thread, reads and resets the watch over
+//! its used extent and tells the engine which textures lie over the written
+//! pages (`Engine::mark_textures`).
+//!
+//! Everything that needs the OS or the card goes through [`Space`] and
+//! [`Later`], so the allocator runs on the CPU against fakes.
+
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::Instant;
+
+use crate::vk_arenas::{Arenas, POOL_END};
+
+/// The regions are reserved inside `[REGION_LOWEST, REGION_HIGHEST)`: above
+/// the class B pool window `[0, 2^37)`, below the 40-bit line.
+pub(crate) const REGION_LOWEST: u64 = POOL_END;
+pub(crate) const REGION_HIGHEST: u64 = 1 << 40;
+/// Address space reserved once per region (`VICTORY_VK_HEAP_RESERVE_GB`).
+pub(crate) const RESERVE: u64 = 32 << 30;
+/// A slab: committed whole, one class A reservation (`VICTORY_VK_HEAP_SLAB_MB`).
+pub(crate) const SLAB: u64 = 32 << 20;
+/// A block over this gets its own reservation (`VICTORY_VK_HEAP_DEDICATED_MB`).
+pub(crate) const DEDICATED: u64 = 8 << 20;
+/// What the OS and the glue's reservations are made in.
+const PAGE64: u64 = 64 << 10;
+/// What a slab is reported to the glue as: committed class A (the title's
+/// own bits for it).
+const A_PROTECT: u32 = 0x2004;
+const A_COMMIT: u32 = 0x3000;
+/// Logged in full: the first this many events of a kind.
+const LOGGED: u32 = 16;
+/// The OS's `MEM_WRITE_WATCH` (a reservation allocation type) and
+/// `WRITE_WATCH_FLAG_RESET` (`GetWriteWatch`: clear what was read).
+const MEM_WRITE_WATCH: u32 = 0x20_0000;
+const WRITE_WATCH_FLAG_RESET: u32 = 1;
+
+/// What a block is for. The card names `Buffer` memory (and imports its
+/// slab); `Other` (textures, unknown callers) is never named as a buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Purpose {
+    Buffer,
+    Other,
+}
+
+impl Purpose {
+    fn index(self) -> usize {
+        match self {
+            Purpose::Buffer => 0,
+            Purpose::Other => 1,
+        }
+    }
+}
+
+/// A block handed out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Block {
+    pub at: u64,
+    /// Bytes: the size asked, rounded up to the alignment asked (at least 16).
+    pub len: u64,
+    /// The pages were never used before, so they are zero: the caller may
+    /// skip zeroing. A reused block is not fresh.
+    pub fresh: bool,
+}
+
+/// Address space and commit, the OS side (a fake in tests).
+pub(crate) trait Space: Send + Sync + 'static {
+    /// Reserves `len` bytes (64 KiB aligned) inside `[lowest, highest)`;
+    /// `watch`: with write watching (`MEM_WRITE_WATCH`).
+    fn reserve(&self, len: u64, lowest: u64, highest: u64, watch: bool) -> Option<u64>;
+    /// Commits `[at, at + len)` of what `reserve` gave; `false` on failure.
+    fn commit(&self, at: u64, len: u64) -> bool;
+    /// Decommits `[at, at + len)`.
+    fn decommit(&self, at: u64, len: u64);
+    /// The runs of pages written inside `[at, at + len)` (a watched
+    /// reservation) since the last call, as `(start, bytes)`, adjacent pages
+    /// merged; the watch is reset.
+    fn take_dirty(&self, at: u64, len: u64, out: &mut Vec<(u64, u64)>);
+}
+
+/// "After the card is past everything submitted so far", the card side.
+pub(crate) trait Later: Send + Sync + 'static {
+    /// Runs `f` once the epoch that is the latest submitted now has passed.
+    fn after_latest(&self, f: Box<dyn FnOnce() + Send>);
+}
+
+/// Live counters (what is held now) and all-time ones (`allocs`, `frees`,
+/// `refused`, `foreign_frees`, `fresh`, `harvest_*`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HeapCounters {
+    pub allocs: u64,
+    pub frees: u64,
+    /// Bytes of blocks not freed (a freed block leaves this at once, before
+    /// it is reusable).
+    pub live_bytes: u64,
+    /// Slabs and their bytes.
+    pub slabs: u64,
+    pub slab_bytes: u64,
+    /// Dedicated reservations held, and their bytes.
+    pub dedicated: u64,
+    pub dedicated_bytes: u64,
+    /// Frees waiting for the card.
+    pub pending_frees: u64,
+    /// Allocations refused for want of room (the caller used the Rust heap).
+    pub refused: u64,
+    /// `free` calls for an address inside a region that isn't a live block.
+    pub foreign_frees: u64,
+    /// Allocations whose pages were fresh (zeroing skipped).
+    pub fresh: u64,
+    /// `harvest_writes` calls that found written pages, the runs and pages.
+    pub harvest_calls: u64,
+    pub harvest_runs: u64,
+    pub harvest_pages: u64,
+}
+
+/// Where a title allocation path gets its memory under vk (`route`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Path {
+    /// `XMemAllocDefault`, the general path, with the title's allocation
+    /// `attributes` and the purpose a caller set on this thread
+    /// ([`with_purpose`]: `for_resource` around the title's hook).
+    XMemAllocDefault {
+        attributes: u64,
+        purpose: Option<Purpose>,
+    },
+    /// `XMemAllocDefault` with the 32-bit attribute (an `XMemVirtualAlloc`).
+    XMemAlloc32Bit,
+    /// `create_heap`'s `Memory::new`.
+    CreateHeap,
+    /// `allocate_upload`.
+    AllocateUpload,
+    /// Descriptor heap memory (`Memory::zeroed`): the card reads vk's own.
+    DescriptorHeap,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Route {
+    /// From the region, for this purpose.
+    Region(Purpose),
+    /// As before (the Rust heap, or `XMemVirtualAlloc`).
+    Rust,
+}
+
+/// The memory type of XMem allocation attributes: bits 29-32 (`xmem.h`,
+/// `XALLOC_ATTRIBUTES`: object type 0-13, page size 14-15, allocator id
+/// 16-23, alignment 24-28, memory type 29-32, 32-bit mapping 33).
+pub(crate) fn memory_type(attributes: u64) -> u32 {
+    (attributes >> 29 & 0xf) as u32
+}
+
+/// Whether a memory type is a graphics type (`XALLOC_MEMTYPE_GRAPHICS_*`:
+/// 1 to 6 and 0xA to 0xC): memory the card may be handed. Not the cacheable
+/// CPU heap (0) and not physical memory (7 to 9).
+pub(crate) fn is_graphics_type(memory_type: u32) -> bool {
+    matches!(memory_type, 1..=6 | 0xa..=0xc)
+}
+
+/// Bit 33 of the attributes: a 32-bit address (an `XMemVirtualAlloc`).
+const ADDRESS_32BIT: u64 = 1 << 33;
+
+/// Which paths use the region: only memory the card can name, and only under
+/// vk. `XMemAllocDefault` is most of the title's CPU heap, which the card
+/// never sees: it takes the region only for a caller that says what it is for
+/// ([`with_purpose`]: `for_resource`), or when the attributes name a graphics
+/// memory type (then `Other`: written by the CPU, perhaps textures'). All the
+/// rest stays in the Rust heap.
+pub(crate) fn route(path: Path, vk: bool) -> Route {
+    if !vk {
+        return Route::Rust;
+    }
+    match path {
+        Path::XMemAllocDefault {
+            attributes,
+            purpose,
+        } => match purpose {
+            _ if attributes & ADDRESS_32BIT != 0 => Route::Rust,
+            Some(p) => Route::Region(p),
+            None if is_graphics_type(memory_type(attributes)) => Route::Region(Purpose::Other),
+            None => Route::Rust,
+        },
+        Path::CreateHeap | Path::AllocateUpload => Route::Region(Purpose::Buffer),
+        Path::XMemAlloc32Bit | Path::DescriptorHeap => Route::Rust,
+    }
+}
+
+/// Sizes and limits; the defaults are the constants, the global heap reads
+/// the environment.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Config {
+    pub reserve: u64,
+    pub slab: u64,
+    pub dedicated: u64,
+}
+
+impl Default for Config {
+    fn default() -> Config {
+        Config {
+            reserve: RESERVE,
+            slab: SLAB,
+            dedicated: DEDICATED,
+        }
+    }
+}
+
+impl Config {
+    fn from_env() -> Config {
+        fn knob(name: &str, unit: u64, default: u64) -> u64 {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|&v| v > 0)
+                .map_or(default, |v| v.saturating_mul(unit))
+        }
+        let d = Config::default();
+        let slab = knob("VICTORY_VK_HEAP_SLAB_MB", 1 << 20, d.slab).next_multiple_of(PAGE64);
+        Config {
+            reserve: knob("VICTORY_VK_HEAP_RESERVE_GB", 1 << 30, d.reserve)
+                .next_multiple_of(PAGE64),
+            slab,
+            dedicated: knob("VICTORY_VK_HEAP_DEDICATED_MB", 1 << 20, d.dedicated).min(slab),
+        }
+    }
+}
+
+/// Adds `[start, start + len)` to a map of disjoint free ranges, merging
+/// what touches it.
+fn insert_free(free: &mut BTreeMap<u64, u64>, start: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
+    let (mut start, mut end) = (start, start + len);
+    if let Some((&s, &l)) = free.range(..=start).next_back()
+        && s + l >= start
+    {
+        free.remove(&s);
+        start = s;
+        end = end.max(s + l);
+    }
+    while let Some((&s, &l)) = free.range(start..).next()
+        && s <= end
+    {
+        free.remove(&s);
+        end = end.max(s + l);
+    }
+    free.insert(start, end - start);
+}
+
+/// The first place in `free` for `len` bytes aligned to `align`: taken out of
+/// it, the rest left. The aligned address.
+fn take_free(free: &mut BTreeMap<u64, u64>, len: u64, align: u64) -> Option<u64> {
+    let (s, l, a) = free.iter().find_map(|(&s, &l)| {
+        let a = s.next_multiple_of(align);
+        (a + len <= s + l).then_some((s, l, a))
+    })?;
+    free.remove(&s);
+    if a > s {
+        free.insert(s, a - s);
+    }
+    if a + len < s + l {
+        free.insert(a + len, s + l - a - len);
+    }
+    Some(a)
+}
+
+/// One address-space region (a purpose's): reserved once, carved from `cursor`.
+struct Region {
+    base: u64,
+    len: u64,
+    /// The first address never carved.
+    cursor: u64,
+    /// Ranges carved and given back (freed dedicated blocks), merged.
+    free: BTreeMap<u64, u64>,
+}
+
+struct Slab {
+    at: u64,
+    purpose: Purpose,
+    /// Free ranges inside the slab (freed blocks the card is past, and gaps).
+    free: BTreeMap<u64, u64>,
+    /// The first byte never handed out: `[bump, at + slab)` is fresh.
+    bump: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Slab(usize),
+    Dedicated,
+}
+
+#[derive(Clone, Copy)]
+struct Live {
+    len: u64,
+    /// The reservation's bytes (dedicated).
+    res: u64,
+    kind: Kind,
+    purpose: Purpose,
+}
+
+#[derive(Default)]
+struct State {
+    regions: [Option<Region>; 2],
+    slabs: Vec<Slab>,
+    live: HashMap<u64, Live>,
+    counters: HeapCounters,
+    refused_logged: u32,
+}
+
+impl State {
+    fn region_of(&self, at: u64) -> bool {
+        self.regions
+            .iter()
+            .flatten()
+            .any(|r| at >= r.base && at < r.base + r.len)
+    }
+
+    /// `len` bytes aligned to `align` from a slab of `purpose`: the free
+    /// lists first (any slab), then a slab's fresh end.
+    fn take_from_slabs(
+        &mut self,
+        purpose: Purpose,
+        len: u64,
+        align: u64,
+        slab: u64,
+    ) -> Option<Block> {
+        let mut found = self
+            .slabs
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, s)| s.purpose == purpose)
+            .find_map(|(i, s)| take_free(&mut s.free, len, align).map(|at| (i, at, false)));
+        if found.is_none() {
+            found = self
+                .slabs
+                .iter_mut()
+                .enumerate()
+                .filter(|(_, s)| s.purpose == purpose)
+                .find_map(|(i, s)| {
+                    let a = s.bump.next_multiple_of(align);
+                    (a + len <= s.at + slab).then(|| {
+                        if a > s.bump {
+                            insert_free(&mut s.free, s.bump, a - s.bump);
+                        }
+                        s.bump = a + len;
+                        (i, a, true)
+                    })
+                });
+        }
+        let (i, at, fresh) = found?;
+        self.live.insert(
+            at,
+            Live {
+                len,
+                res: 0,
+                kind: Kind::Slab(i),
+                purpose,
+            },
+        );
+        self.counters.allocs += 1;
+        self.counters.live_bytes += len;
+        self.counters.fresh += u64::from(fresh);
+        Some(Block { at, len, fresh })
+    }
+
+    /// A range of `len` bytes aligned to `align` from `purpose`'s region.
+    fn carve(&mut self, purpose: Purpose, len: u64, align: u64) -> Option<u64> {
+        let r = self.regions[purpose.index()].as_mut()?;
+        if let Some(at) = take_free(&mut r.free, len, align) {
+            return Some(at);
+        }
+        let a = r.cursor.next_multiple_of(align);
+        if a.checked_add(len)? > r.base + r.len {
+            return None;
+        }
+        if a > r.cursor {
+            insert_free(&mut r.free, r.cursor, a - r.cursor);
+        }
+        r.cursor = a + len;
+        Some(a)
+    }
+
+    fn give_back(&mut self, purpose: Purpose, at: u64, len: u64) {
+        if let Some(r) = self.regions[purpose.index()].as_mut() {
+            insert_free(&mut r.free, at, len);
+        }
+    }
+}
+
+struct Inner {
+    glue: Arc<Arenas>,
+    space: Arc<dyn Space>,
+    later: Arc<dyn Later>,
+    cfg: Config,
+    state: Mutex<State>,
+    /// Each region's `[base, end)`, `[0, 0)` until it is reserved: the
+    /// lock-free "is this ours?" every free asks first (a free of the title's
+    /// CPU memory takes no lock here).
+    bounds: [(AtomicU64, AtomicU64); 2],
+}
+
+impl Inner {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// An allocation refused: counted, the first few logged.
+    fn refuse(&self, why: &str, size: u64, purpose: Purpose) -> Option<Block> {
+        let mut st = self.lock();
+        st.counters.refused += 1;
+        if st.refused_logged < LOGGED {
+            st.refused_logged += 1;
+            tracing::error!(
+                size,
+                ?purpose,
+                "vk heap: an allocation was refused ({why}); it comes from the Rust heap and the card can't name it"
+            );
+        }
+        None
+    }
+
+    /// `purpose`'s region, reserved on first use.
+    fn ensure_region(&self, purpose: Purpose) -> bool {
+        let mut st = self.lock();
+        if st.regions[purpose.index()].is_some() {
+            return true;
+        }
+        let watch = purpose == Purpose::Other;
+        let Some(base) = self
+            .space
+            .reserve(self.cfg.reserve, REGION_LOWEST, REGION_HIGHEST, watch)
+        else {
+            return false;
+        };
+        tracing::info!(
+            base = format_args!("{base:#x}"),
+            gib = self.cfg.reserve >> 30,
+            ?purpose,
+            watch,
+            "vk heap: a region reserved below 2^40"
+        );
+        st.regions[purpose.index()] = Some(Region {
+            base,
+            len: self.cfg.reserve,
+            cursor: base,
+            free: BTreeMap::new(),
+        });
+        let (lo, hi) = &self.bounds[purpose.index()];
+        lo.store(base, Relaxed);
+        hi.store(base + self.cfg.reserve, Relaxed);
+        true
+    }
+
+    /// Reports `[at, at + len)` to the glue as one committed class A
+    /// reservation.
+    fn report(&self, at: u64, len: u64) {
+        self.glue
+            .on_reserved(at as usize, len as usize, A_PROTECT, A_COMMIT);
+        self.glue.on_committed(at as usize, len as usize);
+    }
+
+    /// A range of the region, committed and reported; `None` when there is
+    /// no room or the commit failed (nothing is held then).
+    fn make(&self, purpose: Purpose, len: u64, align: u64) -> Option<u64> {
+        if !self.ensure_region(purpose) {
+            return None;
+        }
+        let at = self.lock().carve(purpose, len, align)?;
+        if !self.space.commit(at, len) {
+            self.lock().give_back(purpose, at, len);
+            return None;
+        }
+        self.report(at, len);
+        Some(at)
+    }
+
+    fn alloc_slab(&self, len: u64, align: u64, purpose: Purpose) -> Option<Block> {
+        for _ in 0..2 {
+            if let Some(b) = self
+                .lock()
+                .take_from_slabs(purpose, len, align, self.cfg.slab)
+            {
+                return Some(b);
+            }
+            let Some(at) = self.make(purpose, self.cfg.slab, PAGE64) else {
+                return self.refuse("no room for a slab", len, purpose);
+            };
+            let mut st = self.lock();
+            st.slabs.push(Slab {
+                at,
+                purpose,
+                free: BTreeMap::new(),
+                bump: at,
+            });
+            st.counters.slabs += 1;
+            st.counters.slab_bytes += self.cfg.slab;
+        }
+        self.refuse("a fresh slab did not fit the block", len, purpose)
+    }
+
+    fn alloc_dedicated(&self, len: u64, align: u64, purpose: Purpose) -> Option<Block> {
+        let res = len.next_multiple_of(PAGE64);
+        let Some(at) = self.make(purpose, res, align.max(PAGE64)) else {
+            return self.refuse("no room for a dedicated block", len, purpose);
+        };
+        let mut st = self.lock();
+        st.live.insert(
+            at,
+            Live {
+                len,
+                res,
+                kind: Kind::Dedicated,
+                purpose,
+            },
+        );
+        st.counters.allocs += 1;
+        st.counters.live_bytes += len;
+        st.counters.dedicated += 1;
+        st.counters.dedicated_bytes += res;
+        st.counters.fresh += 1;
+        Some(Block {
+            at,
+            len,
+            fresh: true,
+        })
+    }
+}
+
+/// The allocator. One process-global instance serves the call sites
+/// ([`alloc`], [`free`]); tests build their own.
+pub(crate) struct Heap {
+    inner: Arc<Inner>,
+}
+
+impl Heap {
+    pub(crate) fn new(glue: Arc<Arenas>, space: Arc<dyn Space>, later: Arc<dyn Later>) -> Heap {
+        Heap::with_config(glue, space, later, Config::default())
+    }
+
+    pub(crate) fn with_config(
+        glue: Arc<Arenas>,
+        space: Arc<dyn Space>,
+        later: Arc<dyn Later>,
+        cfg: Config,
+    ) -> Heap {
+        Heap {
+            inner: Arc::new(Inner {
+                glue,
+                space,
+                later,
+                cfg,
+                state: Mutex::new(State::default()),
+                bounds: [const { (AtomicU64::new(0), AtomicU64::new(0)) }; 2],
+            }),
+        }
+    }
+
+    /// `size` bytes aligned to `align` (a power of two), or `None` (counted
+    /// as `refused`, logged): no room in the region or a failed commit.
+    pub(crate) fn alloc(&self, size: u64, align: u64, purpose: Purpose) -> Option<Block> {
+        let i = &*self.inner;
+        let align = align.max(16);
+        let len = align
+            .is_power_of_two()
+            .then(|| size.max(1).checked_next_multiple_of(align))
+            .flatten();
+        let Some(len) = len else {
+            return i.refuse("a size or alignment out of range", size, purpose);
+        };
+        // A block that is big, or needs more alignment than a slab can give
+        // without waste, has a reservation of its own.
+        if len > i.cfg.dedicated || align > i.cfg.slab / 4 {
+            i.alloc_dedicated(len, align, purpose)
+        } else {
+            i.alloc_slab(len, align, purpose)
+        }
+    }
+
+    /// Frees the block at `at`. `false`: not a live block of ours, nothing
+    /// done (counted as `foreign_frees` if it lies inside a region).
+    pub(crate) fn free(&self, at: u64) -> bool {
+        let i = &self.inner;
+        // The title's CPU memory, freed here too: no lock for it.
+        if !self.owns(at) {
+            return false;
+        }
+        let live = {
+            let mut st = i.lock();
+            let Some(live) = st.live.remove(&at) else {
+                if st.region_of(at) {
+                    st.counters.foreign_frees += 1;
+                }
+                return false;
+            };
+            st.counters.frees += 1;
+            st.counters.live_bytes -= live.len;
+            st.counters.pending_frees += 1;
+            live
+        };
+        let purpose = live.purpose;
+        let inner = self.inner.clone();
+        match live.kind {
+            Kind::Slab(s) => i.later.after_latest(Box::new(move || {
+                let mut st = inner.lock();
+                insert_free(&mut st.slabs[s].free, at, live.len);
+                st.counters.pending_frees -= 1;
+            })),
+            Kind::Dedicated => {
+                // The home goes now (no recorder is handed it again); its
+                // import is retired at the latest epoch, then the pages go.
+                i.glue.on_released(at, live.res);
+                i.later.after_latest(Box::new(move || {
+                    inner.space.decommit(at, live.res);
+                    let mut st = inner.lock();
+                    st.give_back(purpose, at, live.res);
+                    st.counters.dedicated -= 1;
+                    st.counters.dedicated_bytes -= live.res;
+                    st.counters.pending_frees -= 1;
+                }));
+            }
+        }
+        true
+    }
+
+    /// Whether `at` lies in a region (a block of ours, live or not).
+    pub(crate) fn owns(&self, at: u64) -> bool {
+        self.inner
+            .bounds
+            .iter()
+            .any(|(lo, hi)| at >= lo.load(Relaxed) && at < hi.load(Relaxed))
+    }
+
+    pub(crate) fn counters(&self) -> HeapCounters {
+        self.inner.lock().counters
+    }
+
+    /// The CPU's writes: reads and resets the write watch over the `Other`
+    /// region's used extent and marks the textures over the written pages
+    /// dirty (the engine reports them at the next submission). Returns the
+    /// pages found. Title thread, once per `ExecuteCommandLists`.
+    pub(crate) fn harvest_writes(&self) -> u64 {
+        let i = &self.inner;
+        let Some((base, len)) = i.lock().regions[Purpose::Other.index()]
+            .as_ref()
+            .map(|r| (r.base, r.cursor - r.base))
+        else {
+            return 0;
+        };
+        if len == 0 {
+            return 0;
+        }
+        let mut runs = Vec::new();
+        i.space.take_dirty(base, len, &mut runs);
+        if runs.is_empty() {
+            return 0;
+        }
+        let mut pages = 0;
+        for &(at, bytes) in &runs {
+            pages += bytes / 4096;
+            i.glue.mark_textures(at, bytes);
+        }
+        let mut st = i.lock();
+        st.counters.harvest_calls += 1;
+        st.counters.harvest_runs += runs.len() as u64;
+        st.counters.harvest_pages += pages;
+        pages
+    }
+}
+
+// ---- the process-global instance ----------------------------------------------------------
+
+thread_local! {
+    /// The purpose the next [`alloc`] on this thread is for.
+    static PURPOSE: Cell<Option<Purpose>> = const { Cell::new(None) };
+    /// The last block this thread got that was fresh (zero): `(at, len)`.
+    static FRESH: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
+}
+
+/// The purpose the next [`alloc`] on this thread is for (`for_resource`
+/// around the title's hook call): runs `f` with it set.
+pub(crate) fn with_purpose<R>(purpose: Purpose, f: impl FnOnce() -> R) -> R {
+    // "Fresh" counts only for a block allocated during this call: the title's
+    // hook may hand out a piece of a block it got earlier, with old bytes.
+    FRESH.with(|f| f.set(None));
+    let before = PURPOSE.with(|p| p.replace(Some(purpose)));
+    let r = f();
+    PURPOSE.with(|p| p.set(before));
+    r
+}
+
+/// The purpose set for this thread, if any (`Other` is the default).
+pub(crate) fn purpose_now() -> Option<Purpose> {
+    PURPOSE.with(Cell::get)
+}
+
+/// Whether `[at, at + len)` lies in the last block this thread allocated
+/// that was fresh: its bytes are zero, so a caller may skip zeroing them.
+pub(crate) fn fresh_covers(at: u64, len: u64) -> bool {
+    FRESH
+        .with(Cell::get)
+        .is_some_and(|(a, l)| at >= a && at + len <= a + l)
+}
+
+pub(crate) struct WinSpace;
+
+impl Space for WinSpace {
+    fn reserve(&self, len: u64, lowest: u64, highest: u64, watch: bool) -> Option<u64> {
+        use windows_sys::Win32::System::Memory as mem;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut requirements = mem::MEM_ADDRESS_REQUIREMENTS {
+            LowestStartingAddress: lowest as *mut std::ffi::c_void,
+            HighestEndingAddress: (highest - 1) as *mut std::ffi::c_void,
+            Alignment: 0,
+        };
+        let mut parameter = mem::MEM_EXTENDED_PARAMETER::default();
+        parameter.Anonymous1._bitfield = mem::MemExtendedParameterAddressRequirements as u64;
+        parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+        let kind = mem::MEM_RESERVE | if watch { MEM_WRITE_WATCH } else { 0 };
+        // SAFETY: a reservation at an address of the OS's choice inside the
+        // window; the parameter points at `requirements`, which outlives it.
+        let at = unsafe {
+            mem::VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                len as usize,
+                kind,
+                mem::PAGE_READWRITE,
+                &mut parameter,
+                1,
+            )
+        };
+        (!at.is_null()).then_some(at as u64)
+    }
+
+    fn commit(&self, at: u64, len: u64) -> bool {
+        use windows_sys::Win32::System::Memory as mem;
+        // SAFETY: inside a range `reserve` returned.
+        let p = unsafe {
+            mem::VirtualAlloc(
+                at as *const std::ffi::c_void,
+                len as usize,
+                mem::MEM_COMMIT,
+                mem::PAGE_READWRITE,
+            )
+        };
+        !p.is_null()
+    }
+
+    fn decommit(&self, at: u64, len: u64) {
+        use windows_sys::Win32::System::Memory as mem;
+        // SAFETY: inside a range `reserve` returned; nothing uses it (the
+        // card is past the free).
+        unsafe { mem::VirtualFree(at as *mut std::ffi::c_void, len as usize, mem::MEM_DECOMMIT) };
+    }
+
+    fn take_dirty(&self, at: u64, len: u64, out: &mut Vec<(u64, u64)>) {
+        use windows_sys::Win32::System::Memory as mem;
+        let end = at + len;
+        let mut start = at;
+        let mut found = [0usize; 1024];
+        while start < end {
+            let (mut count, mut granularity) = (found.len(), 0u32);
+            // SAFETY: inside a range reserved with `MEM_WRITE_WATCH`; the
+            // array has `count` entries.
+            let status = unsafe {
+                mem::GetWriteWatch(
+                    WRITE_WATCH_FLAG_RESET,
+                    start as *const std::ffi::c_void,
+                    (end - start) as usize,
+                    found.as_mut_ptr().cast(),
+                    &mut count,
+                    &mut granularity,
+                )
+            };
+            if status != 0 {
+                static LOGGED_ONCE: std::sync::Once = std::sync::Once::new();
+                LOGGED_ONCE.call_once(|| {
+                    tracing::error!(
+                        status,
+                        "vk heap: GetWriteWatch failed; CPU writes to textures' memory are not seen"
+                    );
+                });
+                return;
+            }
+            let page = u64::from(granularity.max(4096));
+            for &p in &found[..count] {
+                let p = p as u64;
+                match out.last_mut() {
+                    Some((s, l)) if *s + *l == p => *l += page,
+                    _ => out.push((p, page)),
+                }
+            }
+            if count < found.len() {
+                return;
+            }
+            start = found[count - 1] as u64 + page;
+        }
+    }
+}
+
+struct GlobalLater;
+
+impl Later for GlobalLater {
+    fn after_latest(&self, f: Box<dyn FnOnce() + Send>) {
+        crate::vk_arenas::global().after_latest(f);
+    }
+}
+
+static GLOBAL: OnceLock<Heap> = OnceLock::new();
+
+/// The process-global heap, over the real address space and the backend's
+/// `Retire`. Made on first use (a region is reserved on its first block).
+pub(crate) fn global() -> &'static Heap {
+    GLOBAL.get_or_init(|| {
+        crate::vk_arenas::register();
+        Heap::with_config(
+            crate::vk_arenas::global().clone(),
+            Arc::new(WinSpace),
+            Arc::new(GlobalLater),
+            Config::from_env(),
+        )
+    })
+}
+
+/// Call site (`XMemAllocDefault`, `create_heap`, `allocate_upload`): under
+/// vk only. The purpose is the argument.
+pub(crate) fn alloc(size: u64, align: u64, purpose: Purpose) -> Option<Block> {
+    let b = global().alloc(size, align, purpose);
+    FRESH.with(|f| f.set(b.filter(|b| b.fresh).map(|b| (b.at, b.len))));
+    b
+}
+
+/// Call site (`XMemFreeDefault`, `Upload::drop`): `true` if the block was
+/// ours (and is freed).
+pub(crate) fn free(at: u64) -> bool {
+    GLOBAL.get().is_some_and(|h| h.free(at))
+}
+
+/// Whether `at` lies in the title heap's regions (the probe).
+pub(crate) fn owns(at: u64) -> bool {
+    GLOBAL.get().is_some_and(|h| h.owns(at))
+}
+
+/// Call site (`ExecuteCommandLists`, with `vk_tex::title_entry`): the CPU's
+/// writes to the `Other` region, to the engine's texture index. Cheap when
+/// nothing was written.
+pub(crate) fn harvest_writes() {
+    let start = Instant::now();
+    if let Some(h) = GLOBAL.get() {
+        h.harvest_writes();
+    }
+    HARVEST.record(start.elapsed().as_micros() as u64);
+    tick();
+}
+
+/// Time spent in [`harvest_writes`]: calls, total and longest, in µs (the
+/// per-minute line; what the write watch costs the title thread).
+pub(crate) struct HarvestTimes {
+    calls: AtomicU64,
+    total_us: AtomicU64,
+    max_us: AtomicU64,
+}
+
+impl HarvestTimes {
+    pub(crate) const fn new() -> HarvestTimes {
+        HarvestTimes {
+            calls: AtomicU64::new(0),
+            total_us: AtomicU64::new(0),
+            max_us: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn record(&self, us: u64) {
+        self.calls.fetch_add(1, Relaxed);
+        self.total_us.fetch_add(us, Relaxed);
+        self.max_us.fetch_max(us, Relaxed);
+    }
+
+    /// `(calls, total µs, longest µs)`.
+    pub(crate) fn snapshot(&self) -> (u64, u64, u64) {
+        (
+            self.calls.load(Relaxed),
+            self.total_us.load(Relaxed),
+            self.max_us.load(Relaxed),
+        )
+    }
+}
+
+static HARVEST: HarvestTimes = HarvestTimes::new();
+
+/// The global instance's harvest times.
+pub(crate) fn harvest_times() -> (u64, u64, u64) {
+    HARVEST.snapshot()
+}
+
+// ---- diagnostics (the probe) ----------------------------------------------------------------
+
+/// A path memory comes through, for the probe.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Probe {
+    /// `XMemAllocDefault` answered from the region (a caller set a purpose,
+    /// or the attributes name a graphics memory type).
+    XMemRegion,
+    /// `XMemAllocDefault` the route sent to the Rust heap: the title's CPU
+    /// heap, as before. The probe shows what stays out of the region.
+    XMemRust,
+    /// `XMemAllocDefault` the route sent to the region and the heap refused.
+    XMemRefused,
+    /// What `for_resource` got back from the title's hook.
+    ForResource,
+    /// `create_heap`.
+    CreateHeap,
+    /// `allocate_upload`.
+    AllocateUpload,
+}
+
+const PROBES: [&str; 6] = [
+    "XMemAllocDefault to the region",
+    "XMemAllocDefault to the Rust heap",
+    "XMemAllocDefault refused by the region",
+    "for_resource",
+    "create_heap",
+    "allocate_upload",
+];
+
+/// `XMemAllocDefault` calls by memory type (bits 29-32) and where they went:
+/// the region, the Rust heap, refused.
+static TYPES: [[AtomicU64; 3]; 16] =
+    [const { [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)] }; 16];
+
+#[derive(Default)]
+struct PathStat {
+    calls: AtomicU64,
+    bytes: AtomicU64,
+    /// Of those, answered from the region.
+    region_calls: AtomicU64,
+    region_bytes: AtomicU64,
+    /// At or above 2^40 (the Rust heap's band).
+    high_calls: AtomicU64,
+    logged: AtomicU32,
+}
+
+static STATS: [PathStat; 6] = [const {
+    PathStat {
+        calls: AtomicU64::new(0),
+        bytes: AtomicU64::new(0),
+        region_calls: AtomicU64::new(0),
+        region_bytes: AtomicU64::new(0),
+        high_calls: AtomicU64::new(0),
+        logged: AtomicU32::new(0),
+    }
+}; 6];
+
+/// `(calls, bytes)` noted for `path` so far (tests, the minute line).
+pub(crate) fn probe_counts(path: Probe) -> (u64, u64) {
+    let s = &STATS[path as usize];
+    (s.calls.load(Relaxed), s.bytes.load(Relaxed))
+}
+
+/// Notes one allocation that came through `path`: `size` bytes at `at` with
+/// the title's `attributes` (0 where there are none); `region` if the heap
+/// answered. The first 16 per path are logged in full. Under vk only.
+pub(crate) fn note(path: Probe, size: u64, at: u64, attributes: u64, region: bool) {
+    let p = path as usize;
+    let s = &STATS[p];
+    s.calls.fetch_add(1, Relaxed);
+    s.bytes.fetch_add(size, Relaxed);
+    if region {
+        s.region_calls.fetch_add(1, Relaxed);
+        s.region_bytes.fetch_add(size, Relaxed);
+    }
+    if at >= REGION_HIGHEST {
+        s.high_calls.fetch_add(1, Relaxed);
+    }
+    if let Some(i) = match path {
+        Probe::XMemRegion => Some(0),
+        Probe::XMemRust => Some(1),
+        Probe::XMemRefused => Some(2),
+        _ => None,
+    } {
+        TYPES[memory_type(attributes) as usize][i].fetch_add(1, Relaxed);
+    }
+    // (A load first: after the first 16 a hot path pays no more contended adds.)
+    if s.logged.load(Relaxed) < LOGGED && s.logged.fetch_add(1, Relaxed) < LOGGED {
+        tracing::info!(
+            size,
+            attributes = format_args!("{attributes:#x}"),
+            memory_type = memory_type(attributes),
+            at = format_args!("{at:#x}"),
+            band = format_args!("{:#x}", at >> 32),
+            region,
+            in_resource = purpose_now().is_some(),
+            reservation = crate::vk_arenas::global().covers(at),
+            "vk heap probe: {}",
+            PROBES[p]
+        );
+    }
+}
+
+/// Once a minute, from the title's `ExecuteCommandLists`: the per-path
+/// counters, the heap's and the glue's.
+fn tick() {
+    static START: OnceLock<Instant> = OnceLock::new();
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = START.get_or_init(Instant::now).elapsed().as_secs();
+    let last = LAST.load(Relaxed);
+    if now < last + 60 || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let paths: Vec<String> = STATS
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            format!(
+                "{}: {} calls {} MB, {} from the region ({} MB), {} at or above 2^40",
+                PROBES[i],
+                s.calls.load(Relaxed),
+                s.bytes.load(Relaxed) >> 20,
+                s.region_calls.load(Relaxed),
+                s.region_bytes.load(Relaxed) >> 20,
+                s.high_calls.load(Relaxed),
+            )
+        })
+        .collect();
+    let heap = GLOBAL.get().map(Heap::counters).unwrap_or_default();
+    let glue = crate::vk_arenas::counters();
+    let types: Vec<String> = TYPES
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.iter().any(|c| c.load(Relaxed) > 0))
+        .map(|(i, t)| {
+            format!(
+                "type {i}: {}/{}/{}",
+                t[0].load(Relaxed),
+                t[1].load(Relaxed),
+                t[2].load(Relaxed)
+            )
+        })
+        .collect();
+    let (calls, total, max) = harvest_times();
+    tracing::info!(
+        "vk heap (per minute): {} | XMemAllocDefault by memory type (region/Rust/refused): {} | harvest: {calls} calls, {total} us total, {max} us longest | heap {heap:?} | glue imports {} ({} MB held)",
+        paths.join("; "),
+        types.join(", "),
+        glue.host_imports,
+        glue.host_import_bytes >> 20,
+    );
+}

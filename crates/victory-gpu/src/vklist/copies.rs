@@ -2852,4 +2852,84 @@ mod tests {
         }
         vvl_clean();
     }
+
+    // WP-M18 (vk-mem, 12-02; spec victory-notes/vk/mem-M18-high-band.md): a buffer to texture
+    // copy whose source is memory from the title heap (the region below 2^40, a class A slab),
+    // the case run 1117 skipped ("no card home") when the source lay in the Rust heap. The
+    // block is in the window, the card names it with no miss, the slab is imported once, the
+    // texels match, VVL clean. Passed on the card 12-02 (0.34 s).
+    #[test]
+    fn gpu_vk_buffer_to_texture_copy_from_heap_memory() {
+        const NAME: &str = "vklist::copies::tests::gpu_vk_buffer_to_texture_copy_from_heap_memory";
+        if crate::backend::selected() != crate::backend::Backend::Vk {
+            crate::test_child::run_in_child(
+                "vkcopies-heap",
+                &[NAME, "--exact"],
+                &[("VICTORY_BACKEND", "vk"), ("VICTORY_VK_VVL", "1")],
+                &format!("{NAME}: the backend is chosen once per process"),
+            );
+            return;
+        }
+        let b = backend();
+        let block = crate::vk_heap::alloc(0x1_0000, 0x1_0000, crate::vk_heap::Purpose::Buffer)
+            .expect("memory from the title heap");
+        assert!(
+            block.at >= 1 << 37 && block.at + 0x1_0000 <= 1 << 40,
+            "the block is below 2^40 and above the pool window: {:#x}",
+            block.at
+        );
+        let up_at = block.at as usize;
+        let word = |y: u32, x: u32| 0xc0 << 24 | y << 8 | x;
+        for y in 0..16 {
+            let row: Vec<u32> = (0..16).map(|x| word(y, x)).collect();
+            put_words(up_at + y as usize * 256, &row);
+        }
+        let up = buffer_at(up_at, 0x1_0000);
+        let tex = texture(Tex {
+            format: 28,
+            width: 16,
+            height: 16,
+            layers: 1,
+            mips: 1,
+            samples: 1,
+            flags: 0,
+        });
+        let missed = b.resolver.stats().missed();
+        let before = counts();
+        let a = allocator();
+        let l = new_list(a);
+        copy_texture(l, &sub(tex, 0), &placed(up, 0, 28, 16, 16, 256), None);
+        close(l);
+        run(&[l]);
+        let got = read_texture(
+            b,
+            tex,
+            Read {
+                width: 16,
+                height: 16,
+                ..COLOR
+            },
+        );
+        for (y, x) in [(0u32, 0u32), (5, 9), (15, 15)] {
+            let at = (y as usize * 16 + x as usize) * 4;
+            assert_eq!(
+                got[at..at + 4],
+                word(y, x).to_le_bytes(),
+                "texel ({x}, {y})"
+            );
+        }
+        let after = counts();
+        assert_eq!(after.uploads - before.uploads, 1);
+        assert_eq!(after.skipped, before.skipped, "nothing skipped");
+        assert_eq!(
+            b.resolver.stats().missed(),
+            missed,
+            "the card named the heap's memory without a miss"
+        );
+        for o in [l, a, up, tex] {
+            assert_eq!(release(o), 0);
+        }
+        assert!(crate::vk_heap::free(block.at));
+        vvl_clean();
+    }
 }

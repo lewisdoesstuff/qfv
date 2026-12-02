@@ -145,6 +145,9 @@ pub(crate) trait Card: Send + Sync + 'static {
     fn latest_epoch(&self) -> GpuEpoch;
     /// Frees the object `handle` once `last` has passed (through `Retire`).
     fn retire(&self, handle: u64, last: GpuEpoch);
+    /// Runs `f` once `last` has passed (`Retire::after`, on the watcher
+    /// thread). WP-M18: the title heap's deferred frees.
+    fn defer(&self, last: GpuEpoch, f: Box<dyn FnOnce() + Send>);
     /// `Backend.resolver.set_hook`; `false` if one was already installed.
     fn set_unbound_hook(&self, hook: UnboundHook) -> bool;
 }
@@ -252,6 +255,9 @@ impl Card for BackendCard {
             Some(Object::Bar(b)) => b.retire(&self.backend.dev, retire, last),
             None => {}
         }
+    }
+    fn defer(&self, last: GpuEpoch, f: Box<dyn FnOnce() + Send>) {
+        self.backend.submit.retire().after(last, f);
     }
     fn set_unbound_hook(&self, hook: UnboundHook) -> bool {
         self.backend.resolver.set_hook(hook)
@@ -983,6 +989,50 @@ impl Arenas {
 
     pub(crate) fn counters(&self) -> Counters {
         self.lock().counters
+    }
+
+    /// WP-M18: the title heap gave `[at, at + len)` back (a dedicated block):
+    /// the home goes now and the import is retired at the latest submitted
+    /// epoch, as for reuse. Nothing happens for addresses with no record.
+    pub(crate) fn on_released(&self, at: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        self.lock().remove_overlapping(at, at.saturating_add(len));
+    }
+
+    /// WP-M18: runs `f` once the card has passed everything submitted so far
+    /// (at once if there is no card yet: nothing was submitted). `f` runs on
+    /// the watcher thread, or here; the glue's lock is not held.
+    pub(crate) fn after_latest(&self, f: Box<dyn FnOnce() + Send>) {
+        let card = self.lock().card.clone();
+        match card {
+            Some(card) => {
+                let last = card.latest_epoch();
+                card.defer(last, f);
+            }
+            None => f(),
+        }
+    }
+
+    /// WP-M18: the bytes of every texture over `[at, at + len)` changed (the
+    /// CPU wrote them; the write watch saw it): `Engine::mark_textures`.
+    /// Without an engine yet, nothing: no texture exists to mark.
+    pub(crate) fn mark_textures(&self, at: u64, len: u64) {
+        let card = self.lock().card.clone();
+        if let Some(card) = card {
+            card.engine().mark_textures(Range::new(at, len));
+        }
+    }
+
+    /// Whether a recorded reservation covers `at` (a diagnostic: is this
+    /// address one the title reserved?).
+    pub(crate) fn covers(&self, at: u64) -> bool {
+        self.lock()
+            .reservations
+            .range(..=at)
+            .next_back()
+            .is_some_and(|(_, rec)| at < rec.end())
     }
 
     /// The recorded reservation that starts at `at`.

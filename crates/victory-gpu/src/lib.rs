@@ -222,6 +222,11 @@ mod vram_home;
 #[cfg(all(windows, feature = "vk"))]
 #[cfg_attr(not(test), allow(dead_code))]
 mod vk_arenas;
+// Title memory the card can name, allocated below 2^40 under vk (WP-M18,
+// vk-mem).
+#[cfg(all(windows, feature = "vk"))]
+#[cfg_attr(not(test), allow(dead_code))]
+mod vk_heap;
 // Textures of the Vulkan backend: conversion, table, retire, release hook
 // (P2b, vk-mem).
 #[cfg(all(windows, feature = "vk"))]
@@ -257,6 +262,83 @@ pub fn vk_placeholder_refused(len: usize) {
         vk_arenas::placeholder_refused(len);
     }
     let _ = len;
+}
+
+/// xmem's `XMemAllocDefault` (the general path, not the 32-bit one) under vk
+/// (WP-M18): `size` bytes aligned to `align` from the title heap, below 2^40
+/// and homed for the card; `None` under D3D12, or when the heap has no room
+/// (then xmem allocates as before and says so: [`vk_heap_fell_back`]).
+#[cfg(windows)]
+pub fn vk_heap_alloc(size: usize, align: usize, attributes: u64) -> Option<usize> {
+    #[cfg(feature = "vk")]
+    if vk_arenas::active() {
+        // Only graphics memory (or a caller that said what it is for) takes
+        // the title heap; the title's CPU heap stays where it was.
+        let vk_heap::Route::Region(purpose) = vk_heap::route(
+            vk_heap::Path::XMemAllocDefault {
+                attributes,
+                purpose: vk_heap::purpose_now(),
+            },
+            true,
+        ) else {
+            return None;
+        };
+        let b = vk_heap::alloc(size as u64, align as u64, purpose)?;
+        vk_heap::note(
+            vk_heap::Probe::XMemRegion,
+            size as u64,
+            b.at,
+            attributes,
+            true,
+        );
+        return Some(b.at as usize);
+    }
+    let _ = (size, align, attributes);
+    None
+}
+
+/// xmem: `XMemAllocDefault` under vk got `at` from the Rust heap: the route
+/// sent it there (the title's CPU heap) or the title heap refused it. Noted
+/// for the probe, apart.
+#[cfg(windows)]
+pub fn vk_heap_fell_back(size: usize, at: usize, attributes: u64) {
+    #[cfg(feature = "vk")]
+    if vk_arenas::active() {
+        let refused = matches!(
+            vk_heap::route(
+                vk_heap::Path::XMemAllocDefault {
+                    attributes,
+                    purpose: vk_heap::purpose_now(),
+                },
+                true,
+            ),
+            vk_heap::Route::Region(_)
+        );
+        vk_heap::note(
+            if refused {
+                vk_heap::Probe::XMemRefused
+            } else {
+                vk_heap::Probe::XMemRust
+            },
+            size as u64,
+            at as u64,
+            attributes,
+            false,
+        );
+    }
+    let _ = (size, at, attributes);
+}
+
+/// xmem's `XMemFreeDefault`: `true` if `at` was a block of the title heap
+/// (freed here); `false`: free it as before.
+#[cfg(windows)]
+pub fn vk_heap_free(at: usize) -> bool {
+    #[cfg(feature = "vk")]
+    if vk_arenas::active() {
+        return vk_heap::free(at as u64);
+    }
+    let _ = at;
+    false
 }
 #[cfg(windows)]
 pub mod writeback;
