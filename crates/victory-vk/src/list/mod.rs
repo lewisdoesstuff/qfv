@@ -1087,10 +1087,13 @@ impl Drop for Recorder {
     }
 }
 
-/// Begins `cb` for one use.
+/// Begins `cb`. Not one-time: D3D12 executes a closed list again until it
+/// is reset, even while an earlier execution is in flight (rung 0, run 1113:
+/// the title re-executes one list every frame), so a list's command buffers
+/// are submitted any number of times, also at once (`submit::Executable`).
 fn begin_cb(d: &ash::Device, cb: vk::CommandBuffer) -> Result<()> {
     let info =
-        vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::SIMULTANEOUS_USE);
     // SAFETY: `cb` is a fresh or reset buffer of a pool this thread owns.
     unsafe { d.begin_command_buffer(cb, &info) }.map_err(|r| Error::vk("vkBeginCommandBuffer", r))
 }
