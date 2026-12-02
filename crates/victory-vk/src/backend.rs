@@ -257,6 +257,13 @@ impl Backend {
         w.clone()
     }
 
+    /// The glue's release hook (P2b: dirty textures' re-uploads). Once
+    /// (`false` if already set); see `Submitter::set_release_hook` for the
+    /// locks it may take.
+    pub fn set_release_hook(&self, hook: crate::submit::ReleaseHook) -> bool {
+        self.submit.set_release_hook(hook)
+    }
+
     /// The title's flip: acquire, blit, present (`device::present`), then
     /// the pacing (R13: wait for frame N−2's epoch) and the bench's
     /// `presented()` hook (re-review 2 E2f: pacing lives here, not in the

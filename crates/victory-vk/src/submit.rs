@@ -554,7 +554,14 @@ struct Shared {
     arenas: Arc<CmdArenaPool>,
     writer: Arc<ValueWriter>,
     read: TitleRead,
-    on_release: Option<ReleaseHook>,
+    /// Set once (`Submitter::set_release_hook`, or `SubmitDeps::on_release`).
+    /// Runs under `st`: it may take the page table and sparse (after `st` in
+    /// the lock order), never a lock taken before `st` (the backend's own,
+    /// the glue's state) and never the submitter itself.
+    on_release: std::sync::OnceLock<ReleaseHook>,
+    /// Per queue: title items held there (holdback FIFO non-empty), stored
+    /// under `st` after every pump; `SubmitHandle::held` reads it lock-free.
+    held_now: [AtomicBool; 3],
     scratch: Arc<Mutex<Vec<Scratch>>>,
     stop: AtomicBool,
     /// Value waits on a fence's address read its slot (core review L6c).
@@ -653,6 +660,12 @@ impl Shared {
     /// Gives every queue's releasable head items to Vulkan, until nothing
     /// moves. A failure is kept: every later call returns it.
     fn pump(&self, st: &mut State) -> Result<()> {
+        let r = self.pump_batches(st);
+        self.publish_held(st);
+        r
+    }
+
+    fn pump_batches(&self, st: &mut State) -> Result<()> {
         self.check(st)?;
         let batches = st.core.pump(&mut |c| self.met(c));
         let mut r = Ok(());
@@ -665,6 +678,13 @@ impl Shared {
             st.failed.get_or_insert_with(|| e.to_string());
         }
         r
+    }
+
+    /// Stores each queue's "holds title work" for `SubmitHandle::held`.
+    fn publish_held(&self, st: &State) {
+        for (qi, f) in self.held_now.iter().enumerate() {
+            f.store(st.core.held(qi) > 0, Ordering::Release);
+        }
     }
 
     /// Hands one planned batch (the head items of queue `b.qi`, in order;
@@ -722,7 +742,7 @@ impl Shared {
             };
             let mut p = mem.before(dev, &refs, frame, &mut reserve)?;
             mem.record(d, pre, &p);
-            if let Some(h) = &self.on_release {
+            if let Some(h) = self.on_release.get() {
                 h(d, pre, &mut p);
             }
             binds_at = p.binds_at;
@@ -1107,7 +1127,14 @@ impl Submitter {
             arenas: deps.arenas,
             writer: deps.writer,
             read: deps.read,
-            on_release: deps.on_release,
+            on_release: {
+                let hook = std::sync::OnceLock::new();
+                if let Some(h) = deps.on_release {
+                    let _ = hook.set(h);
+                }
+                hook
+            },
+            held_now: Default::default(),
             scratch: Arc::new(Mutex::new(Vec::new())),
             stop: AtomicBool::new(false),
             slab: deps.slab,
@@ -1144,6 +1171,15 @@ impl Submitter {
     /// core review L6d). Once (`false` if already set).
     pub fn set_wait_read(&self, read: TitleRead) -> bool {
         self.sh.wait_read.set(read).is_ok()
+    }
+
+    /// The glue's part of each release's prelude (P2b: the dirty textures'
+    /// re-uploads). Once (`false` if already set, by this or by
+    /// `SubmitDeps::on_release`). The hook runs under the submitter's lock:
+    /// page table and sparse are fine (after it in the lock order); the
+    /// backend's own locks, the glue's state and the submitter are not.
+    pub fn set_release_hook(&self, hook: ReleaseHook) -> bool {
+        self.sh.on_release.set(hook).is_ok()
     }
 
     /// Recycles `ring` as the timelines advance and commits each list's
@@ -1319,6 +1355,7 @@ impl Submitter {
         {
             let mut st = lock(&sh.st);
             st.core.clear();
+            sh.publish_held(&st);
             for (_, l) in std::mem::take(&mut st.lists) {
                 // Never fully submitted: its tickets go back unused, its
                 // command memory is idle (waited above).
@@ -1356,6 +1393,14 @@ pub struct SubmitHandle {
 }
 
 impl SubmitHandle {
+    /// Whether `queue` holds title work now (P2c's counter of maps landing
+    /// while the calling queue holds work). Lock-free: stored under the
+    /// submitter's lock after every pump, so it may be one push or pump
+    /// stale.
+    pub fn held(&self, queue: QueueKind) -> bool {
+        self.sh.held_now[queue as usize].load(Ordering::Acquire)
+    }
+
     /// One card item outside the title's order: `record` fills a command
     /// buffer, submitted once every queue has reached `after` (timeline
     /// waits, no host wait). `after` is clamped per queue to the values
@@ -1792,6 +1837,56 @@ mod tests {
         assert_eq!(r.s.held(QueueKind::Graphics), 0);
         let st = r.s.stats();
         assert_eq!((st.held, st.met_in_memory, st.timeline_waits), (1, 1, 0));
+        r.end(dev);
+        k.vvl_check().unwrap();
+    }
+
+    #[test]
+    fn vk_gpu_the_lock_free_held_read_follows_a_held_head_and_its_release() {
+        let Some(k) = crate::testkit::Kit::for_test() else {
+            return;
+        };
+        let dev = &k.dev;
+        let r = rig(k);
+        let none = &|_: vk::CommandBuffer| {};
+        for q in [QueueKind::Graphics, QueueKind::Compute, QueueKind::Transfer] {
+            assert!(!r.h.held(q), "nothing held at start");
+        }
+        let (addr, _) = r.at(0);
+        let w = ValueWait {
+            address: addr,
+            comparison: 3,
+            reference: 7,
+            wide: false,
+        };
+        let l = r.list(dev, vec![(Some(w), vec![], none)]);
+        let e = r.s.submit(dev, QueueKind::Graphics, vec![l], 0).unwrap();
+        assert_eq!(r.s.held(QueueKind::Graphics), 1);
+        assert!(r.h.held(QueueKind::Graphics), "graphics holds its list");
+        assert!(!r.h.held(QueueKind::Compute));
+        assert!(!r.h.held(QueueKind::Transfer));
+        r.set(0, 7);
+        assert!(r.h.wait_epoch(e, 5 * SECOND).unwrap());
+        assert!(
+            !r.h.held(QueueKind::Graphics),
+            "stored by the pump that released it, before the card ran it"
+        );
+        r.end(dev);
+        k.vvl_check().unwrap();
+    }
+
+    #[test]
+    fn vk_gpu_the_release_hook_is_set_once() {
+        let Some(k) = crate::testkit::Kit::for_test() else {
+            return;
+        };
+        let dev = &k.dev;
+        let r = rig(k);
+        assert!(r.s.set_release_hook(Box::new(|_, _, _| {})));
+        assert!(
+            !r.s.set_release_hook(Box::new(|_, _, _| {})),
+            "a second hook is refused"
+        );
         r.end(dev);
         k.vvl_check().unwrap();
     }
