@@ -697,14 +697,25 @@ pub(crate) static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 =
 pub(crate) fn host() -> Option<&'static Host> {
     crate::gate::card("host()");
     static HOST: OnceLock<Option<Host>> = OnceLock::new();
-    HOST.get_or_init(|| match create() {
+    HOST.get_or_init(|| {
+        // The backend seam: with VICTORY_BACKEND=vk there is no D3D12 host.
+        if crate::backend::selected() == crate::backend::Backend::Vk {
+            let _ = crate::backend::vk();
+            return None;
+        }
+        create_or_none()
+    })
+    .as_ref()
+}
+
+fn create_or_none() -> Option<Host> {
+    match create() {
         Ok(host) => Some(host),
         Err(e) => {
             tracing::warn!(error = %e, "no host D3D12 device; command lists will not run");
             None
         }
-    })
-    .as_ref()
+    }
 }
 
 fn create() -> windows::core::Result<Host> {

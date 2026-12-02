@@ -1,0 +1,148 @@
+//! The address table: title GPU address → the Vulkan object that is its
+//! home (buffer + offset + device address), built on victory-mem's
+//! [`RangeTable`](victory_mem::RangeTable) (which owns "one home per
+//! address" and the counters) plus what Vulkan needs per arena.
+//!
+//! Every title address the card reads by record (root views, index and
+//! vertex buffers, descriptors naming buffers, copy sources) is translated
+//! here, once, at record time. A translation never straddles two arenas
+//! (victory-mem rule 1): a range that would is refused and reported.
+//!
+//! Package: WP-02 (CPU only, t3-OK).
+
+use ash::vk;
+use victory_mem::{ArenaId, Range};
+
+use crate::error::Result;
+
+/// The Vulkan side of one arena.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArenaVk {
+    pub buffer: vk::Buffer,
+    /// The buffer's device address (BDA) at arena offset 0.
+    pub address: vk::DeviceAddress,
+    pub size: u64,
+}
+
+/// A translated range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Resolved {
+    pub arena: ArenaId,
+    pub buffer: vk::Buffer,
+    /// Offset of the title address inside `buffer`.
+    pub offset: u64,
+    /// The device address of the title address.
+    pub address: vk::DeviceAddress,
+    /// Bytes from the title address to the end of its home.
+    pub room: u64,
+}
+
+/// Why a translation failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Miss {
+    /// No home at this address.
+    Homeless(u64),
+    /// The range runs past its home into another arena (or none).
+    Straddles(Range),
+}
+
+pub struct AddrTable {
+    // (implementation: WP-02: victory_mem::RangeTable + ArenaId → ArenaVk)
+}
+
+impl AddrTable {
+    pub fn new() -> AddrTable {
+        todo!("WP-02")
+    }
+
+    /// Registers an arena's Vulkan object.
+    pub fn add_arena(&mut self, id: ArenaId, vk: ArenaVk) {
+        todo!("WP-02")
+    }
+
+    /// Forgets an arena (its homes must already be gone).
+    pub fn remove_arena(&mut self, id: ArenaId) -> Result<()> {
+        todo!("WP-02")
+    }
+
+    /// The title address range → home table (shared with victory-mem users).
+    pub fn ranges(&self) -> &victory_mem::RangeTable {
+        todo!("WP-02")
+    }
+
+    pub fn ranges_mut(&mut self) -> &mut victory_mem::RangeTable {
+        todo!("WP-02")
+    }
+
+    /// Translates `[addr, addr + len)`: one arena, or a [`Miss`].
+    pub fn resolve(&self, addr: u64, len: u64) -> std::result::Result<Resolved, Miss> {
+        todo!("WP-02")
+    }
+
+    /// Translates a root view / descriptor address whose length the title
+    /// did not give (D3D12 root views have none): the home's room is the
+    /// length.
+    pub fn resolve_open(&self, addr: u64) -> std::result::Result<Resolved, Miss> {
+        todo!("WP-02")
+    }
+}
+
+impl Default for AddrTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ash::vk::Handle;
+    use victory_mem::{Class, Home, Kind};
+
+    fn table() -> AddrTable {
+        let mut t = AddrTable::new();
+        for (id, base) in [(1u32, 0x1000_0000u64), (2, 0x1010_0000)] {
+            t.add_arena(
+                ArenaId(id),
+                ArenaVk {
+                    buffer: vk::Buffer::from_raw(id as u64),
+                    address: 0xAA00_0000 * id as u64,
+                    size: 0x10_0000,
+                },
+            );
+            let home = Home {
+                class: Class::Section,
+                kind: Kind::CardOnly,
+                arena: ArenaId(id),
+                offset: 0,
+            };
+            t.ranges_mut()
+                .insert(Range::new(base, 0x10_0000), home)
+                .unwrap();
+        }
+        t
+    }
+
+    #[test]
+    #[ignore = "WP-02: not built yet"]
+    fn vk_cpu_resolve_gives_buffer_offset_and_address() {
+        let t = table();
+        let r = t.resolve(0x1000_1000, 0x100).unwrap();
+        assert_eq!(
+            (r.arena, r.offset, r.address),
+            (ArenaId(1), 0x1000, 0xAA00_0000 + 0x1000)
+        );
+        assert_eq!(r.room, 0x10_0000 - 0x1000);
+    }
+
+    #[test]
+    #[ignore = "WP-02: not built yet"]
+    fn vk_cpu_a_range_across_two_arenas_is_refused() {
+        let t = table();
+        assert!(matches!(
+            t.resolve(0x100F_F000, 0x2000),
+            Err(Miss::Straddles(_))
+        ));
+        assert_eq!(t.resolve(0x2000_0000, 4), Err(Miss::Homeless(0x2000_0000)));
+    }
+}

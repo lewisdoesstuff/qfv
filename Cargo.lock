@@ -728,6 +728,7 @@ dependencies = [
  "victory-pipeline",
  "victory-shader",
  "victory-shader-abi",
+ "victory-vk",
  "windows",
  "windows-sys",
  "zlib-rs",

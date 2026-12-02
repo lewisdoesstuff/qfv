@@ -78,6 +78,9 @@ macro_rules! toggled {
 
 #[cfg(windows)]
 mod ab;
+/// The host backend seam (`VICTORY_BACKEND=d3d12|vk`).
+#[cfg(windows)]
+mod backend;
 /// The in-game benchmark (`VICTORY_BENCH`); gameinput reads its route pad.
 pub mod bench;
 mod gate;

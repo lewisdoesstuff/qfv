@@ -15,7 +15,7 @@
 use ash::vk;
 
 use crate::device::{Buf, Device, Options};
-use crate::shader::dxil::{self, HEAP_SET, Library, RootLayout, Stage, Target};
+use crate::shader::dxil::{HEAP_SET, Library, RootLayout, Stage, Target};
 use crate::shader::reflect;
 
 /// A view at a heap index.

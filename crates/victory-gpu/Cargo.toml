@@ -18,6 +18,7 @@ victory-formats.workspace = true
 victory-pipeline.workspace = true
 victory-shader.workspace = true
 victory-shader-abi.workspace = true
+victory-vk.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

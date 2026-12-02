@@ -1,6 +1,8 @@
-//! vk_shader: DXIL -> SPIR-V ([`dxil`]), reflection ([`reflect`]).
-//! (The pipeline/shader-object compile pool and the cache come with the
-//! skeleton; see victory-notes/vk/WORK-PACKAGES.md.)
+//! vk_shader: DXIL -> SPIR-V ([`dxil`]), reflection ([`reflect`]), the
+//! translation cache ([`cache`]), pipelines and the compile pool
+//! ([`pipeline`]).
 
+pub mod cache;
 pub mod dxil;
+pub mod pipeline;
 pub mod reflect;

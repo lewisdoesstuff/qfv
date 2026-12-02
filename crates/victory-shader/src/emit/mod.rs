@@ -1665,6 +1665,8 @@ mod tests {
             "VICTORY_WARP",
             // Set by `tools/runq/gpu-test.sh`; the test build's host gate (`host.rs`) reads it.
             "VICTORY_GPU_LOCK",
+            // The card suites' host (`test_host.rs`): D3D12 or Vulkan; tests only.
+            "VICTORY_SHADER_TEST_BACKEND",
             "VICTORY_D3D12_DEBUG",
             "VICTORY_DXIL",
             "VICTORY_TRANSLATOR_FINGERPRINT",
