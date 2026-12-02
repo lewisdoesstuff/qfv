@@ -21,9 +21,11 @@
 //!   with the residency policy; `retire` forgets both. A submission's
 //!   `SubmissionPlan::dirty_textures` gives `(TextureId, title Range)`;
 //!   [`dirty_subresources`] maps the bytes to the subresources to re-upload.
-//! - **Staging epochs:** uploads and readbacks take ring space with a
-//!   ticket and hand it to the recorder (`Recorder::hold`); the submitter
-//!   commits it with the epoch at release (see `mem::staging`).
+//! - **Staging epochs:** uploads take ring space with tickets pushed onto
+//!   the caller's list (the glue's `ReleaseHook` puts them in
+//!   `Prepared::uploads`; `MemRelease::after` commits them at the release
+//!   epoch); readbacks hand theirs to the recorder (`Recorder::hold`), and
+//!   the submitter commits them at release (see `mem::staging`).
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
