@@ -20,39 +20,114 @@
 //! Watch and forget run on texture create and destroy (title threads);
 //! lookups run on the submitting thread's drain. Internal lock, `&self`.
 
+use std::collections::HashMap;
+use std::sync::{Mutex, MutexGuard};
+
 use crate::{Range, TextureId};
 
+/// `addr >> REGION_SHIFT` is the bucket key: 2 MiB regions (`crate::REGION`).
+const REGION_SHIFT: u32 = 21;
+
+#[derive(Default)]
+struct Inner {
+    extents: HashMap<TextureId, Range>,
+    /// 2 MiB region → textures whose extent touches it.
+    buckets: HashMap<u64, Vec<TextureId>>,
+}
+
+impl Inner {
+    /// The regions an extent touches. Callers skip empty extents.
+    fn regions(extent: Range) -> std::ops::RangeInclusive<u64> {
+        (extent.start >> REGION_SHIFT)..=((extent.end - 1) >> REGION_SHIFT)
+    }
+
+    fn bucket(&mut self, t: TextureId, extent: Range) {
+        if extent.is_empty() {
+            return;
+        }
+        for r in Self::regions(extent) {
+            self.buckets.entry(r).or_default().push(t);
+        }
+    }
+
+    fn unbucket(&mut self, t: TextureId, extent: Range) {
+        if extent.is_empty() {
+            return;
+        }
+        for r in Self::regions(extent) {
+            if let Some(ids) = self.buckets.get_mut(&r) {
+                ids.retain(|&id| id != t);
+                if ids.is_empty() {
+                    self.buckets.remove(&r);
+                }
+            }
+        }
+    }
+}
+
 pub struct TextureIndex {
-    // (implementation: WP-M1b: extents by TextureId, plus a bucket index by
-    //  2 MiB region → textures over it; behind one Mutex)
+    inner: Mutex<Inner>,
 }
 
 impl TextureIndex {
     pub fn new() -> TextureIndex {
-        todo!("WP-M1b")
+        TextureIndex {
+            inner: Mutex::new(Inner::default()),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        // A panic while holding the lock leaves the maps consistent (each
+        // edit below is a whole-step update), so recover the guard.
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Texture `t` lies over title memory `extent` (its whole placed size).
     /// Watching a texture already watched replaces its extent.
     pub fn watch(&self, t: TextureId, extent: Range) {
-        todo!("WP-M1b")
+        let mut g = self.lock();
+        if let Some(old) = g.extents.remove(&t) {
+            g.unbucket(t, old);
+        }
+        g.extents.insert(t, extent);
+        g.bucket(t, extent);
     }
 
     /// Texture `t` is gone. Forgetting one never watched is a no-op.
     pub fn forget(&self, t: TextureId) {
-        todo!("WP-M1b")
+        let mut g = self.lock();
+        if let Some(old) = g.extents.remove(&t) {
+            g.unbucket(t, old);
+        }
     }
 
     /// The textures over `range`, each with the part of `range` inside its
     /// extent, ordered by `TextureId`. Cost: the 2 MiB regions `range`
     /// touches plus the textures over them.
     pub fn over(&self, range: Range) -> Vec<(TextureId, Range)> {
-        todo!("WP-M1b")
+        if range.is_empty() {
+            return Vec::new();
+        }
+        let g = self.lock();
+        let mut ids: Vec<TextureId> = Vec::new();
+        for r in Inner::regions(range) {
+            if let Some(v) = g.buckets.get(&r) {
+                ids.extend_from_slice(v);
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        ids.into_iter()
+            .filter_map(|id| {
+                let ext = g.extents.get(&id)?;
+                ext.intersect(&range).map(|part| (id, part))
+            })
+            .collect()
     }
 
     /// Textures watched.
     pub fn len(&self) -> usize {
-        todo!("WP-M1b")
+        self.lock().extents.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -71,7 +146,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "WP-M1b: not built yet"]
     fn over_clips_to_each_texture_and_reports_overlaps() {
         let x = TextureIndex::new();
         x.watch(TextureId(2), Range::new(0x1000, 0x3000));
@@ -95,7 +169,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M1b: not built yet"]
     fn forget_and_rewatch() {
         let x = TextureIndex::new();
         x.watch(TextureId(1), Range::new(0x1000, 0x1000));
@@ -109,7 +182,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M1b: not built yet"]
     fn a_texture_spanning_many_regions_is_found_from_each() {
         let x = TextureIndex::new();
         let ext = Range::new(0x1F_F000, 0x60_2000); // crosses 4 regions
