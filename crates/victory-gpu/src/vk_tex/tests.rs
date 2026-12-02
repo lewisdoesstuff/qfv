@@ -560,6 +560,52 @@ fn make(t: &Textures, n: u64) -> Arc<VkTexture> {
     .expect("create")
 }
 
+// vk-lead 12-02 (rung 1, run 1114): a texture released before any batch flushed its creation
+// transition takes the transition out of the prelude when it retires, so the next batch never
+// records a barrier on the destroyed image (the run's crash: nvoglv64 read 0x33a inside
+// Prelude::record, the first batch after a 10 s pipeline stall). Fails on the code before: the
+// transition stayed queued.
+#[test]
+fn gpu_vk_tex_a_texture_released_before_its_transition_ran_leaves_the_prelude() {
+    use victory_vk::submit::QueueKind;
+    let backend = real_backend();
+    let t = Textures::new();
+    let card: Arc<dyn TexCard> = Arc::new(BackendTexCard::new(backend));
+    t.attach(card);
+    let d = plain(64, 64, RGBA8, 1);
+    let size = victory_decode::texture::layout(&d).unwrap().size as usize;
+    let mem = host_alloc_outside_window(backend, size);
+    let vt = t
+        .get_or_create(key(77), &d, mem.ptr as u64)
+        .expect("create");
+    let image = vt.texture().image;
+    assert!(
+        backend.prelude.queued(image),
+        "the creation transition is queued"
+    );
+    drop(vt);
+    assert!(t.release(&key(77), || {}, || {}, || {}));
+    t.drain_dead();
+    assert!(
+        !backend.prelude.queued(image),
+        "the retired image's transition left the prelude"
+    );
+    // A batch records what is left of the prelude; the dead image is not in it.
+    let h = backend.submit.handle();
+    let e = h
+        .run_item(QueueKind::Graphics, GpuEpoch::default(), &mut |dev, cb| {
+            backend.prelude.record(dev, cb)
+        })
+        .unwrap();
+    assert!(h.wait_epoch(e, 10_000_000_000).unwrap());
+    let t0 = std::time::Instant::now();
+    while backend.submit.retire().pending() > 0 && t0.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    victory_vk::platform::host_free(mem);
+    invariant(&t.counters());
+}
+
 fn key(n: u64) -> TexKey {
     TexKey::Resource(n as usize)
 }

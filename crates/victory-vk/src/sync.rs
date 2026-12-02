@@ -567,6 +567,20 @@ impl Prelude {
             .any(|i| matches!(i, PreludeItem::Image { image: q, .. } if *q == image))
     }
 
+    /// Drops `image`'s queued creation transition and zero fill (its texture
+    /// retires before any submission recorded them; rung 1, run 1114: a
+    /// batch recorded a barrier on the destroyed image and the driver
+    /// crashed). `true` if they were still queued: then no submission ever
+    /// names the image through the prelude. `false`: a batch already
+    /// recorded them, under the submitter's lock and handed before this
+    /// returned, so an epoch read from `submitted()` after it covers them.
+    pub fn forget_image(&self, image: vk::Image) -> bool {
+        let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
+        let before = items.len();
+        items.retain(|i| !matches!(i, PreludeItem::Image { image: q, .. } if *q == image));
+        items.len() != before
+    }
+
     /// Images and fills waiting for the next submission.
     pub fn pending(&self) -> usize {
         self.items.lock().unwrap_or_else(|e| e.into_inner()).len()
