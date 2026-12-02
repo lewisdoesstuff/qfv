@@ -22,8 +22,9 @@
 //!   `Backend::add_arena`) or when first resolved ([`ClassAMode::Lazy`]:
 //!   `Resolver::set_hook`, the arena glue's path).
 //!
-//! **One backend per process.** The sparse pool's pre-touch costs ~1.5 s on
-//! the Windows card and ~240 s on t3, and the engine's registrations (page
+//! **One backend per process.** The sparse pool's pre-touch costs ~56 s on
+//! the Windows 5070 Ti (with VVL on; measured 12-02) and ~240 s on t3's 3070 Ti,
+//! and the engine's registrations (page
 //! bytes, protector, copy-back) are set once, so the first [`Fixture`] makes
 //! the process's one `Backend` (leaked, as victory-gpu's tests do) and every
 //! later fixture shares it. Fixtures run one at a time (a lock held for a
@@ -804,6 +805,28 @@ impl Fixture {
         b.submit
             .submit(&b.dev, queue, vec![list], frame)
             .expect("Submitter::submit")
+    }
+
+    /// Finishes each recorder and submits them together on `queue`, in one
+    /// new frame and in the order given (one `Submitter::submit` call, as a
+    /// title's `ExecuteCommandLists` of several lists). For a graphics list and
+    /// a compute list, call [`Fixture::submit`] once per queue, or
+    /// `backend().submit.submit` directly with this fixture's frame counter
+    /// ([`Fixture::next_frame`]).
+    pub fn submit_lists(&self, queue: QueueKind, recs: Vec<Recorder>) -> GpuEpoch {
+        let lists: Vec<_> = recs
+            .into_iter()
+            .map(|r| r.finish().expect("Recorder::finish"))
+            .collect();
+        let b = self.s.backend;
+        b.submit
+            .submit(&b.dev, queue, lists, self.next_frame())
+            .expect("Submitter::submit")
+    }
+
+    /// The next frame number (1, 2, ...; one counter for the process).
+    pub fn next_frame(&self) -> u32 {
+        self.s.frame.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     /// Waits (10 s) for `epoch` on every queue.
