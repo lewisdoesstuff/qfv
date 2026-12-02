@@ -41,17 +41,20 @@
 //!    overflow buffers through `Retire` at that epoch (the free closure
 //!    calls `SparsePool::reclaim`).
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use ash::vk;
-use victory_mem::{GpuEpoch, Range, TextureId};
+use victory_mem::{Backing, GpuEpoch, PAGE, PhysPage, PhysRange, Range, TextureId};
 
-use crate::device::Device;
-use crate::error::Result;
+use crate::device::{Buf, Device};
+use crate::error::{Error, Result};
 use crate::list::Recorded;
-use crate::mem::sparse::SparsePool;
-use crate::mem::staging::StagingRing;
+use crate::mem::sparse::{POOL_BASE, POOL_SIZE, SparsePool};
+use crate::mem::staging::{Direction, StagingRing, Ticket};
 use crate::submit::Retire;
+
+/// Ring and overflow pieces start on this boundary.
+const ALIGN: u64 = 16;
 
 /// A transfer-queue timeline value for sparse binds. Submit hands one out
 /// only when asked (`SparsePool::pending`), and makes the release's
@@ -105,13 +108,137 @@ pub struct Prepared {
     /// records into this release (`tex::record_upload`); `after` commits
     /// them at the release epoch with the rest.
     pub uploads: Vec<crate::mem::staging::Ticket>,
-    // (WP-M9: the plan's free list, staged tickets, the copies to record,
-    // overflow buffers)
+    /// A handle copy of the device, for the retire closures `after` makes.
+    device: ash::Device,
+    /// The sparse pool's buffer (the copies' destination).
+    pool: vk::Buffer,
+    /// The copies `record` makes, in order (grouped by source buffer there).
+    copies: Vec<CopyOp>,
+    /// Pool offsets of the 64 KiB pages `record` fills with zero.
+    zeros: Vec<u64>,
+    /// This release's up-ring tickets (committed by `after`).
+    tickets: Vec<Ticket>,
+    /// One-off host-visible buffers holding what the ring could not take.
+    overflow: Vec<Buf>,
+    /// The plan's freed backings (`Retire` → `SparsePool::reclaim`).
+    free: Vec<Backing>,
+}
+
+/// One buffer-to-buffer copy into the pool.
+#[derive(Clone, Copy, Debug)]
+struct CopyOp {
+    src: vk::Buffer,
+    src_offset: u64,
+    /// Offset in the pool buffer (title address − `POOL_BASE`).
+    dst_offset: u64,
+    len: u64,
 }
 
 /// The engine, staging ring and sparse pool, as the release uses them.
 pub struct MemRelease {
-    // (WP-M9)
+    engine: Arc<victory_mem::Engine>,
+    staging: Arc<StagingRing>,
+    sparse: Arc<Mutex<SparsePool>>,
+}
+
+fn lock_pool(m: &Mutex<SparsePool>) -> MutexGuard<'_, SparsePool> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Where the copies of one release go: the up ring first, a one-off buffer
+/// when the ring refuses (a copy is never deferred, the card would read stale
+/// bytes).
+struct Sink<'a> {
+    dev: &'a Device,
+    ring: &'a StagingRing,
+    copies: Vec<CopyOp>,
+    tickets: Vec<Ticket>,
+    overflow: Vec<Buf>,
+    /// The overflow buffer being filled: its index and bytes used.
+    spill: Option<(usize, u64)>,
+    spilled: u64,
+    err: Option<Error>,
+}
+
+impl Sink<'_> {
+    /// Copies `src` (staged now) to pool offset `dst`. `budget` is the padded
+    /// size of this piece and every later one of the same step: what a new
+    /// overflow buffer must hold.
+    fn put(&mut self, dst: u64, src: &[u8], budget: u64) {
+        if self.err.is_some() || src.is_empty() {
+            return;
+        }
+        let len = src.len() as u64;
+        if let Ok(s) = self.ring.take(Direction::Up, len, ALIGN) {
+            // SAFETY: `s.ptr` has `len` writable bytes (a ring piece we alone
+            // hold until its ticket's epoch passes); `src` is a separate
+            // allocation or a title page view, never the ring.
+            unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), s.ptr, src.len()) };
+            self.tickets.push(s.ticket);
+            self.copies.push(CopyOp {
+                src: s.buffer,
+                src_offset: s.offset,
+                dst_offset: dst,
+                len,
+            });
+            return;
+        }
+        let padded = len.next_multiple_of(ALIGN);
+        let fits = matches!(self.spill, Some((i, used)) if used + padded <= self.overflow[i].size);
+        if !fits {
+            let made = self.dev.buffer(
+                budget.max(padded),
+                vk::BufferUsageFlags::TRANSFER_SRC,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            );
+            match made {
+                Ok(b) => {
+                    self.overflow.push(b);
+                    self.spill = Some((self.overflow.len() - 1, 0));
+                }
+                Err(e) => {
+                    self.err = Some(Error::Other(format!(
+                        "release: overflow buffer of {} bytes: {e}",
+                        budget.max(padded)
+                    )));
+                    return;
+                }
+            }
+        }
+        let Some((i, used)) = self.spill else { return };
+        let buf = &self.overflow[i];
+        // SAFETY: the buffer is host-visible and mapped for `size` bytes, and
+        // `used + padded <= size` (checked above or by its size).
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr(), buf.mapped.add(used as usize), src.len())
+        };
+        self.copies.push(CopyOp {
+            src: buf.buffer,
+            src_offset: used,
+            dst_offset: dst,
+            len,
+        });
+        self.spill = Some((i, used + padded));
+        self.spilled += len;
+    }
+
+    /// Gives back what a failed `before` took (nothing was recorded yet).
+    fn abort(self) {
+        self.ring.cancel(&self.tickets);
+        for b in &self.overflow {
+            self.dev.free(b);
+        }
+    }
+}
+
+/// The pool offset of `phys`'s first address in the pool window, if it has one.
+fn pool_offset(engine: &victory_mem::Engine, phys: PhysPage) -> Option<u64> {
+    engine
+        .pages
+        .aliases(phys)
+        .into_iter()
+        .find(|va| (POOL_BASE..POOL_BASE + POOL_SIZE).contains(va))
+        .map(|va| va - POOL_BASE)
 }
 
 impl MemRelease {
@@ -120,7 +247,11 @@ impl MemRelease {
         staging: Arc<StagingRing>,
         sparse: Arc<Mutex<SparsePool>>,
     ) -> MemRelease {
-        todo!("WP-M9")
+        MemRelease {
+            engine,
+            staging,
+            sparse,
+        }
     }
 
     /// Step 1 of the module doc for `lists` (in release order). `reserve`
@@ -133,19 +264,267 @@ impl MemRelease {
         frame: u32,
         reserve: &mut dyn FnMut() -> TransferSlot,
     ) -> Result<Prepared> {
-        todo!("WP-M9")
+        let engine = &*self.engine;
+        let named: Vec<Range> = lists.iter().flat_map(|l| l.named.iter().copied()).collect();
+        let plan = engine.begin_submission(frame, &named);
+        let mut counters = MemCounters {
+            refused_runs: plan.push.refused.len() as u64,
+            homeless_writes: plan.homeless.len() as u64,
+            unmapped_named: u64::from(plan.unmapped_named),
+            ..MemCounters::default()
+        };
+
+        // Back the newly named pages (the pool lock is not held below).
+        let (pool_buffer, backed) = {
+            let mut pool = lock_pool(&self.sparse);
+            let backed = if plan.back.is_empty() {
+                Vec::new()
+            } else {
+                pool.back(dev, &plan.back)?
+            };
+            (pool.buffer, backed)
+        };
+        for &(phys, b) in &backed {
+            engine.backed(phys, b);
+        }
+        counters.backed_pages = backed.len() as u64;
+        // Guards before any byte is read: a CPU write after this point is
+        // logged for the next release (module doc).
+        engine.arm(&plan);
+
+        // What to copy: each backed page whole, then the push runs. A page
+        // with no address in the pool window cannot be copied to (nothing
+        // names it there): it is left out.
+        let fills: Vec<(PhysPage, u64)> = backed
+            .iter()
+            .filter_map(|&(p, _)| pool_offset(engine, p).map(|o| (p, o)))
+            .collect();
+        let mut at: Option<(PhysPage, Option<u64>)> = None;
+        let mut pushes: Vec<(PhysRange, u64)> = Vec::new();
+        for &run in &plan.push.runs {
+            // Runs come sorted by page: one alias lookup per page.
+            let off = match at {
+                Some((p, off)) if p == run.page => off,
+                _ => {
+                    let off = pool_offset(engine, run.page);
+                    at = Some((run.page, off));
+                    off
+                }
+            };
+            if let Some(off) = off
+                && u64::from(run.offset) + u64::from(run.len) <= PAGE
+            {
+                pushes.push((run, off + u64::from(run.offset)));
+            }
+        }
+        let mut pages: Vec<PhysPage> = fills
+            .iter()
+            .map(|f| f.0)
+            .chain(pushes.iter().map(|p| p.0.page))
+            .collect();
+        pages.sort_unstable();
+        pages.dedup();
+
+        let mut sink = Sink {
+            dev,
+            ring: &self.staging,
+            copies: Vec::new(),
+            tickets: Vec::new(),
+            overflow: Vec::new(),
+            spill: None,
+            spilled: 0,
+            err: None,
+        };
+        let mut zeros: Vec<u64> = Vec::new();
+        let mut gone = vec![false; pages.len()];
+        // The run bytes, copied out of the pages' views: `changed` is the
+        // guard table's, and the callback must not call into the engine.
+        let mut scratch: Vec<u8> = Vec::new();
+        let mut pushed_at: Vec<usize> = Vec::with_capacity(pushes.len());
+        // The one read of title bytes, with no engine lock held.
+        engine.with_page_bytes(&pages, &mut |ptrs| {
+            for (i, &(page, dst)) in fills.iter().enumerate() {
+                let k = pages.binary_search(&page).expect("listed page");
+                match ptrs[k] {
+                    Some(p) => {
+                        // SAFETY: `PageBytes::with` gives `PAGE` readable
+                        // bytes at `p` for the length of this call.
+                        let bytes =
+                            unsafe { std::slice::from_raw_parts(p.as_ptr(), PAGE as usize) };
+                        sink.put(dst, bytes, (fills.len() - i) as u64 * PAGE);
+                    }
+                    None => {
+                        gone[k] = true;
+                        zeros.push(dst);
+                    }
+                }
+            }
+            for &(run, _) in &pushes {
+                let k = pages.binary_search(&run.page).expect("listed page");
+                pushed_at.push(scratch.len());
+                if let Some(p) = ptrs[k] {
+                    // SAFETY: as above; `offset + len <= PAGE` was checked.
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(
+                            p.as_ptr().add(run.offset as usize),
+                            run.len as usize,
+                        )
+                    };
+                    scratch.extend_from_slice(bytes);
+                } else {
+                    gone[k] = true;
+                }
+            }
+        });
+        counters.filled_bytes = (fills.len() as u64) * PAGE;
+        counters.gone_pages = gone.iter().filter(|g| **g).count() as u64;
+        pushed_at.push(scratch.len());
+
+        // The pushes: the same-value filter first (every run is asked, so a
+        // partial unit forgets its hash), then the copies.
+        let mut keep: Vec<(usize, u64, u64)> = Vec::new(); // (scratch start, dst, len)
+        for (i, &(run, dst)) in pushes.iter().enumerate() {
+            let (s, e) = (pushed_at[i], pushed_at[i + 1]);
+            if s == e && run.len != 0 {
+                continue; // its page's section was gone
+            }
+            if engine.guards.changed(run, &scratch[s..e]) {
+                counters.pushed_bytes += u64::from(run.len);
+                keep.push((s, dst, u64::from(run.len)));
+            } else {
+                counters.unchanged_bytes += u64::from(run.len);
+            }
+        }
+        let mut budget: u64 = keep.iter().map(|k| k.2.next_multiple_of(ALIGN)).sum();
+        for &(s, dst, len) in &keep {
+            sink.put(dst, &scratch[s..s + len as usize], budget);
+            budget -= len.next_multiple_of(ALIGN);
+        }
+        counters.overflow_bytes = sink.spilled;
+        if let Some(e) = sink.err.take() {
+            sink.abort();
+            return Err(e);
+        }
+
+        // The binds, in one flush (the transfer queue is touched only here).
+        let binds = engine.take_binds();
+        counters.binds = binds.len() as u64;
+        let mut binds_at = None;
+        {
+            let mut pool = lock_pool(&self.sparse);
+            pool.bind(&binds);
+            if pool.pending() {
+                let slot = reserve();
+                if let Err(e) = pool.flush(dev, &slot) {
+                    drop(pool);
+                    sink.abort();
+                    return Err(e);
+                }
+                binds_at = Some(slot.value);
+            }
+        }
+
+        Ok(Prepared {
+            binds_at,
+            dirty_textures: plan.dirty_textures,
+            counters,
+            uploads: Vec::new(),
+            device: dev.device.clone(),
+            pool: pool_buffer,
+            copies: sink.copies,
+            zeros,
+            tickets: sink.tickets,
+            overflow: sink.overflow,
+            free: plan.free.into_iter().map(|(_, b)| b).collect(),
+        })
     }
 
     /// Records the fills and pushes into `cb` (the release's first command
     /// buffer, before anything else), then one dependency that makes them
     /// visible to every later command.
     pub fn record(&self, dev: &ash::Device, cb: vk::CommandBuffer, p: &Prepared) {
-        todo!("WP-M9")
+        if p.copies.is_empty() && p.zeros.is_empty() {
+            return;
+        }
+        // Earlier work on the pool's bytes finishes before the first write.
+        let before = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
+        // SAFETY: `cb` is recording; every buffer named below lives until the
+        // release's epoch passes (the pool for good, the sources through the
+        // ring's tickets or `Retire`).
+        unsafe {
+            dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&before));
+            for &dst in &p.zeros {
+                dev.cmd_fill_buffer(cb, p.pool, dst, PAGE, 0);
+            }
+            let mut i = 0;
+            while i < p.copies.len() {
+                let src = p.copies[i].src;
+                let mut regions = Vec::new();
+                while i < p.copies.len() && p.copies[i].src == src {
+                    let c = &p.copies[i];
+                    regions.push(vk::BufferCopy {
+                        src_offset: c.src_offset,
+                        dst_offset: c.dst_offset,
+                        size: c.len,
+                    });
+                    i += 1;
+                }
+                dev.cmd_copy_buffer(cb, src, p.pool, &regions);
+            }
+        }
+        // Everything after sees the new bytes.
+        let after = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+        // SAFETY: recording command buffer.
+        unsafe {
+            dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&after))
+        };
     }
 
     /// Step 3 of the module doc, once the release is submitted at `epoch`.
     pub fn after(&self, p: Prepared, lists: &[&Recorded], epoch: GpuEpoch, retire: &Retire) {
-        todo!("WP-M9")
+        let writes: Vec<Range> = lists
+            .iter()
+            .flat_map(|l| l.gpu_writes.iter().copied())
+            .collect();
+        self.engine.end_submission(&writes, epoch);
+        let mut tickets = p.tickets;
+        tickets.extend_from_slice(&p.uploads);
+        if !tickets.is_empty() {
+            self.staging.commit(&tickets, epoch);
+        }
+        if !p.free.is_empty() {
+            let sparse = self.sparse.clone();
+            let backings = p.free;
+            retire.after(
+                epoch,
+                Box::new(move || lock_pool(&sparse).reclaim(&backings)),
+            );
+        }
+        if !p.overflow.is_empty() {
+            let device = p.device;
+            let bufs = p.overflow;
+            retire.after(
+                epoch,
+                Box::new(move || {
+                    for b in &bufs {
+                        // SAFETY: the epoch passed, so the card is done with
+                        // the buffer; nothing else holds it.
+                        unsafe {
+                            device.destroy_buffer(b.buffer, None);
+                            device.free_memory(b.memory, None);
+                        }
+                    }
+                }),
+            );
+        }
     }
 }
 
@@ -604,7 +983,6 @@ pub(crate) mod tests {
     // ---- 1: a newly named page ----------------------------------------------
 
     #[test]
-    #[ignore = "WP-M9: not built yet (vk_gpu; t3-OK)"]
     fn vk_gpu_a_newly_named_page_is_backed_bound_and_filled_with_its_bytes() {
         let Some(k) = Kit::for_test() else { return };
         let rig = Rig::new(k, 0, RING, false);
@@ -643,7 +1021,6 @@ pub(crate) mod tests {
     // ---- 2: a later CPU write ----------------------------------------------
 
     #[test]
-    #[ignore = "WP-M9: not built yet (vk_gpu; t3-OK)"]
     fn vk_gpu_a_later_cpu_write_is_pushed_next_release_without_a_reserve() {
         let Some(k) = Kit::for_test() else { return };
         let rig = Rig::new(k, 1, RING, false);
@@ -678,7 +1055,6 @@ pub(crate) mod tests {
     // ---- 3: unchanged whole units are not pushed again -----------------------
 
     #[test]
-    #[ignore = "WP-M9: not built yet (vk_gpu; t3-OK)"]
     fn vk_gpu_a_run_of_whole_units_that_did_not_change_is_not_pushed_again() {
         let Some(k) = Kit::for_test() else { return };
         let rig = Rig::new(k, 2, RING, false);
@@ -733,7 +1109,6 @@ pub(crate) mod tests {
     // ---- 4: arm before any byte is read --------------------------------------
 
     #[test]
-    #[ignore = "WP-M9: not built yet (vk_gpu; t3-OK)"]
     fn vk_gpu_arm_comes_before_any_byte_is_read() {
         let Some(k) = Kit::for_test() else { return };
         let rig = Rig::new(k, 3, RING, true);
@@ -784,7 +1159,6 @@ pub(crate) mod tests {
     // ---- 5: after: claims and the retire queue --------------------------------
 
     #[test]
-    #[ignore = "WP-M9: not built yet (vk_gpu; t3-OK)"]
     fn vk_gpu_after_claims_the_lists_gpu_writes_at_the_epoch() {
         let Some(k) = Kit::for_test() else { return };
         let rig = Rig::new(k, 4, RING, true);
@@ -831,7 +1205,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M9: not built yet (vk_gpu; t3-OK)"]
     fn vk_gpu_a_dropped_sections_backing_returns_to_the_pool_once_retire_reaches_the_epoch() {
         let Some(k) = Kit::for_test() else { return };
         let rig = Rig::new(k, 5, RING, false);
@@ -877,7 +1250,6 @@ pub(crate) mod tests {
     // ---- 6: sections that are gone ----------------------------------------------
 
     #[test]
-    #[ignore = "WP-M9: not built yet (vk_gpu; t3-OK)"]
     fn vk_gpu_a_page_whose_section_is_gone_is_filled_with_zero_and_counted() {
         let Some(k) = Kit::for_test() else { return };
         let rig = Rig::new(k, 6, RING, false);
@@ -943,7 +1315,6 @@ pub(crate) mod tests {
     // ---- 7: a ring too small ------------------------------------------------------
 
     #[test]
-    #[ignore = "WP-M9: not built yet (vk_gpu; t3-OK)"]
     fn vk_gpu_a_ring_too_small_overflows_into_a_one_off_buffer() {
         let Some(k) = Kit::for_test() else { return };
         // One 1 MiB slab, all but 32 KiB of it held (uncommitted): the release's
@@ -984,7 +1355,6 @@ pub(crate) mod tests {
     // ---- 8: textures ---------------------------------------------------------------
 
     #[test]
-    #[ignore = "WP-M9: not built yet (vk_gpu; t3-OK)"]
     fn vk_gpu_dirty_textures_come_through_from_the_plan() {
         let Some(k) = Kit::for_test() else { return };
         let rig = Rig::new(k, 8, RING, false);
