@@ -28,14 +28,32 @@
 //!
 //! Package: WP-08 (needs WP-07).
 
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::hash::Hash;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::thread::JoinHandle;
 
 use ash::vk;
 
 use super::cache::Cache;
 use super::dxil::{RootLayout, Spirv, Stage};
 use crate::device::Device;
-use crate::error::Result;
+use crate::error::{Error, Result};
+
+/// The largest push block (Vulkan's guaranteed `maxPushConstantsSize`).
+const MAX_PUSH: u32 = 256;
+
+/// A lock that a panicked holder does not poison (every guarded structure
+/// here is consistent between its statements).
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// The size a push block of `bytes` gets: at least 16, a multiple of 16.
+fn round_push(bytes: u32) -> u32 {
+    bytes.max(1).next_multiple_of(16)
+}
 
 /// The dynamic state of every graphics pipeline: what the title sets per
 /// draw (viewports, scissors, topology within its class, blend factor,
@@ -171,7 +189,6 @@ pub struct Pipeline {
 pub struct Ticket(pub u64);
 
 /// Pipeline layouts, one per push-block size.
-#[allow(dead_code)] // vk-lead: the fields are read by WP-08 (for_push_bytes, destroy); drop this then.
 pub struct Layouts {
     /// The device the layouts are made on (vk-lead).
     device: ash::Device,
@@ -205,7 +222,34 @@ impl Layouts {
     /// pushes use `ALL` too. Made once per rounded size: a second ask
     /// returns the same layout.
     pub fn for_push_bytes(&self, dev: &ash::Device, bytes: u32) -> Result<vk::PipelineLayout> {
-        todo!("WP-08")
+        debug_assert!(
+            dev.handle() == self.device.handle(),
+            "layouts asked on another device"
+        );
+        let size = round_push(bytes);
+        if size > MAX_PUSH {
+            return Err(Error::Other(format!(
+                "a push block of {bytes} bytes is over the {MAX_PUSH} bytes Vulkan guarantees"
+            )));
+        }
+        // Held across the create, so two threads never make one size twice.
+        let mut by_size = lock(&self.by_size);
+        if let Some(&layout) = by_size.get(&size) {
+            return Ok(layout);
+        }
+        let range = [vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::ALL)
+            .offset(0)
+            .size(size)];
+        let ci = vk::PipelineLayoutCreateInfo::default()
+            .set_layouts(&self.sets)
+            .push_constant_ranges(&range);
+        // SAFETY: a valid create info over the heaps' set layouts, which
+        // outlive the layouts (the owner destroys these first).
+        let layout = unsafe { dev.create_pipeline_layout(&ci, None) }
+            .map_err(|e| Error::vk("vkCreatePipelineLayout", e))?;
+        by_size.insert(size, layout);
+        Ok(layout)
     }
 
     /// The push block a set of stages needs: each stage's [`StagePush`]
@@ -214,17 +258,297 @@ impl Layouts {
     /// `RootLayout::push_bytes` long, including its static base word.
     /// `Other` if two stages' parts overlap or the total passes 256.
     pub fn plan(programs: &[(Stage, &RootLayout)]) -> Result<([StagePush; 6], u32)> {
-        todo!("WP-08")
+        let mut push = [StagePush::default(); 6];
+        // Each stage's part, as the half-open byte range [start, end).
+        let mut spans: [Option<(u32, u32)>; 6] = [None; 6];
+        let mut total = 0u32;
+        for &(stage, root) in programs {
+            let i = stage as usize;
+            if spans[i].is_some() {
+                return Err(Error::Other(format!("two programs for stage {stage:?}")));
+            }
+            let start = root.push_base;
+            let end = start
+                .checked_add(root.push_bytes())
+                .filter(|&end| end <= MAX_PUSH)
+                .ok_or_else(|| {
+                    Error::Other(format!(
+                        "the {stage:?} part (at {start}, {} bytes) passes the {MAX_PUSH}-byte push block",
+                        root.push_bytes()
+                    ))
+                })?;
+            let (Ok(base), Ok(root_views), Ok(user_words)) = (
+                u16::try_from(start),
+                u8::try_from(root.root_views.len()),
+                u8::try_from(root.user_data_words),
+            ) else {
+                return Err(Error::Other(format!("the {stage:?} part is too large")));
+            };
+            push[i] = StagePush {
+                base,
+                root_views,
+                user_words,
+            };
+            spans[i] = Some((start, end));
+            total = total.max(end);
+        }
+        for (a, sa) in spans.iter().enumerate() {
+            for (b, sb) in spans.iter().enumerate().skip(a + 1) {
+                if let (Some((a0, a1)), Some((b0, b1))) = (sa, sb) {
+                    // An empty part takes no bytes, so it overlaps nothing.
+                    if a0 < a1 && b0 < b1 && a0 < b1 && b0 < a1 {
+                        return Err(Error::Other(format!(
+                            "stage parts {a} ({a0}..{a1}) and {b} ({b0}..{b1}) of the push block overlap"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok((push, total))
     }
 
     pub fn destroy(self, dev: &Device) {
-        todo!("WP-08")
+        debug_assert!(
+            dev.device.handle() == self.device.handle(),
+            "layouts destroyed on another device"
+        );
+        for (_, layout) in lock(&self.by_size).drain() {
+            // SAFETY: made by `for_push_bytes`; the caller has destroyed
+            // every pipeline made with it (the pool's `destroy`).
+            unsafe { self.device.destroy_pipeline_layout(layout, None) };
+        }
+    }
+}
+
+/// Tickets are slots in a chunked, append-only table: a chunk is made once
+/// and never moves, so `get` reads a slot with two atomic loads and no lock.
+const CHUNK: usize = 1024;
+const CHUNKS: usize = 4096;
+/// The ticket of a request the table had no room for (`get` says so).
+const NO_ROOM: u64 = u64::MAX;
+
+/// One ticket's results. A compute pipeline and a graphics pipeline's
+/// fast-linked one go in `fast`; the optimised link, when made, goes in
+/// `opt` and `get` prefers it. The fast pipeline stays alive until `destroy`:
+/// a recording may still hold it.
+#[derive(Default)]
+struct Slot {
+    fast: OnceLock<Result<Pipeline>>,
+    opt: OnceLock<Pipeline>,
+}
+
+/// A library made once and shared by every pipeline whose key it fits.
+type LibCell = Arc<OnceLock<Result<vk::Pipeline>>>;
+type LibMap<K> = Mutex<HashMap<K, LibCell>>;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Formats {
+    colors: Vec<vk::Format>,
+    depth: vk::Format,
+    stencil: vk::Format,
+}
+
+/// What each library depends on. Every library of a key also depends on
+/// whether strides are dynamic (`strides`: the key has vertex input), since
+/// the dynamic state list is the same in all four, and the shader libraries
+/// on the layout and the rendering formats.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct VertexLib {
+    attrs: Vec<VertexAttr>,
+    topology: vk::PrimitiveTopology,
+    restart: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct PreLib {
+    programs: Vec<(Stage, [u8; 32])>,
+    raster: Raster,
+    formats: Formats,
+    layout: vk::PipelineLayout,
+    strides: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct FragLib {
+    program: Option<[u8; 32]>,
+    depth_stencil: DepthStencil,
+    samples: vk::SampleCountFlags,
+    sample_mask: u32,
+    alpha_to_coverage: bool,
+    formats: Formats,
+    layout: vk::PipelineLayout,
+    strides: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct OutLib {
+    formats: Formats,
+    samples: vk::SampleCountFlags,
+    sample_mask: u32,
+    alpha_to_coverage: bool,
+    blend: Vec<Blend>,
+    strides: bool,
+}
+
+#[derive(Default)]
+struct Libs {
+    vertex: LibMap<VertexLib>,
+    pre: LibMap<PreLib>,
+    frag: LibMap<FragLib>,
+    out: LibMap<OutLib>,
+}
+
+/// The requests the pool has seen, for "one pipeline per key".
+#[derive(Default)]
+struct Seen {
+    graphics: HashMap<GraphicsKey, u64>,
+    /// Compute: blake3 over the words, the wave size and the root layout.
+    compute: HashMap<[u8; 32], u64>,
+}
+
+struct CsJob {
+    ticket: u64,
+    spirv: Arc<Spirv>,
+    push: [StagePush; 6],
+    push_bytes: u32,
+    layout: vk::PipelineLayout,
+}
+
+struct GfxJob {
+    ticket: u64,
+    key: GraphicsKey,
+    programs: Vec<(Stage, Arc<Spirv>)>,
+    push: [StagePush; 6],
+    push_bytes: u32,
+    layout: vk::PipelineLayout,
+}
+
+struct OptJob {
+    ticket: u64,
+    /// The libraries of the fast link, in link order.
+    libs: Vec<vk::Pipeline>,
+    push: [StagePush; 6],
+    push_bytes: u32,
+    layout: vk::PipelineLayout,
+}
+
+enum Job {
+    Compute(CsJob),
+    Graphics(GfxJob),
+    Optimise(OptJob),
+}
+
+impl Job {
+    fn ticket(&self) -> u64 {
+        match self {
+            Job::Compute(j) => j.ticket,
+            Job::Graphics(j) => j.ticket,
+            Job::Optimise(j) => j.ticket,
+        }
+    }
+}
+
+/// Two queues: workers take a request for a first pipeline before any
+/// optimising link.
+#[derive(Default)]
+struct Queues {
+    fast: VecDeque<Job>,
+    opt: VecDeque<Job>,
+    shutdown: bool,
+}
+
+/// Everything the workers share. They hold `Arc`s of it, and own clones of
+/// the device; nothing here is borrowed across threads.
+struct Shared {
+    device: ash::Device,
+    instance: ash::Instance,
+    pdev: vk::PhysicalDevice,
+    layouts: Arc<Layouts>,
+    cache: Arc<Cache>,
+    vk_cache: vk::PipelineCache,
+    /// The card's smallest and largest subgroup sizes, and whether a
+    /// compute pipeline may ask for one.
+    subgroups: (u32, u32),
+    can_pick_subgroup: bool,
+    /// What the device was made with (the fixed `WANTED` set).
+    gpl: bool,
+    divisor: bool,
+    conservative: bool,
+    next: AtomicU64,
+    chunks: Box<[OnceLock<Box<[Slot]>>]>,
+    seen: Mutex<Seen>,
+    libs: Libs,
+    queues: Mutex<Queues>,
+    work: Condvar,
+    /// `wait` sleeps here; a worker locks it after setting a result.
+    done: Mutex<()>,
+    done_cv: Condvar,
+}
+
+impl Shared {
+    fn slot(&self, id: u64) -> Option<&Slot> {
+        let id = usize::try_from(id).ok()?;
+        self.chunks.get(id / CHUNK)?.get()?.get(id % CHUNK)
+    }
+
+    /// A new ticket (its chunk made if it is the first of it), or `None`.
+    fn new_ticket(&self) -> Option<u64> {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let chunk = self.chunks.get(usize::try_from(id).ok()? / CHUNK)?;
+        chunk.get_or_init(|| (0..CHUNK).map(|_| Slot::default()).collect());
+        Some(id)
+    }
+
+    fn wake(&self) {
+        drop(lock(&self.done));
+        self.done_cv.notify_all();
+    }
+
+    fn publish(&self, id: u64, r: Result<Pipeline>) {
+        if let Some(slot) = self.slot(id) {
+            let _ = slot.fast.set(r);
+        }
+        self.wake();
+    }
+
+    fn publish_optimised(&self, id: u64, p: Pipeline) {
+        if let Some(slot) = self.slot(id) {
+            let _ = slot.opt.set(p);
+        }
+        self.wake();
+    }
+
+    fn enqueue(&self, job: Job) {
+        let mut q = lock(&self.queues);
+        if q.shutdown {
+            return;
+        }
+        match job {
+            Job::Optimise(_) => q.opt.push_back(job),
+            _ => q.fast.push_back(job),
+        }
+        drop(q);
+        self.work.notify_one();
+    }
+
+    fn next_job(&self) -> Option<Job> {
+        let mut q = lock(&self.queues);
+        loop {
+            if q.shutdown {
+                return None;
+            }
+            if let Some(j) = q.fast.pop_front().or_else(|| q.opt.pop_front()) {
+                return Some(j);
+            }
+            q = self.work.wait(q).unwrap_or_else(|p| p.into_inner());
+        }
     }
 }
 
 /// The compile pool: worker threads turning SPIR-V into pipelines.
 pub struct CompilePool {
-    // (implementation: WP-08)
+    shared: Arc<Shared>,
+    workers: Vec<JoinHandle<()>>,
 }
 
 impl CompilePool {
@@ -237,13 +561,118 @@ impl CompilePool {
         cache: Arc<Cache>,
         threads: usize,
     ) -> Result<CompilePool> {
-        todo!("WP-08")
+        let mut sub = vk::PhysicalDeviceVulkan13Properties::default();
+        let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut sub);
+        // SAFETY: a plain query; `sub` outlives it.
+        unsafe {
+            dev.instance
+                .get_physical_device_properties2(dev.pdev, &mut p2)
+        };
+        let subgroups = (sub.min_subgroup_size, sub.max_subgroup_size);
+        let can_pick_subgroup = dev.feats.v13.subgroup_size_control == vk::TRUE
+            && sub
+                .required_subgroup_size_stages
+                .contains(vk::ShaderStageFlags::COMPUTE);
+        let enabled = |name: &str| dev.enabled.iter().any(|e| e == name);
+        // The driver's blob from the last run; a stale one is the driver's to refuse.
+        let blob = cache.pipeline_blob().unwrap_or_default();
+        let ci = vk::PipelineCacheCreateInfo::default().initial_data(&blob);
+        // SAFETY: a valid create info; destroyed by `destroy`.
+        let vk_cache = unsafe { dev.device.create_pipeline_cache(&ci, None) }
+            .map_err(|e| Error::vk("vkCreatePipelineCache", e))?;
+        let shared = Arc::new(Shared {
+            device: dev.device.clone(),
+            instance: dev.instance.clone(),
+            pdev: dev.pdev,
+            layouts,
+            cache,
+            vk_cache,
+            subgroups,
+            can_pick_subgroup,
+            gpl: dev.feats.gpl.graphics_pipeline_library == vk::TRUE,
+            divisor: enabled("VK_EXT_vertex_attribute_divisor"),
+            conservative: enabled("VK_EXT_conservative_rasterization"),
+            next: AtomicU64::new(0),
+            chunks: (0..CHUNKS).map(|_| OnceLock::new()).collect(),
+            seen: Mutex::new(Seen::default()),
+            libs: Libs::default(),
+            queues: Mutex::new(Queues::default()),
+            work: Condvar::new(),
+            done: Mutex::new(()),
+            done_cv: Condvar::new(),
+        });
+        let mut pool = CompilePool {
+            shared,
+            workers: Vec::new(),
+        };
+        for i in 0..threads.max(1) {
+            let sh = pool.shared.clone();
+            let spawned = std::thread::Builder::new()
+                .name(format!("vk-pipeline-{i}"))
+                .spawn(move || worker(sh));
+            match spawned {
+                Ok(h) => pool.workers.push(h),
+                Err(e) => {
+                    pool.stop();
+                    if let Ok(sh) = Arc::try_unwrap(pool.shared) {
+                        sh.teardown();
+                    }
+                    return Err(Error::Other(format!("compile pool thread: {e}")));
+                }
+            }
+        }
+        Ok(pool)
     }
 
     /// A compute pipeline for `spirv` (honouring its required wave size;
     /// `Unsupported` through `get` if the card can't run it).
     pub fn compute(&self, spirv: Arc<Spirv>, root: RootLayout) -> Ticket {
-        todo!("WP-08")
+        let sh = &self.shared;
+        let mut h = blake3::Hasher::new();
+        h.update(&spirv.wave_size.to_le_bytes());
+        h.update(&(spirv.words.len() as u64).to_le_bytes());
+        hash_words(&mut h, &spirv.words);
+        h.update(&root.key_bytes());
+        let key = *h.finalize().as_bytes();
+        let id = {
+            let mut seen = lock(&sh.seen);
+            if let Some(&id) = seen.compute.get(&key) {
+                return Ticket(id);
+            }
+            let Some(id) = sh.new_ticket() else {
+                return Ticket(NO_ROOM);
+            };
+            seen.compute.insert(key, id);
+            id
+        };
+        let wave = spirv.wave_size;
+        let (lo, hi) = sh.subgroups;
+        if wave != 0 && (!sh.can_pick_subgroup || !(lo..=hi).contains(&wave)) {
+            sh.publish(
+                id,
+                Err(Error::Unsupported(
+                    "a compute program's wave size is outside the card's subgroup sizes",
+                )),
+            );
+            return Ticket(id);
+        }
+        match Layouts::plan(&[(Stage::Compute, &root)]).and_then(|(push, total)| {
+            Ok((
+                push,
+                round_push(total),
+                sh.layouts.for_push_bytes(&sh.device, total)?,
+            ))
+        }) {
+            Ok((push, push_bytes, layout)) => sh.enqueue(Job::Compute(CsJob {
+                ticket: id,
+                spirv,
+                push,
+                push_bytes,
+                layout,
+            })),
+            Err(e) => sh.publish(id, Err(e)),
+        }
+        Ticket(id)
     }
 
     /// A graphics pipeline from one program per stage, each with its own
@@ -254,24 +683,727 @@ impl CompilePool {
         key: &GraphicsKey,
         programs: Vec<(Stage, Arc<Spirv>, RootLayout)>,
     ) -> Ticket {
-        todo!("WP-08")
+        let sh = &self.shared;
+        let id = {
+            let mut seen = lock(&sh.seen);
+            if let Some(&id) = seen.graphics.get(key) {
+                return Ticket(id);
+            }
+            let Some(id) = sh.new_ticket() else {
+                return Ticket(NO_ROOM);
+            };
+            seen.graphics.insert(key.clone(), id);
+            id
+        };
+        let roots: Vec<_> = programs.iter().map(|(s, _, r)| (*s, r)).collect();
+        let planned = (|| {
+            if !sh.gpl {
+                return Err(Error::Unsupported("graphics pipeline libraries"));
+            }
+            let (push, total) = Layouts::plan(&roots)?;
+            let layout = sh.layouts.for_push_bytes(&sh.device, total)?;
+            Ok((push, round_push(total), layout))
+        })();
+        match planned {
+            Ok((push, push_bytes, layout)) => sh.enqueue(Job::Graphics(GfxJob {
+                ticket: id,
+                key: key.clone(),
+                programs: programs.into_iter().map(|(s, p, _)| (s, p)).collect(),
+                push,
+                push_bytes,
+                layout,
+            })),
+            Err(e) => sh.publish(id, Err(e)),
+        }
+        Ticket(id)
     }
 
     /// The pipeline, if made (the best one so far).
     pub fn get(&self, t: Ticket) -> Option<Result<Pipeline>> {
-        todo!("WP-08")
+        if t.0 == NO_ROOM {
+            return Some(Err(Error::Exhausted("pipeline tickets")));
+        }
+        let slot = self.shared.slot(t.0)?;
+        if let Some(p) = slot.opt.get() {
+            return Some(Ok(*p));
+        }
+        slot.fast.get().cloned()
     }
 
     /// Blocks until `t` is made (for warm / tests; never on a title thread).
     pub fn wait(&self, t: Ticket) -> Result<Pipeline> {
-        todo!("WP-08")
+        let sh = &self.shared;
+        let mut g = lock(&sh.done);
+        loop {
+            if let Some(r) = self.get(t) {
+                return r;
+            }
+            if sh.slot(t.0).is_none() {
+                return Err(Error::Other(format!("no ticket {}", t.0)));
+            }
+            g = sh.done_cv.wait(g).unwrap_or_else(|p| p.into_inner());
+        }
     }
 
     /// Saves the driver's pipeline cache blob through the cache, stops the
     /// workers and destroys every pipeline (after a device wait).
-    pub fn destroy(self, dev: &Device) {
-        todo!("WP-08")
+    pub fn destroy(mut self, dev: &Device) {
+        debug_assert!(
+            dev.device.handle() == self.shared.device.handle(),
+            "pool destroyed on another device"
+        );
+        self.stop();
+        match Arc::try_unwrap(self.shared) {
+            Ok(sh) => sh.teardown(),
+            // Unreachable: the workers are joined and held the only clones.
+            Err(_) => debug_assert!(false, "the pool is still shared"),
+        }
     }
+
+    /// Stops the workers: queued requests are dropped, running ones finish.
+    fn stop(&mut self) {
+        {
+            let mut q = lock(&self.shared.queues);
+            q.shutdown = true;
+            q.fast.clear();
+            q.opt.clear();
+        }
+        self.shared.work.notify_all();
+        for h in self.workers.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Shared {
+    /// Saves the driver's blob, then destroys every pipeline, library and
+    /// the driver cache; dropping `self` gives the layouts and the cache back.
+    fn teardown(self) {
+        // SAFETY: the pool's workers are joined; the caller has waited for
+        // the device, so no recording that names these is pending.
+        unsafe {
+            if let Ok(blob) = self.device.get_pipeline_cache_data(self.vk_cache) {
+                if !blob.is_empty() {
+                    let _ = self.cache.save_pipeline_blob(&blob);
+                }
+            }
+            for chunk in self.chunks.iter().filter_map(OnceLock::get) {
+                for slot in chunk.iter() {
+                    if let Some(Ok(p)) = slot.fast.get() {
+                        self.device.destroy_pipeline(p.pipeline, None);
+                    }
+                    if let Some(p) = slot.opt.get() {
+                        self.device.destroy_pipeline(p.pipeline, None);
+                    }
+                }
+            }
+            for cell in drain_libs(&self.libs.vertex)
+                .into_iter()
+                .chain(drain_libs(&self.libs.pre))
+                .chain(drain_libs(&self.libs.frag))
+                .chain(drain_libs(&self.libs.out))
+            {
+                if let Some(Ok(lib)) = cell.get() {
+                    self.device.destroy_pipeline(*lib, None);
+                }
+            }
+            self.device.destroy_pipeline_cache(self.vk_cache, None);
+        }
+    }
+}
+
+fn drain_libs<K>(m: &LibMap<K>) -> Vec<LibCell> {
+    lock(m).drain().map(|(_, c)| c).collect()
+}
+
+/// Feeds `words` (little endian) to `h`, a buffer at a time.
+fn hash_words(h: &mut blake3::Hasher, words: &[u32]) {
+    let mut buf = [0u8; 4096];
+    for chunk in words.chunks(buf.len() / 4) {
+        for (dst, w) in buf.chunks_exact_mut(4).zip(chunk) {
+            dst.copy_from_slice(&w.to_le_bytes());
+        }
+        h.update(&buf[..chunk.len() * 4]);
+    }
+}
+
+fn spirv_hash(s: &Spirv) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(&s.wave_size.to_le_bytes());
+    hash_words(&mut h, &s.words);
+    *h.finalize().as_bytes()
+}
+
+fn worker(sh: Arc<Shared>) {
+    while let Some(job) = sh.next_job() {
+        let id = job.ticket();
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&sh, job)));
+        if ran.is_err() {
+            // A waiter must never hang on a ticket whose compile panicked.
+            sh.publish(id, Err(Error::Other("a pipeline compile panicked".into())));
+        }
+    }
+}
+
+fn run(sh: &Shared, job: Job) {
+    match job {
+        Job::Compute(j) => {
+            let r = build_compute(sh, &j);
+            sh.publish(j.ticket, r);
+        }
+        Job::Graphics(j) => match build_graphics(sh, &j) {
+            Ok((fast, libs)) => {
+                sh.publish(j.ticket, Ok(fast));
+                sh.enqueue(Job::Optimise(OptJob {
+                    ticket: j.ticket,
+                    libs,
+                    push: j.push,
+                    push_bytes: j.push_bytes,
+                    layout: j.layout,
+                }));
+            }
+            Err(e) => sh.publish(j.ticket, Err(e)),
+        },
+        Job::Optimise(j) => match link(sh, &j.libs, j.layout, true) {
+            Ok(pipeline) => sh.publish_optimised(
+                j.ticket,
+                Pipeline {
+                    pipeline,
+                    layout: j.layout,
+                    bind_point: vk::PipelineBindPoint::GRAPHICS,
+                    optimised: true,
+                    push: j.push,
+                    push_bytes: j.push_bytes,
+                },
+            ),
+            // The fast-linked pipeline stays the best one.
+            Err(e) => eprintln!("victory-vk: optimised pipeline link failed: {e}"),
+        },
+    }
+}
+
+/// Shader modules made for one pipeline, destroyed when it is made.
+struct Modules<'a> {
+    device: &'a ash::Device,
+    list: Vec<vk::ShaderModule>,
+}
+
+impl<'a> Modules<'a> {
+    fn new(device: &'a ash::Device) -> Self {
+        Modules {
+            device,
+            list: Vec::new(),
+        }
+    }
+
+    fn make(&mut self, spirv: &Spirv) -> Result<vk::ShaderModule> {
+        let ci = vk::ShaderModuleCreateInfo::default().code(&spirv.words);
+        // SAFETY: valid SPIR-V words (the translator's output).
+        let m = unsafe { self.device.create_shader_module(&ci, None) }
+            .map_err(|e| Error::vk("vkCreateShaderModule", e))?;
+        self.list.push(m);
+        Ok(m)
+    }
+}
+
+impl Drop for Modules<'_> {
+    fn drop(&mut self) {
+        for &m in &self.list {
+            // SAFETY: made by `make`; a pipeline create has copied it.
+            unsafe { self.device.destroy_shader_module(m, None) };
+        }
+    }
+}
+
+fn build_compute(sh: &Shared, j: &CsJob) -> Result<Pipeline> {
+    let mut modules = Modules::new(&sh.device);
+    let module = modules.make(&j.spirv)?;
+    let wave = j.spirv.wave_size;
+    let mut size = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+        .required_subgroup_size(wave);
+    let mut stage = vk::PipelineShaderStageCreateInfo::default()
+        .stage(vk::ShaderStageFlags::COMPUTE)
+        .module(module)
+        .name(c"main");
+    if wave != 0 {
+        stage = stage.push_next(&mut size);
+    }
+    let ci = [vk::ComputePipelineCreateInfo::default()
+        .flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT)
+        .stage(stage)
+        .layout(j.layout)];
+    // SAFETY: a valid create info; `module` and `size` live past the call.
+    let made = unsafe { sh.device.create_compute_pipelines(sh.vk_cache, &ci, None) };
+    let pipeline = made
+        .map_err(|(_, e)| Error::vk("vkCreateComputePipelines", e))?
+        .remove(0);
+    Ok(Pipeline {
+        pipeline,
+        layout: j.layout,
+        bind_point: vk::PipelineBindPoint::COMPUTE,
+        // A compute pipeline has no second, better one.
+        optimised: true,
+        push: j.push,
+        push_bytes: j.push_bytes,
+    })
+}
+
+/// The flags every library is made with (the optimising link needs the
+/// retained information).
+const LIB_FLAGS: vk::PipelineCreateFlags = vk::PipelineCreateFlags::from_raw(
+    vk::PipelineCreateFlags::LIBRARY_KHR.as_raw()
+        | vk::PipelineCreateFlags::RETAIN_LINK_TIME_OPTIMIZATION_INFO_EXT.as_raw()
+        | vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT.as_raw(),
+);
+
+/// The libraries of `j.key` and the fast link of them, plus the libraries
+/// in link order (for the optimising link).
+fn build_graphics(sh: &Shared, j: &GfxJob) -> Result<(Pipeline, Vec<vk::Pipeline>)> {
+    let key = &j.key;
+    let strides = !key.vertex_input.is_empty();
+    let formats = Formats {
+        colors: key.color_formats.clone(),
+        depth: key.depth_format,
+        stencil: key.stencil_format,
+    };
+    let in_pre = |s: Stage| {
+        matches!(
+            s,
+            Stage::Vertex | Stage::Geometry | Stage::Mesh | Stage::Amplification
+        )
+    };
+    let pre_programs: Vec<(Stage, &Spirv)> = j
+        .programs
+        .iter()
+        .filter(|(s, _)| in_pre(*s))
+        .map(|(s, p)| (*s, &**p))
+        .collect();
+    if pre_programs.is_empty() {
+        return Err(Error::Other(
+            "a graphics pipeline needs a pre-rasterization stage".into(),
+        ));
+    }
+    let mesh = pre_programs.iter().any(|(s, _)| *s == Stage::Mesh);
+    let pixel = j.programs.iter().find(|(s, _)| *s == Stage::Pixel);
+
+    let mut libs = Vec::with_capacity(4);
+    // A mesh pipeline has no vertex input state.
+    if !mesh {
+        let k = VertexLib {
+            attrs: key.vertex_input.clone(),
+            topology: key.topology_class,
+            restart: key.strip_cut,
+        };
+        libs.push(lib_of(&sh.libs.vertex, k, |k| vertex_lib(sh, k))?);
+    }
+    let k = PreLib {
+        programs: pre_programs
+            .iter()
+            .map(|&(s, p)| (s, spirv_hash(p)))
+            .collect(),
+        raster: key.raster,
+        formats: formats.clone(),
+        layout: j.layout,
+        strides,
+    };
+    libs.push(lib_of(&sh.libs.pre, k, |k| pre_lib(sh, k, &pre_programs))?);
+    let k = FragLib {
+        program: pixel.map(|(_, p)| spirv_hash(p)),
+        depth_stencil: key.depth_stencil,
+        samples: key.samples,
+        sample_mask: key.sample_mask,
+        alpha_to_coverage: key.alpha_to_coverage,
+        formats: formats.clone(),
+        layout: j.layout,
+        strides,
+    };
+    libs.push(lib_of(&sh.libs.frag, k, |k| {
+        frag_lib(sh, k, pixel.map(|(_, p)| &**p))
+    })?);
+    let k = OutLib {
+        formats,
+        samples: key.samples,
+        sample_mask: key.sample_mask,
+        alpha_to_coverage: key.alpha_to_coverage,
+        blend: effective_blend(sh, key),
+        strides,
+    };
+    libs.push(lib_of(&sh.libs.out, k, |k| out_lib(sh, k))?);
+
+    let pipeline = link(sh, &libs, j.layout, false)?;
+    let fast = Pipeline {
+        pipeline,
+        layout: j.layout,
+        bind_point: vk::PipelineBindPoint::GRAPHICS,
+        optimised: false,
+        push: j.push,
+        push_bytes: j.push_bytes,
+    };
+    Ok((fast, libs))
+}
+
+/// The library for `k`, made by `make` the first time any thread asks (the
+/// others wait for it; a failure is kept too).
+fn lib_of<K: Hash + Eq + Clone>(
+    map: &LibMap<K>,
+    k: K,
+    make: impl FnOnce(&K) -> Result<vk::Pipeline>,
+) -> Result<vk::Pipeline> {
+    let cell = lock(map).entry(k.clone()).or_default().clone();
+    cell.get_or_init(|| make(&k)).clone()
+}
+
+fn dynamic_states(strides: bool) -> Vec<vk::DynamicState> {
+    let mut v = DYNAMIC_STATES.to_vec();
+    if strides {
+        v.push(vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE);
+    }
+    v
+}
+
+fn create_graphics(sh: &Shared, ci: &vk::GraphicsPipelineCreateInfo<'_>) -> Result<vk::Pipeline> {
+    // SAFETY: a valid create info whose chained structures outlive the call.
+    let made = unsafe {
+        sh.device
+            .create_graphics_pipelines(sh.vk_cache, std::slice::from_ref(ci), None)
+    };
+    match made {
+        Ok(v) => Ok(v[0]),
+        Err((_, e)) => Err(Error::vk("vkCreateGraphicsPipelines", e)),
+    }
+}
+
+fn link(
+    sh: &Shared,
+    libs: &[vk::Pipeline],
+    layout: vk::PipelineLayout,
+    optimise: bool,
+) -> Result<vk::Pipeline> {
+    let mut flags = vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT;
+    if optimise {
+        flags |= vk::PipelineCreateFlags::LINK_TIME_OPTIMIZATION_EXT;
+    }
+    let mut list = vk::PipelineLibraryCreateInfoKHR::default().libraries(libs);
+    let ci = vk::GraphicsPipelineCreateInfo::default()
+        .flags(flags)
+        .layout(layout)
+        .push_next(&mut list);
+    create_graphics(sh, &ci)
+}
+
+fn vertex_lib(sh: &Shared, k: &VertexLib) -> Result<vk::Pipeline> {
+    let mut bindings: Vec<vk::VertexInputBindingDescription> = Vec::new();
+    let mut divisors: Vec<vk::VertexInputBindingDivisorDescriptionEXT> = Vec::new();
+    for a in &k.attrs {
+        if !bindings.iter().any(|b| b.binding == a.binding) {
+            bindings.push(vk::VertexInputBindingDescription {
+                binding: a.binding,
+                // The stride is dynamic (`vkCmdBindVertexBuffers2`).
+                stride: 0,
+                input_rate: if a.per_instance {
+                    vk::VertexInputRate::INSTANCE
+                } else {
+                    vk::VertexInputRate::VERTEX
+                },
+            });
+        }
+        if a.divisor > 1 && !divisors.iter().any(|d| d.binding == a.binding) {
+            divisors.push(vk::VertexInputBindingDivisorDescriptionEXT {
+                binding: a.binding,
+                divisor: a.divisor,
+            });
+        }
+    }
+    if !divisors.is_empty() && !sh.divisor {
+        return Err(Error::Unsupported(
+            "an instance step rate above 1 (VK_EXT_vertex_attribute_divisor is not enabled)",
+        ));
+    }
+    let attrs: Vec<_> = k
+        .attrs
+        .iter()
+        .map(|a| vk::VertexInputAttributeDescription {
+            location: a.location,
+            binding: a.binding,
+            format: a.format,
+            offset: a.offset,
+        })
+        .collect();
+    let mut div = vk::PipelineVertexInputDivisorStateCreateInfoEXT::default()
+        .vertex_binding_divisors(&divisors);
+    let mut vi = vk::PipelineVertexInputStateCreateInfo::default()
+        .vertex_binding_descriptions(&bindings)
+        .vertex_attribute_descriptions(&attrs);
+    if !divisors.is_empty() {
+        vi = vi.push_next(&mut div);
+    }
+    let ia = vk::PipelineInputAssemblyStateCreateInfo::default()
+        .topology(k.topology)
+        .primitive_restart_enable(k.restart);
+    let states = dynamic_states(!k.attrs.is_empty());
+    let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states);
+    let mut lib = vk::GraphicsPipelineLibraryCreateInfoEXT::default()
+        .flags(vk::GraphicsPipelineLibraryFlagsEXT::VERTEX_INPUT_INTERFACE);
+    let ci = vk::GraphicsPipelineCreateInfo::default()
+        .flags(LIB_FLAGS)
+        .vertex_input_state(&vi)
+        .input_assembly_state(&ia)
+        .dynamic_state(&dynamic)
+        .push_next(&mut lib);
+    create_graphics(sh, &ci)
+}
+
+fn stage_flag(s: Stage) -> vk::ShaderStageFlags {
+    match s {
+        Stage::Vertex => vk::ShaderStageFlags::VERTEX,
+        Stage::Pixel => vk::ShaderStageFlags::FRAGMENT,
+        Stage::Compute => vk::ShaderStageFlags::COMPUTE,
+        Stage::Geometry => vk::ShaderStageFlags::GEOMETRY,
+        Stage::Mesh => vk::ShaderStageFlags::MESH_EXT,
+        Stage::Amplification => vk::ShaderStageFlags::TASK_EXT,
+    }
+}
+
+fn pre_lib(sh: &Shared, k: &PreLib, programs: &[(Stage, &Spirv)]) -> Result<vk::Pipeline> {
+    let r = &k.raster;
+    if r.conservative && !sh.conservative {
+        return Err(Error::Unsupported(
+            "conservative rasterization (VK_EXT_conservative_rasterization is not enabled)",
+        ));
+    }
+    let mut modules = Modules::new(&sh.device);
+    let mut stages = Vec::with_capacity(programs.len());
+    for &(stage, spirv) in programs {
+        stages.push(
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(stage_flag(stage))
+                .module(modules.make(spirv)?)
+                .name(c"main"),
+        );
+    }
+    let mut conservative = vk::PipelineRasterizationConservativeStateCreateInfoEXT::default()
+        .conservative_rasterization_mode(vk::ConservativeRasterizationModeEXT::OVERESTIMATE);
+    let mut raster = vk::PipelineRasterizationStateCreateInfo::default()
+        // D3D12 DepthClipEnable false = no clipping, depth clamped.
+        .depth_clamp_enable(!r.depth_clip)
+        .polygon_mode(if r.fill_wireframe {
+            vk::PolygonMode::LINE
+        } else {
+            vk::PolygonMode::FILL
+        })
+        .cull_mode(r.cull)
+        .front_face(if r.front_ccw {
+            vk::FrontFace::COUNTER_CLOCKWISE
+        } else {
+            vk::FrontFace::CLOCKWISE
+        })
+        .line_width(1.0);
+    if let Some((constant, clamp, slope)) = r.depth_bias {
+        raster = raster
+            .depth_bias_enable(true)
+            .depth_bias_constant_factor(f32::from_bits(constant))
+            .depth_bias_clamp(f32::from_bits(clamp))
+            .depth_bias_slope_factor(f32::from_bits(slope));
+    }
+    if r.conservative {
+        raster = raster.push_next(&mut conservative);
+    }
+    // The counts are 0: viewports and scissors are dynamic, with count.
+    let viewport = vk::PipelineViewportStateCreateInfo::default();
+    let mut rendering = rendering_info(&k.formats);
+    let states = dynamic_states(k.strides);
+    let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states);
+    let mut lib = vk::GraphicsPipelineLibraryCreateInfoEXT::default()
+        .flags(vk::GraphicsPipelineLibraryFlagsEXT::PRE_RASTERIZATION_SHADERS);
+    let ci = vk::GraphicsPipelineCreateInfo::default()
+        .flags(LIB_FLAGS)
+        .stages(&stages)
+        .viewport_state(&viewport)
+        .rasterization_state(&raster)
+        .dynamic_state(&dynamic)
+        .layout(k.layout)
+        .push_next(&mut lib)
+        .push_next(&mut rendering);
+    create_graphics(sh, &ci)
+}
+
+/// The dynamic-rendering formats, the same in every shader library.
+fn rendering_info(f: &Formats) -> vk::PipelineRenderingCreateInfo<'_> {
+    vk::PipelineRenderingCreateInfo::default()
+        .color_attachment_formats(&f.colors)
+        .depth_attachment_format(f.depth)
+        .stencil_attachment_format(f.stencil)
+}
+
+/// The sample mask words for `samples` (one per 32 samples).
+fn mask_words(samples: vk::SampleCountFlags, mask: u32) -> [u32; 2] {
+    [
+        mask,
+        if samples == vk::SampleCountFlags::TYPE_64 {
+            !0
+        } else {
+            0
+        },
+    ]
+}
+
+fn frag_lib(sh: &Shared, k: &FragLib, program: Option<&Spirv>) -> Result<vk::Pipeline> {
+    let mut modules = Modules::new(&sh.device);
+    let mut stages = Vec::new();
+    if let Some(spirv) = program {
+        stages.push(
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(modules.make(spirv)?)
+                .name(c"main"),
+        );
+    }
+    let d = &k.depth_stencil;
+    let face = |f: &StencilFace| vk::StencilOpState {
+        fail_op: f.fail,
+        pass_op: f.pass,
+        depth_fail_op: f.depth_fail,
+        compare_op: f.compare,
+        compare_mask: u32::from(d.stencil_read_mask),
+        write_mask: u32::from(d.stencil_write_mask),
+        // Dynamic.
+        reference: 0,
+    };
+    let (front, back) = d
+        .stencil
+        .map(|(a, b)| (face(&a), face(&b)))
+        .unwrap_or_default();
+    let ds = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(d.depth_test)
+        .depth_write_enable(d.depth_write)
+        .depth_compare_op(d.depth_compare)
+        .depth_bounds_test_enable(d.depth_bounds_test)
+        .stencil_test_enable(d.stencil.is_some())
+        .front(front)
+        .back(back)
+        // Dynamic.
+        .min_depth_bounds(0.0)
+        .max_depth_bounds(1.0);
+    let mask = mask_words(k.samples, k.sample_mask);
+    let ms = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(k.samples)
+        .sample_mask(
+            &mask[..if k.samples == vk::SampleCountFlags::TYPE_64 {
+                2
+            } else {
+                1
+            }],
+        )
+        .alpha_to_coverage_enable(k.alpha_to_coverage);
+    let mut rendering = rendering_info(&k.formats);
+    let states = dynamic_states(k.strides);
+    let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states);
+    let mut lib = vk::GraphicsPipelineLibraryCreateInfoEXT::default()
+        .flags(vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_SHADER);
+    let ci = vk::GraphicsPipelineCreateInfo::default()
+        .flags(LIB_FLAGS)
+        .stages(&stages)
+        .depth_stencil_state(&ds)
+        .multisample_state(&ms)
+        .dynamic_state(&dynamic)
+        .layout(k.layout)
+        .push_next(&mut lib)
+        .push_next(&mut rendering);
+    create_graphics(sh, &ci)
+}
+
+fn out_lib(sh: &Shared, k: &OutLib) -> Result<vk::Pipeline> {
+    let attachments: Vec<_> = k
+        .blend
+        .iter()
+        .map(|b| {
+            vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(b.enable)
+                .src_color_blend_factor(b.color.0)
+                .dst_color_blend_factor(b.color.1)
+                .color_blend_op(b.color.2)
+                .src_alpha_blend_factor(b.alpha.0)
+                .dst_alpha_blend_factor(b.alpha.1)
+                .alpha_blend_op(b.alpha.2)
+                .color_write_mask(b.write_mask)
+        })
+        .collect();
+    let logic = k.blend.iter().find_map(|b| b.logic_op);
+    let blend = vk::PipelineColorBlendStateCreateInfo::default()
+        .logic_op_enable(logic.is_some())
+        .logic_op(logic.unwrap_or(vk::LogicOp::COPY))
+        .attachments(&attachments);
+    let mask = mask_words(k.samples, k.sample_mask);
+    let ms = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(k.samples)
+        .sample_mask(
+            &mask[..if k.samples == vk::SampleCountFlags::TYPE_64 {
+                2
+            } else {
+                1
+            }],
+        )
+        .alpha_to_coverage_enable(k.alpha_to_coverage);
+    let mut rendering = rendering_info(&k.formats);
+    let states = dynamic_states(k.strides);
+    let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states);
+    let mut lib = vk::GraphicsPipelineLibraryCreateInfoEXT::default()
+        .flags(vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_OUTPUT_INTERFACE);
+    let ci = vk::GraphicsPipelineCreateInfo::default()
+        .flags(LIB_FLAGS)
+        .color_blend_state(&blend)
+        .multisample_state(&ms)
+        .dynamic_state(&dynamic)
+        .push_next(&mut lib)
+        .push_next(&mut rendering);
+    create_graphics(sh, &ci)
+}
+
+/// One blend per colour target as the pipeline bakes it: missing ones off,
+/// and blending off wherever the target's format cannot blend (integer
+/// formats: run 283, a MAX blend into an R8_UINT target).
+fn effective_blend(sh: &Shared, key: &GraphicsKey) -> Vec<Blend> {
+    let off = Blend {
+        enable: false,
+        color: (
+            vk::BlendFactor::ONE,
+            vk::BlendFactor::ZERO,
+            vk::BlendOp::ADD,
+        ),
+        alpha: (
+            vk::BlendFactor::ONE,
+            vk::BlendFactor::ZERO,
+            vk::BlendOp::ADD,
+        ),
+        write_mask: vk::ColorComponentFlags::RGBA,
+        logic_op: None,
+    };
+    key.color_formats
+        .iter()
+        .enumerate()
+        .map(|(i, &format)| {
+            let mut b = key.blend.get(i).copied().unwrap_or(off);
+            if b.enable && !can_blend(sh, format) {
+                b.enable = false;
+            }
+            b
+        })
+        .collect()
+}
+
+fn can_blend(sh: &Shared, format: vk::Format) -> bool {
+    let name = format!("{format:?}");
+    if name.contains("UINT") || name.contains("SINT") {
+        return false;
+    }
+    // SAFETY: a plain query.
+    let props = unsafe {
+        sh.instance
+            .get_physical_device_format_properties(sh.pdev, format)
+    };
+    props
+        .optimal_tiling_features
+        .contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND)
 }
 
 #[cfg(test)]
@@ -336,7 +1468,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-08: not built yet (vk_cpu)"]
     fn vk_cpu_plan_places_each_stage_at_its_base_and_refuses_overlaps() {
         // VS: 2 user words at 0. PS: 4 user words at 16. Stage index = `Stage as usize`.
         let vs = root(2, vec![], 0);
@@ -397,7 +1528,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-08: not built yet (vk_gpu; t3-OK)"]
     fn vk_gpu_compute_through_the_pool_runs_with_its_push_block() {
         // The pool's compute pipeline runs a program in dxil-spirv's push layout
         // (a root UAV address, two user words); wave 64 is refused on a card
@@ -751,7 +1881,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-08: not built yet (vk_gpu; t3-OK)"]
     fn vk_gpu_graphics_libraries_link_and_draw() {
         // A vertex + pixel pair, each with its own push part (VS at 0, PS at 16),
         // linked from GPL libraries, draws a full-target triangle into an RGBA8
