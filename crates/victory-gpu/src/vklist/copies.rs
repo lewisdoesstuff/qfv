@@ -237,6 +237,17 @@ pub(crate) fn split_subresource(index: u32, mips: u32, layers: u32) -> Option<Su
 }
 
 /// The aspects an image of `format` has.
+/// A copy refused for its formats (`Why::Format`), with what the site saw:
+/// the first 16 are logged (run 1117: 944 CopyTextureRegion refusals that
+/// named no format).
+fn format_refused(site: &'static str, detail: std::fmt::Arguments) -> Why {
+    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+        tracing::warn!(site, detail = %detail, "vk: a copy refused for its formats (logged for the first 16)");
+    }
+    Why::Format
+}
+
 pub(crate) fn aspects_of(format: vk::Format) -> vk::ImageAspectFlags {
     use vk::Format as F;
     match format {
@@ -953,7 +964,13 @@ impl Open<'_> {
             || aspects_of(d.format) != aspect
             || d.desc.samples != s.desc.samples
         {
-            return Err(Why::Format);
+            return Err(format_refused(
+                "CopyResource",
+                format_args!(
+                    "src dxgi {} {:?} x{:?}, dst dxgi {} {:?} x{:?}",
+                    s.desc.dxgi, s.format, s.desc.samples, d.desc.dxgi, d.format, d.desc.samples
+                ),
+            ));
         }
         if d.image == s.image {
             return Err(Why::Overlap);
@@ -992,7 +1009,13 @@ impl Open<'_> {
         super::flip::note_copy(u64::from(dt.id.0));
         let (d, s): (&Texture, &Texture) = (&dt, &st);
         if !copy_compatible(s.desc.dxgi, s.format, d.format) || d.desc.samples != s.desc.samples {
-            return Err(Why::Format);
+            return Err(format_refused(
+                "CopyTextureRegion image to image",
+                format_args!(
+                    "src dxgi {} {:?} x{:?}, dst dxgi {} {:?} x{:?}",
+                    s.desc.dxgi, s.format, s.desc.samples, d.desc.dxgi, d.format, d.desc.samples
+                ),
+            ));
         }
         let (ds, ss) = (
             sub_of(d, dst.footprint.offset as u32)?,
@@ -1000,7 +1023,16 @@ impl Open<'_> {
         );
         let aspect = aspect_of(s, ss)?;
         if aspect_of(d, ds)? != aspect {
-            return Err(Why::Format);
+            return Err(format_refused(
+                "CopyTextureRegion image to image",
+                format_args!(
+                    "aspects {:?} into {:?} ({:?} into {:?})",
+                    aspect,
+                    aspect_of(d, ds)?,
+                    s.format,
+                    d.format
+                ),
+            ));
         }
         let (corner, extent) = copy_extent(
             source_box,
@@ -1059,12 +1091,32 @@ impl Open<'_> {
         let sub = sub_of(t, sub_index as u32)?;
         let aspects = aspects_of(t.format);
         if aspects.as_raw().count_ones() != 1 {
-            return Err(Why::Format);
+            return Err(format_refused(
+                "CopyTextureRegion footprint",
+                format_args!(
+                    "a multi-aspect image: dxgi {} {:?} plane {} footprint dxgi {}",
+                    t.desc.dxgi, t.format, sub.plane, fp.format
+                ),
+            ));
         }
         let aspect = plane_aspect(aspects, sub.plane).ok_or(Why::Bounds)?;
-        let layout = layout_of(fp.format).ok_or(Why::Format)?;
+        let Some(layout) = layout_of(fp.format) else {
+            return Err(format_refused(
+                "CopyTextureRegion footprint",
+                format_args!(
+                    "no layout for footprint dxgi {} (image dxgi {} {:?})",
+                    fp.format, t.desc.dxgi, t.format
+                ),
+            ));
+        };
         if Some(layout) != layout_of_dxgi(t.desc.dxgi) {
-            return Err(Why::Format);
+            return Err(format_refused(
+                "CopyTextureRegion footprint",
+                format_args!(
+                    "footprint dxgi {} against image dxgi {} {:?}",
+                    fp.format, t.desc.dxgi, t.format
+                ),
+            ));
         }
         Ok((vt, sub, aspect, layout))
     }
@@ -1159,7 +1211,10 @@ impl Open<'_> {
         let (d, s): (&Texture, &Texture) = (&dt, &st);
         let (ds, ss) = (sub_of(d, dst_sub)?, sub_of(s, src_sub)?);
         if d.format != s.format || aspects_of(d.format) != vk::ImageAspectFlags::COLOR {
-            return Err(Why::Format);
+            return Err(format_refused(
+                "ResolveSubresource",
+                format_args!("{:?} into {:?}", s.format, d.format),
+            ));
         }
         let one = vk::SampleCountFlags::TYPE_1;
         if s.desc.samples == one || d.desc.samples != one {

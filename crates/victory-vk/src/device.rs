@@ -751,7 +751,29 @@ impl Device {
             .queue_create_infos(&qci)
             .enabled_extension_names(&name_ptrs);
         dci.p_next = head;
-        // SAFETY: valid create info; the feature chain lives in `feats`.
+        // Run 1118: Aftermath wrote no crash dump for our device. Its dumps need
+        // the diagnostics config at device creation, not only the feature.
+        // Asked for with breadcrumbs or `VICTORY_VK_AFTERMATH=1` (it costs:
+        // debug info and resource tracking in every shader).
+        let env_on = |k: &str| std::env::var(k).is_ok_and(|v| v == "1");
+        // Not ENABLE_SHADER_ERROR_REPORTING: it makes a store through a null
+        // descriptor (valid with nullDescriptor, and what D3D12 allows) lose
+        // the device (vk_gpu_a_store_through_a_null_heap_slot_is_dropped, then
+        // every later test, with it on).
+        let mut dcfg = vk::DeviceDiagnosticsConfigCreateInfoNV::default().flags(
+            vk::DeviceDiagnosticsConfigFlagsNV::ENABLE_SHADER_DEBUG_INFO
+                | vk::DeviceDiagnosticsConfigFlagsNV::ENABLE_RESOURCE_TRACKING,
+        );
+        let aftermath = has("VK_NV_device_diagnostics_config")
+            && feats.diag.diagnostics_config != 0
+            && (env_on("VICTORY_VK_AFTERMATH") || env_on("VICTORY_VK_BREADCRUMBS"));
+        if aftermath {
+            dcfg.p_next = head;
+            dci.p_next = (&raw const dcfg).cast();
+            eprintln!("victory-vk: diagnostics config on (Aftermath crash dumps)");
+        }
+        // SAFETY: valid create info; the feature chain lives in `feats`, the
+        // diagnostics config in `dcfg`, both alive for the call.
         let device = unsafe { instance.create_device(pdev, &dci, None) }
             .map_err(|e| format!("device: {e}"))?;
         let queues = queues::Queues::get(&device, family, count);
