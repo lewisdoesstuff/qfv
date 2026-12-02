@@ -88,6 +88,24 @@ pub fn os_budget(luid: [u8; 8]) -> Option<OsBudget> {
     imp::os_budget(luid)
 }
 
+/// Sets a Win32 event (a title's `SetEventOnCompletion` handle, as an
+/// integer; `submit`'s watcher). Linux has no title events: nothing.
+pub fn set_event(handle: usize) {
+    #[cfg(windows)]
+    {
+        // SAFETY: the title gave this handle for its completion wait and
+        // keeps it open until the wait is done (D3D12's contract); setting a
+        // closed one only fails.
+        unsafe {
+            windows_sys::Win32::System::Threading::SetEvent(
+                handle as windows_sys::Win32::Foundation::HANDLE,
+            )
+        };
+    }
+    #[cfg(not(windows))]
+    let _ = handle;
+}
+
 /// Makes something mapped at exactly `at` (`len` bytes): every other free
 /// range of the address space that could hold it is reserved while `make`
 /// runs (`spare` bytes left free for the driver: 512 MiB, probe Q1), up to

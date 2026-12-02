@@ -40,7 +40,7 @@ mod programs;
 mod test_shaders;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use ash::vk;
 
@@ -232,9 +232,107 @@ pub struct CmdArena {
     /// `ts_used` slots are taken in the current recording.
     ts_pools: Vec<vk::QueryPool>,
     ts_used: u32,
+    /// The arena's clamp rings ([`Recorder::indirect`]), made on demand;
+    /// `ring_at` is the one slots come from now (checkout resets them all).
+    rings: Vec<indirect::ClampRing>,
+    ring_at: usize,
+    /// The host-visible table of the list's hoisted clamp rows (written at
+    /// `finish`; replaced by a bigger one when it is too small), and the rows
+    /// the current recording wrote into it.
+    table: Option<crate::device::Buf>,
+    table_rows: u32,
 }
 
+/// The smallest clamp ring, bytes.
+const RING_MIN: u64 = 1 << 20;
+/// The smallest clamp table, bytes.
+const TABLE_MIN: u64 = 4096;
+
 impl CmdArena {
+    /// An arena with no pool, for tests that build a [`Recorded`] by hand
+    /// and never record or submit it (vk-mem's release tests). Never give
+    /// it back to a pool.
+    #[cfg(test)]
+    #[allow(dead_code)] // until WP-M9's tests (mem::release) land
+    pub(crate) fn detached() -> CmdArena {
+        CmdArena {
+            pool: vk::CommandPool::null(),
+            bufs: Vec::new(),
+            used: 0,
+            ts_pools: Vec::new(),
+            ts_used: 0,
+            rings: Vec::new(),
+            ring_at: 0,
+            table: None,
+            table_rows: 0,
+        }
+    }
+
+    /// A slot of `max_count` records of `stride` bytes in the current clamp
+    /// ring, moving on to the next ring (made at `max(1 MiB, the slot)` when
+    /// there is none) when it is full: (the ring's buffer, the slot's offset
+    /// in it, the slot's device address).
+    fn ring_slot(
+        &mut self,
+        dev: &crate::device::Device,
+        stride: u32,
+        max_count: u32,
+    ) -> Result<(vk::Buffer, u64, vk::DeviceAddress)> {
+        let need = u64::from(stride)
+            .checked_mul(u64::from(max_count))
+            .and_then(|b| b.checked_add(indirect::RING_HEADER))
+            .ok_or(Error::Exhausted("clamp ring"))?;
+        loop {
+            let Some(ring) = self.rings.get_mut(self.ring_at) else {
+                // Every ring is used up (or there is none): a new one, which
+                // holds the slot whatever its size.
+                let bytes = RING_MIN.max(need.next_multiple_of(16));
+                self.rings.push(indirect::ClampRing::new(dev, bytes)?);
+                continue;
+            };
+            match ring.slot(stride, max_count) {
+                Ok((offset, address)) => return Ok((ring.buffer.buffer, offset, address)),
+                Err(Error::Exhausted(_)) => self.ring_at += 1,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Writes `rows` into the clamp table, which grows (is replaced by a
+    /// bigger one) when too small; its device address. The arena's previous
+    /// list has run (checkout), so the old table is free to go.
+    fn write_table(
+        &mut self,
+        dev: &crate::device::Device,
+        rows: &[indirect::ClampRow],
+    ) -> Result<vk::DeviceAddress> {
+        let need = rows.len() as u64 * size_of::<indirect::ClampRow>() as u64;
+        if !matches!(&self.table, Some(t) if t.size >= need) {
+            let bytes = need.next_power_of_two().max(TABLE_MIN);
+            let table = dev
+                .buffer(
+                    bytes,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                )
+                .map_err(Error::Other)?;
+            if let Some(old) = self.table.replace(table) {
+                dev.free(&old);
+            }
+        }
+        let Some(table) = self.table.as_ref() else {
+            return Err(Error::Other("clamp table missing".into()));
+        };
+        let words = table.words();
+        for (i, row) in rows.iter().enumerate() {
+            for (j, c) in row.bytes().chunks_exact(4).enumerate() {
+                words[i * 10 + j] = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            }
+        }
+        self.table_rows = rows.len() as u32;
+        Ok(table.address)
+    }
+
     /// The next command buffer of the pool (allocated on first use, reused
     /// after a pool reset).
     fn next_cb(&mut self, d: &ash::Device) -> Result<vk::CommandBuffer> {
@@ -287,6 +385,8 @@ pub struct CmdArenaPool {
     made: AtomicUsize,
     /// `vkCmdDrawMeshTasksEXT`, when the card has mesh shaders.
     mesh: Option<ash::ext::mesh_shader::Device>,
+    /// The clamp program, made at the first [`CmdArenaPool::clamp`].
+    clamp: OnceLock<indirect::ClampProgram>,
 }
 
 impl CmdArenaPool {
@@ -297,6 +397,7 @@ impl CmdArenaPool {
             free: Mutex::new(Vec::new()),
             made: AtomicUsize::new(0),
             mesh,
+            clamp: OnceLock::new(),
         }
     }
 
@@ -314,6 +415,11 @@ impl CmdArenaPool {
                 Ok(()) => {
                     a.used = 0;
                     a.ts_used = 0;
+                    for r in &mut a.rings {
+                        r.reset();
+                    }
+                    a.ring_at = 0;
+                    a.table_rows = 0;
                     Ok(a)
                 }
                 Err(r) => {
@@ -335,6 +441,10 @@ impl CmdArenaPool {
             used: 0,
             ts_pools: Vec::new(),
             ts_used: 0,
+            rings: Vec::new(),
+            ring_at: 0,
+            table: None,
+            table_rows: 0,
         })
     }
 
@@ -348,7 +458,17 @@ impl CmdArenaPool {
     /// (a failure is returned, and the next call tries again); destroyed by
     /// `destroy`. The recorder's inline clamps and submit's batches use it.
     pub fn clamp(&self, dev: &crate::device::Device) -> Result<&indirect::ClampProgram> {
-        todo!("WP-10")
+        if let Some(p) = self.clamp.get() {
+            return Ok(p);
+        }
+        let made = indirect::ClampProgram::new(dev)?;
+        if let Err(lost) = self.clamp.set(made) {
+            // Another thread made it first: ours is surplus.
+            lost.destroy(dev);
+        }
+        self.clamp
+            .get()
+            .ok_or_else(|| Error::Other("clamp program missing".into()))
     }
 
     /// (arenas made, arenas free).
@@ -365,6 +485,12 @@ impl CmdArenaPool {
             "arenas still out at destroy"
         );
         for a in free {
+            for r in a.rings {
+                r.destroy(dev);
+            }
+            if let Some(t) = &a.table {
+                dev.free(t);
+            }
             // SAFETY: idle by the caller's wait; the pool owns its buffers.
             unsafe {
                 for qp in a.ts_pools {
@@ -372,6 +498,9 @@ impl CmdArenaPool {
                 }
                 dev.device.destroy_command_pool(a.pool, None);
             }
+        }
+        if let Some(c) = self.clamp.into_inner() {
+            c.destroy(dev);
         }
     }
 }
@@ -661,6 +790,29 @@ macro_rules! live {
     };
 }
 
+/// The device a recorder was begun on, for the calls that make memory
+/// (`Recorder::indirect`'s rings, the clamp table at `finish`): the recorder
+/// holds only `ash::Device`, and `Device` is neither `Clone` nor shared.
+#[derive(Clone, Copy)]
+struct DevRef(*const crate::device::Device);
+
+// SAFETY: `Device` is `Send + Sync` (device.rs) and only read through this
+// pointer.
+unsafe impl Send for DevRef {}
+// SAFETY: as above.
+unsafe impl Sync for DevRef {}
+
+impl DevRef {
+    /// The device. The backend owns the `Device` (`Backend::dev`) and every
+    /// recorder it hands out is finished or dropped before the backend is
+    /// (the arenas must be back at `CmdArenaPool::destroy`), so the pointer
+    /// taken at `Recorder::begin` is valid for the recorder's life.
+    fn get<'a>(self) -> &'a crate::device::Device {
+        // SAFETY: see above; a recorder never outlives its device.
+        unsafe { &*self.0 }
+    }
+}
+
 /// One title list being recorded.
 ///
 /// **The push block** (spec, 12-02): user data and root views are kept per
@@ -696,6 +848,11 @@ pub struct Recorder {
     wait: Option<ValueWait>,
     writes: Vec<ValueWrite>,
     clamps: Vec<ClampEntry>,
+    /// The device, for clamp rings and the clamp table.
+    dev_ref: DevRef,
+    /// The list has recorded something that may write memory (or orders it
+    /// after other work) before now: an indirect call's clamp can't be hoisted.
+    may_write: bool,
     gpu_writes: Vec<victory_mem::Range>,
     named: Vec<victory_mem::Range>,
     staged: Vec<Ticket>,
@@ -765,6 +922,8 @@ impl Recorder {
             wait: None,
             writes: Vec::new(),
             clamps: Vec::new(),
+            dev_ref: DevRef(std::ptr::from_ref(dev)),
+            may_write: false,
             gpu_writes: Vec::new(),
             named: Vec::new(),
             staged: Vec::new(),
@@ -1188,6 +1347,7 @@ impl Recorder {
 
     pub fn dispatch(&mut self, x: u32, y: u32, z: u32) {
         live!(self);
+        self.may_write = true;
         if self.flush_compute() {
             // SAFETY: recording outside a pass with the state emitted above.
             unsafe { self.dev.cmd_dispatch(self.cb, x, y, z) };
@@ -1196,6 +1356,7 @@ impl Recorder {
 
     pub fn dispatch_mesh(&mut self, x: u32, y: u32, z: u32) {
         live!(self);
+        self.may_write = true;
         let Some(mesh) = self.pool.mesh.as_ref() else {
             debug_assert!(false, "dispatch_mesh on a card without mesh shaders");
             return;
@@ -1264,11 +1425,154 @@ impl Recorder {
         max_count: u32,
         count_at: Option<vk::DeviceAddress>,
     ) {
-        todo!("WP-10")
+        live!(self);
+        if max_count == 0 {
+            return;
+        }
+        let mesh = if kind == Indirect::DispatchMesh {
+            let Some(mesh) = self.pool.mesh.as_ref() else {
+                debug_assert!(false, "indirect mesh call on a card without mesh shaders");
+                return;
+            };
+            Some(mesh.clone())
+        } else {
+            None
+        };
+        let dev = self.dev_ref.get();
+        let Some(arena) = self.arena.as_mut() else {
+            return;
+        };
+        let (ring_buffer, slot_at, ring) = match arena.ring_slot(dev, stride, max_count) {
+            Ok(x) => x,
+            Err(e) => {
+                self.fail = Some(e);
+                return;
+            }
+        };
+        let at = if self.may_write {
+            indirect::ClampAt::Inline
+        } else {
+            indirect::ClampAt::Hoisted
+        };
+        let entry = ClampEntry {
+            kind,
+            args,
+            stride,
+            max_count,
+            count_at,
+            at,
+            ring,
+        };
+        if at == indirect::ClampAt::Inline {
+            self.end_pass();
+            let clamp = match self.pool.clamp(dev) {
+                Ok(c) => c,
+                Err(e) => {
+                    self.fail = Some(e);
+                    return;
+                }
+            };
+            // The clamp reads what the writers before it wrote (the title's
+            // own barrier only reaches the indirect stage).
+            use vk::AccessFlags2 as A;
+            use vk::PipelineStageFlags2 as S;
+            let before = [vk::MemoryBarrier2::default()
+                .src_stage_mask(S::ALL_COMMANDS)
+                .src_access_mask(A::MEMORY_WRITE)
+                .dst_stage_mask(S::COMPUTE_SHADER)
+                .dst_access_mask(A::SHADER_READ)];
+            // SAFETY: recording outside a pass.
+            unsafe {
+                self.dev.cmd_pipeline_barrier2(
+                    self.cb,
+                    &vk::DependencyInfo::default().memory_barriers(&before),
+                )
+            };
+            clamp.record_inline(&self.dev, self.cb, &entry);
+            // The clamp bound its own compute pipeline and pushed its own
+            // block: the title's compute state and push constants are gone.
+            self.st.pipe_dirty[CMP] = true;
+            self.st.heap_layout[CMP] = None;
+            self.st.push_owner = None;
+        }
+        self.clamps.push(entry);
+        // The call reads the slot: the count at its start, the records after
+        // the header.
+        let records = slot_at + indirect::RING_HEADER;
+        match kind {
+            Indirect::Draw | Indirect::DrawIndexed => {
+                let indexed = kind == Indirect::DrawIndexed;
+                if self.flush_graphics(indexed) {
+                    // SAFETY: recording inside the pass with the state emitted
+                    // above; the ring is the arena's, alive until the list has
+                    // run, and the slot holds the clamped count and records.
+                    unsafe {
+                        if indexed {
+                            self.dev.cmd_draw_indexed_indirect_count(
+                                self.cb,
+                                ring_buffer,
+                                records,
+                                ring_buffer,
+                                slot_at,
+                                max_count,
+                                stride,
+                            );
+                        } else {
+                            self.dev.cmd_draw_indirect_count(
+                                self.cb,
+                                ring_buffer,
+                                records,
+                                ring_buffer,
+                                slot_at,
+                                max_count,
+                                stride,
+                            );
+                        }
+                    }
+                }
+            }
+            Indirect::DispatchMesh => {
+                if let Some(mesh) = mesh {
+                    if self.flush_graphics(false) {
+                        // SAFETY: as the draws above.
+                        unsafe {
+                            mesh.cmd_draw_mesh_tasks_indirect_count(
+                                self.cb,
+                                ring_buffer,
+                                records,
+                                ring_buffer,
+                                slot_at,
+                                max_count,
+                                stride,
+                            )
+                        };
+                    }
+                }
+                self.may_write = true;
+            }
+            Indirect::Dispatch | Indirect::DispatchSingle => {
+                if self.flush_compute() {
+                    for i in 0..u64::from(max_count) {
+                        // SAFETY: recording outside a pass with the state
+                        // emitted above; record `i` is inside the slot (the
+                        // clamp wrote it, empty past the count).
+                        unsafe {
+                            self.dev.cmd_dispatch_indirect(
+                                self.cb,
+                                ring_buffer,
+                                records + i * u64::from(stride),
+                            )
+                        };
+                    }
+                }
+                self.may_write = true;
+            }
+        }
     }
 
     pub fn copy_buffer(&mut self, dst: (vk::Buffer, u64), src: (vk::Buffer, u64), len: u64) {
         live!(self);
+        self.may_write = true;
         self.end_pass();
         let region = [vk::BufferCopy2::default()
             .src_offset(src.1)
@@ -1285,6 +1589,7 @@ impl Recorder {
 
     pub fn copy_image(&mut self, dst: vk::Image, src: vk::Image, regions: &[vk::ImageCopy2<'_>]) {
         live!(self);
+        self.may_write = true;
         self.end_pass();
         let info = vk::CopyImageInfo2::default()
             .src_image(src)
@@ -1303,6 +1608,7 @@ impl Recorder {
         regions: &[vk::BufferImageCopy2<'_>],
     ) {
         live!(self);
+        self.may_write = true;
         self.end_pass();
         let info = vk::CopyBufferToImageInfo2::default()
             .src_buffer(src)
@@ -1320,6 +1626,7 @@ impl Recorder {
         regions: &[vk::BufferImageCopy2<'_>],
     ) {
         live!(self);
+        self.may_write = true;
         self.end_pass();
         let info = vk::CopyImageToBufferInfo2::default()
             .src_image(src)
@@ -1333,6 +1640,7 @@ impl Recorder {
     /// MSAA resolve (`ResolveSubresource`).
     pub fn resolve(&mut self, dst: vk::Image, src: vk::Image, regions: &[vk::ImageResolve2<'_>]) {
         live!(self);
+        self.may_write = true;
         self.end_pass();
         let info = vk::ResolveImageInfo2::default()
             .src_image(src)
@@ -1360,6 +1668,7 @@ impl Recorder {
 
     pub fn clear_color(&mut self, target: &ColorTarget, rgba: [f32; 4], rects: &[vk::Rect2D]) {
         live!(self);
+        self.may_write = true;
         let value = clear_color_value(target.format, rgba);
         let own = self.st.colors.iter().position(|c| c.view == target.view);
         if let Some(i) = own {
@@ -1420,6 +1729,7 @@ impl Recorder {
         rects: &[vk::Rect2D],
     ) {
         live!(self);
+        self.may_write = true;
         let has = ds_aspects(target.format);
         let mut aspect = vk::ImageAspectFlags::empty();
         if depth.is_some() {
@@ -1495,6 +1805,7 @@ impl Recorder {
     /// An open render pass is ended and later begun again with `LOAD`.
     pub fn write_value(&mut self, w: ValueWrite) {
         live!(self);
+        self.may_write = true;
         self.end_pass();
         // The store comes after the work before it, and orders against the
         // next store (two writes to one address stay in order) and the work
@@ -1506,11 +1817,13 @@ impl Recorder {
             .src_access_mask(A::MEMORY_WRITE)
             .dst_stage_mask(S::COMPUTE_SHADER)
             .dst_access_mask(A::SHADER_READ | A::SHADER_WRITE)];
+        // Also to the host: the submitter's watcher reads written values in
+        // memory to release held waits (submit.rs).
         let after = [vk::MemoryBarrier2::default()
             .src_stage_mask(S::COMPUTE_SHADER)
             .src_access_mask(A::SHADER_WRITE)
-            .dst_stage_mask(S::ALL_COMMANDS)
-            .dst_access_mask(A::MEMORY_READ | A::MEMORY_WRITE)];
+            .dst_stage_mask(S::ALL_COMMANDS | S::HOST)
+            .dst_access_mask(A::MEMORY_READ | A::MEMORY_WRITE | A::HOST_READ)];
         // SAFETY: recording outside a pass.
         unsafe {
             self.dev.cmd_pipeline_barrier2(
@@ -1544,6 +1857,7 @@ impl Recorder {
     /// title address): a timestamp query then a copy of its result.
     pub fn write_timestamp(&mut self, dst: (vk::Buffer, u64)) {
         live!(self);
+        self.may_write = true;
         self.end_pass();
         let Some(arena) = self.arena.as_mut() else {
             return;
@@ -1577,6 +1891,7 @@ impl Recorder {
     /// Ends the segment; the next waits for `w` and re-emits the state.
     pub fn wait_value(&mut self, w: ValueWait) {
         live!(self);
+        self.may_write = true;
         if let Err(e) = self
             .close_segment()
             .and_then(|()| self.open_segment(Some(w)))
@@ -1660,6 +1975,34 @@ impl Recorder {
         named.extend_from_slice(&gpu_writes);
         named.sort_unstable();
         named.dedup();
+        // The hoisted clamps' rows go into the arena's table, in call order.
+        let rows: Vec<indirect::ClampRow> = self
+            .clamps
+            .iter()
+            .filter(|e| e.at == indirect::ClampAt::Hoisted)
+            .map(ClampEntry::row)
+            .collect();
+        let most = self
+            .clamps
+            .iter()
+            .filter(|e| e.at == indirect::ClampAt::Hoisted)
+            .map(|e| e.max_count)
+            .max()
+            .unwrap_or(0);
+        let hoisted = if rows.is_empty() {
+            None
+        } else {
+            let dev = self.dev_ref.get();
+            let arena = self
+                .arena
+                .as_mut()
+                .ok_or_else(|| Error::Other("recorder already finished".into()))?;
+            Some(HoistedClamps {
+                table: arena.write_table(dev, &rows)?,
+                rows: rows.len() as u32,
+                most,
+            })
+        };
         let arena = self
             .arena
             .take()
@@ -1667,7 +2010,7 @@ impl Recorder {
         Ok(Recorded {
             segments: std::mem::take(&mut self.segments),
             clamps: std::mem::take(&mut self.clamps),
-            hoisted: None,
+            hoisted,
             gpu_writes,
             named,
             staged: std::mem::take(&mut self.staged),
@@ -2296,7 +2639,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-10: not built yet (vk_gpu; t3-OK)"]
     fn vk_gpu_indirect_dispatch_single_0x69_and_inline_clamp() {
         // indirect.rs contract: a 0x69 (DispatchSingle) whose arguments a value
         // write in the same list just made is clamped inline; one with nothing
@@ -2386,7 +2728,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-10: not built yet (vk_gpu; t3-OK)"]
     fn vk_gpu_indirect_dispatch_count_empties_records_past_it_on_a_reused_arena() {
         // Vulkan has no counted dispatch: one vkCmdDispatchIndirect per record
         // up to max_count, and the clamp writes the records past the count
@@ -2430,7 +2771,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-10: not built yet (vk_gpu; t3-OK)"]
     fn vk_gpu_indirect_draw_count_hoisted_then_inline_after_a_copy() {
         // Draws: vkCmdDrawIndirectCount from the slot. The first (left half,
         // count 1 of 4) is hoisted: state setting and draws don't make a call
