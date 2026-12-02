@@ -11,6 +11,18 @@
 //! one-time ~230 ms stall on the card's first reads). Port the method from
 //! victory-gpu's `squeeze.rs` / `vram_home::place_at` through
 //! [`crate::platform::place`].
+//!
+//! **First squeeze stall** (re-review 2 E3-13): the first squeeze in a
+//! process stalls ~10.6 s in the driver (q1q3.log:16, q1b.log:4; the same
+//! as `vram_home.rs` J4 on D3D12). [`BarArena::warm`] pays it once at
+//! device start-up, off the title's threads.
+//!
+//! **Under [`MIN_PLACED`]** the driver sub-allocates and placement misses:
+//! such a class C arena is refused here (`Unsupported`), and the backend
+//! serves it as class A (host import of the title's pages) instead.
+//!
+//! **No guard page** past the title's range (D3, open): the page after
+//! `at + len` isn't ours to map.
 
 use ash::vk;
 use victory_mem::ArenaId;
@@ -34,10 +46,18 @@ pub struct BarArena {
 }
 
 impl BarArena {
+    /// One small placement and release at start-up, so the driver's
+    /// first-squeeze stall (~10.6 s) is paid before the title runs. Run on
+    /// the backend's start-up thread; `Unsupported` without ReBAR or on Linux
+    /// (then a no-op for the caller).
+    pub fn warm(dev: &Device) -> Result<std::time::Duration> {
+        todo!("WP-13")
+    }
+
     /// `len` bytes (≥ [`MIN_PLACED`]) of ReBAR memory mapped exactly at `at`,
-    /// zero-filled on the card, the buffer ending on a guard page. Up to
-    /// `tries` attempts; a miss leaves the title's reservation as it was.
-    /// `Unsupported` without ReBAR or on Linux.
+    /// zero-filled on the card. Up to `tries` attempts; a miss leaves the
+    /// title's reservation as it was. `Unsupported` without ReBAR, on Linux,
+    /// or under `MIN_PLACED`.
     pub fn place(dev: &Device, arena: ArenaId, at: u64, len: u64, tries: u32) -> Result<BarArena> {
         todo!("WP-13")
     }

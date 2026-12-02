@@ -43,25 +43,29 @@ pub struct Config {
 
 pub struct Backend {
     pub dev: Device,
-    /// The virtual address map, as a snapshot recording threads read without
-    /// a lock (republished on arena or placeholder changes; review G1).
+    /// The memory engine (S1): ranges, pages, write log, ownership,
+    /// textures, guards, in one object with `&self` entry points and the
+    /// submission order (victory-mem `engine.rs`).
+    pub engine: Arc<victory_mem::Engine>,
+    /// The address snapshot recorders read without a lock; rebuilt from
+    /// `engine.ranges()` when its snapshot changes (review G1).
     pub addr: std::sync::RwLock<Arc<AddrTable>>,
-    pub pages: std::sync::Mutex<victory_mem::PageTable>,
-    pub owners: std::sync::Mutex<victory_mem::OwnershipTable>,
-    pub log: victory_mem::WriteLog,
     pub heap: Heap,
     pub samplers: SamplerHeap,
     pub strides: StridesTable,
     pub views: ViewCache,
-    pub layouts: Layouts,
+    pub layouts: Arc<Layouts>,
     pub compile: CompilePool,
-    pub cache: Cache,
+    pub cache: Arc<Cache>,
     pub images: std::sync::Mutex<ImageArena>,
+    pub policy: victory_mem::ResidencyPolicy,
     pub residency: std::sync::Mutex<Residency>,
-    pub sparse: std::sync::Mutex<SparsePool>,
-    pub staging: StagingRing,
-    pub fences: FenceSlab,
-    pub prelude: Prelude,
+    pub sparse: Arc<std::sync::Mutex<SparsePool>>,
+    pub staging: Arc<StagingRing>,
+    pub fences: Arc<FenceSlab>,
+    pub prelude: Arc<Prelude>,
+    pub arenas: Arc<crate::list::CmdArenaPool>,
+    pub writer: Arc<crate::list::ValueWriter>,
     pub submit: Submitter,
 }
 
@@ -82,8 +86,18 @@ impl Backend {
     /// The current address snapshot. A recorder takes it once at `begin`
     /// and keeps it for the recording (an arena made mid-recording isn't
     /// named by that recording), so no lock or shared counter is touched
-    /// per lookup.
+    /// per lookup. When the engine's range snapshot has moved, the table is
+    /// rebuilt first (`AddrTable::set_ranges`; arena or placeholder changes
+    /// only, so rare).
     pub fn addr(&self) -> Arc<AddrTable> {
-        self.addr.read().unwrap_or_else(|e| e.into_inner()).clone()
+        todo!("vk-lead: integration")
+    }
+
+    /// The title's flip: acquire, blit, present (`device::present`), then
+    /// the pacing (R13: wait for frame N−2's epoch) and the bench's
+    /// `presented()` hook (re-review 2 E2f: pacing lives here, not in the
+    /// swapchain).
+    pub fn present(&self, frame: u32) -> Result<()> {
+        todo!("vk-lead: integration")
     }
 }

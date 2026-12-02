@@ -6033,6 +6033,11 @@ unsafe extern "system" fn on_write_timed(
 /// once, ahead of the crash reporter's.
 pub(crate) fn install() {
     use windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler;
+    // VICTORY_BACKEND=vk: xmem's handler routes faults to the vk memory
+    // engine (S6, WP-M7); two handlers must not both see them. D3D12: unchanged.
+    if crate::backend::selected() == crate::backend::Backend::Vk {
+        return;
+    }
     static ONCE: std::sync::Once = std::sync::Once::new();
     #[cfg(feature = "diagnostics")]
     crate::write_sites::init();

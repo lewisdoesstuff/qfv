@@ -4,9 +4,17 @@
 //! the compile pool that makes them off the title's threads.
 //!
 //! Layout is the same for every program (the binding model of
-//! [`super::dxil`]): set 0 the heap, set 1 the sampler heap, set 2 static
-//! samplers, push block = root views (u64 each) then user data. So there is
-//! one `VkPipelineLayout` per push-block size, not per program.
+//! [`super::dxil`]): set 0 the heap, set 1 the sampler heap (static
+//! samplers are entries of it). The push block holds, for each stage, that
+//! stage's root views (u64 each) then its user data, at the stage's
+//! `RootLayout::push_base` (review D2: VS/MS, GS and PS each have their
+//! own). So there is one `VkPipelineLayout` per push-block size (all
+//! stages see the whole block), not per program; a [`Pipeline`] carries
+//! each stage's offsets for the recorder.
+//!
+//! Threads: the pool's workers own clones of what they need (`ash::Device`,
+//! the cache, `Arc`s of the SPIR-V and layouts); nothing is borrowed across
+//! threads (re-review 2 D2/E2a).
 //!
 //! Dynamic state (`VK_EXT_extended_dynamic_state1/2/3`): everything the
 //! title sets per draw except what is baked in the libraries (see
@@ -20,8 +28,11 @@
 //!
 //! Package: WP-08 (needs WP-07).
 
+use std::sync::Arc;
+
 use ash::vk;
 
+use super::cache::Cache;
 use super::dxil::{RootLayout, Spirv, Stage};
 use crate::device::Device;
 use crate::error::Result;
@@ -46,8 +57,9 @@ pub struct GraphicsKey {
     pub alpha_to_coverage: bool,
     pub raster: Raster,
     pub depth_stencil: DepthStencil,
-    /// Vertex input, if the program has a vertex stage that reads attributes.
-    pub vertex_input: Vec<(u32, vk::Format, u32, u32)>,
+    /// Vertex input, if the program has a vertex stage that reads attributes
+    /// (strides are dynamic: `vkCmdBindVertexBuffers2`).
+    pub vertex_input: Vec<VertexAttr>,
     pub topology_class: vk::PrimitiveTopology,
     pub strip_cut: bool,
     /// Console `RECTANGLES` (type 19): drawn through victory-shader's
@@ -78,6 +90,20 @@ pub struct Raster {
     pub conservative: bool,
 }
 
+/// One vertex attribute (a D3D12 input element).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct VertexAttr {
+    pub location: u32,
+    pub binding: u32,
+    pub format: vk::Format,
+    pub offset: u32,
+    /// `D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA` (victory-gpu
+    /// `pipeline/host.rs:688`).
+    pub per_instance: bool,
+    /// Instance step rate (`VK_EXT_vertex_attribute_divisor` when > 1).
+    pub divisor: u32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DepthStencil {
     pub depth_test: bool,
@@ -85,15 +111,27 @@ pub struct DepthStencil {
     pub depth_compare: vk::CompareOp,
     pub depth_bounds_test: bool,
     pub stencil: Option<(StencilFace, StencilFace)>,
+    /// D3D12 PSO `StencilReadMask` / `StencilWriteMask` (baked, as D3D12).
+    pub stencil_read_mask: u8,
+    pub stencil_write_mask: u8,
 }
 
-/// One face's stencil state (compare masks and reference are dynamic).
+/// One face's stencil state (the reference is dynamic).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct StencilFace {
     pub fail: vk::StencilOp,
     pub pass: vk::StencilOp,
     pub depth_fail: vk::StencilOp,
     pub compare: vk::CompareOp,
+}
+
+/// Where one stage's part of the push block is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StagePush {
+    /// Byte offset of the stage's root views (then its user data).
+    pub base: u16,
+    pub root_views: u8,
+    pub user_words: u8,
 }
 
 /// A program ready to bind.
@@ -105,6 +143,10 @@ pub struct Pipeline {
     /// False while only the fast-linked GPL is ready (the optimised one is
     /// still compiling).
     pub optimised: bool,
+    /// Per stage, indexed by `Stage as usize` (absent stages: default).
+    pub push: [StagePush; 6],
+    /// Bytes of the whole push block (the layout's size).
+    pub push_bytes: u32,
 }
 
 /// A request in the pool.
@@ -127,7 +169,20 @@ impl Layouts {
         todo!("vk-lead")
     }
 
-    pub fn for_root(&self, dev: &Device, root: &RootLayout) -> Result<vk::PipelineLayout> {
+    /// The layout whose push block is `bytes` long (rounded up to 16; at
+    /// most 256), one range visible to every stage. Made once per size.
+    pub fn for_push_bytes(&self, dev: &ash::Device, bytes: u32) -> Result<vk::PipelineLayout> {
+        todo!("WP-08")
+    }
+
+    /// The push block a set of stages needs: each stage's [`StagePush`]
+    /// from its `RootLayout` (`push_base`, root views, user data) and the
+    /// total. `Other` if two stages' parts overlap.
+    pub fn plan(programs: &[(Stage, &RootLayout)]) -> Result<([StagePush; 6], u32)> {
+        todo!("WP-08")
+    }
+
+    pub fn destroy(self, dev: &Device) {
         todo!("WP-08")
     }
 }
@@ -138,31 +193,31 @@ pub struct CompilePool {
 }
 
 impl CompilePool {
-    /// `threads` workers (the plan: cores the title leaves idle).
-    pub fn new(threads: usize) -> CompilePool {
-        todo!("WP-08")
-    }
-
-    /// A compute pipeline for `spirv` (honouring its required wave size).
-    pub fn compute(
-        &self,
+    /// `threads` workers (the plan: cores the title leaves idle, low
+    /// priority). Each keeps clones of the device (`ash::Device` and the
+    /// GPL/shader-object loaders it needs), the cache and the layouts.
+    pub fn new(
         dev: &Device,
-        layouts: &Layouts,
-        spirv: &Spirv,
-        root: &RootLayout,
-    ) -> Ticket {
+        layouts: Arc<Layouts>,
+        cache: Arc<Cache>,
+        threads: usize,
+    ) -> Result<CompilePool> {
         todo!("WP-08")
     }
 
-    /// A graphics pipeline: fast-linked from libraries now (ready on
-    /// return if every library is cached), optimised later.
+    /// A compute pipeline for `spirv` (honouring its required wave size;
+    /// `Unsupported` through `get` if the card can't run it).
+    pub fn compute(&self, spirv: Arc<Spirv>, root: RootLayout) -> Ticket {
+        todo!("WP-08")
+    }
+
+    /// A graphics pipeline from one program per stage, each with its own
+    /// root layout: fast-linked from libraries now (ready on return if
+    /// every library is cached), optimised later.
     pub fn graphics(
         &self,
-        dev: &Device,
-        layouts: &Layouts,
         key: &GraphicsKey,
-        programs: &[(Stage, &Spirv)],
-        root: &RootLayout,
+        programs: Vec<(Stage, Arc<Spirv>, RootLayout)>,
     ) -> Ticket {
         todo!("WP-08")
     }
@@ -174,6 +229,12 @@ impl CompilePool {
 
     /// Blocks until `t` is made (for warm / tests; never on a title thread).
     pub fn wait(&self, t: Ticket) -> Result<Pipeline> {
+        todo!("WP-08")
+    }
+
+    /// Saves the driver's pipeline cache blob through the cache, stops the
+    /// workers and destroys every pipeline (after a device wait).
+    pub fn destroy(self, dev: &Device) {
         todo!("WP-08")
     }
 }

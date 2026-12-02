@@ -32,11 +32,33 @@ pub(crate) fn selected() -> Backend {
     })
 }
 
+#[cfg(feature = "vk")]
+static VK: OnceLock<Option<victory_vk::backend::Backend>> = OnceLock::new();
+
+/// Functions given the vk backend's memory engine once it exists (S6:
+/// victory-hle's xmem registers at init, WP-M7). One registered after the
+/// backend exists is called at once; each is called once.
+#[cfg(feature = "vk")]
+type EngineHook = fn(std::sync::Arc<victory_vk::victory_mem::Engine>);
+#[cfg(feature = "vk")]
+static ENGINE_HOOKS: std::sync::Mutex<Vec<EngineHook>> = std::sync::Mutex::new(Vec::new());
+
+/// Registers `f` to receive the vk memory engine (see [`ENGINE_HOOKS`]).
+#[cfg(feature = "vk")]
+pub fn on_vk_engine(f: EngineHook) {
+    let mut hooks = ENGINE_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(Some(b)) = VK.get() {
+        drop(hooks);
+        f(b.engine.clone());
+    } else {
+        hooks.push(f);
+    }
+}
+
 /// victory-vk's backend (made on first call when `vk` is selected).
 #[cfg(feature = "vk")]
 pub(crate) fn vk() -> Option<&'static victory_vk::backend::Backend> {
-    static VK: OnceLock<Option<victory_vk::backend::Backend>> = OnceLock::new();
-    VK.get_or_init(|| {
+    let b = VK.get_or_init(|| {
         if selected() != Backend::Vk {
             return None;
         }
@@ -66,8 +88,16 @@ pub(crate) fn vk() -> Option<&'static victory_vk::backend::Backend> {
                 None
             }
         }
-    })
-    .as_ref()
+    });
+    // The engine hooks run after the backend is published (never inside
+    // its OnceLock: a hook may call back into this).
+    if let Some(b) = b {
+        let hooks = std::mem::take(&mut *ENGINE_HOOKS.lock().unwrap_or_else(|e| e.into_inner()));
+        for f in hooks {
+            f(b.engine.clone());
+        }
+    }
+    b.as_ref()
 }
 
 #[cfg(test)]

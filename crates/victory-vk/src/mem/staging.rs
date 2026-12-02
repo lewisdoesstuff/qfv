@@ -3,11 +3,25 @@
 //! copy-backs, recycled by timeline. No per-upload allocation: on D3D12,
 //! creating and releasing staging buffers cost 117 ms in one frame (run
 //! 383) before `STAGING_SLABS`. Package: WP-19 (Haiku, t3-OK).
+//!
+//! **Epochs come at submission** (re-review 2 C-new-3.4). A recording
+//! thread takes space before anyone knows which submission (and so which
+//! epoch) will carry it, and holdback may delay that submission. So
+//! [`StagingRing::take`] hands out a [`Ticket`]; the recorder keeps it in
+//! `Recorded::staged`; the submitter calls [`StagingRing::commit`] with the
+//! epoch when the list is *released* to a queue. Space is never recycled
+//! before its ticket is committed and its epoch has passed. A recording
+//! that is dropped unsubmitted gives its space back with
+//! [`StagingRing::cancel`].
 
 use ash::vk;
 
 use crate::device::Device;
 use crate::error::Result;
+
+/// A claim on ring space until its submission's epoch passes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Ticket(pub u64);
 
 /// A piece of a slab: where to write on the CPU, where the card reads.
 #[derive(Clone, Copy, Debug)]
@@ -16,6 +30,7 @@ pub struct Staged {
     pub buffer: vk::Buffer,
     pub offset: u64,
     pub len: u64,
+    pub ticket: Ticket,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,21 +51,36 @@ impl StagingRing {
         todo!("WP-19")
     }
 
-    /// `len` bytes aligned to `align` for use in the submission that ends at
-    /// `epoch`. `Exhausted` (counted) when every slab is in flight: the
-    /// caller splits the upload over submissions, it never blocks a title thread.
-    pub fn take(
-        &self,
-        dir: Direction,
-        len: u64,
-        align: u64,
-        epoch: victory_mem::GpuEpoch,
-    ) -> Result<Staged> {
+    /// `len` bytes aligned to `align`. `Exhausted` (counted) when every slab
+    /// is in flight or uncommitted: the caller splits the upload over
+    /// submissions, it never blocks a title thread. Many threads may take
+    /// at once.
+    pub fn take(&self, dir: Direction, len: u64, align: u64) -> Result<Staged> {
         todo!("WP-19")
     }
 
-    /// Frees the pieces whose epochs `done` has passed.
+    /// The submission carrying `tickets` was released to a queue and ends at
+    /// `epoch`.
+    pub fn commit(&self, tickets: &[Ticket], epoch: victory_mem::GpuEpoch) {
+        todo!("WP-19")
+    }
+
+    /// `tickets` will never be submitted: their space is free now.
+    pub fn cancel(&self, tickets: &[Ticket]) {
+        todo!("WP-19")
+    }
+
+    /// Frees the committed pieces whose epochs `done` has passed.
     pub fn recycle(&self, done: victory_mem::GpuEpoch) {
+        todo!("WP-19")
+    }
+
+    /// (bytes taken and not yet free, `Exhausted` refusals) per direction.
+    pub fn counts(&self) -> [(u64, u64); 2] {
+        todo!("WP-19")
+    }
+
+    pub fn destroy(self, dev: &Device) {
         todo!("WP-19")
     }
 }
