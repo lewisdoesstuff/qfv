@@ -103,7 +103,7 @@ pub fn place<T>(
 ) -> Result<T> {
     #[cfg(windows)]
     {
-        todo!("WP-13: squeeze_sparing + placed, from victory-gpu/src/squeeze.rs")
+        imp::place(at, len, spare, tries, make)
     }
     #[cfg(not(windows))]
     {
@@ -260,6 +260,174 @@ mod imp {
         let f: ReleaseFn = unsafe { method(obj, SLOT_RELEASE) };
         // SAFETY: `obj` is live and this is the last use of it.
         unsafe { f(obj) };
+    }
+
+    /// Top of the user address space (64 KiB aligned), as in victory-gpu's
+    /// `squeeze.rs`.
+    const TOP: u64 = 0x7FFF_FFFE_0000;
+
+    /// Free ranges of the user address space in `[from, to)`, 64 KiB
+    /// aligned, as `(base, size)`.
+    fn free_ranges(from: u64, to: u64) -> Vec<(u64, u64)> {
+        use windows_sys::Win32::System::Memory::{
+            MEM_FREE, MEMORY_BASIC_INFORMATION, VirtualQuery,
+        };
+        const G: u64 = GRAIN as u64;
+        let mut out = Vec::new();
+        let mut at = from;
+        while at < to {
+            // SAFETY: an all-zero MEMORY_BASIC_INFORMATION is a valid value
+            // (plain integers and pointers).
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: a plain query into a structure of ours, of the size we
+            // pass; `at` need not be committed.
+            let got = unsafe {
+                VirtualQuery(
+                    at as usize as *const std::ffi::c_void,
+                    &mut info,
+                    size_of::<MEMORY_BASIC_INFORMATION>(),
+                )
+            };
+            if got == 0 || info.RegionSize == 0 {
+                break;
+            }
+            let base = info.BaseAddress as usize as u64;
+            let end = base.saturating_add(info.RegionSize as u64).min(to);
+            if info.State == MEM_FREE {
+                let b = (base + G - 1) & !(G - 1);
+                let e = end & !(G - 1);
+                if e > b {
+                    out.push((b, e - b));
+                }
+            }
+            at = base.saturating_add(info.RegionSize as u64);
+        }
+        out
+    }
+
+    /// Reserves `[base, base + size)`, halving on refusal (another thread
+    /// may have taken part of it since the query). Pieces under `least` are
+    /// left free.
+    fn reserve(base: u64, size: u64, least: u64, kept: &mut Vec<usize>) {
+        use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc};
+        const G: u64 = GRAIN as u64;
+        if size < least.max(G) {
+            return;
+        }
+        // SAFETY: reserving free address space with no access; a refusal
+        // returns null and changes nothing.
+        let p = unsafe {
+            VirtualAlloc(
+                base as usize as *const std::ffi::c_void,
+                size as usize,
+                MEM_RESERVE,
+                PAGE_NOACCESS,
+            )
+        };
+        if !p.is_null() {
+            kept.push(p as usize);
+            return;
+        }
+        if size <= G {
+            return;
+        }
+        let half = (size / 2).next_multiple_of(G);
+        if half >= size {
+            return;
+        }
+        reserve(base, half, least, kept);
+        reserve(base + half, size - half, least, kept);
+    }
+
+    /// Reservations made by [`squeeze_sparing`], released when dropped.
+    struct Squeezed {
+        kept: Vec<usize>,
+    }
+
+    impl Drop for Squeezed {
+        fn drop(&mut self) {
+            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            for &p in &self.kept {
+                // SAFETY: `p` is the base of a reservation `reserve` made and
+                // nothing else frees; MEM_RELEASE takes size 0.
+                unsafe { VirtualFree(p as *mut std::ffi::c_void, 0, MEM_RELEASE) };
+            }
+        }
+    }
+
+    /// Reserves every free range that could hold `least` bytes, except the
+    /// hole `[at, at + len)`; the pieces beside the hole are reserved
+    /// whatever their size (else the mapping could start just before it).
+    /// `spare` bytes (less than `len`) stay free at the start of the first
+    /// free range away from the hole that has room for them: too small for
+    /// the mapping, room for what the driver needs while it makes the memory
+    /// (probe Q1: without them the card's first reads stall ~230 ms).
+    fn squeeze_sparing(at: u64, len: u64, least: u64, spare: u64) -> Squeezed {
+        const G: u64 = GRAIN as u64;
+        let mut spare = spare.next_multiple_of(G);
+        let mut kept = Vec::new();
+        let (hb, he) = (at, at + len);
+        for (b, s) in free_ranges(G, TOP) {
+            let e = b + s;
+            let holds_hole = hb < e && he > b;
+            if s < least && !holds_hole {
+                continue;
+            }
+            if !holds_hole {
+                if spare > 0 && s > spare + G {
+                    reserve(b + spare, s - spare, G, &mut kept);
+                    spare = 0;
+                } else {
+                    reserve(b, s, least, &mut kept);
+                }
+            } else {
+                if hb > b {
+                    reserve(b, hb - b, G, &mut kept);
+                }
+                if e > he {
+                    reserve(he, e - he, G, &mut kept);
+                }
+            }
+        }
+        Squeezed { kept }
+    }
+
+    pub fn place<T>(
+        at: u64,
+        len: u64,
+        spare: u64,
+        tries: u32,
+        make: &mut dyn FnMut() -> Result<(T, u64)>,
+    ) -> Result<T> {
+        const G: u64 = GRAIN as u64;
+        if at % G != 0 || len == 0 || len % G != 0 || at.checked_add(len).is_none_or(|e| e > TOP) {
+            return Err(crate::error::Error::Other(format!(
+                "place: {at:#x} + {len:#x} is not a 64 KiB aligned range of the user address space"
+            )));
+        }
+        let squeezed = squeeze_sparing(at, len, len, spare.min(len.saturating_sub(G)));
+        // Results that landed elsewhere: kept (their addresses stay taken)
+        // until the squeeze is gone, then dropped.
+        let mut aside = Vec::new();
+        let mut outcome = Err(crate::error::Error::Unsupported(
+            "memory did not land at the requested address",
+        ));
+        for _ in 0..tries {
+            match make() {
+                Ok((x, p)) if p == at => {
+                    outcome = Ok(x);
+                    break;
+                }
+                Ok((x, _)) => aside.push(x),
+                Err(e) => {
+                    outcome = Err(e);
+                    break;
+                }
+            }
+        }
+        drop(squeezed);
+        drop(aside);
+        outcome
     }
 
     pub fn os_budget(luid: [u8; 8]) -> Option<OsBudget> {

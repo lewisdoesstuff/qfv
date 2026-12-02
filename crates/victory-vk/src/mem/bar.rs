@@ -28,7 +28,8 @@ use ash::vk;
 use victory_mem::ArenaId;
 
 use crate::device::Device;
-use crate::error::Result;
+use crate::error::{Error, Result};
+use crate::platform;
 
 /// Address space left free in the squeeze while the memory is made (Q1).
 pub const SQUEEZE_SPARE: u64 = 512 << 20;
@@ -51,7 +52,15 @@ impl BarArena {
     /// the backend's start-up thread; `Unsupported` without ReBAR or on Linux
     /// (then a no-op for the caller).
     pub fn warm(dev: &Device) -> Result<std::time::Duration> {
-        todo!("WP-13")
+        let started = std::time::Instant::now();
+        // A free hole for the throwaway: reserved by the OS, then given back
+        // (the address is ours to try, as in the test's `hole`).
+        let probe = crate::platform::host_alloc(MIN_PLACED as usize, false)?;
+        let at = probe.ptr as u64;
+        crate::platform::host_free(probe);
+        let arena = BarArena::place(dev, ArenaId(u32::MAX), at, MIN_PLACED, 3)?;
+        arena.destroy(dev);
+        Ok(started.elapsed())
     }
 
     /// `len` bytes (≥ [`MIN_PLACED`]) of ReBAR memory mapped exactly at `at`,
@@ -59,18 +68,179 @@ impl BarArena {
     /// title's reservation as it was. `Unsupported` without ReBAR, on Linux,
     /// or under `MIN_PLACED`.
     pub fn place(dev: &Device, arena: ArenaId, at: u64, len: u64, tries: u32) -> Result<BarArena> {
-        todo!("WP-13")
+        if len < MIN_PLACED {
+            return Err(Error::Unsupported(
+                "class C arena under 32 MiB (the driver sub-allocates it; serve as class A)",
+            ));
+        }
+        // The buffer and the memory type, made on the first attempt (so
+        // nothing is touched where `platform::place` refuses, as on Linux).
+        let mut prep: Option<(vk::Buffer, u32)> = None;
+        let mut make = || -> Result<(Made<'_>, u64)> {
+            let (_, ty) = match prep {
+                Some(p) => p,
+                None => *prep.insert(prepare(dev, len)?),
+            };
+            // Exactly `len` bytes: the squeeze leaves a hole of exactly that
+            // size, and a mapping any longer could not land in it.
+            let mut flags = vk::MemoryAllocateFlagsInfo::default()
+                .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+            let ai = vk::MemoryAllocateInfo::default()
+                .allocation_size(len)
+                .memory_type_index(ty)
+                .push_next(&mut flags);
+            // SAFETY: valid allocate info; the memory is ours.
+            let memory = unsafe { dev.device.allocate_memory(&ai, None) }
+                .map_err(|r| Error::vk("vkAllocateMemory", r))?;
+            let made = Made { dev, memory };
+            // SAFETY: host-visible memory of ours, not mapped yet.
+            let p = unsafe {
+                dev.device
+                    .map_memory(memory, 0, len, vk::MemoryMapFlags::empty())
+            }
+            .map_err(|r| Error::vk("vkMapMemory", r))?;
+            Ok((made, p as usize as u64))
+        };
+        let placed = platform::place(at, len, SQUEEZE_SPARE, tries, &mut make);
+        let buffer = prep.map(|(b, _)| b);
+        let made = match placed {
+            Ok(m) => m,
+            Err(e) => {
+                if let Some(b) = buffer {
+                    // SAFETY: made by `prepare`, never bound or used.
+                    unsafe { dev.device.destroy_buffer(b, None) };
+                }
+                return Err(e);
+            }
+        };
+        let memory = made.memory;
+        std::mem::forget(made);
+        // `placed` is Ok only after `make` ran, which made the buffer.
+        let buffer = buffer.expect("a placed arena has its buffer");
+        let finish = || -> Result<vk::DeviceAddress> {
+            // SAFETY: a fresh buffer and memory of ours, offset 0, size
+            // checked by `prepare`.
+            unsafe { dev.device.bind_buffer_memory(buffer, memory, 0) }
+                .map_err(|r| Error::vk("vkBindBufferMemory", r))?;
+            // Zero-filled on the card (DESIGN §4): the card writes its own
+            // memory at full speed, where a CPU fill would crawl through the
+            // BAR; this is also the card's first read of the arena.
+            dev.once(|cb| {
+                // SAFETY: recording; the buffer is bound and has TRANSFER_DST.
+                unsafe { dev.device.cmd_fill_buffer(cb, buffer, 0, len, 0) };
+                dev.host_read_barrier(cb);
+            })
+            .map_err(Error::Other)?;
+            // SAFETY: a buffer made with SHADER_DEVICE_ADDRESS usage, bound.
+            Ok(unsafe {
+                dev.device.get_buffer_device_address(
+                    &vk::BufferDeviceAddressInfo::default().buffer(buffer),
+                )
+            })
+        };
+        match finish() {
+            Ok(address) => Ok(BarArena {
+                arena,
+                memory,
+                buffer,
+                address,
+                at,
+                len,
+            }),
+            Err(e) => {
+                // SAFETY: ours; nothing else has seen them (a device error
+                // here leaves them to the driver's own teardown).
+                unsafe {
+                    dev.device.destroy_buffer(buffer, None);
+                    dev.device.free_memory(memory, None);
+                }
+                Err(e)
+            }
+        }
     }
 
     pub fn retire(self, retire: &crate::submit::Retire, last: victory_mem::GpuEpoch) {
-        todo!("WP-13")
+        todo!("vk-lead: retire needs a device; comes with the retire queue")
     }
 
-    /// Frees it now (the caller knows the card is done: tests, teardown);
-    /// the title's range is reserved again as it was before `place`.
+    /// Frees it now (the caller knows the card is done: tests, teardown).
+    /// The title's range is then free address space: the caller (xmem,
+    /// WP-M7) puts back its own reservation or placeholder, as with D3D12's
+    /// `place_at`.
     pub fn destroy(self, dev: &Device) {
-        todo!("WP-13")
+        // SAFETY: ours, and the caller says the card is done with them.
+        // Freeing the memory unmaps it, so `[at, at + len)` is free again
+        // (the caller's reservation of it is the caller's to put back).
+        unsafe {
+            dev.device.destroy_buffer(self.buffer, None);
+            dev.device.free_memory(self.memory, None);
+        }
     }
+}
+
+/// ReBAR memory made inside the squeeze that did not (yet) become a
+/// [`BarArena`]: freed on drop (a miss, kept aside until the squeeze is gone).
+struct Made<'a> {
+    dev: &'a Device,
+    memory: vk::DeviceMemory,
+}
+
+impl Drop for Made<'_> {
+    fn drop(&mut self) {
+        // SAFETY: ours and never used by the card; freeing unmaps it.
+        unsafe { self.dev.device.free_memory(self.memory, None) };
+    }
+}
+
+/// The arena's buffer (all of it, never split) and the ReBAR memory type
+/// (`DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT`, on the biggest heap).
+fn prepare(dev: &Device, len: u64) -> Result<(vk::Buffer, u32)> {
+    let bci = vk::BufferCreateInfo::default().size(len).usage(
+        vk::BufferUsageFlags::TRANSFER_SRC
+            | vk::BufferUsageFlags::TRANSFER_DST
+            | vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::UNIFORM_BUFFER
+            | vk::BufferUsageFlags::INDEX_BUFFER
+            | vk::BufferUsageFlags::VERTEX_BUFFER
+            | vk::BufferUsageFlags::INDIRECT_BUFFER
+            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+    );
+    // SAFETY: valid create info; a fresh buffer.
+    let buffer = unsafe { dev.device.create_buffer(&bci, None) }
+        .map_err(|r| Error::vk("vkCreateBuffer", r))?;
+    // SAFETY: our buffer.
+    let req = unsafe { dev.device.get_buffer_memory_requirements(buffer) };
+    let want = vk::MemoryPropertyFlags::DEVICE_LOCAL
+        | vk::MemoryPropertyFlags::HOST_VISIBLE
+        | vk::MemoryPropertyFlags::HOST_COHERENT;
+    let ty = (0..dev.mem.memory_type_count)
+        .filter(|&i| {
+            req.memory_type_bits & (1 << i) != 0
+                && dev.mem.memory_types[i as usize]
+                    .property_flags
+                    .contains(want)
+        })
+        .max_by_key(|&i| {
+            dev.mem.memory_heaps[dev.mem.memory_types[i as usize].heap_index as usize].size
+        });
+    let fail = |e: Error| {
+        // SAFETY: ours, unbound.
+        unsafe { dev.device.destroy_buffer(buffer, None) };
+        Err(e)
+    };
+    let Some(ty) = ty else {
+        return fail(Error::Unsupported(
+            "no DEVICE_LOCAL | HOST_VISIBLE memory type (no ReBAR)",
+        ));
+    };
+    if req.size > len {
+        // The memory is exactly `len` (see `place`); the buffer needs more.
+        return fail(Error::Other(format!(
+            "class C buffer of {len} bytes needs {} bytes of memory (len not a multiple of its alignment {})",
+            req.size, req.alignment
+        )));
+    }
+    Ok((buffer, ty))
 }
 
 #[cfg(test)]
@@ -101,7 +271,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-13: not built yet (vk_gpu; Windows-only)"]
     fn vk_gpu_bar_arena_lands_at_the_address_and_round_trips() {
         let Some(k) = Kit::for_test() else { return };
         let d = &k.dev;
