@@ -47,29 +47,101 @@
 //! our views). Local reference only; nothing from it goes into code
 //! comments verbatim.
 
-use std::sync::Arc;
+//! Locks, in the order they are taken (never the other way round):
+//! xmem's `PHYSICAL` (every feed call runs under it) → the resolver's
+//! `RwLock` (taken for a moment: no `Engine` call, no syscall but
+//! `VirtualProtect`, nothing that waits on another thread inside it) → the
+//! engine's own locks. The engine calls the protector while holding some of
+//! its locks, so nothing here calls into the engine with the resolver held.
+//! The handler takes the resolver for one lookup, lets go, and only then
+//! calls `on_touch`.
+//!
+//! Not in the resolver: the ring's pages (`ring`; copies in an arena, not
+//! views) and our own section views.
 
-use victory_mem::{Engine, PhysPage};
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use std::sync::{Arc, Once, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+use victory_mem::engine::{Protector, Touch};
+use victory_mem::guard::{GuardOp, Protect, UNIT};
+use victory_mem::{Engine, PhysPage, PhysRange, Producer, SectionId};
+use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
+use windows_sys::Win32::System::Diagnostics::Debug::{
+    AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
+    EXCEPTION_POINTERS,
+};
+use windows_sys::Win32::System::Memory::{
+    MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
+    VirtualProtect, VirtualQuery,
+};
+
+use super::{PAGE, Section, Slice, physical};
 
 /// Registers [`attach`] with victory-gpu's `on_vk_engine` (called from
 /// xmem's module init; the backend calls it once it exists, or at once if
 /// it already does). Idempotent.
 pub(crate) fn register() {
-    todo!("WP-M7")
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| victory_gpu::on_vk_engine(attach));
+}
+
+/// What `attach` leaves: the engine and the resolver. Made once per attach,
+/// leaked (the handler may be running on it when a test detaches).
+struct State {
+    engine: Arc<Engine>,
+    views: Views,
+}
+
+/// The attached state; null when xmem is not attached (the D3D12 backend,
+/// or before the vk backend exists). The feed's fast path is one load of it.
+static STATE: AtomicPtr<State> = AtomicPtr::new(std::ptr::null_mut());
+
+fn state() -> Option<&'static State> {
+    // SAFETY: null, or a `State` leaked by `attach`, never freed.
+    unsafe { STATE.load(Ordering::Acquire).as_ref() }
 }
 
 /// Connects xmem to `engine`: replays every existing view into it,
 /// registers the protector, installs the fault handler. Once per process
 /// (a second call is ignored, except in tests after [`detach`]).
 pub(crate) fn attach(engine: Arc<Engine>) {
-    todo!("WP-M7")
+    // Every `map`/`unmap` runs under this lock: each is in the replay below
+    // or sees the state once it is stored.
+    let physical = physical();
+    if !STATE.load(Ordering::Acquire).is_null() {
+        return;
+    }
+    let state: &'static State = Box::leak(Box::new(State {
+        engine,
+        views: Views::default(),
+    }));
+    for (&base, (len, slice)) in &physical.views {
+        state
+            .views
+            .insert(base, *len, id_of(&slice.section), slice.index as u32);
+        for k in 0..len.div_ceil(PAGE) {
+            state.engine.map(
+                (base + k * PAGE) as u64,
+                PhysPage {
+                    section: id_of(&slice.section),
+                    page: (slice.index + k) as u32,
+                },
+            );
+        }
+    }
+    state.engine.set_protector(Box::new(XProtector(state)));
+    install_handler();
+    STATE.store(std::ptr::from_ref(state).cast_mut(), Ordering::Release);
 }
 
 /// Disconnects (tests only): xmem stops feeding, the handler passes every
 /// fault on. Protections already set stay as they are.
 #[cfg(test)]
 pub(crate) fn detach() {
-    todo!("WP-M7")
+    let _physical = physical();
+    STATE.store(std::ptr::null_mut(), Ordering::Release);
 }
 
 /// The physical page title address `addr` shows, with the byte offset in
@@ -77,7 +149,468 @@ pub(crate) fn detach() {
 /// not). `None` if no view shows a page there. Never waits on the
 /// `PHYSICAL` lock (see the module doc).
 pub(crate) fn phys_of(addr: usize) -> Option<(PhysPage, u32)> {
-    todo!("WP-M7")
+    state()?.views.resolve(addr)
+}
+
+// ---- section ids --------------------------------------------------------
+
+/// The next id: counted up, never given twice (a section's id is made when
+/// it is first fed and stays its own until it is freed).
+static NEXT_SECTION: AtomicU32 = AtomicU32::new(1);
+
+/// `section`'s id, made on first use. `u32::MAX` has no encoding in the
+/// engine, so the counter stops short of it.
+fn id_of(section: &Section) -> SectionId {
+    let id = section.4.load(Ordering::Relaxed);
+    if id != 0 {
+        return SectionId(id);
+    }
+    let fresh = NEXT_SECTION.fetch_add(1, Ordering::Relaxed);
+    assert!(fresh < u32::MAX - 1, "xmem: out of section ids");
+    match section
+        .4
+        .compare_exchange(0, fresh, Ordering::Relaxed, Ordering::Relaxed)
+    {
+        Ok(_) => SectionId(fresh),
+        Err(made) => SectionId(made),
+    }
+}
+
+// ---- the resolver and the protector ----------------------------------------
+
+/// What a view shows: one section's pages from `first` on.
+struct ViewInfo {
+    len: usize,
+    section: SectionId,
+    first: u32,
+}
+
+/// Where a page shows: the address of its first byte in a view, and that
+/// view's base (a protection spans only one view).
+#[derive(Clone, Copy)]
+struct Shown {
+    at: usize,
+    view: usize,
+}
+
+#[derive(Default)]
+struct Resolver {
+    /// Every title view xmem has mapped, by address.
+    views: BTreeMap<usize, ViewInfo>,
+    /// Every address each page shows at now.
+    shown: HashMap<PhysPage, Vec<Shown>>,
+}
+
+/// A range of one view to give one protection.
+struct Seg {
+    at: usize,
+    len: usize,
+    view: usize,
+    prot: u32,
+}
+
+/// The title's views, kept by the feed: what the handler resolves a fault
+/// address with and what the protector sets protections through. Its lock is
+/// its own (see the module doc).
+#[derive(Default)]
+struct Views {
+    resolver: RwLock<Resolver>,
+}
+
+impl Views {
+    fn read(&self) -> RwLockReadGuard<'_, Resolver> {
+        self.resolver.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write(&self) -> RwLockWriteGuard<'_, Resolver> {
+        self.resolver
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A view of `len` bytes at `base` shows `section`'s pages from `first`.
+    fn insert(&self, base: usize, len: usize, section: SectionId, first: u32) {
+        let mut r = self.write();
+        r.views.insert(
+            base,
+            ViewInfo {
+                len,
+                section,
+                first,
+            },
+        );
+        for k in 0..len.div_ceil(PAGE) {
+            let page = PhysPage {
+                section,
+                page: first + k as u32,
+            };
+            r.shown.entry(page).or_default().push(Shown {
+                at: base + k * PAGE,
+                view: base,
+            });
+        }
+    }
+
+    /// The view at `base` is going away.
+    fn remove(&self, base: usize, len: usize, section: SectionId, first: u32) {
+        let mut r = self.write();
+        r.views.remove(&base);
+        for k in 0..len.div_ceil(PAGE) {
+            let page = PhysPage {
+                section,
+                page: first + k as u32,
+            };
+            if let Some(at) = r.shown.get_mut(&page) {
+                at.retain(|s| s.at != base + k * PAGE);
+                if at.is_empty() {
+                    r.shown.remove(&page);
+                }
+            }
+        }
+    }
+
+    fn resolve(&self, addr: usize) -> Option<(PhysPage, u32)> {
+        let r = self.read();
+        let (&base, view) = r.views.range(..=addr).next_back()?;
+        let within = addr - base;
+        if within >= view.len {
+            return None;
+        }
+        Some((
+            PhysPage {
+                section: view.section,
+                page: view.first + (within / PAGE) as u32,
+            },
+            (within % PAGE) as u32,
+        ))
+    }
+
+    /// Sets each op's protection on its units at every view that shows the
+    /// page: one `VirtualProtect` per contiguous run of units per view (runs
+    /// of consecutive pages of one view are one, with several ops).
+    fn protect(&self, ops: &[GuardOp]) {
+        let r = self.read();
+        match ops {
+            [] => {}
+            // The fault path's one op: nothing allocated.
+            [op] => r.segments(op, |seg| set_protection(&seg)),
+            _ => {
+                let mut segs: Vec<Seg> = Vec::new();
+                for op in ops {
+                    r.segments(op, |seg| segs.push(seg));
+                }
+                segs.sort_unstable_by_key(|s| s.at);
+                let mut run: Option<Seg> = None;
+                for seg in segs {
+                    run = match run {
+                        Some(mut last)
+                            if last.view == seg.view
+                                && last.prot == seg.prot
+                                && last.at + last.len == seg.at =>
+                        {
+                            last.len += seg.len;
+                            Some(last)
+                        }
+                        Some(last) => {
+                            set_protection(&last);
+                            Some(seg)
+                        }
+                        None => Some(seg),
+                    };
+                }
+                if let Some(last) = run {
+                    set_protection(&last);
+                }
+            }
+        }
+    }
+}
+
+impl Resolver {
+    /// The ranges `op` covers, one per run of its units at each view.
+    fn segments(&self, op: &GuardOp, mut f: impl FnMut(Seg)) {
+        let Some(shown) = self.shown.get(&op.page) else {
+            return;
+        };
+        let prot = os_protection(op.to);
+        for s in shown {
+            each_run(op.units, |first, n| {
+                f(Seg {
+                    at: s.at + first * UNIT as usize,
+                    len: n * UNIT as usize,
+                    view: s.view,
+                    prot,
+                })
+            });
+        }
+    }
+}
+
+/// `f(first, count)` for every maximal run of set bits.
+fn each_run(units: u16, mut f: impl FnMut(usize, usize)) {
+    let mut m = u32::from(units);
+    while m != 0 {
+        let first = m.trailing_zeros();
+        let n = (m >> first).trailing_ones();
+        f(first as usize, n as usize);
+        m &= !(((1u32 << n) - 1) << first);
+    }
+}
+
+fn os_protection(to: Protect) -> u32 {
+    match to {
+        Protect::Open => PAGE_READWRITE,
+        Protect::WriteGuard => PAGE_READONLY,
+        Protect::NoAccess => PAGE_NOACCESS,
+    }
+}
+
+/// Failed `VirtualProtect`s so far (the first few are logged).
+static PROTECT_FAILED: AtomicU32 = AtomicU32::new(0);
+
+fn set_protection(seg: &Seg) {
+    let mut old = 0;
+    // SAFETY: a range inside a title view xmem has mapped: the resolver lists
+    // only those, and a view leaves it (under its write lock, which waits for
+    // this call) before it is unmapped.
+    let done = unsafe { VirtualProtect(seg.at as *const c_void, seg.len, seg.prot, &mut old) };
+    if done == 0 && PROTECT_FAILED.fetch_add(1, Ordering::Relaxed) < 8 {
+        tracing::warn!(
+            at = format_args!("{:#x}", seg.at),
+            len = seg.len,
+            prot = seg.prot,
+            error = %std::io::Error::last_os_error(),
+            "vk guards: VirtualProtect failed"
+        );
+    }
+}
+
+/// xmem's [`Protector`]: through the resolver, to every title view.
+struct XProtector(&'static State);
+
+impl Protector for XProtector {
+    fn protect(&self, ops: &[GuardOp]) {
+        self.0.views.protect(ops);
+    }
+}
+
+// ---- the feed (called by xmem, under `PHYSICAL`) ---------------------------
+
+/// A view of `len` bytes at `base` now shows `slice` and the pages after
+/// it. `fresh`: the engine's page table does not know them there yet (false
+/// for the part of a view that stays when `unmap` cuts it: the engine's
+/// mapping of those pages never changed, only the OS view did).
+pub(super) fn mapped(base: usize, len: usize, slice: &Slice, fresh: bool) {
+    let Some(s) = state() else {
+        return;
+    };
+    let (section, first) = (id_of(&slice.section), slice.index as u32);
+    s.views.insert(base, len, section, first);
+    for k in 0..len.div_ceil(PAGE) {
+        let (at, page) = (
+            base + k * PAGE,
+            PhysPage {
+                section,
+                page: first + k as u32,
+            },
+        );
+        if fresh {
+            s.engine.map(at as u64, page);
+        }
+        guard_new_view(&s.engine, page, at);
+    }
+}
+
+/// A new view starts read-write; if the page is guarded at its other views,
+/// this one gets the same protection (the whole page: the table doesn't say
+/// which units are armed, and a store to an open unit that faults is opened
+/// again, harmless). The engine reads the page's protection and hands it to
+/// us under its protect lock, so a claim made meanwhile cannot slip past.
+fn guard_new_view(engine: &Engine, page: PhysPage, at: usize) {
+    engine.with_protection(page, |now| {
+        if now != Protect::Open {
+            set_protection(&Seg {
+                at,
+                len: PAGE,
+                view: at,
+                prot: os_protection(now),
+            });
+        }
+    });
+}
+
+/// The view at `at` (`size` bytes, showing `slice`) was taken away. Pages in
+/// `[base, end)` are unmapped for good (the rest of the view is mapped again
+/// by [`mapped`]).
+pub(super) fn unmapped(at: usize, size: usize, slice: &Slice, base: usize, end: usize) {
+    let Some(s) = state() else {
+        return;
+    };
+    let (section, first) = (id_of(&slice.section), slice.index as u32);
+    s.views.remove(at, size, section, first);
+    for k in 0..size.div_ceil(PAGE) {
+        let va = at + k * PAGE;
+        if va >= base && va < end {
+            s.engine.unmap(va as u64);
+        }
+    }
+}
+
+/// Bytes `[offset, offset + len)` of `pages` were written through a view of
+/// ours (DirectStorage's).
+pub(super) fn written(pages: &[usize], offset: usize, len: usize) {
+    let Some(s) = state() else {
+        return;
+    };
+    let Some(end) = offset.checked_add(len) else {
+        return;
+    };
+    let first = offset / PAGE;
+    let Some(touched) = pages.get(first..end.div_ceil(PAGE)) else {
+        return;
+    };
+    let mut runs = Vec::with_capacity(touched.len());
+    {
+        let physical = physical();
+        for (i, page) in touched.iter().enumerate() {
+            let Some(slice) = physical.pages.get(page) else {
+                continue;
+            };
+            let lo = if i == 0 { offset % PAGE } else { 0 };
+            let hi = (end - (first + i) * PAGE).min(PAGE);
+            runs.push(PhysRange {
+                page: PhysPage {
+                    section: id_of(&slice.section),
+                    page: slice.index as u32,
+                },
+                offset: lo as u32,
+                len: (hi - lo) as u32,
+            });
+        }
+    }
+    s.engine.record_phys(&runs, Producer::DirectStorage);
+}
+
+/// A section was freed (nothing shows it, nothing holds it).
+pub(super) fn dropped(section: &Section) {
+    let id = section.4.load(Ordering::Relaxed);
+    if id == 0 {
+        return;
+    }
+    if let Some(s) = state() {
+        // The backing it frees reaches the backend through the next
+        // submission plan.
+        s.engine.drop_section(SectionId(id));
+    }
+}
+
+// ---- the fault handler ---------------------------------------------------------
+
+fn install_handler() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: the handler only reads the exception and the attached
+        // state, and changes protections of title views.
+        unsafe { AddVectoredExceptionHandler(1, Some(on_fault)) };
+    });
+}
+
+/// Resolves an access violation at a title view to `(page, offset)` and
+/// hands it to the engine; resumes the thread when the engine took it.
+///
+/// # Safety
+/// `info` is the exception being dispatched.
+unsafe extern "system" fn on_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
+    // SAFETY: the system passes the exception being dispatched.
+    let record = unsafe { &*(*info).ExceptionRecord };
+    if record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS || record.NumberParameters < 2
+    {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    // 0: a read, 1: a write, 8: an instruction fetch (not ours).
+    let kind = record.ExceptionInformation[0];
+    let addr = record.ExceptionInformation[1];
+    let Some(s) = state() else {
+        return EXCEPTION_CONTINUE_SEARCH;
+    };
+    if kind > 1 {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    let write = kind == 1;
+    let Some((page, offset)) = phys_of(addr) else {
+        return EXCEPTION_CONTINUE_SEARCH;
+    };
+    // The resolver is let go: `on_touch` may wait on a fetch, and its
+    // protections come back through it.
+    match s.engine.on_touch(page, offset, write) {
+        Touch::NotOurs => {
+            if s.settled(addr, page, write) {
+                EXCEPTION_CONTINUE_EXECUTION
+            } else {
+                EXCEPTION_CONTINUE_SEARCH
+            }
+        }
+        Touch::Failed => {
+            // Resumed on stale bytes (device loss): open the page everywhere
+            // or the thread would fault again at once.
+            s.views.protect(&[GuardOp {
+                page,
+                units: u16::MAX,
+                to: Protect::Open,
+            }]);
+            EXCEPTION_CONTINUE_EXECUTION
+        }
+        Touch::Opened(_) | Touch::Fetch(_) | Touch::Wait(_) => EXCEPTION_CONTINUE_EXECUTION,
+    }
+}
+
+impl State {
+    /// The engine says a fault at `addr` is not its own. It still is a stale
+    /// one if the access is allowed now (another thread opened the unit
+    /// since), or if this view's protection is stricter than the engine's
+    /// for the page (a view mapped while the page changed hands). Then the
+    /// thread just retries. The engine's protection is read and this view's
+    /// fix-up applied under the engine's protect lock (`with_protection`):
+    /// read outside it, a claim's no-access could land in between and the
+    /// fix-up would open a card-owned page. If the page changed hands since
+    /// `on_touch` (now no-access, or write-guarded for a write) the thread
+    /// retries too, and its next fault takes the fetch or open path.
+    fn settled(&self, addr: usize, page: PhysPage, write: bool) -> bool {
+        if allowed(addr, write) {
+            return true;
+        }
+        self.engine.with_protection(page, |now| {
+            let want = match (now, write) {
+                (Protect::Open, _) => Protect::Open,
+                (Protect::WriteGuard, false) => Protect::WriteGuard,
+                // Moved since `on_touch`: the retry faults into the engine.
+                _ => return,
+            };
+            set_protection(&Seg {
+                at: addr & !(UNIT as usize - 1),
+                len: UNIT as usize,
+                view: 0,
+                prot: os_protection(want),
+            });
+        });
+        true
+    }
+}
+
+/// Whether the committed page at `addr` allows a read (`write` false) or a
+/// write now.
+fn allowed(addr: usize, write: bool) -> bool {
+    // SAFETY: plain data filled in by the query.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size.
+    let n = unsafe { VirtualQuery(addr as *const c_void, &mut info, size_of_val(&info)) };
+    // PAGE_GUARD (0x100) makes every access fault once.
+    if n == 0 || info.State != MEM_COMMIT || info.Protect & 0x100 != 0 {
+        return false;
+    }
+    // Readable: read-only, read-write, copy-on-write and their executable
+    // forms; writable: read-write and copy-on-write ones.
+    info.Protect & if write { 0xcc } else { 0xee } != 0
 }
 
 #[cfg(test)]
@@ -120,7 +653,6 @@ mod tests {
     /// `serial_`: process-global state (the handler, xmem's tables); run
     /// with `--test-threads=1`.
     #[test]
-    #[ignore = "WP-M7: not built yet"]
     fn serial_engine_guards_fault_once_at_every_view_and_fetch_on_claim() {
         let mut pages = [0usize; 1];
         let mut n = 1;
@@ -225,8 +757,122 @@ mod tests {
     /// A fault at an address no view shows is passed on (the handler must
     /// not swallow the title's own faults or other handlers').
     #[test]
-    #[ignore = "WP-M7: not built yet"]
     fn serial_an_unknown_address_is_not_ours() {
         assert_eq!(phys_of(0x10), None);
+    }
+
+    /// The protector on its own (no engine): every title view of a page gets
+    /// the protection on exactly the units asked for, runs that cross pages
+    /// of one view go in one piece, and our own section view is never
+    /// touched.
+    #[test]
+    fn serial_the_protector_marks_every_title_view_and_never_our_own() {
+        let mut pages = [0usize; 2];
+        let mut n = 2;
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+        let reserve = || {
+            XMemVirtualAlloc(
+                std::ptr::null_mut(),
+                2 * PAGE,
+                MEM_RESERVE | PAGES_64K,
+                0,
+                PAGE_READWRITE,
+            )
+        };
+        let (a, b) = (reserve(), reserve());
+        assert!(!a.is_null() && !b.is_null());
+        // `a` shows both pages; `b` shows the first only.
+        assert_eq!(XMemMapPhysicalPages(a, 2, pages.as_ptr()), a);
+        assert_eq!(XMemMapPhysicalPages(b, 1, pages.as_ptr()), b);
+        let (a_at, b_at) = (a as usize, b as usize);
+        // Our own view of the section, committed, as DirectStorage's.
+        let slice = physical().pages.get(&pages[0]).cloned().unwrap();
+        let alias = slice.section.alias().expect("our view");
+        let alias_page = alias + slice.index * PAGE;
+        assert!(slice.section.commit_in_alias(alias, alias_page, 2 * PAGE));
+
+        let views = Views::default();
+        let section = id_of(&slice.section);
+        let first = slice.index as u32;
+        views.insert(a_at, 2 * PAGE, section, first);
+        views.insert(b_at, PAGE, section, first);
+        let page = |k: u32| PhysPage {
+            section,
+            page: first + k,
+        };
+        assert_eq!(views.resolve(a_at + PAGE + 5), Some((page(1), 5)));
+        assert_eq!(views.resolve(b_at + 0x2000), Some((page(0), 0x2000)));
+        assert_eq!(views.resolve(b_at + PAGE), None);
+
+        let protection = |at: usize| {
+            // SAFETY: plain data filled in by the query.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: a valid out pointer of the right size.
+            unsafe { VirtualQuery(at as *const c_void, &mut info, size_of_val(&info)) };
+            info.Protect
+        };
+        let unit = |at: usize, u: usize| protection(at + u * UNIT as usize);
+
+        // Units 1 and 2 of the first page: read-only at both views.
+        views.protect(&[GuardOp {
+            page: page(0),
+            units: 0b0110,
+            to: Protect::WriteGuard,
+        }]);
+        for at in [a_at, b_at] {
+            let seen: Vec<u32> = (0..4).map(|u| unit(at, u)).collect();
+            assert_eq!(
+                seen,
+                [PAGE_READWRITE, PAGE_READONLY, PAGE_READONLY, PAGE_READWRITE]
+            );
+        }
+        assert_eq!(protection(alias_page), PAGE_READWRITE);
+
+        // The last units of page 0 and the first of page 1 are one run of
+        // `a`; page 0's alone at `b`.
+        views.protect(&[
+            GuardOp {
+                page: page(0),
+                units: 0xc000,
+                to: Protect::NoAccess,
+            },
+            GuardOp {
+                page: page(1),
+                units: 0x0003,
+                to: Protect::NoAccess,
+            },
+        ]);
+        for u in [14, 15] {
+            assert_eq!(unit(a_at, u), PAGE_NOACCESS);
+            assert_eq!(unit(b_at, u), PAGE_NOACCESS);
+        }
+        for u in [0, 1] {
+            assert_eq!(unit(a_at + PAGE, u), PAGE_NOACCESS);
+        }
+        assert_eq!(unit(a_at, 13), PAGE_READWRITE);
+        assert_eq!(unit(a_at + PAGE, 2), PAGE_READWRITE);
+        assert_eq!(protection(alias_page), PAGE_READWRITE);
+        assert_eq!(protection(alias_page + PAGE), PAGE_READWRITE);
+
+        // Everything open again; a view that left is not touched.
+        let all = |k: u32| GuardOp {
+            page: page(k),
+            units: u16::MAX,
+            to: Protect::Open,
+        };
+        views.remove(b_at, PAGE, section, first);
+        assert_eq!(views.resolve(b_at), None);
+        views.protect(&[all(0), all(1)]);
+        for u in [1, 2, 14, 15] {
+            assert_eq!(unit(a_at, u), PAGE_READWRITE);
+        }
+        assert_eq!(unit(b_at, 1), PAGE_READONLY);
+
+        let mut old = 0;
+        // SAFETY: our view, opened again before it goes.
+        unsafe { VirtualProtect(b, PAGE, PAGE_READWRITE, &mut old) };
+        assert_eq!(XMemMapPhysicalPages(b, 1, std::ptr::null()), b);
+        assert_eq!(XMemMapPhysicalPages(a, 2, std::ptr::null()), a);
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
     }
 }
