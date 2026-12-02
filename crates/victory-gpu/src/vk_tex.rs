@@ -4,9 +4,7 @@
 //! frontend-surface-2026-12-02.md §3.7 (R01-R09) and §5 P2. The tests are in
 //! `vk_tex/tests.rs`.
 //!
-//! **Phase 1: tests and skeleton.** Every body that has logic is
-//! `todo!("P2b")`; the tests (all `#[ignore = "P2b: …"]`) pin the spec. The
-//! body comes in phase 2, after vk-mem's review.
+//! Phase 1 pinned the spec in the tests; phase 2 is the body.
 //!
 //! # What it is
 //!
@@ -74,21 +72,35 @@
 //!    Committed` drop). The title memory is not read by the card (the image
 //!    has its own); its last reader is a hook upload, ruled out by 1-2.
 //!
-//! # Call sites (phase 2; markers `// P2b:` today)
+//! Step 1 also stops the engine's watch and the residency policy's entry
+//! (`TexCard::forget_watch`): the title memory can be freed and reused
+//! before the deferred retire, and a watch left on it would mark a dead id
+//! dirty or collide with a new texture's. `tex::retire`'s own forgets are
+//! then no-ops (both are idempotent).
 //!
-//! `resource.rs`: `create_heap` and `allocate_upload` in `list.rs` count
-//! ([`note_heap`], [`note_allocate_upload`], D2); `hand_out_resource` and
-//! `texture_at_asked` call [`Textures::get_or_create`] at first use
-//! (R01/R03/R04); `Drop for Resource` calls [`Textures::release`].
-//! `drain_dead` at `ExecuteCommandLists` and the `Create*` entry points.
+//! # Call sites
+//!
+//! `create_heap` and `allocate_upload` count ([`note_heap`],
+//! [`note_allocate_upload`], D2); `Drop for Resource` calls
+//! [`Textures::release`] under vk; [`title_entry`] drains the dead queue at
+//! `ExecuteCommandLists` and `hand_out_resource` (the `Create*` calls).
+//! [`attach`] (through [`register`]) gives the table its card and installs
+//! the release hook.
+//!
+//! The vk texture of a resource is made lazily at its first use by the
+//! recorder or the descriptor code (P3, P5):
+//! `global().get_or_create(TexKey::Resource(this as usize), &desc.plain(),
+//! data)`. R04's `PLACED_TEXTURES` already maps `(address, normalised desc)`
+//! to one resource, so a placed texture is keyed by that resource too
+//! ([`placed_key`] and `TexKey::Placed` stay for a caller with no resource).
 
+use std::collections::BTreeSet;
 use std::collections::HashMap;
-use std::mem::ManuallyDrop;
-use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock, Weak};
 
 use ash::vk;
-use victory_decode::texture::Desc;
+use victory_decode::texture::{Desc, source_layout};
 use victory_mem::{GpuEpoch, Range, TextureId};
 use victory_vk::mem::staging::Ticket;
 use victory_vk::tex;
@@ -133,7 +145,8 @@ impl NoSource {
 /// The title's description as a `tex::TextureDesc` (D3), for the texture at
 /// title address `address`.
 ///
-/// - `dxgi` is the console's format number; extent, layers and samples are
+/// - `dxgi` is the PC format of the title's (`victory_decode::format::
+///   pc_format`: console 118-120 are 45-47); extent, layers and samples are
 ///   the layout's; **mips are the layout's resolved count** (never 0).
 /// - 1-D: height 1. 3-D: `layers` 1, `extent.depth` the depth.
 /// - `usage` from `desc.flags` (the low bits only; the title's flags carry
@@ -152,8 +165,90 @@ pub(crate) fn texture_desc(
     desc: &Desc,
     address: u64,
 ) -> Result<(tex::TextureDesc, Option<NoSource>), NoSource> {
-    let _ = (desc, address);
-    todo!("P2b")
+    use victory_formats::texture::Dimension;
+    if desc.dimension == victory_decode::texture::BUFFER {
+        return Err(NoSource::Buffer);
+    }
+    // The format the host has (`fmt::from_dxgi` takes the PC number: the
+    // console's 16-bit depth with stencil, 118-120, is 45-47 there).
+    let dxgi = victory_decode::format::pc_format(desc.format);
+    let usage = usage_of(desc.flags);
+    let samples = |n: u32| match n {
+        1 | 2 | 4 | 8 | 16 | 32 | 64 => Ok(vk::SampleCountFlags::from_raw(n)),
+        _ => Err(NoSource::NoLayout),
+    };
+    let Some(s) = source_layout(desc) else {
+        // No layout: the description alone, if it can make an image.
+        let image_type = match desc.dimension {
+            2 => vk::ImageType::TYPE_1D,
+            3 => vk::ImageType::TYPE_2D,
+            4 => vk::ImageType::TYPE_3D,
+            _ => return Err(NoSource::NoLayout),
+        };
+        let width = u32::try_from(desc.width).map_err(|_| NoSource::NoLayout)?;
+        let slices = u32::from(desc.depth_or_array_size);
+        if width == 0 || desc.height == 0 || slices == 0 || desc.mip_levels == 0 {
+            return Err(NoSource::NoLayout);
+        }
+        let three_d = image_type == vk::ImageType::TYPE_3D;
+        let td = tex::TextureDesc {
+            dxgi,
+            image_type,
+            extent: vk::Extent3D {
+                width,
+                height: if image_type == vk::ImageType::TYPE_1D {
+                    1
+                } else {
+                    desc.height
+                },
+                depth: if three_d { slices } else { 1 },
+            },
+            mips: u32::from(desc.mip_levels),
+            layers: if three_d { 1 } else { slices },
+            samples: samples(desc.sample_count.max(1))?,
+            usage,
+            source: None,
+        };
+        return Ok((td, Some(NoSource::NoLayout)));
+    };
+    let image_type = match s.dimension {
+        Dimension::Tex1d => vk::ImageType::TYPE_1D,
+        Dimension::Tex2d => vk::ImageType::TYPE_2D,
+        Dimension::Tex3d => vk::ImageType::TYPE_3D,
+    };
+    let why = if !s.addressable {
+        Some(NoSource::NotAddressable)
+    } else if s.planes > 1 {
+        Some(NoSource::Planes)
+    } else if s.slabs > 1 {
+        Some(NoSource::Slabs)
+    } else {
+        None
+    };
+    let source = why.is_none().then(|| tex::Source {
+        address,
+        tiling: s.swizzle,
+        subresources: s.subresources.clone(),
+    });
+    let td = tex::TextureDesc {
+        dxgi,
+        image_type,
+        extent: vk::Extent3D {
+            width: s.width,
+            height: if image_type == vk::ImageType::TYPE_1D {
+                1
+            } else {
+                s.height
+            },
+            depth: s.depth,
+        },
+        mips: s.mips,
+        layers: s.layers,
+        samples: samples(s.samples)?,
+        usage,
+        source,
+    };
+    Ok((td, why))
 }
 
 /// `ImageUsageFlags` for the title's resource flags: sampled unless bit 3
@@ -161,8 +256,20 @@ pub(crate) fn texture_desc(
 /// depth-stencil attachment; bit 2 storage (unordered access). The copy
 /// bits are `tex::create`'s.
 pub(crate) fn usage_of(flags: u32) -> vk::ImageUsageFlags {
-    let _ = flags;
-    todo!("P2b")
+    let mut usage = vk::ImageUsageFlags::empty();
+    if flags & 8 == 0 {
+        usage |= vk::ImageUsageFlags::SAMPLED;
+    }
+    if flags & 1 != 0 {
+        usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
+    }
+    if flags & 2 != 0 {
+        usage |= vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
+    }
+    if flags & 4 != 0 {
+        usage |= vk::ImageUsageFlags::STORAGE;
+    }
+    usage
 }
 
 // ---- keys -----------------------------------------------------------------
@@ -182,8 +289,12 @@ pub(crate) enum TexKey {
 /// layout (what the title's stack held): zeroed, as `texture_at_asked` does,
 /// unless `keep_filler` (`VICTORY_PLACED_FILLER=1`).
 pub(crate) fn placed_key(address: u64, desc: &[u32; 14], keep_filler: bool) -> TexKey {
-    let _ = (address, desc, keep_filler);
-    todo!("P2b")
+    let mut desc = *desc;
+    if !keep_filler {
+        desc[1] = 0;
+        desc[13] = 0;
+    }
+    TexKey::Placed { address, desc }
 }
 
 // ---- the card seam ----------------------------------------------------------
@@ -214,6 +325,14 @@ pub(crate) trait TexCard: Send + Sync + 'static {
     ) -> Result<Vec<u32>, String>;
     /// `submit.handle().submitted()`: takes the submitter's lock.
     fn submitted(&self) -> GpuEpoch;
+    /// Stops the engine watching `id`'s title range and the residency
+    /// policy tracking it (`engine.textures.forget`, `policy.forget`), at
+    /// Release: the title memory may be freed and reused long before the
+    /// deferred `tex::retire`, whose own forgets are then no-ops. Takes no
+    /// submitter lock. Default: nothing (a card without an engine).
+    fn forget_watch(&self, id: TextureId) {
+        let _ = id;
+    }
 }
 
 /// The real card, over the process's backend.
@@ -266,6 +385,10 @@ impl TexCard for BackendTexCard {
     fn submitted(&self) -> GpuEpoch {
         self.backend.submit.handle().submitted()
     }
+    fn forget_watch(&self, id: TextureId) {
+        self.backend.engine.textures.forget(id);
+        self.backend.policy.forget(id);
+    }
 }
 
 // ---- the texture and its dead queue ---------------------------------------------
@@ -293,8 +416,8 @@ pub(crate) struct DeadQueue {
 pub(crate) struct VkTexture {
     /// From a never-reused counter.
     id: u64,
-    /// Moved out in `drop`.
-    tex: ManuallyDrop<tex::Texture>,
+    /// `Some` until `drop` moves it onto the dead queue.
+    tex: Option<tex::Texture>,
     /// Set once, at Release ([`Textures::release`]).
     last: OnceLock<GpuEpoch>,
     dead: Arc<DeadQueue>,
@@ -312,7 +435,7 @@ impl VkTexture {
     }
 
     pub(crate) fn texture(&self) -> &tex::Texture {
-        &self.tex
+        self.tex.as_ref().expect("a live texture holds its image")
     }
 
     /// The epoch stored at Release, if released.
@@ -325,8 +448,20 @@ impl Drop for VkTexture {
     /// Pushes `(texture, last)` on the dead queue and does nothing else: no
     /// other lock, no `tex::retire`. May run under the submitter's lock.
     fn drop(&mut self) {
-        todo!("P2b")
+        let Some(tex) = self.tex.take() else {
+            return;
+        };
+        let last = self.last.get().copied();
+        lock(&self.dead.q).push(Dead { tex, last });
+        self.dead.depth.fetch_add(1, Relaxed);
+        self.dead.live.fetch_sub(1, Relaxed);
     }
+}
+
+/// A lock that a panic elsewhere does not make unusable (every update under
+/// these is a whole step).
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 // ---- the table ----------------------------------------------------------------------
@@ -359,6 +494,10 @@ struct Table {
     /// The release hook's lookup. Weak: a texture whose last Arc dropped is
     /// simply not found.
     by_id: HashMap<TextureId, Weak<VkTexture>>,
+    /// Subresources `record_upload` did not do (card-owned or unmapped pages,
+    /// a full ring): the hook adds them to its next call's work. An entry
+    /// goes when its texture is released.
+    pending: HashMap<TextureId, BTreeSet<u32>>,
 }
 
 /// The counters (the house report logs them). `created`, `retired`,
@@ -453,20 +592,92 @@ impl Textures {
         desc: &Desc,
         address: u64,
     ) -> Result<Arc<VkTexture>, CreateError> {
-        let _ = (key, desc, address);
-        todo!("P2b")
+        let card = self.card.get().ok_or(CreateError::NotAttached)?;
+        self.drain_dead();
+        // Under the table lock: the slot only. The creation itself runs in
+        // the cell's initialiser with no lock held; threads that asked for
+        // the same key meanwhile block on the cell (`OnceLock`).
+        let cell = {
+            let mut table = lock(&self.table);
+            match table.slots.get(&key) {
+                Some(Slot::Ready(a)) => return Ok(a.clone()),
+                Some(Slot::Creating(cell)) => cell.clone(),
+                None => {
+                    let cell = Arc::new(OnceLock::new());
+                    table.slots.insert(key, Slot::Creating(cell.clone()));
+                    cell
+                }
+            }
+        };
+        cell.get_or_init(|| {
+            let made = self.create(&**card, desc, address);
+            let mut table = lock(&self.table);
+            let ours = matches!(
+                table.slots.get(&key),
+                Some(Slot::Creating(c)) if Arc::ptr_eq(c, &cell)
+            );
+            match (&made, ours) {
+                (Ok(a), true) => {
+                    table.slots.insert(key, Slot::Ready(a.clone()));
+                    table.by_id.insert(a.texture_id(), Arc::downgrade(a));
+                }
+                // Refused: the next ask tries again.
+                (Err(_), true) => {
+                    table.slots.remove(&key);
+                }
+                // Released while it was being made: it is in no lookup; the
+                // caller's Arc is the only one and retires at its drop.
+                (_, false) => {}
+            }
+            made
+        })
+        .clone()
+    }
+
+    /// One creation: the description, an id, `tex::create`, the counters.
+    fn create(
+        &self,
+        card: &dyn TexCard,
+        desc: &Desc,
+        address: u64,
+    ) -> Result<Arc<VkTexture>, CreateError> {
+        let (td, why) = texture_desc(desc, address).map_err(|reason| {
+            self.counts.no_source[reason.index()].fetch_add(1, Relaxed);
+            CreateError::NoTexture(reason)
+        })?;
+        let id = self.next_id.fetch_add(1, Relaxed) + 1;
+        let engine_id = u32::try_from(id).map_err(|_| CreateError::IdsExhausted)?;
+        let made = card.create(TextureId(engine_id), &td).map_err(|e| {
+            self.counts.create_failed.fetch_add(1, Relaxed);
+            CreateError::Card(e)
+        })?;
+        if let Some(reason) = why {
+            self.counts.no_source[reason.index()].fetch_add(1, Relaxed);
+        }
+        self.counts.created.fetch_add(1, Relaxed);
+        self.dead.live.fetch_add(1, Relaxed);
+        Ok(Arc::new(VkTexture {
+            id,
+            tex: Some(made),
+            last: OnceLock::new(),
+            dead: self.dead.clone(),
+        }))
     }
 
     /// The texture a key has, if made and not released.
     pub(crate) fn lookup(&self, key: &TexKey) -> Option<Arc<VkTexture>> {
-        let _ = key;
-        todo!("P2b")
+        match lock(&self.table).slots.get(key) {
+            Some(Slot::Ready(a)) => Some(a.clone()),
+            _ => None,
+        }
     }
 
     /// The release hook's lookup: the live texture with this engine id.
     pub(crate) fn by_id(&self, id: TextureId) -> Option<Arc<VkTexture>> {
-        let _ = id;
-        todo!("P2b")
+        // The table is let go before the upgrade: the Arc may be the last
+        // one (a release that raced) and its drop takes the dead queue's lock.
+        let weak = lock(&self.table).by_id.get(&id).cloned()?;
+        weak.upgrade()
     }
 
     /// Retires every dead texture: `card.retire(texture, last)` with the
@@ -476,7 +687,35 @@ impl Textures {
     /// (Release, `ExecuteCommandLists`, `Create*`) call it; never from a
     /// `Retire` closure, the watcher or the hook.
     pub(crate) fn drain_dead(&self) -> usize {
-        todo!("P2b")
+        if self.dead.depth.load(Relaxed) == 0 {
+            return 0;
+        }
+        let Some(card) = self.card.get() else {
+            return 0;
+        };
+        let items = std::mem::take(&mut *lock(&self.dead.q));
+        let mut gone = Vec::with_capacity(items.len());
+        for Dead { tex, last } in items {
+            let last = last.unwrap_or_else(|| {
+                // Never released: nothing named it any more, so everything
+                // submitted so far covers its uses.
+                self.counts.retired_unreleased.fetch_add(1, Relaxed);
+                card.submitted()
+            });
+            gone.push(tex.id);
+            card.retire(tex, last);
+            self.counts.retired.fetch_add(1, Relaxed);
+            self.dead.depth.fetch_sub(1, Relaxed);
+        }
+        // A texture that dropped without a Release left its id lookup behind.
+        let mut table = lock(&self.table);
+        for id in &gone {
+            if table.by_id.get(id).is_some_and(|w| w.strong_count() == 0) {
+                table.by_id.remove(id);
+                table.pending.remove(id);
+            }
+        }
+        gone.len()
     }
 
     /// Release (R09) of the texture of `key`, in D4's order (module doc).
@@ -494,8 +733,45 @@ impl Textures {
         forget_descriptors: impl FnOnce(),
         free_title_memory: impl FnOnce(),
     ) -> bool {
-        let _ = (key, remove_lookups, forget_descriptors, free_title_memory);
-        todo!("P2b")
+        // 1. Out of every lookup.
+        remove_lookups();
+        let taken = {
+            let mut table = lock(&self.table);
+            let slot = table.slots.remove(key);
+            if let Some(Slot::Ready(a)) = &slot {
+                let id = a.texture_id();
+                table.by_id.remove(&id);
+                table.pending.remove(&id);
+            }
+            slot
+        };
+        let held = match taken {
+            Some(Slot::Ready(a)) => Some(a),
+            _ => None,
+        };
+        // 1b, 2. The engine and the policy stop watching it now (the title
+        // memory may be reused before the deferred retire); then `last`.
+        // `submitted()` takes the submitter's lock: nothing of ours is held.
+        let last = held.as_ref().and_then(|a| {
+            let card = self.card.get()?;
+            card.forget_watch(a.texture_id());
+            Some(card.submitted())
+        });
+        // 3.
+        forget_descriptors();
+        // 4. Store `last`, drop the table's Arc (a list's Arc, if any, queues
+        // the texture later; `last` is stored by then).
+        let had = held.is_some();
+        if let Some(a) = held {
+            if let Some(last) = last {
+                let _ = a.last.set(last);
+            }
+            drop(a);
+        }
+        // 5. The retire is queued (or waits for a list), then the memory.
+        self.drain_dead();
+        free_title_memory();
+        had
     }
 
     /// The `ReleaseHook` body, split from [`Textures::on_release`] so a test
@@ -514,17 +790,92 @@ impl Textures {
         dirty: &[(TextureId, Range)],
         uploads: &mut Vec<Ticket>,
     ) {
-        let _ = (rec, dirty, uploads);
-        todo!("P2b")
+        let Some(card) = self.card.get() else {
+            return;
+        };
+        // The work: the subresources an earlier call left (by id), then this
+        // release's dirty ranges (by first appearance), one entry per id.
+        struct Item {
+            id: TextureId,
+            subs: BTreeSet<u32>,
+            ranges: Vec<Range>,
+            dirty: bool,
+        }
+        let mut pending: Vec<_> = std::mem::take(&mut lock(&self.table).pending)
+            .into_iter()
+            .collect();
+        pending.sort_by_key(|(id, _)| id.0);
+        let mut items: Vec<Item> = pending
+            .into_iter()
+            .map(|(id, subs)| Item {
+                id,
+                subs,
+                ranges: Vec::new(),
+                dirty: false,
+            })
+            .collect();
+        for &(id, range) in dirty {
+            match items.iter_mut().find(|i| i.id == id) {
+                Some(i) => {
+                    i.ranges.push(range);
+                    i.dirty = true;
+                }
+                None => items.push(Item {
+                    id,
+                    subs: BTreeSet::new(),
+                    ranges: vec![range],
+                    dirty: true,
+                }),
+            }
+        }
+        for item in items {
+            // The table is held only inside `by_id`, not across the upload.
+            let Some(t) = self.by_id(item.id) else {
+                // Released, forgotten, or never ours (the plan may be older
+                // than the Release).
+                if item.dirty {
+                    self.counts.hook_skips.fetch_add(1, Relaxed);
+                }
+                continue;
+            };
+            let mut subs = item.subs;
+            for r in item.ranges {
+                subs.extend(tex::dirty_subresources(t.texture(), r));
+            }
+            if subs.is_empty() {
+                continue;
+            }
+            let subs: Vec<u32> = subs.into_iter().collect();
+            match card.record_upload(rec, t.texture(), &subs, uploads) {
+                Ok(rest) => {
+                    self.counts.hook_uploads.fetch_add(1, Relaxed);
+                    if !rest.is_empty() {
+                        self.counts
+                            .hook_not_done
+                            .fetch_add(rest.len() as u64, Relaxed);
+                        // Retried at the next release, unless it is released
+                        // by then (the entry goes with the texture).
+                        let mut table = lock(&self.table);
+                        if table.by_id.contains_key(&item.id) {
+                            table.pending.entry(item.id).or_default().extend(rest);
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.counts.hook_errors.fetch_add(1, Relaxed);
+                    tracing::warn!(texture = item.id.0, error = %e, "vk texture upload failed");
+                }
+            }
+        }
     }
 
     /// The `ReleaseHook` (`submit::ReleaseHook`): `Prepared::dirty_textures`
     /// into uploads. Runs inside the release, under the submitter's lock.
     ///
     /// Subresources `record_upload` does not do (card-owned or unmapped
-    /// pages, a full ring) are counted (`hook_not_done`), not retried: the
-    /// write log was drained, so a retry needs a re-mark (open question for
-    /// vk-mem; `// P2b: retry`).
+    /// pages, a full ring) are counted (`hook_not_done`) and kept in the
+    /// table (`pending`): the next call adds them to its work, before its own
+    /// dirty list, until they are done or the texture is released.
     pub(crate) fn on_release(
         &self,
         d: &ash::Device,
@@ -546,18 +897,35 @@ impl Textures {
 
     /// D2: a `create_heap` call of `bytes`.
     pub(crate) fn note_heap(&self, bytes: u64) {
-        let _ = bytes;
-        todo!("P2b")
+        self.counts.heap_calls.fetch_add(1, Relaxed);
+        self.counts.heap_bytes.fetch_add(bytes, Relaxed);
     }
 
     /// D2: an `allocate_upload` call of `bytes`.
     pub(crate) fn note_allocate_upload(&self, bytes: u64) {
-        let _ = bytes;
-        todo!("P2b")
+        self.counts.upload_calls.fetch_add(1, Relaxed);
+        self.counts.upload_bytes.fetch_add(bytes, Relaxed);
     }
 
     pub(crate) fn counters(&self) -> Counters {
-        todo!("P2b")
+        let c = &self.counts;
+        Counters {
+            created: c.created.load(Relaxed),
+            live: self.dead.live.load(Relaxed),
+            retired: c.retired.load(Relaxed),
+            retired_unreleased: c.retired_unreleased.load(Relaxed),
+            no_source: std::array::from_fn(|i| c.no_source[i].load(Relaxed)),
+            create_failed: c.create_failed.load(Relaxed),
+            dead_depth: self.dead.depth.load(Relaxed),
+            hook_skips: c.hook_skips.load(Relaxed),
+            hook_uploads: c.hook_uploads.load(Relaxed),
+            hook_not_done: c.hook_not_done.load(Relaxed),
+            hook_errors: c.hook_errors.load(Relaxed),
+            heap_calls: c.heap_calls.load(Relaxed),
+            heap_bytes: c.heap_bytes.load(Relaxed),
+            upload_calls: c.upload_calls.load(Relaxed),
+            upload_bytes: c.upload_bytes.load(Relaxed),
+        }
     }
 }
 
@@ -576,21 +944,49 @@ pub(crate) fn active() -> bool {
 
 /// Call site (`create_heap`), under vk only.
 pub fn note_heap(bytes: u64) {
+    register();
     global().note_heap(bytes);
 }
 
 /// Call site (`allocate_upload`), under vk only.
 pub fn note_allocate_upload(bytes: u64) {
+    register();
     global().note_allocate_upload(bytes);
+}
+
+/// Call site: a title-thread entry point with no backend lock held
+/// (`ExecuteCommandLists`, the `Create*` calls). Under vk: retires the
+/// textures whose last Arc has dropped. Nothing under D3D12.
+pub fn title_entry() {
+    if active() {
+        register();
+        global().drain_dead();
+    }
 }
 
 /// The backend exists: the table gets its card and the release hook goes in.
 pub fn attach(backend: &'static victory_vk::backend::Backend) {
     let t = global();
-    t.attach(Arc::new(BackendTexCard::new(backend)));
-    // P2b: set_release_hook: `backend.set_release_hook(t.release_hook())`
-    // once vk-lead's setter lands (after WP-22).
-    let _ = t.release_hook();
+    if !t.attach(Arc::new(BackendTexCard::new(backend))) {
+        tracing::warn!("vk_tex: a card was already attached");
+    }
+    if !backend.set_release_hook(t.release_hook()) {
+        tracing::warn!("vk_tex: the release hook was already set; textures will not re-upload");
+    }
+}
+
+/// Registers [`attach`] with `on_vk_engine` once (the call-site functions
+/// call it first, so a texture made before the engine exists is not lost).
+pub fn register() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        global();
+        crate::backend::on_vk_engine(|_| {
+            if let Some(backend) = crate::backend::vk() {
+                attach(backend);
+            }
+        });
+    });
 }
 
 /// The counters of the global instance (the house report).

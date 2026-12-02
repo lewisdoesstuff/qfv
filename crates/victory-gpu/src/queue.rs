@@ -1473,6 +1473,9 @@ extern "system" fn release(this: This) -> u32 {
 /// Runs the lists' host lists and waits for them (decision 0007). A queue
 /// that waits for a fence keeps them until the fence is reached.
 extern "system" fn execute(this: This, count: u32, lists: *const This) {
+    // Under vk a title-thread entry point: retire the textures that died.
+    #[cfg(all(windows, feature = "vk"))]
+    crate::vk_tex::title_entry();
     // Under vk, before the relay, the deferred lists and the host: the lists
     // carry no recording until P5, so they are counted and nothing runs.
     #[cfg(feature = "vk")]
