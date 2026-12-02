@@ -222,6 +222,11 @@ mod vram_home;
 #[cfg(all(windows, feature = "vk"))]
 #[cfg_attr(not(test), allow(dead_code))]
 mod vk_arenas;
+// Title memory the card can name, allocated below 2^40 under vk (WP-M18,
+// vk-mem).
+#[cfg(all(windows, feature = "vk"))]
+#[cfg_attr(not(test), allow(dead_code))]
+mod vk_heap;
 // Textures of the Vulkan backend: conversion, table, retire, release hook
 // (P2b, vk-mem).
 #[cfg(all(windows, feature = "vk"))]
