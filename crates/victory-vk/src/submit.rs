@@ -1392,7 +1392,29 @@ pub struct SubmitHandle {
     sh: Arc<Shared>,
 }
 
+/// A [`SubmitHandle`] that does not keep the submitter's shared state alive
+/// (the engine holds the copy-back, which holds one: a strong handle would
+/// make the engine, the device and the submitter one cycle).
+#[derive(Clone)]
+pub struct WeakSubmitHandle {
+    sh: std::sync::Weak<Shared>,
+}
+
+impl WeakSubmitHandle {
+    /// The handle, or `None` once the submitter's state is gone.
+    pub fn upgrade(&self) -> Option<SubmitHandle> {
+        self.sh.upgrade().map(|sh| SubmitHandle { sh })
+    }
+}
+
 impl SubmitHandle {
+    /// A handle that holds nothing alive.
+    pub fn downgrade(&self) -> WeakSubmitHandle {
+        WeakSubmitHandle {
+            sh: Arc::downgrade(&self.sh),
+        }
+    }
+
     /// Whether `queue` holds title work now (P2c's counter of maps landing
     /// while the calling queue holds work). Lock-free: stored under the
     /// submitter's lock after every pump, so it may be one push or pump
