@@ -13,16 +13,33 @@
 //!    `PageTable::take_newly_named`), drains the write log, filters the
 //!    pushes through ownership (push before claim, run 942; inexact never
 //!    over card bytes, run 498), then takes the newly named pages.
-//! 2. The backend backs `plan.back` (allocate; fill from current title bytes
-//!    or zero) and reports each with [`backed`](Engine::backed).
-//! 3. [`take_binds`](Engine::take_binds): the sparse binds, in order (new
+//! 2. The backend allocates backing for `plan.back` and reports each page
+//!    with [`backed`](Engine::backed).
+//! 3. [`arm`](Engine::arm): write guards go on the newly backed pages and
+//!    back on the pushed units that aren't hot (WP-M6), through the
+//!    registered [`Protector`]. **This comes before any byte is copied**:
+//!    a store after the copy has read its bytes must fault, or it is lost.
+//!    A store between the arm and the copy is in the copy and also logged:
+//!    pushed twice, harmless.
+//! 4. The backend copies: fills of `plan.back` from current title bytes (or
+//!    zero), and the pushes. Each push of whole guard units asks
+//!    `guards.changed(run, bytes)` first and drops same-value units.
+//! 5. [`take_binds`](Engine::take_binds): the sparse binds, in order (new
 //!    backing at every alias, alias binds from xmem maps, zero binds from
 //!    reclaim).
-//! 4. The backend records: pushes, fills, binds, prelude, then the lists.
-//! 5. [`end_submission`](Engine::end_submission)`(gpu_writes, epoch)`: the
+//! 6. The backend records: pushes, fills, binds, prelude, then the lists.
+//! 7. [`end_submission`](Engine::end_submission)`(gpu_writes, epoch)`: the
 //!    lists' card-written ranges are claimed from `epoch` (resolved to
 //!    physical pages now: the sparse binds follow the page table in
-//!    submission order, so "now" is what the card will write through).
+//!    submission order, so "now" is what the card will write through), and
+//!    claimed pages become no-access.
+//!
+//! **CPU touches** (title threads, WP-M6): xmem's fault handler resolves the
+//! faulting address to a physical page and calls
+//! [`on_touch`](Engine::on_touch), which opens a write-guarded unit (and
+//! logs it), or fetches a card-owned page through the registered
+//! [`CopyBackExec`] and waits. Without a registered protector (tests,
+//! Linux), nothing is guarded and `on_touch` answers `NotOurs`.
 //!
 //! **Writers** (any thread): [`record`](Engine::record) and
 //! [`record_phys`](Engine::record_phys). **xmem** (any thread):
@@ -43,6 +60,8 @@
 
 use std::sync::Arc;
 
+pub use crate::guard::{CopyBackExec, Touch};
+use crate::guard::{GuardOp, GuardTable};
 use crate::log::{Producer, WriteLog};
 use crate::own::{CopyBackPlan, OwnershipTable, PushPlan};
 use crate::page::{Backing, Bind, PageTable};
@@ -67,13 +86,23 @@ pub struct SubmissionPlan {
     pub upto: u64,
 }
 
+/// Sets protections on every CPU view of physical pages (xmem in
+/// victory-hle registers it; WP-M6h). Called on the submitting thread
+/// (`arm`, `end_submission`) and on faulting threads (`on_touch`).
+pub trait Protector: Send + Sync {
+    fn protect(&self, ops: &[GuardOp]);
+}
+
 pub struct Engine {
     pub pages: PageTable,
     pub log: WriteLog,
     pub owners: OwnershipTable,
     pub textures: TextureIndex,
+    pub guards: GuardTable,
     // (implementation: WP-M5: the master RangeTable behind a Mutex, the
-    //  published Arc and its generation counter; per-thread snapshot cache)
+    //  published Arc and its generation counter; per-thread snapshot cache;
+    //  OnceLock<Box<dyn Protector>>, OnceLock<Box<dyn CopyBackExec>>; the
+    //  pages backed and the hot runs since the last arm)
 }
 
 impl Engine {
@@ -153,15 +182,48 @@ impl Engine {
         self.pages.set_backing(phys, b)
     }
 
-    /// Step 3.
+    /// Step 3: arms the guards for this submission's backed pages and
+    /// pushed units (through the protector; a no-op without one). The hot
+    /// units it leaves open are added to the next `begin_submission`'s
+    /// pushes as `Producer::Guard` runs.
+    pub fn arm(&self, plan: &SubmissionPlan) {
+        todo!("WP-M6")
+    }
+
+    /// Step 5.
     pub fn take_binds(&self) -> Vec<Bind> {
         self.pages.take_binds()
     }
 
-    /// Step 5: the submission's card-written title ranges, claimed from
-    /// `epoch` (class B parts; class A and C need no claim).
+    /// Step 7: the submission's card-written title ranges, claimed from
+    /// `epoch` (class B parts; class A and C need no claim). Claimed pages
+    /// become no-access (through the protector).
     pub fn end_submission(&self, gpu_writes: &[Range], epoch: GpuEpoch) {
         todo!("WP-M5")
+    }
+
+    // ---- CPU touches (WP-M6) ------------------------------------------------
+
+    /// Registers xmem's protector. Once; guards are off until then.
+    pub fn set_protector(&self, p: Box<dyn Protector>) {
+        todo!("WP-M6")
+    }
+
+    /// Registers the backend's copy-back (S9). Once.
+    pub fn set_copy_back(&self, c: Box<dyn CopyBackExec>) {
+        todo!("WP-M6")
+    }
+
+    /// A CPU touch of `page` at `offset` faulted (xmem's handler, title
+    /// thread). Write to a guarded unit: logs the unit as `Producer::Guard`,
+    /// opens it, returns `Opened`. Touch of a card-owned page: acquires it,
+    /// runs the copy-back, finishes the acquire, write-guards the page and
+    /// returns `Fetch` with the plan it ran (or `Wait`, after waiting for
+    /// another thread's fetch). Either way the protections are already set
+    /// when this returns: the handler only resumes the thread (or passes
+    /// the fault on for `NotOurs`).
+    pub fn on_touch(&self, page: PhysPage, offset: u32, write: bool) -> Touch {
+        todo!("WP-M6")
     }
 
     // ---- CPU readers --------------------------------------------------------
@@ -312,6 +374,117 @@ mod tests {
             std::thread::spawn(move || e2.ranges().lookup(0x1000_0000).is_some())
         };
         assert!(t.join().unwrap());
+    }
+
+    use crate::guard::{GuardOp, Protect};
+    use std::sync::Mutex;
+
+    /// Records every protection change, in order.
+    #[derive(Default)]
+    struct Log(Mutex<Vec<GuardOp>>);
+    struct P(Arc<Log>);
+    impl Protector for P {
+        fn protect(&self, ops: &[GuardOp]) {
+            self.0.0.lock().unwrap().extend_from_slice(ops);
+        }
+    }
+    /// A copy-back that records the plans it ran.
+    struct C(Arc<Mutex<Vec<CopyBackPlan>>>);
+    impl CopyBackExec for C {
+        fn copy_back(&self, plan: &CopyBackPlan) -> bool {
+            self.0.lock().unwrap().push(CopyBackPlan {
+                fetch: plan.fetch.clone(),
+                after: plan.after,
+                push_first: plan.push_first.clone(),
+                wait: plan.wait.clone(),
+            });
+            true
+        }
+    }
+
+    fn guarded() -> (Engine, Arc<Log>, Arc<Mutex<Vec<CopyBackPlan>>>) {
+        let e = engine();
+        let log = Arc::new(Log::default());
+        let runs = Arc::new(Mutex::new(Vec::new()));
+        e.set_protector(Box::new(P(log.clone())));
+        e.set_copy_back(Box::new(C(runs.clone())));
+        (e, log, runs)
+    }
+
+    /// One submission that backs `pg(0)` at A.
+    fn back_page_0(e: &Engine) {
+        e.map(A, pg(0));
+        let plan = e.begin_submission(1, &[Range::new(A, 4)]);
+        e.backed(pg(0), Backing { block: 0, page: 0 });
+        e.arm(&plan);
+        e.take_binds();
+    }
+
+    #[test]
+    #[ignore = "WP-M6: not built yet"]
+    fn a_store_to_a_backed_page_faults_once_and_is_pushed_next_submission() {
+        let (e, ops, _) = guarded();
+        back_page_0(&e);
+        assert_eq!(
+            ops.0.lock().unwrap().last(),
+            Some(&GuardOp {
+                page: pg(0),
+                units: 0xFFFF,
+                to: Protect::WriteGuard
+            })
+        );
+        assert!(matches!(e.on_touch(pg(0), 0x3008, true), Touch::Opened(_)));
+        let plan = e.begin_submission(2, &[]);
+        assert_eq!(
+            plan.push.runs,
+            vec![PhysRange {
+                page: pg(0),
+                offset: 0x3000,
+                len: 0x1000
+            }]
+        );
+        e.arm(&plan); // re-armed before the push's bytes are read
+        assert_eq!(
+            ops.0.lock().unwrap().last(),
+            Some(&GuardOp {
+                page: pg(0),
+                units: 1 << 3,
+                to: Protect::WriteGuard
+            })
+        );
+        assert_eq!(e.guards.counters().write_faults, 1);
+    }
+
+    #[test]
+    #[ignore = "WP-M6: not built yet"]
+    fn a_touch_of_a_claimed_page_fetches_through_the_backend_and_write_guards() {
+        let (e, ops, runs) = guarded();
+        back_page_0(&e);
+        e.end_submission(&[Range::new(A, 0x40)], GpuEpoch([7, 0, 0]));
+        assert_eq!(
+            ops.0.lock().unwrap().last().map(|o| o.to),
+            Some(Protect::NoAccess)
+        );
+        match e.on_touch(pg(0), 0x10, false) {
+            Touch::Fetch(p) => {
+                assert_eq!((p.fetch, p.after), (vec![pg(0)], GpuEpoch([7, 0, 0])))
+            }
+            t => panic!("{t:?}"),
+        }
+        assert_eq!(runs.lock().unwrap().len(), 1);
+        assert_eq!(e.owners.owner(pg(0)), crate::own::Owner::Cpu);
+        assert_eq!(e.guards.protection(pg(0)), Protect::WriteGuard);
+        // Not guarded by us at all: passed on.
+        assert_eq!(e.on_touch(pg(9), 0, true), Touch::NotOurs);
+    }
+
+    #[test]
+    #[ignore = "WP-M6: not built yet"]
+    fn without_a_protector_nothing_is_guarded() {
+        let e = engine();
+        back_page_0(&e);
+        assert_eq!(e.guards.counters().guarded_pages, 0);
+        assert_eq!(e.on_touch(pg(0), 0, true), Touch::NotOurs);
     }
 
     #[test]
