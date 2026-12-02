@@ -529,6 +529,11 @@ pub struct Device {
     pub so: Option<ash::ext::shader_object::Device>,
     pub accel: Option<ash::khr::acceleration_structure::Device>,
     pub host_mem: Option<ash::ext::external_memory_host::Device>,
+    /// Breadcrumbs (BRINGUP "First failing draw"): with
+    /// `VICTORY_VK_BREADCRUMBS=1` and VK_NV_device_diagnostic_checkpoints,
+    /// the recorder marks every draw and dispatch and a device loss reports
+    /// the last ones each queue reached (`sync::report_fault`).
+    pub crumbs: Option<ash::nv::device_diagnostic_checkpoints::Device>,
 }
 
 /// The fixed device extension set (M0): the plan's list plus what the title's
@@ -765,10 +770,26 @@ impl Device {
             .then(|| ash::khr::acceleration_structure::Device::new(&instance, &device));
         let host_mem = on("VK_EXT_external_memory_host")
             .then(|| ash::ext::external_memory_host::Device::new(&instance, &device));
+        let crumbs = (on("VK_NV_device_diagnostic_checkpoints")
+            && std::env::var("VICTORY_VK_BREADCRUMBS").is_ok_and(|v| v == "1"))
+        .then(|| ash::nv::device_diagnostic_checkpoints::Device::new(&instance, &device));
+        if crumbs.is_some() {
+            eprintln!("victory-vk: breadcrumbs on (a checkpoint per draw and dispatch)");
+        }
         crate::sync::set_fault_source(crate::sync::FaultSource {
             device: device.clone(),
             fault: (on("VK_EXT_device_fault") && feats.fault.device_fault != 0)
                 .then(|| ash::ext::device_fault::Device::new(&instance, &device)),
+            crumbs: crumbs.clone().map(|c| {
+                (
+                    c,
+                    [
+                        ("graphics", queues.graphics),
+                        ("compute", queues.compute),
+                        ("transfer", queues.transfer),
+                    ],
+                )
+            }),
         });
         Ok(Device {
             entry,
@@ -791,6 +812,7 @@ impl Device {
             so,
             accel,
             host_mem,
+            crumbs,
         })
     }
 

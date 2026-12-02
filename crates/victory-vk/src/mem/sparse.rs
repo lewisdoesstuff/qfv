@@ -63,6 +63,20 @@ const BLOCK_BYTES: u64 = BLOCK_PAGES as u64 * PAGE;
 /// How long `new` waits for the pre-touch (it takes ~1.5 s).
 const PRETOUCH_TIMEOUT_NS: u64 = 60_000_000_000;
 
+/// Whether `SparsePool::new` pre-touches. It's a speed measure (1.47 s, which
+/// saves first-bind stalls later), and the validation layer makes it ~55 s on
+/// the 5070 Ti and ~240 s on t3. Inside `Backend::new` that stops the title's
+/// threads past its 30 s heartbeat watchdog (rung 0, run 1112: a deliberate
+/// write to 0 at victory-image+0x2215c35). So it is off with VVL unless
+/// `VICTORY_VK_PRETOUCH=1`; `=0` turns it off without VVL.
+pub fn pretouch_wanted(vvl: bool, env: Option<&str>) -> bool {
+    match env {
+        Some("1") => true,
+        Some("0") => false,
+        _ => !vvl,
+    }
+}
+
 pub struct SparsePool {
     pub arena: ArenaId,
     pub buffer: vk::Buffer,
@@ -382,9 +396,18 @@ impl SparsePool {
             remap: false,
         };
         // From here `pool` owns the handles: an error path destroys it.
-        if let Err(e) = pool.pretouch(dev) {
-            pool.release(dev);
-            return Err(e);
+        if pretouch_wanted(
+            dev.vvl,
+            std::env::var("VICTORY_VK_PRETOUCH").ok().as_deref(),
+        ) {
+            if let Err(e) = pool.pretouch(dev) {
+                pool.release(dev);
+                return Err(e);
+            }
+        } else {
+            eprintln!(
+                "victory-vk: sparse pool pre-touch skipped (validation layer on, or VICTORY_VK_PRETOUCH=0)"
+            );
         }
         // SAFETY: a buffer with device-address usage.
         pool.address = unsafe {
@@ -394,6 +417,7 @@ impl SparsePool {
     }
 
     /// Condition 1: one page of every 2 MiB region bound to the zero page,
+    /// unless [`pretouch_wanted`] says no,
     /// one `vkQueueBindSparse` on the transfer queue, waited for.
     fn pretouch(&self, dev: &Device) -> Result<()> {
         let d = &dev.device;
@@ -711,6 +735,20 @@ mod tests {
 
     fn word(w: u32, n: usize) -> Vec<u8> {
         w.to_le_bytes().repeat(n)
+    }
+
+    #[test]
+    fn vk_cpu_pretouch_is_off_with_the_validation_layer_unless_asked() {
+        // Rung 0, run 1112: with VVL the pre-touch took ~55 s inside
+        // Backend::new and the title's 30 s heartbeat watchdog fired.
+        assert!(pretouch_wanted(false, None));
+        assert!(!pretouch_wanted(true, None));
+        assert!(pretouch_wanted(true, Some("1")));
+        assert!(!pretouch_wanted(false, Some("0")));
+        assert!(
+            !pretouch_wanted(true, Some("x")),
+            "anything else: the default"
+        );
     }
 
     #[test]

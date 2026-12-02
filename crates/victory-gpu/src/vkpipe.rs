@@ -561,68 +561,8 @@ fn signature_inputs(dxil: &[u8]) -> Vec<(String, u32, u32)> {
 /// min linear, bit 6 anisotropic, bits 7-8 reduction: 1 comparison, 2
 /// minimum, 3 maximum).
 pub(crate) fn sampler_desc(s: &StaticSampler) -> Result<SamplerDesc, Why> {
-    use vk::SamplerAddressMode as A;
-    let address = |v: u32| {
-        Ok(match v {
-            1 => A::REPEAT,
-            2 => A::MIRRORED_REPEAT,
-            3 => A::CLAMP_TO_EDGE,
-            4 => A::CLAMP_TO_BORDER,
-            5 => A::MIRROR_CLAMP_TO_EDGE,
-            _ => return unknown("address mode", v),
-        })
-    };
-    let linear = |bit: u32| {
-        if s.filter >> bit & 1 != 0 {
-            vk::Filter::LINEAR
-        } else {
-            vk::Filter::NEAREST
-        }
-    };
-    let reduction = s.filter >> 7 & 3;
-    let anisotropic = s.filter & 0x40 != 0;
-    Ok(SamplerDesc {
-        mag: linear(2),
-        min: linear(4),
-        mip: if s.filter & 1 != 0 {
-            vk::SamplerMipmapMode::LINEAR
-        } else {
-            vk::SamplerMipmapMode::NEAREST
-        },
-        address: [
-            address(s.address[0])?,
-            address(s.address[1])?,
-            address(s.address[2])?,
-        ],
-        mip_bias: s.mip_lod_bias.to_bits(),
-        max_anisotropy: if anisotropic {
-            s.max_anisotropy.max(1)
-        } else {
-            1
-        },
-        compare: if reduction == 1 {
-            Some(compare_op(s.comparison)?)
-        } else {
-            None
-        },
-        min_lod: s.min_lod.to_bits(),
-        max_lod: s.max_lod.to_bits(),
-        border: match s.border {
-            0 => vk::BorderColor::FLOAT_TRANSPARENT_BLACK,
-            1 => vk::BorderColor::FLOAT_OPAQUE_BLACK,
-            2 => vk::BorderColor::FLOAT_OPAQUE_WHITE,
-            3 => vk::BorderColor::INT_OPAQUE_BLACK,
-            4 => vk::BorderColor::INT_OPAQUE_WHITE,
-            v => return unknown("static border colour", v),
-        },
-        border_rgba: None,
-        reduction: match reduction {
-            2 => vk::SamplerReductionMode::MIN,
-            3 => vk::SamplerReductionMode::MAX,
-            _ => vk::SamplerReductionMode::WEIGHTED_AVERAGE,
-        },
-        unnormalized: false,
-    })
+    // P3b (vk-lead 12-02): the one D3D12 sampler mapping is vkdesc's.
+    crate::vkdesc::static_sampler_desc(s)
 }
 
 // --- the PSO -----------------------------------------------------------------------------------
