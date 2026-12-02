@@ -46,7 +46,7 @@ const C_KIND: u32 = 0x2000_3000;
 const A: u64 = 0x2_0000_0000;
 const A2: u64 = 0x3_0000_0000;
 /// Placeholders (in the pool window).
-const P: u64 = POOL_BASE + 0x4000_0000;
+const P: u64 = PLACEHOLDER_FLOOR + 0x4000_0000;
 /// The pool arena's fake device address, and the epoch the fake reports.
 const SPARSE_ADDR: u64 = 0x7000_0000_0000;
 const EPOCH: GpuEpoch = GpuEpoch([7, 8, 9]);
@@ -542,23 +542,28 @@ fn the_placeholder_floor_is_two_to_the_34() {
     );
     // C4's cap already at the window's top: unchanged.
     assert_eq!(placeholder_window(1 << 32, top), Some((1 << 34, top)));
-    // 32-bit memory (0..4 GiB) can't be in the pool window at all.
+    // 32-bit memory (0..4 GiB) is not moved: xmem leaves it where Windows
+    // puts it (below 4 GiB, inside the pool window since WP-M15, so homed).
     assert_eq!(placeholder_window(0, u32::MAX as usize), None);
     assert_eq!(placeholder_window(1 << 37, (1 << 40) - 1), None);
 }
 
 #[test]
 fn a_placeholder_outside_the_pool_window_gets_no_home_and_is_counted() {
-    // Q3: loud when the window runs out. A placeholder xmem reports below
-    // 2^34, at the top, or across it has no class B home (its offset would
-    // not be in the pool) and is a window-full event; none is homed.
+    // Q3: loud when the window runs out. A placeholder xmem reports at or
+    // above the top (2^37), or across it, has no class B home (its offset
+    // would not be in the pool) and is a window-full event; none is homed.
+    // (Since WP-M15 the window starts at 0: one below 2^34 is homed.)
     let (a, card) = attached();
-    reserve_placeholder(&a, 1 << 33, 64 * MIB);
     reserve_placeholder(&a, POOL_END, 64 * MIB);
     reserve_placeholder(&a, POOL_END - MIB, 2 * MIB);
     assert!(card.engine.ranges().is_empty());
     let c = a.counters();
-    assert_eq!((c.window_full, c.placeholder_bytes), (3, 0));
+    assert_eq!((c.window_full, c.placeholder_bytes), (2, 0));
+    reserve_placeholder(&a, 1 << 33, 64 * MIB);
+    assert_eq!(card.lookup(1 << 33).unwrap().1, section_home(1 << 33));
+    assert_eq!(a.counters().window_full, 2);
+    a.on_reserved(1 << 33, (64 * MIB) as usize, 0x4, A_RESERVE); // gone again
     // One in the window still works afterwards.
     reserve_placeholder(&a, P, 64 * MIB);
     assert_eq!(card.lookup(P).unwrap().1, section_home(P));
@@ -912,7 +917,7 @@ fn reuse_over_a_class_a_home_that_was_never_imported_needs_no_remove_arena() {
 #[test]
 fn reuse_over_a_placeholder_never_removes_the_pool_arena() {
     // The pool arena is the backend's and shared by every placeholder.
-    let w = POOL_BASE + 0x1_0000_0000;
+    let w = PLACEHOLDER_FLOOR + 0x1_0000_0000;
     let (a, card) = attached();
     reserve_placeholder(&a, w, 64 * MIB);
     reserve_placeholder(&a, w + 128 * MIB, 64 * MIB);
@@ -956,7 +961,7 @@ fn reuse_over_a_class_c_arena_removes_it_and_retires_the_bar_arena() {
 fn a_reservation_that_overlaps_part_of_an_old_home_removes_the_whole_home() {
     // A new reservation can only land in released address space, so the
     // old reservation is gone entirely, not just the overlapped part.
-    let w = POOL_BASE + 0x1_0000_0000;
+    let w = PLACEHOLDER_FLOOR + 0x1_0000_0000;
     let (a, card) = attached();
     reserve_committed(&a, w, 16 * MIB);
     card.resolve(w, 4).unwrap();
@@ -1072,7 +1077,7 @@ fn the_counters_count_imports_bars_placeholders_and_window_full_events() {
     reserve_placeholder(&a, P, 64 * MIB);
     reserve_placeholder(&a, P + 64 * MIB, 32 * MIB);
     // Window full: events, not bytes.
-    reserve_placeholder(&a, 1 << 33, 16 * MIB);
+    reserve_placeholder(&a, POOL_END, 16 * MIB);
     a.placeholder_refused((16 * MIB) as usize);
     // Class C: one bar arena.
     a.place_class_c((64 * MIB) as usize, 4 * GIB as usize, (1usize << 37) - 1)
@@ -1181,7 +1186,7 @@ fn growth_after_the_import_is_unbound_until_the_next_naming_and_keeps_the_id() {
 #[test]
 fn counters_are_live_and_drop_on_reuse_and_growth() {
     let (a, card) = attached();
-    let w = POOL_BASE + 0x1_0000_0000;
+    let w = PLACEHOLDER_FLOOR + 0x1_0000_0000;
     reserve_placeholder(&a, w, 64 * MIB);
     let bar = a
         .place_class_c((64 * MIB) as usize, 4 * GIB as usize, (1usize << 37) - 1)
@@ -1447,14 +1452,14 @@ fn class_c_is_searched_below_the_placeholder_window_first() {
         })
         .collect();
     assert_eq!(asks.len(), 1, "found below the window: no second ask");
-    assert!(asks[0].1 <= POOL_BASE, "{asks:?}");
-    assert!(at + 64 * MIB <= POOL_BASE);
+    assert!(asks[0].1 <= PLACEHOLDER_FLOOR, "{asks:?}");
+    assert!(at + 64 * MIB <= PLACEHOLDER_FLOOR);
 }
 
 #[test]
 fn class_c_falls_back_to_the_placeholder_window_only_when_nothing_is_free_below() {
     let (a, card) = attached();
-    card.target_floor.store(POOL_BASE, Relaxed);
+    card.target_floor.store(PLACEHOLDER_FLOOR, Relaxed);
     let at = a
         .place_class_c((64 * MIB) as usize, 4 * GIB as usize, (1usize << 37) - 1)
         .unwrap() as u64;
@@ -1469,9 +1474,15 @@ fn class_c_falls_back_to_the_placeholder_window_only_when_nothing_is_free_below(
         })
         .collect();
     assert_eq!(asks.len(), 2, "{asks:?}");
-    assert!(asks[0].1 <= POOL_BASE, "the first ask is below the window");
-    assert!(asks[1].0 >= POOL_BASE && asks[1].1 <= POOL_END, "{asks:?}");
-    assert!(at >= POOL_BASE && at + 64 * MIB <= POOL_END);
+    assert!(
+        asks[0].1 <= PLACEHOLDER_FLOOR,
+        "the first ask is below the floor"
+    );
+    assert!(
+        asks[1].0 >= PLACEHOLDER_FLOOR && asks[1].1 <= POOL_END,
+        "{asks:?}"
+    );
+    assert!(at >= PLACEHOLDER_FLOOR && at + 64 * MIB <= POOL_END);
     // Nothing free anywhere: still None.
     card.no_target.store(true, Relaxed);
     assert_eq!(
@@ -1485,7 +1496,7 @@ fn class_c_asked_only_inside_the_window_when_the_title_allows_nothing_below() {
     // `lowest` already at the window: one ask, inside it, never above the
     // window's end or the title's own highest.
     let (a, card) = attached();
-    let (lo, hi) = (POOL_BASE as usize, (1usize << 36) - 1);
+    let (lo, hi) = (PLACEHOLDER_FLOOR as usize, (1usize << 36) - 1);
     let at = a.place_class_c((64 * MIB) as usize, lo, hi).unwrap() as u64;
     let asks: Vec<_> = card
         .ops()
@@ -1497,8 +1508,8 @@ fn class_c_asked_only_inside_the_window_when_the_title_allows_nothing_below() {
             _ => None,
         })
         .collect();
-    assert_eq!(asks, vec![(POOL_BASE, 1 << 36)]);
-    assert!(at >= POOL_BASE);
+    assert_eq!(asks, vec![(PLACEHOLDER_FLOOR, 1 << 36)]);
+    assert!(at >= PLACEHOLDER_FLOOR);
 }
 
 #[test]
@@ -1514,12 +1525,11 @@ fn the_global_counters_start_at_zero() {
 // (`MEM_RESERVE | MEM_RESERVE_PLACEHOLDER`, no 64 KiB-page bits) and protect
 // 0x1; run 1113 had its 0x8404 ring split at 0x5bb30000, so (the ring sits
 // 11 MiB into it, run 905's layout) the heap at 0x5b030000.
-// Today the glue neither calls it a placeholder (no `PAGES_64K`) nor has a
-// window for it (the pool starts at 2^34). Design:
+// Run 1113 logged it Homeless: the glue did not call it a placeholder (no
+// `PAGES_64K`) and the pool started at 2^34. Design:
 // victory-notes/vk/mem-M15-low-placeholders.md (option b: the pool window
 // is `[0, 2^37)`, `POOL_BASE` 0, and a host placeholder is class B whatever
-// its page bits). Every test below is written against `POOL_BASE`, so it
-// holds for whichever way the window is widened.
+// its page bits).
 
 /// The title's kind and protect for that reservation.
 const HEAP32_KIND: u32 = 0x4_2000;
@@ -1536,7 +1546,6 @@ fn pool_offset(va: u64) -> u64 {
 }
 
 #[test]
-#[ignore = "WP-M15: a 32-bit placeholder (kind 0x42000, below 4 GiB) has no class B home"]
 fn wp_m15_the_32bit_graphics_heap_is_a_class_b_home_through_resolve() {
     let (a, card) = attached();
     a.on_reserved(
@@ -1566,7 +1575,6 @@ fn wp_m15_the_32bit_graphics_heap_is_a_class_b_home_through_resolve() {
 }
 
 #[test]
-#[ignore = "WP-M15: a 64 KiB placeholder below 4 GiB is a window-full event, not a home"]
 fn wp_m15_a_64k_placeholder_below_4gib_is_homed_not_window_full() {
     // A fixed-base or 32-bit placeholder with the 64 KiB-page bits, anywhere
     // under 4 GiB: homed like one in the pool, nothing counted as full.
@@ -1579,7 +1587,6 @@ fn wp_m15_a_64k_placeholder_below_4gib_is_homed_not_window_full() {
 }
 
 #[test]
-#[ignore = "WP-M15: only 64 KiB-page reservations count as placeholders"]
 fn wp_m15_a_host_placeholder_without_64k_bits_is_class_b_wherever_it_is() {
     // Kind 0x42000 above 4 GiB and inside the old pool window too: the
     // classification is `MEM_RESERVE_PLACEHOLDER`, not the page bits.
@@ -1603,7 +1610,6 @@ fn wp_m15_class_a_below_4gib_stays_class_a() {
 }
 
 #[test]
-#[ignore = "WP-M15: the engine's page table starts at 2^34"]
 fn wp_m15_the_engine_maps_backs_binds_and_claims_a_page_below_4gib() {
     // Map, push and claim on a page of the heap (the engine half of rung 0's
     // finding): the page table must cover the low addresses, or the page is
@@ -1652,6 +1658,179 @@ fn wp_m15_the_engine_maps_backs_binds_and_claims_a_page_below_4gib() {
     // ...and the card's write is claimed.
     e.end_submission(&[named], EPOCH);
     assert_eq!(e.owners.owner(page), Owner::Gpu(EPOCH));
+}
+
+// ---- WP-M15: one home per address, in the widened window ----
+//
+// The pool window now covers the low 16 GiB, where class A homes and class C
+// bar arenas (placed below 2^34 first) also live. A new reservation can only
+// land in address space the title freed (unseen), so what it overlaps is
+// removed whole (WP-M10's reuse rule); these pin that for class B against
+// A and C, both ways round.
+
+/// The class of the home at `addr`, if any.
+fn class_at(card: &FakeCard, addr: u64) -> Option<Class> {
+    card.lookup(addr).map(|(_, h)| h.class)
+}
+
+/// A placeholder like the title's 32-bit heap (kind 0x42000) or one with the
+/// 64 KiB bits: both are class B.
+fn reserve_heap32(a: &Arenas, at: u64, len: u64) {
+    a.on_reserved(at as usize, len as usize, HEAP32_PROTECT, HEAP32_KIND);
+}
+
+#[test]
+fn a_class_b_home_never_stays_under_a_class_a_or_c_reservation_over_it() {
+    let low = 4 * GIB;
+    for how in ["a64k", "heap32"] {
+        let place = |a: &Arenas, at: u64, len: u64| match how {
+            "a64k" => reserve_placeholder(a, at, len),
+            _ => reserve_heap32(a, at, len),
+        };
+        // Class A over the middle of a placeholder.
+        let (a, card) = attached();
+        place(&a, low, 256 * MIB);
+        assert_eq!(class_at(&card, low), Some(Class::Section));
+        reserve_committed(&a, low + 64 * MIB, 16 * MIB);
+        assert_eq!(
+            class_at(&card, low + 64 * MIB),
+            Some(Class::InPlace),
+            "{how}"
+        );
+        for gone in [low, low + 32 * MIB, low + 200 * MIB] {
+            assert_eq!(class_at(&card, gone), None, "{how}: {gone:#x}");
+        }
+        let got = card.resolve(low + 64 * MIB + 0x100, 16).unwrap();
+        assert_ne!(got.arena, SPARSE_ARENA, "{how}");
+        assert_eq!(a.counters().placeholder_bytes, 0, "{how}");
+        assert_eq!(card.engine.ranges().len(), 1, "{how}");
+
+        // Class C over the start of a placeholder.
+        let (a, card) = attached();
+        place(&a, low, 256 * MIB);
+        let at = a
+            .place_class_c((64 * MIB) as usize, low as usize, (1usize << 37) - 1)
+            .unwrap() as u64;
+        assert_eq!(at, low, "the fake places at the lowest address asked");
+        assert_eq!(class_at(&card, low), Some(Class::CardArena), "{how}");
+        assert_eq!(class_at(&card, low + 128 * MIB), None, "{how}: the rest");
+        let id = card.lookup(low).unwrap().1.arena;
+        assert_ne!(id, SPARSE_ARENA);
+        let got = card.resolve(low + 0x2000, 16).unwrap();
+        assert_eq!((got.arena, got.offset), (id, 0x2000), "{how}");
+        assert_eq!(a.counters().placeholder_bytes, 0, "{how}");
+        // The pool arena was never touched by the removal.
+        assert_eq!(card.count(|o| matches!(o, Op::RemoveArena(_))), 0);
+        assert!(matches!(
+            card.snap().resolve(low + 128 * MIB, 4),
+            Err(Miss::Homeless(_))
+        ));
+
+        // The other way round: class A (imported), then a placeholder over
+        // its tail.
+        let (a, card) = attached();
+        reserve_committed(&a, low, 64 * MIB);
+        let id = card.resolve(low, 4).unwrap().arena;
+        assert_eq!(card.registered_ids(), vec![id]);
+        place(&a, low + 32 * MIB, 128 * MIB);
+        assert_eq!(
+            class_at(&card, low + 32 * MIB),
+            Some(Class::Section),
+            "{how}"
+        );
+        assert_eq!(class_at(&card, low), None, "{how}: the A home went whole");
+        assert_eq!(card.count(|o| *o == Op::RemoveArena(id)), 1, "{how}");
+        assert!(card.registered_ids().is_empty(), "{how}");
+        let got = card.resolve(low + 40 * MIB, 16).unwrap();
+        assert_eq!(got.arena, SPARSE_ARENA, "{how}");
+        assert_eq!(got.offset, pool_offset(low + 40 * MIB), "{how}");
+
+        // Class C, then a placeholder over its tail.
+        let (a, card) = attached();
+        let at = a
+            .place_class_c((64 * MIB) as usize, low as usize, (1usize << 37) - 1)
+            .unwrap() as u64;
+        let id = card.lookup(at).unwrap().1.arena;
+        a.on_reserved(at as usize, (64 * MIB) as usize, C_PROTECT, C_KIND); // confirmed
+        place(&a, at + 32 * MIB, 128 * MIB);
+        assert_eq!(
+            class_at(&card, at + 32 * MIB),
+            Some(Class::Section),
+            "{how}"
+        );
+        assert_eq!(class_at(&card, at), None, "{how}: the C home went whole");
+        assert_eq!(card.count(|o| *o == Op::RemoveArena(id)), 1, "{how}");
+        assert_eq!(card.retired().len(), 1, "{how}");
+        assert!(card.registered_ids().is_empty(), "{how}");
+    }
+}
+
+#[test]
+fn class_c_over_class_b_homes_leaves_no_page_table_entries_and_no_reachable_bound_pages() {
+    // The title unmaps a placeholder's views before it can free the range
+    // (a host placeholder with views can't be released; xmem's unmap calls
+    // `Engine::unmap`), so by the time a class C arena is placed over it the
+    // engine has no entry there. What `unmap` leaves is the *binding*: the
+    // backed page stays bound in the pool buffer at offset `va` (a ghost,
+    // reclaimed when its backing goes). That is harmless: pool offsets are
+    // reached only through a home of `SPARSE_ARENA` with `offset = va`,
+    // and the class C home's arena is the bar arena, so nothing the card is
+    // handed can name those pool bytes; the glue queues no bind of its own.
+    use victory_mem::{Backing, PhysPage, SectionId};
+    let (a, card) = attached();
+    let e = &card.engine;
+    let low = 4 * GIB;
+    reserve_heap32(&a, low, 256 * MIB);
+    let pages = [
+        (
+            low + 0x10000,
+            PhysPage {
+                section: SectionId(5),
+                page: 0,
+            },
+        ),
+        (
+            low + 0x20000,
+            PhysPage {
+                section: SectionId(5),
+                page: 1,
+            },
+        ),
+    ];
+    for &(va, p) in &pages {
+        assert_eq!(e.map(va, p), None);
+        assert_eq!(e.pages.phys_at(va), Some(p));
+    }
+    // Both pages named, backed and bound.
+    let named: Vec<Range> = pages.iter().map(|&(va, _)| Range::new(va, 0x40)).collect();
+    let plan = e.begin_submission(1, &named);
+    assert_eq!(plan.back.len(), 2);
+    for (i, p) in plan.back.iter().enumerate() {
+        e.backed(
+            *p,
+            Backing {
+                block: 0,
+                page: i as u32,
+            },
+        );
+    }
+    assert_eq!(e.take_binds().len(), 2);
+    // The title unmaps (seen by xmem), frees, and class C is placed there.
+    for &(va, p) in &pages {
+        assert_eq!(e.unmap(va), Some(p));
+    }
+    let at = a
+        .place_class_c((64 * MIB) as usize, low as usize, (1usize << 37) - 1)
+        .unwrap() as u64;
+    assert_eq!(at, low);
+    for &(va, _) in &pages {
+        assert_eq!(e.pages.phys_at(va), None, "no entry under the new home");
+        let r = card.resolve(va, 16).unwrap();
+        assert_ne!(r.arena, SPARSE_ARENA, "not through the pool");
+    }
+    // The removal queued no bind (nothing to flush for a home that went).
+    assert!(e.take_binds().is_empty());
+    assert_eq!(a.counters().placeholder_bytes, 0);
 }
 
 // ---- the real card ----

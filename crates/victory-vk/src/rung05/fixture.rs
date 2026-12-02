@@ -1149,7 +1149,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M15: the pool window starts at 2^34, so an alias below 4 GiB has no page table entry"]
     fn vk_gpu_rung05_wp_m15_the_card_reads_a_page_through_an_alias_below_4_gib() {
         // Rung 0's finding (run 1113): the title's 32-bit heap sits at
         // 0x5b030000, its ring split at 0x5bb30000. A page shown there, and

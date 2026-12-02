@@ -3,8 +3,9 @@
 //! with vk-lead 12-02).
 //!
 //! - One sparse buffer (`SPARSE_BINDING | RESIDENCY | ALIASED`) of
-//!   [`POOL_SIZE`], indexed by title address − [`POOL_BASE`] (title
-//!   addresses lie between 2^34 and 2^37), with a title buffer's usage
+//!   [`POOL_SIZE`], indexed by title address − [`POOL_BASE`] (0: title
+//!   addresses lie between 0 and 2^37, WP-M15: the title's 32-bit heap is a
+//!   class B placeholder below 4 GiB), with a title buffer's usage
 //!   (storage, uniform, index, vertex, indirect, transfer both ways, device
 //!   address).
 //! - **Condition 1 (M0):** at start every 2 MiB region of the pool has one
@@ -41,7 +42,7 @@ use crate::error::{Error, Result};
 use crate::mem::release::TransferSlot;
 
 /// Title address of the pool buffer's byte 0.
-pub const POOL_BASE: u64 = 1 << 34;
+pub const POOL_BASE: u64 = 0;
 /// The pool buffer's size (covers title addresses up to 2^37).
 pub const POOL_SIZE: u64 = (1 << 37) - POOL_BASE;
 /// The parking pages (WP-M13): pool offsets `POOL_SIZE..POOL_SIZE +
@@ -1084,7 +1085,6 @@ mod tests {
         /// addresses themselves (`Home.offset`, `bind`'s offset and the
         /// parking pages stay as they are).
         #[test]
-        #[ignore = "WP-M15: the pool window starts at 2^34, so 32-bit title addresses are outside it"]
         fn vk_cpu_the_pool_window_covers_title_addresses_below_4_gib() {
             for at in [0x1_0000u64, 0x5b03_0000, 0x5bb3_0000, 0xffff_0000] {
                 assert!(

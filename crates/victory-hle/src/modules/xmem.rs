@@ -248,13 +248,25 @@ fn virtual_alloc(
         }
     }
     if base.is_null() {
-        tracing::debug!(
-            size,
-            kind = format_args!("{kind:#x}"),
-            flags = format_args!("{flags:#x}"),
-            at = format_args!("{at:p}"),
-            "XMemVirtualAlloc"
-        );
+        // Placeholder reservations are rare (WP-M15: info, so a run proves
+        // the title's 32-bit heap's flags); the rest stay at debug.
+        macro_rules! alloc_event {
+            ($level:ident) => {
+                tracing::$level!(
+                    size,
+                    kind = format_args!("{kind:#x}"),
+                    asked_kind = format_args!("{asked_kind:#x}"),
+                    flags = format_args!("{flags:#x}"),
+                    at = format_args!("{at:p}"),
+                    "XMemVirtualAlloc"
+                )
+            };
+        }
+        if kind & MEM_RESERVE_PLACEHOLDER != 0 {
+            alloc_event!(info);
+        } else {
+            alloc_event!(debug);
+        }
     }
     // Memory committed for the title: the GPU side's notes that blocks there
     // are uncommitted go (`VICTORY_ABSENT_ONCE`).

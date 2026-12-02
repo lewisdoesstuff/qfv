@@ -1331,7 +1331,6 @@ pub(crate) mod tests {
     /// 0x5b030000 (its ring split at 0x5bb30000), is class B like the rest, so a page there is backed,
     /// filled, pushed to and claimed through the pool at offset `va`.
     #[test]
-    #[ignore = "WP-M15: the pool window starts at 2^34, so a 32-bit title address has no page table entry"]
     fn vk_gpu_wp_m15_a_page_below_4_gib_is_backed_filled_pushed_and_claimed() {
         let Some(k) = Kit::for_test() else { return };
         // The rig's addresses are its `base` upward; one of the 32-bit heap's.
