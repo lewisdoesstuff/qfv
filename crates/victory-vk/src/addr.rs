@@ -150,6 +150,77 @@ mod tests {
 
     #[test]
     #[ignore = "WP-02: not built yet"]
+    fn vk_cpu_open_roots_pool_offsets_clones_and_snapshots() {
+        let t = table();
+        // A root view has no length: the home's room is the length.
+        let r = t.resolve_open(0x1010_0010).unwrap();
+        assert_eq!(
+            (r.arena, r.offset, r.room),
+            (ArenaId(2), 0x10, 0x10_0000 - 0x10)
+        );
+        assert_eq!(r.address, 0xAA00_0000 * 2 + 0x10);
+        assert_eq!(
+            t.resolve_open(0x3000_0000),
+            Err(Miss::Homeless(0x3000_0000))
+        );
+        // A home at a virtual offset of its arena (class B: its place in the
+        // pool buffer).
+        let home = Home {
+            class: Class::Section,
+            kind: Kind::CardOnly,
+            arena: ArenaId(5),
+            offset: 0x40_0000,
+        };
+        let mut ranges = victory_mem::RangeTable::new();
+        ranges
+            .insert(Range::new(0x5_0000_0000, 0x2_0000), home)
+            .unwrap();
+        let mut b = AddrTable::new(std::sync::Arc::new(ranges));
+        b.add_arena(
+            ArenaId(5),
+            ArenaVk {
+                buffer: vk::Buffer::from_raw(5),
+                address: 0x1_0000_0000,
+                size: 1 << 37,
+            },
+        );
+        let r = b.resolve(0x5_0000_8000, 0x100).unwrap();
+        assert_eq!(
+            (r.arena, r.offset, r.address, r.room),
+            (ArenaId(5), 0x40_8000, 0x1_0040_8000, 0x1_8000)
+        );
+        // Up to the home's end fits; one byte more runs out of it.
+        assert!(b.resolve(0x5_0001_FF00, 0x100).is_ok());
+        assert!(matches!(
+            b.resolve(0x5_0001_FF00, 0x101),
+            Err(Miss::Straddles(_))
+        ));
+        // Clones are independent snapshots.
+        let mut c = b.clone();
+        c.remove_arena(ArenaId(5)).unwrap();
+        assert!(
+            c.resolve(0x5_0000_8000, 4).is_err(),
+            "no Vulkan object: a miss"
+        );
+        assert!(b.resolve(0x5_0000_8000, 4).is_ok());
+        assert!(c.remove_arena(ArenaId(5)).is_err(), "removed twice");
+        // A newer range snapshot from the engine.
+        let mut ranges2 = victory_mem::RangeTable::new();
+        ranges2
+            .insert(
+                Range::new(0x6_0000_0000, 0x1000),
+                Home { offset: 0, ..home },
+            )
+            .unwrap();
+        b.set_ranges(std::sync::Arc::new(ranges2));
+        assert!(b.resolve(0x5_0000_8000, 4).is_err());
+        assert_eq!(b.resolve(0x6_0000_0010, 4).unwrap().offset, 0x10);
+        // Zero length is a valid lookup of one address.
+        assert!(b.resolve(0x6_0000_0010, 0).is_ok());
+    }
+
+    #[test]
+    #[ignore = "WP-02: not built yet"]
     fn vk_cpu_a_range_across_two_arenas_is_refused() {
         let t = table();
         assert!(matches!(
