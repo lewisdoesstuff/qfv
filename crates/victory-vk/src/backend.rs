@@ -170,6 +170,13 @@ impl Backend {
             engine.clone(),
             sparse.clone(),
         )));
+        // The ring recycles as the timelines advance; lists' upload tickets
+        // commit at their epochs (core review L18 / M1).
+        submit.set_staging(staging.clone());
+        // Value waits held on a card-owned class B page fetch it, off the
+        // submitter's lock (core review L6d).
+        let waiter = engine.clone();
+        submit.set_wait_read(Box::new(move |at, out| waiter.read_for_wait(at, out)));
         Ok(Backend {
             dev,
             engine,

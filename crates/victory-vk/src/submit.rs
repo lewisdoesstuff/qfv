@@ -76,7 +76,7 @@
 //!   so it never waits behind held work and every timeline's values stay in
 //!   order.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
@@ -87,6 +87,7 @@ use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::list::{CmdArenaPool, Recorded, ValueWait, ValueWriter};
 use crate::mem::release::{MemRelease, Prepared, TransferSlot};
+use crate::submit_core::{Batch, Cond, Core, SegMeta, Work};
 use crate::sync::Prelude;
 
 /// Which queue (index into [`GpuEpoch`]).
@@ -228,6 +229,10 @@ impl Retire {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FenceSlot {
     pub id: u32,
+    /// Bumped each time the slot is given back, so waits and known
+    /// signals of a reused slot never match its last owner's (core review
+    /// L6b).
+    pub generation: u32,
     pub cpu: *const AtomicU64,
     pub gpu: vk::DeviceAddress,
 }
@@ -262,7 +267,9 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// a host import: the slab is ours, so nothing needs importing.)
 pub struct FenceSlab {
     buf: crate::device::Buf,
-    free: Arc<Mutex<Vec<u32>>>,
+    /// Free slots and the generation each takes next.
+    free: Arc<Mutex<Vec<(u32, u32)>>>,
+    slots: u32,
 }
 
 impl FenceSlab {
@@ -276,22 +283,24 @@ impl FenceSlab {
             )
             .map_err(Error::Other)?;
         // Taken from the end: ids 0, 1, 2, ... in order.
-        let free = (0..slots).rev().collect();
+        let free = (0..slots).rev().map(|id| (id, 0)).collect();
         Ok(FenceSlab {
             buf,
             free: Arc::new(Mutex::new(free)),
+            slots,
         })
     }
 
     /// A slot holding `initial` (`CreateFence(initial_value)`); `Exhausted`
     /// when every slot is out.
     pub fn take(&self, initial: u64) -> Result<FenceSlot> {
-        let id = lock(&self.free)
+        let (id, generation) = lock(&self.free)
             .pop()
             .ok_or(Error::Exhausted("title-fence slab"))?;
         let off = u64::from(id) * 8;
         let slot = FenceSlot {
             id,
+            generation,
             // SAFETY: inside the mapping (`id` < slots); the mapping is at
             // least 8-aligned (minMemoryMapAlignment is 64 or more).
             cpu: unsafe { self.buf.mapped.add(off as usize) } as *const AtomicU64,
@@ -305,7 +314,36 @@ impl FenceSlab {
     /// The fence is released; the slot is reused once `after` has passed.
     pub fn give_back(&self, slot: FenceSlot, after: GpuEpoch, retire: &Retire) {
         let free = self.free.clone();
-        retire.after(after, Box::new(move || lock(&free).push(slot.id)));
+        retire.after(
+            after,
+            Box::new(move || lock(&free).push((slot.id, slot.generation.wrapping_add(1)))),
+        );
+    }
+
+    /// `out.len()` bytes at host address `at` when they lie inside the slab:
+    /// a value wait on a fence's address (`GetGPUVirtualAddress` hands out
+    /// the slot's host address) reads the slot, not title memory, which
+    /// doesn't hold it (core review L6c). `false`: not a slab address.
+    pub fn read_at(&self, at: u64, out: &mut [u8]) -> bool {
+        let base = self.buf.mapped as u64;
+        let end = base + u64::from(self.slots) * 8;
+        let Some(last) = at.checked_add(out.len() as u64) else {
+            return false;
+        };
+        if at < base || last > end {
+            return false;
+        }
+        let slot = (at - base) & !7;
+        // SAFETY: inside the mapping, 8-aligned (checked above); the slot is
+        // only ever written whole and atomically.
+        let v = unsafe {
+            (*(self.buf.mapped.add(slot as usize) as *const AtomicU64)).load(Ordering::Acquire)
+        };
+        let bytes = v.to_le_bytes();
+        let from = (at - base - slot) as usize;
+        let n = out.len().min(8 - from);
+        out[..n].copy_from_slice(&bytes[from..from + n]);
+        n == out.len()
     }
 
     /// Slots free now.
@@ -407,69 +445,6 @@ pub struct SubmitStats {
     pub robust_calls: u64,
 }
 
-/// What an item waits for.
-#[derive(Clone, Copy, Debug)]
-enum Cond {
-    Title(ValueWait),
-    /// A title fence's slot at `value` or more.
-    Fence {
-        slot: FenceSlot,
-        value: u64,
-    },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Key {
-    Title(u64),
-    Fence(u32),
-}
-
-/// The last write to a key handed to Vulkan: its value, on which queue,
-/// and the timeline value after which it is done.
-#[derive(Clone, Copy, Debug)]
-struct Known {
-    value: u64,
-    wide: bool,
-    queue: usize,
-    at: u64,
-}
-
-#[derive(Clone, Copy, Debug)]
-enum Work {
-    /// Segment `seg` of list `list` (`State::lists`).
-    Segment { list: u64, seg: usize },
-    /// A title fence's `Signal`: the card stores `value` in `slot`.
-    Signal { slot: FenceSlot, value: u64 },
-    /// A queue-level wait with nothing else.
-    Nothing,
-}
-
-/// One title operation on a queue, with its reserved timeline value.
-struct Item {
-    cond: Option<Cond>,
-    work: Work,
-    value: u64,
-    /// Counted in `SubmitStats::held` already.
-    blocked: bool,
-}
-
-#[derive(Default)]
-struct QState {
-    /// The last value handed out (held items included).
-    reserved: u64,
-    /// The last value given to Vulkan.
-    handed: u64,
-    /// Title items not given to Vulkan yet, in title order.
-    held: VecDeque<Item>,
-}
-
-struct ListState {
-    rec: Recorded,
-    frame: u32,
-    /// The reserved value of its last segment.
-    last: u64,
-}
-
 enum Wake {
     Event(usize),
     Fn(Box<dyn FnOnce() + Send>),
@@ -481,14 +456,18 @@ struct Waiter {
     wake: Wake,
 }
 
+/// A list the core knows, with what the driver needs of it.
+struct ListRec {
+    rec: Recorded,
+    frame: u32,
+}
+
 #[derive(Default)]
 struct State {
-    q: [QState; 3],
-    known: HashMap<Key, Known>,
-    lists: HashMap<u64, ListState>,
-    next_list: u64,
+    /// The decisions (holdback, waits, batches, placement): `submit_core`.
+    core: Core,
+    lists: HashMap<u64, ListRec>,
     waiters: Vec<Waiter>,
-    stats: SubmitStats,
     /// The first failure; every later call returns it.
     failed: Option<String>,
     /// The watcher has something new to look at.
@@ -498,9 +477,7 @@ struct State {
 /// The epoch of value `v` on queue `qi`: `v` there, and what the other two
 /// queues have handed to Vulkan (the guarantee to vk-mem, 12-02).
 fn epoch_with(st: &State, qi: usize, v: u64) -> GpuEpoch {
-    let mut e = [st.q[0].handed, st.q[1].handed, st.q[2].handed];
-    e[qi] = v;
-    GpuEpoch(e)
+    GpuEpoch(st.core.epoch_with(qi, v))
 }
 
 /// A one-off command pool for the submitter's own command buffers (a
@@ -565,49 +542,6 @@ fn sem(s: vk::Semaphore, v: u64) -> vk::SemaphoreSubmitInfo<'static> {
         .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
 }
 
-/// What a release learns about the writes it hands over (they become the
-/// `known` writes later waits can wait for on the timeline).
-fn note_known(
-    known: &mut HashMap<Key, Known>,
-    lists: &HashMap<u64, ListState>,
-    qi: usize,
-    it: &Item,
-) {
-    match it.work {
-        Work::Segment { list, seg } => {
-            for w in &lists[&list].rec.segments[seg].writes {
-                known.insert(
-                    Key::Title(w.address),
-                    Known {
-                        value: w.value,
-                        wide: w.wide,
-                        queue: qi,
-                        at: it.value,
-                    },
-                );
-            }
-        }
-        Work::Signal { slot, value } => {
-            known.insert(
-                Key::Fence(slot.id),
-                Known {
-                    value,
-                    wide: true,
-                    queue: qi,
-                    at: it.value,
-                },
-            );
-        }
-        Work::Nothing => {}
-    }
-}
-
-enum Res {
-    Met,
-    After(usize, u64),
-    Blocked,
-}
-
 struct Shared {
     dev: DevRef,
     queues: crate::device::queues::Queues,
@@ -623,6 +557,18 @@ struct Shared {
     on_release: Option<ReleaseHook>,
     scratch: Arc<Mutex<Vec<Scratch>>>,
     stop: AtomicBool,
+    /// Value waits on a fence's address read its slot (core review L6c).
+    slab: Arc<FenceSlab>,
+    /// Recycled as the timelines advance, and upload tickets committed at
+    /// their list's epoch (core review L18 / M1; `Submitter::set_staging`).
+    staging: std::sync::OnceLock<Arc<crate::mem::staging::StagingRing>>,
+    /// The clock of held-item ages (ms since start).
+    t0: std::time::Instant,
+    /// The blocking read for a value wait held at a queue's head: a card-
+    /// owned class B page is fetched (copy-back) so memory shows the card's
+    /// bytes (core review L6d; `Engine::read_for_wait`). Called by the
+    /// watcher off the lock only.
+    wait_read: std::sync::OnceLock<TitleRead>,
 }
 
 impl Shared {
@@ -681,37 +627,26 @@ impl Shared {
             .after(after, Box::new(move || lock(&free).push(s)));
     }
 
-    /// Whether `c` is met now, can wait on a known write's timeline value,
-    /// or must stay held.
-    fn resolve(&self, known: &HashMap<Key, Known>, c: Cond) -> Res {
-        match c {
+    fn now_ms(&self) -> u64 {
+        self.t0.elapsed().as_millis() as u64
+    }
+
+    /// Whether a wait is met in memory now. Address 0, and memory that
+    /// can't be read, count as met (the D3D12 path, `ValueWait::holds`);
+    /// a fence's address reads its slot (L6c).
+    fn met(&self, c: &Cond) -> bool {
+        match *c {
             Cond::Title(w) => {
-                // Address 0, and memory that can't be read, count as met
-                // (the D3D12 path, `ValueWait::holds`).
                 let mut raw = [0u8; 8];
                 let n = if w.wide { 8 } else { 4 };
-                if w.address == 0
-                    || !(self.read)(w.address, &mut raw[..n])
-                    || holds(&w, u64::from_le_bytes(raw))
-                {
-                    return Res::Met;
+                if w.address == 0 {
+                    return true;
                 }
-                match known.get(&Key::Title(w.address)) {
-                    Some(k) if (k.wide || !w.wide) && holds(&w, k.value) => {
-                        Res::After(k.queue, k.at)
-                    }
-                    _ => Res::Blocked,
-                }
+                let read = self.slab.read_at(w.address, &mut raw[..n])
+                    || (self.read)(w.address, &mut raw[..n]);
+                !read || holds(&w, u64::from_le_bytes(raw))
             }
-            Cond::Fence { slot, value } => {
-                if slot.value() >= value {
-                    return Res::Met;
-                }
-                match known.get(&Key::Fence(slot.id)) {
-                    Some(k) if k.value >= value => Res::After(k.queue, k.at),
-                    _ => Res::Blocked,
-                }
-            }
+            Cond::Fence { slot, value } => slot.value() >= value,
         }
     }
 
@@ -719,93 +654,53 @@ impl Shared {
     /// moves. A failure is kept: every later call returns it.
     fn pump(&self, st: &mut State) -> Result<()> {
         self.check(st)?;
-        let r = self.pump_inner(st);
+        let batches = st.core.pump(&mut |c| self.met(c));
+        let mut r = Ok(());
+        for b in batches {
+            if r.is_ok() {
+                r = self.release(st, b);
+            }
+        }
         if let Err(e) = &r {
             st.failed.get_or_insert_with(|| e.to_string());
         }
         r
     }
 
-    fn pump_inner(&self, st: &mut State) -> Result<()> {
-        loop {
-            let mut progress = false;
-            for qi in 0..3 {
-                let mut batch: Vec<(Item, Option<(usize, u64)>)> = Vec::new();
-                while let Some(head) = st.q[qi].held.front() {
-                    let cond = head.cond;
-                    let wait = match cond.map(|c| self.resolve(&st.known, c)) {
-                        None => None,
-                        Some(Res::Met) => {
-                            st.stats.met_in_memory += 1;
-                            None
-                        }
-                        Some(Res::After(q, v)) => {
-                            st.stats.timeline_waits += 1;
-                            Some((q, v))
-                        }
-                        Some(Res::Blocked) => {
-                            if let Some(h) = st.q[qi].held.front_mut()
-                                && !h.blocked
-                            {
-                                h.blocked = true;
-                                st.stats.held += 1;
-                            }
-                            break;
-                        }
-                    };
-                    let Some(item) = st.q[qi].held.pop_front() else {
-                        break;
-                    };
-                    note_known(&mut st.known, &st.lists, qi, &item);
-                    batch.push((item, wait));
-                }
-                if !batch.is_empty() {
-                    self.release(st, qi, batch)?;
-                    progress = true;
-                }
-            }
-            if !progress {
-                return Ok(());
-            }
-        }
-    }
-
-    /// Hands `batch` (the head items of queue `qi`, in order) to Vulkan in
-    /// one `vkQueueSubmit2`: the release's prelude command buffer first (the
-    /// memory half's copies, the glue's uploads, the creation prelude, the
-    /// hoisted clamps of the lists that start here), then one submit info
-    /// per item, each signalling its reserved value.
-    fn release(
-        &self,
-        st: &mut State,
-        qi: usize,
-        batch: Vec<(Item, Option<(usize, u64)>)>,
-    ) -> Result<()> {
+    /// Hands one planned batch (the head items of queue `b.qi`, in order;
+    /// only the first can wait on a timeline) to Vulkan in one
+    /// `vkQueueSubmit2`. The first submit info carries the release's prelude
+    /// (the memory half for every list with a segment here, the glue's
+    /// uploads, the creation prelude); a list starting here gets its hoisted
+    /// clamps at the front of its own info, behind everything before it
+    /// (L3); each info signals its item's value.
+    fn release(&self, st: &mut State, b: Batch) -> Result<()> {
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
+        let qi = b.qi;
         let dev: &Device = &self.dev;
         let d = &dev.device;
-        let starting: Vec<u64> = batch
-            .iter()
-            .filter_map(|(it, _)| match it.work {
-                Work::Segment { list, seg: 0 } => Some(list),
-                _ => None,
-            })
-            .collect();
-        let frame = starting
-            .iter()
-            .map(|id| st.lists[id].frame)
-            .max()
-            .unwrap_or(0);
+        let mut seen: Vec<u64> = Vec::new();
+        for p in &b.items {
+            if let Work::Segment { list, .. } = p.item.work
+                && !seen.contains(&list)
+            {
+                seen.push(list);
+            }
+        }
+        let frame = seen.iter().map(|id| st.lists[id].frame).max().unwrap_or(0);
         let mut sc = self.scratch()?;
         let pre = sc.next(d)?;
         let mut binds_at = None;
         let mut prepared = None;
+        // The memory half runs for every released segment's list (L4): a
+        // later segment pushes the CPU writes made while it was held, and
+        // claims again.
         if let Some(mem) = &self.mem
-            && !starting.is_empty()
+            && !seen.is_empty()
         {
-            let State { q, lists, .. } = &mut *st;
-            let refs: Vec<&Recorded> = starting.iter().map(|id| &lists[id].rec).collect();
+            let State { core, lists, .. } = &mut *st;
+            let refs: Vec<&Recorded> = seen.iter().map(|id| &lists[id].rec).collect();
             let sems = [
                 self.tl[0].semaphore,
                 self.tl[1].semaphore,
@@ -815,14 +710,14 @@ impl Shared {
             // The binds are flushed inside `before`, always signalling
             // (agreed 12-02), so the value is handed as soon as it is given.
             let mut reserve = || {
-                q[2].reserved += 1;
-                q[2].handed = q[2].reserved;
+                let readers = core.handed();
+                let t = core.transfer_value();
                 TransferSlot {
                     queue: transfer,
                     semaphore: sems[2],
-                    value: q[2].reserved,
-                    prev: 0, // WP-22: vk-lead wires prev / claim_at
-                    readers: [(sems[0], q[0].handed), (sems[1], q[1].handed)],
+                    value: t.value,
+                    prev: t.prev,
+                    readers: [(sems[0], readers[0]), (sems[1], readers[1])],
                 }
             };
             let mut p = mem.before(dev, &refs, frame, &mut reserve)?;
@@ -834,82 +729,85 @@ impl Shared {
             prepared = Some(p);
         }
         self.prelude.record(d, pre);
-        let hoisted: Vec<_> = starting
-            .iter()
-            .filter_map(|id| st.lists[id].rec.hoisted)
-            .collect();
-        if !hoisted.is_empty() {
-            // Earlier submissions' writes (the arguments) before the clamp reads.
-            barrier(
-                d,
-                pre,
-                (S::ALL_COMMANDS, A::MEMORY_WRITE),
-                (S::COMPUTE_SHADER, A::SHADER_READ),
-            );
-            let clamp = self.arenas.clamp(dev)?;
-            for h in &hoisted {
-                clamp.record_batch(d, pre, h.table, h.rows, h.most);
-            }
-        }
         end(d, pre)?;
-        // A title fence's store: after everything before it on the queue,
-        // one 64-bit store, then visible to the host and to later work.
-        let mut stores = vec![vk::CommandBuffer::null(); batch.len()];
-        for (i, (it, _)) in batch.iter().enumerate() {
-            if let Work::Signal { slot, value } = it.work {
-                let cb = sc.next(d)?;
-                barrier(
-                    d,
-                    cb,
-                    (S::ALL_COMMANDS, A::MEMORY_WRITE),
-                    (S::COMPUTE_SHADER, A::SHADER_READ | A::SHADER_WRITE),
-                );
-                self.writer.record(d, cb, slot.gpu, value, true);
-                barrier(
-                    d,
-                    cb,
-                    (S::COMPUTE_SHADER, A::SHADER_WRITE),
-                    (
-                        S::ALL_COMMANDS | S::HOST,
-                        A::MEMORY_READ | A::MEMORY_WRITE | A::HOST_READ,
-                    ),
-                );
-                end(d, cb)?;
-                stores[i] = cb;
+        // Per item: its hoisted clamps (a list's first segment) and a title
+        // fence's store.
+        let mut extra = vec![vk::CommandBuffer::null(); b.items.len()];
+        for (i, p) in b.items.iter().enumerate() {
+            match p.item.work {
+                Work::Segment { list, seg: 0 } => {
+                    if let Some(h) = st.lists[&list].rec.hoisted {
+                        let cb = sc.next(d)?;
+                        // Everything before it on the queue (earlier lists of
+                        // this batch included) and its wait, before the reads.
+                        barrier(
+                            d,
+                            cb,
+                            (S::ALL_COMMANDS, A::MEMORY_WRITE),
+                            (S::COMPUTE_SHADER, A::SHADER_READ),
+                        );
+                        let clamp = self.arenas.clamp(dev)?;
+                        clamp.record_batch(d, cb, h.table, h.rows, h.most);
+                        end(d, cb)?;
+                        extra[i] = cb;
+                    }
+                }
+                Work::Signal { slot, value } => {
+                    let cb = sc.next(d)?;
+                    barrier(
+                        d,
+                        cb,
+                        (S::ALL_COMMANDS, A::MEMORY_WRITE),
+                        (S::COMPUTE_SHADER, A::SHADER_READ | A::SHADER_WRITE),
+                    );
+                    self.writer.record(d, cb, slot.gpu, value, true);
+                    barrier(
+                        d,
+                        cb,
+                        (S::COMPUTE_SHADER, A::SHADER_WRITE),
+                        (
+                            S::ALL_COMMANDS | S::HOST,
+                            A::MEMORY_READ | A::MEMORY_WRITE | A::HOST_READ,
+                        ),
+                    );
+                    end(d, cb)?;
+                    extra[i] = cb;
+                }
+                _ => {}
             }
         }
-        let mut waits = Vec::with_capacity(batch.len());
-        let mut cbs = Vec::with_capacity(batch.len());
-        let mut signals = Vec::with_capacity(batch.len());
-        for (i, (it, wait)) in batch.iter().enumerate() {
+        let mut waits = Vec::with_capacity(b.items.len());
+        let mut cbs = Vec::with_capacity(b.items.len());
+        let mut signals = Vec::with_capacity(b.items.len());
+        for (i, p) in b.items.iter().enumerate() {
             let mut w = Vec::new();
-            if i == 0
-                && let Some(v) = binds_at
-            {
-                w.push(sem(self.tl[2].semaphore, v));
+            if i == 0 {
+                if let Some(v) = binds_at {
+                    w.push(sem(self.tl[2].semaphore, v));
+                }
+                if let Some((q, v)) = p.wait {
+                    w.push(sem(self.tl[q].semaphore, v));
+                }
             }
-            if let Some((q, v)) = *wait {
-                w.push(sem(self.tl[q].semaphore, v));
-            }
+            debug_assert!(i == 0 || p.wait.is_none(), "a batch ends before a wait");
             let mut c = Vec::new();
             if i == 0 {
                 c.push(vk::CommandBufferSubmitInfo::default().command_buffer(pre));
             }
-            match it.work {
-                Work::Segment { list, seg } => c.push(
+            if extra[i] != vk::CommandBuffer::null() {
+                c.push(vk::CommandBufferSubmitInfo::default().command_buffer(extra[i]));
+            }
+            if let Work::Segment { list, seg } = p.item.work {
+                c.push(
                     vk::CommandBufferSubmitInfo::default()
                         .command_buffer(st.lists[&list].rec.segments[seg].cb),
-                ),
-                Work::Signal { .. } => {
-                    c.push(vk::CommandBufferSubmitInfo::default().command_buffer(stores[i]))
-                }
-                Work::Nothing => {}
+                );
             }
             waits.push(w);
             cbs.push(c);
-            signals.push([sem(self.tl[qi].semaphore, it.value)]);
+            signals.push([sem(self.tl[qi].semaphore, p.item.value)]);
         }
-        let infos: Vec<vk::SubmitInfo2> = (0..batch.len())
+        let infos: Vec<vk::SubmitInfo2> = (0..b.items.len())
             .map(|i| {
                 vk::SubmitInfo2::default()
                     .wait_semaphore_infos(&waits[i])
@@ -924,42 +822,108 @@ impl Shared {
         // command in submission order, so later items stay behind it.
         unsafe { d.queue_submit2(self.queue(qi), &infos, vk::Fence::null()) }
             .map_err(|r| Error::vk("vkQueueSubmit2", r))?;
-        let last = batch[batch.len() - 1].0.value;
-        st.q[qi].handed = last;
-        st.stats.items += batch.len() as u64;
-        st.stats.submits += 1;
+        let last = b.items[b.items.len() - 1].item.value;
         if let (Some(p), Some(mem)) = (prepared, &self.mem) {
-            let to = starting
+            // Claimed at the lists' last reserved values (vk-mem 12-02: a
+            // copy-back waits for every segment's writes); the release's
+            // own work (tickets, freed backings) is done at `last`.
+            let to = seen
                 .iter()
-                .map(|id| st.lists[id].last)
+                .filter_map(|id| st.core.list_last(*id))
                 .max()
-                .unwrap_or(last);
-            let e = epoch_with(st, qi, to);
-            let refs: Vec<&Recorded> = starting.iter().map(|id| &st.lists[id].rec).collect();
-            mem.after(p, &refs, e, e, &self.retire); // WP-22: vk-lead wires prev / claim_at
+                .unwrap_or(last)
+                .max(last);
+            let claim_at = epoch_with(st, qi, to);
+            let commit_at = epoch_with(st, qi, last);
+            let refs: Vec<&Recorded> = seen.iter().map(|id| &st.lists[id].rec).collect();
+            mem.after(p, &refs, claim_at, commit_at, &self.retire);
         }
         self.retire_scratch(sc, epoch_with(st, qi, last));
-        // Lists whose last segment went out: everything they hold (command
-        // memory, tickets) waits for that segment's value.
-        for (it, _) in &batch {
-            if let Work::Segment { list, .. } = it.work
-                && st.lists[&list].last == it.value
-                && let Some(l) = st.lists.remove(&list)
+        // Lists whose last segment went out: their command memory and
+        // upload tickets wait for that segment's value (L18).
+        for p in &b.items {
+            if let Work::Segment { list, .. } = p.item.work
+                && st.core.list_last(list) == Some(p.item.value)
             {
-                let arenas = self.arenas.clone();
-                let rec = l.rec;
-                self.retire.after(
-                    epoch_with(st, qi, it.value),
-                    Box::new(move || {
-                        let Recorded { arena, .. } = rec;
-                        arenas.give_back(arena);
-                    }),
-                );
+                st.core.forget_list(list);
+                if let Some(l) = st.lists.remove(&list) {
+                    let e = epoch_with(st, qi, p.item.value);
+                    let arenas = self.arenas.clone();
+                    let Recorded { arena, staged, .. } = l.rec;
+                    if let Some(ring) = self.staging.get() {
+                        ring.commit(&staged, e);
+                    }
+                    self.retire
+                        .after(e, Box::new(move || arenas.give_back(arena)));
+                }
             }
         }
         st.kick = true;
         self.cv.notify_all();
         Ok(())
+    }
+
+    /// Prints the held queues (L7): each stuck head with its condition, the
+    /// value in memory now, the in-flight writes to it, and every queue's
+    /// handed and completed values.
+    fn dump_stuck(&self, st: &mut State, done: GpuEpoch) {
+        const AGE_MS: u64 = 2000;
+        let now = self.now_ms();
+        for s in st.core.stuck(now, AGE_MS) {
+            let (what, key) = match s.item.cond {
+                Some(Cond::Title(w)) => {
+                    let mut raw = [0u8; 8];
+                    let n = if w.wide { 8 } else { 4 };
+                    let read = self.slab.read_at(w.address, &mut raw[..n])
+                        || (self.read)(w.address, &mut raw[..n]);
+                    (
+                        format!(
+                            "value wait at {:#x} cmp {} ref {:#x} wide {}: memory {}",
+                            w.address,
+                            w.comparison,
+                            w.reference,
+                            w.wide,
+                            if read {
+                                format!("{:#x}", u64::from_le_bytes(raw))
+                            } else {
+                                "unreadable".into()
+                            }
+                        ),
+                        Some(crate::submit_core::Key::Title(w.address)),
+                    )
+                }
+                Some(Cond::Fence { slot, value }) => (
+                    format!(
+                        "fence slot {} generation {} >= {value}: slot {}",
+                        slot.id,
+                        slot.generation,
+                        slot.value()
+                    ),
+                    Some(crate::submit_core::Key::Fence(slot.id, slot.generation)),
+                ),
+                None => ("no wait".into(), None),
+            };
+            let known = key.map(|k| st.core.known(k).to_vec()).unwrap_or_default();
+            eprintln!(
+                "victory-vk: queue {} held {} ms at value {}: {what}; in-flight writes {known:?}; handed {:?} completed {:?}",
+                s.qi,
+                s.age_ms,
+                s.item.value,
+                st.core.handed(),
+                done.0
+            );
+        }
+    }
+
+    /// Wakes every waiter (device loss: their values never come).
+    fn wake_all(&self) {
+        let all: Vec<Waiter> = std::mem::take(&mut lock(&self.st).waiters);
+        for w in all {
+            match w.wake {
+                Wake::Event(h) => crate::platform::set_event(h),
+                Wake::Fn(f) => f(),
+            }
+        }
     }
 
     /// Wakes the waiters whose slot has reached their value.
@@ -993,29 +957,56 @@ const IDLE_POLL: std::time::Duration = std::time::Duration::from_millis(20);
 /// [`BUSY_POLL`].
 fn watch(sh: Arc<Shared>) {
     while !sh.stop.load(Ordering::Acquire) {
-        match sh.completed() {
+        let done = match sh.completed() {
             Ok(done) => {
                 sh.retire.reached(done);
+                if let Some(ring) = sh.staging.get() {
+                    ring.recycle(done);
+                }
+                done
             }
             Err(e) => {
                 lock(&sh.st).failed.get_or_insert_with(|| e.to_string());
+                if crate::sync::is_lost() {
+                    // L10: nothing will complete. Wake every waiter (their
+                    // values never come; the title sees the device loss on
+                    // its next call) and stop.
+                    sh.wake_all();
+                    return;
+                }
                 std::thread::sleep(IDLE_POLL);
                 continue;
             }
-        }
+        };
         sh.fire_waiters();
-        let (busy, handed) = {
+        let (busy, handed, blocked) = {
             let mut st = lock(&sh.st);
-            if st.q.iter().any(|q| !q.held.is_empty()) {
+            st.core.completed(done.0);
+            if st.core.any_held() {
                 // A failure is kept in `failed` for the title's next call.
                 let _ = sh.pump(&mut st);
+                sh.dump_stuck(&mut st, done);
             }
             st.kick = false;
-            let busy = st.q.iter().any(|q| !q.held.is_empty()) || !st.waiters.is_empty();
-            (busy, [st.q[0].handed, st.q[1].handed, st.q[2].handed])
+            let busy = st.core.any_held() || !st.waiters.is_empty();
+            (busy, st.core.handed(), st.core.blocked_heads())
         };
+        // Off the lock: blocked value waits read through the fetch path, so
+        // a card-owned class B page comes back to memory (L6d); the next
+        // pump sees it.
+        if let Some(read) = sh.wait_read.get() {
+            let mut any = false;
+            for w in blocked {
+                let mut raw = [0u8; 8];
+                let n = if w.wide { 8 } else { 4 };
+                any |= read(w.address, &mut raw[..n]) && holds(&w, u64::from_le_bytes(raw));
+            }
+            if any {
+                let mut st = lock(&sh.st);
+                let _ = sh.pump(&mut st);
+            }
+        }
         let timeout = if busy { BUSY_POLL } else { IDLE_POLL };
-        let done = sh.retire.done();
         let (sems, values): (Vec<_>, Vec<_>) = (0..3)
             .filter(|&i| handed[i] > done.0[i])
             .map(|i| (sh.tl[i].semaphore, done.0[i] + 1))
@@ -1043,6 +1034,39 @@ fn watch(sh: Arc<Shared>) {
                 let _ = sh.cv.wait_timeout(st, timeout);
             }
         }
+    }
+}
+
+/// The submitter's part of a device-fault report (core review L1): per
+/// queue the values handed to Vulkan and completed, and what is held. No
+/// Vulkan call and no blocking lock: the losing thread may hold `st`.
+fn fault_dump(w: &std::sync::Weak<Shared>) -> String {
+    let Some(sh) = w.upgrade() else {
+        return "  (submitter gone)
+"
+        .into();
+    };
+    let done = sh.retire.done();
+    match sh.st.try_lock() {
+        Ok(st) => {
+            let handed = st.core.handed();
+            let mut out = String::new();
+            for q in 0..3 {
+                out.push_str(&format!(
+                    "  queue {q}: handed {} completed {} held {}
+",
+                    handed[q],
+                    done.0[q],
+                    st.core.held(q)
+                ));
+            }
+            out
+        }
+        Err(_) => format!(
+            "  (submitter busy: completed {:?}; the held dump follows from the watcher)
+",
+            done.0
+        ),
     }
 }
 
@@ -1086,7 +1110,13 @@ impl Submitter {
             on_release: deps.on_release,
             scratch: Arc::new(Mutex::new(Vec::new())),
             stop: AtomicBool::new(false),
+            slab: deps.slab,
+            staging: std::sync::OnceLock::new(),
+            t0: std::time::Instant::now(),
+            wait_read: std::sync::OnceLock::new(),
         });
+        let weak = Arc::downgrade(&sh);
+        crate::sync::set_fault_dump(Box::new(move || fault_dump(&weak)));
         let w = sh.clone();
         let watcher = std::thread::Builder::new()
             .name("vk-submit-watch".into())
@@ -1102,16 +1132,25 @@ impl Submitter {
         let qi = queue as usize;
         let mut st = lock(&self.sh.st);
         self.sh.check(&st)?;
-        st.q[qi].reserved += 1;
-        let value = st.q[qi].reserved;
-        st.q[qi].held.push_back(Item {
-            cond,
-            work,
-            value,
-            blocked: false,
-        });
+        let now = self.sh.now_ms();
+        let value = st.core.push(qi, cond, work, now);
         self.sh.pump(&mut st)?;
         Ok(epoch_with(&st, qi, value))
+    }
+
+    /// The blocking read the watcher uses, off its lock, for value waits
+    /// held at a queue's head (`Engine::read_for_wait`: it fetches a
+    /// card-owned class B page, so the next look sees the card's write;
+    /// core review L6d). Once (`false` if already set).
+    pub fn set_wait_read(&self, read: TitleRead) -> bool {
+        self.sh.wait_read.set(read).is_ok()
+    }
+
+    /// Recycles `ring` as the timelines advance and commits each list's
+    /// upload tickets (`Recorded::staged`) at its last segment's epoch
+    /// (core review L18 / M1). Once, after `new` (`false` if already set).
+    pub fn set_staging(&self, ring: Arc<crate::mem::staging::StagingRing>) -> bool {
+        self.sh.staging.set(ring).is_ok()
     }
 
     /// Submits title lists on `queue` in title order (with holdback for
@@ -1130,30 +1169,37 @@ impl Submitter {
         let qi = queue as usize;
         let mut st = lock(&sh.st);
         sh.check(&st)?;
+        let now = sh.now_ms();
         for rec in lists {
-            st.stats.root_view_sets += u64::from(rec.counters.root_view_sets);
-            st.stats.root_view_writes += u64::from(rec.counters.root_view_writes);
-            st.stats.robust_calls += u64::from(rec.counters.robust_calls);
-            if rec.segments.is_empty() {
-                sh.arenas.give_back(rec.arena);
-                continue;
+            st.core.stats.root_view_sets += u64::from(rec.counters.root_view_sets);
+            st.core.stats.root_view_writes += u64::from(rec.counters.root_view_writes);
+            st.core.stats.robust_calls += u64::from(rec.counters.robust_calls);
+            let segs: Vec<SegMeta> = rec
+                .segments
+                .iter()
+                .map(|s| SegMeta {
+                    wait: s.wait,
+                    writes: s
+                        .writes
+                        .iter()
+                        .map(|w| (w.address, w.value, w.wide))
+                        .collect(),
+                })
+                .collect();
+            match st.core.submit_list(qi, segs, now) {
+                Some((id, _)) => {
+                    st.lists.insert(id, ListRec { rec, frame });
+                }
+                None => {
+                    // Nothing to run: its tickets were never used.
+                    if let Some(ring) = sh.staging.get() {
+                        ring.cancel(&rec.staged);
+                    }
+                    sh.arenas.give_back(rec.arena);
+                }
             }
-            let id = st.next_list;
-            st.next_list += 1;
-            for (seg, s) in rec.segments.iter().enumerate() {
-                st.q[qi].reserved += 1;
-                let value = st.q[qi].reserved;
-                st.q[qi].held.push_back(Item {
-                    cond: s.wait.map(Cond::Title),
-                    work: Work::Segment { list: id, seg },
-                    value,
-                    blocked: false,
-                });
-            }
-            let last = st.q[qi].reserved;
-            st.lists.insert(id, ListState { rec, frame, last });
         }
-        let last = st.q[qi].reserved;
+        let last = st.core.reserved(qi);
         sh.pump(&mut st)?;
         Ok(epoch_with(&st, qi, last))
     }
@@ -1238,11 +1284,11 @@ impl Submitter {
 
     /// Title items held on `queue` now.
     pub fn held(&self, queue: QueueKind) -> usize {
-        lock(&self.sh.st).q[queue as usize].held.len()
+        lock(&self.sh.st).core.held(queue as usize)
     }
 
     pub fn stats(&self) -> SubmitStats {
-        lock(&self.sh.st).stats
+        lock(&self.sh.st).core.stats
     }
 
     /// A handle on the submitter's queues for work outside the title's
@@ -1266,19 +1312,19 @@ impl Submitter {
     pub fn destroy(mut self, dev: &Device) {
         self.stop_watcher();
         let sh = &self.sh;
-        let handed = {
-            let st = lock(&sh.st);
-            [st.q[0].handed, st.q[1].handed, st.q[2].handed]
-        };
+        let handed = lock(&sh.st).core.handed();
         for (t, v) in sh.tl.iter().zip(handed) {
             let _ = t.wait(dev, v, 10_000_000_000);
         }
         {
             let mut st = lock(&sh.st);
-            for q in st.q.iter_mut() {
-                q.held.clear();
-            }
+            st.core.clear();
             for (_, l) in std::mem::take(&mut st.lists) {
+                // Never fully submitted: its tickets go back unused, its
+                // command memory is idle (waited above).
+                if let Some(ring) = sh.staging.get() {
+                    ring.cancel(&l.rec.staged);
+                }
                 sh.arenas.give_back(l.rec.arena);
             }
             st.waiters.clear();
@@ -1329,22 +1375,18 @@ impl SubmitHandle {
         let d = &sh.dev.device;
         let mut st = lock(&sh.st);
         sh.check(&st)?;
-        let mut qi = queue as usize;
-        if !st.q[qi].held.is_empty() {
-            qi = QueueKind::Transfer as usize;
-            st.stats.moved_items += 1;
-        }
         let mut sc = sh.scratch()?;
         let cb = sc.next(d)?;
         record(d, cb);
         end(d, cb)?;
-        let waits: Vec<_> = (0..3)
-            .filter_map(|i| {
-                let v = after.0[i].min(st.q[i].handed);
-                (v > 0).then(|| sem(sh.tl[i].semaphore, v))
-            })
+        let p = st.core.run_item(queue as usize, after.0);
+        let qi = p.qi;
+        let value = p.value;
+        let waits: Vec<_> = p
+            .waits
+            .iter()
+            .map(|&(i, v)| sem(sh.tl[i].semaphore, v))
             .collect();
-        let value = st.q[qi].reserved + 1;
         let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
         let signal = [sem(sh.tl[qi].semaphore, value)];
         let info = [vk::SubmitInfo2::default()
@@ -1352,13 +1394,14 @@ impl SubmitHandle {
             .command_buffer_infos(&cbs)
             .signal_semaphore_infos(&signal)];
         // SAFETY: as `Shared::release`; nothing is held on queue `qi`, so
-        // `value` is the next value of its timeline.
-        unsafe { d.queue_submit2(sh.queue(qi), &info, vk::Fence::null()) }
-            .map_err(|r| Error::vk("vkQueueSubmit2 (item)", r))?;
-        st.q[qi].reserved = value;
-        st.q[qi].handed = value;
-        st.stats.items += 1;
-        st.stats.submits += 1;
+        // `value` is the next value of its timeline; on transfer it waits on
+        // the previous transfer value (L2).
+        if let Err(r) = unsafe { d.queue_submit2(sh.queue(qi), &info, vk::Fence::null()) } {
+            // The value is reserved and will never signal: fail for good.
+            let e = Error::vk("vkQueueSubmit2 (item)", r);
+            st.failed.get_or_insert_with(|| e.to_string());
+            return Err(e);
+        }
         let e = epoch_with(&st, qi, value);
         sh.retire_scratch(sc, e);
         st.kick = true;
@@ -1388,7 +1431,11 @@ impl SubmitHandle {
     /// what copy-back orders after when the engine names no epoch.
     pub fn submitted(&self) -> GpuEpoch {
         let st = lock(&self.sh.st);
-        GpuEpoch([st.q[0].reserved, st.q[1].reserved, st.q[2].reserved])
+        GpuEpoch([
+            st.core.reserved(0),
+            st.core.reserved(1),
+            st.core.reserved(2),
+        ])
     }
 
     /// Runs `f` with `queue`'s handle under the submitter's lock (present;
@@ -1540,9 +1587,15 @@ mod tests {
             )
             .unwrap();
         vals.words().fill(0);
-        let read: TitleRead = Box::new(|addr, out| {
+        let (base, end) = (vals.mapped as u64, vals.mapped as u64 + 4096);
+        let read: TitleRead = Box::new(move |addr, out| {
+            // As `Engine::read_bytes`: title memory only; anything else
+            // (a fence slot's address) is unreadable here.
+            if addr < base || addr + out.len() as u64 > end {
+                return false;
+            }
             for (i, b) in out.iter_mut().enumerate() {
-                // SAFETY: test title addresses point into `vals`' mapping.
+                // SAFETY: inside `vals`' mapping (checked above).
                 *b = unsafe { std::ptr::read_volatile((addr as *const u8).add(i)) };
             }
             true
@@ -1920,6 +1973,180 @@ mod tests {
         let b = slab.take(7).unwrap();
         assert_eq!((b.id, b.value()), (0, 7));
         slab.destroy(dev);
+        k.vvl_check().unwrap();
+    }
+
+    /// A list on `queue` that waits `w` and then writes `value` to word `i`.
+    fn waiter_list(r: &Rig, dev: &Device, w: ValueWait, i: usize, value: u64) -> Recorded {
+        let (address, gpu) = r.at(i);
+        let none = &|_: vk::CommandBuffer| {};
+        r.list(
+            dev,
+            vec![(
+                Some(w),
+                vec![ValueWrite {
+                    address,
+                    gpu,
+                    value,
+                    wide: false,
+                }],
+                none,
+            )],
+        )
+    }
+
+    #[test]
+    fn vk_gpu_a_completed_write_does_not_satisfy_a_wait_after_the_cpu_reset_it() {
+        // Core review L6a (Neon top 5): graphics writes x = 1 and completes;
+        // the CPU resets x to 0; a compute wait for x == 1 must hold. The
+        // old submitter matched the completed write and ran it at once.
+        let Some(k) = crate::testkit::Kit::for_test() else {
+            return;
+        };
+        let dev = &k.dev;
+        let r = rig(k);
+        let (x, x_gpu) = r.at(4);
+        let none = &|_: vk::CommandBuffer| {};
+        let l = r.list(
+            dev,
+            vec![(
+                None,
+                vec![ValueWrite {
+                    address: x,
+                    gpu: x_gpu,
+                    value: 1,
+                    wide: false,
+                }],
+                none,
+            )],
+        );
+        let e = r.s.submit(dev, QueueKind::Graphics, vec![l], 0).unwrap();
+        assert!(r.h.wait_epoch(e, 5 * SECOND).unwrap());
+        assert_eq!(r.get(4), 1);
+        wait_until("the watcher saw it complete", || {
+            r.s.retire().done().0[0] >= e.0[0]
+        });
+        r.set(4, 0);
+        let w = ValueWait {
+            address: x,
+            comparison: 3,
+            reference: 1,
+            wide: false,
+        };
+        let l = waiter_list(&r, dev, w, 8, 7);
+        r.s.submit(dev, QueueKind::Compute, vec![l], 0).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(r.get(8), 0, "held: memory says 0 and the write is done");
+        assert_eq!(r.s.held(QueueKind::Compute), 1);
+        r.set(4, 1);
+        wait_until("released once memory holds 1", || r.get(8) == 7);
+        r.end(dev);
+        k.vvl_check().unwrap();
+    }
+
+    #[test]
+    fn vk_gpu_a_value_wait_on_a_fence_address_holds_until_the_signal() {
+        // Core review L6c: `GetGPUVirtualAddress` hands out the slot's host
+        // address; a list's value wait on it must read the slot, not title
+        // memory (which can't read it: the old submitter counted that as met).
+        let Some(k) = crate::testkit::Kit::for_test() else {
+            return;
+        };
+        let dev = &k.dev;
+        let r = rig(k);
+        let slot = r.slab.take(0).unwrap();
+        let w = ValueWait {
+            address: slot.cpu as u64,
+            comparison: 7,
+            reference: 5,
+            wide: true,
+        };
+        let l = waiter_list(&r, dev, w, 8, 7);
+        r.s.submit(dev, QueueKind::Compute, vec![l], 0).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(r.get(8), 0, "held until the fence reaches 5");
+        let e =
+            r.s.signal_title_fence(dev, QueueKind::Graphics, &slot, 5)
+                .unwrap();
+        wait_until("released by the signal", || r.get(8) == 7);
+        r.slab.give_back(slot, e, r.s.retire());
+        r.end(dev);
+        k.vvl_check().unwrap();
+    }
+
+    #[test]
+    fn vk_gpu_a_held_value_wait_is_fetched_off_the_lock_and_released() {
+        // Core review L6d (Neon top 5): a class B word the card wrote is
+        // stale in CPU memory until a copy-back. The watcher reads blocked
+        // heads through the fetch path (here a fake that, like a copy-back,
+        // brings the card's 9 into memory), and the next look releases it.
+        let Some(k) = crate::testkit::Kit::for_test() else {
+            return;
+        };
+        let dev = &k.dev;
+        let r = rig(k);
+        let (x, _) = r.at(4);
+        let fetches = Arc::new(AtomicU32::new(0));
+        let (f, mapped) = (fetches.clone(), r.vals.mapped as usize);
+        assert!(r.s.set_wait_read(Box::new(move |at, out| {
+            f.fetch_add(1, Ordering::Relaxed);
+            let i = (at as usize - mapped) / 4;
+            // SAFETY: word `i` of `vals`' mapping (the test's own address).
+            unsafe { std::ptr::write_volatile((mapped as *mut u32).add(i), 9) };
+            out.copy_from_slice(&9u32.to_le_bytes()[..out.len()]);
+            true
+        })));
+        let w = ValueWait {
+            address: x,
+            comparison: 3,
+            reference: 9,
+            wide: false,
+        };
+        let l = waiter_list(&r, dev, w, 8, 7);
+        r.s.submit(dev, QueueKind::Compute, vec![l], 0).unwrap();
+        wait_until("fetched and released", || r.get(8) == 7);
+        assert!(fetches.load(Ordering::Relaxed) >= 1);
+        r.end(dev);
+        k.vvl_check().unwrap();
+    }
+
+    #[test]
+    fn vk_gpu_upload_tickets_are_held_until_their_lists_epoch_then_recycled() {
+        // Core review L18 / M1 (Neon top 1): `Recorded::staged` was dropped
+        // at retire and the ring never recycled. Now the tickets commit at
+        // the list's last segment and the watcher recycles the ring.
+        let Some(k) = crate::testkit::Kit::for_test() else {
+            return;
+        };
+        let dev = &k.dev;
+        let r = rig(k);
+        let ring = Arc::new(crate::mem::staging::StagingRing::new(dev, 64 << 10, 2).unwrap());
+        assert!(r.s.set_staging(ring.clone()));
+        let (gate, _) = r.at(2);
+        let none = &|_: vk::CommandBuffer| {};
+        let w = ValueWait {
+            address: gate,
+            comparison: 3,
+            reference: 1,
+            wide: false,
+        };
+        let mut l = r.list(dev, vec![(None, vec![], none), (Some(w), vec![], none)]);
+        let piece = ring
+            .take(crate::mem::staging::Direction::Up, 4096, 256)
+            .unwrap();
+        l.staged.push(piece.ticket);
+        let e = r.s.submit(dev, QueueKind::Graphics, vec![l], 0).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(
+            ring.counts()[0].0,
+            4096,
+            "held while its second segment is held"
+        );
+        r.set(2, 1);
+        assert!(r.h.wait_epoch(e, 5 * SECOND).unwrap());
+        wait_until("recycled at the list's epoch", || ring.counts()[0].0 == 0);
+        r.end(dev);
+        Arc::into_inner(ring).unwrap().destroy(dev);
         k.vvl_check().unwrap();
     }
 }

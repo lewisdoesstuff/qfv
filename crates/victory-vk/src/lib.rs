@@ -34,6 +34,7 @@ pub mod query;
 pub mod rt;
 pub mod shader;
 pub mod submit;
+pub(crate) mod submit_core;
 pub mod sync;
 pub mod testkit;
 pub mod tex;

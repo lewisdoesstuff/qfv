@@ -92,21 +92,14 @@ fn vulkan() -> bool {
 /// The root layout dxil-spirv translates `s` for: user data, then root views
 /// by (slot, kind), as `host::root_signature_for` orders them.
 pub fn root_layout(s: &HostShader) -> victory_vk::shader::dxil::RootLayout {
-    use victory_vk::shader::dxil::RootViewKind as K;
-    let mut views: Vec<(u32, K)> = s
-        .root_cbvs
-        .iter()
-        .map(|&r| (u32::from(r), K::Cbv))
-        .chain(s.root_srvs.iter().map(|&r| (u32::from(r), K::Srv)))
-        .chain(s.root_uavs.iter().map(|&r| (u32::from(r), K::Uav)))
-        .collect();
-    views.sort_unstable();
-    views.dedup();
-    victory_vk::shader::dxil::RootLayout {
-        user_data_words: s.user_data_dwords().max(1),
-        root_views: views,
-        ..Default::default()
-    }
+    // Unbounded until WP-21 writes the set-2 descriptors (D3).
+    victory_vk::shader::dxil::RootLayout::for_title(
+        &s.root_cbvs,
+        &s.root_srvs,
+        &s.root_uavs,
+        s.user_data_dwords(),
+        false,
+    )
 }
 
 impl TestHost {

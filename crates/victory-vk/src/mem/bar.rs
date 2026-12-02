@@ -67,7 +67,61 @@ impl BarArena {
     /// zero-filled on the card. Up to `tries` attempts; a miss leaves the
     /// title's reservation as it was. `Unsupported` without ReBAR, on Linux,
     /// or under `MIN_PLACED`.
+    ///
+    /// The zero fill uses `Device::once` on the graphics queue: only before a
+    /// `Submitter` exists (start-up, `warm`, tests). Once one runs, use
+    /// [`BarArena::place_on`] (core review L9: the submitter owns the queues).
     pub fn place(dev: &Device, arena: ArenaId, at: u64, len: u64, tries: u32) -> Result<BarArena> {
+        Self::place_with(dev, arena, at, len, tries, &mut |buffer| {
+            dev.once(|cb| {
+                // SAFETY: recording; the buffer is bound and has TRANSFER_DST.
+                unsafe { dev.device.cmd_fill_buffer(cb, buffer, 0, len, 0) };
+                dev.host_read_barrier(cb);
+            })
+            .map_err(Error::Other)
+        })
+    }
+
+    /// As [`BarArena::place`], zero-filled through the submitter
+    /// (`SubmitHandle::run_item`, then a wait for it): safe from title
+    /// threads while the submitter uses the queues (core review L9).
+    pub fn place_on(
+        dev: &Device,
+        submit: &crate::submit::SubmitHandle,
+        arena: ArenaId,
+        at: u64,
+        len: u64,
+        tries: u32,
+    ) -> Result<BarArena> {
+        Self::place_with(dev, arena, at, len, tries, &mut |buffer| {
+            let e = submit.run_item(
+                crate::submit::QueueKind::Graphics,
+                crate::submit::GpuEpoch::default(),
+                &mut |d, cb| {
+                    // SAFETY: recording; the buffer is bound and has
+                    // TRANSFER_DST; nothing else uses it yet.
+                    unsafe { d.cmd_fill_buffer(cb, buffer, 0, len, 0) };
+                    dev.host_read_barrier(cb);
+                },
+            )?;
+            if submit.wait_epoch(e, 10_000_000_000)? {
+                Ok(())
+            } else {
+                Err(Error::Other(
+                    "BarArena zero fill: no completion in 10 s".into(),
+                ))
+            }
+        })
+    }
+
+    fn place_with(
+        dev: &Device,
+        arena: ArenaId,
+        at: u64,
+        len: u64,
+        tries: u32,
+        zero: &mut dyn FnMut(vk::Buffer) -> Result<()>,
+    ) -> Result<BarArena> {
         if len < MIN_PLACED {
             return Err(Error::Unsupported(
                 "class C arena under 32 MiB (the driver sub-allocates it; serve as class A)",
@@ -117,7 +171,7 @@ impl BarArena {
         std::mem::forget(made);
         // `placed` is Ok only after `make` ran, which made the buffer.
         let buffer = buffer.expect("a placed arena has its buffer");
-        let finish = || -> Result<vk::DeviceAddress> {
+        let mut finish = || -> Result<vk::DeviceAddress> {
             // SAFETY: a fresh buffer and memory of ours, offset 0, size
             // checked by `prepare`.
             unsafe { dev.device.bind_buffer_memory(buffer, memory, 0) }
@@ -125,12 +179,7 @@ impl BarArena {
             // Zero-filled on the card (DESIGN §4): the card writes its own
             // memory at full speed, where a CPU fill would crawl through the
             // BAR; this is also the card's first read of the arena.
-            dev.once(|cb| {
-                // SAFETY: recording; the buffer is bound and has TRANSFER_DST.
-                unsafe { dev.device.cmd_fill_buffer(cb, buffer, 0, len, 0) };
-                dev.host_read_barrier(cb);
-            })
-            .map_err(Error::Other)?;
+            zero(buffer)?;
             // SAFETY: a buffer made with SHADER_DEVICE_ADDRESS usage, bound.
             Ok(unsafe {
                 dev.device.get_buffer_device_address(
@@ -267,6 +316,81 @@ mod tests {
     #[cfg(windows)]
     use super::MIN_PLACED;
     use crate::testkit::Kit;
+
+    #[test]
+    fn vk_gpu_bar_arenas_placed_from_title_threads_go_through_the_submitter() {
+        // Core review L9 (Neon 2.4): `place` zero-filled with Device::once on
+        // the graphics queue from title threads, racing the submitter's
+        // vkQueueSubmit2 (external sync). `place_on` goes through run_item.
+        use crate::list::{CmdArenaPool, ValueWriter};
+        use crate::submit::{DevRef, FenceSlab, QueueKind, SubmitDeps, Submitter};
+        use std::sync::Arc;
+        let Some(k) = Kit::for_test() else { return };
+        let d = &k.dev;
+        let arenas = Arc::new(CmdArenaPool::new(d));
+        let writer = Arc::new(ValueWriter::new(d).unwrap());
+        let slab = Arc::new(FenceSlab::new(d, 4).unwrap());
+        let s = Submitter::new(
+            DevRef::Static(d),
+            SubmitDeps {
+                mem: None,
+                prelude: Arc::new(crate::sync::Prelude::default()),
+                arenas: arenas.clone(),
+                writer: writer.clone(),
+                slab: slab.clone(),
+                read: Box::new(|_, _| false),
+                on_release: None,
+            },
+        )
+        .unwrap();
+        let h = s.handle();
+        #[cfg(not(windows))]
+        assert!(BarArena::place_on(d, &h, ArenaId(9), 1 << 36, 64 << 20, 3).is_err());
+        #[cfg(windows)]
+        {
+            let slot = slab.take(0).unwrap();
+            // Holes are found one thread at a time (two threads could find
+            // the same one); the zero fills still race the signals below.
+            let pick = std::sync::Mutex::new(());
+            std::thread::scope(|sc| {
+                for t in 0..4u32 {
+                    let (h, pick) = (h.clone(), &pick);
+                    sc.spawn(move || {
+                        for _ in 0..2 {
+                            let len = MIN_PLACED;
+                            let b = {
+                                let _g = pick.lock().unwrap();
+                                let at = hole(len as usize);
+                                BarArena::place_on(d, &h, ArenaId(20 + t), at, len, 3).unwrap()
+                            };
+                            // SAFETY: the arena is mapped at `b.at`, `len` bytes.
+                            let cpu = unsafe {
+                                std::slice::from_raw_parts(b.at as *const u8, len as usize)
+                            };
+                            assert!(cpu.iter().step_by(4096).all(|&x| x == 0), "zero-filled");
+                            b.destroy(d);
+                        }
+                    });
+                }
+                for v in 1..=50 {
+                    s.signal_title_fence(d, QueueKind::Graphics, &slot, v)
+                        .unwrap();
+                }
+            });
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while slot.value() < 50 {
+                assert!(std::time::Instant::now() < until, "signals done");
+                std::thread::yield_now();
+            }
+            slab.give_back(slot, s.handle().submitted(), s.retire());
+        }
+        drop(h);
+        s.destroy(d);
+        Arc::into_inner(arenas).unwrap().destroy(d);
+        Arc::into_inner(writer).unwrap().destroy(d);
+        Arc::into_inner(slab).unwrap().destroy(d);
+        k.vvl_check().unwrap();
+    }
 
     /// A free hole of `len` bytes in this process's address space (reserved,
     /// then released, so its address is known and free).

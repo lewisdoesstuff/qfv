@@ -112,7 +112,9 @@ impl AddrTable {
         self.ranges = ranges;
     }
 
-    /// Translates `[addr, addr + len)`: one arena, or a [`Miss`].
+    /// Translates `[addr, addr + len)`: one arena, or a [`Miss`]. Never
+    /// called under the submitter's lock (`Resolver::resolve` may run the
+    /// arena glue's hook, which imports memory: tens of ms).
     pub fn resolve(&self, addr: u64, len: u64) -> std::result::Result<Resolved, Miss> {
         let (r, home) = self.ranges.lookup(addr).ok_or(Miss::Homeless(addr))?;
         let end = addr.saturating_add(len);
@@ -128,6 +130,12 @@ impl AddrTable {
             .offset
             .checked_add(addr - r.start)
             .ok_or(Miss::Homeless(addr))?;
+        // The arena's object may cover less than its homes (lazy class A
+        // imports only the committed run, vk-mem 12-02): past its end is a
+        // straddle, never an address outside the buffer.
+        if offset.saturating_add(len) > arena.size {
+            return Err(Miss::Straddles(Range { start: addr, end }));
+        }
         let address = arena
             .address
             .checked_add(offset)
@@ -137,16 +145,29 @@ impl AddrTable {
             buffer: arena.buffer,
             offset,
             address,
-            room: r.end - addr,
+            room: (r.end - addr).min(arena.size - offset),
         })
     }
 
     /// Translates a root view / descriptor address whose length the title
-    /// did not give (D3D12 root views have none): the home's room is the
-    /// length.
+    /// did not give (D3D12 root views have none): the room to the end of
+    /// its home or of the arena's object, whichever comes first, is the
+    /// length (D3's bound).
     pub fn resolve_open(&self, addr: u64) -> std::result::Result<Resolved, Miss> {
-        let (r, _) = self.ranges.lookup(addr).ok_or(Miss::Homeless(addr))?;
-        self.resolve(addr, r.end - addr)
+        let (r, home) = self.ranges.lookup(addr).ok_or(Miss::Homeless(addr))?;
+        let mut len = r.end - addr;
+        if let Some(arena) = self.arenas.get(&home.arena)
+            && let Some(offset) = home.offset.checked_add(addr - r.start)
+        {
+            len = len.min(arena.size.saturating_sub(offset));
+            if len == 0 {
+                return Err(Miss::Straddles(Range {
+                    start: addr,
+                    end: addr + 1,
+                }));
+            }
+        }
+        self.resolve(addr, len)
     }
 }
 
@@ -420,6 +441,47 @@ mod tests {
         assert_eq!(b.resolve(0x6_0000_0010, 4).unwrap().offset, 0x10);
         // Zero length is a valid lookup of one address.
         assert!(b.resolve(0x6_0000_0010, 0).is_ok());
+    }
+
+    #[test]
+    fn vk_cpu_a_range_past_the_arenas_object_is_a_straddle() {
+        // vk-mem 12-02 (WP-M10): a lazily imported class A arena covers its
+        // committed run only; a home address past it must miss, not resolve
+        // outside the buffer.
+        let mut ranges = victory_mem::RangeTable::new();
+        let home = Home {
+            class: Class::Section,
+            kind: Kind::CardOnly,
+            arena: ArenaId(9),
+            offset: 0,
+        };
+        ranges
+            .insert(Range::new(0x7_0000_0000, 0x40_0000), home)
+            .unwrap();
+        let mut t = AddrTable::new(std::sync::Arc::new(ranges));
+        t.add_arena(
+            ArenaId(9),
+            ArenaVk {
+                buffer: vk::Buffer::from_raw(9),
+                address: 0x9000_0000,
+                size: 0x10_0000,
+            },
+        );
+        assert!(
+            t.resolve(0x7_0000_0000, 0x10_0000).is_ok(),
+            "exactly the import"
+        );
+        assert!(matches!(
+            t.resolve(0x7_000F_FF00, 0x200),
+            Err(Miss::Straddles(_))
+        ));
+        assert!(matches!(
+            t.resolve_open(0x7_0020_0000),
+            Err(Miss::Straddles(_))
+        ));
+        // An open view inside the import ends where the import does.
+        let r = t.resolve_open(0x7_000F_0000).unwrap();
+        assert_eq!((r.offset, r.room), (0xF_0000, 0x1_0000));
     }
 
     #[test]
