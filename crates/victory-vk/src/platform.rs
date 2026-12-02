@@ -131,6 +131,32 @@ pub fn place<T>(
     }
 }
 
+/// A free address for `len` bytes (a multiple of 64 KiB) inside
+/// `[lowest, highest)`: the base is 64 KiB aligned, the whole range
+/// `[base, base + len)` lies in the window and is free address space now
+/// (`VirtualQuery`), or `None` when no such range exists (the window is full,
+/// or `len` is more than any free piece of it holds). Which of several
+/// candidates is returned is not specified. Nothing is reserved: the caller
+/// squeezes and places at once (`place`, class C's [`crate::mem::bar`]).
+/// Windows only; `None` on Linux (no address-space map here), as `place`
+/// is `Unsupported`. Package: WP-M10 (Q4, vk-mem's class C glue; built on
+/// the private `free_ranges`).
+pub fn target(len: u64, lowest: u64, highest: u64) -> Option<u64> {
+    todo!("WP-M10")
+}
+
+/// [`target`]'s choice over a list of free ranges `(base, size)` as
+/// `free_ranges` reports them (64 KiB aligned, ascending; the first may begin
+/// before `lowest`, as `VirtualQuery` rounds a region's base down). The
+/// platform-neutral part, so Linux tests it: a candidate lies wholly inside
+/// one free range *and* inside `[lowest, highest)`; its base is `lowest`
+/// rounded up to 64 KiB at the least.
+// Skeleton: `target` calls it on Windows once its body lands.
+#[allow(dead_code)]
+pub(crate) fn pick_target(free: &[(u64, u64)], len: u64, lowest: u64, highest: u64) -> Option<u64> {
+    todo!("WP-M10")
+}
+
 #[cfg(windows)]
 mod imp {
     use super::*;
@@ -580,6 +606,112 @@ mod tests {
     fn vk_cpu_host_alloc_refuses_zero_bytes() {
         assert!(host_alloc(0, false).is_err());
         assert!(host_alloc(0, true).is_err());
+    }
+
+    const G: u64 = 64 * 1024;
+    const MIB: u64 = 1 << 20;
+
+    /// `target`'s choice is a 64 KiB aligned base whose whole range lies in
+    /// one free range and in the window (the platform-neutral part).
+    #[test]
+    #[ignore = "WP-M10: not built yet"]
+    fn vk_cpu_pick_target_gives_an_aligned_range_inside_one_free_range() {
+        let free = [(MIB, 64 * MIB)];
+        let t = pick_target(&free, 4 * MIB, 0, 1 << 40).unwrap();
+        assert_eq!(t % G, 0);
+        assert!(t >= MIB && t + 4 * MIB <= 65 * MIB, "{t:#x}");
+        // Exactly the free range fits; a byte-granule more does not.
+        assert_eq!(pick_target(&free, 64 * MIB, 0, 1 << 40), Some(MIB));
+        assert_eq!(pick_target(&free, 64 * MIB + G, 0, 1 << 40), None);
+        // Two free ranges with a taken gap between: a range never spans it.
+        let gap = [(0, 3 * MIB), (4 * MIB, 3 * MIB)];
+        assert_eq!(pick_target(&gap, 4 * MIB, 0, 1 << 40), None);
+        let t = pick_target(&gap, 2 * MIB, 0, 1 << 40).unwrap();
+        assert!(t + 2 * MIB <= 3 * MIB || (t >= 4 * MIB && t + 2 * MIB <= 7 * MIB));
+        // Nothing free at all.
+        assert_eq!(pick_target(&[], G, 0, 1 << 40), None);
+    }
+
+    /// The window clips the free ranges, at both ends (`highest` exclusive),
+    /// including a first free range that begins below `lowest`.
+    #[test]
+    #[ignore = "WP-M10: not built yet"]
+    fn vk_cpu_pick_target_stays_inside_the_window() {
+        let free = [(0, 256 * MIB)];
+        let (lo, hi) = (32 * MIB, 40 * MIB);
+        let t = pick_target(&free, 4 * MIB, lo, hi).unwrap();
+        assert!(t >= lo && t + 4 * MIB <= hi, "{t:#x}");
+        // Exactly the window; one granule more than the window.
+        assert_eq!(pick_target(&free, 8 * MIB, lo, hi), Some(lo));
+        assert_eq!(pick_target(&free, 8 * MIB + G, lo, hi), None);
+        // `lowest` off the grain rounds up; the result is still inside.
+        let t = pick_target(&free, 4 * MIB, lo + 0x1000, hi).unwrap();
+        assert!(
+            t % G == 0 && t >= lo + 0x1000 && t + 4 * MIB <= hi,
+            "{t:#x}"
+        );
+        // Free space only outside the window is no help.
+        let outside = [(0, 8 * MIB), (100 * MIB, 8 * MIB)];
+        assert_eq!(pick_target(&outside, G, lo, hi), None);
+        // Free space only partly inside: just the inside part counts.
+        let edge = [(30 * MIB, 4 * MIB), (39 * MIB, 4 * MIB)];
+        assert_eq!(pick_target(&edge, 2 * MIB, lo, hi), Some(32 * MIB));
+        assert_eq!(pick_target(&edge, 3 * MIB, lo, hi), None);
+    }
+
+    /// The real address space (Windows): a hole we hold half of. The result
+    /// is aligned, in the window, and really free (we reserve it); a window
+    /// we hold entirely is full (`None`); `len` over what is free is `None`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "WP-M10: not built yet"]
+    fn vk_cpu_target_is_free_aligned_inside_the_window_or_none() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree,
+        };
+        let reserve = |at: u64, len: u64| -> u64 {
+            // SAFETY: reserving address space with no access; null on refusal.
+            let p = unsafe {
+                VirtualAlloc(
+                    at as usize as *const _,
+                    len as usize,
+                    MEM_RESERVE,
+                    PAGE_NOACCESS,
+                )
+            };
+            p as usize as u64
+        };
+        let release = |p: u64| {
+            // SAFETY: the base of a reservation made above.
+            unsafe { VirtualFree(p as usize as *mut _, 0, MEM_RELEASE) };
+        };
+        // A free hole of 128 MiB, found by reserving and releasing.
+        let hole = reserve(0, 128 * MIB);
+        assert_ne!(hole, 0);
+        release(hole);
+        // Hold its first half; the second half is the only free part.
+        let held = reserve(hole, 64 * MIB);
+        assert_eq!(held, hole, "the hole was taken meanwhile");
+        let (lo, hi) = (hole, hole + 128 * MIB);
+        let t = target(16 * MIB, lo, hi).expect("free space in the second half");
+        assert_eq!(t % G, 0);
+        assert!(t >= hole + 64 * MIB && t + 16 * MIB <= hi, "{t:#x}");
+        // Really free: reserving exactly there works.
+        let got = reserve(t, 16 * MIB);
+        assert_eq!(got, t);
+        release(got);
+        // The window we hold entirely is full; so is one too small for len.
+        assert_eq!(target(G, hole, hole + 64 * MIB), None);
+        assert_eq!(target(96 * MIB, lo, hi), None, "only 64 MiB is free");
+        release(held);
+    }
+
+    /// Linux has no address-space map: `None`, as `place` is `Unsupported`.
+    #[cfg(not(windows))]
+    #[test]
+    #[ignore = "WP-M10: not built yet"]
+    fn vk_cpu_target_is_none_without_an_address_space_map() {
+        assert_eq!(target(4 * MIB, 0, 1 << 40), None);
     }
 
     /// Windows: write watch is on when asked, and sees exactly the pages

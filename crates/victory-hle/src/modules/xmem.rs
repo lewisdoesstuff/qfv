@@ -137,6 +137,7 @@ fn virtual_alloc(
         victory_gpu::title_memory_within_hint(base as usize, size, protect, kind);
     }
     let (lowest, uncapped) = address_range(flags);
+    // WP-M10 (body phase): under vk, a placeholder's window is `vk_arenas::placeholder_window(lowest, highest)`.
     let highest = table_capped(uncapped);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
@@ -219,6 +220,7 @@ fn virtual_alloc(
         };
     if at.is_null() {
         at = allocate(&mut parameter);
+        // WP-M10 (body phase): under vk, a null `at` for a placeholder calls `vk_arenas::placeholder_refused(size)`.
     }
     // No room under C4's cap: as asked, and the range stays out of the
     // table (counted by it, as any above its span).
