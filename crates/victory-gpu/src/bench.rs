@@ -91,7 +91,14 @@ fn bench() -> Option<&'static Bench> {
 /// Whether the route holds the clock or the weather (then run.rs puts
 /// [`title::after_script`] behind the title's script runs).
 pub fn wants_title() -> bool {
-    bench().is_some_and(|b| b.route.hold_clock.is_some() || b.route.hold_weather.is_some())
+    bench().is_some_and(|b| {
+        b.route.hold_clock.is_some()
+            || b.route.hold_weather.is_some()
+            || b.route
+                .segs
+                .iter()
+                .any(|s| s.go.is_some() || s.cam.is_some())
+    })
 }
 
 /// Whether `VICTORY_BENCH` names a route that was read.
@@ -116,14 +123,25 @@ static DONE_US: AtomicU64 = AtomicU64::new(0);
 /// The engine clock at the route's start, ms plus one (0: wall clock).
 static START_ENGINE: AtomicU64 = AtomicU64::new(0);
 
-/// Seconds into the route: wall seconds since its start, or with
-/// `clock sim` the title's engine clock since then.
-fn route_s(wall_s: f64) -> f64 {
+/// Route seconds held back while the player was put somewhere (P2: the
+/// route clock waits for a teleport), as f64 bits.
+static PAUSED: AtomicU64 = AtomicU64::new(0);
+/// A teleport is under way: the route holds nothing on the pad.
+static IN_GAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Seconds since the route's start on its clock: wall seconds, or with
+/// `clock sim` the title's engine clock; teleports not taken out.
+fn raw_route_s(wall_s: f64) -> f64 {
     let start = START_ENGINE.load(Relaxed);
     match (start, title_u32(TIMERS[ENGINE_TIMER])) {
         (0, _) | (_, None) => wall_s,
         (start, Some(now)) => f64::from(now.wrapping_sub((start - 1) as u32)) / 1000.0,
     }
+}
+
+/// Seconds into the route: [`raw_route_s`] less the teleports' time.
+fn route_s(wall_s: f64) -> f64 {
+    raw_route_s(wall_s) - f64::from_bits(PAUSED.load(Relaxed))
 }
 
 /// What the route holds on the pad now, for gameinput's poll: the route's
@@ -144,6 +162,7 @@ pub fn route_pad() -> Option<Pad> {
     let anchor = if start != 0 { start } else { world };
     if start != 0
         && DONE_US.load(Relaxed) == 0
+        && !IN_GAP.load(Relaxed)
         && let Some(p) = b.route.pad(route_s(since(start)), b.laps)
     {
         pad = p;
@@ -282,7 +301,20 @@ struct State {
     world: Option<Instant>,
     start: Option<Instant>,
     last_clock: Option<Instant>,
+    /// P2: a teleport before segment `at`, the route clock held at `t`.
+    gap: Option<Gap>,
 }
+
+struct Gap {
+    at: route::At,
+    t: f64,
+    began: Instant,
+    /// When the teleport ended (then `settle` seconds more).
+    landed: Option<Instant>,
+}
+
+/// A teleport given up after this long (the title's own stops at 60 s).
+const GAP_MAX_S: f64 = 100.0;
 
 /// Presents in a row with at least this many draws: the world.
 const WORLD_DRAWS: u64 = 300;
@@ -333,6 +365,7 @@ pub(crate) fn presented() {
         world: None,
         start: None,
         last_clock: None,
+        gap: None,
     });
     let ms = (now - s.last).as_secs_f64() * 1000.0;
     let draws = drawn.saturating_sub(s.drawn);
@@ -402,7 +435,43 @@ pub(crate) fn presented() {
         }
         Stage::Route(seg) => {
             let start = s.start.unwrap_or(now);
-            let t = route_s((now - start).as_secs_f64());
+            let wall_s = (now - start).as_secs_f64();
+            // P2: a teleport under way holds the route clock.
+            if let Some(gap) = &mut s.gap {
+                PAUSED.store((raw_route_s(wall_s) - gap.t).to_bits(), Relaxed);
+                #[cfg(windows)]
+                if gap.landed.is_none()
+                    && let Some((ok, what)) = title::go_result()
+                {
+                    tracing::info!(
+                        "BENCH_GO state=done ok={} lap={} seg={} {what} gap_s={:.1}",
+                        u8::from(ok),
+                        gap.at.lap,
+                        gap.at.seg,
+                        (now - gap.began).as_secs_f64()
+                    );
+                    gap.landed = Some(now);
+                }
+                let settle = b.route.segs[gap.at.seg].settle;
+                let over = gap
+                    .landed
+                    .is_some_and(|l| (now - l).as_secs_f64() >= settle);
+                let late = (now - gap.began).as_secs_f64() >= GAP_MAX_S;
+                if !over && !late {
+                    return;
+                }
+                if late && !over {
+                    tracing::warn!(
+                        "BENCH_GO state=FAILED why=\"no answer in {GAP_MAX_S} s\"; the route goes on"
+                    );
+                }
+                let at = gap.at;
+                s.gap = None;
+                IN_GAP.store(false, Relaxed);
+                *seg = Some(open(b, at, now, start, presents));
+                return;
+            }
+            let t = route_s(wall_s);
             let at = b.route.at(t, b.laps);
             let same =
                 matches!((&*seg, at), (Some(g), Some(a)) if g.at.lap == a.lap && g.at.seg == a.seg);
@@ -411,6 +480,28 @@ pub(crate) fn presented() {
                     close(b, done, now, start, presents);
                 }
                 match at {
+                    Some(at) if b.route.segs[at.seg].go.is_some() && title_ready() => {
+                        let place = &b.route.places[b.route.segs[at.seg].go.unwrap_or(0)];
+                        #[cfg(windows)]
+                        {
+                            title::want_camera(None);
+                            title::ask_go(place.at, place.heading);
+                        }
+                        tracing::info!(
+                            "BENCH_GO state=asked lap={} seg={} place={} present={presents}",
+                            at.lap,
+                            at.seg,
+                            place.name
+                        );
+                        IN_GAP.store(true, Relaxed);
+                        s.gap = Some(Gap {
+                            at,
+                            t,
+                            began: now,
+                            landed: None,
+                        });
+                        return;
+                    }
                     Some(at) => *seg = Some(open(b, at, now, start, presents)),
                     None => {
                         DONE_US.store(micros(now), Relaxed);
@@ -470,7 +561,26 @@ fn look(g: &mut Segment) {
     g.vram_end = m[0];
 }
 
+/// Whether the title's commands can be called (P1/P2 hook ready).
+fn title_ready() -> bool {
+    #[cfg(windows)]
+    return title::ready();
+    #[cfg(not(windows))]
+    false
+}
+
 fn open(b: &Bench, at: route::At, now: Instant, start: Instant, presents: u64) -> Segment {
+    #[cfg(windows)]
+    if title_ready() {
+        title::want_camera(b.route.segs[at.seg].cam.map(|v| {
+            let v = &b.route.views[v];
+            title::Cam {
+                at: v.at,
+                towards: v.towards,
+                wide: v.wide,
+            }
+        }));
+    }
     if at.seg == 0
         && let Some(ab) = &b.ab
     {

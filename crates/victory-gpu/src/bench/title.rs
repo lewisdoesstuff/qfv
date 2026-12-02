@@ -62,7 +62,36 @@ const SEEN_FROM: Command = cmd("SEEN_FROM", 0x3CD2F10, 0x13D4BE90ACAD1FDA, 0);
 const SEEN_TOWARDS: Command = cmd("SEEN_TOWARDS", 0x3CD3090, 0x7A22D9359FD97A42, 1);
 const SEEN_WIDE: Command = cmd("SEEN_WIDE", 0x3CD2FD0, 0xE1AF7095FB508868, 0);
 
-const USED: [Command; 11] = [
+// P2: the player put somewhere (the title's own teleport, which loads the
+// place), and a fixed script camera.
+const TASKS_CLEAR: Command = cmd("TASKS_CLEAR", 0x44BD5C0, 0x834CDF67555CB075, 4);
+const TELEPORT_START: Command = cmd("TELEPORT_START", 0x4509330, 0xA12259A42077DD3A, 10);
+const TELEPORT_ON: Command = cmd("TELEPORT_ON", 0x4503460, 0x787C014AF7A11514, 0);
+const TELEPORT_STOP: Command = cmd("TELEPORT_STOP", 0x45093D0, 0xB99FE417F7A7479E, 0);
+const ENTITY_GROUND_LOADED: Command = cmd("ENTITY_GROUND_LOADED", 0x3C0CE60, 0xAD4630A3414E9FF6, 2);
+const CAMERA_PUT: Command = cmd("CAMERA_PUT", 0x3CD6730, 0x47C2B2F55B844000, 12);
+const CAMERA_ON: Command = cmd("CAMERA_ON", 0x3CD64A0, 0x9EC7FF3778D6A435, 2);
+const CAMERA_DROP: Command = cmd("CAMERA_DROP", 0x3CD00E0, 0x2802AEBAB1981F49, 2);
+const CAMERAS_SHOWN: Command = cmd("CAMERAS_SHOWN", 0x3CD5EE0, 0x1B6BD1B0CCD7EE98, 6);
+const FOCUS_PUT: Command = cmd("FOCUS_PUT", 0x446A220, 0x99BABF1DDA091077, 4);
+const FOCUS_FREE: Command = cmd("FOCUS_FREE", 0x445C750, 0x1B6C104179335083, 0);
+
+/// The routine the title's command for a new camera calls, `(&Camera,
+/// kind, active)`: a camera of no script. And the lock every command takes.
+const NEW_CAMERA: usize = 0x5a733a0;
+const LOCK: usize = 0xaad44e0;
+const LOCK_TAKE: usize = 0x4b40;
+const LOCK_GIVE: usize = 0x4d9dab0;
+
+/// What [`NEW_CAMERA`] fills in; the number is -1 if there is none.
+#[repr(C, align(16))]
+struct Camera {
+    head: [u32; 4],
+    number: i32,
+    rest: [u32; 27],
+}
+
+const USED: [Command; 22] = [
     PLAYER,
     ENTITY_PLACE,
     ENTITY_HEADING,
@@ -74,6 +103,17 @@ const USED: [Command; 11] = [
     SEEN_FROM,
     SEEN_TOWARDS,
     SEEN_WIDE,
+    TASKS_CLEAR,
+    TELEPORT_START,
+    TELEPORT_ON,
+    TELEPORT_STOP,
+    ENTITY_GROUND_LOADED,
+    CAMERA_PUT,
+    CAMERA_ON,
+    CAMERA_DROP,
+    CAMERAS_SHOWN,
+    FOCUS_PUT,
+    FOCUS_FREE,
 ];
 
 /// How far into a command's code its number stands at most.
@@ -127,6 +167,14 @@ struct Frame {
 }
 
 type Entity = (u64, u64);
+
+/// A place or direction in two argument cells.
+fn vec_cells(v: [f32; 3]) -> [u64; 2] {
+    [
+        u64::from(v[0].to_bits()) | u64::from(v[1].to_bits()) << 32,
+        u64::from(v[2].to_bits()),
+    ]
+}
 
 fn vec_of(ret: [u64; 4]) -> [f32; 3] {
     [
@@ -251,6 +299,87 @@ impl Title {
         f32::from_bits(self.call(RAIN, &[])[0] as u32)
     }
 
+    fn flag(&self, c: Command, cells: &[u64]) -> bool {
+        self.call(c, cells)[0] as u32 != 0
+    }
+
+    /// Begins the title's own teleport, which loads the place; what the
+    /// player is busy with ends first.
+    fn teleport(&self, p: Entity, to: [f32; 3], heading: f32) {
+        self.call(TASKS_CLEAR, &[p.0, p.1, 0, 0]);
+        let mut cells = vec![0];
+        cells.extend(vec_cells(to));
+        cells.push(u64::from(heading.to_radians().to_bits()));
+        // A car the player sits in comes along; the rest off.
+        cells.extend([1, 0, 0, 0, 0, 0]);
+        self.call(TELEPORT_START, &cells);
+    }
+
+    fn teleporting(&self) -> bool {
+        self.flag(TELEPORT_ON, &[])
+    }
+
+    fn ground_loaded(&self, p: Entity) -> bool {
+        self.flag(ENTITY_GROUND_LOADED, &[p.0, p.1])
+    }
+
+    /// A script camera, shown from here on; its number.
+    fn make_camera(&self, v: &Cam) -> Result<i32, String> {
+        let mut made = Camera {
+            head: [0; 4],
+            number: -1,
+            rest: [0; 27],
+        };
+        // SAFETY: the title's routines of these types on the checked build,
+        // on a title thread after its scripts; `made` outlives the call and
+        // is larger than what is filled in. The lock is given back.
+        unsafe {
+            let take: unsafe extern "system-unwind" fn(usize) =
+                std::mem::transmute(self.base + LOCK_TAKE);
+            let give: unsafe extern "system-unwind" fn(usize) =
+                std::mem::transmute(self.base + LOCK_GIVE);
+            let new: unsafe extern "system-unwind" fn(*mut Camera, u32, bool) -> *mut Camera =
+                std::mem::transmute(self.base + NEW_CAMERA);
+            take(self.base + LOCK);
+            new(&mut made, hash("DEFAULT_SCRIPTED_CAMERA"), true);
+            give(self.base + LOCK);
+        }
+        let _ = (made.head, made.rest);
+        if made.number == -1 {
+            return Err("the title made no camera".into());
+        }
+        self.put_camera(made.number, v);
+        self.call(CAMERA_ON, &[made.number as u32 as u64, 1]);
+        self.show_cameras(true);
+        Ok(made.number)
+    }
+
+    fn show_cameras(&self, on: bool) {
+        self.call(CAMERAS_SHOWN, &[u64::from(on), 0, 0, 1, 0, 0]);
+    }
+
+    fn put_camera(&self, camera: i32, v: &Cam) {
+        let mut cells = vec![camera as u32 as u64];
+        cells.extend(vec_cells(v.at));
+        cells.extend(vec_cells(v.towards.map(f32::to_radians)));
+        cells.push(u64::from(v.wide.to_bits()));
+        cells.extend([0, 0, 0, 2, 1, 0]);
+        self.call(CAMERA_PUT, &cells);
+    }
+
+    fn drop_camera(&self, camera: i32) {
+        self.show_cameras(false);
+        self.call(CAMERA_DROP, &[camera as u32 as u64, 1]);
+        self.call(FOCUS_FREE, &[]);
+    }
+
+    /// The world is loaded around `at` instead of around the player.
+    fn focus(&self, at: [f32; 3]) {
+        let mut cells = vec_cells(at).to_vec();
+        cells.extend(vec_cells([0.0; 3]));
+        self.call(FOCUS_PUT, &cells);
+    }
+
     /// Where the picture is seen from, towards (degrees), and how wide.
     fn view(&self) -> ([f32; 3], [f32; 3], f32) {
         let towards = vec_of(self.call(SEEN_TOWARDS, &[2])).map(f32::to_degrees);
@@ -315,6 +444,188 @@ static HOLD: Mutex<Hold> = Mutex::new(Hold {
 /// One title thread at a time.
 static TURN: Mutex<()> = Mutex::new(());
 
+/// A fixed camera's place, direction (pitch, roll, yaw in degrees) and
+/// opening.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Cam {
+    pub(super) at: [f32; 3],
+    pub(super) towards: [f32; 3],
+    pub(super) wide: f32,
+}
+
+/// The teleport under way (P2).
+enum Go {
+    Idle,
+    Asked { to: [f32; 3], heading: f32 },
+    Moving { to: [f32; 3], since: Instant },
+    Done { ok: bool, what: String },
+}
+
+static GO: Mutex<Go> = Mutex::new(Go::Idle);
+
+/// The bench asks for the player at `to`, facing `heading` degrees.
+pub(super) fn ask_go(to: [f32; 3], heading: f32) {
+    *GO.lock().unwrap_or_else(|e| e.into_inner()) = Go::Asked { to, heading };
+}
+
+/// The teleport's outcome once it is over (then idle again).
+pub(super) fn go_result() -> Option<(bool, String)> {
+    let mut g = GO.lock().unwrap_or_else(|e| e.into_inner());
+    if let Go::Done { ok, what } = &*g {
+        let r = (*ok, what.clone());
+        *g = Go::Idle;
+        return Some(r);
+    }
+    None
+}
+
+/// Whether the hook can run commands at all (the checks passed).
+pub(super) fn ready() -> bool {
+    BASE.load(Relaxed) != 0
+}
+
+struct CamHold {
+    want: Option<Cam>,
+    camera: Option<i32>,
+    since: Option<Instant>,
+    checked: bool,
+    seldom: Option<Instant>,
+}
+
+static CAM: Mutex<CamHold> = Mutex::new(CamHold {
+    want: None,
+    camera: None,
+    since: None,
+    checked: false,
+    seldom: None,
+});
+
+/// The bench wants this fixed camera from now on (none: the game's own).
+pub(super) fn want_camera(v: Option<Cam>) {
+    let mut c = CAM.lock().unwrap_or_else(|e| e.into_inner());
+    if c.want != v {
+        c.want = v;
+        c.checked = false;
+        c.since = Some(Instant::now());
+    }
+}
+
+fn v3(a: [f32; 3]) -> String {
+    format!("{:.2},{:.2},{:.2}", a[0], a[1], a[2])
+}
+
+fn step_go(t: &Title) {
+    let Ok(mut g) = GO.try_lock() else { return };
+    match *g {
+        Go::Idle | Go::Done { .. } => {}
+        Go::Asked { to, heading } => match t.player() {
+            None => {
+                *g = Go::Done {
+                    ok: false,
+                    what: "no player".into(),
+                }
+            }
+            Some(p) => {
+                tracing::info!("BENCH_GO state=start to={} heading={heading:.1}", v3(to));
+                t.teleport(p, to, heading);
+                *g = Go::Moving {
+                    to,
+                    since: Instant::now(),
+                };
+            }
+        },
+        Go::Moving { to, since } => {
+            let secs = since.elapsed().as_secs_f32();
+            // The title takes a frame or two to begin.
+            if secs < 0.5 {
+                return;
+            }
+            let Some(p) = t.player() else { return };
+            if t.teleporting() {
+                if secs > 60.0 {
+                    t.call(TELEPORT_STOP, &[]);
+                    *g = Go::Done {
+                        ok: false,
+                        what: format!(
+                            "the title's teleport did not end in 60 s (stopped); secs={secs:.1}"
+                        ),
+                    };
+                }
+                return;
+            }
+            let ground = t.ground_loaded(p);
+            if !ground && secs < 30.0 {
+                return;
+            }
+            let at = t.place(p);
+            let off = ((at[0] - to[0]).powi(2) + (at[1] - to[1]).powi(2)).sqrt();
+            let ok = off <= 5.0 && (at[2] - to[2]).abs() <= 25.0;
+            *g = Go::Done {
+                ok,
+                what: format!(
+                    "place={} heading={:.1} off_m={off:.1} ground={} secs={secs:.1}",
+                    v3(at),
+                    t.heading(p),
+                    u8::from(ground)
+                ),
+            };
+        }
+    }
+}
+
+fn step_camera(t: &Title) {
+    let Ok(mut c) = CAM.try_lock() else { return };
+    match (c.want, c.camera) {
+        (Some(v), None) => match t.make_camera(&v) {
+            Ok(n) => {
+                c.camera = Some(n);
+                tracing::info!(
+                    "BENCH_CAM state=made camera={n} at={} towards={}",
+                    v3(v.at),
+                    v3(v.towards)
+                );
+            }
+            Err(e) => {
+                tracing::warn!("BENCH_CAM state=FAILED why={e:?}");
+                c.want = None;
+            }
+        },
+        (Some(v), Some(n)) => {
+            t.put_camera(n, &v);
+            t.focus(v.at);
+            let now = Instant::now();
+            if c.seldom.is_some_and(|s| now - s < HOLD_EVERY) {
+                return;
+            }
+            c.seldom = Some(now);
+            let (seen, towards, wide) = t.view();
+            let off = ((seen[0] - v.at[0]).powi(2)
+                + (seen[1] - v.at[1]).powi(2)
+                + (seen[2] - v.at[2]).powi(2))
+            .sqrt();
+            // The title's scripts turn script cameras off at the end of a scene.
+            if off > 5.0 {
+                t.show_cameras(true);
+            }
+            if !c.checked && c.since.is_some_and(|s| now - s > Duration::from_secs(1)) {
+                c.checked = true;
+                tracing::info!(
+                    "BENCH_CAM state=check ok={} off_m={off:.2} seen_from={} towards={} wide={wide:.1}",
+                    u8::from(off <= 1.0),
+                    v3(seen),
+                    v3(towards)
+                );
+            }
+        }
+        (None, Some(n)) => {
+            t.drop_camera(n);
+            c.camera = None;
+            tracing::info!("BENCH_CAM state=dropped camera={n}");
+        }
+        (None, None) => {}
+    }
+}
+
 const HOLD_EVERY: Duration = Duration::from_millis(500);
 const REPORT_EVERY: Duration = Duration::from_secs(5);
 
@@ -330,7 +641,11 @@ pub fn after_script() {
     }
     let Ok(_turn) = TURN.try_lock() else { return };
     // A panic must not unwind into the title.
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hold(&t)));
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        step_go(&t);
+        step_camera(&t);
+        hold(&t);
+    }));
 }
 
 fn hhmm((h, m): (u8, u8)) -> String {

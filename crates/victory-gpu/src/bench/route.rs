@@ -91,6 +91,33 @@ pub struct Seg {
     pub pad: Pad,
     /// Seconds over which the sticks move from the last segment's values.
     pub ramp: f64,
+    /// P2: before the segment, the player is put at this place (an index
+    /// of [`Route::places`]); the route clock waits for it, then `settle`
+    /// seconds more.
+    pub go: Option<usize>,
+    pub settle: f64,
+    /// P2: through the segment, a fixed camera at this view (an index of
+    /// [`Route::views`]).
+    pub cam: Option<usize>,
+}
+
+/// `place <name> <x> <y> <z> <heading>`: where the player is put.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Place {
+    pub name: String,
+    pub at: [f32; 3],
+    /// Degrees.
+    pub heading: f32,
+}
+
+/// `view <name> <x> <y> <z> <pitch> <roll> <yaw> <wide>`: a fixed camera
+/// (degrees).
+#[derive(Clone, Debug, PartialEq)]
+pub struct View {
+    pub name: String,
+    pub at: [f32; 3],
+    pub towards: [f32; 3],
+    pub wide: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -141,6 +168,8 @@ pub struct Route {
     /// Scored laps after the warm-up lap 0.
     pub laps: u32,
     pub segs: Vec<Seg>,
+    pub places: Vec<Place>,
+    pub views: Vec<View>,
     /// World holds through the title's commands (`bench/title.rs`).
     pub hold_clock: Option<ClockHold>,
     pub hold_weather: Option<WeatherHold>,
@@ -202,6 +231,8 @@ pub fn parse(text: &str) -> Result<Route, String> {
         trim_s: 1.0,
         laps: 2,
         segs: Vec::new(),
+        places: Vec::new(),
+        views: Vec::new(),
         hold_clock: None,
         hold_weather: None,
         hash: 0xcbf2_9ce4_8422_2325,
@@ -278,6 +309,23 @@ pub fn parse(text: &str) -> Result<Route, String> {
                     .parse()
                     .map_err(|_| at(format!("laps: not a count: {n}")))?
             }
+            ("place", [name, x, y, z, h]) => {
+                let n = |s: &str| number(s, "place").map_err(at).map(|v| v as f32);
+                r.places.push(Place {
+                    name: name.to_string(),
+                    at: [n(x)?, n(y)?, n(z)?],
+                    heading: n(h)?,
+                });
+            }
+            ("view", [name, x, y, z, p, ro, ya, w]) => {
+                let n = |s: &str| number(s, "view").map_err(at).map(|v| v as f32);
+                r.views.push(View {
+                    name: name.to_string(),
+                    at: [n(x)?, n(y)?, n(z)?],
+                    towards: [n(p)?, n(ro)?, n(ya)?],
+                    wide: n(w)?,
+                });
+            }
             ("seg", [name, seconds, fields @ ..]) => {
                 let seconds = number(seconds, "seg seconds").map_err(at)?;
                 if seconds <= 0.0 {
@@ -285,6 +333,7 @@ pub fn parse(text: &str) -> Result<Route, String> {
                 }
                 let mut axes = [0.0f32; 6];
                 let (mut pressed, mut ramp) = (0, 0.5);
+                let (mut go, mut settle, mut cam) = (None, 5.0, None);
                 for f in fields {
                     let (k, v) = f
                         .split_once('=')
@@ -304,6 +353,18 @@ pub fn parse(text: &str) -> Result<Route, String> {
                         "RX" => axes[4] = axis(-1.0)?,
                         "RY" => axes[5] = axis(-1.0)?,
                         "ramp" => ramp = number(v, "ramp").map_err(at)?.max(0.0),
+                        "go" => {
+                            go = Some(r.places.iter().position(|p| p.name == v).ok_or_else(
+                                || at(format!("go={v}: no such place (place lines first)")),
+                            )?)
+                        }
+                        "settle" => settle = number(v, "settle").map_err(at)?.max(0.0),
+                        "cam" => {
+                            cam =
+                                Some(r.views.iter().position(|p| p.name == v).ok_or_else(|| {
+                                    at(format!("cam={v}: no such view (view lines first)"))
+                                })?)
+                        }
                         "buttons" => {
                             for b in v.split('+') {
                                 pressed |= button(b).map_err(at)?;
@@ -317,6 +378,9 @@ pub fn parse(text: &str) -> Result<Route, String> {
                     seconds,
                     pad: Pad::with_axes(pressed, axes),
                     ramp,
+                    go,
+                    settle,
+                    cam,
                 });
             }
             _ => return Err(at(format!("not understood: {}", words.join(" ")))),
@@ -479,6 +543,26 @@ seg a 5"
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn places_and_views_are_read() {
+        let r = parse(
+            "route x\nplace deck 1.5 -2 30 90\nview v 1 2 3 -10 0 45 50\n\
+             seg a 5 go=deck settle=3 cam=v\nseg b 5 go=deck\nseg c 5",
+        )
+        .unwrap();
+        assert_eq!(r.places[0].at, [1.5, -2.0, 30.0]);
+        assert_eq!(r.views[0].towards, [-10.0, 0.0, 45.0]);
+        assert_eq!(
+            (r.segs[0].go, r.segs[0].settle, r.segs[0].cam),
+            (Some(0), 3.0, Some(0))
+        );
+        assert_eq!((r.segs[1].settle, r.segs[1].cam), (5.0, None));
+        assert_eq!(r.segs[2].go, None);
+        assert!(parse("route x\nseg a 5 go=nowhere").is_err());
+        assert!(parse("route x\nseg a 5 cam=nothing").is_err());
+        assert!(parse("route x\nplace p 1 2 3\nseg a 5").is_err());
     }
 
     #[test]
