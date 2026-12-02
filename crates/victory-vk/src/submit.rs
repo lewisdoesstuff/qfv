@@ -1638,6 +1638,7 @@ mod tests {
                 gpu_writes: Vec::new(),
                 named: Vec::new(),
                 staged: Vec::new(),
+                counters: Default::default(),
                 arena,
             }
         }

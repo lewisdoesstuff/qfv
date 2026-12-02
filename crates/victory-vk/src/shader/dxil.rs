@@ -99,9 +99,38 @@ pub struct RootLayout {
     /// (re-review C-new-4). Non-empty: the stage's part ends with the
     /// static base word (module doc).
     pub static_samplers: Vec<(u32, u32)>,
+    /// D3 (main, 12-02): bit `i` set = root view `i` (an SRV or UAV; a CBV's
+    /// bit is ignored) is the title's, read through a bounded storage-buffer
+    /// descriptor at set [`ROOT_VIEW_SET`] binding = its root descriptor
+    /// index, with robustBufferAccess2 (zeros past the view's end). Its push
+    /// slot stays (unused by the program). Clear bits stay device addresses.
+    pub bounded: u32,
 }
 
+/// The set of bounded root views (D3): one storage-buffer binding per root
+/// descriptor index of the pipeline's push block (256 bytes / 8).
+pub const ROOT_VIEW_SET: u32 = 2;
+pub const ROOT_VIEW_BINDINGS: u32 = 32;
+
 impl RootLayout {
+    /// Whether the stage reads a bounded root view: it is made robust
+    /// (`VK_EXT_pipeline_robustness`, storage buffers), every other stage
+    /// has robustness disabled.
+    pub fn robust(&self) -> bool {
+        self.bounded_views() != 0
+    }
+
+    /// `bounded` with only the bits of SRV/UAV root views that exist.
+    pub fn bounded_views(&self) -> u32 {
+        self.root_views
+            .iter()
+            .enumerate()
+            .filter(|&(i, &(_, k))| {
+                k != RootViewKind::Cbv && i < 32 && self.bounded & (1 << i) != 0
+            })
+            .fold(0, |m, (i, _)| m | 1 << i)
+    }
+
     /// Bytes of this stage's part of the push block (from `push_base`):
     /// addresses, user data, then the static base word if any.
     pub fn push_bytes(&self) -> u32 {
@@ -130,9 +159,11 @@ impl RootLayout {
             root_views,
             push_base,
             static_samplers,
+            bounded,
         } = self;
         // /2: push padding and static samplers in the sampler heap (task 2).
-        let mut out = b"RootLayout/2".to_vec();
+        // /3: bounded root views (D3).
+        let mut out = b"RootLayout/3".to_vec();
         let mut put = |w: u32| out.extend_from_slice(&w.to_le_bytes());
         put(*user_data_words);
         put(*push_base);
@@ -146,6 +177,7 @@ impl RootLayout {
             put(reg);
             put(slot);
         }
+        put(*bounded);
         out
     }
 }
@@ -590,6 +622,27 @@ fn root_view(r: &Remap<'_>, b: &D3dBinding, kind: RootViewKind) -> Option<u32> {
         .map(|i| pad(r.root) + i as u32)
 }
 
+/// A root SRV/UAV's binding: a device address in the push block, or (D3) a
+/// bounded storage-buffer descriptor at [`ROOT_VIEW_SET`] binding = its root
+/// descriptor index.
+fn root_view_binding(r: &Remap<'_>, b: &D3dBinding, kind: RootViewKind) -> Option<VkBinding> {
+    let i = root_view(r, b, kind)?;
+    let pos = i - pad(r.root);
+    if kind != RootViewKind::Cbv && pos < 32 && r.root.bounded & (1 << pos) != 0 {
+        return Some(VkBinding {
+            set: ROOT_VIEW_SET,
+            binding: i,
+            descriptor_type: DESC_SSBO,
+            ..Default::default()
+        });
+    }
+    Some(VkBinding {
+        root_constant_index: i,
+        descriptor_type: DESC_BDA,
+        ..Default::default()
+    })
+}
+
 /// A static sampler's binding: the sampler heap at its kept slot, read as
 /// `push[static base word] + slot` (module doc). `None`: not in the list.
 fn static_sampler(r: &Remap<'_>, b: &D3dBinding) -> Option<VkBinding> {
@@ -640,12 +693,8 @@ unsafe extern "C" fn remap_srv(
         set: 15,
         ..Default::default()
     };
-    if let Some(i) = root_view(r, b, RootViewKind::Srv) {
-        out.buffer = VkBinding {
-            root_constant_index: i,
-            descriptor_type: DESC_BDA,
-            ..Default::default()
-        };
+    if let Some(v) = root_view_binding(r, b, RootViewKind::Srv) {
+        out.buffer = v;
         return 1;
     }
     if is_global_heap(b) {
@@ -673,12 +722,8 @@ unsafe extern "C" fn remap_uav(
         set: 14,
         ..Default::default()
     };
-    if let Some(i) = root_view(r, b, RootViewKind::Uav) {
-        out.buffer = VkBinding {
-            root_constant_index: i,
-            descriptor_type: DESC_BDA,
-            ..Default::default()
-        };
+    if let Some(v) = root_view_binding(r, b, RootViewKind::Uav) {
+        out.buffer = v;
         return 1;
     }
     if is_global_heap(b) {
@@ -775,6 +820,66 @@ mod tests {
         assert_eq!(root_view(&r, &b, RootViewKind::Uav), None);
     }
 
+    #[test]
+    fn vk_cpu_bounded_root_views_are_storage_descriptors_in_set_2() {
+        // D3 (main, 12-02): the title's root SRV/UAVs are bounded storage
+        // buffers at ROOT_VIEW_SET, binding = their root descriptor index
+        // (padding included, so it is unique in the pipeline); CBVs and clear
+        // bits stay device addresses in the push block.
+        let root = RootLayout {
+            root_views: vec![
+                (0, RootViewKind::Cbv),
+                (1, RootViewKind::Srv),
+                (2, RootViewKind::Uav),
+                (3, RootViewKind::Srv),
+            ],
+            // PS part at byte 64: 8 padding root descriptors.
+            push_base: 64,
+            // The CBV's bit is ignored; SRV 1 and UAV 2 are bounded, SRV 3 not.
+            bounded: 0b0111,
+            ..Default::default()
+        };
+        assert!(root.robust());
+        let r = Remap {
+            root: &root,
+            stage: Stage::Pixel,
+        };
+        let get = |reg, kind| root_view_binding(&r, &binding(ROOT_CBV_SPACE, reg), kind).unwrap();
+        let cbv = get(0, RootViewKind::Cbv);
+        assert_eq!(
+            (cbv.descriptor_type, cbv.root_constant_index),
+            (DESC_BDA, 8)
+        );
+        for (reg, kind, at) in [(1, RootViewKind::Srv, 9), (2, RootViewKind::Uav, 10)] {
+            let v = get(reg, kind);
+            assert_eq!(
+                (v.set, v.binding, v.descriptor_type, v.bindless.use_heap),
+                (ROOT_VIEW_SET, at, DESC_SSBO, 0),
+                "{kind:?} {reg}"
+            );
+        }
+        let free = get(3, RootViewKind::Srv);
+        assert_eq!(
+            (free.descriptor_type, free.root_constant_index),
+            (DESC_BDA, 11)
+        );
+        // Bindings fit the set; the bit changes the cache key; no bits, no
+        // robustness.
+        assert!(root.push_base / 8 + root.root_views.len() as u32 <= ROOT_VIEW_BINDINGS);
+        let plain = RootLayout {
+            bounded: 0,
+            ..root.clone()
+        };
+        assert_ne!(root.key_bytes(), plain.key_bytes());
+        assert!(!plain.robust());
+        let cbv_only = RootLayout {
+            root_views: vec![(0, RootViewKind::Cbv)],
+            bounded: 1,
+            ..Default::default()
+        };
+        assert!(!cbv_only.robust(), "a CBV's bit is ignored");
+    }
+
     fn binding(space: u32, reg: u32) -> D3dBinding {
         D3dBinding {
             stage: 4,
@@ -823,6 +928,7 @@ mod tests {
             root_views: vec![(0, RootViewKind::Cbv)],
             push_base: 16,
             static_samplers: vec![(0, 2040), (5, 2047)],
+            bounded: 0,
         };
         // The base word follows the user data and is counted in the stage's part.
         assert_eq!(root.root_constant_words(), 4);
@@ -874,8 +980,9 @@ mod tests {
 
     #[test]
     fn vk_cpu_root_layout_key_changes_with_the_binding_model() {
-        // Translations cached under the set-2 static samplers must miss.
+        // Translations cached under an older binding model must miss: /2 the
+        // set-2 static samplers, /3 bounded root views in set 2 (D3).
         let k = RootLayout::default().key_bytes();
-        assert!(k.starts_with(b"RootLayout/2"));
+        assert!(k.starts_with(b"RootLayout/3"));
     }
 }

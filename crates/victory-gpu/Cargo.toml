@@ -15,6 +15,8 @@ zlib-rs.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
 victory-formats.workspace = true
+# The console's encodings, decoded once for both host paths (P0).
+victory-decode.workspace = true
 victory-pipeline.workspace = true
 victory-shader.workspace = true
 victory-shader-abi.workspace = true

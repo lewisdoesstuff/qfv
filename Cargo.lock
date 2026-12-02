@@ -743,6 +743,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "victory-decode"
+version = "0.1.0"
+dependencies = [
+ "victory-formats",
+]
+
+[[package]]
 name = "victory-formats"
 version = "0.1.0"
 
@@ -764,6 +771,7 @@ dependencies = [
  "tempfile",
  "tracing",
  "twox-hash",
+ "victory-decode",
  "victory-formats",
  "victory-mem",
  "victory-pipeline",

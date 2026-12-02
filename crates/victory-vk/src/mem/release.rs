@@ -696,6 +696,7 @@ pub(crate) mod tests {
             gpu_writes: gpu_writes.to_vec(),
             named: named.iter().chain(gpu_writes).copied().collect(),
             staged: vec![],
+            counters: Default::default(),
             arena: CmdArena::detached(),
         }
     }

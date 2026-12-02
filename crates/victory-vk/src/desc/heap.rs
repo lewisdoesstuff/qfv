@@ -97,9 +97,148 @@ pub enum NullKind {
 pub struct HeapAddrs {
     pub resource: vk::DeviceAddress,
     pub samplers: vk::DeviceAddress,
+    /// The bounded root views' set (D3; the heap's [`RootViewSet`]).
+    pub root_views: RootViewLayout,
+}
+
+/// The bounded root views' set layout (D3, main 12-02; set
+/// [`crate::shader::dxil::ROOT_VIEW_SET`]): `ROOT_VIEW_BINDINGS` storage
+/// buffers, binding `i` = root descriptor index `i`. What a recorder needs to
+/// write one set (`Copy`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RootViewLayout {
+    /// Bytes of one set (`vkGetDescriptorSetLayoutSizeEXT`).
+    pub size: u64,
+    /// Each binding's offset in a set.
+    pub offsets: [u64; crate::shader::dxil::ROOT_VIEW_BINDINGS as usize],
+    /// Bytes of a storage-buffer descriptor.
+    pub desc_size: usize,
+    /// `descriptorBufferOffsetAlignment`: a set's offset in its buffer.
+    pub align: u64,
+}
+
+impl RootViewLayout {
+    /// Writes binding `binding`'s storage-buffer descriptor for
+    /// `[address, address + range)` into `set` (one set's `size` bytes of a
+    /// host-visible descriptor buffer). Reads past `range` return zero in a
+    /// robust stage (robustBufferAccess2).
+    pub fn write(
+        &self,
+        dbuf: &ash::ext::descriptor_buffer::Device,
+        set: &mut [u8],
+        binding: u32,
+        address: vk::DeviceAddress,
+        range: u64,
+    ) {
+        let at = self.offsets[binding as usize] as usize;
+        let out = &mut set[at..at + self.desc_size];
+        let info = vk::DescriptorAddressInfoEXT::default()
+            .address(address)
+            .range(range);
+        let get = vk::DescriptorGetInfoEXT::default()
+            .ty(vk::DescriptorType::STORAGE_BUFFER)
+            .data(vk::DescriptorDataEXT {
+                p_storage_buffer: if range > 0 { &info } else { std::ptr::null() },
+            });
+        // SAFETY: valid get info (`info` lives past the call; a null pointer
+        // is the null descriptor, nullDescriptor is on); `out` is the
+        // driver's size.
+        unsafe { dbuf.get_descriptor(&get, out) };
+    }
+}
+
+/// The set layout of the bounded root views (D3), made once with the heaps.
+pub struct RootViewSet {
+    pub set_layout: vk::DescriptorSetLayout,
+    pub layout: RootViewLayout,
+}
+
+impl RootViewSet {
+    pub fn new(dev: &Device) -> Result<RootViewSet> {
+        use crate::shader::dxil::ROOT_VIEW_BINDINGS;
+        let d = &dev.device;
+        let dbuf = dev
+            .dbuf
+            .as_ref()
+            .ok_or(Error::Unsupported("VK_EXT_descriptor_buffer"))?;
+        let bindings: Vec<_> = (0..ROOT_VIEW_BINDINGS)
+            .map(|i| {
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(i)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::ALL)
+            })
+            .collect();
+        // SAFETY: valid create info; destroyed by `destroy`.
+        let set_layout = unsafe {
+            d.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default()
+                    .flags(vk::DescriptorSetLayoutCreateFlags::DESCRIPTOR_BUFFER_EXT)
+                    .bindings(&bindings),
+                None,
+            )
+        }
+        .map_err(|e| Error::vk("vkCreateDescriptorSetLayout (root views)", e))?;
+        let props = dbuf_props(dev);
+        let mut layout = RootViewLayout {
+            desc_size: props.storage_buffer_descriptor_size,
+            align: props.descriptor_buffer_offset_alignment,
+            ..Default::default()
+        };
+        // SAFETY: our layout.
+        unsafe {
+            layout.size = dbuf.get_descriptor_set_layout_size(set_layout);
+            for (i, o) in layout.offsets.iter_mut().enumerate() {
+                *o = dbuf.get_descriptor_set_layout_binding_offset(set_layout, i as u32);
+            }
+        }
+        Ok(RootViewSet { set_layout, layout })
+    }
+
+    pub fn destroy(self, dev: &Device) {
+        // SAFETY: ours; no pipeline layout made from it is in use (the
+        // caller destroys the layouts first).
+        unsafe {
+            dev.device
+                .destroy_descriptor_set_layout(self.set_layout, None)
+        };
+    }
 }
 
 impl HeapAddrs {
+    /// D3 (WP-21): binds the resource heap (buffer 0, set 0), the sampler
+    /// heap (buffer 1, set 1) and `root_view_sets` (buffer 2: a recording's
+    /// host-visible buffer of root-view sets, usage
+    /// `RESOURCE_DESCRIPTOR_BUFFER_EXT`) in one
+    /// `vkCmdBindDescriptorBuffersEXT`, then sets 0 and 1 at offset 0 for
+    /// `layout`. Set 2's offset is [`HeapAddrs::set_root_views`]'s. Binding
+    /// buffers again forgets every set offset: call both again after it.
+    pub fn bind_all(
+        &self,
+        dbuf: &ash::ext::descriptor_buffer::Device,
+        cb: vk::CommandBuffer,
+        layout: vk::PipelineLayout,
+        bind_point: vk::PipelineBindPoint,
+        root_view_sets: vk::DeviceAddress,
+    ) {
+        todo!("WP-21")
+    }
+
+    /// D3 (WP-21): set 2 at `offset` in buffer 2 (bound by `bind_all`),
+    /// for `layout` at `bind_point`. `offset` is a multiple of
+    /// `root_views.align`.
+    pub fn set_root_views(
+        &self,
+        dbuf: &ash::ext::descriptor_buffer::Device,
+        cb: vk::CommandBuffer,
+        layout: vk::PipelineLayout,
+        bind_point: vk::PipelineBindPoint,
+        offset: u64,
+    ) {
+        todo!("WP-21")
+    }
+
     /// Binds the resource heap (set 0) and the sampler heap (set 1) for
     /// `layout` at `bind_point`. After any pipeline-layout change and at the
     /// start of every command buffer.
@@ -132,6 +271,9 @@ impl HeapAddrs {
 pub struct Heap {
     pub buffer: vk::Buffer,
     pub address: vk::DeviceAddress,
+    /// Set 2's layout, the bounded root views (D3); made with the heap so
+    /// every [`crate::shader::pipeline::Layouts`] has it.
+    pub root_views: RootViewSet,
     pub slots: u32,
     pub stride: u64,
     /// Set 0's layout: binding 0, `slots` × `MUTABLE_EXT` over the mutable
@@ -298,8 +440,16 @@ impl Heap {
         // Every allocation is zero-filled before first use.
         // SAFETY: mapped, `buf.size` bytes, ours.
         unsafe { std::ptr::write_bytes(buf.mapped, 0, buf.size as usize) };
+        let root_views = match RootViewSet::new(dev) {
+            Ok(r) => r,
+            Err(e) => {
+                dev.free(&buf);
+                return Err(undo(e));
+            }
+        };
 
         let mut heap = Heap {
+            root_views,
             address: buf.address,
             buffer: buf.buffer,
             slots,
@@ -644,6 +794,7 @@ impl Heap {
         HeapAddrs {
             resource: self.address,
             samplers: samplers.address,
+            root_views: self.root_views.layout,
         }
     }
 
@@ -654,6 +805,7 @@ impl Heap {
                 .destroy_descriptor_set_layout(self.set_layout, None)
         };
         dev.free(&self.buf);
+        self.root_views.destroy(dev);
     }
 }
 

@@ -530,8 +530,24 @@ pub struct Recorded {
     pub named: Vec<victory_mem::Range>,
     /// Staging-ring space the list uses, committed with the epoch at release.
     pub staged: Vec<Ticket>,
+    /// What the list cost beyond its commands (D3, for rung 4's timing).
+    pub counters: ListCounters,
     /// The command memory, returned by the retire queue after the list ran.
     pub arena: CmdArena,
+}
+
+/// Per-list counters (D3, main 12-02: "a counter for descriptor writes
+/// caused by root-view changes, so rung 4 timing shows whether the extra
+/// write matters"). Filled by the recorder (WP-21); the submitter sums them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ListCounters {
+    /// Set-2 descriptor sets written because a bounded root view changed
+    /// (one per flush that found one changed, not one per view).
+    pub root_view_sets: u32,
+    /// Bounded root-view descriptors written (inside those sets).
+    pub root_view_writes: u32,
+    /// Draws and dispatches whose pipeline is robust (`Pipeline::robust`).
+    pub robust_calls: u32,
 }
 
 /// A list's hoisted clamps (WP-10): `rows` [`indirect::ClampRow`]s at
@@ -863,6 +879,7 @@ pub struct Recorder {
     gpu_writes: Vec<victory_mem::Range>,
     named: Vec<victory_mem::Range>,
     staged: Vec<Ticket>,
+    counters: ListCounters,
     st: Shadow,
     max_fb: (u32, u32),
     /// The card has `occlusionQueryPrecise`.
@@ -934,6 +951,7 @@ impl Recorder {
             gpu_writes: Vec::new(),
             named: Vec::new(),
             staged: Vec::new(),
+            counters: ListCounters::default(),
             st: Shadow::new(),
             max_fb: (limits.max_framebuffer_width, limits.max_framebuffer_height),
             precise_ok: dev.feats.core.features.occlusion_query_precise == vk::TRUE,
@@ -1224,6 +1242,28 @@ impl Recorder {
             *slot = address;
             self.st.args_dirty[b] = true;
         }
+    }
+
+    /// Root view `index` of `stage` = `address`, `range` bytes long (the
+    /// resolved home's room, `Resolved::room`: D3D12 root views have no
+    /// length). For a view the bound pipeline marks bounded
+    /// (`StagePush::bounded`) the next draw or dispatch writes a set-2
+    /// descriptor (`address`, `range`) at binding `base / 8 + index` and
+    /// binds the set (`HeapAddrs::set_root_views`), counting
+    /// [`ListCounters::root_view_sets`] / `root_view_writes`; an unchanged
+    /// view writes nothing. The push slot is set as by [`Self::set_root_view`]
+    /// either way, so a pipeline change that unbounds the view still reads
+    /// it. `range` 0: a null descriptor (reads give zeros).
+    pub fn set_root_view_range(
+        &mut self,
+        bind: Bind,
+        stage: Stage,
+        index: u32,
+        address: vk::DeviceAddress,
+        range: u64,
+    ) {
+        let _ = (bind, stage, index, address, range);
+        todo!("WP-21")
     }
 
     pub fn set_targets(&mut self, colors: &[ColorTarget], depth: Option<DepthTarget>) {
@@ -2025,6 +2065,7 @@ impl Recorder {
             gpu_writes,
             named,
             staged: std::mem::take(&mut self.staged),
+            counters: self.counters,
             arena,
         })
     }
@@ -2165,7 +2206,12 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let heap = Heap::new(dev, 1024).unwrap();
         let samplers = SamplerHeap::new(dev, 16, &dir).unwrap();
-        let layouts = Arc::new(Layouts::new(dev, heap.set_layout, samplers.set_layout));
+        let layouts = Arc::new(Layouts::new(
+            dev,
+            heap.set_layout,
+            samplers.set_layout,
+            heap.root_views.set_layout,
+        ));
         let cache = Arc::new(Cache::open(&dir).unwrap());
         let pool = CompilePool::new(dev, layouts.clone(), cache, 1).unwrap();
         let spirv = |w: &[u32]| {

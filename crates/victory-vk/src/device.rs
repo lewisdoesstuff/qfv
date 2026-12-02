@@ -111,6 +111,9 @@ pub struct Feats {
     pub priority: vk::PhysicalDeviceMemoryPriorityFeaturesEXT<'static>,
     pub pos_fetch: vk::PhysicalDeviceRayTracingPositionFetchFeaturesKHR<'static>,
     pub diag: vk::PhysicalDeviceDiagnosticsConfigFeaturesNV<'static>,
+    /// Per-stage robustness (D3, 12-02): only stages that read title root
+    /// SRV/UAVs are robust; every other stage turns it off.
+    pub prob: vk::PhysicalDevicePipelineRobustnessFeaturesEXT<'static>,
     pub heap: DescriptorHeapFeatures,
 }
 
@@ -190,7 +193,7 @@ impl Feats {
             (&raw mut self.v12).cast(),
             (&raw mut self.v13).cast(),
         ];
-        let opt: [(&str, *mut c_void); 19] = [
+        let opt: [(&str, *mut c_void); 20] = [
             // The KHR extension (promoted from NV: same structure and sType; ash 0.38 names the NV one).
             (
                 "VK_KHR_compute_shader_derivatives",
@@ -241,6 +244,7 @@ impl Feats {
                 "VK_NV_device_diagnostics_config",
                 (&raw mut self.diag).cast(),
             ),
+            ("VK_EXT_pipeline_robustness", (&raw mut self.prob).cast()),
         ];
         for (name, p) in opt {
             if has(name) {
@@ -269,6 +273,9 @@ impl Feats {
             ($($f:ident),* $(,)?) => { $( on.core.features.$f = have.core.features.$f; )* };
         }
         allow_core!(
+            // D3: robustBufferAccess2 needs it on (VUID-VkPhysicalDeviceRobustness2FeaturesKHR-robustBufferAccess2-04000);
+            // pipeline robustness sets every stage's behaviour explicitly (WP-21).
+            robust_buffer_access,
             full_draw_index_uint32,
             image_cube_array,
             independent_blend,
@@ -385,6 +392,10 @@ impl Feats {
             accel.descriptor_binding_acceleration_structure_update_after_bind,
             ray_query.ray_query,
             robust2.null_descriptor,
+            // D3 (12-02): robust access for the stages that ask for it
+            // (pipeline robustness); every other stage sets DISABLED.
+            robust2.robust_buffer_access2,
+            prob.pipeline_robustness,
             eds3.extended_dynamic_state3_depth_clamp_enable,
             eds3.extended_dynamic_state3_polygon_mode,
             eds3.extended_dynamic_state3_rasterization_samples,
@@ -463,7 +474,8 @@ impl Feats {
             pageable,
             priority,
             pos_fetch,
-            diag
+            diag,
+            prob
         );
         out
     }
@@ -550,6 +562,10 @@ pub const WANTED: &[&str] = &[
     "VK_KHR_ray_tracing_position_fetch",
     "VK_EXT_pageable_device_local_memory",
     "VK_EXT_memory_priority",
+    // D3 (main, 12-02): title root SRV/UAVs are bounded descriptors read
+    // with robustBufferAccess2, scoped per stage. A cache-key change before
+    // any vk cache was warm.
+    "VK_EXT_pipeline_robustness",
 ];
 
 pub struct Options {
@@ -939,8 +955,13 @@ mod tests {
         }
         assert_eq!(d.feats.v12.timeline_semaphore, 1);
         assert_eq!(d.feats.v12.buffer_device_address, 1);
-        assert_eq!(d.feats.core.features.robust_buffer_access, 0);
-        assert_eq!(d.feats.robust2.robust_buffer_access2, 0);
+        // D3: robustBufferAccess2 is on, and with it core robustBufferAccess
+        // (VUID-VkPhysicalDeviceRobustness2FeaturesKHR-robustBufferAccess2-04000);
+        // only the stages that ask for it are robust: every pipeline sets
+        // each stage's behaviour (pipeline robustness, WP-21).
+        assert_eq!(d.feats.core.features.robust_buffer_access, 1);
+        assert_eq!(d.feats.robust2.robust_buffer_access2, 1);
+        assert_eq!(d.feats.prob.pipeline_robustness, 1);
         k.vvl_check().unwrap();
     }
 }

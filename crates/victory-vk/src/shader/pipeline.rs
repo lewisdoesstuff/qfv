@@ -164,6 +164,10 @@ pub struct StagePush {
     pub base: u16,
     pub root_views: u8,
     pub user_words: u8,
+    /// D3: bit `i` = root view `i` is bounded (`RootLayout::bounded`, CBV
+    /// bits cleared): the recorder writes its descriptor at set 2 binding
+    /// `base / 8 + i` instead of reading the push slot (which stays).
+    pub bounded: u32,
 }
 
 /// A program ready to bind.
@@ -192,27 +196,30 @@ pub struct Ticket(pub u64);
 pub struct Layouts {
     /// The device the layouts are made on (vk-lead).
     device: ash::Device,
-    /// Sets 0 and 1: `Heap::set_layout` and `SamplerHeap::set_layout`
-    /// (owned by the heaps; not destroyed here).
-    sets: [vk::DescriptorSetLayout; 2],
+    /// Sets 0, 1 and 2: `Heap::set_layout`, `SamplerHeap::set_layout` and
+    /// `Heap::root_views.set_layout` (D3; owned by the heaps; not destroyed
+    /// here).
+    sets: [vk::DescriptorSetLayout; 3],
     /// The layouts made so far, by push-block size (WP-08: `for_push_bytes`
     /// fills it, `destroy` empties it).
     by_size: std::sync::Mutex<std::collections::HashMap<u32, vk::PipelineLayout>>,
 }
 
 impl Layouts {
-    /// Layouts over set 0 (the heap) and set 1 (the sampler heap, static
-    /// samplers included): pass `heap.set_layout` and
-    /// `samplers.set_layout`. No layout is made until asked for. Owner:
-    /// vk-lead (with the multi-stage remap, dxil.rs).
+    /// Layouts over set 0 (the heap), set 1 (the sampler heap, static
+    /// samplers included) and set 2 (the bounded root views, D3): pass
+    /// `heap.set_layout`, `samplers.set_layout` and
+    /// `heap.root_views.set_layout`. No layout is made until asked for.
+    /// Owner: vk-lead (with the multi-stage remap, dxil.rs).
     pub fn new(
         dev: &Device,
         heap: vk::DescriptorSetLayout,
         samplers: vk::DescriptorSetLayout,
+        root_views: vk::DescriptorSetLayout,
     ) -> Layouts {
         Layouts {
             device: dev.device.clone(),
-            sets: [heap, samplers],
+            sets: [heap, samplers, root_views],
             by_size: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
@@ -288,6 +295,7 @@ impl Layouts {
                 base,
                 root_views,
                 user_words,
+                bounded: root.bounded_views(),
             };
             spans[i] = Some((start, end));
             total = total.max(end);
@@ -1420,6 +1428,7 @@ mod tests {
             root_views: views,
             push_base: base,
             static_samplers: Vec::new(),
+            bounded: 0,
         }
     }
 
@@ -1445,7 +1454,12 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let heap = Heap::new(dev, 1024).unwrap();
         let samplers = SamplerHeap::new(dev, 16, &dir).unwrap();
-        let layouts = Arc::new(Layouts::new(dev, heap.set_layout, samplers.set_layout));
+        let layouts = Arc::new(Layouts::new(
+            dev,
+            heap.set_layout,
+            samplers.set_layout,
+            heap.root_views.set_layout,
+        ));
         let cache = Arc::new(Cache::open(&dir).unwrap());
         World {
             heap,
@@ -1478,7 +1492,8 @@ mod tests {
             StagePush {
                 base: 0,
                 root_views: 0,
-                user_words: 2
+                user_words: 2,
+                bounded: 0
             }
         );
         assert_eq!(
@@ -1486,7 +1501,8 @@ mod tests {
             StagePush {
                 base: 16,
                 root_views: 0,
-                user_words: 4
+                user_words: 4,
+                bounded: 0
             }
         );
         assert_eq!(push[Stage::Compute as usize], StagePush::default());
@@ -1505,7 +1521,8 @@ mod tests {
             StagePush {
                 base: 32,
                 root_views: 1,
-                user_words: 1
+                user_words: 1,
+                bounded: 0
             }
         );
         assert_eq!(total, 32 + 8 + 4 + 4);
@@ -1525,6 +1542,23 @@ mod tests {
         let (push, total) = Layouts::plan(&[(Stage::Compute, &cs)]).unwrap();
         assert_eq!(push[Stage::Compute as usize].root_views, 1);
         assert_eq!(total, 16);
+        // D3: the bounded mask keeps SRV/UAV bits of views that exist; a
+        // CBV's bit and bits past the views are dropped.
+        let mut b = root(
+            0,
+            vec![
+                (0, RootViewKind::Cbv),
+                (1, RootViewKind::Srv),
+                (2, RootViewKind::Uav),
+            ],
+            0,
+        );
+        b.bounded = 0b1111_0111;
+        let (push, _) = Layouts::plan(&[(Stage::Compute, &b)]).unwrap();
+        assert_eq!(push[Stage::Compute as usize].bounded, 0b110);
+        assert!(b.robust());
+        b.bounded = 0b1;
+        assert!(!b.robust(), "a CBV alone is never bounded");
     }
 
     #[test]
@@ -1552,7 +1586,8 @@ mod tests {
             StagePush {
                 base: 0,
                 root_views: 1,
-                user_words: 2
+                user_words: 2,
+                bounded: 0
             }
         );
         assert_eq!(pool.get(t).unwrap().unwrap(), p, "get gives what wait gave");

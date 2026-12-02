@@ -61,6 +61,10 @@ pub enum Miss {
     Homeless(u64),
     /// The range runs past its home into another arena (or none).
     Straddles(Range),
+    /// A home exists but its arena has no Vulkan object yet (class A is
+    /// imported lazily, main 12-02: [`crate::backend::Backend::resolve`]
+    /// asks the arena glue's hook, then retries).
+    Unbound(ArenaId, u64),
 }
 
 #[derive(Clone)]
@@ -116,7 +120,10 @@ impl AddrTable {
             return Err(Miss::Straddles(Range { start: addr, end }));
         }
         // No Vulkan object for the home's arena yet: a miss, not a panic.
-        let arena = self.arenas.get(&home.arena).ok_or(Miss::Homeless(addr))?;
+        let arena = self
+            .arenas
+            .get(&home.arena)
+            .ok_or(Miss::Unbound(home.arena, addr))?;
         let offset = home
             .offset
             .checked_add(addr - r.start)
@@ -143,10 +150,169 @@ impl AddrTable {
     }
 }
 
+/// The arena glue's hook for [`Miss::Unbound`] (vk-mem, WP-M10): makes the
+/// arena's Vulkan object (class A's lazy host import), publishes it with
+/// `Backend::add_arena`, and returns it; `None` if it can't. Called on the
+/// recording thread; must be idempotent (two threads can miss one arena at
+/// once: the second gets the first's object).
+pub type UnboundHook = Box<dyn Fn(ArenaId) -> Option<ArenaVk> + Send + Sync>;
+
+/// Card-handed addresses that resolved to nothing (Q5, rung 2: zero, or
+/// every one explained).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResolveStats {
+    /// No home at the address.
+    pub homeless: u64,
+    /// The range ran out of its home.
+    pub straddles: u64,
+    /// A home whose arena the hook couldn't bind (or no hook).
+    pub unbound: u64,
+    /// Arenas the hook bound.
+    pub bound: u64,
+}
+
+impl ResolveStats {
+    /// Misses of every kind (what rung 2 checks).
+    pub fn missed(&self) -> u64 {
+        self.homeless + self.straddles + self.unbound
+    }
+}
+
+/// Logged misses, at most (then counted only).
+const LOGGED_MISSES: u64 = 16;
+
+/// The resolve path every card-handed address takes (descriptors, root
+/// views, indirect arguments): [`AddrTable::resolve`] on the caller's
+/// snapshot, the unbound hook and one retry, and the miss counters.
+#[derive(Default)]
+pub struct Resolver {
+    hook: std::sync::OnceLock<UnboundHook>,
+    homeless: std::sync::atomic::AtomicU64,
+    straddles: std::sync::atomic::AtomicU64,
+    unbound: std::sync::atomic::AtomicU64,
+    bound: std::sync::atomic::AtomicU64,
+}
+
+impl Resolver {
+    /// Installs the arena glue's hook (once; `false` if one was already set).
+    pub fn set_hook(&self, hook: UnboundHook) -> bool {
+        self.hook.set(hook).is_ok()
+    }
+
+    /// `[addr, addr + len)` in `snap` (`len` `None`: open, as a root view).
+    /// On [`Miss::Unbound`] the hook binds the arena, which is put into
+    /// `snap` (copy on write) before one retry. Misses are counted, and the
+    /// first [`LOGGED_MISSES`] logged with the address's 4 GiB band.
+    pub fn resolve(
+        &self,
+        snap: &mut Arc<AddrTable>,
+        addr: u64,
+        len: Option<u64>,
+    ) -> std::result::Result<Resolved, Miss> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let look = |t: &AddrTable| match len {
+            Some(n) => t.resolve(addr, n),
+            None => t.resolve_open(addr),
+        };
+        let mut got = look(snap);
+        if let Err(Miss::Unbound(id, _)) = got
+            && let Some(vk) = self.hook.get().and_then(|h| h(id))
+        {
+            self.bound.fetch_add(1, Relaxed);
+            Arc::make_mut(snap).add_arena(id, vk);
+            got = look(snap);
+        }
+        if let Err(m) = got {
+            let n = match m {
+                Miss::Homeless(_) => &self.homeless,
+                Miss::Straddles(_) => &self.straddles,
+                Miss::Unbound(..) => &self.unbound,
+            };
+            n.fetch_add(1, Relaxed);
+            let s = self.stats();
+            if s.missed() <= LOGGED_MISSES {
+                eprintln!(
+                    "victory-vk: card address {addr:#x} (band {:#x}) resolved to nothing: {m:?}",
+                    addr >> 32
+                );
+            }
+        }
+        got
+    }
+
+    pub fn stats(&self) -> ResolveStats {
+        use std::sync::atomic::Ordering::Relaxed;
+        ResolveStats {
+            homeless: self.homeless.load(Relaxed),
+            straddles: self.straddles.load(Relaxed),
+            unbound: self.unbound.load(Relaxed),
+            bound: self.bound.load(Relaxed),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use ash::vk::Handle;
+
+    #[test]
+    fn vk_cpu_the_resolver_binds_unbound_arenas_once_and_counts_misses() {
+        // vk-mem's lazy class A (main 12-02) and the homeless counter (Q5).
+        let mut ranges = victory_mem::RangeTable::new();
+        let home = |id| Home {
+            class: Class::Section,
+            kind: Kind::CardOnly,
+            arena: ArenaId(id),
+            offset: 0,
+        };
+        ranges
+            .insert(Range::new(0x1_0000_0000, 0x1000), home(7))
+            .unwrap();
+        ranges
+            .insert(Range::new(0x2_0000_0000, 0x1000), home(8))
+            .unwrap();
+        let mut snap = Arc::new(AddrTable::new(Arc::new(ranges)));
+        let r = Resolver::default();
+        // No hook: unbound counts as a miss.
+        assert_eq!(
+            r.resolve(&mut snap, 0x1_0000_0010, Some(4)),
+            Err(Miss::Unbound(ArenaId(7), 0x1_0000_0010))
+        );
+        let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let c = calls.clone();
+        assert!(r.set_hook(Box::new(move |id| {
+            c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            (id == ArenaId(7)).then_some(ArenaVk {
+                buffer: vk::Buffer::from_raw(7),
+                address: 0x70_0000,
+                size: 0x1000,
+            })
+        })));
+        assert!(!r.set_hook(Box::new(|_| None)), "one hook");
+        let before = snap.clone();
+        let got = r.resolve(&mut snap, 0x1_0000_0010, None).unwrap();
+        assert_eq!((got.address, got.room), (0x70_0010, 0x1000 - 0x10));
+        // The caller's snapshot took the arena; other snapshots didn't.
+        assert!(r.resolve(&mut snap, 0x1_0000_0020, Some(4)).is_ok());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(before.resolve(0x1_0000_0010, 4).is_err());
+        // The hook can't bind 8; nothing at 3; 7's range runs out.
+        assert!(r.resolve(&mut snap, 0x2_0000_0000, Some(4)).is_err());
+        assert!(r.resolve(&mut snap, 0x3_0000_0000, None).is_err());
+        assert!(r.resolve(&mut snap, 0x1_0000_0FF0, Some(0x20)).is_err());
+        assert_eq!(
+            r.stats(),
+            ResolveStats {
+                homeless: 1,
+                straddles: 1,
+                unbound: 2,
+                bound: 1
+            }
+        );
+        assert_eq!(r.stats().missed(), 4);
+    }
+
     use victory_mem::{Class, Home, Kind};
 
     fn table() -> AddrTable {
@@ -234,9 +400,10 @@ mod tests {
         // Clones are independent snapshots.
         let mut c = b.clone();
         c.remove_arena(ArenaId(5)).unwrap();
-        assert!(
-            c.resolve(0x5_0000_8000, 4).is_err(),
-            "no Vulkan object: a miss"
+        assert_eq!(
+            c.resolve(0x5_0000_8000, 4),
+            Err(Miss::Unbound(ArenaId(5), 0x5_0000_8000)),
+            "a home without a Vulkan object: unbound, not homeless"
         );
         assert!(b.resolve(0x5_0000_8000, 4).is_ok());
         assert!(c.remove_arena(ArenaId(5)).is_err(), "removed twice");

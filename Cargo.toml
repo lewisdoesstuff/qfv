@@ -27,6 +27,7 @@ victory-pipeline = { path = "crates/victory-pipeline" }
 victory-game = { path = "crates/victory-game" }
 victory-mem = { path = "crates/victory-mem" }
 victory-vk = { path = "crates/victory-vk" }
+victory-decode = { path = "crates/victory-decode" }
 
 # External crates
 anyhow = "1.0.104"

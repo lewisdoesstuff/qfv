@@ -51,6 +51,9 @@ pub struct Backend {
     /// The address snapshot recorders read without a lock; rebuilt from
     /// `engine.ranges()` when its snapshot changes (review G1).
     pub addr: std::sync::RwLock<Arc<AddrTable>>,
+    /// Every card-handed address goes through it: the arena glue's
+    /// unbound hook (lazy class A) and the miss counters (Q5).
+    pub resolver: crate::addr::Resolver,
     pub heap: Heap,
     pub samplers: SamplerHeap,
     pub strides: StridesTable,
@@ -125,7 +128,12 @@ impl Backend {
         let heap = Heap::new(&dev, cfg.heap_slots)?;
         let samplers = SamplerHeap::new(&dev, cfg.sampler_slots, &cfg.cache_dir)?;
         let strides = StridesTable::new(&dev)?;
-        let layouts = Arc::new(Layouts::new(&dev, heap.set_layout, samplers.set_layout));
+        let layouts = Arc::new(Layouts::new(
+            &dev,
+            heap.set_layout,
+            samplers.set_layout,
+            heap.root_views.set_layout,
+        ));
         let cache = Arc::new(Cache::open(&cfg.cache_dir)?);
         let compile = CompilePool::new(&dev, layouts.clone(), cache.clone(), cfg.compile_threads)?;
         let staging = Arc::new(StagingRing::new(&dev, cfg.staging_slab, cfg.staging_slabs)?);
@@ -158,6 +166,7 @@ impl Backend {
             dev,
             engine,
             addr: std::sync::RwLock::new(Arc::new(addr)),
+            resolver: crate::addr::Resolver::default(),
             heap,
             samplers,
             strides,
@@ -202,6 +211,18 @@ impl Backend {
         t.remove_arena(id)?;
         *w = Arc::new(t);
         Ok(())
+    }
+
+    /// A card-handed address (descriptor, root view, indirect argument) in
+    /// the caller's snapshot `snap` (from [`Backend::addr`]); `len` `None`
+    /// for a root view (open). See [`crate::addr::Resolver::resolve`].
+    pub fn resolve(
+        &self,
+        snap: &mut Arc<AddrTable>,
+        addr: u64,
+        len: Option<u64>,
+    ) -> std::result::Result<crate::addr::Resolved, crate::addr::Miss> {
+        self.resolver.resolve(snap, addr, len)
     }
 
     pub fn addr(&self) -> Arc<AddrTable> {
