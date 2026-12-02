@@ -170,6 +170,20 @@ pub trait Protector: Send + Sync {
     fn protect(&self, ops: &[GuardOp]);
 }
 
+/// The host bytes of class B physical pages (xmem in victory-hle registers
+/// it; WP-M7b): each page through its section's own view, which is never
+/// protected. The backend reads fills and pushes and writes copy-backs only
+/// through this, never through title addresses: a mixed or card-owned page
+/// is no-access there, and a read on the submitting thread would fault into
+/// the engine's own handler.
+pub trait PageBytes: Send + Sync {
+    /// Runs `f` with each page's first byte, in `pages` order: `PAGE` bytes
+    /// from it are the page's bytes now, readable and writable, while none
+    /// of the pages' sections can go away (`None`: the page's section is
+    /// gone). `f` must not call into the engine or xmem.
+    fn with(&self, pages: &[PhysPage], f: &mut dyn FnMut(&[Option<std::ptr::NonNull<u8>>]));
+}
+
 pub struct Engine {
     pub pages: PageTable,
     pub log: WriteLog,
@@ -183,6 +197,7 @@ pub struct Engine {
     generation: AtomicU64,
     protector: OnceLock<Box<dyn Protector>>,
     copy_back: OnceLock<Box<dyn CopyBackExec>>,
+    page_bytes: OnceLock<Box<dyn PageBytes>>,
     /// Serialises guard-table changes with their protector calls (module doc).
     protect: Mutex<()>,
     carry: Mutex<Carry>,
@@ -213,6 +228,7 @@ impl Engine {
             generation: AtomicU64::new(0),
             protector: OnceLock::new(),
             copy_back: OnceLock::new(),
+            page_bytes: OnceLock::new(),
             protect: Mutex::new(()),
             carry: Mutex::new(Carry::default()),
             pushed: Mutex::new(Vec::new()),
@@ -487,6 +503,25 @@ impl Engine {
     /// Registers the backend's copy-back (S9). Once.
     pub fn set_copy_back(&self, c: Box<dyn CopyBackExec>) {
         let _ = self.copy_back.set(c);
+    }
+
+    /// Registers xmem's page bytes (WP-M7b). Once.
+    pub fn set_page_bytes(&self, b: Box<dyn PageBytes>) {
+        let _ = self.page_bytes.set(b);
+    }
+
+    /// Runs `f` with the host bytes of `pages` (see [`PageBytes`]). Without
+    /// a registered source (tests, before xmem attaches) every page is
+    /// `None`.
+    pub fn with_page_bytes(
+        &self,
+        pages: &[PhysPage],
+        f: &mut dyn FnMut(&[Option<std::ptr::NonNull<u8>>]),
+    ) {
+        match self.page_bytes.get() {
+            Some(b) => b.with(pages, f),
+            None => f(&vec![None; pages.len()]),
+        }
     }
 
     /// A CPU touch of `page` at `offset` faulted (xmem's handler, title
@@ -903,6 +938,46 @@ mod tests {
             }
             t => panic!("{t:?}"),
         }
+    }
+
+    #[test]
+    fn page_bytes_come_from_the_registered_source_in_order() {
+        let e = engine();
+        let mut seen = Vec::new();
+        e.with_page_bytes(&[pg(1), pg(2)], &mut |b| seen = b.to_vec());
+        assert_eq!(seen, vec![None, None]); // nothing registered yet
+        /// Page `n` of section 1 at `base + n * PAGE`; other sections gone.
+        struct Fake(usize);
+        impl PageBytes for Fake {
+            fn with(
+                &self,
+                pages: &[PhysPage],
+                f: &mut dyn FnMut(&[Option<std::ptr::NonNull<u8>>]),
+            ) {
+                let v: Vec<_> = pages
+                    .iter()
+                    .map(|p| {
+                        (p.section == SectionId(1)).then(|| {
+                            std::ptr::NonNull::new(
+                                (self.0 + p.page as usize * PAGE as usize) as *mut u8,
+                            )
+                            .unwrap()
+                        })
+                    })
+                    .collect();
+                f(&v)
+            }
+        }
+        e.set_page_bytes(Box::new(Fake(0x10_0000)));
+        let other = PhysPage {
+            section: SectionId(2),
+            page: 0,
+        };
+        e.with_page_bytes(&[pg(3), other, pg(0)], &mut |b| {
+            seen = b.to_vec();
+        });
+        let at = |a: usize| std::ptr::NonNull::new(a as *mut u8);
+        assert_eq!(seen, vec![at(0x13_0000), None, at(0x10_0000)]);
     }
 
     #[test]
