@@ -86,6 +86,8 @@ struct FakeCard {
     epoch_calls: AtomicU64,
     /// `target` finds nothing in a window that starts below this.
     target_floor: AtomicU64,
+    /// `defer`red closures with their epochs, run by [`FakeCard::pass`].
+    deferred: Mutex<Vec<(GpuEpoch, Box<dyn FnOnce() + Send>)>>,
 }
 
 impl FakeCard {
@@ -121,7 +123,18 @@ impl FakeCard {
             lock_violations: AtomicU64::new(0),
             epoch_calls: AtomicU64::new(0),
             target_floor: AtomicU64::new(0),
+            deferred: Mutex::new(Vec::new()),
         })
+    }
+
+    /// The card passes every epoch: runs what was `defer`red; how many.
+    fn pass(&self) -> usize {
+        let q = std::mem::take(&mut *self.deferred.lock().unwrap());
+        let n = q.len();
+        for (_, f) in q {
+            f();
+        }
+        n
     }
 
     /// Notes (and counts) a call that takes the submitter's lock in the
@@ -293,6 +306,10 @@ impl Card for FakeCard {
     fn retire(&self, handle: u64, last: GpuEpoch) {
         self.probe_state_lock();
         self.push(Op::Retire { handle, last });
+    }
+    fn defer(&self, last: GpuEpoch, f: Box<dyn FnOnce() + Send>) {
+        self.probe_state_lock();
+        self.deferred.lock().unwrap().push((last, f));
     }
     fn set_unbound_hook(&self, hook: UnboundHook) -> bool {
         self.hooked.store(true, Relaxed);
@@ -1902,16 +1919,26 @@ fn gpu_vk_arenas_import_and_bar_placement_on_the_real_backend() {
 // a fake address space and a fake "after the card" queue; the heap never
 // dereferences what it hands out.
 //
-// Phase 1: `vk_heap` is a stub, so all but the anchor are `#[ignore]`d and
-// fail on its `todo!()` when run with `--ignored`.
+// (Phase 1 ran them against a stub, `#[ignore]`d and failing; the body is in.)
 
 use crate::vk_heap::{self, Heap, Later, Path, Purpose, Route, Space};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum SpaceOp {
-    Reserve { len: u64, lowest: u64, highest: u64 },
-    Commit { at: u64, len: u64 },
-    Decommit { at: u64, len: u64 },
+    Reserve {
+        len: u64,
+        lowest: u64,
+        highest: u64,
+        watch: bool,
+    },
+    Commit {
+        at: u64,
+        len: u64,
+    },
+    Decommit {
+        at: u64,
+        len: u64,
+    },
 }
 
 /// An address space that hands out synthetic addresses, 64 KiB aligned,
@@ -1921,6 +1948,8 @@ struct FakeSpace {
     ops: Mutex<Vec<SpaceOp>>,
     refuse: AtomicBool,
     commit_fails: AtomicBool,
+    /// Pages the "CPU wrote": `take_dirty` hands out what lies in its range.
+    dirty: Mutex<Vec<(u64, u64)>>,
 }
 
 impl FakeSpace {
@@ -1930,10 +1959,12 @@ impl FakeSpace {
             ops: Mutex::new(Vec::new()),
             refuse: AtomicBool::new(false),
             commit_fails: AtomicBool::new(false),
+            dirty: Mutex::new(Vec::new()),
         })
     }
 
-    fn reserves(&self) -> Vec<(u64, u64, u64)> {
+    /// `(len, lowest, highest, watch)` of each reserve.
+    fn reserves(&self) -> Vec<(u64, u64, u64, bool)> {
         self.ops
             .lock()
             .unwrap()
@@ -1943,7 +1974,8 @@ impl FakeSpace {
                     len,
                     lowest,
                     highest,
-                } => Some((*len, *lowest, *highest)),
+                    watch,
+                } => Some((*len, *lowest, *highest, *watch)),
                 _ => None,
             })
             .collect()
@@ -1963,11 +1995,20 @@ impl FakeSpace {
 }
 
 impl Space for FakeSpace {
-    fn reserve(&self, len: u64, lowest: u64, highest: u64) -> Option<u64> {
+    fn take_dirty(&self, at: u64, len: u64, out: &mut Vec<(u64, u64)>) {
+        let mut d = self.dirty.lock().unwrap();
+        let (mine, rest): (Vec<_>, Vec<_>) = d
+            .drain(..)
+            .partition(|&(s, l)| s >= at && s + l <= at + len);
+        *d = rest;
+        out.extend(mine);
+    }
+    fn reserve(&self, len: u64, lowest: u64, highest: u64, watch: bool) -> Option<u64> {
         self.ops.lock().unwrap().push(SpaceOp::Reserve {
             len,
             lowest,
             highest,
+            watch,
         });
         if self.refuse.load(Relaxed) {
             return None;
@@ -2050,7 +2091,6 @@ fn high_band_today_a_rust_heap_address_is_homeless() {
 }
 
 #[test]
-#[ignore = "WP-M18: vk_heap is a stub (phase 1)"]
 fn high_band_an_allocation_lands_in_the_window_below_2_40() {
     let (heap, _arenas, _card, space, _later) = heap();
     let b = heap.alloc(BUF, ALIGN, Purpose::Buffer).expect("room");
@@ -2058,20 +2098,21 @@ fn high_band_an_allocation_lands_in_the_window_below_2_40() {
     assert_eq!(b.at % ALIGN, 0);
     assert_eq!(b.len, BUF);
     heap.alloc(0x1000, 16, Purpose::Other).expect("room");
+    heap.alloc(0x1000, 16, Purpose::Other).expect("room");
+    let (lo, hi, r) = (
+        vk_heap::REGION_LOWEST,
+        vk_heap::REGION_HIGHEST,
+        vk_heap::RESERVE,
+    );
     assert_eq!(
         space.reserves(),
-        vec![(
-            vk_heap::RESERVE,
-            vk_heap::REGION_LOWEST,
-            vk_heap::REGION_HIGHEST
-        )],
-        "the region is reserved once, in the window"
+        vec![(r, lo, hi, false), (r, lo, hi, true)],
+        "one region per purpose, once, in the window; only `Other` is write-watched"
     );
     assert!(heap.owns(b.at));
 }
 
 #[test]
-#[ignore = "WP-M18: vk_heap is a stub (phase 1)"]
 fn high_band_the_glue_homes_an_allocation_as_class_a_and_it_resolves() {
     let (heap, arenas, card, _space, _later) = heap();
     let b = heap.alloc(BUF, ALIGN, Purpose::Buffer).expect("room");
@@ -2109,7 +2150,6 @@ fn high_band_the_glue_homes_an_allocation_as_class_a_and_it_resolves() {
 }
 
 #[test]
-#[ignore = "WP-M18: vk_heap is a stub (phase 1)"]
 fn high_band_one_slab_is_imported_once_for_many_allocations() {
     let (heap, arenas, card, _space, _later) = heap();
     let blocks: Vec<_> = (0..100)
@@ -2125,7 +2165,6 @@ fn high_band_one_slab_is_imported_once_for_many_allocations() {
 }
 
 #[test]
-#[ignore = "WP-M18: vk_heap is a stub (phase 1)"]
 fn high_band_a_slab_is_committed_whole_so_it_never_regrows() {
     let (heap, arenas, card, space, _later) = heap();
     let first = heap.alloc(BUF, ALIGN, Purpose::Buffer).expect("room");
@@ -2153,7 +2192,6 @@ fn high_band_a_slab_is_committed_whole_so_it_never_regrows() {
 }
 
 #[test]
-#[ignore = "WP-M18: vk_heap is a stub (phase 1)"]
 fn high_band_buffer_and_other_allocations_do_not_share_slabs() {
     let (heap, arenas, card, _space, _later) = heap();
     let buf = heap.alloc(BUF, ALIGN, Purpose::Buffer).expect("room");
@@ -2181,7 +2219,6 @@ fn high_band_buffer_and_other_allocations_do_not_share_slabs() {
 }
 
 #[test]
-#[ignore = "WP-M18: vk_heap is a stub (phase 1)"]
 fn high_band_a_freed_block_is_not_reused_until_the_card_is_past_it() {
     let (heap, _arenas, _card, _space, later) = heap();
     let a = heap.alloc(BUF, ALIGN, Purpose::Buffer).expect("room");
@@ -2196,7 +2233,6 @@ fn high_band_a_freed_block_is_not_reused_until_the_card_is_past_it() {
 }
 
 #[test]
-#[ignore = "WP-M18: vk_heap is a stub (phase 1)"]
 fn high_band_a_freed_block_leaves_the_slab_home_in_place() {
     let (heap, _arenas, card, _space, later) = heap();
     let a = heap.alloc(BUF, ALIGN, Purpose::Buffer).expect("room");
@@ -2213,7 +2249,6 @@ fn high_band_a_freed_block_leaves_the_slab_home_in_place() {
 }
 
 #[test]
-#[ignore = "WP-M18: vk_heap is a stub (phase 1)"]
 fn high_band_a_big_block_has_its_own_home_and_it_goes_when_freed_and_reuse_is_not_stale() {
     let (heap, _arenas, card, space, later) = heap();
     let big = 16 * MIB;
@@ -2256,7 +2291,6 @@ fn high_band_a_big_block_has_its_own_home_and_it_goes_when_freed_and_reuse_is_no
 }
 
 #[test]
-#[ignore = "WP-M18: vk_heap is a stub (phase 1)"]
 fn high_band_a_foreign_free_is_refused() {
     let (heap, _arenas, card, _space, _later) = heap();
     assert!(!heap.free(0x2010fd50000), "a Rust heap address");
@@ -2266,13 +2300,16 @@ fn high_band_a_foreign_free_is_refused() {
     assert!(heap.free(a.at));
     assert!(!heap.free(a.at), "a double free");
     assert!(!heap.free(a.at + 0x10), "inside a block is not a block");
-    assert_eq!(heap.counters().foreign_frees, 3);
+    assert_eq!(
+        heap.counters().foreign_frees,
+        2,
+        "inside the region, not a live block; a Rust address is not counted"
+    );
     assert_eq!(heap.counters().frees, 1);
     assert_eq!(card.count(|_| true), 0, "the card was not touched");
 }
 
 #[test]
-#[ignore = "WP-M18: vk_heap is a stub (phase 1)"]
 fn high_band_fresh_blocks_say_so_and_reused_ones_do_not() {
     let (heap, _arenas, _card, _space, later) = heap();
     let a = heap.alloc(BUF, ALIGN, Purpose::Buffer).expect("room");
@@ -2290,7 +2327,6 @@ fn high_band_fresh_blocks_say_so_and_reused_ones_do_not() {
 }
 
 #[test]
-#[ignore = "WP-M18: vk_heap is a stub (phase 1)"]
 fn high_band_no_room_is_a_counted_refusal_not_a_panic() {
     let (heap, arenas, card, space, _later) = heap();
     space.refuse.store(true, Relaxed);
@@ -2310,7 +2346,6 @@ fn high_band_no_room_is_a_counted_refusal_not_a_panic() {
 }
 
 #[test]
-#[ignore = "WP-M18: vk_heap is a stub (phase 1)"]
 fn high_band_the_counters_follow_alloc_and_free() {
     let (heap, _arenas, _card, _space, later) = heap();
     let big = 16 * MIB;
@@ -2340,7 +2375,6 @@ fn high_band_the_counters_follow_alloc_and_free() {
 }
 
 #[test]
-#[ignore = "WP-M18: vk_heap is a stub (phase 1)"]
 fn high_band_only_what_the_card_can_name_is_routed_to_the_region() {
     assert_eq!(
         vk_heap::route(Path::XMemAllocDefault, true),
@@ -2370,7 +2404,6 @@ fn high_band_only_what_the_card_can_name_is_routed_to_the_region() {
 }
 
 #[test]
-#[ignore = "WP-M18: vk_heap is a stub (phase 1)"]
 fn high_band_threads_allocating_and_freeing_agree_with_the_counters() {
     let (heap, _arenas, _card, _space, later) = heap();
     let heap = Arc::new(heap);
@@ -2419,4 +2452,256 @@ fn high_band_threads_allocating_and_freeing_agree_with_the_counters() {
     let k = heap.counters();
     assert_eq!((k.allocs, k.frees), (240, 240));
     assert_eq!((k.live_bytes, k.pending_frees, k.foreign_frees), (0, 0, 0));
+}
+
+// ---- the CPU's writes (the engine's texture index) ----
+
+/// Under vk nothing else tells the engine the CPU wrote class A memory: the
+/// write watch over the `Other` region does, once per `ExecuteCommandLists`.
+#[test]
+fn high_band_the_cpus_writes_to_texture_memory_mark_the_textures_over_them() {
+    let (heap, _arenas, card, space, _later) = heap();
+    // Only `Other` is watched: with just a buffer there is nothing to read.
+    let buf = heap.alloc(BUF, ALIGN, Purpose::Buffer).expect("room");
+    space.dirty.lock().unwrap().push((buf.at, 0x1000));
+    assert_eq!(heap.harvest_writes(), 0);
+    space.dirty.lock().unwrap().clear();
+
+    let tex = heap.alloc(MIB, ALIGN, Purpose::Other).expect("room");
+    let id = victory_mem::TextureId(7);
+    card.engine()
+        .textures
+        .watch(id, Range::new(tex.at + 0x2000, 0x4000));
+    // The CPU wrote two pages inside the texture and one far away.
+    space
+        .dirty
+        .lock()
+        .unwrap()
+        .extend([(tex.at + 0x3000, 0x2000), (tex.at + 0x8_0000, 0x1000)]);
+    assert_eq!(heap.harvest_writes(), 3, "pages found");
+    let plan = card.engine().begin_submission(1, &[]);
+    assert_eq!(
+        plan.dirty_textures,
+        vec![(id, Range::new(tex.at + 0x3000, 0x2000))],
+        "the texture, with the part of the write inside it"
+    );
+    // The watch was reset: nothing new, nothing reported.
+    assert_eq!(heap.harvest_writes(), 0);
+    assert!(
+        card.engine()
+            .begin_submission(2, &[])
+            .dirty_textures
+            .is_empty()
+    );
+    let k = heap.counters();
+    assert_eq!(
+        (k.harvest_calls, k.harvest_runs, k.harvest_pages),
+        (1, 2, 3)
+    );
+}
+
+#[test]
+fn high_band_a_wait_for_the_card_goes_through_the_glue_and_runs_at_once_without_one() {
+    let (arenas, card) = attached();
+    let ran = Arc::new(AtomicBool::new(false));
+    let r = ran.clone();
+    arenas.after_latest(Box::new(move || r.store(true, Relaxed)));
+    assert!(!ran.load(Relaxed), "held for the card");
+    assert_eq!(card.lock_violations.load(Relaxed), 0);
+    assert_eq!(card.pass(), 1);
+    assert!(ran.load(Relaxed));
+    // No card yet: nothing was submitted, so nothing to wait for.
+    let alone = Arenas::new();
+    let r = Arc::new(AtomicBool::new(false));
+    let r2 = r.clone();
+    alone.after_latest(Box::new(move || r2.store(true, Relaxed)));
+    assert!(r.load(Relaxed));
+}
+
+/// The real OS side on Windows: a region reserved with `MEM_WRITE_WATCH`
+/// below 2^40, a slab committed in it, and the watch reading the CPU's
+/// writes. The glue and the engine are the fakes'.
+#[test]
+fn high_band_a_real_write_watched_slab_reports_what_the_cpu_wrote() {
+    let (arenas, card) = attached();
+    let later = Arc::new(FakeLater::default());
+    let cfg = vk_heap::Config {
+        reserve: 256 * MIB,
+        slab: 4 * MIB,
+        dedicated: MIB,
+    };
+    let heap = Heap::with_config(
+        arenas.clone(),
+        Arc::new(vk_heap::WinSpace),
+        later.clone(),
+        cfg,
+    );
+    let b = heap
+        .alloc(0x10_0000 / 2, ALIGN, Purpose::Other)
+        .expect("room");
+    assert!(b.at >= vk_heap::REGION_LOWEST && b.at < vk_heap::REGION_HIGHEST);
+    assert!(b.fresh);
+    let p = b.at as *mut u8;
+    // Commit alone leaves nothing dirty.
+    let after_commit = heap.harvest_writes();
+    // SAFETY: the block is committed memory of ours, 512 KiB.
+    unsafe {
+        assert!(
+            (0..b.len as usize)
+                .step_by(4096)
+                .all(|i| p.add(i).read() == 0)
+        );
+    }
+    // Reading a fresh page the first time may count as a write (a demand-zero
+    // page is mapped dirty): either way it is one report, and it resets.
+    let after_reads = heap.harvest_writes();
+    eprintln!("write watch: after commit {after_commit} pages, after first reads {after_reads}");
+    let id = victory_mem::TextureId(1);
+    card.engine().textures.watch(id, Range::new(b.at, b.len));
+    // Drain what the first touches marked, then nothing is pending.
+    card.engine().begin_submission(0, &[]);
+    assert_eq!(heap.harvest_writes(), 0);
+    // SAFETY: as above.
+    unsafe {
+        p.add(3 * 4096 + 5).write_volatile(1);
+        p.add(9 * 4096).write_volatile(2);
+        p.add(10 * 4096 + 4095).write_volatile(3);
+    }
+    assert_eq!(heap.harvest_writes(), 3, "three pages, two runs");
+    let plan = card.engine().begin_submission(1, &[]);
+    let got: Vec<_> = plan.dirty_textures.iter().map(|&(_, r)| r).collect();
+    assert_eq!(
+        got,
+        vec![
+            Range::new(b.at + 3 * 4096, 4096),
+            Range::new(b.at + 9 * 4096, 2 * 4096)
+        ]
+    );
+    assert_eq!(heap.harvest_writes(), 0, "the watch was reset");
+    // The slab is homed for the card all the same.
+    assert_eq!(card.lookup(b.at).expect("homed").1.class, Class::InPlace);
+    let k = heap.counters();
+    // The reads' report (when the OS counted them: one run of the block),
+    // then the three written pages.
+    assert_eq!(k.harvest_calls, 1 + u64::from(after_reads > 0));
+    assert_eq!(k.harvest_pages, after_reads + 3);
+}
+
+/// What victory-hle's `XMemAllocDefault`/`XMemFreeDefault` call under vk: the
+/// global heap over the real address space, the glue recording the block
+/// (no card yet: it is replayed when the engine exists). In a child with
+/// `VICTORY_BACKEND=vk` (the backend is chosen once per process).
+#[test]
+fn high_band_the_xmem_entry_points_take_the_title_heap_under_vk() {
+    if crate::backend::selected() != crate::backend::Backend::Vk {
+        crate::test_child::run_self_in_child(
+            &[("VICTORY_BACKEND", "vk")],
+            "the backend is chosen once per process",
+        );
+        return;
+    }
+    let at = crate::vk_heap_alloc(0x2_0000, 0x1_0000, 0x1234).expect("heap memory") as u64;
+    assert!(at >= vk_heap::REGION_LOWEST && at + 0x2_0000 <= vk_heap::REGION_HIGHEST);
+    assert_eq!(at % 0x1_0000, 0);
+    assert!(vk_heap::owns(at));
+    assert!(vk_heap::fresh_covers(at, 0x2_0000), "new pages: no zeroing");
+    // The glue recorded the slab as a committed class A reservation.
+    assert!(crate::vk_arenas::global().covers(at));
+    // SAFETY: the block is committed memory of ours.
+    unsafe { (at as *mut u32).write(7) };
+    assert!(crate::vk_heap_free(at as usize));
+    assert!(
+        !crate::vk_heap_free(at as usize),
+        "a second free is not ours"
+    );
+    assert!(!crate::vk_heap_free(0x2010fd50000), "a Rust heap address");
+    // The purpose a caller names reaches the allocation (buffer slabs and
+    // other slabs are different slabs).
+    let other = crate::vk_heap_alloc(0x1_0000, 0x1_0000, 0).expect("heap memory") as u64;
+    let buffer = vk_heap::with_purpose(Purpose::Buffer, || {
+        crate::vk_heap_alloc(0x1_0000, 0x1_0000, 0).expect("heap memory") as u64
+    });
+    assert!(other.abs_diff(buffer) >= vk_heap::SLAB, "two slabs");
+}
+
+/// Waits through the glue, as the global heap does.
+struct ViaGlue(Arc<Arenas>);
+
+impl Later for ViaGlue {
+    fn after_latest(&self, f: Box<dyn FnOnce() + Send>) {
+        self.0.after_latest(f);
+    }
+}
+
+#[test]
+#[ignore = "WP-M18: a card test, written but not yet run (rung 1 held the card)"]
+fn gpu_vk_heap_slabs_and_dedicated_blocks_import_on_the_real_backend() {
+    // The real `HostImport` over the heap's own memory (real `VirtualAlloc2`
+    // regions below 2^40): a buffer slab imports once however many buffers
+    // name it, a dedicated block has its own import, a freed dedicated block
+    // is homeless again. Prints the import times by size (the knob for the
+    // slab size).
+    crate::gate::card("vk_heap");
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = victory_vk::backend::Config {
+        vvl: false,
+        heap_slots: victory_vk::desc::TITLE_SLOTS,
+        sampler_slots: 4096,
+        compile_threads: 1,
+        cache_dir: dir.path().to_path_buf(),
+        staging_slab: 64 << 20,
+        staging_slabs: 2,
+        fence_slots: 64,
+    };
+    let backend: &'static victory_vk::backend::Backend =
+        Box::leak(Box::new(victory_vk::backend::Backend::new(&cfg).unwrap()));
+    let arenas = Arc::new(Arenas::new());
+    arenas.attach(Arc::new(BackendCard::new(backend)));
+    let heap = Heap::with_config(
+        arenas.clone(),
+        Arc::new(vk_heap::WinSpace),
+        Arc::new(ViaGlue(arenas.clone())),
+        vk_heap::Config {
+            reserve: GIB,
+            slab: 32 * MIB,
+            dedicated: 8 * MIB,
+        },
+    );
+    let timed = |at: u64, len: u64| {
+        let start = std::time::Instant::now();
+        let mut snap = backend.addr();
+        let got = backend.resolve(&mut snap, at, Some(len)).expect("resolves");
+        (got, start.elapsed())
+    };
+    let first = heap.alloc(BUF, ALIGN, Purpose::Buffer).expect("room");
+    let (got, t) = timed(first.at, 0x1000);
+    eprintln!("import of a 32 MiB slab: {t:?}");
+    assert!(got.room >= BUF);
+    for _ in 0..50 {
+        let b = heap.alloc(BUF, ALIGN, Purpose::Buffer).expect("room");
+        timed(b.at, BUF);
+    }
+    let c = arenas.counters();
+    assert_eq!((c.host_imports, c.host_import_bytes), (1, 32 * MIB));
+    // A dedicated block: its own import; sizes for the knob.
+    let mut dedicated = Vec::new();
+    for mib in [16u64, 64, 256] {
+        let b = heap.alloc(mib * MIB, ALIGN, Purpose::Buffer).expect("room");
+        let (_, t) = timed(b.at, 0x1000);
+        eprintln!("import of a {mib} MiB block: {t:?}");
+        dedicated.push(b);
+    }
+    let c = arenas.counters();
+    assert_eq!(
+        (c.host_imports, c.host_import_bytes),
+        (4, (32 + 16 + 64 + 256) * MIB)
+    );
+    // Freed, a dedicated block is homeless: nothing names it any more.
+    let gone = dedicated.pop().unwrap();
+    assert!(heap.free(gone.at));
+    let before = backend.resolver.stats().homeless;
+    let mut snap = backend.addr();
+    assert!(backend.resolve(&mut snap, gone.at, Some(0x1000)).is_err());
+    assert_eq!(backend.resolver.stats().homeless, before + 1);
+    assert_eq!(arenas.counters().host_imports, 3);
 }

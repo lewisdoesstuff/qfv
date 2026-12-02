@@ -263,6 +263,58 @@ pub fn vk_placeholder_refused(len: usize) {
     }
     let _ = len;
 }
+
+/// xmem's `XMemAllocDefault` (the general path, not the 32-bit one) under vk
+/// (WP-M18): `size` bytes aligned to `align` from the title heap, below 2^40
+/// and homed for the card; `None` under D3D12, or when the heap has no room
+/// (then xmem allocates as before and says so: [`vk_heap_fell_back`]).
+#[cfg(windows)]
+pub fn vk_heap_alloc(size: usize, align: usize, attributes: u64) -> Option<usize> {
+    #[cfg(feature = "vk")]
+    if vk_arenas::active() {
+        let purpose = vk_heap::purpose_now().unwrap_or(vk_heap::Purpose::Other);
+        let b = vk_heap::alloc(size as u64, align as u64, purpose)?;
+        vk_heap::note(
+            vk_heap::Probe::XMemAllocDefault,
+            size as u64,
+            b.at,
+            attributes,
+            true,
+        );
+        return Some(b.at as usize);
+    }
+    let _ = (size, align, attributes);
+    None
+}
+
+/// xmem: `XMemAllocDefault` under vk got `at` from the Rust heap (the title
+/// heap refused): noted for the probe.
+#[cfg(windows)]
+pub fn vk_heap_fell_back(size: usize, at: usize, attributes: u64) {
+    #[cfg(feature = "vk")]
+    if vk_arenas::active() {
+        vk_heap::note(
+            vk_heap::Probe::XMemAllocDefault,
+            size as u64,
+            at as u64,
+            attributes,
+            false,
+        );
+    }
+    let _ = (size, at, attributes);
+}
+
+/// xmem's `XMemFreeDefault`: `true` if `at` was a block of the title heap
+/// (freed here); `false`: free it as before.
+#[cfg(windows)]
+pub fn vk_heap_free(at: usize) -> bool {
+    #[cfg(feature = "vk")]
+    if vk_arenas::active() {
+        return vk_heap::free(at as u64);
+    }
+    let _ = at;
+    false
+}
 #[cfg(windows)]
 pub mod writeback;
 // The title's frame-latency limiter, replaced (VICTORY_TITLE_FRAMES; a

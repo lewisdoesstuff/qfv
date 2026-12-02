@@ -2857,9 +2857,10 @@ mod tests {
     // copy whose source is memory from the title heap (the region below 2^40, a class A slab),
     // the case run 1117 skipped ("no card home") when the source lay in the Rust heap. The
     // block is in the window, the card names it with no miss, the slab is imported once, the
-    // texels match, VVL clean. Phase 1: `vk_heap` is a stub; do not run until the lead says.
+    // texels match, VVL clean. Written with the body, not yet run (the card was busy): run it
+    // by name with `--ignored` through gpu-test.sh, then drop the `ignore`.
     #[test]
-    #[ignore = "WP-M18: vk_heap is a stub (phase 1); a card test, run only through gpu-test.sh when told"]
+    #[ignore = "WP-M18: a card test, written but not yet run (rung 1 held the card)"]
     fn gpu_vk_buffer_to_texture_copy_from_heap_memory() {
         const NAME: &str = "vklist::copies::tests::gpu_vk_buffer_to_texture_copy_from_heap_memory";
         if crate::backend::selected() != crate::backend::Backend::Vk {
