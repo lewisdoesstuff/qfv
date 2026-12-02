@@ -169,6 +169,8 @@ fn vk_gpu_flips_go_through_the_submitter_held_paced_and_after_a_remake() {
         &bytes[..4]
     );
 
+    f.vvl_check()
+        .unwrap_or_else(|e| panic!("after the six flips: {e}"));
     // Held: a flip behind a title value wait is not presented until it is met.
     let slot = b.fences.take(0).unwrap();
     b.submit
@@ -188,6 +190,8 @@ fn vk_gpu_flips_go_through_the_submitter_held_paced_and_after_a_remake() {
     }
     assert_eq!(b.submit.flips().0, flips0 + 7, "presented once released");
 
+    f.vvl_check()
+        .unwrap_or_else(|e| panic!("after the held flip: {e}"));
     // Out of date: the next present re-makes the swapchain, then flips.
     b.submit.mark_stale();
     let before = b.flip.lock().unwrap().as_ref().unwrap().extent();
@@ -198,6 +202,8 @@ fn vk_gpu_flips_go_through_the_submitter_held_paced_and_after_a_remake() {
     assert_eq!(b.flip.lock().unwrap().as_ref().unwrap().extent(), before);
     assert_eq!(b.submit.flips(), (flips0 + 8, errors0));
 
+    f.vvl_check()
+        .unwrap_or_else(|e| panic!("after the flip after the remake: {e}"));
     b.fences.give_back(slot, e, b.submit.retire());
     b.detach_window().unwrap();
     // SAFETY: detach idled the device; the image and memory are ours.
