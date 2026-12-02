@@ -197,6 +197,8 @@ struct FakeCard {
     retired_images: Mutex<Vec<(u64, GpuEpoch)>>,
     /// What `swap_begin`'s own uploads return as not done.
     begin_not_done: Mutex<Vec<u32>>,
+    /// What `prelude_queued` says (every image's creation transition).
+    prelude_queued: AtomicBool,
     /// Run once inside `swap_begin`, with nothing held (a release hook call
     /// that lands while phase 1 is under way).
     during_begin: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -234,6 +236,7 @@ impl FakeCard {
             retired_images: Mutex::new(Vec::new()),
             begin_not_done: Mutex::new(Vec::new()),
             during_begin: Mutex::new(None),
+            prelude_queued: AtomicBool::new(false),
         }
     }
 
@@ -398,6 +401,11 @@ impl TexCard for FakeCard {
         let at = self.log.lock().unwrap().len();
         self.watch_forgets.lock().unwrap().push((id, at));
         self.policy.forget(id);
+    }
+
+    fn prelude_queued(&self, _image: vk::Image) -> bool {
+        self.probe(false);
+        self.prelude_queued.load(Relaxed)
     }
 
     fn policy(&self) -> &victory_mem::resid::ResidencyPolicy {

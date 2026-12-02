@@ -55,8 +55,15 @@
 //! - No engine watch or policy entry is made or dropped: the texture keeps
 //!   both across swaps, so [`Residency::retire_replaced`] is not
 //!   [`crate::tex::retire`].
-//! - The creation prelude is not used: it flushes at the next title release,
-//!   after the copy.
+//! - The creation prelude is not used for the *new* image: it flushes at the
+//!   next title release, after the copy; the item transitions it itself. The
+//!   *old* image must already have had its creation transition recorded by a
+//!   batch: the caller (vk_tex's step) does not start a swap while
+//!   `Prelude::queued(old.image)` (it retries next step; any batch flushes the
+//!   prelude). A flushed prelude was handed to the card before `queued` said
+//!   so, so the item's `after` (read later) covers it. The item never records
+//!   the old image's transition itself: taking it out of the prelude raced a
+//!   batch's own flush (a list naming the image could run before the item).
 
 use std::sync::{Arc, Mutex};
 

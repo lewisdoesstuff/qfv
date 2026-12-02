@@ -863,10 +863,19 @@ fn gpu_vk_tex_residency_shrinks_and_grows_a_table_texture_through_the_real_card(
     unsafe { std::ptr::write_bytes(mem.ptr, 0x5a, size) };
     let vt = t.get_or_create(key(1), &d, address).expect("create");
     let id = vt.texture_id();
+    // Before any batch flushed the prelude the swap does not start (the
+    // card is not touched, nothing is pending), and the transition stays
+    // queued for the batch that owns it.
+    assert!(backend.prelude.queued(vt.texture().image));
+    assert!(matches!(t.start_swap(&*card, id, 2, 0), Started::Waits));
+    assert_eq!(t.pending_swaps(), 0);
+    assert!(backend.prelude.queued(vt.texture().image), "left alone");
+    assert_eq!(t.counters().swap_waits_prelude, 1);
     h.run_item(QueueKind::Graphics, GpuEpoch::default(), &mut |dev, cb| {
         backend.prelude.record(dev, cb)
     })
     .unwrap();
+    assert!(!backend.prelude.queued(vt.texture().image));
     let dirty = [(
         id,
         Range {
@@ -929,4 +938,59 @@ fn gpu_vk_tex_residency_shrinks_and_grows_a_table_texture_through_the_real_card(
     assert!(t.release(&key(1), || {}, || {}, || {}));
     victory_vk::platform::host_free(mem);
     invariant(&t.counters());
+}
+
+#[test]
+fn the_subresources_phase_one_left_not_done_are_counted() {
+    let (t, card) = setup();
+    let a = partial(&t, &card, 1, 2);
+    *card.begin_not_done.lock().unwrap() = vec![0, 1];
+    used(&t, &card, &a, 100);
+    t.residency_step(BIG);
+    assert_eq!(t.counters().swap_not_done, 2);
+}
+
+#[test]
+fn a_swap_waits_while_the_old_images_creation_transition_is_queued() {
+    // No batch has flushed the prelude: the old image is still UNDEFINED, so
+    // phase 1 does not start (the card is not called), the candidate stays,
+    // and the next step after a flush starts it.
+    let (t, card) = setup();
+    let a = partial(&t, &card, 1, 2);
+    card.prelude_queued.store(true, Relaxed);
+    used(&t, &card, &a, 100);
+    for n in 1..=3u64 {
+        assert_eq!(t.residency_step(BIG), StepReport::default());
+        assert!(begins(&card).is_empty());
+        assert_eq!((t.pending_swaps(), t.grow_candidates()), (0, 1));
+        assert_eq!(t.counters().swap_waits_prelude, n);
+    }
+    // Used again meanwhile: still one candidate (the flag was kept).
+    used(&t, &card, &a, 101);
+    assert_eq!(t.grow_candidates(), 1);
+    // A batch flushed it.
+    card.prelude_queued.store(false, Relaxed);
+    assert_eq!(t.residency_step(BIG).grows, 1);
+    assert_eq!(begins(&card).len(), 1);
+    assert_eq!(t.grow_candidates(), 0);
+    // And once grown and shrunk again it can be a candidate again (the flag
+    // was cleared when the swap started).
+    *card.reached_to.lock().unwrap() = e(10);
+    assert_eq!(t.residency_step(BIG).finished, 1);
+    assert_eq!(card.violations.load(Relaxed), 0);
+}
+
+#[test]
+fn a_shrink_waits_for_the_prelude_too() {
+    let (t, card) = setup();
+    let a = partial(&t, &card, 1, 0);
+    card.policy.stamp(&[a.texture_id()], 10);
+    card.policy
+        .stamp(&[partial(&t, &card, 2, 0).texture_id()], 300);
+    card.pressure.store(LEVEL0, Relaxed);
+    card.prelude_queued.store(true, Relaxed);
+    assert_eq!(t.residency_step(BIG), StepReport::default());
+    assert!(begins(&card).is_empty());
+    card.prelude_queued.store(false, Relaxed);
+    assert_eq!(t.residency_step(BIG).shrinks, 1);
 }

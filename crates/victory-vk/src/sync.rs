@@ -552,6 +552,21 @@ impl Prelude {
             });
     }
 
+    /// Whether `image`'s creation transition is still waiting for a
+    /// submission's prelude (WP-20b: a swap must not start from an image no
+    /// submission has transitioned). `false` means a batch has recorded it:
+    /// that happened under the submitter's lock, in a submission handed to the
+    /// card before this call returned, so an epoch read from `submitted()`
+    /// *after* it covers the transition. (Taking the transition over instead
+    /// raced a batch's own flush.)
+    pub fn queued(&self, image: vk::Image) -> bool {
+        self.items
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|i| matches!(i, PreludeItem::Image { image: q, .. } if *q == image))
+    }
+
     /// Images and fills waiting for the next submission.
     pub fn pending(&self) -> usize {
         self.items.lock().unwrap_or_else(|e| e.into_inner()).len()

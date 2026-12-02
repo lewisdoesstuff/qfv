@@ -385,6 +385,9 @@ pub(crate) trait TexCard: Send + Sync + 'static {
     ) -> Result<Vec<u32>, String>;
     /// `submit.handle().submitted()`: takes the submitter's lock.
     fn submitted(&self) -> GpuEpoch;
+    /// Whether `image`'s creation transition is still queued in the prelude
+    /// (no batch has recorded it): a swap waits (WP-20b).
+    fn prelude_queued(&self, image: vk::Image) -> bool;
     /// Stops the engine watching `id`'s title range and the residency
     /// policy tracking it (`engine.textures.forget`, `policy.forget`), at
     /// Release: the title memory may be freed and reused long before the
@@ -481,6 +484,9 @@ impl TexCard for BackendTexCard {
     }
     fn submitted(&self) -> GpuEpoch {
         self.backend.submit.handle().submitted()
+    }
+    fn prelude_queued(&self, image: vk::Image) -> bool {
+        self.backend.prelude.queued(image)
     }
     fn forget_watch(&self, id: TextureId) {
         self.backend.engine.textures.forget(id);
@@ -816,6 +822,12 @@ pub struct Counters {
     pub swaps_shrunk: u64,
     pub swaps_finished: u64,
     pub swaps_failed: u64,
+    /// Swaps put off because the old image's creation transition was still
+    /// queued in the prelude (retried at the next step).
+    pub swap_waits_prelude: u64,
+    /// Subresources phase 1 returned not done (the new image holds garbage
+    /// for them until the next release uploads them).
+    pub swap_not_done: u64,
     /// Steps that asked for the pressure and got 0 (no shrink was possible):
     /// with `pressure() = 0` until the budget feed exists, this is every step.
     pub pressure_zero_steps: u64,
@@ -828,6 +840,8 @@ struct Counts {
     swaps_shrunk: AtomicU64,
     swaps_finished: AtomicU64,
     swaps_failed: AtomicU64,
+    swap_waits_prelude: AtomicU64,
+    swap_not_done: AtomicU64,
     pressure_zero_steps: AtomicU64,
     created: AtomicU64,
     retired: AtomicU64,
@@ -901,6 +915,9 @@ enum Started {
     Yes,
     Failed,
     Skipped,
+    /// The old image's creation transition is still queued in the prelude: not
+    /// this step (any batch flushes it); the candidate stays.
+    Waits,
 }
 
 /// Frames a use stays "fresh" for a grow: the step asks `to_grow_among` for
@@ -1451,8 +1468,13 @@ impl Textures {
                         back.push(id); // still a candidate, flag kept
                         continue;
                     }
-                    self.clear_queued(id);
-                    match self.start_swap(card, id, to, 0) {
+                    let started = self.start_swap(card, id, to, 0);
+                    match started {
+                        // Not this step: still a candidate, flag kept.
+                        Started::Waits => {
+                            back.push(id);
+                            continue;
+                        }
                         Started::Yes => {
                             rep.grows += 1;
                             done += 1;
@@ -1463,6 +1485,7 @@ impl Textures {
                         }
                         Started::Skipped => {}
                     }
+                    self.clear_queued(id);
                 }
                 if !back.is_empty() {
                     lock(&self.resid).grow.extend(back);
@@ -1505,7 +1528,7 @@ impl Textures {
                                 rep.failed += 1;
                                 done += 1;
                             }
-                            Started::Skipped => {}
+                            Started::Skipped | Started::Waits => {}
                         }
                     }
                 }
@@ -1536,6 +1559,14 @@ impl Textures {
             return Started::Skipped;
         }
         let cur = vk.texture();
+        // The old image must have had its creation transition recorded by a
+        // batch (the prelude flushes at any release): that was handed to the
+        // card before this returns `false`, and `submitted()` (read inside
+        // `swap_begin`, after this) covers it.
+        if card.prelude_queued(cur.image) {
+            self.counts.swap_waits_prelude.fetch_add(1, Relaxed);
+            return Started::Waits;
+        }
         // Read before the card call (which reads `submitted()` inside): every
         // hook call numbered up to here is a release already handed, so its
         // uploads are in what the copy waits for.
@@ -1559,6 +1590,9 @@ impl Textures {
         match card.swap_begin(&cur, to) {
             Ok(swap) => {
                 let mut r = lock(&self.resid);
+                self.counts
+                    .swap_not_done
+                    .fetch_add(swap.not_done.len() as u64, Relaxed);
                 if let Some(p) = r.pending.iter_mut().find(|p| p.id == id) {
                     p.new = Some(swap.new);
                     p.e_copy = swap.e_copy;
@@ -1675,6 +1709,8 @@ impl Textures {
             swaps_shrunk: c.swaps_shrunk.load(Relaxed),
             swaps_finished: c.swaps_finished.load(Relaxed),
             swaps_failed: c.swaps_failed.load(Relaxed),
+            swap_waits_prelude: c.swap_waits_prelude.load(Relaxed),
+            swap_not_done: c.swap_not_done.load(Relaxed),
             pressure_zero_steps: c.pressure_zero_steps.load(Relaxed),
         }
     }
