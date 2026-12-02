@@ -831,15 +831,21 @@ impl Fixture {
 
     /// Waits (10 s) for `epoch` on every queue.
     pub fn wait(&self, epoch: GpuEpoch) {
-        assert!(
-            self.s
-                .backend
-                .submit
-                .handle()
-                .wait_epoch(epoch, 10 * SECOND)
-                .expect("wait_epoch"),
-            "epoch {epoch:?} not reached in 10 s"
-        );
+        let b = self.s.backend;
+        let h = b.submit.handle();
+        if !h.wait_epoch(epoch, 10 * SECOND).expect("wait_epoch") {
+            // What each timeline reached and what was handed (a card-side
+            // wait on a value nobody signals shows as completed < handed).
+            let done: Vec<_> = [QueueKind::Graphics, QueueKind::Compute, QueueKind::Transfer]
+                .iter()
+                .map(|&q| b.submit.timeline(q).completed(&b.dev))
+                .collect();
+            panic!(
+                "epoch {epoch:?} not reached in 10 s: completed {done:?}, handed {:?}, stats {:?}",
+                h.submitted(),
+                b.submit.stats()
+            );
+        }
     }
 
     /// Chains a release hook after the fixture's own (replaces an earlier

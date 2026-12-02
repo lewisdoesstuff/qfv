@@ -475,6 +475,14 @@ struct State {
     failed: Option<String>,
     /// The watcher has something new to look at.
     kick: bool,
+    /// Per queue: the last value actually given to Vulkan (a
+    /// `vkQueueSubmit2` that returned). The core's `handed` moves when a batch
+    /// is *planned*, so during a pump it already counts batches not yet
+    /// submitted, this one included. A remap's bind waits for readers: it
+    /// must wait on these, or it waits on the very batch that waits on its
+    /// bind (rung 0.5, 12-02: graphics 23 waited on transfer 9, which waited
+    /// on graphics 23).
+    sent: [u64; 3],
 }
 
 /// The epoch of value `v` on queue `qi`: `v` there, and what the other two
@@ -722,7 +730,13 @@ impl Shared {
         if let Some(mem) = &self.mem
             && !seen.is_empty()
         {
-            let State { core, lists, .. } = &mut *st;
+            let State {
+                core, lists, sent, ..
+            } = &mut *st;
+            debug_assert!(
+                sent[qi] < b.items[0].item.value,
+                "this batch is not given to Vulkan yet"
+            );
             let refs: Vec<&Recorded> = seen.iter().map(|id| &lists[id].rec).collect();
             let sems = [
                 self.tl[0].semaphore,
@@ -732,8 +746,10 @@ impl Shared {
             let transfer = self.queues.transfer;
             // The binds are flushed inside `before`, always signalling
             // (agreed 12-02), so the value is handed as soon as it is given.
+            let given = *sent;
             let mut reserve = || {
-                let readers = core.handed();
+                // What Vulkan has (never this batch: it waits on the bind).
+                let readers = given;
                 let t = core.transfer_value();
                 TransferSlot {
                     queue: transfer,
@@ -744,6 +760,10 @@ impl Shared {
                 }
             };
             let mut p = mem.before(dev, &refs, frame, &mut reserve)?;
+            if let Some(v) = p.binds_at {
+                // The bind went to Vulkan inside `before`.
+                sent[2] = v;
+            }
             mem.record(d, pre, &p);
             if let Some(h) = self.on_release.get() {
                 h(d, pre, &mut p);
@@ -846,6 +866,7 @@ impl Shared {
         unsafe { d.queue_submit2(self.queue(qi), &infos, vk::Fence::null()) }
             .map_err(|r| Error::vk("vkQueueSubmit2", r))?;
         let last = b.items[b.items.len() - 1].item.value;
+        st.sent[qi] = last;
         if let (Some(p), Some(mem)) = (prepared, &self.mem) {
             // Claimed at the lists' last reserved values (vk-mem 12-02: a
             // copy-back waits for every segment's writes); the release's
@@ -1452,6 +1473,7 @@ impl SubmitHandle {
             st.failed.get_or_insert_with(|| e.to_string());
             return Err(e);
         }
+        st.sent[qi] = value;
         let e = epoch_with(&st, qi, value);
         sh.retire_scratch(sc, e);
         st.kick = true;
