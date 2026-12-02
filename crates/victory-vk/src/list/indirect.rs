@@ -17,8 +17,10 @@
 //! **A ring slot** is [`RING_HEADER`] bytes (the clamped count, a u32, at
 //! offset 0) then `max_count` records at the title's stride. The call reads
 //! its count from the slot's start and its records from `+ RING_HEADER`,
-//! with `maxDrawCount` = `max_count`. Records past the clamped count are
-//! never written and never read.
+//! with `maxDrawCount` = `max_count`. Draw and mesh records past the clamped
+//! count are never written and never read; dispatch records past it are
+//! written empty, `(0, 0, 0)`, because a dispatch reads each record by itself
+//! (Vulkan has no counted dispatch; `Recorder::indirect` step 6).
 //!
 //! **Bounds** (the D3D12 path's, `victory-gpu/src/indirect.rs`):
 //! - draws: vertices or indices at most 2^24, instances at most
@@ -281,15 +283,16 @@ pub struct ClampRing {
 impl ClampRing {
     /// `bytes` of ring (`STORAGE_BUFFER | INDIRECT_BUFFER | TRANSFER_DST`).
     pub fn new(dev: &Device, bytes: u64) -> Result<ClampRing> {
-        let buffer = dev.buffer(
-            bytes,
-            vk::BufferUsageFlags::STORAGE_BUFFER
-                | vk::BufferUsageFlags::INDIRECT_BUFFER
-                | vk::BufferUsageFlags::TRANSFER_DST
-                | vk::BufferUsageFlags::TRANSFER_SRC,
-            vk::MemoryPropertyFlags::DEVICE_LOCAL,
-        )
-        .map_err(Error::Other)?;
+        let buffer = dev
+            .buffer(
+                bytes,
+                vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::INDIRECT_BUFFER
+                    | vk::BufferUsageFlags::TRANSFER_DST
+                    | vk::BufferUsageFlags::TRANSFER_SRC,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )
+            .map_err(Error::Other)?;
         Ok(ClampRing { buffer, used: 0 })
     }
 
@@ -410,8 +413,14 @@ mod tests {
         assert_eq!(rec(512, 1, 3), vec![101_456, 1, 1]);
         assert_eq!(
             rec(512, 2, 3),
-            vec![0xAAAA_AAAA; 3],
-            "past the count: never written"
+            vec![0; 3],
+            "a dispatch record past the count: empty (one dispatch per record)"
+        );
+        assert_eq!(rec(512, 3, 3), vec![0; 3]);
+        assert_eq!(
+            o[512 / 4 + RING_HEADER as usize / 4 + 4 * 3],
+            0xAAAA_AAAA,
+            "nothing past max_count"
         );
         // Mesh: one-dimensional, x at most 65,535.
         assert_eq!(o[768 / 4], 1);
@@ -421,15 +430,5 @@ mod tests {
         }
         p.destroy(dev);
         k.vvl_check().unwrap();
-    }
-
-    #[test]
-    #[ignore = "WP-10: not built yet (vk_gpu; t3-OK)"]
-    fn vk_gpu_indirect_dispatch_single_0x69_and_inline_clamp() {
-        // A dispatch writes an oversized group count, then DispatchSingle reads it:
-        // the inline clamp limits it; the same arguments written a submission
-        // earlier are clamped by the hoisted pass. (vk-lead writes the body
-        // with the recorder in, before WP-10 starts.)
-        todo!("WP-10")
     }
 }

@@ -36,6 +36,8 @@
 
 pub mod indirect;
 mod programs;
+#[cfg(test)]
+mod test_shaders;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -342,6 +344,13 @@ impl CmdArenaPool {
         lock(&self.free).push(a);
     }
 
+    /// The device's clamp program (WP-10): made at the first call and kept
+    /// (a failure is returned, and the next call tries again); destroyed by
+    /// `destroy`. The recorder's inline clamps and submit's batches use it.
+    pub fn clamp(&self, dev: &crate::device::Device) -> Result<&indirect::ClampProgram> {
+        todo!("WP-10")
+    }
+
     /// (arenas made, arenas free).
     pub fn counts(&self) -> (usize, usize) {
         (self.made.load(Ordering::Relaxed), lock(&self.free).len())
@@ -370,8 +379,12 @@ impl CmdArenaPool {
 /// A recorded list.
 pub struct Recorded {
     pub segments: Vec<Segment>,
-    /// Indirect arguments that need clamping, with where each may be clamped.
+    /// Every indirect call's clamp, in call order (inline ones are already
+    /// recorded in place; the hoisted ones are also in `hoisted`).
     pub clamps: Vec<ClampEntry>,
+    /// The hoisted clamps' table, which submit runs just before the list's
+    /// first segment (`ClampProgram::record_batch`); `None` when there are none.
+    pub hoisted: Option<HoistedClamps>,
     /// Ranges the list's commands write (UAV, copy, render destinations), for
     /// `victory_mem::OwnershipTable::note_gpu_write` at submit.
     pub gpu_writes: Vec<victory_mem::Range>,
@@ -383,6 +396,18 @@ pub struct Recorded {
     pub staged: Vec<Ticket>,
     /// The command memory, returned by the retire queue after the list ran.
     pub arena: CmdArena,
+}
+
+/// A list's hoisted clamps (WP-10): `rows` [`indirect::ClampRow`]s at
+/// `table` (host-visible memory of the list's arena, written at `finish`),
+/// the largest `max_count` among them being `most`. Submit records
+/// `ClampProgram::record_batch(table, rows, most)` after a barrier that makes
+/// earlier submissions' writes visible to compute reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HoistedClamps {
+    pub table: vk::DeviceAddress,
+    pub rows: u32,
+    pub most: u32,
 }
 
 /// Dirty bits of the shadowed dynamic state (what the next draw must emit).
@@ -1182,14 +1207,62 @@ impl Recorder {
         }
     }
 
-    /// One title ExecuteIndirect (1:1 `vkCmd*Indirect[Count]`; see [`indirect`]).
+    /// One title ExecuteIndirect (spec: vk-lead 12-02, for WP-10; the
+    /// contract and bounds are in [`indirect`]). `args` and `count_at` are
+    /// device addresses (the frontend resolved them and names their title
+    /// ranges with `note_named`); at most `max_count` records of `stride`
+    /// bytes.
+    ///
+    /// 1. `max_count == 0`: nothing (no slot, no entry).
+    /// 2. A slot of `max_count` records at `stride` from the arena's
+    ///    [`indirect::ClampRing`]s. The arena keeps a list of rings, made on
+    ///    demand at `max(1 MiB, the slot's bytes)`, used in order. A full ring
+    ///    moves on to the next one, and checkout resets them all. Pool
+    ///    `destroy` frees them.
+    /// 3. **Hoisted or inline.** Inline once the list has recorded, before
+    ///    this call, anything that may write memory or that orders it after
+    ///    other work: a dispatch, `dispatch_mesh`, an indirect dispatch or
+    ///    mesh call, a copy of any kind, a resolve, a clear, `write_value`,
+    ///    `write_timestamp`, or a `wait_value` (the args may come from the work
+    ///    the wait orders after). Draws don't count: a pixel-shader write
+    ///    feeding a later indirect call in the same list is not something the
+    ///    D3D12 path (`victory-gpu/src/indirect.rs`) guarded against, and
+    ///    hoisting keeps the render pass open. Otherwise the clamp is hoisted.
+    /// 4. **Inline:** end the pass; one `MemoryBarrier2` (`ALL_COMMANDS`
+    ///    `MEMORY_WRITE` → `COMPUTE_SHADER` `SHADER_READ`) so the clamp reads
+    ///    what the writers wrote (the title's own barrier only reaches the
+    ///    indirect stage); then `ClampProgram::record_inline`, which ends with
+    ///    its compute → indirect barrier. It binds its own pipeline and
+    ///    pushes its own block, so afterwards set the compute pipeline dirty,
+    ///    forget the compute heap layout and set `push_owner` to `None` (as
+    ///    `write_value` does).
+    /// 5. **Hoisted:** the entry's row goes into the arena's host-visible
+    ///    clamp table at `finish`, as [`Recorded::hoisted`] (the table grows
+    ///    as needed, like the rings, and is reset at checkout).
+    /// 6. The call reads the slot: count at `+0`, records at
+    ///    `+ RING_HEADER`.
+    ///    - `Draw`: `vkCmdDrawIndirectCount`, after `flush_graphics(false)`.
+    ///    - `DrawIndexed`: `vkCmdDrawIndexedIndirectCount`, after
+    ///      `flush_graphics(true)`.
+    ///    - `DispatchMesh`: `vkCmdDrawMeshTasksIndirectCountEXT`, after
+    ///      `flush_graphics(false)` (no mesh device: as `dispatch_mesh`).
+    ///    - `Dispatch` and `DispatchSingle`: Vulkan has no counted dispatch, so
+    ///      `max_count` `vkCmdDispatchIndirect`s, one per record, after
+    ///      `flush_compute`. The clamp program writes empty records
+    ///      `(0, 0, 0)` from the count up to `max_count` for these kinds.
+    ///
+    ///    `maxDrawCount` is `max_count`.
+    /// 7. The entry (with its `at`) goes into `clamps`, in call order.
+    ///
+    /// A failure (ring, table or clamp program) goes into `fail` like the
+    /// other calls' failures.
     pub fn indirect(
         &mut self,
         kind: Indirect,
-        args: (vk::Buffer, u64),
+        args: vk::DeviceAddress,
         stride: u32,
-        count: u32,
-        count_at: Option<(vk::Buffer, u64)>,
+        max_count: u32,
+        count_at: Option<vk::DeviceAddress>,
     ) {
         todo!("WP-10")
     }
@@ -1594,6 +1667,7 @@ impl Recorder {
         Ok(Recorded {
             segments: std::mem::take(&mut self.segments),
             clamps: std::mem::take(&mut self.clamps),
+            hoisted: None,
             gpu_writes,
             named,
             staged: std::mem::take(&mut self.staged),
@@ -2163,6 +2237,240 @@ mod tests {
                 assert!(drawn(&p, x, y), "({x},{y}): both halves, around the writes");
             }
         }
+        w.end(dev);
+        k.vvl_check().unwrap();
+    }
+
+    // ---- WP-10 (vk-lead, 12-02): `Recorder::indirect`. ----
+
+    /// The group counter's compute pipeline (`COUNT_GROUPS`: root UAV 0).
+    fn counter_pipeline(w: &World) -> Pipeline {
+        let root = RootLayout {
+            root_views: vec![(0, crate::shader::dxil::RootViewKind::Uav)],
+            ..Default::default()
+        };
+        let spirv = Arc::new(Spirv {
+            words: super::test_shaders::COUNT_GROUPS.to_vec(),
+            wave_size: 0,
+        });
+        w.pool.wait(w.pool.compute(spirv, root)).unwrap()
+    }
+
+    /// Runs `rec` as submit will: its hoisted clamps first (after the
+    /// barrier submit puts before them), then its segments.
+    fn run_clamped(w: &World, dev: &Device, rec: Recorded) {
+        if let Some(h) = rec.hoisted {
+            let clamp = w.arenas.clamp(dev).unwrap();
+            dev.once(|cb| {
+                let mb = [vk::MemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                    .dst_access_mask(vk::AccessFlags2::SHADER_READ)];
+                // SAFETY: recording outside a pass.
+                unsafe {
+                    dev.device.cmd_pipeline_barrier2(
+                        cb,
+                        &vk::DependencyInfo::default().memory_barriers(&mb),
+                    )
+                };
+                clamp.record_batch(&dev.device, cb, h.table, h.rows, h.most);
+            })
+            .unwrap();
+        }
+        w.run(dev, rec);
+    }
+
+    fn args_buffer(dev: &Device) -> Buf {
+        let b = dev
+            .buffer(
+                4096,
+                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+                host(),
+            )
+            .unwrap();
+        b.words().fill(0);
+        b
+    }
+
+    #[test]
+    #[ignore = "WP-10: not built yet (vk_gpu; t3-OK)"]
+    fn vk_gpu_indirect_dispatch_single_0x69_and_inline_clamp() {
+        // indirect.rs contract: a 0x69 (DispatchSingle) whose arguments a value
+        // write in the same list just made is clamped inline; one with nothing
+        // before it is hoisted (run by "submit" before the list); a wait_value
+        // makes the next one inline. Bounds: y and z at most 65,535.
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let w = world(dev, "indirect-0x69");
+        let count = counter_pipeline(&w);
+        let args = args_buffer(dev);
+        let cnt = args_buffer(dev);
+        let counter = || cnt.words()[0];
+
+        // 1. A writer before the call: inline.
+        let mut r = w.recorder(dev);
+        r.set_pipeline(&count);
+        r.set_root_view(Bind::Compute, Stage::Compute, 0, cnt.address);
+        r.write_value(ValueWrite {
+            address: 0x7000,
+            gpu: args.address,
+            value: 1 | (70_000u64 << 32),
+            wide: true,
+        });
+        r.write_value(ValueWrite {
+            address: 0x7008,
+            gpu: args.address + 8,
+            value: 1,
+            wide: false,
+        });
+        r.indirect(Indirect::DispatchSingle, args.address, 12, 1, None);
+        let rec = r.finish().unwrap();
+        assert_eq!(rec.clamps.len(), 1);
+        let e = rec.clamps[0];
+        assert_eq!(
+            (e.kind, e.args, e.stride, e.max_count, e.count_at, e.at),
+            (
+                Indirect::DispatchSingle,
+                args.address,
+                12,
+                1,
+                None,
+                indirect::ClampAt::Inline
+            ),
+            "after a value write: inline (indirect.rs: a writer before the call)"
+        );
+        assert_eq!(rec.hoisted, None, "nothing hoisted");
+        run_clamped(&w, dev, rec);
+        assert_eq!(
+            counter(),
+            65_535,
+            "y clamped to 65,535 (indirect.rs bounds)"
+        );
+
+        // 2. Nothing before the call: hoisted; after a wait_value: inline.
+        cnt.words()[0] = 0;
+        args.words()[..3].copy_from_slice(&[2, 1, 100_000]);
+        let mut r = w.recorder(dev);
+        r.set_pipeline(&count);
+        r.set_root_view(Bind::Compute, Stage::Compute, 0, cnt.address);
+        r.indirect(Indirect::DispatchSingle, args.address, 12, 1, None);
+        r.wait_value(ValueWait {
+            address: 0x7100,
+            comparison: 7,
+            reference: 0,
+            wide: false,
+        });
+        r.indirect(Indirect::DispatchSingle, args.address, 12, 1, None);
+        let rec = r.finish().unwrap();
+        assert_eq!(rec.segments.len(), 2);
+        let at: Vec<_> = rec.clamps.iter().map(|e| e.at).collect();
+        assert_eq!(
+            at,
+            vec![indirect::ClampAt::Hoisted, indirect::ClampAt::Inline],
+            "a wait_value orders the list after other work: inline after it"
+        );
+        assert_ne!(rec.clamps[0].ring, rec.clamps[1].ring, "a slot per call");
+        let h = rec.hoisted.expect("one hoisted clamp");
+        assert_eq!((h.rows, h.most), (1, 1));
+        run_clamped(&w, dev, rec);
+        // z clamped to 65,535: 2 x 65,535 groups, twice.
+        assert_eq!(counter(), 4 * 65_535);
+
+        dev.free(&args);
+        dev.free(&cnt);
+        w.end(dev);
+        k.vvl_check().unwrap();
+    }
+
+    #[test]
+    #[ignore = "WP-10: not built yet (vk_gpu; t3-OK)"]
+    fn vk_gpu_indirect_dispatch_count_empties_records_past_it_on_a_reused_arena() {
+        // Vulkan has no counted dispatch: one vkCmdDispatchIndirect per record
+        // up to max_count, and the clamp writes the records past the count
+        // empty. Run once with a count of 3 (the third record runs 50 groups),
+        // then again on the same arena and ring slot with a count of 2: the
+        // third record's stale 50 must not run.
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let w = world(dev, "indirect-count");
+        let count = counter_pipeline(&w);
+        let args = args_buffer(dev);
+        let cnt = args_buffer(dev);
+        // Records at stride 16 (a word past the arguments), count at 256.
+        args.words()[..12].copy_from_slice(&[2, 1, 1, 0, 3, 1, 1, 0, 50, 1, 1, 0]);
+        let count_at = args.address + 256;
+        let mut slots = Vec::new();
+        for (n, expect) in [(3u32, 55u32), (2, 5)] {
+            args.words()[64] = n;
+            cnt.words()[0] = 0;
+            let made = w.arenas.counts().0;
+            let mut r = w.recorder(dev);
+            r.set_pipeline(&count);
+            r.set_root_view(Bind::Compute, Stage::Compute, 0, cnt.address);
+            r.indirect(Indirect::Dispatch, args.address, 16, 3, Some(count_at));
+            let rec = r.finish().unwrap();
+            assert_eq!(rec.clamps[0].at, indirect::ClampAt::Hoisted);
+            assert_eq!(rec.clamps[0].count_at, Some(count_at));
+            assert_eq!(rec.hoisted.map(|h| (h.rows, h.most)), Some((1, 3)));
+            slots.push(rec.clamps[0].ring);
+            if n == 2 {
+                assert_eq!(w.arenas.counts().0, made, "the arena was reused");
+            }
+            run_clamped(&w, dev, rec);
+            assert_eq!(cnt.words()[0], expect, "count {n}");
+        }
+        assert_eq!(slots[0], slots[1], "the same ring slot both times");
+        dev.free(&args);
+        dev.free(&cnt);
+        w.end(dev);
+        k.vvl_check().unwrap();
+    }
+
+    #[test]
+    #[ignore = "WP-10: not built yet (vk_gpu; t3-OK)"]
+    fn vk_gpu_indirect_draw_count_hoisted_then_inline_after_a_copy() {
+        // Draws: vkCmdDrawIndirectCount from the slot. The first (left half,
+        // count 1 of 4) is hoisted: state setting and draws don't make a call
+        // inline. A copy then makes the second (right half) inline; the pass
+        // resumes with LOAD, so the left half stays drawn.
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let w = world(dev, "indirect-draw");
+        let args = args_buffer(dev);
+        // Draw records (3 vertices, 1 instance) at 0 and 64; a count of 1 at 128.
+        args.words()[..4].copy_from_slice(&[3, 1, 0, 0]);
+        args.words()[16..20].copy_from_slice(&[3, 1, 0, 0]);
+        args.words()[32] = 1;
+        let mut r = w.recorder(dev);
+        setup(&mut r, &w, 0);
+        r.draw(0, 0, 0, 0);
+        r.indirect(
+            Indirect::Draw,
+            args.address,
+            16,
+            4,
+            Some(args.address + 128),
+        );
+        r.copy_buffer((args.buffer, 1024), (args.buffer, 2048), 16);
+        r.set_scissors(&[half((W / 2) as i32)]);
+        r.indirect(Indirect::Draw, args.address + 64, 16, 1, None);
+        let rec = r.finish().unwrap();
+        let at: Vec<_> = rec.clamps.iter().map(|e| e.at).collect();
+        assert_eq!(
+            at,
+            vec![indirect::ClampAt::Hoisted, indirect::ClampAt::Inline],
+            "a draw before the call: still hoisted; a copy: inline"
+        );
+        assert_eq!(rec.hoisted.map(|h| (h.rows, h.most)), Some((1, 4)));
+        run_clamped(&w, dev, rec);
+        let p = w.pixels(dev);
+        for y in 0..H {
+            for x in 0..W {
+                assert!(drawn(&p, x, y), "({x},{y})");
+            }
+        }
+        dev.free(&args);
         w.end(dev);
         k.vvl_check().unwrap();
     }
