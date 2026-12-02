@@ -333,7 +333,9 @@ fn flip(b: &Backend, frame: u64, t: &Arc<VkTexture>) -> Option<GpuEpoch> {
         image: tex.image,
         extent,
         format: tex.format,
-        keep: Some(Box::new(t.clone())),
+        // The texture and the image this flip blits (WP-20b: a swap may
+        // replace the texture's image before the flip has run).
+        keep: Some(Box::new((t.clone(), tex.clone()))),
     };
     match b.present(frame as u32, src) {
         Ok(Presented::Queued(epoch)) => {
