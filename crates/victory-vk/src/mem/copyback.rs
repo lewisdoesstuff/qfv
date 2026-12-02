@@ -34,7 +34,7 @@ use victory_mem::PAGE;
 
 use crate::mem::sparse::SparsePool;
 use crate::mem::staging::{Direction, StagingRing, Ticket};
-use crate::submit::{QueueKind, SubmitHandle};
+use crate::submit::{QueueKind, SubmitHandle, WeakSubmitHandle};
 
 /// Ring pieces start on this boundary (as the release's).
 const ALIGN: u64 = 16;
@@ -44,10 +44,15 @@ const ALIGN: u64 = 16;
 /// the fetcher reports the failure first.
 const WAIT_NS: u64 = 8_000_000_000;
 
+/// The engine holds the registered `CopyBack`, so it holds neither the engine
+/// nor the submitter's shared state (which holds the engine, through the
+/// release and the title readers) alive: both are weak, upgraded per call. A
+/// failed upgrade means the backend is going away: `copy_back` returns false
+/// (the engine reports `Touch::Failed`).
 pub struct CopyBack {
-    submit: SubmitHandle,
+    submit: WeakSubmitHandle,
     staging: Arc<StagingRing>,
-    engine: Arc<victory_mem::Engine>,
+    engine: std::sync::Weak<victory_mem::Engine>,
     /// The sparse pool: which of its addresses show a page's backing. Locked
     /// only inside `run_item`'s record callback, so the order is always the
     /// submitter's lock, then this (as in `MemRelease::before`).
@@ -113,9 +118,9 @@ impl CopyBack {
     ) -> CopyBack {
         let pool = sparse.lock().unwrap_or_else(PoisonError::into_inner).buffer;
         CopyBack {
-            submit,
+            submit: submit.downgrade(),
             staging,
-            engine,
+            engine: Arc::downgrade(&engine),
             sparse,
             pool,
         }
@@ -127,7 +132,10 @@ impl victory_mem::guard::CopyBackExec for CopyBack {
         if plan.fetch.is_empty() {
             return true;
         }
-        let engine = &*self.engine;
+        let (Some(engine), Some(submit)) = (self.engine.upgrade(), self.submit.upgrade()) else {
+            return false;
+        };
+        let engine = &*engine;
         let ring = &*self.staging;
 
         // A page the card holds no backing for can't be copied from (or
@@ -290,10 +298,7 @@ impl victory_mem::guard::CopyBackExec for CopyBack {
                 (vk::PipelineStageFlags2::HOST, vk::AccessFlags2::HOST_READ),
             );
         };
-        let epoch = match self
-            .submit
-            .run_item(QueueKind::Graphics, plan.after, &mut record)
-        {
+        let epoch = match submit.run_item(QueueKind::Graphics, plan.after, &mut record) {
             Ok(e) => e,
             Err(_) => {
                 // Never submitted: the pieces are free.
@@ -309,7 +314,7 @@ impl victory_mem::guard::CopyBackExec for CopyBack {
             return false;
         }
         // No lock is held across the wait: this is a faulting title thread.
-        if !matches!(self.submit.wait_epoch(epoch, WAIT_NS), Ok(true)) {
+        if !matches!(submit.wait_epoch(epoch, WAIT_NS), Ok(true)) {
             // Submitted: the card may still use the pieces.
             ring.commit(&tickets, epoch);
             return false;
@@ -735,7 +740,6 @@ mod tests {
     /// that names the page itself needs its bytes: the plan is by physical
     /// page. The backing must still be reachable for the copy-back.
     #[test]
-    #[ignore = "WP-M13: the rebind leaves the backing with no pool address (copy_back finds no target)"]
     fn vk_gpu_a_card_owned_orphan_can_be_fetched_while_it_has_no_address() {
         let Some(k) = Kit::for_test() else { return };
         let (rig, sub, cb) = setup(k, 30);
@@ -772,7 +776,6 @@ mod tests {
     /// again and named: the card must show the CPU's current bytes. Today the
     /// push is skipped (no target) and the new bind shows the old fill.
     #[test]
-    #[ignore = "WP-M13: the push to an orphan is skipped and a later alias shows the stale backing"]
     fn vk_gpu_a_cpu_owned_orphan_follows_the_cpu_bytes_when_mapped_again() {
         let Some(k) = Kit::for_test() else { return };
         let rig = Rig::new(k, 32, RING, false);
@@ -816,7 +819,6 @@ mod tests {
     /// address again and claims the new page (unbacked: nothing), so the old
     /// page stays CPU-owned over the card's bytes.
     #[test]
-    #[ignore = "WP-M13: end_submission resolves the lists' writes after a remap that landed inside the release"]
     fn vk_gpu_a_remap_during_a_release_does_not_move_the_claim() {
         let Some(k) = Kit::for_test() else { return };
         let rig = Rig::new(k, 33, RING, false);
@@ -865,7 +867,6 @@ mod tests {
     /// `Weak<Engine>` in `CopyBack` alone leaves the loop through the shared
     /// state: the handle must be weak too.
     #[test]
-    #[ignore = "WP-M13: Engine -> CopyBack -> SubmitHandle -> Shared -> MemRelease -> Engine keeps the engine alive"]
     fn vk_gpu_dropping_the_engines_owners_frees_the_engine() {
         let Some(k) = Kit::for_test() else { return };
         let (rig, sub, cb) = setup(k, 34);

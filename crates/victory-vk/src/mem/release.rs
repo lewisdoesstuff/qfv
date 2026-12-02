@@ -42,8 +42,10 @@
 //!    the queue's reserved value for the **last** segment of those lists (it
 //!    may still be held) and the other queues' last values handed to Vulkan;
 //!    `commit_at` is the same with the value actually handed to Vulkan in this
-//!    step. Step 7: `engine.end_submission` with the lists' `gpu_writes` at
-//!    `claim_at`; at `commit_at`, `staging.commit` of this release's tickets
+//!    step. Step 7: `engine.end_submission_runs` with the lists' `gpu_writes`
+//!    as `before` resolved them (`Engine::take_binds_resolving`, in the same
+//!    hold of the page table's lock as the binds: a title `map` after that
+//!    must not move the claim) at `claim_at`; at `commit_at`, `staging.commit` of this release's tickets
 //!    (its own and [`Prepared::uploads`]), and `plan.free` backings and
 //!    overflow buffers through `Retire` (the free closure calls
 //!    `SparsePool::reclaim`). [`MemRelease::counters`] adds up every
@@ -135,6 +137,11 @@ pub struct Prepared {
     overflow: Vec<Buf>,
     /// The plan's freed backings (`Retire` → `SparsePool::reclaim`).
     free: Vec<Backing>,
+    /// The lists' `gpu_writes` as physical runs, resolved in the same hold of
+    /// the page table's lock as this release's binds (`Engine::
+    /// take_binds_resolving`): what the card writes through. `after` claims
+    /// these, not a later resolution of the addresses (WP-M13).
+    claims: Vec<PhysRange>,
 }
 
 /// One buffer-to-buffer copy into the pool.
@@ -370,7 +377,14 @@ impl MemRelease {
         // title thread's `map`/`unmap` after `take_binds` waits for the next
         // release, and the pool's own record of what is bound (not the
         // engine's alias list) says where each page's bytes show (Neon top 4).
-        let binds = engine.take_binds();
+        // The lists' card-written ranges resolve in the same hold of the page
+        // table's lock: a `map` after this is for the next release's binds,
+        // and the claim in `after` must not follow it (WP-M13).
+        let writes: Vec<Range> = lists
+            .iter()
+            .flat_map(|l| l.gpu_writes.iter().copied())
+            .collect();
+        let (binds, claims) = engine.take_binds_resolving(&writes);
         counters.binds = binds.len() as u64;
         // The pushed pages' backings (runs come sorted by page: one lookup
         // per page; a page whose section just went has none).
@@ -539,6 +553,7 @@ impl MemRelease {
             tickets: sink.tickets,
             overflow: sink.overflow,
             free: plan.free.into_iter().map(|(_, b)| b).collect(),
+            claims,
         })
     }
 
@@ -595,7 +610,8 @@ impl MemRelease {
     /// Step 3 of the module doc, once the release is submitted.
     ///
     /// - `claim_at`: the epoch of the lists' last reserved value (it may still
-    ///   be held): `engine.end_submission` claims `gpu_writes` from it. A
+    ///   be held): `engine.end_submission_runs` claims `before`'s resolved
+    ///   `gpu_writes` ([`Prepared::claims`]) from it. A
     ///   claim takes the later epoch, so a list released in several steps may
     ///   call this once per step.
     /// - `commit_at`: the epoch of what was handed to Vulkan in this step
@@ -610,11 +626,10 @@ impl MemRelease {
         commit_at: GpuEpoch,
         retire: &Retire,
     ) {
-        let writes: Vec<Range> = lists
-            .iter()
-            .flat_map(|l| l.gpu_writes.iter().copied())
-            .collect();
-        self.engine.end_submission(&writes, claim_at);
+        // The claim follows the binds `before` took (its `claims`), not the
+        // page table as it is now.
+        let _ = lists;
+        self.engine.end_submission_runs(&p.claims, claim_at);
         let mut tickets = p.tickets;
         tickets.extend_from_slice(&p.uploads);
         if !tickets.is_empty() {
