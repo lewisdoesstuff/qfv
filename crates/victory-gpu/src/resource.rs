@@ -987,6 +987,11 @@ pub(crate) struct HostTexture {
 
 #[cfg(windows)]
 impl HostTexture {
+    /// Whether it is a target's copy on the pool of physical pages.
+    pub(crate) fn is_pooled(&self) -> bool {
+        self.pooled.is_some()
+    }
+
     /// Its tiles of the pool of physical pages, if it is on it.
     pub(crate) fn pooled(&self) -> Option<&crate::alias_targets::Pooled> {
         self.pooled.as_ref()
@@ -3778,6 +3783,16 @@ impl Drop for Resource {
         #[cfg(feature = "vk")]
         if self.desc.dimension != BUFFER && crate::vk_tex::active() {
             let at = std::ptr::from_ref::<Resource>(self) as usize;
+            // No D3D12 host copy is made under vk, so none is on the pool.
+            debug_assert!(
+                !self
+                    .host
+                    .made
+                    .get_mut()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .is_some_and(|(h, _)| h.is_pooled())
+            );
             crate::vk_tex::register();
             crate::vk_tex::global().release(
                 &crate::vk_tex::TexKey::Resource(at),
