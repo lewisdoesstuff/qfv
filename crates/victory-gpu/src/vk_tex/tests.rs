@@ -1,0 +1,1468 @@
+//! P2b phase 1: the tests pin the spec (victory-notes/vk/p2-design-2026-12-02.md
+//! D2-D4 and "vk-lead's answers"; p2-memory-research §2-4; frontend-surface
+//! §3.7 R01-R09), not an implementation. Every test of the body is
+//! `#[ignore = "P2b: …"]` and fails on `todo!("P2b")` until phase 2; they
+//! look at the card's calls, the lookups and the counters, never at private
+//! state beyond the locks the spec names (`table`, the dead queue's `q`) and
+//! the id counter.
+//!
+//! CPU only: [`FakeCard`] stands in for the backend. It logs every call,
+//! keeps the locks the real backend has (the submitter's `st`, `images`,
+//! `views`, the addr `RwLock`, the arena glue's state) and takes them in the
+//! calls that take them there, so a test that holds them while running code
+//! that must not need them finds a deadlock (the `within` watchdog). The
+//! `gpu_` tests use the real backend.
+//!
+//! Build: `rbuild.sh <wt> F:/victory-target/<x> tests --features victory-gpu/vk`.
+//! CPU set: the exe with `--skip ::gpu_ --skip ::warp_ --skip ::serial_`
+//! after wait-quiet; the P2b tests with `--ignored`.
+
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Barrier, Mutex, RwLock, Weak};
+use std::time::Duration;
+
+use victory_decode::texture::{Desc, source_layout};
+
+use super::*;
+
+const MIB: u64 = 1 << 20;
+/// Title addresses below the pool window (class A): `addr(n)`.
+const A: u64 = 0x2_0000_0000;
+
+fn addr(n: u64) -> u64 {
+    A + n * 0x1000_0000
+}
+
+fn e(n: u64) -> GpuEpoch {
+    GpuEpoch([n, n + 1, n + 2])
+}
+
+// ---- descriptions (the decode tests' helpers) ----
+
+const TEXTURE_2D: u32 = 3;
+const TEXTURE_3D: u32 = 4;
+const RENDER_TARGET: u32 = 1;
+const DEPTH: u32 = 2;
+const RGBA8: u32 = 28;
+
+/// A 2-D texture in the library's pick of layout.
+fn plain(width: u64, height: u32, format: u32, mips: u16) -> Desc {
+    Desc {
+        dimension: TEXTURE_2D,
+        alignment: 0,
+        width,
+        height,
+        depth_or_array_size: 1,
+        mip_levels: mips,
+        format,
+        sample_count: 1,
+        layout: 0,
+        flags: 0,
+    }
+}
+
+/// A 2-D RGBA8 array in an explicit swizzle mode.
+fn array(side: u64, layers: u16, mips: u16, mode: u32) -> Desc {
+    Desc {
+        depth_or_array_size: layers,
+        layout: 0x100 | mode,
+        ..plain(side, side as u32, RGBA8, mips)
+    }
+}
+
+/// A 3-D RGBA8 texture in an explicit swizzle mode.
+fn volume(side: u32, depth: u16, mips: u16, mode: u32) -> Desc {
+    Desc {
+        dimension: TEXTURE_3D,
+        depth_or_array_size: depth,
+        layout: 0x100 | mode,
+        ..plain(u64::from(side), side, RGBA8, mips)
+    }
+}
+
+fn buffer(bytes: u64) -> Desc {
+    Desc {
+        dimension: 1,
+        height: 1,
+        format: 0,
+        ..plain(bytes, 1, 0, 1)
+    }
+}
+
+// ---- the fake card ----
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Op {
+    Create(TextureId),
+    Submitted,
+    Retire { id: TextureId, last: GpuEpoch },
+    Upload { id: TextureId, subs: Vec<u32> },
+    // The frontend's own steps, logged by the tests' closures.
+    ForgetDescriptors,
+    FreeTitleMemory,
+}
+
+struct FakeCard {
+    log: Mutex<Vec<Op>>,
+    // The backend's locks, taken by the calls that take them there:
+    // `st` by `submitted`, `images` by create and retire, `views` by retire,
+    // the addr `RwLock` and the arena glue's state by nothing here (a test
+    // holds them to show the code under test needs none).
+    st: Mutex<()>,
+    images: Mutex<()>,
+    views: Mutex<()>,
+    addr: RwLock<()>,
+    arena_state: Mutex<()>,
+    /// The table under test, for the lock probe.
+    textures: Mutex<Weak<Textures>>,
+    /// Calls made while this thread held `table` or the dead queue's lock.
+    violations: AtomicU64,
+    /// What `submitted()` says.
+    epoch: Mutex<GpuEpoch>,
+    create_delay: Mutex<Duration>,
+    /// `create` waits while this is set (after it set `creating`).
+    hold_create: AtomicBool,
+    creating: AtomicBool,
+    creates: AtomicU64,
+    fail_create: AtomicBool,
+    /// What `record_upload` returns as not done.
+    not_done: Mutex<Vec<u32>>,
+    /// While set, `submitted()` checks that this key and id are out of
+    /// every lookup (release step 1 before step 2).
+    expect_gone: Mutex<Option<(TexKey, TextureId)>>,
+}
+
+impl FakeCard {
+    fn new() -> FakeCard {
+        FakeCard {
+            log: Mutex::new(Vec::new()),
+            st: Mutex::new(()),
+            images: Mutex::new(()),
+            views: Mutex::new(()),
+            addr: RwLock::new(()),
+            arena_state: Mutex::new(()),
+            textures: Mutex::new(Weak::new()),
+            violations: AtomicU64::new(0),
+            epoch: Mutex::new(e(1)),
+            create_delay: Mutex::new(Duration::ZERO),
+            hold_create: AtomicBool::new(false),
+            creating: AtomicBool::new(false),
+            creates: AtomicU64::new(0),
+            fail_create: AtomicBool::new(false),
+            not_done: Mutex::new(Vec::new()),
+            expect_gone: Mutex::new(None),
+        }
+    }
+
+    fn push(&self, op: Op) {
+        self.log.lock().unwrap().push(op);
+    }
+
+    fn log(&self) -> Vec<Op> {
+        self.log.lock().unwrap().clone()
+    }
+
+    fn set_epoch(&self, n: u64) {
+        *self.epoch.lock().unwrap() = e(n);
+    }
+
+    /// Counts a call made while this thread holds `table` (and, unless
+    /// `hook`, the dead queue's lock): every card call must be made with
+    /// nothing held. The hook's `record_upload` is the one call that may be
+    /// made while a test holds the dead queue's lock on purpose.
+    fn probe(&self, hook: bool) {
+        if let Some(t) = self.textures.lock().unwrap().upgrade() {
+            if matches!(t.table.try_lock(), Err(std::sync::TryLockError::WouldBlock)) {
+                self.violations.fetch_add(1, Relaxed);
+            }
+            if !hook
+                && matches!(
+                    t.dead.q.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                )
+            {
+                self.violations.fetch_add(1, Relaxed);
+            }
+        }
+    }
+}
+
+fn null_place() -> victory_vk::mem::image_arena::ImagePlace {
+    victory_vk::mem::image_arena::ImagePlace {
+        memory: vk::DeviceMemory::null(),
+        offset: 0,
+        size: 0,
+        block: 0,
+    }
+}
+
+impl TexCard for FakeCard {
+    fn create(&self, id: TextureId, desc: &tex::TextureDesc) -> Result<tex::Texture, String> {
+        self.probe(false);
+        self.creating.store(true, Relaxed);
+        let delay = *self.create_delay.lock().unwrap();
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+        while self.hold_create.load(Relaxed) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // As `tex::create`: the image arena's lock.
+        let _images = self.images.lock().unwrap();
+        self.creates.fetch_add(1, Relaxed);
+        if self.fail_create.load(Relaxed) {
+            return Err("no memory".into());
+        }
+        self.push(Op::Create(id));
+        Ok(tex::Texture {
+            id,
+            image: vk::Image::null(),
+            format: vk::Format::R8G8B8A8_UNORM,
+            desc: desc.clone(),
+            place: null_place(),
+        })
+    }
+
+    fn retire(&self, t: tex::Texture, last: GpuEpoch) {
+        self.probe(false);
+        // As `tex::retire`: views, then the arena.
+        let _views = self.views.lock().unwrap();
+        let _images = self.images.lock().unwrap();
+        self.push(Op::Retire { id: t.id, last });
+    }
+
+    fn record_upload(
+        &self,
+        _rec: &Rec<'_>,
+        t: &tex::Texture,
+        subresources: &[u32],
+        tickets: &mut Vec<Ticket>,
+    ) -> Result<Vec<u32>, String> {
+        // Called under the submitter's lock, and (by the hook rule) with the
+        // table's lock already let go.
+        self.probe(true);
+        self.push(Op::Upload {
+            id: t.id,
+            subs: subresources.to_vec(),
+        });
+        tickets.push(Ticket(1000 + u64::from(t.id.0)));
+        Ok(self.not_done.lock().unwrap().clone())
+    }
+
+    fn submitted(&self) -> GpuEpoch {
+        // Takes the submitter's lock, as the real one.
+        let _st = self.st.lock().unwrap();
+        self.probe(false);
+        if let Some((key, id)) = *self.expect_gone.lock().unwrap()
+            && let Some(t) = self.textures.lock().unwrap().upgrade()
+        {
+            match t.table.try_lock() {
+                Ok(table) => {
+                    if table.slots.contains_key(&key) || table.by_id.contains_key(&id) {
+                        self.violations.fetch_add(1, Relaxed);
+                    }
+                }
+                Err(_) => {
+                    self.violations.fetch_add(1, Relaxed);
+                }
+            }
+        }
+        self.push(Op::Submitted);
+        *self.epoch.lock().unwrap()
+    }
+}
+
+fn setup() -> (Arc<Textures>, Arc<FakeCard>) {
+    let card = Arc::new(FakeCard::new());
+    let t = Arc::new(Textures::new());
+    *card.textures.lock().unwrap() = Arc::downgrade(&t);
+    assert!(t.attach(card.clone()));
+    (t, card)
+}
+
+/// A 256x256 RGBA8 texture of two mips (class A source at `addr(n)`).
+fn make(t: &Textures, n: u64) -> Arc<VkTexture> {
+    t.get_or_create(
+        TexKey::Resource(n as usize),
+        &plain(256, 256, RGBA8, 2),
+        addr(n),
+    )
+    .expect("create")
+}
+
+fn key(n: u64) -> TexKey {
+    TexKey::Resource(n as usize)
+}
+
+/// Title bytes of subresource `i` of `t`.
+fn sub_range(t: &VkTexture, i: usize) -> Range {
+    let s = t.texture().desc.source.as_ref().expect("a source");
+    let (off, len) = s.subresources[i];
+    Range {
+        start: s.address + off,
+        end: s.address + off + len,
+    }
+}
+
+fn rec() -> Rec<'static> {
+    Rec {
+        device: None,
+        cb: vk::CommandBuffer::null(),
+    }
+}
+
+/// Runs `f` on another thread and fails the test if it does not return:
+/// it needed a lock the test is holding.
+fn within<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    match rx.recv_timeout(Duration::from_secs(10)) {
+        Ok(v) => v,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            panic!("blocked for 10 s, it took a lock it must not: {what}")
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panic!("panicked: {what}"),
+    }
+}
+
+fn invariant(c: &Counters) {
+    assert_eq!(
+        c.created,
+        c.live + c.dead_depth + c.retired,
+        "created = live + dead + retired: {c:?}"
+    );
+}
+
+// ---- conversion (D3) ----
+
+#[test]
+#[ignore = "P2b: texture_desc is todo"]
+fn conversion_2d_chain_takes_the_layouts_mips_and_source() {
+    // 256x256 RGBA8, the library's 4 KiB pick, mips 0: the full chain.
+    let d = plain(256, 256, RGBA8, 0);
+    let (td, why) = texture_desc(&d, A).unwrap();
+    let s = source_layout(&d).unwrap();
+    assert_eq!(why, None);
+    assert_eq!(td.dxgi, RGBA8);
+    assert_eq!(td.image_type, vk::ImageType::TYPE_2D);
+    assert_eq!(
+        td.extent,
+        vk::Extent3D {
+            width: 256,
+            height: 256,
+            depth: 1
+        }
+    );
+    assert_eq!((td.mips, td.layers), (9, 1), "mips 0 resolves to the chain");
+    assert_eq!(td.samples, vk::SampleCountFlags::TYPE_1);
+    let src = td.source.expect("a plain sampled texture has a source");
+    assert_eq!((src.address, src.tiling), (A, s.swizzle));
+    assert_eq!(src.subresources, s.subresources);
+    assert_eq!(src.subresources.len(), 9);
+    // An explicit count is kept, with that many subresources.
+    let (td, _) = texture_desc(&plain(256, 256, RGBA8, 3), A).unwrap();
+    assert_eq!(td.mips, 3);
+    assert_eq!(td.source.unwrap().subresources.len(), 3);
+    // 1-D: height 1 whatever the layout says.
+    let one_d = Desc {
+        dimension: 2,
+        ..plain(128, 1, RGBA8, 1)
+    };
+    let (td, _) = texture_desc(&one_d, A).unwrap();
+    assert_eq!(td.image_type, vk::ImageType::TYPE_1D);
+    assert_eq!(
+        (td.extent.width, td.extent.height, td.extent.depth),
+        (128, 1, 1)
+    );
+}
+
+#[test]
+#[ignore = "P2b: texture_desc is todo"]
+fn conversion_array_has_layers_times_mips_subresources() {
+    let d = array(128, 4, 3, 5);
+    let (td, why) = texture_desc(&d, A).unwrap();
+    assert_eq!(why, None);
+    assert_eq!((td.layers, td.mips, td.extent.depth), (4, 3, 1));
+    let src = td.source.unwrap();
+    // `layer * mips + mip`, as source_layout lays them out.
+    assert_eq!(src.subresources, source_layout(&d).unwrap().subresources);
+    assert_eq!(src.subresources.len(), 12);
+}
+
+#[test]
+#[ignore = "P2b: texture_desc is todo"]
+fn conversion_cube_is_six_square_layers_of_a_2d_image() {
+    let d = array(128, 6, 8, 5);
+    let (td, why) = texture_desc(&d, A).unwrap();
+    assert_eq!(why, None);
+    // What `tex::create` turns into a cube-compatible image.
+    assert_eq!(td.image_type, vk::ImageType::TYPE_2D);
+    assert_eq!(td.samples, vk::SampleCountFlags::TYPE_1);
+    assert_eq!(td.layers, 6);
+    assert_eq!(td.extent.width, td.extent.height);
+    assert_eq!(td.source.unwrap().subresources.len(), 48);
+    // Two cubes: twelve layers.
+    let (td, _) = texture_desc(&array(128, 12, 2, 5), A).unwrap();
+    assert_eq!(td.layers, 12);
+}
+
+#[test]
+#[ignore = "P2b: texture_desc is todo"]
+fn conversion_depth_render_target_and_msaa_have_no_source_not_addressable() {
+    // The library's own pick for depth is an XOR mode; so is a render
+    // target's, and so is anything multisampled.
+    let depth = Desc {
+        flags: DEPTH,
+        ..plain(256, 256, 40, 1)
+    };
+    let (td, why) = texture_desc(&depth, A).unwrap();
+    assert_eq!(why, Some(NoSource::NotAddressable));
+    assert!(td.source.is_none());
+    assert!(
+        td.usage
+            .contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
+    );
+    let target = Desc {
+        flags: RENDER_TARGET,
+        ..plain(256, 256, RGBA8, 1)
+    };
+    let (td, why) = texture_desc(&target, A).unwrap();
+    assert_eq!(why, Some(NoSource::NotAddressable));
+    assert!(td.source.is_none());
+    let msaa = Desc {
+        sample_count: 4,
+        layout: 0x109,
+        ..plain(256, 256, RGBA8, 1)
+    };
+    let (td, why) = texture_desc(&msaa, A).unwrap();
+    assert_eq!(why, Some(NoSource::NotAddressable));
+    assert_eq!(td.samples, vk::SampleCountFlags::TYPE_4);
+    // A texture still comes out: size, mips and layers are the layout's.
+    assert_eq!((td.mips, td.layers), (1, 1));
+}
+
+#[test]
+#[ignore = "P2b: texture_desc is todo"]
+fn conversion_depth_stencil_has_no_source_planes() {
+    // D24S8 in an addressable mode: only the plane count tells it apart.
+    let d = Desc {
+        layout: 0x105,
+        ..plain(128, 128, 45, 3)
+    };
+    let (td, why) = texture_desc(&d, A).unwrap();
+    assert_eq!(why, Some(NoSource::Planes));
+    assert!(td.source.is_none());
+    assert_eq!(td.mips, 3);
+    // As the library's depth pick it is not addressable either: the first
+    // reason that holds (addressable, planes, slabs) is the one counted.
+    let z = Desc {
+        flags: DEPTH,
+        ..plain(128, 128, 45, 1)
+    };
+    let (_, why) = texture_desc(&z, A).unwrap();
+    assert_eq!(why, Some(NoSource::NotAddressable));
+}
+
+#[test]
+#[ignore = "P2b: texture_desc is todo"]
+fn conversion_3d_thick_has_no_source_slabs_and_a_single_slab_has() {
+    // 64^3 RGBA8 in 64 KiB blocks: four slabs, a mip is not one byte range.
+    let (td, why) = texture_desc(&volume(64, 64, 1, 9), A).unwrap();
+    assert_eq!(why, Some(NoSource::Slabs));
+    assert!(td.source.is_none());
+    assert_eq!(td.image_type, vk::ImageType::TYPE_3D);
+    assert_eq!(td.layers, 1, "a 3-D image has no layers");
+    assert_eq!(
+        td.extent,
+        vk::Extent3D {
+            width: 64,
+            height: 64,
+            depth: 64
+        }
+    );
+    // No deeper than its block: one slab, and it has a source.
+    let (td, why) = texture_desc(&volume(32, 16, 0, 9), A).unwrap();
+    assert_eq!(why, None);
+    assert_eq!((td.mips, td.extent.depth), (6, 16));
+    assert_eq!(td.source.unwrap().subresources.len(), 6);
+}
+
+#[test]
+#[ignore = "P2b: texture_desc is todo"]
+fn conversion_buffer_and_no_layout_are_the_other_reasons() {
+    assert_eq!(texture_desc(&buffer(4096), A), Err(NoSource::Buffer));
+    // No layout (format 66 has none) but explicit mips and extents: an image
+    // can still be asked for, with no source.
+    let (td, why) = texture_desc(&plain(16, 16, 66, 1), A).unwrap();
+    assert_eq!(why, Some(NoSource::NoLayout));
+    assert!(td.source.is_none());
+    assert_eq!((td.dxgi, td.mips, td.layers), (66, 1, 1));
+    assert_eq!((td.extent.width, td.extent.height), (16, 16));
+    // Nothing to make an image from: mips 0 without a layout, extents that do
+    // not fit, no layers.
+    assert_eq!(
+        texture_desc(&plain(16, 16, 66, 0), A),
+        Err(NoSource::NoLayout)
+    );
+    assert_eq!(
+        texture_desc(&plain(1 << 33, 16, RGBA8, 1), A),
+        Err(NoSource::NoLayout)
+    );
+    let none = Desc {
+        depth_or_array_size: 0,
+        ..plain(16, 16, RGBA8, 1)
+    };
+    assert_eq!(texture_desc(&none, A), Err(NoSource::NoLayout));
+    // And never the packed footprint in its place: a format with a footprint
+    // but no layout gets no source.
+    assert!(victory_decode::texture::footprint(&plain(16, 16, 5, 1)).is_some());
+    let (td, why) = texture_desc(&plain(16, 16, 5, 1), A).unwrap();
+    assert_eq!((td.source.is_none(), why), (true, Some(NoSource::NoLayout)));
+}
+
+#[test]
+#[ignore = "P2b: usage_of is todo"]
+fn usage_bits_come_from_the_resource_flags() {
+    use vk::ImageUsageFlags as U;
+    let table = [
+        (0, U::SAMPLED),
+        (1, U::SAMPLED | U::COLOR_ATTACHMENT),
+        (2, U::SAMPLED | U::DEPTH_STENCIL_ATTACHMENT),
+        (4, U::SAMPLED | U::STORAGE),
+        (1 | 4, U::SAMPLED | U::COLOR_ATTACHMENT | U::STORAGE),
+        (2 | 4, U::SAMPLED | U::DEPTH_STENCIL_ATTACHMENT | U::STORAGE),
+        // Bit 3: deny shader resource.
+        (8, U::empty()),
+        (1 | 8, U::COLOR_ATTACHMENT),
+        (2 | 8, U::DEPTH_STENCIL_ATTACHMENT),
+        (4 | 8, U::STORAGE),
+        // The flags that run 2 logged: depth + unordered access, with the
+        // console's own bits above bit 3.
+        (
+            2_150_629_382,
+            U::SAMPLED | U::DEPTH_STENCIL_ATTACHMENT | U::STORAGE,
+        ),
+        (
+            25_165_830,
+            U::SAMPLED | U::DEPTH_STENCIL_ATTACHMENT | U::STORAGE,
+        ),
+        (0x8000_0000, U::SAMPLED),
+    ];
+    for (flags, want) in table {
+        assert_eq!(usage_of(flags), want, "flags {flags:#x}");
+    }
+    // And through the conversion, for the depth + UAV array run 1000 logged
+    // (format 53, 6 layers).
+    let logged = Desc {
+        depth_or_array_size: 6,
+        flags: 2_150_629_382,
+        ..plain(128, 128, 53, 1)
+    };
+    let (td, _) = texture_desc(&logged, A).unwrap();
+    assert_eq!(
+        td.usage,
+        U::SAMPLED | U::DEPTH_STENCIL_ATTACHMENT | U::STORAGE
+    );
+    assert_eq!(td.layers, 6);
+    assert!(td.source.is_none(), "a depth texture has no source");
+}
+
+// ---- ids ----
+
+#[test]
+#[ignore = "P2b: get_or_create is todo"]
+fn ids_are_never_reused() {
+    let (t, _card) = setup();
+    let mut seen = HashSet::new();
+    let mut last = 0;
+    for round in 0..3 {
+        let made: Vec<_> = (0..4).map(|i| make(&t, round * 10 + i)).collect();
+        for m in &made {
+            assert!(seen.insert(m.id()), "id {} given twice", m.id());
+            assert!(m.id() > last, "ids only go up");
+            last = m.id();
+            assert_eq!(u64::from(m.texture_id().0), m.id());
+        }
+        // Release them all: their ids are never given out again.
+        for i in 0..4 {
+            assert!(t.release(&key(round * 10 + i), || {}, || {}));
+        }
+        drop(made);
+        t.drain_dead();
+    }
+    // From many threads at once.
+    let threads: Vec<_> = (0..8u64)
+        .map(|n| {
+            let t = t.clone();
+            std::thread::spawn(move || {
+                (0..25)
+                    .map(|i| make(&t, 1000 + n * 100 + i).id())
+                    .collect::<Vec<_>>()
+            })
+        })
+        .collect();
+    for h in threads {
+        for id in h.join().unwrap() {
+            assert!(seen.insert(id), "id {id} given twice across threads");
+        }
+    }
+}
+
+#[test]
+#[ignore = "P2b: get_or_create is todo"]
+fn ids_past_u32_are_refused_never_wrapped() {
+    // `TextureId` is 32 bits: the id after u32::MAX is refused, and keeps
+    // being refused (no wrap to an id a plan might still carry).
+    let (t, card) = setup();
+    t.next_id.store(u64::from(u32::MAX) - 1, Relaxed);
+    let last = make(&t, 1);
+    assert_eq!(last.id(), u64::from(u32::MAX));
+    for n in 2..4 {
+        let r = t.get_or_create(key(n), &plain(64, 64, RGBA8, 1), addr(n));
+        assert_eq!(r.err(), Some(CreateError::IdsExhausted));
+    }
+    assert_eq!(card.creates.load(Relaxed), 1, "the card was not asked");
+}
+
+// ---- the drop (D4: the leaf push) ----
+
+#[test]
+#[ignore = "P2b: VkTexture::drop is todo"]
+fn a_drop_under_held_foreign_locks_pushes_and_takes_nothing_else() {
+    let (t, card) = setup();
+    let a = make(&t, 1);
+    let list = a.clone();
+    drop(a);
+    // Release: the frontend's Arc goes, the list's stays, so no retire yet.
+    card.set_epoch(5);
+    assert!(t.release(&key(1), || {}, || {}));
+    assert!(!card.log().iter().any(|op| matches!(op, Op::Retire { .. })));
+    // The last Arc drops where a `Retire` closure drops it: under the
+    // submitter's lock, with the backend's other locks held by this thread
+    // (and the table's, which only a title thread's map operation holds).
+    let _st = card.st.lock().unwrap();
+    let _images = card.images.lock().unwrap();
+    let _views = card.views.lock().unwrap();
+    let _addr = card.addr.write().unwrap();
+    let _arena = card.arena_state.lock().unwrap();
+    let _table = t.table.lock().unwrap();
+    within("the drop of the last Arc", move || drop(list));
+    assert!(
+        !card.log().iter().any(|op| matches!(op, Op::Retire { .. })),
+        "the drop never calls tex::retire"
+    );
+    drop((_table, _arena, _addr, _views, _images, _st));
+    assert_eq!(t.counters().dead_depth, 1, "pushed");
+    assert_eq!(t.drain_dead(), 1);
+    assert_eq!(card.violations.load(Relaxed), 0);
+}
+
+// ---- the drain ----
+
+#[test]
+#[ignore = "P2b: drain_dead is todo"]
+fn the_drain_retires_at_the_last_stored_at_release() {
+    let (t, card) = setup();
+    let a = make(&t, 1);
+    let id = a.texture_id();
+    let list = a.clone();
+    drop(a);
+    card.set_epoch(5);
+    t.release(&key(1), || {}, || {});
+    // Work submitted after the release moves the submitted epoch on; the
+    // retire is still at the epoch of the release.
+    card.set_epoch(9);
+    assert_eq!(t.drain_dead(), 0, "a list still names it");
+    assert_eq!(list.last(), Some(e(5)));
+    drop(list);
+    assert_eq!(t.drain_dead(), 1);
+    assert_eq!(t.drain_dead(), 0, "drained once");
+    let log = card.log();
+    assert_eq!(
+        log.iter()
+            .filter_map(|op| match op {
+                Op::Retire { id: i, last } if *i == id => Some(*last),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        vec![e(5)]
+    );
+    // The drain called the card with nothing of ours held.
+    assert_eq!(card.violations.load(Relaxed), 0);
+    let c = t.counters();
+    assert_eq!((c.retired, c.retired_unreleased, c.dead_depth), (1, 0, 0));
+}
+
+#[test]
+#[ignore = "P2b: drain_dead is todo"]
+fn a_texture_dropped_without_a_release_retires_at_submitted_read_at_the_drain() {
+    let (t, card) = setup();
+    let a = make(&t, 1);
+    // A texture whose frontend entry is gone without a Release (a creation
+    // that lost a race, a teardown): no stored `last`.
+    {
+        let mut table = t.table.lock().unwrap();
+        table.slots.clear();
+        table.by_id.clear();
+    }
+    card.set_epoch(7);
+    drop(a);
+    assert_eq!(t.counters().dead_depth, 1);
+    assert_eq!(t.drain_dead(), 1);
+    assert_eq!(
+        card.log().last(),
+        Some(&Op::Retire {
+            id: TextureId(1),
+            last: e(7)
+        })
+    );
+    assert!(card.log().contains(&Op::Submitted));
+    assert_eq!(t.counters().retired_unreleased, 1);
+}
+
+// ---- release (R09) ----
+
+#[test]
+#[ignore = "P2b: release is todo"]
+fn release_runs_in_the_order_of_d4() {
+    let (t, card) = setup();
+    let a = make(&t, 1);
+    let id = a.texture_id();
+    drop(a);
+    card.set_epoch(5);
+    *card.expect_gone.lock().unwrap() = Some((key(1), id));
+    let (c1, c2) = (card.clone(), card.clone());
+    let had = t.release(
+        &key(1),
+        move || c1.push(Op::ForgetDescriptors),
+        move || c2.push(Op::FreeTitleMemory),
+    );
+    assert!(had);
+    assert_eq!(
+        card.log(),
+        vec![
+            Op::Create(id),
+            // 1 (out of every lookup, checked inside `submitted`), 2:
+            Op::Submitted,
+            // 3:
+            Op::ForgetDescriptors,
+            // 4 (the frontend's Arc was the last) and the drain:
+            Op::Retire { id, last: e(5) },
+            // 5:
+            Op::FreeTitleMemory,
+        ]
+    );
+    // `submitted` took `st` with the table free and the texture already out
+    // of the key table and the hook's lookup.
+    assert_eq!(card.violations.load(Relaxed), 0);
+    assert!(t.lookup(&key(1)).is_none());
+    assert!(t.by_id(id).is_none());
+}
+
+#[test]
+#[ignore = "P2b: release is todo"]
+fn the_title_memory_is_freed_after_the_retire_is_queued() {
+    let (t, card) = setup();
+    // The frontend's Arc is the last holder: the retire is queued before the
+    // title memory goes.
+    make(&t, 1);
+    let c = card.clone();
+    t.release(
+        &key(1),
+        || {},
+        move || {
+            let retired = c.log().iter().any(|op| matches!(op, Op::Retire { .. }));
+            assert!(
+                retired,
+                "free_title_memory ran before tex::retire was queued"
+            );
+            c.push(Op::FreeTitleMemory);
+        },
+    );
+    assert!(card.log().contains(&Op::FreeTitleMemory));
+
+    // A list still names it: the retire waits for the list (its `last` is
+    // already stored), the title memory does not wait for it. It is safe:
+    // the texture is out of the hook's lookup and the release's
+    // `submitted()` ordered every hook upload before it.
+    let list = make(&t, 2);
+    let c = card.clone();
+    t.release(&key(2), || {}, move || c.push(Op::FreeTitleMemory));
+    let log = card.log();
+    assert!(
+        !log.iter()
+            .any(|op| matches!(op, Op::Retire { id, .. } if *id == list.texture_id())),
+        "no retire while a list holds the Arc"
+    );
+    assert_eq!(log.last(), Some(&Op::FreeTitleMemory));
+    drop(list);
+    assert_eq!(t.drain_dead(), 1);
+    assert!(matches!(card.log().last(), Some(Op::Retire { .. })));
+    assert_eq!(card.violations.load(Relaxed), 0);
+}
+
+#[test]
+#[ignore = "P2b: release is todo"]
+fn release_of_a_resource_no_draw_used_still_runs_the_frontends_steps() {
+    let (t, card) = setup();
+    let (c1, c2) = (card.clone(), card.clone());
+    let had = t.release(
+        &key(77),
+        move || c1.push(Op::ForgetDescriptors),
+        move || c2.push(Op::FreeTitleMemory),
+    );
+    assert!(!had);
+    assert_eq!(card.log(), vec![Op::ForgetDescriptors, Op::FreeTitleMemory]);
+}
+
+// ---- the release hook ----
+
+#[test]
+#[ignore = "P2b: on_release_with is todo"]
+fn the_hook_skips_unknown_or_forgotten_ids_and_counts_them() {
+    let (t, card) = setup();
+    let known = make(&t, 1);
+    let gone = make(&t, 2);
+    let (gone_id, gone_range) = (gone.texture_id(), sub_range(&gone, 0));
+    drop(gone);
+    t.release(&key(2), || {}, || {});
+    // A third, released while a list still holds its Arc: the Weak is alive,
+    // but a released texture must get no upload (its image dies at `last`,
+    // which a later release's upload could outlive).
+    let held = make(&t, 3);
+    t.release(&key(3), || {}, || {});
+    let dirty = [
+        (TextureId(9999), Range::new(addr(1), 16)), // never made
+        (gone_id, gone_range),                      // forgotten
+        (held.texture_id(), sub_range(&held, 0)),   // released, list-held
+        (known.texture_id(), sub_range(&known, 0)), // known
+    ];
+    let mut uploads = Vec::new();
+    t.on_release_with(&rec(), &dirty, &mut uploads);
+    let log = card.log();
+    let ups: Vec<_> = log
+        .iter()
+        .filter(|op| matches!(op, Op::Upload { .. }))
+        .collect();
+    assert_eq!(
+        ups,
+        vec![&Op::Upload {
+            id: known.texture_id(),
+            subs: vec![0]
+        }]
+    );
+    let c = t.counters();
+    assert_eq!((c.hook_skips, c.hook_uploads), (3, 1));
+    assert_eq!(uploads.len(), 1);
+}
+
+#[test]
+#[ignore = "P2b: on_release_with is todo"]
+fn the_hook_records_one_upload_per_texture_with_its_dirty_subresources() {
+    let (t, card) = setup();
+    let a = make(&t, 1);
+    let b = make(&t, 2);
+    *card.not_done.lock().unwrap() = vec![1];
+    // Two ranges of one texture (mip 1, then mip 0), one of another, and a
+    // second range of the first again: one call each, in order of first
+    // appearance, subresources ascending without repeats.
+    let dirty = [
+        (a.texture_id(), sub_range(&a, 1)),
+        (b.texture_id(), sub_range(&b, 0)),
+        (a.texture_id(), sub_range(&a, 0)),
+        (a.texture_id(), sub_range(&a, 1)),
+    ];
+    let mut uploads = vec![Ticket(1)];
+    t.on_release_with(&rec(), &dirty, &mut uploads);
+    let ups: Vec<_> = card
+        .log()
+        .into_iter()
+        .filter(|op| matches!(op, Op::Upload { .. }))
+        .collect();
+    assert_eq!(
+        ups,
+        vec![
+            Op::Upload {
+                id: a.texture_id(),
+                subs: vec![0, 1]
+            },
+            Op::Upload {
+                id: b.texture_id(),
+                subs: vec![0]
+            },
+        ]
+    );
+    // The tickets were appended to the release's, not replaced.
+    assert_eq!(
+        uploads,
+        vec![
+            Ticket(1),
+            Ticket(1000 + a.id() as u64),
+            Ticket(1000 + b.id() as u64)
+        ]
+    );
+    // `record_upload` said subresource 1 was not done, for both calls.
+    let c = t.counters();
+    assert_eq!((c.hook_uploads, c.hook_not_done, c.hook_skips), (2, 2, 0));
+    assert_eq!(
+        card.violations.load(Relaxed),
+        0,
+        "no lock of ours held in the card call"
+    );
+}
+
+#[test]
+#[ignore = "P2b: on_release_with is todo"]
+fn the_hook_takes_no_lock_that_is_taken_before_st_and_calls_nothing_that_takes_st() {
+    let (t, card) = setup();
+    let a = make(&t, 1);
+    let dirty = vec![
+        (a.texture_id(), sub_range(&a, 0)),
+        (TextureId(4242), Range::new(addr(1), 16)), // unknown: the skip path too
+    ];
+    card.log.lock().unwrap().clear();
+    // As the submitter runs it: `st` is held (and is not re-entrant), and so
+    // are the locks that are taken before `st` (the backend's addr RwLock,
+    // images, views, the arena glue's state), and the dead queue's.
+    let _st = card.st.lock().unwrap();
+    let _addr = card.addr.write().unwrap();
+    let _images = card.images.lock().unwrap();
+    let _views = card.views.lock().unwrap();
+    let _arena = card.arena_state.lock().unwrap();
+    let _dead = t.dead.q.lock().unwrap();
+    let t2 = t.clone();
+    let uploads = within("the release hook body", move || {
+        let mut uploads = Vec::new();
+        t2.on_release_with(&rec(), &dirty, &mut uploads);
+        uploads
+    });
+    assert_eq!(uploads.len(), 1);
+    // The card saw one record_upload and nothing else: no create, no
+    // retire, no submitted.
+    assert_eq!(
+        card.log(),
+        vec![Op::Upload {
+            id: a.texture_id(),
+            subs: vec![0]
+        }]
+    );
+    assert_eq!(card.violations.load(Relaxed), 0);
+}
+
+#[test]
+#[ignore = "P2b: get_or_create is todo"]
+fn a_creation_in_progress_does_not_hold_the_table_the_hook_takes() {
+    let (t, card) = setup();
+    let a = make(&t, 1);
+    card.hold_create.store(true, Relaxed);
+    card.creating.store(false, Relaxed);
+    let t2 = t.clone();
+    let maker = std::thread::spawn(move || make(&t2, 2));
+    while !card.creating.load(Relaxed) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // `tex::create` is under way for texture 2 (a slow one, outside any
+    // lock): the hook (which runs under `st`) still gets through for 1.
+    let (t3, dirty) = (t.clone(), vec![(a.texture_id(), sub_range(&a, 0))]);
+    within("the hook during a creation", move || {
+        let mut uploads = Vec::new();
+        t3.on_release_with(&rec(), &dirty, &mut uploads);
+    });
+    assert!(t.by_id(a.texture_id()).is_some());
+    card.hold_create.store(false, Relaxed);
+    maker.join().unwrap();
+    assert_eq!(
+        card.violations.load(Relaxed),
+        0,
+        "create ran with the table held"
+    );
+}
+
+// ---- lazy creation ----
+
+#[test]
+#[ignore = "P2b: get_or_create is todo"]
+fn lazy_create_happens_once_under_races() {
+    let (t, card) = setup();
+    *card.create_delay.lock().unwrap() = Duration::from_millis(30);
+    let barrier = Arc::new(Barrier::new(16));
+    let threads: Vec<_> = (0..16)
+        .map(|_| {
+            let (t, b) = (t.clone(), barrier.clone());
+            std::thread::spawn(move || {
+                b.wait();
+                make(&t, 5)
+            })
+        })
+        .collect();
+    let got: Vec<_> = threads.into_iter().map(|h| h.join().unwrap()).collect();
+    assert!(
+        got.iter().all(|g| Arc::ptr_eq(g, &got[0])),
+        "every thread got the one texture"
+    );
+    assert_eq!(card.creates.load(Relaxed), 1, "tex::create ran once");
+    assert_eq!(t.counters().created, 1);
+    assert!(Arc::ptr_eq(&t.lookup(&key(5)).unwrap(), &got[0]));
+    assert!(Arc::ptr_eq(&t.by_id(got[0].texture_id()).unwrap(), &got[0]));
+    assert_eq!(
+        card.violations.load(Relaxed),
+        0,
+        "create ran with the table held"
+    );
+}
+
+#[test]
+#[ignore = "P2b: get_or_create is todo"]
+fn a_failed_creation_is_counted_not_cached_and_can_be_asked_again() {
+    let (t, card) = setup();
+    card.fail_create.store(true, Relaxed);
+    let r = t.get_or_create(key(1), &plain(64, 64, RGBA8, 1), addr(1));
+    assert!(matches!(r, Err(CreateError::Card(_))));
+    assert!(t.lookup(&key(1)).is_none());
+    let c = t.counters();
+    assert_eq!((c.created, c.create_failed, c.live), (0, 1, 0));
+    card.fail_create.store(false, Relaxed);
+    assert!(
+        t.get_or_create(key(1), &plain(64, 64, RGBA8, 1), addr(1))
+            .is_ok()
+    );
+    assert_eq!(t.counters().created, 1);
+}
+
+#[test]
+#[ignore = "P2b: get_or_create is todo"]
+fn a_buffer_makes_no_texture_and_is_counted() {
+    let (t, card) = setup();
+    let r = t.get_or_create(key(1), &buffer(4096), addr(1));
+    assert_eq!(r.err(), Some(CreateError::NoTexture(NoSource::Buffer)));
+    assert_eq!(card.creates.load(Relaxed), 0);
+    assert_eq!(t.counters().no_source[NoSource::Buffer.index()], 1);
+}
+
+// ---- R04: the placed key ----
+
+#[test]
+#[ignore = "P2b: placed_key is todo"]
+fn the_r04_key_normalises_the_filler_words() {
+    let words: [u32; 14] = [3, 0xdead, 0, 256, 256, 1, 1, 28, 1, 0, 0, 0, 0, 0xbeef];
+    let mut other = words;
+    other[1] = 0x1111;
+    other[13] = 0x2222;
+    // Words 1 and 13 are zeroed: two views of one texture that differ only
+    // there are one key (and one texture).
+    let k = placed_key(A, &words, false);
+    assert_eq!(k, placed_key(A, &other, false));
+    let mut blank = words;
+    blank[1] = 0;
+    blank[13] = 0;
+    assert_eq!(
+        k,
+        TexKey::Placed {
+            address: A,
+            desc: blank
+        }
+    );
+    // Any other word, or the address, is part of the key.
+    for i in (0..14).filter(|&i| i != 1 && i != 13) {
+        let mut d = words;
+        d[i] ^= 1;
+        assert_ne!(placed_key(A, &d, false), k, "word {i}");
+    }
+    assert_ne!(placed_key(A + 0x10000, &words, false), k);
+    // `VICTORY_PLACED_FILLER=1` keeps them.
+    assert_ne!(placed_key(A, &words, true), placed_key(A, &other, true));
+    assert_ne!(placed_key(A, &words, true), k);
+    // One texture for both spellings.
+    let (t, card) = setup();
+    let d = plain(256, 256, RGBA8, 1);
+    let a = t
+        .get_or_create(placed_key(A, &words, false), &d, A)
+        .unwrap();
+    let b = t
+        .get_or_create(placed_key(A, &other, false), &d, A)
+        .unwrap();
+    assert!(Arc::ptr_eq(&a, &b));
+    assert_eq!(card.creates.load(Relaxed), 1);
+}
+
+// ---- counters ----
+
+#[test]
+#[ignore = "P2b: the counters are todo"]
+fn counters_count_creates_retires_reasons_hook_heaps_uploads_and_the_dead_queue() {
+    let (t, card) = setup();
+    assert_eq!(t.counters(), Counters::default());
+
+    // Four textures, one per outcome that matters, plus the two refusals.
+    let sampled = make(&t, 1);
+    let ask = |n: u64, d: &Desc| t.get_or_create(key(n), d, addr(n));
+    let depth = ask(
+        2,
+        &Desc {
+            flags: DEPTH,
+            ..plain(256, 256, 40, 1)
+        },
+    )
+    .unwrap();
+    let planes = ask(
+        3,
+        &Desc {
+            layout: 0x105,
+            ..plain(128, 128, 45, 1)
+        },
+    )
+    .unwrap();
+    let slabs = ask(4, &volume(64, 64, 1, 9)).unwrap();
+    assert_eq!(
+        ask(5, &buffer(64)).err(),
+        Some(CreateError::NoTexture(NoSource::Buffer))
+    );
+    assert_eq!(
+        ask(6, &plain(16, 16, 66, 0)).err(),
+        Some(CreateError::NoTexture(NoSource::NoLayout))
+    );
+    let c = t.counters();
+    assert_eq!((c.created, c.live, c.retired, c.dead_depth), (4, 4, 0, 0));
+    // NotAddressable, Planes, Slabs, NoLayout, Buffer.
+    assert_eq!(c.no_source, [1, 1, 1, 1, 1]);
+    assert_eq!(c.create_failed, 0);
+    invariant(&c);
+
+    // The dead queue: a list holds the depth texture across its release.
+    let list = depth.clone();
+    drop((sampled, depth, planes, slabs));
+    t.release(&key(1), || {}, || {}); // the frontend's Arc was the last
+    t.release(&key(2), || {}, || {}); // `list` still holds it
+    let c = t.counters();
+    assert_eq!((c.live, c.retired, c.dead_depth), (3, 1, 0));
+    invariant(&c);
+    drop(list);
+    let c = t.counters();
+    assert_eq!((c.live, c.retired, c.dead_depth), (2, 1, 1));
+    invariant(&c);
+    assert_eq!(t.drain_dead(), 1);
+    let c = t.counters();
+    assert_eq!((c.live, c.retired, c.dead_depth), (2, 2, 0));
+    invariant(&c);
+
+    // The hook: one id nothing has, one upload.
+    let known = t.lookup(&key(3)).unwrap();
+    let dirty = [
+        (TextureId(5000), Range::new(addr(3), 16)),
+        (known.texture_id(), Range::new(addr(3), 16)),
+    ];
+    t.on_release_with(&rec(), &dirty, &mut Vec::new());
+    let c = t.counters();
+    assert_eq!(
+        (c.hook_skips, c.hook_uploads, c.hook_not_done, c.hook_errors),
+        (1, 0, 0, 0)
+    );
+    // (`known` has no source, so no subresource is dirty: no upload call.)
+    assert!(!card.log().iter().any(|op| matches!(op, Op::Upload { .. })));
+
+    // D2: create_heap and allocate_upload, calls and bytes.
+    t.note_heap(32 * MIB);
+    t.note_heap(MIB);
+    for _ in 0..3 {
+        t.note_allocate_upload(0x280);
+    }
+    let c = t.counters();
+    assert_eq!((c.heap_calls, c.heap_bytes), (2, 33 * MIB));
+    assert_eq!((c.upload_calls, c.upload_bytes), (3, 3 * 0x280));
+    // All-time counters never go down: releasing the rest.
+    t.release(&key(3), || {}, || {});
+    t.release(&key(4), || {}, || {});
+    drop(known);
+    t.drain_dead();
+    let c = t.counters();
+    assert_eq!((c.created, c.live, c.retired, c.dead_depth), (4, 0, 4, 0));
+    assert_eq!(c.no_source, [1, 1, 1, 1, 1]);
+    invariant(&c);
+}
+
+#[test]
+#[ignore = "P2b: the counters are todo"]
+fn the_global_counters_start_at_zero() {
+    // The process-global instance (nothing in the CPU set feeds it).
+    assert_eq!(super::counters(), Counters::default());
+}
+
+// ---- the real card ----
+
+/// One backend for the process (made on first use).
+fn real_backend() -> &'static victory_vk::backend::Backend {
+    use std::sync::OnceLock;
+    static B: OnceLock<&'static victory_vk::backend::Backend> = OnceLock::new();
+    B.get_or_init(|| {
+        crate::gate::card("vk_tex");
+        let dir: &'static tempfile::TempDir = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+        let cfg = victory_vk::backend::Config {
+            vvl: false,
+            heap_slots: victory_vk::desc::TITLE_SLOTS,
+            sampler_slots: 4096,
+            compile_threads: 1,
+            cache_dir: dir.path().to_path_buf(),
+            staging_slab: 64 << 20,
+            staging_slabs: 2,
+            fence_slots: 64,
+        };
+        Box::leak(Box::new(victory_vk::backend::Backend::new(&cfg).unwrap()))
+    })
+}
+
+/// Sampled descs a title makes, by hand: runs 1000 and the other house runs
+/// log only the *depth + unordered access* descs (below), so these are
+/// representative, not logged: an RGBA8 chain, BC7 and BC1 (a cube) in the
+/// library's 4 KiB pick, and a linear 16-bit texture.
+fn sampled_descs() -> Vec<(&'static str, Desc)> {
+    vec![
+        ("rgba8 256 chain", plain(256, 256, RGBA8, 0)),
+        ("bc7 512 chain", plain(512, 512, 98, 0)),
+        (
+            "bc1 cube 128",
+            Desc {
+                depth_or_array_size: 6,
+                ..plain(128, 128, 71, 0)
+            },
+        ),
+        (
+            "r16 linear 100x60",
+            Desc {
+                layout: 1,
+                ..plain(100, 60, 56, 1)
+            },
+        ),
+    ]
+}
+
+/// The descs run 1000 (`runs/1000-house-rel-pgo-use/victory.log`, "depth
+/// texture with unordered access") logged, flags and all: shadow-cascade
+/// style arrays of format 53, and the 2560x1440 targets (19, 118). The card
+/// makes them with no source.
+fn logged_depth_descs() -> Vec<(&'static str, Desc)> {
+    let uav = 2_150_629_382;
+    let d = |w: u64, h: u32, layers: u16, format: u32, flags: u32| Desc {
+        depth_or_array_size: layers,
+        flags,
+        ..plain(w, h, format, 1)
+    };
+    vec![
+        ("512x512x1 f53", d(512, 512, 1, 53, uav)),
+        ("256x256x3 f53", d(256, 256, 3, 53, uav)),
+        ("128x128x6 f53", d(128, 128, 6, 53, uav)),
+        ("2560x1440 f19", d(2560, 1440, 1, 19, 25_165_830)),
+        ("2560x1440 f118", d(2560, 1440, 1, 118, uav)),
+    ]
+}
+
+/// A by-hand `tex::TextureDesc` for a 2-D sampled texture (what
+/// `texture_desc` must produce for it; the real-card test below must not
+/// depend on the todo).
+fn by_hand(d: &Desc, address: u64) -> tex::TextureDesc {
+    let s = source_layout(d).expect("a layout");
+    tex::TextureDesc {
+        dxgi: d.format,
+        image_type: vk::ImageType::TYPE_2D,
+        extent: vk::Extent3D {
+            width: s.width,
+            height: s.height,
+            depth: 1,
+        },
+        mips: s.mips,
+        layers: s.layers,
+        samples: vk::SampleCountFlags::TYPE_1,
+        usage: vk::ImageUsageFlags::SAMPLED,
+        source: Some(tex::Source {
+            address,
+            tiling: s.swizzle,
+            subresources: s.subresources,
+        }),
+    }
+}
+
+/// Creates a texture with the real card from `td` over a class A host
+/// buffer, writes the buffer from the CPU, uploads every dirty subresource
+/// in a release-like item and waits for it.
+fn create_and_upload(
+    backend: &'static victory_vk::backend::Backend,
+    card: &BackendTexCard,
+    n: u32,
+    desc: &Desc,
+    make_desc: &dyn Fn(&Desc, u64) -> tex::TextureDesc,
+) {
+    use victory_vk::submit::QueueKind;
+    let size = victory_decode::texture::layout(desc).unwrap().size as usize;
+    let mem = victory_vk::platform::host_alloc(size, false).unwrap();
+    let address = mem.ptr as u64;
+    assert!(
+        !backend.engine.pages.window().contains(address),
+        "the host buffer fell in the pool window"
+    );
+    let td = make_desc(desc, address);
+    let t = card.create(TextureId(n), &td).unwrap();
+    assert_ne!(t.image, vk::Image::null());
+    assert_eq!(backend.engine.textures.len() > 0, td.source.is_some());
+    let h = backend.submit.handle();
+    // The creation prelude (UNDEFINED -> GENERAL, the zero fill).
+    h.run_item(QueueKind::Graphics, GpuEpoch::default(), &mut |d, cb| {
+        backend.prelude.record(d, cb)
+    })
+    .unwrap();
+    // The CPU write, then the upload of what it dirtied.
+    // SAFETY: `mem` is `mem.len >= size` bytes of our own committed memory.
+    unsafe { std::ptr::write_bytes(mem.ptr, 0x5a, size) };
+    let all = tex::dirty_subresources(
+        &t,
+        Range {
+            start: address,
+            end: address + size as u64,
+        },
+    );
+    assert_eq!(all.len(), td.source.as_ref().unwrap().subresources.len());
+    let mut tickets = Vec::new();
+    let mut rest = None;
+    let epoch = h
+        .run_item(QueueKind::Graphics, GpuEpoch::default(), &mut |d, cb| {
+            rest = Some(card.record_upload(
+                &Rec {
+                    device: Some(d),
+                    cb,
+                },
+                &t,
+                &all,
+                &mut tickets,
+            ));
+        })
+        .unwrap();
+    assert_eq!(rest.unwrap().unwrap(), Vec::<u32>::new(), "all of it done");
+    assert!(!tickets.is_empty());
+    backend.staging.commit(&tickets, epoch);
+    assert!(h.wait_epoch(epoch, 10_000_000_000).unwrap());
+    backend.staging.recycle(epoch);
+    card.retire(t, epoch);
+    assert!(backend.engine.textures.is_empty());
+    victory_vk::platform::host_free(mem);
+}
+
+#[test]
+fn gpu_vk_tex_card_creates_and_uploads_hand_built_descs_on_the_real_backend() {
+    // The card seam alone (no table, no conversion): `tex::create`, an upload
+    // after a CPU write through `record_upload`, `tex::retire`.
+    let backend = real_backend();
+    let card = BackendTexCard::new(backend);
+    for (n, (name, d)) in sampled_descs().iter().enumerate() {
+        eprintln!("case {name}");
+        create_and_upload(backend, &card, 1 + n as u32, d, &by_hand);
+    }
+    // The logged depth descs make an image with no source.
+    for (n, (name, d)) in logged_depth_descs().iter().enumerate() {
+        eprintln!("case {name}");
+        // The description's own extent and layers (the layout may not know
+        // these console format numbers).
+        let td = tex::TextureDesc {
+            dxgi: d.format,
+            image_type: vk::ImageType::TYPE_2D,
+            extent: vk::Extent3D {
+                width: d.width as u32,
+                height: d.height,
+                depth: 1,
+            },
+            mips: u32::from(d.mip_levels),
+            layers: u32::from(d.depth_or_array_size),
+            samples: vk::SampleCountFlags::TYPE_1,
+            usage: usage_of_by_hand(d.flags),
+            source: None,
+        };
+        match card.create(TextureId(100 + n as u32), &td) {
+            Ok(t) => card.retire(t, GpuEpoch::default()),
+            // A console-only format number with no Vulkan twin: tex::create
+            // says so; `get_or_create` counts it under `create_failed`.
+            Err(e) => eprintln!("  not made: {e}"),
+        }
+    }
+}
+
+/// `usage_of`'s table for the logged flags, by hand (the real function is
+/// todo): depth + storage + sampled.
+fn usage_of_by_hand(flags: u32) -> vk::ImageUsageFlags {
+    let mut u = vk::ImageUsageFlags::SAMPLED;
+    if flags & 2 != 0 {
+        u |= vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
+    }
+    if flags & 4 != 0 {
+        u |= vk::ImageUsageFlags::STORAGE;
+    }
+    u
+}
+
+#[test]
+#[ignore = "P2b: texture_desc and the table are todo"]
+fn gpu_vk_tex_title_descs_through_the_table_and_the_hook_on_the_real_backend() {
+    // The whole path on the real backend: `get_or_create` (conversion and
+    // `tex::create`), an upload after a CPU write through the hook body, and
+    // Release with its drain.
+    use victory_vk::submit::QueueKind;
+    let backend = real_backend();
+    let t = Textures::new();
+    t.attach(Arc::new(BackendTexCard::new(backend)));
+    let h = backend.submit.handle();
+    let mut n = 0u64;
+    for (name, d) in sampled_descs().into_iter().chain(logged_depth_descs()) {
+        n += 1;
+        eprintln!("case {name}");
+        let size = victory_decode::texture::layout(&d).unwrap().size as usize;
+        let mem = victory_vk::platform::host_alloc(size, false).unwrap();
+        let address = mem.ptr as u64;
+        let vt = match t.get_or_create(key(n), &d, address) {
+            Ok(vt) => vt,
+            Err(CreateError::Card(e)) => {
+                eprintln!("  not made: {e}");
+                victory_vk::platform::host_free(mem);
+                continue;
+            }
+            Err(e) => panic!("{name}: {e:?}"),
+        };
+        h.run_item(QueueKind::Graphics, GpuEpoch::default(), &mut |dev, cb| {
+            backend.prelude.record(dev, cb)
+        })
+        .unwrap();
+        if vt.texture().desc.source.is_some() {
+            // SAFETY: our own committed memory, `size` bytes.
+            unsafe { std::ptr::write_bytes(mem.ptr, 0x5a, size) };
+            let dirty = [(
+                vt.texture_id(),
+                Range {
+                    start: address,
+                    end: address + size as u64,
+                },
+            )];
+            let mut tickets = Vec::new();
+            let epoch = h
+                .run_item(QueueKind::Graphics, GpuEpoch::default(), &mut |dev, cb| {
+                    t.on_release_with(
+                        &Rec {
+                            device: Some(dev),
+                            cb,
+                        },
+                        &dirty,
+                        &mut tickets,
+                    )
+                })
+                .unwrap();
+            assert!(!tickets.is_empty(), "{name}: the hook recorded an upload");
+            backend.staging.commit(&tickets, epoch);
+            assert!(h.wait_epoch(epoch, 10_000_000_000).unwrap());
+            backend.staging.recycle(epoch);
+        }
+        drop(vt);
+        assert!(t.release(&key(n), || {}, || {}));
+        victory_vk::platform::host_free(mem);
+    }
+    let c = t.counters();
+    invariant(&c);
+    assert_eq!((c.live, c.dead_depth), (0, 0));
+    assert!(backend.engine.textures.is_empty());
+}

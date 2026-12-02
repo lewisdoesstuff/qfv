@@ -222,6 +222,11 @@ mod vram_home;
 #[cfg(all(windows, feature = "vk"))]
 #[cfg_attr(not(test), allow(dead_code))]
 mod vk_arenas;
+// Textures of the Vulkan backend: conversion, table, retire, release hook
+// (P2b, vk-mem).
+#[cfg(all(windows, feature = "vk"))]
+#[cfg_attr(not(test), allow(dead_code))]
+mod vk_tex;
 
 /// xmem, for a placeholder reservation under `VICTORY_BACKEND=vk`: the
 /// inclusive address window to ask Windows for (the pool window

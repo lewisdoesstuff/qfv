@@ -888,6 +888,7 @@ pub(crate) extern "system" fn create_heap(
         size: desc.size,
         alignment: desc.alignment.max(KIB_64),
     };
+    // P2b (D2): `#[cfg(feature = "vk")] if vk_tex::active() { vk_tex::note_heap(desc.size) }`
     let memory = match Memory::new(info) {
         Ok(memory) => memory,
         Err(hr) => return hr,
@@ -3697,6 +3698,9 @@ fn hand_out_resource(
 ) -> HRESULT {
     #[cfg(not(windows))]
     let _ = (state, clear);
+    // P2b (R01/R03): under vk the vk texture is made lazily at first use
+    // (`vk_tex::global().get_or_create(TexKey::Resource(at), &desc.plain(), data)`),
+    // not here; `vk_tex::global().drain_dead()` at this `Create*` entry point.
     let resource = Box::new(Resource {
         object: Object::new(&RESOURCE_FUNCTIONS),
         desc,
@@ -3748,6 +3752,11 @@ fn hand_out_resource(
 #[cfg(windows)]
 impl Drop for Resource {
     fn drop(&mut self) {
+        // P2b (R09, D4): under vk this whole body becomes
+        // `vk_tex::global().release(&TexKey::Resource(at), forget_descriptors,
+        // free_title_memory)`: lookups out (this table, `PLACED_TEXTURES`,
+        // `TARGETS_AT`), `submitted()`, `descriptor::forget`, drop the Arc,
+        // then `Backing::Committed` frees the title memory.
         // Out of the table of textures first: the sweep looks at the ones
         // in it, under its lock.
         if self.desc.dimension != BUFFER {
@@ -4099,6 +4108,8 @@ fn texture_at_asked(address: u64, desc: &[u32; 14]) -> Option<This> {
         key[1] = 0;
         key[13] = 0;
     }
+    // P2b (R04): under vk the key is `vk_tex::placed_key(address, desc, *KEPT)`
+    // (the same normalisation, in one place).
     let desc = &key;
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
