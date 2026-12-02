@@ -98,9 +98,8 @@ pub struct Source {
     pub subresources: Vec<(u64, u64)>,
 }
 
-/// One image of a texture. `Clone` so a texture can be taken apart for the
-/// retire queue; two clones are never both retired.
-#[derive(Clone)]
+/// One image of a texture. Not `Clone`: a copied image handle invites a
+/// double retire (it is retired once, by whoever owns it last).
 pub struct Texture {
     pub id: TextureId,
     pub image: vk::Image,
@@ -120,12 +119,21 @@ pub struct Texture {
     pub first_level: u32,
 }
 
+impl Texture {
+    /// Whether the image holds subresource `index` (title numbering): its
+    /// level is `first_level` or coarser.
+    pub fn holds(&self, index: u32) -> bool {
+        self.desc.mips != 0 && index % self.desc.mips >= self.first_level
+    }
+}
+
 /// Creates texture `id` (image + memory; prelude transition and zero fill
 /// queued; its title range watched by the engine and its levels tracked by
 /// the residency policy, if it has a [`Source`]). Every level of
 /// `desc.mips` is made, and each is reported present to the policy
 /// (`set_present`): levels on demand (making fewer, growing later) move to
-/// WP-20b.
+/// WP-20b. A texture with a source is also reported resident from level 0
+/// (`set_resident`), so the policy's bytes and `to_grow` agree with the card.
 pub fn create(
     dev: &Device,
     arena: &std::sync::Mutex<ImageArena>,
@@ -135,12 +143,72 @@ pub fn create(
     id: TextureId,
     desc: &TextureDesc,
 ) -> Result<Texture> {
+    let (image, place, info) = make_image(dev, arena, desc, 0)?;
+    // The one UNDEFINED -> GENERAL transition, and the zero fill (block
+    // compressed images are filled by their upload instead).
+    prelude.add_image(image, image_aspect(info.vk), info.block == (1, 1));
+
+    if let Some(src) = &desc.source {
+        // The watch covers every byte of every subresource.
+        let start = src.subresources.iter().map(|s| s.0).min();
+        let end = src.subresources.iter().map(|s| s.0 + s.1).max();
+        if let (Some(start), Some(end)) = (start, end) {
+            engine.textures.watch(
+                id,
+                Range {
+                    start: src.address + start,
+                    end: src.address + end,
+                },
+            );
+        }
+        policy.track(
+            id,
+            &level_sizes(desc, &info),
+            tail_first(&src.subresources, desc.mips),
+        );
+        for level in 0..desc.mips {
+            policy.set_present(id, level, true);
+        }
+        policy.set_resident(id, Some(0));
+    }
+    Ok(Texture {
+        id,
+        image,
+        format: info.vk,
+        desc: desc.clone(),
+        place,
+        first_level: 0,
+    })
+}
+
+/// The image and its arena place for `desc`'s levels `first..` (image mip `m`
+/// is title level `first + m`; extent `desc.extent >> first`, `desc.mips -
+/// first` mips). Allocates from `arena` (its lock is taken here) and binds.
+/// No prelude, no policy, no watch.
+fn make_image(
+    dev: &Device,
+    arena: &std::sync::Mutex<ImageArena>,
+    desc: &TextureDesc,
+    first: u32,
+) -> Result<(vk::Image, ImagePlace, crate::fmt::FormatInfo)> {
     let info = crate::fmt::from_dxgi(desc.dxgi)
         .ok_or(Error::Unsupported("DXGI format with no Vulkan mapping"))?;
     if desc.mips == 0 || desc.layers == 0 {
         return Err(Error::Other("texture with no mips or no layers".into()));
     }
+    if first >= desc.mips {
+        return Err(Error::Other(format!(
+            "first level {first} of a texture of {} levels",
+            desc.mips
+        )));
+    }
     let three_d = desc.image_type == vk::ImageType::TYPE_3D;
+    let at = |v: u32| (v >> first.min(31)).max(1);
+    let extent = vk::Extent3D {
+        width: at(desc.extent.width),
+        height: at(desc.extent.height),
+        depth: at(desc.extent.depth),
+    };
     let layers = if three_d { 1 } else { desc.layers };
     let usage = desc.usage | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
 
@@ -156,7 +224,7 @@ pub fn create(
     if desc.image_type == vk::ImageType::TYPE_2D
         && desc.samples == vk::SampleCountFlags::TYPE_1
         && layers >= 6
-        && desc.extent.width == desc.extent.height
+        && extent.width == extent.height
     {
         flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
     }
@@ -165,8 +233,8 @@ pub fn create(
         .flags(flags)
         .image_type(desc.image_type)
         .format(info.vk)
-        .extent(desc.extent)
-        .mip_levels(desc.mips)
+        .extent(extent)
+        .mip_levels(desc.mips - first)
         .array_layers(layers)
         .samples(desc.samples)
         .tiling(vk::ImageTiling::OPTIMAL)
@@ -204,40 +272,7 @@ pub fn create(
         unsafe { d.destroy_image(image, None) };
         return Err(Error::vk("bind_image_memory", r));
     }
-    // The one UNDEFINED -> GENERAL transition, and the zero fill (block
-    // compressed images are filled by their upload instead).
-    prelude.add_image(image, image_aspect(info.vk), info.block == (1, 1));
-
-    if let Some(src) = &desc.source {
-        // The watch covers every byte of every subresource.
-        let start = src.subresources.iter().map(|s| s.0).min();
-        let end = src.subresources.iter().map(|s| s.0 + s.1).max();
-        if let (Some(start), Some(end)) = (start, end) {
-            engine.textures.watch(
-                id,
-                Range {
-                    start: src.address + start,
-                    end: src.address + end,
-                },
-            );
-        }
-        policy.track(
-            id,
-            &level_sizes(desc, &info),
-            tail_first(&src.subresources, desc.mips),
-        );
-        for level in 0..desc.mips {
-            policy.set_present(id, level, true);
-        }
-    }
-    Ok(Texture {
-        id,
-        image,
-        format: info.vk,
-        desc: desc.clone(),
-        place,
-        first_level: 0,
-    })
+    Ok((image, place, info))
 }
 
 /// A new image for texture `id` that holds title levels `first..` only
@@ -250,7 +285,7 @@ pub fn create(
 /// release, which is after the copy.
 ///
 /// Image creation is [`create`]'s with the extent and mip count of `first`'s
-/// level (`Texture::first_level`); the body phase factors the shared part out.
+/// level (`Texture::first_level`).
 pub fn create_levels(
     dev: &Device,
     arena: &std::sync::Mutex<ImageArena>,
@@ -258,12 +293,20 @@ pub fn create_levels(
     desc: &TextureDesc,
     first: u32,
 ) -> Result<Texture> {
-    todo!("WP-20b")
+    let (image, place, info) = make_image(dev, arena, desc, first)?;
+    Ok(Texture {
+        id,
+        image,
+        format: info.vk,
+        desc: desc.clone(),
+        place,
+        first_level: first,
+    })
 }
 
 /// The aspects of an image of `format` (a layout transition or a clear of a
 /// depth-stencil image names both).
-fn image_aspect(format: vk::Format) -> vk::ImageAspectFlags {
+pub(crate) fn image_aspect(format: vk::Format) -> vk::ImageAspectFlags {
     match format {
         vk::Format::D32_SFLOAT_S8_UINT | vk::Format::D24_UNORM_S8_UINT => {
             vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
@@ -320,14 +363,31 @@ pub fn retire(
     retire: &crate::submit::Retire,
     last: victory_mem::GpuEpoch,
 ) {
+    engine.textures.forget(t.id);
+    policy.forget(t.id);
+    retire_image(t, dev, views, heap, arena, retire, last);
+}
+
+/// Retires one image of a live or dying texture (WP-20b: the image a swap
+/// replaced): the heap slots still naming it get a same-kind null, its cached
+/// views go to the retire queue, and the image and its place are freed, all
+/// after `last`. The engine watch and the policy entry are not touched (a
+/// replaced image's texture keeps both).
+pub fn retire_image(
+    t: Texture,
+    dev: &Device,
+    views: &crate::desc::ViewCache,
+    heap: &crate::desc::Heap,
+    arena: &std::sync::Arc<std::sync::Mutex<ImageArena>>,
+    retire: &crate::submit::Retire,
+    last: victory_mem::GpuEpoch,
+) {
     // The heap slots first: a descriptor must never name an image on its way
     // out. Each gets a null of its own kind (the program would misread another).
     for (slot, kind) in views.forget_image(t.image, retire, last) {
         // A slot the heap no longer has holds nothing of ours: nothing to null.
         let _ = heap.write_null(slot, kind);
     }
-    engine.textures.forget(t.id);
-    policy.forget(t.id);
     // After the view closures `forget_image` queued (same epoch, pushed
     // first): the image, then its place.
     let (d, arena) = (dev.device.clone(), std::sync::Arc::clone(arena));
@@ -406,7 +466,11 @@ fn shape(t: &Texture, src: &Source) -> Result<Shape> {
 /// One subresource: its place in the title's bytes and its Vulkan extent.
 struct Sub {
     layer: u32,
+    /// The title's level (what the layout and the tiling address).
     mip: u32,
+    /// The image's mip level: `mip - first_level`. Only meaningful when the
+    /// image holds the level ([`Texture::holds`]).
+    image_mip: u32,
     /// The Vulkan level's size in texels.
     extent: vk::Extent3D,
     /// Tight rows of the staged copy.
@@ -432,7 +496,7 @@ impl Sub {
             .image_subresource(
                 vk::ImageSubresourceLayers::default()
                     .aspect_mask(aspect)
-                    .mip_level(self.mip)
+                    .mip_level(self.image_mip)
                     .base_array_layer(self.layer)
                     .layer_count(1),
             )
@@ -468,6 +532,7 @@ fn sub_of(t: &Texture, src: &Source, shape: &Shape, index: u32) -> Result<Sub> {
     Ok(Sub {
         layer,
         mip,
+        image_mip: mip.saturating_sub(t.first_level),
         extent: vk::Extent3D {
             width: at(t.desc.extent.width),
             height: at(t.desc.extent.height),
@@ -640,10 +705,12 @@ pub fn record_upload(
         )));
     };
     let mut seen = HashSet::new();
+    // A subresource below `first_level` is not in the image (WP-20b): done,
+    // nothing recorded (its title bytes are uploaded when the level grows in).
     let asked: Vec<u32> = subresources
         .iter()
         .copied()
-        .filter(|i| seen.insert(*i))
+        .filter(|i| seen.insert(*i) && t.holds(*i))
         .collect();
     if asked.is_empty() {
         return Ok(Vec::new());
@@ -862,6 +929,12 @@ pub fn record_readback(
             t.id
         )));
     };
+    if !t.holds(subresource) {
+        return Err(Error::Other(format!(
+            "texture {:?} holds levels {}.. only: subresource {subresource} is not in the image",
+            t.id, t.first_level
+        )));
+    }
     let sub = sub_of(t, src, &shape(t, src)?, subresource)?;
     let staged = ring.take(Direction::Down, sub.bytes(), STAGE_ALIGN)?;
     rec.copy_image_to_buffer(
@@ -2415,6 +2488,12 @@ mod tests {
         // every one present (no `set_present` of the test's): the policy
         // wants the finest. An id it was never told about wants nothing.
         assert_eq!(rig.policy.wanted(with_source), Some(0));
+        // And resident from level 0 (WP-20b: `create` says what it made, so
+        // the policy's bytes and eviction see the texture).
+        let held = rig.policy.resident(with_source).expect("reported resident");
+        assert_eq!(held.first_level, 0);
+        assert_eq!(rig.policy.resident_bytes(), held.bytes);
+        assert!(held.bytes > 0);
         assert_eq!(rig.policy.wanted(plain), None);
 
         // A texture without a Source registers nothing, with either.

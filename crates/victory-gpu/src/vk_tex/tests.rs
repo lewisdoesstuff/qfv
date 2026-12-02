@@ -197,6 +197,9 @@ struct FakeCard {
     retired_images: Mutex<Vec<(u64, GpuEpoch)>>,
     /// What `swap_begin`'s own uploads return as not done.
     begin_not_done: Mutex<Vec<u32>>,
+    /// Run once inside `swap_begin`, with nothing held (a release hook call
+    /// that lands while phase 1 is under way).
+    during_begin: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl FakeCard {
@@ -230,6 +233,7 @@ impl FakeCard {
             uploads_to: Mutex::new(Vec::new()),
             retired_images: Mutex::new(Vec::new()),
             begin_not_done: Mutex::new(Vec::new()),
+            during_begin: Mutex::new(None),
         }
     }
 
@@ -437,11 +441,18 @@ impl TexCard for FakeCard {
         let uploaded: Vec<u32> = (0..n)
             .filter(|i| (first..t.first_level).contains(&(i % mips)))
             .collect();
+        // A release landing while phase 1 runs (a test's closure).
+        if let Some(f) = self.during_begin.lock().unwrap().take() {
+            f();
+        }
         Ok(Swap {
             new: tex::Texture {
+                id: t.id,
                 image,
+                format: t.format,
+                desc: t.desc.clone(),
+                place: t.place,
                 first_level: first,
-                ..t.clone()
             },
             e_copy,
             uploaded,

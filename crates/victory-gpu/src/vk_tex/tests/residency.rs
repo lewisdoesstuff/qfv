@@ -5,8 +5,8 @@
 //! the real `ResidencyPolicy`), so they pin what the step asks of the card
 //! and in which order, not how victory-vk or `vkdesc` do it.
 //!
-//! All are `#[ignore]`d and fail on the `todo!("WP-20b")` in
-//! `Textures::note_use` / `residency_step`; run with `--ignored`.
+//! (Phase 1 wrote them ignored and failing on the `todo!`s; the body made
+//! them pass.)
 //!
 //! Setup: a texture of four 256x256 RGBA8 levels whose *image* holds levels
 //! `first..` ([`partial`]; the fake card's `create_first`), with every level
@@ -104,7 +104,6 @@ fn grow_once(t: &Textures, card: &FakeCard, a: &Arc<VkTexture>) -> (u64, u64) {
 // ---- phase 2 and the order of things ----
 
 #[test]
-#[ignore = "WP-20b: step body"]
 fn phase_two_waits_for_e_copy() {
     let (t, card) = setup();
     let a = partial(&t, &card, 1, 2);
@@ -159,7 +158,6 @@ fn phase_two_waits_for_e_copy() {
 }
 
 #[test]
-#[ignore = "WP-20b: step body"]
 fn the_repoint_comes_before_the_old_images_retire_and_retire_is_at_last() {
     let (t, card) = setup();
     card.set_epoch(5);
@@ -207,7 +205,6 @@ fn the_repoint_comes_before_the_old_images_retire_and_retire_is_at_last() {
 }
 
 #[test]
-#[ignore = "WP-20b: step body"]
 fn the_old_images_views_retire_at_last_and_the_repoint_makes_fresh_views() {
     let (t, card) = setup();
     card.set_epoch(3);
@@ -259,7 +256,6 @@ fn the_old_images_views_retire_at_last_and_the_repoint_makes_fresh_views() {
 // ---- the dirty-set rule ----
 
 #[test]
-#[ignore = "WP-20b: step body"]
 fn a_dirty_mark_in_the_window_reaches_the_new_image() {
     let (t, card) = setup();
     let a = partial(&t, &card, 1, 2);
@@ -289,7 +285,6 @@ fn a_dirty_mark_in_the_window_reaches_the_new_image() {
 }
 
 #[test]
-#[ignore = "WP-20b: step body"]
 fn a_mark_made_before_phase_one_and_delivered_after_it_reaches_the_new_image() {
     // The engine hands a title write to the hook only at a release. A mark
     // made *before* phase 1 and not yet uploaded is delivered by the first
@@ -314,7 +309,6 @@ fn a_mark_made_before_phase_one_and_delivered_after_it_reaches_the_new_image() {
 }
 
 #[test]
-#[ignore = "WP-20b: step body"]
 fn not_done_pending_subresources_count_as_outstanding() {
     let (t, card) = setup();
     let a = partial(&t, &card, 1, 2);
@@ -341,7 +335,6 @@ fn not_done_pending_subresources_count_as_outstanding() {
 }
 
 #[test]
-#[ignore = "WP-20b: step body"]
 fn a_not_done_in_the_window_and_one_phase_one_returned_are_both_outstanding_once() {
     let (t, card) = setup();
     let a = partial(&t, &card, 1, 2);
@@ -372,7 +365,6 @@ fn a_not_done_in_the_window_and_one_phase_one_returned_are_both_outstanding_once
 // ---- release while pending ----
 
 #[test]
-#[ignore = "WP-20b: step body"]
 fn release_while_pending_retires_both_images() {
     let (t, card) = setup();
     let a = partial(&t, &card, 1, 2);
@@ -406,7 +398,6 @@ fn release_while_pending_retires_both_images() {
 // ---- the budget, the candidates, the pressure ----
 
 #[test]
-#[ignore = "WP-20b: step body"]
 fn the_budget_is_honoured_in_items_and_in_time() {
     let (t, card) = setup();
     let all: Vec<_> = (1..=5).map(|n| partial(&t, &card, n, 2)).collect();
@@ -443,7 +434,6 @@ fn the_budget_is_honoured_in_items_and_in_time() {
 }
 
 #[test]
-#[ignore = "WP-20b: step body"]
 fn candidates_are_deduped_and_a_resident_texture_is_not_one() {
     let (t, card) = setup();
     let a = partial(&t, &card, 1, 2);
@@ -471,7 +461,6 @@ fn candidates_are_deduped_and_a_resident_texture_is_not_one() {
 }
 
 #[test]
-#[ignore = "WP-20b: step body"]
 fn a_candidate_that_is_not_fresh_or_has_nothing_to_gain_is_dropped() {
     let (t, card) = setup();
     let stale = partial(&t, &card, 1, 2);
@@ -494,7 +483,6 @@ fn a_candidate_that_is_not_fresh_or_has_nothing_to_gain_is_dropped() {
 }
 
 #[test]
-#[ignore = "WP-20b: step body"]
 fn a_failed_phase_one_leaves_the_texture_as_it_was() {
     let (t, card) = setup();
     let a = partial(&t, &card, 1, 2);
@@ -512,7 +500,6 @@ fn a_failed_phase_one_leaves_the_texture_as_it_was() {
 }
 
 #[test]
-#[ignore = "WP-20b: step body"]
 fn shrink_happens_only_under_pressure_and_takes_the_coldest_first() {
     let (t, card) = setup();
     let cold = partial(&t, &card, 1, 0);
@@ -564,7 +551,6 @@ fn shrink_happens_only_under_pressure_and_takes_the_coldest_first() {
 }
 
 #[test]
-#[ignore = "WP-20b: step body"]
 fn a_shrink_is_the_same_two_phases_and_the_policy_follows_the_repoint() {
     let (t, card) = setup();
     let a = partial(&t, &card, 1, 0);
@@ -603,7 +589,6 @@ fn a_shrink_is_the_same_two_phases_and_the_policy_follows_the_repoint() {
 }
 
 #[test]
-#[ignore = "WP-20b: step body"]
 fn no_lock_of_ours_is_held_over_a_card_call() {
     // Phase 1 allocates and submits (the arena's and the submitter's locks),
     // phase 2 re-points and reads `submitted()`: none of it may hold `table`,
@@ -650,4 +635,160 @@ fn the_residency_subject_has_disjoint_subresources() {
             );
         }
     }
+}
+
+// ---- the hook sequence, snapshots, counters (the body phase) ----
+
+#[test]
+fn an_upload_ordered_before_the_copy_is_not_repeated() {
+    // Hook calls numbered up to the sequence read before phase 1 are releases
+    // already handed: the copy waits for them, so their uploads to the old
+    // image are in what it carries. Only later calls are re-marked.
+    let (t, card) = setup();
+    let a = partial(&t, &card, 1, 2);
+    let id = a.texture_id();
+    let old = image_of(&a);
+    t.on_release_with(&rec(), &[(id, sub_range(&a, 0))], &mut Vec::new());
+    assert_eq!(uploads_to(&card, old), vec![vec![0]]);
+    used(&t, &card, &a, 100);
+    t.residency_step(BIG); // phase 1
+    *card.reached_to.lock().unwrap() = e(10);
+    t.residency_step(BIG); // phase 2
+    let new = image_of(&a);
+    t.on_release_with(&rec(), &[], &mut Vec::new());
+    assert!(
+        uploads_to(&card, new).is_empty(),
+        "{:?}",
+        uploads_to(&card, new)
+    );
+}
+
+#[test]
+fn a_release_that_lands_while_phase_one_runs_is_in_the_window() {
+    // The entry exists before the card call, so a hook call between the
+    // sequence read and the item's return is not lost.
+    let (t, card) = setup();
+    let a = partial(&t, &card, 1, 2);
+    let id = a.texture_id();
+    let old = image_of(&a);
+    let r1 = sub_range(&a, 1);
+    let t2 = t.clone();
+    *card.during_begin.lock().unwrap() = Some(Box::new(move || {
+        t2.on_release_with(&rec(), &[(id, r1)], &mut Vec::new());
+    }));
+    used(&t, &card, &a, 100);
+    t.residency_step(BIG);
+    assert_eq!(
+        uploads_to(&card, old),
+        vec![vec![1]],
+        "it went to the old image"
+    );
+    *card.reached_to.lock().unwrap() = e(10);
+    t.residency_step(BIG);
+    let new = image_of(&a);
+    t.on_release_with(&rec(), &[], &mut Vec::new());
+    assert_eq!(uploads_to(&card, new), vec![vec![1]]);
+}
+
+#[test]
+fn a_snapshot_held_past_phase_two_delays_the_old_images_retire() {
+    let (t, card) = setup();
+    card.set_epoch(3);
+    let a = partial(&t, &card, 1, 2);
+    let old = image_of(&a);
+    // A list recorded against the image, and will be submitted at e(20).
+    let snap = a.texture();
+    snap.used_until(e(20));
+    let (_, new) = {
+        used(&t, &card, &a, 100);
+        t.residency_step(BIG);
+        *card.reached_to.lock().unwrap() = e(10);
+        assert_eq!(t.residency_step(BIG).finished, 1);
+        (old, image_of(&a))
+    };
+    assert_ne!(new, old);
+    // Re-pointed, `last` stored in the old image (e(3)), but the list still
+    // holds it: nothing retires.
+    assert!(
+        !card
+            .log()
+            .iter()
+            .any(|op| matches!(op, Op::RetireReplaced { .. } | Op::ForgetViews { .. })),
+        "{:?}",
+        card.log()
+    );
+    assert_eq!(snap.last(), Some(e(3)));
+    // The list is done: retired at the later of `last` and what it said.
+    drop(snap);
+    assert_eq!(t.drain_dead(), 0, "a replaced image is not a texture");
+    assert!(card.log().contains(&Op::ForgetViews {
+        image: old,
+        last: e(20)
+    }));
+    assert!(card.log().contains(&Op::RetireReplaced {
+        image: old,
+        last: e(20)
+    }));
+    let c = t.counters();
+    assert_eq!(c.retired_replaced, 1);
+    invariant(&c);
+}
+
+#[test]
+fn a_snapshot_that_said_nothing_retires_at_the_stored_last() {
+    let (t, card) = setup();
+    card.set_epoch(4);
+    let a = partial(&t, &card, 1, 2);
+    let old = image_of(&a);
+    let snap = a.texture();
+    used(&t, &card, &a, 100);
+    t.residency_step(BIG);
+    *card.reached_to.lock().unwrap() = e(10);
+    t.residency_step(BIG);
+    drop(snap);
+    t.drain_dead();
+    assert!(card.log().contains(&Op::RetireReplaced {
+        image: old,
+        last: e(4)
+    }));
+}
+
+#[test]
+fn a_released_texture_whose_image_a_list_holds_retires_at_the_later_epoch() {
+    let (t, card) = setup();
+    let a = partial(&t, &card, 1, 0);
+    let image = image_of(&a);
+    let snap = a.texture();
+    snap.used_until(e(30));
+    card.set_epoch(7);
+    drop(a);
+    assert!(t.release(&key(1), || {}, || {}, || {}));
+    assert!(
+        card.retired_images.lock().unwrap().is_empty(),
+        "the list holds it"
+    );
+    drop(snap);
+    assert_eq!(t.drain_dead(), 1);
+    assert_eq!(*card.retired_images.lock().unwrap(), vec![(image, e(30))]);
+    invariant(&t.counters());
+}
+
+#[test]
+fn the_counters_show_swaps_and_the_missing_pressure_feed() {
+    let (t, card) = setup();
+    let a = partial(&t, &card, 1, 2);
+    used(&t, &card, &a, 100);
+    t.residency_step(BIG);
+    *card.reached_to.lock().unwrap() = e(10);
+    t.residency_step(BIG);
+    t.residency_step(BIG);
+    let c = t.counters();
+    assert_eq!((c.swaps_grown, c.swaps_shrunk), (1, 0));
+    assert_eq!((c.swaps_finished, c.swaps_failed), (1, 0));
+    // Three steps, none with a pressure figure.
+    assert_eq!(c.pressure_zero_steps, 3);
+    card.pressure.store(1, Relaxed);
+    t.residency_step(BIG);
+    assert_eq!(t.counters().pressure_zero_steps, 3);
+    invariant(&t.counters());
 }

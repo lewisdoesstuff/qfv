@@ -11,10 +11,9 @@
 //!   validation layer is the judge: run with `VICTORY_VK_VVL=1`).
 //!
 //! This file is a child of `tex::tests` because it uses that module's rig
-//! (`Rig`, `Subject`, the readback helpers) and their private fields. All
-//! three are `#[ignore]`d: they fail on `todo!("WP-20b")` in
-//! `tex::create_levels` and `Residency::{grow, shrink, retire_replaced}`.
-//! Run them with `--ignored` through gpu-test.sh once the body exists.
+//! (`Rig`, `Subject`, the readback helpers) and their private fields. Card
+//! tests: run through gpu-test.sh (or t3-gpu-test.sh), with
+//! `VICTORY_VK_VVL=1`.
 //!
 //! **No `Submitter` here:** `OneShot` runs the swap's item as a one-shot
 //! command buffer and waits for it, as the rest of this module's tests run
@@ -113,7 +112,13 @@ fn read_back_subs(
 ) -> TitleMem {
     let copy = TitleMem::new(s.layout.size as usize, s.layout.alignment.max(256) as usize);
     let src = s.desc.source.as_ref().unwrap();
+    // A second `Texture` value over the same image whose source is the copy.
     let t2 = Texture {
+        id: t.id,
+        image: t.image,
+        format: t.format,
+        place: t.place,
+        first_level: t.first_level,
         desc: TextureDesc {
             source: Some(Source {
                 address: copy.address(),
@@ -121,7 +126,6 @@ fn read_back_subs(
             }),
             ..t.desc.clone()
         },
-        ..t.clone()
     };
     let mut rec = rig.recorder(dev);
     let backs: Vec<Readback> = subs
@@ -162,7 +166,6 @@ fn tiled() -> Subject {
 }
 
 #[test]
-#[ignore = "WP-20b: grow body"]
 fn vk_gpu_residency_grow_from_tail_only_to_full_uploads_the_new_levels_and_copies_the_old() {
     let Some(k) = Kit::for_test() else { return };
     let dev = &k.dev;
@@ -231,7 +234,6 @@ fn vk_gpu_residency_grow_from_tail_only_to_full_uploads_the_new_levels_and_copie
 }
 
 #[test]
-#[ignore = "WP-20b: shrink body"]
 fn vk_gpu_residency_shrink_keeps_the_remaining_levels_intact_and_frees_the_rest() {
     let Some(k) = Kit::for_test() else { return };
     let dev = &k.dev;
@@ -273,7 +275,6 @@ fn vk_gpu_residency_shrink_keeps_the_remaining_levels_intact_and_frees_the_rest(
 }
 
 #[test]
-#[ignore = "WP-20b: grow body"]
 fn vk_gpu_residency_a_list_reading_the_old_image_across_the_swap_sees_correct_bytes() {
     let Some(k) = Kit::for_test() else { return };
     let dev = &k.dev;
@@ -316,5 +317,52 @@ fn vk_gpu_residency_a_list_reading_the_old_image_across_the_swap_sees_correct_by
     let copy = read_back_subs(&rig, dev, &grown.new, &s, &all, || {});
     assert_bytes(&s, &orig, &copy, &all, "new image");
     rig.end(dev, vec![grown.new]);
+    k.vvl_check().unwrap();
+}
+
+#[test]
+fn vk_gpu_residency_a_partial_image_skips_levels_below_first_level_in_uploads_and_readbacks() {
+    // WP-20b: `Texture::first_level` shifts the mip index and a subresource
+    // below it is "done" (nothing recorded) for an upload and an error for a
+    // readback.
+    let Some(k) = Kit::for_test() else { return };
+    let dev = &k.dev;
+    let rig = Rig::new(dev, "resid-partial", 8 << 20, 2);
+    let s = tiled();
+    let src = s.desc.source.clone().unwrap();
+    let orig = s.mem.bytes().to_vec();
+    let tail = crate::tex::tail_first(&src.subresources, s.desc.mips);
+    let run = OneShot::new(dev);
+    let res = Residency::new(dev).unwrap();
+    let cx = ctx(&rig, dev, &run);
+
+    let full = full_texture(&rig, dev, 1, &s);
+    let part = res.shrink(&cx, &full, tail).unwrap().new;
+    res.retire_replaced(&cx, full, e(1_000));
+    assert_eq!(part.first_level, tail);
+    let all: Vec<u32> = (0..src.subresources.len() as u32).collect();
+    let held = levels_from(&s, tail);
+    assert!(part.holds(held[0]) && !part.holds(0));
+
+    // Asking for everything: the levels below `first_level` are done, one
+    // staged piece per held subresource, nothing returned.
+    let (rest, tickets) = rig.upload(dev, &part, &all);
+    assert!(rest.is_empty(), "{rest:?}");
+    assert_eq!(tickets.len(), held.len());
+    rig.release(&tickets);
+    // Only below `first_level`: nothing at all.
+    let below: Vec<u32> = all.iter().copied().filter(|i| !part.holds(*i)).collect();
+    let (rest, tickets) = rig.upload(dev, &part, &below);
+    assert!(rest.is_empty() && tickets.is_empty());
+
+    // The held levels read back as the original (the mip shift is right); a
+    // level below is an error, and costs no ring space.
+    let copy = read_back_subs(&rig, dev, &part, &s, &held, || {});
+    assert_bytes(&s, &orig, &copy, &held, "partial image");
+    let mut rec = rig.recorder(dev);
+    assert!(record_readback(&mut rec, &rig.ring, &part, 0).is_err());
+    rig.arenas.give_back(rec.finish().unwrap().arena);
+
+    rig.end(dev, vec![part]);
     k.vvl_check().unwrap();
 }

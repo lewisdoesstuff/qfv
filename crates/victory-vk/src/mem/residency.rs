@@ -64,8 +64,9 @@ use ash::vk;
 use victory_mem::GpuEpoch;
 
 use crate::device::Device;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::mem::image_arena::ImageArena;
+use crate::mem::staging::Ticket;
 use crate::submit::{QueueKind, SubmitHandle};
 use crate::tex::Texture;
 
@@ -155,7 +156,23 @@ impl Residency {
     /// `first..old.first_level` are uploaded from title memory. `old` is not
     /// touched (lists in flight read it).
     pub fn grow(&self, cx: &ResidencyCtx<'_>, old: &Texture, first: u32) -> Result<Swap> {
-        todo!("WP-20b")
+        if first >= old.first_level {
+            return Err(Error::Other(format!(
+                "grow of texture {:?} to level {first}: it holds {}.. already",
+                old.id, old.first_level
+            )));
+        }
+        let Some(src) = &old.desc.source else {
+            return Err(Error::Other(format!(
+                "texture {:?} has no title source to grow from",
+                old.id
+            )));
+        };
+        // The subresources only the new image holds: levels first..old.first.
+        let wanted: Vec<u32> = (0..src.subresources.len() as u32)
+            .filter(|i| (first..old.first_level).contains(&(i % old.desc.mips)))
+            .collect();
+        swap(cx, old, first, wanted)
     }
 
     /// Phase 1 of a shrink: the new image holds `first..` (`first >
@@ -163,7 +180,13 @@ impl Residency {
     /// it): those levels are copied from `old`. Nothing is uploaded. The
     /// bytes freed are `old`'s minus the new image's, once `old` retires.
     pub fn shrink(&self, cx: &ResidencyCtx<'_>, old: &Texture, first: u32) -> Result<Swap> {
-        todo!("WP-20b")
+        if first <= old.first_level || first >= old.desc.mips {
+            return Err(Error::Other(format!(
+                "shrink of texture {:?} to level {first}: it holds {}.. of {} levels",
+                old.id, old.first_level, old.desc.mips
+            )));
+        }
+        swap(cx, old, first, Vec::new())
     }
 
     /// Phase 2's end: `old` was replaced and re-pointed away from; `last` was
@@ -172,11 +195,163 @@ impl Residency {
     /// gets a same-kind null first), then the image and its arena place, at
     /// `last`. The engine watch and the policy entry stay (the texture lives).
     pub fn retire_replaced(&self, cx: &ResidencyCtx<'_>, old: Texture, last: GpuEpoch) {
-        todo!("WP-20b")
+        crate::tex::retire_image(old, cx.dev, cx.views, cx.heap, cx.arena, cx.retire, last);
     }
 
     pub fn destroy(self, dev: &Device) {
         // Nothing of ours is on the card: no pool, no objects.
         let _ = dev;
     }
+}
+
+/// Both phase-1s: the new image for `first..`, one item that transitions it,
+/// copies the levels both images hold (everything the old image has at or
+/// below `max(first, old.first_level)`) and uploads `wanted` from the title.
+fn swap(cx: &ResidencyCtx<'_>, old: &Texture, first: u32, wanted: Vec<u32>) -> Result<Swap> {
+    let new = crate::tex::create_levels(cx.dev, cx.arena, old.id, &old.desc, first)?;
+    // Read before `run_item`: everything handed so far is in what the copy
+    // waits for (the item clamps it to what was handed).
+    let after = cx.run.submitted();
+    let mut tickets: Vec<Ticket> = Vec::new();
+    let mut rest: Vec<u32> = Vec::new();
+    let mut failed: Option<Error> = None;
+    let ran = cx.run.run_item(after, &mut |d, cb| {
+        if let Err(e) = record_swap(d, cb, cx, old, &new, &wanted, &mut tickets, &mut rest) {
+            failed = Some(e);
+        }
+    });
+    let e_copy = match ran {
+        Ok(e) => e,
+        Err(e) => {
+            // The item did not go out (or the device is lost for good): the
+            // image was never used by the card.
+            cx.ring.cancel(&tickets);
+            free_now(cx, new);
+            return Err(e);
+        }
+    };
+    if !tickets.is_empty() {
+        cx.ring.commit(&tickets, e_copy);
+    }
+    if let Some(e) = failed {
+        // The item went out with whatever was recorded before the error: the
+        // image waits for it.
+        crate::tex::retire_image(new, cx.dev, cx.views, cx.heap, cx.arena, cx.retire, e_copy);
+        return Err(e);
+    }
+    let uploaded = wanted.into_iter().filter(|i| !rest.contains(i)).collect();
+    Ok(Swap {
+        new,
+        e_copy,
+        uploaded,
+        not_done: rest,
+    })
+}
+
+/// Destroys an image and frees its place now: it never reached the card.
+fn free_now(cx: &ResidencyCtx<'_>, t: Texture) {
+    // SAFETY: `t` was made by `create_levels` and no submission names it.
+    unsafe { cx.dev.device.destroy_image(t.image, None) };
+    cx.arena
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .free(&cx.dev.device, t.place);
+}
+
+/// What the item records (under the submitter's lock): see the module doc.
+#[allow(clippy::too_many_arguments)]
+fn record_swap(
+    d: &ash::Device,
+    cb: vk::CommandBuffer,
+    cx: &ResidencyCtx<'_>,
+    old: &Texture,
+    new: &Texture,
+    wanted: &[u32],
+    tickets: &mut Vec<Ticket>,
+    rest: &mut Vec<u32>,
+) -> Result<()> {
+    let aspect = crate::tex::image_aspect(new.format);
+    // The new image: UNDEFINED -> GENERAL, and everything the old image's
+    // earlier writes did, visible to the copies' reads.
+    let range = vk::ImageSubresourceRange::default()
+        .aspect_mask(aspect)
+        .base_mip_level(0)
+        .level_count(vk::REMAINING_MIP_LEVELS)
+        .base_array_layer(0)
+        .layer_count(vk::REMAINING_ARRAY_LAYERS);
+    let image_barriers = [vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .src_access_mask(vk::AccessFlags2::empty())
+        .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+        .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+        .old_layout(vk::ImageLayout::UNDEFINED)
+        .new_layout(vk::ImageLayout::GENERAL)
+        .image(new.image)
+        .subresource_range(range)];
+    let memory_barriers = [vk::MemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+        .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)];
+    // SAFETY: `cb` is recording, outside a render pass (run_item's contract).
+    unsafe {
+        d.cmd_pipeline_barrier2(
+            cb,
+            &vk::DependencyInfo::default()
+                .memory_barriers(&memory_barriers)
+                .image_memory_barriers(&image_barriers),
+        )
+    };
+
+    // The levels both images hold, one region each, all layers.
+    let three_d = old.desc.image_type == vk::ImageType::TYPE_3D;
+    let layers = if three_d { 1 } else { old.desc.layers };
+    let from = old.first_level.max(new.first_level);
+    let regions: Vec<vk::ImageCopy2<'static>> = (from..old.desc.mips)
+        .map(|level| {
+            let at = |v: u32| (v >> level.min(31)).max(1);
+            let layers_at = |mip: u32| {
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(aspect)
+                    .mip_level(mip)
+                    .base_array_layer(0)
+                    .layer_count(layers)
+            };
+            vk::ImageCopy2::default()
+                .src_subresource(layers_at(level - old.first_level))
+                .dst_subresource(layers_at(level - new.first_level))
+                .extent(vk::Extent3D {
+                    width: at(old.desc.extent.width),
+                    height: at(old.desc.extent.height),
+                    depth: at(old.desc.extent.depth),
+                })
+        })
+        .collect();
+    if !regions.is_empty() {
+        let info = vk::CopyImageInfo2::default()
+            .src_image(old.image)
+            .src_image_layout(vk::ImageLayout::GENERAL)
+            .dst_image(new.image)
+            .dst_image_layout(vk::ImageLayout::GENERAL)
+            .regions(&regions);
+        // SAFETY: both images are ours and alive until the epoch this item
+        // signals (the old one until `last`); `cb` is recording.
+        unsafe { d.cmd_copy_image2(cb, &info) };
+    }
+
+    // The levels only the new image holds, from the title (a grow). The
+    // upload's own barriers order it after the copies.
+    if !wanted.is_empty() {
+        *rest = crate::tex::record_upload(d, cb, cx.ring, cx.engine, new, wanted, tickets)?;
+    }
+    // Everything this item wrote, visible to all later commands (the
+    // timeline signal orders the other queues).
+    let after = [vk::MemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+        .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+    // SAFETY: `cb` is recording.
+    unsafe { d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&after)) };
+    Ok(())
 }
