@@ -606,9 +606,18 @@ pub(crate) mod tests {
     pub(crate) struct FakeBytes {
         pages: Mutex<HashMap<PhysPage, Box<[u8]>>>,
         events: Arc<Events>,
+        /// Runs once, on the next read of any page, before its bytes are
+        /// handed out: a title thread's `map`/`unmap` landing in the middle
+        /// of a release (the release reads title bytes only through here).
+        hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl FakeBytes {
+        /// Arms the one-shot `hook` (see the field).
+        pub(crate) fn on_next_read(&self, f: impl FnOnce() + Send + 'static) {
+            *self.hook.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(f));
+        }
+
         pub(crate) fn put(&self, page: PhysPage, bytes: Vec<u8>) {
             assert_eq!(bytes.len() as u64, PAGE);
             self.pages
@@ -645,6 +654,15 @@ pub(crate) mod tests {
         fn with(&self, pages: &[PhysPage], f: &mut dyn FnMut(&[Option<NonNull<u8>>])) {
             if !pages.is_empty() {
                 self.0.events.push(Ev::Read(pages.to_vec()));
+                let hook = self
+                    .0
+                    .hook
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
+                if let Some(h) = hook {
+                    h();
+                }
             }
             let ptrs: Vec<Option<NonNull<u8>>> = {
                 let mut m = self.0.pages.lock().unwrap_or_else(PoisonError::into_inner);
@@ -770,6 +788,7 @@ pub(crate) mod tests {
             let bytes = Arc::new(FakeBytes {
                 pages: Mutex::new(HashMap::new()),
                 events: events.clone(),
+                hook: Mutex::new(None),
             });
             engine.set_page_bytes(Box::new(Bytes(bytes.clone())));
             if guards {
@@ -1350,6 +1369,54 @@ pub(crate) mod tests {
         assert!(rig.retire_through(e) >= 1);
         assert_eq!(rig.retire.pending(), 0);
         rig.staging.cancel(&[hog.ticket]);
+        rig.finish();
+    }
+
+    // ---- 9: a title thread remaps an alias while the release reads ----------------
+
+    /// WP-M11 (Neon top 4): the release read `engine.pages.aliases` before it
+    /// took the binds, so an alias remapped in between (here by the page-bytes
+    /// hook, which runs while the release reads title bytes) was bound to the
+    /// zero page by that release's own binds, and the copy through it wrote
+    /// into the zero page that every unbound address shows.
+    #[test]
+    fn vk_gpu_an_alias_remapped_while_the_release_reads_never_reaches_the_zero_page() {
+        let Some(k) = Kit::for_test() else { return };
+        let rig = Rig::new(k, 13, RING, false);
+        let want = pattern(21, PAGE as usize);
+        // Two aliases; the lower one is what a first-alias lookup picks.
+        let p0 = rig.page_at(0, 0, 21);
+        rig.engine.map(rig.va(8), p0);
+        let list = recorded(&[Range::new(rig.va(0), 0x40)], &[]);
+        // Another physical page, never named: it has no backing, so mapping
+        // it at the lower alias queues a bind of that address to the zero page.
+        let other = rig.phys(1);
+        let (engine, lower) = (rig.engine.clone(), rig.va(0));
+        rig.bytes.on_next_read(move || {
+            engine.map(lower, other);
+        });
+        rig.release(&[&list]);
+        // The remap's own bind goes out with the next release.
+        let none = recorded(&[], &[]);
+        rig.release(&[&none]);
+
+        assert_eq!(rig.engine.pages.phys_at(rig.va(0)), Some(other));
+        same(
+            &rig.pool_read(rig.va(0), PAGE),
+            &vec![0; PAGE as usize],
+            "the remapped address shows the zero page",
+        );
+        // A pre-touched address nothing ever bound: the zero page again.
+        same(
+            &rig.pool_read(rig.va(64), PAGE),
+            &vec![0; PAGE as usize],
+            "an unbound address (the zero page itself)",
+        );
+        same(
+            &rig.pool_read(rig.va(8), PAGE),
+            &want,
+            "the page's bytes at the alias that stayed",
+        );
         rig.finish();
     }
 
