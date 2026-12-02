@@ -42,7 +42,8 @@ pub struct Config {
 }
 
 pub struct Backend {
-    pub dev: Device,
+    /// Shared with the submitter's watcher thread (`submit::DevRef`).
+    pub dev: Arc<Device>,
     /// The memory engine (S1): ranges, pages, write log, ownership,
     /// textures, guards, in one object with `&self` entry points and the
     /// submission order (victory-mem `engine.rs`).
