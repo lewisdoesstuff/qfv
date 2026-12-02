@@ -38,10 +38,17 @@
 //! at mission1's world entry. Internal mutex + condvar; every method takes
 //! `&self` (called from the submitting thread and from CPU readers).
 
-use std::time::Duration;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use crate::log::WriteLog;
-use crate::{GpuEpoch, PhysPage, PhysRange, SectionId};
+use crate::{GpuEpoch, PAGE, PhysPage, PhysRange, SectionId};
+
+/// CPU-owned runs on one page closer than this many bytes are pushed as one
+/// run (the bytes in the gap are current in title memory, so the wider copy
+/// is still right). Never applied on card-owned pages (run 498).
+const BRIDGE_GAP: u64 = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Owner {
@@ -110,19 +117,103 @@ pub struct OwnCounters {
     pub writes_while_fetching: u64,
 }
 
+/// Everything behind the table's one mutex. The map holds only non-CPU
+/// pages (absent = CPU-owned), so the common case costs nothing; `by_section`
+/// indexes the same pages per section so `drop_section` is O(pages of the
+/// section). `set`/`clear` are the only writers of both.
+#[derive(Default)]
+struct State {
+    owners: HashMap<PhysPage, Owner>,
+    by_section: HashMap<SectionId, HashSet<u32>>,
+    fetched: u64,
+    refused: u64,
+    writes_while_fetching: u64,
+}
+
+impl State {
+    fn owner(&self, page: PhysPage) -> Owner {
+        self.owners.get(&page).copied().unwrap_or(Owner::Cpu)
+    }
+
+    fn set(&mut self, page: PhysPage, o: Owner) {
+        if o == Owner::Cpu {
+            self.clear(page);
+        } else {
+            self.owners.insert(page, o);
+            self.by_section
+                .entry(page.section)
+                .or_default()
+                .insert(page.page);
+        }
+    }
+
+    /// The page becomes CPU-owned. Whether it was card-owned before.
+    fn clear(&mut self, page: PhysPage) -> bool {
+        if self.owners.remove(&page).is_none() {
+            return false;
+        }
+        let now_empty = self.by_section.get_mut(&page.section).is_some_and(|set| {
+            set.remove(&page.page);
+            set.is_empty()
+        });
+        if now_empty {
+            self.by_section.remove(&page.section);
+        }
+        true
+    }
+}
+
+/// The pages `runs` cover from byte 0 to byte `PAGE` (the union of the runs
+/// on a page counts, so two halves make a whole page).
+fn whole_pages(runs: &[PhysRange]) -> HashSet<PhysPage> {
+    let mut by_page: HashMap<PhysPage, Vec<(u64, u64)>> = HashMap::new();
+    for r in runs {
+        if r.len > 0 {
+            let start = u64::from(r.offset);
+            by_page
+                .entry(r.page)
+                .or_default()
+                .push((start, start + u64::from(r.len)));
+        }
+    }
+    by_page
+        .into_iter()
+        .filter_map(|(page, mut spans)| {
+            spans.sort_unstable();
+            let mut reach = 0u64;
+            for (start, end) in spans {
+                if start > reach {
+                    return None;
+                }
+                reach = reach.max(end);
+            }
+            (reach >= PAGE).then_some(page)
+        })
+        .collect()
+}
+
 pub struct OwnershipTable {
-    // (implementation: WP-M3: Mutex<HashMap<PhysPage, Owner>> holding only
-    //  non-CPU pages, a per-section index for drop_section, a Condvar for
-    //  wait_fetched, counters)
+    state: Mutex<State>,
+    /// Signalled whenever a page stops being Fetching.
+    fetched: Condvar,
 }
 
 impl OwnershipTable {
     pub fn new() -> OwnershipTable {
-        todo!("WP-M3")
+        OwnershipTable {
+            state: Mutex::new(State::default()),
+            fetched: Condvar::new(),
+        }
+    }
+
+    /// The state stays consistent between statements, so a panic elsewhere
+    /// (a failing test thread) must not make every later call panic too.
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn owner(&self, page: PhysPage) -> Owner {
-        todo!("WP-M3")
+        self.lock().owner(page)
     }
 
     /// The card writes these runs in the submission that ends at `epoch`
@@ -131,7 +222,20 @@ impl OwnershipTable {
     /// epoch is the max, queue by queue). A Fetching page claimed again
     /// becomes `Gpu` and its fetch, when finished, leaves it `Gpu`.
     pub fn note_gpu_write(&self, runs: &[PhysRange], epoch: GpuEpoch) {
-        todo!("WP-M3")
+        let mut st = self.lock();
+        for r in runs {
+            if r.len == 0 {
+                continue;
+            }
+            let claim = match st.owner(r.page) {
+                Owner::Cpu => epoch,
+                Owner::Gpu(old) | Owner::Mixed(old) | Owner::Fetching(old) => old.max(&epoch),
+            };
+            // Mixed ends here: the push went ahead of this claim (invariant
+            // 1), and the claim covers the whole page again. Fetching ends
+            // here too: a later `finish_cpu_acquire` leaves a Gpu page alone.
+            st.set(r.page, Owner::Gpu(claim));
+        }
     }
 
     /// A CPU reader (title fetch-before-touch, HLE, DirectStorage) needs
@@ -149,14 +253,58 @@ impl OwnershipTable {
         overwrite: bool,
         log: &WriteLog,
     ) -> CopyBackPlan {
-        todo!("WP-M3")
+        let mut plan = CopyBackPlan::default();
+        {
+            let covered = if overwrite {
+                whole_pages(runs)
+            } else {
+                HashSet::new()
+            };
+            let mut seen = HashSet::new();
+            let mut st = self.lock();
+            for r in runs {
+                if r.len == 0 || !seen.insert(r.page) {
+                    continue;
+                }
+                match st.owner(r.page) {
+                    Owner::Cpu => {}
+                    // A fetch in flight lands over the title bytes, so even
+                    // an overwriting caller waits for it.
+                    Owner::Fetching(_) => plan.wait.push(r.page),
+                    Owner::Gpu(e) | Owner::Mixed(e) => {
+                        if covered.contains(&r.page) {
+                            st.clear(r.page);
+                        } else {
+                            st.set(r.page, Owner::Fetching(e));
+                            plan.fetch.push(r.page);
+                            plan.after = plan.after.max(&e);
+                        }
+                    }
+                }
+            }
+        } // the lock is released: the log is never called with it held
+        if !plan.fetch.is_empty() {
+            plan.push_first = log.pending_on(&plan.fetch);
+        }
+        plan
     }
 
     /// The copy-back of `pages` has landed in title memory: Fetching pages
     /// become CPU-owned (pages claimed again meanwhile stay card-owned) and
     /// waiters wake.
     pub fn finish_cpu_acquire(&self, pages: &[PhysPage]) {
-        todo!("WP-M3")
+        {
+            let mut st = self.lock();
+            for &page in pages {
+                // Only a page still Fetching lands: one claimed again
+                // meanwhile is Gpu and stays so.
+                if matches!(st.owner(page), Owner::Fetching(_)) {
+                    st.clear(page);
+                    st.fetched += 1;
+                }
+            }
+        }
+        self.fetched.notify_all();
     }
 
     /// Waits until none of `pages` is Fetching, up to `timeout`. Returns
@@ -164,34 +312,150 @@ impl OwnershipTable {
     /// device loss the backend calls `finish_cpu_acquire` on everything to
     /// release waiters).
     pub fn wait_fetched(&self, pages: &[PhysPage], timeout: Duration) -> bool {
-        todo!("WP-M3")
+        // A timeout too large for `Instant` is a wait without a deadline.
+        let deadline = Instant::now().checked_add(timeout);
+        let mut st = self.lock();
+        loop {
+            if !pages
+                .iter()
+                .any(|&p| matches!(st.owner(p), Owner::Fetching(_)))
+            {
+                return true;
+            }
+            let left = deadline.map_or(Duration::from_secs(3600), |d| {
+                d.saturating_duration_since(Instant::now())
+            });
+            if left.is_zero() {
+                return false;
+            }
+            st = self
+                .fetched
+                .wait_timeout(st, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
     }
 
     /// The CPU's drained writes, filtered for pushing (`exact`: the producer
     /// gave exact byte ranges). Exact runs always go (on a card-owned page
     /// they make it Mixed); inexact runs on card-owned pages are refused.
     pub fn plan_push(&self, writes: &[(PhysRange, bool)]) -> PushPlan {
-        todo!("WP-M3")
+        let mut plan = PushPlan::default();
+        // (page, start, end) of runs on CPU-owned pages, bridged below.
+        let mut cpu: Vec<(PhysPage, u64, u64)> = Vec::new();
+        let mut st = self.lock();
+        for &(r, exact) in writes {
+            if r.len == 0 {
+                continue;
+            }
+            match st.owner(r.page) {
+                Owner::Cpu => {
+                    let start = u64::from(r.offset);
+                    cpu.push((r.page, start, start + u64::from(r.len)));
+                    continue;
+                }
+                Owner::Gpu(e) => {
+                    if exact {
+                        st.set(r.page, Owner::Mixed(e));
+                    }
+                }
+                Owner::Mixed(_) => {}
+                Owner::Fetching(_) => st.writes_while_fetching += 1,
+            }
+            // A card-owned page: exact runs go as written, never widened
+            // (run 498); inexact ones would overwrite card bytes.
+            if exact {
+                plan.runs.push(r);
+            } else {
+                st.refused += 1;
+                plan.refused.push(r);
+            }
+        }
+        drop(st);
+        // Bridge CPU-owned runs closer than BRIDGE_GAP on the same page.
+        cpu.sort_unstable_by_key(|&(p, start, end)| (p.section.0, p.page, start, end));
+        let mut cur: Option<(PhysPage, u64, u64)> = None;
+        for (page, start, end) in cpu {
+            cur = match cur {
+                Some((cp, cs, ce)) if cp == page && start.saturating_sub(ce) < BRIDGE_GAP => {
+                    Some((cp, cs, ce.max(end)))
+                }
+                Some(done) => {
+                    plan.runs.push(bridged(done));
+                    Some((page, start, end))
+                }
+                None => Some((page, start, end)),
+            };
+        }
+        if let Some(done) = cur {
+            plan.runs.push(bridged(done));
+        }
+        plan.runs
+            .sort_by_key(|r| (r.page.section.0, r.page.page, r.offset));
+        plan
     }
 
     /// Splits cold pages for reclaim (invariant 4).
     pub fn split_reclaim(&self, pages: &[PhysPage]) -> Reclaimable {
-        todo!("WP-M3")
+        let st = self.lock();
+        let mut out = Reclaimable::default();
+        for &page in pages {
+            match st.owner(page) {
+                Owner::Cpu => out.now.push(page),
+                _ => out.copy_back_first.push(page),
+            }
+        }
+        out
     }
 
     /// The page lost its backing or is gone: it is CPU-owned from now on
     /// (title memory is its only copy). Wakes waiters.
     pub fn forget_page(&self, page: PhysPage) {
-        todo!("WP-M3")
+        self.lock().clear(page);
+        self.fetched.notify_all();
     }
 
     /// xmem freed section `s`: forgets every page of it. Wakes waiters.
     pub fn drop_section(&self, s: SectionId) {
-        todo!("WP-M3")
+        {
+            let mut st = self.lock();
+            if let Some(pages) = st.by_section.remove(&s) {
+                for page in pages {
+                    st.owners.remove(&PhysPage { section: s, page });
+                }
+            }
+        }
+        self.fetched.notify_all();
     }
 
+    /// `gpu_owned`, `mixed` and `fetching` are the pages in that state now
+    /// (counted over the card-owned pages only: 11 at the house, a few
+    /// hundred at most); the rest are all-time totals.
     pub fn counters(&self) -> OwnCounters {
-        todo!("WP-M3")
+        let st = self.lock();
+        let mut c = OwnCounters {
+            fetched: st.fetched,
+            refused: st.refused,
+            writes_while_fetching: st.writes_while_fetching,
+            ..OwnCounters::default()
+        };
+        for o in st.owners.values() {
+            match o {
+                Owner::Cpu => {}
+                Owner::Gpu(_) => c.gpu_owned += 1,
+                Owner::Mixed(_) => c.mixed += 1,
+                Owner::Fetching(_) => c.fetching += 1,
+            }
+        }
+        c
+    }
+}
+
+fn bridged((page, start, end): (PhysPage, u64, u64)) -> PhysRange {
+    PhysRange {
+        page,
+        offset: start as u32,
+        len: (end - start) as u32,
     }
 }
 
@@ -226,7 +490,6 @@ mod tests {
     const E5: GpuEpoch = GpuEpoch([5, 0, 0]);
 
     #[test]
-    #[ignore = "WP-M3: not built yet"]
     fn a_card_written_page_is_fetched_after_its_epoch_then_cpu_owned() {
         let o = OwnershipTable::new();
         let log = WriteLog::new();
@@ -242,7 +505,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M3: not built yet"]
     fn inexact_cpu_writes_never_overwrite_card_bytes() {
         let o = OwnershipTable::new();
         o.note_gpu_write(&[run(4, 0, 0x1_0000)], E1);
@@ -254,7 +516,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M3: not built yet"]
     fn cpu_owned_pages_push_everything() {
         let o = OwnershipTable::new();
         let p = o.plan_push(&[(run(1, 0, 0x1_0000), false), (run(2, 0x20, 8), true)]);
@@ -265,7 +526,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M3: not built yet"]
     fn a_second_reader_waits_for_the_first_fetch() {
         let o = Arc::new(OwnershipTable::new());
         let log = WriteLog::new();
@@ -287,7 +547,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M3: not built yet"]
     fn a_page_claimed_again_while_fetching_stays_card_owned() {
         let o = OwnershipTable::new();
         let log = WriteLog::new();
@@ -299,7 +558,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M3: not built yet"]
     fn copy_back_pushes_undrained_cpu_writes_first() {
         // Invariant 2: an exact CPU write logged after the last drain sits on
         // a card-owned page; the copy-back must push it first.
@@ -334,7 +592,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M3: not built yet"]
     fn an_overwrite_of_whole_pages_needs_no_copy_back() {
         let o = OwnershipTable::new();
         let log = WriteLog::new();
@@ -345,7 +602,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M3: not built yet"]
     fn reclaim_split_and_cleanup() {
         let o = OwnershipTable::new();
         let log = WriteLog::new();
@@ -377,7 +633,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "WP-M3: not built yet"]
     fn mixed_pages_over_two_submissions() {
         // Submission 1: the card claims page 1. Between: exact and inexact
         // CPU writes. Submission 2: push (exact only), then the card claims
@@ -396,5 +651,199 @@ mod tests {
         // After the fetch the page is the CPU's: inexact writes push again.
         let p = o.plan_push(&[(run(1, 0, 0x1_0000), false)]);
         assert!(p.refused.is_empty());
+    }
+
+    #[test]
+    fn two_threads_acquire_disjoint_pages_concurrently() {
+        let o = Arc::new(OwnershipTable::new());
+        let log = Arc::new(WriteLog::new());
+        let pages_of = |base: u32| (base..base + 64).collect::<Vec<u32>>();
+        for base in [100u32, 200] {
+            let runs: Vec<PhysRange> = pages_of(base).iter().map(|&p| run(p, 0, 4)).collect();
+            o.note_gpu_write(&runs, E5);
+        }
+        let workers: Vec<_> = [100u32, 200]
+            .into_iter()
+            .map(|base| {
+                let (o, log) = (o.clone(), log.clone());
+                std::thread::spawn(move || {
+                    let mut got = 0;
+                    for p in pages_of(base) {
+                        let plan = o.acquire_for_cpu(&[run(p, 0x10, 4)], false, &log);
+                        assert_eq!((plan.fetch.clone(), plan.after), (vec![pg(p)], E5));
+                        assert!(plan.wait.is_empty());
+                        o.finish_cpu_acquire(&plan.fetch);
+                        got += plan.fetch.len();
+                    }
+                    got
+                })
+            })
+            .collect();
+        let total: usize = workers.into_iter().map(|w| w.join().unwrap()).sum();
+        assert_eq!(total, 128);
+        let c = o.counters();
+        assert_eq!((c.fetched, c.gpu_owned, c.fetching), (128, 0, 0));
+        assert!(
+            (100..164)
+                .chain(200..264)
+                .all(|p| o.owner(pg(p)) == Owner::Cpu)
+        );
+    }
+
+    #[test]
+    fn claim_epochs_take_the_max_queue_by_queue() {
+        let o = OwnershipTable::new();
+        o.note_gpu_write(&[run(1, 0, 4)], GpuEpoch([5, 0, 2]));
+        o.note_gpu_write(&[run(1, 8, 4)], GpuEpoch([1, 7, 0]));
+        assert_eq!(o.owner(pg(1)), Owner::Gpu(GpuEpoch([5, 7, 2])));
+        // An older epoch on every queue changes nothing.
+        o.note_gpu_write(&[run(1, 8, 4)], GpuEpoch([0, 0, 1]));
+        assert_eq!(o.owner(pg(1)), Owner::Gpu(GpuEpoch([5, 7, 2])));
+        // A Mixed page keeps its epoch's max too, and ends Gpu.
+        o.plan_push(&[(run(1, 0x40, 4), true)]);
+        assert_eq!(o.owner(pg(1)), Owner::Mixed(GpuEpoch([5, 7, 2])));
+        o.note_gpu_write(&[run(1, 0, 4)], GpuEpoch([0, 9, 9]));
+        assert_eq!(o.owner(pg(1)), Owner::Gpu(GpuEpoch([5, 9, 9])));
+        // One call, two runs on one page: both count.
+        o.note_gpu_write(&[run(2, 0, 4), run(2, 8, 4)], GpuEpoch([0, 0, 3]));
+        assert_eq!(o.owner(pg(2)), Owner::Gpu(GpuEpoch([0, 0, 3])));
+    }
+
+    #[test]
+    fn a_fetching_page_claimed_again_takes_the_max_epoch() {
+        let o = OwnershipTable::new();
+        let log = WriteLog::new();
+        o.note_gpu_write(&[run(1, 0, 4)], GpuEpoch([5, 0, 0]));
+        let p = o.acquire_for_cpu(&[run(1, 0, 4)], false, &log);
+        assert_eq!(p.after, GpuEpoch([5, 0, 0]));
+        o.note_gpu_write(&[run(1, 0, 4)], GpuEpoch([2, 6, 0]));
+        assert_eq!(o.owner(pg(1)), Owner::Gpu(GpuEpoch([5, 6, 0])));
+        o.finish_cpu_acquire(&p.fetch);
+        assert_eq!(o.owner(pg(1)), Owner::Gpu(GpuEpoch([5, 6, 0])));
+        assert_eq!(o.counters().fetched, 0); // it did not end as the CPU's
+        // The next reader waits for the later claim on both queues.
+        let again = o.acquire_for_cpu(&[run(1, 0, 4)], false, &log);
+        assert_eq!(again.after, GpuEpoch([5, 6, 0]));
+    }
+
+    #[test]
+    fn push_bridges_small_gaps_on_cpu_owned_pages_and_never_on_card_owned_ones() {
+        let o = OwnershipTable::new();
+        // Page 1 is CPU-owned: 0x10..0x18 and 0xE0..0xE8 (gap 200 < 256) are
+        // one run; 0x1000.. (gap far over 256) is another. Overlapping and
+        // touching runs merge as well.
+        let p = o.plan_push(&[
+            (run(1, 0xE0, 8), true),
+            (run(1, 0x10, 8), true),
+            (run(1, 0x1000, 8), true),
+            (run(1, 0x1004, 8), true),
+        ]);
+        assert_eq!(p.runs, vec![run(1, 0x10, 0xD8), run(1, 0x1000, 0xC)]);
+        // The gap of exactly 256 bytes is not bridged.
+        let p = o.plan_push(&[(run(3, 0, 8), true), (run(3, 8 + 256, 8), true)]);
+        assert_eq!(p.runs, vec![run(3, 0, 8), run(3, 264, 8)]);
+        // Runs on different pages never merge, even when adjacent in memory.
+        let p = o.plan_push(&[(run(4, 0xFFF8, 8), true), (run(5, 0, 8), true)]);
+        assert_eq!(p.runs, vec![run(4, 0xFFF8, 8), run(5, 0, 8)]);
+        // Page 2 is card-owned: the same close runs stay exactly as written.
+        o.note_gpu_write(&[run(2, 0, 4)], E1);
+        let p = o.plan_push(&[(run(2, 0xE0, 8), true), (run(2, 0x10, 8), true)]);
+        assert_eq!(p.runs, vec![run(2, 0x10, 8), run(2, 0xE0, 8)]);
+        assert!(p.refused.is_empty());
+        assert_eq!(o.owner(pg(2)), Owner::Mixed(E1));
+    }
+
+    #[test]
+    fn drop_section_wakes_a_waiter() {
+        let o = Arc::new(OwnershipTable::new());
+        let log = WriteLog::new();
+        o.note_gpu_write(&[run(1, 0, 4)], E5);
+        let p = o.acquire_for_cpu(&[run(1, 0, 4)], false, &log);
+        assert_eq!(p.fetch, vec![pg(1)]);
+        let waiter = {
+            let o = o.clone();
+            std::thread::spawn(move || {
+                let t = Instant::now();
+                let done = o.wait_fetched(&[pg(1)], Duration::from_secs(30));
+                (done, t.elapsed())
+            })
+        };
+        std::thread::sleep(Duration::from_millis(30));
+        o.drop_section(SectionId(1));
+        let (done, waited) = waiter.join().unwrap();
+        assert!(done);
+        assert!(waited < Duration::from_secs(10), "woken, not timed out");
+        assert_eq!(o.owner(pg(1)), Owner::Cpu);
+        // The finish of a page that is gone is harmless.
+        o.finish_cpu_acquire(&p.fetch);
+        assert_eq!(o.counters().fetched, 0);
+    }
+
+    #[test]
+    fn forget_page_wakes_a_waiter_too() {
+        let o = Arc::new(OwnershipTable::new());
+        let log = WriteLog::new();
+        o.note_gpu_write(&[run(2, 0, 4)], E1);
+        o.acquire_for_cpu(&[run(2, 0, 4)], false, &log);
+        let waiter = {
+            let o = o.clone();
+            std::thread::spawn(move || o.wait_fetched(&[pg(2)], Duration::from_secs(30)))
+        };
+        std::thread::sleep(Duration::from_millis(30));
+        o.forget_page(pg(2));
+        assert!(waiter.join().unwrap());
+    }
+
+    #[test]
+    fn other_readers_and_overwrites_wait_for_a_fetch_in_flight() {
+        let o = OwnershipTable::new();
+        let log = WriteLog::new();
+        o.note_gpu_write(&[run(1, 0, 4)], E1);
+        let first = o.acquire_for_cpu(&[run(1, 0, 4)], false, &log);
+        // Even a whole-page overwrite must not race the copy-back landing.
+        let w = o.acquire_for_cpu(&[run(1, 0, 0x1_0000)], true, &log);
+        assert!(w.fetch.is_empty());
+        assert_eq!(w.wait, vec![pg(1)]);
+        assert_eq!(o.owner(pg(1)), Owner::Fetching(E1));
+        // A plan_push of a write on a Fetching page is counted.
+        let p = o.plan_push(&[(run(1, 0x20, 4), true), (run(1, 0, 0x1_0000), false)]);
+        assert_eq!(p.runs, vec![run(1, 0x20, 4)]);
+        assert_eq!(p.refused.len(), 1);
+        assert_eq!(o.counters().writes_while_fetching, 2);
+        o.finish_cpu_acquire(&first.fetch);
+        assert!(o.acquire_for_cpu(&[run(1, 0, 4)], false, &log).is_empty());
+    }
+
+    #[test]
+    fn overwrite_coverage_counts_the_union_of_runs() {
+        let o = OwnershipTable::new();
+        let log = WriteLog::new();
+        o.note_gpu_write(&[run(1, 0, 4), run(2, 0, 4)], E1);
+        let p = o.acquire_for_cpu(
+            &[
+                run(1, 0x8000, 0x8000),
+                run(1, 0, 0x8000),
+                run(2, 0, 0x8000),
+                run(2, 0x8001, 0x7FFF), // a one-byte hole at 0x8000
+            ],
+            true,
+            &log,
+        );
+        assert_eq!(p.fetch, vec![pg(2)]);
+        assert_eq!(o.owner(pg(1)), Owner::Cpu);
+    }
+
+    #[test]
+    fn counters_report_pages_by_state() {
+        let o = OwnershipTable::new();
+        let log = WriteLog::new();
+        o.note_gpu_write(&[run(1, 0, 4), run(2, 0, 4), run(3, 0, 4)], E1);
+        o.plan_push(&[(run(2, 0, 4), true)]);
+        o.acquire_for_cpu(&[run(3, 0, 4)], false, &log);
+        let c = o.counters();
+        assert_eq!((c.gpu_owned, c.mixed, c.fetching), (1, 1, 1));
+        o.drop_section(SectionId(1));
+        let c = o.counters();
+        assert_eq!((c.gpu_owned, c.mixed, c.fetching), (0, 0, 0));
     }
 }
