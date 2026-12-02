@@ -1251,6 +1251,20 @@ pub(crate) fn probe_view_limit() {
 /// table past them is made afresh in these slots like any other.
 pub(crate) const DYNAMIC: u32 = 1 << 18;
 
+/// The dynamic slots of a view heap on a host that caps view heaps at
+/// [`PORTABLE_VIEWS`] (NVIDIA): 360_000, leaving the title 640,000 of the
+/// 1,000,000 (reaudit 12-02). With [`DYNAMIC`] (2^18) the bench's city lot
+/// held all 262,144 slots at once and its tables waited 400-670 ms a frame
+/// for slots (run 1085: 564 tables refused in one second); 360,000 (run
+/// 1090): lot p50 -95 to -115 ms in every segment, the moving headline p50
+/// 104 -> 60 ms, p99 237 -> 136, frames over 125 ms 160 -> 19 a minute.
+/// The title stayed under 640,000 slots on the bench route and in the
+/// opening cutscene (no "title slot past the host heap", runs 1090, 1093,
+/// 1100), where 2^18's comment had it near 720,000 (an older build's
+/// count; nothing logged it since). A title slot past the host heap is
+/// still logged with its index.
+const DYNAMIC_CAPPED: u32 = 360_000;
+
 /// The most dynamic slots a view heap takes on a host whose heaps are not
 /// capped (Belobug 2aad398: on AMD a world frame of some 7,000 draws held
 /// over 400,000 of 2^19, and tables that no longer fit were dropped).
@@ -1277,8 +1291,10 @@ fn dynamic_reserve(count: u32, null: u32) -> u32 {
     }
     if null + 1 >= UNCAPPED_VIEWS {
         null.saturating_sub(count).clamp(DYNAMIC, DYNAMIC_MOST)
-    } else {
+    } else if null == 0 {
         DYNAMIC
+    } else {
+        DYNAMIC_CAPPED.min(null / 2)
     }
 }
 
@@ -1469,7 +1485,7 @@ impl HostHeap {
         if !sampler {
             DYNAMIC_HELD[1].store(extra, std::sync::atomic::Ordering::Relaxed);
         }
-        if !sampler && extra != DYNAMIC {
+        if !sampler && extra != DYNAMIC && extra != DYNAMIC_CAPPED {
             tracing::info!(extra, count, "dynamic descriptor slots");
         }
         let (heap, count, size) = if null == 0 {
@@ -6080,8 +6096,8 @@ mod tests {
     }
 
     /// An uncapped heap gives the dynamic slots the room after the title's
-    /// (2^18 to 2^20); a capped one keeps 2^18 (`VICTORY_DYNAMIC_SLOTS`
-    /// unset).
+    /// (2^18 to 2^20); a capped one keeps [`DYNAMIC_CAPPED`], a heap without
+    /// a cap 2^18 (`VICTORY_DYNAMIC_SLOTS` unset).
     #[test]
     fn dynamic_slots_take_the_room_an_uncapped_heap_has() {
         if std::env::var_os("VICTORY_DYNAMIC_SLOTS").is_some() {
@@ -6091,7 +6107,7 @@ mod tests {
         assert_eq!(dynamic_reserve(1_245_184, null), null - 1_245_184);
         assert_eq!(dynamic_reserve(4, null), DYNAMIC_MOST);
         assert_eq!(dynamic_reserve(2_000_000, null), DYNAMIC);
-        assert_eq!(dynamic_reserve(4, PORTABLE_VIEWS - 1), DYNAMIC);
+        assert_eq!(dynamic_reserve(4, PORTABLE_VIEWS - 1), DYNAMIC_CAPPED);
         assert_eq!(dynamic_reserve(4, 0), DYNAMIC);
     }
 
