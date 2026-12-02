@@ -987,11 +987,6 @@ pub(crate) struct HostTexture {
 
 #[cfg(windows)]
 impl HostTexture {
-    /// Whether it is a target's copy on the pool of physical pages.
-    pub(crate) fn is_pooled(&self) -> bool {
-        self.pooled.is_some()
-    }
-
     /// Its tiles of the pool of physical pages, if it is on it.
     pub(crate) fn pooled(&self) -> Option<&crate::alias_targets::Pooled> {
         self.pooled.as_ref()

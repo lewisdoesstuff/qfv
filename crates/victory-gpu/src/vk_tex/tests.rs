@@ -1,8 +1,7 @@
 //! P2b phase 1: the tests pin the spec (victory-notes/vk/p2-design-2026-12-02.md
 //! D2-D4 and "vk-lead's answers"; p2-memory-research §2-4; frontend-surface
-//! §3.7 R01-R09), not an implementation. Every test of the body is
-//! `#[ignore = "P2b: …"]` and fails on `todo!("P2b")` until phase 2; they
-//! look at the card's calls, the lookups and the counters, never at private
+//! §3.7 R01-R09), not an implementation. Phase 1 wrote them ignored and
+//! failing on the unwritten bodies; phase 2 runs them all. They look at the card's calls, the lookups and the counters, never at private
 //! state beyond the locks the spec names (`table`, the dead queue's `q`) and
 //! the id counter.
 //!
@@ -1010,11 +1009,9 @@ fn lazy_create_happens_once_under_races() {
     assert_eq!(t.counters().created, 1);
     assert!(Arc::ptr_eq(&t.lookup(&key(5)).unwrap(), &got[0]));
     assert!(Arc::ptr_eq(&t.by_id(got[0].texture_id()).unwrap(), &got[0]));
-    assert_eq!(
-        card.violations.load(Relaxed),
-        0,
-        "create ran with the table held"
-    );
+    // (No `violations` check here: the probe cannot tell which thread holds
+    // the table, and the 15 waiters take it too. That `create` runs with it
+    // free is pinned by the single-thread tests.)
 }
 
 #[test]
