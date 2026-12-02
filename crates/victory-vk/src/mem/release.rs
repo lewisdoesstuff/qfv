@@ -36,7 +36,8 @@
 //!    reserved value for the **last** segment of those lists (it may still
 //!    be held) and the other queues' last values handed to Vulkan. Step 7:
 //!    `engine.end_submission` with the lists' `gpu_writes`,
-//!    `staging.commit` of this release's tickets, `plan.free` backings and
+//!    `staging.commit` of this release's tickets (its own and
+//!    [`Prepared::uploads`]), `plan.free` backings and
 //!    overflow buffers through `Retire` at that epoch (the free closure
 //!    calls `SparsePool::reclaim`).
 
@@ -100,6 +101,10 @@ pub struct Prepared {
     /// re-uploads them (`tex::dirty_subresources`, `tex::record_upload`).
     pub dirty_textures: Vec<(TextureId, Range)>,
     pub counters: MemCounters,
+    /// Ring tickets of the texture re-uploads the glue's `ReleaseHook`
+    /// records into this release (`tex::record_upload`); `after` commits
+    /// them at the release epoch with the rest.
+    pub uploads: Vec<crate::mem::staging::Ticket>,
     // (WP-M9: the plan's free list, staged tickets, the copies to record,
     // overflow buffers)
 }
