@@ -499,7 +499,8 @@ impl PageTable {
     /// address order: `(va of the piece, Some(run))` where a physical page
     /// is mapped, `(va, None)` where none is. Parts of `range` outside the
     /// window are skipped. No allocation (the write log's record path).
-    pub fn for_each_run(&self, range: Range, mut f: impl FnMut(u64, Option<PhysRange>)) {
+    pub fn for_each_run(&self, range: Range, f: impl FnMut(u64, Option<PhysRange>)) {
+        let mut f = f;
         let Some(c) = range.intersect(&self.window) else {
             return;
         };
