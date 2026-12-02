@@ -67,6 +67,10 @@ pub struct ColorTarget {
     pub extent: vk::Extent2D,
     /// Array layers the view covers (`SV_RenderTargetArrayIndex`; 1 usually).
     pub layers: u32,
+    /// The view's mip level and first array layer in `image` (clears
+    /// outside a pass address the image, not the view).
+    pub mip: u32,
+    pub first_layer: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +80,9 @@ pub struct DepthTarget {
     pub format: vk::Format,
     pub extent: vk::Extent2D,
     pub layers: u32,
+    /// As [`ColorTarget::mip`] and [`ColorTarget::first_layer`].
+    pub mip: u32,
+    pub first_layer: u32,
     pub read_only: bool,
 }
 
@@ -1687,7 +1694,9 @@ impl Recorder {
         if rects.is_empty() {
             let range = vk::ImageSubresourceRange::default()
                 .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .base_mip_level(target.mip)
                 .level_count(1)
+                .base_array_layer(target.first_layer)
                 .layer_count(target.layers);
             // SAFETY: recording outside a pass; the image rests in GENERAL.
             unsafe {
@@ -1761,7 +1770,9 @@ impl Recorder {
         if rects.is_empty() {
             let range = vk::ImageSubresourceRange::default()
                 .aspect_mask(aspect)
+                .base_mip_level(target.mip)
                 .level_count(1)
+                .base_array_layer(target.first_layer)
                 .layer_count(target.layers);
             // SAFETY: recording outside a pass; the image rests in GENERAL.
             unsafe {
@@ -2236,6 +2247,8 @@ mod tests {
                         height: H,
                     },
                     layers: 1,
+                    mip: 0,
+                    first_layer: 0,
                 }
             }
         });
@@ -2404,6 +2417,127 @@ mod tests {
     fn drawn(p: &[Vec<u32>; 2], x: u32, y: u32) -> bool {
         let i = (y * W + x) as usize;
         p[0][i] == RGBA && p[1][i] == 0xDEAD_BEEF
+    }
+
+    #[test]
+    fn vk_gpu_a_clear_outside_a_pass_hits_the_views_mip_and_layer() {
+        // A target on mip 1, layer 1 of a 2-mip, 2-layer image, cleared with
+        // no rects outside any pass: exactly that subresource changes (the
+        // clear addresses the image, so it takes the view's mip and layer).
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let d = &dev.device;
+        let w = world(dev, "clear-mip");
+        let format = vk::Format::R32_UINT;
+        let ci = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(format)
+            .extent(vk::Extent3D {
+                width: W,
+                height: H,
+                depth: 1,
+            })
+            .mip_levels(2)
+            .array_layers(2)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .usage(
+                vk::ImageUsageFlags::COLOR_ATTACHMENT
+                    | vk::ImageUsageFlags::TRANSFER_SRC
+                    | vk::ImageUsageFlags::TRANSFER_DST,
+            );
+        // SAFETY: valid create infos; destroyed at the end.
+        let (image, mem, view) = unsafe {
+            let image = d.create_image(&ci, None).unwrap();
+            let req = d.get_image_memory_requirements(image);
+            let ty = dev
+                .memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                .unwrap();
+            let mem = d
+                .allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(req.size)
+                        .memory_type_index(ty),
+                    None,
+                )
+                .unwrap();
+            d.bind_image_memory(image, mem, 0).unwrap();
+            let view = d
+                .create_image_view(
+                    &vk::ImageViewCreateInfo::default()
+                        .image(image)
+                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .format(format)
+                        .subresource_range(
+                            vk::ImageSubresourceRange::default()
+                                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                                .base_mip_level(1)
+                                .level_count(1)
+                                .base_array_layer(1)
+                                .layer_count(1),
+                        ),
+                    None,
+                )
+                .unwrap();
+            (image, mem, view)
+        };
+        let prelude = crate::sync::Prelude::default();
+        prelude.add_image(image, vk::ImageAspectFlags::COLOR, true);
+        dev.once(|cb| prelude.record(d, cb)).unwrap();
+        let t = ColorTarget {
+            view,
+            image,
+            format,
+            extent: vk::Extent2D {
+                width: W / 2,
+                height: H / 2,
+            },
+            layers: 1,
+            mip: 1,
+            first_layer: 1,
+        };
+        let mut r = w.recorder(dev);
+        r.clear_color(&t, [7.0, 0.0, 0.0, 0.0], &[]);
+        r.barrier(&[crate::sync::ConsoleBarrier::Global {
+            sync_before: 0,
+            sync_after: 0,
+            access_before: 0,
+            access_after: 0,
+        }]);
+        // Both mips, both layers: mip 0 at 0 (2 x 128 bytes), mip 1 at 256
+        // (2 x 32 bytes); `back` holds exactly that.
+        let region = |mip: u32, at: u64, (width, height)| {
+            vk::BufferImageCopy2::default()
+                .buffer_offset(at)
+                .image_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .mip_level(mip)
+                        .layer_count(2),
+                )
+                .image_extent(vk::Extent3D {
+                    width,
+                    height,
+                    depth: 1,
+                })
+        };
+        r.copy_image_to_buffer(
+            w.back.buffer,
+            image,
+            &[region(0, 0, (W, H)), region(1, 256, (W / 2, H / 2))],
+        );
+        w.run(dev, r.finish().unwrap());
+        let x = w.back.words()[..80].to_vec();
+        assert_eq!(&x[..64], &[0; 64][..], "mip 0, both layers: untouched");
+        assert_eq!(&x[64..72], &[0; 8][..], "mip 1, layer 0: untouched");
+        assert_eq!(&x[72..80], &[7; 8][..], "mip 1, layer 1: cleared");
+        // SAFETY: idle (run waited); ours.
+        unsafe {
+            d.destroy_image_view(view, None);
+            d.destroy_image(image, None);
+            d.free_memory(mem, None);
+        }
+        w.end(dev);
+        k.vvl_check().unwrap();
     }
 
     #[test]
