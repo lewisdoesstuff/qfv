@@ -281,7 +281,9 @@ thread_local! {
 
 /// Whether `view` is one this keeps: a buffer view, not a constant view.
 fn cacheable(view: &View) -> bool {
-    !matches!(view, View::Constant(..)) && view.is_buffer() && !is_texture_view(view)
+    !matches!(view, View::Constant(..))
+        && crate::descriptor::is_buffer(view)
+        && !is_texture_view(view)
 }
 
 /// One table's kept views, copied into its dynamic slots in one
