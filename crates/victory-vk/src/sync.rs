@@ -79,6 +79,67 @@ pub mod state {
     pub const SHADING_RATE_SOURCE: u32 = 0x100_0000;
 }
 
+/// The title's enhanced-barrier sync bits, `D3D12_BARRIER_SYNC` (GDK
+/// `GXDK/gameKit/Include/Scarlett/d3d12_xs.h`). Pinned by
+/// `vk_cpu_enhanced_barrier_bits_are_the_headers`.
+pub mod barrier_sync {
+    pub const NONE: u32 = 0x0;
+    pub const ALL: u32 = 0x1;
+    pub const DRAW: u32 = 0x2;
+    pub const INDEX_INPUT: u32 = 0x4;
+    pub const VERTEX_SHADING: u32 = 0x8;
+    pub const PIXEL_SHADING: u32 = 0x10;
+    pub const DEPTH_STENCIL: u32 = 0x20;
+    pub const RENDER_TARGET: u32 = 0x40;
+    pub const COMPUTE_SHADING: u32 = 0x80;
+    pub const RAYTRACING: u32 = 0x100;
+    pub const COPY: u32 = 0x200;
+    pub const RESOLVE: u32 = 0x400;
+    /// Also `PREDICATION`.
+    pub const EXECUTE_INDIRECT: u32 = 0x800;
+    pub const ALL_SHADING: u32 = 0x1000;
+    pub const NON_PIXEL_SHADING: u32 = 0x2000;
+    pub const EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO: u32 = 0x4000;
+    pub const CLEAR_UNORDERED_ACCESS_VIEW: u32 = 0x8000;
+    pub const VIDEO_DECODE: u32 = 0x10_0000;
+    pub const VIDEO_PROCESS: u32 = 0x20_0000;
+    pub const VIDEO_ENCODE: u32 = 0x40_0000;
+    pub const BUILD_RAYTRACING_ACCELERATION_STRUCTURE: u32 = 0x80_0000;
+    pub const COPY_RAYTRACING_ACCELERATION_STRUCTURE: u32 = 0x100_0000;
+    pub const SPLIT: u32 = 0x8000_0000;
+}
+
+/// The title's enhanced-barrier access bits, `D3D12_BARRIER_ACCESS` (same
+/// header). Pinned by `vk_cpu_enhanced_barrier_bits_are_the_headers`.
+pub mod barrier_access {
+    pub const COMMON: u32 = 0;
+    pub const VERTEX_BUFFER: u32 = 0x1;
+    pub const CONSTANT_BUFFER: u32 = 0x2;
+    pub const INDEX_BUFFER: u32 = 0x4;
+    pub const RENDER_TARGET: u32 = 0x8;
+    pub const UNORDERED_ACCESS: u32 = 0x10;
+    pub const DEPTH_STENCIL_WRITE: u32 = 0x20;
+    pub const DEPTH_STENCIL_READ: u32 = 0x40;
+    pub const SHADER_RESOURCE: u32 = 0x80;
+    pub const STREAM_OUTPUT: u32 = 0x100;
+    /// Also `PREDICATION`.
+    pub const INDIRECT_ARGUMENT: u32 = 0x200;
+    pub const COPY_DEST: u32 = 0x400;
+    pub const COPY_SOURCE: u32 = 0x800;
+    pub const RESOLVE_DEST: u32 = 0x1000;
+    pub const RESOLVE_SOURCE: u32 = 0x2000;
+    pub const RAYTRACING_ACCELERATION_STRUCTURE_READ: u32 = 0x4000;
+    pub const RAYTRACING_ACCELERATION_STRUCTURE_WRITE: u32 = 0x8000;
+    pub const SHADING_RATE_SOURCE: u32 = 0x1_0000;
+    pub const VIDEO_DECODE_READ: u32 = 0x2_0000;
+    pub const VIDEO_DECODE_WRITE: u32 = 0x4_0000;
+    pub const VIDEO_PROCESS_READ: u32 = 0x8_0000;
+    pub const VIDEO_PROCESS_WRITE: u32 = 0x10_0000;
+    pub const VIDEO_ENCODE_READ: u32 = 0x20_0000;
+    pub const VIDEO_ENCODE_WRITE: u32 = 0x40_0000;
+    pub const NO_ACCESS: u32 = 0x8000_0000;
+}
+
 /// Every shader stage a barrier can name without a feature check (mesh and
 /// task are inside `PRE_RASTERIZATION_SHADERS`).
 const SHADERS: vk::PipelineStageFlags2 = vk::PipelineStageFlags2::from_raw(
@@ -187,6 +248,143 @@ fn writes(a: vk::AccessFlags2) -> vk::AccessFlags2 {
         | A::ACCELERATION_STRUCTURE_WRITE_KHR)
 }
 
+/// The stages of an enhanced barrier's sync bits. Ray tracing, video and
+/// unknown bits, and `SPLIT` (one half of a split barrier: waited for in
+/// full), are every stage; `NONE` is none.
+pub fn sync_scope(sync: u32) -> vk::PipelineStageFlags2 {
+    use barrier_sync as B;
+    use vk::PipelineStageFlags2 as S;
+    let mut st = S::NONE;
+    let mut rest = sync;
+    let mut on = |bit: u32, stages: S| {
+        if sync & bit != 0 {
+            st |= stages;
+            rest &= !bit;
+        }
+    };
+    on(B::ALL, S::ALL_COMMANDS);
+    on(B::DRAW, S::ALL_GRAPHICS);
+    on(B::INDEX_INPUT, S::INDEX_INPUT);
+    on(B::VERTEX_SHADING, S::PRE_RASTERIZATION_SHADERS);
+    on(B::PIXEL_SHADING, S::FRAGMENT_SHADER);
+    on(
+        B::DEPTH_STENCIL,
+        S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS,
+    );
+    on(B::RENDER_TARGET, S::COLOR_ATTACHMENT_OUTPUT);
+    on(B::COMPUTE_SHADING, S::COMPUTE_SHADER);
+    on(B::COPY, S::COPY);
+    // Resolves are copies or compute (as `state_scope`).
+    on(B::RESOLVE, S::RESOLVE | S::COPY | S::COMPUTE_SHADER);
+    // The indirect clamp reads the arguments in a compute shader.
+    on(B::EXECUTE_INDIRECT, S::DRAW_INDIRECT | S::COMPUTE_SHADER);
+    on(B::ALL_SHADING, SHADERS);
+    on(
+        B::NON_PIXEL_SHADING,
+        S::PRE_RASTERIZATION_SHADERS | S::COMPUTE_SHADER,
+    );
+    // UAV clears are fills or compute.
+    on(B::CLEAR_UNORDERED_ACCESS_VIEW, S::CLEAR | S::COMPUTE_SHADER);
+    if rest != 0 {
+        return S::ALL_COMMANDS;
+    }
+    st
+}
+
+/// The accesses of an enhanced barrier's access bits. `COMMON` is every
+/// access; `NO_ACCESS` none (a sync-only barrier). Ray tracing, shading
+/// rate, video and unknown bits are the generic memory accesses (no
+/// feature-gated flags).
+pub fn access_scope(access: u32) -> vk::AccessFlags2 {
+    use barrier_access as B;
+    use vk::AccessFlags2 as A;
+    if access & B::NO_ACCESS != 0 {
+        return A::NONE;
+    }
+    if access == B::COMMON {
+        return A::MEMORY_READ | A::MEMORY_WRITE;
+    }
+    let mut ac = A::NONE;
+    let mut rest = access;
+    let mut on = |bit: u32, a: A| {
+        if access & bit != 0 {
+            ac |= a;
+            rest &= !bit;
+        }
+    };
+    on(B::VERTEX_BUFFER, A::VERTEX_ATTRIBUTE_READ | A::SHADER_READ);
+    on(B::CONSTANT_BUFFER, A::UNIFORM_READ | A::SHADER_READ);
+    on(B::INDEX_BUFFER, A::INDEX_READ);
+    on(
+        B::RENDER_TARGET,
+        A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE,
+    );
+    on(
+        B::UNORDERED_ACCESS,
+        A::SHADER_READ | A::SHADER_WRITE | A::TRANSFER_WRITE,
+    );
+    on(
+        B::DEPTH_STENCIL_WRITE,
+        A::DEPTH_STENCIL_ATTACHMENT_READ | A::DEPTH_STENCIL_ATTACHMENT_WRITE | A::TRANSFER_WRITE,
+    );
+    on(B::DEPTH_STENCIL_READ, A::DEPTH_STENCIL_ATTACHMENT_READ);
+    on(B::SHADER_RESOURCE, A::SHADER_READ);
+    on(
+        B::INDIRECT_ARGUMENT,
+        A::INDIRECT_COMMAND_READ | A::SHADER_READ,
+    );
+    on(B::COPY_DEST, A::TRANSFER_WRITE);
+    on(B::COPY_SOURCE, A::TRANSFER_READ);
+    on(B::RESOLVE_DEST, A::TRANSFER_WRITE | A::SHADER_WRITE);
+    on(B::RESOLVE_SOURCE, A::TRANSFER_READ | A::SHADER_READ);
+    on(B::RAYTRACING_ACCELERATION_STRUCTURE_READ, A::MEMORY_READ);
+    on(B::RAYTRACING_ACCELERATION_STRUCTURE_WRITE, A::MEMORY_WRITE);
+    on(B::SHADING_RATE_SOURCE, A::MEMORY_READ);
+    if rest != 0 {
+        ac |= A::MEMORY_READ | A::MEMORY_WRITE;
+    }
+    ac
+}
+
+/// `stages` widened so that every access in `access` has a stage that
+/// performs it. A barrier naming an access that none of its stages makes is
+/// invalid (VUID `VkMemoryBarrier2-srcAccessMask-03900` and its siblings),
+/// so a title barrier whose sync and access disagree gets the access's
+/// stages added.
+fn support(stages: vk::PipelineStageFlags2, access: vk::AccessFlags2) -> vk::PipelineStageFlags2 {
+    use vk::AccessFlags2 as A;
+    use vk::PipelineStageFlags2 as S;
+    if access.is_empty() || stages.contains(S::ALL_COMMANDS) {
+        return stages;
+    }
+    let groups = [
+        (A::VERTEX_ATTRIBUTE_READ, S::VERTEX_ATTRIBUTE_INPUT),
+        (A::INDEX_READ, S::INDEX_INPUT),
+        (A::UNIFORM_READ | A::SHADER_READ | A::SHADER_WRITE, SHADERS),
+        (
+            A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE,
+            S::COLOR_ATTACHMENT_OUTPUT,
+        ),
+        (
+            A::DEPTH_STENCIL_ATTACHMENT_READ | A::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS,
+        ),
+        (A::INDIRECT_COMMAND_READ, S::DRAW_INDIRECT),
+        (A::TRANSFER_READ | A::TRANSFER_WRITE, S::ALL_TRANSFER),
+    ];
+    let mut out = stages;
+    for (a, st) in groups {
+        if access.intersects(a) && !stages.intersects(st) {
+            out |= st;
+        }
+    }
+    if out.is_empty() {
+        // Only generic memory accesses and no stage: every stage.
+        out = S::ALL_COMMANDS;
+    }
+    out
+}
+
 /// Per-list dependency tracking (which stages last wrote, for narrow masks).
 ///
 /// Task 3 (12-02): every barrier of one call becomes one global
@@ -194,8 +392,10 @@ fn writes(a: vk::AccessFlags2) -> vk::AccessFlags2 {
 /// and its destination the union of the `after` states. Images rest in
 /// `GENERAL`, so there are no layout changes; buffers are stateless. Narrowed
 /// from the D3D12 states ([`state_scope`]); a UAV barrier is shader writes
-/// to shader reads and writes; aliasing and enhanced (`Global`) barriers are
-/// full barriers for now (vk-lead: the enhanced-barrier mapping).
+/// to shader reads and writes; enhanced (`Global`) barriers map their sync
+/// and access bits ([`sync_scope`], [`access_scope`]); aliasing is a full
+/// barrier. Writes after reads get an execution dependency (12-02 fix: a
+/// read-to-write transition used to record nothing).
 #[derive(Debug, Default)]
 pub struct Tracker {
     /// Barriers recorded (for the list's counters).
@@ -221,6 +421,7 @@ impl Tracker {
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
         let (mut ss, mut sa, mut ds, mut da) = (S::NONE, A::NONE, S::NONE, A::NONE);
+        let mut exec = false;
         for x in b {
             let (s0, a0, s1, a1) = match *x {
                 ConsoleBarrier::Transition { before, after, .. } => {
@@ -234,13 +435,37 @@ impl Tracker {
                     SHADERS | S::CLEAR,
                     A::SHADER_READ | A::SHADER_WRITE | A::TRANSFER_WRITE,
                 ),
-                ConsoleBarrier::Aliasing { .. } | ConsoleBarrier::Global { .. } => (
+                ConsoleBarrier::Aliasing { .. } => (
                     S::ALL_COMMANDS,
                     A::MEMORY_WRITE,
                     S::ALL_COMMANDS,
                     A::MEMORY_READ | A::MEMORY_WRITE,
                 ),
+                ConsoleBarrier::Global {
+                    sync_before,
+                    sync_after,
+                    access_before,
+                    access_after,
+                } => {
+                    let a0 = access_scope(access_before);
+                    let a1 = access_scope(access_after);
+                    // A sync-only barrier (no access) still orders the work.
+                    if sync_before != barrier_sync::NONE && sync_after != barrier_sync::NONE {
+                        exec = true;
+                    }
+                    (
+                        support(sync_scope(sync_before), a0),
+                        writes(a0),
+                        support(sync_scope(sync_after), a1),
+                        a1,
+                    )
+                }
             };
+            // Writes after reads (write-after-read): the writes wait for the
+            // reads, an execution dependency with nothing to make visible.
+            if !writes(a1).is_empty() {
+                exec = true;
+            }
             // A read-only source needs only an execution dependency.
             ss |= s0;
             sa |= a0;
@@ -249,8 +474,12 @@ impl Tracker {
         }
         if sa.is_empty() {
             // Reads before: nothing to make available. Reads after a read
-            // need no barrier at all (D3D12 read-to-read is a no-op).
-            return None;
+            // need no barrier at all (D3D12 read-to-read is a no-op); writes
+            // after reads, or a sync-only barrier, need the execution order.
+            if !exec || ss.is_empty() || ds.is_empty() {
+                return None;
+            }
+            return Some((ss, A::NONE, ds, A::NONE));
         }
         Some((ss, sa, ds, da))
     }
@@ -492,6 +721,170 @@ mod tests {
         }
     }
 
+    #[test]
+    fn vk_cpu_enhanced_barrier_bits_are_the_headers() {
+        // GDK GXDK/gameKit/Include/Scarlett/d3d12_xs.h: D3D12_BARRIER_SYNC
+        // and D3D12_BARRIER_ACCESS.
+        use barrier_access as BA;
+        use barrier_sync as BS;
+        let sync = [
+            (BS::NONE, 0x0),
+            (BS::ALL, 0x1),
+            (BS::DRAW, 0x2),
+            (BS::INDEX_INPUT, 0x4),
+            (BS::VERTEX_SHADING, 0x8),
+            (BS::PIXEL_SHADING, 0x10),
+            (BS::DEPTH_STENCIL, 0x20),
+            (BS::RENDER_TARGET, 0x40),
+            (BS::COMPUTE_SHADING, 0x80),
+            (BS::RAYTRACING, 0x100),
+            (BS::COPY, 0x200),
+            (BS::RESOLVE, 0x400),
+            (BS::EXECUTE_INDIRECT, 0x800),
+            (BS::ALL_SHADING, 0x1000),
+            (BS::NON_PIXEL_SHADING, 0x2000),
+            (
+                BS::EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO,
+                0x4000,
+            ),
+            (BS::CLEAR_UNORDERED_ACCESS_VIEW, 0x8000),
+            (BS::VIDEO_DECODE, 0x10_0000),
+            (BS::VIDEO_PROCESS, 0x20_0000),
+            (BS::VIDEO_ENCODE, 0x40_0000),
+            (BS::BUILD_RAYTRACING_ACCELERATION_STRUCTURE, 0x80_0000),
+            (BS::COPY_RAYTRACING_ACCELERATION_STRUCTURE, 0x100_0000),
+            (BS::SPLIT, 0x8000_0000),
+        ];
+        let access = [
+            (BA::COMMON, 0),
+            (BA::VERTEX_BUFFER, 0x1),
+            (BA::CONSTANT_BUFFER, 0x2),
+            (BA::INDEX_BUFFER, 0x4),
+            (BA::RENDER_TARGET, 0x8),
+            (BA::UNORDERED_ACCESS, 0x10),
+            (BA::DEPTH_STENCIL_WRITE, 0x20),
+            (BA::DEPTH_STENCIL_READ, 0x40),
+            (BA::SHADER_RESOURCE, 0x80),
+            (BA::STREAM_OUTPUT, 0x100),
+            (BA::INDIRECT_ARGUMENT, 0x200),
+            (BA::COPY_DEST, 0x400),
+            (BA::COPY_SOURCE, 0x800),
+            (BA::RESOLVE_DEST, 0x1000),
+            (BA::RESOLVE_SOURCE, 0x2000),
+            (BA::RAYTRACING_ACCELERATION_STRUCTURE_READ, 0x4000),
+            (BA::RAYTRACING_ACCELERATION_STRUCTURE_WRITE, 0x8000),
+            (BA::SHADING_RATE_SOURCE, 0x1_0000),
+            (BA::VIDEO_DECODE_READ, 0x2_0000),
+            (BA::VIDEO_DECODE_WRITE, 0x4_0000),
+            (BA::VIDEO_PROCESS_READ, 0x8_0000),
+            (BA::VIDEO_PROCESS_WRITE, 0x10_0000),
+            (BA::VIDEO_ENCODE_READ, 0x20_0000),
+            (BA::VIDEO_ENCODE_WRITE, 0x40_0000),
+            (BA::NO_ACCESS, 0x8000_0000),
+        ];
+        for (got, w) in sync.into_iter().chain(access) {
+            assert_eq!(got, w);
+        }
+    }
+
+    fn g(
+        sync_before: u32,
+        access_before: u32,
+        sync_after: u32,
+        access_after: u32,
+    ) -> ConsoleBarrier {
+        ConsoleBarrier::Global {
+            sync_before,
+            sync_after,
+            access_before,
+            access_after,
+        }
+    }
+
+    #[test]
+    fn vk_cpu_enhanced_barriers_map_sync_and_access() {
+        use barrier_access as BA;
+        use barrier_sync as BS;
+        // Render target writes -> pixel-shader reads: exactly those.
+        assert_eq!(
+            Tracker::dependency(&[g(
+                BS::RENDER_TARGET,
+                BA::RENDER_TARGET,
+                BS::PIXEL_SHADING,
+                BA::SHADER_RESOURCE
+            )]),
+            Some((
+                S::COLOR_ATTACHMENT_OUTPUT,
+                A::COLOR_ATTACHMENT_WRITE,
+                S::FRAGMENT_SHADER,
+                A::SHADER_READ
+            ))
+        );
+        // Compute UAV writes -> indirect arguments: never every stage; the
+        // destination includes the indirect stage and the clamp's compute read.
+        let (ss, sa, ds, da) = Tracker::dependency(&[g(
+            BS::COMPUTE_SHADING,
+            BA::UNORDERED_ACCESS,
+            BS::EXECUTE_INDIRECT,
+            BA::INDIRECT_ARGUMENT,
+        )])
+        .unwrap();
+        assert!(ss.contains(S::COMPUTE_SHADER) && !ss.contains(S::ALL_COMMANDS));
+        assert!(sa.contains(A::SHADER_WRITE));
+        assert!(ds.contains(S::DRAW_INDIRECT | S::COMPUTE_SHADER));
+        assert!(da.contains(A::INDIRECT_COMMAND_READ));
+        // Sync-only (NO_ACCESS both sides): the execution order alone.
+        assert_eq!(
+            Tracker::dependency(&[g(
+                BS::COMPUTE_SHADING,
+                BA::NO_ACCESS,
+                BS::COPY,
+                BA::NO_ACCESS
+            )]),
+            Some((S::COMPUTE_SHADER, A::NONE, S::COPY, A::NONE))
+        );
+        // Nothing before (SYNC_NONE, NO_ACCESS): nothing to wait for.
+        assert_eq!(
+            Tracker::dependency(&[g(BS::NONE, BA::NO_ACCESS, BS::DRAW, BA::RENDER_TARGET)]),
+            None
+        );
+        // COMMON access is every access; ALL is every stage.
+        let (ss, sa, ..) =
+            Tracker::dependency(&[g(BS::ALL, BA::COMMON, BS::ALL, BA::COMMON)]).unwrap();
+        assert_eq!((ss, sa), (S::ALL_COMMANDS, A::MEMORY_WRITE));
+        // SPLIT, ray tracing and unknown sync bits: every stage.
+        for bit in [BS::SPLIT, BS::RAYTRACING, 0x200_0000] {
+            assert_eq!(sync_scope(bit), S::ALL_COMMANDS, "{bit:#x}");
+        }
+        // A sync that doesn't perform the access gets the access's stages
+        // (VUID VkMemoryBarrier2-dstAccessMask-03903 and siblings).
+        let (_, _, ds, _) =
+            Tracker::dependency(&[g(BS::COPY, BA::COPY_DEST, BS::COPY, BA::UNORDERED_ACCESS)])
+                .unwrap();
+        assert!(ds.contains(S::COPY) && ds.intersects(SHADERS));
+    }
+
+    #[test]
+    fn vk_cpu_writes_after_reads_wait_for_the_reads() {
+        // A pixel-shader resource becoming a render target: the colour writes
+        // must not start before the reads end (write-after-read). An
+        // execution dependency, nothing to make visible.
+        assert_eq!(
+            Tracker::dependency(&[t(state::PIXEL_SHADER_RESOURCE, state::RENDER_TARGET)]),
+            Some((
+                S::FRAGMENT_SHADER,
+                A::NONE,
+                S::COLOR_ATTACHMENT_OUTPUT,
+                A::NONE
+            ))
+        );
+        // Read -> read still records nothing.
+        assert_eq!(
+            Tracker::dependency(&[t(state::COPY_SOURCE, state::PIXEL_SHADER_RESOURCE)]),
+            None
+        );
+    }
+
     fn t(before: u32, after: u32) -> ConsoleBarrier {
         ConsoleBarrier::Transition {
             image: None,
@@ -635,6 +1028,37 @@ mod tests {
                 cb,
                 &[t(state::PIXEL_SHADER_RESOURCE, state::COPY_SOURCE)],
             );
+            // Enhanced barriers, a sync-only one and a write-after-read:
+            // each must be VVL-clean (stages cover their accesses).
+            tracker.barrier(
+                d,
+                cb,
+                &[
+                    g(
+                        barrier_sync::COMPUTE_SHADING,
+                        barrier_access::UNORDERED_ACCESS,
+                        barrier_sync::EXECUTE_INDIRECT,
+                        barrier_access::INDIRECT_ARGUMENT,
+                    ),
+                    g(
+                        barrier_sync::COPY,
+                        barrier_access::COPY_DEST,
+                        barrier_sync::COPY,
+                        barrier_access::UNORDERED_ACCESS,
+                    ),
+                ],
+            );
+            tracker.barrier(
+                d,
+                cb,
+                &[g(
+                    barrier_sync::COMPUTE_SHADING,
+                    barrier_access::NO_ACCESS,
+                    barrier_sync::COPY,
+                    barrier_access::NO_ACCESS,
+                )],
+            );
+            tracker.barrier(d, cb, &[t(state::PIXEL_SHADER_RESOURCE, state::COPY_DEST)]);
             let r = [vk::BufferImageCopy::default()
                 .image_subresource(
                     vk::ImageSubresourceLayers::default()
@@ -654,7 +1078,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(prelude.pending(), 0, "record drains the prelude");
-        assert_eq!(tracker.recorded, 1, "read -> read records nothing");
+        assert_eq!(tracker.recorded, 4, "read -> read records nothing");
         assert_eq!(back.words()[..16], [0; 16], "the colour image reads zero");
         let w = buf.words();
         assert!(w[..16].iter().all(|&x| x == 0xFFFF_FFFF), "before the fill");
