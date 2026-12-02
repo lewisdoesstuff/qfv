@@ -1,0 +1,1159 @@
+//! WP-M10 tests (phase 1: written against the skeleton; every test is
+//! `#[ignore]`d until the body lands). They pin the spec
+//! (victory-notes/vk/mem-arena-glue-2026-12-02.md), not an implementation:
+//! they look at the engine's range table, the card's calls and the counters,
+//! never at the glue's private state.
+//!
+//! CPU only: [`FakeCard`] stands in for the backend (it logs every call,
+//! keeps its own address table and uses victory-vk's real `Resolver`, so the
+//! unbound hook runs the way the backend runs it) over a real
+//! `victory_mem::Engine` with no card. The one `gpu_` test uses the real
+//! backend, `HostImport` and `BarArena`.
+//!
+//! Build: `rbuild.sh <wt> F:/victory-target/<x> tests --features victory-gpu/vk`
+//! (the module is `cfg(feature = "vk")`). CPU set: the exe with
+//! `--skip ::gpu_ --skip ::warp_ --skip ::serial_`, after wait-quiet.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Barrier, Mutex, RwLock};
+use std::time::Duration;
+
+use victory_mem::{ArenaId, Class, Engine, GpuEpoch, Home, Kind, Range};
+use victory_vk::addr::{AddrTable, ArenaVk, Miss, Resolved, Resolver, UnboundHook};
+
+use super::*;
+
+const MIB: u64 = 1 << 20;
+const GIB: u64 = 1 << 30;
+
+// The title's bits, as `title_memory_reserved` gets them (watch.rs tests,
+// victory-hle xmem.rs).
+/// A 64 KiB-page placeholder: PAGES_64K, MEM_RESERVE, no MEM_COMMIT.
+const PLACEHOLDER: u32 = 0x2040_2000;
+const PLACEHOLDER_PROTECT: u32 = 0x404;
+const RING_PROTECT: u32 = 0x8404;
+/// Class A: cached private memory (0x2004), reserved and committed at once.
+const A_PROTECT: u32 = 0x2004;
+const A_COMMIT: u32 = 0x3000;
+/// Class A reserved only; the commits come later.
+const A_RESERVE: u32 = 0x2000;
+/// Class C: write-combined (0x400), 2 MiB pages, reserved and committed.
+const C_PROTECT: u32 = 0x2404;
+const C_KIND: u32 = 0x2000_3000;
+
+/// Class A addresses (below the pool window).
+const A: u64 = 0x2_0000_0000;
+const A2: u64 = 0x3_0000_0000;
+/// Placeholders (in the pool window).
+const P: u64 = POOL_BASE + 0x4000_0000;
+/// The pool arena's fake device address, and the epoch the fake reports.
+const SPARSE_ADDR: u64 = 0x7000_0000_0000;
+const EPOCH: GpuEpoch = GpuEpoch([7, 8, 9]);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Op {
+    Target { len: u64, lowest: u64, highest: u64 },
+    Import { arena: ArenaId, at: u64, len: u64 },
+    PlaceBar { arena: ArenaId, at: u64, len: u64 },
+    AddArena(ArenaId),
+    RemoveArena(ArenaId),
+    Retire { handle: u64, last: GpuEpoch },
+}
+
+/// The card the glue talks to, without a card.
+struct FakeCard {
+    engine: Arc<Engine>,
+    log: Mutex<Vec<Op>>,
+    /// Like `Backend::addr`: the snapshot the resolver works on.
+    addr: RwLock<Arc<AddrTable>>,
+    resolver: Resolver,
+    /// Arena ids that have a Vulkan object now (the pool arena excluded).
+    registered: Mutex<HashMap<ArenaId, ArenaVk>>,
+    import_delay: Mutex<Duration>,
+    fail_import: AtomicBool,
+    fail_bar: AtomicBool,
+    no_target: AtomicBool,
+    next_handle: AtomicU64,
+    /// `remove_arena` calls for an arena with no object (the real one errs).
+    remove_errors: AtomicU64,
+    hooked: AtomicBool,
+}
+
+impl FakeCard {
+    fn new() -> Arc<FakeCard> {
+        let engine = Arc::new(Engine::new(Range::new(
+            POOL_BASE,
+            victory_vk::mem::sparse::POOL_SIZE,
+        )));
+        // As `Backend::new`: the pool arena is registered from the start.
+        let mut t = AddrTable::new(engine.ranges());
+        t.add_arena(
+            SPARSE_ARENA,
+            ArenaVk {
+                buffer: Default::default(),
+                address: SPARSE_ADDR,
+                size: victory_vk::mem::sparse::POOL_SIZE,
+            },
+        );
+        Arc::new(FakeCard {
+            engine,
+            log: Mutex::new(Vec::new()),
+            addr: RwLock::new(Arc::new(t)),
+            resolver: Resolver::default(),
+            registered: Mutex::new(HashMap::new()),
+            import_delay: Mutex::new(Duration::ZERO),
+            fail_import: AtomicBool::new(false),
+            fail_bar: AtomicBool::new(false),
+            no_target: AtomicBool::new(false),
+            next_handle: AtomicU64::new(1),
+            remove_errors: AtomicU64::new(0),
+            hooked: AtomicBool::new(false),
+        })
+    }
+
+    fn push(&self, op: Op) {
+        self.log.lock().unwrap().push(op);
+    }
+
+    fn ops(&self) -> Vec<Op> {
+        self.log.lock().unwrap().clone()
+    }
+
+    fn imports(&self) -> Vec<(ArenaId, u64, u64)> {
+        self.ops()
+            .into_iter()
+            .filter_map(|o| match o {
+                Op::Import { arena, at, len } => Some((arena, at, len)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn bars(&self) -> Vec<(ArenaId, u64, u64)> {
+        self.ops()
+            .into_iter()
+            .filter_map(|o| match o {
+                Op::PlaceBar { arena, at, len } => Some((arena, at, len)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn count(&self, f: impl Fn(&Op) -> bool) -> usize {
+        self.ops().iter().filter(|o| f(o)).count()
+    }
+
+    /// The handles `Retire` was called with, with their epochs.
+    fn retired(&self) -> Vec<(u64, GpuEpoch)> {
+        self.ops()
+            .into_iter()
+            .filter_map(|o| match o {
+                Op::Retire { handle, last } => Some((handle, last)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn set_import_delay(&self, d: Duration) {
+        *self.import_delay.lock().unwrap() = d;
+    }
+
+    /// `Backend::addr`: the table over the engine's current ranges.
+    fn snap(&self) -> Arc<AddrTable> {
+        let now = self.engine.ranges();
+        let mut w = self.addr.write().unwrap();
+        if !std::ptr::eq(w.ranges(), &*now) {
+            let mut t = AddrTable::clone(&w);
+            t.set_ranges(now);
+            *w = Arc::new(t);
+        }
+        w.clone()
+    }
+
+    /// A card-handed address through the hook, as `Backend::resolve`.
+    fn resolve(&self, addr: u64, len: u64) -> Result<Resolved, Miss> {
+        let mut snap = self.snap();
+        self.resolver.resolve(&mut snap, addr, Some(len))
+    }
+
+    /// The same, with no hook: what the table alone says.
+    fn resolve_plain(&self, addr: u64, len: u64) -> Result<Resolved, Miss> {
+        self.snap().resolve(addr, len)
+    }
+
+    fn lookup(&self, addr: u64) -> Option<(Range, Home)> {
+        self.engine.ranges().lookup(addr)
+    }
+
+    fn registered_ids(&self) -> Vec<ArenaId> {
+        let mut v: Vec<_> = self.registered.lock().unwrap().keys().copied().collect();
+        v.sort();
+        v
+    }
+
+    fn made(&self, arena: ArenaId, at: u64, len: u64) -> Made {
+        let handle = self.next_handle.fetch_add(1, Relaxed);
+        Made {
+            vk: ArenaVk {
+                buffer: Default::default(),
+                // Distinct per object, 1 TiB apart.
+                address: handle << 40,
+                size: len,
+            },
+            handle,
+        }
+    }
+}
+
+impl Card for FakeCard {
+    fn engine(&self) -> Arc<Engine> {
+        self.engine.clone()
+    }
+    fn target(&self, len: u64, lowest: u64, highest: u64) -> Option<u64> {
+        self.push(Op::Target {
+            len,
+            lowest,
+            highest,
+        });
+        if self.no_target.load(Relaxed) {
+            return None;
+        }
+        Some(lowest.next_multiple_of(64 << 10))
+    }
+    fn import(&self, arena: ArenaId, at: u64, len: u64) -> Result<Made, String> {
+        self.push(Op::Import { arena, at, len });
+        let d = *self.import_delay.lock().unwrap();
+        if !d.is_zero() {
+            std::thread::sleep(d);
+        }
+        if self.fail_import.load(Relaxed) {
+            return Err("fake: import refused".into());
+        }
+        Ok(self.made(arena, at, len))
+    }
+    fn place_bar(&self, arena: ArenaId, at: u64, len: u64) -> Result<Made, String> {
+        self.push(Op::PlaceBar { arena, at, len });
+        if self.fail_bar.load(Relaxed) {
+            return Err("fake: no ReBAR".into());
+        }
+        Ok(self.made(arena, at, len))
+    }
+    fn add_arena(&self, arena: ArenaId, vk: ArenaVk) {
+        self.push(Op::AddArena(arena));
+        let mut w = self.addr.write().unwrap();
+        let mut t = AddrTable::clone(&w);
+        t.add_arena(arena, vk);
+        *w = Arc::new(t);
+        self.registered.lock().unwrap().insert(arena, vk);
+    }
+    fn remove_arena(&self, arena: ArenaId) -> Result<(), String> {
+        self.push(Op::RemoveArena(arena));
+        let mut w = self.addr.write().unwrap();
+        let mut t = AddrTable::clone(&w);
+        match t.remove_arena(arena) {
+            Ok(()) => {
+                *w = Arc::new(t);
+                self.registered.lock().unwrap().remove(&arena);
+                Ok(())
+            }
+            Err(e) => {
+                self.remove_errors.fetch_add(1, Relaxed);
+                Err(e.to_string())
+            }
+        }
+    }
+    fn latest_epoch(&self) -> GpuEpoch {
+        EPOCH
+    }
+    fn retire(&self, handle: u64, last: GpuEpoch) {
+        self.push(Op::Retire { handle, last });
+    }
+    fn set_unbound_hook(&self, hook: UnboundHook) -> bool {
+        self.hooked.store(true, Relaxed);
+        self.resolver.set_hook(hook)
+    }
+}
+
+/// Glue attached to a fresh fake card.
+fn attached() -> (Arc<Arenas>, Arc<FakeCard>) {
+    let card = FakeCard::new();
+    let arenas = Arc::new(Arenas::new());
+    arenas.attach(card.clone());
+    (arenas, card)
+}
+
+/// What xmem tells the glue for a class A reservation committed at once.
+fn reserve_committed(a: &Arenas, at: u64, len: u64) {
+    a.on_reserved(at as usize, len as usize, A_PROTECT, A_COMMIT);
+    a.on_committed(at as usize, len as usize);
+}
+
+fn reserve_placeholder(a: &Arenas, at: u64, len: u64) {
+    a.on_reserved(at as usize, len as usize, PLACEHOLDER_PROTECT, PLACEHOLDER);
+}
+
+fn section_home(at: u64) -> Home {
+    Home {
+        class: Class::Section,
+        kind: Kind::CardOnly,
+        arena: SPARSE_ARENA,
+        offset: at - POOL_BASE,
+    }
+}
+
+/// Every arena with a Vulkan object (the pool's excepted) is the arena of
+/// the home at one of `probes`: reuse leaves no object behind.
+fn assert_no_stale_arenas(card: &FakeCard, probes: &[u64]) {
+    let mut live: Vec<ArenaId> = probes
+        .iter()
+        .filter_map(|&p| card.lookup(p))
+        .map(|(_, h)| h.arena)
+        .filter(|&id| id != SPARSE_ARENA)
+        .collect();
+    live.sort();
+    live.dedup();
+    assert_eq!(
+        card.registered_ids(),
+        live,
+        "arenas with an object vs homes"
+    );
+}
+
+// ---- 1. record from process start, replay on attach ----
+
+#[test]
+#[ignore = "WP-M10: not built yet"]
+fn recording_keeps_the_reservation_and_its_merged_committed_runs() {
+    // Spec 1: every reservation (at, len, protect, kind, committed runs)
+    // from process start, with no engine.
+    let a = Arenas::new();
+    a.on_reserved(A as usize, (64 * MIB) as usize, A_PROTECT, A_RESERVE);
+    a.on_committed(A as usize, MIB as usize);
+    a.on_committed((A + MIB) as usize, MIB as usize);
+    a.on_committed((A + 4 * MIB) as usize, MIB as usize);
+    assert_eq!(
+        a.reservation(A as usize),
+        Some(Reservation {
+            at: A,
+            len: 64 * MIB,
+            protect: A_PROTECT,
+            kind: A_RESERVE,
+            // The first two commits touch: one run.
+            committed: vec![Range::new(A, 2 * MIB), Range::new(A + 4 * MIB, MIB)],
+        })
+    );
+    assert_eq!(a.reservation((A + MIB) as usize), None, "keyed by start");
+}
+
+#[test]
+#[ignore = "WP-M10: not built yet"]
+fn a_new_reservation_replaces_the_records_it_overlaps() {
+    // The title frees unseen; a new reservation "replaces what was noted at
+    // its addresses" (watch.rs), whole records, even before any engine.
+    let a = Arenas::new();
+    a.on_reserved(A as usize, (16 * MIB) as usize, A_PROTECT, A_RESERVE);
+    a.on_committed(A as usize, MIB as usize);
+    a.on_reserved(A2 as usize, (16 * MIB) as usize, A_PROTECT, A_RESERVE);
+    // The same address again: the old record and its commits are gone.
+    a.on_reserved(A as usize, (8 * MIB) as usize, A_PROTECT, A_RESERVE);
+    let r = a.reservation(A as usize).unwrap();
+    assert_eq!((r.len, r.committed.len()), (8 * MIB, 0));
+    // A different start that overlaps its tail: the old record goes whole.
+    a.on_reserved(
+        (A + 4 * MIB) as usize,
+        (16 * MIB) as usize,
+        A_PROTECT,
+        A_RESERVE,
+    );
+    assert_eq!(a.reservation(A as usize), None);
+    assert!(a.reservation((A + 4 * MIB) as usize).is_some());
+    // The unrelated one is untouched.
+    assert!(a.reservation(A2 as usize).is_some());
+}
+
+#[test]
+#[ignore = "WP-M10: not built yet"]
+fn replay_on_attach_homes_what_was_reserved_before_the_engine() {
+    // "Hooks fire late": reservations made before the engine exist after
+    // attach. Nothing is imported by a replay (class A is lazy).
+    let card = FakeCard::new();
+    let a = Arc::new(Arenas::new());
+    a.on_reserved(
+        P as usize,
+        (64 * MIB) as usize,
+        PLACEHOLDER_PROTECT,
+        PLACEHOLDER,
+    );
+    reserve_committed(&a, A, 16 * MIB);
+    assert!(
+        card.engine.ranges().is_empty(),
+        "no engine edits before attach"
+    );
+    assert!(!card.hooked.load(Relaxed));
+    assert_eq!(
+        a.counters(),
+        Counters::default(),
+        "nothing counted before attach"
+    );
+
+    a.attach(card.clone());
+    assert!(card.hooked.load(Relaxed), "attach sets the unbound hook");
+    let (r, h) = card.lookup(P).unwrap();
+    assert_eq!((r, h), (Range::new(P, 64 * MIB), section_home(P)));
+    let (r, h) = card.lookup(A).unwrap();
+    assert_eq!(r, Range::new(A, 16 * MIB));
+    assert_eq!(
+        (h.class, h.kind, h.offset),
+        (Class::InPlace, Kind::PcCached, 0)
+    );
+    assert_ne!(h.arena, SPARSE_ARENA);
+    assert_eq!(
+        card.resolve_plain(A, 4),
+        Err(Miss::Unbound(h.arena, A)),
+        "a home with no Vulkan object"
+    );
+    assert!(card.imports().is_empty() && card.bars().is_empty());
+}
+
+#[test]
+#[ignore = "WP-M10: not built yet"]
+fn class_c_bits_that_were_never_placed_replay_as_class_a() {
+    // A class C reservation made before the engine could not be placed (the
+    // memory exists already): the glue treats it as class A.
+    let card = FakeCard::new();
+    let a = Arc::new(Arenas::new());
+    a.on_reserved(A as usize, (64 * MIB) as usize, C_PROTECT, C_KIND);
+    a.on_committed(A as usize, (64 * MIB) as usize);
+    a.attach(card.clone());
+    let (r, h) = card.lookup(A).unwrap();
+    assert_eq!(r, Range::new(A, 64 * MIB));
+    assert_eq!((h.class, h.kind), (Class::InPlace, Kind::PcCached));
+    assert!(card.bars().is_empty());
+}
+
+#[test]
+#[ignore = "WP-M10: not built yet"]
+fn place_class_c_before_attach_is_none() {
+    // No card, no engine: nothing to place with. xmem reserves as usual.
+    let a = Arenas::new();
+    assert_eq!(
+        a.place_class_c((64 * MIB) as usize, 4 * GIB as usize, (1usize << 37) - 1),
+        None
+    );
+    assert_eq!(a.counters(), Counters::default());
+}
+
+// ---- 2. class B: placeholders and the ring ----
+
+#[test]
+#[ignore = "WP-M10: not built yet"]
+fn a_placeholder_is_a_class_b_home_at_its_pool_offset() {
+    let (a, card) = attached();
+    reserve_placeholder(&a, P, 256 * MIB);
+    let (r, h) = card.lookup(P).unwrap();
+    assert_eq!(r, Range::new(P, 256 * MIB));
+    assert_eq!(h, section_home(P));
+    // Through the pool buffer by virtual offset, whatever the page maps.
+    let got = card.resolve(P + 0x1_2340, 0x100).unwrap();
+    assert_eq!(got.arena, SPARSE_ARENA);
+    assert_eq!(got.offset, P + 0x1_2340 - POOL_BASE);
+    assert_eq!(got.address, SPARSE_ADDR + P + 0x1_2340 - POOL_BASE);
+    assert_eq!(got.room, 256 * MIB - 0x1_2340);
+    // The pool arena is the backend's: nothing made, registered or hooked.
+    assert!(card.ops().is_empty());
+    assert_eq!(card.snap().resolve(P, 4).map(|r| r.arena), Ok(SPARSE_ARENA));
+}
+
+#[test]
+#[ignore = "WP-M10: not built yet"]
+fn adjacent_placeholders_get_one_home_each() {
+    let (a, card) = attached();
+    reserve_placeholder(&a, P, 64 * MIB);
+    reserve_placeholder(&a, P + 64 * MIB, 64 * MIB);
+    assert_eq!(card.lookup(P).unwrap().0, Range::new(P, 64 * MIB));
+    assert_eq!(
+        card.lookup(P + 64 * MIB).unwrap().0,
+        Range::new(P + 64 * MIB, 64 * MIB)
+    );
+    assert_eq!(card.engine.ranges().len(), 2);
+    assert_eq!(
+        card.lookup(P + 64 * MIB).unwrap().1,
+        section_home(P + 64 * MIB)
+    );
+}
+
+#[test]
+#[ignore = "WP-M10: not built yet"]
+fn the_ring_is_class_b_and_a_split_needs_no_home_of_its_own() {
+    // Q2: the 0x8404 ring stays class B under vk. xmem returns early for a
+    // split of a placeholder (`MEM_REPLACE_PLACEHOLDER`), so the glue is
+    // never told: the ring's addresses resolve through the placeholder's
+    // single home.
+    let (a, card) = attached();
+    reserve_placeholder(&a, P, 256 * MIB);
+    let ring = P + 64 * MIB;
+    let got = card.resolve(ring, 27 * MIB).unwrap();
+    assert_eq!((got.arena, got.offset), (SPARSE_ARENA, ring - POOL_BASE));
+    assert_eq!(card.engine.ranges().len(), 1);
+    // A reservation that itself carries the ring's bits is a placeholder
+    // like any other.
+    let r2 = P + 512 * MIB;
+    a.on_reserved(r2 as usize, (27 * MIB) as usize, RING_PROTECT, PLACEHOLDER);
+    assert_eq!(card.lookup(r2).unwrap().1, section_home(r2));
+    assert!(card.ops().is_empty(), "no card calls for class B");
+}
+
+#[test]
+#[ignore = "WP-M10: not built yet"]
+fn the_placeholder_floor_is_two_to_the_34() {
+    // Q3, for xmem to apply under vk (its range starts at 2^32, the pool at
+    // 2^34): lowest raised, highest capped to the window's last byte.
+    let top = (1usize << 37) - 1;
+    assert_eq!(
+        placeholder_window(1 << 32, (1 << 40) - 1),
+        Some((1 << 34, top))
+    );
+    // Inside the window: unchanged.
+    assert_eq!(
+        placeholder_window(1 << 35, (1 << 36) - 1),
+        Some((1 << 35, (1 << 36) - 1))
+    );
+    // C4's cap already at the window's top: unchanged.
+    assert_eq!(placeholder_window(1 << 32, top), Some((1 << 34, top)));
+    // 32-bit memory (0..4 GiB) can't be in the pool window at all.
+    assert_eq!(placeholder_window(0, u32::MAX as usize), None);
+    assert_eq!(placeholder_window(1 << 37, (1 << 40) - 1), None);
+}
+
+#[test]
+#[ignore = "WP-M10: not built yet"]
+fn a_placeholder_outside_the_pool_window_gets_no_home_and_is_counted() {
+    // Q3: loud when the window runs out. A placeholder xmem reports below
+    // 2^34, at the top, or across it has no class B home (its offset would
+    // not be in the pool) and is a window-full event; none is homed.
+    let (a, card) = attached();
+    reserve_placeholder(&a, 1 << 33, 64 * MIB);
+    reserve_placeholder(&a, POOL_END, 64 * MIB);
+    reserve_placeholder(&a, POOL_END - MIB, 2 * MIB);
+    assert!(card.engine.ranges().is_empty());
+    let c = a.counters();
+    assert_eq!((c.window_full, c.placeholder_bytes), (3, 0));
+    // One in the window still works afterwards.
+    reserve_placeholder(&a, P, 64 * MIB);
+    assert_eq!(card.lookup(P).unwrap().1, section_home(P));
+    assert_eq!(a.counters().placeholder_bytes, 64 * MIB);
+}
+
+#[test]
+#[ignore = "WP-M10: not built yet"]
+fn a_placeholder_the_os_refused_for_want_of_room_is_counted() {
+    // xmem's `VirtualAlloc2` returned null for a placeholder in the window.
+    // (Whether that also panics is up to the call site: the spec says
+    // "assert and log loudly"; here only the count is pinned.)
+    let (a, card) = attached();
+    a.placeholder_refused((256 * MIB) as usize);
+    a.placeholder_refused((64 * MIB) as usize);
+    let c = a.counters();
+    assert_eq!((c.window_full, c.placeholder_bytes), (2, 0));
+    assert!(card.engine.ranges().is_empty());
+}
+
+// ---- 3. class C ----
+
+#[test]
+#[ignore = "WP-M10: not built yet"]
+fn class_c_is_a_bar_arena_home_at_the_placed_address() {
+    let (a, card) = attached();
+    let (lowest, highest) = (4 * GIB as usize, (1usize << 37) - 1);
+    let at = a
+        .place_class_c((64 * MIB) as usize, lowest, highest)
+        .expect("placed") as u64;
+    // The search stayed in the title's window, and placed what it found.
+    let Some(Op::Target {
+        len,
+        lowest: lo,
+        highest: hi,
+    }) = card.ops().into_iter().next()
+    else {
+        panic!("the first call is the target search: {:?}", card.ops());
+    };
+    assert_eq!(len, 64 * MIB);
+    assert!(
+        lo >= lowest as u64 && hi <= highest as u64 + 1,
+        "{lo:#x}..{hi:#x}"
+    );
+    assert!(at >= lo && at + 64 * MIB <= hi);
+    assert_eq!(at % (64 << 10), 0);
+    let bars = card.bars();
+    assert_eq!(bars.len(), 1);
+    let (id, bar_at, bar_len) = bars[0];
+    assert_eq!((bar_at, bar_len), (at, 64 * MIB));
+    // Registered, and homed: one CardArena home covering the arena.
+    assert_eq!(card.registered_ids(), vec![id]);
+    assert_eq!(
+        card.lookup(at).unwrap(),
+        (
+            Range::new(at, 64 * MIB),
+            Home {
+                class: Class::CardArena,
+                kind: Kind::CardMapped,
+                arena: id,
+                offset: 0
+            }
+        )
+    );
+    let got = card.resolve(at + 0x2000, 16).unwrap();
+    assert_eq!((got.arena, got.offset), (id, 0x2000));
+    let c = a.counters();
+    assert_eq!((c.bar_arenas, c.bar_bytes), (1, 64 * MIB));
+}
+
+#[test]
+#[ignore = "WP-M10: not built yet"]
+fn the_notices_xmem_sends_after_a_class_c_placement_confirm_it() {
+    // The trap: xmem calls `vram_home_reserve`, then `title_memory_reserved`
+    // at the same address with class C bits, then commits. Reuse removal
+    // must not delete the arena just placed.
+    let (a, card) = attached();
+    let at = a
+        .place_class_c((64 * MIB) as usize, 4 * GIB as usize, (1usize << 37) - 1)
+        .unwrap() as u64;
+    let before = card.lookup(at).unwrap();
+    a.on_reserved(at as usize, (64 * MIB) as usize, C_PROTECT, C_KIND);
+    a.on_committed(at as usize, (64 * MIB) as usize);
+    assert_eq!(
+        card.lookup(at).unwrap(),
+        before,
+        "one CardArena home, unchanged"
+    );
+    assert_eq!(card.engine.ranges().len(), 1);
+    assert_eq!(card.count(|o| matches!(o, Op::RemoveArena(_))), 0);
+    assert_eq!(card.count(|o| matches!(o, Op::AddArena(_))), 1);
+    assert_eq!(card.bars().len(), 1);
+    assert!(card.imports().is_empty(), "never also class A");
+    assert!(card.retired().is_empty());
+    assert_eq!(
+        a.reservation(at as usize).map(|r| (r.protect, r.kind)),
+        Some((C_PROTECT, C_KIND))
+    );
+}
+
+#[test]
+#[ignore = "WP-M10: not built yet"]
+fn class_c_below_min_placed_is_none_and_the_reservation_is_class_a() {
+    let (a, card) = attached();
+    assert_eq!(
+        a.place_class_c((16 * MIB) as usize, 4 * GIB as usize, (1usize << 37) - 1),
+        None
+    );
+    assert!(card.bars().is_empty());
+    assert_eq!(a.counters().bar_arenas, 0);
+    // xmem reserves as usual and tells us: class A, lazy.
+    let at = 0x7_0000_0000u64;
+    a.on_reserved(at as usize, (16 * MIB) as usize, C_PROTECT, C_KIND);
+    a.on_committed(at as usize, (16 * MIB) as usize);
+    let (r, h) = card.lookup(at).unwrap();
+    assert_eq!(r, Range::new(at, 16 * MIB));
+    assert_eq!(
+        (h.class, h.kind, h.offset),
+        (Class::InPlace, Kind::PcCached, 0)
+    );
+    assert_eq!(card.resolve_plain(at, 4), Err(Miss::Unbound(h.arena, at)));
+    // The boundary itself places.
+    assert!(
+        a.place_class_c(MIN_PLACED as usize, 4 * GIB as usize, (1usize << 37) - 1)
+            .is_some()
+    );
+}
+
+#[test]
+#[ignore = "WP-M10: not built yet"]
+fn class_c_that_cannot_be_placed_leaves_nothing_behind() {
+    let (a, card) = attached();
+    // No free target in the window.
+    card.no_target.store(true, Relaxed);
+    assert_eq!(
+        a.place_class_c((64 * MIB) as usize, 4 * GIB as usize, (1usize << 37) - 1),
+        None
+    );
+    assert!(card.bars().is_empty());
+    // A target, but the placement misses (no ReBAR, or it landed elsewhere).
+    card.no_target.store(false, Relaxed);
+    card.fail_bar.store(true, Relaxed);
+    assert_eq!(
+        a.place_class_c((64 * MIB) as usize, 4 * GIB as usize, (1usize << 37) - 1),
+        None
+    );
+    assert_eq!(card.bars().len(), 1, "one attempt");
+    assert!(card.engine.ranges().is_empty(), "no home");
+    assert!(card.registered_ids().is_empty(), "nothing registered");
+    assert_eq!(
+        card.count(|o| matches!(o, Op::AddArena(_) | Op::RemoveArena(_))),
+        0
+    );
+    let c = a.counters();
+    assert_eq!((c.bar_arenas, c.bar_bytes), (0, 0));
+}
+
+// ---- 4. class A, lazy ----
+
+#[test]
+#[ignore = "WP-M10: not built yet"]
+fn class_a_has_a_home_and_no_arena_until_the_card_names_it() {
+    let (a, card) = attached();
+    reserve_committed(&a, A, 16 * MIB);
+    let (r, h) = card.lookup(A).unwrap();
+    assert_eq!(r, Range::new(A, 16 * MIB));
+    assert_eq!(
+        (h.class, h.kind, h.offset),
+        (Class::InPlace, Kind::PcCached, 0)
+    );
+    // Nothing imported, registered or counted: memory the card never names
+    // is never imported.
+    assert_eq!(
+        card.resolve_plain(A + 8, 4),
+        Err(Miss::Unbound(h.arena, A + 8))
+    );
+    assert!(card.ops().is_empty());
+    assert_eq!(a.counters(), Counters::default());
+
+    // The card names it: the hook imports, once.
+    let got = card.resolve(A + 0x1234, 0x40).unwrap();
+    assert_eq!(
+        (got.arena, got.offset, got.room),
+        (h.arena, 0x1234, 16 * MIB - 0x1234)
+    );
+    assert_eq!(card.imports(), vec![(h.arena, A, 16 * MIB)]);
+    assert_eq!(card.registered_ids(), vec![h.arena]);
+    // Later names reuse it.
+    let again = card.resolve(A + 0x80_0000, 0x40).unwrap();
+    assert_eq!(again.address - got.address, 0x80_0000 - 0x1234);
+    assert_eq!(card.imports().len(), 1);
+    assert_eq!(
+        card.resolver.stats().bound,
+        1,
+        "bound once through the hook"
+    );
+}
+
+#[test]
+#[ignore = "WP-M10: not built yet"]
+fn two_threads_naming_one_arena_import_it_once() {
+    let (a, card) = attached();
+    card.set_import_delay(Duration::from_millis(60));
+    reserve_committed(&a, A, 16 * MIB);
+    let id = card.lookup(A).unwrap().1.arena;
+    let start = Arc::new(Barrier::new(4));
+    let threads: Vec<_> = (0..4)
+        .map(|i| {
+            let (a, card, start) = (a.clone(), card.clone(), start.clone());
+            std::thread::spawn(move || {
+                start.wait();
+                if i % 2 == 0 {
+                    // Through the backend's resolve path.
+                    card.resolve(A + 0x100, 16).ok().map(|r| r.address)
+                } else {
+                    // And straight into the hook body.
+                    a.on_unbound(id).map(|vk| vk.address + 0x100)
+                }
+            })
+        })
+        .collect();
+    let got: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+    assert!(got.iter().all(|g| g.is_some()), "{got:?}");
+    assert!(
+        got.iter().all(|g| *g == got[0]),
+        "one object for everyone: {got:?}"
+    );
+    assert_eq!(card.imports().len(), 1, "exactly one import");
+    assert_eq!(card.count(|o| matches!(o, Op::AddArena(_))), 1);
+    assert_eq!(a.counters().host_imports, 1);
+}
+
+#[test]
+#[ignore = "WP-M10: not built yet"]
+fn the_import_covers_the_committed_extent_not_the_reservation() {
+    // 64 MiB reserved, 8 MiB committed in two commits from its start: one
+    // import of exactly those 8 MiB.
+    let (a, card) = attached();
+    a.on_reserved(A as usize, (64 * MIB) as usize, A_PROTECT, A_RESERVE);
+    a.on_committed(A as usize, (2 * MIB) as usize);
+    a.on_committed((A + 2 * MIB) as usize, (6 * MIB) as usize);
+    card.resolve(A + 7 * MIB, 16).unwrap();
+    let id = card.lookup(A + 7 * MIB).unwrap().1.arena;
+    assert_eq!(card.imports(), vec![(id, A, 8 * MIB)]);
+    assert_eq!(a.counters().host_import_bytes, 8 * MIB);
+    // 4 KiB aligned: what HostImport::new requires.
+    let (_, at, len) = card.imports()[0];
+    assert_eq!((at % IMPORT_ALIGN, len % IMPORT_ALIGN), (0, 0));
+}
+
+#[test]
+#[ignore = "WP-M10: not built yet"]
+fn growth_before_the_import_only_widens_the_extent() {
+    let (a, card) = attached();
+    a.on_reserved(A as usize, (64 * MIB) as usize, A_PROTECT, A_RESERVE);
+    a.on_committed(A as usize, (2 * MIB) as usize);
+    a.on_committed((A + 2 * MIB) as usize, (6 * MIB) as usize);
+    assert!(card.ops().is_empty(), "nothing is imported by a commit");
+    assert_eq!(a.counters(), Counters::default());
+    card.resolve(A + 7 * MIB + 0x10, 16).unwrap();
+    assert_eq!(card.imports().len(), 1, "one import, over the grown extent");
+    assert_eq!(card.retired(), vec![], "nothing to retire");
+}
+
+#[test]
+#[ignore = "WP-M10: not built yet"]
+fn growth_after_the_import_replaces_it_and_retires_the_old_one() {
+    let (a, card) = attached();
+    a.on_reserved(A as usize, (64 * MIB) as usize, A_PROTECT, A_RESERVE);
+    a.on_committed(A as usize, (4 * MIB) as usize);
+    let first = card.resolve(A + 0x10, 16).unwrap();
+    assert_eq!(card.imports().len(), 1);
+    assert_eq!(card.imports()[0].2, 4 * MIB);
+    // More is committed, past the imported extent.
+    a.on_committed((A + 4 * MIB) as usize, (4 * MIB) as usize);
+    // The card names the new part (whether the glue re-imports at the commit
+    // or at this miss, the card sees one new import over all 8 MiB).
+    let tail = card.resolve(A + 7 * MIB + 0x10, 16).unwrap();
+    let imports = card.imports();
+    assert_eq!(imports.len(), 2, "{imports:?}");
+    assert_eq!((imports[1].1, imports[1].2), (A, 8 * MIB));
+    // The old import went through Retire, at the latest submitted epoch,
+    // once; the new one is live.
+    assert_eq!(
+        card.retired(),
+        vec![(1, EPOCH)],
+        "the first import's handle"
+    );
+    // Old and new addresses resolve to one contiguous arena.
+    let head = card.resolve(A + 0x10, 16).unwrap();
+    assert_eq!(tail.address - head.address, 7 * MIB);
+    assert_ne!(
+        head.address, first.address,
+        "the replacement is a new object"
+    );
+    assert_eq!(a.counters().host_imports, 2);
+    assert_no_stale_arenas(&card, &[A]);
+}
+
+#[test]
+#[ignore = "WP-M10: not built yet"]
+fn a_failed_import_is_a_miss_not_a_registration() {
+    let (a, card) = attached();
+    card.fail_import.store(true, Relaxed);
+    reserve_committed(&a, A, 16 * MIB);
+    let id = card.lookup(A).unwrap().1.arena;
+    assert_eq!(card.resolve(A, 4), Err(Miss::Unbound(id, A)));
+    assert_eq!(a.on_unbound(id), None);
+    assert!(card.registered_ids().is_empty());
+    assert_eq!(card.count(|o| matches!(o, Op::AddArena(_))), 0);
+    let c = a.counters();
+    assert_eq!((c.host_imports, c.host_import_bytes), (0, 0));
+}
+
+#[test]
+#[ignore = "WP-M10: not built yet"]
+fn the_unbound_hook_ignores_arenas_that_are_not_class_a_of_ours() {
+    let (a, card) = attached();
+    reserve_placeholder(&a, P, 64 * MIB);
+    let c = a
+        .place_class_c((64 * MIB) as usize, 4 * GIB as usize, (1usize << 37) - 1)
+        .unwrap() as u64;
+    let ops_before = card.ops();
+    // Unknown ids and the pool's / probe's: nothing to import for them.
+    // (An already bound class C arena is not asked about: the resolver only
+    // calls the hook on `Miss::Unbound`.)
+    assert_eq!(a.on_unbound(ArenaId(4242)), None);
+    assert_eq!(a.on_unbound(SPARSE_ARENA), None);
+    assert_eq!(a.on_unbound(ArenaId(u32::MAX)), None);
+    assert_eq!(card.ops(), ops_before, "no card calls");
+    let _ = c;
+}
+
+// ---- 5. reuse is free ----
+
+#[test]
+#[ignore = "WP-M10: not built yet"]
+fn reuse_over_an_imported_class_a_arena_removes_it_and_retires_the_import() {
+    let (a, card) = attached();
+    reserve_committed(&a, A, 16 * MIB);
+    card.resolve(A, 4).unwrap();
+    let old = card.lookup(A).unwrap().1.arena;
+    // The title freed it (unseen) and reserved there again.
+    a.on_reserved(A as usize, (16 * MIB) as usize, 0x4, A_RESERVE);
+    assert_eq!(card.lookup(A), None, "the old home is gone");
+    assert_eq!(card.count(|o| *o == Op::RemoveArena(old)), 1);
+    assert_eq!(card.remove_errors.load(Relaxed), 0);
+    assert_eq!(card.retired(), vec![(1, EPOCH)]);
+    assert_no_stale_arenas(&card, &[A]);
+}
+
+#[test]
+#[ignore = "WP-M10: not built yet"]
+fn reuse_over_a_class_a_home_that_was_never_imported_needs_no_remove_arena() {
+    // `Backend::remove_arena` errs for an arena with no object.
+    let (a, card) = attached();
+    reserve_committed(&a, A, 16 * MIB);
+    a.on_reserved(A as usize, (16 * MIB) as usize, 0x4, A_RESERVE);
+    assert_eq!(card.lookup(A), None);
+    assert_eq!(card.count(|o| matches!(o, Op::RemoveArena(_))), 0);
+    assert_eq!(card.remove_errors.load(Relaxed), 0);
+    assert!(card.retired().is_empty());
+}
+
+#[test]
+#[ignore = "WP-M10: not built yet"]
+fn reuse_over_a_placeholder_never_removes_the_pool_arena() {
+    // The pool arena is the backend's and shared by every placeholder.
+    let w = POOL_BASE + 0x1_0000_0000;
+    let (a, card) = attached();
+    reserve_placeholder(&a, w, 64 * MIB);
+    reserve_placeholder(&a, w + 128 * MIB, 64 * MIB);
+    // The first placeholder's address is reserved again, as class A.
+    reserve_committed(&a, w, 64 * MIB);
+    let (r, h) = card.lookup(w).unwrap();
+    assert_eq!((r, h.class), (Range::new(w, 64 * MIB), Class::InPlace));
+    assert_eq!(card.count(|o| matches!(o, Op::RemoveArena(_))), 0);
+    assert_eq!(card.remove_errors.load(Relaxed), 0);
+    assert!(card.retired().is_empty());
+    // The other placeholder still resolves through the pool.
+    assert_eq!(
+        card.resolve(w + 128 * MIB, 4).map(|r| r.arena),
+        Ok(SPARSE_ARENA)
+    );
+    // And the first one's placeholder home is gone, not just shadowed.
+    assert_eq!(card.engine.ranges().len(), 2);
+}
+
+#[test]
+#[ignore = "WP-M10: not built yet"]
+fn reuse_over_a_class_c_arena_removes_it_and_retires_the_bar_arena() {
+    let (a, card) = attached();
+    let at = a
+        .place_class_c((64 * MIB) as usize, 4 * GIB as usize, (1usize << 37) - 1)
+        .unwrap() as u64;
+    let id = card.lookup(at).unwrap().1.arena;
+    a.on_reserved(at as usize, (64 * MIB) as usize, 0x4, A_RESERVE);
+    assert_eq!(card.lookup(at), None);
+    assert_eq!(card.count(|o| *o == Op::RemoveArena(id)), 1);
+    assert_eq!(card.retired(), vec![(1, EPOCH)]);
+    assert_eq!(card.remove_errors.load(Relaxed), 0);
+    assert!(card.registered_ids().is_empty());
+}
+
+#[test]
+#[ignore = "WP-M10: not built yet"]
+fn a_reservation_that_overlaps_part_of_an_old_home_removes_the_whole_home() {
+    // A new reservation can only land in released address space, so the
+    // old reservation is gone entirely, not just the overlapped part.
+    let w = POOL_BASE + 0x1_0000_0000;
+    let (a, card) = attached();
+    reserve_committed(&a, w, 16 * MIB);
+    card.resolve(w, 4).unwrap();
+    // The new one covers the old one's second half and beyond.
+    reserve_placeholder(&a, w + 8 * MIB, 32 * MIB);
+    assert_eq!(card.lookup(w), None, "the first half is not left behind");
+    assert_eq!(card.lookup(w + 4 * MIB), None);
+    assert_eq!(
+        card.lookup(w + 8 * MIB).unwrap().1,
+        section_home(w + 8 * MIB)
+    );
+    assert_eq!(card.count(|o| matches!(o, Op::RemoveArena(_))), 1);
+    assert_eq!(card.retired().len(), 1);
+    assert_no_stale_arenas(&card, &[w, w + 8 * MIB]);
+}
+
+#[test]
+#[ignore = "WP-M10: not built yet"]
+fn a_reservation_over_several_old_homes_removes_every_one() {
+    let (a, card) = attached();
+    reserve_committed(&a, A, 16 * MIB);
+    reserve_committed(&a, A + 16 * MIB, 16 * MIB);
+    reserve_committed(&a, A + 64 * MIB, 16 * MIB); // beyond the new range
+    card.resolve(A, 4).unwrap();
+    card.resolve(A + 16 * MIB, 4).unwrap();
+    a.on_reserved((A + 8 * MIB) as usize, (16 * MIB) as usize, 0x4, A_RESERVE);
+    assert_eq!(card.lookup(A), None);
+    assert_eq!(card.lookup(A + 16 * MIB), None);
+    assert!(card.lookup(A + 64 * MIB).is_some(), "untouched");
+    assert_eq!(card.count(|o| matches!(o, Op::RemoveArena(_))), 2);
+    assert_eq!(card.retired().len(), 2);
+    assert_eq!(card.remove_errors.load(Relaxed), 0);
+    assert_no_stale_arenas(&card, &[A, A + 16 * MIB, A + 64 * MIB]);
+}
+
+// ---- 6. arena ids ----
+
+#[test]
+#[ignore = "WP-M10: not built yet"]
+fn arena_ids_count_up_from_one() {
+    let mut ids = Ids::new();
+    assert_eq!(
+        [ids.next(), ids.next(), ids.next()],
+        [ArenaId(1), ArenaId(2), ArenaId(3)]
+    );
+}
+
+#[test]
+#[ignore = "WP-M10: not built yet"]
+fn arena_ids_stop_before_the_reserved_ones() {
+    // SPARSE_ARENA is u32::MAX - 1 and the bar probe is u32::MAX: the last
+    // id handed out is u32::MAX - 2.
+    let mut ids = Ids::starting_at(u32::MAX - 3);
+    assert_eq!(ids.next(), ArenaId(u32::MAX - 3));
+    assert_eq!(ids.next(), ArenaId(u32::MAX - 2));
+}
+
+#[test]
+#[ignore = "WP-M10: not built yet"]
+fn arena_ids_assert_rather_than_reach_the_reserved_ones() {
+    let mut ids = Ids::starting_at(u32::MAX - 2);
+    assert_eq!(ids.next(), ArenaId(u32::MAX - 2));
+    // The next would be u32::MAX - 1 = SPARSE_ARENA: a panic, not an id.
+    // (Checked after a good id, so a `todo!()` can't pass for the assert.)
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ids.next()));
+    assert!(r.is_err(), "handed out {:?}", r.ok());
+}
+
+#[test]
+#[ignore = "WP-M10: not built yet"]
+fn homes_take_ids_from_one_and_ids_are_not_reused() {
+    let (a, card) = attached();
+    // A placeholder uses the pool arena: no id taken.
+    reserve_placeholder(&a, P, 64 * MIB);
+    let c = a
+        .place_class_c((64 * MIB) as usize, 4 * GIB as usize, (1usize << 37) - 1)
+        .unwrap() as u64;
+    reserve_committed(&a, A, 16 * MIB);
+    reserve_committed(&a, A2, 16 * MIB);
+    let id = |at| card.lookup(at).unwrap().1.arena;
+    assert_eq!([id(c), id(A), id(A2)], [ArenaId(1), ArenaId(2), ArenaId(3)]);
+    // Free and reserve again at the same address: a fresh id, never 2.
+    reserve_committed(&a, A, 16 * MIB);
+    assert_eq!(id(A), ArenaId(4));
+}
+
+#[test]
+#[ignore = "WP-M10: not built yet"]
+fn the_glue_asserts_when_ids_run_out() {
+    let card = FakeCard::new();
+    let a = Arc::new(Arenas::with_ids(Ids::starting_at(u32::MAX - 3)));
+    a.attach(card.clone());
+    reserve_committed(&a, A, 16 * MIB);
+    reserve_committed(&a, A2, 16 * MIB);
+    let id = |at| card.lookup(at).unwrap().1.arena;
+    assert_eq!(
+        [id(A), id(A2)],
+        [ArenaId(u32::MAX - 3), ArenaId(u32::MAX - 2)]
+    );
+    // The third would be SPARSE_ARENA: the glue asserts (a panic), and
+    // hands no home out under a reserved id.
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        reserve_committed(&a, 0x4_0000_0000, 16 * MIB)
+    }));
+    assert!(r.is_err());
+    assert!(
+        card.lookup(0x4_0000_0000)
+            .is_none_or(|(_, h)| h.arena.0 < u32::MAX - 1)
+    );
+}
+
+// ---- 7. counters ----
+
+#[test]
+#[ignore = "WP-M10: not built yet"]
+fn the_counters_count_imports_bars_placeholders_and_window_full_events() {
+    let (a, card) = attached();
+    assert_eq!(a.counters(), Counters::default());
+    // Placeholders: bytes homed.
+    reserve_placeholder(&a, P, 64 * MIB);
+    reserve_placeholder(&a, P + 64 * MIB, 32 * MIB);
+    // Window full: events, not bytes.
+    reserve_placeholder(&a, 1 << 33, 16 * MIB);
+    a.placeholder_refused((16 * MIB) as usize);
+    // Class C: one bar arena.
+    a.place_class_c((64 * MIB) as usize, 4 * GIB as usize, (1usize << 37) - 1)
+        .unwrap();
+    // Class A: counted when imported, not when homed.
+    reserve_committed(&a, A, 16 * MIB);
+    reserve_committed(&a, A2, 8 * MIB);
+    assert_eq!(a.counters().host_imports, 0);
+    card.resolve(A, 4).unwrap();
+    assert_eq!(
+        a.counters(),
+        Counters {
+            host_imports: 1,
+            host_import_bytes: 16 * MIB,
+            bar_arenas: 1,
+            bar_bytes: 64 * MIB,
+            placeholder_bytes: 96 * MIB,
+            window_full: 2,
+        }
+    );
+    // The second arena is imported when named.
+    card.resolve(A2 + 4096, 4).unwrap();
+    let c = a.counters();
+    assert_eq!((c.host_imports, c.host_import_bytes), (2, 24 * MIB));
+}
+
+// ---- the real card ----
+
+#[test]
+#[ignore = "WP-M10: not built yet (card test: gpu-test.sh, Windows)"]
+fn gpu_vk_arenas_import_and_bar_placement_on_the_real_backend() {
+    // The real `HostImport` and `BarArena` paths the fake can't cover: class
+    // A over real host memory through `Backend::resolve`, and class C placed
+    // by `platform::target` + `BarArena::place` (needs ReBAR; without it
+    // `place_class_c` is None and only class A is checked).
+    crate::gate::card("vk_arenas");
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = victory_vk::backend::Config {
+        vvl: false,
+        heap_slots: victory_vk::desc::TITLE_SLOTS,
+        sampler_slots: 4096,
+        compile_threads: 1,
+        cache_dir: dir.path().to_path_buf(),
+        staging_slab: 64 << 20,
+        staging_slabs: 2,
+        fence_slots: 64,
+    };
+    let backend: &'static victory_vk::backend::Backend =
+        Box::leak(Box::new(victory_vk::backend::Backend::new(&cfg).unwrap()));
+    let arenas = Arc::new(Arenas::new());
+    arenas.attach(Arc::new(BackendCard::new(backend)));
+
+    // Class A: the title's memory, imported when the card names it.
+    let mem = victory_vk::platform::host_alloc((8 * MIB) as usize, true).unwrap();
+    let at = mem.ptr as usize;
+    arenas.on_reserved(at, mem.len, A_PROTECT, A_COMMIT);
+    arenas.on_committed(at, mem.len);
+    assert_eq!(arenas.counters().host_imports, 0);
+    let mut snap = backend.addr();
+    let got = backend
+        .resolve(&mut snap, at as u64 + 0x1000, Some(64))
+        .unwrap();
+    assert_eq!(got.room, mem.len as u64 - 0x1000);
+    assert_ne!(got.address, 0);
+    let c = arenas.counters();
+    assert_eq!((c.host_imports, c.host_import_bytes), (1, mem.len as u64));
+    assert_eq!(backend.resolver.stats().missed(), 0);
+
+    // Class C: a BarArena at the address `platform::target` found.
+    if let Some(bar) =
+        arenas.place_class_c((64 * MIB) as usize, 4 * GIB as usize, (1usize << 37) - 1)
+    {
+        assert_eq!(bar % (64 << 10), 0);
+        let mut snap = backend.addr();
+        let got = backend.resolve(&mut snap, bar as u64, Some(4096)).unwrap();
+        assert_eq!(got.room, 64 * MIB);
+        assert_eq!(arenas.counters().bar_arenas, 1);
+        // The title's own notices confirm it; the arena stays.
+        arenas.on_reserved(bar, (64 * MIB) as usize, C_PROTECT, C_KIND);
+        arenas.on_committed(bar, (64 * MIB) as usize);
+        let mut snap = backend.addr();
+        assert!(backend.resolve(&mut snap, bar as u64, Some(4096)).is_ok());
+    }
+    victory_vk::platform::host_free(mem);
+}

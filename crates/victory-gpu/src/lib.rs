@@ -218,6 +218,10 @@ mod t2bind;
 mod test_child;
 #[cfg(windows)]
 mod vram_home;
+// The arena glue of the Vulkan backend (WP-M10, vk-mem).
+#[cfg(all(windows, feature = "vk"))]
+#[cfg_attr(not(test), allow(dead_code))]
+mod vk_arenas;
 #[cfg(windows)]
 pub mod writeback;
 // The title's frame-latency limiter, replaced (VICTORY_TITLE_FRAMES; a
