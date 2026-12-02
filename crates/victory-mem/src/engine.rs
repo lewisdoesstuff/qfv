@@ -106,6 +106,9 @@ struct Carry {
     /// Hot units left open by the last `arm`: pushed by the next
     /// `begin_submission` as `Producer::Guard` runs.
     hot: Vec<PhysRange>,
+    /// Backing of dropped sections, handed to the backend by the next
+    /// `begin_submission` (`SubmissionPlan::free`).
+    free: Vec<(PhysPage, Backing)>,
 }
 
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -127,6 +130,12 @@ pub struct SubmissionPlan {
     pub unmapped_named: u32,
     /// The write log is drained up to this sequence number.
     pub upto: u64,
+    /// Backing of sections xmem freed since the last plan
+    /// (`Engine::drop_section`): the backend frees each after this
+    /// submission's binds (`take_binds` holds their zero binds) and after
+    /// the last submission that could read it. This is the only path by
+    /// which a dropped section's backing reaches the backend.
+    pub free: Vec<(PhysPage, Backing)>,
 }
 
 /// Sets protections on every CPU view of physical pages (xmem in
@@ -256,6 +265,10 @@ impl Engine {
     /// xmem freed a section: page table and ownership forget it; returns the
     /// backing for the backend to free (after the binds this queues and
     /// after the last submission that could read it).
+    ///
+    /// The result is for reporting only: the same backings reach the
+    /// backend through the next `SubmissionPlan::free`, which is what it
+    /// frees (xmem, the caller, has no way to free card memory).
     pub fn drop_section(&self, s: SectionId) -> Vec<(PhysPage, Backing)> {
         let gone = self.pages.drop_section(s);
         self.owners.drop_section(s);
@@ -269,7 +282,21 @@ impl Engine {
         let mut carry = locked(&self.carry);
         carry.backed.retain(|p| p.section != s);
         carry.hot.retain(|r| r.page.section != s);
+        carry.free.extend_from_slice(&gone);
         gone
+    }
+
+    /// Runs `apply` with `page`'s current protection, under the lock the
+    /// guard table and its protector calls hold (module doc). xmem calls it
+    /// when it maps a new view of a page, to protect that view as the
+    /// page's other views are: reading the protection and applying it
+    /// outside this lock could land after a concurrent claim and leave the
+    /// new view readable. `apply` sets the OS protection of the new view
+    /// only: no other lock, no call into the engine. Lock order: xmem's
+    /// `PHYSICAL`, then this.
+    pub fn with_protection(&self, page: PhysPage, apply: impl FnOnce(crate::guard::Protect)) {
+        let _p = locked(&self.protect);
+        apply(self.guards.protection(page));
     }
 
     // ---- names --------------------------------------------------------------
@@ -309,7 +336,9 @@ impl Engine {
         // Before any claim of this submission (end_submission): run 942.
         let push = self.owners.plan_push(&drained.pushes);
         let named = self.pages.take_newly_named(frame);
+        let free = std::mem::take(&mut locked(&self.carry).free);
         SubmissionPlan {
+            free,
             push,
             back: named.back,
             dirty_textures: drained.dirty_textures,
@@ -753,6 +782,28 @@ mod tests {
         assert_eq!(gone, vec![(pg(3), Backing { block: 0, page: 3 })]);
         assert_eq!(e.owners.owner(pg(3)), crate::own::Owner::Cpu);
         assert_eq!(e.pages.phys_at(A), None);
+    }
+
+    #[test]
+    fn a_dropped_sections_backing_reaches_the_backend_in_the_next_plan_once() {
+        let e = engine();
+        e.map(A, pg(3));
+        e.begin_submission(1, &[Range::new(A, 4)]);
+        e.backed(pg(3), Backing { block: 0, page: 3 });
+        e.take_binds();
+        e.drop_section(SectionId(1));
+        let plan = e.begin_submission(2, &[]);
+        assert_eq!(plan.free, vec![(pg(3), Backing { block: 0, page: 3 })]);
+        assert_eq!(e.take_binds(), vec![Bind { va: A, to: None }]);
+        assert!(e.begin_submission(3, &[]).free.is_empty());
+    }
+
+    #[test]
+    fn a_new_view_is_protected_under_the_engines_lock() {
+        let e = engine();
+        let mut seen = None;
+        e.with_protection(pg(5), |p| seen = Some(p));
+        assert_eq!(seen, Some(crate::guard::Protect::Open)); // never guarded
     }
 }
 
