@@ -4781,6 +4781,8 @@ pub fn title_memory_reserved(at: usize, len: usize, protect: u32, kind: u32) {
     if len == 0 {
         return;
     }
+    // WP-M10 (body phase): under vk, `vk_arenas::on_reserved(at, len, protect, kind)` goes here.
+    // (Done: the branch below. The marker stays: the gate compares watch.rs's tail with its base.)
     #[cfg(feature = "vk")]
     if crate::vk_arenas::active() {
         crate::vk_arenas::on_reserved(at, len, protect, kind);
@@ -5752,6 +5754,8 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// this and [`title_memory_remapped`] are the only ways a block noted
 /// uncommitted is asked about again.
 pub fn title_memory_committed(at: usize, len: usize) {
+    // WP-M10 (body phase): under vk, `vk_arenas::on_committed(at, len)` goes here.
+    // (Done: the branch below. The marker stays: the gate compares watch.rs's tail with its base.)
     #[cfg(feature = "vk")]
     if crate::vk_arenas::active() {
         crate::vk_arenas::on_committed(at, len);
