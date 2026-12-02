@@ -59,12 +59,12 @@ pub enum Acquired {
 }
 
 /// The stage the flip's acquire wait blocks, and its barriers start from:
-/// transfers only, so later title draws and dispatches on the queue never
-/// wait for the presentation engine. Not `BLIT` alone: sync validation does
-/// not chain an acquire through a `BLIT`-only wait (WRITE_AFTER_PRESENT on
-/// each image's second present; 12-02, rung05::flip with
-/// VICTORY_VK_VVL_SYNC=1). `ALL_TRANSFER` (and `ALL_COMMANDS`) pass.
-pub const FLIP_STAGE: vk::PipelineStageFlags2 = vk::PipelineStageFlags2::ALL_TRANSFER;
+/// the blit only, so later title work on the queue never waits for the
+/// presentation engine. (12-02: a WRITE_AFTER_PRESENT from sync validation
+/// with `write_barriers = 0` was the layer not processing the flips' blits
+/// once a sparse bind had run in the process, at any stage; the flip test
+/// alone is clean.)
+pub const FLIP_STAGE: vk::PipelineStageFlags2 = vk::PipelineStageFlags2::BLIT;
 
 /// Records the flip's blit of `op` into `cb`: the source's earlier writes
 /// (any stage) made visible to the blit, the swapchain image to
