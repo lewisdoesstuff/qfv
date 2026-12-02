@@ -502,6 +502,7 @@ impl TexCard for BackendTexCard {
             dev: &b.dev,
             arena: &b.images,
             views: &b.views,
+            prelude: &b.prelude,
             heap: &b.heap,
             retire: b.submit.retire(),
             ring: &b.staging,
@@ -533,6 +534,7 @@ impl TexCard for BackendTexCard {
             dev: &b.dev,
             arena: &b.images,
             views: &b.views,
+            prelude: &b.prelude,
             heap: &b.heap,
             retire: b.submit.retire(),
             ring: &b.staging,
@@ -816,6 +818,9 @@ pub struct Counters {
     pub swaps_shrunk: u64,
     pub swaps_finished: u64,
     pub swaps_failed: u64,
+    /// Subresources phase 1 returned not done (the new image holds garbage
+    /// for them until the next release uploads them).
+    pub swap_not_done: u64,
     /// Steps that asked for the pressure and got 0 (no shrink was possible):
     /// with `pressure() = 0` until the budget feed exists, this is every step.
     pub pressure_zero_steps: u64,
@@ -828,6 +833,7 @@ struct Counts {
     swaps_shrunk: AtomicU64,
     swaps_finished: AtomicU64,
     swaps_failed: AtomicU64,
+    swap_not_done: AtomicU64,
     pressure_zero_steps: AtomicU64,
     created: AtomicU64,
     retired: AtomicU64,
@@ -1559,6 +1565,9 @@ impl Textures {
         match card.swap_begin(&cur, to) {
             Ok(swap) => {
                 let mut r = lock(&self.resid);
+                self.counts
+                    .swap_not_done
+                    .fetch_add(swap.not_done.len() as u64, Relaxed);
                 if let Some(p) = r.pending.iter_mut().find(|p| p.id == id) {
                     p.new = Some(swap.new);
                     p.e_copy = swap.e_copy;
@@ -1675,6 +1684,7 @@ impl Textures {
             swaps_shrunk: c.swaps_shrunk.load(Relaxed),
             swaps_finished: c.swaps_finished.load(Relaxed),
             swaps_failed: c.swaps_failed.load(Relaxed),
+            swap_not_done: c.swap_not_done.load(Relaxed),
             pressure_zero_steps: c.pressure_zero_steps.load(Relaxed),
         }
     }

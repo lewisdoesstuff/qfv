@@ -561,12 +561,55 @@ impl Prelude {
     /// transitions, the zero fills, then one dependency making them visible
     /// to every later command.
     pub fn record(&self, dev: &ash::Device, cb: vk::CommandBuffer) {
-        use vk::AccessFlags2 as A;
-        use vk::PipelineStageFlags2 as S;
         let items = std::mem::take(&mut *self.items.lock().unwrap_or_else(|e| e.into_inner()));
         if items.is_empty() {
             return;
         }
+        record_items(dev, cb, &items);
+    }
+
+    /// Puts a taken transition back (the swap that took it failed before the
+    /// card saw it).
+    pub fn restore(&self, t: TakenImage) {
+        self.items
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(t.0);
+    }
+
+    /// Takes `image`'s creation transition (and zero fill) out of the queue if
+    /// it is still there, i.e. no submission's prelude has recorded it yet
+    /// (WP-20b: a swap must not read an image before its first transition).
+    /// `None`: a flush already took it (it is recorded in a submission handed
+    /// to the card, so anything ordered after `submitted()` read *after* this
+    /// call sees it). `Some`: the caller records it itself
+    /// ([`TakenImage::record`]) before the first use.
+    pub fn take_image(&self, image: vk::Image) -> Option<TakenImage> {
+        let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
+        let at = items
+            .iter()
+            .position(|i| matches!(i, PreludeItem::Image { image: i, .. } if *i == image))?;
+        Some(TakenImage(items.remove(at)))
+    }
+}
+
+/// An image's creation transition taken out of the [`Prelude`].
+#[derive(Debug)]
+pub struct TakenImage(PreludeItem);
+
+impl TakenImage {
+    /// Records the transition and zero fill (and the dependency making them
+    /// visible), as the prelude would have.
+    pub fn record(&self, dev: &ash::Device, cb: vk::CommandBuffer) {
+        record_items(dev, cb, std::slice::from_ref(&self.0));
+    }
+}
+
+/// The body of [`Prelude::record`] for `items`.
+fn record_items(dev: &ash::Device, cb: vk::CommandBuffer, items: &[PreludeItem]) {
+    {
+        use vk::AccessFlags2 as A;
+        use vk::PipelineStageFlags2 as S;
         let range = |aspect| {
             vk::ImageSubresourceRange::default()
                 .aspect_mask(aspect)
@@ -600,7 +643,7 @@ impl Prelude {
                     &vk::DependencyInfo::default().image_memory_barriers(&to_general),
                 );
             }
-            for i in &items {
+            for i in items {
                 match *i {
                     PreludeItem::Image {
                         image,

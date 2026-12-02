@@ -55,8 +55,13 @@
 //! - No engine watch or policy entry is made or dropped: the texture keeps
 //!   both across swaps, so [`Residency::retire_replaced`] is not
 //!   [`crate::tex::retire`].
-//! - The creation prelude is not used: it flushes at the next title release,
-//!   after the copy.
+//! - The *new* image does not use the creation prelude: it flushes at the next
+//!   title release, after the copy; the item transitions it itself. The *old*
+//!   image may still have its own creation transition queued there (a texture
+//!   swapped before any release): the item takes it out
+//!   (`Prelude::take_image`) and records it first, so it never copies from an
+//!   `UNDEFINED` image. If a flush already took it, that flush was handed to
+//!   the card before the item's `after` was read, so the copy waits for it.
 
 use std::sync::{Arc, Mutex};
 
@@ -109,6 +114,9 @@ pub struct ResidencyCtx<'a> {
     pub dev: &'a Device,
     pub arena: &'a Arc<Mutex<ImageArena>>,
     pub views: &'a crate::desc::ViewCache,
+    /// The creation prelude: a swap whose old image has not had its first
+    /// transition yet takes it over ([`swap`]).
+    pub prelude: &'a crate::sync::Prelude,
     /// For the slots a replaced image still names after the re-point (none
     /// if `repoint` took them all; each gets a same-kind null).
     pub heap: &'a crate::desc::Heap,
@@ -209,13 +217,25 @@ impl Residency {
 /// below `max(first, old.first_level)`) and uploads `wanted` from the title.
 fn swap(cx: &ResidencyCtx<'_>, old: &Texture, first: u32, wanted: Vec<u32>) -> Result<Swap> {
     let new = crate::tex::create_levels(cx.dev, cx.arena, old.id, &old.desc, first)?;
+    // The old image's creation transition (UNDEFINED -> GENERAL and the zero
+    // fill) is queued in the prelude until some release flushes it, which can
+    // come after this item. If it is still queued, this item takes it over and
+    // records it first; if a flush already took it, that flush is in a
+    // submission handed to the card before `submitted()` (read below, after
+    // this, under the submitter's lock), so the copy waits for it.
+    let taken = cx.prelude.take_image(old.image);
     // Read before `run_item`: everything handed so far is in what the copy
     // waits for (the item clamps it to what was handed).
     let after = cx.run.submitted();
     let mut tickets: Vec<Ticket> = Vec::new();
     let mut rest: Vec<u32> = Vec::new();
     let mut failed: Option<Error> = None;
+    let mut recorded = false;
     let ran = cx.run.run_item(after, &mut |d, cb| {
+        recorded = true;
+        if let Some(t) = &taken {
+            t.record(d, cb);
+        }
         if let Err(e) = record_swap(d, cb, cx, old, &new, &wanted, &mut tickets, &mut rest) {
             failed = Some(e);
         }
@@ -227,6 +247,11 @@ fn swap(cx: &ResidencyCtx<'_>, old: &Texture, first: u32, wanted: Vec<u32>) -> R
             // image was never used by the card.
             cx.ring.cancel(&tickets);
             free_now(cx, new);
+            // If the item was never recorded the old image's transition goes
+            // back to the prelude; if it was, the submission failed for good.
+            if !recorded && let Some(t) = taken {
+                cx.prelude.restore(t);
+            }
             return Err(e);
         }
     };
