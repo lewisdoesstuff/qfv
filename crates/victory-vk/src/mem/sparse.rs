@@ -434,8 +434,9 @@ impl SparsePool {
         sent.map_err(|r| Error::vk("vkQueueBindSparse", r))
     }
 
-    pub fn destroy(mut self, dev: &Device) {
-        self.release(dev);
+    pub fn destroy(self, dev: &Device) {
+        let mut pool = self;
+        pool.release(dev);
     }
 
     /// Destroys the buffer, the blocks and the zero page. The caller has
