@@ -1554,7 +1554,17 @@ fn gpu_vk_tex_card_creates_and_uploads_hand_built_descs_on_the_real_backend() {
                         vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
                     );
                 }
-                card.retire(t, GpuEpoch::default());
+                // The creation prelude names the image: out before it goes.
+                let h = backend.submit.handle();
+                let e = h
+                    .run_item(
+                        victory_vk::submit::QueueKind::Graphics,
+                        GpuEpoch::default(),
+                        &mut |dev, cb| backend.prelude.record(dev, cb),
+                    )
+                    .unwrap();
+                assert!(h.wait_epoch(e, 10_000_000_000).unwrap());
+                card.retire(t, e);
             }
             Err(e) => panic!("{name}: refused: {e}"),
         }
