@@ -443,6 +443,9 @@ pub struct SubmitStats {
     pub root_view_sets: u64,
     pub root_view_writes: u64,
     pub robust_calls: u64,
+    /// Held items reported stuck (at a queue's head with their wait unmet
+    /// for 2 s; `dump_stuck`): rung 0.5's "no held item older than 2 s".
+    pub stuck: u64,
 }
 
 enum Wake {
@@ -889,7 +892,9 @@ impl Shared {
     fn dump_stuck(&self, st: &mut State, done: GpuEpoch) {
         const AGE_MS: u64 = 2000;
         let now = self.now_ms();
-        for s in st.core.stuck(now, AGE_MS) {
+        let stuck = st.core.stuck(now, AGE_MS);
+        st.core.stats.stuck += stuck.len() as u64;
+        for s in stuck {
             let (what, key) = match s.item.cond {
                 Some(Cond::Title(w)) => {
                     let mut raw = [0u8; 8];

@@ -10,4 +10,6 @@
 //! - The test body (graphics and compute lists, value wait, fence slots,
 //!   copy-back while work is held, ring wrap): vk-lead, on top of this.
 
+#[cfg(test)]
+mod core;
 pub(crate) mod fixture;
