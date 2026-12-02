@@ -94,6 +94,91 @@ pub fn layout(desc: &Desc) -> Option<texture::Texture> {
     .ok()
 }
 
+/// A texture's layout as a Vulkan source of the title's bytes needs it, in
+/// plain data (the vk side converts it; this crate has no `ash`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceLayout {
+    pub dimension: Dimension,
+    /// Texels.
+    pub width: u32,
+    pub height: u32,
+    /// Depth of a 3-D texture, else 1.
+    pub depth: u32,
+    /// Resolved mip levels, never 0.
+    pub mips: u32,
+    /// Array slices (1 for a 3-D texture).
+    pub layers: u32,
+    pub samples: u32,
+    /// The swizzle mode the layout uses (`layout.desc.swizzle.0`): the
+    /// description's own, or the library's pick.
+    pub swizzle: u32,
+    /// Whether the layout can be addressed (not the XOR modes, not MSAA).
+    pub addressable: bool,
+    /// Data planes (2 for depth with a separate stencil plane).
+    pub planes: usize,
+    /// Depth slabs of a 3-D texture (each holds the whole mip chain, so a
+    /// mip is not one byte range once there are two); 1 otherwise.
+    pub slabs: u32,
+    /// `(offset, size)` of each subresource of plane 0, in `layer * mips +
+    /// mip` order. For a 3-D texture: the first slab's mips.
+    pub subresources: Vec<(u64, u64)>,
+}
+
+/// The layout of a texture's bytes in title memory, for a Vulkan texture that
+/// reads them. `None` when [`layout`] has none (never the packed size
+/// [`footprint`] falls back to). It does not say whether a source is usable:
+/// see `addressable`, `planes` and `slabs`.
+///
+/// Subresource `layer * mips + mip` starts at `layer * slice_size +
+/// mip.offset` and owns the bytes up to the next larger offset in its slice
+/// (or to the slice's end): the mips of the tail all start at the tail's
+/// offset and own the tail block.
+pub fn source_layout(desc: &Desc) -> Option<SourceLayout> {
+    let texture = layout(desc)?;
+    let plane = &texture.planes.first()?.layout;
+    let d = &plane.desc;
+    let three_d = d.dimension == Dimension::Tex3d;
+    let (layers, depth) = if three_d { (1, d.depth) } else { (d.depth, 1) };
+    // The same rule as `tex.rs`'s test helper `subject`: a mip owns the bytes
+    // up to the next larger offset in its slice, or to the slice's end. The
+    // tail mips share one offset, so each owns the tail block.
+    let owned: Vec<(u64, u64)> = plane
+        .mips
+        .iter()
+        .map(|m| {
+            let next = plane
+                .mips
+                .iter()
+                .map(|o| o.offset)
+                .filter(|&o| o > m.offset)
+                .min()
+                .unwrap_or(plane.slice_size);
+            (m.offset, next - m.offset)
+        })
+        .collect();
+    let subresources = (0..u64::from(layers))
+        .flat_map(|layer| {
+            owned
+                .iter()
+                .map(move |&(offset, size)| (layer * plane.slice_size + offset, size))
+        })
+        .collect();
+    Some(SourceLayout {
+        dimension: d.dimension,
+        width: d.width,
+        height: d.height,
+        depth,
+        mips: d.mips,
+        layers,
+        samples: d.samples,
+        swizzle: d.swizzle.0,
+        addressable: texture.planes.iter().all(|p| p.layout.addressable()),
+        planes: texture.planes.len(),
+        slabs: if three_d { plane.slices } else { 1 },
+        subresources,
+    })
+}
+
 /// Mip levels, the full chain for 0.
 fn mip_count(desc: &Desc) -> u32 {
     let depth = if desc.dimension == TEXTURE_3D {
@@ -432,5 +517,333 @@ mod tests {
             Some((512, [512 * 60, 400, 60, 512]))
         );
         assert_eq!(host_rows(999, 1, 1, 1, 0), None, "unknown format");
+    }
+
+    /// A 2-D RGBA8 array in an explicit swizzle mode.
+    fn array(width: u64, height: u32, layers: u16, mips: u16, mode: u32) -> Desc {
+        Desc {
+            depth_or_array_size: layers,
+            layout: 0x100 | mode,
+            ..tex(width, height, 28, mips)
+        }
+    }
+
+    /// A 3-D RGBA8 texture in an explicit swizzle mode.
+    fn volume(side: u32, depth: u16, mips: u16, mode: u32) -> Desc {
+        Desc {
+            dimension: TEXTURE_3D,
+            depth_or_array_size: depth,
+            layout: 0x100 | mode,
+            ..tex(u64::from(side), side, 28, mips)
+        }
+    }
+
+    /// The offsets that repeat in a slice's list: the tail mips.
+    fn tail_mips(slice: &[(u64, u64)]) -> usize {
+        slice.windows(2).filter(|w| w[0].0 == w[1].0).count()
+    }
+
+    #[test]
+    fn vk_cpu_source_2d_chain_with_tail() {
+        // 256x256 RGBA8, the library's 4 KiB pick, the full chain (9 mips).
+        let d = tex(256, 256, 28, 0);
+        let s = source_layout(&d).unwrap();
+        let l = layout(&d).unwrap();
+        let p = &l.planes[0].layout;
+        assert_eq!(
+            (s.dimension, s.width, s.height, s.depth),
+            (Dimension::Tex2d, 256, 256, 1)
+        );
+        assert_eq!((s.mips, s.layers, s.samples, s.slabs), (9, 1, 1, 1));
+        assert_eq!((s.swizzle, s.planes, s.addressable), (5, 1, true));
+        assert_eq!(s.subresources.len(), 9);
+        // Mip 0 is the largest offset and runs to the end of the slice.
+        assert_eq!(
+            s.subresources[0],
+            (p.mips[0].offset, p.slice_size - p.mips[0].offset)
+        );
+        // The tail: more than one mip at the tail's offset (0), each owning
+        // the whole tail block, which ends where the smallest standard mip
+        // begins.
+        let tail = &s.subresources[p.first_tail_mip as usize..];
+        assert!(tail.len() > 1, "256x256 has a mip tail in 4 KiB blocks");
+        assert_eq!(tail_mips(&s.subresources), tail.len() - 1);
+        let owned = p.mips[p.first_tail_mip as usize - 1].offset;
+        assert!(tail.iter().all(|&(o, n)| (o, n) == (0, owned)));
+        assert_eq!(owned, 4096, "one 4 KiB block");
+        // Standard mips tile the slice after the tail with no gap.
+        let mut end = owned;
+        for &(o, n) in s.subresources[..p.first_tail_mip as usize].iter().rev() {
+            assert_eq!(o, end);
+            end += n;
+        }
+        assert_eq!(end, p.slice_size);
+    }
+
+    #[test]
+    fn vk_cpu_source_array_layers_follow_slice_size() {
+        let d = array(128, 64, 4, 5, 5);
+        let s = source_layout(&d).unwrap();
+        let slice = layout(&d).unwrap().planes[0].layout.slice_size;
+        assert_eq!((s.layers, s.mips, s.subresources.len()), (4, 5, 20));
+        for layer in 1..4usize {
+            for mip in 0..5usize {
+                let (first, this) = (s.subresources[mip], s.subresources[layer * 5 + mip]);
+                assert_eq!(
+                    this.0,
+                    first.0 + layer as u64 * slice,
+                    "layer {layer} mip {mip}"
+                );
+                assert_eq!(this.1, first.1, "sizes do not depend on the layer");
+            }
+        }
+        // The last layer's mip 0 owns the end of the slice: the texture's end.
+        let size = layout(&d).unwrap().size;
+        assert_eq!(s.subresources[15].0 + s.subresources[15].1, size);
+    }
+
+    #[test]
+    fn vk_cpu_source_cube_has_six_layers() {
+        // A cube: 6 array slices of a square 2-D texture.
+        let d = array(64, 64, 6, 0, 10);
+        let s = source_layout(&d).unwrap();
+        assert_eq!((s.layers, s.mips, s.depth), (6, 7, 1));
+        assert_eq!(s.subresources.len(), 6 * 7);
+        assert_eq!(s.swizzle, 10);
+        let slice = layout(&d).unwrap().planes[0].layout.slice_size;
+        for layer in 0..6usize {
+            assert_eq!(s.subresources[layer * 7].0, layer as u64 * slice);
+        }
+    }
+
+    /// The size of a non-tail mip is `pitch * rows * depth_pitch *
+    /// element_bytes`, by the layout's own numbers.
+    #[test]
+    fn vk_cpu_source_sizes_match_the_mip_geometry() {
+        let descs = [
+            tex(1024, 512, 28, 0),
+            array(300, 200, 3, 0, 9),
+            array(256, 256, 2, 0, 10),
+            Desc {
+                layout: 1,
+                ..tex(100, 60, 28, 0)
+            },
+            tex(512, 512, 98, 0),
+            tex(256, 256, 71, 0),
+            tex(256, 256, 52, 0),
+            array(4096, 4096, 1, 1, 5),
+        ];
+        let mut standard = 0;
+        for d in descs {
+            let s = source_layout(&d).unwrap();
+            let p = &layout(&d).unwrap().planes[0].layout;
+            for layer in 0..s.layers as usize {
+                for (mip, m) in p.mips.iter().enumerate() {
+                    if m.tail.is_some() {
+                        continue;
+                    }
+                    let (_, size) = s.subresources[layer * s.mips as usize + mip];
+                    let bytes = u64::from(m.pitch)
+                        * u64::from(m.rows)
+                        * u64::from(m.depth_pitch)
+                        * u64::from(p.desc.element_bytes);
+                    assert_eq!(size, bytes, "{d:?} layer {layer} mip {mip}");
+                    standard += 1;
+                }
+            }
+        }
+        assert!(standard >= 36, "checked {standard} mips");
+    }
+
+    #[test]
+    fn vk_cpu_source_depth_is_not_addressable() {
+        // The library's own pick for depth is an XOR mode.
+        let depth = Desc {
+            flags: DEPTH,
+            ..tex(256, 256, 40, 1)
+        };
+        let s = source_layout(&depth).unwrap();
+        assert_eq!((s.swizzle, s.addressable, s.planes), (24, false, 1));
+        // So is a render target's, and so is anything multisampled.
+        let target = Desc {
+            flags: RENDER_TARGET,
+            ..tex(256, 256, 28, 1)
+        };
+        let s = source_layout(&target).unwrap();
+        assert_eq!((s.swizzle, s.addressable), (27, false));
+        let msaa = Desc {
+            sample_count: 4,
+            layout: 0x109,
+            ..tex(256, 256, 28, 1)
+        };
+        let s = source_layout(&msaa).unwrap();
+        assert_eq!((s.samples, s.addressable), (4, false));
+        // The plain sampled textures are addressable.
+        assert!(source_layout(&tex(256, 256, 28, 0)).unwrap().addressable);
+        let linear = Desc {
+            layout: 1,
+            ..tex(100, 60, 28, 1)
+        };
+        let s = source_layout(&linear).unwrap();
+        assert_eq!((s.swizzle, s.addressable), (0, true));
+    }
+
+    #[test]
+    fn vk_cpu_source_depth_stencil_has_two_planes() {
+        // D24S8: the stencil is a plane of its own, here in an addressable
+        // mode so only the plane count tells it apart.
+        let d = Desc {
+            layout: 0x105,
+            ..tex(128, 128, 45, 3)
+        };
+        let s = source_layout(&d).unwrap();
+        assert_eq!((s.planes, s.addressable), (2, true));
+        // The subresources are plane 0's: inside its slice.
+        let l = layout(&d).unwrap();
+        assert_eq!(s.subresources.len(), 3);
+        let end = s.subresources.iter().map(|&(o, n)| o + n).max().unwrap();
+        assert_eq!(end, l.planes[0].layout.slice_size);
+        assert!(end <= l.planes[1].offset);
+        // As the library's depth pick: two planes, not addressable.
+        let z = Desc {
+            flags: DEPTH,
+            ..tex(128, 128, 45, 1)
+        };
+        let s = source_layout(&z).unwrap();
+        assert_eq!((s.planes, s.addressable), (2, false));
+    }
+
+    #[test]
+    fn vk_cpu_source_thick_3d_has_slabs() {
+        // 64^3 RGBA8 in 64 KiB blocks: thick blocks of 32x32x16, four slabs.
+        let d = volume(64, 64, 1, 9);
+        let s = source_layout(&d).unwrap();
+        assert_eq!(s.dimension, Dimension::Tex3d);
+        assert_eq!((s.width, s.height, s.depth, s.layers), (64, 64, 64, 1));
+        assert_eq!(s.slabs, 4);
+        assert!(s.slabs > 1);
+        assert_eq!(s.subresources.len(), 1, "the first slab's mip");
+        // One slab: a texture no deeper than its block.
+        let one = source_layout(&volume(32, 16, 1, 9)).unwrap();
+        assert_eq!(one.slabs, 1);
+        let full = source_layout(&volume(32, 16, 0, 9)).unwrap();
+        assert_eq!((full.slabs, full.mips), (1, 6));
+        assert_eq!(full.subresources.len(), 6);
+        // Not 3-D: one.
+        assert_eq!(source_layout(&tex(64, 64, 28, 1)).unwrap().slabs, 1);
+    }
+
+    #[test]
+    fn vk_cpu_source_no_layout_is_none() {
+        // 1-bit and unknown formats, a refused layout field, a buffer, a
+        // width past u32, zero array size, a mode the dimension cannot use.
+        assert_eq!(source_layout(&tex(16, 16, 66, 1)), None);
+        assert_eq!(source_layout(&tex(16, 16, 999, 1)), None);
+        assert_eq!(
+            source_layout(&Desc {
+                layout: 0x200,
+                ..tex(16, 16, 28, 1)
+            }),
+            None
+        );
+        assert_eq!(source_layout(&buffer(256)), None);
+        assert_eq!(source_layout(&tex(1 << 33, 16, 28, 1)), None);
+        assert_eq!(
+            source_layout(&Desc {
+                depth_or_array_size: 0,
+                ..tex(16, 16, 28, 1)
+            }),
+            None
+        );
+        assert_eq!(
+            source_layout(&volume(16, 16, 1, 2)),
+            None,
+            "256 B mode in 3-D"
+        );
+        // And never `footprint`'s packed size in its place.
+        let packed = tex(16, 16, 5, 1);
+        assert!(footprint(&packed).is_some());
+        assert_eq!(source_layout(&packed), None);
+    }
+
+    #[test]
+    fn vk_cpu_source_mips_zero_resolves() {
+        for (d, mips) in [
+            (tex(256, 256, 28, 0), 9),
+            (tex(256, 1, 28, 0), 9),
+            (tex(1, 1, 28, 0), 1),
+            (tex(1000, 30, 28, 0), 10),
+            (array(64, 64, 6, 0, 10), 7),
+            (volume(4, 64, 0, 9), 7),
+            (tex(256, 256, 28, 3), 3),
+        ] {
+            let s = source_layout(&d).unwrap();
+            assert_eq!(s.mips, mips, "{d:?}");
+            assert_eq!(s.subresources.len(), (mips * s.layers) as usize);
+        }
+    }
+
+    /// The pairs as `victory-vk`'s `tex.rs` test helper `subject` makes them,
+    /// from the layout alone. This mirrors `subject` line for line (victory-
+    /// decode cannot depend on victory-vk): offset = layer * slice_size +
+    /// mip.offset; size = the distance to the next larger offset in the
+    /// slice, or to the slice's end.
+    fn subject_pairs(layout: &texture::Layout, layers: u32) -> Vec<(u64, u64)> {
+        let mut subs = Vec::new();
+        for layer in 0..layers {
+            for m in &layout.mips {
+                let next = layout
+                    .mips
+                    .iter()
+                    .map(|o| o.offset)
+                    .filter(|&o| o > m.offset)
+                    .min()
+                    .unwrap_or(layout.slice_size);
+                subs.push((
+                    u64::from(layer) * layout.slice_size + m.offset,
+                    next - m.offset,
+                ));
+            }
+        }
+        subs
+    }
+
+    /// Cross-crate check: `source_layout` equals what `tex.rs`'s `subject`
+    /// builds, for layouts made the way `subject` makes them (the formats
+    /// crate directly, RGBA8, an explicit mode), and for tails, arrays, cubes
+    /// and linear.
+    #[test]
+    fn vk_cpu_source_equals_tex_rs_subject() {
+        let cases = [
+            (Swizzle::SW_4KB_S, 300, 200, 9, 1),
+            (Swizzle::SW_64KB_S, 1024, 512, 11, 1),
+            (Swizzle::SW_64KB_D, 128, 128, 8, 6),
+            (Swizzle::LINEAR, 100, 60, 7, 2),
+        ];
+        for (sw, width, height, mips, layers) in cases {
+            let by_hand = texture::Layout::new(&texture::Desc {
+                dimension: Dimension::Tex2d,
+                width,
+                height,
+                depth: layers,
+                mips,
+                element_bytes: 4,
+                block: 1,
+                samples: 1,
+                swizzle: sw,
+            })
+            .unwrap();
+            let d = array(u64::from(width), height, layers as u16, mips as u16, sw.0);
+            let s = source_layout(&d).unwrap();
+            assert_eq!(
+                s.subresources,
+                subject_pairs(&by_hand, layers),
+                "swizzle {} {width}x{height} mips {mips} layers {layers}",
+                sw.0
+            );
+            assert_eq!(s.mips, mips);
+            assert_eq!(s.swizzle, sw.0);
+            assert_eq!(s.addressable, by_hand.addressable());
+        }
     }
 }
