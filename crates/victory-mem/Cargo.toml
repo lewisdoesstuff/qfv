@@ -9,5 +9,9 @@ publish.workspace = true
 
 [dependencies]
 
+[target.'cfg(windows)'.dependencies]
+# platform.rs (WP-M4): VirtualQuery, GetWriteWatch.
+windows-sys = { workspace = true, features = ["Win32_System_Memory"] }
+
 [lints]
 workspace = true

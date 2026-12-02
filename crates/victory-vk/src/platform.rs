@@ -77,6 +77,31 @@ pub fn os_budget(luid: [u8; 8]) -> Option<OsBudget> {
     imp::os_budget(luid)
 }
 
+/// Makes something mapped at exactly `at` (`len` bytes): every other free
+/// range of the address space that could hold it is reserved while `make`
+/// runs (`spare` bytes left free for the driver: 512 MiB, probe Q1), up to
+/// `tries` times; a result that lands elsewhere is kept aside until the end
+/// and then dropped. The method of victory-gpu's `squeeze.rs` (WP-13 ports
+/// it). Windows only; `Unsupported` on Linux.
+pub fn place<T>(
+    at: u64,
+    len: u64,
+    spare: u64,
+    tries: u32,
+    make: &mut dyn FnMut() -> Result<(T, u64)>,
+) -> Result<T> {
+    #[cfg(windows)]
+    {
+        todo!("WP-13: squeeze_sparing + placed, from victory-gpu/src/squeeze.rs")
+    }
+    #[cfg(not(windows))]
+    {
+        Err(Error::Unsupported(
+            "placing memory at an address (Windows only)",
+        ))
+    }
+}
+
 #[cfg(windows)]
 mod imp {
     use super::*;

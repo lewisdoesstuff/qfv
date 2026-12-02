@@ -11,8 +11,13 @@
 //! t3-gpu-test.sh on t3). A package's tests are `#[ignore]`d until it lands.
 //!
 //! Hard seams (vk-lead only): [`sync`] (barriers, memory ordering, device
-//! loss), [`submit`] (beyond `Queues::find`), [`mem::SparsePool`] (sparse
-//! ordering), [`backend`] integration and victory-gpu's seam.
+//! loss), [`submit`] (order, holdback, fences, retirement), [`mem::sparse`]
+//! (sparse ordering and backing), `shader::pipeline::Layouts` and the
+//! multi-stage remap in `shader::dxil`, the indirect clamp contract, the
+//! [`backend`] integration and victory-gpu's seam. victory-mem's interfaces
+//! belong to vk-mem.
+//!
+//! Revised 12-02 after Neon's review: vk/review-triage-2026-12-02.md.
 
 #![allow(unused_variables)] // skeleton: goes when the last todo!() does
 

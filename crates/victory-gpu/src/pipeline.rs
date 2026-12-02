@@ -892,7 +892,7 @@ static FUNCTIONS: Table<24> = {
 #[cfg(windows)]
 pub(crate) mod host;
 #[cfg(windows)]
-mod library;
+pub(crate) mod library;
 
 /// Host pipelines created and loaded from the library since the start
 /// (`crate::framelog`).

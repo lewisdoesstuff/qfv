@@ -1,47 +1,62 @@
 //! victory-mem: the backend-agnostic memory engine (redesign Stage 1; used
 //! by D3D12 and by victory-vk). Interface only: every body is `todo!()`
 //! until its work package lands (victory-notes/vk/WORK-PACKAGES.md).
+//! Revised after Neon's review (vk/review-triage-2026-12-02.md, A1-A5).
 //!
-//! **One home per title address.** Every GPU-visible title byte has exactly
-//! one home, in one of three [`Class`]es, and the card reads it there. A
-//! byte is never kept current in two places; anything that would need a
-//! second copy is a design problem, not a sync job.
+//! **Two layers.**
+//! 1. **Virtual map** ([`RangeTable`]): title virtual range → [`Home`] (class,
+//!    kind, arena, *virtual* offset in the arena). One entry per class A
+//!    import, per class C arena, per section placeholder. Changes only when
+//!    an arena or placeholder is made or goes, never on a 64 KiB page map,
+//!    so a translation made at record time stays valid across queue-ordered
+//!    `CopyPageMappings` (L25).
+//! 2. **Physical pages** ([`page::PageTable`]): for class B, which physical
+//!    section page ([`PhysPage`]) shows at each 64 KiB virtual page, its
+//!    aliases, its card backing (only once the card names it:
+//!    naming-by-bound), its owner ([`own`]) and the textures over it.
+//!    Writes, alias dedup, backing and copy-back go by physical page.
 //!
-//! The rules learned the hard way (12-01/12-02 memory work), which every
-//! module here keeps:
+//! **One home per byte.** A class A or C byte has exactly one home. A class B
+//! physical page has one card backing, shared by every alias. Nothing is
+//! ever kept current in two places by comparison or asking.
+//!
+//! The rules learned the hard way (12-01/12-02 memory work):
 //! 1. **Move in title-buffer units and never straddle a memory-kind
-//!    boundary.** A unit ([`Unit`]) is one title buffer (or one
-//!    producer's write) cut at every [`Kind`] boundary of the
-//!    [`RangeTable`]; a copy or bind of a unit never crosses from one kind
-//!    of memory to another.
-//! 2. **Refuse unbounded whole-buffer copies from card or uncached
-//!    memory** ([`copy::plan`]): reads from there run at ~76 MB/s on the
-//!    CPU; a copy must name its exact range, and a range with no producer
-//!    write is not copied at all.
-//! 3. **Never ask the OS what an address is on a hot path.** `VirtualQuery`
-//!    inside class C costs 3.1 ms a call (208 µs in the ring). Every
-//!    question is answered from our own [`RangeTable`], which keeps exact
-//!    per-arena counters ([`ArenaCounters`]).
+//!    boundary** ([`units`]). Class C is never split by kind (Option E failed
+//!    twice: `redesign/inplace-classc-option-e-2026-12-02.md`).
+//! 2. **Refuse unbounded copies from card or uncached memory**
+//!    ([`copy::plan`]).
+//! 3. **Never ask the OS what an address is on a per-frame path**
+//!    (`VirtualQuery` in class C: 3.1 ms a call). Our tables answer; counters
+//!    are exact and per arena, kept per thread and summed off the hot path.
+//! 4. **A record names physical pages at record time**: the title maps a
+//!    page into the 0x801 range for a moment and unmaps it (274 maps and
+//!    289 unmaps a second), so a write is never resolved through a virtual
+//!    address at drain time (A2).
 //!
 //! Platform: builds and tests natively on Linux (t3) as on Windows; the
 //! Windows-only page watch lives in [`platform`] with a Linux stub.
 
 #![allow(unused_variables)] // skeleton: goes when the last todo!() does
 
+pub mod budget;
 pub mod copy;
-pub mod hot;
 pub mod log;
+pub mod own;
+pub mod page;
 pub mod platform;
 pub mod table;
 
+pub use budget::Budget;
 pub use copy::{CopyPlan, Refused};
-pub use hot::HotSet;
-pub use log::{Producer, Write, WriteLog};
+pub use log::{Producer, WriteLog};
+pub use own::OwnershipTable;
+pub use page::PageTable;
 pub use table::{ArenaCounters, ArenaId, RangeTable};
 
 /// The title's 64 KiB page (the console's mapping granule).
 pub const PAGE: u64 = 0x1_0000;
-/// The 2 MiB region (large pages, class C pieces, sparse pre-touch unit).
+/// The 2 MiB region (large pages, class C arenas, sparse pre-touch unit).
 pub const REGION: u64 = 0x20_0000;
 
 /// A half-open title address range `[start, end)`.
@@ -77,52 +92,95 @@ impl Range {
     }
 }
 
+/// A physical section (xmem's physical-page allocation the title maps views of).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SectionId(pub u32);
+
+/// One 64 KiB physical page of a section.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PhysPage {
+    pub section: SectionId,
+    pub page: u32,
+}
+
+/// A run of bytes inside one physical page (writes name these).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PhysRange {
+    pub page: PhysPage,
+    pub offset: u32,
+    pub len: u32,
+}
+
+/// Card progress: the timeline value each backend queue has reached (or
+/// must reach). Queues are the backend's (victory-vk: graphics, compute,
+/// transfer). A resource touched by several queues is free once every
+/// queue's value is passed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct GpuEpoch(pub [u64; 3]);
+
+impl GpuEpoch {
+    /// Whether `done` (the values reached) covers this epoch on every queue.
+    pub fn passed(&self, done: &GpuEpoch) -> bool {
+        self.0
+            .iter()
+            .zip(done.0.iter())
+            .all(|(want, got)| want <= got)
+    }
+    /// The later of two epochs, queue by queue.
+    pub fn max(&self, other: &GpuEpoch) -> GpuEpoch {
+        GpuEpoch(std::array::from_fn(|i| self.0[i].max(other.0[i])))
+    }
+}
+
+/// A texture the backend made over title memory (for invalidation, A4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TextureId(pub u32);
+
 /// The three classes of GPU-visible title memory, by where their home is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Class {
     /// **A: in place in PC memory.** CPU-written, cached title memory
     /// (`0x2004`, `0x22004`): the card reads the title's own pages
-    /// (D3D12: an opened heap; Vulkan: `VK_EXT_external_memory_host`).
-    /// No copies; the CPU→card order is a submission-time flush only.
+    /// (Vulkan: `VK_EXT_external_memory_host`). No copies.
     InPlace,
     /// **B: section views on the card.** Physical-page sections the title
     /// maps at one or more addresses (`0x801` pool, `0x8404` ring, `0x2404`
-    /// outside class C): home is card pages (D3D12: tiled; Vulkan: sparse
-    /// buffer pages) kept current **only** from the producer write log
-    /// ([`WriteLog`]): DirectStorage completions, xmem map/unmap, write-back
-    /// hooks, HLE writers. Never write-watched, never guard-faulted.
+    /// outside class C). A page's home is one card backing page, made when
+    /// the card first names the page, shared by its aliases, kept current
+    /// only from the producer write log.
     Section,
-    /// **C: card memory at the title's address.** `0x2404` class C (2 MiB
-    /// private, write-combined): home is card memory placed at the title's
-    /// own address (ReBAR / GPU_UPLOAD), except the pieces the title's CPU
-    /// reads hot (Option E), whose home is cached PC memory at that address.
+    /// **C: card memory at the title's address.** `0x2404` class C: card
+    /// memory (ReBAR) placed at the title's own address, whole. Never split
+    /// by kind.
     CardArena,
 }
 
 /// The kind of memory a home is in: what a move may not straddle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
-    /// Cached PC memory (class A homes; class C Option E pieces).
+    /// Cached PC memory (class A).
     PcCached,
-    /// Card memory the CPU sees write-combined (class C card pieces).
+    /// Card memory the CPU sees write-combined (class C).
     CardMapped,
-    /// Card memory the CPU never maps (class B pages).
+    /// Card memory the CPU never maps (class B backing).
     CardOnly,
 }
 
-/// Where one range of title memory lives.
+/// Where one virtual range of title memory lives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Home {
     pub class: Class,
     pub kind: Kind,
     /// The arena the range belongs to (its counters, its backend object).
     pub arena: ArenaId,
-    /// Byte offset of the range's start inside the arena's backing.
+    /// Byte offset of the range's start in the arena's *virtual* space
+    /// (class B: the placeholder's place in the sparse pool; stable for the
+    /// placeholder's life).
     pub offset: u64,
 }
 
 /// One unit a move works in: a title buffer (or one producer write) cut
-/// at kind boundaries, so it lies in one home of one kind.
+/// at home boundaries, so it lies in one home of one kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Unit {
     pub range: Range,

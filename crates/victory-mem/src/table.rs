@@ -18,7 +18,8 @@ pub struct ArenaCounters {
     pub committed: u64,
     /// Bytes moved into the arena from producer writes, all time.
     pub written: u64,
-    /// Lookups answered for the arena, all time.
+    /// Lookups answered for the arena, all time (counted per thread and
+    /// summed here off the hot path; never a shared atomic per lookup, G1).
     pub lookups: u64,
 }
 
@@ -33,10 +34,12 @@ pub enum TableError {
 
 /// Title address → home, as a sorted set of disjoint ranges.
 ///
-/// Lookups take a shared reference and are lock-free for readers that hold
-/// a snapshot; changes (xmem map/unmap, arena creation) are rare and go
-/// through `&mut`. The owner wraps it as fits (an `RwLock` or an epoch
-/// swap); this type does no locking of its own.
+/// The virtual map (layer 1): it changes only when an arena or a section
+/// placeholder is made or goes (64 KiB page maps go to `PageTable`), so
+/// readers use an immutable snapshot: the owner publishes a new
+/// `Arc<RangeTable>` on change and recording threads read the current one
+/// with no lock (review G1: no `RwLock` and no shared atomic per lookup).
+/// This type does no locking of its own.
 #[derive(Debug, Default)]
 pub struct RangeTable {
     // (implementation: WP-M1; a sorted Vec<(Range, Home)> or a B-tree)
@@ -152,8 +155,7 @@ mod tests {
         let mut t = RangeTable::new();
         t.insert(Range::new(0, 0x10_000), home(1, Class::CardArena))
             .unwrap();
-        let mut pc = home(2, Class::CardArena);
-        pc.kind = Kind::PcCached; // an Option E piece
+        let pc = home(2, Class::InPlace); // a class A import right after class C
         t.insert(Range::new(0x10_000, 0x10_000), pc).unwrap();
         let u = crate::units(&t, Range::new(0x8_000, 0x10_000)).unwrap();
         assert_eq!(u.len(), 2);

@@ -700,7 +700,12 @@ pub(crate) fn host() -> Option<&'static Host> {
     HOST.get_or_init(|| {
         // The backend seam: with VICTORY_BACKEND=vk there is no D3D12 host.
         if crate::backend::selected() == crate::backend::Backend::Vk {
+            #[cfg(feature = "vk")]
             let _ = crate::backend::vk();
+            #[cfg(not(feature = "vk"))]
+            tracing::error!(
+                "VICTORY_BACKEND=vk in a build without the vk feature; command lists will not run"
+            );
             return None;
         }
         create_or_none()

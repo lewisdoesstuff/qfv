@@ -30,15 +30,70 @@ use crate::error::Result;
 /// else is dynamic).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct GraphicsKey {
-    /// Program hashes (the cache's keys) per stage present.
+    /// Program hashes (the cache's keys) per stage present (merged ES+GS
+    /// pairs are one entry of their merged program).
     pub stages: Vec<(Stage, [u8; 32])>,
+    /// The formats of the targets **as bound** (a pipeline that declares
+    /// another format is keyed by what it draws into: run 289).
     pub color_formats: Vec<vk::Format>,
     pub depth_format: vk::Format,
     pub stencil_format: vk::Format,
     pub samples: vk::SampleCountFlags,
+    pub sample_mask: u32,
+    /// Per colour target; blending is forced off on integer formats (run
+    /// 283: a MAX blend into an R8_UINT target).
+    pub blend: Vec<Blend>,
+    pub alpha_to_coverage: bool,
+    pub raster: Raster,
+    pub depth_stencil: DepthStencil,
     /// Vertex input, if the program has a vertex stage that reads attributes.
     pub vertex_input: Vec<(u32, vk::Format, u32, u32)>,
     pub topology_class: vk::PrimitiveTopology,
+    pub strip_cut: bool,
+    /// Console `RECTANGLES` (type 19): drawn through victory-shader's
+    /// `rect_list_gs`.
+    pub rect_list: bool,
+}
+
+/// Baked into the output library; everything not here is dynamic state
+/// (viewports, scissors, blend constants, stencil reference, depth bounds,
+/// topology within its class).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Blend {
+    pub enable: bool,
+    pub color: (vk::BlendFactor, vk::BlendFactor, vk::BlendOp),
+    pub alpha: (vk::BlendFactor, vk::BlendFactor, vk::BlendOp),
+    pub write_mask: vk::ColorComponentFlags,
+    pub logic_op: Option<vk::LogicOp>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Raster {
+    pub cull: vk::CullModeFlags,
+    pub front_ccw: bool,
+    pub fill_wireframe: bool,
+    /// Depth bias: constant, clamp, slope (f32 bits).
+    pub depth_bias: Option<(u32, u32, u32)>,
+    pub depth_clip: bool,
+    pub conservative: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DepthStencil {
+    pub depth_test: bool,
+    pub depth_write: bool,
+    pub depth_compare: vk::CompareOp,
+    pub depth_bounds_test: bool,
+    pub stencil: Option<(StencilFace, StencilFace)>,
+}
+
+/// One face's stencil state (compare masks and reference are dynamic).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct StencilFace {
+    pub fail: vk::StencilOp,
+    pub pass: vk::StencilOp,
+    pub depth_fail: vk::StencilOp,
+    pub compare: vk::CompareOp,
 }
 
 /// A program ready to bind.
@@ -62,13 +117,14 @@ pub struct Layouts {
 }
 
 impl Layouts {
+    /// Layouts over set 0 (the heap) and set 1 (the sampler heap, static
+    /// samplers included). Owner: vk-lead (with the multi-stage remap).
     pub fn new(
         dev: &Device,
         heap: vk::DescriptorSetLayout,
         samplers: vk::DescriptorSetLayout,
-        statics: vk::DescriptorSetLayout,
     ) -> Layouts {
-        todo!("WP-08")
+        todo!("vk-lead")
     }
 
     pub fn for_root(&self, dev: &Device, root: &RootLayout) -> Result<vk::PipelineLayout> {

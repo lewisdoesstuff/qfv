@@ -105,6 +105,7 @@ pub fn root_layout(s: &HostShader) -> victory_vk::shader::dxil::RootLayout {
     victory_vk::shader::dxil::RootLayout {
         user_data_words: s.user_data_dwords().max(1),
         root_views: views,
+        ..Default::default()
     }
 }
 

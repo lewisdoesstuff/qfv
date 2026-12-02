@@ -18,12 +18,16 @@ victory-formats.workspace = true
 victory-pipeline.workspace = true
 victory-shader.workspace = true
 victory-shader-abi.workspace = true
-victory-vk.workspace = true
+victory-vk = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true
 
 [features]
+# The Vulkan backend (VICTORY_BACKEND=vk). Off: D3D12-only builds don't
+# rebuild on victory-vk changes (triage Q8). On by default for the app once
+# M2 bring-up starts; the victory crate turns it on.
+vk = ["dep:victory-vk"]
 # Debugging switches (frame capture, the host debug layer, per-draw data).
 diagnostics = []
 # The Rust side allocates through mimalloc (per-thread caches) instead of the

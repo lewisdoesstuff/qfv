@@ -7,7 +7,12 @@
 //! scale as the D3D12 path does), present. Frame pacing stays the title's
 //! (2 frames in flight).
 //!
-//! Package: WP-17 (Windows-only tests; flip_tests on Vulkan).
+//! **Two frames in flight** (R13, L24): `present` waits for the frame
+//! timeline value of frame N−2 before it returns. The bench's
+//! `presented()` hook is called after each present.
+//!
+//! Package: WP-17 (needs vk-lead's `device.rs`: `VK_KHR_swapchain` and the
+//! surface extensions; Windows-only tests; flip_tests on Vulkan).
 
 use ash::vk;
 
@@ -16,6 +21,10 @@ use crate::error::Result;
 use crate::platform::Window;
 
 pub struct Swapchain {
+    /// One per swapchain image: signalled when rendering into it is done.
+    pub render_done: Vec<vk::Semaphore>,
+    /// One per frame in flight: signalled when the image is acquired.
+    pub acquired: Vec<vk::Semaphore>,
     pub surface: vk::SurfaceKHR,
     pub swapchain: vk::SwapchainKHR,
     pub images: Vec<vk::Image>,

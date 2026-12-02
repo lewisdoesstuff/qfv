@@ -8,7 +8,8 @@
 //! The title's console BVH records are decoded by victory-gpu into
 //! [`Geometry`] and [`Instance`] lists; this builds and refits.
 //!
-//! Package: WP-16 (vk_gpu; t3-OK: the 3070 Ti has ray query).
+//! Package: WP-16, **deferred past M2** (vk_gpu; t3-OK). Scratch comes from
+//! the staging/scratch allocator the caller passes; nothing leaks.
 
 use ash::vk;
 
@@ -40,6 +41,8 @@ pub struct Instance {
 /// A built acceleration structure and its buffer.
 pub struct Accel {
     pub handle: vk::AccelerationStructureKHR,
+    /// The buffer's memory (freed with it, through the retire queue).
+    pub memory: vk::DeviceMemory,
     pub address: vk::DeviceAddress,
     pub buffer: vk::Buffer,
     pub size: u64,

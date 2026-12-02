@@ -8,6 +8,16 @@
 //! from run to run (a change re-warms every shader, ~6 min cold). Add to it
 //! only on purpose, and say so in the commit.
 //!
+//! Before workers start (vk-lead, triage F′/D7):
+//! - features become an explicit **allowlist** (`Feats` turns on only named
+//!   features, so a driver update can't change the set; the new extensions'
+//!   features are chained: device fault, custom border colour, pageable
+//!   memory, memory priority);
+//! - the backend loads Vulkan with `VK_LOADER_LAYERS_DISABLE=~implicit~` for
+//!   itself (OBS, Steam and Nsight layers stay out) unless `VICTORY_VK_LAYERS=1`;
+//! - `Device::new` asks for the three queues of one family ([`queues`]) and
+//!   registers the fault source with `sync::set_fault_source`.
+//!
 //! Owner: vk-lead (hard seam: device loss, queue layout). The Win32 surface,
 //! swapchain and timeline-semaphore pieces are in [`crate::submit`] /
 //! [`present`]; their signatures are locked there.
@@ -15,6 +25,7 @@
 //! Started from victory-vk-probe's context (local/vk-probe c4de01ffb).
 
 pub mod present;
+pub mod queues;
 
 use std::collections::BTreeSet;
 use std::ffi::{CStr, CString, c_char, c_void};
@@ -292,6 +303,16 @@ pub const WANTED: &[&str] = &[
     "VK_KHR_fragment_shader_barycentric",
     "VK_EXT_shader_image_atomic_int64",
     "VK_KHR_compute_shader_derivatives",
+    // Frozen 12-02 after Neon's review (triage F'): one re-warm now instead of
+    // several later. All present on the 5070 Ti (driver 621.40).
+    "VK_KHR_swapchain",
+    "VK_EXT_device_fault",
+    "VK_NV_device_diagnostic_checkpoints",
+    "VK_NV_device_diagnostics_config",
+    "VK_EXT_custom_border_color",
+    "VK_KHR_ray_tracing_position_fetch",
+    "VK_EXT_pageable_device_local_memory",
+    "VK_EXT_memory_priority",
 ];
 
 pub struct Options {

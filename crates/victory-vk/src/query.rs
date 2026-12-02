@@ -2,7 +2,8 @@
 //! times), occlusion and pipeline statistics, resolved into title memory
 //! where the title asks (`resolve_queries`).
 //!
-//! Package: WP-18.
+//! Pipeline statistics are reordered into D3D12's field order (a raw
+//! `vkCmdCopyQueryPoolResults` would not match). Package: WP-18.
 
 use ash::vk;
 
@@ -25,6 +26,11 @@ pub struct QueryHeap {
 
 impl QueryHeap {
     pub fn new(dev: &Device, kind: QueryKind, count: u32) -> Result<QueryHeap> {
+        todo!("WP-18")
+    }
+
+    /// Records resetting `count` queries from `first` (before reuse).
+    pub fn record_reset(&self, dev: &Device, cb: vk::CommandBuffer, first: u32, count: u32) {
         todo!("WP-18")
     }
 

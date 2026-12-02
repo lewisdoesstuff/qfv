@@ -73,6 +73,7 @@ mod tests {
         let root = RootLayout {
             user_data_words: 4,
             root_views: vec![(0, RootViewKind::Cbv)],
+            ..Default::default()
         };
         let t = Target::default();
         let k = Key::new(b"dxil", Stage::Compute, &root, &t, "b540c8a2");

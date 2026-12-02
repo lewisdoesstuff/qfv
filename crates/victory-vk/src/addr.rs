@@ -8,6 +8,11 @@
 //! here, once, at record time. A translation never straddles two arenas
 //! (victory-mem rule 1): a range that would is refused and reported.
 //!
+//! Recording threads read an immutable snapshot (`Arc<AddrTable>`,
+//! republished only when an arena or placeholder is made or goes); no lock
+//! and no shared counter per lookup (review G1). Class B pages are
+//! translated by virtual offset in the pool buffer, stable across page maps.
+//!
 //! Package: WP-02 (CPU only, t3-OK).
 
 use ash::vk;

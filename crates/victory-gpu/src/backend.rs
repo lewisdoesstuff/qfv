@@ -33,6 +33,7 @@ pub(crate) fn selected() -> Backend {
 }
 
 /// victory-vk's backend (made on first call when `vk` is selected).
+#[cfg(feature = "vk")]
 pub(crate) fn vk() -> Option<&'static victory_vk::backend::Backend> {
     static VK: OnceLock<Option<victory_vk::backend::Backend>> = OnceLock::new();
     VK.get_or_init(|| {
@@ -43,12 +44,16 @@ pub(crate) fn vk() -> Option<&'static victory_vk::backend::Backend> {
         let cfg = victory_vk::backend::Config {
             vvl: std::env::var_os("VICTORY_VK_VVL").is_some_and(|v| v == "1"),
             // The title's own heap size: one host slot per title slot.
-            heap_slots: 1_245_184,
-            sampler_slots: 2048,
+            heap_slots: victory_vk::desc::TITLE_SLOTS,
+            sampler_slots: 4096,
             compile_threads: 4,
-            cache_dir: std::env::temp_dir().join("victory-vk-cache"),
-            sparse_size: 64 << 30,
-            sparse_pretouch: 0,
+            // Beside the D3D12 pipeline library, never in %TEMP%.
+            cache_dir: crate::pipeline::library::dir()
+                .map(|d| d.join("vk"))
+                .unwrap_or_else(|| std::path::PathBuf::from("victory-vk-cache")),
+            staging_slab: 64 << 20,
+            staging_slabs: 8,
+            fence_slots: 4096,
         };
         match std::panic::catch_unwind(|| victory_vk::backend::Backend::new(&cfg)) {
             Ok(Ok(b)) => Some(b),

@@ -68,6 +68,13 @@ pub struct RootLayout {
     /// Root views by (register in ROOT_CBV_SPACE, kind); position = its
     /// index among the push block's addresses.
     pub root_views: Vec<(u32, RootViewKind)>,
+    /// Byte offset of this stage's part of the pipeline's push block (review
+    /// D2: VS/MS, GS and PS each have their own user data and root views in
+    /// one 256-byte block; compute: 0). Applied by the remap (vk-lead).
+    pub push_base: u32,
+    /// Sampler-heap slots of the program's static samplers `s0..` (they are
+    /// entries of the sampler heap, so layouts don't depend on them).
+    pub static_samplers: Vec<u32>,
 }
 
 impl RootLayout {
@@ -615,6 +622,7 @@ mod tests {
         let r = RootLayout {
             user_data_words: 5,
             root_views: vec![(2, RootViewKind::Cbv), (0, RootViewKind::Srv)],
+            ..Default::default()
         };
         assert_eq!(r.push_bytes(), 2 * 8 + 5 * 4);
     }
@@ -624,6 +632,7 @@ mod tests {
         let root = RootLayout {
             user_data_words: 1,
             root_views: vec![(3, RootViewKind::Cbv), (3, RootViewKind::Srv)],
+            ..Default::default()
         };
         let r = Remap {
             root: &root,
