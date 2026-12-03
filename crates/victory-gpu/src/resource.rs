@@ -1436,6 +1436,19 @@ pub(crate) fn cast_source(
     Some((held, texture))
 }
 
+/// vk (main 12-03, run 1227: the sky tables were written but every reader
+/// saw black): for a texture placed as `R9G9B9E5_SHAREDEXP` over one the
+/// title writes ([`alias_of`]), that texture, held. vk reads its image
+/// through a view in the placed texture's format (the image is made
+/// mutable; R32 and R9G9B9E5 share a size class), as the console does.
+#[cfg(windows)]
+pub(crate) fn rgb9e5_alias(placed: This) -> Option<Held> {
+    if !cast_on() || placed.is_null() || pc_format(resource(placed).desc.format) != RGB9E5 {
+        return None;
+    }
+    alias_of(placed)
+}
+
 /// The line of [`CASTS`] (with [`cast_on`]).
 #[cfg(windows)]
 pub(crate) fn cast_line(frames: f64) {

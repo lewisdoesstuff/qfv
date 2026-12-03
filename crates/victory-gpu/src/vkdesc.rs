@@ -1471,6 +1471,10 @@ fn leave_image(b: &Backend, slot: u32, before: Option<NullKind>) {
 
 // ---- texture views -------------------------------------------------------
 
+/// Placed R9G9B9E5 shader views resolved to the texture the title writes
+/// in their memory ([`texture_source`]), since launch.
+pub(crate) static ALIAS_READS: AtomicU64 = AtomicU64::new(0);
+
 /// The texture a view record names: its key, description and title address.
 struct Source {
     key: TexKey,
@@ -1494,9 +1498,23 @@ fn view_words(view: &View) -> Option<[u32; 10]> {
 fn texture_source(view: &View) -> Option<Source> {
     let resource = match view {
         View::Shader(r, _) | View::Unordered(r, _, _) if *r != 0 => *r,
-        View::Placed(_, resource, desc) if resource[0] != 1 => {
+        View::Placed(unordered, resource, desc) if resource[0] != 1 => {
             let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-            crate::resource::texture_at(address, resource)? as usize
+            let placed = crate::resource::texture_at(address, resource)?;
+            // Run 1227: a shader view placed as R9G9B9E5 over a texture the
+            // title writes (the packed sky and probe light) reads that
+            // texture's image, cast by the view (`look`), not an image of
+            // its own that nothing writes. `VICTORY_ALIAS_CAST=0`: off.
+            match (!unordered)
+                .then(|| crate::resource::rgb9e5_alias(placed))
+                .flatten()
+            {
+                Some(held) => {
+                    ALIAS_READS.fetch_add(1, Relaxed);
+                    held.get() as usize
+                }
+                None => placed as usize,
+            }
         }
         _ => return None,
     };

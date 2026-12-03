@@ -977,6 +977,11 @@ fn capture_programs() -> &'static [String] {
 /// The UAV-written textures of this frame (most dispatches first), logged,
 /// and the misses so far: (those of [`capture_programs`], the rest).
 fn uav_picks(frame: u64) -> (Vec<u64>, Vec<u64>) {
+    tracing::info!(
+        frame,
+        reads = crate::vkdesc::ALIAS_READS.load(Relaxed),
+        "vk: R9G9B9E5 placed views read the written texture"
+    );
     let g = UAVS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(u) = g.as_ref() else {
         return (Vec::new(), Vec::new());
