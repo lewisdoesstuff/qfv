@@ -38,7 +38,20 @@
 //! memory (`sources.rs`: merged at 4 KiB, never across a reservation; added at
 //! a texture's create, removed at its Release) and tells the engine which
 //! textures lie over the written pages (`Engine::mark_textures`). Memory with
-//! no texture over it is never asked about. Nothing else reads these dirty
+//! no texture over it is never asked about, except the gaps inside a span.
+//!
+//! **Cost (WP-M20d, run 1123, measured on the real OS):** a `GetWriteWatch` call
+//! costs ~0.75 µs per MiB it covers, whatever is written (491-576 µs over
+//! 659 MiB, ~3 µs for a call over nothing), and the per-range version made 232
+//! calls an Execute. So: one call per reservation span (`ranges.rs`), and the
+//! per-Execute pass reads only the **hot** textures (new ones, and ones a read
+//! found written in the last `VICTORY_VK_HARVEST_HOT` passes, default 120); a
+//! background thread reads all of them every `VICTORY_VK_HARVEST_COLD_MS`
+//! (default 50) and makes what it finds hot. A write to a cold texture is
+//! seen one sweep late, never lost. Knobs: `VICTORY_VK_HARVEST_COLD_MS=0`
+//! (no thread; every `VICTORY_VK_HARVEST_COLD_EVERY`-th pass reads all, 8 by
+//! default, 1 = every pass, no tiers), `VICTORY_VK_HARVEST_GAP_MB` (the gap that
+//! splits a span, 64). Nothing else reads these dirty
 //! bits under vk (checked 12-03: no `vk*` module calls `watch.rs`, whose walks
 //! are D3D12's, except `descriptor.rs`'s tracker of the title's placed
 //! shader-visible descriptor heaps, which are class B placeholders, never a
@@ -79,6 +92,14 @@ const A_PROTECT: u32 = 0x2004;
 const A_COMMIT: u32 = 0x3000;
 /// Logged in full: the first this many events of a kind.
 const LOGGED: u32 = 16;
+/// A texture is hot for this many harvest passes after its creation or its last
+/// find (`VICTORY_VK_HARVEST_HOT`), and, with no sweep thread, every this-many-th
+/// pass reads every texture (`VICTORY_VK_HARVEST_COLD_EVERY`; 1: every pass, no
+/// tiers). Run 1123's shape (361 textures, 659 MB) costs ~0.5 ms to read whole.
+const HOT_PASSES: u64 = 120;
+const COLD_EVERY: u64 = 8;
+/// The sweep thread's period (`VICTORY_VK_HARVEST_COLD_MS`; 0: no thread).
+const COLD_MS: u64 = 50;
 /// The OS's `MEM_WRITE_WATCH` (a reservation allocation type) and
 /// `WRITE_WATCH_FLAG_RESET` (`GetWriteWatch`: clear what was read).
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
@@ -456,6 +477,17 @@ struct Inner {
     sources: SourceRanges,
     harvests: Mutex<[ClassHarvest; 2]>,
     refused_logged: AtomicU32,
+    /// Harvest passes so far (the sequence number heat is counted in).
+    seq: AtomicU64,
+    /// Passes a texture stays hot after its creation or last find
+    /// ([`Heap::set_tiers`]), and how often a pass reads every texture (0:
+    /// never, the sweep does).
+    hot_len: AtomicU64,
+    cold_every: AtomicU64,
+    /// Held by a pass or a sweep while it asks the kernel: the title thread's
+    /// per-Execute pass `try_lock`s it and is skipped when the sweep reads.
+    pass_lock: Mutex<()>,
+    skipped: AtomicU64,
     /// Whether the kernel write-watches a class A reservation `(base, len)`,
     /// asked once (`Space::is_watched`) at the first texture over it.
     verdicts: Mutex<HashMap<(u64, u64), bool>>,
@@ -470,14 +502,24 @@ pub(crate) struct ClassHarvest {
     /// range over 1024 written pages), and their bytes.
     pub asked: u64,
     pub scanned_bytes: u64,
-    /// Runs of written pages found, and the pages.
+    /// Runs of written pages found inside texture ranges, and the pages.
     pub runs: u64,
     pub pages: u64,
+    /// Written pages the calls returned that lie in no texture range (between
+    /// textures of a span): reset by the call, not marked, dropped.
+    pub outside_pages: u64,
     /// Ranges the OS refused (a reservation that is not write-watched).
     pub refused: u64,
-    /// Time in the class's harvests, in µs: total and longest.
+    /// Time the **title thread** spent in the class's per-Execute passes, in
+    /// µs: total and longest (what the minute line bounds).
     pub total_us: u64,
     pub max_us: u64,
+    /// Cold sweeps (the background thread's full passes, or [`Heap::sweep_cold`]
+    /// called by hand) and their time, in µs: total and longest. `calls`,
+    /// `asked`, `scanned_bytes`, `runs`, `pages` above count both kinds.
+    pub sweeps: u64,
+    pub sweep_total_us: u64,
+    pub sweep_max_us: u64,
 }
 
 impl Inner {
@@ -632,9 +674,19 @@ impl Heap {
                 cfg,
                 state: Mutex::new(State::default()),
                 bounds: [const { (AtomicU64::new(0), AtomicU64::new(0)) }; 2],
-                sources: SourceRanges::new(),
+                sources: SourceRanges::with_gap(
+                    std::env::var("VICTORY_VK_HARVEST_GAP_MB")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<u64>().ok())
+                        .map_or(ranges::SPAN_GAP, |mb| mb << 20),
+                ),
                 harvests: Mutex::new([ClassHarvest::default(); 2]),
                 refused_logged: AtomicU32::new(0),
+                seq: AtomicU64::new(0),
+                hot_len: AtomicU64::new(HOT_PASSES),
+                cold_every: AtomicU64::new(COLD_EVERY),
+                pass_lock: Mutex::new(()),
+                skipped: AtomicU64::new(0),
                 verdicts: Mutex::new(HashMap::new()),
             }),
         }
@@ -725,45 +777,130 @@ impl Heap {
         self.inner.lock().counters
     }
 
-    /// The CPU's writes: reads and resets the write watch over the source
-    /// ranges of the textures in the `Other` region and in the title's class
-    /// A reservations (and over nothing else), and marks the textures over
-    /// the written pages dirty (the engine reports them at the next
-    /// submission). Returns the pages found. Title thread, once per
-    /// `ExecuteCommandLists`; costs nothing while no such texture exists.
+    /// The CPU's writes, the per-`ExecuteCommandLists` pass (title thread):
+    /// reads and resets the write watch over the **hot** textures' source
+    /// ranges in the `Other` region and in the title's class A reservations
+    /// (and over nothing else), one call per reservation span, and marks the
+    /// textures over the written pages dirty (the engine reports them at the
+    /// next submission). A texture is hot from its creation and for
+    /// [`Tiers::hot`] passes after each find. Every [`Tiers::cold_every`]-th
+    /// pass reads all textures instead (0: never; the background sweep,
+    /// [`Heap::sweep_cold`], does that). If the sweep is reading, this pass
+    /// is skipped (counted): it would wait for the sweep's call. Returns the
+    /// pages found inside textures. Costs nothing while no such texture exists.
     pub(crate) fn harvest_writes(&self) -> u64 {
-        WATCHED.iter().map(|&c| self.harvest_class(c)).sum()
+        let i = &*self.inner;
+        let seq = i.seq.fetch_add(1, Relaxed) + 1;
+        let every = i.cold_every.load(Relaxed);
+        let cold = every != 0 && seq % every == 0;
+        let _pass = if cold {
+            i.pass_lock.lock().unwrap_or_else(|e| e.into_inner())
+        } else {
+            match i.pass_lock.try_lock() {
+                Ok(g) => g,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    i.skipped.fetch_add(1, Relaxed);
+                    return 0;
+                }
+            }
+        };
+        WATCHED
+            .iter()
+            .map(|&c| self.harvest_class(c, seq, cold, true))
+            .sum()
     }
 
-    /// One watched class's harvest: `GetWriteWatch` (reset) over each merged
-    /// run of the class's texture source ranges, then `mark_textures` per run
-    /// of written pages. A reservation the OS refuses to watch is dropped,
-    /// logged and counted, and its other runs are not asked this time.
-    fn harvest_class(&self, class: SourceClass) -> u64 {
+    /// The cold sweep: reads and resets the write watch over **every**
+    /// texture's source range (one call per reservation span), marking what
+    /// was written and making those textures hot. Run by the global heap's
+    /// background thread every `VICTORY_VK_HARVEST_COLD_MS` (default 50), so a
+    /// 659 MiB pass (~0.5 ms) is not paid by the title thread. Returns the
+    /// pages found inside textures.
+    pub(crate) fn sweep_cold(&self) -> u64 {
         let i = &*self.inner;
-        let runs = i.sources.runs(class);
-        if runs.is_empty() {
+        let _pass = i.pass_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let seq = i.seq.load(Relaxed);
+        WATCHED
+            .iter()
+            .map(|&c| self.harvest_class(c, seq, true, false))
+            .sum()
+    }
+
+    /// Sets the heat: a texture stays hot for `hot` passes after its creation
+    /// or its last find; every `cold_every`-th pass reads all (0: never).
+    pub(crate) fn set_tiers(&self, hot: u64, cold_every: u64) {
+        self.inner.hot_len.store(hot, Relaxed);
+        self.inner.cold_every.store(cold_every, Relaxed);
+    }
+
+    /// Passes skipped because the sweep was reading.
+    pub(crate) fn skipped_passes(&self) -> u64 {
+        self.inner.skipped.load(Relaxed)
+    }
+
+    /// One watched class's pass at sequence number `seq`: `GetWriteWatch`
+    /// (reset) over each span of the class's plan (the hot one, or all of
+    /// them if `cold`), cut to the texture runs: pages inside a run are
+    /// marked (`mark_textures`) and heat the textures over them; pages in the
+    /// gaps are reset with the call and dropped (counted). A reservation the
+    /// OS refuses to watch is dropped, logged and counted, and its other
+    /// spans are not asked this time. `title`: the pass runs on the title
+    /// thread (its time is what the minute line bounds).
+    fn harvest_class(&self, class: SourceClass, seq: u64, cold: bool, title: bool) -> u64 {
+        let i = &*self.inner;
+        let plan = if cold {
+            i.sources.plan(class)
+        } else {
+            i.sources.hot_plan(class, seq)
+        };
+        if plan.spans.is_empty() {
             return 0;
         }
         let began = Instant::now();
         let slot = class.watched().expect("a watched class");
+        let hot_until = seq + i.hot_len.load(Relaxed);
         let mut got = HarvestStep::default();
         let mut refused: Vec<(u64, u64)> = Vec::new();
         let mut found = Vec::new();
-        for r in runs.iter() {
-            if refused.contains(&(r.res, r.res_len)) {
+        for span in &plan.spans {
+            if refused.contains(&(span.res, span.res_len)) {
                 continue;
             }
             found.clear();
             got.asked += 1;
-            got.scanned += r.end - r.start;
-            if !i.space.take_dirty(r.start, r.end - r.start, &mut found) {
-                refused.push((r.res, r.res_len));
+            got.scanned += span.end - span.start;
+            if !i
+                .space
+                .take_dirty(span.start, span.end - span.start, &mut found)
+            {
+                refused.push((span.res, span.res_len));
             }
+            // (The OS answers in ascending order; a fake may not.)
+            found.sort_unstable();
+            // Cut each written run to the texture runs of the span (both
+            // ascending): what lies in a texture is marked, the rest dropped.
+            let runs = plan.runs_of(span);
+            let mut k = 0;
             for &(at, bytes) in &found {
-                got.runs += 1;
-                got.pages += bytes / GRAIN;
-                i.glue.mark_textures(at, bytes);
+                let end = at + bytes;
+                while k < runs.len() && runs[k].end <= at {
+                    k += 1;
+                }
+                let mut inside = 0;
+                let mut j = k;
+                while j < runs.len() && runs[j].start < end {
+                    let (a, b) = (at.max(runs[j].start), end.min(runs[j].end));
+                    if a < b {
+                        got.runs += 1;
+                        inside += b - a;
+                        i.glue.mark_textures(a, b - a);
+                        i.sources.heat_over(class, span.res, a, b, seq, hot_until);
+                    }
+                    j += 1;
+                }
+                got.pages += inside / GRAIN;
+                got.outside += (bytes - inside) / GRAIN;
             }
         }
         for &(res, len) in &refused {
@@ -789,9 +926,16 @@ impl Heap {
             k.scanned_bytes += got.scanned;
             k.runs += got.runs;
             k.pages += got.pages;
+            k.outside_pages += got.outside;
             k.refused += refused.len() as u64;
-            k.total_us += us;
-            k.max_us = k.max_us.max(us);
+            if title {
+                k.total_us += us;
+                k.max_us = k.max_us.max(us);
+            } else {
+                k.sweeps += 1;
+                k.sweep_total_us += us;
+                k.sweep_max_us = k.sweep_max_us.max(us);
+            }
         }
         if class == SourceClass::HeapOther && got.pages > 0 {
             let mut st = i.lock();
@@ -843,7 +987,9 @@ impl Heap {
                 None => (SourceClass::Unhomed, (0, 0)),
             },
         };
-        i.sources.add(id, class, res, at, bytes);
+        // Hot from the start: the title fills a texture soon after making it.
+        let hot_until = i.seq.load(Relaxed) + i.hot_len.load(Relaxed);
+        i.sources.add(id, class, res, at, bytes, hot_until);
         class
     }
 
@@ -863,7 +1009,7 @@ impl Heap {
             .harvests
             .lock()
             .unwrap_or_else(|e| e.into_inner())[slot];
-        (k, self.inner.sources.runs(class).len())
+        (k, self.inner.sources.plan(class).runs.len())
     }
 }
 
@@ -874,6 +1020,7 @@ struct HarvestStep {
     scanned: u64,
     runs: u64,
     pages: u64,
+    outside: u64,
 }
 
 // ---- the process-global instance ----------------------------------------------------------
@@ -1036,12 +1183,43 @@ static GLOBAL: OnceLock<Heap> = OnceLock::new();
 pub(crate) fn global() -> &'static Heap {
     GLOBAL.get_or_init(|| {
         crate::vk_arenas::register();
-        Heap::with_config(
+        let heap = Heap::with_config(
             crate::vk_arenas::global().clone(),
             Arc::new(WinSpace),
             Arc::new(GlobalLater),
             Config::from_env(),
-        )
+        );
+        // WP-M20d: how hot a texture stays, and who reads all of them.
+        let env = |name: &str, default: u64| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(default)
+        };
+        let hot = env("VICTORY_VK_HARVEST_HOT", HOT_PASSES);
+        let cold_ms = env("VICTORY_VK_HARVEST_COLD_MS", COLD_MS);
+        if cold_ms > 0 {
+            // A background thread reads every texture's range now and then
+            // (the title thread's pass reads the hot ones only).
+            heap.set_tiers(hot, 0);
+            let spawned = std::thread::Builder::new()
+                .name("vk-heap-sweep".into())
+                .spawn(move || {
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_millis(cold_ms));
+                        if let Some(h) = GLOBAL.get() {
+                            h.sweep_cold();
+                        }
+                    }
+                });
+            if spawned.is_err() {
+                // No thread: the title thread sweeps every few passes.
+                heap.set_tiers(hot, COLD_EVERY);
+            }
+        } else {
+            heap.set_tiers(hot, env("VICTORY_VK_HARVEST_COLD_EVERY", COLD_EVERY));
+        }
+        heap
     })
 }
 
@@ -1336,6 +1514,7 @@ fn tick() {
     let (unwatched, unwatched_bytes) = unwatched_textures();
     let tex = crate::vk_tex::counters();
     let dropped = tex.storage_dropped_depth;
+    let skipped = GLOBAL.get().map_or(0, Heap::skipped_passes);
     // WP-M20a: textures by where their source bytes are (count, MB; subresource
     // uploads, first and again), and what each watched class's harvest costs.
     let classes: Vec<String> = SourceClass::ALL
@@ -1360,21 +1539,25 @@ fn tick() {
                 .map(|h| h.class_harvest(c))
                 .unwrap_or_default();
             format!(
-                "{}: {} calls, {} ranges asked ({} MB), {} pages in {} runs, {} us total, {} us longest, {} reservations refused, {held} runs held",
+                "{}: {} passes, {} kernel calls ({} MB read), {} pages in {} runs (+{} pages between textures dropped), title thread {} us total / {} us longest, background sweeps {} ({} us total / {} us longest), {} reservations refused, {held} runs held",
                 c.name(),
                 k.calls,
                 k.asked,
                 k.scanned_bytes >> 20,
                 k.pages,
                 k.runs,
+                k.outside_pages,
                 k.total_us,
                 k.max_us,
+                k.sweeps,
+                k.sweep_total_us,
+                k.sweep_max_us,
                 k.refused,
             )
         })
         .collect();
     tracing::info!(
-        "vk heap (per minute): {} | XMemAllocDefault by memory type (region/Rust/refused): {} | harvest: {calls} calls, {total} us total, {max} us longest | harvest by class: {} | textures by source class: {} | textures over unwatched memory (Buffer region): {unwatched} ({} MB) | depth textures whose UAV flag was dropped: {dropped} | heap {heap:?} | glue imports {} ({} MB held)",
+        "vk heap (per minute): {} | XMemAllocDefault by memory type (region/Rust/refused): {} | harvest: {calls} calls, {total} us total, {max} us longest | harvest by class: {} (title-thread passes skipped while a sweep read: {skipped}) | textures by source class: {} | textures over unwatched memory (Buffer region): {unwatched} ({} MB) | depth textures whose UAV flag was dropped: {dropped} | heap {heap:?} | glue imports {} ({} MB held)",
         paths.join("; "),
         types.join(", "),
         harvests.join("; "),
