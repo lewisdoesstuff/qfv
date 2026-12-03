@@ -879,6 +879,15 @@ fn restarts(strip_cut: bool, t: vk::PrimitiveTopology) -> bool {
 }
 
 /// The depth/stencil aspects a format has.
+/// Pushes `r` unless it is the range pushed last (runs 1150-1152: a list
+/// names the same UAV/target range once per draw, thousands of times at a
+/// scene load; `finish` sorts and dedups the rest).
+fn push_unless_last(v: &mut Vec<victory_mem::Range>, r: victory_mem::Range) {
+    if v.last() != Some(&r) {
+        v.push(r);
+    }
+}
+
 fn ds_aspects(f: vk::Format) -> vk::ImageAspectFlags {
     use vk::Format as F;
     match f {
@@ -1190,12 +1199,12 @@ impl Recorder {
 
     /// The frontend: the list names title range `r` (see the module notes).
     pub fn note_named(&mut self, r: victory_mem::Range) {
-        self.named.push(r);
+        push_unless_last(&mut self.named, r);
     }
 
     /// The frontend: the list may write title range `r` (also named).
     pub fn note_gpu_write(&mut self, r: victory_mem::Range) {
-        self.gpu_writes.push(r);
+        push_unless_last(&mut self.gpu_writes, r);
     }
 
     /// Keeps staging space alive until this list's epoch passes.
@@ -2452,7 +2461,11 @@ impl Recorder {
         self.close_segment()?;
         debug_assert_eq!(self.open_queries, 0, "a query left open at the list's end");
         let mut named = std::mem::take(&mut self.named);
-        let gpu_writes = std::mem::take(&mut self.gpu_writes);
+        let mut gpu_writes = std::mem::take(&mut self.gpu_writes);
+        // Runs 1150-1152 (vk-mem: the release resolved every copy): a range
+        // written by many calls is one entry.
+        gpu_writes.sort_unstable();
+        gpu_writes.dedup();
         // Every written range is named too (S3).
         named.extend_from_slice(&gpu_writes);
         named.sort_unstable();
@@ -2514,6 +2527,21 @@ mod tests {
     use crate::shader::pipeline::{Blend, CompilePool, DepthStencil, GraphicsKey, Layouts, Raster};
     use crate::shader::test_shaders::{TRI_FRAG, TRI_VERT};
     use crate::testkit::Kit;
+
+    #[test]
+    fn vk_cpu_a_range_named_again_by_the_next_call_is_kept_once() {
+        // Runs 1150-1152 (vk-mem): the same UAV range per draw, thousands of times,
+        // each resolved by the release; a repeat of the last range is not pushed.
+        let (a, b) = (
+            victory_mem::Range::new(0x1000, 64),
+            victory_mem::Range::new(0x2000, 64),
+        );
+        let mut v = Vec::new();
+        for r in [a, a, a, b, b, a] {
+            push_unless_last(&mut v, r);
+        }
+        assert_eq!(v, [a, b, a]);
+    }
 
     fn host() -> vk::MemoryPropertyFlags {
         vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT
