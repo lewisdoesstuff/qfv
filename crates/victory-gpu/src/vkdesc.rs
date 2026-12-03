@@ -475,7 +475,21 @@ pub(crate) enum Plan {
     Sampler,
     /// Nothing that can be written: a null of this kind.
     Null(NullKind),
+    /// A ray-tracing acceleration structure view (SRV dimension 11): the
+    /// title's location is a console BVH we do not build, so the slot gets
+    /// a null acceleration structure and every ray misses, as on D3D12 with
+    /// ray tracing off (main 12-03, run 1254: the GI chain came out black).
+    Accel,
 }
+
+/// `VICTORY_VK_NULL_ACCEL=0`: the old null sampled image instead.
+fn null_accel() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_NULL_ACCEL").map_or(true, |v| v != "0"))
+}
+
+/// Acceleration-structure views written as null ones, and their failures.
+pub(crate) static ACCEL_VIEWS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
 /// The null kind a buffer view of `shape` has.
 fn buffer_kind(shape: Shape, writable: bool) -> NullKind {
@@ -558,6 +572,12 @@ fn buffer_plan_as(base: u64, words: &[u32; 10], unordered: bool, typed_raw: bool
 /// resource object that is a buffer (`None`: a texture, or no resource).
 pub(crate) fn plan(view: &View, buffer_base: impl Fn(usize) -> Option<u64>) -> Plan {
     const BUFFER: u32 = 1;
+    const ACCEL: u32 = 11;
+    if let View::Shader(_, Some(d)) = view {
+        if d[1] == ACCEL && null_accel() {
+            return Plan::Accel;
+        }
+    }
     match view {
         View::Constant(address, size) => Plan::Cbv {
             address: *address,
@@ -2059,6 +2079,21 @@ fn write_view(b: &Backend, index: u32, view: Option<View>) {
         Plan::Null(kind) => {
             put_null(b, index, kind);
             (kind, None)
+        }
+        Plan::Accel => {
+            if b.heap.write_accel(&b.dev, index, 0).is_ok() {
+                if ACCEL_VIEWS[0].fetch_add(1, Relaxed).is_power_of_two() {
+                    tracing::info!(
+                        written = ACCEL_VIEWS[0].load(Relaxed),
+                        failed = ACCEL_VIEWS[1].load(Relaxed),
+                        "vk: acceleration-structure views written as null ones (VICTORY_VK_NULL_ACCEL)"
+                    );
+                }
+            } else {
+                ACCEL_VIEWS[1].fetch_add(1, Relaxed);
+                put_null(b, index, NullKind::SampledImage);
+            }
+            (NullKind::SampledImage, None)
         }
     };
     if texel_array {

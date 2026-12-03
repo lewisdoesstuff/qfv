@@ -1594,6 +1594,24 @@ pub(crate) struct StepReport {
     pub refused: usize,
 }
 
+/// Dirty re-uploads skipped over card-written bytes (see `visit`), all time.
+pub(crate) static CARD_WRITTEN_SKIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn keep_card_written() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_KEEP_CARD_WRITTEN").is_ok_and(|v| v == "1"))
+}
+
+/// The card wrote `t`: a copy, draw or clear went into it. Off by default
+/// (`VICTORY_VK_KEEP_CARD_WRITTEN=1`): run 1258 skipped two re-uploads and
+/// changed nothing seen (orange sky, black skin stay).
+fn card_wrote(t: &VkTexture) -> bool {
+    // Draws, clears or copies recorded into it. Not `!sampled_only`: run
+    // 1256 skipped uploads into storage-capable textures the card never
+    // wrote (writes [0, 0, 0]) and lost the device.
+    crate::vklist::flip::writes_of(t.id).iter().any(|n| *n > 0)
+}
+
 /// How a phase 1 went.
 enum Started {
     Yes,
@@ -2482,6 +2500,27 @@ impl Textures {
                 }
                 card.rearm_source(item.id);
                 self.counts.src_rearms.fetch_add(1, Relaxed);
+                // Main 12-03 (runs 1250/1253: the HUD glyphs drawn early in
+                // the load lost, a different set each run; the sky LUTs once
+                // per run): a texture the card wrote (a copy, draw or clear
+                // into it, or a render, depth or storage image) holds bytes
+                // only the card has. The title's memory under it is older, so
+                // a re-upload from it on a CPU store nearby put stale bytes
+                // over the card's. The card's writes win: no re-upload.
+                // `VICTORY_VK_KEEP_CARD_WRITTEN=0`: as before.
+                if keep_card_written() && card_wrote(&t) {
+                    let n = CARD_WRITTEN_SKIPS.fetch_add(1, Relaxed) + 1;
+                    if n.is_power_of_two() {
+                        tracing::info!(
+                            count = n,
+                            id = item.id.0,
+                            sampled_only = t.sampled_only,
+                            writes = ?crate::vklist::flip::writes_of(t.id),
+                            "vk: a dirty re-upload over bytes the card wrote, skipped"
+                        );
+                    }
+                    return false;
+                }
             }
             // The subresources come from the description (the same for every
             // image of the texture).

@@ -1439,6 +1439,13 @@ impl Side {
             Draw::Indirect(call) => call.record(rec),
         }
         flip::note_draw(&targets.notes);
+        if shaders.iter().any(|s| {
+            crate::draw::BAKE_PIXEL_SHADERS
+                .iter()
+                .any(|b| s.hash.as_str().starts_with(b))
+        }) {
+            flip::note_bake_targets(&targets.notes);
+        }
         // r1p: draws too (run 1133: the faulting d126bcae5d5d8d26 is a pixel
         // shader, and r1o watched dispatches only).
         if shaders.iter().any(|s| watched_shader(&s.hash)) {

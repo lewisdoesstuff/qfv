@@ -515,6 +515,21 @@ pub(crate) fn dispatch_log_wanted() -> bool {
     table_log_takes(true)
 }
 
+/// The targets the decoration bakes drew into (`draw::BAKE_PIXEL_SHADERS`;
+/// main 12-03: black skin in the G-buffer, is the bake itself black?). Read
+/// back with every capture as `frame-<n>-bake<id>.png`.
+static BAKE_TARGETS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+pub(crate) fn note_bake_targets(targets: &[Target]) {
+    let mut g = BAKE_TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+    for t in targets {
+        if !g.contains(&t.id) {
+            tracing::info!(id = t.id, width = t.extent.0, height = t.extent.1, dxgi = t.dxgi, "vk: a decoration bake drew into a target");
+            g.push(t.id);
+        }
+    }
+}
+
 /// A draw was recorded into `targets`.
 pub(crate) fn note_draw(targets: &[Target]) {
     for t in targets {
@@ -1075,7 +1090,12 @@ fn capture_targets(b: &Backend, after: GpuEpoch, frame: u64, me: u64) {
         }
         picks
     };
-    for id in picks {
+    let bakes: Vec<u64> = BAKE_TARGETS.lock().unwrap_or_else(|e| e.into_inner()).iter().take(8).copied().collect();
+    let tagged = picks
+        .into_iter()
+        .map(|id| (id, "t"))
+        .chain(bakes.into_iter().map(|id| (id, "bake")));
+    for (id, tag) in tagged {
         let Ok(tid) = u32::try_from(id) else {
             continue;
         };
@@ -1086,7 +1106,7 @@ fn capture_targets(b: &Backend, after: GpuEpoch, frame: u64, me: u64) {
         let Some(rgba) = read_rgba(b, &t, after, frame) else {
             continue;
         };
-        let name = format!("frame-{frame}-t{id}");
+        let name = format!("frame-{frame}-{tag}{id}");
         say_texels(&name, &rgba);
         let e = extent_of(&t);
         crate::capture::save_as(&name, e.width, e.height, e.width as usize * 4, false, &rgba);
