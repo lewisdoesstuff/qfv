@@ -2908,8 +2908,34 @@ impl Args<'_> {
                 // size, so the claim ran to its home's end (GiBs of the
                 // title's CPU data claimed as GPU writes, then copied back
                 // stale). `VICTORY_VK_ROOT_UAV_MB=n` caps the claim.
-                rec.note_gpu_write_as(Range::new(address, left.min(root_uav_cap())), "root-uav");
-                rec.set_root_view_range(self.bind, stage, index, at, room);
+                // Main 12-03 (run 1209: every pointer a copy-back replaced
+                // was claimed by a root UAV in no known title buffer, its
+                // claim 7.8 GB to the home's end). D3D12 binds a null view
+                // there (`draw::root_uav`: no host copy, writes dropped).
+                // `VICTORY_VK_ROOT_UAV_UNKNOWN`: `claim` (default, as
+                // before), `noclaim` (bound to the home's end, nothing
+                // claimed: the card's writes stay on the card), `null`
+                // (D3D12's).
+                static N: [std::sync::atomic::AtomicU64; 2] =
+                    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+                let known = crate::shadow::extent(address).is_some();
+                let n = N[usize::from(known)].fetch_add(1, Relaxed) + 1;
+                if !known && n.is_power_of_two() {
+                    tracing::info!(
+                        count = n,
+                        known = N[1].load(Relaxed),
+                        address = format_args!("{address:#x}"),
+                        "vk: a root UAV in no known title buffer"
+                    );
+                }
+                match (known, root_uav_unknown()) {
+                    (false, 2) => null(rec),
+                    (false, 1) => rec.set_root_view_range(self.bind, stage, index, at, room),
+                    _ => {
+                        rec.note_gpu_write_as(Range::new(address, left.min(root_uav_cap())), "root-uav");
+                        rec.set_root_view_range(self.bind, stage, index, at, room);
+                    }
+                }
             }
         }
     }
@@ -2920,6 +2946,16 @@ impl Args<'_> {
 fn root_by_buffer() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_VK_ROOT_BY_BUFFER").as_deref() != Ok("0"))
+}
+
+/// `VICTORY_VK_ROOT_UAV_UNKNOWN`: 0 `claim` (default), 1 `noclaim`, 2 `null`.
+fn root_uav_unknown() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_VK_ROOT_UAV_UNKNOWN").as_deref() {
+        Ok("noclaim") => 1,
+        Ok("null") => 2,
+        _ => 0,
+    })
 }
 
 /// `VICTORY_VK_ROOT_UAV_MB`: the most of a root UAV claimed as written
