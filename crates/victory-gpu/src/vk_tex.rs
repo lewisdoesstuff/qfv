@@ -1613,6 +1613,30 @@ impl Textures {
         }
     }
 
+    /// Diagnostics (vk-lead r1l, the green movie): the live textures whose
+    /// source starts at `address` (one allocation the title views in several
+    /// formats is several textures under vk). The table's lock is let go
+    /// before any texture is looked at.
+    pub(crate) fn at_source(&self, address: u64) -> Vec<Arc<VkTexture>> {
+        let all: Vec<Arc<VkTexture>> = lock(&self.table)
+            .slots
+            .values()
+            .filter_map(|s| match s {
+                Slot::Ready(a) => Some(a.clone()),
+                Slot::Creating(_) => None,
+            })
+            .collect();
+        all.into_iter()
+            .filter(|a| {
+                a.texture()
+                    .desc
+                    .source
+                    .as_ref()
+                    .is_some_and(|s| s.address == address)
+            })
+            .collect()
+    }
+
     /// The release hook's lookup: the live texture with this engine id.
     pub(crate) fn by_id(&self, id: TextureId) -> Option<Arc<VkTexture>> {
         // The table is let go before the upgrade: the Arc may be the last

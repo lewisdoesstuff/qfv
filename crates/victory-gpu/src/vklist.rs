@@ -848,6 +848,15 @@ impl Side {
         }
         rec.set_pipeline(&pipe);
         record(rec);
+        if flip::dispatch_log_wanted() {
+            say_tables(
+                "dispatch",
+                &[],
+                std::slice::from_ref(shader),
+                &roots[1],
+                heaps,
+            );
+        }
     }
 
     /// The recorder, while the recording is open.
@@ -1185,7 +1194,71 @@ impl Side {
             Draw::Indirect(call) => call.record(rec),
         }
         flip::note_draw(&targets.notes);
+        if flip::draw_log_wanted(&targets.notes) {
+            let ids: Vec<u64> = targets.notes.iter().map(|t| t.id).collect();
+            say_tables("draw", &ids, &shaders, &roots[0], heaps);
+        }
     }
+}
+
+/// The r1l picture log (vk-mem 12-03, the green movie): on a capture frame,
+/// a draw into the presented texture or a dispatch says its shaders and, per
+/// descriptor table of its root array (the first 6), the first 8 view-heap
+/// slots: the texture each names (format, size, source and its class, the
+/// draws, clears and copies into it), then the other live textures at the
+/// same source address (one allocation seen in several formats is several
+/// images under vk).
+fn say_tables(
+    what: &str,
+    targets: &[u64],
+    shaders: &[Arc<crate::pipeline::Shader>],
+    roots: &[Root],
+    heaps: &[usize; 2],
+) {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let mut sources = Vec::new();
+    for (r, root) in roots.iter().enumerate() {
+        let Root::Table(handle) = *root else {
+            continue;
+        };
+        let Some(base) = heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .map(|&h| crate::descriptor::heap(h as This))
+            .filter(|h| !h.samplers())
+            .find_map(|h| h.index(handle))
+        else {
+            continue;
+        };
+        let _ = write!(out, "\n    root {r} table at slot {base}:");
+        for slot in base..base.saturating_add(8) {
+            let (text, at) = crate::vkdesc::slot_text(slot);
+            let _ = write!(out, "\n      {text}");
+            if at != 0 && !sources.contains(&at) {
+                sources.push(at);
+            }
+        }
+        if out.matches("root ").count() >= 6 {
+            break;
+        }
+    }
+    for at in sources {
+        let same = crate::vk_tex::global().at_source(at);
+        if same.len() > 1 {
+            let _ = write!(out, "\n    {} textures at {at:#x}:", same.len());
+            for t in same {
+                let _ = write!(out, "\n      {}", crate::vkdesc::texture_text(&t));
+            }
+        }
+    }
+    let hashes: Vec<&str> = shaders.iter().map(|s| s.hash.as_str()).collect();
+    tracing::info!(
+        frame = crate::frame::current(),
+        targets = ?targets,
+        shaders = ?hashes,
+        "vk: {what} tables (r1l):{out}"
+    );
 }
 
 /// A draw the title records.
