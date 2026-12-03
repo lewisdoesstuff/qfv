@@ -3068,14 +3068,14 @@ fn table_uav_claim_on() -> bool {
 }
 
 /// The largest table UAV view claimed as a GPU write, bytes
-/// (`VICTORY_VK_TABLE_UAV_CLAIM_MAX_MB`, default 16).
+/// (`VICTORY_VK_TABLE_UAV_CLAIM_MAX_MB`, default 64: run 1249 at 16 left a 50 MB view unclaimed, the skinned characters lost their shape).
 fn table_uav_claim_max() -> u64 {
     static MAX: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MAX.get_or_init(|| {
         std::env::var("VICTORY_VK_TABLE_UAV_CLAIM_MAX_MB")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(16)
+            .unwrap_or(64)
             << 20
     })
 }
