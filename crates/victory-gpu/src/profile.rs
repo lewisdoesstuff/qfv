@@ -3095,5 +3095,87 @@ fn run(config: Config) {
 /// Between two searches for threads to follow.
 const SCAN: Duration = Duration::from_secs(1);
 
+/// r1x (run 1150: the process stood still 30 s with no device loss, and
+/// nothing said where): every other thread's stack now, one look each
+/// (the profiler's suspend, copy and walk: nothing between a suspension and
+/// its resumption takes a lock or allocates), named through dbghelp (our
+/// PDB; the title's and the driver's code as module + offset). Threads are
+/// named, innermost frame first, `depth` frames at most.
+pub(crate) fn all_stacks(depth: usize) -> String {
+    let mut config = Config::new(1, PathBuf::new());
+    config.depth = depth.clamp(1, MAX_DEPTH);
+    config.stack = 512 << 10;
+    config.most = 4096;
+    config.inline = false;
+    let mut sampler = Sampler::new(config);
+    // Every thread of the process but this one.
+    let mut ids = Vec::new();
+    let mut previous: HANDLE = null_mut();
+    loop {
+        let mut next = null_mut();
+        // SAFETY: our own process; `previous` is null or the last pass's
+        // handle, closed once passed on.
+        let status = unsafe {
+            let status = NtGetNextThread(
+                GetCurrentProcess(),
+                previous,
+                THREAD_QUERY_LIMITED_INFORMATION,
+                0,
+                0,
+                &mut next,
+            );
+            if !previous.is_null() {
+                CloseHandle(previous);
+            }
+            status
+        };
+        if status != 0 || next.is_null() {
+            break;
+        }
+        previous = next;
+        // SAFETY: a thread handle just opened.
+        let id = unsafe { GetThreadId(next) };
+        if id != 0 && id != sampler.me {
+            ids.push(id);
+        }
+    }
+    for &id in &ids {
+        sampler.follow(id, Role::Busy, null_mut(), None);
+    }
+    let mut symbols = Symbols::new(false);
+    symbols.refresh();
+    let mut out = String::new();
+    for at in 0..sampler.threads.len() {
+        let (id, name) = (sampler.threads[at].id, sampler.threads[at].name.clone());
+        let _ = write!(out, "  thread {id} {name:?}:");
+        let Some((got, _)) = sampler.capture(at) else {
+            out.push_str(" (could not be looked at)\n");
+            continue;
+        };
+        let (count, _, _) = sampler.walk(at, got);
+        out.push('\n');
+        let frames: Vec<u64> = sampler.frames[..count].to_vec();
+        for address in frames {
+            let r = symbols.resolve(address) as usize;
+            let resolved = &symbols.resolved[r];
+            let names: Vec<&str> = resolved
+                .funcs
+                .iter()
+                .map(|&f| symbols.funcs[f as usize].name.as_str())
+                .collect();
+            let line = resolved
+                .line
+                .map(|l| format!(" ({})", symbols.lines[l as usize]))
+                .unwrap_or_default();
+            let _ = writeln!(out, "    {address:#x} {}{line}", names.join(" > "));
+        }
+    }
+    for thread in &sampler.threads {
+        // SAFETY: handles `follow` opened for this look.
+        unsafe { CloseHandle(thread.handle) };
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests;

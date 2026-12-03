@@ -1359,6 +1359,70 @@ fn tables_state(tables: &[(u8, u64, u32)]) -> String {
         .collect()
 }
 
+/// The mirror's view in each written slot of `tables` (the first
+/// [`TABLE_LOOK`] of each): the texture, its format and source, and the
+/// draws, clears and copies that wrote it (`vkdesc::slot_text`).
+fn tables_named(tables: &[(u8, u64, u32)]) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for &(r, _, base) in tables {
+        for slot in base..base.saturating_add(TABLE_LOOK) {
+            if crate::vkdesc::kind_at(slot).is_some() {
+                let (text, _, _) = crate::vkdesc::slot_text(slot);
+                let _ = write!(out, "\n      root {r} {text}{}", title_values(slot));
+            }
+        }
+    }
+    out
+}
+
+/// Bytes of a buffer slot's title range shown by [`title_values`].
+const VALUES_LOOK: usize = 64;
+
+/// r1y (run 1152: at frame 1024 the composite's input, t1703, held the art
+/// and its output was black; the composite reads t1703, a storage buffer and
+/// a constant buffer): a buffer slot's title range and its first
+/// [`VALUES_LOOK`] bytes as the title has them now, as f32 (empty for a slot
+/// that names no title range).
+fn title_values(slot: u32) -> String {
+    let Some(b) = crate::backend::vk() else {
+        return String::new();
+    };
+    let Some(r) = b.heap.title_of(slot) else {
+        return String::new();
+    };
+    let n = (r.end.saturating_sub(r.start) as usize).min(VALUES_LOOK);
+    let mut bytes = vec![0u8; n];
+    if !b.engine.read_bytes(r.start, &mut bytes) {
+        return format!(" title {:#x}..{:#x} (unreadable)", r.start, r.end);
+    }
+    let floats: Vec<String> = bytes
+        .chunks_exact(4)
+        .map(|w| format!("{}", f32::from_le_bytes(w.try_into().unwrap_or([0; 4]))))
+        .collect();
+    format!(
+        " title {:#x}..{:#x} first {n} bytes as f32 [{}]",
+        r.start,
+        r.end,
+        floats.join(" ")
+    )
+}
+
+/// r1y: after a capture frame's GPU work (the capture waited for it), the
+/// watched calls of that frame once more (t2): their slots' views and the
+/// buffers' title values, to set beside t0 (Draw) and t1 (the sync).
+pub(crate) fn watched_at_present(frame: u64) {
+    let q = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
+    for w in q.iter().filter(|w| w.frame == frame) {
+        let head = w.text.lines().next().unwrap_or("");
+        tracing::info!(
+            "vk: a watched call's tables after its frame ran (r1y t2):\n{head}{}{}",
+            tables_state(&w.tables),
+            tables_named(&w.tables)
+        );
+    }
+}
+
 /// After an Execute's descriptor sync (t1): the watched calls not looked at
 /// since are looked at again (the first 16 said). Called by `queue.rs`.
 pub(crate) fn watched_after_sync() {
@@ -1368,7 +1432,9 @@ pub(crate) fn watched_after_sync() {
     }
     static SAID: AtomicU64 = AtomicU64::new(0);
     for w in q.iter_mut().filter(|w| w.t1.is_none()) {
-        let state = tables_state(&w.tables);
+        // r1x (run 1150: the composite's slots were TM on colour and black
+        // frames alike): what each written slot names after the sync.
+        let state = tables_state(&w.tables) + &tables_named(&w.tables);
         if crate::capture::wanted(w.frame) || SAID.fetch_add(1, Relaxed) < 16 {
             let head = w.text.lines().next().unwrap_or("");
             tracing::info!(
