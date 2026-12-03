@@ -1308,8 +1308,17 @@ struct Rev {
 }
 
 impl Rev {
-    /// `slot` holds `n` now.
-    fn set(&mut self, slot: u32, n: Named) {
+    /// `slot` holds `n` now. True when that gives a texture its **first**
+    /// name (WP-M28): `n` names a texture (`texture_id` not 0) that no slot
+    /// named before (`counts` was 0: a first slot of the key, or another
+    /// texture of the key than the slots held). The caller tells
+    /// `vk_tex::on_named` once its lock is let go.
+    fn set(&mut self, slot: u32, n: Named) -> bool {
+        let first = n.texture_id != 0
+            && self
+                .counts(&[(n.key, n.texture_id)])
+                .first()
+                .is_some_and(|&c| c == 0);
         self.remove(slot);
         let ent = self.by_key.entry(n.key).or_default();
         if n.texture_id != 0 {
@@ -1326,6 +1335,7 @@ impl Rev {
         ent.slots.insert(slot);
         ent.pending += u32::from(n.image.is_none());
         self.by_slot.insert(slot, n);
+        first
     }
 
     /// `slot` names no texture any more.
@@ -1371,13 +1381,19 @@ impl Rev {
     /// What a copy of `count` slots from `from` to `to` does to the map:
     /// the entries of the sources are copied, the destinations that had one
     /// and whose source has none lose it. Returns, per destination slot, what
-    /// the view cache's index must do.
-    fn copy(&mut self, to: u32, from: u32, count: u32) -> Vec<IndexOp> {
+    /// the view cache's index must do, and the textures (key, id) the copy
+    /// named for the first time (WP-M28: `set`'s answer for each new entry;
+    /// a texture is listed once however many slots it got). A plain copy
+    /// reports none: its sources name their textures already. Only an
+    /// overlapping run that overwrites a texture's only slot before copying
+    /// it on can report one.
+    fn copy(&mut self, to: u32, from: u32, count: u32) -> (Vec<IndexOp>, Vec<(TexKey, u64)>) {
         // Sources first: the runs may overlap.
         let sources: Vec<Option<Named>> = (0..count)
             .map(|i| self.by_slot.get(&(from + i)).cloned())
             .collect();
         let mut effects = Vec::new();
+        let mut named = Vec::new();
         for (i, source) in sources.into_iter().enumerate() {
             let dst = to + i as u32;
             match source {
@@ -1386,7 +1402,10 @@ impl Rev {
                         Some(image) => IndexOp::Note(image, dst, image_kind(n.unordered)),
                         None => IndexOp::Clear(dst),
                     });
-                    self.set(dst, n);
+                    let (key, id) = (n.key, n.texture_id);
+                    if self.set(dst, n) {
+                        named.push((key, id));
+                    }
                 }
                 None => {
                     if self.remove(dst).is_some() {
@@ -1395,7 +1414,7 @@ impl Rev {
                 }
             }
         }
-        effects
+        (effects, named)
     }
 
     /// Drops every entry of `key`.
@@ -1719,23 +1738,29 @@ pub(crate) fn texture_view(_b: &Backend, _slot: u32, _view: &View, _unordered: b
             .or_else(|| table.get_or_create(s.key, &s.desc, s.address).ok())
     });
     let mut old = None;
-    let (filled, adopt) = {
+    let (filled, adopt, named) = {
         let mut rev = rev();
         let filled = fill(b, slot, view, unordered, texture.as_deref(), &mut old);
+        let mut named = None;
         match &source {
-            Some(s) => rev.set(
-                slot,
-                Named {
-                    key: s.key,
-                    view: view.clone(),
-                    unordered,
-                    texture_id: texture.as_ref().map_or(0, |t| t.id()),
-                    image: match filled {
-                        Fill::Image(i) => Some(i),
-                        _ => None,
+            Some(s) => {
+                let texture_id = texture.as_ref().map_or(0, |t| t.id());
+                if rev.set(
+                    slot,
+                    Named {
+                        key: s.key,
+                        view: view.clone(),
+                        unordered,
+                        texture_id,
+                        image: match filled {
+                            Fill::Image(i) => Some(i),
+                            _ => None,
+                        },
                     },
-                },
-            ),
+                ) {
+                    named = Some((s.key, texture_id));
+                }
+            }
             None => {
                 rev.remove(slot);
             }
@@ -1743,8 +1768,13 @@ pub(crate) fn texture_view(_b: &Backend, _slot: u32, _view: &View, _unordered: b
         // Slots of this texture that waited for it are filled now.
         let adopt = matches!(filled, Fill::Image(_))
             && source.as_ref().is_some_and(|s| rev.has_pending(&s.key));
-        (filled, adopt)
+        (filled, adopt, named)
     };
+    // WP-M28: the reverse map's lock is let go; the texture may be stale (no
+    // slot named it until this write).
+    if let Some((key, id)) = named {
+        crate::vk_tex::on_named(key, id);
+    }
     if let Some(o) = old {
         b.engine.unpin(o);
     }
@@ -1771,6 +1801,7 @@ pub(crate) fn repoint(key: TexKey, t: &VkTexture) {
     let Some(b) = active() else { return };
     let mut old = Vec::new();
     let mut rewritten = 0u64;
+    let mut moved = false;
     {
         let mut rev = rev();
         let slots = rev.slots_of(&key);
@@ -1779,6 +1810,10 @@ pub(crate) fn repoint(key: TexKey, t: &VkTexture) {
         }
         // The key is `t`'s from here (its slots are not another texture's).
         if let Some(ent) = rev.by_key.get_mut(&key) {
+            // WP-M28: slots written for want of a texture (id 0), or for
+            // another one, move to `t`: a naming. A swap of the same texture
+            // is not.
+            moved = ent.id != t.id();
             ent.id = t.id();
         }
         for slot in slots {
@@ -1805,6 +1840,10 @@ pub(crate) fn repoint(key: TexKey, t: &VkTexture) {
             }
             rewritten += 1;
         }
+    }
+    // WP-M28: after the reverse map's lock.
+    if moved {
+        crate::vk_tex::on_named(key, t.id());
     }
     for o in old {
         b.engine.unpin(o);
@@ -2096,8 +2135,11 @@ pub(crate) fn copy_views(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
         b.engine.unpin(r);
     }
     b.strides.copy_slots(to, from, count_);
+    let mut named = Vec::new();
     if let Some(map) = texture_map.as_mut() {
-        for op in map.copy(to, from, count_) {
+        let (ops, first_named) = map.copy(to, from, count_);
+        named = first_named;
+        for op in ops {
             match op {
                 IndexOp::Note(image, slot, kind) => b.views.note_slot(image, slot, kind),
                 IndexOp::Clear(slot) => b.views.slot_cleared(slot),
@@ -2105,6 +2147,11 @@ pub(crate) fn copy_views(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
         }
     }
     drop(texture_map);
+    // WP-M28: the copy named these textures for the first time (the map's
+    // lock is let go).
+    for (key, id) in named {
+        crate::vk_tex::on_named(key, id);
+    }
     // The slots' kinds and last seen records follow (the bytes are the same).
     let kinds: Vec<u8> = t.kinds[first..first + n]
         .iter()
@@ -3240,7 +3287,7 @@ mod tests {
         let mut rev = Rev::default();
         rev.set(10, named(0xa0, 1, Some(5), false));
         rev.set(11, named(0xb0, 2, Some(6), true));
-        let ops = rev.copy(20, 10, 2);
+        let ops = rev.copy(20, 10, 2).0;
         assert_eq!(
             ops,
             vec![
@@ -3255,15 +3302,15 @@ mod tests {
         assert_eq!(rev.slots_of(&a), vec![10, 11, 20]);
         assert_eq!(rev.slots_of(&b), vec![12, 21]);
         // A destination that held a texture and whose source holds none is let go of.
-        let ops = rev.copy(20, 40, 2);
+        let ops = rev.copy(20, 40, 2).0;
         assert_eq!(ops, vec![IndexOp::Clear(20), IndexOp::Clear(21)]);
         assert_eq!(rev.slots_of(&a), vec![10, 11]);
         assert_eq!(rev.slots_of(&b), vec![12]);
         // Copying nothing from nothing does nothing.
-        assert!(rev.copy(100, 200, 5).is_empty());
+        assert!(rev.copy(100, 200, 5).0.is_empty());
         // A pending source copies as pending: its destination clears the index.
         rev.set(30, named(0xa0, 0, None, false));
-        assert_eq!(rev.copy(31, 30, 1), vec![IndexOp::Clear(31)]);
+        assert_eq!(rev.copy(31, 30, 1).0, vec![IndexOp::Clear(31)]);
         assert!(rev.has_pending(&a));
         // A released key's slots all go at once.
         assert_eq!(rev.drop_key(&a), 4);
@@ -3295,6 +3342,71 @@ mod tests {
         rev.remove(11);
         assert_eq!(rev.counts(&[(a, 1)]), vec![0]);
         assert!(rev.counts(&[]).is_empty());
+    }
+
+    /// WP-M28: `set` says when a write gives a texture its first name (the
+    /// caller then tells `vk_tex::on_named`, outside the map's lock).
+    #[test]
+    fn vk_cpu_rev_set_reports_the_first_name_of_a_texture() {
+        let mut rev = Rev::default();
+        // A first slot names the texture; a second slot of it, and a rewrite
+        // of a slot with the same texture, do not.
+        assert!(rev.set(10, named(0xa0, 1, Some(5), false)));
+        assert!(!rev.set(11, named(0xa0, 1, Some(5), true)));
+        assert!(!rev.set(10, named(0xa0, 1, Some(5), false)));
+        // Another key is its own.
+        assert!(rev.set(12, named(0xb0, 2, Some(6), false)));
+        assert!(!rev.set(12, named(0xb0, 2, Some(6), false)));
+        // A slot that waits for a texture (id 0) names none.
+        assert!(!rev.set(20, named(0xc0, 0, None, false)));
+        // Another texture of a key (a re-creation under the same key) is
+        // named by its first slot, and the slots of the one that went are gone.
+        assert!(rev.set(13, named(0xa0, 9, Some(7), false)));
+        assert_eq!(rev.slots_of(&TexKey::Resource(0xa0)), vec![13]);
+        assert!(!rev.set(14, named(0xa0, 9, Some(7), false)));
+        // A texture whose last slot was taken away (a null written over it)
+        // is named again by the next write.
+        rev.remove(13);
+        rev.remove(14);
+        assert!(rev.set(15, named(0xa0, 9, Some(7), false)));
+        // A slot taken from one texture by another (12 was b's only slot): a
+        // already has a name, so it is not new; b has none left and is named
+        // again by its next write.
+        assert!(!rev.set(12, named(0xa0, 9, Some(7), false)));
+        assert!(rev.set(16, named(0xb0, 2, Some(6), false)));
+        // The same texture of a key the map knows as waiting (id 0): its
+        // slots are counted as names, so the texture's own write is not new.
+        assert!(!rev.set(21, named(0xc0, 5, Some(8), false)));
+    }
+
+    /// WP-M28: a copy reports the textures it names for the first time. A
+    /// copy's sources already name theirs, so a plain copy reports none; one
+    /// whose run overlaps itself and overwrites a texture's only slot names it
+    /// again at its new slot.
+    #[test]
+    fn vk_cpu_rev_copy_reports_the_textures_it_names_first() {
+        let (a, b) = (TexKey::Resource(0xa0), TexKey::Resource(0xb0));
+        let mut rev = Rev::default();
+        rev.set(10, named(0xa0, 1, Some(5), false));
+        rev.set(11, named(0xb0, 2, Some(6), true));
+        let (ops, first) = rev.copy(20, 10, 2);
+        assert_eq!(ops.len(), 2);
+        assert!(first.is_empty(), "both were named already: {first:?}");
+        assert_eq!(rev.slots_of(&a), vec![10, 20]);
+        // Nothing copied, nothing reported.
+        assert!(rev.copy(100, 200, 5).1.is_empty());
+        // 10, 11 go to 11, 12: slot 11 of texture b is taken by a, and b's
+        // copy lands at 12 (slot 21 still names b: not new).
+        let (_, first) = rev.copy(11, 10, 2);
+        assert!(first.is_empty(), "{first:?}");
+        // With no other slot, b's copy to 12 is its first name again.
+        let mut rev = Rev::default();
+        rev.set(10, named(0xa0, 1, Some(5), false));
+        rev.set(11, named(0xb0, 2, Some(6), true));
+        let (_, first) = rev.copy(11, 10, 2);
+        assert_eq!(first, vec![(b, 2)]);
+        assert_eq!(rev.slots_of(&a), vec![10, 11]);
+        assert_eq!(rev.slots_of(&b), vec![12]);
     }
 
     // ---- through the vtables, on the card ----

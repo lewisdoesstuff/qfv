@@ -601,6 +601,11 @@ fn texture_of(resource: This) -> Option<Arc<VkTexture>> {
         )
         .map_err(|e| tracing::warn!(error = ?e, "vk: no texture for a present"))
         .ok()
+        .inspect(|t| {
+            // WP-M28: a presented texture is read with no heap slot to say
+            // so: it never goes stale.
+            t.note_copy_src();
+        })
 }
 
 /// The source's level-0 extent.
