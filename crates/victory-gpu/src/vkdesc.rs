@@ -112,9 +112,19 @@ pub(crate) struct Counts {
     /// Records that are no view of their heap's kind (a sampler in the view
     /// heap, a view in the sampler heap).
     pub unsupported: u64,
+    /// r1s (run 1137: title records the mirror never wrote, even after the
+    /// sync): records of ours that name no view, by why. A slot that never
+    /// held anything is left as it is for them (zero bytes, which is not a
+    /// null for every kind): an entry whose generation went, a placed view
+    /// whose shape is unknown, another kind.
+    pub gone_entries: u64,
+    pub unknown_shapes: u64,
+    pub other_kinds: u64,
+    /// Nonzero records that are not ours (no `VIEW_TAG`).
+    pub not_ours: u64,
 }
 
-const N: usize = 12;
+const N: usize = 16;
 static COUNTS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 const WRITTEN: usize = 0;
 const NULLS: usize = 1;
@@ -128,6 +138,10 @@ const EXTRA_HEAPS: usize = 8;
 const UNTRACKED_HEAPS: usize = 9;
 const REFUSED: usize = 10;
 const UNSUPPORTED: usize = 11;
+const GONE_ENTRIES: usize = 12;
+const UNKNOWN_SHAPES: usize = 13;
+const OTHER_KINDS: usize = 14;
+const NOT_OURS: usize = 15;
 
 fn count(which: usize, n: u64) {
     COUNTS[which].fetch_add(n, Relaxed);
@@ -149,6 +163,62 @@ pub(crate) fn counts() -> Counts {
         untracked_heaps: c(UNTRACKED_HEAPS),
         refused: c(REFUSED),
         unsupported: c(UNSUPPORTED),
+        gone_entries: c(GONE_ENTRIES),
+        unknown_shapes: c(UNKNOWN_SHAPES),
+        other_kinds: c(OTHER_KINDS),
+        not_ours: c(NOT_OURS),
+    }
+}
+
+/// Why record words `words` name no view (r1s), `None` if they name one.
+/// The kind is the generation word's top two bits (`descriptor.rs`:
+/// 0 an entry, 1 a constant, 2 a placed view).
+pub(crate) fn no_view_why(words: [u32; 3]) -> Option<&'static str> {
+    if words == [0; 3] {
+        return Some("zero");
+    }
+    if words[0] != crate::descriptor::VIEW_TAG {
+        return Some("not ours");
+    }
+    if crate::descriptor::view_of_words(words).is_some() {
+        return None;
+    }
+    Some(match words[2] >> 30 {
+        0 => "gone entry",
+        2 => "unknown shape",
+        _ => "other kind",
+    })
+}
+
+fn count_no_view(words: [u32; 3]) {
+    match no_view_why(words) {
+        Some("gone entry") => count(GONE_ENTRIES, 1),
+        Some("unknown shape") => count(UNKNOWN_SHAPES, 1),
+        Some("other kind") => count(OTHER_KINDS, 1),
+        Some("not ours") => count(NOT_OURS, 1),
+        _ => {}
+    }
+}
+
+/// r1s: why the view-heap slot `index`, whose title record is `record`, is
+/// not written by the mirror: the record names no view (and why), or it
+/// names one but the slot's last-seen record is this one (mirrored as
+/// nothing before, never retried), or neither (the sync never saw it).
+pub(crate) fn unwritten_why(index: u32, record: &[u8]) -> &'static str {
+    let Some(words) = words_of(record) else {
+        return "short";
+    };
+    if let Some(why) = no_view_why(words) {
+        return why;
+    }
+    let seen = table(false)
+        .seen
+        .get(index as usize)
+        .is_some_and(|s| s.load(Relaxed) == fingerprint(words));
+    if seen {
+        "seen as nothing"
+    } else {
+        "not synced"
     }
 }
 
@@ -720,6 +790,9 @@ pub(crate) fn mirror_words(heap: &Heap, index: u32, words: [u32; 3]) {
         return;
     }
     let view = crate::descriptor::view_of_words(words);
+    if view.is_none() {
+        count_no_view(words);
+    }
     if samplers {
         write_sampler(b, index, view);
     } else {
@@ -2012,6 +2085,28 @@ mod tests {
     // D3D12_SAMPLER_DESC: 0x55 is the anisotropic filter, bit 7 a comparison
     // sampler.
     #[test]
+    fn vk_cpu_records_that_name_no_view_say_why() {
+        // r1s (run 1137): a title record the mirror leaves unwritten is named by why.
+        let tag = crate::descriptor::VIEW_TAG;
+        assert_eq!(no_view_why([0; 3]), Some("zero"));
+        assert_eq!(no_view_why([0x1234_5678, 1, 2]), Some("not ours"));
+        // An entry far past any made, generation 7: gone.
+        assert_eq!(no_view_why([tag, 0x0FFF_FFFF, 7]), Some("gone entry"));
+        // A placed view (kind 2) with a shape index no view registered.
+        assert_eq!(
+            no_view_why([tag, 0, (2 << 30) | 0x3FFF_FF00]),
+            Some("unknown shape")
+        );
+        assert_eq!(no_view_why([tag, 0, 3 << 30]), Some("other kind"));
+        // A constant (kind 1) always names a view.
+        assert_eq!(no_view_why([tag, 0x1000, (1 << 30) | 0x100]), None);
+        let mut r = [0u8; 32];
+        r[..4].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        assert_eq!(unwritten_why(5, &r), "not ours");
+        assert_eq!(unwritten_why(5, &r[..8]), "short");
+    }
+
+    #[test]
     fn vk_cpu_d3d_sampler_words_decode() {
         let mut w = [0u32; 13];
         w[0] = 0x55;
@@ -3247,6 +3342,10 @@ mod tests {
             untracked_heaps: n.untracked_heaps - before.untracked_heaps,
             refused: n.refused - before.refused,
             unsupported: n.unsupported - before.unsupported,
+            gone_entries: n.gone_entries - before.gone_entries,
+            unknown_shapes: n.unknown_shapes - before.unknown_shapes,
+            other_kinds: n.other_kinds - before.other_kinds,
+            not_ours: n.not_ours - before.not_ours,
         }
     }
 
