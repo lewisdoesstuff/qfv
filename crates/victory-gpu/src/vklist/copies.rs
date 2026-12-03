@@ -1416,6 +1416,7 @@ impl Open<'_> {
             return Ok(());
         }
         let m = self.target(record.resource, record.words(), true)?;
+        super::say_depth_target("clear", &m);
         let cut = clamp_rects(rects, m.extent);
         if !rects.is_empty() && cut.is_empty() {
             return Err(Why::Empty);

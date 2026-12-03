@@ -481,6 +481,20 @@ fn make(
     // SAFETY: `swapchain` was just made and is live.
     let images = unsafe { loader.get_swapchain_images(swapchain) }
         .map_err(|r| Error::vk("vkGetSwapchainImagesKHR", r))?;
+    // r1w (main, run 1148's flicker): what the swapchain is.
+    eprintln!(
+        "victory-vk: swapchain made: {} images (asked {count}; the surface's min {} max {}), {:?} {:?}, {:?}, extent {}x{} (asked {}x{}), vsync {vsync}",
+        images.len(),
+        caps.min_image_count,
+        caps.max_image_count,
+        format.format,
+        format.color_space,
+        mode,
+        extent.width,
+        extent.height,
+        want.width,
+        want.height,
+    );
     Ok(Made {
         swapchain,
         images,
