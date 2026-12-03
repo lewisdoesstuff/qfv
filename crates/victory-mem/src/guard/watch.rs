@@ -221,6 +221,9 @@ pub struct CpuWatchCounters {
     pub claimed: u64,
     /// Maps and unmaps that changed a page under a watch.
     pub remaps: u64,
+    /// CPU-watch units made dirty because their page was fetched back from
+    /// the card (its bytes are the card's: B2).
+    pub card_refreshed: u64,
 }
 
 /// Exact counters of the texture-source guards (WP-M20b; the frame log).
@@ -517,6 +520,40 @@ impl WatchSet {
             self.tc.units_opened += u64::from(open.count_ones());
         }
         open & !at
+    }
+
+    /// `page` was fetched back from the card (`GuardTable::finish_fetch`):
+    /// every unit of it is armed again, as [`rearmed`](Self::rearmed), and
+    /// its bytes are the card's now, so each CPU-watch unit on it is dirty
+    /// for the next take (B2, Neon's review 12-03: a card write into a
+    /// watched descriptor heap page was fetched back but never reported, so
+    /// the mirror kept the old records). Counted in `card_refreshed`.
+    pub(super) fn fetched(&mut self, page: PhysPage) {
+        if self.links.is_empty() {
+            return;
+        }
+        let Some(links) = self.links.get(&page) else {
+            return;
+        };
+        let mut refreshed = 0u64;
+        for l in links {
+            let Some(w) = self.watches.get_mut(&l.watch) else {
+                continue;
+            };
+            let Some(s) = w.span(l.va) else {
+                continue;
+            };
+            let cpu = w.tex.is_none();
+            for k in 0..s.n {
+                let i = s.first + k as usize;
+                w.units[i].flags &= !OPEN;
+                if cpu {
+                    w.mark_dirty(i);
+                    refreshed += 1;
+                }
+            }
+        }
+        self.c.card_refreshed += refreshed;
     }
 
     /// Units `mask` of `page` were armed by someone else (a push's re-arm,
