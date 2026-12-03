@@ -2759,6 +2759,10 @@ impl Args<'_> {
             if !crate::vk_mempath::on() {
                 return Err(Skip::MemoryPath);
             }
+            crate::vk_mempath::name_for_directory(
+                snap,
+                &crate::vk_mempath::named_addresses(self.roots),
+            );
             Some(crate::vk_mempath::ready(self.b, snap).ok_or(Skip::MemoryPath)?)
             // (`ready` may bind arenas into `snap`: mp3b.)
         } else {

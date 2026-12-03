@@ -59,6 +59,8 @@ struct State {
     viewed: u32,
     /// The AddrTable the directory was filled from.
     seen: Option<Arc<AddrTable>>,
+    /// The generation of the named ranges it was filled with.
+    named_gen: u64,
     /// The frame the faults were last read in.
     frame: u64,
 }
@@ -221,6 +223,7 @@ impl State {
             windows: Windows::new(range),
             viewed: 0,
             seen: None,
+            named_gen: 0,
             frame: u64::MAX,
         })
     }
@@ -236,7 +239,14 @@ impl State {
         // the path's reads give 0 and its stores drop, as D3D12 mostly does.
         static EMPTY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let empty = *EMPTY.get_or_init(|| std::env::var("VICTORY_VK_MEMORY_EMPTY").is_ok_and(|v| v == "1"));
-        let homes = if empty { Vec::new() } else { table.homes() };
+        let homes = if empty {
+            Vec::new()
+        } else if dir_named() {
+            named_homes(table)
+        } else {
+            table.homes()
+        };
+        self.named_gen = DIR_NAMED.lock().unwrap_or_else(|e| e.into_inner()).1;
         let st: FillStats = fill(dir, &homes, |a| table.arena_size(a), &mut self.windows);
         COUNTS[FILLS].fetch_add(1, Relaxed);
         let _ = FIRST_FILL.compare_exchange(u64::MAX, crate::frame::current(), Relaxed, Relaxed);
@@ -323,7 +333,8 @@ pub(crate) fn ready(b: &Backend, table: &mut Arc<AddrTable>) -> Option<Ready> {
         s.frame = frame;
         s.take_faults();
     }
-    if !s.seen.as_ref().is_some_and(|t| Arc::ptr_eq(t, table)) {
+    let generation = DIR_NAMED.lock().unwrap_or_else(|e| e.into_inner()).1;
+    if !s.seen.as_ref().is_some_and(|t| Arc::ptr_eq(t, table)) || s.named_gen != generation {
         s.refill(b, table);
     }
     COUNTS[BOUND].fetch_add(1, Relaxed);
@@ -421,6 +432,75 @@ pub(crate) fn written_windows(table: &AddrTable, addresses: &[u64]) -> Vec<Range
         }
     }
     merged
+}
+
+/// `VICTORY_VK_MEMORY_DIR`: `named` (default since main 12-03) or `all`.
+/// D3D12's directory holds only the copies root arguments named (`memory.rs`:
+/// a title buffer's copy, or the 4 MiB window outside buffers, and the next
+/// window); pages nothing named read 0. vk's held every home, so the title's
+/// ray walks (shader b48d48f8304e5bd3) followed stale pointers in structures
+/// the builder (off) never rebuilt: device lost on a read of unbacked memory
+/// (runs 1218, 1220, 1223); run 1221, an empty directory, ran clean.
+fn dir_named() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_MEMORY_DIR").as_deref() != Ok("all"))
+}
+
+/// The named ranges (merged, sorted) and their generation (bumped on growth).
+static DIR_NAMED: Mutex<(Vec<Range>, u64)> = Mutex::new((Vec::new(), 0));
+
+/// Before a call of the path: what its root arguments name joins the
+/// directory (`ready` then refills it), as D3D12 makes it ready before the
+/// dispatch. Ranges only ever join.
+pub(crate) fn name_for_directory(table: &AddrTable, addresses: &[u64]) {
+    if !dir_named() || addresses.is_empty() {
+        return;
+    }
+    let mut add = written_windows(table, addresses);
+    for &a in addresses {
+        if let Some((s, len)) = crate::shadow::extent(a) {
+            add.push(Range { start: s, end: s + len });
+        }
+    }
+    if add.is_empty() {
+        return;
+    }
+    let mut g = DIR_NAMED.lock().unwrap_or_else(|e| e.into_inner());
+    let covered = |r: &Range, have: &[Range]| {
+        let i = have.partition_point(|h| h.end <= r.start);
+        have.get(i).is_some_and(|h| h.start <= r.start && h.end >= r.end)
+    };
+    if add.iter().all(|r| covered(r, &g.0)) {
+        return;
+    }
+    let mut all = std::mem::take(&mut g.0);
+    all.extend(add);
+    all.sort_by_key(|r| r.start);
+    let mut merged: Vec<Range> = Vec::with_capacity(all.len());
+    for r in all {
+        match merged.last_mut() {
+            Some(m) if r.start <= m.end => m.end = m.end.max(r.end),
+            _ => merged.push(r),
+        }
+    }
+    g.0 = merged;
+    g.1 += 1;
+}
+
+/// The homes cut to the named ranges, as `fill` takes them.
+fn named_homes(table: &AddrTable) -> Vec<(Range, victory_mem::ArenaId, u64)> {
+    let named = DIR_NAMED.lock().unwrap_or_else(|e| e.into_inner()).0.clone();
+    let mut out = Vec::new();
+    for r in named {
+        for (hr, h) in table.ranges().overlapping(r) {
+            let start = hr.start.max(r.start);
+            let end = hr.end.min(r.end);
+            if start < end {
+                out.push((Range { start, end }, h.arena, h.offset + (start - hr.start)));
+            }
+        }
+    }
+    out
 }
 
 /// Counts phase 1's named windows.
