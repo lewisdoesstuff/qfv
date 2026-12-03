@@ -2895,8 +2895,26 @@ impl Args<'_> {
         } else {
             r.room
         };
+        // Main 12-03 (run 1216: root views named 26 GB of distinct title
+        // pages, each to its buffer's or home's end; the sparse pool backs
+        // every named page on the card, D3D12's copies are system memory). A
+        // CBV is at most 64 KiB (D3D12's `draw::root_view` clamps it too);
+        // `VICTORY_VK_ROOT_VIEW_MB=n` caps a root SRV or UAV (unset: no cap).
+        let known = crate::shadow::extent(address).is_some();
+        let left = match kind {
+            RootViewKind::Cbv => left.min(1 << 16),
+            _ => left.min(root_view_cap()),
+        };
         let named = Range::new(address, left);
-        rec.note_named_as(named, "root-view");
+        let site = match (kind, known) {
+            (RootViewKind::Cbv, true) => "root-cbv",
+            (RootViewKind::Cbv, false) => "root-cbv-unknown",
+            (RootViewKind::Srv, true) => "root-srv",
+            (RootViewKind::Srv, false) => "root-srv-unknown",
+            (RootViewKind::Uav, true) => "root-uav",
+            (RootViewKind::Uav, false) => "root-uav-unknown",
+        };
+        rec.note_named_as(named, site);
         // Main 12-03 (Neon review item 2): root SRV/UAVs below
         // minStorageBufferOffsetAlignment (16) when the shader adds no bias.
         if at % 16 != 0 && !matches!(kind, RootViewKind::Cbv) {
@@ -2952,6 +2970,18 @@ impl Args<'_> {
             }
         }
     }
+}
+
+/// `VICTORY_VK_ROOT_VIEW_MB=n`: the most a root SRV or UAV names (and so
+/// backs on the card); unset, no cap.
+fn root_view_cap() -> u64 {
+    static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("VICTORY_VK_ROOT_VIEW_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(u64::MAX, |mb| mb << 20)
+    })
 }
 
 /// `VICTORY_VK_ROOT_BY_BUFFER` (on; `=0` off): a root view is named and
