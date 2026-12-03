@@ -154,6 +154,90 @@ struct CopyOp {
     len: u64,
 }
 
+/// The budget's reclaim of cold class B pages (main 12-03, run 1190: nothing
+/// called `Engine::reclaim_sections`, so the pool kept every page the card
+/// ever named: 0.2 to 6.9 GB in 420 frames, device use 18.9 GB of a 16 GB
+/// budget, frames of 0.5-1.2 s and a lost surface).
+///
+/// At most every 250 ms: above the high watermark (`VICTORY_VK_RES_HIGH`,
+/// default 92 % of the budget), pages not named for `VICTORY_VK_COLD_FRAMES`
+/// frames (default 30) and owned by the CPU lose their backing, down to the
+/// low watermark (default 85 %), at most `VICTORY_VK_RECLAIM_MB` (default
+/// 512) a time. Card-owned cold pages are left (they need a copy-back first;
+/// counted). `VICTORY_VK_RECLAIM=0` turns it off.
+///
+/// Freed backings go to the pool's free list, not back to the driver, so
+/// device use does not fall: nothing is taken while the free list (`pool_free`
+/// bytes) still holds a reclaim's worth, else every cold page would go.
+fn reclaim_cold(
+    engine: &victory_mem::Engine,
+    dev: &Device,
+    frame: u32,
+    pool_free: u64,
+) -> Vec<(PhysPage, Backing)> {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    struct Cfg {
+        on: bool,
+        marks: victory_mem::Watermarks,
+        frames: u32,
+        max_pages: usize,
+    }
+    static CFG: OnceLock<Cfg> = OnceLock::new();
+    static START: OnceLock<Instant> = OnceLock::new();
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    static PAGES: AtomicU64 = AtomicU64::new(0);
+    static CARD_LEFT: AtomicU64 = AtomicU64::new(0);
+    let cfg = CFG.get_or_init(|| {
+        let get = |k: &str| std::env::var(k).ok();
+        let num = |k: &str, d: u64| get(k).and_then(|v| v.trim().parse().ok()).unwrap_or(d);
+        Cfg {
+            on: get("VICTORY_VK_RECLAIM").is_none_or(|v| v != "0"),
+            marks: victory_mem::Watermarks::from_percent(
+                get("VICTORY_VK_RES_HIGH").as_deref(),
+                get("VICTORY_VK_RES_LOW").as_deref(),
+            ),
+            frames: num("VICTORY_VK_COLD_FRAMES", 30) as u32,
+            max_pages: ((num("VICTORY_VK_RECLAIM_MB", 512) << 20) / PAGE).max(1) as usize,
+        }
+    });
+    if !cfg.on || pool_free >= (cfg.max_pages as u64 * PAGE) / 2 {
+        return Vec::new();
+    }
+    let now_ms = START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1;
+    let last = LAST_MS.load(Ordering::Relaxed);
+    if last != 0 && now_ms.saturating_sub(last) < 250 {
+        return Vec::new();
+    }
+    if LAST_MS
+        .compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return Vec::new();
+    }
+    let b = super::budget(dev);
+    if b.device_budget == 0 || b.device_fill() <= cfg.marks.high {
+        return Vec::new();
+    }
+    let r = b.reclaim(cfg.marks.low, u64::MAX, 0);
+    let want = (r.section_bytes / PAGE).clamp(1, cfg.max_pages as u64) as usize;
+    let (freed, card) = engine.reclaim_sections(frame, cfg.frames, want);
+    let total = PAGES.fetch_add(freed.len() as u64, Ordering::Relaxed) + freed.len() as u64;
+    let card_total = CARD_LEFT.fetch_add(card.len() as u64, Ordering::Relaxed) + card.len() as u64;
+    tracing::info!(
+        frame,
+        usage_mb = b.device_usage >> 20,
+        budget_mb = b.device_budget >> 20,
+        want,
+        freed = freed.len(),
+        card_owned_left = card.len(),
+        total_freed_mb = (total * PAGE) >> 20,
+        card_total,
+        "vk memory path: budget reclaim of cold pages"
+    );
+    freed
+}
+
 /// The engine, staging ring and sparse pool, as the release uses them.
 pub struct MemRelease {
     engine: Arc<victory_mem::Engine>,
@@ -378,6 +462,10 @@ impl MemRelease {
         let engine = &*self.engine;
         let named: Vec<Range> = lists.iter().flat_map(|l| l.named.iter().copied()).collect();
         let plan = engine.begin_submission(frame, &named);
+        // The budget's reclaim, before the binds are taken so its zero binds
+        // go out in this release and its backings are freed at its epoch.
+        let pool_free = lock_pool(&self.sparse).bytes().1;
+        let reclaimed = reclaim_cold(engine, dev, frame, pool_free);
         let mut counters = MemCounters {
             refused_runs: plan.push.refused.len() as u64,
             homeless_writes: plan.homeless.len() as u64,
@@ -582,7 +670,12 @@ impl MemRelease {
             zeros,
             tickets: sink.tickets,
             overflow: sink.overflow,
-            free: plan.free.into_iter().map(|(_, b)| b).collect(),
+            free: plan
+                .free
+                .into_iter()
+                .chain(reclaimed)
+                .map(|(_, b)| b)
+                .collect(),
             claims,
         })
     }
