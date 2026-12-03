@@ -1289,7 +1289,7 @@ impl Side {
                 return;
             }
         };
-        let pipe = match wait_ticket(b, ticket) {
+        let pipe = match wait_ticket_kind(b, ticket, true) {
             Ok(p) => p,
             Err(Wait::Failed(why)) => {
                 if rect {
@@ -2934,9 +2934,29 @@ enum Wait {
 /// The pipeline of `ticket`, waited for up to [`TICKET_LIMIT`] and within
 /// the thread's [`WaitBudget`].
 fn wait_ticket(b: &Backend, ticket: Ticket) -> Result<Pipeline, Wait> {
+    wait_ticket_kind(b, ticket, false)
+}
+
+/// `VICTORY_VK_GFX_WAIT_MS=n` (main 12-03, run 1182): a draw waits at most
+/// n ms for its pipeline, then is skipped (a missing draw for a frame); a
+/// dispatch keeps the thread's budget (its output may be read by the title).
+fn gfx_wait_limit() -> Option<Duration> {
+    static L: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    *L.get_or_init(|| {
+        std::env::var("VICTORY_VK_GFX_WAIT_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(Duration::from_millis)
+    })
+}
+
+fn wait_ticket_kind(b: &Backend, ticket: Ticket, graphics: bool) -> Result<Pipeline, Wait> {
     let start = Instant::now();
     let mut budget = BUDGET.get().unwrap_or_else(|| WaitBudget::new(start));
-    let limit = budget.allowed(start);
+    let mut limit = budget.allowed(start);
+    if graphics && let Some(g) = gfx_wait_limit() {
+        limit = limit.min(g);
+    }
     let r = wait_ticket_for(b, ticket, start, limit);
     budget.spend(start.elapsed());
     BUDGET.set(Some(budget));
