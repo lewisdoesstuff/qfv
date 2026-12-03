@@ -15,8 +15,9 @@
 //! the others and y with the other; the fourth vertex lies opposite it,
 //! `a + b - corner` for the position and every float output. That holds
 //! for three vertices with one positive w (then it is the same in clip
-//! space and on the screen, whatever the interpolation mode); three that
-//! differ in w, or are not such corners, stay the triangle they make.
+//! space and on the screen, whatever the interpolation mode). Three
+//! vertices with no such corner (a turned or skewed rectangle) take the
+//! second as the corner, `v0 + v2 - v1`, as the CPU expansion does.
 //!
 //! Flat values are the first vertex's: both triangles start with it (the
 //! halves on either side of the diagonal through it, turning as the three
@@ -171,6 +172,15 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
         }
         corner.push(here);
     }
+    // No vertex shares x and y with the others: a rectangle turned or
+    // skewed on the screen (the title's tilted loading-screen panels, run
+    // 1159's video). The hardware still completes it as a parallelogram
+    // with the second vertex as the corner, `v0 + v2 - v1`, which is what
+    // the CPU expansion (`victory_gpu::primitive::expand_rects`) and so the
+    // D3D12 picture do. Leaving it one triangle drew half of each panel.
+    let first_or_third = either(&mut s, corner[0], corner[2]);
+    let neither = not(&mut s, first_or_third);
+    corner[1] = either(&mut s, corner[1], neither);
 
     // What the six emitted vertices carry: [element][column][vertex].
     let mut emitted: Vec<Vec<[V; 6]>> = Vec::new();
@@ -480,5 +490,40 @@ mod tests {
                 "{name}: only {missing} texels need the stage"
             );
         }
+
+        // A turned rectangle (a diamond): no vertex shares x and y with the
+        // others, so the second is the corner and the fourth is
+        // `v0 + v2 - v1` = (1, 0). Every texel inside the diamond is drawn,
+        // the right half (the fourth corner's) included.
+        let vertices = [(0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)].map(vertex).concat();
+        let pso = host
+            .pipeline_with_gs(&root, &vs.dxil, Some(&gs[..]), &ps.dxil)
+            .unwrap();
+        let d = Draw {
+            roots: Vec::new(),
+            textures: &[],
+            samplers: &[],
+            vertices: &vertices,
+            stride: 32,
+            size: (8, 8),
+            mesh_groups: 0,
+        };
+        let turned = host.draw(&root, &pso, &d).unwrap();
+        let mut right = 0;
+        for (i, texel) in turned.iter().enumerate() {
+            let (x, y) = ((i % 8) as f32, (i / 8) as f32);
+            let want = [(x + 0.5) / 4.0 - 1.0, 1.0 - (y + 0.5) / 4.0, 0.0, 1.0];
+            if want[0].abs() + want[1].abs() > 0.9 {
+                continue;
+            }
+            assert!(
+                texel.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-4),
+                "turned: texel {i} is {texel:?}, not {want:?}"
+            );
+            if want[0] > 0.0 {
+                right += 1;
+            }
+        }
+        assert!(right >= 8, "turned: only {right} texels in the fourth corner's half");
     }
 }
