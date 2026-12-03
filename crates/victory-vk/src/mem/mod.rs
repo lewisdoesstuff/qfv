@@ -22,6 +22,7 @@ pub mod bar;
 pub mod coalesce;
 pub mod copyback;
 pub mod host_import;
+pub mod hostmem;
 pub mod image_arena;
 pub mod release;
 pub mod residency;

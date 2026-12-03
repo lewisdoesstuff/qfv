@@ -228,6 +228,7 @@ impl Sink<'_> {
             );
             match made {
                 Ok(b) => {
+                    super::hostmem::overflow(b.size);
                     self.overflow.push(b);
                     self.spill = Some((self.overflow.len() - 1, 0));
                 }
@@ -650,6 +651,9 @@ impl MemRelease {
                 commit_at,
                 Box::new(move || {
                     for b in &bufs {
+                        if !b.mapped.is_null() {
+                            super::hostmem::host_buf(b.size, false);
+                        }
                         // SAFETY: the epoch passed, so the card is done with
                         // the buffer; nothing else holds it.
                         unsafe {

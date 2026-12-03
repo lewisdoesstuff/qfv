@@ -807,12 +807,14 @@ thread_local! {
 /// only what `f` puts there is read back).
 fn with_scratch<R>(len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
     let mut v = SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    crate::mem::hostmem::scratch_taken(v.capacity());
     if v.len() < len {
         // Zeroed pages the OS hands out lazily: only touched bytes cost.
         v = vec![0u8; len];
     }
     let r = f(&mut v[..len]);
     if v.len() <= SCRATCH_KEEP {
+        crate::mem::hostmem::scratch_kept(v.capacity());
         SCRATCH.with(|s| *s.borrow_mut() = v);
     }
     r

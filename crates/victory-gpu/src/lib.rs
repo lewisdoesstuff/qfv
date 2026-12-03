@@ -230,6 +230,11 @@ mod vk_arenas;
 #[cfg(all(windows, feature = "vk"))]
 #[cfg_attr(not(test), allow(dead_code))]
 mod vk_heap;
+// The host-memory line of the vk memory side, once a minute (WP-M21,
+// vk-mem).
+#[cfg(all(windows, feature = "vk"))]
+#[cfg_attr(not(test), allow(dead_code))]
+mod vk_hostmem;
 // Textures of the Vulkan backend: conversion, table, retire, release hook
 // (P2b, vk-mem).
 #[cfg(all(windows, feature = "vk"))]

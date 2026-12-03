@@ -2475,6 +2475,7 @@ pub fn title_entry() {
         // WP-M20e: the overlapped reads that have completed since: their
         // writes end here (no backend lock is held at a title entry point).
         crate::kernel_writes::reap_done();
+        crate::vk_hostmem::tick();
     }
 }
 

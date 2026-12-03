@@ -1178,6 +1178,12 @@ impl Later for GlobalLater {
 
 static GLOBAL: OnceLock<Heap> = OnceLock::new();
 
+/// The global heap's counters now; zeros if it was never made (it is not
+/// made by asking, `vk_hostmem`'s minute line).
+pub(crate) fn counters_now() -> HeapCounters {
+    GLOBAL.get().map(Heap::counters).unwrap_or_default()
+}
+
 /// The process-global heap, over the real address space and the backend's
 /// `Retire`. Made on first use (a region is reserved on its first block).
 pub(crate) fn global() -> &'static Heap {

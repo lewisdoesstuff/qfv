@@ -212,6 +212,7 @@ impl StagingRing {
         let address = unsafe {
             d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer))
         };
+        super::hostmem::staging_slab(dir_index(dir), self.slab, true);
         Ok(Buf {
             buffer,
             memory,
@@ -219,6 +220,17 @@ impl StagingRing {
             address,
             size: self.slab,
         })
+    }
+
+    /// Bytes the ring may hold in one direction: `slab × max_slabs` (both
+    /// directions together are twice this).
+    pub fn capacity_per_direction(&self) -> u64 {
+        self.slab * u64::from(self.max_slabs)
+    }
+
+    /// Publishes the in-use figures to the host-memory counters.
+    fn publish(in_use: &[u64; 2]) {
+        super::hostmem::staging_in_use(*in_use);
     }
 
     /// `len` bytes aligned to `align`. `Exhausted` (counted) when every slab
@@ -269,6 +281,7 @@ impl StagingRing {
             }
             None => {
                 refused[d] += 1;
+                super::hostmem::staging_refused(d);
                 return Err(Error::Exhausted("staging slabs"));
             }
         };
@@ -284,6 +297,7 @@ impl StagingRing {
             },
         );
         in_use[d] += len;
+        Self::publish(in_use);
         let buf = &slabs[d][i].buf;
         Ok(Staged {
             // SAFETY: `offset + len <= self.slab`, and the slab is mapped for
@@ -328,6 +342,7 @@ impl StagingRing {
                 }
             }
         }
+        Self::publish(in_use);
     }
 
     /// Frees the committed pieces whose epochs `done` has passed.
@@ -346,6 +361,7 @@ impl StagingRing {
             }
             !passed
         });
+        Self::publish(in_use);
     }
 
     /// (bytes taken and not yet free, `Exhausted` refusals), indexed
@@ -362,8 +378,11 @@ impl StagingRing {
             .inner
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner);
-        for slab in inner.slabs.into_iter().flatten() {
-            dev.free(&slab.buf);
+        for (d, slabs) in inner.slabs.into_iter().enumerate() {
+            for slab in slabs {
+                super::hostmem::staging_slab(d, slab.buf.size, false);
+                dev.free(&slab.buf);
+            }
         }
     }
 }
