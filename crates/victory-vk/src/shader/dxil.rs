@@ -197,9 +197,11 @@ impl RootLayout {
         // /2: push padding and static samplers in the sampler heap (task 2).
         // /3: bounded root views (D3).
         // /4: typed heap buffers read the texel array (r1v), with the switch.
-        let mut out = b"RootLayout/4".to_vec();
+        // /5: heap CBVs as SSBOs (VICTORY_VK_CBV_SSBO), with the switch.
+        let mut out = b"RootLayout/5".to_vec();
         let mut put = |w: u32| out.extend_from_slice(&w.to_le_bytes());
         put(u32::from(crate::desc::texel_array()));
+        put(u32::from(crate::desc::cbv_ssbo()));
         put(*user_data_words);
         put(*push_base);
         put(root_views.len() as u32);
@@ -353,6 +355,7 @@ const DESC_BDA: u32 = 3;
 
 // Options (dxil_spv_option).
 const OPT_DEMOTE: u32 = 1;
+const OPT_BINDLESS_CBV_SSBO_EMULATION: u32 = 6;
 const OPT_PHYSICAL_STORAGE_BUFFER: u32 = 7;
 const OPT_SSBO_ALIGNMENT: u32 = 9;
 const OPT_TYPED_UAV_READ_WITHOUT_FORMAT: u32 = 10;
@@ -546,6 +549,10 @@ impl Library {
                 OptBool {
                     ty: OPT_BARYCENTRIC_KHR,
                     value: target.barycentric_khr as Bool,
+                },
+                OptBool {
+                    ty: OPT_BINDLESS_CBV_SSBO_EMULATION,
+                    value: crate::desc::cbv_ssbo() as Bool,
                 },
             ];
             let mut failed = None;

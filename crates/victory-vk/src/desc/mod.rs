@@ -22,7 +22,7 @@ mod test_shaders;
 pub use cache::{DescBytes, SamplerDesc, ViewCache, ViewDesc};
 pub use heap::{
     BufferDesc, Heap, HeapAddrs, NullKind, RootViewLayout, RootViewSet, SamplerHeap, StridesTable,
-    TEXEL_BINDING, texel_array,
+    TEXEL_BINDING, cbv_ssbo, texel_array,
 };
 
 /// The title's heap size; one host slot per title slot.

@@ -345,6 +345,17 @@ pub fn texel_array() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VK_TEXEL_ARRAY").map_or(true, |v| v != "0"))
 }
 
+/// Whether the heap's constant buffers are storage-buffer descriptors, read
+/// by shaders as SSBOs (dxil-spirv's bindless CBV SSBO emulation), on with
+/// `VICTORY_VK_CBV_SSBO=1`. The console takes a constant buffer on 16 bytes;
+/// a uniform-buffer descriptor needs minUniformBufferOffsetAlignment (64 on
+/// NVIDIA), and VVL (run 1170) named heap CBVs on 32. A storage descriptor
+/// needs 16.
+pub fn cbv_ssbo() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_CBV_SSBO").is_ok_and(|v| v == "1"))
+}
+
 /// The two texel types of the texel array's mutable list.
 const TEXEL_TYPES: [vk::DescriptorType; 2] = [
     vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
@@ -843,6 +854,19 @@ impl Heap {
             .ok_or(Error::Unsupported("VK_EXT_descriptor_buffer"))?;
         let mut tmp = [0u8; 16];
         match *d {
+            BufferDesc::Cbv { address, len } if len > 0 && cbv_ssbo() => {
+                let info = vk::DescriptorAddressInfoEXT::default()
+                    .address(address)
+                    .range(len);
+                let get = vk::DescriptorGetInfoEXT::default()
+                    .ty(vk::DescriptorType::STORAGE_BUFFER)
+                    .data(vk::DescriptorDataEXT {
+                        p_storage_buffer: &info,
+                    });
+                // SAFETY: valid get info; the slice is the driver's size, at most 16.
+                unsafe { dbuf.get_descriptor(&get, &mut tmp[..self.sizes.storage]) };
+            }
+            BufferDesc::Cbv { .. } if cbv_ssbo() => tmp = self.nulls[NullKind::Storage.index()],
             BufferDesc::Cbv { address, len } if len > 0 => {
                 let info = vk::DescriptorAddressInfoEXT::default()
                     .address(address)
@@ -933,6 +957,11 @@ impl Heap {
     /// end.
     pub fn write_null(&self, slot: u32, kind: NullKind) -> Result<Option<victory_mem::Range>> {
         self.check(slot)?;
+        let kind = if kind == NullKind::Uniform && cbv_ssbo() {
+            NullKind::Storage
+        } else {
+            kind
+        };
         self.store(slot, &self.nulls[kind.index()]);
         Ok(self.swap_title(slot, None))
     }
