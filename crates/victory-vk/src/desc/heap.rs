@@ -494,6 +494,24 @@ impl Heap {
             heap.null_bytes(dev, kind, &mut tmp);
             heap.nulls[kind.index()] = tmp;
         }
+        // r1s (runs 1137/1138: shaders read slots the mirror never wrote,
+        // zero bytes): whether zero bytes are each kind's null on this card.
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            let nonzero: Vec<String> = NullKind::ALL
+                .iter()
+                .filter(|k| heap.nulls[k.index()] != [0; 16])
+                .map(|k| format!("{k:?} {:02x?}", heap.nulls[k.index()]))
+                .collect();
+            eprintln!(
+                "victory-vk: null descriptors that are not zero bytes on this card: {}",
+                if nonzero.is_empty() {
+                    "none".to_string()
+                } else {
+                    nonzero.join(", ")
+                }
+            );
+        });
         Ok(heap)
     }
 

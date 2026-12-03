@@ -1282,27 +1282,42 @@ fn table_state(heap_start: u64, base: u32) -> String {
     use std::fmt::Write;
     let mut out = format!("slot {base}:");
     let mut first: Option<[u8; TITLE_RECORD]> = None;
+    // r1s: why each `T-` slot (a title record the mirror did not write) is so,
+    // with its record's first 12 bytes.
+    let mut whys = Vec::new();
     for slot in base..base.saturating_add(TABLE_LOOK) {
         let rec = title_record(heap_start, slot);
+        let written = crate::vkdesc::kind_at(slot).is_some();
         let title = match rec {
             Some(r) if r.iter().any(|&b| b != 0) => {
                 first.get_or_insert(r);
+                if !written {
+                    let w = |i: usize| {
+                        u32::from_le_bytes(r[i * 4..i * 4 + 4].try_into().unwrap_or([0; 4]))
+                    };
+                    whys.push(format!(
+                        "{slot} {} [{:#010x} {:#010x} {:#010x}]",
+                        crate::vkdesc::unwritten_why(slot, &r),
+                        w(0),
+                        w(1),
+                        w(2)
+                    ));
+                }
                 'T'
             }
             Some(_) => '-',
             None => '?',
         };
-        let mirror = if crate::vkdesc::kind_at(slot).is_some() {
-            'M'
-        } else {
-            '-'
-        };
+        let mirror = if written { 'M' } else { '-' };
         let _ = write!(out, " {title}{mirror}");
     }
     if let Some(r) = first {
         let lo = u64::from_le_bytes(r[..8].try_into().unwrap_or([0; 8]));
         let hi = u64::from_le_bytes(r[8..16].try_into().unwrap_or([0; 8]));
         let _ = write!(out, " (first title record {lo:#018x} {hi:#018x})");
+    }
+    if !whys.is_empty() {
+        let _ = write!(out, " unwritten: {}", whys.join("; "));
     }
     out
 }
