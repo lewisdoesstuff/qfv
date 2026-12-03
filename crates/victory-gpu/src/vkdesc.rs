@@ -1448,6 +1448,55 @@ fn say_plane(slot: u32, t: &VkTexture, texture: &victory_vk::tex::Texture) {
     );
 }
 
+/// One texture in words (the r1l picture log): id, format, size, mips,
+/// source and its class, and the draws, clears and copies into it.
+pub(crate) fn texture_text(t: &VkTexture) -> String {
+    let ti = t.texture();
+    let e = ti.desc.extent;
+    let id = u64::from(t.texture_id().0);
+    let [d, c, cp] = crate::vklist::flip::writes_of(id);
+    format!(
+        "texture {id} {:?} {}x{} mips {} source {:#x} {:?} draws/clears/copies {d}/{c}/{cp}",
+        ti.format,
+        e.width,
+        e.height,
+        ti.desc.mips,
+        ti.desc.source.as_ref().map_or(0, |s| s.address),
+        t.source_class(),
+    )
+}
+
+/// What view-heap slot `slot` holds, in words (the r1l picture log), and
+/// the source address of its texture (0: none).
+pub(crate) fn slot_text(slot: u32) -> (String, u64) {
+    let named = rev()
+        .by_slot
+        .get(&slot)
+        .map(|n| (n.key, n.texture_id, n.unordered, n.image.is_some()));
+    let Some((key, id, unordered, image)) = named else {
+        return match kind_at(slot) {
+            Some(k) => (format!("{slot}: {k:?}"), 0),
+            None => (format!("{slot}: never written"), 0),
+        };
+    };
+    let rw = if unordered { "UAV" } else { "SRV" };
+    let null = if image { "" } else { " (slot holds a null)" };
+    let t = u32::try_from(id)
+        .ok()
+        .filter(|&i| i != 0)
+        .and_then(|i| crate::vk_tex::global().by_id(victory_mem::TextureId(i)));
+    match t {
+        Some(t) => {
+            let at = t.texture().desc.source.as_ref().map_or(0, |s| s.address);
+            (format!("{slot}: {rw} {}{null}", texture_text(&t)), at)
+        }
+        None => (
+            format!("{slot}: {rw} key {key:?} texture {id} (not live){null}"),
+            0,
+        ),
+    }
+}
+
 /// The slot `slot` of the view heap shows `view` of texture `t` (none: no
 /// texture): its image descriptor, noted in the view cache's index first, or
 /// a null of the view's kind. `old` gets the title range the slot named
@@ -1883,8 +1932,7 @@ pub(crate) fn copy_views(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
     true
 }
 
-/// The null kind slot `index` of the view heap holds (tests).
-#[cfg(test)]
+/// The null kind slot `index` of the view heap holds (tests, the r1l log).
 pub(crate) fn kind_at(index: u32) -> Option<NullKind> {
     kind_from(table(false).kinds.get(index as usize)?.load(Relaxed))
 }

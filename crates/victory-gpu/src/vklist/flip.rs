@@ -304,6 +304,40 @@ pub(crate) fn writes_of(id: u64) -> [u64; 3] {
         .map_or([0; 3], |e| e.1)
 }
 
+/// The texture the last present showed (`VkTexture::id`; 0: none yet).
+static PRESENTED: AtomicU64 = AtomicU64::new(0);
+
+/// `(frame, draws logged, dispatches logged)` of the r1l picture log.
+static TABLE_LOG: Mutex<(u64, u32, u32)> = Mutex::new((0, 0, 0));
+
+/// Whether the r1l picture log takes this one: a capture frame
+/// (`crate::capture::wanted`), at most 24 draws and 24 dispatches a frame.
+fn table_log_takes(dispatch: bool) -> bool {
+    let frame = crate::frame::current();
+    if !crate::capture::wanted(frame) {
+        return false;
+    }
+    let mut g = TABLE_LOG.lock().unwrap_or_else(|e| e.into_inner());
+    if g.0 != frame {
+        *g = (frame, 0, 0);
+    }
+    let n = if dispatch { &mut g.2 } else { &mut g.1 };
+    *n += 1;
+    *n <= 24
+}
+
+/// A draw into `targets`: logged by the r1l picture log if one of them is
+/// the texture the last present showed.
+pub(crate) fn draw_log_wanted(targets: &[Target]) -> bool {
+    let shown = PRESENTED.load(Relaxed);
+    shown != 0 && targets.iter().any(|t| t.id == shown) && table_log_takes(false)
+}
+
+/// A dispatch: logged by the r1l picture log.
+pub(crate) fn dispatch_log_wanted() -> bool {
+    table_log_takes(true)
+}
+
 /// A draw was recorded into `targets`.
 pub(crate) fn note_draw(targets: &[Target]) {
     for t in targets {
@@ -388,6 +422,7 @@ pub(crate) fn present(graphics: bool, frame: u64, resource: Option<This>) {
         return;
     };
     say_writes(frame, resource, &t);
+    PRESENTED.store(t.id(), Relaxed);
     let queued = flip(b, frame, &t);
     if crate::capture::wanted(frame) {
         // A frame that was not queued is still read back, behind what the
