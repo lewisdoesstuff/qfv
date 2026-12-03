@@ -1267,6 +1267,8 @@ struct Watched {
     /// (root slot, heap start, first slot).
     tables: Vec<(u8, u64, u32)>,
     t1: Option<String>,
+    /// The frame of the call (t1 is said for every call of a capture frame).
+    frame: u64,
 }
 
 static WATCHED: std::sync::Mutex<std::collections::VecDeque<Watched>> =
@@ -1336,7 +1338,7 @@ pub(crate) fn watched_after_sync() {
     static SAID: AtomicU64 = AtomicU64::new(0);
     for w in q.iter_mut().filter(|w| w.t1.is_none()) {
         let state = tables_state(&w.tables);
-        if SAID.fetch_add(1, Relaxed) < 16 {
+        if crate::capture::wanted(w.frame) || SAID.fetch_add(1, Relaxed) < 16 {
             let head = w.text.lines().next().unwrap_or("");
             tracing::info!(
                 "vk: a watched call's tables after the Execute's sync (r1q t1):\n{head}{state}"
@@ -1419,6 +1421,7 @@ fn keep_watched(
             text,
             tables,
             t1: None,
+            frame: crate::frame::current(),
         },
     );
 }
@@ -2565,6 +2568,7 @@ mod tests {
                     text: format!("call {i}"),
                     tables: vec![],
                     t1: None,
+                    frame: 0,
                 },
             );
         }
