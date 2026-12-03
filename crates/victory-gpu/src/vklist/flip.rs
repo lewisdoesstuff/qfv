@@ -877,13 +877,40 @@ fn capture_targets(b: &Backend, after: GpuEpoch, frame: u64, me: u64) {
         let Some(m) = w.as_ref() else {
             return;
         };
+        // `VICTORY_VK_CAPTURE_TARGETS=n` (main 12-03, run 1217: the G-buffer
+        // is whole but the picture dark): the n most-drawn targets this frame
+        // drew into (default 3, any frame), each listed in the log.
+        static N: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        let n = *N.get_or_init(|| {
+            std::env::var("VICTORY_VK_CAPTURE_TARGETS")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+        });
         let mut v: Vec<(u64, u64)> = m
             .iter()
             .filter(|(id, e)| **id != me && e.0.is_some())
+            .filter(|(_, e)| n.is_none() || e.2[0] + 1 >= frame || e.2[1] + 1 >= frame)
             .map(|(id, e)| (*id, e.1[0]))
             .collect();
         v.sort_by_key(|e| std::cmp::Reverse(e.1));
-        v.into_iter().take(3).map(|e| e.0).collect()
+        if n.is_some() {
+            for (id, draws) in &v {
+                let e = &m[id];
+                let t = e.0.as_ref().expect("filtered on a target");
+                tracing::info!(
+                    frame,
+                    id,
+                    draws,
+                    clears = e.1[1],
+                    copies = e.1[2],
+                    dxgi = t.dxgi,
+                    width = t.extent.0,
+                    height = t.extent.1,
+                    "vk: a target this frame drew into"
+                );
+            }
+        }
+        v.into_iter().take(n.unwrap_or(3)).map(|e| e.0).collect()
     };
     for id in picks {
         let Ok(tid) = u32::try_from(id) else {
