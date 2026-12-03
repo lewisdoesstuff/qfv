@@ -2222,6 +2222,10 @@ impl Textures {
     ///
     /// Locks: the order is stale → card (the map) and stale → `table`; the
     /// caller holds the submitter's `st` (the hook), nothing of ours.
+    /// `on_named` runs under vkdesc's outer locks (`descriptor::SYNCING`,
+    /// `SHADER_HEAPS`, a heap's state) and takes stale → `table` there. So
+    /// **never call into `descriptor::` (or wait on anything that holds those
+    /// locks) while holding the stale lock or `table`**.
     fn go_stale(
         &self,
         card: &dyn TexCard,

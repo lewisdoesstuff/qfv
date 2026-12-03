@@ -1383,7 +1383,10 @@ impl Rev {
     /// and whose source has none lose it. Returns, per destination slot, what
     /// the view cache's index must do, and the textures (key, id) the copy
     /// named for the first time (WP-M28: `set`'s answer for each new entry;
-    /// a texture is listed once however many slots it got).
+    /// a texture is listed once however many slots it got). A plain copy
+    /// reports none: its sources name their textures already. Only an
+    /// overlapping run that overwrites a texture's only slot before copying
+    /// it on can report one.
     fn copy(&mut self, to: u32, from: u32, count: u32) -> (Vec<IndexOp>, Vec<(TexKey, u64)>) {
         // Sources first: the runs may overlap.
         let sources: Vec<Option<Named>> = (0..count)
