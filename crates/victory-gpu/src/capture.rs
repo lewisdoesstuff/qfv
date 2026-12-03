@@ -194,6 +194,26 @@ fn world_every() -> u64 {
 /// The first frame that ran 500 draws or more (`VICTORY_CAPTURE_WORLD`).
 static WORLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
+/// vk's present (main 12-03, user: frame numbers of the world vary by
+/// hundreds from run to run): the world's first frame for
+/// `VICTORY_CAPTURE_WORLD` and `VICTORY_CAPTURE_WORLD_ALSO`, as
+/// [`frame_drew`] finds it, without the D3D12 pipeline-library save.
+pub(crate) fn vk_frame_drew(frame: u64, drawn: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let before = LAST.swap(drawn, Relaxed);
+    if drawn.saturating_sub(before) < 500 {
+        return;
+    }
+    BIG.store(true, Relaxed);
+    if world_on() && WORLD.compare_exchange(u64::MAX, frame, Relaxed, Relaxed).is_ok() {
+        tracing::info!(
+            frame,
+            "vk: the first frame of 500 draws or more (the world): captures count from it"
+        );
+    }
+}
+
 /// At the present of `frame`: the draws run on the host so far.
 pub(crate) fn frame_drew(frame: u64, drawn: u64) {
     use std::sync::atomic::Ordering::Relaxed;
@@ -263,15 +283,24 @@ fn named(n: u64) -> bool {
 pub(crate) fn wanted(n: u64) -> bool {
     // Before the world, with `VICTORY_CAPTURE_WORLD`: every 16th frame too
     // (small pictures of menus, loading screens and title cards).
+    // `VICTORY_CAPTURE_WORLD_ONLY=1` (main 12-03, vk: each capture there
+    // reads back several targets): neither of these timelines, only the
+    // frames counted from the world's first ([`listed`]).
+    static ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let only = *ONLY.get_or_init(|| std::env::var("VICTORY_CAPTURE_WORLD_ONLY").is_ok_and(|v| v == "1"));
     let before_world = world_on()
+        && !only
         && n.is_multiple_of(16)
         && WORLD.load(std::sync::atomic::Ordering::Relaxed) == u64::MAX;
     // In the world: every 8th frame's picture, a timeline of the opening
     // cutscene (its shots do not fall on the same frame numbers from run to
     // run, so single frames cannot be compared between runs).
     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
-    let in_world =
-        world_on() && first != u64::MAX && n > first && (n - first).is_multiple_of(world_every());
+    let in_world = world_on()
+        && !only
+        && first != u64::MAX
+        && n > first
+        && (n - first).is_multiple_of(world_every());
     folder().is_some()
         && (n.is_power_of_two() || listed(n) || before_world || in_world || in_range(n))
 }

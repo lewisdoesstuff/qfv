@@ -604,6 +604,7 @@ pub(crate) fn present(graphics: bool, frame: u64, resource: Option<This>) {
     crate::vk_tex::alias_watch_tick(frame);
     let queued = flip(b, frame, &t);
     meter_present();
+    crate::capture::vk_frame_drew(frame, crate::draw::drawn());
     if crate::capture::wanted(frame) {
         // A frame that was not queued is still read back, behind what the
         // graphics queue holds (no epoch to wait for).

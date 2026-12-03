@@ -212,6 +212,17 @@ impl State {
         let faults = make(FAULTS_BYTES)?;
         directory.words().fill(0);
         faults.words().fill(0);
+        // Main 12-03 (runs 1226-1230: reads at low card addresses no binding
+        // ever held): the run's slots held the heap's default, the *sampled
+        // image* null, which a storage read takes as a buffer at a garbage
+        // address (r1u's rule: a slot holds the kind the shader reads). A page
+        // with no copy reads slot 0 of the run, so every one of them could
+        // fault; they hold the storage null now (reads 0, stores dropped).
+        for n in 0..RUN {
+            if let Err(e) = b.heap.write_null(NULL_VIEW_SLOT + n, victory_vk::desc::NullKind::Storage) {
+                tracing::error!(error = %e, n, "vk memory path: a run slot's storage null was refused");
+            }
+        }
         let range = u64::from(b.dev.props.limits.max_storage_buffer_range);
         tracing::info!(
             max_storage_buffer_range = range,
