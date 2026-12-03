@@ -69,7 +69,7 @@ use std::collections::{HashMap, HashSet};
 use crate::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::own::CopyBackPlan;
-use crate::{PhysPage, PhysRange};
+use crate::{PhysPage, PhysRange, Range, TextureId};
 
 mod watch;
 pub use watch::{CpuWatchCounters, TexSourceCounters};
@@ -417,6 +417,21 @@ impl GuardTable {
     /// `Producer::Guard` for the unit); a read of a write-guarded page is
     /// `NotOurs`; any touch of a no-access page is `NoAccess`.
     pub fn on_touch(&self, page: PhysPage, offset: u32, write: bool) -> Hit {
+        self.on_touch_marks(page, offset, write, &mut Vec::new())
+    }
+
+    /// [`on_touch`](GuardTable::on_touch), with the marks a texture-source
+    /// guard queues (WP-M20b; `watch.rs`) appended to `marks`: the caller
+    /// hands them on (`Engine::on_touch` to the carry) before it lets the
+    /// thread resume. A `Hit::Watched`'s op also opens the other units of
+    /// the page a texture guard opened with the faulting one.
+    pub fn on_touch_marks(
+        &self,
+        page: PhysPage,
+        offset: u32,
+        write: bool,
+        marks: &mut Vec<(TextureId, Range)>,
+    ) -> Hit {
         let mut inner = self.lock();
         let Inner {
             pages,
@@ -443,18 +458,24 @@ impl GuardTable {
                 let bit = 1u16 << (offset / UNIT);
                 // An already open unit (a second thread faulted on it before
                 // the first one's protection landed) opens again: harmless.
+                let was_armed = g.armed;
                 g.armed &= !bit;
-                let op = GuardOp {
+                let mut op = GuardOp {
                     page,
                     units: bit,
                     to: Protect::Open,
                 };
                 if g.watched != 0 {
-                    // A page in a CPU watch (WP-M19). A watched unit is
-                    // recorded there; any other unit of a watch-only page is
-                    // just opened (nothing of it is ours to record).
+                    // A page in a CPU watch (WP-M19) or a texture guard
+                    // (WP-M20b). A watched unit is recorded there (a texture
+                    // guard marks its texture and opens the page's other
+                    // units it has, `watch.rs`); any other unit of a
+                    // watch-only page is just opened (nothing of it is ours
+                    // to record).
                     if g.watched & bit != 0 {
-                        watch.fault(page, offset);
+                        let extra = watch.fault(page, offset, g.card, was_armed, marks);
+                        g.armed &= !extra;
+                        op.units |= extra;
                     } else if !g.card {
                         watch.c.collateral_faults += 1;
                     }

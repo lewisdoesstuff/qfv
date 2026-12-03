@@ -59,6 +59,91 @@
 //! → this table; xmem's view list is taken inside the protector, last). A
 //! take holds them per chunk of [`CHUNK`] units, never across hashing: the
 //! page bytes (`PageBytes`) are read with no engine lock held.
+//!
+//! # Texture sources (WP-M20b)
+//!
+//! **Why.** A texture over class B memory is re-uploaded when its source is
+//! marked: by the write log (backed pages the guards watch) or by
+//! `Engine::mark_textures`. A page that only holds texture bytes is never
+//! backed, so the title's stores to it were invisible (run 1120: the intro
+//! movie's YUV planes stayed zero). This is the same machinery as the CPU
+//! watches, in a second mode: a **texture-source guard**.
+//!
+//! **What.** `Engine::guard_texture_source(id, ranges)` makes one watch per
+//! disjoint range of the texture's source (subresources that touch or overlap
+//! are one watch), tagged with the [`TextureId`]. It is write-guarded exactly
+//! as a CPU watch is (its pages are resolved through the page table,
+//! guarded through the protector, never backed, never pushed, followed
+//! through remaps, forgotten with their section). It has no dirty set, hot
+//! units, hashes or takes: nothing consumes it by polling.
+//!
+//! **The fault** (`WatchSet::fault`, under the engine's `protect` lock and
+//! this table's lock, on the faulting title thread) marks directly: for each
+//! texture guard that has units among the units the fault opens, it queues
+//! `(texture, title range of those units)` and sets those units `OPEN`.
+//! `Engine::on_touch` appends the marks to the engine's `carry.marked` (the
+//! queue `mark_textures` feeds) before the thread resumes, still under
+//! `protect`; the next `begin_submission` reports them in `dirty_textures`.
+//! The marks are made from the watch itself, with no texture-index lookup:
+//! a texture at another alias of the same physical page has a guard of its
+//! own at its own address (each registered texture is marked by its own
+//! range), so a store through any alias marks every guarded texture over the
+//! page, as the write log does.
+//!
+//! **What a fault opens.** One fault a page: on a page that is not backed
+//! by the card, every unit of that page that a texture guard has (and that
+//! no CPU watch has: those hear their own stores) opens with the faulting
+//! unit, and every guard that lost units to it is marked for them. A
+//! streamed or rewritten texture then costs one fault for each 64 KiB it
+//! writes, not for each 4 KiB. A page the card backed (CPU-owned, guarded by
+//! the card path) opens the faulting unit only: the card path logs and pushes
+//! open units, so a unit opened without its log entry would never reach the
+//! card.
+//!
+//! **The re-arm** (`Engine::rearm_texture_source(id)`, from vk_tex's release
+//! hook) guards the texture's `OPEN` units again, as one protector call per
+//! batch of pages, and costs a walk of the texture's units only if a fault
+//! opened some since the last re-arm.
+//!
+//! **No lost write.** The consumer (vk_tex) does, for each marked texture,
+//! (1) the re-arm, then (2) reads the bytes for the upload. A store to a
+//! unit of the texture is in exactly one of these cases:
+//! - *before the re-arm is applied* (the unit is open, or armed and faulting
+//!   with its fault finished): the store is in the bytes (2) reads, because
+//!   (2) comes after the re-arm's `VirtualProtect`, which every core sees
+//!   (its TLB shootdown orders the stores before it);
+//! - *after the re-arm is applied*: the unit is armed, so the store faults.
+//!   The fault queues a mark under `protect` before the store retries, so
+//!   the mark is in the next plan (the next `begin_submission` takes
+//!   everything queued before it; a mark queued after the take is in the one
+//!   after, and the consumer's re-arm of that later plan comes before its
+//!   read in the same way).
+//! A fault that is still in its handler when the re-arm runs is ordered by
+//! `protect`: the handler (open, queue the mark) is one hold of it, the
+//! re-arm another. The re-arm of the earlier one's mark may guard the unit
+//! the later handler opened; the store the handler let through then either
+//! landed before that (in the read) or faults again (marked again). The
+//! opposite order (read, then re-arm) would lose a store that lands in an
+//! open unit between them: the unit is armed again with no mark made for
+//! that store (`a_store_around_the_re_arm_is_in_the_read_or_marked_again`
+//! shows it; the loom models check the right order).
+//!
+//! **Locks.** `guard_texture_source`, `unguard_texture_source` and
+//! `rearm_texture_source` run on title threads and on the submitting thread
+//! (the release hook runs under the backend's `st`: the order `st` →
+//! `protect` → this table is the one `arm` already has). A fault takes
+//! `protect`, this table, then the engine's `carry` lock (a leaf: nothing
+//! holding it takes `protect` or this table; `Engine::backed` holds it over
+//! the page table's lock only). No backend lock, no texture-index lock: the
+//! mark is `carry.marked.push`, which is what `mark_textures` does after its
+//! index lookup. (If it ever must not take `carry` there, queue the mark in
+//! a lock-free list and drain it at `vk_tex::title_entry`; today it need not.)
+//!
+//! **Cost.** Registration: one hash-map step and one guard per 64 KiB page,
+//! the protector call batched for the whole texture. Zero until the title
+//! writes. A remap looks the page up in `by_page` (the virtual pages the
+//! guards cover), not through every guard: thousands of guards cost a map no
+//! more than one.
 
 use std::collections::HashMap;
 
@@ -66,7 +151,7 @@ use super::{
     ALL, GuardOp, GuardTable, Inner, PageGuard, Protect, UNIT, clear_hot, merge_ops, set_protect,
 };
 use crate::page::PageTable;
-use crate::{PAGE, PhysPage, Range, SectionId};
+use crate::{PAGE, PhysPage, Range, SectionId, TextureId};
 
 /// A unit dirty in this many consecutive takes stays open (hot).
 pub const WATCH_HOT_STREAK: u8 = 2;
@@ -172,6 +257,33 @@ fn reset(u: &mut Unit) {
     u.streak = 0;
 }
 
+/// Most watches one texture source is cut into; a source with more pieces is
+/// one watch over its extent.
+const TEX_PIECES: usize = 8;
+
+/// The ranges of a texture source as its watches cover them: empty ranges
+/// dropped, the rest in address order, ranges whose units touch or overlap
+/// united (each keeps its exact ends, which clip the marks), and one range
+/// over the extent when more than [`TEX_PIECES`] are left.
+fn tex_pieces(ranges: &[Range]) -> Vec<Range> {
+    let mut v: Vec<Range> = ranges.iter().filter(|r| !r.is_empty()).copied().collect();
+    v.sort_unstable_by_key(|r| (r.start, r.end));
+    let mut out: Vec<Range> = Vec::with_capacity(v.len());
+    for r in v {
+        match out.last_mut() {
+            Some(last) if last.end.next_multiple_of(U64) >= r.start & !(U64 - 1) => {
+                last.end = last.end.max(r.end);
+            }
+            _ => out.push(r),
+        }
+    }
+    if out.len() > TEX_PIECES {
+        let (start, end) = (out[0].start, out.iter().map(|r| r.end).max().unwrap_or(0));
+        out = vec![Range { start, end }];
+    }
+    out
+}
+
 /// Where a 64 KiB virtual page falls in a watch.
 #[derive(Clone, Copy)]
 struct Span {
@@ -208,6 +320,12 @@ struct Watch {
     /// Bumped when a page under the watch changes (hashes in flight are
     /// stale).
     epoch: u32,
+    /// A texture-source guard (WP-M20b), not a CPU watch: no dirty set, no
+    /// hot units; a fault marks the texture.
+    tex: Option<TextureId>,
+    /// A fault opened units since the last re-arm (a hint: a re-arm that
+    /// finds it clear skips the walk of the units).
+    opened: bool,
 }
 
 impl Watch {
@@ -252,30 +370,120 @@ pub(super) struct WatchSet {
     watches: HashMap<u32, Watch>,
     /// The watches each physical page shows in.
     links: HashMap<PhysPage, Vec<Link>>,
+    /// The watches over each 64 KiB virtual page (by its address): what a
+    /// map or unmap of the page looks up, instead of walking every watch.
+    by_page: HashMap<u64, Vec<u32>>,
+    /// The watches of each guarded texture (WP-M20b).
+    tex: HashMap<TextureId, Vec<u32>>,
     /// The running counters (the gauges are filled in on read).
     pub(super) c: CpuWatchCounters,
+    /// The texture guards' running counters (gauges filled in on read).
+    tc: TexSourceCounters,
 }
 
 impl WatchSet {
-    /// A write fault at `offset` of `page`: the watched unit opens and is
-    /// dirty. Allocates nothing.
-    pub(super) fn fault(&mut self, page: PhysPage, offset: u32) {
+    /// A write fault at `offset` of `page` (`armed`: the page's armed units
+    /// before the fault opened its own; `card`: the card backs the page).
+    /// A CPU watch's unit opens and is dirty. A texture guard marks: the
+    /// units that open are the faulting unit and, on a page the card does not
+    /// back, the rest of each covering guard's units on the page that are
+    /// armed and no CPU watch's (see the module doc); each guard with units
+    /// among them queues `(texture, range)` in `marks`. Returns the units
+    /// opened besides the faulting one. Allocates only for `marks`.
+    pub(super) fn fault(
+        &mut self,
+        page: PhysPage,
+        offset: u32,
+        card: bool,
+        armed: u16,
+        marks: &mut Vec<(TextureId, Range)>,
+    ) -> u16 {
         let Some(links) = self.links.get(&page) else {
-            return;
+            return 0;
         };
+        let at = 1u16 << (offset / UNIT);
+        // Which units open: the faulting one, and each covering texture
+        // guard's units on the page that are still armed, but not the units
+        // of a CPU watch (it hears its own stores).
+        let (mut open, mut cpu) = (at, 0u16);
+        for l in links {
+            let Some(w) = self.watches.get(&l.watch) else {
+                continue;
+            };
+            let Some(s) = w.span(l.va) else {
+                continue;
+            };
+            if w.tex.is_none() {
+                cpu |= s.mask();
+            } else if !card && s.mask() & at != 0 {
+                open |= s.mask();
+            }
+        }
+        open &= !(cpu & !at);
+        open &= armed | at;
+        // Whether a texture guard covers the faulting unit, and whether the
+        // faulting byte is inside one's exact range (a fault is counted once,
+        // however many guards hear it).
+        let (mut tex_marked, mut covered, mut inside) = (false, false, false);
         for l in links {
             let Some(w) = self.watches.get_mut(&l.watch) else {
                 continue;
             };
-            let va = l.va + u64::from(offset / UNIT) * U64;
-            if va < w.start || va >= w.end {
+            let Some(s) = w.span(l.va) else {
+                continue;
+            };
+            let covers = s.mask() & at != 0;
+            let Some(tex) = w.tex else {
+                // A CPU watch: its unit opens and is dirty.
+                if covers {
+                    let va = l.va + u64::from(offset / UNIT) * U64;
+                    let i = ((va - w.start) / U64) as usize;
+                    w.units[i].flags |= OPEN;
+                    w.mark_dirty(i);
+                    self.c.faults += 1;
+                }
+                continue;
+            };
+            let hit = s.mask() & open;
+            if hit == 0 {
                 continue;
             }
-            let i = ((va - w.start) / U64) as usize;
-            w.units[i].flags |= OPEN;
-            w.mark_dirty(i);
-            self.c.faults += 1;
+            w.opened = true;
+            tex_marked = true;
+            if covers {
+                covered = true;
+                let byte = l.va + u64::from(offset);
+                inside |= byte >= w.range.start && byte < w.range.end;
+            }
+            // One mark for each run of the opened units, clipped to the
+            // texture's own range.
+            let mut run: Option<(u32, u32)> = None; // (first unit of the guard, count)
+            for k in 0..=s.n {
+                let on = k < s.n && hit & (1 << (s.bit + k)) != 0;
+                if on {
+                    w.units[s.first + k as usize].flags |= OPEN;
+                    match &mut run {
+                        Some((_, n)) => *n += 1,
+                        None => run = Some((s.first as u32 + k, 1)),
+                    }
+                } else if let Some((first, n)) = run.take() {
+                    let lo = (w.start + u64::from(first) * U64).max(w.range.start);
+                    let hi = (w.start + u64::from(first + n) * U64).min(w.range.end);
+                    if lo < hi {
+                        marks.push((tex, Range { start: lo, end: hi }));
+                        self.tc.marked += 1;
+                    }
+                }
+            }
         }
+        if covered {
+            self.tc.faults += 1;
+            self.tc.collateral_faults += u64::from(!inside);
+        }
+        if tex_marked {
+            self.tc.units_opened += u64::from(open.count_ones());
+        }
+        open & !at
     }
 
     /// Units `mask` of `page` were armed by someone else (a push's re-arm,
@@ -347,10 +555,12 @@ impl Inner {
             .entry(page)
             .or_insert_with(|| PageGuard::new(sub));
         g.watched |= mask;
+        let mut armed_now = 0;
         match g.protect {
             Protect::Open => {
                 set_protect(&mut self.c, g, Protect::WriteGuard);
                 g.armed = mask;
+                armed_now = mask;
                 ops.push(GuardOp {
                     page,
                     units: mask,
@@ -363,6 +573,7 @@ impl Inner {
                 }
                 let arm = mask & !g.armed;
                 g.armed |= arm;
+                armed_now = arm;
                 if arm != 0 {
                     ops.push(GuardOp {
                         page,
@@ -373,6 +584,11 @@ impl Inner {
             }
             // Card-owned: the fetch arms the page whole.
             Protect::NoAccess => self.watch.c.claimed += 1,
+        }
+        // Units this armed were open for another watch of the page (a
+        // texture guard over the same bytes, say): not open any more.
+        if armed_now != 0 {
+            self.watch.rearmed(page, armed_now);
         }
     }
 
@@ -386,6 +602,19 @@ impl Inner {
         };
         g.watched = watched;
         if watched != 0 {
+            // Units only the released watch had: nothing guards them for
+            // another watch, and nothing else guards a page the card does not
+            // back, so they open (or each store to one would fault, as
+            // collateral, once).
+            let free = released & !watched & g.armed;
+            if !g.card && g.protect == Protect::WriteGuard && free != 0 {
+                g.armed &= !free;
+                ops.push(GuardOp {
+                    page,
+                    units: free,
+                    to: Protect::Open,
+                });
+            }
             return;
         }
         if !g.card {
@@ -462,6 +691,87 @@ impl Inner {
             }
         }
         released
+    }
+
+    /// A new watch of `range` (a CPU watch, or texture `tex`'s guard):
+    /// resolves its pages through `pages` and guards them. Returns the watch
+    /// id (never 0) and the OS changes.
+    fn add_watch(
+        &mut self,
+        range: Range,
+        tex: Option<TextureId>,
+        pages: &PageTable,
+    ) -> (u32, Vec<GuardOp>) {
+        let start = range.start & !(U64 - 1);
+        let end = range.end.next_multiple_of(U64).max(start);
+        let n = ((end - start) / U64) as usize;
+        let first_page = start & !(PAGE64 - 1);
+        let npages = (end - first_page).div_ceil(PAGE64) as usize;
+        self.watch.next += 1;
+        let id = self.watch.next;
+        self.watch.watches.insert(
+            id,
+            Watch {
+                range,
+                start,
+                end,
+                first_page,
+                units: vec![Unit::default(); n],
+                pages: vec![None; npages],
+                // A fault never allocates for a CPU watch; a texture guard
+                // has no dirty set.
+                dirty: if tex.is_some() {
+                    Vec::new()
+                } else {
+                    Vec::with_capacity(n)
+                },
+                hot: Vec::new(),
+                takes: 0,
+                epoch: 0,
+                tex,
+                opened: false,
+            },
+        );
+        let mut ops = Vec::new();
+        for j in 0..npages {
+            let va = first_page + j as u64 * PAGE64;
+            self.watch.by_page.entry(va).or_default().push(id);
+            if let Some(phys) = pages.phys_at(va) {
+                self.watch_link(id, va, phys, &mut ops);
+            }
+        }
+        (id, ops)
+    }
+
+    /// Drops watch `id`: its pages are let go (see `watch_release`).
+    fn remove_watch(&mut self, id: u32) -> Vec<GuardOp> {
+        let Some(w) = self.watch.watches.get(&id) else {
+            return Vec::new();
+        };
+        let vas: Vec<u64> = (0..w.pages.len())
+            .map(|j| w.first_page + j as u64 * PAGE64)
+            .collect();
+        let links: Vec<(u64, PhysPage)> = w
+            .pages
+            .iter()
+            .enumerate()
+            .filter_map(|(j, p)| Some((w.first_page + j as u64 * PAGE64, (*p)?)))
+            .collect();
+        let mut ops = Vec::new();
+        for (va, phys) in links {
+            let released = self.watch_unlink(id, va, phys);
+            self.watch_release(phys, released, &mut ops);
+        }
+        for va in vas {
+            if let Some(ids) = self.watch.by_page.get_mut(&va) {
+                ids.retain(|&x| x != id);
+                if ids.is_empty() {
+                    self.watch.by_page.remove(&va);
+                }
+            }
+        }
+        self.watch.watches.remove(&id);
+        ops
     }
 
     /// One chunk of a take (see [`Take`]): decides each unit, re-arms what
@@ -605,7 +915,7 @@ impl GuardTable {
     pub fn cpu_watch_counters(&self) -> CpuWatchCounters {
         let inner = self.lock();
         let mut c = inner.watch.c;
-        for w in inner.watch.watches.values() {
+        for w in inner.watch.watches.values().filter(|w| w.tex.is_none()) {
             c.watches += 1;
             c.watched_units += w.units.len() as u64;
             c.hot_units += w.units.iter().filter(|u| u.flags & HOT != 0).count() as u64;
@@ -620,9 +930,133 @@ impl GuardTable {
         c
     }
 
-    /// Whether any CPU watch exists (the map/unmap hook's first look).
+    /// Whether any watch exists, CPU or texture (the map/unmap hook's first
+    /// look).
     pub(crate) fn has_cpu_watches(&self) -> bool {
         !self.lock().watch.watches.is_empty()
+    }
+
+    // ---- texture sources (WP-M20b) -----------------------------------------------
+
+    /// The exact counters of the texture-source guards.
+    pub fn tex_counters(&self) -> TexSourceCounters {
+        let inner = self.lock();
+        let ws = &inner.watch;
+        let mut c = ws.tc;
+        c.live = ws.tex.len() as u64;
+        for w in ws.watches.values().filter(|w| w.tex.is_some()) {
+            c.units += w.units.len() as u64;
+            for (j, p) in w.pages.iter().enumerate() {
+                if p.is_none()
+                    && let Some(s) = w.span(w.first_page + j as u64 * PAGE64)
+                {
+                    c.unmapped_units += u64::from(s.n);
+                }
+            }
+        }
+        // Scans the linked pages (a few tens of thousands at most): the
+        // counters are read for the log, not per frame.
+        c.pages_guarded = ws
+            .links
+            .values()
+            .filter(|ls| {
+                ls.iter()
+                    .any(|l| ws.watches.get(&l.watch).is_some_and(|w| w.tex.is_some()))
+            })
+            .count() as u64;
+        c
+    }
+
+    /// A registration was refused (not class B).
+    pub(crate) fn tex_refused(&self) {
+        self.lock().watch.tc.refused += 1;
+    }
+
+    /// Guards the source `ranges` of texture `id` (empty ranges are skipped;
+    /// the caller dropped any guard `id` had). Returns the OS changes.
+    pub(crate) fn tex_add(
+        &self,
+        id: TextureId,
+        ranges: &[Range],
+        pages: &PageTable,
+    ) -> Vec<GuardOp> {
+        let pieces = tex_pieces(ranges);
+        if pieces.is_empty() {
+            return Vec::new();
+        }
+        let mut inner = self.lock();
+        let mut ops = Vec::new();
+        let mut ids = Vec::with_capacity(pieces.len());
+        for r in pieces {
+            let (wid, o) = inner.add_watch(r, Some(id), pages);
+            ids.push(wid);
+            ops.extend(o);
+        }
+        inner.watch.tex.insert(id, ids);
+        inner.watch.tc.registered += 1;
+        ops
+    }
+
+    /// Drops texture `id`'s guard: its pages are let go (`watch_release`).
+    /// The OS changes are returned. A texture not guarded: nothing.
+    pub(crate) fn tex_remove(&self, id: TextureId) -> Vec<GuardOp> {
+        let mut inner = self.lock();
+        let Some(ids) = inner.watch.tex.remove(&id) else {
+            return Vec::new();
+        };
+        let mut ops = Vec::new();
+        for wid in ids {
+            ops.extend(inner.remove_watch(wid));
+        }
+        ops
+    }
+
+    /// Guards again the units of texture `id` a fault opened (the consumer
+    /// calls it before it reads the texture's bytes: module doc). A unit on a
+    /// page the card owns (no access) is the fetch's to arm. The OS changes
+    /// are returned.
+    pub(crate) fn tex_rearm(&self, id: TextureId) -> Vec<GuardOp> {
+        let mut inner = self.lock();
+        let Inner {
+            pages, watch: ws, ..
+        } = &mut *inner;
+        let Some(wids) = ws.tex.get(&id) else {
+            return Vec::new();
+        };
+        ws.tc.rearm_calls += 1;
+        let mut arms: Vec<(PhysPage, u16)> = Vec::new();
+        for wid in wids {
+            let Some(w) = ws.watches.get_mut(wid) else {
+                continue;
+            };
+            if !std::mem::take(&mut w.opened) {
+                continue;
+            }
+            for i in 0..w.units.len() {
+                if w.units[i].flags & OPEN == 0 {
+                    continue;
+                }
+                w.units[i].flags &= !OPEN;
+                let Some((page, _, bit)) = w.locate(i) else {
+                    continue;
+                };
+                if let Some(g) = pages.get_mut(&page)
+                    && g.protect == Protect::WriteGuard
+                {
+                    g.armed |= bit;
+                    arms.push((page, bit));
+                }
+            }
+        }
+        if arms.is_empty() {
+            return Vec::new();
+        }
+        ws.tc.rearms += 1;
+        ws.tc.rearmed_units += arms.len() as u64;
+        for &(p, m) in &arms {
+            ws.rearmed(p, m);
+        }
+        merge_ops(arms, Protect::WriteGuard)
     }
 
     /// A new watch of `range`: resolves its pages through `pages`, guards
@@ -630,60 +1064,14 @@ impl GuardTable {
     /// the engine's protect lock.
     pub(crate) fn watch_add(&self, range: Range, pages: &PageTable) -> (u32, Vec<GuardOp>) {
         let mut inner = self.lock();
-        let inner = &mut *inner;
-        let start = range.start & !(U64 - 1);
-        let end = range.end.next_multiple_of(U64).max(start);
-        let n = ((end - start) / U64) as usize;
-        let first_page = start & !(PAGE64 - 1);
-        let npages = (end - first_page).div_ceil(PAGE64) as usize;
-        inner.watch.next += 1;
-        let id = inner.watch.next;
-        inner.watch.watches.insert(
-            id,
-            Watch {
-                range,
-                start,
-                end,
-                first_page,
-                units: vec![Unit::default(); n],
-                pages: vec![None; npages],
-                dirty: Vec::with_capacity(n),
-                hot: Vec::new(),
-                takes: 0,
-                epoch: 0,
-            },
-        );
-        let mut ops = Vec::new();
-        for j in 0..npages {
-            let va = first_page + j as u64 * PAGE64;
-            if let Some(phys) = pages.phys_at(va) {
-                inner.watch_link(id, va, phys, &mut ops);
-            }
-        }
-        (id, ops)
+        inner.add_watch(range, None, pages)
     }
 
     /// Drops watch `id`: its pages are opened (a page the card has stays
     /// guarded as the card path has it). The OS changes are returned.
     pub(crate) fn watch_remove(&self, id: u32) -> Vec<GuardOp> {
         let mut inner = self.lock();
-        let inner = &mut *inner;
-        let Some(w) = inner.watch.watches.get(&id) else {
-            return Vec::new();
-        };
-        let links: Vec<(u64, PhysPage)> = w
-            .pages
-            .iter()
-            .enumerate()
-            .filter_map(|(j, p)| Some((w.first_page + j as u64 * PAGE64, (*p)?)))
-            .collect();
-        let mut ops = Vec::new();
-        for (va, phys) in links {
-            let released = inner.watch_unlink(id, va, phys);
-            inner.watch_release(phys, released, &mut ops);
-        }
-        inner.watch.watches.remove(&id);
-        ops
+        inner.remove_watch(id)
     }
 
     /// xmem mapped `new` at (or unmapped, `None`) the 64 KiB page at `va`:
@@ -694,31 +1082,40 @@ impl GuardTable {
         let mut inner = self.lock();
         let inner = &mut *inner;
         let va = va & !(PAGE64 - 1);
-        let ids: Vec<u32> = inner
-            .watch
-            .watches
-            .iter()
-            .filter(|(_, w)| w.span(va).is_some())
-            .map(|(id, _)| *id)
-            .collect();
+        // The watches over this page: a lookup, not a walk of every watch
+        // (thousands of texture guards).
+        let ids: Vec<u32> = inner.watch.by_page.get(&va).cloned().unwrap_or_default();
         let mut ops = Vec::new();
         for id in ids {
-            let (prev, s) = {
-                let w = &inner.watch.watches[&id];
+            let (prev, s, tex) = {
+                let Some(w) = inner.watch.watches.get(&id) else {
+                    continue;
+                };
                 let j = ((va - w.first_page) / PAGE64) as usize;
-                (w.pages[j], w.span(va).expect("filtered above"))
+                (
+                    w.pages[j],
+                    w.span(va).expect("indexed by its pages"),
+                    w.tex.is_some(),
+                )
             };
             if prev.is_none() && new.is_none() {
                 continue;
             }
-            inner.watch.c.remaps += 1;
+            if tex {
+                inner.watch.tc.remaps += 1;
+            } else {
+                inner.watch.c.remaps += 1;
+            }
             let mut released = 0;
             if let Some(p) = prev {
                 released = inner.watch_unlink(id, va, p);
             }
             if let Some(n) = new {
                 inner.watch_link(id, va, n, &mut ops);
-                if let Some(w) = inner.watch.watches.get_mut(&id) {
+                // A CPU watch reports the units once (their bytes are new). A
+                // texture guard has nothing to report: xmem's map marks the
+                // textures over the address (`Engine::mark_textures`).
+                if !tex && let Some(w) = inner.watch.watches.get_mut(&id) {
                     for k in 0..s.n as usize {
                         w.mark_dirty(s.first + k);
                     }

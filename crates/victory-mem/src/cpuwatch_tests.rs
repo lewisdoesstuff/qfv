@@ -1100,11 +1100,12 @@ fn registering_a_texture_again_replaces_its_guard() {
         ]
     ));
     assert!(t.os.all(pg(2), Protect::Open));
-    for k in [4, 5, 6] {
+    for k in [4, 5] {
         assert!(t.os.all(pg(k), Protect::WriteGuard), "page {k}");
     }
+    assert!(t.os.all(pg(6), Protect::Open), "the union ends at page 6");
     let c = texsrc(&t);
-    assert_eq!((c.live, c.registered, c.units), (1, 2, 3 * 16));
+    assert_eq!((c.live, c.registered, c.units), (1, 2, 2 * 16));
     t.write(t.va(5, 2), &[1]);
     assert_eq!(marks(&t.e), vec![(id, Range::new(t.va(5, 0), PAGE))]);
 }
