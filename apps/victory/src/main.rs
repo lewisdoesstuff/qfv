@@ -103,7 +103,8 @@ enum Command {
         /// hex digits a run's log names a shader by, anywhere in a line);
         /// the containers with those hashes are translated into the
         /// cache and nothing else is done. Set `VICTORY_HOST_WAVE` and
-        /// `VICTORY_VIEW_LIMIT` to what the run's log says of the host.
+        /// `VICTORY_VIEW_LIMIT` to what the run's log says of the host (and
+        /// `VICTORY_MEMORY_VIEW_LIMIT` under vk: its `memory-limit=`).
         #[arg(long)]
         warm: Option<PathBuf>,
     },
@@ -327,6 +328,14 @@ fn main() -> Result<()> {
             {
                 victory_shader::emit::set_view_heap_limit(n);
             }
+            // `VICTORY_MEMORY_VIEW_LIMIT=<slot>`: the memory path's views clamp to it (vk: the
+            // run's last slot, the log's `memory-limit=` in the translation settings)
+            if let Some(n) = std::env::var("VICTORY_MEMORY_VIEW_LIMIT")
+                .ok()
+                .and_then(|v| v.parse().ok())
+            {
+                victory_shader::emit::set_memory_view_limit(n);
+            }
             // `VICTORY_HOST_WAVE=32`: translate as for a GPU whose waves are at most 32 lanes
             if let Some(n) = std::env::var("VICTORY_HOST_WAVE")
                 .ok()
@@ -355,6 +364,14 @@ fn main() -> Result<()> {
                 .and_then(|v| v.parse().ok())
             {
                 victory_shader::emit::set_view_heap_limit(n);
+            }
+            // `VICTORY_MEMORY_VIEW_LIMIT=<slot>`: the memory path's views clamp to it (vk: the
+            // run's last slot, the log's `memory-limit=` in the translation settings)
+            if let Some(n) = std::env::var("VICTORY_MEMORY_VIEW_LIMIT")
+                .ok()
+                .and_then(|v| v.parse().ok())
+            {
+                victory_shader::emit::set_memory_view_limit(n);
             }
             if let Some(n) = std::env::var("VICTORY_HOST_WAVE")
                 .ok()
