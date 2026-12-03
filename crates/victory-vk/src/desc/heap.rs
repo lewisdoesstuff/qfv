@@ -1665,6 +1665,54 @@ mod tests {
     }
 
     #[test]
+    fn vk_gpu_a_texel_descriptor_does_not_name_its_buffer_as_a_storage_one_does() {
+        // r1u (run 1142): 89d08e5 read its StorageTexel slot 933861 raw and the card
+        // faulted at the slot's first word, 0xd71d5260, a quarter of the R32 buffer's
+        // address 0x35c754980. A slot's kind must be the kind the shader reads: the
+        // descriptor bytes of a texel buffer are not those of a storage buffer of the
+        // same range, so translated shaders (raw reads) need storage descriptors.
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let heap = Heap::new(dev, 64).unwrap();
+        let buf = dev.buffer(4096, usage(), host()).unwrap();
+        let address = buf.address + 256;
+        heap.write_buffer(
+            dev,
+            1,
+            &BufferDesc::Storage {
+                address,
+                len: 1024,
+                writable: true,
+            },
+            None,
+        )
+        .unwrap();
+        heap.write_buffer(
+            dev,
+            2,
+            &BufferDesc::Texel {
+                address,
+                len: 1024,
+                format: vk::Format::R32_UINT,
+                writable: true,
+            },
+            None,
+        )
+        .unwrap();
+        let (storage, texel) = (heap.slot_bytes(1).unwrap(), heap.slot_bytes(2).unwrap());
+        let first = |b: [u8; 16]| u64::from_le_bytes(b[..8].try_into().unwrap());
+        eprintln!(
+            "address {address:#x}: storage first word {:#x}, R32_UINT texel first word {:#x}",
+            first(storage),
+            first(texel)
+        );
+        assert_ne!(storage, texel);
+        dev.free(&buf);
+        heap.destroy(dev);
+        k.vvl_check().unwrap();
+    }
+
+    #[test]
     fn vk_gpu_a_store_through_an_image_null_read_as_a_buffer_is_dropped() {
         // r1s (runs 1137/1138): on the 5070 Ti an image's null descriptor is
         // ff ff ff ff then zeros, and zero bytes are texture header 0, not a
