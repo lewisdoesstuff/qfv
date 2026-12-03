@@ -674,7 +674,7 @@ impl Side {
             return;
         };
         rec.write_timestamp((r.buffer, r.offset));
-        rec.note_gpu_write(Range::new(address, 8));
+        rec.note_gpu_write_as(Range::new(address, 8), "value-8");
         count(C::Timestamps, 1);
     }
 
@@ -968,7 +968,7 @@ impl Side {
                 count(C::StatsZeros, 1);
             }
         }
-        rec.note_gpu_write(Range::new(at, len));
+        rec.note_gpu_write_as(Range::new(at, len), "value-run");
     }
 }
 

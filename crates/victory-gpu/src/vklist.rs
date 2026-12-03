@@ -2829,7 +2829,7 @@ impl Args<'_> {
             for r in &windows {
                 rec.note_named(*r);
                 if t.stores && claim {
-                    rec.note_gpu_write(*r);
+                    rec.note_gpu_write_as(*r, "root-window");
                 }
             }
             if t.stores {
@@ -2908,7 +2908,7 @@ impl Args<'_> {
                 // size, so the claim ran to its home's end (GiBs of the
                 // title's CPU data claimed as GPU writes, then copied back
                 // stale). `VICTORY_VK_ROOT_UAV_MB=n` caps the claim.
-                rec.note_gpu_write(Range::new(address, left.min(root_uav_cap())));
+                rec.note_gpu_write_as(Range::new(address, left.min(root_uav_cap())), "root-uav");
                 rec.set_root_view_range(self.bind, stage, index, at, room);
             }
         }

@@ -609,6 +609,9 @@ impl MemRelease {
             .flat_map(|l| l.gpu_writes.iter().copied())
             .collect();
         let (binds, claims) = engine.take_binds_resolving(&writes);
+        if super::copyback::verify_on() {
+            super::copyback::note_claim_sources(engine, &writes, frame);
+        }
         counters.binds = binds.len() as u64;
         // The pushed pages' backings (runs come sorted by page: one lookup
         // per page; a page whose section just went has none).

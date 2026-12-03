@@ -1064,7 +1064,7 @@ impl Open<'_> {
             return Err(Why::Overlap);
         }
         self.rec.note_named(Range::new(src, len));
-        self.rec.note_gpu_write(Range::new(dst, len));
+        self.rec.note_gpu_write_as(Range::new(dst, len), "copy-dst");
         self.rec
             .copy_buffer((to.buffer, to.offset), (from.buffer, from.offset), len);
         count(K::BufferCopies, 1);
@@ -1390,7 +1390,7 @@ impl Open<'_> {
             return Err(Why::Alignment);
         }
         let region = plan.region.buffer_offset(offset);
-        self.rec.note_gpu_write(Range::new(start, len));
+        self.rec.note_gpu_write_as(Range::new(start, len), "copy-region");
         self.rec.copy_image_to_buffer(at.buffer, t.image, &[region]);
         count(K::Readbacks, 1);
         Ok(())

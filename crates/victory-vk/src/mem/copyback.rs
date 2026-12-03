@@ -51,9 +51,63 @@ pub static WHOLE_PAGES: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 pub static VERIFY_WORDS: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
-fn verify_on() -> bool {
+pub(crate) fn verify_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_VK_CB_VERIFY").is_ok_and(|v| v == "1"))
+}
+
+type SiteMap = std::collections::HashMap<(u64, u64), &'static str>;
+/// The check's record of what named each write range (latest kind wins).
+static WRITE_SITES: std::sync::Mutex<Option<SiteMap>> = std::sync::Mutex::new(None);
+/// The check's record of the last claim of each page: (range, kind, frame).
+type ClaimMap = std::collections::HashMap<victory_mem::PhysPage, (victory_mem::Range, &'static str, u32)>;
+static CLAIM_SRC: std::sync::Mutex<Option<ClaimMap>> = std::sync::Mutex::new(None);
+
+pub(crate) fn note_write_site(r: victory_mem::Range, site: &'static str) {
+    let mut m = WRITE_SITES.lock().unwrap_or_else(PoisonError::into_inner);
+    m.get_or_insert_with(Default::default).insert((r.start, r.end), site);
+}
+
+/// Called by the release for its lists' write ranges (check on only).
+pub(crate) fn note_claim_sources(engine: &victory_mem::Engine, writes: &[victory_mem::Range], frame: u32) {
+    let sites: Vec<&'static str> = {
+        let m = WRITE_SITES.lock().unwrap_or_else(PoisonError::into_inner);
+        writes
+            .iter()
+            .map(|r| m.as_ref().and_then(|m| m.get(&(r.start, r.end)).copied()).unwrap_or("?"))
+            .collect()
+    };
+    let mut got: Vec<(victory_mem::PhysPage, victory_mem::Range, &'static str)> = Vec::new();
+    for (r, s) in writes.iter().zip(sites) {
+        for run in engine.pages.resolve(*r) {
+            got.push((run.page, *r, s));
+        }
+    }
+    let mut m = CLAIM_SRC.lock().unwrap_or_else(PoisonError::into_inner);
+    let m = m.get_or_insert_with(Default::default);
+    for (p, r, s) in got {
+        m.insert(p, (r, s, frame));
+    }
+}
+
+/// What the check knows of a page before its copy-back: the last claim and
+/// every address it shows at.
+fn page_story(engine: &victory_mem::Engine, page: victory_mem::PhysPage) -> String {
+    let src = CLAIM_SRC
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .and_then(|m| m.get(&page).copied());
+    let vas: Vec<String> = engine.pages.aliases(page).iter().take(6).map(|v| format!("{v:#x}")).collect();
+    match src {
+        Some((r, s, f)) => format!(
+            "claimed_by={s} range={:#x}+{:#x} frame={f} aliases=[{}]",
+            r.start,
+            r.end - r.start,
+            vas.join(",")
+        ),
+        None => format!("claimed_by=unknown aliases=[{}]", vas.join(",")),
+    }
 }
 
 /// A user-space pointer as the title keeps them (canonical, above 64 KiB).
@@ -64,7 +118,7 @@ fn pointer_like(v: u64) -> bool {
 /// Logs what a copy-back write is about to change: `old` is the page's bytes
 /// at `offset`, `new` the card's. Pointers clobbered by non-pointers are
 /// what the crashes read.
-fn verify_write(page: victory_mem::PhysPage, offset: usize, old: &[u8], new: &[u8]) {
+fn verify_write(page: victory_mem::PhysPage, story: &str, offset: usize, old: &[u8], new: &[u8]) {
     use std::sync::atomic::Ordering::Relaxed;
     static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     for (w, (o, n)) in old.chunks_exact(8).zip(new.chunks_exact(8)).enumerate() {
@@ -80,7 +134,7 @@ fn verify_write(page: victory_mem::PhysPage, offset: usize, old: &[u8], new: &[u
             VERIFY_WORDS[1].fetch_add(1, Relaxed);
             if LOGGED.fetch_add(1, Relaxed) < 64 {
                 tracing::warn!(
-                    "vk: copy-back replaces a pointer page={page:?} offset={:#x} old={o:#018x} new={n:#018x}",
+                    "vk: copy-back replaces a pointer page={page:?} offset={:#x} old={o:#018x} new={n:#018x} {story}",
                     offset + w * 8
                 );
             }
@@ -375,8 +429,16 @@ impl victory_mem::guard::CopyBackExec for CopyBack {
         // The card's bytes into the pages, through xmem's own section views.
         // The title's unpushed inexact writes stay (`CopyBackPlan::keep`,
         // main 12-03, run 1180): saved before the page copy, put back after.
+        // The check's story of each page, asked before the callback (which
+        // must not call into the engine).
+        let stories: Vec<String> = if verify_on() {
+            plan.fetch.iter().map(|p| page_story(engine, *p)).collect()
+        } else {
+            vec![String::new(); plan.fetch.len()]
+        };
         engine.with_page_bytes(&plan.fetch, &mut |ptrs| {
-            for ((p, s), page) in ptrs.iter().zip(&downs).zip(&plan.fetch) {
+            for (((p, s), page), story) in ptrs.iter().zip(&downs).zip(&plan.fetch).zip(&stories) {
+                let story = story.as_str();
                 if let Some(p) = *p {
                     let kept: Vec<(usize, Vec<u8>)> = plan
                         .keep
@@ -408,7 +470,7 @@ impl victory_mem::guard::CopyBackExec for CopyBack {
                                     if verify_on() {
                                         // SAFETY: block `i` of the page, as below.
                                         let old = unsafe { std::slice::from_raw_parts(p.as_ptr().add(i * bs), bs) };
-                                        verify_write(*page, i * bs, old, card);
+                                        verify_write(*page, story, i * bs, old, card);
                                     }
                                     unsafe {
                                         std::ptr::copy_nonoverlapping(card.as_ptr(), p.as_ptr().add(i * bs), bs)
@@ -429,7 +491,7 @@ impl victory_mem::guard::CopyBackExec for CopyBack {
                                         std::slice::from_raw_parts(s.ptr, PAGE as usize),
                                     )
                                 };
-                                verify_write(*page, 0, old, new);
+                                verify_write(*page, story, 0, old, new);
                             }
                             unsafe { std::ptr::copy_nonoverlapping(s.ptr, p.as_ptr(), PAGE as usize) };
                         }

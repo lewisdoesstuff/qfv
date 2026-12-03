@@ -1219,6 +1219,15 @@ impl Recorder {
         push_unless_last(&mut self.gpu_writes, r);
     }
 
+    /// [`note_gpu_write`](Self::note_gpu_write), remembering which kind of
+    /// write named `r` for the copy-back check (`VICTORY_VK_CB_VERIFY=1`).
+    pub fn note_gpu_write_as(&mut self, r: victory_mem::Range, site: &'static str) {
+        if crate::mem::copyback::verify_on() {
+            crate::mem::copyback::note_write_site(r, site);
+        }
+        self.note_gpu_write(r);
+    }
+
     /// Keeps staging space alive until this list's epoch passes.
     pub fn hold(&mut self, t: Ticket) {
         self.staged.push(t);
