@@ -556,6 +556,12 @@ fn a_card_claim_on_a_watched_page_is_counted() {
     t.e.set_copy_back(Box::new(C));
     assert!(matches!(t.e.on_touch(pg(2), 0x10, false), Touch::Fetch(_)));
     assert!(t.os.all(pg(2), Protect::WriteGuard));
+    // B2 (Neon's review 12-03): the fetch brought the card's bytes in, so the
+    // watch reports the page's watched units at the next take, with no CPU
+    // store in between (the descriptor mirror must re-read them).
+    assert_eq!(t.take(w), vec![Range::new(t.va(2, 0), PAGE)]);
+    assert_eq!(t.e.cpu_watch_counters().card_refreshed, 16);
+    assert!(t.take(w).is_empty(), "reported once");
     t.write(t.va(2, 7), &[1]);
     assert_eq!(t.take(w), vec![unit(t.va(2, 7))]);
     t.e.unwatch_cpu(w);

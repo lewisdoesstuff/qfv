@@ -516,7 +516,9 @@ impl GuardTable {
             }
             set_protect(c, g, Protect::WriteGuard);
             g.armed = ALL;
-            watch.rearmed(page, ALL);
+            // The card's bytes are the page's now: a CPU watch over it hears
+            // of them (B2).
+            watch.fetched(page);
             c.fetch_faults += 1;
             ops.push(GuardOp {
                 page,
