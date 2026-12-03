@@ -224,8 +224,13 @@ impl State {
             }
         }
         let range = u64::from(b.dev.props.limits.max_storage_buffer_range);
+        // Main 12-03 (runs 1226-1231: device faults at 0x4e54000..0x5ffb000,
+        // a 16 MiB-wide spread, "no binding ever held it"): where the
+        // directory (16 MiB) and the faults buffer are.
         tracing::info!(
             max_storage_buffer_range = range,
+            directory = format_args!("{:#x}..{:#x}", directory.address, directory.address + DIRECTORY_BYTES),
+            faults = format_args!("{:#x}", faults.address),
             "vk memory path: a shader reads or writes title memory by address"
         );
         Some(State {
