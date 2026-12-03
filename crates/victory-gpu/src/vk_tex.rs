@@ -1943,6 +1943,8 @@ impl Textures {
                             && it.eligible
                             && it.slots == Some(0)
                             && !a.held_small.load(Relaxed)
+                            // A copy source is read by lists with no slot (run 1214).
+                            && !a.copy_src.load(Relaxed)
                             && it.last_use.is_none_or(|l| {
                                 let age = now.wrapping_sub(l);
                                 age >= min_age && age <= i32::MAX as u32

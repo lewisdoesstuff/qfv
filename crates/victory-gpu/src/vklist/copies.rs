@@ -86,9 +86,12 @@ pub(crate) enum Why {
     Unrenderable,
     /// Nothing to do: an empty extent, or rectangles that are all outside.
     Empty,
+    /// A subresource the image does not hold (residency keeps levels
+    /// `first_level..`): skipped.
+    NotHeld,
 }
 
-const WHYS: usize = 12;
+const WHYS: usize = 13;
 const WHY_NAMES: [&str; WHYS] = [
     "recording not open",
     "no card home for a buffer range",
@@ -102,6 +105,7 @@ const WHY_NAMES: [&str; WHYS] = [
     "no view record to clear",
     "unrenderable format",
     "nothing to copy or clear",
+    "level not held (residency)",
 ];
 
 /// What was recorded since the process began.
@@ -220,7 +224,12 @@ fn log_now() {
 /// A subresource index of the title as (mip, layer, plane).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Sub {
+    /// The title's mip level (extents come from it).
     pub mip: u32,
+    /// The image's level for it: `mip - first_level` (main 12-03, run 1214:
+    /// residency holds levels `first_level..`; a copy at the title's index
+    /// faulted the card). Equal to `mip` from `split_subresource`.
+    pub level: u32,
     pub layer: u32,
     pub plane: u32,
 }
@@ -231,6 +240,7 @@ pub(crate) fn split_subresource(index: u32, mips: u32, layers: u32) -> Option<Su
     let per_plane = mips.checked_mul(layers).filter(|&n| n > 0)?;
     Some(Sub {
         mip: index % mips,
+        level: index % mips,
         layer: (index / mips) % layers,
         plane: index / per_plane,
     })
@@ -464,19 +474,21 @@ pub(crate) fn whole_regions(
     mips: u32,
     layers: u32,
     aspect: vk::ImageAspectFlags,
+    firsts: (u32, u32),
 ) -> Vec<vk::ImageCopy2<'static>> {
-    (0..mips)
+    // Only the levels both images hold (residency: `first_level..`).
+    (firsts.0.max(firsts.1)..mips)
         .map(|mip| {
             let (s, d) = (mip_extent(src, mip), mip_extent(dst, mip));
-            let layers_of = vk::ImageSubresourceLayers {
+            let layers_at = |level: u32| vk::ImageSubresourceLayers {
                 aspect_mask: aspect,
-                mip_level: mip,
+                mip_level: level,
                 base_array_layer: 0,
                 layer_count: layers,
             };
             vk::ImageCopy2::default()
-                .src_subresource(layers_of)
-                .dst_subresource(layers_of)
+                .src_subresource(layers_at(mip - firsts.0))
+                .dst_subresource(layers_at(mip - firsts.1))
                 .extent(vk::Extent3D {
                     width: s.width.min(d.width),
                     height: s.height.min(d.height),
@@ -981,7 +993,9 @@ fn layers_of(t: &Texture) -> u32 {
 
 /// The subresource index `index` of `t`.
 fn sub_of(t: &Texture, index: u32) -> Result<Sub, Why> {
-    split_subresource(index, t.desc.mips.max(1), layers_of(t)).ok_or(Why::Bounds)
+    let mut sub = split_subresource(index, t.desc.mips.max(1), layers_of(t)).ok_or(Why::Bounds)?;
+    sub.level = sub.mip.checked_sub(t.first_level).ok_or(Why::NotHeld)?;
+    Ok(sub)
 }
 
 /// The image layer `sub` is, for a Vulkan subresource.
@@ -1103,7 +1117,17 @@ impl Open<'_> {
         }
         let mips = s.desc.mips.min(d.desc.mips).max(1);
         let layers = layers_of(s).min(layers_of(d));
-        let regions = whole_regions(s.desc.extent, d.desc.extent, mips, layers, aspect);
+        let regions = whole_regions(
+            s.desc.extent,
+            d.desc.extent,
+            mips,
+            layers,
+            aspect,
+            (s.first_level, d.first_level),
+        );
+        if regions.is_empty() {
+            return Err(Why::NotHeld);
+        }
         self.rec.copy_image(d.image, s.image, &regions);
         count(K::TextureCopies, 1);
         Ok(())
@@ -1237,12 +1261,12 @@ impl Open<'_> {
             };
             let out = vk::BufferImageCopy2::default()
                 .buffer_offset(piece.offset)
-                .image_subresource(layers(aspect, ss.mip, base_layer(s, ss)))
+                .image_subresource(layers(aspect, ss.level, base_layer(s, ss)))
                 .image_offset(offset(corner)?)
                 .image_extent(extent);
             let back = vk::BufferImageCopy2::default()
                 .buffer_offset(piece.offset)
-                .image_subresource(layers(aspect, ds.mip, base_layer(d, ds)))
+                .image_subresource(layers(aspect, ds.level, base_layer(d, ds)))
                 .image_offset(offset(xyz)?)
                 .image_extent(extent);
             self.rec.copy_image_to_buffer(piece.buffer, s.image, &[out]);
@@ -1264,14 +1288,14 @@ impl Open<'_> {
         let region = vk::ImageCopy2::default()
             .src_subresource(vk::ImageSubresourceLayers {
                 aspect_mask: aspect,
-                mip_level: ss.mip,
+                mip_level: ss.level,
                 base_array_layer: base_layer(s, ss),
                 layer_count: 1,
             })
             .src_offset(offset(corner)?)
             .dst_subresource(vk::ImageSubresourceLayers {
                 aspect_mask: aspect,
-                mip_level: ds.mip,
+                mip_level: ds.level,
                 base_array_layer: base_layer(d, ds),
                 layer_count: 1,
             })
@@ -1342,7 +1366,7 @@ impl Open<'_> {
         let subject = Subject {
             extent: mip_extent(t.desc.extent, sub.mip),
             aspect,
-            mip: sub.mip,
+            mip: sub.level,
             layer: base_layer(t, sub),
         };
         let plan = plan_footprint(Dir::ToImage, &fp, layout, &subject, xyz, source_box)?;
@@ -1379,7 +1403,7 @@ impl Open<'_> {
         let subject = Subject {
             extent: mip_extent(t.desc.extent, sub.mip),
             aspect,
-            mip: sub.mip,
+            mip: sub.level,
             layer: base_layer(t, sub),
         };
         let plan = plan_footprint(Dir::ToBuffer, &fp, layout, &subject, [0; 3], source_box)?;
@@ -1433,7 +1457,7 @@ impl Open<'_> {
         );
         let layers = |t: &Texture, sub: Sub| vk::ImageSubresourceLayers {
             aspect_mask: vk::ImageAspectFlags::COLOR,
-            mip_level: sub.mip,
+            mip_level: sub.level,
             base_array_layer: base_layer(t, sub),
             layer_count: 1,
         };
@@ -1586,6 +1610,7 @@ mod tests {
             at(0),
             Sub {
                 mip: 0,
+                level: 0,
                 layer: 0,
                 plane: 0
             }
@@ -1594,6 +1619,7 @@ mod tests {
             at(4),
             Sub {
                 mip: 1,
+                level: 1,
                 layer: 1,
                 plane: 0
             }
@@ -1602,6 +1628,7 @@ mod tests {
             at(8),
             Sub {
                 mip: 2,
+                level: 2,
                 layer: 0,
                 plane: 1
             }
@@ -1610,6 +1637,7 @@ mod tests {
             at(11),
             Sub {
                 mip: 2,
+                level: 2,
                 layer: 1,
                 plane: 1
             }
@@ -2075,6 +2103,7 @@ mod tests {
             3,
             2,
             vk::ImageAspectFlags::COLOR,
+            (0, 0),
         );
         let got: Vec<(u32, u32, u32, u32)> = regions
             .iter()
