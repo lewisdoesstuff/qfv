@@ -1008,7 +1008,14 @@ fn save_blob_now_and_then(sh: &Shared) {
 fn run(sh: &Shared, job: Job) {
     match job {
         Job::Compute(j) => {
+            let t0 = std::time::Instant::now();
             let r = build_compute(sh, &j);
+            let ms = t0.elapsed().as_millis();
+            // Main 12-03 (run 1185): title threads waited 1-3.4 s per
+            // compute pipeline at the world load; the driver's part.
+            if ms >= 300 {
+                tracing::warn!(ticket = j.ticket.0, ms, spirv_words = j.spirv.words.len(), "vk: a compute pipeline took long to make (driver)");
+            }
             sh.publish(j.ticket, r);
         }
         Job::Graphics(j) => match build_graphics(sh, &j) {
