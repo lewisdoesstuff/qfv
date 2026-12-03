@@ -1245,24 +1245,31 @@ impl Side {
 /// r1o (runs 1120-1130: compute 17af15c4015cb4b6 is on the card at 4 of 7
 /// device losses, an atomic fault each time): the calls of the shaders named
 /// in `VICTORY_VK_WATCH_SHADERS` (hashes, comma-separated) keep their tables'
-/// text; the last [`WATCHED_KEPT`] go into the device-fault report, and the
-/// first 8 are logged.
-fn watched_shader(hash: &str) -> bool {
+/// text; the last [`WATCHED_KEPT`] of each listed shader go into the
+/// device-fault report, and the first 8 calls are logged.
+fn watch() -> &'static [String] {
     static WATCH: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    let w = WATCH.get_or_init(|| {
+    WATCH.get_or_init(|| {
         std::env::var("VICTORY_VK_WATCH_SHADERS")
             .map(|v| watch_list(&v))
             .unwrap_or_default()
-    });
-    watched_in(w, &[hash])
+    })
 }
 
-const WATCHED_KEPT: usize = 6;
+fn watched_shader(hash: &str) -> bool {
+    watched_in(watch(), &[hash])
+}
+
+/// Calls kept per watched shader (r1t, run 1140: one ring for all let a
+/// frequent draw push a rare dispatch out, so each listed hash has its own).
+const WATCHED_KEPT: usize = 4;
 
 /// One watched call: its text at Draw, the view tables it binds, and their
 /// state after the next Execute's sync (r1q, Neon 12-03: t0 at Draw, t1
 /// after the sync, then at the fault).
 struct Watched {
+    /// The listed hash the call matched (its ring).
+    key: String,
     text: String,
     /// (root slot, heap start, first slot).
     tables: Vec<(u8, u64, u32)>,
@@ -1368,7 +1375,7 @@ pub(crate) fn watched_after_sync() {
 fn watched_note() -> String {
     let q = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = format!(
-        "victory-vk: the last {} calls of the watched shaders (VICTORY_VK_WATCH_SHADERS), oldest first; tables per slot: T title record, M mirror written:\n",
+        "victory-vk: the last {} calls of the watched shaders (VICTORY_VK_WATCH_SHADERS; up to {WATCHED_KEPT} each), oldest first; tables per slot: T title record, M mirror written:\n",
         q.len()
     );
     for w in q.iter() {
@@ -1398,9 +1405,23 @@ fn watch_list(v: &str) -> Vec<String> {
         .collect()
 }
 
+/// The listed hash a call's `hashes` match first (its ring's key).
+fn watch_key(watch: &[String], hashes: &[&str]) -> Option<String> {
+    hashes.iter().find_map(|h| {
+        watch
+            .iter()
+            .find(|w| w.eq_ignore_ascii_case(h))
+            .map(|w| w.clone())
+    })
+}
+
+/// Keeps `w`, dropping the oldest call of its key when that key already has
+/// [`WATCHED_KEPT`]; other keys' calls stay.
 fn push_watched(q: &mut std::collections::VecDeque<Watched>, w: Watched) {
-    if q.len() == WATCHED_KEPT {
-        q.pop_front();
+    if q.iter().filter(|o| o.key == w.key).count() >= WATCHED_KEPT
+        && let Some(i) = q.iter().position(|o| o.key == w.key)
+    {
+        q.remove(i);
     }
     q.push_back(w);
 }
@@ -1418,6 +1439,7 @@ fn keep_watched(
     });
     let n = SEEN.fetch_add(1, Relaxed);
     let hashes: Vec<&str> = shaders.iter().map(|s| s.hash.as_str()).collect();
+    let key = watch_key(watch(), &hashes).unwrap_or_default();
     let tables = view_tables(roots, heaps);
     let text = format!(
         "  {what} {hashes:?} (call {n}, frame {}):{}{}\n    t0 (at Draw):{}",
@@ -1433,6 +1455,7 @@ fn keep_watched(
     push_watched(
         &mut q,
         Watched {
+            key,
             text,
             tables,
             t1: None,
@@ -2575,21 +2598,47 @@ mod tests {
         assert!(watched_in(&w, &["089d6271be6650ef", "d126bcae5d5d8d26"]));
         assert!(!watched_in(&w, &["089d6271be6650ef"]));
         assert!(!watched_in(&[], &["d126bcae5d5d8d26"]));
+        let call = |key: &str, i: usize| Watched {
+            key: key.into(),
+            text: format!("{key} {i}"),
+            tables: vec![],
+            t1: None,
+            frame: 0,
+        };
         let mut q = std::collections::VecDeque::new();
         for i in 0..(WATCHED_KEPT + 3) {
-            push_watched(
-                &mut q,
-                Watched {
-                    text: format!("call {i}"),
-                    tables: vec![],
-                    t1: None,
-                    frame: 0,
-                },
-            );
+            push_watched(&mut q, call("d126", i));
         }
         assert_eq!(q.len(), WATCHED_KEPT);
-        assert_eq!(q.front().map(|w| w.text.as_str()), Some("call 3"));
+        assert_eq!(q.front().map(|w| w.text.as_str()), Some("d126 3"));
         assert_eq!(tables_state(&[]), "");
+        assert_eq!(
+            watch_key(&w, &["089d6271be6650ef", "D126BCAE5D5D8D26"]).as_deref(),
+            Some("d126bcae5d5d8d26")
+        );
+    }
+
+    #[test]
+    fn vk_cpu_a_frequent_watched_draw_does_not_push_out_a_rare_dispatch() {
+        // r1t (runs 1139/1140): with one ring of 6 for every watched shader, the frequent
+        // d126 draws after 89d08e5's one dispatch would push it out before the loss is seen.
+        // Each listed hash keeps its own last WATCHED_KEPT calls.
+        let call = |key: &str, i: usize| Watched {
+            key: key.into(),
+            text: format!("{key} {i}"),
+            tables: vec![],
+            t1: None,
+            frame: 0,
+        };
+        let mut q = std::collections::VecDeque::new();
+        push_watched(&mut q, call("89d08e561897d4e5", 0));
+        for i in 0..50 {
+            push_watched(&mut q, call("d126bcae5d5d8d26", i));
+        }
+        let texts: Vec<&str> = q.iter().map(|w| w.text.as_str()).collect();
+        assert_eq!(texts.len(), WATCHED_KEPT + 1);
+        assert_eq!(texts[0], "89d08e561897d4e5 0");
+        assert_eq!(texts[WATCHED_KEPT], "d126bcae5d5d8d26 49");
     }
 
     #[test]
