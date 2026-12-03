@@ -951,7 +951,7 @@ mod card_steps;
 #[path = "host_fills.rs"]
 mod fills;
 #[path = "host_frame_lines.rs"]
-mod frame_lines;
+pub(crate) mod frame_lines;
 #[path = "host_memory_lines.rs"]
 mod memory_lines;
 #[path = "host_steps.rs"]

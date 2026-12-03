@@ -603,6 +603,7 @@ pub(crate) fn present(graphics: bool, frame: u64, resource: Option<This>) {
     // The alias watch (`VICTORY_VK_ALIAS_WATCH`; off: returns at once).
     crate::vk_tex::alias_watch_tick(frame);
     let queued = flip(b, frame, &t);
+    meter_present();
     if crate::capture::wanted(frame) {
         // A frame that was not queued is still read back, behind what the
         // graphics queue holds (no epoch to wait for).
@@ -613,6 +614,33 @@ pub(crate) fn present(graphics: bool, frame: u64, resource: Option<This>) {
         capture_targets(b, after, frame, t.id());
         say_small(b, after, frame);
     }
+}
+
+/// Counts this present for the frame line and the window's caption, as the
+/// D3D12 presenter does. The draws vklist recorded since the last present go
+/// into the shared draw count first, so the line's draws/frame counts them.
+fn meter_present() {
+    static DRAWS_SEEN: AtomicU64 = AtomicU64::new(0);
+    let Some(hwnd) = attached_window() else {
+        return;
+    };
+    crate::draw::add_drawn(draws_since(&DRAWS_SEEN, crate::vklist::counts().draws));
+    crate::host::frame_lines::vk_presented(hwnd);
+}
+
+/// The window's handle, once the swap chain is on it.
+fn attached_window() -> Option<isize> {
+    let w = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+    if w.attached {
+        w.window.map(|(hwnd, _)| hwnd)
+    } else {
+        None
+    }
+}
+
+/// The draws recorded since `seen` was last read; `seen` takes `now`.
+fn draws_since(seen: &AtomicU64, now: u64) -> u64 {
+    now.saturating_sub(seen.swap(now, Relaxed))
 }
 
 /// The vk texture of a title texture (made at its first use, P2b: the one
@@ -890,6 +918,14 @@ mod tests {
     use crate::queue::for_tests::{execute_lists, queue};
 
     // --- pure helpers (CPU) ------------------------------------------------------------------
+
+    #[test]
+    fn vk_cpu_draws_since_counts_each_draw_once() {
+        let seen = AtomicU64::new(0);
+        assert_eq!(draws_since(&seen, 10), 10);
+        assert_eq!(draws_since(&seen, 10), 0);
+        assert_eq!(draws_since(&seen, 25), 15);
+    }
 
     // vk-lead 12-02 (run 1117): a read-back's share of texels with colour and with alpha, per
     // mille; black with alpha is colourless, a colour with alpha 0 has no alpha.

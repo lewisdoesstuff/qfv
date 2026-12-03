@@ -583,6 +583,12 @@ pub(crate) fn drawn() -> u64 {
     DRAWN.load(Ordering::Relaxed)
 }
 
+/// Adds draws the vk backend recorded to [`drawn`], so the frame line and
+/// the caption count them as the D3D12 draws.
+pub(crate) fn add_drawn(n: u64) {
+    DRAWN.fetch_add(n, Ordering::Relaxed);
+}
+
 /// The draws traced since the last present (diagnostics builds, with
 /// debug logging for this module): logged when the frame comes out black.
 #[cfg(feature = "diagnostics")]
