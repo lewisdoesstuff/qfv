@@ -180,6 +180,22 @@ fn lock_pool(m: &Mutex<SparsePool>) -> MutexGuard<'_, SparsePool> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Whether overflow event `n` (1-based) gets its info line: the first 32, then
+/// every 100th. A safety cap: a run makes about 8.
+fn log_overflow_event(n: u64) -> bool {
+    (1..=32).contains(&n) || n % 100 == 0
+}
+
+/// `ring_oldest_epoch` as text: `none` (the ring holds no piece),
+/// `uncommitted`, or `[a,b,c]`.
+fn epoch_text(e: Option<Option<GpuEpoch>>) -> String {
+    match e {
+        None => "none".into(),
+        Some(None) => "uncommitted".into(),
+        Some(Some(GpuEpoch([a, b, c]))) => format!("[{a},{b},{c}]"),
+    }
+}
+
 /// Where the copies of one release go: the up ring first, a one-off buffer
 /// when the ring refuses (a copy is never deferred, the card would read stale
 /// bytes).
@@ -228,7 +244,20 @@ impl Sink<'_> {
             );
             match made {
                 Ok(b) => {
-                    super::hostmem::overflow(b.size);
+                    let n = super::hostmem::overflow(b.size);
+                    if log_overflow_event(n) {
+                        // Process-wide figures (hostmem's), as of the ring's last call.
+                        let s = super::hostmem::snapshot();
+                        tracing::info!(
+                            "release overflow event n={n} buffer_mb={} piece_kb={} budget_mb={} ring_up_in_use_mb={} ring_up_slab_mb={} ring_oldest_epoch={}",
+                            b.size >> 20,
+                            len >> 10,
+                            budget >> 20,
+                            s.in_use[0] >> 20,
+                            s.slab_bytes[0] >> 20,
+                            epoch_text(self.ring.oldest_piece_epoch()),
+                        );
+                    }
                     self.overflow.push(b);
                     self.spill = Some((self.overflow.len() - 1, 0));
                 }
@@ -1538,6 +1567,17 @@ pub(crate) mod tests {
             "the card's bytes after a skipped push",
         );
         rig.finish();
+    }
+
+    #[test]
+    fn log_overflow_event_logs_the_first_32_then_every_100th() {
+        for n in 1..=32 {
+            assert!(log_overflow_event(n), "event {n}");
+        }
+        assert!(!log_overflow_event(33));
+        assert!(log_overflow_event(100));
+        assert!(!log_overflow_event(101));
+        assert!(log_overflow_event(200));
     }
 
     // ---- 7: a ring too small ------------------------------------------------------
