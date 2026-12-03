@@ -411,6 +411,50 @@ pub(crate) fn copy_compatible(src_dxgi: u32, src: vk::Format, dst: vk::Format) -
     src == dst || victory_vk::fmt::view_family(src_dxgi).contains(&dst)
 }
 
+/// r1z2 (run 1154: `CopyTextureRegion` of a D32_SFLOAT_S8_UINT depth plane
+/// into an R32_TYPELESS depth buffer, a D32_SFLOAT image since r1w, was
+/// refused, and the title read what the copy should have written): the
+/// bytes per texel of `aspect` when a plane of `src` can go into `dst`
+/// through a buffer, i.e. both images have the aspect and it is stored
+/// alike (32-bit float depth, 16-bit depth, 24-bit depth, 8-bit stencil),
+/// while the formats differ (`vkCmdCopyImage` needs one depth/stencil
+/// format on both sides). `None` otherwise.
+pub(crate) fn depth_trip_bytes(
+    src: vk::Format,
+    dst: vk::Format,
+    aspect: vk::ImageAspectFlags,
+) -> Option<u32> {
+    use vk::Format as F;
+    if src == dst {
+        return None;
+    }
+    // (kind, bytes in a buffer copy) of the aspect in a format.
+    let kind = |f: vk::Format| -> Option<(u8, u32)> {
+        if aspect == vk::ImageAspectFlags::DEPTH {
+            match f {
+                F::D32_SFLOAT | F::D32_SFLOAT_S8_UINT => Some((0, 4)),
+                F::D16_UNORM | F::D16_UNORM_S8_UINT => Some((1, 2)),
+                F::D24_UNORM_S8_UINT | F::X8_D24_UNORM_PACK32 => Some((2, 4)),
+                _ => None,
+            }
+        } else if aspect == vk::ImageAspectFlags::STENCIL {
+            match f {
+                F::S8_UINT
+                | F::D16_UNORM_S8_UINT
+                | F::D24_UNORM_S8_UINT
+                | F::D32_SFLOAT_S8_UINT => Some((3, 1)),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    };
+    match (kind(src), kind(dst)) {
+        (Some(a), Some(b)) if a == b => Some(a.1),
+        _ => None,
+    }
+}
+
 /// The regions of a whole-resource copy (`CopyResource`): every mip level
 /// of both (`mips`), every layer (`layers`), each cut to the smaller of the
 /// two mip extents.
@@ -1088,7 +1132,21 @@ impl Open<'_> {
         } else {
             block_copy(s.desc.dxgi, d.desc.dxgi)
         };
-        if (!same && blocks.is_none()) || d.desc.samples != s.desc.samples {
+        // r1z2: a depth or stencil plane between two formats that store it
+        // alike goes through a buffer (below).
+        let trip = if same || blocks.is_some() {
+            None
+        } else {
+            let (ds, ss) = (
+                sub_of(d, dst.footprint.offset as u32)?,
+                sub_of(s, src.footprint.offset as u32)?,
+            );
+            let aspect = aspect_of(s, ss)?;
+            (aspect_of(d, ds)? == aspect)
+                .then(|| depth_trip_bytes(s.format, d.format, aspect))
+                .flatten()
+        };
+        if (!same && blocks.is_none() && trip.is_none()) || d.desc.samples != s.desc.samples {
             return Err(format_refused(
                 "CopyTextureRegion image to image",
                 format_args!(
@@ -1146,6 +1204,55 @@ impl Open<'_> {
                 z: v(c[2])?,
             })
         };
+        if let Some(texel) = trip {
+            let len = u64::from(extent.width)
+                * u64::from(extent.height)
+                * u64::from(extent.depth)
+                * u64::from(texel);
+            let piece = match self.b.staging.take(
+                victory_vk::mem::staging::Direction::Down,
+                len,
+                16,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::warn!(error = %e, len, "vk: no staging for a depth copy between formats");
+                    return Err(Why::Bounds);
+                }
+            };
+            self.rec.hold(piece.ticket);
+            let layers = |aspect, mip, layer| vk::ImageSubresourceLayers {
+                aspect_mask: aspect,
+                mip_level: mip,
+                base_array_layer: layer,
+                layer_count: 1,
+            };
+            let out = vk::BufferImageCopy2::default()
+                .buffer_offset(piece.offset)
+                .image_subresource(layers(aspect, ss.mip, base_layer(s, ss)))
+                .image_offset(offset(corner)?)
+                .image_extent(extent);
+            let back = vk::BufferImageCopy2::default()
+                .buffer_offset(piece.offset)
+                .image_subresource(layers(aspect, ds.mip, base_layer(d, ds)))
+                .image_offset(offset(xyz)?)
+                .image_extent(extent);
+            self.rec.copy_image_to_buffer(piece.buffer, s.image, &[out]);
+            self.rec.barrier(&[COARSE]);
+            self.rec
+                .copy_buffer_to_image(d.image, piece.buffer, &[back]);
+            count(K::TextureCopies, 1);
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::info!(
+                    src = ?s.format,
+                    dst = ?d.format,
+                    ?aspect,
+                    "vk: a depth plane copied between formats through staging (r1z2; said once)"
+                );
+            }
+            return Ok(());
+        }
         let region = vk::ImageCopy2::default()
             .src_subresource(vk::ImageSubresourceLayers {
                 aspect_mask: aspect,
@@ -1520,6 +1627,45 @@ mod tests {
     // P6, vk-lead 12-02: a texture copy's extent is the source box (none: the whole mip) cut to
     // what both images have from their corners; nothing left is no copy.
     // vk-lead 12-03 (run 1120): R32G32B32A32 <-> BC (16 bytes a texel, 16 a block) is a block
+    // r1z2 (run 1154): a D32S8 depth plane into a D32 image (an R32_TYPELESS depth buffer
+    // since r1w) goes through a buffer, 4 bytes a texel; so do D16 planes and stencil planes
+    // between formats. Planes stored otherwise (24-bit into 32-bit float depth), colour,
+    // and one format on both sides (a plain image copy) do not.
+    #[test]
+    fn vk_cpu_a_depth_plane_between_depth_formats_goes_through_a_buffer() {
+        use vk::Format as F;
+        use vk::ImageAspectFlags as A;
+        assert_eq!(
+            depth_trip_bytes(F::D32_SFLOAT_S8_UINT, F::D32_SFLOAT, A::DEPTH),
+            Some(4)
+        );
+        assert_eq!(
+            depth_trip_bytes(F::D32_SFLOAT, F::D32_SFLOAT_S8_UINT, A::DEPTH),
+            Some(4)
+        );
+        assert_eq!(
+            depth_trip_bytes(F::D16_UNORM_S8_UINT, F::D16_UNORM, A::DEPTH),
+            Some(2)
+        );
+        assert_eq!(
+            depth_trip_bytes(F::D24_UNORM_S8_UINT, F::D32_SFLOAT_S8_UINT, A::STENCIL),
+            Some(1)
+        );
+        assert_eq!(
+            depth_trip_bytes(F::D24_UNORM_S8_UINT, F::D32_SFLOAT, A::DEPTH),
+            None
+        );
+        assert_eq!(
+            depth_trip_bytes(F::D32_SFLOAT, F::D32_SFLOAT, A::DEPTH),
+            None
+        );
+        assert_eq!(
+            depth_trip_bytes(F::D32_SFLOAT_S8_UINT, F::R32_SFLOAT, A::DEPTH),
+            None
+        );
+        assert_eq!(depth_trip_bytes(F::R32_SFLOAT, F::R32_UINT, A::COLOR), None);
+    }
+
     // copy, nothing else is (same block, depth, other sizes); its extent is in source texels,
     // cut in blocks to both images, a partial source edge block to its texels; a corner off the
     // block grid is refused.

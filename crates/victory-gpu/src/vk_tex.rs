@@ -361,7 +361,12 @@ pub(crate) fn texture_desc(
 /// image. It is made as `D32_FLOAT` (40) / `D16_UNORM` (55) instead; its
 /// shader views read the depth plane (`vkdesc::plane_of`: 40/41, 55/56).
 pub(crate) fn image_dxgi(flags: u32, dxgi: u32) -> u32 {
-    if flags & 2 == 0 {
+    // r1z2 A/B (main, run 1153): `VICTORY_VK_TYPELESS_DEPTH=0` keeps the
+    // typeless formats (colour images), as before r1w.
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on =
+        *ON.get_or_init(|| std::env::var("VICTORY_VK_TYPELESS_DEPTH").map_or(true, |v| v != "0"));
+    if flags & 2 == 0 || !on {
         return dxgi;
     }
     match dxgi {

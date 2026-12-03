@@ -1688,6 +1688,116 @@ impl Recorder {
         }
     }
 
+    /// r1z2 (run 1153: the composite had good tables and drew black): the
+    /// targets and dynamic state a draw recorded now would use, as text.
+    pub fn state_text(&self) -> String {
+        let st = &self.st;
+        let colors: Vec<String> = st
+            .colors
+            .iter()
+            .map(|c| {
+                format!(
+                    "{:?} {}x{} image {:?} mip {} layer {}",
+                    c.format, c.extent.width, c.extent.height, c.image, c.mip, c.first_layer
+                )
+            })
+            .collect();
+        let depth = st.depth.map_or("none".to_string(), |d| {
+            format!(
+                "{:?} {}x{} image {:?} read_only {}",
+                d.format, d.extent.width, d.extent.height, d.image, d.read_only
+            )
+        });
+        let vps: Vec<String> = st
+            .viewports
+            .iter()
+            .map(|v| {
+                format!(
+                    "({} {} {}x{} depth {}..{})",
+                    v.x, v.y, v.width, v.height, v.min_depth, v.max_depth
+                )
+            })
+            .collect();
+        let scs: Vec<String> = st
+            .scissors
+            .iter()
+            .map(|r| {
+                format!(
+                    "({} {} {}x{})",
+                    r.offset.x, r.offset.y, r.extent.width, r.extent.height
+                )
+            })
+            .collect();
+        format!(
+            "colors [{}] depth {depth} viewports [{}] scissors [{}] blend_factor {:?} stencil_ref {} depth_bounds {:?}",
+            colors.join(", "),
+            vps.join(" "),
+            scs.join(" "),
+            st.blend,
+            st.stencil_ref,
+            st.depth_bounds
+        )
+    }
+
+    /// r1z2: colour target 0's format and extent, if one is bound.
+    pub fn color0(&self) -> Option<(vk::Format, vk::Extent2D)> {
+        self.st.colors.first().map(|c| (c.format, c.extent))
+    }
+
+    /// r1z2: colour target 0 as it is now (after the draws recorded so far)
+    /// copied whole into `dst` (tight rows of `texel` bytes), with full
+    /// barriers around the copy. False (nothing recorded) without a colour
+    /// target or for a `dst` of the wrong size.
+    pub fn snapshot_color0(&mut self, dst: vk::Buffer, dst_len: u64, texel: u32) -> bool {
+        use vk::AccessFlags2 as A;
+        use vk::PipelineStageFlags2 as S;
+        let Some(c) = self.st.colors.first().copied() else {
+            return false;
+        };
+        let len = u64::from(c.extent.width) * u64::from(c.extent.height) * u64::from(texel);
+        if len == 0 || len != dst_len || self.fail.is_some() {
+            return false;
+        }
+        self.end_pass();
+        let all = [vk::MemoryBarrier2::default()
+            .src_stage_mask(S::ALL_COMMANDS)
+            .src_access_mask(A::MEMORY_WRITE)
+            .dst_stage_mask(S::ALL_COMMANDS)
+            .dst_access_mask(A::MEMORY_READ | A::MEMORY_WRITE)];
+        let region = [vk::BufferImageCopy2::default()
+            .image_subresource(
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .mip_level(c.mip)
+                    .base_array_layer(c.first_layer)
+                    .layer_count(1),
+            )
+            .image_extent(vk::Extent3D {
+                width: c.extent.width,
+                height: c.extent.height,
+                depth: 1,
+            })];
+        let info = vk::CopyImageToBufferInfo2::default()
+            .src_image(c.image)
+            .src_image_layout(vk::ImageLayout::GENERAL)
+            .dst_buffer(dst)
+            .regions(&region);
+        // SAFETY: recording outside a pass; the image rests in GENERAL and is
+        // held by the list, the buffer is the caller's until the list has run.
+        unsafe {
+            self.dev.cmd_pipeline_barrier2(
+                self.cb,
+                &vk::DependencyInfo::default().memory_barriers(&all),
+            );
+            self.dev.cmd_copy_image_to_buffer2(self.cb, &info);
+            self.dev.cmd_pipeline_barrier2(
+                self.cb,
+                &vk::DependencyInfo::default().memory_barriers(&all),
+            );
+        }
+        true
+    }
+
     pub fn set_depth_bounds(&mut self, min: f32, max: f32) {
         if self.st.depth_bounds != (min, max) {
             self.st.depth_bounds = (min, max);
