@@ -30,10 +30,20 @@
 //! class A memory (only DirectStorage and copy-back call `Engine::record`;
 //! the D3D12 write watch doesn't run), so a texture whose source bytes are
 //! class A never learned they changed. The `Other` region (where textures
-//! live) is reserved with `MEM_WRITE_WATCH`; [`harvest_writes`], once per
-//! `ExecuteCommandLists` on the title thread, reads and resets the watch over
-//! its used extent and tells the engine which textures lie over the written
-//! pages (`Engine::mark_textures`).
+//! live) is reserved with `MEM_WRITE_WATCH`, and so is every reservation xmem
+//! places for the title (WP-M20a: run 1120's intro-movie planes live in the
+//! title's own class A reservations, which nothing read). [`harvest_writes`],
+//! once per `ExecuteCommandLists` on the title thread, reads and resets the
+//! watch over the **source ranges of the live textures** in those two kinds of
+//! memory (`sources.rs`: merged at 4 KiB, never across a reservation; added at
+//! a texture's create, removed at its Release) and tells the engine which
+//! textures lie over the written pages (`Engine::mark_textures`). Memory with
+//! no texture over it is never asked about. Nothing else reads these dirty
+//! bits under vk (checked 12-03: no `vk*` module calls `watch.rs`, whose walks
+//! are D3D12's, except `descriptor.rs`'s tracker of the title's placed
+//! shader-visible descriptor heaps, which are class B placeholders, never a
+//! texture's source; victory-mem's `written_pages` has test callers only), so
+//! the reset is ours.
 //!
 //! Everything that needs the OS or the card goes through [`Space`] and
 //! [`Later`], so the allocator runs on the CPU against fakes.
@@ -44,7 +54,11 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
-use crate::vk_arenas::{Arenas, POOL_END};
+use crate::vk_arenas::{Arenas, Held, POOL_END};
+
+mod sources;
+use sources::SourceRanges;
+pub(crate) use sources::{GRAIN, SourceClass, WATCHED};
 
 /// The regions are reserved inside `[REGION_LOWEST, REGION_HIGHEST)`: above
 /// the class B pool window `[0, 2^37)`, below the 40-bit line.
@@ -106,10 +120,12 @@ pub(crate) trait Space: Send + Sync + 'static {
     fn commit(&self, at: u64, len: u64) -> bool;
     /// Decommits `[at, at + len)`.
     fn decommit(&self, at: u64, len: u64);
-    /// The runs of pages written inside `[at, at + len)` (a watched
-    /// reservation) since the last call, as `(start, bytes)`, adjacent pages
-    /// merged; the watch is reset.
-    fn take_dirty(&self, at: u64, len: u64, out: &mut Vec<(u64, u64)>);
+    /// The runs of pages written inside `[at, at + len)` (inside one watched
+    /// reservation) since the last call, appended to `out` as `(start,
+    /// bytes)`, adjacent pages merged; the watch is reset over the range.
+    /// `false`: the OS refused (the range is not write-watched memory); what
+    /// was read before the refusal is in `out` all the same.
+    fn take_dirty(&self, at: u64, len: u64, out: &mut Vec<(u64, u64)>) -> bool;
 }
 
 /// "After the card is past everything submitted so far", the card side.
@@ -429,6 +445,30 @@ struct Inner {
     /// lock-free "is this ours?" every free asks first (a free of the title's
     /// CPU memory takes no lock here).
     bounds: [(AtomicU64, AtomicU64); 2],
+    /// WP-M20a: the texture source ranges the harvest reads, and what each
+    /// watched class's harvest has cost (slot order: [`WATCHED`]).
+    sources: SourceRanges,
+    harvests: Mutex<[ClassHarvest; 2]>,
+    refused_logged: AtomicU32,
+}
+
+/// What one watched class's harvest has done so far (all-time).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ClassHarvest {
+    /// Harvests that had at least one range to ask about.
+    pub calls: u64,
+    /// Ranges asked about (one `GetWriteWatch` call each, or more for a
+    /// range over 1024 written pages), and their bytes.
+    pub asked: u64,
+    pub scanned_bytes: u64,
+    /// Runs of written pages found, and the pages.
+    pub runs: u64,
+    pub pages: u64,
+    /// Ranges the OS refused (a reservation that is not write-watched).
+    pub refused: u64,
+    /// Time in the class's harvests, in µs: total and longest.
+    pub total_us: u64,
+    pub max_us: u64,
 }
 
 impl Inner {
@@ -583,6 +623,9 @@ impl Heap {
                 cfg,
                 state: Mutex::new(State::default()),
                 bounds: [const { (AtomicU64::new(0), AtomicU64::new(0)) }; 2],
+                sources: SourceRanges::new(),
+                harvests: Mutex::new([ClassHarvest::default(); 2]),
+                refused_logged: AtomicU32::new(0),
             }),
         }
     }
@@ -672,37 +715,134 @@ impl Heap {
         self.inner.lock().counters
     }
 
-    /// The CPU's writes: reads and resets the write watch over the `Other`
-    /// region's used extent and marks the textures over the written pages
-    /// dirty (the engine reports them at the next submission). Returns the
-    /// pages found. Title thread, once per `ExecuteCommandLists`.
+    /// The CPU's writes: reads and resets the write watch over the source
+    /// ranges of the textures in the `Other` region and in the title's class
+    /// A reservations (and over nothing else), and marks the textures over
+    /// the written pages dirty (the engine reports them at the next
+    /// submission). Returns the pages found. Title thread, once per
+    /// `ExecuteCommandLists`; costs nothing while no such texture exists.
     pub(crate) fn harvest_writes(&self) -> u64 {
-        let i = &self.inner;
-        let Some((base, len)) = i.lock().regions[Purpose::Other.index()]
-            .as_ref()
-            .map(|r| (r.base, r.cursor - r.base))
-        else {
-            return 0;
-        };
-        if len == 0 {
-            return 0;
-        }
-        let mut runs = Vec::new();
-        i.space.take_dirty(base, len, &mut runs);
+        WATCHED.iter().map(|&c| self.harvest_class(c)).sum()
+    }
+
+    /// One watched class's harvest: `GetWriteWatch` (reset) over each merged
+    /// run of the class's texture source ranges, then `mark_textures` per run
+    /// of written pages. A reservation the OS refuses to watch is dropped,
+    /// logged and counted, and its other runs are not asked this time.
+    fn harvest_class(&self, class: SourceClass) -> u64 {
+        let i = &*self.inner;
+        let runs = i.sources.runs(class);
         if runs.is_empty() {
             return 0;
         }
-        let mut pages = 0;
-        for &(at, bytes) in &runs {
-            pages += bytes / 4096;
-            i.glue.mark_textures(at, bytes);
+        let began = Instant::now();
+        let slot = class.watched().expect("a watched class");
+        let mut got = HarvestStep::default();
+        let mut refused: Vec<(u64, u64)> = Vec::new();
+        let mut found = Vec::new();
+        for r in runs.iter() {
+            if refused.contains(&(r.res, r.res_len)) {
+                continue;
+            }
+            found.clear();
+            got.asked += 1;
+            got.scanned += r.end - r.start;
+            if !i.space.take_dirty(r.start, r.end - r.start, &mut found) {
+                refused.push((r.res, r.res_len));
+            }
+            for &(at, bytes) in &found {
+                got.runs += 1;
+                got.pages += bytes / GRAIN;
+                i.glue.mark_textures(at, bytes);
+            }
         }
-        let mut st = i.lock();
-        st.counters.harvest_calls += 1;
-        st.counters.harvest_runs += runs.len() as u64;
-        st.counters.harvest_pages += pages;
-        pages
+        for &(res, len) in &refused {
+            let dropped = i.sources.refuse(res, len);
+            if i.refused_logged.load(Relaxed) < LOGGED
+                && i.refused_logged.fetch_add(1, Relaxed) < LOGGED
+            {
+                tracing::warn!(
+                    class = class.name(),
+                    reservation = format_args!("{res:#x}"),
+                    len = format_args!("{len:#x}"),
+                    textures = dropped,
+                    "vk heap: the OS refused to write-watch a reservation that holds textures: the CPU's writes to them are not seen"
+                );
+            }
+        }
+        let us = began.elapsed().as_micros() as u64;
+        {
+            let mut k = i.harvests.lock().unwrap_or_else(|e| e.into_inner());
+            let k = &mut k[slot];
+            k.calls += 1;
+            k.asked += got.asked;
+            k.scanned_bytes += got.scanned;
+            k.runs += got.runs;
+            k.pages += got.pages;
+            k.refused += refused.len() as u64;
+            k.total_us += us;
+            k.max_us = k.max_us.max(us);
+        }
+        if class == SourceClass::HeapOther && got.pages > 0 {
+            let mut st = i.lock();
+            st.counters.harvest_calls += 1;
+            st.counters.harvest_runs += got.runs;
+            st.counters.harvest_pages += got.pages;
+        }
+        got.pages
     }
+
+    /// WP-M20a: a texture `id` was made whose source starts at `at` and
+    /// covers `bytes`: which kind of memory that is, and, for the watched
+    /// kinds (a write-watched class A reservation, the `Other` region), its
+    /// range joins the set the harvest reads.
+    pub(crate) fn register_texture(&self, id: u64, at: u64, bytes: u64) -> SourceClass {
+        let i = &*self.inner;
+        let (class, res) = match self.purpose_of(at) {
+            Some(Purpose::Other) => {
+                let (lo, hi) = &i.bounds[Purpose::Other.index()];
+                let (lo, hi) = (lo.load(Relaxed), hi.load(Relaxed));
+                (SourceClass::HeapOther, (lo, hi - lo))
+            }
+            Some(Purpose::Buffer) => (SourceClass::HeapBuffer, (0, 0)),
+            None => match i.glue.locate(at) {
+                Some((Held::TitleA, base, len)) => (SourceClass::TitleReservation, (base, len)),
+                Some((Held::ClassB, ..)) => (SourceClass::ClassB, (0, 0)),
+                Some((Held::ClassC, ..)) => (SourceClass::ClassC, (0, 0)),
+                None => (SourceClass::Unhomed, (0, 0)),
+            },
+        };
+        i.sources.add(id, class, res, at, bytes);
+        class
+    }
+
+    /// WP-M20a: texture `id` is released (or gone): its range leaves the set.
+    pub(crate) fn forget_texture(&self, id: u64) {
+        self.inner.sources.remove(id);
+    }
+
+    /// WP-M20a: what the harvest of a watched class has done, and the runs of
+    /// texture ranges it holds now (merged).
+    pub(crate) fn class_harvest(&self, class: SourceClass) -> (ClassHarvest, usize) {
+        let Some(slot) = class.watched() else {
+            return (ClassHarvest::default(), 0);
+        };
+        let k = self
+            .inner
+            .harvests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())[slot];
+        (k, self.inner.sources.runs(class).len())
+    }
+}
+
+/// What one class's harvest found, before it is added to the all-time figures.
+#[derive(Default)]
+struct HarvestStep {
+    asked: u64,
+    scanned: u64,
+    runs: u64,
+    pages: u64,
 }
 
 // ---- the process-global instance ----------------------------------------------------------
@@ -791,15 +931,16 @@ impl Space for WinSpace {
         unsafe { mem::VirtualFree(at as *mut std::ffi::c_void, len as usize, mem::MEM_DECOMMIT) };
     }
 
-    fn take_dirty(&self, at: u64, len: u64, out: &mut Vec<(u64, u64)>) {
+    fn take_dirty(&self, at: u64, len: u64, out: &mut Vec<(u64, u64)>) -> bool {
         use windows_sys::Win32::System::Memory as mem;
         let end = at + len;
         let mut start = at;
         let mut found = [0usize; 1024];
         while start < end {
             let (mut count, mut granularity) = (found.len(), 0u32);
-            // SAFETY: inside a range reserved with `MEM_WRITE_WATCH`; the
-            // array has `count` entries.
+            // SAFETY: a range inside one reservation (the OS refuses one
+            // that isn't write-watched, or that spans two); the array has
+            // `count` entries.
             let status = unsafe {
                 mem::GetWriteWatch(
                     WRITE_WATCH_FLAG_RESET,
@@ -811,14 +952,7 @@ impl Space for WinSpace {
                 )
             };
             if status != 0 {
-                static LOGGED_ONCE: std::sync::Once = std::sync::Once::new();
-                LOGGED_ONCE.call_once(|| {
-                    tracing::error!(
-                        status,
-                        "vk heap: GetWriteWatch failed; CPU writes to textures' memory are not seen"
-                    );
-                });
-                return;
+                return false;
             }
             let page = u64::from(granularity.max(4096));
             for &p in &found[..count] {
@@ -829,10 +963,11 @@ impl Space for WinSpace {
                 }
             }
             if count < found.len() {
-                return;
+                return true;
             }
             start = found[count - 1] as u64 + page;
         }
+        true
     }
 }
 
@@ -971,6 +1106,20 @@ impl UnwatchedTextures {
 }
 
 static UNWATCHED: UnwatchedTextures = UnwatchedTextures::new();
+
+/// Call site (vk_tex's real card, at a texture's create): the texture `id`
+/// has its source at `at`, `bytes` long. Which kind of memory that is.
+pub(crate) fn register_texture(id: u64, at: u64, bytes: u64) -> SourceClass {
+    global().register_texture(id, at, bytes)
+}
+
+/// Call site (vk_tex's real card, at Release and when a dropped texture is
+/// retired): the texture `id`'s source range leaves the harvest.
+pub(crate) fn forget_texture(id: u64) {
+    if let Some(h) = GLOBAL.get() {
+        h.forget_texture(id);
+    }
+}
 
 /// Call site (vk_tex: a texture was made whose source starts at `at`).
 pub(crate) fn note_texture(at: u64, size: u64, format: u32) -> bool {
@@ -1135,13 +1284,117 @@ fn tick() {
         .collect();
     let (calls, total, max) = harvest_times();
     let (unwatched, unwatched_bytes) = unwatched_textures();
-    let dropped = crate::vk_tex::counters().storage_dropped_depth;
+    let tex = crate::vk_tex::counters();
+    let dropped = tex.storage_dropped_depth;
+    // WP-M20a: textures by where their source bytes are (count, MB; subresource
+    // uploads, first and again), and what each watched class's harvest costs.
+    let classes: Vec<String> = SourceClass::ALL
+        .iter()
+        .map(|c| {
+            let i = c.index();
+            format!(
+                "{}: {} ({} MB; uploads {} first + {} again)",
+                c.name(),
+                tex.class_created[i],
+                tex.class_bytes[i] >> 20,
+                tex.class_uploads[i],
+                tex.class_reuploads[i],
+            )
+        })
+        .collect();
+    let harvests: Vec<String> = WATCHED
+        .iter()
+        .map(|&c| {
+            let (k, held) = GLOBAL
+                .get()
+                .map(|h| h.class_harvest(c))
+                .unwrap_or_default();
+            format!(
+                "{}: {} calls, {} ranges asked ({} MB), {} pages in {} runs, {} us total, {} us longest, {} reservations refused, {held} runs held",
+                c.name(),
+                k.calls,
+                k.asked,
+                k.scanned_bytes >> 20,
+                k.pages,
+                k.runs,
+                k.total_us,
+                k.max_us,
+                k.refused,
+            )
+        })
+        .collect();
     tracing::info!(
-        "vk heap (per minute): {} | XMemAllocDefault by memory type (region/Rust/refused): {} | harvest: {calls} calls, {total} us total, {max} us longest | textures over unwatched memory (Buffer region): {unwatched} ({} MB) | depth textures whose UAV flag was dropped: {dropped} | heap {heap:?} | glue imports {} ({} MB held)",
+        "vk heap (per minute): {} | XMemAllocDefault by memory type (region/Rust/refused): {} | harvest: {calls} calls, {total} us total, {max} us longest | harvest by class: {} | textures by source class: {} | textures over unwatched memory (Buffer region): {unwatched} ({} MB) | depth textures whose UAV flag was dropped: {dropped} | heap {heap:?} | glue imports {} ({} MB held)",
         paths.join("; "),
         types.join(", "),
+        harvests.join("; "),
+        classes.join("; "),
         unwatched_bytes >> 20,
         glue.host_imports,
         glue.host_import_bytes >> 20,
     );
+}
+
+/// A fake address space for other modules' CPU tests (vk_tex's): no regions
+/// are ever made, `take_dirty` hands out what a test pushed, and the ranges it
+/// was asked about are kept.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::{Later, Space};
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    pub(crate) struct DirtySpace {
+        /// Pages the "CPU wrote", `(start, bytes)`.
+        pub dirty: Mutex<Vec<(u64, u64)>>,
+        /// Every `take_dirty` range asked.
+        pub asked: Mutex<Vec<(u64, u64)>>,
+        /// Reservations `(base, len)` that are not write-watched: a range
+        /// inside one is refused.
+        pub unwatched: Mutex<Vec<(u64, u64)>>,
+        /// The next synthetic address `reserve` hands out.
+        next: Mutex<u64>,
+    }
+
+    impl Space for DirtySpace {
+        fn reserve(&self, len: u64, lowest: u64, highest: u64, _watch: bool) -> Option<u64> {
+            let mut next = self.next.lock().unwrap();
+            let base = (*next).max(lowest).next_multiple_of(64 << 10);
+            if base.checked_add(len)? > highest {
+                return None;
+            }
+            *next = base + len;
+            Some(base)
+        }
+        fn commit(&self, _at: u64, _len: u64) -> bool {
+            true
+        }
+        fn decommit(&self, _at: u64, _len: u64) {}
+        fn take_dirty(&self, at: u64, len: u64, out: &mut Vec<(u64, u64)>) -> bool {
+            self.asked.lock().unwrap().push((at, len));
+            if self
+                .unwatched
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|&(b, l)| at >= b && at < b + l)
+            {
+                return false;
+            }
+            let mut d = self.dirty.lock().unwrap();
+            let (mine, rest): (Vec<_>, Vec<_>) = d
+                .drain(..)
+                .partition(|&(s, l)| s >= at && s + l <= at + len);
+            *d = rest;
+            out.extend(mine);
+            true
+        }
+    }
+
+    /// "After the card" never comes.
+    pub(crate) struct NeverLater;
+
+    impl Later for NeverLater {
+        fn after_latest(&self, _f: Box<dyn FnOnce() + Send>) {}
+    }
 }

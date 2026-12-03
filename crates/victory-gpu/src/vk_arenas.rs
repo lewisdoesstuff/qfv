@@ -436,6 +436,18 @@ struct State {
     retiring: Vec<u64>,
 }
 
+/// WP-M20a: the kind of title memory a recorded reservation is (the texture
+/// counters' key; which ones the CPU-write harvest reads).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Held {
+    /// A class A reservation: ordinary host memory the title reserved.
+    TitleA,
+    /// A class B placeholder (the pool).
+    ClassB,
+    /// A class C arena (card memory mapped at the title's address).
+    ClassC,
+}
+
 /// The state lock. Dropping it releases the lock first, then retires what
 /// was released under it, at one `latest_epoch()` taken after: a later epoch
 /// is only safer. No call that takes the submitter's lock (`latest_epoch`,
@@ -1033,6 +1045,24 @@ impl Arenas {
             .range(..=at)
             .next_back()
             .is_some_and(|(_, rec)| at < rec.end())
+    }
+
+    /// WP-M20a: which kind of title memory the recorded reservation covering
+    /// `at` is, and its extent `(base, len)`; `None` when no recorded
+    /// reservation covers `at`.
+    pub(crate) fn locate(&self, at: u64) -> Option<(Held, u64, u64)> {
+        let st = self.lock();
+        let (&base, rec) = st.reservations.range(..=at).next_back()?;
+        if at >= rec.end() {
+            return None;
+        }
+        let kind = match rec.bind {
+            Bind::ClassC { .. } => Held::ClassC,
+            Bind::Placeholder => Held::ClassB,
+            _ if is_placeholder(rec.r.kind) => Held::ClassB,
+            _ => Held::TitleA,
+        };
+        Some((kind, base, rec.end() - base))
     }
 
     /// The recorded reservation that starts at `at`.
