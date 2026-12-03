@@ -43,6 +43,10 @@ fn active() -> Option<&'static Backend> {
 pub(crate) struct FenceVk {
     b: &'static Backend,
     slot: FenceSlot,
+    /// r1m: `GetCompletedValue` calls in a row that found the same value,
+    /// and that value.
+    polls: AtomicU64,
+    seen: AtomicU64,
     /// The latest epoch a queue `Signal` of this fence was given: the slot
     /// is reused only once every queue has passed it.
     last: Mutex<GpuEpoch>,
@@ -59,6 +63,8 @@ pub(crate) fn new_fence(initial: u64) -> Result<Option<FenceVk>, HRESULT> {
         Ok(slot) => Ok(Some(FenceVk {
             b,
             slot,
+            polls: AtomicU64::new(0),
+            seen: AtomicU64::new(u64::MAX),
             last: Mutex::new(GpuEpoch::default()),
         })),
         Err(e) => {
@@ -71,7 +77,24 @@ pub(crate) fn new_fence(initial: u64) -> Result<Option<FenceVk>, HRESULT> {
 impl FenceVk {
     /// `GetCompletedValue`.
     pub(crate) fn value(&self) -> u64 {
-        self.slot.value()
+        let v = self.slot.value();
+        // r1m (run 1127: the title sat at the logo): a fence the title polls
+        // over and over without its value moving is said at 4096 polls in a
+        // row and at each power of two after.
+        if self.seen.swap(v, Ordering::Relaxed) == v {
+            let n = self.polls.fetch_add(1, Ordering::Relaxed) + 1;
+            if n >= 4096 && n.is_power_of_two() {
+                tracing::warn!(
+                    fence = format_args!("{:#x}", self.slot.cpu as usize),
+                    value = v,
+                    polls = n,
+                    "vk: a fence polled without its value moving (r1m)"
+                );
+            }
+        } else {
+            self.polls.store(0, Ordering::Relaxed);
+        }
+        v
     }
 
     /// `GetGPUVirtualAddress`: where the title reads the 8-byte value (the
