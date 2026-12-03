@@ -3273,7 +3273,7 @@ mod tests {
 
     /// WP-M25: how many slots name a texture (the audit's read-only question).
     #[test]
-    fn rev_counts_the_slots_that_name_a_texture() {
+    fn vk_cpu_rev_counts_the_slots_that_name_a_texture() {
         let (a, b) = (TexKey::Resource(0xa0), TexKey::Resource(0xb0));
         let mut rev = Rev::default();
         rev.set(10, named(0xa0, 1, Some(5), false));
