@@ -2475,12 +2475,14 @@ pub fn title_entry() {
         // WP-M20e: the overlapped reads that have completed since: their
         // writes end here (no backend lock is held at a title entry point).
         crate::kernel_writes::reap_done();
+        crate::vk_hostmem::tick();
     }
 }
 
-/// Once a minute, from [`title_entry`]: the texture-source guards' counters
-/// (WP-M20b), totals so far. Nothing until a source has been guarded or
-/// refused.
+/// Once a period (`VICTORY_VK_HOSTMEM_SECS`, default 15 s: the same knob as
+/// the host-memory line, so a short run still shows it), from
+/// [`title_entry`]: the texture-source guards' counters (WP-M20b), totals so
+/// far. Nothing until a source has been guarded or refused.
 fn source_tick(t: &Textures) {
     static START: OnceLock<std::time::Instant> = OnceLock::new();
     static LAST: AtomicU64 = AtomicU64::new(0);
@@ -2489,16 +2491,36 @@ fn source_tick(t: &Textures) {
         .elapsed()
         .as_secs();
     let last = LAST.load(Relaxed);
-    if now < last + 60 || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+    if !crate::vk_hostmem::due(now, last, crate::vk_hostmem::period_secs())
+        || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err()
+    {
         return;
     }
+    log_sources(t, "periodic", false);
+}
+
+/// The same line now, whatever the counters say, with the reason (a device
+/// loss, the exit): `vk_hostmem::log_now` calls it.
+pub(crate) fn log_sources_now(reason: &str) {
+    log_sources(global(), reason, true);
+}
+
+/// The texture-source totals line; `force` prints it even before any source
+/// was guarded or refused.
+fn log_sources(t: &Textures, reason: &str, force: bool) {
     let c = t.counters();
     let (card_owned, unmapped) = victory_vk::tex::not_done_counts();
     let (homeless_up, homeless_back) = victory_vk::tex::homeless_counts();
-    if c.src.registered == 0 && c.src.refused == 0 && c.initial_marks == 0 && c.hook_not_done == 0 {
+    if !force
+        && c.src.registered == 0
+        && c.src.refused == 0
+        && c.initial_marks == 0
+        && c.hook_not_done == 0
+    {
         return;
     }
     tracing::info!(
+        reason,
         initial_marks = c.initial_marks,
         initial_mark_bytes = c.initial_mark_bytes,
         guarded_now = c.src.live,
@@ -2593,6 +2615,9 @@ pub fn attach(backend: &'static victory_vk::backend::Backend) {
             t.set_shrink_frames(n);
         }
     }
+    // WP-M21: the first device loss logs the host-memory and texture-source
+    // lines (victory-vk's `sync::set_loss_hook`).
+    crate::vk_hostmem::install_loss_hook();
     if !backend.set_release_hook(t.release_hook()) {
         tracing::warn!("vk_tex: the release hook was already set; textures will not re-upload");
     }

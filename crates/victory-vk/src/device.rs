@@ -941,6 +941,9 @@ impl Device {
         let address = unsafe {
             d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer))
         };
+        if !mapped.is_null() {
+            crate::mem::hostmem::host_buf(size, true);
+        }
         Ok(Buf {
             buffer,
             memory,
@@ -951,6 +954,9 @@ impl Device {
     }
 
     pub fn free(&self, b: &Buf) {
+        if !b.mapped.is_null() {
+            crate::mem::hostmem::host_buf(b.size, false);
+        }
         // SAFETY: ours, idle (callers wait before freeing).
         unsafe {
             self.device.destroy_buffer(b.buffer, None);

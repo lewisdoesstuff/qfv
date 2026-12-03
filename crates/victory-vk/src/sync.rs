@@ -827,6 +827,19 @@ fn query_crumbs(
     describe_crumbs(&per, crumb_tag)
 }
 
+/// What the frontend does at the first device loss, after the report (WP-M21:
+/// it logs its memory counters). It is called once, from the thread that hit
+/// the loss, which may hold the submitter's lock: it must return at once and
+/// take no lock another thread may hold.
+pub type LossHook = Box<dyn Fn(&'static str) + Send + Sync>;
+
+static LOSS_HOOK: OnceLock<LossHook> = OnceLock::new();
+
+/// Registers the loss hook (once).
+pub fn set_loss_hook(h: LossHook) {
+    let _ = LOSS_HOOK.set(h);
+}
+
 static FAULT_SOURCE: OnceLock<FaultSource> = OnceLock::new();
 
 /// Registers the device for fault reports.
@@ -834,11 +847,28 @@ pub fn set_fault_source(s: FaultSource) {
     let _ = FAULT_SOURCE.set(s);
 }
 
+/// The first loss only: `report`, then (WP-M21, vk-mem) the frontend's hook,
+/// once, with the report: its own lines (host memory, texture sources). Other
+/// callers wait on `once` and run neither.
+fn report_once(
+    once: &std::sync::Once,
+    hook: Option<&LossHook>,
+    call: &'static str,
+    report: impl FnOnce(),
+) {
+    once.call_once(|| {
+        report();
+        if let Some(h) = hook {
+            h(call);
+        }
+    });
+}
+
 /// The device is lost: the first caller writes the fault report (other
 /// callers wait for it), then every call returns `DeviceLost`.
 pub fn lost(call: &'static str) {
     let _ = FIRST_LOST.set(call);
-    REPORT.call_once(|| {
+    report_once(&REPORT, LOSS_HOOK.get(), call, || {
         eprintln!("victory-vk: device lost at {call}");
         if FAULT_SOURCE.get().is_some() {
             report_fault();
@@ -1074,6 +1104,30 @@ mod tests {
     use super::*;
     use vk::AccessFlags2 as A;
     use vk::PipelineStageFlags2 as S;
+
+    #[test]
+    fn vk_cpu_the_loss_hook_runs_once_after_the_report() {
+        // WP-M21: the frontend's lines come with the first loss only, after
+        // the fault report, whoever reports again. (A local `Once`: the real
+        // one is the process's, and a loss is for good.)
+        use std::sync::Mutex;
+        let order: &'static Mutex<Vec<String>> = Box::leak(Box::default());
+        let hook: LossHook = Box::new(|call| order.lock().unwrap().push(format!("hook {call}")));
+        let once = std::sync::Once::new();
+        report_once(&once, Some(&hook), "vkQueueSubmit", || {
+            order.lock().unwrap().push("report".into())
+        });
+        report_once(&once, Some(&hook), "vkWaitSemaphores", || {
+            order.lock().unwrap().push("report again".into())
+        });
+        assert_eq!(*order.lock().unwrap(), ["report", "hook vkQueueSubmit"]);
+        // No hook registered: the report still runs, once.
+        let once = std::sync::Once::new();
+        let mut n = 0;
+        report_once(&once, None, "x", || n += 1);
+        report_once(&once, None, "x", || n += 1);
+        assert_eq!(n, 1);
+    }
 
     #[test]
     fn vk_cpu_breadcrumbs_round_trip_and_name_each_queues_last_points() {

@@ -228,6 +228,7 @@ impl Sink<'_> {
             );
             match made {
                 Ok(b) => {
+                    super::hostmem::overflow(b.size);
                     self.overflow.push(b);
                     self.spill = Some((self.overflow.len() - 1, 0));
                 }
@@ -650,6 +651,9 @@ impl MemRelease {
                 commit_at,
                 Box::new(move || {
                     for b in &bufs {
+                        if !b.mapped.is_null() {
+                            super::hostmem::host_buf(b.size, false);
+                        }
                         // SAFETY: the epoch passed, so the card is done with
                         // the buffer; nothing else holds it.
                         unsafe {
@@ -1540,6 +1544,10 @@ pub(crate) mod tests {
     #[test]
     fn vk_gpu_a_ring_too_small_overflows_into_a_one_off_buffer() {
         let Some(k) = Kit::for_test() else { return };
+        // WP-M21: the host-memory counters see the one-off buffer and the
+        // ring's slab, and both are off again once the rig is finished.
+        let live0 = crate::mem::hostmem::snapshot().host_buf_live;
+        let over0 = crate::mem::hostmem::snapshot().overflow_made;
         // One 1 MiB slab, all but 32 KiB of it held (uncommitted): the release's
         // three pages (192 KiB) cannot all go through the ring, however it
         // splits its takes, and each take is within a slab (so `Exhausted`).
@@ -1557,6 +1565,10 @@ pub(crate) mod tests {
         let prep = rig.before(&[&list]);
         assert_eq!(prep.counters.backed_pages, 3);
         assert!(prep.counters.overflow_bytes > 0, "{:?}", prep.counters);
+        let mid = crate::mem::hostmem::snapshot();
+        assert_eq!(mid.overflow_made, over0 + 1, "one overflow buffer");
+        assert!(mid.host_buf_live >= live0 + (1 << 20) + 3 * PAGE);
+        assert!(mid.overflow_largest >= 3 * PAGE);
         rig.submit(&prep);
         for (i, want) in wants.iter().enumerate() {
             same(
@@ -1573,6 +1585,11 @@ pub(crate) mod tests {
         assert_eq!(rig.retire.pending(), 0);
         rig.staging.cancel(&[hog.ticket]);
         rig.finish();
+        assert_eq!(
+            crate::mem::hostmem::snapshot().host_buf_live,
+            live0,
+            "every mapped buffer the rig made is off the live count"
+        );
     }
 
     // ---- 10: counters, epochs, unchanged runs ---------------------------------------
