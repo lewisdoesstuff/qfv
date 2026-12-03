@@ -1401,6 +1401,13 @@ impl Side {
         }
         keep_call(rec, "draw", shaders, &roots[0], heaps);
         claim_table_uavs(rec, &roots[0], shaders);
+        if shaders.iter().any(|s| {
+            crate::draw::BAKE_PIXEL_SHADERS
+                .iter()
+                .any(|b| s.hash.as_str().starts_with(b))
+        }) {
+            crate::vk_tex::note_bake_draw();
+        }
         rec.set_pipeline(&pipe);
         if rect {
             count(C::RectDraws, 1);

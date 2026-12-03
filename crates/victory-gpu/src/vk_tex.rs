@@ -2653,6 +2653,11 @@ impl Textures {
         lock(&self.resid).grow.len()
     }
 
+    /// Presence grows waiting for the step's caps.
+    pub(crate) fn presence_backlog(&self) -> usize {
+        lock(&self.resid).presence_grow.len()
+    }
+
     /// Swaps between phase 1 and phase 2.
     pub(crate) fn pending_swaps(&self) -> usize {
         lock(&self.resid).pending.len()
@@ -3173,6 +3178,9 @@ pub fn title_entry() {
         register();
         global().drain_dead();
         if residency_on() {
+            if BAKE_SEEN.swap(false, Relaxed) {
+                bake_flush(global());
+            }
             global().residency_step(StepBudget::DEFAULT);
         }
         source_tick(global());
@@ -3182,6 +3190,72 @@ pub fn title_entry() {
         crate::vk_hostmem::tick();
         audit_tick();
     }
+}
+
+/// A draw of the title's decoration bake was recorded since the last title
+/// entry ([`note_bake_draw`]).
+static BAKE_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// main 12-03 (Neon's review, run 1231: the character's skin baked black):
+/// the recording of a list drew with one of the title's decoration-bake
+/// pixel shaders (`draw::BAKE_PIXEL_SHADERS`). The title bakes skin and
+/// decorations once while it loads, sampling its sources by index: what is
+/// not on the card then is baked as nothing for the run. D3D12 uploads them
+/// first (`VICTORY_BAKE_TEXTURES_MS`); here the next title entry (the
+/// `ExecuteCommandLists` that submits the bake) runs [`bake_flush`].
+pub(crate) fn note_bake_draw() {
+    if !BAKE_SEEN.swap(true, Relaxed) {
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Relaxed) < 8 {
+            tracing::info!("vk: a decoration-bake draw was recorded: the textures' grows run before its submit");
+        }
+    }
+}
+
+/// Runs the residency step with a wide budget until the presence grows'
+/// backlog and the pending swaps are gone, or `VICTORY_BAKE_TEXTURES_MS`
+/// (1500; 0: never) has passed.
+fn bake_flush(t: &Textures) {
+    let (_, ms) = crate::draw::early_budgets();
+    if ms == 0 {
+        return;
+    }
+    let start = std::time::Instant::now();
+    let wide = StepBudget {
+        max_items: 256,
+        max_time: Duration::from_millis(50),
+        max_grow_bytes: 512 << 20,
+    };
+    let mut steps = 0u32;
+    let mut rep = StepReport::default();
+    let before = (t.presence_backlog(), t.pending_swaps(), t.grow_candidates());
+    loop {
+        let r = t.residency_step(wide);
+        steps += 1;
+        rep.grows += r.grows;
+        rep.finished += r.finished;
+        rep.failed += r.failed;
+        if t.presence_backlog() == 0 && t.pending_swaps() == 0 {
+            break;
+        }
+        if start.elapsed() >= Duration::from_millis(ms) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    tracing::info!(
+        ms = start.elapsed().as_millis() as u64,
+        steps,
+        grows = rep.grows,
+        finished = rep.finished,
+        failed = rep.failed,
+        before_backlog = before.0,
+        before_pending = before.1,
+        before_candidates = before.2,
+        after_backlog = t.presence_backlog(),
+        after_pending = t.pending_swaps(),
+        "vk: the bake flush (VICTORY_BAKE_TEXTURES_MS)"
+    );
 }
 
 /// Once a period (`VICTORY_VK_HOSTMEM_SECS`, default 15 s: the same knob as
