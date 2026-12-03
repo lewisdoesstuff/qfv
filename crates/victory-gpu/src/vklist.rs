@@ -848,6 +848,9 @@ impl Side {
         }
         rec.set_pipeline(&pipe);
         record(rec);
+        if watched_shader(&shader.hash) {
+            keep_watched("dispatch", shader, &roots[1], heaps);
+        }
         if flip::dispatch_log_wanted() {
             say_tables(
                 "dispatch",
@@ -1199,6 +1202,116 @@ impl Side {
             say_tables("draw", &ids, &shaders, &roots[0], heaps);
         }
     }
+}
+
+/// r1o (runs 1120-1130: compute 17af15c4015cb4b6 is on the card at 4 of 7
+/// device losses, an atomic fault each time): the calls of the shaders named
+/// in `VICTORY_VK_WATCH_SHADERS` (hashes, comma-separated) keep their tables'
+/// text; the last [`WATCHED_KEPT`] go into the device-fault report, and the
+/// first 8 are logged.
+fn watched_shader(hash: &str) -> bool {
+    static WATCH: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let w = WATCH.get_or_init(|| {
+        std::env::var("VICTORY_VK_WATCH_SHADERS")
+            .map(|v| {
+                v.split(',')
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
+    !w.is_empty() && w.iter().any(|h| h == hash)
+}
+
+const WATCHED_KEPT: usize = 6;
+static WATCHED: std::sync::Mutex<std::collections::VecDeque<String>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+fn keep_watched(
+    what: &str,
+    shader: &Arc<crate::pipeline::Shader>,
+    roots: &[Root],
+    heaps: &[usize; 2],
+) {
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    static NOTE: std::sync::Once = std::sync::Once::new();
+    NOTE.call_once(|| {
+        victory_vk::sync::set_fault_note(Box::new(|| {
+            let q = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
+            let mut s = format!(
+                "victory-vk: the last {} calls of the watched shaders (VICTORY_VK_WATCH_SHADERS), oldest first:\n",
+                q.len()
+            );
+            for t in q.iter() {
+                s.push_str(t);
+                s.push('\n');
+            }
+            s
+        }));
+    });
+    let n = SEEN.fetch_add(1, Relaxed);
+    let text = format!(
+        "  {what} {} (call {n}, frame {}):{}",
+        shader.hash,
+        crate::frame::current(),
+        tables_text(roots, heaps, false)
+    );
+    if n < 8 {
+        tracing::info!("vk: a watched shader's call (r1o):\n{text}");
+    }
+    let mut q = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
+    if q.len() == WATCHED_KEPT {
+        q.pop_front();
+    }
+    q.push_back(text);
+}
+
+/// The text of `roots`' descriptor tables (the first 6, 8 slots each), then
+/// the other live textures at the same source addresses; `small` notes the
+/// small textures for the capture's read-back.
+fn tables_text(roots: &[Root], heaps: &[usize; 2], small: bool) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let mut sources = Vec::new();
+    for (r, root) in roots.iter().enumerate() {
+        let Root::Table(handle) = *root else {
+            continue;
+        };
+        let Some(base) = heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .map(|&h| crate::descriptor::heap(h as This))
+            .filter(|h| !h.samplers())
+            .find_map(|h| h.index(handle))
+        else {
+            continue;
+        };
+        let _ = write!(out, "\n    root {r} table at slot {base}:");
+        for slot in base..base.saturating_add(8) {
+            let (text, at, t) = crate::vkdesc::slot_text(slot);
+            let _ = write!(out, "\n      {text}");
+            if small && let Some(t) = t {
+                flip::note_small(&t);
+            }
+            if at != 0 && !sources.contains(&at) {
+                sources.push(at);
+            }
+        }
+        if out.matches("root ").count() >= 6 {
+            break;
+        }
+    }
+    for at in sources {
+        let same = crate::vk_tex::global().at_source(at);
+        if same.len() > 1 {
+            let _ = write!(out, "\n    {} textures at {at:#x}:", same.len());
+            for t in same {
+                let _ = write!(out, "\n      {}", crate::vkdesc::texture_text(&t));
+            }
+        }
+    }
+    out
 }
 
 /// The r1l picture log (vk-mem 12-03, the green movie): on a capture frame,

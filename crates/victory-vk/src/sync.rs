@@ -859,6 +859,14 @@ pub fn set_fault_dump(d: FaultDump) {
     let _ = FAULT_DUMP.set(d);
 }
 
+static FAULT_NOTE: OnceLock<FaultDump> = OnceLock::new();
+
+/// Registers the frontend's note for the fault report (once; r1o: the last
+/// tables of a watched shader's calls).
+pub fn set_fault_note(d: FaultDump) {
+    let _ = FAULT_NOTE.set(d);
+}
+
 /// One reported fault address: its kind (`VkDeviceFaultAddressTypeEXT`),
 /// address and precision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -946,6 +954,9 @@ fn report_fault() {
         "{}",
         describe_fault(&desc, &addrs, &vendor, binary, dump.as_deref())
     );
+    if let Some(note) = FAULT_NOTE.get() {
+        eprint!("{}", note());
+    }
     // r1k: what held each fault address (VICTORY_VK_ADDR_REPORT=1).
     let (binds, unbinds, unmatched) = crate::addr_report::counts();
     eprintln!(
