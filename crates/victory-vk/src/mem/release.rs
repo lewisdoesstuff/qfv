@@ -222,6 +222,8 @@ fn reclaim_cold(
             cb_blocks_left = super::copyback::BLOCKS_LEFT.load(Ordering::Relaxed),
             cb_whole_pages = super::copyback::WHOLE_PAGES.load(Ordering::Relaxed),
             cb_kept_runs = super::copyback::KEPT_RUNS.load(Ordering::Relaxed),
+            cb_verify_changed = super::copyback::VERIFY_WORDS[0].load(Ordering::Relaxed),
+            cb_verify_ptr_lost = super::copyback::VERIFY_WORDS[1].load(Ordering::Relaxed),
             misaligned_ssbo_ro = crate::desc::heap::MISALIGNED_SSBO[0].load(Ordering::Relaxed),
             misaligned_ssbo_rw = crate::desc::heap::MISALIGNED_SSBO[1].load(Ordering::Relaxed),
             same_value_drops = g.same_value_drops,

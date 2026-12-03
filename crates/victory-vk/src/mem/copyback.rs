@@ -45,6 +45,49 @@ pub static BLOCKS_COPIED: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 pub static BLOCKS_LEFT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static WHOLE_PAGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Copy-back check (VICTORY_VK_CB_VERIFY=1, main 12-03, the claims-on crash
+/// of runs 1200/1201/1204): 8-byte words about to be overwritten, counted all
+/// time: changed, and a title pointer replaced by a non-pointer.
+pub static VERIFY_WORDS: [std::sync::atomic::AtomicU64; 2] =
+    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+
+fn verify_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_CB_VERIFY").is_ok_and(|v| v == "1"))
+}
+
+/// A user-space pointer as the title keeps them (canonical, above 64 KiB).
+fn pointer_like(v: u64) -> bool {
+    (0x1_0000..0x0000_7fff_ffff_0000).contains(&v) && v & 7 == 0
+}
+
+/// Logs what a copy-back write is about to change: `old` is the page's bytes
+/// at `offset`, `new` the card's. Pointers clobbered by non-pointers are
+/// what the crashes read.
+fn verify_write(page: victory_mem::PhysPage, offset: usize, old: &[u8], new: &[u8]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    for (w, (o, n)) in old.chunks_exact(8).zip(new.chunks_exact(8)).enumerate() {
+        let (o, n) = (
+            u64::from_le_bytes(o.try_into().unwrap()),
+            u64::from_le_bytes(n.try_into().unwrap()),
+        );
+        if o == n {
+            continue;
+        }
+        VERIFY_WORDS[0].fetch_add(1, Relaxed);
+        if pointer_like(o) && !pointer_like(n) {
+            VERIFY_WORDS[1].fetch_add(1, Relaxed);
+            if LOGGED.fetch_add(1, Relaxed) < 64 {
+                tracing::warn!(
+                    "vk: copy-back replaces a pointer page={page:?} offset={:#x} old={o:#018x} new={n:#018x}",
+                    offset + w * 8
+                );
+            }
+        }
+    }
+}
+
 /// Ring pieces start on this boundary (as the release's).
 const ALIGN: u64 = 16;
 
@@ -362,6 +405,11 @@ impl victory_mem::guard::CopyBackExec for CopyBack {
                                 // bytes of both (as the whole-page copy below).
                                 let card = unsafe { std::slice::from_raw_parts(s.ptr.add(i * bs), bs) };
                                 if victory_mem::engine::block_hash(card) != *want {
+                                    if verify_on() {
+                                        // SAFETY: block `i` of the page, as below.
+                                        let old = unsafe { std::slice::from_raw_parts(p.as_ptr().add(i * bs), bs) };
+                                        verify_write(*page, i * bs, old, card);
+                                    }
                                     unsafe {
                                         std::ptr::copy_nonoverlapping(card.as_ptr(), p.as_ptr().add(i * bs), bs)
                                     };
@@ -373,6 +421,16 @@ impl victory_mem::guard::CopyBackExec for CopyBack {
                         }
                         _ => {
                             WHOLE_PAGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if verify_on() {
+                                // SAFETY: `PAGE` bytes of both, as the copy below.
+                                let (old, new) = unsafe {
+                                    (
+                                        std::slice::from_raw_parts(p.as_ptr(), PAGE as usize),
+                                        std::slice::from_raw_parts(s.ptr, PAGE as usize),
+                                    )
+                                };
+                                verify_write(*page, 0, old, new);
+                            }
                             unsafe { std::ptr::copy_nonoverlapping(s.ptr, p.as_ptr(), PAGE as usize) };
                         }
                     }
