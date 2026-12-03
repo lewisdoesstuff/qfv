@@ -305,6 +305,13 @@ pub struct PageTable {
     window: Range,
     /// `n` words, [`encode`]d physical pages; 0 = unmapped.
     map: ZeroedArray<AtomicU64>,
+    /// `n` words: the low 32 bits of `map_seq` at each slot's last change
+    /// (WP-M27); 0 = never changed. Stored before the slot's `map` entry,
+    /// so a reader that sees the new entry sees the new stamp.
+    stamp: ZeroedArray<AtomicU32>,
+    /// Counts every change of a slot's mapping (map, remap, unmap, section
+    /// drop). Only moved under the mutex; read lock-free (WP-M27).
+    map_seq: AtomicU64,
     /// `n` bits: named since the last take.
     named: ZeroedArray<AtomicU64>,
     /// One bit per word of `named`: that word may have a bit set.
@@ -507,6 +514,8 @@ impl PageTable {
         PageTable {
             window,
             map: ZeroedArray::new(n),
+            stamp: ZeroedArray::new(n),
+            map_seq: AtomicU64::new(0),
             named: ZeroedArray::new(words),
             summary: ZeroedArray::new(words.div_ceil(64)),
             pins: ZeroedArray::new(n),
@@ -605,6 +614,31 @@ impl PageTable {
         self.named[i / 64].load(Ordering::Acquire) & (1u64 << (i % 64)) != 0
     }
 
+    /// Slot `i` is about to change its mapping (the caller holds the mutex
+    /// and stores the new `map` entry right after): bumps `map_seq` and
+    /// stamps the slot with its low 32 bits. The stamp goes in before the
+    /// entry's Release store, so a reader that sees the new entry (Acquire)
+    /// sees the new stamp.
+    fn note_change(&self, i: usize) {
+        let seq = self.map_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        self.stamp[i].store(seq as u32, Ordering::Relaxed);
+    }
+
+    /// The number of slot changes so far (map, remap, unmap, section drop):
+    /// what the recorder captures with its address snapshot, to hand to
+    /// [`resolve_unchanged`](PageTable::resolve_unchanged) later (WP-M27).
+    /// A change that finishes after this load has a larger value.
+    pub fn map_seq(&self) -> u64 {
+        self.map_seq.load(Ordering::Acquire)
+    }
+
+    /// Test only: moves `map_seq` to `to`, to reach the 2^32 wrap of the
+    /// stamps without four billion maps.
+    #[cfg(test)]
+    pub(crate) fn set_map_seq_for_test(&self, to: u64) {
+        self.map_seq.store(to, Ordering::Release);
+    }
+
     // ---- xmem (any thread, cold path) ------------------------------------
 
     /// xmem mapped physical page `phys` at the 64 KiB virtual page `va`
@@ -629,6 +663,7 @@ impl PageTable {
         let mut inner = self.lock();
         // Writers of `map` hold the mutex, so a plain load sees the latest.
         let old = decode(self.map[i].load(Ordering::Relaxed));
+        self.note_change(i);
         self.map[i].store(encode(phys), Ordering::Release);
         match old {
             Some(o) if o == phys => {}
@@ -669,6 +704,7 @@ impl PageTable {
         let va = self.va_of(i);
         let mut inner = self.lock();
         let old = decode(self.map[i].load(Ordering::Relaxed))?;
+        self.note_change(i);
         self.map[i].store(0, Ordering::Release);
         inner.mapped -= 1;
         inner.remove_alias(old, va);
@@ -925,6 +961,61 @@ impl PageTable {
         (binds, runs)
     }
 
+    /// `ranges` as physical runs, **leaving out the virtual pages whose slot
+    /// changed after `seq0`** (a [`map_seq`](PageTable::map_seq) the caller
+    /// captured with the addresses it holds), and how many such pages it
+    /// left out (WP-M27). The ranges are merged first, as
+    /// `take_binds_resolving` does, so a page is looked at and counted once
+    /// however many ranges name it. Unmapped slots that did not change since
+    /// `seq0` are left out silently, as `resolve` does; one that was unmapped
+    /// after `seq0` is counted.
+    ///
+    /// Lock-free and takes no binds: a post-hoc claim has no submission to
+    /// bind for. The skip test is wrap-aware on the stamps' low 32 bits:
+    /// "changed after" is `stamp - seq0 > 0` as a signed 32-bit difference,
+    /// right while a slot's last change is fewer than 2^31 changes old (a
+    /// slot unchanged for longer reads as changed after: skipped, safe).
+    pub fn resolve_unchanged(&self, ranges: &[Range], seq0: u64) -> (Vec<PhysRange>, u64) {
+        let mut merged = ranges.to_vec();
+        crate::log::union_ranges(&mut merged);
+        let seq0 = seq0 as u32;
+        let mut runs = Vec::new();
+        let mut skipped = 0u64;
+        // Merged ranges ascend and may share a page (touching ones are
+        // joined, near ones are not): count a skipped page once.
+        let mut last_skipped = None;
+        for r in merged {
+            let Some(c) = r.intersect(&self.window) else {
+                continue;
+            };
+            let mut i = ((c.start - self.window.start) / PAGE) as usize;
+            let mut at = c.start;
+            while at < c.end {
+                let va = self.va_of(i);
+                let end = c.end.min(va + PAGE);
+                // The entry first, the stamp second: an entry that is the
+                // new one brings its stamp (see `note_change`).
+                let entry = self.map[i].load(Ordering::Acquire);
+                let stamp = self.stamp[i].load(Ordering::Relaxed);
+                if (stamp.wrapping_sub(seq0) as i32) > 0 {
+                    if last_skipped != Some(i) {
+                        skipped += 1;
+                        last_skipped = Some(i);
+                    }
+                } else if let Some(page) = decode(entry) {
+                    runs.push(PhysRange {
+                        page,
+                        offset: (at - va) as u32,
+                        len: (end - at) as u32,
+                    });
+                }
+                at = end;
+                i += 1;
+            }
+        }
+        (runs, skipped)
+    }
+
     pub fn backing(&self, phys: PhysPage) -> Option<Backing> {
         self.lock().backed.get(&phys).map(|i| i.backing)
     }
@@ -1037,6 +1128,7 @@ impl PageTable {
             if let Some(vas) = inner.aliases.remove(&phys) {
                 for va in vas {
                     if let Some(i) = self.index(va) {
+                        self.note_change(i);
                         self.map[i].store(0, Ordering::Release);
                         inner.mapped -= 1;
                     }

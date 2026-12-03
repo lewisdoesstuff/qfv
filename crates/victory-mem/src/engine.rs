@@ -38,6 +38,15 @@
 //!    physical pages now: the sparse binds follow the page table in
 //!    submission order, so "now" is what the card will write through), and
 //!    claimed pages become no-access.
+//! 7b. [`claim_written`](Engine::claim_written)`(gpu_writes, seq0, epoch)`:
+//!    step 7 after the fact (WP-M27), for writes only known once the list
+//!    has run (the shader's own report). The recorder captures
+//!    [`map_seq`](Engine::map_seq) with its address snapshot; the claim
+//!    resolves the ranges through today's page table but skips the pages
+//!    whose slot changed since (counted in `claim_written_remapped`), so a
+//!    remap between the record and the claim can't land on the wrong page.
+//!    Unbacked pages are skipped and counted (`claim_written_unbacked`);
+//!    the rest is step 7.
 //!
 //! **CPU touches** (title threads, WP-M6): xmem's fault handler resolves the
 //! faulting address to a physical page and calls
@@ -319,6 +328,22 @@ pub struct Engine {
     /// every write either in the log (`pending_on`) or here, never between
     /// the two (M2 review). Lock order: `pushed` before `protect`.
     pushed: Mutex<Vec<PhysRange>>,
+    /// `claim_written` pages skipped for a slot changed since the record.
+    claim_remapped: AtomicU64,
+    /// `claim_written` pages skipped for having no backing.
+    claim_unbacked: AtomicU64,
+}
+
+/// The counters of [`Engine::claim_written`] (WP-M27), reported on the
+/// periodic line as `claim_written_remapped=` and `claim_written_unbacked=`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClaimWrittenCounters {
+    /// Pages skipped because their slot was mapped, remapped or unmapped
+    /// after the record's `map_seq` (counted per claim and page).
+    pub remapped: u64,
+    /// Pages skipped because they had no backing. Above 0 means the
+    /// record-time naming missed a page the shader wrote.
+    pub unbacked: u64,
 }
 
 impl Engine {
@@ -341,6 +366,8 @@ impl Engine {
             protect: Mutex::new(()),
             carry: Mutex::new(Carry::default()),
             pushed: Mutex::new(Vec::new()),
+            claim_remapped: AtomicU64::new(0),
+            claim_unbacked: AtomicU64::new(0),
         }
     }
 
@@ -784,6 +811,53 @@ impl Engine {
 
     /// Step 7 for runs from [`take_binds_resolving`](Engine::take_binds_resolving).
     pub fn end_submission_runs(&self, runs: &[PhysRange], epoch: GpuEpoch) {
+        self.claim_runs(runs, epoch);
+    }
+
+    /// [`PageTable::map_seq`]: the recorder captures it with its address
+    /// snapshot and hands it back to [`claim_written`](Engine::claim_written).
+    /// Capture it **before** reading the addresses the shader will be given:
+    /// a change after the capture is skipped by the claim, so the claim can
+    /// miss a page (the CPU then reads stale bytes) but never lands on one
+    /// the shader did not write. Captured after the read, a change between
+    /// the two would be claimed on the new page. For both, read `map_seq`
+    /// again after the snapshot and retry if it moved.
+    pub fn map_seq(&self) -> u64 {
+        self.pages.map_seq()
+    }
+
+    /// Step 7 after the fact (WP-M27): the title ranges a shader reported
+    /// writing, claimed from `epoch` once the list has run. Pages whose
+    /// virtual slot was mapped, remapped or unmapped since `seq0` (the
+    /// [`map_seq`](Engine::map_seq) captured at the record) are skipped and
+    /// counted in `claim_written_remapped`: today's page there is not the
+    /// page the shader wrote, and the page it wrote is no longer visible at
+    /// that address. A page with no backing is skipped as in step 7 and
+    /// counted in `claim_written_unbacked` (the record-time naming missed it).
+    /// The rest is [`end_submission_runs`](Engine::end_submission_runs).
+    pub fn claim_written(&self, gpu_writes: &[Range], seq0: u64, epoch: GpuEpoch) {
+        let (runs, remapped) = self.pages.resolve_unchanged(gpu_writes, seq0);
+        if remapped != 0 {
+            self.claim_remapped.fetch_add(remapped, Ordering::Relaxed);
+        }
+        let unbacked = self.claim_runs(&runs, epoch);
+        if unbacked != 0 {
+            self.claim_unbacked.fetch_add(unbacked, Ordering::Relaxed);
+        }
+    }
+
+    /// The counters of [`claim_written`](Engine::claim_written), for the
+    /// periodic line.
+    pub fn claim_written_counters(&self) -> ClaimWrittenCounters {
+        ClaimWrittenCounters {
+            remapped: self.claim_remapped.load(Ordering::Relaxed),
+            unbacked: self.claim_unbacked.load(Ordering::Relaxed),
+        }
+    }
+
+    /// The claim of `runs` (steps 7 and `claim_written`). Returns how many
+    /// distinct pages were left out for having no backing.
+    fn claim_runs(&self, runs: &[PhysRange], epoch: GpuEpoch) -> u64 {
         // Sorted, exact copies dropped: the claim is per page (runs
         // 1150-1152 hung on a locked backing lookup for each of thousands of
         // repeated runs a release).
@@ -796,11 +870,12 @@ impl Engine {
         // copy-back would read the pool's zero page over the CPU's bytes.
         // One look per distinct page, in one hold of the page table's lock.
         let backed = self.pages.backed_pages(&pages);
+        let unbacked = backed.iter().filter(|b| !**b).count() as u64;
         let mut keep = backed.iter();
         pages.retain(|_| *keep.next().unwrap_or(&false));
         runs.retain(|r| pages.binary_search(&r.page).is_ok());
         if runs.is_empty() {
-            return;
+            return unbacked;
         }
         // A claim supersedes the runs pushed onto its pages: the copy-back
         // waits for this epoch, after this submission's pushes ran. Under
@@ -818,6 +893,7 @@ impl Engine {
         }
         drop(_p);
         drop(pushed);
+        unbacked
     }
 
     /// `owners.acquire_for_cpu`, plus the runs pushed onto the fetched pages
