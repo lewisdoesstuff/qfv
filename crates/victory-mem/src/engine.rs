@@ -1161,6 +1161,36 @@ impl Engine {
         self.guards.cpu_watch_counters()
     }
 
+    // ---- texture-source guards (WP-M20b) --------------------------------------
+
+    /// The marks queued so far, taken (the carry's part of `begin_submission`,
+    /// for the loom models, which would only be widened by the rest).
+    #[cfg(test)]
+    pub(crate) fn take_marked(&self) -> Vec<(TextureId, Range)> {
+        std::mem::take(&mut locked(&self.carry).marked)
+    }
+
+    /// STUB (tests first): nothing is guarded yet.
+    pub fn guard_texture_source(&self, id: TextureId, ranges: &[Range]) -> bool {
+        let _ = (id, ranges);
+        false
+    }
+
+    /// STUB (tests first).
+    pub fn rearm_texture_source(&self, id: TextureId) {
+        let _ = id;
+    }
+
+    /// STUB (tests first).
+    pub fn unguard_texture_source(&self, id: TextureId) {
+        let _ = id;
+    }
+
+    /// STUB (tests first).
+    pub fn texture_source_counters(&self) -> crate::guard::TexSourceCounters {
+        crate::guard::TexSourceCounters::default()
+    }
+
     /// Hashes 4 KiB units of title memory through the page bytes
     /// (`(unit id, page, offset in page)`, a unit whose page has no bytes
     /// gets `None`). No engine lock may be held ([`PageBytes`]).

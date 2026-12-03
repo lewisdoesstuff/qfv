@@ -72,7 +72,7 @@ use crate::own::CopyBackPlan;
 use crate::{PhysPage, PhysRange};
 
 mod watch;
-pub use watch::CpuWatchCounters;
+pub use watch::{CpuWatchCounters, TexSourceCounters};
 
 /// The guard unit (the OS page).
 pub const UNIT: u32 = 0x1000;

@@ -115,6 +115,43 @@ pub struct CpuWatchCounters {
     pub remaps: u64,
 }
 
+/// Exact counters of the texture-source guards (WP-M20b; the frame log).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TexSourceCounters {
+    /// Textures guarded now.
+    pub live: u64,
+    /// Registrations made (a texture registered again counts again).
+    pub registered: u64,
+    /// Registrations refused: the range is not class B memory (the kernel's
+    /// write watch covers it, or nothing does).
+    pub refused: u64,
+    /// Guarded units now, and of those the units with no page mapped now.
+    pub units: u64,
+    pub unmapped_units: u64,
+    /// Physical pages under a texture guard now.
+    pub pages_guarded: u64,
+    /// Write faults on guarded units.
+    pub faults: u64,
+    /// Of those, faults at bytes outside the texture's exact range (the other
+    /// object's share of a boundary unit). The texture is marked all the
+    /// same: the unit opens, so a later store of the texture's own in it
+    /// would not fault.
+    pub collateral_faults: u64,
+    /// Marks the faults queued: one `(texture, range)` for each guard that
+    /// heard a fault.
+    pub marked: u64,
+    /// Units the faults opened (the faulting unit and the rest of its page's
+    /// units in the same guard; see the module doc).
+    pub units_opened: u64,
+    /// `rearm_texture_source` calls on a registered texture, and of those the
+    /// calls that guarded at least one unit again; the units guarded again.
+    pub rearm_calls: u64,
+    pub rearms: u64,
+    pub rearmed_units: u64,
+    /// Maps and unmaps that changed a page under a texture guard.
+    pub remaps: u64,
+}
+
 #[derive(Clone, Copy, Default)]
 struct Unit {
     hash: u64,
