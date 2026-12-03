@@ -676,6 +676,7 @@ impl CompilePool {
         let enabled = |name: &str| dev.enabled.iter().any(|e| e == name);
         // The driver's blob from the last run; a stale one is the driver's to refuse.
         let blob = cache.pipeline_blob().unwrap_or_default();
+        tracing::info!(bytes = blob.len(), "vk pipeline cache blob loaded");
         let ci = vk::PipelineCacheCreateInfo::default().initial_data(&blob);
         // SAFETY: a valid create info; destroyed by `destroy`.
         let vk_cache = unsafe { dev.device.create_pipeline_cache(&ci, None) }
@@ -972,6 +973,35 @@ fn worker(sh: Arc<Shared>, urgent_only: bool) {
             // A waiter must never hang on a ticket whose compile panicked.
             sh.publish(id, Err(Error::Other("a pipeline compile panicked".into())));
         }
+        save_blob_now_and_then(&sh);
+    }
+}
+
+/// Main 12-03 (runs 1172-1178): the driver's blob was saved only at a clean
+/// teardown, which crashed or killed runs never reach, so every run compiled
+/// the world load's pipelines afresh (1-2.3 s each, on title threads: the
+/// title's heartbeat watchdog). Saved every 20 s while compiles happen.
+fn save_blob_now_and_then(sh: &Shared) {
+    use std::time::{Duration, Instant};
+    static MADE: AtomicU64 = AtomicU64::new(0);
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    MADE.fetch_add(1, Ordering::Relaxed);
+    let Ok(mut last) = LAST.try_lock() else {
+        return;
+    };
+    let now = Instant::now();
+    let since = last.get_or_insert(now);
+    if now.duration_since(*since) < Duration::from_secs(20) || MADE.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    *since = now;
+    let made = MADE.swap(0, Ordering::Relaxed);
+    // SAFETY: the cache is internally synchronised (no EXTERNALLY_SYNCHRONIZED flag).
+    if let Ok(blob) = unsafe { sh.device.get_pipeline_cache_data(sh.vk_cache) }
+        && !blob.is_empty()
+    {
+        let ok = sh.cache.save_pipeline_blob(&blob).is_ok();
+        tracing::info!(bytes = blob.len(), made, ok, "vk pipeline cache blob saved (periodic)");
     }
 }
 
