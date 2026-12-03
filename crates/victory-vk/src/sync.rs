@@ -765,6 +765,48 @@ fn push_tag(marker: u64, tag: CrumbTag) {
     q.push_back((marker, tag));
 }
 
+/// r1t (runs 1139-1141: each loss is in another shader, so a watch list
+/// keyed by hash is always one run behind): breadcrumb markers with the
+/// frontend's context id for the call (its roots and tables, kept on its
+/// side), so the fault report can name the faulting call's tables whatever
+/// its shader. Kept only with breadcrumbs on.
+static CRUMB_CALLS: std::sync::Mutex<std::collections::VecDeque<(u64, u64)>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// Breadcrumb `marker`'s call has the frontend's context `ctx`.
+pub fn tag_crumb_call(marker: u64, ctx: u64) {
+    let mut q = CRUMB_CALLS.lock().unwrap_or_else(|e| e.into_inner());
+    if q.len() == CRUMB_TAGS_KEPT {
+        q.pop_front();
+    }
+    q.push_back((marker, ctx));
+}
+
+/// The frontend context of breadcrumb `marker`'s call (the latest).
+pub fn crumb_call(marker: u64) -> Option<u64> {
+    let q = CRUMB_CALLS.lock().unwrap_or_else(|e| e.into_inner());
+    q.iter().rev().find(|e| e.0 == marker).map(|e| e.1)
+}
+
+/// What the fault report found, for the frontend's note: the breadcrumbs'
+/// markers (queue, stage, marker) and the fault addresses as ranges.
+#[derive(Clone, Debug, Default)]
+pub struct FaultFound {
+    pub markers: Vec<(&'static str, vk::PipelineStageFlags, u64)>,
+    pub ranges: Vec<(i32, u64, u64)>,
+}
+
+static FAULT_FOUND: std::sync::Mutex<Option<FaultFound>> = std::sync::Mutex::new(None);
+
+/// The fault report's breadcrumbs and addresses (set before the frontend's
+/// note runs; `None` before a loss).
+pub fn fault_found() -> Option<FaultFound> {
+    FAULT_FOUND
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
 /// The tag of breadcrumb `marker`'s call, the latest if it was recorded twice.
 pub fn crumb_tag(marker: u64) -> Option<CrumbTag> {
     let q = CRUMB_TAGS.lock().unwrap_or_else(|e| e.into_inner());
@@ -823,6 +865,15 @@ fn query_crumbs(
                 .collect::<Vec<_>>()
         };
         per.push((name, points));
+    }
+    {
+        let mut f = FAULT_FOUND.lock().unwrap_or_else(|e| e.into_inner());
+        let found = f.get_or_insert_with(FaultFound::default);
+        for (name, points) in &per {
+            for &(stage, m) in points {
+                found.markers.push((name, stage, m));
+            }
+        }
     }
     describe_crumbs(&per, crumb_tag)
 }
@@ -1011,6 +1062,15 @@ fn report_fault() {
     if let Some((c, queues)) = &src.crumbs {
         eprint!("{}", query_crumbs(c, queues));
     }
+    {
+        let mut f = FAULT_FOUND.lock().unwrap_or_else(|e| e.into_inner());
+        let found = f.get_or_insert_with(FaultFound::default);
+        for a in &addrs {
+            let p = a.precision.max(1);
+            let lo = a.address & !(p - 1);
+            found.ranges.push((a.kind, lo, lo.saturating_add(p)));
+        }
+    }
     eprint!(
         "{}",
         describe_fault(&desc, &addrs, &vendor, binary, dump.as_deref())
@@ -1178,6 +1238,18 @@ mod tests {
             "{r}"
         );
         assert!(!r.contains("compute: none"), "{r}");
+    }
+
+    #[test]
+    fn vk_cpu_a_breadcrumb_carries_its_calls_context_the_latest_kept() {
+        // r1t (runs 1139-1141): the frontend's context id rides with the marker, so the
+        // fault report can name the faulting call's tables whatever its shader.
+        let m = crumb(0xFFFF_FE00, 1, 7);
+        assert_eq!(crumb_call(m), None);
+        tag_crumb_call(m, 11);
+        tag_crumb_call(m, 12);
+        assert_eq!(crumb_call(m), Some(12));
+        assert_eq!(crumb_call(crumb(0xFFFF_FE00, 1, 8)), None);
     }
 
     #[test]

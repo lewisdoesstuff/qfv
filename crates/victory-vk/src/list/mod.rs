@@ -1080,6 +1080,9 @@ pub struct Recorder {
     /// What the next draws and dispatches are named by in the breadcrumbs'
     /// tags (`sync::tag_crumb`; [`Self::tag_calls`]).
     call_tag: u64,
+    /// The frontend's context id for the next draws and dispatches (r1t;
+    /// `sync::tag_crumb_call`, [`Self::set_call_ctx`]); 0: none.
+    call_ctx: u64,
     /// The list has recorded something that may write memory (or orders it
     /// after other work) before now: an indirect call's clamp can't be hoisted.
     may_write: bool,
@@ -1153,6 +1156,7 @@ impl Recorder {
             seq: SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             calls: 0,
             call_tag: 0,
+            call_ctx: 0,
             tracker: Tracker::new(),
             dev: dev.device.clone(),
             dbuf,
@@ -1729,6 +1733,12 @@ impl Recorder {
         self.call_tag = tag;
     }
 
+    /// The next draws and dispatches carry the frontend's context `ctx`
+    /// (its kept roots and tables) in a fault report's breadcrumbs (r1t).
+    pub fn set_call_ctx(&mut self, ctx: u64) {
+        self.call_ctx = ctx;
+    }
+
     /// A breadcrumb before one of the recorder's own writing commands, named
     /// by `op` and `detail` (run 1121).
     fn crumb_op(&mut self, op: crate::sync::CrumbOp, detail: u64) {
@@ -1750,6 +1760,9 @@ impl Recorder {
             // keeps and never dereferences.
             unsafe { c.cmd_set_checkpoint(self.cb, m as usize as *const std::ffi::c_void) };
             crate::sync::tag_crumb(m, self.call_tag);
+            if self.call_ctx != 0 {
+                crate::sync::tag_crumb_call(m, self.call_ctx);
+            }
         }
         self.calls += 1;
     }
