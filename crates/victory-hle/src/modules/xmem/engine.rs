@@ -1658,6 +1658,122 @@ mod tests {
         release_views(&pages, &[a, b]);
     }
 
+    /// `Engine::guard_texture_source` on real views, real faults and real
+    /// protections (WP-M20b), the intro movie's case: the title writes a
+    /// texture's pages through its views and nothing else sees it.
+    /// - the texture's pages are read-only at every view (an alias too), the
+    ///   others are untouched;
+    /// - a store through either view faults once for the whole 64 KiB page,
+    ///   opens the page at both views and marks the texture (the next plan's
+    ///   `dirty_textures`) at the address the texture is at, whichever view
+    ///   the store came through; the texture's other page stays guarded;
+    /// - the re-arm guards the page again at both views, and the next store
+    ///   marks again;
+    /// - a remap is followed (the new page guarded at every view, a store to
+    ///   it marks), and releasing the guard opens everything.
+    #[test]
+    fn serial_a_texture_source_guard_marks_its_texture_on_a_title_store_at_every_view() {
+        use victory_mem::{ArenaId, Class, Home, Kind};
+        let (pages, at) = pages_and_views(4, 2);
+        let (a, b) = (at[0] as usize, at[1] as usize);
+        let engine = Arc::new(Engine::new(Range::new(a as u64, (4 * PAGE) as u64)));
+        engine.edit_ranges(|t| {
+            t.insert(
+                Range::new(a as u64, (4 * PAGE) as u64),
+                Home {
+                    class: Class::Section,
+                    kind: Kind::CardOnly,
+                    arena: ArenaId(1),
+                    offset: 0,
+                },
+            )
+            .unwrap()
+        });
+        attach(engine.clone());
+        let id = TextureId(5);
+        // The texture's source: pages 1 and 2 of the pool.
+        let src = Range::new((a + PAGE) as u64, (2 * PAGE) as u64);
+        assert!(engine.guard_texture_source(id, &[src]));
+        let unit = |view: usize, page: usize, u: usize| view + page * PAGE + u * UNIT as usize;
+        let page = |p: usize| Range::new((a + p * PAGE) as u64, PAGE as u64);
+        let marks = |frame: u32| engine.begin_submission(frame, &[]).dirty_textures;
+        let faults = || engine.texture_source_counters().faults;
+
+        for v in [a, b] {
+            assert_eq!(os_prot(unit(v, 1, 0)), PAGE_READONLY);
+            assert_eq!(os_prot(unit(v, 2, 15)), PAGE_READONLY);
+            assert_eq!(os_prot(unit(v, 0, 0)), PAGE_READWRITE);
+            assert_eq!(os_prot(unit(v, 3, 0)), PAGE_READWRITE);
+        }
+        assert!(marks(1).is_empty(), "nothing before a store");
+
+        // A store through the alias: one fault, the whole page open at both
+        // views, the texture marked at its own address.
+        store(unit(b, 1, 3), 1);
+        assert_eq!(faults(), 1);
+        for v in [a, b] {
+            assert_eq!(os_prot(unit(v, 1, 0)), PAGE_READWRITE, "opened");
+            assert_eq!(os_prot(unit(v, 1, 15)), PAGE_READWRITE, "the whole page");
+            assert_eq!(os_prot(unit(v, 2, 0)), PAGE_READONLY, "the next page");
+        }
+        assert_eq!(marks(2), vec![(id, page(1))]);
+        // Stores to the open page take no fault and mark nothing.
+        store(unit(a, 1, 9), 2);
+        store(unit(b, 1, 0), 3);
+        assert_eq!(faults(), 1);
+        assert!(marks(3).is_empty());
+
+        // The re-arm (the consumer's, before it reads): guarded again at
+        // both views; the next store marks again, the other page on its own.
+        engine.rearm_texture_source(id);
+        for v in [a, b] {
+            assert_eq!(os_prot(unit(v, 1, 5)), PAGE_READONLY, "armed again");
+        }
+        store(unit(a, 1, 5), 4);
+        store(unit(a, 2, 5), 5);
+        assert_eq!(faults(), 3);
+        assert_eq!(
+            marks(4),
+            vec![(id, Range::new(page(1).start, 2 * PAGE as u64))]
+        );
+        engine.rearm_texture_source(id);
+
+        // A remap: page 3 now shows where page 1 did. The new page is
+        // guarded at every view, the old one let go (still shown at `b`).
+        let mid = a + PAGE;
+        assert_eq!(
+            XMemMapPhysicalPages(mid as *mut c_void, 1, pages[3..].as_ptr()),
+            mid as *mut c_void
+        );
+        for v in [a, b] {
+            assert_eq!(os_prot(unit(v, 3, 0)), PAGE_READONLY);
+        }
+        assert_eq!(os_prot(unit(b, 1, 0)), PAGE_READWRITE);
+        let f = faults();
+        store(unit(b, 1, 3), 1);
+        assert_eq!(faults(), f, "the old page is nobody's now");
+        store(unit(b, 3, 4), 1);
+        assert_eq!(faults(), f + 1);
+        let got = marks(5);
+        assert!(
+            got.contains(&(id, page(1))),
+            "the store to the new page marks the address the texture is at: {got:?}"
+        );
+
+        // Released: everything opens, and a store marks nothing.
+        engine.unguard_texture_source(id);
+        for v in [a, b] {
+            for p in 0..4 {
+                assert_eq!(os_prot(unit(v, p, 0)), PAGE_READWRITE);
+                assert_eq!(os_prot(unit(v, p, 15)), PAGE_READWRITE);
+            }
+        }
+        store(unit(a, 2, 1), 1);
+        assert!(marks(6).iter().all(|m| m.0 != id));
+        assert_eq!(engine.texture_source_counters().live, 0);
+        release_views(&pages, &[a, b]);
+    }
+
     /// Costs of a CPU watch on real faults (run by hand, `--ignored
     /// --nocapture`): 10,000 scattered units (every other unit of 1,250
     /// pages), then a 460 KiB contiguous ring written every frame.

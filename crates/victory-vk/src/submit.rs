@@ -901,12 +901,25 @@ impl Shared {
                 sent[2] = v;
             }
             mem.record(d, pre, &p);
+            // WP-M20b: the creation prelude (each new image's UNDEFINED ->
+            // GENERAL transition and zero fill) goes before the hook's
+            // uploads. A texture is marked whole at its create, so the hook
+            // of the very release that first uses it uploads it: recorded
+            // before the transition it is an upload to an UNDEFINED image,
+            // and the zero fill after it would wipe it. A texture marked in
+            // this release was created before the plan drained its mark, so
+            // its prelude item is in what this records.
+            self.prelude.record(d, pre);
             if let Some(h) = self.on_release.get() {
                 h(d, pre, &mut p);
             }
             binds_at = p.binds_at;
             prepared = Some(p);
         }
+        // Not a repeat of the record before the hook: this takes what was
+        // added since (images made on other title threads while the memory
+        // half ran, or by the hook itself), so those wait no further batch.
+        // With nothing new it returns at once.
         self.prelude.record(d, pre);
         end(d, pre)?;
         // Per item: its hoisted clamps (a list's first segment) and a title

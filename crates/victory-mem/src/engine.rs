@@ -503,6 +503,20 @@ impl Engine {
         }
     }
 
+    /// The bytes of `range` of texture `id` (and no other texture) are to be
+    /// uploaded at the next submission, though no write touched them
+    /// (WP-M20b): the texture was made after the title wrote them, at its
+    /// first use, and nothing else would ever mark them. Reported in the next
+    /// `begin_submission`'s `dirty_textures` with the other marks (united per
+    /// texture); no write-log entry, no push. The texture must be known to
+    /// the consumer by then (vk_tex marks after the texture is findable).
+    /// Empty ranges are ignored. Locks: `carry`, a leaf.
+    pub fn mark_texture(&self, id: TextureId, range: Range) {
+        if !range.is_empty() {
+            locked(&self.carry).marked.push((id, range));
+        }
+    }
+
     /// WP-M17: xmem mapped or unmapped pages in `range`: the textures over it
     /// are queued for the residency step to recompute their presence (levels
     /// whose pages are all mapped). Deduped; a no-op while the feed is off
@@ -976,7 +990,10 @@ impl Engine {
             return Touch::NotOurs;
         };
         let p = locked(&self.protect);
-        match self.guards.on_touch(page, offset, write) {
+        // The marks a texture-source guard queues (WP-M20b): no allocation
+        // unless the page is one.
+        let mut marks = Vec::new();
+        match self.guards.on_touch_marks(page, offset, write, &mut marks) {
             Hit::NotOurs => Touch::NotOurs,
             Hit::Opened(op) => {
                 // Logged before the store is retried: the unit is pushed at
@@ -1000,6 +1017,13 @@ impl Engine {
                     self.log.record_phys(&[unit], Producer::Guard);
                 }
                 protector.protect(&[op]);
+                if !marks.is_empty() {
+                    // Still under `protect`, before the store retries: a
+                    // re-arm (which takes `protect`) comes after the mark.
+                    // `carry` is a leaf here (nothing that holds it takes
+                    // `protect` or the guard table).
+                    locked(&self.carry).marked.extend(marks);
+                }
                 Touch::Watched(op)
             }
             Hit::NoAccess => {
@@ -1159,6 +1183,89 @@ impl Engine {
     /// The exact counters of the CPU watches.
     pub fn cpu_watch_counters(&self) -> crate::guard::CpuWatchCounters {
         self.guards.cpu_watch_counters()
+    }
+
+    // ---- texture-source guards (WP-M20b) --------------------------------------
+
+    /// The marks queued so far, taken (the carry's part of `begin_submission`,
+    /// for the loom models, which would only be widened by the rest).
+    #[cfg(all(test, loom))]
+    pub(crate) fn take_marked(&self) -> Vec<(TextureId, Range)> {
+        std::mem::take(&mut locked(&self.carry).marked)
+    }
+
+    /// Guards the title-written source of texture `id` (WP-M20b): `ranges`
+    /// are its title ranges (a texture's subresources; empty ones are
+    /// skipped). Only class B memory (section views of physical pages) is
+    /// guarded: the kernel's write watch covers the rest. Returns whether it
+    /// is guarded; a texture guarded again has its first guard replaced.
+    ///
+    /// The ranges' physical pages are write-guarded through the protector,
+    /// never backed and never pushed, and the guard follows
+    /// [`map`](Engine::map)/[`unmap`](Engine::unmap) of the addresses. The
+    /// first store to a guarded 64 KiB page faults into
+    /// [`on_touch`](Engine::on_touch), which marks the texture over the
+    /// units it opens (the same queue as
+    /// [`mark_textures`](Engine::mark_textures): the next `begin_submission`
+    /// reports it in `dirty_textures`). The consumer calls
+    /// [`rearm_texture_source`](Engine::rearm_texture_source) **before** it
+    /// reads the texture's bytes, and
+    /// [`unguard_texture_source`](Engine::unguard_texture_source) when the
+    /// texture is released. Cost until the title writes: nothing. The
+    /// design, the locks and the no-lost-write argument: `guard/watch.rs`.
+    ///
+    /// **Locks.** Title threads and the submitting thread (the release hook,
+    /// under the backend's `st`), no other backend lock: the engine's
+    /// `protect` lock, then the guard table's.
+    pub fn guard_texture_source(&self, id: TextureId, ranges: &[Range]) -> bool {
+        let Some(protector) = self.protector.get() else {
+            return false;
+        };
+        let Some(first) = ranges.iter().find(|r| !r.is_empty()) else {
+            return false;
+        };
+        // Class B only (as `levels_present`): the home of its first byte.
+        if self.with_ranges(|t| t.class_of(first.start)) != Some(Class::Section) {
+            self.guards.tex_refused();
+            return false;
+        }
+        let _p = locked(&self.protect);
+        // Registered again: the old guard goes first, in the same call.
+        let mut ops = self.guards.tex_remove(id);
+        ops.extend(self.guards.tex_add(id, ranges, &self.pages));
+        protector.protect(&ops);
+        true
+    }
+
+    /// Guards texture `id`'s source again (WP-M20b): the units a store
+    /// opened since the last re-arm. The consumer calls it **before** it reads
+    /// the bytes it uploads: a store before the re-arm is in the read, one
+    /// after faults and marks the texture again (`guard/watch.rs`). A texture
+    /// not guarded, or with nothing open, costs one look at the table.
+    /// Locks as [`guard_texture_source`](Engine::guard_texture_source).
+    pub fn rearm_texture_source(&self, id: TextureId) {
+        let Some(protector) = self.protector.get() else {
+            return;
+        };
+        let _p = locked(&self.protect);
+        protector.protect(&self.guards.tex_rearm(id));
+    }
+
+    /// Ends texture `id`'s guard (WP-M20b): its pages are opened (a page
+    /// another guard or watch has stays guarded for it). A texture not
+    /// guarded is ignored. Locks as
+    /// [`guard_texture_source`](Engine::guard_texture_source).
+    pub fn unguard_texture_source(&self, id: TextureId) {
+        let Some(protector) = self.protector.get() else {
+            return;
+        };
+        let _p = locked(&self.protect);
+        protector.protect(&self.guards.tex_remove(id));
+    }
+
+    /// The exact counters of the texture-source guards.
+    pub fn texture_source_counters(&self) -> crate::guard::TexSourceCounters {
+        self.guards.tex_counters()
     }
 
     /// Hashes 4 KiB units of title memory through the page bytes
@@ -1378,6 +1485,36 @@ mod tests {
                 (TextureId(2), Range::new(b + 0x20, 8)),
             ],
             "a write is seen at every alias of the page, a mark only where it was made"
+        );
+    }
+
+    /// WP-M20b: `mark_texture` names one texture and a range of its bytes for
+    /// the next plan, whatever else lies over the range (a texture made after
+    /// the title wrote its bytes: nothing else will ever mark them); empty
+    /// ranges are ignored; marks of one texture unite as the others do.
+    #[test]
+    fn mark_texture_names_that_texture_alone_for_the_next_plan() {
+        let e = engine();
+        let (a, b) = (A, A + 4 * PAGE);
+        e.map(a, pg(0));
+        e.textures.watch(TextureId(1), Range::new(a, PAGE));
+        e.textures.watch(TextureId(2), Range::new(a, PAGE)); // aliases t1
+        e.textures.watch(TextureId(3), Range::new(b, PAGE));
+        e.mark_texture(TextureId(1), Range::new(a, PAGE));
+        e.mark_texture(TextureId(3), Range::new(b, 0)); // empty: nothing
+        let plan = e.begin_submission(1, &[]);
+        assert_eq!(
+            plan.dirty_textures,
+            vec![(TextureId(1), Range::new(a, PAGE))]
+        );
+        assert!(plan.push.runs.is_empty() && plan.homeless.is_empty());
+        // Reported once; with a write in the same plan the texture's ranges unite.
+        assert!(e.begin_submission(2, &[]).dirty_textures.is_empty());
+        e.mark_texture(TextureId(3), Range::new(b, 0x1000));
+        e.mark_texture(TextureId(3), Range::new(b + 0x1000, 0x1000));
+        assert_eq!(
+            e.begin_submission(3, &[]).dirty_textures,
+            vec![(TextureId(3), Range::new(b, 0x2000))]
         );
     }
 

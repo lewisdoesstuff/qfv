@@ -12,7 +12,9 @@
 use crate::engine::{CpuWatch, Engine, PageBytes, Protector, Touch};
 use crate::guard::{GuardOp, Protect, UNIT};
 use crate::sync::{Arc, Mutex};
-use crate::{Backing, GpuEpoch, PAGE, PhysPage, Range, SectionId};
+use crate::{
+    ArenaId, Backing, Class, GpuEpoch, Home, Kind, PAGE, PhysPage, Range, SectionId, TextureId,
+};
 use std::collections::HashMap;
 use std::ptr::NonNull;
 
@@ -681,6 +683,488 @@ fn a_dropped_section_leaves_the_watch_without_a_page() {
     assert_eq!(t.e.cpu_watch_counters().watched_units, 0);
 }
 
+// ---- texture-source guards (WP-M20b) ------------------------------------------
+//
+// `Engine::guard_texture_source` / `rearm_texture_source` /
+// `unguard_texture_source`: a write to a guarded class B texture source marks
+// the texture (no take), and the consumer's re-arm, made before it reads the
+// bytes, makes the next write mark it again. The model of the consumer
+// (vk_tex's release hook) is `consume`: take the plan's marks, then, for each
+// marked texture, re-arm, then read.
+
+/// `env()` with the pool a class B home (a texture source is guarded only
+/// there).
+fn tenv() -> Env {
+    let t = env();
+    t.e.edit_ranges(|r| {
+        r.insert(
+            Range::new(A, POOL_PAGES * PAGE),
+            Home {
+                class: Class::Section,
+                kind: Kind::CardOnly,
+                arena: ArenaId(1),
+                offset: 0,
+            },
+        )
+        .unwrap()
+    });
+    t
+}
+
+/// The textures the next plan reports dirty (what the marks and the log made).
+fn marks(e: &Engine) -> Vec<(TextureId, Range)> {
+    static FRAME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1000);
+    let frame = FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    e.begin_submission(frame, &[]).dirty_textures
+}
+
+fn texsrc(t: &Env) -> crate::guard::TexSourceCounters {
+    t.e.texture_source_counters()
+}
+
+/// A first write to a guarded page marks the texture over that page's units
+/// and opens them (the rest of the page too: one fault a page). Nothing is
+/// pushed, backed or logged; the next page faults on its own.
+#[test]
+fn the_first_write_to_a_guarded_texture_marks_it_and_opens_its_page() {
+    let t = tenv();
+    let id = TextureId(7);
+    assert!(
+        t.e.guard_texture_source(id, &[Range::new(t.va(2, 0), 3 * PAGE)]),
+        "a class B source is guarded"
+    );
+    for k in 2..5 {
+        assert!(t.os.all(pg(k), Protect::WriteGuard), "page {k}");
+    }
+    assert!(t.os.all(pg(1), Protect::Open) && t.os.all(pg(5), Protect::Open));
+    assert!(marks(&t.e).is_empty(), "nothing is marked until a write");
+
+    t.write(t.va(2, 5) + 0x10, &[1, 2, 3, 4]);
+    assert!(
+        t.os.all(pg(2), Protect::Open),
+        "the fault opened the page's units"
+    );
+    assert!(t.os.all(pg(3), Protect::WriteGuard));
+    assert_eq!(marks(&t.e), vec![(id, Range::new(t.va(2, 0), PAGE))]);
+    let c = texsrc(&t);
+    assert_eq!(
+        (c.live, c.registered, c.pages_guarded, c.units),
+        (1, 1, 3, 48)
+    );
+    assert_eq!(
+        (c.faults, c.collateral_faults, c.marked, c.units_opened),
+        (1, 0, 1, 16)
+    );
+
+    // The rest of the page takes no fault.
+    t.write(t.va(2, 9), &[1]);
+    t.write(t.va(2, 0), &[1]);
+    assert_eq!(texsrc(&t).faults, 1);
+    assert!(marks(&t.e).is_empty(), "a mark is made by a fault only");
+    // The next page faults on its own and marks its own range.
+    t.write(t.va(3, 0), &[1]);
+    assert_eq!(marks(&t.e), vec![(id, Range::new(t.va(3, 0), PAGE))]);
+    assert_eq!(texsrc(&t).faults, 2);
+
+    // No CPU watch, no card: nothing pushed, nothing backed.
+    assert_nothing_for_the_card(&t.e, 1);
+    assert_eq!(t.e.pages.backing(pg(2)), None);
+    assert_eq!(t.e.cpu_watch_counters(), Default::default());
+}
+
+/// Until the consumer re-arms, further writes make no marks; the re-arm
+/// guards what the fault opened, and the next write marks again. A re-arm of
+/// a texture nothing opened, or of an unknown one, does nothing.
+#[test]
+fn a_re_arm_guards_the_opened_units_again_and_the_next_write_marks_again() {
+    let t = tenv();
+    let id = TextureId(1);
+    assert!(t.e.guard_texture_source(id, &[Range::new(t.va(2, 0), 2 * PAGE)]));
+    t.write(t.va(2, 1), &[1]);
+    assert_eq!(marks(&t.e), vec![(id, Range::new(t.va(2, 0), PAGE))]);
+
+    t.write(t.va(2, 2), &[2]);
+    assert!(marks(&t.e).is_empty(), "no re-arm, no new mark");
+
+    t.e.rearm_texture_source(id);
+    assert!(t.os.all(pg(2), Protect::WriteGuard));
+    assert!(t.os.all(pg(3), Protect::WriteGuard));
+    let c = texsrc(&t);
+    assert_eq!((c.rearm_calls, c.rearms, c.rearmed_units), (1, 1, 16));
+    // Nothing is open now: a second re-arm guards nothing.
+    t.e.rearm_texture_source(id);
+    t.e.rearm_texture_source(TextureId(99));
+    let c = texsrc(&t);
+    assert_eq!((c.rearm_calls, c.rearms, c.rearmed_units), (2, 1, 16));
+
+    t.write(t.va(2, 2), &[3]);
+    assert_eq!(marks(&t.e), vec![(id, Range::new(t.va(2, 0), PAGE))]);
+    assert_eq!(texsrc(&t).faults, 2);
+}
+
+/// The consumer's order, re-arm and then read: a store that lands before the
+/// re-arm is applied is in the read; one that lands after faults and marks
+/// the texture again. The same stores with the order reversed (read, then
+/// re-arm) lose one: that is why vk_tex re-arms first.
+#[test]
+fn a_store_around_the_re_arm_is_in_the_read_or_marked_again() {
+    let t = tenv();
+    let id = TextureId(1);
+    assert!(t.e.guard_texture_source(id, &[Range::new(t.va(2, 0), PAGE)]));
+    let first = |t: &Env| t.mem.read(pg(2), 0, 1)[0];
+
+    // Re-arm, then read, with a store landing just before the re-arm.
+    t.write(t.va(2, 0), &[1]);
+    assert_eq!(marks(&t.e).len(), 1);
+    let mem = t.mem.clone();
+    *t.os.before.lock().unwrap() = Some(Box::new(move |op| {
+        if op.to == Protect::WriteGuard {
+            mem.write(op.page, 0, &[9]); // the unit is still open: it lands
+        }
+    }));
+    t.e.rearm_texture_source(id);
+    *t.os.before.lock().unwrap() = None;
+    assert_eq!(first(&t), 9, "the read after the re-arm holds the store");
+
+    // A store after the re-arm faults, marks, and is in the next read.
+    t.write(t.va(2, 0), &[10]);
+    assert_eq!(marks(&t.e), vec![(id, Range::new(t.va(2, 0), PAGE))]);
+    t.e.rearm_texture_source(id);
+    assert_eq!(first(&t), 10);
+
+    // The forbidden order: read, a store lands in the open unit, re-arm. The
+    // store is in no read and no mark: lost.
+    t.write(t.va(2, 0), &[11]);
+    assert_eq!(marks(&t.e).len(), 1);
+    let read = first(&t);
+    t.write(t.va(2, 0), &[12]); // the page is open: no fault
+    t.e.rearm_texture_source(id);
+    assert_eq!(read, 11);
+    assert!(marks(&t.e).is_empty(), "nothing tells of the store of 12");
+}
+
+/// A remap under a guard: the new page is guarded, the old one let go, the
+/// guard is fresh (nothing open) and a store to the new page marks.
+#[test]
+fn a_remap_under_a_texture_source_is_followed() {
+    let t = tenv();
+    let id = TextureId(4);
+    assert!(t.e.guard_texture_source(id, &[Range::new(t.va(2, 0), 2 * PAGE)]));
+    t.write(t.va(2, 1), &[1]); // page 2 open, marked
+    assert_eq!(marks(&t.e).len(), 1);
+
+    // The title shows page 5 where page 2 was.
+    assert_eq!(t.e.map(t.va(2, 0), pg(5)), Some(pg(2)));
+    assert!(
+        t.os.all(pg(5), Protect::WriteGuard),
+        "the new page is guarded"
+    );
+    assert!(t.os.all(pg(2), Protect::Open), "the old page is let go");
+    assert_eq!(t.e.guards.tracked(pg(2)), None);
+    assert_eq!(texsrc(&t).remaps, 1);
+    // A store to the old page is nobody's; to the new page it marks the
+    // address the texture is at.
+    assert_eq!(t.e.on_touch(pg(2), 0x1000, true), Touch::NotOurs);
+    assert!(is_watched(&t.e.on_touch(pg(5), 0x1000, true)));
+    assert_eq!(marks(&t.e), vec![(id, Range::new(t.va(2, 0), PAGE))]);
+
+    // Unmapped: the page is let go; mapped again, guarded again.
+    assert_eq!(t.e.unmap(t.va(3, 0)), Some(pg(3)));
+    assert!(t.os.all(pg(3), Protect::Open));
+    assert_eq!(texsrc(&t).unmapped_units, 16);
+    assert_eq!(t.e.map(t.va(3, 0), pg(3)), None);
+    assert!(t.os.all(pg(3), Protect::WriteGuard));
+    assert_eq!(texsrc(&t).unmapped_units, 0);
+
+    // A guard over addresses with nothing mapped yet picks the page up.
+    let late = TextureId(5);
+    assert!(t.e.guard_texture_source(late, &[Range::new(A + 20 * PAGE, PAGE)]));
+    assert_eq!(texsrc(&t).unmapped_units, 16);
+    t.e.map(A + 20 * PAGE, pg(6));
+    assert!(t.os.all(pg(6), Protect::WriteGuard));
+    t.e.on_touch(pg(6), 0x2000, true);
+    assert_eq!(marks(&t.e), vec![(late, Range::new(A + 20 * PAGE, PAGE))]);
+}
+
+/// Releasing a texture opens its pages and forgets it; a store is then
+/// nobody's. A page two textures share stays guarded for the other.
+#[test]
+fn unguarding_a_texture_opens_its_pages_and_forgets_it() {
+    let t = tenv();
+    let (a, b) = (TextureId(1), TextureId(2));
+    assert!(t.e.guard_texture_source(a, &[Range::new(t.va(2, 0), 2 * PAGE)]));
+    assert!(t.e.guard_texture_source(b, &[Range::new(t.va(3, 0), PAGE)])); // shares page 3
+    t.write(t.va(2, 1), &[1]);
+    marks(&t.e);
+
+    t.e.unguard_texture_source(a);
+    assert!(t.os.all(pg(2), Protect::Open));
+    assert!(
+        t.os.all(pg(3), Protect::WriteGuard),
+        "b still guards page 3"
+    );
+    assert_eq!(t.e.guards.tracked(pg(2)), None);
+    let c = texsrc(&t);
+    assert_eq!((c.live, c.units, c.pages_guarded), (1, 16, 1));
+    let f = c.faults;
+    t.write(t.va(2, 4), &[1]);
+    assert_eq!(texsrc(&t).faults, f);
+    assert!(marks(&t.e).is_empty());
+    t.e.rearm_texture_source(a); // a dead id: nothing
+    t.e.unguard_texture_source(a);
+
+    t.write(t.va(3, 4), &[1]);
+    assert_eq!(marks(&t.e), vec![(b, Range::new(t.va(3, 0), PAGE))]);
+    t.e.unguard_texture_source(b);
+    assert!(t.os.all(pg(3), Protect::Open));
+    assert_eq!(texsrc(&t).live, 0);
+    assert_eq!(t.e.guards.counters().guarded_pages, 0);
+}
+
+/// Two textures on one page each hear only their own units; a texture at
+/// another address of the same physical page hears every store to it.
+#[test]
+fn textures_sharing_a_page_or_aliasing_it_are_marked_each_by_its_own_range() {
+    let t = tenv();
+    let (a, b, c) = (TextureId(1), TextureId(2), TextureId(3));
+    let half = 8 * U;
+    assert!(t.e.guard_texture_source(a, &[Range::new(t.va(2, 0), half)]));
+    assert!(t.e.guard_texture_source(b, &[Range::new(t.va(2, 8), half)]));
+    t.write(t.va(2, 1), &[1]);
+    assert_eq!(marks(&t.e), vec![(a, Range::new(t.va(2, 0), half))]);
+    for u in 0..8 {
+        assert_eq!(t.os.unit(pg(2), u), Protect::Open, "a's unit {u}");
+        assert_eq!(t.os.unit(pg(2), u + 8), Protect::WriteGuard, "b's unit {u}");
+    }
+    t.write(t.va(2, 9), &[1]);
+    assert_eq!(marks(&t.e), vec![(b, Range::new(t.va(2, 8), half))]);
+    t.e.rearm_texture_source(a);
+    t.e.rearm_texture_source(b);
+
+    // Page 2 is also shown at the address of page 6; texture c lies there.
+    t.e.map(t.va(6, 0), pg(2));
+    assert!(t.e.guard_texture_source(c, &[Range::new(t.va(6, 0), PAGE)]));
+    t.write(t.va(2, 3), &[1]);
+    assert_eq!(
+        marks(&t.e),
+        vec![
+            (a, Range::new(t.va(2, 0), half)),
+            (b, Range::new(t.va(2, 8), half)),
+            (c, Range::new(t.va(6, 0), PAGE)),
+        ],
+        "c's fault opens the whole physical page, so b hears of the units it lost"
+    );
+    t.e.rearm_texture_source(a);
+    t.e.rearm_texture_source(b);
+    t.e.rearm_texture_source(c);
+    t.e.unguard_texture_source(a);
+    assert_eq!(
+        t.os.unit(pg(2), 3),
+        Protect::WriteGuard,
+        "c still guards it"
+    );
+}
+
+/// A CPU watch (a descriptor heap) and a texture source on one page: a
+/// texture fault opens only units no CPU watch has; each hears its own.
+#[test]
+fn a_texture_fault_does_not_open_the_units_of_a_cpu_watch() {
+    let t = tenv();
+    let id = TextureId(1);
+    let w = t.e.watch_cpu(Range::new(t.va(2, 8), 4 * U));
+    assert!(t.e.guard_texture_source(id, &[Range::new(t.va(2, 0), PAGE)]));
+    t.write(t.va(2, 1), &[1]);
+    assert_eq!(
+        marks(&t.e),
+        vec![
+            (id, Range::new(t.va(2, 0), 8 * U)),
+            (id, Range::new(t.va(2, 12), 4 * U)),
+        ],
+        "the units the fault opened, not the watch's"
+    );
+    for u in 0..16 {
+        let want = if (8..12).contains(&u) {
+            Protect::WriteGuard
+        } else {
+            Protect::Open
+        };
+        assert_eq!(t.os.unit(pg(2), u), want, "unit {u}");
+    }
+    // The watch's own unit hears its store, and the texture hears it too.
+    t.write(t.va(2, 9), &[1]);
+    assert_eq!(t.take(w), vec![unit(t.va(2, 9))]);
+    assert_eq!(marks(&t.e), vec![(id, unit(t.va(2, 9)))]);
+    assert_eq!(t.e.cpu_watch_counters().watches, 1);
+    assert_eq!(t.e.cpu_watch_counters().faults, 1);
+}
+
+/// A texture over a page the card backed (CPU-owned, guarded by the card
+/// path): the fault opens the one unit (the card path needs it pushed),
+/// pushes it, and marks that unit's bytes only.
+#[test]
+fn a_texture_over_a_backed_page_is_marked_per_unit_and_the_unit_is_pushed() {
+    let t = tenv();
+    let plan = t.e.begin_submission(1, &[Range::new(t.va(2, 0), 4)]);
+    t.e.backed(pg(2), Backing { block: 0, page: 2 });
+    t.e.arm(&plan);
+    t.e.take_binds();
+    let id = TextureId(3);
+    assert!(t.e.guard_texture_source(id, &[Range::new(t.va(2, 4), 4 * U)]));
+    assert!(t.os.all(pg(2), Protect::WriteGuard));
+
+    t.write(t.va(2, 5), &[7]);
+    assert_eq!(t.os.unit(pg(2), 5), Protect::Open);
+    assert_eq!(t.os.unit(pg(2), 6), Protect::WriteGuard, "only the unit");
+    assert_eq!(t.os.unit(pg(2), 0), Protect::WriteGuard);
+    let plan = t.e.begin_submission(2, &[]);
+    assert_eq!(plan.dirty_textures, vec![(id, unit(t.va(2, 5)))]);
+    assert_eq!(
+        plan.push.runs.len(),
+        1,
+        "pushed for the card: {:?}",
+        plan.push
+    );
+    t.e.arm(&plan);
+
+    t.write(t.va(2, 6), &[7]);
+    assert_eq!(marks(&t.e), vec![(id, unit(t.va(2, 6)))]);
+    // The card path armed unit 5 again at the push; the re-arm has nothing
+    // of ours left to do for it.
+    t.e.rearm_texture_source(id);
+    assert_eq!(t.os.unit(pg(2), 5), Protect::WriteGuard);
+}
+
+/// A texture range that starts or ends inside a unit guards the whole unit;
+/// a store to the other object's bytes there marks the texture all the same
+/// (the unit opens) and is counted as collateral.
+#[test]
+fn a_store_to_the_other_bytes_of_a_boundary_unit_is_collateral_but_marks() {
+    let t = tenv();
+    let id = TextureId(1);
+    let r = Range {
+        start: t.va(2, 4) + 0x800,
+        end: t.va(2, 6) + 0x400,
+    };
+    assert!(t.e.guard_texture_source(id, &[r]));
+    assert_eq!(texsrc(&t).units, 3);
+    assert_eq!(t.os.unit(pg(2), 3), Protect::Open);
+    assert_eq!(t.os.unit(pg(2), 4), Protect::WriteGuard);
+    assert_eq!(t.os.unit(pg(2), 6), Protect::WriteGuard);
+    assert_eq!(t.os.unit(pg(2), 7), Protect::Open);
+
+    t.write(t.va(2, 4) + 0x100, &[1]); // before the texture's first byte
+    assert_eq!(marks(&t.e), vec![(id, r)], "clipped to the texture's range");
+    let c = texsrc(&t);
+    assert_eq!((c.faults, c.collateral_faults), (1, 1));
+    t.e.rearm_texture_source(id);
+    t.write(t.va(2, 4) + 0x900, &[1]); // inside it
+    assert_eq!(marks(&t.e), vec![(id, r)]);
+    let c = texsrc(&t);
+    assert_eq!((c.faults, c.collateral_faults), (2, 1));
+}
+
+/// Not class B, no protector, or an empty range: nothing is guarded (and the
+/// refusal is counted when there is something to refuse).
+#[test]
+fn only_class_b_sources_are_guarded() {
+    let t = tenv();
+    // Another home, or none.
+    assert!(!t.e.guard_texture_source(TextureId(1), &[Range::new(0x10_0000, PAGE)]));
+    assert!(!t.e.guard_texture_source(TextureId(1), &[]));
+    assert!(!t.e.guard_texture_source(TextureId(1), &[Range::new(t.va(2, 0), 0)]));
+    let c = texsrc(&t);
+    assert_eq!((c.live, c.registered, c.refused), (0, 0, 1));
+    assert_eq!(t.e.guards.counters().guarded_pages, 0);
+
+    let bare = Engine::new(Range::new(A, POOL_PAGES * PAGE));
+    bare.map(A, pg(0));
+    assert!(!bare.guard_texture_source(TextureId(1), &[Range::new(A, PAGE)]));
+    bare.rearm_texture_source(TextureId(1));
+    bare.unguard_texture_source(TextureId(1));
+    assert_eq!(bare.texture_source_counters(), Default::default());
+}
+
+/// A texture registered again replaces its guard: the old pages open, the new
+/// ones are guarded, and ranges that overlap or touch are one guard.
+#[test]
+fn registering_a_texture_again_replaces_its_guard() {
+    let t = tenv();
+    let id = TextureId(1);
+    assert!(t.e.guard_texture_source(id, &[Range::new(t.va(2, 0), PAGE)]));
+    assert!(t.e.guard_texture_source(
+        id,
+        &[
+            Range::new(t.va(4, 0), PAGE),
+            Range::new(t.va(5, 0), PAGE), // touches the first
+            Range::new(t.va(4, 8), PAGE), // overlaps
+        ]
+    ));
+    assert!(t.os.all(pg(2), Protect::Open));
+    for k in [4, 5] {
+        assert!(t.os.all(pg(k), Protect::WriteGuard), "page {k}");
+    }
+    assert!(t.os.all(pg(6), Protect::Open), "the union ends at page 6");
+    let c = texsrc(&t);
+    assert_eq!((c.live, c.registered, c.units), (1, 2, 2 * 16));
+    t.write(t.va(5, 2), &[1]);
+    assert_eq!(marks(&t.e), vec![(id, Range::new(t.va(5, 0), PAGE))]);
+}
+
+/// A section dropped under a guard: the pages are forgotten; the guard lives
+/// without them and can still be released.
+#[test]
+fn a_dropped_section_leaves_the_texture_guard_without_pages() {
+    let t = tenv();
+    let id = TextureId(1);
+    assert!(t.e.guard_texture_source(id, &[Range::new(t.va(2, 0), PAGE)]));
+    t.e.drop_section(SectionId(1));
+    assert_eq!(t.e.guards.tracked(pg(2)), None);
+    let c = texsrc(&t);
+    assert_eq!((c.live, c.unmapped_units, c.pages_guarded), (1, 16, 0));
+    t.e.rearm_texture_source(id);
+    t.e.unguard_texture_source(id);
+    assert_eq!(texsrc(&t).live, 0);
+}
+
+/// Thousands of textures at once: one registration each, no scan of the
+/// others at a map, a store marks the one texture over it, and releasing them
+/// all leaves nothing guarded.
+#[test]
+fn a_thousand_textures_register_and_release_without_a_trace() {
+    let t = tenv();
+    // 640 one-unit textures over 40 pages of the pool, mapped to section
+    // pages 10..50; texture k lies over unit k % 16 of page k / 16.
+    for k in 0..40u64 {
+        t.e.map(A + 20 * PAGE + k * PAGE, pg(10 + k as u32));
+    }
+    let at = |k: u64| A + 20 * PAGE + (k / 16) * PAGE + (k % 16) * U;
+    for k in 0..640u64 {
+        assert!(t.e.guard_texture_source(TextureId(k as u32 + 1), &[Range::new(at(k), U)]));
+    }
+    let c = texsrc(&t);
+    assert_eq!((c.live, c.units, c.pages_guarded), (640, 640, 40));
+    // A store marks exactly the texture over it, and opens its unit only
+    // (the units of the other textures on the page are theirs).
+    assert!(is_watched(&t.e.on_touch(pg(10 + 3), 5 * UNIT, true)));
+    assert_eq!(
+        marks(&t.e),
+        vec![(TextureId(3 * 16 + 5 + 1), unit(at(3 * 16 + 5)))]
+    );
+    // A remap moves the 16 guards on the page; a map where no texture lies
+    // moves none.
+    t.e.map(at(0), pg(200));
+    assert_eq!(texsrc(&t).remaps, 16);
+    t.e.map(A + 62 * PAGE, pg(201));
+    assert_eq!(texsrc(&t).remaps, 16);
+    for k in 0..640u64 {
+        t.e.unguard_texture_source(TextureId(k as u32 + 1));
+    }
+    let c = texsrc(&t);
+    assert_eq!((c.live, c.units, c.pages_guarded), (0, 0, 0));
+    assert_eq!(t.e.guards.counters().guarded_pages, 0);
+    assert!(t.os.all(pg(200), Protect::Open) && t.os.all(pg(13), Protect::Open));
+}
+
 /// Cost of the table work for 10,000 scattered units and a 460 KiB hot ring
 /// on the fake OS (no syscalls, no faults): run by hand, see xmem's test for
 /// the real numbers.
@@ -832,6 +1316,105 @@ mod loom_tests {
             assert_eq!(t.e.pages.phys_at(at), Some(pg(1)));
             assert_eq!(t.os.unit(pg(1), 0), Protect::WriteGuard);
             assert_eq!(t.os.unit(pg(0), 0), Protect::Open);
+        });
+    }
+
+    // ---- texture-source guards (WP-M20b) ----------------------------------
+
+    /// The consumer's round, as vk_tex's release hook runs it: take the
+    /// plan's marks; for a marked texture, re-arm, then read the bytes.
+    fn round(t: &Env, id: TextureId, mirror: &mut u8) {
+        // `take_marked` is the part of `begin_submission` that matters here
+        // (the carry's take); the rest of the plan would only widen the model.
+        if t.e.take_marked().iter().any(|m| m.0 == id) {
+            t.e.rearm_texture_source(id);
+            *mirror = first_byte(t);
+        }
+    }
+
+    /// A store (fault, mark, open, store) racing the consumer's round: the
+    /// store is in the round's read, or marks the texture for the next round.
+    /// After one more round the mirror is current, whatever the interleaving.
+    #[test]
+    fn loom_a_store_racing_a_re_arm_is_in_the_read_or_marked_for_the_next_round() {
+        loom::model(|| {
+            let t = Arc::new(tenv());
+            let id = TextureId(1);
+            let at = t.va(0, 0);
+            assert!(t.e.guard_texture_source(id, &[Range::new(at, PAGE)]));
+            let writer = {
+                let t = t.clone();
+                thread::spawn(move || t.write(at, &[0xAB]))
+            };
+            let mut mirror = 0;
+            round(&t, id, &mut mirror);
+            writer.join().unwrap();
+            round(&t, id, &mut mirror);
+            assert_eq!(mirror, 0xAB, "the store was lost");
+        });
+    }
+
+    /// Two stores to two pages of one texture and a round: nothing is lost.
+    #[test]
+    fn loom_stores_to_two_pages_and_a_round_lose_nothing() {
+        loom::model(|| {
+            let t = Arc::new(tenv());
+            let id = TextureId(1);
+            assert!(t.e.guard_texture_source(id, &[Range::new(t.va(0, 0), 2 * PAGE)]));
+            let spawn = |k: u64, v: u8| {
+                let t = t.clone();
+                thread::spawn(move || t.write(t.va(k, 0), &[v]))
+            };
+            let (a, b) = (spawn(0, 0x11), spawn(1, 0x22));
+            let both = |t: &Env| (t.mem.read(pg(0), 0, 1)[0], t.mem.read(pg(1), 0, 1)[0]);
+            let mut mirror = (0, 0);
+            if t.e.take_marked().iter().any(|m| m.0 == id) {
+                t.e.rearm_texture_source(id);
+                mirror = both(&t);
+            }
+            a.join().unwrap();
+            b.join().unwrap();
+            if t.e.take_marked().iter().any(|m| m.0 == id) {
+                t.e.rearm_texture_source(id);
+                mirror = both(&t);
+            }
+            assert_eq!(mirror, (0x11, 0x22), "a store was lost");
+        });
+    }
+
+    /// A fault (protect → table → carry), a round (carry; protect → table)
+    /// and a remap (page table; protect → table) at once: no deadlock, and the
+    /// protections end as the table says.
+    #[test]
+    fn loom_a_fault_a_round_and_a_remap_do_not_deadlock() {
+        loom::model(|| {
+            let t = Arc::new(tenv());
+            let id = TextureId(1);
+            let at = t.va(0, 0);
+            assert!(t.e.guard_texture_source(id, &[Range::new(at, PAGE)]));
+            let writer = {
+                let t = t.clone();
+                thread::spawn(move || {
+                    let _ = t.e.on_touch(pg(0), 0, true);
+                })
+            };
+            let mapper = {
+                let t = t.clone();
+                thread::spawn(move || {
+                    t.e.map(t.va(0, 0), pg(1));
+                })
+            };
+            let mut mirror = 0;
+            round(&t, id, &mut mirror);
+            writer.join().unwrap();
+            mapper.join().unwrap();
+            assert_eq!(t.e.pages.phys_at(at), Some(pg(1)));
+            assert_eq!(t.e.guards.tracked(pg(0)), None);
+            assert!(t.os.all(pg(0), Protect::Open));
+            // The new page is guarded unless a store to it was opened since.
+            assert_eq!(t.e.guards.tracked(pg(1)), Some(Protect::WriteGuard));
+            let c = t.e.texture_source_counters();
+            assert_eq!((c.live, c.pages_guarded), (1, 1));
         });
     }
 }

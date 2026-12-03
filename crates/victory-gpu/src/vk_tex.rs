@@ -472,6 +472,57 @@ pub(crate) trait TexCard: Send + Sync + 'static {
         let _ = id;
     }
 
+    // ---- WP-M20b: texture-source guards ----
+
+    /// Guards the title bytes of `id`'s `source` against the CPU's writes
+    /// (`Engine::guard_texture_source`): a store to class B memory that
+    /// nothing else watches marks the texture, and the release hook uploads
+    /// it. Returns whether it is guarded (class B only). Takes the engine's
+    /// `protect` lock and guard table, no submitter lock.
+    fn guard_source(&self, id: TextureId, source: &tex::Source) -> bool {
+        let _ = (id, source);
+        false
+    }
+
+    /// Guards `id`'s source again (`Engine::rearm_texture_source`), **before**
+    /// any byte of it is read for an upload: a store before the re-arm is in
+    /// the read, one after faults and marks the texture again (the engine's
+    /// `guard/watch.rs`). Runs under the submitter's lock (the release hook):
+    /// `st` → `protect` → the guard table, the order `arm` has.
+    fn rearm_source(&self, id: TextureId) {
+        let _ = id;
+    }
+
+    /// Ends the guard of `id` (`Engine::unguard_texture_source`): at Release
+    /// (the title memory may be reused before the deferred retire) and again
+    /// at the retire (a texture dropped without a Release). Idempotent.
+    fn unguard_source(&self, id: TextureId) {
+        let _ = id;
+    }
+
+    /// The engine's counters of the guards (zero without an engine).
+    fn source_counters(&self) -> victory_mem::guard::TexSourceCounters {
+        victory_mem::guard::TexSourceCounters::default()
+    }
+
+    /// Which of `rest` (subresources `record_upload` did not do) have a page
+    /// of their bytes with nothing mapped (`tex::unmapped_subresources`,
+    /// lock-free): they are not retried. Default: none.
+    fn unmapped(&self, t: &tex::Texture, rest: &[u32]) -> Vec<u32> {
+        let _ = (t, rest);
+        Vec::new()
+    }
+
+    /// Marks `id`'s whole source for upload at the next submission
+    /// (`Engine::mark_texture` over its extent): the title may have written
+    /// the bytes before the texture existed, and nothing else would ever
+    /// upload them. Returns the source bytes marked (0: nothing to mark).
+    /// Takes the engine's `carry` lock only.
+    fn mark_source(&self, id: TextureId, source: &tex::Source) -> u64 {
+        let _ = (id, source);
+        0
+    }
+
     // ---- WP-20b: residency ----
 
     /// The residency policy (the backend's): use stamps, `wanted`,
@@ -688,6 +739,44 @@ impl TexCard for BackendTexCard {
             return h.forget_texture(id);
         }
         crate::vk_heap::forget_texture(id)
+    }
+    fn guard_source(&self, id: TextureId, source: &tex::Source) -> bool {
+        let ranges: Vec<Range> = source
+            .subresources
+            .iter()
+            .map(|&(offset, len)| Range::new(source.address + offset, len))
+            .collect();
+        self.backend.engine.guard_texture_source(id, &ranges)
+    }
+    fn rearm_source(&self, id: TextureId) {
+        self.backend.engine.rearm_texture_source(id);
+    }
+    fn unmapped(&self, t: &tex::Texture, rest: &[u32]) -> Vec<u32> {
+        tex::unmapped_subresources(&self.backend.engine, t, rest)
+    }
+    fn mark_source(&self, id: TextureId, source: &tex::Source) -> u64 {
+        let start = source.subresources.iter().map(|s| s.0).min();
+        let end = source.subresources.iter().map(|s| s.0 + s.1).max();
+        let bytes: u64 = source.subresources.iter().map(|s| s.1).sum();
+        match (start, end) {
+            (Some(start), Some(end)) if bytes > 0 => {
+                self.backend.engine.mark_texture(
+                    id,
+                    Range {
+                        start: source.address + start,
+                        end: source.address + end,
+                    },
+                );
+                bytes
+            }
+            _ => 0,
+        }
+    }
+    fn unguard_source(&self, id: TextureId) {
+        self.backend.engine.unguard_texture_source(id);
+    }
+    fn source_counters(&self) -> victory_mem::guard::TexSourceCounters {
+        self.backend.engine.texture_source_counters()
     }
     fn policy(&self) -> &victory_mem::resid::ResidencyPolicy {
         &self.backend.policy
@@ -1014,6 +1103,9 @@ pub struct Counters {
     /// Subresources `record_upload` returned as not done (they are not
     /// retried by the hook: see the note on [`Textures::on_release`]).
     pub hook_not_done: u64,
+    /// Of those, subresources dropped from the retry set because a page of
+    /// their bytes is unmapped (xmem's map marks the texture again; WP-M20b).
+    pub dropped_unmapped: u64,
     /// `record_upload` errors.
     pub hook_errors: u64,
     /// D2: `create_heap` calls and bytes; `allocate_upload` calls and bytes.
@@ -1084,10 +1176,33 @@ pub struct Counters {
     /// Grows put off because usage plus their bytes would pass the low
     /// watermark (counted once per step and texture; retried later).
     pub grows_deferred_headroom: u64,
+    // ---- WP-M20b: texture-source guards ----
+    /// Textures whose source the engine guards (class B), and textures whose
+    /// guard ended (a Release, or a retire of a texture never released that
+    /// had one).
+    pub src_guarded: u64,
+    pub src_unguarded: u64,
+    /// Re-arms the release hook made before an upload (one for each dirty
+    /// texture it found).
+    pub src_rearms: u64,
+    /// Textures marked whole at create (their source may hold bytes the title
+    /// wrote before the texture existed: nothing else would ever upload them),
+    /// and the source bytes those marks named.
+    pub initial_marks: u64,
+    pub initial_mark_bytes: u64,
+    /// The engine's counters: textures guarded now and all-time, pages
+    /// guarded, faults, collateral faults, marks the faults made, units
+    /// opened, re-arms.
+    pub src: victory_mem::guard::TexSourceCounters,
 }
 
 #[derive(Default)]
 struct Counts {
+    src_guarded: AtomicU64,
+    src_unguarded: AtomicU64,
+    src_rearms: AtomicU64,
+    initial_marks: AtomicU64,
+    initial_mark_bytes: AtomicU64,
     presence_recomputed: AtomicU64,
     presence_grows_queued: AtomicU64,
     presence_shrinks_started: AtomicU64,
@@ -1123,6 +1238,7 @@ struct Counts {
     hook_skips: AtomicU64,
     hook_uploads: AtomicU64,
     hook_not_done: AtomicU64,
+    dropped_unmapped: AtomicU64,
     hook_errors: AtomicU64,
     heap_calls: AtomicU64,
     heap_bytes: AtomicU64,
@@ -1333,6 +1449,27 @@ impl Textures {
                 (_, false) => {}
             }
             drop(table);
+            // WP-M20b: the title may have written the source before this
+            // texture existed (it is made at first use): DirectStorage loads,
+            // CPU fills, the Bink planes. The image is zero; nothing would
+            // ever mark those bytes. So the whole source is marked, and the
+            // next submission's release hook uploads every subresource (what
+            // the card cannot take yet comes back not done and is retried by
+            // id). In this order: the guard came first (in `create`), so a
+            // store racing this create faults and marks again; the texture is
+            // findable by id (above), so a hook call on another thread that
+            // drains the mark finds it instead of skipping it; and the
+            // upload's read comes after both.
+            if let (Ok(a), true) = (&made, ours) {
+                let src = a.texture().desc.source.clone();
+                if let Some(src) = src {
+                    let bytes = card.mark_source(a.texture_id(), &src);
+                    if bytes > 0 {
+                        self.counts.initial_marks.fetch_add(1, Relaxed);
+                        self.counts.initial_mark_bytes.fetch_add(bytes, Relaxed);
+                    }
+                }
+            }
             // WP-M17: a map that landed between the presence read before the
             // create and the engine's watch (made by the create) was not
             // queued: the step checks every new texture once.
@@ -1377,6 +1514,16 @@ impl Textures {
         }
         self.counts.created.fetch_add(1, Relaxed);
         self.dead.live.fetch_add(1, Relaxed);
+        // WP-M20b: a source in class B memory is guarded against the CPU's
+        // writes (the kernel's write watch can't see them): the first store
+        // to it marks the texture. Before the texture is findable by id, so
+        // no hook call sees it unguarded. (A source that is not class B, or
+        // the title's own heap, is the write watch's.)
+        if let Some(src) = &td.source
+            && card.guard_source(TextureId(engine_id), src)
+        {
+            self.counts.src_guarded.fetch_add(1, Relaxed);
+        }
         // WP-M18b: the UAV flag on a depth/stencil image was dropped (counted;
         // the first few at debug).
         if desc.flags & 4 != 0 && is_depth_stencil(desc.flags, td.dxgi) {
@@ -1516,6 +1663,9 @@ impl Textures {
             gone.push(tex.id);
             // A texture dropped without a Release still has its range.
             card.forget_source(u64::from(tex.id.0));
+            // WP-M20b: a texture dropped without a Release still has its
+            // guard (idempotent for one that was released).
+            card.unguard_source(tex.id);
             card.retire(tex, last);
             self.counts.retired.fetch_add(1, Relaxed);
             self.dead.depth.fetch_sub(1, Relaxed);
@@ -1580,6 +1730,10 @@ impl Textures {
             // WP-M20a: the title memory may be reused before the deferred
             // retire: its source range leaves the CPU-write harvest now.
             card.forget_source(a.id());
+            // WP-M20b: the source's pages are let go now, not at the deferred
+            // retire (the title may free and reuse them first).
+            card.unguard_source(a.texture_id());
+            self.counts.src_unguarded.fetch_add(1, Relaxed);
             Some(card.submitted())
         });
         // 3.
@@ -1677,6 +1831,18 @@ impl Textures {
                 }
                 continue;
             };
+            // WP-M20b: the source's guard goes back on **before any byte of
+            // it is read** (the detile in `record_upload` below). A store
+            // before the re-arm is in what is read; one after faults and
+            // marks the texture for the next plan. Reading first and
+            // re-arming after would lose a store that lands between the two
+            // (the engine's `guard/watch.rs`). Whether or not the range hits
+            // a subresource: the units a fault opened must be guarded again
+            // whatever came of it, or the texture's later writes go unseen.
+            if item.dirty {
+                card.rearm_source(item.id);
+                self.counts.src_rearms.fetch_add(1, Relaxed);
+            }
             // The subresources come from the description (the same for every
             // image of the texture).
             let mut subs = item.subs;
@@ -1717,11 +1883,30 @@ impl Textures {
                         self.counts
                             .hook_not_done
                             .fetch_add(rest.len() as u64, Relaxed);
+                        // WP-M20b: a subresource with a page nothing maps
+                        // needs no retry: xmem's map of its pages marks the
+                        // texture again (`Engine::mark_textures`). Kept, it
+                        // would be tried at every release for as long as the
+                        // title leaves it unmapped (a streamed texture's finer
+                        // mips: tens of thousands of textures). One on a page
+                        // the card owns stays: those pages come back to the
+                        // CPU with no map event. So does one the ring had no
+                        // room for.
+                        let unmapped = card.unmapped(&cur, &rest);
+                        let rest: Vec<u32> =
+                            rest.into_iter().filter(|s| !unmapped.contains(s)).collect();
+                        if !unmapped.is_empty() {
+                            self.counts
+                                .dropped_unmapped
+                                .fetch_add(unmapped.len() as u64, Relaxed);
+                        }
                         // Retried at the next release, unless it is released
                         // by then (the entry goes with the texture).
-                        let mut table = lock(&self.table);
-                        if table.by_id.contains_key(&item.id) {
-                            table.pending.entry(item.id).or_default().extend(rest);
+                        if !rest.is_empty() {
+                            let mut table = lock(&self.table);
+                            if table.by_id.contains_key(&item.id) {
+                                table.pending.entry(item.id).or_default().extend(rest);
+                            }
                         }
                     }
                 }
@@ -2178,6 +2363,7 @@ impl Textures {
             hook_skips: c.hook_skips.load(Relaxed),
             hook_uploads: c.hook_uploads.load(Relaxed),
             hook_not_done: c.hook_not_done.load(Relaxed),
+            dropped_unmapped: c.dropped_unmapped.load(Relaxed),
             hook_errors: c.hook_errors.load(Relaxed),
             heap_calls: c.heap_calls.load(Relaxed),
             heap_bytes: c.heap_bytes.load(Relaxed),
@@ -2211,6 +2397,16 @@ impl Textures {
             pressure_bytes: c.pressure_bytes.load(Relaxed),
             steps_under_pressure: c.steps_under_pressure.load(Relaxed),
             grows_deferred_headroom: c.grows_deferred_headroom.load(Relaxed),
+            src_guarded: c.src_guarded.load(Relaxed),
+            src_unguarded: c.src_unguarded.load(Relaxed),
+            src_rearms: c.src_rearms.load(Relaxed),
+            initial_marks: c.initial_marks.load(Relaxed),
+            initial_mark_bytes: c.initial_mark_bytes.load(Relaxed),
+            src: self
+                .card
+                .get()
+                .map(|c| c.source_counters())
+                .unwrap_or_default(),
         }
     }
 }
@@ -2250,7 +2446,48 @@ pub fn title_entry() {
         if residency_on() {
             global().residency_step(StepBudget::DEFAULT);
         }
+        source_tick(global());
     }
+}
+
+/// Once a minute, from [`title_entry`]: the texture-source guards' counters
+/// (WP-M20b), totals so far. Nothing until a source has been guarded or
+/// refused.
+fn source_tick(t: &Textures) {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs();
+    let last = LAST.load(Relaxed);
+    if now < last + 60 || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let c = t.counters();
+    if c.src.registered == 0 && c.src.refused == 0 && c.initial_marks == 0 {
+        return;
+    }
+    tracing::info!(
+        initial_marks = c.initial_marks,
+        initial_mark_bytes = c.initial_mark_bytes,
+        guarded_now = c.src.live,
+        registered = c.src.registered,
+        refused_not_class_b = c.src.refused,
+        units = c.src.units,
+        unmapped_units = c.src.unmapped_units,
+        pages_guarded = c.src.pages_guarded,
+        faults = c.src.faults,
+        collateral_faults = c.src.collateral_faults,
+        marked_by_faults = c.src.marked,
+        units_opened = c.src.units_opened,
+        rearms = c.src_rearms,
+        engine_rearm_calls = c.src.rearm_calls,
+        units_rearmed = c.src.rearmed_units,
+        remaps = c.src.remaps,
+        released = c.src_unguarded,
+        "vk texture sources (class B write guards, totals)"
+    );
 }
 
 /// `VICTORY_VK_RESIDENCY=1`: the residency step runs from [`title_entry`], a
