@@ -501,6 +501,7 @@ impl SparsePool {
             "vkAllocateMemory (sparse block)",
         )?;
         let block = self.blocks.len() as u32;
+        crate::vram::made(crate::vram::Site::Sparse, BLOCK_BYTES);
         self.blocks.push(memory);
         self.free
             .extend((0..BLOCK_PAGES).rev().map(|page| Backing { block, page }));

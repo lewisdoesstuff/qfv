@@ -42,6 +42,7 @@ pub(crate) mod submit_core;
 pub mod sync;
 pub mod testkit;
 pub mod tex;
+pub mod vram;
 
 pub use ash::vk::Format;
 pub use error::{Error, Result};

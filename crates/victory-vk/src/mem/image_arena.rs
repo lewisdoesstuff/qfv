@@ -154,7 +154,7 @@ impl ImageArena {
         if b.dedicated {
             let block = self.blocks[bi].take().expect("checked above");
             self.driver_bytes -= block.bytes;
-            release(dev, block.memory);
+            release(dev, block.memory, block.bytes);
             return;
         }
         give_back(&mut b.free, place.offset, place.size);
@@ -172,7 +172,7 @@ impl ImageArena {
         if spare_elsewhere {
             let block = self.blocks[bi].take().expect("checked above");
             self.driver_bytes -= block.bytes;
-            release(dev, block.memory);
+            release(dev, block.memory, block.bytes);
         }
     }
 
@@ -200,11 +200,15 @@ fn allocate(dev: &Device, ty: u32, bytes: u64) -> Result<vk::DeviceMemory> {
         .memory_type_index(ty);
     // SAFETY: a valid allocate info for a memory type the device reported.
     // The memory is returned through `release`.
-    unsafe { dev.device.allocate_memory(&ai, None) }.map_err(|r| Error::vk("vkAllocateMemory", r))
+    let m = unsafe { dev.device.allocate_memory(&ai, None) }
+        .map_err(|r| Error::vk("vkAllocateMemory", r))?;
+    crate::vram::made(crate::vram::Site::Images, bytes);
+    Ok(m)
 }
 
 /// Frees memory that no live place uses (the caller waited for their last use).
-fn release(dev: &ash::Device, memory: vk::DeviceMemory) {
+fn release(dev: &ash::Device, memory: vk::DeviceMemory, bytes: u64) {
+    crate::vram::freed(crate::vram::Site::Images, bytes);
     // SAFETY: `memory` came from `allocate`, its block is empty, and it is
     // released once because the block is removed from the arena here.
     unsafe { dev.free_memory(memory, None) };

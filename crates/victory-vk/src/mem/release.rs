@@ -201,10 +201,28 @@ fn reclaim_cold(
             max_pages: ((num("VICTORY_VK_RECLAIM_MB", 512) << 20) / PAGE).max(1) as usize,
         }
     });
+    let now_ms = START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1;
+    // Every 10 s: our live card memory by allocator, beside the driver's use.
+    static REPORT_MS: AtomicU64 = AtomicU64::new(0);
+    let rep = REPORT_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(rep) >= 10_000
+        && REPORT_MS
+            .compare_exchange(rep, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        let b = super::budget(dev);
+        tracing::info!(
+            frame,
+            usage_mb = b.device_usage >> 20,
+            budget_mb = b.device_budget >> 20,
+            pool_free_mb = pool_free >> 20,
+            ours = %crate::vram::report(),
+            "vk card memory by allocator"
+        );
+    }
     if !cfg.on || pool_free >= (cfg.max_pages as u64 * PAGE) / 2 {
         return Vec::new();
     }
-    let now_ms = START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1;
     let last = LAST_MS.load(Ordering::Relaxed);
     if last != 0 && now_ms.saturating_sub(last) < 250 {
         return Vec::new();

@@ -927,10 +927,13 @@ impl Device {
         let memory = unsafe { d.allocate_memory(&ai, None) }.map_err(|e| e.to_string())?;
         // SAFETY: fresh buffer and memory.
         unsafe { d.bind_buffer_memory(buffer, memory, 0) }.map_err(|e| e.to_string())?;
-        let mapped = if self.mem.memory_types[ty as usize]
+        let host_visible = self.mem.memory_types[ty as usize]
             .property_flags
-            .contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
-        {
+            .contains(vk::MemoryPropertyFlags::HOST_VISIBLE);
+        if !host_visible {
+            crate::vram::made(crate::vram::Site::Buffer, req.size);
+        }
+        let mapped = if host_visible {
             // SAFETY: host-visible memory of ours.
             unsafe { d.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }
                 .map_err(|e| e.to_string())? as *mut u8
@@ -956,6 +959,8 @@ impl Device {
     pub fn free(&self, b: &Buf) {
         if !b.mapped.is_null() {
             crate::mem::hostmem::host_buf(b.size, false);
+        } else {
+            crate::vram::freed(crate::vram::Site::Buffer, b.size);
         }
         // SAFETY: ours, idle (callers wait before freeing).
         unsafe {
