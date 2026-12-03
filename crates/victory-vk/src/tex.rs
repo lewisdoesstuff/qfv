@@ -2525,6 +2525,34 @@ mod tests {
     }
 
     #[test]
+    fn vk_gpu_a_sourced_depth_texture_uploads_and_reads_back_through_its_depth_aspect() {
+        // r1w (runs 1148/1149): a title depth buffer of R32_TYPELESS is a D32 image
+        // now (vk_tex::image_dxgi), and one with a title source uploads into the depth
+        // aspect. Depth values in [0, 1] (a copy to D32_SFLOAT is defined there).
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let rig = Rig::new(dev, "depth-upload", 4 << 20, 2);
+        let mut s = subject(formats::Swizzle::LINEAR, 64, 16, 1, 1);
+        s.desc.dxgi = 40;
+        s.desc.usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
+        let (at, len) = s.desc.source.as_ref().unwrap().subresources[0];
+        let bytes = &mut s.mem.bytes_mut()[at as usize..(at + len) as usize];
+        for (i, w) in bytes.chunks_exact_mut(4).enumerate() {
+            w.copy_from_slice(&((i % 1024) as f32 / 1024.0).to_le_bytes());
+        }
+        let t = rig.create(dev, 1, &s.desc);
+        assert_eq!(t.format, vk::Format::D32_SFLOAT);
+        assert_eq!(image_aspect(t.format), vk::ImageAspectFlags::DEPTH);
+        rig.flush_prelude(dev);
+        let (rest, tickets) = rig.upload(dev, &t, &[0]);
+        assert!(rest.is_empty(), "the ring holds it: {rest:?}");
+        rig.release(&tickets);
+        read_back_and_compare(&rig, dev, &t, &s);
+        rig.end(dev, vec![t]);
+        k.vvl_check().unwrap();
+    }
+
+    #[test]
     fn vk_gpu_a_class_a_source_inside_the_page_table_window_uploads_and_reads_back() {
         // Run 1123: since WP-M15 the page table's window covers class A and C
         // too, and `record_upload` took "in the window" for "class B": class A
