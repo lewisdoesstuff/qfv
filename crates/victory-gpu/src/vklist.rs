@@ -3581,6 +3581,48 @@ mod tests {
         })
     }
 
+    /// 32 MiB of write-watched class A title memory at a title address below 128 GiB, where
+    /// the memory directory reaches (`title` is a host address above 2^40, which a 40-bit
+    /// address cannot name). Made as `title` makes its region, at the first free hint from
+    /// 64 GiB up. Never freed.
+    fn low_title() -> usize {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+        };
+        static AT: OnceLock<usize> = OnceLock::new();
+        *AT.get_or_init(|| {
+            backend();
+            const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+            const LEN: usize = 32 * MIB;
+            const LIMIT: u64 = 1 << 37;
+            let mut hint = 1u64 << 36;
+            loop {
+                assert!(
+                    hint + (LEN as u64) <= LIMIT,
+                    "no free title address below 128 GiB"
+                );
+                // SAFETY: a new region at a hint address, `LEN` bytes, read-write; the pointer
+                // is checked for null before any use.
+                let p = unsafe {
+                    VirtualAlloc(
+                        hint as *const _,
+                        LEN,
+                        MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                        PAGE_READWRITE,
+                    )
+                };
+                if !p.is_null() {
+                    let at = p as usize;
+                    // Class A: cached private memory, reserved and committed at once.
+                    crate::vk_arenas::on_reserved(at, LEN, 0x2004, 0x3000);
+                    crate::vk_arenas::on_committed(at, LEN);
+                    return at;
+                }
+                hint += 64 * MIB as u64;
+            }
+        })
+    }
+
     /// The title writes `words` at `at`.
     fn put_words(at: usize, words: &[u32]) {
         for (i, w) in words.iter().enumerate() {
@@ -3898,6 +3940,118 @@ mod tests {
             assert_eq!(release(o), 0);
         }
         drop(heap);
+        vvl_clean();
+    }
+
+    /// The console program of the memory-path test (GFX10 words, one thread, wave32): the title
+    /// address comes in user SGPRs s0 (low dword) and s1 (high byte) and is copied to v[2:3];
+    /// `global_load_dword v1, v[2:3], off` reads the title dword there, `v1 += 1`, and
+    /// `global_store_dword v[2:3], v1, off offset:4` writes it 4 bytes on.
+    fn memory_path_program() -> victory_shader::native::NativeProgram {
+        use victory_shader::native::{ComputeIo, NativeProgram, RootParam, StageIo};
+        let words: [u32; 9] = [
+            0x7E04_0200, // v_mov_b32 v2, s0
+            0x7E06_0201, // v_mov_b32 v3, s1
+            0xDC30_8000, // global_load_dword v1, v[2:3], off (saddr 125 = no SGPR base, GFX10)
+            0x017D_0002,
+            0xBF8C_0F70, // s_waitcnt vmcnt(0) lgkmcnt(15) expcnt(7)
+            0x4A02_0281, // v_add_nc_u32 v1, 1, v1
+            0xDC70_8004, // global_store_dword v[2:3], v1, off offset:4
+            0x007D_0102,
+            0xBF81_0000, // s_endpgm
+        ];
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 2,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 2 << 1,
+                threads: [1, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    /// The host shader the translator makes of a console program: `emit::translate`'s steps
+    /// from the parsed program on, for a program that has no container of its own.
+    fn translate_native(native: &victory_shader::native::NativeProgram) -> HostShader {
+        use victory_shader::{Container, emit, io, resource, spill, structure};
+        let c = Container {
+            digest: [0; 16],
+            version: (0, 0),
+            parts: Vec::new(),
+        };
+        let p = spill::build(native).expect("spill::build");
+        let st = structure::structure(&p);
+        let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())
+            .expect("resource::track");
+        let io = io::raise(&p, native).expect("io::raise");
+        let st = st.expect("structure");
+        emit::emit(&c, native, &p, &st, &io, &res).expect("emit")
+    }
+
+    // vk-lead (memory path, 12-03): a translated compute shader that reads a title dword by its
+    // 40-bit address (`global_load`), adds 1 and stores it 4 bytes on (`global_store`), lowers to
+    // the memory directory (root SRV `SLOT_MEMORY`, fault list `SLOT_FAULTS`, the user word
+    // `USER_MEMORY_BASE`) and runs under vk: the title's bytes are read and written through the
+    // path, nothing is skipped, the calls are bound and VVL is clean.
+    #[test]
+    fn gpu_vk_a_shader_reads_and_writes_title_memory_by_address() {
+        if !in_vk("gpu_vk_a_shader_reads_and_writes_title_memory_by_address") {
+            return;
+        }
+        backend();
+        let at = low_title() + 0x40000;
+        let (lo, hi) = (at as u64 as u32, (at as u64 >> 32) as u32);
+        assert!(hi < 256, "a 40-bit title address: {at:#x}");
+        put_words(at, &[41, 0]);
+
+        let host = translate_native(&memory_path_program());
+        assert!(host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY));
+        assert!(host.root_uavs.contains(&victory_shader::emit::SLOT_FAULTS));
+        let container = b"memory path test container: a global load, +1, a global store".to_vec();
+        prime_translation(
+            "compute",
+            &container,
+            Translated {
+                host,
+                used: Vec::new(),
+                stores: true,
+                computed: Default::default(),
+            },
+        );
+        let pso = compute_pso(&container);
+        let before = counts();
+        let bound_before = crate::vk_mempath::counts()[0];
+        let a = allocator();
+        let l = new_list(a, std::ptr::null());
+        set_pipeline(l, pso);
+        compute_constants(l, 0, &[lo, hi]);
+        dispatch(l, 1, 1, 1);
+        assert_eq!(close(l), S_OK);
+        run(&[l]);
+
+        assert_eq!(get_words(at, 2), [41, 42], "read 41, wrote 42 at +4");
+        let after = counts();
+        assert_eq!(after.dispatches - before.dispatches, 1);
+        assert_eq!(after.executed - before.executed, 1);
+        assert_eq!(after.skipped, before.skipped, "nothing skipped");
+        assert!(
+            crate::vk_mempath::counts()[0] > bound_before,
+            "the memory path's calls were bound"
+        );
+        for o in [l, a, pso] {
+            assert_eq!(release(o), 0);
+        }
         vvl_clean();
     }
 
