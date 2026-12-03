@@ -733,7 +733,8 @@ pub(super) fn texel_bytes(format: vk::Format) -> Option<u32> {
         | F::A2B10G10R10_UNORM_PACK32
         | F::B10G11R11_UFLOAT_PACK32
         | F::R16G16_SFLOAT
-        | F::R32_SFLOAT => Some(4),
+        | F::R32_SFLOAT
+        | F::R32_UINT => Some(4),
         F::R16_SFLOAT => Some(2),
         F::R16G16B16A16_SFLOAT => Some(8),
         _ => None,
@@ -803,6 +804,16 @@ pub(super) fn to_rgba8(format: vk::Format, bytes: &[u8]) -> Option<Vec<u8>> {
                 [small(v & 0x7ff, 6), small((v >> 11) & 0x7ff, 6), small(v >> 22, 5), 255]
             })
             .collect(),
+        // Main 12-03 (run 1226): the sky LUTs are R32_UINT the title writes
+        // packed R9G9B9E5 and reads cast; shown as that.
+        F::R32_UINT => texels
+            .flat_map(|t| {
+                let v = u32::from_le_bytes([t[0], t[1], t[2], t[3]]);
+                let scale = 2f32.powi((v >> 27) as i32 - 15 - 9);
+                let c = |shift: u32| unorm8(((v >> shift) & 0x1ff) as f32 * scale);
+                [c(0), c(9), c(18), 255]
+            })
+            .collect(),
         F::R16_SFLOAT => texels
             .flat_map(|t| {
                 let c = unorm8(half_to_f32(u16::from_le_bytes([t[0], t[1]])));
@@ -869,6 +880,15 @@ fn read_rgba(b: &Backend, t: &VkTexture, after: GpuEpoch, frame: u64) -> Option<
             return None;
         }
     };
+    // The raw texels with any bit set (an HDR value too small for 8 bits
+    // still counts), per mille.
+    let raw_nonzero = bytes
+        .chunks_exact(texel as usize)
+        .filter(|t| t.iter().any(|b| *b != 0))
+        .count() as u64
+        * 1000
+        / (bytes.len() as u64 / u64::from(texel)).max(1);
+    tracing::info!(frame, raw_nonzero_per_mille = raw_nonzero, format = tex.format.as_raw(), width, height, "vk: a read-back's raw texels");
     let Some(rgba) = to_rgba8(tex.format, &bytes) else {
         not_saved("the source's format is not converted");
         return None;
@@ -936,9 +956,27 @@ pub(crate) fn note_uav(id: Option<u64>, shader: &str, why: &'static str) {
     }
 }
 
+/// `VICTORY_VK_CAPTURE_PROGRAMS=a,b,..` (main 12-03, run 1226: the sky
+/// LUTs are too small to be among the most-written): UAV targets of
+/// programs whose name holds one of these are read back too.
+fn capture_programs() -> &'static [String] {
+    static P: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    P.get_or_init(|| {
+        std::env::var("VICTORY_VK_CAPTURE_PROGRAMS")
+            .map(|v| {
+                v.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+}
+
 /// The UAV-written textures of this frame (most dispatches first), logged,
-/// and the misses so far.
-fn uav_picks(frame: u64) -> Vec<u64> {
+/// and the misses so far: (those of [`capture_programs`], the rest).
+fn uav_picks(frame: u64) -> (Vec<u64>, Vec<u64>) {
     let g = UAVS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(u) = g.as_ref() else {
         return Vec::new();
@@ -966,7 +1004,14 @@ fn uav_picks(frame: u64) -> Vec<u64> {
     for ((shader, why), n) in m.iter().take(40) {
         tracing::info!(frame, shader = %shader, why, entries = n, "vk: a UAV table entry that named no texture");
     }
-    v.into_iter().map(|e| e.0).collect()
+    let wanted = capture_programs();
+    let (named, rest): (Vec<_>, Vec<_>) = v
+        .into_iter()
+        .partition(|e| wanted.iter().any(|w| e.2.contains(w.as_str())));
+    (
+        named.into_iter().map(|e| e.0).collect(),
+        rest.into_iter().map(|e| e.0).collect(),
+    )
 }
 
 /// Run 1117: the presented texture reads zero though drawn into every frame.
@@ -1015,7 +1060,8 @@ fn capture_targets(b: &Backend, after: GpuEpoch, frame: u64, me: u64) {
         let mut picks: Vec<u64> = v.into_iter().take(n.unwrap_or(3)).map(|e| e.0).collect();
         drop(w);
         if uav_targets_on() {
-            for id in uav_picks(frame).into_iter().take(n.unwrap_or(3)) {
+            let (named, rest) = uav_picks(frame);
+            for id in named.into_iter().chain(rest.into_iter().take(n.unwrap_or(3))) {
                 if !picks.contains(&id) {
                     picks.push(id);
                 }
