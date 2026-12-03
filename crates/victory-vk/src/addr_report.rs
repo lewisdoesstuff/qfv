@@ -162,6 +162,33 @@ impl History {
                 self.unbinds,
                 self.gone.len()
             );
+            // r1o (run 1132: nothing held 0x81880000): the nearest bindings
+            // ending at or below it and starting at or above it, live or
+            // unbound, so an access just past an object's end shows as one.
+            let (below, above) = self.nearest(lo, hi);
+            if let Some(b) = below {
+                let end = b.base.saturating_add(b.size);
+                let _ = writeln!(
+                    out,
+                    "      nearest below ({:#x} bytes before it): {}",
+                    lo - end,
+                    b.say()
+                );
+            }
+            if let Some(b) = above {
+                let _ = writeln!(
+                    out,
+                    "      nearest above ({:#x} bytes after it): {}",
+                    b.base - hi,
+                    b.say()
+                );
+            }
+            let internal = self.live.values().flatten().filter(|b| b.internal).count();
+            let _ = writeln!(
+                out,
+                "      (live bindings: {}, of them driver-internal: {internal})",
+                self.live.values().map(Vec::len).sum::<usize>()
+            );
             return out;
         }
         for b in &live {
@@ -173,8 +200,30 @@ impl History {
         out
     }
 
+    /// The binding (live or unbound) whose end is highest at or below `lo`,
+    /// and the one whose base is lowest at or above `hi`.
+    pub fn nearest(&self, lo: u64, hi: u64) -> (Option<Binding>, Option<Binding>) {
+        let all = self.live.values().flatten().chain(self.gone.iter());
+        let (mut below, mut above): (Option<Binding>, Option<Binding>) = (None, None);
+        for b in all {
+            let end = b.base.saturating_add(b.size);
+            if end <= lo && below.is_none_or(|x| x.base.saturating_add(x.size) < end) {
+                below = Some(*b);
+            }
+            if b.base >= hi && above.is_none_or(|x| x.base > b.base) {
+                above = Some(*b);
+            }
+        }
+        (below, above)
+    }
+
     pub fn counts(&self) -> (u64, u64, u64) {
         (self.binds, self.unbinds, self.unmatched)
+    }
+
+    #[cfg(test)]
+    fn over_nearest_for_tests(&self, lo: u64, hi: u64) -> (Option<Binding>, Option<Binding>) {
+        self.nearest(lo, hi)
     }
 }
 
@@ -318,9 +367,19 @@ mod tests {
         // Held now.
         let (live, _) = h.over(0x5e2d_1000, 0x5e2d_1001, 8);
         assert_eq!(live.iter().map(|b| b.handle).collect::<Vec<_>>(), [3]);
-        // Nothing ever.
+        // Nothing ever: the neighbours are named (run 1132).
         let text = h.describe(0x9000_0000, 0x9000_1000);
         assert!(text.contains("no reported binding ever held it"), "{text}");
+        assert!(
+            text.contains("nearest below (0x31c30000 bytes before it): BUFFER 0x2"),
+            "{text}"
+        );
+        assert!(!text.contains("nearest above"), "{text}");
+        let (below, above) = h.over_nearest_for_tests(0x3000, 0x3001);
+        assert_eq!(
+            (below.map(|b| b.handle), above.map(|b| b.base)),
+            (Some(1), Some(0x5e2d_0000))
+        );
         // An unbind we never saw bound is counted, not a panic.
         h.unbind(0x7000, vk::ObjectType::IMAGE, 9, 20);
         assert_eq!(h.counts(), (3, 2, 1));
