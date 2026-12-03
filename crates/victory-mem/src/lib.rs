@@ -61,6 +61,8 @@ pub mod resid;
 pub(crate) mod sync;
 // Loom models written ahead of their packages (main 12-02; t3, --cfg loom).
 #[cfg(test)]
+mod claim_written_tests;
+#[cfg(test)]
 mod cpuwatch_tests;
 #[cfg(all(test, loom))]
 mod loom_log;
@@ -71,7 +73,7 @@ pub mod texidx;
 
 pub use budget::{Budget, Headroom, Watermarks};
 pub use copy::{CopyPlan, Refused};
-pub use engine::{Engine, SubmissionPlan};
+pub use engine::{ClaimWrittenCounters, Engine, SubmissionPlan};
 pub use log::{Drained, Producer, WriteLog};
 pub use own::{CopyBackPlan, Owner, OwnershipTable, PushPlan, Reclaimable};
 pub use page::{Backing, Bind, NewlyNamed, PageTable};
