@@ -361,7 +361,10 @@ mod tests {
         .unwrap();
         let h = s.handle();
         #[cfg(not(windows))]
-        assert!(BarArena::place_on(d, &h, ArenaId(9), 1 << 36, 64 << 20, 3).is_err());
+        {
+            let _ = rounds; // only the Windows placements loop
+            assert!(BarArena::place_on(d, &h, ArenaId(9), 1 << 36, 64 << 20, 3).is_err());
+        }
         #[cfg(windows)]
         {
             let slot = slab.take(0).unwrap();
