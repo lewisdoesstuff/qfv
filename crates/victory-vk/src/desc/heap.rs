@@ -494,6 +494,23 @@ impl Heap {
             heap.null_bytes(dev, kind, &mut tmp);
             heap.nulls[kind.index()] = tmp;
         }
+        // r1s (runs 1120-1138, the device losses; the black composites): on
+        // NVIDIA an image's null is ff ff ff ff then zeros, and zero bytes are
+        // texture header 0, a real header. A slot nothing wrote (a title
+        // record the mirror left, a table the title never filled) was read as
+        // some image; robust buffer access did not help (1138). Every slot
+        // starts as the image null instead: a buffer access through those
+        // bytes is dropped too (vk_gpu_a_store_through_an_image_null_read_as_
+        // a_buffer_is_dropped, both cards). `VICTORY_VK_IMAGE_NULL_FILL=0`
+        // leaves zeros (the A/B).
+        if image_null_fill() {
+            let n = heap.nulls[NullKind::SampledImage.index()];
+            if n != [0; 16] {
+                for slot in 0..slots {
+                    heap.store(slot, &n);
+                }
+            }
+        }
         // r1s (runs 1137/1138: shaders read slots the mirror never wrote,
         // zero bytes): whether zero bytes are each kind's null on this card.
         static SAID: std::sync::Once = std::sync::Once::new();
@@ -865,6 +882,16 @@ impl Heap {
         dev.free(&self.buf);
         self.root_views.destroy(dev);
     }
+}
+
+/// Whether a new view heap's slots start as the image null (r1s; on unless
+/// `VICTORY_VK_IMAGE_NULL_FILL=0`).
+pub fn image_null_fill() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_VK_IMAGE_NULL_FILL").is_ok_and(|v| v != "0")
+            || std::env::var_os("VICTORY_VK_IMAGE_NULL_FILL").is_none()
+    })
 }
 
 /// The sampler heap (set 1): the title's samplers and every static sampler
@@ -1614,6 +1641,47 @@ mod tests {
             "a store through a never-written slot lost the device (run 1118)"
         );
         assert_eq!(marker, 0xC0FFEE);
+    }
+
+    #[test]
+    fn vk_gpu_a_slot_nothing_wrote_holds_the_image_null_not_texture_header_0() {
+        // r1s (runs 1120-1138): zero bytes are texture header 0 on NVIDIA; a
+        // slot nothing wrote must read as a null image. The old heap left zeros.
+        let Some(k) = Kit::for_test() else { return };
+        let heap = Heap::new(&k.dev, TITLE_SLOTS).unwrap();
+        let null = heap.nulls[NullKind::SampledImage.index()];
+        for slot in [0, 1, 340_852, TITLE_SLOTS - 1] {
+            assert_eq!(heap.slot_bytes(slot), Some(null), "slot {slot}");
+        }
+        // A buffer null written over one is the buffer's own null again.
+        heap.write_null(7, NullKind::Storage).unwrap();
+        assert_eq!(
+            heap.slot_bytes(7),
+            Some(heap.nulls[NullKind::Storage.index()])
+        );
+        k.vvl_check().unwrap();
+    }
+
+    #[test]
+    fn vk_gpu_a_store_through_an_image_null_read_as_a_buffer_is_dropped() {
+        // r1s (runs 1137/1138): on the 5070 Ti an image's null descriptor is
+        // ff ff ff ff then zeros, and zero bytes are texture header 0, not a
+        // null, so a slot the mirror never wrote reads as some image. If a
+        // buffer read of the image-null bytes is safe too, never-written slots
+        // can hold them. Run alone (t3 first): a failure loses the device.
+        let Some(k) = Kit::for_test() else { return };
+        let (finished, marker) = store_through(&k, |heap| {
+            let n = heap.nulls[NullKind::SampledImage.index()];
+            eprintln!("image null bytes: {n:02x?}");
+            heap.store(1000, &n);
+            heap.store(1001, &n);
+        });
+        assert!(
+            finished,
+            "a store through an image-null slot read as a buffer lost the device"
+        );
+        assert_eq!(marker, 0xC0FFEE);
+        k.vvl_check().unwrap();
     }
 
     #[test]
