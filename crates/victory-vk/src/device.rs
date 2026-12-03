@@ -573,6 +573,9 @@ pub const WANTED: &[&str] = &[
     // with robustBufferAccess2, scoped per stage. A cache-key change before
     // any vk cache was warm.
     "VK_EXT_pipeline_robustness",
+    // Main 12-03 (run 1213): the title's conservative-raster pipelines were
+    // refused ("not enabled"); `shader::pipeline` already chains the state.
+    "VK_EXT_conservative_rasterization",
 ];
 
 /// The resource descriptor buffers a recording binds at once: the heap and the
