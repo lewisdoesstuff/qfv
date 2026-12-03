@@ -1411,14 +1411,33 @@ fn say_plane(slot: u32, t: &VkTexture, texture: &victory_vk::tex::Texture) {
     if !plane || texture.desc.extent.width < 64 {
         return;
     }
+    // From frame `VICTORY_VK_PLANE_LOG_FROM_FRAME` (default 65: run 1121's 32
+    // lines all came before the movie, which starts after frame 64).
+    static FROM: OnceLock<u64> = OnceLock::new();
+    let from = *FROM.get_or_init(|| {
+        std::env::var("VICTORY_VK_PLANE_LOG_FROM_FRAME")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(65)
+    });
+    let frame = crate::frame::current();
+    if frame < from {
+        return;
+    }
     static SAID: AtomicU32 = AtomicU32::new(0);
     if SAID.fetch_add(1, Relaxed) >= 32 {
         return;
     }
     let e = texture.desc.extent;
+    let [draws, clears, copies] = crate::vklist::flip::writes_of(u64::from(t.texture_id().0));
     tracing::info!(
+        frame,
         slot,
         id = t.texture_id().0,
+        usage = ?texture.desc.usage,
+        draws,
+        clears,
+        copies,
         key = ?t.key(),
         format = ?texture.format,
         size = format_args!("{}x{}", e.width, e.height),

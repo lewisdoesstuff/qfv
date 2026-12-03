@@ -122,6 +122,23 @@ pub struct ValueWriter {
 /// wide (u32), padded to 8.
 const VALUE_PUSH: u32 = 24;
 
+/// Card addresses no buffer has (see [`ValueWriter::record`]).
+pub const LOW_CARD_ADDRESSES: vk::DeviceAddress = 0x1_0000;
+
+/// Value writes refused for a card address below [`LOW_CARD_ADDRESSES`].
+pub static LOW_WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn refused_low_write(gpu: vk::DeviceAddress, value: u64) {
+    let n = LOW_WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if n < 8 {
+        eprintln!(
+            "victory-vk: a value write to card address {gpu:#x} (value {value:#x}) refused: \
+             no buffer lives below {LOW_CARD_ADDRESSES:#x} (refused {} so far)",
+            n + 1
+        );
+    }
+}
+
 impl ValueWriter {
     /// The pipeline (`programs::VALUE_WRITE`) and its layout: no sets, one
     /// compute push range of [`VALUE_PUSH`] bytes. Made with
@@ -197,6 +214,13 @@ impl ValueWriter {
         wide: bool,
     ) {
         debug_assert!(gpu % if wide { 8 } else { 4 } == 0, "unaligned value write");
+        // A store below 64 KiB of the card's address space is a resolve gone
+        // wrong (no buffer lives there): refused and said, never a fault (run
+        // 1121: a write at 0x0..0x1000 after the last checkpointed dispatch).
+        if gpu < LOW_CARD_ADDRESSES {
+            refused_low_write(gpu, value);
+            return;
+        }
         let mut push = [0u8; VALUE_PUSH as usize];
         push[..8].copy_from_slice(&gpu.to_le_bytes());
         push[8..16].copy_from_slice(&value.to_le_bytes());
@@ -1705,6 +1729,19 @@ impl Recorder {
         self.call_tag = tag;
     }
 
+    /// A breadcrumb before one of the recorder's own writing commands, named
+    /// by `op` and `detail` (run 1121).
+    fn crumb_op(&mut self, op: crate::sync::CrumbOp, detail: u64) {
+        if let Some(c) = &self.crumbs {
+            let m = crate::sync::crumb(self.seq, self.segments.len() as u32, self.calls);
+            // SAFETY: recording; the marker is an opaque value the driver
+            // keeps and never dereferences.
+            unsafe { c.cmd_set_checkpoint(self.cb, m as usize as *const std::ffi::c_void) };
+            crate::sync::tag_crumb_op(m, op, detail);
+            self.calls += 1;
+        }
+    }
+
     /// A breadcrumb before the next draw or dispatch (`Device::crumbs`).
     fn crumb(&mut self) {
         if let Some(c) = &self.crumbs {
@@ -1986,6 +2023,7 @@ impl Recorder {
         live!(self);
         self.may_write = true;
         self.end_pass();
+        self.crumb_op(crate::sync::CrumbOp::CopyBuffer, dst.1);
         let region = [vk::BufferCopy2::default()
             .src_offset(src.1)
             .dst_offset(dst.1)
@@ -2003,6 +2041,7 @@ impl Recorder {
         live!(self);
         self.may_write = true;
         self.end_pass();
+        self.crumb_op(crate::sync::CrumbOp::CopyImage, 0);
         let info = vk::CopyImageInfo2::default()
             .src_image(src)
             .src_image_layout(vk::ImageLayout::GENERAL)
@@ -2022,6 +2061,7 @@ impl Recorder {
         live!(self);
         self.may_write = true;
         self.end_pass();
+        self.crumb_op(crate::sync::CrumbOp::BufferToImage, 0);
         let info = vk::CopyBufferToImageInfo2::default()
             .src_buffer(src)
             .dst_image(dst)
@@ -2040,6 +2080,7 @@ impl Recorder {
         live!(self);
         self.may_write = true;
         self.end_pass();
+        self.crumb_op(crate::sync::CrumbOp::ImageToBuffer, 0);
         let info = vk::CopyImageToBufferInfo2::default()
             .src_image(src)
             .src_image_layout(vk::ImageLayout::GENERAL)
@@ -2054,6 +2095,7 @@ impl Recorder {
         live!(self);
         self.may_write = true;
         self.end_pass();
+        self.crumb_op(crate::sync::CrumbOp::Resolve, 0);
         let info = vk::ResolveImageInfo2::default()
             .src_image(src)
             .src_image_layout(vk::ImageLayout::GENERAL)
@@ -2081,6 +2123,7 @@ impl Recorder {
     pub fn clear_color(&mut self, target: &ColorTarget, rgba: [f32; 4], rects: &[vk::Rect2D]) {
         live!(self);
         self.may_write = true;
+        self.crumb_op(crate::sync::CrumbOp::ClearColor, 0);
         let value = clear_color_value(target.format, rgba);
         let own = self.st.colors.iter().position(|c| c.view == target.view);
         if let Some(i) = own {
@@ -2144,6 +2187,7 @@ impl Recorder {
     ) {
         live!(self);
         self.may_write = true;
+        self.crumb_op(crate::sync::CrumbOp::ClearDepth, 0);
         let has = ds_aspects(target.format);
         let mut aspect = vk::ImageAspectFlags::empty();
         if depth.is_some() {
@@ -2223,6 +2267,7 @@ impl Recorder {
         live!(self);
         self.may_write = true;
         self.end_pass();
+        self.crumb_op(crate::sync::CrumbOp::WriteValue, w.gpu);
         // The store comes after the work before it, and orders against the
         // next store (two writes to one address stay in order) and the work
         // after it.
@@ -2285,6 +2330,7 @@ impl Recorder {
                 return;
             }
         };
+        self.crumb_op(crate::sync::CrumbOp::Timestamp, dst.1);
         // SAFETY: recording outside a pass; the pool is the arena's, the slot
         // is used once in this recording, and `dst` has 8 bytes.
         unsafe {
@@ -2487,6 +2533,35 @@ mod tests {
         assert_eq!(x[4], 0xFFFF_FFFF);
         assert_eq!(x[5], 0xAABB_CCDD, "the 32-bit store takes the low half");
         assert_eq!(&x[6..], &[0xFFFF_FFFF; 2], "nothing past it");
+        w.destroy(dev);
+        dev.free(&buf);
+        k.vvl_check().unwrap();
+    }
+
+    #[test]
+    fn vk_gpu_a_value_write_to_a_low_card_address_is_refused_not_stored() {
+        // vk-lead 12-03 (run 1121: a write at 0x0..0x1000 after the last checkpointed
+        // dispatch): a store below LOW_CARD_ADDRESSES is refused and counted; the card runs the
+        // rest (a good store beside it lands) and is not lost.
+        let Some(k) = Kit::for_test() else { return };
+        let dev = &k.dev;
+        let w = ValueWriter::new(dev).unwrap();
+        let buf = dev
+            .buffer(16, vk::BufferUsageFlags::STORAGE_BUFFER, host())
+            .unwrap();
+        buf.words().fill(0);
+        let before = LOW_WRITES.load(std::sync::atomic::Ordering::Relaxed);
+        dev.once(|cb| {
+            w.record(&dev.device, cb, 0x40, 0xBAD, true);
+            w.record(&dev.device, cb, buf.address, 0x600D, false);
+            dev.host_read_barrier(cb);
+        })
+        .expect("the card ran it");
+        assert_eq!(
+            LOW_WRITES.load(std::sync::atomic::Ordering::Relaxed) - before,
+            1
+        );
+        assert_eq!(buf.words()[0], 0x600D, "the good store lands");
         w.destroy(dev);
         dev.free(&buf);
         k.vvl_check().unwrap();
