@@ -9,11 +9,16 @@
 //!   yet recycled with their high-water ([`staging_in_use`]);
 //! - **scratch**: capacity of the per-thread class B scratch buffers
 //!   (`tex::with_scratch`) kept between calls, with its high-water;
-//! - **host buffers**: bytes of mapped host-visible buffers made through
-//!   `Device::buffer` (live, made in total, and the high-water of live);
-//!   a buffer a caller frees without `Device::free` is made good by that
-//!   caller (the release's overflow buffers do), any other leaves the live
-//!   figure high;
+//! - **host buffers**: bytes of mapped `Buf`s (live, made in total, and the
+//!   high-water of live). A mapped `Buf` is made in exactly two places,
+//!   `Device::buffer` and the staging ring's `make_slab`, and each adds once;
+//!   `Device::free` takes it off once. The one path that frees a mapped `Buf`
+//!   without `Device::free` is the release's overflow retire closure, which
+//!   takes it off itself (audited 12-03: every other `free_memory` call in
+//!   the crate is on an image, a title import, a BAR arena or the sparse
+//!   pool, none of them a `Buf`). `Backend::read_back` frees through
+//!   `Device::free` on every path, a timed-out wait included (deferred to
+//!   `Retire`);
 //! - **overflow**: one-off buffers the release made because the up ring was
 //!   full (count, total bytes, the largest one).
 
@@ -164,6 +169,76 @@ mod tests {
         assert!(c.host_buf_total >= a.host_buf_total + (5 << 20));
         assert!(c.host_buf_peak >= c.host_buf_live);
         host_buf(5 << 20, false);
+    }
+
+    /// Every kind of mapped buffer, made and freed, leaves the live figure
+    /// where it started (card test: run single-threaded, as the gpu suite is).
+    #[test]
+    fn vk_gpu_host_buf_live_returns_to_start_for_every_kind() {
+        use ash::vk;
+
+        use crate::mem::staging::{Direction, StagingRing};
+        use crate::testkit::Kit;
+
+        let Some(k) = Kit::for_test() else { return };
+        let d = &k.dev;
+        let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let start = snapshot();
+
+        // A plain mapped buffer: counted, then freed once.
+        let a = d
+            .buffer(1 << 20, vk::BufferUsageFlags::TRANSFER_DST, host)
+            .unwrap();
+        assert_eq!(snapshot().host_buf_live, start.host_buf_live + (1 << 20));
+        d.free(&a);
+        assert_eq!(snapshot().host_buf_live, start.host_buf_live);
+
+        // A device-local buffer has no mapping: never counted.
+        let local = d
+            .buffer(
+                1 << 20,
+                vk::BufferUsageFlags::TRANSFER_DST,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )
+            .unwrap();
+        if local.mapped.is_null() {
+            assert_eq!(snapshot().host_buf_live, start.host_buf_live);
+        }
+        d.free(&local);
+        assert_eq!(snapshot().host_buf_live, start.host_buf_live);
+
+        // Staging slabs, both directions: made on demand, freed by `destroy`.
+        let ring = StagingRing::new(d, 1 << 20, 2).unwrap();
+        let up = ring.take(Direction::Up, 4096, 256).unwrap();
+        let down = ring.take(Direction::Down, 4096, 256).unwrap();
+        let mid = snapshot();
+        assert_eq!(mid.host_buf_live, start.host_buf_live + (2 << 20));
+        assert_eq!(mid.slab_bytes[0], start.slab_bytes[0] + (1 << 20));
+        assert_eq!(mid.slab_bytes[1], start.slab_bytes[1] + (1 << 20));
+        ring.cancel(&[up.ticket, down.ticket]);
+        ring.destroy(d);
+        let end = snapshot();
+        assert_eq!(end.host_buf_live, start.host_buf_live);
+        assert_eq!(end.slab_bytes, start.slab_bytes);
+
+        // The read-back timeout shape: the buffer is freed later, from a
+        // retire closure, through `Device::free`: once.
+        let late = d
+            .buffer(1 << 20, vk::BufferUsageFlags::TRANSFER_DST, host)
+            .unwrap();
+        assert_eq!(snapshot().host_buf_live, start.host_buf_live + (1 << 20));
+        let dev: &'static crate::device::Device = &k.dev;
+        let closure: Box<dyn FnOnce() + Send> = Box::new(move || dev.free(&late));
+        assert_eq!(snapshot().host_buf_live, start.host_buf_live + (1 << 20));
+        closure();
+        assert_eq!(snapshot().host_buf_live, start.host_buf_live);
+
+        // The high-water kept the biggest moment; the total only grew.
+        let last = snapshot();
+        assert!(last.host_buf_peak >= start.host_buf_live + (2 << 20));
+        // 1 MiB + two 1 MiB slabs + 1 MiB (the device-local one has no mapping).
+        assert!(last.host_buf_total >= start.host_buf_total + (4 << 20));
+        k.vvl_check().unwrap();
     }
 
     #[test]

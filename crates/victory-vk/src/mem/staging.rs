@@ -212,6 +212,9 @@ impl StagingRing {
         let address = unsafe {
             d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer))
         };
+        // A mapped host buffer made outside `Device::buffer`: counted there
+        // too, and `Device::free` (in `destroy`) takes it off again.
+        super::hostmem::host_buf(self.slab, true);
         super::hostmem::staging_slab(dir_index(dir), self.slab, true);
         Ok(Buf {
             buffer,

@@ -7,7 +7,7 @@
 //! Every figure is read lock-free or from a counter the owner keeps anyway
 //! (`victory_vk::mem::hostmem`, the glue's and the heap's counters, one
 //! `K32GetProcessMemoryInfo`, one `GlobalMemoryStatusEx`, one
-//! `VK_EXT_memory_budget` query). `VICTORY_VK_HOSTMEM_SECS` (default 60)
+//! `VK_EXT_memory_budget` query). `VICTORY_VK_HOSTMEM_SECS` (default 15)
 //! sets the period.
 
 use std::sync::OnceLock;
@@ -17,6 +17,11 @@ use std::time::Instant;
 use victory_vk::mem::hostmem::Snapshot;
 
 const MB: u64 = 1 << 20;
+
+/// The period of the line in seconds (`VICTORY_VK_HOSTMEM_SECS`): short, so a
+/// crash hunt sees the last seconds before a loss (the line is a few atomic
+/// loads and two OS calls).
+const DEFAULT_SECS: u64 = 15;
 
 /// Everything the line says, so the formatting runs on plain numbers.
 #[derive(Clone, Copy, Debug, Default)]
@@ -54,6 +59,14 @@ pub(crate) fn largest(items: &[(&'static str, u64)]) -> (&'static str, u64) {
     )
 }
 
+/// Live mapped buffers that are not the staging slabs (the live figure
+/// counts the slabs too: they are mapped `Buf`s).
+fn other_mapped(i: &Inputs) -> u64 {
+    i.host
+        .host_buf_live
+        .saturating_sub(i.host.slab_bytes[0] + i.host.slab_bytes[1])
+}
+
 /// The pieces of the vk memory side that hold host memory, in bytes, for the
 /// "largest" field.
 pub(crate) fn holders(i: &Inputs) -> [(&'static str, u64); 7] {
@@ -66,7 +79,7 @@ pub(crate) fn holders(i: &Inputs) -> [(&'static str, u64); 7] {
             "vk heap committed",
             i.heap_slab_bytes + i.heap_dedicated_bytes,
         ),
-        ("mapped host buffers", i.host.host_buf_live),
+        ("other mapped host buffers", other_mapped(i)),
         ("largest overflow buffer", i.host.overflow_largest),
     ]
 }
@@ -81,9 +94,9 @@ pub(crate) fn format_line(i: &Inputs) -> String {
         .map(|(_, b)| *b)
         .sum();
     format!(
-        "vk host memory (per minute): process working set {} MB (peak {} MB), private commit {} MB, page faults {} | PC free {} MB, load {}% | \
+        "vk host memory (periodic):process working set {} MB (peak {} MB), private commit {} MB, page faults {} | PC free {} MB, load {}% | \
          staging up: slabs {} MB of {} MB, in use {} MB (high {} MB), refused {}; down: slabs {} MB of {} MB, in use {} MB (high {} MB), refused {} | \
-         scratch kept {} MB (high {} MB) | mapped host buffers live {} MB (high {} MB, made {} MB in all) | \
+         scratch kept {} MB (high {} MB) | mapped host buffers live {} MB, of which not staging {} MB (high {} MB, made {} MB in all) | \
          release overflow: {} buffers, {} MB in all, largest {} MB | class A imports {} ({} MB) | \
          vk heap committed {} MB (slabs {} MB, dedicated {} MB, live {} MB) | \
          card heaps: device {} of {} MB, other {} of {} MB | held by the vk side {} MB, largest: {} ({} MB)",
@@ -106,6 +119,7 @@ pub(crate) fn format_line(i: &Inputs) -> String {
         h.scratch_held / MB,
         h.scratch_peak / MB,
         h.host_buf_live / MB,
+        other_mapped(i) / MB,
         h.host_buf_peak / MB,
         h.host_buf_total / MB,
         h.overflow_made,
@@ -192,7 +206,7 @@ fn read() -> Inputs {
     }
 }
 
-/// Once a period (60 s, `VICTORY_VK_HOSTMEM_SECS`), from the title thread's
+/// Once a period (15 s, `VICTORY_VK_HOSTMEM_SECS`), from the title thread's
 /// entry points: logs the line. Costs one clock read and one load otherwise.
 pub(crate) fn tick() {
     static START: OnceLock<Instant> = OnceLock::new();
@@ -203,7 +217,7 @@ pub(crate) fn tick() {
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|&s| s > 0)
-            .unwrap_or(60)
+            .unwrap_or(DEFAULT_SECS)
     });
     let now = START.get_or_init(Instant::now).elapsed().as_secs();
     let last = LAST.load(Relaxed);
@@ -243,7 +257,8 @@ mod tests {
         i.host.refused = [7, 0];
         i.host.scratch_held = 96 * MB;
         i.host.scratch_peak = 128 * MB;
-        i.host.host_buf_live = 40 * MB;
+        // The live figure counts the slabs (512 + 128) and 40 MB besides.
+        i.host.host_buf_live = 680 * MB;
         i.host.host_buf_peak = 900 * MB;
         i.host.host_buf_total = 4000 * MB;
         i.host.overflow_made = 5;
@@ -283,7 +298,7 @@ mod tests {
             "staging up: slabs 512 MB of 512 MB, in use 300 MB (high 512 MB), refused 7",
             "down: slabs 128 MB of 512 MB, in use 0 MB (high 64 MB), refused 0",
             "scratch kept 96 MB (high 128 MB)",
-            "mapped host buffers live 40 MB (high 900 MB, made 4000 MB in all)",
+            "mapped host buffers live 680 MB, of which not staging 40 MB (high 900 MB, made 4000 MB in all)",
             "release overflow: 5 buffers, 2100 MB in all, largest 1500 MB",
             "class A imports 3 (3371 MB)",
             "vk heap committed 96 MB (slabs 32 MB, dedicated 64 MB, live 66 MB)",
@@ -298,6 +313,17 @@ mod tests {
         // 512 + 128 + 96 + 3371 + 96 + 40 = 4243 (the largest overflow buffer
         // is a part of the mapped buffers, not another holder).
         assert!(format_line(&sample()).contains("held by the vk side 4243 MB"));
+    }
+
+    #[test]
+    fn slabs_are_not_counted_twice_and_a_short_live_figure_stops_at_zero() {
+        let mut i = Inputs::default();
+        i.host.slab_bytes = [512 * MB, 512 * MB];
+        i.host.host_buf_live = 1024 * MB;
+        assert_eq!(other_mapped(&i), 0);
+        // A live figure that fell behind the slabs (a missed add) never wraps.
+        i.host.host_buf_live = 10 * MB;
+        assert_eq!(other_mapped(&i), 0);
     }
 
     #[test]
