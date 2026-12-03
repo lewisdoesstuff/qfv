@@ -59,6 +59,18 @@ const QUADS: u32 = 32;
 /// `E_FAIL`-free errors: every failure here is a reason in words.
 type Why = String;
 
+/// r1z4: why a rectangle-list draw has no pipeline, as `vklist` counts it:
+/// the title's own geometry shader needs the stage the rectangles need.
+pub(crate) const WHY_RECT_TITLE_GS: &str =
+    "a geometry shader drawing rectangle lists (both need the geometry stage)";
+/// Whether a pipeline's topology type is the console's rectangle list.
+pub(crate) fn is_rect_type(topology_type: u32) -> bool {
+    topology_type == RECTANGLES
+}
+
+/// r1z4: the rectangle stage could not be made (the reason follows).
+pub(crate) const WHY_RECT_NO_STAGE: &str = "no rectangle geometry stage";
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -164,6 +176,10 @@ pub(crate) struct Bound {
     pub(crate) colors: Vec<u32>,
     pub(crate) depth: u32,
     pub(crate) samples: u32,
+    /// r1z4: the draw's input assembler topology is the console's rectangle
+    /// list, whatever topology type the pipeline declares (the pipeline then
+    /// gets the rectangle geometry stage too).
+    pub(crate) ia_rects: bool,
 }
 
 impl Bound {
@@ -174,7 +190,14 @@ impl Bound {
             colors: colors[..used.min(8)].to_vec(),
             depth,
             samples: samples.max(1),
+            ia_rects: false,
         }
+    }
+
+    /// The same, drawn with the rectangle list (`ia_rects`) or not.
+    pub(crate) fn with_rects(mut self, ia_rects: bool) -> Bound {
+        self.ia_rects = ia_rects;
+        self
     }
 }
 
@@ -488,6 +511,7 @@ pub(crate) fn key_of(
         },
     };
     let (topology_class, rect_list) = topology_class(state.topology)?;
+    let rect_list = rect_list || bound.ia_rects;
     Ok(GraphicsKey {
         stages,
         color_formats,
@@ -832,9 +856,7 @@ fn graphics_stages(
         return Err("no vertex or mesh shader".into());
     };
     if geometry.is_some() && state.as_ref().is_some_and(|s| s.topology == RECTANGLES) {
-        return Err(
-            "a geometry shader drawing rectangle lists (both need the geometry stage)".into(),
-        );
+        return Err(WHY_RECT_TITLE_GS.into());
     }
     let order = [Some(first), find("pixel"), geometry];
     let mut stages = Vec::new();
@@ -878,7 +900,7 @@ impl GraphicsPso {
                 .position(|p| p.stage == Stage::Pixel)
                 .map(|i| &self.translated[i].host.dxil[..]);
             let dxil = victory_shader::emit::rect_list_gs(&vs.host.dxil, ps)
-                .map_err(|e| format!("no rectangle geometry stage: {e}"))?;
+                .map_err(|e| format!("{WHY_RECT_NO_STAGE}: {e}"))?;
             let base = self
                 .stages
                 .iter()
@@ -903,11 +925,16 @@ impl GraphicsPso {
 /// bound format of each render target slot, 0 for none), `depth` (0 for none)
 /// with `samples`: made once per distinct set, then the cached ticket (the
 /// P5 recorder asks at the draw). `Err` says why this PSO has no pipeline.
+///
+/// `ia_rects`: the draw's input assembler topology is the console's rectangle
+/// list (r1z4). The pipeline then has the rectangle geometry stage whatever
+/// topology type it declares; a set with and a set without are two pipelines.
 pub(crate) fn graphics(
     pso: &VkPso,
     colors: &[u32],
     depth: u32,
     samples: u32,
+    ia_rects: bool,
 ) -> Result<Ticket, Why> {
     let g = match &pso.kind {
         Kind::Graphics(g) => g,
@@ -917,7 +944,8 @@ pub(crate) fn graphics(
     let Some(state) = &g.state else {
         return Err("graphics state not kept (plain description)".into());
     };
-    let bound = Bound::new(colors, depth, samples);
+    let rects = state.topology == RECTANGLES || ia_rects;
+    let bound = Bound::new(colors, depth, samples).with_rects(rects);
     let mut tickets = lock(&g.tickets);
     if let Some(&t) = tickets.get(&bound) {
         return Ok(t);
@@ -928,7 +956,12 @@ pub(crate) fn graphics(
         .map(|p| (p.stage, p.spirv.clone(), p.root.clone()))
         .collect();
     let mut stages: Vec<_> = g.stages.iter().map(|p| (p.stage, p.hash)).collect();
-    if state.topology == RECTANGLES {
+    if rects {
+        // A title geometry shader and a rectangle draw into a pipeline of
+        // another topology type (a type-19 one is refused when it is made).
+        if g.stages.iter().any(|p| p.stage == Stage::Geometry) {
+            return Err(WHY_RECT_TITLE_GS.into());
+        }
         match g.rect_stage(pso.b) {
             Ok(p) => {
                 programs.push((p.stage, p.spirv.clone(), p.root.clone()));
@@ -2320,18 +2353,22 @@ mod tests {
         assert_eq!(state.inputs.len(), 2);
         assert_eq!(pso.pool_asks(), 0, "no pipeline before a draw");
 
-        let rgba = graphics(pso, &[28], 0, 1).expect("a ticket");
-        let float = graphics(pso, &[10], 0, 1).expect("a ticket");
+        let rgba = graphics(pso, &[28], 0, 1, false).expect("a ticket");
+        let float = graphics(pso, &[10], 0, 1, false).expect("a ticket");
         assert_ne!(rgba, float, "another format, another pipeline");
         assert_eq!(pso.pool_asks(), 2);
-        assert_eq!(graphics(pso, &[28], 0, 1), Ok(rgba), "the repeat is cached");
         assert_eq!(
-            graphics(pso, &[28, 0, 0], 0, 1),
+            graphics(pso, &[28], 0, 1, false),
+            Ok(rgba),
+            "the repeat is cached"
+        );
+        assert_eq!(
+            graphics(pso, &[28, 0, 0], 0, 1, false),
             Ok(rgba),
             "empty trailing slots are none"
         );
         assert_eq!(pso.pool_asks(), 2, "and the pool is not asked again");
-        let with_depth = graphics(pso, &[28], 40, 1).expect("a ticket");
+        let with_depth = graphics(pso, &[28], 40, 1, false).expect("a ticket");
         assert!(with_depth != rgba && with_depth != float);
         assert_eq!(pso.pool_asks(), 3);
 
@@ -2343,7 +2380,7 @@ mod tests {
             assert_eq!(m.push_bytes, 32);
         }
         // A format with no Vulkan one is refused, and nothing is asked.
-        assert!(graphics(pso, &[0xfff], 0, 1).is_err());
+        assert!(graphics(pso, &[0xfff], 0, 1, false).is_err());
         assert_eq!(pso.pool_asks(), 3);
 
         // The plain description carries no state: its stages are kept, no pipeline.
@@ -2379,7 +2416,9 @@ mod tests {
         );
         let kept = vk_of(plain).expect("a vk PSO");
         assert_eq!(kept.stages().len(), 2);
-        assert!(graphics(kept, &[28], 0, 1).is_err_and(|why| why.contains("plain description")));
+        assert!(
+            graphics(kept, &[28], 0, 1, false).is_err_and(|why| why.contains("plain description"))
+        );
         vvl_clean();
         for o in [p, plain] {
             assert_eq!(release(o), 0);
