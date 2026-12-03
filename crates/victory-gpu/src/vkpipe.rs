@@ -799,6 +799,20 @@ fn prepare(
     root.push_base = base;
     root.static_samplers = static_samplers(b, host)?;
     let (spirv, hash) = convert(b, &host.dxil, stage, &root)?;
+    // Main 12-03 (run 1186): compute SPIR-V of 175k-225k words took 1-5 s
+    // each in the driver. Big ones are said (DXIL bytes beside SPIR-V
+    // words) and, with `VICTORY_VK_DUMP_BIG=<dir>`, their DXIL and SPIR-V
+    // written there (on this PC only).
+    if spirv.words.len() >= 100_000 {
+        tracing::info!(shader = %shader.hash, stage = shader.stage, dxil_bytes = host.dxil.len(), spirv_words = spirv.words.len(), "vk: a big shader");
+        if let Some(dir) = std::env::var_os("VICTORY_VK_DUMP_BIG") {
+            let dir = std::path::PathBuf::from(dir);
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(dir.join(format!("{}.dxil", shader.hash)), &host.dxil);
+            let bytes: Vec<u8> = spirv.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let _ = std::fs::write(dir.join(format!("{}.spv", shader.hash)), bytes);
+        }
+    }
     Ok((
         Prepared {
             stage,
