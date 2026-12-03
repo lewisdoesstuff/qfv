@@ -303,6 +303,38 @@ fn skip(why: Skip, detail: &str) -> Skip {
     why
 }
 
+/// r1z2 (run 1154: a dispatch skipped for the memory path and a draw with no
+/// targets at the scene load, 3 s before the title read empty bounds): a
+/// skip with the shaders it dropped, said for the first 64 distinct
+/// (reason, hashes) and then every 1000th of each.
+fn skip_shaders(why: Skip, detail: &str, hashes: &[&str]) {
+    skip(why, detail);
+    static SEEN: std::sync::Mutex<Vec<(Skip, String, u64)>> = std::sync::Mutex::new(Vec::new());
+    let key = hashes.join(",");
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let n = match seen.iter().position(|(w, k, _)| *w == why && *k == key) {
+        Some(i) => {
+            seen[i].2 += 1;
+            seen[i].2
+        }
+        None if seen.len() < 64 => {
+            seen.push((why, key.clone(), 1));
+            1
+        }
+        None => return,
+    };
+    if n == 1 || n % 1000 == 0 {
+        tracing::warn!(
+            reason = SKIP_NAMES[why as usize],
+            detail,
+            shaders = %key,
+            times = n,
+            frame = crate::frame::current(),
+            "vk: a skipped call's shaders (r1z2)"
+        );
+    }
+}
+
 /// The counters.
 pub(crate) fn counts() -> Counts {
     let c = |w: C| COUNTS[w as usize].load(Relaxed);
@@ -876,7 +908,7 @@ impl Side {
             bind: Bind::Compute,
         };
         if let Err(why) = args.bind_stage(snap, rec, Stage::Compute, shader, root) {
-            skip(why, "dispatch");
+            skip_shaders(why, "dispatch", &[shader.hash.as_str()]);
             return;
         }
         keep_call(
@@ -1103,7 +1135,20 @@ impl Side {
             return;
         }
         if targets.colors.is_empty() && targets.depth.is_none() {
-            skip(Skip::NoTargets, "a draw with no target");
+            // r1z2: which draws, and whether their pipeline wanted targets
+            // (a failed bind) or none (a draw that only writes UAVs).
+            let this = *pipeline as This;
+            let shaders = crate::pipeline::shaders_of(this);
+            let hashes: Vec<&str> = shaders.iter().map(|s| s.hash.as_str()).collect();
+            let wanted = crate::pipeline::vk_of(this)
+                .and_then(|v| v.state().map(|s| (s.target_count, s.depth_format)));
+            skip_shaders(
+                Skip::NoTargets,
+                &format!(
+                    "a draw with no target; the pipeline's (targets, depth format): {wanted:?}"
+                ),
+                &hashes,
+            );
             return;
         }
         let this = *pipeline as This;
@@ -1183,7 +1228,8 @@ impl Side {
                 return;
             };
             if let Err(why) = args.bind_stage(snap, rec, p.stage, shader, &p.root) {
-                skip(why, "draw");
+                let hashes: Vec<&str> = shaders.iter().map(|s| s.hash.as_str()).collect();
+                skip_shaders(why, "draw", &hashes);
                 return;
             }
         }
