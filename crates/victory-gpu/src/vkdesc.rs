@@ -1398,6 +1398,37 @@ fn null_slot(b: &Backend, slot: u32, kind: NullKind, old: &mut Option<Range>) {
     b.views.slot_cleared(slot);
 }
 
+/// Run 1120: the intro movie (Bink 2) came out a solid YUV green, its planes
+/// all zero. Video planes are one- or two-channel 8-bit textures (R8, R8G8);
+/// the first 32 such textures written into a slot are logged with their
+/// title memory, so the memory class they sit in is known (vk-mem WP-M20).
+fn say_plane(slot: u32, t: &VkTexture, texture: &victory_vk::tex::Texture) {
+    use std::sync::atomic::AtomicU32;
+    let plane = matches!(
+        texture.format,
+        vk::Format::R8_UNORM | vk::Format::R8G8_UNORM | vk::Format::R8_UINT | vk::Format::R8G8_UINT
+    );
+    if !plane || texture.desc.extent.width < 64 {
+        return;
+    }
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    if SAID.fetch_add(1, Relaxed) >= 32 {
+        return;
+    }
+    let e = texture.desc.extent;
+    tracing::info!(
+        slot,
+        id = t.texture_id().0,
+        key = ?t.key(),
+        format = ?texture.format,
+        size = format_args!("{}x{}", e.width, e.height),
+        mips = texture.desc.mips,
+        source = format_args!("{:#x}", texture.desc.source.as_ref().map_or(0, |s| s.address)),
+        tiling = texture.desc.source.as_ref().map_or(0, |s| s.tiling),
+        "vk: a video-plane-like texture in a slot (first 32)"
+    );
+}
+
 /// The slot `slot` of the view heap shows `view` of texture `t` (none: no
 /// texture): its image descriptor, noted in the view cache's index first, or
 /// a null of the view's kind. `old` gets the title range the slot named
@@ -1420,6 +1451,7 @@ fn fill(
     // eviction's last-use stamp; lock-free, nothing with residency off).
     crate::vk_tex::note_use(t.texture_id(), crate::frame::current() as u32);
     let texture = t.texture();
+    say_plane(slot, t, &texture);
     let looked = match look(view_words(view).as_ref(), unordered, &texture.desc)
         .and_then(|l| resident(l, texture.first_level))
     {
