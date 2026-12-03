@@ -200,6 +200,7 @@ use crate::vk_heap::SourceClass;
 /// The textures of each source class logged in full (WP-M20a).
 const CLASS_LOGGED: u32 = 16;
 
+mod audit;
 mod feed;
 mod presence;
 use presence::Grow;
@@ -546,6 +547,15 @@ pub(crate) trait TexCard: Send + Sync + 'static {
         None
     }
 
+    /// WP-M23 (the budget audit): which levels have every page of their
+    /// source mapped, for any texture with a source (`presence` leaves out the
+    /// ones residency does not follow). `None` without a source or an engine.
+    /// Lock-free reads of the page table.
+    fn levels_present(&self, desc: &tex::TextureDesc) -> Option<Vec<bool>> {
+        let _ = desc;
+        None
+    }
+
     /// The textures xmem's maps and unmaps touched since the last call
     /// (`Engine::take_presence_changed`).
     fn take_presence_changed(&self) -> Vec<TextureId> {
@@ -656,6 +666,14 @@ impl TexCard for BackendTexCard {
     }
     fn presence(&self, desc: &tex::TextureDesc) -> Option<Vec<bool>> {
         tex::presence(&self.backend.engine, desc)
+    }
+    fn levels_present(&self, desc: &tex::TextureDesc) -> Option<Vec<bool>> {
+        let src = desc.source.as_ref()?;
+        Some(
+            self.backend
+                .engine
+                .levels_present(src.address, &src.subresources, desc.mips),
+        )
     }
     fn take_presence_changed(&self) -> Vec<TextureId> {
         self.backend.engine.take_presence_changed()
@@ -1031,6 +1049,66 @@ impl VkTexture {
     pub(crate) fn last(&self) -> Option<GpuEpoch> {
         self.last.get().copied()
     }
+}
+
+/// One live texture as the audit sees it (WP-M23): its key kind, the extent
+/// of its source in title memory, a hash of its description, the image's
+/// bytes, and the source bytes of the levels the image holds that have pages
+/// the title has unmapped now.
+fn audit_item(card: Option<&dyn TexCard>, a: &VkTexture) -> audit::Item {
+    use std::hash::{Hash, Hasher};
+    let image = a.texture();
+    let d = &image.desc;
+    let mut shape = std::collections::hash_map::DefaultHasher::new();
+    (
+        d.dxgi,
+        d.image_type.as_raw(),
+        (d.extent.width, d.extent.height, d.extent.depth),
+        d.mips,
+        d.layers,
+        d.samples.as_raw(),
+        d.usage.as_raw(),
+        d.source.as_ref().map(|s| s.tiling),
+    )
+        .hash(&mut shape);
+    let mut it = audit::Item {
+        id: a.texture_id().0,
+        placed: matches!(a.key(), TexKey::Placed { .. }),
+        shape: shape.finish(),
+        image_bytes: image.place.size,
+        eligible: tex::residency_eligible(d.usage),
+        ..audit::Item::default()
+    };
+    let Some(src) = &d.source else {
+        return it;
+    };
+    let live = || src.subresources.iter().filter(|s| s.1 > 0);
+    let start = live().map(|s| s.0).min();
+    let end = live().map(|s| s.0 + s.1).max();
+    if let (Some(start), Some(end)) = (start, end) {
+        it.source = true;
+        it.start = src.address + start;
+        it.end = src.address + end;
+    }
+    // The levels the image holds, against the pages the title has mapped.
+    let present = card.and_then(|c| c.levels_present(d));
+    let mips = d.mips as usize;
+    if mips != 0 {
+        for (i, &(_, len)) in src.subresources.iter().enumerate() {
+            let level = i % mips;
+            if level < image.first_level as usize {
+                continue;
+            }
+            it.held_src_bytes += len;
+            if present
+                .as_ref()
+                .is_some_and(|p| p.get(level) == Some(&false))
+            {
+                it.unmapped_src_bytes += len;
+            }
+        }
+    }
+    it
 }
 
 /// A lock that a panic elsewhere does not make unusable (every update under
@@ -1636,6 +1714,32 @@ impl Textures {
                     .is_some_and(|s| s.address == address)
             })
             .collect()
+    }
+
+    /// WP-M23: what the live textures are made of (`audit.rs`), with the
+    /// upload backlog (textures and subresources in `table.pending`). The
+    /// table's lock is held for the clones of the Arcs and the backlog count,
+    /// then let go; every texture is read after, with no lock of ours
+    /// (the page table reads are lock-free). Cost: one pass over the live
+    /// textures, so a worker thread runs it ([`audit_tick`]).
+    pub(crate) fn audit(&self) -> (audit::Report, u64, u64) {
+        let (live, pending_textures, pending_subs) = {
+            let table = lock(&self.table);
+            let live: Vec<Arc<VkTexture>> = table
+                .slots
+                .values()
+                .filter_map(|s| match s {
+                    Slot::Ready(a) => Some(a.clone()),
+                    Slot::Creating(_) => None,
+                })
+                .collect();
+            let subs: u64 = table.pending.values().map(|s| s.len() as u64).sum();
+            (live, table.pending.len() as u64, subs)
+        };
+        let card = self.card.get().map(|c| &**c);
+        let mut items: Vec<audit::Item> = live.iter().map(|a| audit_item(card, a)).collect();
+        drop(live);
+        (audit::analyse(&mut items), pending_textures, pending_subs)
     }
 
     /// The release hook's lookup: the live texture with this engine id.
@@ -2476,6 +2580,7 @@ pub fn title_entry() {
         // writes end here (no backend lock is held at a title entry point).
         crate::kernel_writes::reap_done();
         crate::vk_hostmem::tick();
+        audit_tick();
     }
 }
 
@@ -2503,6 +2608,53 @@ fn source_tick(t: &Textures) {
 /// loss, the exit): `vk_hostmem::log_now` calls it.
 pub(crate) fn log_sources_now(reason: &str) {
     log_sources(global(), reason, true);
+    log_audit(global(), reason);
+}
+
+/// WP-M23: the card-budget audit line (`audit.rs`), now.
+fn log_audit(t: &Textures, reason: &str) {
+    let (report, pending_textures, pending_subs) = t.audit();
+    let c = t.counters();
+    let life = audit::Life {
+        created: c.created,
+        released: c.src_unguarded,
+        retired: c.retired,
+    };
+    tracing::info!(
+        reason,
+        "{}",
+        audit::format_line(&report, pending_textures, pending_subs, life)
+    );
+}
+
+/// WP-M23: the audit line once a period (the host-memory knob), on a worker
+/// thread of its own, one at a time: the pass reads every live texture
+/// (48k in run 1139), which the title thread must not wait for.
+fn audit_tick() {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    let now = START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs();
+    let last = LAST.load(Relaxed);
+    if !crate::vk_hostmem::due(now, last, crate::vk_hostmem::period_secs())
+        || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err()
+        || BUSY.swap(true, Relaxed)
+    {
+        return;
+    }
+    let t = global().clone();
+    let spawned = std::thread::Builder::new()
+        .name("vk-tex-audit".into())
+        .spawn(move || {
+            log_audit(&t, "periodic");
+            BUSY.store(false, Relaxed);
+        });
+    if spawned.is_err() {
+        BUSY.store(false, Relaxed);
+    }
 }
 
 /// The texture-source totals line; `force` prints it even before any source
