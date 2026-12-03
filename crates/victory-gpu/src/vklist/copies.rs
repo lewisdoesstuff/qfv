@@ -330,6 +330,80 @@ pub(crate) fn boxes_overlap(a: ([u32; 3], vk::Extent3D), b: ([u32; 3], vk::Exten
         && axis(a.0[2], a.1.depth, b.0[2], b.1.depth)
 }
 
+/// A copy between an uncompressed colour format and a block-compressed one
+/// of the same block size (D3D12's CopyTextureRegion and Vulkan's
+/// vkCmdCopyImage both allow it: one texel of the uncompressed side per
+/// block of the other). The two block sizes, source then destination.
+/// Run 1120: the title encodes BC blocks into R32G32B32A32_UINT and copies
+/// them into BC3 (971 refused a minute).
+pub(crate) fn block_copy(src_dxgi: u32, dst_dxgi: u32) -> Option<((u32, u32), (u32, u32))> {
+    let (s, d) = (
+        victory_vk::fmt::from_dxgi(src_dxgi)?,
+        victory_vk::fmt::from_dxgi(dst_dxgi)?,
+    );
+    let colour = vk::ImageAspectFlags::COLOR;
+    (s.aspect == colour
+        && d.aspect == colour
+        && s.block_bytes == d.block_bytes
+        && s.block != d.block
+        && (s.block == (1, 1) || d.block == (1, 1)))
+        .then_some((s.block, d.block))
+}
+
+/// [`copy_extent`] for a [`block_copy`]: the box (source texels) and the
+/// corner `xyz` (destination texels) on their block grids, cut to both
+/// images in blocks; the extent in source texels (Vulkan's unit for such a
+/// copy), a source's partial edge block cut to its texels.
+pub(crate) fn block_copy_extent(
+    src_box: Option<[u32; 6]>,
+    src: vk::Extent3D,
+    src_block: (u32, u32),
+    xyz: [u32; 3],
+    dst: vk::Extent3D,
+    dst_block: (u32, u32),
+) -> Result<([u32; 3], vk::Extent3D), Why> {
+    let b = src_box.unwrap_or([0, 0, 0, src.width, src.height, src.depth]);
+    let axis = |from: u32, to: u32, have: u32, sb: u32, at: u32, room: u32, db: u32| {
+        if from % sb != 0 || at % db != 0 {
+            return Err(Why::Alignment);
+        }
+        let src_blocks = to.min(have).div_ceil(sb).checked_sub(from / sb);
+        let dst_blocks = room.div_ceil(db).checked_sub(at / db);
+        let n = src_blocks.zip(dst_blocks).map(|(a, b)| a.min(b));
+        match n {
+            Some(n) if n > 0 => Ok((n * sb).min(have - from)),
+            _ => Err(Why::Empty),
+        }
+    };
+    let width = axis(
+        b[0],
+        b[3],
+        src.width,
+        src_block.0,
+        xyz[0],
+        dst.width,
+        dst_block.0,
+    )?;
+    let height = axis(
+        b[1],
+        b[4],
+        src.height,
+        src_block.1,
+        xyz[1],
+        dst.height,
+        dst_block.1,
+    )?;
+    let depth = axis(b[2], b[5], src.depth, 1, xyz[2], dst.depth, 1)?;
+    Ok((
+        [b[0], b[1], b[2]],
+        vk::Extent3D {
+            width,
+            height,
+            depth,
+        },
+    ))
+}
+
 /// Whether a copy from an image of `src` (DXGI format `src_dxgi`) to one of
 /// `dst` can go through as it is: one format, or both in one view family
 /// (texel size alone decides on the card, and a family has one size).
@@ -1008,7 +1082,13 @@ impl Open<'_> {
         let (dt, st) = (self.texture(dst.resource)?, self.texture(src.resource)?);
         super::flip::note_copy(u64::from(dt.id.0));
         let (d, s): (&Texture, &Texture) = (&dt, &st);
-        if !copy_compatible(s.desc.dxgi, s.format, d.format) || d.desc.samples != s.desc.samples {
+        let same = copy_compatible(s.desc.dxgi, s.format, d.format);
+        let blocks = if same {
+            None
+        } else {
+            block_copy(s.desc.dxgi, d.desc.dxgi)
+        };
+        if (!same && blocks.is_none()) || d.desc.samples != s.desc.samples {
             return Err(format_refused(
                 "CopyTextureRegion image to image",
                 format_args!(
@@ -1034,13 +1114,23 @@ impl Open<'_> {
                 ),
             ));
         }
-        let (corner, extent) = copy_extent(
-            source_box,
-            mip_extent(s.desc.extent, ss.mip),
-            xyz,
-            mip_extent(d.desc.extent, ds.mip),
-        )
-        .ok_or(Why::Empty)?;
+        let (corner, extent) = match blocks {
+            None => copy_extent(
+                source_box,
+                mip_extent(s.desc.extent, ss.mip),
+                xyz,
+                mip_extent(d.desc.extent, ds.mip),
+            )
+            .ok_or(Why::Empty)?,
+            Some((sb, db)) => block_copy_extent(
+                source_box,
+                mip_extent(s.desc.extent, ss.mip),
+                sb,
+                xyz,
+                mip_extent(d.desc.extent, ds.mip),
+                db,
+            )?,
+        };
         if d.image == s.image
             && ds.mip == ss.mip
             && base_layer(d, ds) == base_layer(s, ss)
@@ -1428,6 +1518,68 @@ mod tests {
 
     // P6, vk-lead 12-02: a texture copy's extent is the source box (none: the whole mip) cut to
     // what both images have from their corners; nothing left is no copy.
+    // vk-lead 12-03 (run 1120): R32G32B32A32 <-> BC (16 bytes a texel, 16 a block) is a block
+    // copy, nothing else is (same block, depth, other sizes); its extent is in source texels,
+    // cut in blocks to both images, a partial source edge block to its texels; a corner off the
+    // block grid is refused.
+    #[test]
+    fn vk_cpu_bc_block_copies_are_found_and_cut_in_blocks() {
+        let e = |w, h| vk::Extent3D {
+            width: w,
+            height: h,
+            depth: 1,
+        };
+        assert_eq!(
+            block_copy(3, 77),
+            Some(((1, 1), (4, 4))),
+            "R32G32B32A32_UINT to BC3"
+        );
+        assert_eq!(block_copy(77, 3), Some(((4, 4), (1, 1))));
+        assert_eq!(block_copy(28, 77), None, "4 bytes against 16");
+        assert_eq!(
+            block_copy(77, 74),
+            None,
+            "BC3 to BC2: one view family or none, not this"
+        );
+        assert_eq!(block_copy(3, 2), None, "both uncompressed");
+        // 2x2 texels into an 8x8 BC image: 2x2 blocks, extent 2x2 source texels.
+        assert_eq!(
+            block_copy_extent(None, e(2, 2), (1, 1), [0, 0, 0], e(8, 8), (4, 4)),
+            Ok(([0, 0, 0], e(2, 2)))
+        );
+        // Into a 4x4 at (4, 0): one block of room across.
+        assert_eq!(
+            block_copy_extent(None, e(2, 2), (1, 1), [4, 0, 0], e(8, 4), (4, 4)),
+            Ok(([0, 0, 0], e(1, 1)))
+        );
+        // A 2x2 mip of BC (one partial block) into 1x1 texels: one block, 2x2 source texels.
+        assert_eq!(
+            block_copy_extent(None, e(2, 2), (4, 4), [0, 0, 0], e(1, 1), (1, 1)),
+            Ok(([0, 0, 0], e(2, 2)))
+        );
+        // A texel into a 2x2 BC mip (its one partial block).
+        assert_eq!(
+            block_copy_extent(
+                Some([1, 1, 0, 2, 2, 1]),
+                e(2, 2),
+                (1, 1),
+                [0, 0, 0],
+                e(2, 2),
+                (4, 4)
+            ),
+            Ok(([1, 1, 0], e(1, 1)))
+        );
+        assert_eq!(
+            block_copy_extent(None, e(2, 2), (1, 1), [2, 0, 0], e(8, 8), (4, 4)),
+            Err(Why::Alignment),
+            "a destination corner inside a block"
+        );
+        assert_eq!(
+            block_copy_extent(None, e(2, 2), (1, 1), [8, 0, 0], e(8, 8), (4, 4)),
+            Err(Why::Empty)
+        );
+    }
+
     #[test]
     fn vk_cpu_copy_extents_are_cut_to_both_images() {
         let (src, dst) = (extent(16, 16, 1), extent(8, 8, 1));
@@ -1847,12 +1999,13 @@ mod tests {
 
     /// The card tests that share one vk child. The barrier test has a child of its own (it also
     /// turns synchronization validation on).
-    const PLAIN: [&str; 5] = [
+    const PLAIN: [&str; 6] = [
         "vklist::copies::tests::gpu_vk_buffer_copies_over_class_a_match_their_bytes",
         "vklist::copies::tests::gpu_vk_footprints_round_trip_through_two_mips_and_two_layers",
         "vklist::copies::tests::gpu_vk_clear_render_target_colours_only_its_rects",
         "vklist::copies::tests::gpu_vk_clear_depth_stencil_clears_each_plane_and_its_rects",
         "vklist::copies::tests::gpu_vk_resolve_of_a_four_sample_target_gives_its_colours",
+        "vklist::copies::tests::gpu_vk_bc_blocks_go_from_an_uncompressed_texture_and_back",
     ];
     const SYNC: &str = "vklist::copies::tests::gpu_vk_barriers_of_each_kind_then_write_after_read";
 
@@ -2858,6 +3011,97 @@ mod tests {
     // the case run 1117 skipped ("no card home") when the source lay in the Rust heap. The
     // block is in the window, the card names it with no miss, the slab is imported once, the
     // texels match, VVL clean. Passed on the card 12-02 (0.34 s).
+    // vk-lead 12-03 (run 1120: 971 R32G32B32A32_UINT -> BC3 copies refused a minute): texels of
+    // an R32G32B32A32_UINT texture go into a BC3 texture's blocks (mip 0, mip 1 = one block, mip
+    // 2 = one partial block) and back out into uncompressed textures; the 16-byte words come
+    // back as they went, VVL clean.
+    #[test]
+    fn gpu_vk_bc_blocks_go_from_an_uncompressed_texture_and_back() {
+        if !in_vk("gpu_vk_bc_blocks_go_from_an_uncompressed_texture_and_back") {
+            return;
+        }
+        let base = title();
+        let (up_at, rb_at) = (base + 0xa_0000, base + 0xb_0000);
+        let word = |y: u32, x: u32, k: u32| 0xbc << 24 | y << 16 | x << 8 | k;
+        for y in 0..2u32 {
+            let row: Vec<u32> = (0..2u32)
+                .flat_map(|x| (0..4).map(move |k| word(y, x, k)))
+                .collect();
+            put_words(up_at + y as usize * 256, &row);
+        }
+        let (up, rb) = (buffer_at(up_at, 0x1_0000), buffer_at(rb_at, 0x1_0000));
+        let plain = |w, h| {
+            texture(Tex {
+                format: 3,
+                width: w,
+                height: h,
+                layers: 1,
+                mips: 1,
+                samples: 1,
+                flags: 0,
+            })
+        };
+        let src = plain(2, 2);
+        let bc = texture(Tex {
+            format: 77,
+            width: 8,
+            height: 8,
+            layers: 1,
+            mips: 3,
+            samples: 1,
+            flags: 0,
+        });
+        let (back0, back1, back2) = (plain(2, 2), plain(1, 1), plain(1, 1));
+        let before = counts();
+        let a = allocator();
+        let l = new_list(a);
+        copy_texture(l, &sub(src, 0), &placed(up, 0, 3, 2, 2, 256), None);
+        barriers(l, &[transition(src, COPY_DEST, COPY_SOURCE)]);
+        copy_texture(l, &sub(bc, 0), &sub(src, 0), None);
+        copy_texture(l, &sub(bc, 1), &sub(src, 0), Some([1, 0, 0, 2, 1, 1]));
+        copy_texture(l, &sub(bc, 2), &sub(src, 0), Some([0, 1, 0, 1, 2, 1]));
+        barriers(l, &[transition(bc, COPY_DEST, COPY_SOURCE)]);
+        copy_texture(l, &sub(back0, 0), &sub(bc, 0), None);
+        copy_texture(l, &sub(back1, 0), &sub(bc, 1), None);
+        copy_texture(l, &sub(back2, 0), &sub(bc, 2), None);
+        barriers(
+            l,
+            &[
+                transition(back0, COPY_DEST, COPY_SOURCE),
+                transition(back1, COPY_DEST, COPY_SOURCE),
+                transition(back2, COPY_DEST, COPY_SOURCE),
+            ],
+        );
+        copy_texture(l, &placed(rb, 0, 3, 2, 2, 256), &sub(back0, 0), None);
+        copy_texture(l, &placed(rb, 0x1000, 3, 1, 1, 256), &sub(back1, 0), None);
+        copy_texture(l, &placed(rb, 0x2000, 3, 1, 1, 256), &sub(back2, 0), None);
+        close(l);
+        run(&[l]);
+        let got = counts();
+        assert_eq!(got.skipped, before.skipped, "nothing refused");
+        for y in 0..2u32 {
+            let want: Vec<u32> = (0..2u32)
+                .flat_map(|x| (0..4).map(move |k| word(y, x, k)))
+                .collect();
+            assert_eq!(
+                get_words(rb_at + y as usize * 256, 8),
+                want,
+                "row {y} back from mip 0"
+            );
+        }
+        let texel = |y, x| (0..4).map(|k| word(y, x, k)).collect::<Vec<u32>>();
+        assert_eq!(get_words(rb_at + 0x1000, 4), texel(0, 1), "back from mip 1");
+        assert_eq!(
+            get_words(rb_at + 0x2000, 4),
+            texel(1, 0),
+            "back from mip 2 (partial)"
+        );
+        for o in [l, a, up, rb, src, bc, back0, back1, back2] {
+            assert_eq!(release(o), 0);
+        }
+        vvl_clean();
+    }
+
     #[test]
     fn gpu_vk_buffer_to_texture_copy_from_heap_memory() {
         const NAME: &str = "vklist::copies::tests::gpu_vk_buffer_to_texture_copy_from_heap_memory";
