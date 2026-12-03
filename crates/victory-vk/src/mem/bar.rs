@@ -312,6 +312,29 @@ mod tests {
 
     #[test]
     fn vk_gpu_bar_arenas_placed_from_title_threads_go_through_the_submitter() {
+        placed_from_title_threads(2);
+    }
+
+    /// The same, many rounds, counting the holes the driver refused (WP-M22b:
+    /// the flake's rate). `serial_` and ignored:
+    /// `-- --ignored serial_bar_placement_stress --nocapture`.
+    #[test]
+    #[ignore = "stress: prints the refusal count (WP-M22b)"]
+    fn vk_gpu_serial_bar_placement_stress() {
+        placed_from_title_threads(60);
+    }
+
+    /// Maps `place` makes per hole. After arenas are freed the driver maps the
+    /// next ones at the addresses it freed (a handful, kept aside by `place`
+    /// while it tries again) in preference to the hole left free for it, and
+    /// hands the same ones back every call: three tries ended on the third of
+    /// them, every call, for as long as those addresses were cached (WP-M22b:
+    /// "memory did not land", eight holes in a row). The hole comes up after
+    /// the cached ones are used.
+    #[cfg(windows)]
+    const TRIES: u32 = 16;
+
+    fn placed_from_title_threads(rounds: u32) {
         // Core review L9 (Neon 2.4): `place` zero-filled with Device::once on
         // the graphics queue from title threads, racing the submitter's
         // vkQueueSubmit2 (external sync). `place_on` goes through run_item.
@@ -349,7 +372,7 @@ mod tests {
                 for t in 0..4u32 {
                     let (h, pick) = (h.clone(), &pick);
                     sc.spawn(move || {
-                        for _ in 0..2 {
+                        for _ in 0..rounds {
                             let len = MIN_PLACED;
                             let b = {
                                 let _g = pick.lock().unwrap();
@@ -362,7 +385,7 @@ mod tests {
                                 // A hole the driver refuses stays reserved, so
                                 // the next search gives another one.
                                 place_in_some_hole(len as usize, 8, &mut |at| {
-                                    BarArena::place_on(d, &h, ArenaId(20 + t), at, len, 3)
+                                    BarArena::place_on(d, &h, ArenaId(20 + t), at, len, TRIES)
                                 })
                                 .expect("a BAR arena placed in one of 8 holes")
                             };
@@ -371,6 +394,13 @@ mod tests {
                                 std::slice::from_raw_parts(b.at as *const u8, len as usize)
                             };
                             assert!(cpu.iter().step_by(4096).all(|&x| x == 0), "zero-filled");
+                            // Under the same lock as the placements: the unmap
+                            // frees 32 MiB of address space, and one freed
+                            // between another thread's squeeze and its map is a
+                            // second free range for the driver to land in (WP-M22b:
+                            // the map landed beside the squeeze's spare, same
+                            // address each time, "memory did not land").
+                            let _g = pick.lock().unwrap();
                             b.destroy(d);
                         }
                     });
