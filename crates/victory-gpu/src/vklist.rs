@@ -1023,6 +1023,7 @@ impl Side {
         if let Some(record) = crate::descriptor::dsv_record(depth) {
             match target_view(b, record.resource, record.words(), true) {
                 Ok(m) => {
+                    say_depth_target("draw", &m);
                     let stencil = m.aspect.contains(vk::ImageAspectFlags::STENCIL);
                     let flags = m.flags;
                     t.depth_format = m.dxgi;
@@ -2047,6 +2048,36 @@ fn renderable(b: &Backend, format: vk::Format, depth: bool) -> bool {
 /// slice `words` describe (none: the whole texture in its own format).
 /// The view's format is the title's, through `pc_format`: the one the image
 /// was made with (`vk_tex::texture_desc`; no stand-in).
+/// r1w (runs 1148/1149: a depth clear's breadcrumb named an image the depth
+/// log never had): each depth target's image the first time it is cleared
+/// or drawn to (the first 512 images), so a breadcrumb's image is found by
+/// its handle: the texture, the image's format and usage, the view's.
+fn say_depth_target(what: &str, m: &TargetView) {
+    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<u64>>> =
+        std::sync::Mutex::new(None);
+    let raw = vk::Handle::as_raw(m.image);
+    {
+        let mut s = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let s = s.get_or_insert_with(Default::default);
+        if s.len() >= 512 || !s.insert(raw) {
+            return;
+        }
+    }
+    let t = m.tex.texture();
+    tracing::info!(
+        what,
+        texture = m.tex.texture_id().0,
+        image = format_args!("{raw:#x}"),
+        image_format = ?t.format,
+        image_dxgi = t.desc.dxgi,
+        usage = ?t.desc.usage,
+        view_format = ?m.format,
+        view_dxgi = m.dxgi,
+        extent = format_args!("{}x{}", t.desc.extent.width, t.desc.extent.height),
+        "vk: a depth target's image (r1w)"
+    );
+}
+
 fn target_view(
     b: &'static Backend,
     resource: This,
@@ -2066,7 +2097,10 @@ fn target_view(
             tracing::warn!(error = ?e, "vk: no texture for a render target");
             TargetErr::Texture
         })?;
-    let own = victory_decode::format::pc_format(plain.format);
+    // The image's own format as `vk_tex` made it (r1w: a typeless depth
+    // buffer is a depth image).
+    let own =
+        crate::vk_tex::image_dxgi(plain.flags, victory_decode::format::pc_format(plain.format));
     let w = words.unwrap_or([own, if depth { 3 } else { 4 }, 0, 0, 0, 0]);
     let dxgi = if w[0] == 0 {
         own

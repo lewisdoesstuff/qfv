@@ -2699,6 +2699,35 @@ mod tests {
     // image with it (`pc_format`, then `fmt::from_dxgi`), never another way:
     // the console's 118-120 are 45-47 in both, and no format is the image's.
     #[test]
+    fn vk_cpu_a_typeless_depth_buffer_is_a_depth_image_read_through_its_depth_plane() {
+        // r1w (runs 1148/1149): an R32_TYPELESS / R16_TYPELESS resource with the
+        // depth-stencil flag was made as a colour image (R32_SFLOAT / R16_UNORM),
+        // so its D32/D16 view and clears named a colour image and the card wrote
+        // at address 0. It is a depth image now, and its R32_FLOAT / R16_UNORM
+        // shader views read the depth plane.
+        for (typeless, depth, read) in [(39u32, 40u32, 41u32), (53, 55, 56)] {
+            let (td, _) = crate::vk_tex::texture_desc(&plain_desc(typeless, 1, 2), 0x1000)
+                .expect("a depth buffer's description");
+            assert_eq!(td.dxgi, depth, "format {typeless}");
+            assert!(
+                td.usage
+                    .contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
+            );
+            let image = fmt::from_dxgi(td.dxgi).unwrap();
+            assert!(image.aspect.contains(vk::ImageAspectFlags::DEPTH));
+            assert_eq!(
+                view_format(td.dxgi, read, false),
+                Ok((image.vk, vk::ImageAspectFlags::DEPTH)),
+                "format {typeless} read as {read}"
+            );
+            // Without the flag it stays the colour member of its family.
+            let (colour, _) =
+                crate::vk_tex::texture_desc(&plain_desc(typeless, 1, 0), 0x1000).unwrap();
+            assert_eq!(colour.dxgi, typeless);
+        }
+    }
+
+    #[test]
     fn vk_cpu_view_formats_are_the_ones_the_image_was_made_with() {
         for format in [28u32, 29, 40, 45, 53, 67, 86, 98, 115, 118, 119, 120] {
             let Ok((td, _)) = crate::vk_tex::texture_desc(&plain_desc(format, 1, 0), 0x1000) else {

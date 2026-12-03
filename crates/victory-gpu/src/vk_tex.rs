@@ -272,7 +272,7 @@ pub(crate) fn texture_desc(
     }
     // The format the host has (`fmt::from_dxgi` takes the PC number: the
     // console's 16-bit depth with stencil, 118-120, is 45-47 there).
-    let dxgi = victory_decode::format::pc_format(desc.format);
+    let dxgi = image_dxgi(desc.flags, victory_decode::format::pc_format(desc.format));
     let usage = usage_of(desc.flags, dxgi);
     let samples = |n: u32| match n {
         1 | 2 | 4 | 8 | 16 | 32 | 64 => Ok(vk::SampleCountFlags::from_raw(n)),
@@ -350,6 +350,25 @@ pub(crate) fn texture_desc(
         source,
     };
     Ok((td, why))
+}
+
+/// r1w (runs 1148/1149: a depth clear wrote at card address 0, on an image
+/// the depth log never named): the image format of a title texture. A
+/// depth-stencil resource (flag bit 1) of `R32_TYPELESS` (39) or
+/// `R16_TYPELESS` (53), the usual depth buffer that is also read as
+/// `R32_FLOAT`/`R16_UNORM`, was made in the colour member of its family
+/// (`fmt::from_dxgi`), so its D32/D16 depth view and clears named a colour
+/// image. It is made as `D32_FLOAT` (40) / `D16_UNORM` (55) instead; its
+/// shader views read the depth plane (`vkdesc::plane_of`: 40/41, 55/56).
+pub(crate) fn image_dxgi(flags: u32, dxgi: u32) -> u32 {
+    if flags & 2 == 0 {
+        return dxgi;
+    }
+    match dxgi {
+        39 => 40,
+        53 => 55,
+        _ => dxgi,
+    }
 }
 
 /// `ImageUsageFlags` for the title's resource flags: sampled unless bit 3
