@@ -3052,30 +3052,43 @@ fn note_uav_targets(roots: &[Root], shader: &Shader) {
     let Some(t) = shader.translated() else {
         return;
     };
+    static NAMES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+        std::sync::OnceLock::new();
+    let label = NAMES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(shader.hash.to_string())
+        .or_insert_with(|| match shader.program_name() {
+            Some(n) => format!("{}/{n}", shader.hash),
+            None => shader.hash.to_string(),
+        })
+        .clone();
+    let shader_hash = label.as_str();
     for u in t.used.iter().filter(|u| {
         u.kind == victory_shader::ResourceType::Uav && u.root == RootType::Table
     }) {
         let Some(Root::Table(table)) = roots.get(usize::from(u.slot)) else {
-            flip::note_uav(None, &shader.hash, "no table");
+            flip::note_uav(None, shader_hash, "no table");
             continue;
         };
         let view = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4);
         match view {
-            None => flip::note_uav(None, &shader.hash, "no record"),
+            None => flip::note_uav(None, shader_hash, "no record"),
             Some(v @ crate::descriptor::View::Unordered(..))
             | Some(v @ crate::descriptor::View::Placed(true, ..)) => {
                 match crate::vkdesc::plan(&v, |r| {
                     crate::resource::buffer_bytes(r as This).map(|(base, _)| base as u64)
                 }) {
                     crate::vkdesc::Plan::Texture { .. } => match crate::vkdesc::texture_of(&v) {
-                        Some(tex) => flip::note_uav(Some(tex.id()), &shader.hash, ""),
-                        None => flip::note_uav(None, &shader.hash, "texture not made"),
+                        Some(tex) => flip::note_uav(Some(tex.id()), shader_hash, ""),
+                        None => flip::note_uav(None, shader_hash, "texture not made"),
                     },
-                    crate::vkdesc::Plan::Null(_) => flip::note_uav(None, &shader.hash, "null"),
+                    crate::vkdesc::Plan::Null(_) => flip::note_uav(None, shader_hash, "null"),
                     _ => {}
                 }
             }
-            Some(_) => flip::note_uav(None, &shader.hash, "not a UAV record"),
+            Some(_) => flip::note_uav(None, shader_hash, "not a UAV record"),
         }
     }
 }

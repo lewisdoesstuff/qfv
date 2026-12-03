@@ -151,6 +151,21 @@ pub(crate) struct Translated {
 impl Shader {
     /// Whether its program is the one that resolves the probes' indirect
     /// light (its name is in the container).
+    /// The program's name, if its container holds one (`CS_…`, `PS_…`,
+    /// `VS_…`: the first such run of identifier bytes; diagnostics).
+    pub(crate) fn program_name(&self) -> Option<String> {
+        let c = &self.container;
+        let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        (0..c.len().saturating_sub(4)).find_map(|i| {
+            let p = &c[i..i + 3];
+            if !(p == b"CS_" || p == b"PS_" || p == b"VS_") || (i > 0 && ident(c[i - 1])) {
+                return None;
+            }
+            let end = c[i..].iter().position(|&b| !ident(b)).map_or(c.len(), |n| i + n);
+            (end - i >= 8).then(|| String::from_utf8_lossy(&c[i..end]).into_owned())
+        })
+    }
+
     pub(crate) fn resolves_light(&self) -> bool {
         *self.resolves_light.get_or_init(|| {
             self.container
