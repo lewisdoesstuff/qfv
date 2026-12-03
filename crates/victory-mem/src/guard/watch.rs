@@ -235,6 +235,13 @@ pub struct TexSourceCounters {
     pub rearmed_units: u64,
     /// Maps and unmaps that changed a page under a texture guard.
     pub remaps: u64,
+    /// Kernel writes into title memory (WP-M20e: `Engine::kernel_will_write`)
+    /// that found a guarded page, the units they opened, and the re-arms
+    /// (a texture's or a CPU watch's) that left a unit open because a write
+    /// was under way on it.
+    pub kernel_writes: u64,
+    pub kernel_units_opened: u64,
+    pub kernel_rearms_deferred: u64,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -379,6 +386,9 @@ pub(super) struct WatchSet {
     pub(super) c: CpuWatchCounters,
     /// The texture guards' running counters (gauges filled in on read).
     tc: TexSourceCounters,
+    /// Units a kernel write is under way on (WP-M20e), each with the number
+    /// of writes: the consumers' re-arms leave them open.
+    pins: HashMap<(PhysPage, u8), u32>,
 }
 
 impl WatchSet {
@@ -781,6 +791,9 @@ impl Inner {
     fn watch_chunk(&mut self, t: &mut Take) -> Option<(Vec<GuardOp>, bool)> {
         let Inner { pages, watch, .. } = self;
         let ws = &mut *watch;
+        // Units a kernel write is under way on (WP-M20e): not guarded again
+        // until it ends, or the kernel's write would fail.
+        let pins = &ws.pins;
         let w = ws.watches.get_mut(&t.id)?;
         let take = w.takes;
         let end = (t.next + CHUNK).min(t.items.len());
@@ -808,6 +821,7 @@ impl Inner {
             let guarded = pages
                 .get(&page)
                 .is_some_and(|g| g.protect == Protect::WriteGuard);
+            let pinned = !pins.is_empty() && pins.contains_key(&(page, bit.trailing_zeros() as u8));
             let mut arm = false;
             match (dirty, u.flags & HOT != 0) {
                 (true, false) => {
@@ -818,9 +832,11 @@ impl Inner {
                         1
                     };
                     u.last = take;
-                    if u.streak >= WATCH_HOT_STREAK && guarded {
-                        // Written in consecutive takes: stays open. Its
-                        // baseline hash is taken at the end of the take.
+                    if (u.streak >= WATCH_HOT_STREAK || pinned) && guarded {
+                        // Written in consecutive takes (or under a kernel
+                        // write, which it is not guarded again for): stays
+                        // open. Its baseline hash is taken at the end of the
+                        // take.
                         u.flags |= HOT | OPEN;
                         u.flags &= !HASHED;
                         u.idle = 0;
@@ -856,7 +872,11 @@ impl Inner {
                         }
                     } else {
                         u.idle += 1;
-                        if u.idle >= WATCH_IDLE_TAKES {
+                        if u.idle >= WATCH_IDLE_TAKES && pinned {
+                            // A kernel write is under way: guarded again at
+                            // a later take.
+                            u.idle = WATCH_IDLE_TAKES - 1;
+                        } else if u.idle >= WATCH_IDLE_TAKES {
                             // Quiet: guard it again, then look once more
                             // (a store may have beaten the protection). The
                             // hash it had stays to compare with.

@@ -265,6 +265,17 @@ pub trait PageBytes: Send + Sync {
     }
 }
 
+/// A kernel write into title memory under way (WP-M20e;
+/// [`Engine::kernel_will_write`]). Pass it to [`Engine::kernel_wrote`] when
+/// the write has ended, or its units stay open for good.
+#[must_use = "end it with Engine::kernel_wrote"]
+#[derive(Debug)]
+pub struct KernelWrite {
+    range: Range,
+    /// The units this write pinned: `(page, units)`.
+    pins: Vec<(PhysPage, u16)>,
+}
+
 /// A CPU watch (WP-M19): handle of one watched title range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CpuWatch(u32);
@@ -1261,6 +1272,19 @@ impl Engine {
         };
         let _p = locked(&self.protect);
         protector.protect(&self.guards.tex_remove(id));
+    }
+
+    /// STUB (tests first).
+    pub fn kernel_will_write(&self, range: Range) -> KernelWrite {
+        KernelWrite {
+            range,
+            pins: Vec::new(),
+        }
+    }
+
+    /// STUB (tests first).
+    pub fn kernel_wrote(&self, w: KernelWrite) {
+        let _ = w;
     }
 
     /// The exact counters of the texture-source guards.

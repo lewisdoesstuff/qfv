@@ -1165,6 +1165,220 @@ fn a_thousand_textures_register_and_release_without_a_trace() {
     assert!(t.os.all(pg(200), Protect::Open) && t.os.all(pg(13), Protect::Open));
 }
 
+// ---- kernel writes into guarded pages (WP-M20e) ---------------------------------
+//
+// A kernel write (`ReadFile` into a title buffer) does not fault into our
+// handler: where a unit is write-guarded it fails (ERROR_NOACCESS), and the
+// title retries it forever (run 1127: the loader stopped at 591 textures).
+// `Engine::kernel_will_write` opens the guarded units of the range before the
+// syscall and holds them open (no re-arm of a texture guard or a CPU watch
+// closes them); `kernel_wrote` after it says the bytes are there: the textures
+// over the range are marked (the write log, at every alias), the CPU watches'
+// units are dirty, a backed page's bytes are pushed.
+
+/// What the kernel does with a write of `len` bytes at `va`: it lands in each
+/// unit the OS lets it write, and **fails** where the unit is guarded.
+fn kernel_store(t: &Env, va: u64, len: u64) {
+    let mut at = va;
+    while at < va + len {
+        let base = at & !(PAGE - 1);
+        let page = t.e.pages.phys_at(base).expect("mapped");
+        let off = (at - base) as u32;
+        let unit = off / UNIT;
+        assert_eq!(
+            t.os.unit(page, unit),
+            Protect::Open,
+            "the kernel's write failed (ERROR_NOACCESS) at {at:#x}: its unit is guarded"
+        );
+        let n = (U - u64::from(off) % U).min(va + len - at);
+        t.mem.write(page, off, &vec![0xAB; n as usize]);
+        at += n;
+    }
+}
+
+/// The ReadFile of the run: open, the kernel writes, the bytes are there. The
+/// texture is marked when the write ends, not before, and its units are held
+/// open until then.
+#[test]
+fn a_kernel_write_into_a_guarded_texture_page_succeeds_and_marks_the_texture_at_its_end() {
+    let t = tenv();
+    let id = TextureId(7);
+    let src = Range::new(t.va(2, 0), 2 * PAGE);
+    t.e.textures.watch(id, src); // as `tex::create` does
+    assert!(t.e.guard_texture_source(id, &[src]));
+    let r = Range::new(t.va(2, 2) + 0x100, 3 * U); // units 2..=5
+    let w = t.e.kernel_will_write(r);
+    for u in 2..=5 {
+        assert_eq!(t.os.unit(pg(2), u), Protect::Open, "unit {u}");
+    }
+    assert_eq!(
+        t.os.unit(pg(2), 8),
+        Protect::WriteGuard,
+        "the rest is guarded"
+    );
+    assert!(
+        marks(&t.e).is_empty(),
+        "nothing is marked before the bytes are there"
+    );
+    kernel_store(&t, r.start, r.end - r.start);
+    t.e.kernel_wrote(w);
+    assert_eq!(marks(&t.e), vec![(id, r)]);
+    // The upload's re-arm closes the units again.
+    t.e.rearm_texture_source(id);
+    for u in 2..=5 {
+        assert_eq!(t.os.unit(pg(2), u), Protect::WriteGuard, "unit {u}");
+    }
+    assert_eq!(texsrc(&t).kernel_writes, 1);
+}
+
+/// A re-arm from another thread's release hook, while the syscall is under
+/// way, must not guard the units again (the kernel's write would fail); it
+/// leaves them open and counts it, and the re-arm after the write closes them.
+#[test]
+fn a_re_arm_while_a_kernel_write_is_under_way_leaves_its_units_open() {
+    let t = tenv();
+    let id = TextureId(7);
+    let src = Range::new(t.va(2, 0), PAGE);
+    t.e.textures.watch(id, src);
+    assert!(t.e.guard_texture_source(id, &[src]));
+    let r = Range::new(t.va(2, 0), 2 * U);
+    let w = t.e.kernel_will_write(r);
+    t.e.rearm_texture_source(id); // another thread's hook
+    assert_eq!(t.os.unit(pg(2), 0), Protect::Open);
+    assert_eq!(t.os.unit(pg(2), 1), Protect::Open);
+    kernel_store(&t, r.start, 2 * U);
+    t.e.kernel_wrote(w);
+    assert!(texsrc(&t).kernel_rearms_deferred >= 1);
+    assert_eq!(marks(&t.e).len(), 1);
+    t.e.rearm_texture_source(id);
+    assert_eq!(t.os.unit(pg(2), 0), Protect::WriteGuard);
+    assert_eq!(t.os.unit(pg(2), 1), Protect::WriteGuard);
+}
+
+/// Two writes on one unit: it stays open until both have ended.
+#[test]
+fn overlapping_kernel_writes_hold_a_unit_until_the_last_one_ends() {
+    let t = tenv();
+    let id = TextureId(7);
+    let src = Range::new(t.va(2, 0), PAGE);
+    t.e.textures.watch(id, src);
+    assert!(t.e.guard_texture_source(id, &[src]));
+    let a = t.e.kernel_will_write(Range::new(t.va(2, 0), 2 * U));
+    let b = t.e.kernel_will_write(Range::new(t.va(2, 1), 2 * U));
+    t.e.kernel_wrote(a);
+    t.e.rearm_texture_source(id);
+    assert_eq!(t.os.unit(pg(2), 0), Protect::WriteGuard, "only a's");
+    assert_eq!(t.os.unit(pg(2), 1), Protect::Open, "b still writes it");
+    assert_eq!(t.os.unit(pg(2), 2), Protect::Open);
+    t.e.kernel_wrote(b);
+    t.e.rearm_texture_source(id);
+    assert!(t.os.all(pg(2), Protect::WriteGuard));
+}
+
+/// A CPU watch (a descriptor heap): the kernel's write opens its unit, a take
+/// during the write does not guard it again (a unit the watch already knew
+/// stays open as a hot one), and the unit is reported once the write ends.
+#[test]
+fn a_kernel_write_into_a_cpu_watched_page_succeeds_and_is_reported_at_its_end() {
+    let t = tenv();
+    let w = t.e.watch_cpu(Range::new(t.va(2, 0), PAGE));
+    let at = t.va(2, 3);
+    t.write(at, &[1]); // an earlier store: dirty
+    let k = t.e.kernel_will_write(Range::new(at, U));
+    // A take during the write: the unit stays open.
+    assert_eq!(t.take(w), vec![unit(at)]);
+    assert_eq!(t.os.unit(pg(2), 3), Protect::Open, "not guarded again");
+    kernel_store(&t, at, U);
+    t.e.kernel_wrote(k);
+    assert_eq!(t.take(w), vec![unit(at)], "reported once it is there");
+    // And one the watch had not seen: open, then dirty at the end.
+    let at = t.va(2, 7);
+    let k = t.e.kernel_will_write(Range::new(at, U));
+    assert_eq!(
+        t.take(w),
+        vec![],
+        "nothing is dirty before the bytes are there"
+    );
+    kernel_store(&t, at, U);
+    t.e.kernel_wrote(k);
+    assert!(t.take(w).contains(&unit(at)));
+}
+
+/// A page the card backed (CPU-owned, guarded by the card path): opened for
+/// the kernel, and its bytes are pushed once the write ends.
+#[test]
+fn a_kernel_write_into_a_backed_page_is_pushed_when_it_ends() {
+    let t = tenv();
+    let plan = t.e.begin_submission(1, &[Range::new(t.va(2, 0), 4)]);
+    t.e.backed(pg(2), Backing { block: 0, page: 2 });
+    t.e.arm(&plan);
+    t.e.take_binds();
+    let r = Range::new(t.va(2, 4), U);
+    let k = t.e.kernel_will_write(r);
+    assert_eq!(t.os.unit(pg(2), 4), Protect::Open);
+    kernel_store(&t, r.start, U);
+    t.e.kernel_wrote(k);
+    let plan = t.e.begin_submission(2, &[]);
+    assert_eq!(plan.push.runs.len(), 1, "{:?}", plan.push);
+    assert_eq!(
+        (
+            plan.push.runs[0].page,
+            plan.push.runs[0].offset,
+            plan.push.runs[0].len
+        ),
+        (pg(2), 4 * UNIT, UNIT)
+    );
+}
+
+/// A page the card owns (no access): fetched back first, as a touch would,
+/// then opened for the kernel.
+#[test]
+fn a_kernel_write_into_a_card_owned_page_fetches_it_first() {
+    struct C;
+    impl crate::engine::CopyBackExec for C {
+        fn copy_back(&self, _: &crate::own::CopyBackPlan) -> bool {
+            true
+        }
+    }
+    let t = tenv();
+    t.e.set_copy_back(Box::new(C));
+    let plan = t.e.begin_submission(1, &[Range::new(t.va(2, 0), 4)]);
+    t.e.backed(pg(2), Backing { block: 0, page: 2 });
+    t.e.arm(&plan);
+    t.e.take_binds();
+    t.e.end_submission(&[Range::new(t.va(2, 0), 0x40)], GpuEpoch([1, 0, 0]));
+    assert!(t.os.all(pg(2), Protect::NoAccess));
+    let r = Range::new(t.va(2, 8), U);
+    let k = t.e.kernel_will_write(r);
+    assert_eq!(t.os.unit(pg(2), 8), Protect::Open);
+    assert_eq!(t.os.unit(pg(2), 9), Protect::WriteGuard, "fetched, guarded");
+    kernel_store(&t, r.start, U);
+    t.e.kernel_wrote(k);
+}
+
+/// Memory nothing guards (guards off, a class A texture, or just a heap
+/// buffer): the write ends by marking the textures over it, so a texture
+/// whose bytes the loader reads in is uploaded; memory with no home records
+/// nothing.
+#[test]
+fn a_kernel_write_marks_the_textures_over_unguarded_memory_and_ignores_homeless_memory() {
+    let t = tenv();
+    let id = TextureId(3);
+    t.e.textures.watch(id, Range::new(t.va(4, 0), PAGE)); // no guard
+    let r = Range::new(t.va(4, 2), 2 * U);
+    let k = t.e.kernel_will_write(r);
+    assert_eq!(t.os.unit(pg(4), 2), Protect::Open);
+    t.e.kernel_wrote(k);
+    assert_eq!(marks(&t.e), vec![(id, r)]);
+    // A buffer outside every home, and an empty write.
+    let k = t.e.kernel_will_write(Range::new(0x10_0000, 4096));
+    t.e.kernel_wrote(k);
+    let k = t.e.kernel_will_write(Range::new(t.va(4, 0), 0));
+    t.e.kernel_wrote(k);
+    let plan = t.e.begin_submission(9, &[]);
+    assert!(plan.homeless.is_empty() && plan.dirty_textures.is_empty());
+}
+
 /// Cost of the table work for 10,000 scattered units and a 460 KiB hot ring
 /// on the fake OS (no syscalls, no faults): run by hand, see xmem's test for
 /// the real numbers.
@@ -1415,6 +1629,42 @@ mod loom_tests {
             assert_eq!(t.e.guards.tracked(pg(1)), Some(Protect::WriteGuard));
             let c = t.e.texture_source_counters();
             assert_eq!((c.live, c.pages_guarded), (1, 1));
+        });
+    }
+
+    /// A kernel write (will-write, the kernel's store, wrote) racing the
+    /// consumer's rounds (the plan, the re-arm, the read): the kernel's store
+    /// never meets a guarded unit (`kernel_store` fails the test if it does:
+    /// a re-arm closed what the write needs), and the store is in a read
+    /// after one more round.
+    #[test]
+    fn loom_a_kernel_write_racing_a_re_arm_never_fails_and_is_never_lost() {
+        loom::model(|| {
+            let t = Arc::new(tenv());
+            let id = TextureId(1);
+            let at = t.va(0, 0);
+            t.e.textures.watch(id, Range::new(at, PAGE));
+            assert!(t.e.guard_texture_source(id, &[Range::new(at, PAGE)]));
+            let kernel = {
+                let t = t.clone();
+                thread::spawn(move || {
+                    let k = t.e.kernel_will_write(Range::new(at, U));
+                    kernel_store(&t, at, 1);
+                    t.e.kernel_wrote(k);
+                })
+            };
+            let round = |mirror: &mut u8| {
+                let plan = t.e.begin_submission(1, &[]);
+                if plan.dirty_textures.iter().any(|m| m.0 == id) {
+                    t.e.rearm_texture_source(id);
+                    *mirror = first_byte(&t);
+                }
+            };
+            let mut mirror = 0;
+            round(&mut mirror);
+            kernel.join().unwrap();
+            round(&mut mirror);
+            assert_eq!(mirror, 0xAB, "the kernel's bytes were never read");
         });
     }
 }
