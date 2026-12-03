@@ -867,6 +867,68 @@ pub(super) fn say_texels(name: &str, rgba: &[u8]) {
     );
 }
 
+/// `VICTORY_VK_UAV_TARGETS=1`: see `vklist::note_uav_targets`.
+pub(crate) fn uav_targets_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_UAV_TARGETS").as_deref() == Ok("1"))
+}
+
+/// Per texture id: (dispatches naming it as a UAV, last frame, a shader).
+/// Per (shader, why): UAV entries that resolved to no texture.
+#[derive(Default)]
+struct Uavs {
+    by_id: std::collections::HashMap<u64, (u64, u64, String)>,
+    missed: std::collections::HashMap<(String, &'static str), u64>,
+}
+static UAVS: Mutex<Option<Uavs>> = Mutex::new(None);
+
+pub(crate) fn note_uav(id: Option<u64>, shader: &str, why: &'static str) {
+    let frame = crate::frame::current();
+    let mut g = UAVS.lock().unwrap_or_else(|e| e.into_inner());
+    let u = g.get_or_insert_with(Default::default);
+    match id {
+        Some(id) => {
+            let e = u.by_id.entry(id).or_insert((0, 0, shader.to_string()));
+            e.0 += 1;
+            e.1 = frame;
+        }
+        None => *u.missed.entry((shader.to_string(), why)).or_insert(0) += 1,
+    }
+}
+
+/// The UAV-written textures of this frame (most dispatches first), logged,
+/// and the misses so far.
+fn uav_picks(frame: u64) -> Vec<u64> {
+    let g = UAVS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(u) = g.as_ref() else {
+        return Vec::new();
+    };
+    let mut v: Vec<(u64, u64, String)> = u
+        .by_id
+        .iter()
+        .filter(|(_, e)| e.1 + 1 >= frame)
+        .map(|(id, e)| (*id, e.0, e.2.clone()))
+        .collect();
+    v.sort_by_key(|e| std::cmp::Reverse(e.1));
+    let mut m: Vec<((String, &'static str), u64)> =
+        u.missed.iter().map(|(k, n)| (k.clone(), *n)).collect();
+    drop(g);
+    for (id, n, shader) in &v {
+        let (format, w, h) = crate::vk_tex::global()
+            .by_id(victory_mem::TextureId(*id as u32))
+            .map_or((0, 0, 0), |t| {
+                let e = extent_of(&t);
+                (t.texture().format.as_raw(), e.width, e.height)
+            });
+        tracing::info!(frame, id, dispatches = n, shader = %shader, vk_format = format, width = w, height = h, "vk: a texture this frame wrote as a UAV");
+    }
+    m.sort_by_key(|e| std::cmp::Reverse(e.1));
+    for ((shader, why), n) in m.iter().take(40) {
+        tracing::info!(frame, shader = %shader, why, entries = n, "vk: a UAV table entry that named no texture");
+    }
+    v.into_iter().map(|e| e.0).collect()
+}
+
 /// Run 1117: the presented texture reads zero though drawn into every frame.
 /// The three targets drawn most (other than it) are read back beside it as
 /// `frame-<n>-t<id>.png`, to tell a black scene from a pass that lost it.
@@ -910,7 +972,16 @@ fn capture_targets(b: &Backend, after: GpuEpoch, frame: u64, me: u64) {
                 );
             }
         }
-        v.into_iter().take(n.unwrap_or(3)).map(|e| e.0).collect()
+        let mut picks: Vec<u64> = v.into_iter().take(n.unwrap_or(3)).map(|e| e.0).collect();
+        drop(w);
+        if uav_targets_on() {
+            for id in uav_picks(frame).into_iter().take(n.unwrap_or(3)) {
+                if !picks.contains(&id) {
+                    picks.push(id);
+                }
+            }
+        }
+        picks
     };
     for id in picks {
         let Ok(tid) = u32::try_from(id) else {

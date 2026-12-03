@@ -1014,6 +1014,9 @@ impl Side {
         rec.set_pipeline(&pipe);
         record(rec);
         ambient_after(rec, &roots[1], shader);
+        if flip::uav_targets_on() {
+            note_uav_targets(&roots[1], shader);
+        }
         if watched_shader(&shader.hash) {
             keep_watched(
                 "dispatch",
@@ -3034,6 +3037,43 @@ fn ambient_after(rec: &mut Recorder, roots: &[Root], shader: &Shader) {
     });
     rec.fill_storage_u32(image.image, crate::ambient::packed(mode.level));
     AMBIENT_FILLS.fetch_add(1, Relaxed);
+}
+
+/// `VICTORY_VK_UAV_TARGETS=1` (main 12-03, run 1219: the lit target t30
+/// holds only the forward draws; the deferred lighting writes it through a
+/// UAV, which the target log does not see): each texture UAV a dispatch's
+/// tables name, resolved as the heap would, counted per texture (or per
+/// shader when it resolves to no texture).
+fn note_uav_targets(roots: &[Root], shader: &Shader) {
+    let Some(t) = shader.translated() else {
+        return;
+    };
+    for u in t.used.iter().filter(|u| {
+        u.kind == victory_shader::ResourceType::Uav && u.root == RootType::Table
+    }) {
+        let Some(Root::Table(table)) = roots.get(usize::from(u.slot)) else {
+            flip::note_uav(None, &shader.hash, "no table");
+            continue;
+        };
+        let view = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4);
+        match view {
+            None => flip::note_uav(None, &shader.hash, "no record"),
+            Some(v @ crate::descriptor::View::Unordered(..))
+            | Some(v @ crate::descriptor::View::Placed(true, ..)) => {
+                match crate::vkdesc::plan(&v, |r| {
+                    crate::resource::buffer_bytes(r as This).map(|(base, _)| base as u64)
+                }) {
+                    crate::vkdesc::Plan::Texture { .. } => match crate::vkdesc::texture_of(&v) {
+                        Some(tex) => flip::note_uav(Some(tex.id()), &shader.hash, ""),
+                        None => flip::note_uav(None, &shader.hash, "texture not made"),
+                    },
+                    crate::vkdesc::Plan::Null(_) => flip::note_uav(None, &shader.hash, "null"),
+                    _ => {}
+                }
+            }
+            Some(_) => flip::note_uav(None, &shader.hash, "not a UAV record"),
+        }
+    }
 }
 
 /// Ambient fills recorded (diagnostics).
