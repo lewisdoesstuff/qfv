@@ -139,6 +139,10 @@ pub(crate) fn log_line(reason: &str) {
         guarded_pages = guard.guarded_pages,
         claim_remapped = claim.remapped,
         claim_unbacked = claim.unbacked,
+        cb_blocks_copied = victory_vk::mem::copyback::BLOCKS_COPIED.load(Relaxed),
+        cb_blocks_left = victory_vk::mem::copyback::BLOCKS_LEFT.load(Relaxed),
+        cb_whole_pages = victory_vk::mem::copyback::WHOLE_PAGES.load(Relaxed),
+        cb_kept_runs = victory_vk::mem::copyback::KEPT_RUNS.load(Relaxed),
         "vk memory path: counters and the engine's copy-backs"
     );
 }
