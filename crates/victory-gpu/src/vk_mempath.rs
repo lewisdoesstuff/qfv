@@ -80,6 +80,9 @@ pub(crate) fn counts() -> [u64; 7] {
     std::array::from_fn(|i| COUNTS[i].load(Relaxed))
 }
 
+/// Arenas [`bind_homes`] bound.
+static BOUND_ARENAS_N: AtomicU64 = AtomicU64::new(0);
+
 /// The frame of the first directory fill (`u64::MAX`: none yet).
 static FIRST_FILL: AtomicU64 = AtomicU64::new(u64::MAX);
 
@@ -123,6 +126,7 @@ pub(crate) fn log_line(reason: &str) {
         fills = c[FILLS],
         pages = c[PAGES],
         windows = c[WINDOWS],
+        arenas_bound = BOUND_ARENAS_N.load(Relaxed),
         faults = c[FAULTS],
         named = c[NAMED],
         named_mb = c[NAMED_BYTES] >> 20,
@@ -284,7 +288,16 @@ impl State {
 /// Before a call whose shader reads title memory by address: the directory
 /// up to date with `table`, the copies' views in the heap. `None` if the
 /// buffers cannot be made (the call is then skipped).
-pub(crate) fn ready(b: &Backend, table: &Arc<AddrTable>) -> Option<Ready> {
+pub(crate) fn ready(b: &Backend, table: &mut Arc<AddrTable>) -> Option<Ready> {
+    let fresh = STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_none_or(|s| !s.seen.as_ref().is_some_and(|t| Arc::ptr_eq(t, table)));
+    if fresh {
+        // Outside the lock: the arena glue's hook imports memory.
+        bind_homes(b, table);
+    }
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_none() {
         *guard = State::new(b);
@@ -304,6 +317,31 @@ pub(crate) fn ready(b: &Backend, table: &Arc<AddrTable>) -> Option<Ready> {
         faults: s.faults.address,
         base: NULL_VIEW_SLOT,
     })
+}
+
+/// mp3b (run 1160, and the card test's red: `arena sizes [None]`): an
+/// arena gets its Vulkan object only when a view resolves into it, so a
+/// home the path reaches by address alone had no copy, its loads read 0 and
+/// its stores were dropped. Before a fill, each arena with a home and no
+/// object is bound through the resolver (the hook, once per arena), into
+/// `table`. Counted in [`BOUND_ARENAS_N`].
+fn bind_homes(b: &Backend, table: &mut Arc<AddrTable>) {
+    let mut arenas: Vec<(victory_mem::ArenaId, u64)> = Vec::new();
+    for (r, arena, _) in table.homes() {
+        if table.arena_size(arena).is_none() && !arenas.iter().any(|&(a, _)| a == arena) {
+            arenas.push((arena, r.start));
+        }
+    }
+    for (arena, at) in arenas {
+        if b.resolve(table, at, None).is_ok() {
+            BOUND_ARENAS_N.fetch_add(1, Relaxed);
+        } else {
+            tracing::debug!(
+                arena = arena.0,
+                "vk memory path: a home's arena could not be bound"
+            );
+        }
+    }
 }
 
 /// The title addresses a call's root arguments give (the D3D12 host's rule):

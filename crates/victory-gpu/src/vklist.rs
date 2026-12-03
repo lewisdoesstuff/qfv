@@ -2724,6 +2724,7 @@ impl Args<'_> {
                 return Err(Skip::MemoryPath);
             }
             Some(crate::vk_mempath::ready(self.b, snap).ok_or(Skip::MemoryPath)?)
+            // (`ready` may bind arenas into `snap`: mp3b.)
         } else {
             None
         };
