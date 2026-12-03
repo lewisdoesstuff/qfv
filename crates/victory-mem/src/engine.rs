@@ -877,6 +877,24 @@ impl Engine {
         if runs.is_empty() {
             return unbacked;
         }
+        // Main 12-03 (runs 1180/1183, Neon review): hot units are open, so
+        // the title's writes to them are logged only at the next
+        // `begin_submission`; a fetch before that copied the card's older
+        // bytes over them. Their claimed pages' hot units go to the log now,
+        // as inexact runs a copy-back keeps (`CopyBackPlan::keep`).
+        if crate::own::keep_cpu() {
+            let hot: Vec<PhysRange> = {
+                let mut carry = locked(&self.carry);
+                let (on, off): (Vec<PhysRange>, Vec<PhysRange>) = std::mem::take(&mut carry.hot)
+                    .into_iter()
+                    .partition(|r| pages.binary_search(&r.page).is_ok());
+                carry.hot = off;
+                on
+            };
+            if !hot.is_empty() {
+                self.log.record_phys(&hot, Producer::Guard);
+            }
+        }
         // A claim supersedes the runs pushed onto its pages: the copy-back
         // waits for this epoch, after this submission's pushes ran. Under
         // the same lock as the claim, so a reader sees the old owner with
