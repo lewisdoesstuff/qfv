@@ -304,8 +304,24 @@ pub(crate) fn writes_of(id: u64) -> [u64; 3] {
         .map_or([0; 3], |e| e.1)
 }
 
-/// The texture the last present showed (`VkTexture::id`; 0: none yet).
-static PRESENTED: AtomicU64 = AtomicU64::new(0);
+/// The textures the last presents showed (`VkTexture::id`; 0: none yet). A
+/// swap chain alternates its buffers (run 1133: ids 1 and 2), so the last
+/// three are kept, not only the last (r1p: a draw into the buffer this frame
+/// presents was missed when only the previous present's was kept).
+static PRESENTED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn note_presented(id: u64) {
+    if PRESENTED.iter().any(|p| p.load(Relaxed) == id) {
+        return;
+    }
+    PRESENTED[2].store(PRESENTED[1].load(Relaxed), Relaxed);
+    PRESENTED[1].store(PRESENTED[0].load(Relaxed), Relaxed);
+    PRESENTED[0].store(id, Relaxed);
+}
+
+fn was_presented(id: u64) -> bool {
+    id != 0 && PRESENTED.iter().any(|p| p.load(Relaxed) == id)
+}
 
 /// `(frame, draws logged, dispatches logged)` of the r1l picture log.
 static TABLE_LOG: Mutex<(u64, u32, u32)> = Mutex::new((0, 0, 0));
@@ -330,8 +346,7 @@ fn table_log_takes(dispatch: bool) -> bool {
 /// the texture the last present showed (24 a frame), or (r1n, run 1128: the
 /// scene target t1703 was black) any other draw (another 24 a frame).
 pub(crate) fn draw_log_wanted(targets: &[Target]) -> bool {
-    let shown = PRESENTED.load(Relaxed);
-    if shown != 0 && targets.iter().any(|t| t.id == shown) {
+    if targets.iter().any(|t| was_presented(t.id)) {
         return table_log_takes(false);
     }
     other_draw_log_takes()
@@ -559,7 +574,7 @@ pub(crate) fn present(graphics: bool, frame: u64, resource: Option<This>) {
         return;
     };
     say_writes(frame, resource, &t);
-    PRESENTED.store(t.id(), Relaxed);
+    note_presented(t.id());
     let queued = flip(b, frame, &t);
     if crate::capture::wanted(frame) {
         // A frame that was not queued is still read back, behind what the
@@ -844,6 +859,17 @@ mod tests {
 
     // vk-lead 12-02 (run 1117): a read-back's share of texels with colour and with alpha, per
     // mille; black with alpha is colourless, a colour with alpha 0 has no alpha.
+    #[test]
+    fn vk_cpu_both_swap_chain_buffers_count_as_presented() {
+        // Run 1133: buffers 1 and 2 alternate; a draw into the one this frame
+        // presents must be taken though the last present showed the other.
+        note_presented(0x7001);
+        note_presented(0x7002);
+        note_presented(0x7001);
+        assert!(was_presented(0x7001) && was_presented(0x7002));
+        assert!(!was_presented(0x7003) && !was_presented(0));
+    }
+
     #[test]
     fn vk_cpu_small_textures_decode_halves_and_floats_with_nan_and_inf() {
         // r1n: an exposure-like RGBA16F texel (1.0, NaN, +inf, 0) and an RGBA32F one.

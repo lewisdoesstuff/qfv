@@ -849,7 +849,7 @@ impl Side {
         rec.set_pipeline(&pipe);
         record(rec);
         if watched_shader(&shader.hash) {
-            keep_watched("dispatch", shader, &roots[1], heaps);
+            keep_watched("dispatch", std::slice::from_ref(shader), &roots[1], heaps);
         }
         if flip::dispatch_log_wanted() {
             say_tables(
@@ -1197,6 +1197,11 @@ impl Side {
             Draw::Indirect(call) => call.record(rec),
         }
         flip::note_draw(&targets.notes);
+        // r1p: draws too (run 1133: the faulting d126bcae5d5d8d26 is a pixel
+        // shader, and r1o watched dispatches only).
+        if shaders.iter().any(|s| watched_shader(&s.hash)) {
+            keep_watched("draw", shaders, &roots[0], heaps);
+        }
         if flip::draw_log_wanted(&targets.notes) {
             let ids: Vec<u64> = targets.notes.iter().map(|t| t.id).collect();
             say_tables("draw", &ids, &shaders, &roots[0], heaps);
@@ -1230,7 +1235,7 @@ static WATCHED: std::sync::Mutex<std::collections::VecDeque<String>> =
 
 fn keep_watched(
     what: &str,
-    shader: &Arc<crate::pipeline::Shader>,
+    shaders: &[Arc<crate::pipeline::Shader>],
     roots: &[Root],
     heaps: &[usize; 2],
 ) {
@@ -1251,11 +1256,12 @@ fn keep_watched(
         }));
     });
     let n = SEEN.fetch_add(1, Relaxed);
+    let hashes: Vec<&str> = shaders.iter().map(|s| s.hash.as_str()).collect();
     let text = format!(
-        "  {what} {} (call {n}, frame {}):{}",
-        shader.hash,
+        "  {what} {hashes:?} (call {n}, frame {}):{}{}",
         crate::frame::current(),
-        tables_text(roots, heaps, false)
+        roots_text(roots),
+        tables_text(roots, heaps, false, true)
     );
     if n < 8 {
         tracing::info!("vk: a watched shader's call (r1o):\n{text}");
@@ -1267,10 +1273,46 @@ fn keep_watched(
     q.push_back(text);
 }
 
+/// r1p: the root array's views and constants in words: a root view's title
+/// address, its home's class and the card address it resolves to.
+fn roots_text(roots: &[Root]) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let b = crate::backend::vk();
+    for (r, root) in roots.iter().enumerate() {
+        match *root {
+            Root::View(address) => {
+                let (class, card) = match b {
+                    Some(b) => {
+                        let mut snap = b.addr();
+                        let card = b.resolve(&mut snap, address, None).map_or_else(
+                            |m| format!("miss {m:?}"),
+                            |r| format!("card {:#x} room {:#x}", r.address, r.room),
+                        );
+                        (format!("{:?}", b.engine.home_class(address)), card)
+                    }
+                    None => (String::new(), String::new()),
+                };
+                let _ = write!(
+                    out,
+                    "\n    root {r} view at title {address:#x} ({class}) -> {card}"
+                );
+            }
+            Root::Table(_) => {}
+            ref other => {
+                let _ = write!(out, "\n    root {r} {other:?}");
+            }
+        }
+    }
+    out
+}
+
 /// The text of `roots`' descriptor tables (the first 6, 8 slots each), then
 /// the other live textures at the same source addresses; `small` notes the
-/// small textures for the capture's read-back.
-fn tables_text(roots: &[Root], heaps: &[usize; 2], small: bool) -> String {
+/// small textures for the capture's read-back; `raw` adds each slot's 16
+/// descriptor bytes as the card reads them (r1p: run 1133's read at
+/// 0x6d675000 lay 1.2 GiB from any object, a garbage descriptor's look).
+fn tables_text(roots: &[Root], heaps: &[usize; 2], small: bool, raw: bool) -> String {
     use std::fmt::Write;
     let mut out = String::new();
     let mut sources = Vec::new();
@@ -1291,6 +1333,11 @@ fn tables_text(roots: &[Root], heaps: &[usize; 2], small: bool) -> String {
         for slot in base..base.saturating_add(8) {
             let (text, at, t) = crate::vkdesc::slot_text(slot);
             let _ = write!(out, "\n      {text}");
+            if raw && let Some(bytes) = crate::backend::vk().and_then(|b| b.heap.slot_bytes(slot)) {
+                let lo = u64::from_le_bytes(bytes[..8].try_into().unwrap_or([0; 8]));
+                let hi = u64::from_le_bytes(bytes[8..].try_into().unwrap_or([0; 8]));
+                let _ = write!(out, " [bytes {lo:#018x} {hi:#018x}]");
+            }
             if small && let Some(t) = t {
                 flip::note_small(&t);
             }
@@ -1328,46 +1375,8 @@ fn say_tables(
     roots: &[Root],
     heaps: &[usize; 2],
 ) {
-    use std::fmt::Write;
-    let mut out = String::new();
-    let mut sources = Vec::new();
-    for (r, root) in roots.iter().enumerate() {
-        let Root::Table(handle) = *root else {
-            continue;
-        };
-        let Some(base) = heaps
-            .iter()
-            .filter(|&&h| h != 0)
-            .map(|&h| crate::descriptor::heap(h as This))
-            .filter(|h| !h.samplers())
-            .find_map(|h| h.index(handle))
-        else {
-            continue;
-        };
-        let _ = write!(out, "\n    root {r} table at slot {base}:");
-        for slot in base..base.saturating_add(8) {
-            let (text, at, t) = crate::vkdesc::slot_text(slot);
-            let _ = write!(out, "\n      {text}");
-            if let Some(t) = t {
-                flip::note_small(&t);
-            }
-            if at != 0 && !sources.contains(&at) {
-                sources.push(at);
-            }
-        }
-        if out.matches("root ").count() >= 6 {
-            break;
-        }
-    }
-    for at in sources {
-        let same = crate::vk_tex::global().at_source(at);
-        if same.len() > 1 {
-            let _ = write!(out, "\n    {} textures at {at:#x}:", same.len());
-            for t in same {
-                let _ = write!(out, "\n      {}", crate::vkdesc::texture_text(&t));
-            }
-        }
-    }
+    // r1p: the root views and each slot's raw descriptor bytes too.
+    let out = roots_text(roots) + &tables_text(roots, heaps, true, true);
     let hashes: Vec<&str> = shaders.iter().map(|s| s.hash.as_str()).collect();
     tracing::info!(
         frame = crate::frame::current(),
