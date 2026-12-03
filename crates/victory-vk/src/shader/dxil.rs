@@ -196,8 +196,10 @@ impl RootLayout {
         } = self;
         // /2: push padding and static samplers in the sampler heap (task 2).
         // /3: bounded root views (D3).
-        let mut out = b"RootLayout/3".to_vec();
+        // /4: typed heap buffers read the texel array (r1v), with the switch.
+        let mut out = b"RootLayout/4".to_vec();
         let mut put = |w: u32| out.extend_from_slice(&w.to_le_bytes());
+        put(u32::from(crate::desc::texel_array()));
         put(*user_data_words);
         put(*push_base);
         put(root_views.len() as u32);
@@ -340,6 +342,8 @@ const _: () = assert!(size_of::<VkBinding>() == 24);
 const _: () = assert!(size_of::<CbvVkBinding>() == 28);
 const _: () = assert!(size_of::<D3dBinding>() == 28);
 
+/// dxil-spirv's `DXIL_SPV_RESOURCE_KIND_TYPED_BUFFER`.
+const KIND_TYPED_BUFFER: u32 = 10;
 const KIND_RAW: u32 = 11;
 const KIND_STRUCTURED: u32 = 12;
 const KIND_AS: u32 = 16;
@@ -701,7 +705,7 @@ fn heap_binding(set: u32, b: &D3dBinding, ssbo: bool) -> VkBinding {
     let buffer = matches!(b.kind, KIND_RAW | KIND_STRUCTURED);
     VkBinding {
         set,
-        binding: 0,
+        binding: heap_binding_index(set, b.kind, crate::desc::texel_array()),
         root_constant_index: 0,
         bindless: Bindless {
             heap_root_offset: 0,
@@ -712,6 +716,17 @@ fn heap_binding(set: u32, b: &D3dBinding, ssbo: bool) -> VkBinding {
         } else {
             DESC_IDENTITY
         },
+    }
+}
+
+/// r1v: a typed buffer of the view heap reads the texel array
+/// ([`crate::desc::TEXEL_BINDING`]) at the same index; everything else, and
+/// the sampler heap, binding 0.
+fn heap_binding_index(set: u32, kind: u32, texel_array: bool) -> u32 {
+    if set == HEAP_SET && kind == KIND_TYPED_BUFFER && texel_array {
+        crate::desc::TEXEL_BINDING
+    } else {
+        0
     }
 }
 
@@ -1035,8 +1050,28 @@ mod tests {
     #[test]
     fn vk_cpu_root_layout_key_changes_with_the_binding_model() {
         // Translations cached under an older binding model must miss: /2 the
-        // set-2 static samplers, /3 bounded root views in set 2 (D3).
+        // set-2 static samplers, /3 bounded root views in set 2 (D3), /4 typed heap
+        // buffers in the texel array (r1v).
         let k = RootLayout::default().key_bytes();
-        assert!(k.starts_with(b"RootLayout/3"));
+        assert!(k.starts_with(b"RootLayout/4"));
+    }
+
+    #[test]
+    fn vk_cpu_a_typed_heap_buffer_reads_the_texel_array_and_nothing_else_does() {
+        // r1v (run 1142): raw and structured heap buffers, textures and the sampler
+        // heap stay at binding 0; a typed buffer of the view heap reads binding 1.
+        use crate::desc::TEXEL_BINDING;
+        assert_eq!(
+            heap_binding_index(HEAP_SET, KIND_TYPED_BUFFER, true),
+            TEXEL_BINDING
+        );
+        assert_eq!(heap_binding_index(HEAP_SET, KIND_TYPED_BUFFER, false), 0);
+        for kind in [KIND_RAW, KIND_STRUCTURED, KIND_AS, 2, 4] {
+            assert_eq!(heap_binding_index(HEAP_SET, kind, true), 0, "kind {kind}");
+        }
+        assert_eq!(
+            heap_binding_index(SAMPLER_HEAP_SET, KIND_TYPED_BUFFER, true),
+            0
+        );
     }
 }
