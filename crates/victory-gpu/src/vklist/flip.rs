@@ -730,7 +730,11 @@ pub(super) fn texel_bytes(format: vk::Format) -> Option<u32> {
         | F::R8G8B8A8_SRGB
         | F::B8G8R8A8_UNORM
         | F::B8G8R8A8_SRGB
-        | F::A2B10G10R10_UNORM_PACK32 => Some(4),
+        | F::A2B10G10R10_UNORM_PACK32
+        | F::B10G11R11_UFLOAT_PACK32
+        | F::R16G16_SFLOAT
+        | F::R32_SFLOAT => Some(4),
+        F::R16_SFLOAT => Some(2),
         F::R16G16B16A16_SFLOAT => Some(8),
         _ => None,
     }
@@ -779,6 +783,42 @@ pub(super) fn to_rgba8(format: vk::Format, bytes: &[u8]) -> Option<Vec<u8>> {
                     ten(20) as u8,
                     ((v >> 30) * 85) as u8,
                 ]
+            })
+            .collect(),
+        // Main 12-03 (run 1222: the lighting's half-res buffers are B10G11R11).
+        F::B10G11R11_UFLOAT_PACK32 => texels
+            .flat_map(|t| {
+                let v = u32::from_le_bytes([t[0], t[1], t[2], t[3]]);
+                // An unsigned small float: `bits` of mantissa, 5 of exponent.
+                let small = |x: u32, bits: u32| {
+                    let (e, m) = ((x >> bits) & 31, (x & ((1 << bits) - 1)) as f32);
+                    let one = (1u32 << bits) as f32;
+                    let f = match e {
+                        0 => m / one * 2f32.powi(-14),
+                        31 => f32::INFINITY,
+                        e => (1.0 + m / one) * 2f32.powi(e as i32 - 15),
+                    };
+                    unorm8(f)
+                };
+                [small(v & 0x7ff, 6), small((v >> 11) & 0x7ff, 6), small(v >> 22, 5), 255]
+            })
+            .collect(),
+        F::R16_SFLOAT => texels
+            .flat_map(|t| {
+                let c = unorm8(half_to_f32(u16::from_le_bytes([t[0], t[1]])));
+                [c, c, c, 255]
+            })
+            .collect(),
+        F::R16G16_SFLOAT => texels
+            .flat_map(|t| {
+                let c = |i: usize| unorm8(half_to_f32(u16::from_le_bytes([t[2 * i], t[2 * i + 1]])));
+                [c(0), c(1), 0, 255]
+            })
+            .collect(),
+        F::R32_SFLOAT => texels
+            .flat_map(|t| {
+                let c = unorm8(f32::from_le_bytes([t[0], t[1], t[2], t[3]]));
+                [c, c, c, 255]
             })
             .collect(),
         F::R16G16B16A16_SFLOAT => texels
