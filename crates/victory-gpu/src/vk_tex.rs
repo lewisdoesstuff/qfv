@@ -2525,12 +2525,15 @@ fn source_tick(t: &Textures) {
     );
 }
 
-/// `VICTORY_VK_TEX_GUARDS=0`: class B texture sources are not write-guarded
-/// (WP-M20b's guards off; an A/B switch for run 1128's logo stall). On by
-/// default.
+/// `VICTORY_VK_TEX_GUARDS=1`: class B texture sources are write-guarded
+/// (WP-M20b). **Off by default** since runs 1130/1131: with the guards on the
+/// title's loading stalls at the logo (591 class B textures, against 38,774
+/// with them off), so a writer to guarded texture pages blocks; on again
+/// once that is found. Tests keep them on (`cfg(test)`), so the mechanism stays
+/// covered.
 pub(crate) fn source_guards_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_VK_TEX_GUARDS").map_or(true, |v| v != "0"))
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_TEX_GUARDS").map_or(cfg!(test), |v| v == "1"))
 }
 
 /// `VICTORY_VK_INITIAL_MARK=0`: a new texture's source is not marked for its
