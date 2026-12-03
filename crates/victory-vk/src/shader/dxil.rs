@@ -366,6 +366,48 @@ const OPT_BARYCENTRIC_KHR: u32 = 21;
 const OPT_DENORM_PRESERVE_SUPPORT: u32 = 26;
 const OPT_SUBGROUP_PROPERTIES: u32 = 34;
 const OPT_COMPUTE_SHADER_DERIVATIVES: u32 = 40;
+const OPT_INVARIANT_POSITION: u32 = 19;
+const OPT_SSBO_ADDRESSING_BEHAVIOR: u32 = 52;
+const OPT_CONSERVATIVE_SSBO_VECTORIZATION: u32 = 56;
+
+/// The options vkd3d-proton sets that we did not (main 12-03, the options
+/// review `vk/REVIEW-dxil-spirv-options-1203.md`), by dxil-spirv option
+/// number: `VICTORY_VK_DXS_EXTRA`, a comma list (default `56,19,52`; empty
+/// for none). 56 conservative SSBO vectorisation (vkd3d-proton on NVIDIA: no
+/// vector loads that assume a 16-aligned base), 19 invariant position (the
+/// depth of a pass and its prepass agree), 52 SSBO and raw access chain
+/// offsets wrap at 32 bits before robustness. The set keys the SPIR-V cache
+/// ([`extra_options_key`]).
+pub fn extra_options() -> &'static [u32] {
+    static SET: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    SET.get_or_init(|| {
+        let v = std::env::var("VICTORY_VK_DXS_EXTRA").unwrap_or_else(|_| "56,19,52".into());
+        let mut set: Vec<u32> = v
+            .split(',')
+            .filter_map(|s| s.trim().parse().ok())
+            .filter(|n| {
+                matches!(
+                    *n,
+                    OPT_INVARIANT_POSITION
+                        | OPT_SSBO_ADDRESSING_BEHAVIOR
+                        | OPT_CONSERVATIVE_SSBO_VECTORIZATION
+                )
+            })
+            .collect();
+        set.sort_unstable();
+        set.dedup();
+        set
+    })
+}
+
+/// [`extra_options`] for the cache key: `extra=19,52,56`.
+pub fn extra_options_key() -> &'static str {
+    static KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| {
+        let v: Vec<String> = extra_options().iter().map(u32::to_string).collect();
+        format!("extra={}", v.join(","))
+    })
+}
 
 #[repr(C)]
 struct OptBool {
@@ -561,6 +603,21 @@ impl Library {
             for o in &opts_bool {
                 if (a.option)(conv, (o as *const OptBool).cast()) != 0 {
                     failed.get_or_insert(o.ty);
+                }
+            }
+            for &ty in extra_options() {
+                let r = match ty {
+                    OPT_SSBO_ADDRESSING_BEHAVIOR => {
+                        let o = OptBool2 { ty, a: 1, b: 1 };
+                        (a.option)(conv, (&raw const o).cast())
+                    }
+                    _ => {
+                        let o = OptBool { ty, value: 1 };
+                        (a.option)(conv, (&raw const o).cast())
+                    }
+                };
+                if r != 0 {
+                    failed.get_or_insert(ty);
                 }
             }
             let scalar = OptBool2 {

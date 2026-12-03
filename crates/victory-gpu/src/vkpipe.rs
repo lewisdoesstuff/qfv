@@ -763,7 +763,14 @@ fn convert(
     // The device facts of M0 (the target's defaults); vk-lead owns the
     // device-derived target (none in the backend yet).
     let target = TARGET.get_or_init(Target::default);
-    let key = Key::new(dxil, stage, root, target, CONVERTER_REV);
+    static REV: OnceLock<String> = OnceLock::new();
+    let rev = REV.get_or_init(|| {
+        format!(
+            "{CONVERTER_REV} {}",
+            victory_vk::shader::dxil::extra_options_key()
+        )
+    });
+    let key = Key::new(dxil, stage, root, target, rev);
     if let Some(s) = b.cache.get(&key) {
         return Ok((s, key.0));
     }
