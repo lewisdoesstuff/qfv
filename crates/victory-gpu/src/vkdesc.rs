@@ -3425,14 +3425,16 @@ mod tests {
         assert_eq!(b.heap.title_of(50), None);
 
         // The watch reports the slot's unit (and a range past the heap's end,
-        // which is cut): mirrored.
+        // which is cut): mirrored by the queue's Execute, as the title's
+        // lists are submitted (run 1119: nothing called the sync under vk).
         let slot_at = views.handle(50) as u64;
         INJECTED_CPU_WRITES.lock().unwrap().extend([
             Range::new(slot_at & !0xfff, 0x1000),
             Range::new(base as u64 + 256 * 32, 0x1000),
         ]);
+        let q = crate::queue::for_tests::queue(0);
         let before = counts();
-        crate::descriptor::sync_heaps();
+        crate::queue::for_tests::execute_lists(q, &[]);
         let got = since(before);
         assert_eq!((got.raw_slots, got.written), (1, 1), "{got:?}");
         assert_eq!(b.heap.title_of(50), range(data, 256));
@@ -3446,6 +3448,7 @@ mod tests {
         crate::descriptor::sync_heaps();
         assert_eq!(since(before).raw_slots, 0);
 
+        assert_eq!(release(q), 0);
         drop((views, cpu));
         victory_vk::platform::host_free(mem);
         vvl_clean();

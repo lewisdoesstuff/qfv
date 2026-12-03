@@ -95,6 +95,46 @@ pub(crate) mod values;
 /// compile that is itself slow.
 const TICKET_LIMIT: Duration = Duration::from_secs(5);
 
+/// A title thread's pipeline waits: at most [`WAIT_BUDGET`] in any
+/// [`WAIT_WINDOW`], then a draw whose pipeline is not ready is skipped (run
+/// 1119: a title thread waited 1-2.5 s per draw, back to back, until the
+/// title's 30 s heartbeat watchdog took the process down).
+const WAIT_WINDOW: Duration = Duration::from_secs(10);
+const WAIT_BUDGET: Duration = Duration::from_secs(3);
+
+/// What one title thread has waited in its current window.
+#[derive(Clone, Copy, Debug)]
+struct WaitBudget {
+    window_start: Instant,
+    spent: Duration,
+}
+
+impl WaitBudget {
+    fn new(now: Instant) -> WaitBudget {
+        WaitBudget {
+            window_start: now,
+            spent: Duration::ZERO,
+        }
+    }
+
+    /// How long a wait starting `now` may last (a new window starts every
+    /// [`WAIT_WINDOW`]): what the window has left, at most [`TICKET_LIMIT`].
+    fn allowed(&mut self, now: Instant) -> Duration {
+        if now.duration_since(self.window_start) >= WAIT_WINDOW {
+            *self = WaitBudget::new(now);
+        }
+        WAIT_BUDGET.saturating_sub(self.spent).min(TICKET_LIMIT)
+    }
+
+    fn spend(&mut self, d: Duration) {
+        self.spent += d;
+    }
+}
+
+thread_local! {
+    static BUDGET: std::cell::Cell<Option<WaitBudget>> = const { std::cell::Cell::new(None) };
+}
+
 /// The first title root slot that is the host's: slots from here up are
 /// ours (`victory_shader::emit`: `ROOT_CBV0` 224, the strides table 255, the
 /// memory directory 254, ...), no title root parameter.
@@ -137,9 +177,12 @@ pub(crate) enum Skip {
     /// A bound target's format is one the card cannot render to
     /// (`unrenderable_target`).
     UnrenderableTarget,
+    /// The pipeline is not made yet and the title thread has used its wait
+    /// budget ([`WaitBudget`]).
+    NotReady,
 }
 
-const SKIPS: usize = 10;
+const SKIPS: usize = 11;
 const SKIP_NAMES: [&str; SKIPS] = [
     "no vk pipeline set",
     "pipeline refused",
@@ -151,6 +194,7 @@ const SKIP_NAMES: [&str; SKIPS] = [
     "topology not supported",
     "vertex or index buffer missing",
     "unrenderable_target",
+    "pipeline not ready (wait budget)",
 ];
 
 /// What the list side did since the process began.
@@ -781,6 +825,10 @@ impl Side {
                 skip(Skip::Refused, &why);
                 return;
             }
+            Err(Wait::Busy) => {
+                skip(Skip::NotReady, "its pipeline is still being made");
+                return;
+            }
             Err(Wait::TimedOut(why)) => {
                 tracing::error!(%why, "vk: a recording fails");
                 *failed = Some(why);
@@ -1037,6 +1085,10 @@ impl Side {
             Ok(p) => p,
             Err(Wait::Failed(why)) => {
                 skip(Skip::Refused, &why);
+                return;
+            }
+            Err(Wait::Busy) => {
+                skip(Skip::NotReady, "its pipeline is still being made");
                 return;
             }
             Err(Wait::TimedOut(why)) => {
@@ -1629,15 +1681,33 @@ impl Args<'_> {
 
 /// Why a ticket gave no pipeline.
 enum Wait {
+    /// Not made within the thread's wait budget: the draw is skipped, the
+    /// recording goes on.
+    Busy,
     /// The pool made none: the pipeline is refused.
     Failed(String),
     /// It did not come in time: the recording fails.
     TimedOut(String),
 }
 
-/// The pipeline of `ticket`, waited for up to [`TICKET_LIMIT`].
+/// The pipeline of `ticket`, waited for up to [`TICKET_LIMIT`] and within
+/// the thread's [`WaitBudget`].
 fn wait_ticket(b: &Backend, ticket: Ticket) -> Result<Pipeline, Wait> {
     let start = Instant::now();
+    let mut budget = BUDGET.get().unwrap_or_else(|| WaitBudget::new(start));
+    let limit = budget.allowed(start);
+    let r = wait_ticket_for(b, ticket, start, limit);
+    budget.spend(start.elapsed());
+    BUDGET.set(Some(budget));
+    r
+}
+
+fn wait_ticket_for(
+    b: &Backend,
+    ticket: Ticket,
+    start: Instant,
+    limit: Duration,
+) -> Result<Pipeline, Wait> {
     let mut waited = false;
     // Where the hurried ticket stood in the queue (main 12-02: a wait over
     // 1 s is logged with it, to judge hurrying against deferring the draw).
@@ -1675,6 +1745,11 @@ fn wait_ticket(b: &Backend, ticket: Ticket) -> Result<Pipeline, Wait> {
                         queued_at = ?place,
                         "vk: a recording has waited 1 s for a pipeline (a title thread)"
                     );
+                }
+                if limit < TICKET_LIMIT && start.elapsed() >= limit {
+                    // The thread's budget, not the ticket's limit: the draw
+                    // goes, the recording stays (the job stays hurried).
+                    return Err(Wait::Busy);
                 }
                 if start.elapsed() >= TICKET_LIMIT {
                     count(C::Waits, 1);
@@ -2080,6 +2155,31 @@ mod tests {
 
     // P5, vk-lead 12-02: a root view is named to the recorder by its place among the stage's
     // root views (`RootLayout::root_views`, ordered by register then kind), not by its root slot.
+    #[test]
+    fn vk_cpu_a_title_threads_waits_stay_within_its_budget() {
+        // vk-lead 12-02 (run 1119): a thread may wait WAIT_BUDGET per WAIT_WINDOW in all, at
+        // most TICKET_LIMIT at once; a new window gives the budget back.
+        let t0 = Instant::now();
+        let mut b = WaitBudget::new(t0);
+        assert_eq!(b.allowed(t0), WAIT_BUDGET);
+        b.spend(Duration::from_millis(2500));
+        assert_eq!(
+            b.allowed(t0 + Duration::from_secs(3)),
+            Duration::from_millis(500)
+        );
+        b.spend(Duration::from_millis(700));
+        assert_eq!(
+            b.allowed(t0 + Duration::from_secs(4)),
+            Duration::ZERO,
+            "spent"
+        );
+        assert_eq!(b.allowed(t0 + WAIT_WINDOW), WAIT_BUDGET, "a new window");
+        assert!(
+            WAIT_BUDGET * 3 < Duration::from_secs(30),
+            "far inside the title's watchdog"
+        );
+    }
+
     #[test]
     fn vk_cpu_view_index_is_the_place_among_the_root_views() {
         let layout = RootLayout::for_title(&[1], &[3, 5], &[2], 4, true);

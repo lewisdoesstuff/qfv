@@ -1488,6 +1488,12 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if !this.is_null()
         && let Some(vk) = &queue(this).vk
     {
+        // The descriptor records the title wrote into its heaps as bytes,
+        // before the lists that index them are submitted (H08). The D3D12
+        // host does this in its submission, which vk never reaches (run 1119:
+        // the CPU watch faulted 9,696 times and was never taken).
+        #[cfg(windows)]
+        crate::descriptor::sync_heaps();
         crate::vkq::execute_on(vk, count, lists);
         return;
     }
