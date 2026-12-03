@@ -979,7 +979,7 @@ fn capture_programs() -> &'static [String] {
 fn uav_picks(frame: u64) -> (Vec<u64>, Vec<u64>) {
     let g = UAVS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(u) = g.as_ref() else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let mut v: Vec<(u64, u64, String)> = u
         .by_id
