@@ -1653,18 +1653,22 @@ mod loom_tests {
                     t.e.kernel_wrote(k);
                 })
             };
-            let round = |mirror: &mut u8| {
-                let plan = t.e.begin_submission(1, &[]);
-                if plan.dirty_textures.iter().any(|m| m.0 == id) {
-                    t.e.rearm_texture_source(id);
-                    *mirror = first_byte(&t);
-                }
-            };
-            let mut mirror = 0;
-            round(&mut mirror);
+            // Another thread's release hook re-arms the texture meanwhile (it
+            // had an earlier mark): the kernel's store must still land.
+            t.e.rearm_texture_source(id);
             kernel.join().unwrap();
-            round(&mut mirror);
-            assert_eq!(mirror, 0xAB, "the kernel's bytes were never read");
+            // The write is announced: the plan after it names the texture
+            // (one drain, after the join: a second drain racing the record is
+            // a shape loom's thread-exit bookkeeping of the log does not
+            // model deterministically), the re-arm then closes the unit, and
+            // the read after it holds the kernel's byte.
+            assert!(
+                t.e.drain_dirty_textures().iter().any(|m| m.0 == id),
+                "the kernel's write was never announced"
+            );
+            t.e.rearm_texture_source(id);
+            assert_eq!(t.os.unit(pg(0), 0), Protect::WriteGuard);
+            assert_eq!(first_byte(&t), 0xAB, "the kernel's bytes were never read");
         });
     }
 }

@@ -564,10 +564,78 @@ pub extern "system" fn ReadFile(
     read: *mut u32,
     overlapped: *mut c_void,
 ) -> i32 {
-    let _writing = victory_gpu::kernel_will_write(buffer as usize, len as usize);
-    host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
+    let writing = victory_gpu::kernel_will_write(buffer as usize, len as usize);
+    let done = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
         file, buffer, len, read, overlapped,
-    )
+    );
+    // An overlapped read that returned pending: the kernel writes the buffer
+    // after this returns, so the write (its guards held open, its bytes not
+    // yet announced to the vk engine) goes on until the read completes.
+    keep_if_pending(writing, done != 0, overlapped as usize);
+    done
+}
+
+/// For a kernel read that may finish after the call: keeps the vk engine's
+/// side of `writing` until the `OVERLAPPED` at `overlapped` completes, if the
+/// call returned `ERROR_IO_PENDING` (`ok`: it did not fail). The calling
+/// thread's last error is the host call's, as the title reads it.
+fn keep_if_pending(writing: victory_gpu::KernelWrite, ok: bool, overlapped: usize) {
+    use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, SetLastError};
+    let error = std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32;
+    if overlapped != 0 && (ok || error == ERROR_IO_PENDING) {
+        writing.keep_until_complete(overlapped);
+    } else {
+        drop(writing);
+    }
+    // SAFETY: sets this thread's last error.
+    unsafe { SetLastError(error) };
+}
+
+/// `ReadFileEx`: always asynchronous (the completion routine runs in an
+/// alertable wait), so the write is kept until the read completes.
+pub extern "system" fn ReadFileEx(
+    file: *mut c_void,
+    buffer: *mut u8,
+    len: u32,
+    overlapped: *mut c_void,
+    routine: *mut c_void,
+) -> i32 {
+    let writing = victory_gpu::kernel_will_write_vk(buffer as usize, len as usize);
+    let done = host!("kernel32.dll", "ReadFileEx": extern "system" fn(*mut c_void, *mut u8, u32, *mut c_void, *mut c_void) -> i32)(
+        file, buffer, len, overlapped, routine,
+    );
+    keep_if_pending(writing, done != 0, overlapped as usize);
+    done
+}
+
+/// `ReadFileScatter`: the kernel writes each of the page-sized `segments`
+/// (their addresses, null-terminated) after the call returns, so the write is
+/// kept until the read completes.
+pub extern "system" fn ReadFileScatter(
+    file: *mut c_void,
+    segments: *const u64,
+    len: u32,
+    reserved: *mut u32,
+    overlapped: *mut c_void,
+) -> i32 {
+    const SEGMENT: usize = 4096;
+    let count = (len as usize).div_ceil(SEGMENT);
+    let addresses: Vec<usize> = if segments.is_null() {
+        Vec::new()
+    } else {
+        // SAFETY: the caller's array holds one address a segment (and a
+        // terminating null), `count` of them.
+        unsafe { std::slice::from_raw_parts(segments, count) }
+            .iter()
+            .map(|&a| a as usize)
+            .collect()
+    };
+    let writing = victory_gpu::kernel_will_write_scatter(&addresses, SEGMENT, len as usize);
+    let done = host!("kernel32.dll", "ReadFileScatter": extern "system" fn(*mut c_void, *const u64, u32, *mut u32, *mut c_void) -> i32)(
+        file, segments, len, reserved, overlapped,
+    );
+    keep_if_pending(writing, done != 0, overlapped as usize);
+    done
 }
 
 /// The host CRT reads large requests straight into the caller's buffer
@@ -750,6 +818,8 @@ pub(crate) fn module() -> HleModule {
         ],
         exports: vec![
             hle_export!(ReadFile),
+            hle_export!(ReadFileEx),
+            hle_export!(ReadFileScatter),
             hle_export!(fread),
             hle_export!(CreateFileW),
             hle_export!(CreateFileA),

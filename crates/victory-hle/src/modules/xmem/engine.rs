@@ -1774,6 +1774,103 @@ mod tests {
         release_views(&pages, &[a, b]);
     }
 
+    /// A file of `n` bytes of `v`, and the file opened for reading (a real
+    /// `ReadFile` is the kernel writing the caller's buffer).
+    fn file_of(n: usize, v: u8) -> (tempfile::TempDir, std::fs::File) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.bin");
+        std::fs::write(&path, vec![v; n]).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        (dir, file)
+    }
+
+    /// The loader stall (run 1127), on real views: the title's `ReadFile` into
+    /// a guarded page. Without the engine's announcement the kernel's write
+    /// fails (it does not fault into the handler) and the title retries it
+    /// forever; with it the read succeeds, the texture over the bytes is
+    /// marked only once they are there, and the next upload's re-arm guards
+    /// the units again. Also for a page a CPU watch guards.
+    #[test]
+    fn serial_a_readfile_into_a_guarded_page_fails_unannounced_and_succeeds_announced() {
+        use std::io::Read;
+        use victory_mem::{ArenaId, Class, Home, Kind};
+        let (pages, at) = pages_and_views(4, 1);
+        let a = at[0] as usize;
+        let engine = Arc::new(Engine::new(Range::new(a as u64, (4 * PAGE) as u64)));
+        engine.edit_ranges(|t| {
+            t.insert(
+                Range::new(a as u64, (4 * PAGE) as u64),
+                Home {
+                    class: Class::Section,
+                    kind: Kind::CardOnly,
+                    arena: ArenaId(1),
+                    offset: 0,
+                },
+            )
+            .unwrap()
+        });
+        attach(engine.clone());
+        let id = TextureId(5);
+        let src = Range::new(a as u64, (2 * PAGE) as u64);
+        engine.textures.watch(id, src);
+        assert!(engine.guard_texture_source(id, &[src]));
+        let w = engine.watch_cpu(Range::new((3 * PAGE + a) as u64, PAGE as u64));
+        let unit = |page: usize, u: usize| a + page * PAGE + u * UNIT as usize;
+        assert_eq!(os_prot(unit(0, 0)), PAGE_READONLY);
+        assert_eq!(os_prot(unit(3, 0)), PAGE_READONLY);
+        let read_into = |at: usize, n: usize| {
+            let (_dir, mut file) = file_of(n, 0x5A);
+            // SAFETY: our view, `n` bytes; the kernel writes it.
+            let buf = unsafe { std::slice::from_raw_parts_mut(at as *mut u8, n) };
+            file.read(buf)
+        };
+
+        // The texture's page, unannounced: the kernel's write fails.
+        let err = read_into(unit(0, 1), 3 * UNIT as usize).expect_err("a guarded page");
+        assert!(
+            matches!(err.raw_os_error(), Some(998 | 1784)),
+            "ERROR_NOACCESS or ERROR_INVALID_USER_BUFFER: {err:?}"
+        );
+        // Announced: it lands, nothing is marked until it has, and the
+        // units stay open (a re-arm from another thread leaves them).
+        let r = Range::new(unit(0, 1) as u64, 3 * UNIT as u64);
+        let k = engine.kernel_will_write(r);
+        engine.rearm_texture_source(id);
+        assert_eq!(os_prot(unit(0, 1)), PAGE_READWRITE);
+        assert!(engine.begin_submission(1, &[]).dirty_textures.is_empty());
+        assert_eq!(
+            read_into(unit(0, 1), 3 * UNIT as usize).unwrap(),
+            3 * UNIT as usize
+        );
+        engine.kernel_wrote(k);
+        // SAFETY: our view, read back.
+        assert_eq!(unsafe { (unit(0, 2) as *const u8).read_volatile() }, 0x5A);
+        assert_eq!(
+            engine.begin_submission(2, &[]).dirty_textures,
+            vec![(id, r)]
+        );
+        engine.rearm_texture_source(id);
+        assert_eq!(
+            os_prot(unit(0, 1)),
+            PAGE_READONLY,
+            "guarded again at the upload"
+        );
+        assert_eq!(os_prot(unit(0, 3)), PAGE_READONLY);
+
+        // The CPU watch's page: the same.
+        assert!(read_into(unit(3, 4), UNIT as usize).is_err());
+        let r = Range::new(unit(3, 4) as u64, UNIT as u64);
+        let k = engine.kernel_will_write(r);
+        assert_eq!(read_into(unit(3, 4), UNIT as usize).unwrap(), UNIT as usize);
+        engine.kernel_wrote(k);
+        let mut out = Vec::new();
+        engine.take_cpu_writes(w, &mut out);
+        assert_eq!(out, vec![r], "the watch hears of it");
+        engine.unwatch_cpu(w);
+        engine.unguard_texture_source(id);
+        release_views(&pages, &[a]);
+    }
+
     /// Costs of a CPU watch on real faults (run by hand, `--ignored
     /// --nocapture`): 10,000 scattered units (every other unit of 1,250
     /// pages), then a 460 KiB contiguous ring written every frame.

@@ -35,6 +35,13 @@ pub(crate) fn selected() -> Backend {
 #[cfg(feature = "vk")]
 static VK: OnceLock<Option<victory_vk::backend::Backend>> = OnceLock::new();
 
+/// The vk backend if it already exists: never makes it (a kernel write into
+/// title memory is announced to its engine only once there is one; WP-M20e).
+#[cfg(feature = "vk")]
+pub(crate) fn vk_if_made() -> Option<&'static victory_vk::backend::Backend> {
+    VK.get().and_then(|b| b.as_ref())
+}
+
 /// Functions given the vk backend's memory engine once it exists (S6:
 /// victory-hle's xmem registers at init, WP-M7). One registered after the
 /// backend exists is called at once; each is called once. Built with or

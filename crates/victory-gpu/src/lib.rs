@@ -218,6 +218,9 @@ mod t2bind;
 mod test_child;
 #[cfg(windows)]
 mod vram_home;
+// Kernel writes into title memory under vk: the engine hears of them (WP-M20e).
+#[cfg(windows)]
+mod kernel_writes;
 // The arena glue of the Vulkan backend (WP-M10, vk-mem).
 #[cfg(all(windows, feature = "vk"))]
 #[cfg_attr(not(test), allow(dead_code))]
@@ -594,4 +597,11 @@ pub use watch::{
     title_memory_reading, title_memory_remap_counted, title_memory_remapped,
     title_memory_remapping, title_memory_reserved, title_memory_reserved_to, title_memory_written,
     title_pages_written, writing as kernel_will_write,
+    writing_scatter as kernel_will_write_scatter, writing_vk_only as kernel_will_write_vk,
 };
+/// Ends the vk engine's part of the overlapped reads that have completed
+/// (WP-M20e; called at every title entry point and every new kernel write).
+#[cfg(windows)]
+pub fn reap_kernel_writes() -> usize {
+    kernel_writes::reap_done()
+}

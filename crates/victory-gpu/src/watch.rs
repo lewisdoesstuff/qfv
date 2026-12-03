@@ -4549,6 +4549,33 @@ pub fn writing(at: usize, len: usize) -> Writing {
     crate::descriptor::host::remapped(at, len);
     Writing {
         blocks: (len > 0).then_some(blocks),
+        // Under vk the guards are the engine's: opened and held there too
+        // (WP-M20e); ended when this is dropped.
+        vk: crate::kernel_writes::begin(&[(at, len)]),
+    }
+}
+
+/// Before a kernel write that has no D3D12 side to open (`ReadFileEx`, which
+/// the host's guards never saw): only the vk engine hears of it (WP-M20e).
+pub fn writing_vk_only(at: usize, len: usize) -> Writing {
+    Writing {
+        blocks: None,
+        vk: crate::kernel_writes::begin(&[(at, len)]),
+    }
+}
+
+/// Before a `ReadFileScatter`: the kernel writes each of `segments` (the
+/// addresses of its `page`-sized pieces, `len` bytes in all, the last piece
+/// short). Only the vk engine hears of it (WP-M20e).
+pub fn writing_scatter(segments: &[usize], page: usize, len: usize) -> Writing {
+    let spans: Vec<(usize, usize)> = segments
+        .iter()
+        .enumerate()
+        .map(|(i, &at)| (at, page.min(len.saturating_sub(i * page))))
+        .collect();
+    Writing {
+        blocks: None,
+        vk: crate::kernel_writes::begin(&spans),
     }
 }
 
@@ -4556,6 +4583,22 @@ pub fn writing(at: usize, len: usize) -> Writing {
 #[must_use = "the write is under way until this is dropped"]
 pub struct Writing {
     blocks: Option<(usize, usize)>,
+    /// The vk engine's part (WP-M20e), ended when this is dropped or, for an
+    /// overlapped read, when the read completes ([`Writing::keep_until_complete`]).
+    vk: Option<crate::kernel_writes::VkWrite>,
+}
+
+impl Writing {
+    /// For an overlapped read that returned pending: the D3D12 side ends now
+    /// (as it always did) and the vk engine's side stays until the
+    /// `OVERLAPPED` at `overlapped` has completed (`kernel_writes`): the
+    /// kernel writes after the call returns, and the units must stay open and
+    /// unannounced until then.
+    pub fn keep_until_complete(mut self, overlapped: usize) {
+        if let Some(vk) = self.vk.take() {
+            vk.keep(overlapped);
+        }
+    }
 }
 
 impl Drop for Writing {
