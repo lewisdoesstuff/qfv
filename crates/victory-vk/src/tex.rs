@@ -3001,7 +3001,9 @@ mod tests {
         rig.ring.cancel(&[filler.ticket]);
 
         // WP-M23b: another ring user refused just before (the release path's
-        // page uploads share the up ring) doesn't make this call's flag.
+        // page uploads share the up ring) doesn't make this call's flag. The
+        // hog is the whole up slab: the rig's single 64 KiB slab (`Rig::new`
+        // above); change both together.
         let hog = rig.ring.take(Direction::Up, 64 << 10, 256).unwrap();
         let other = rig.ring.counts()[0].1;
         assert!(rig.ring.take(Direction::Up, 4 << 10, 256).is_err());
