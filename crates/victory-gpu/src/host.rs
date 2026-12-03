@@ -11958,12 +11958,30 @@ pub(crate) fn window(width: u32, height: u32) -> windows::core::Result<HWND> {
     Ok(HWND(hwnd as *mut _))
 }
 
+/// What a user close of our window does (main 12-03, user: under vk every
+/// runner stop waited out its 60 s: the flip window is ours, its close only
+/// destroyed it, and the title ran on). The HLE layer sets it to its
+/// `end_title`, as a close of the title's own window.
+static ON_CLOSE: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Sets what a user close of our window does (once).
+pub fn on_window_close(f: fn()) {
+    let _ = ON_CLOSE.set(f);
+}
+
 extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == WM_SYSCOMMAND
+        && wparam.0 & 0xFFF0 == SC_CLOSE as usize
+        && let Some(f) = ON_CLOSE.get()
+    {
+        f();
+        return LRESULT(0);
+    }
     // SAFETY: the default handling for our window.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }

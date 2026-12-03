@@ -84,6 +84,8 @@ mod backend;
 /// S6 (WP-M7): victory-hle receives the vk memory engine through this
 /// (with or without the `vk` feature; never called without the vk backend).
 pub use backend::{EngineHook, on_vk_engine};
+#[cfg(windows)]
+pub use host::on_window_close;
 /// The in-game benchmark (`VICTORY_BENCH`); gameinput reads its route pad.
 pub mod bench;
 mod gate;

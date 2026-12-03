@@ -313,6 +313,9 @@ fn end() {
 }
 
 pub(crate) fn module() -> HleModule {
+    // A close of the backends' own window (the flip's) ends the title as a
+    // close of its window does.
+    victory_gpu::on_window_close(|| end_title("window closed", Box::new(|| {})));
     HleModule {
         name: "lifecycle",
         dlls: &[
