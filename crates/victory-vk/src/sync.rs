@@ -845,6 +845,37 @@ pub fn lost(call: &'static str) {
         }
     });
     LOST.store(true, Ordering::Release);
+    if exit_on_lost() {
+        exit_now();
+    }
+}
+
+/// `VICTORY_VK_EXIT_ON_LOST=1` (main/Neon 12-03: run 1130 kept calling
+/// Vulkan for 31 s after the loss; run 1134 wedged the PC): once the fault
+/// report is written, the process ends at once with code
+/// [`EXIT_ON_LOST_CODE`], running no destructors, DLL detach or Vulkan teardown.
+pub fn exit_on_lost() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_EXIT_ON_LOST").is_ok_and(|v| v == "1"))
+}
+
+/// The process's exit code under [`exit_on_lost`].
+pub const EXIT_ON_LOST_CODE: u32 = 86;
+
+fn exit_now() -> ! {
+    use std::io::Write;
+    eprintln!(
+        "victory-vk: VICTORY_VK_EXIT_ON_LOST: the process ends now (code {EXIT_ON_LOST_CODE})"
+    );
+    let _ = std::io::stderr().flush();
+    let _ = std::io::stdout().flush();
+    #[cfg(windows)]
+    // SAFETY: ends this process; nothing runs after it.
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        TerminateProcess(GetCurrentProcess(), EXIT_ON_LOST_CODE);
+    }
+    std::process::exit(EXIT_ON_LOST_CODE as i32)
 }
 
 /// What the submitter adds to a fault report (its timelines and held

@@ -180,14 +180,9 @@ pub(crate) enum Skip {
     /// The pipeline is not made yet and the title thread has used its wait
     /// budget ([`WaitBudget`]).
     NotReady,
-    /// r1q (run 1134: the device was lost, the PC hung, after d126bcae5d5d8d26
-    /// read tables whose slots nothing wrote): a descriptor table the stage
-    /// reads has no slot our mirror wrote, and the title's own heap holds
-    /// nothing there either. D3D12 would read nulls; the call is skipped.
-    EmptyTable,
 }
 
-const SKIPS: usize = 12;
+const SKIPS: usize = 11;
 const SKIP_NAMES: [&str; SKIPS] = [
     "no vk pipeline set",
     "pipeline refused",
@@ -200,7 +195,6 @@ const SKIP_NAMES: [&str; SKIPS] = [
     "vertex or index buffer missing",
     "unrenderable_target",
     "pipeline not ready (wait budget)",
-    "a descriptor table nothing wrote",
 ];
 
 /// What the list side did since the process began.
@@ -386,6 +380,10 @@ fn log_now() {
             takes = c.takes,
             reported = c.reported_units,
             claimed = c.claimed,
+            card_refreshed = c.card_refreshed,
+            heap_reads_failed_engine_kept_dropped = ?crate::descriptor::heap_read_counts(),
+            late_tables = COUNTS[C::LateTables as usize].load(Relaxed),
+            vkdesc = ?crate::vkdesc::counts(),
             "vk: descriptor heap CPU watches (totals)"
         );
     }
@@ -564,6 +562,27 @@ struct Targets {
 const TABLE_LOOK: u32 = 8;
 /// Bytes of one record in the title's view heap (`descriptor::increment`).
 const TITLE_RECORD: usize = 32;
+
+/// The view heap (not samplers) of `heaps` that holds `handle`: its start
+/// and the handle's slot.
+fn view_table(heaps: &[usize; 2], handle: u64) -> Option<(u64, u32)> {
+    heaps
+        .iter()
+        .filter(|&&h| h != 0)
+        .map(|&h| crate::descriptor::heap(h as This))
+        .filter(|h| !h.samplers())
+        .find_map(|h| h.index(handle).map(|i| (h.start, i)))
+}
+
+/// The title's record at `slot` of the view heap at `heap_start`, read
+/// through the memory engine (class B through its page bytes: never a
+/// fault, never a fetch), `None` if it cannot be read.
+fn title_record(heap_start: u64, slot: u32) -> Option<[u8; TITLE_RECORD]> {
+    let b = crate::backend::vk()?;
+    let mut r = [0u8; TITLE_RECORD];
+    let at = heap_start + u64::from(slot) * TITLE_RECORD as u64;
+    b.engine.read_bytes(at, &mut r).then_some(r)
+}
 
 /// A title list under vk.
 pub(crate) struct Side {
@@ -1232,20 +1251,142 @@ fn watched_shader(hash: &str) -> bool {
     static WATCH: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     let w = WATCH.get_or_init(|| {
         std::env::var("VICTORY_VK_WATCH_SHADERS")
-            .map(|v| {
-                v.split(',')
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .filter(|s| !s.is_empty())
-                    .collect()
-            })
+            .map(|v| watch_list(&v))
             .unwrap_or_default()
     });
-    !w.is_empty() && w.iter().any(|h| h == hash)
+    watched_in(w, &[hash])
 }
 
 const WATCHED_KEPT: usize = 6;
-static WATCHED: std::sync::Mutex<std::collections::VecDeque<String>> =
+
+/// One watched call: its text at Draw, the view tables it binds, and their
+/// state after the next Execute's sync (r1q, Neon 12-03: t0 at Draw, t1
+/// after the sync, then at the fault).
+struct Watched {
+    text: String,
+    /// (root slot, heap start, first slot).
+    tables: Vec<(u8, u64, u32)>,
+    t1: Option<String>,
+}
+
+static WATCHED: std::sync::Mutex<std::collections::VecDeque<Watched>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// The state of the first [`TABLE_LOOK`] slots of a view table: per slot,
+/// whether the title's heap holds a record (`T`, read through the engine;
+/// `?` unreadable) and whether the mirror wrote the slot (`M`), then the
+/// first record's first 16 bytes. `t-` / `-M` / `TM` / `--` per slot.
+fn table_state(heap_start: u64, base: u32) -> String {
+    use std::fmt::Write;
+    let mut out = format!("slot {base}:");
+    let mut first: Option<[u8; TITLE_RECORD]> = None;
+    for slot in base..base.saturating_add(TABLE_LOOK) {
+        let rec = title_record(heap_start, slot);
+        let title = match rec {
+            Some(r) if r.iter().any(|&b| b != 0) => {
+                first.get_or_insert(r);
+                'T'
+            }
+            Some(_) => '-',
+            None => '?',
+        };
+        let mirror = if crate::vkdesc::kind_at(slot).is_some() {
+            'M'
+        } else {
+            '-'
+        };
+        let _ = write!(out, " {title}{mirror}");
+    }
+    if let Some(r) = first {
+        let lo = u64::from_le_bytes(r[..8].try_into().unwrap_or([0; 8]));
+        let hi = u64::from_le_bytes(r[8..16].try_into().unwrap_or([0; 8]));
+        let _ = write!(out, " (first title record {lo:#018x} {hi:#018x})");
+    }
+    out
+}
+
+/// The view tables of `roots` (root slot, heap start, first slot).
+fn view_tables(roots: &[Root], heaps: &[usize; 2]) -> Vec<(u8, u64, u32)> {
+    roots
+        .iter()
+        .enumerate()
+        .filter_map(|(r, root)| match *root {
+            Root::Table(handle) => {
+                view_table(heaps, handle).map(|(start, base)| (r as u8, start, base))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn tables_state(tables: &[(u8, u64, u32)]) -> String {
+    tables
+        .iter()
+        .map(|&(r, start, base)| format!("\n      root {r} {}", table_state(start, base)))
+        .collect()
+}
+
+/// After an Execute's descriptor sync (t1): the watched calls not looked at
+/// since are looked at again (the first 16 said). Called by `queue.rs`.
+pub(crate) fn watched_after_sync() {
+    let mut q = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
+    if q.iter().all(|w| w.t1.is_some()) {
+        return;
+    }
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    for w in q.iter_mut().filter(|w| w.t1.is_none()) {
+        let state = tables_state(&w.tables);
+        if SAID.fetch_add(1, Relaxed) < 16 {
+            let head = w.text.lines().next().unwrap_or("");
+            tracing::info!(
+                "vk: a watched call's tables after the Execute's sync (r1q t1):\n{head}{state}"
+            );
+        }
+        w.t1 = Some(state);
+    }
+}
+
+/// The fault note: each kept watched call with its tables at Draw (t0),
+/// after the sync (t1) and now (the fault).
+fn watched_note() -> String {
+    let q = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = format!(
+        "victory-vk: the last {} calls of the watched shaders (VICTORY_VK_WATCH_SHADERS), oldest first; tables per slot: T title record, M mirror written:\n",
+        q.len()
+    );
+    for w in q.iter() {
+        s.push_str(&w.text);
+        s.push_str("\n    t1 (after the Execute's sync):");
+        s.push_str(w.t1.as_deref().unwrap_or(" (no Execute since)"));
+        s.push_str("\n    at the fault:");
+        s.push_str(&tables_state(&w.tables));
+        s.push('\n');
+    }
+    s
+}
+
+/// Whether any of `hashes` is in `watch` (r1q: a draw is watched if any of
+/// its stages is).
+fn watched_in(watch: &[String], hashes: &[&str]) -> bool {
+    hashes
+        .iter()
+        .any(|h| watch.iter().any(|w| w.eq_ignore_ascii_case(h)))
+}
+
+/// `VICTORY_VK_WATCH_SHADERS`'s list: hashes, comma-separated, any case.
+fn watch_list(v: &str) -> Vec<String> {
+    v.split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn push_watched(q: &mut std::collections::VecDeque<Watched>, w: Watched) {
+    if q.len() == WATCHED_KEPT {
+        q.pop_front();
+    }
+    q.push_back(w);
+}
 
 fn keep_watched(
     what: &str,
@@ -1256,35 +1397,30 @@ fn keep_watched(
     static SEEN: AtomicU64 = AtomicU64::new(0);
     static NOTE: std::sync::Once = std::sync::Once::new();
     NOTE.call_once(|| {
-        victory_vk::sync::set_fault_note(Box::new(|| {
-            let q = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
-            let mut s = format!(
-                "victory-vk: the last {} calls of the watched shaders (VICTORY_VK_WATCH_SHADERS), oldest first:\n",
-                q.len()
-            );
-            for t in q.iter() {
-                s.push_str(t);
-                s.push('\n');
-            }
-            s
-        }));
+        victory_vk::sync::set_fault_note(Box::new(watched_note));
     });
     let n = SEEN.fetch_add(1, Relaxed);
     let hashes: Vec<&str> = shaders.iter().map(|s| s.hash.as_str()).collect();
+    let tables = view_tables(roots, heaps);
     let text = format!(
-        "  {what} {hashes:?} (call {n}, frame {}):{}{}",
+        "  {what} {hashes:?} (call {n}, frame {}):{}{}\n    t0 (at Draw):{}",
         crate::frame::current(),
         roots_text(roots),
-        tables_text(roots, heaps, false, true)
+        tables_text(roots, heaps, false, true),
+        tables_state(&tables)
     );
     if n < 8 {
         tracing::info!("vk: a watched shader's call (r1o):\n{text}");
     }
     let mut q = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
-    if q.len() == WATCHED_KEPT {
-        q.pop_front();
-    }
-    q.push_back(text);
+    push_watched(
+        &mut q,
+        Watched {
+            text,
+            tables,
+            t1: None,
+        },
+    );
 }
 
 /// r1p: the root array's views and constants in words: a root view's title
@@ -1786,13 +1922,15 @@ impl Args<'_> {
         }
     }
 
-    /// r1q: each descriptor table the stage reads (its `RootType::Table` user
-    /// data) whose first [`TABLE_LOOK`] slots our mirror never wrote is looked
-    /// at in the title's own heap: records there are mirrored now (written
-    /// after the last sync, or missed by it), and a table that still has none
-    /// skips the call ([`Skip::EmptyTable`]). Both are counted and the first
-    /// 32 said.
-    fn tables_written(&self, host: &HostShader) -> Result<(), Skip> {
+    /// r1q, observe-only since Neon's review (12-03: a slot the title wrote
+    /// after the last Execute reads "never written" at Draw though H08 will
+    /// sync it at the next Execute; the card reads descriptors when it runs,
+    /// not at record): each descriptor table the stage reads (its
+    /// `RootType::Table` user data) whose first [`TABLE_LOOK`] slots the
+    /// mirror never wrote is counted, and the first 32 are said with how many
+    /// of those slots hold a record in the title's own heap now (read through
+    /// the memory engine, never a fault). Nothing is mirrored or skipped here.
+    fn note_unwritten_tables(&self, host: &HostShader) {
         let mut seen: Vec<u8> = Vec::new();
         for u in host.user_data.iter().filter(|u| u.root == RootType::Table) {
             if seen.contains(&u.slot) {
@@ -1802,54 +1940,30 @@ impl Args<'_> {
             let Some(&Root::Table(handle)) = self.roots.get(usize::from(u.slot)) else {
                 continue;
             };
-            let Some(heap) = self
-                .heaps
-                .iter()
-                .filter(|&&h| h != 0)
-                .map(|&h| crate::descriptor::heap(h as This))
-                .filter(|h| !h.samplers())
-                .find(|h| h.index(handle).is_some())
-            else {
-                continue;
-            };
-            let Some(base) = heap.index(handle) else {
+            let Some((heap_start, base)) = view_table(self.heaps, handle) else {
                 continue;
             };
             let unwritten = |s: u32| crate::vkdesc::kind_at(s).is_none();
             if !(base..base.saturating_add(TABLE_LOOK)).all(unwritten) {
                 continue;
             }
-            let (mut nonzero, mut mirrored) = (0u32, 0u32);
-            let mut record = [0u8; TITLE_RECORD];
-            for slot in base..base.saturating_add(TABLE_LOOK) {
-                let at = heap.start + u64::from(slot) * TITLE_RECORD as u64;
-                if !crate::host::read_into(at as usize as *const u8, &mut record) {
-                    continue;
-                }
-                if record.iter().any(|&b| b != 0) {
-                    nonzero += 1;
-                    mirrored += u32::from(crate::vkdesc::sync_record(heap, slot, &record));
-                }
-            }
-            let empty = (base..base.saturating_add(TABLE_LOOK)).all(unwritten);
             count(C::LateTables, 1);
             static SAID: AtomicU64 = AtomicU64::new(0);
             if SAID.fetch_add(1, Relaxed) < 32 {
+                let records = (base..base.saturating_add(TABLE_LOOK))
+                    .filter(|&s| {
+                        title_record(heap_start, s).is_some_and(|r| r.iter().any(|&b| b != 0))
+                    })
+                    .count();
                 tracing::warn!(
                     root = u.slot,
                     slot = base,
-                    title_records = nonzero,
-                    mirrored_now = mirrored,
-                    still_empty = empty,
+                    title_records = records,
                     frame = crate::frame::current(),
-                    "vk: a bound descriptor table our mirror never wrote (r1q; the first 32)"
+                    "vk: at Draw, a bound descriptor table the mirror has not written (r1q; the first 32; the sync at Execute may still)"
                 );
             }
-            if empty {
-                return Err(Skip::EmptyTable);
-            }
         }
-        Ok(())
     }
 
     /// Gives the recorder everything a stage reads from the title's
@@ -1868,7 +1982,7 @@ impl Args<'_> {
         };
         let host = &t.host;
         host_views(host)?;
-        self.tables_written(host)?;
+        self.note_unwritten_tables(host);
         if rec.crumbs_on() {
             // Run 1117: a fault report names the call's shader (for a draw,
             // its last bound stage's).
@@ -2435,6 +2549,31 @@ mod tests {
     // P5, vk-lead 12-02: a root view is named to the recorder by its place among the stage's
     // root views (`RootLayout::root_views`, ordered by register then kind), not by its root slot.
     #[test]
+    fn vk_cpu_a_draw_is_watched_if_any_of_its_stages_is_and_the_ring_keeps_the_last() {
+        // r1q (run 1133: the watch looked at dispatches only, and the faulting shader was a
+        // pixel shader): a draw is watched when any stage's hash is listed, in any case.
+        let w = watch_list(" D126BCAE5D5D8D26 ,17af15c4015cb4b6,,");
+        assert_eq!(w, ["d126bcae5d5d8d26", "17af15c4015cb4b6"]);
+        assert!(watched_in(&w, &["089d6271be6650ef", "d126bcae5d5d8d26"]));
+        assert!(!watched_in(&w, &["089d6271be6650ef"]));
+        assert!(!watched_in(&[], &["d126bcae5d5d8d26"]));
+        let mut q = std::collections::VecDeque::new();
+        for i in 0..(WATCHED_KEPT + 3) {
+            push_watched(
+                &mut q,
+                Watched {
+                    text: format!("call {i}"),
+                    tables: vec![],
+                    t1: None,
+                },
+            );
+        }
+        assert_eq!(q.len(), WATCHED_KEPT);
+        assert_eq!(q.front().map(|w| w.text.as_str()), Some("call 3"));
+        assert_eq!(tables_state(&[]), "");
+    }
+
+    #[test]
     fn vk_cpu_a_title_threads_waits_stay_within_its_budget() {
         // vk-lead 12-02 (run 1119): a thread may wait WAIT_BUDGET per WAIT_WINDOW in all, at
         // most TICKET_LIMIT at once; a new window gives the budget back.
@@ -2880,16 +3019,15 @@ mod tests {
         vvl_clean();
     }
 
-    // r1q (run 1134: the device was lost and the PC hung after a pixel shader read descriptor
-    // tables whose slots our mirror never wrote): a bound table with no mirrored slot is looked
-    // up in the title's own heap at bind time. A record the title wrote there that the mirror
-    // has not seen (a late raw write) is mirrored and the call runs through it; a table with
-    // nothing in the title's heap either skips the call (`Skip::EmptyTable`). The old code
-    // recorded both dispatches: the first wrote nothing (a never-written slot), the second read
-    // a descriptor nothing wrote.
+    // r1q (run 1134: a pixel shader's bound tables read "never written" at Draw; Neon 12-03:
+    // the title may write a table's records after the Draw that binds it, before the Execute,
+    // and H08's sync at Execute is what mirrors them). A table the mirror has not written at
+    // Draw is counted, never skipped or mirrored there; a record the title writes into its heap
+    // as raw bytes after the Draw is mirrored by the Execute's sync and the dispatch writes
+    // through it; an empty table's dispatch still runs (it reads a null).
     #[test]
-    fn gpu_vk_a_table_the_mirror_never_wrote_is_read_from_the_title_heap_or_skipped() {
-        if !in_vk("gpu_vk_a_table_the_mirror_never_wrote_is_read_from_the_title_heap_or_skipped") {
+    fn gpu_vk_a_table_written_after_the_draw_is_mirrored_by_the_executes_sync() {
+        if !in_vk("gpu_vk_a_table_written_after_the_draw_is_mirrored_by_the_executes_sync") {
             return;
         }
         backend();
@@ -2903,20 +3041,6 @@ mod tests {
         put_words(via_table, &[0xdead_beef; 64]);
         put_words(via_root, &[0xdead_beef; 64]);
         create_raw_uav(heap.handle(5), via_table as u64, 64);
-        // A late raw write: slot 41's record put in the title's heap memory as the title
-        // writes records, unseen by the mirror.
-        // SAFETY: both records lie inside the heap's 256 slots of title memory.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                heap.handle(5) as usize as *const u8,
-                heap.handle(41) as usize as *mut u8,
-                32,
-            )
-        };
-        assert!(
-            crate::vkdesc::kind_at(41).is_none(),
-            "the mirror has not seen slot 41"
-        );
 
         let container = b"r1q test container: a late table and an empty one".to_vec();
         prime_translation(
@@ -2948,21 +3072,27 @@ mod tests {
         compute_table(l, 1, heap.handle(100));
         dispatch(l, 1, 1, 1);
         assert_eq!(close(l), S_OK);
+        assert!(crate::vkdesc::kind_at(41).is_none(), "not mirrored at Draw");
+        // The title writes slot 41's record as raw bytes after the Draw, before the Execute.
+        // SAFETY: both records lie inside the heap's 256 slots of title memory.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                heap.handle(5) as usize as *const u8,
+                heap.handle(41) as usize as *mut u8,
+                32,
+            )
+        };
         run(&[l]);
 
         let want_table: Vec<u32> = (0..64).map(|i| i * 7 + 100).collect();
         assert_eq!(
             get_words(via_table, 64),
             want_table,
-            "through the late slot, mirrored at bind"
+            "through the slot written after the Draw, mirrored by the Execute's sync"
         );
         let after = counts();
         assert_eq!(after.dispatches - before.dispatches, 2);
-        assert_eq!(
-            after.skipped[Skip::EmptyTable as usize] - before.skipped[Skip::EmptyTable as usize],
-            1,
-            "the empty table's dispatch is skipped"
-        );
+        assert_eq!(after.skipped, before.skipped, "nothing is skipped at Draw");
         assert_eq!(
             COUNTS[C::LateTables as usize].load(Relaxed) - late_before,
             2,

@@ -513,22 +513,25 @@ fn sync_heaps_vk() {
         // The written ranges: the kernel's write watch, or (H08, run 1118:
         // the title's heaps sit in section views it cannot watch) the memory
         // engine's CPU watch (vk-mem WP-M19).
-        let ranges: Vec<(usize, usize)> = match &heap.written {
+        let mut ranges: Vec<(usize, usize)> = match &heap.written {
             Some(written) => written.take(start as usize, end as usize),
             None => {
                 cpu_writes.clear();
                 if !crate::vkdesc::take_cpu_writes(at, &mut cpu_writes) {
-                    continue;
+                    Vec::new()
+                } else {
+                    cpu_writes
+                        .iter()
+                        .filter_map(|r| {
+                            let (from, to) = (r.start.max(start), r.end.min(end));
+                            (from < to).then_some((from as usize, to as usize))
+                        })
+                        .collect()
                 }
-                cpu_writes
-                    .iter()
-                    .filter_map(|r| {
-                        let (from, to) = (r.start.max(start), r.end.min(end));
-                        (from < to).then_some((from as usize, to as usize))
-                    })
-                    .collect()
             }
         };
+        // B1 (Neon 12-03): the ranges a sync could not read come back.
+        ranges.extend(heap_retries(at));
         for (range_from, range_end) in ranges {
             let mut page = range_from & !(crate::watch::PAGE - 1);
             while page < range_end {
@@ -536,7 +539,11 @@ fn sync_heaps_vk() {
                 let to = (page + crate::watch::PAGE).min(range_end);
                 page += crate::watch::PAGE;
                 page_bytes.resize(to - from, 0);
-                if !crate::host::read_into(from as *const u8, &mut page_bytes) {
+                if !read_heap_bytes(from, &mut page_bytes) {
+                    // B1: the watch's dirty bits were taken already; dropping
+                    // the range here lost its records for good (a no-access,
+                    // card-claimed page: claimed=432 in runs 1133/1134).
+                    keep_for_retry(at, from, to);
                     continue;
                 }
                 for index in changed_slots(from, to, start as usize, step, heap.desc.count) {
@@ -553,6 +560,73 @@ fn sync_heaps_vk() {
             }
         }
     }
+}
+
+/// B1 (Neon 12-03): a heap range a sync could not read, kept for the next
+/// sync (heap object, from, to). At most [`RETRY_KEPT`].
+#[cfg(all(windows, feature = "vk"))]
+static RETRY: std::sync::Mutex<Vec<(usize, usize, usize)>> = std::sync::Mutex::new(Vec::new());
+#[cfg(all(windows, feature = "vk"))]
+const RETRY_KEPT: usize = 4096;
+
+/// `[first reads failed, read through the engine instead, kept for a retry,
+/// retries dropped because the list was full]` (the per-600 line).
+#[cfg(all(windows, feature = "vk"))]
+static HEAP_READS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// B1's counters: `[failed, through the engine, kept, dropped]`.
+#[cfg(all(windows, feature = "vk"))]
+pub(crate) fn heap_read_counts() -> [u64; 4] {
+    std::array::from_fn(|i| HEAP_READS[i].load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The title's heap bytes at `from`: as the title sees them (a fault on a
+/// card-claimed page fetches it back), else through the memory engine, which
+/// reads class B through its page bytes and never faults.
+#[cfg(all(windows, feature = "vk"))]
+fn read_heap_bytes(from: usize, out: &mut [u8]) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if crate::host::read_into(from as *const u8, out) {
+        return true;
+    }
+    HEAP_READS[0].fetch_add(1, Relaxed);
+    let engine_read = crate::backend::vk().is_some_and(|b| b.engine.read_bytes(from as u64, out));
+    if engine_read {
+        HEAP_READS[1].fetch_add(1, Relaxed);
+    }
+    engine_read
+}
+
+#[cfg(all(windows, feature = "vk"))]
+fn keep_for_retry(heap: usize, from: usize, to: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut r = RETRY.lock().unwrap_or_else(|e| e.into_inner());
+    if r.len() < RETRY_KEPT {
+        r.push((heap, from, to));
+        HEAP_READS[2].fetch_add(1, Relaxed);
+    } else {
+        HEAP_READS[3].fetch_add(1, Relaxed);
+    }
+}
+
+/// The kept ranges of heap `heap`, taken.
+#[cfg(all(windows, feature = "vk"))]
+fn heap_retries(heap: usize) -> Vec<(usize, usize)> {
+    let mut r = RETRY.lock().unwrap_or_else(|e| e.into_inner());
+    if r.is_empty() {
+        return Vec::new();
+    }
+    let mut mine = Vec::new();
+    r.retain(|&(h, from, to)| {
+        if h == heap {
+            mine.push((from, to));
+            false
+        } else {
+            true
+        }
+    });
+    mine
 }
 
 /// [`sync_heaps`]' look at the changed range `[from, to)` (in one page) of
@@ -2351,6 +2425,22 @@ static FUNCTIONS: Table<24> = {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// B1 (Neon 12-03): a heap range the vk sync could not read (its dirty
+    /// bits already taken) comes back at that heap's next sync, once, and
+    /// not at another heap's. The old code dropped it.
+    #[cfg(all(windows, feature = "vk"))]
+    #[test]
+    fn vk_cpu_a_heap_range_a_sync_could_not_read_comes_back_next_time() {
+        let (a, b) = (0xA11C_0000_usize, 0xB11C_0000_usize);
+        keep_for_retry(a, 0x1000, 0x1100);
+        keep_for_retry(b, 0x2000, 0x2040);
+        keep_for_retry(a, 0x3000, 0x3020);
+        assert_eq!(heap_retries(a), [(0x1000, 0x1100), (0x3000, 0x3020)]);
+        assert!(heap_retries(a).is_empty(), "once");
+        assert_eq!(heap_retries(b), [(0x2000, 0x2040)]);
+        assert!(heap_read_counts()[2] >= 3, "kept ones are counted");
+    }
 
     /// `VICTORY_AGAIN_RECORDS`: a constant view decoded from record words
     /// is the one [`view`] finds at a slot holding them; other words hold
