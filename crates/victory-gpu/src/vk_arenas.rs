@@ -297,7 +297,29 @@ pub struct Counters {
     /// Placeholders that found no room in `[POOL_BASE, POOL_END)`: refused
     /// by the OS for want of room, or reported outside the window.
     pub window_full: u64,
+    /// WP-M22c, all-time: class C placements made (`place_class_c` returned an
+    /// address), and each way one gave up so the reservation is class A:
+    /// no free range in the window (`no_target`), the card's placement missed
+    /// (`bar_refused`: no ReBAR, or the driver's map landed elsewhere, e.g. at an
+    /// address it freed earlier: WP-M22b), the range table refused the home
+    /// (`home_refused`), or the request was under `MIN_PLACED` (`too_small`).
+    pub class_c_placed: u64,
+    pub class_c_no_target: u64,
+    pub class_c_bar_refused: u64,
+    pub class_c_home_refused: u64,
+    pub class_c_too_small: u64,
 }
+
+/// Whether the `n`-th event of a kind (1-based) is logged in full: the first
+/// [`REFUSAL_LOGGED`], then every [`REFUSAL_EVERY`]-th (a burst of refusals
+/// must not flood the log: the counters carry the rest).
+pub(crate) fn logged_in_full(n: u64) -> bool {
+    n <= REFUSAL_LOGGED || n % REFUSAL_EVERY == 0
+}
+
+/// Refusals logged in full per kind, then one in this many.
+pub(crate) const REFUSAL_LOGGED: u64 = 8;
+pub(crate) const REFUSAL_EVERY: u64 = 1000;
 
 /// Arena ids: count up from 1; never `SPARSE_ARENA` (`u32::MAX - 1`) or the
 /// bar probe's `u32::MAX`; never reused.
@@ -409,10 +431,17 @@ fn insert_home(card: &Arc<dyn Card>, range: Range, home: Home) -> bool {
     match card.engine().edit_ranges(|t| t.insert(range, home)) {
         Ok(()) => true,
         Err(e) => {
-            tracing::error!(
-                at = format_args!("{:#x}", range.start),
-                "vk arenas: no home: {e:?}"
-            );
+            // Rate-limited (WP-M22c): the first few in full, then one in a
+            // thousand; `class_c_home_refused` counts class C's.
+            static REFUSED: AtomicU64 = AtomicU64::new(0);
+            let n = REFUSED.fetch_add(1, Relaxed) + 1;
+            if logged_in_full(n) {
+                tracing::error!(
+                    at = format_args!("{:#x}", range.start),
+                    refusals = n,
+                    "vk arenas: no home: {e:?}"
+                );
+            }
             false
         }
     }
@@ -801,6 +830,7 @@ impl Arenas {
         let card = self.lock().card.clone()?;
         let len = (size as u64).next_multiple_of(REGION);
         if len < MIN_PLACED {
+            self.lock().counters.class_c_too_small += 1;
             return None;
         }
         let from = (lowest as u64).max(4 << 30);
@@ -823,10 +853,18 @@ impl Arenas {
             found
         };
         let Some(at) = below.or_else(inside) else {
-            tracing::warn!(
-                size,
-                "vk arenas: no free range for class C; reserved as before"
-            );
+            let n = {
+                let mut st = self.lock();
+                st.counters.class_c_no_target += 1;
+                st.counters.class_c_no_target
+            };
+            if logged_in_full(n) {
+                tracing::warn!(
+                    size,
+                    refusals = n,
+                    "vk arenas: no free range for class C; reserved as before"
+                );
+            }
             return None;
         };
         let id = self.lock().ids.next();
@@ -835,10 +873,18 @@ impl Arenas {
         let made = match card.place_bar(id, at, len) {
             Ok(m) => m,
             Err(e) => {
-                tracing::warn!(
-                    at = format_args!("{at:#x}"),
-                    "vk arenas: class C not placed: {e}"
-                );
+                let n = {
+                    let mut st = self.lock();
+                    st.counters.class_c_bar_refused += 1;
+                    st.counters.class_c_bar_refused
+                };
+                if logged_in_full(n) {
+                    tracing::warn!(
+                        at = format_args!("{at:#x}"),
+                        refusals = n,
+                        "vk arenas: class C not placed: {e}"
+                    );
+                }
                 return None;
             }
         };
@@ -857,6 +903,7 @@ impl Arenas {
         };
         if !insert_home(&card, Range::new(at, len), home) {
             st.release(&card, id, made.handle);
+            st.counters.class_c_home_refused += 1;
             return None;
         }
         st.reservations.insert(
@@ -879,6 +926,7 @@ impl Arenas {
         );
         st.counters.bar_arenas += 1;
         st.counters.bar_bytes += len;
+        st.counters.class_c_placed += 1;
         Some(at as usize)
     }
 

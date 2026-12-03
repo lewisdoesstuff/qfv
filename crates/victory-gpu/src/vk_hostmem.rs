@@ -37,6 +37,15 @@ pub(crate) struct Inputs {
     /// The staging ring's counters, and what one direction may hold.
     pub host: Snapshot,
     pub staging_cap: u64,
+    /// Class C (BAR) arenas held now (count, bytes), and the glue's all-time
+    /// counts of placements made and of each way one gave up (WP-M22c).
+    pub class_c_held: u64,
+    pub class_c_held_bytes: u64,
+    pub class_c_placed: u64,
+    pub class_c_no_target: u64,
+    pub class_c_bar_refused: u64,
+    pub class_c_home_refused: u64,
+    pub class_c_too_small: u64,
     /// Class A host imports held (count, bytes).
     pub imports: u64,
     pub import_bytes: u64,
@@ -98,6 +107,7 @@ pub(crate) fn format_line(i: &Inputs) -> String {
          staging up: slabs {} MB of {} MB, in use {} MB (high {} MB), refused {}; down: slabs {} MB of {} MB, in use {} MB (high {} MB), refused {} | \
          scratch kept {} MB (high {} MB) | mapped host buffers live {} MB, of which not staging {} MB (high {} MB, made {} MB in all) | \
          release overflow: {} buffers, {} MB in all, largest {} MB | class A imports {} ({} MB) | \
+         class C: {} arenas held ({} MB), {} placed, refused to class A: no free range {}, card placement {}, home {}, under 32 MB {} | \
          vk heap committed {} MB (slabs {} MB, dedicated {} MB, live {} MB) | \
          card heaps: device {} of {} MB, other {} of {} MB | held by the vk side {} MB, largest: {} ({} MB)",
         i.working_set / MB,
@@ -127,6 +137,13 @@ pub(crate) fn format_line(i: &Inputs) -> String {
         h.overflow_largest / MB,
         i.imports,
         i.import_bytes / MB,
+        i.class_c_held,
+        i.class_c_held_bytes / MB,
+        i.class_c_placed,
+        i.class_c_no_target,
+        i.class_c_bar_refused,
+        i.class_c_home_refused,
+        i.class_c_too_small,
         (i.heap_slab_bytes + i.heap_dedicated_bytes) / MB,
         i.heap_slab_bytes / MB,
         i.heap_dedicated_bytes / MB,
@@ -194,6 +211,13 @@ fn read() -> Inputs {
         load_pct,
         host: victory_vk::mem::hostmem::snapshot(),
         staging_cap: backend.map_or(0, |b| b.staging.capacity_per_direction()),
+        class_c_held: glue.bar_arenas,
+        class_c_held_bytes: glue.bar_bytes,
+        class_c_placed: glue.class_c_placed,
+        class_c_no_target: glue.class_c_no_target,
+        class_c_bar_refused: glue.class_c_bar_refused,
+        class_c_home_refused: glue.class_c_home_refused,
+        class_c_too_small: glue.class_c_too_small,
         imports: glue.host_imports,
         import_bytes: glue.host_import_bytes,
         heap_slab_bytes: heap.slab_bytes,
@@ -361,6 +385,13 @@ mod tests {
             staging_cap: 512 * MB,
             imports: 3,
             import_bytes: 3371 * MB,
+            class_c_held: 2,
+            class_c_held_bytes: 96 * MB,
+            class_c_placed: 5,
+            class_c_no_target: 1,
+            class_c_bar_refused: 4000,
+            class_c_home_refused: 2,
+            class_c_too_small: 30,
             heap_slab_bytes: 32 * MB,
             heap_dedicated_bytes: 64 * MB,
             heap_live_bytes: 66 * MB,
@@ -515,6 +546,7 @@ mod tests {
             "mapped host buffers live 680 MB, of which not staging 40 MB (high 900 MB, made 4000 MB in all)",
             "release overflow: 5 buffers, 2100 MB in all, largest 1500 MB",
             "class A imports 3 (3371 MB)",
+            "class C: 2 arenas held (96 MB), 5 placed, refused to class A: no free range 1, card placement 4000, home 2, under 32 MB 30",
             "vk heap committed 96 MB (slabs 32 MB, dedicated 64 MB, live 66 MB)",
             "card heaps: device 15800 of 15000 MB, other 900 of 16000 MB",
         ] {

@@ -704,6 +704,84 @@ fn class_c_below_min_placed_is_none_and_the_reservation_is_class_a() {
     );
 }
 
+// ---- WP-M22c: class C placements and each way one gives up ----
+
+const C_ASK: usize = (64 * MIB) as usize;
+const C_FROM: usize = (4 * GIB) as usize;
+const C_TO: usize = (1usize << 37) - 1;
+
+/// A placement that is made counts; each way it gives up counts under its own
+/// name, and the others stay at zero.
+#[test]
+fn m22c_class_c_placements_and_refusals_are_counted_each_under_its_own_name() {
+    let (a, card) = attached();
+    let c = |a: &Arenas| {
+        let k = a.counters();
+        [
+            k.class_c_placed,
+            k.class_c_no_target,
+            k.class_c_bar_refused,
+            k.class_c_home_refused,
+            k.class_c_too_small,
+        ]
+    };
+    assert_eq!(c(&a), [0; 5]);
+    // Placed.
+    assert!(a.place_class_c(C_ASK, C_FROM, C_TO).is_some());
+    assert_eq!(c(&a), [1, 0, 0, 0, 0]);
+    // No free range in the window.
+    card.no_target.store(true, Relaxed);
+    assert_eq!(a.place_class_c(C_ASK, C_FROM, C_TO), None);
+    assert_eq!(c(&a), [1, 1, 0, 0, 0]);
+    // A target, but the card's placement misses (the driver's cache case).
+    card.no_target.store(false, Relaxed);
+    card.fail_bar.store(true, Relaxed);
+    assert_eq!(a.place_class_c(C_ASK, C_FROM, C_TO), None);
+    assert_eq!(a.place_class_c(C_ASK, C_FROM, C_TO), None);
+    assert_eq!(c(&a), [1, 1, 2, 0, 0]);
+    // Under MIN_PLACED: the title's small reservation is class A by size.
+    card.fail_bar.store(false, Relaxed);
+    assert_eq!(a.place_class_c((16 * MIB) as usize, C_FROM, C_TO), None);
+    assert_eq!(c(&a), [1, 1, 2, 0, 1]);
+    // The range table refuses the home (something else already homes the
+    // target): the arena just made is let go.
+    let (a2, card2) = attached();
+    card2
+        .engine()
+        .edit_ranges(|t| {
+            t.insert(
+                Range::new(4 * GIB, 64 * MIB),
+                Home {
+                    class: Class::InPlace,
+                    kind: Kind::PcCached,
+                    arena: ArenaId(777),
+                    offset: 0,
+                },
+            )
+        })
+        .unwrap();
+    assert_eq!(a2.place_class_c(C_ASK, C_FROM, C_TO), None);
+    let k = a2.counters();
+    assert_eq!(
+        (k.class_c_placed, k.class_c_home_refused, k.bar_arenas),
+        (0, 1, 0)
+    );
+    // A refusal is not a placement: the glue's live counts did not move.
+    assert_eq!(a.counters().bar_arenas, 1);
+}
+
+/// The first few refusals of a kind are logged in full, then one in a
+/// thousand.
+#[test]
+fn m22c_refusals_are_logged_for_the_first_few_then_every_thousandth() {
+    let logged: Vec<u64> = (1..=3000).filter(|&n| logged_in_full(n)).collect();
+    assert_eq!(
+        logged,
+        [1, 2, 3, 4, 5, 6, 7, 8, 1000, 2000, 3000],
+        "the first {REFUSAL_LOGGED}, then every {REFUSAL_EVERY}th"
+    );
+}
+
 #[test]
 fn class_c_that_cannot_be_placed_leaves_nothing_behind() {
     let (a, card) = attached();
@@ -1113,6 +1191,8 @@ fn the_counters_count_imports_bars_placeholders_and_window_full_events() {
             bar_bytes: 64 * MIB,
             placeholder_bytes: 96 * MIB,
             window_full: 2,
+            class_c_placed: 1,
+            ..Counters::default()
         }
     );
     // The second arena is imported when named.
