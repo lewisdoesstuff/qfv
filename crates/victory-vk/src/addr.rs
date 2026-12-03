@@ -90,6 +90,11 @@ impl AddrTable {
         Arc::make_mut(&mut self.arenas).insert(id, vk);
     }
 
+    /// The Vulkan object of `id`, if it has one.
+    pub fn arena_vk(&self, id: ArenaId) -> Option<ArenaVk> {
+        self.arenas.get(&id).copied()
+    }
+
     /// Forgets an arena (its homes must already be gone from the ranges).
     pub fn remove_arena(&mut self, id: ArenaId) -> Result<()> {
         if Arc::make_mut(&mut self.arenas).remove(&id).is_some() {

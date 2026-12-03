@@ -23,6 +23,13 @@ pub struct HostImport {
     pub range: Range,
 }
 
+/// `VICTORY_VK_KEEP_ARENAS=1`: retired imports are never destroyed or freed
+/// (a leak; the A/B for runs 1120-1124's device losses).
+pub fn keep_imports() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_KEEP_ARENAS").is_ok_and(|v| v == "1"))
+}
+
 impl HostImport {
     /// Imports `[ptr, ptr + len)`. Nothing is copied; the title keeps writing
     /// it. `ptr` and `len` must be multiples of the import alignment (`Other`
@@ -148,6 +155,15 @@ impl HostImport {
     pub fn retire(self, dev: &Device, retire: &crate::submit::Retire, last: victory_mem::GpuEpoch) {
         let device = dev.device.clone();
         let (buffer, memory) = (self.buffer, self.memory);
+        // Runs 1120-1124's A/B: a freed import's card address may still be
+        // named by a heap descriptor or an old recording.
+        if keep_imports() {
+            eprintln!(
+                "victory-vk: host import {:#x} kept, not freed (VICTORY_VK_KEEP_ARENAS)",
+                ash::vk::Handle::as_raw(buffer)
+            );
+            return;
+        }
         retire.after(
             last,
             Box::new(move || {
