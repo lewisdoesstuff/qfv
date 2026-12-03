@@ -674,6 +674,19 @@ impl TexCard for FakeCard {
         })
     }
 
+    /// WP-M23: the same script as `presence`, for any usage.
+    fn levels_present(&self, desc: &tex::TextureDesc) -> Option<Vec<bool>> {
+        let src = desc.source.as_ref()?;
+        Some(
+            self.scripted
+                .lock()
+                .unwrap()
+                .get(&src.address)
+                .cloned()
+                .unwrap_or_else(|| vec![true; desc.mips as usize]),
+        )
+    }
+
     fn take_presence_changed(&self) -> Vec<TextureId> {
         self.engine.take_presence_changed()
     }
@@ -3248,4 +3261,37 @@ fn gpu_vk_tex_forget_watch_stops_the_engine_and_policy_and_retire_after_it_is_ha
     card.retire(again, backend.submit.handle().submitted());
     assert!(backend.engine.textures.is_empty());
     victory_vk::platform::host_free(mem);
+}
+
+// ---- WP-M23: the card-budget audit ----
+
+#[test]
+fn the_audit_counts_live_textures_overlaps_the_backlog_and_unmapped_levels() {
+    let (t, card) = setup();
+    // Two textures of one description over one source (a second resource
+    // object over memory a live one still holds), and a third elsewhere.
+    let a = make(&t, 1);
+    let b = t
+        .get_or_create(key(100), &plain(256, 256, RGBA8, 2), addr(1))
+        .expect("a second texture over the same source");
+    let c = make(&t, 2);
+    // The title unmapped the finer level of the third.
+    card.scripted
+        .lock()
+        .unwrap()
+        .insert(addr(2), vec![false, true]);
+    // An upload the ring had no room for: two subresources wait.
+    lock(&t.table)
+        .pending
+        .entry(c.texture_id())
+        .or_default()
+        .extend([0u32, 1]);
+    let (r, pending_textures, pending_subs) = t.audit();
+    assert_eq!((r.live, r.resource, r.placed, r.no_source), (3, 3, 0, 0));
+    assert_eq!((r.same_shape.clusters, r.same_shape.textures), (1, 2));
+    assert_eq!(r.format_dup.clusters + r.other.clusters, 0);
+    assert_eq!(r.unmapped_textures, 1, "{r:?}");
+    assert!(r.unmapped_src_bytes > 0);
+    assert_eq!((pending_textures, pending_subs), (1, 2));
+    drop((a, b, c));
 }

@@ -549,6 +549,16 @@ impl SparsePool {
         !self.queue.is_empty()
     }
 
+    /// (bytes of device memory the pool holds in blocks, of those the bytes in
+    /// backings free to hand out): WP-M23's card-budget line. Blocks are
+    /// never given back, so the first only grows.
+    pub fn bytes(&self) -> (u64, u64) {
+        (
+            self.blocks.len() as u64 * BLOCK_BYTES,
+            self.free.len() as u64 * PAGE,
+        )
+    }
+
     /// Returns `backings` to the free list at once. The caller defers it:
     /// `MemRelease` hands `plan.free` to `Retire` at the release epoch (the
     /// zero binds went out in that release, and that epoch covers every
@@ -736,6 +746,25 @@ mod tests {
 
     fn word(w: u32, n: usize) -> Vec<u8> {
         w.to_le_bytes().repeat(n)
+    }
+
+    #[test]
+    fn vk_cpu_the_pool_reports_block_and_free_bytes() {
+        // WP-M23: no card needed for the arithmetic (a pool made by hand).
+        let pool = SparsePool {
+            arena: ArenaId(1),
+            buffer: vk::Buffer::null(),
+            address: 0,
+            memory_type: 0,
+            zero: vk::DeviceMemory::null(),
+            blocks: vec![vk::DeviceMemory::null(); 3],
+            free: vec![Backing { block: 0, page: 1 }; 5],
+            bound: Bound::default(),
+            queue: BindQueue::default(),
+            remap: false,
+        };
+        assert_eq!(pool.bytes(), (3 * BLOCK_BYTES, 5 * PAGE));
+        std::mem::forget(pool); // no handles to destroy: nothing was made
     }
 
     #[test]
