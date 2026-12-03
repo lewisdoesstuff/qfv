@@ -199,9 +199,12 @@ pub(crate) enum Skip {
     /// The pipeline is not made yet and the title thread has used its wait
     /// budget ([`WaitBudget`]).
     NotReady,
+    /// A stage of the title's ray-tracing structure builder, which is off
+    /// (as D3D12's `draw.rs` dispatch: `pipeline::builder_runs`).
+    Builder,
 }
 
-const SKIPS: usize = 11;
+const SKIPS: usize = 12;
 const SKIP_NAMES: [&str; SKIPS] = [
     "no vk pipeline set",
     "pipeline refused",
@@ -214,6 +217,7 @@ const SKIP_NAMES: [&str; SKIPS] = [
     "vertex or index buffer missing",
     "unrenderable_target",
     "pipeline not ready (wait budget)",
+    "ray-tracing structure builder off",
 ];
 
 /// What the list side did since the process began.
@@ -938,6 +942,15 @@ impl Side {
             return;
         }
         let this = *pipeline as This;
+        // Main 12-03 (runs 1205-1211: copy-backs put bounding-box patterns
+        // over the title's pointers): the structure builder's stages store
+        // through root views with no size, computed from structures nothing
+        // built, onto the title's neighbouring objects. D3D12 drops them
+        // unless `VICTORY_BVH_BUILDER=1` (D3D12 run 98); so does vk.
+        if crate::pipeline::is_builder(this) && !crate::pipeline::builder_runs() {
+            skip(Skip::Builder, "a stage of the ray-tracing structure builder, which is off");
+            return;
+        }
         let Some(vk) = crate::pipeline::vk_of(this) else {
             skip(Skip::NoPipeline, "dispatch");
             return;
