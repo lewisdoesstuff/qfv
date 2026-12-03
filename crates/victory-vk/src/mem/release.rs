@@ -838,6 +838,13 @@ impl MemRelease {
     /// Records the fills and pushes into `cb` (the release's first command
     /// buffer, before anything else), then one dependency that makes them
     /// visible to every later command.
+    /// Whether `record` puts any writes into the command buffer (pushes,
+    /// zero fills) or the hook added uploads: then lists on the other
+    /// queues read what this release wrote (Neon 12-03, bug B).
+    pub fn writes_anything(&self, p: &Prepared) -> bool {
+        !p.copies.is_empty() || !p.zeros.is_empty() || !p.uploads.is_empty()
+    }
+
     pub fn record(&self, dev: &ash::Device, cb: vk::CommandBuffer, p: &Prepared) {
         self.record_copies(dev, cb, p);
         // The claim audit's read of the card's bytes: after the pushes, before

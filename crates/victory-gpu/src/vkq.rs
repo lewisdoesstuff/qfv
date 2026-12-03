@@ -210,8 +210,24 @@ fn map_kind(kind: u32) -> QueueKind {
             if !SAID.swap(true, Ordering::Relaxed) {
                 tracing::info!(kind = other, "vk: a queue that is not direct or compute");
             }
+            // Neon 12-03 bug C: the title's copy queue (kind 3, used at the
+            // house) on our transfer queue shared its timeline with the
+            // sparse pool's flushes, which take values at once while title
+            // items wait held with lower ones: a later release signalled a
+            // value below one signalled already, and waits on transfer met
+            // early. The submitter assumes transfer never holds title work.
+            // Copies go on the compute queue. `VICTORY_VK_COPY_QUEUE=transfer`:
+            // as before.
+            static ON_TRANSFER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let on_transfer = *ON_TRANSFER.get_or_init(|| {
+                std::env::var("VICTORY_VK_COPY_QUEUE").as_deref() == Ok("transfer")
+            });
             if other == 1 || other == 3 {
-                QueueKind::Transfer
+                if on_transfer {
+                    QueueKind::Transfer
+                } else {
+                    QueueKind::Compute
+                }
             } else {
                 QueueKind::Graphics
             }

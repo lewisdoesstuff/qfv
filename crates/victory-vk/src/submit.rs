@@ -548,6 +548,20 @@ struct State {
     /// Flips pushed and not yet given to Vulkan, by id (`Work::Present`).
     presents: HashMap<u64, crate::device::present::PresentOp>,
     next_present: u64,
+    /// Per queue: the value of the last item whose release prelude wrote
+    /// memory (pushes, zero fills, uploads, creation transitions). Neon
+    /// 12-03 bug B: those writes are global (every queue's lists read
+    /// them), but only the queue that carried them ordered behind them.
+    prep_at: [u64; 3],
+    /// `[qi][q]`: the `prep_at[q]` queue `qi` has waited on already.
+    prep_waited: [[u64; 3]; 3],
+}
+
+/// `VICTORY_VK_PREP_WAIT=0`: no cross-queue wait on another queue's release
+/// prelude (as before 12-03).
+fn prep_wait() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_PREP_WAIT").map_or(true, |v| v != "0"))
 }
 
 /// Debug builds: a timeline wait about to be given to Vulkan is on a value
@@ -860,6 +874,7 @@ impl Shared {
         let pre = sc.next(d)?;
         let mut binds_at = None;
         let mut prepared = None;
+        let mut prep_wrote = false;
         // The memory half runs for every released segment's list (L4): a
         // later segment pushes the CPU writes made while it was held, and
         // claims again.
@@ -901,6 +916,7 @@ impl Shared {
                 sent[2] = v;
             }
             mem.record(d, pre, &p);
+            prep_wrote |= mem.writes_anything(&p);
             // WP-M20b: the creation prelude (each new image's UNDEFINED ->
             // GENERAL transition and zero fill) goes before the hook's
             // uploads. A texture is marked whole at its create, so the hook
@@ -909,9 +925,11 @@ impl Shared {
             // and the zero fill after it would wipe it. A texture marked in
             // this release was created before the plan drained its mark, so
             // its prelude item is in what this records.
-            self.prelude.record(d, pre);
+            prep_wrote |= self.prelude.record_any(d, pre);
             if let Some(h) = self.on_release.get() {
+                let before = p.uploads.len();
                 h(d, pre, &mut p);
+                prep_wrote |= p.uploads.len() != before || !p.dirty_textures.is_empty();
             }
             binds_at = p.binds_at;
             prepared = Some(p);
@@ -920,7 +938,7 @@ impl Shared {
         // added since (images made on other title threads while the memory
         // half ran, or by the hook itself), so those wait no further batch.
         // With nothing new it returns at once.
-        self.prelude.record(d, pre);
+        prep_wrote |= self.prelude.record_any(d, pre);
         end(d, pre)?;
         // Per item: its hoisted clamps (a list's first segment) and a title
         // fence's store.
@@ -988,6 +1006,18 @@ impl Shared {
                     given(st, q, v);
                     w.push(sem(self.tl[q].semaphore, v));
                 }
+                // Bug B: behind every other queue's last prelude that wrote
+                // memory (once per value; a value Vulkan has, so no cycle).
+                if prep_wait() {
+                    for q in (0..3).filter(|&q| q != qi) {
+                        let v = st.prep_at[q];
+                        if v > st.prep_waited[qi][q] {
+                            given(st, q, v);
+                            st.prep_waited[qi][q] = v;
+                            w.push(sem(self.tl[q].semaphore, v));
+                        }
+                    }
+                }
             }
             debug_assert!(i == 0 || p.wait.is_none(), "a batch ends before a wait");
             let mut s = vec![sem(self.tl[qi].semaphore, p.item.value)];
@@ -1039,6 +1069,9 @@ impl Shared {
             .map_err(|r| Error::vk("vkQueueSubmit2", r))?;
         let last = b.items[b.items.len() - 1].item.value;
         st.sent[qi] = last;
+        if prep_wrote {
+            st.prep_at[qi] = b.items[0].item.value;
+        }
         // The flips of this batch, in order, behind their blits.
         for p in &b.items {
             if let Work::Present { id } = p.item.work

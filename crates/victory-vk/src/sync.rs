@@ -590,11 +590,16 @@ impl Prelude {
     /// transitions, the zero fills, then one dependency making them visible
     /// to every later command.
     pub fn record(&self, dev: &ash::Device, cb: vk::CommandBuffer) {
+        self.record_any(dev, cb);
+    }
+
+    /// `record`, and whether it recorded anything.
+    pub fn record_any(&self, dev: &ash::Device, cb: vk::CommandBuffer) -> bool {
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
         let items = std::mem::take(&mut *self.items.lock().unwrap_or_else(|e| e.into_inner()));
         if items.is_empty() {
-            return;
+            return false;
         }
         let range = |aspect| {
             vk::ImageSubresourceRange::default()
@@ -671,6 +676,7 @@ impl Prelude {
                 .dst_access_mask(A::MEMORY_READ | A::MEMORY_WRITE)];
             dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&mb));
         }
+        true
     }
 }
 
