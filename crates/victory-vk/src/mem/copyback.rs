@@ -36,6 +36,9 @@ use crate::mem::sparse::SparsePool;
 use crate::mem::staging::{Direction, StagingRing, Ticket};
 use crate::submit::{QueueKind, SubmitHandle, WeakSubmitHandle};
 
+/// Runs of the title's own bytes a copy-back left in place (`keep`), all time.
+pub static KEPT_RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Ring pieces start on this boundary (as the release's).
 const ALIGN: u64 = 16;
 
@@ -321,14 +324,37 @@ impl victory_mem::guard::CopyBackExec for CopyBack {
         }
 
         // The card's bytes into the pages, through xmem's own section views.
+        // The title's unpushed inexact writes stay (`CopyBackPlan::keep`,
+        // main 12-03, run 1180): saved before the page copy, put back after.
         engine.with_page_bytes(&plan.fetch, &mut |ptrs| {
-            for (p, s) in ptrs.iter().zip(&downs) {
+            for ((p, s), page) in ptrs.iter().zip(&downs).zip(&plan.fetch) {
                 if let Some(p) = *p {
+                    let kept: Vec<(usize, Vec<u8>)> = plan
+                        .keep
+                        .iter()
+                        .filter(|k| k.page == *page && k.len > 0)
+                        .filter(|k| u64::from(k.offset) + u64::from(k.len) <= PAGE)
+                        .map(|k| {
+                            let (o, n) = (k.offset as usize, k.len as usize);
+                            // SAFETY: inside the page's `PAGE` bytes (checked above).
+                            let bytes = unsafe { std::slice::from_raw_parts(p.as_ptr().add(o), n) };
+                            (o, bytes.to_vec())
+                        })
+                        .collect();
                     // SAFETY: `PAGE` writable bytes at `p` for this call; `s.ptr`
                     // has `PAGE` bytes the card finished writing (the epoch
                     // passed, the item ended in a host-read barrier); distinct
                     // allocations.
                     unsafe { std::ptr::copy_nonoverlapping(s.ptr, p.as_ptr(), PAGE as usize) };
+                    for (o, bytes) in &kept {
+                        // SAFETY: as above; `o + len <= PAGE`.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.as_ptr().add(*o), bytes.len())
+                        };
+                    }
+                    if !kept.is_empty() {
+                        KEPT_RUNS.fetch_add(kept.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
             }
         });

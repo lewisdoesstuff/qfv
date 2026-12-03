@@ -72,6 +72,18 @@ pub struct CopyBackPlan {
     pub push_first: Vec<(PhysRange, bool)>,
     /// Pages another reader is already fetching: `wait_fetched` on them.
     pub wait: Vec<PhysPage>,
+    /// CPU bytes on `fetch` pages the copy-back must leave as they are: the
+    /// title's inexact writes the card never got (refused by `plan_push`,
+    /// or inexact `push_first` runs). Main 12-03 (run 1180): they were
+    /// dropped and the whole page came back from the card's older bytes.
+    pub keep: Vec<PhysRange>,
+}
+
+/// `VICTORY_VK_KEEP_CPU` (on; `=0` off): a copy-back leaves the title's
+/// unpushed inexact writes in place ([`CopyBackPlan::keep`]).
+pub fn keep_cpu() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_KEEP_CPU").as_deref() != Ok("0"))
 }
 
 impl CopyBackPlan {
@@ -125,6 +137,9 @@ pub struct OwnCounters {
 struct State {
     owners: HashMap<PhysPage, Owner>,
     by_section: HashMap<SectionId, HashSet<u32>>,
+    /// Refused inexact CPU runs per card-owned page (offset, len), handed to
+    /// the page's next copy-back as [`CopyBackPlan::keep`].
+    keep: HashMap<PhysPage, Vec<(u32, u32)>>,
     fetched: u64,
     refused: u64,
     writes_while_fetching: u64,
@@ -149,6 +164,7 @@ impl State {
 
     /// The page becomes CPU-owned. Whether it was card-owned before.
     fn clear(&mut self, page: PhysPage) -> bool {
+        self.keep.remove(&page);
         if self.owners.remove(&page).is_none() {
             return false;
         }
@@ -276,6 +292,13 @@ impl OwnershipTable {
                             st.clear(r.page);
                         } else {
                             st.set(r.page, Owner::Fetching(e));
+                            if let Some(k) = st.keep.remove(&r.page) {
+                                plan.keep.extend(k.into_iter().map(|(offset, len)| PhysRange {
+                                    page: r.page,
+                                    offset,
+                                    len,
+                                }));
+                            }
                             plan.fetch.push(r.page);
                             plan.after = plan.after.max(&e);
                         }
@@ -285,6 +308,12 @@ impl OwnershipTable {
         } // the lock is released: the log is never called with it held
         if !plan.fetch.is_empty() {
             plan.push_first = log.pending_on(&plan.fetch);
+            if keep_cpu() {
+                plan.keep
+                    .extend(plan.push_first.iter().filter(|&&(_, exact)| !exact).map(|&(r, _)| r));
+            } else {
+                plan.keep.clear();
+            }
         }
         plan
     }
@@ -368,6 +397,9 @@ impl OwnershipTable {
                 plan.runs.push(r);
             } else {
                 st.refused += 1;
+                if keep_cpu() {
+                    st.keep.entry(r.page).or_default().push((r.offset, r.len));
+                }
                 plan.refused.push(r);
             }
         }
