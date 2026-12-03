@@ -1494,8 +1494,6 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         // the CPU watch faulted 9,696 times and was never taken).
         #[cfg(windows)]
         crate::descriptor::sync_heaps();
-        // r1q t1: the watched calls' tables after the sync.
-        crate::vklist::watched_after_sync();
         crate::vkq::execute_on(vk, count, lists);
         return;
     }

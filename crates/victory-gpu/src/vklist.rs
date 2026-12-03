@@ -273,8 +273,11 @@ enum C {
     ViewMisses,
     /// r1q: bound tables our mirror never wrote ([`Args::tables_written`]).
     LateTables,
+    /// r1z3: draws with no target whose pipeline wants none (UAV-only),
+    /// recorded in a pass with no attachments.
+    NoAttachmentDraws,
 }
-const COUNTERS: usize = C::LateTables as usize + 1;
+const COUNTERS: usize = C::NoAttachmentDraws as usize + 1;
 
 static COUNTS: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 static SKIPPED: [AtomicU64; SKIPS] = [const { AtomicU64::new(0) }; SKIPS];
@@ -392,6 +395,7 @@ fn log_now() {
         unset_views = n.unset_views,
         view_misses = n.view_misses,
         late_tables = COUNTS[C::LateTables as usize].load(Relaxed),
+        no_attachment_draws = COUNTS[C::NoAttachmentDraws as usize].load(Relaxed),
         null_targets = n.null_targets,
         target_failures = n.target_failures,
         unmapped_formats = n.unmapped_formats,
@@ -928,6 +932,8 @@ impl Side {
                 heaps,
                 "",
                 None,
+                rec.seq(),
+                Vec::new(),
             );
         }
         if flip::dispatch_log_wanted() {
@@ -1134,22 +1140,29 @@ impl Side {
             skip(Skip::UnrenderableTarget, "a draw into a bound target");
             return;
         }
+        // r1z3 (runs 1156, 1157: four draws at the scene load have pipelines
+        // with no render target and no depth format: they only write UAVs):
+        // such a draw runs in a pass with no attachments (the recorder's
+        // render area is then the card's largest framebuffer). A draw with
+        // none bound whose pipeline wants some is still skipped (r1z2: with
+        // its shaders and the pipeline's wants).
         if targets.colors.is_empty() && targets.depth.is_none() {
-            // r1z2: which draws, and whether their pipeline wanted targets
-            // (a failed bind) or none (a draw that only writes UAVs).
             let this = *pipeline as This;
-            let shaders = crate::pipeline::shaders_of(this);
-            let hashes: Vec<&str> = shaders.iter().map(|s| s.hash.as_str()).collect();
             let wanted = crate::pipeline::vk_of(this)
                 .and_then(|v| v.state().map(|s| (s.target_count, s.depth_format)));
-            skip_shaders(
-                Skip::NoTargets,
-                &format!(
-                    "a draw with no target; the pipeline's (targets, depth format): {wanted:?}"
-                ),
-                &hashes,
-            );
-            return;
+            if wanted != Some((0, 0)) {
+                let shaders = crate::pipeline::shaders_of(this);
+                let hashes: Vec<&str> = shaders.iter().map(|s| s.hash.as_str()).collect();
+                skip_shaders(
+                    Skip::NoTargets,
+                    &format!(
+                        "a draw with no target; the pipeline's (targets, depth format): {wanted:?}"
+                    ),
+                    &hashes,
+                );
+                return;
+            }
+            count(C::NoAttachmentDraws, 1);
         }
         let this = *pipeline as This;
         let Some(vk) = crate::pipeline::vk_of(this) else {
@@ -1304,10 +1317,69 @@ impl Side {
                 vk.state()
                     .map(|s| (&s.depth, s.depth_bounds, &s.blend, &s.raster))
             );
-            let snap = crate::capture::wanted(crate::frame::current())
+            // r1z3 (runs 1155/1156: the composite's target is black right
+            // after its draw; its pixel shader is COLOR x texture, COLOR
+            // from the vertex buffer): the input layout, each vertex slot's
+            // title bytes, and in a capture frame the card's bytes after
+            // the draw.
+            let mut state = state;
+            let mut vsnaps = Vec::new();
+            {
+                use std::fmt::Write;
+                let inputs = vk.state().map_or(&[][..], |s| &s.inputs[..]);
+                let _ = write!(
+                    state,
+                    "
+    inputs: {inputs:?}"
+                );
+                let want = crate::capture::wanted(crate::frame::current());
+                let mut used = 0u32;
+                for e in inputs {
+                    if e.slot < 32 {
+                        used |= 1 << e.slot;
+                    }
+                }
+                for slot in (0..32usize).filter(|s| used & 1 << s != 0) {
+                    let v = vertex[slot];
+                    let n = u64::from(v.size).min(VSNAP_BYTES);
+                    let mut bytes = vec![0u8; n as usize];
+                    let title = if b.engine.read_bytes(v.address, &mut bytes) {
+                        words_text(&bytes)
+                    } else {
+                        "(unreadable)".to_string()
+                    };
+                    let _ = write!(
+                        state,
+                        "
+    vertex slot {slot}: address {:#x} size {} stride {}; title's first {n} bytes {title}",
+                        v.address, v.size, v.stride
+                    );
+                    if want
+                        && n > 0
+                        && let Some(r) = resolve_view(b, snap, v.address, n)
+                        && let Ok(buf) = b.dev.buffer(
+                            n,
+                            vk::BufferUsageFlags::TRANSFER_DST,
+                            vk::MemoryPropertyFlags::HOST_VISIBLE
+                                | vk::MemoryPropertyFlags::HOST_COHERENT,
+                        )
+                    {
+                        rec.copy_buffer((buf.buffer, 0), (r.buffer, r.offset), n);
+                        vsnaps.push(VSnap {
+                            slot: slot as u32,
+                            buf,
+                            len: n,
+                        });
+                    }
+                }
+            }
+            let csnap = crate::capture::wanted(crate::frame::current())
                 .then(|| snapshot(b, rec))
                 .flatten();
-            keep_watched("draw", shaders, &roots[0], heaps, &state, snap);
+            let seq = rec.seq();
+            keep_watched(
+                "draw", shaders, &roots[0], heaps, &state, csnap, seq, vsnaps,
+            );
         }
         if flip::draw_log_wanted(&targets.notes) {
             let ids: Vec<u64> = targets.notes.iter().map(|t| t.id).collect();
@@ -1356,6 +1428,12 @@ struct Watched {
     call: u64,
     /// r1z2: colour target 0 right after the draw (capture frames).
     snap: Option<Snap>,
+    /// r1z3: the recording the call is in ([`Recorder::seq`]).
+    seq: u32,
+    /// r1z3: the epoch of the latest submitted execution of that recording.
+    ran: Option<victory_vk::submit::GpuEpoch>,
+    /// r1z3: the vertex buffers as the card had them after the draw.
+    vsnaps: Vec<VSnap>,
 }
 
 static WATCHED: std::sync::Mutex<std::collections::VecDeque<Watched>> =
@@ -1480,26 +1558,23 @@ fn title_values(slot: u32) -> String {
     )
 }
 
-/// r1y: after a capture frame's GPU work (the capture waited for `after`),
-/// the watched calls of capture frames once more (t2): their slots' views and
-/// the buffers' title values, to set beside t0 (Draw) and t1 (the sync).
-/// r1z2 (run 1153: a call recorded before a present had its list executed
-/// after it, and read "not synced" here): only calls whose list was executed
-/// (t1 said) before this present, each once, at the first present after;
-/// with the snapshot of its colour target 0 right after the draw.
-pub(crate) fn watched_at_present(frame: u64, after: victory_vk::submit::GpuEpoch) {
+/// r1y: after a capture frame's GPU work, the watched calls of capture
+/// frames once more (t2): their slots' views and the buffers' title values,
+/// to set beside t0 (Draw) and t1 (the sync). r1z3 (run 1155: r1z2 took
+/// "t1 said" for "its list ran", freed a snapshot its list had not yet
+/// written, and the copy wrote freed memory: a device loss): a call is due
+/// once an execution of its own recording was submitted ([`watched_ran`]),
+/// and is read after that execution's epoch, each once; with its snapshots.
+pub(crate) fn watched_at_present(frame: u64, _after: victory_vk::submit::GpuEpoch) {
     let Some(b) = active() else { return };
     let mut q = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
-    let due = |w: &Watched| crate::capture::wanted(w.frame) && w.t1.is_some() && !w.t2_said;
+    let due = |w: &Watched| crate::capture::wanted(w.frame) && w.ran.is_some() && !w.t2_said;
     if !q.iter().any(due) {
         return;
     }
-    // The flip's epoch is after every list executed before this present.
-    let passed = matches!(
-        b.submit.handle().wait_epoch(after, 10_000_000_000),
-        Ok(true)
-    );
     for w in q.iter_mut().filter(|w| due(w)) {
+        let Some(ran) = w.ran else { continue };
+        let passed = matches!(b.submit.handle().wait_epoch(ran, 10_000_000_000), Ok(true));
         w.t2_said = true;
         let head = w.text.lines().next().unwrap_or("");
         tracing::info!(
@@ -1507,10 +1582,20 @@ pub(crate) fn watched_at_present(frame: u64, after: victory_vk::submit::GpuEpoch
             tables_state(&w.tables),
             tables_named(&w.tables)
         );
+        if passed {
+            for v in &w.vsnaps {
+                tracing::info!(
+                    "vk: a watched draw's vertex buffer as the card had it after the draw (r1z3; call {}, slot {}): {}",
+                    w.call,
+                    v.slot,
+                    words_text(&v.read())
+                );
+            }
+        }
         if let Some(s) = w.snap.take() {
             let name = format!("frame-{}-after-call-{}", w.frame, w.call);
             if passed {
-                say_snap(b, s, &name);
+                say_snap(&s, &name);
             } else {
                 tracing::warn!(
                     name,
@@ -1521,15 +1606,21 @@ pub(crate) fn watched_at_present(frame: u64, after: victory_vk::submit::GpuEpoch
     }
 }
 
-/// After an Execute's descriptor sync (t1): the watched calls not looked at
-/// since are looked at again (the first 16 said). Called by `queue.rs`.
-pub(crate) fn watched_after_sync() {
+/// After an Execute's descriptor sync, the recordings `seqs` were submitted
+/// at `epoch` (`execute`): their watched calls are looked at again (t1, once;
+/// the first 16 said outside capture frames) and remember the epoch (r1z3:
+/// their own list's execution, not the next Execute's).
+pub(crate) fn watched_ran(seqs: &[u32], epoch: victory_vk::submit::GpuEpoch) {
     let mut q = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
-    if q.iter().all(|w| w.t1.is_some()) {
+    if q.is_empty() {
         return;
     }
     static SAID: AtomicU64 = AtomicU64::new(0);
-    for w in q.iter_mut().filter(|w| w.t1.is_none()) {
+    for w in q.iter_mut().filter(|w| seqs.contains(&w.seq)) {
+        w.ran = Some(epoch);
+        if w.t1.is_some() {
+            continue;
+        }
         // r1x (run 1150: the composite's slots were TM on colour and black
         // frames alike): what each written slot names after the sync.
         let state = tables_state(&w.tables) + &tables_named(&w.tables);
@@ -1606,6 +1697,8 @@ fn keep_watched(
     heaps: &[usize; 2],
     state: &str,
     snap: Option<Snap>,
+    seq: u32,
+    vsnaps: Vec<VSnap>,
 ) {
     static SEEN: AtomicU64 = AtomicU64::new(0);
     register_fault_note();
@@ -1638,8 +1731,45 @@ fn keep_watched(
             t2_said: false,
             call: n,
             snap,
+            seq,
+            ran: None,
+            vsnaps,
         },
     );
+}
+
+/// r1z3: a watched draw's vertex buffer slot as the card had it right after
+/// the draw (at most [`VSNAP_BYTES`]), copied into a host buffer that is
+/// never freed (a list can run again and copy again).
+pub(crate) struct VSnap {
+    slot: u32,
+    buf: victory_vk::device::Buf,
+    len: u64,
+}
+
+/// Bytes of a vertex buffer a [`VSnap`] keeps.
+const VSNAP_BYTES: u64 = 256;
+
+impl VSnap {
+    fn read(&self) -> Vec<u8> {
+        // SAFETY: host-coherent mapping of `len` bytes; read after the copy
+        // passed (a later execution may be writing the same bytes again).
+        unsafe { std::slice::from_raw_parts(self.buf.mapped, self.len as usize) }.to_vec()
+    }
+}
+
+/// Bytes as f32 words and as hex, for the logs.
+fn words_text(bytes: &[u8]) -> String {
+    let w: Vec<u32> = bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap_or([0; 4])))
+        .collect();
+    let f: Vec<String> = w
+        .iter()
+        .map(|&x| format!("{}", f32::from_bits(x)))
+        .collect();
+    let h: Vec<String> = w.iter().map(|x| format!("{x:08x}")).collect();
+    format!("f32 [{}] hex [{}]", f.join(" "), h.join(" "))
 }
 
 /// r1z2: a watched draw's colour target 0, copied right after the draw into
@@ -1654,7 +1784,17 @@ pub(crate) struct Snap {
 }
 
 /// Records the copy of `rec`'s colour target 0 into a new host buffer.
+/// r1z3: only with `VICTORY_VK_SNAPSHOT=1`, at most [`SNAPS_MAX`] in a run;
+/// the buffers are never freed (each execution of the list copies again).
 fn snapshot(b: &Backend, rec: &mut Recorder) -> Option<Snap> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static MADE: AtomicU64 = AtomicU64::new(0);
+    if !*ON.get_or_init(|| std::env::var("VICTORY_VK_SNAPSHOT").is_ok_and(|v| v == "1")) {
+        return None;
+    }
+    if MADE.fetch_add(1, Relaxed) >= SNAPS_MAX {
+        return None;
+    }
     let (format, extent) = rec.color0()?;
     let texel = flip::texel_bytes(format)?;
     let len = u64::from(extent.width) * u64::from(extent.height) * u64::from(texel);
@@ -1678,12 +1818,14 @@ fn snapshot(b: &Backend, rec: &mut Recorder) -> Option<Snap> {
     })
 }
 
-/// Reads, says and saves a snapshot whose copy has passed, and frees it.
-fn say_snap(b: &Backend, s: Snap, name: &str) {
+/// Snapshots of colour targets a run makes at most (33 MB each at 4K).
+const SNAPS_MAX: u64 = 8;
+
+/// Reads, says and saves a snapshot whose copy has passed (never freed).
+fn say_snap(s: &Snap, name: &str) {
     // SAFETY: the caller waited for the copy; the mapping is host-coherent,
     // `len` bytes.
     let bytes = unsafe { std::slice::from_raw_parts(s.buf.mapped, s.len as usize) }.to_vec();
-    b.dev.free(&s.buf);
     match flip::to_rgba8(s.format, &bytes) {
         Some(rgba) => {
             flip::say_texels(name, &rgba);
@@ -2706,6 +2848,8 @@ pub(crate) fn execute(b: &'static Backend, kind: QueueKind, lists: &[This]) {
         return;
     }
     let n = recs.len() as u64;
+    // r1z3: the recordings, for their watched calls (`watched_ran`).
+    let seqs: Vec<u32> = recs.iter().map(|e| e.rec().seq).collect();
     // Each execution holds its list's `Executable` (and so its textures,
     // the P2b contract) until it has run.
     match b
@@ -2714,6 +2858,7 @@ pub(crate) fn execute(b: &'static Backend, kind: QueueKind, lists: &[This]) {
     {
         Ok(epoch) => {
             count(C::Executed, n);
+            watched_ran(&seqs, epoch);
             // The images the lists recorded against retire (if a swap
             // replaced them) at the later of their `last` and the latest
             // epoch of any execution (WP-20b): `used_until` keeps the max, and
@@ -3075,6 +3220,9 @@ mod tests {
             t2_said: false,
             call: i as u64,
             snap: None,
+            seq: 0,
+            ran: None,
+            vsnaps: vec![],
         };
         let mut q = std::collections::VecDeque::new();
         for i in 0..(WATCHED_KEPT + 3) {
@@ -3127,6 +3275,9 @@ mod tests {
             t2_said: false,
             call: i as u64,
             snap: None,
+            seq: 0,
+            ran: None,
+            vsnaps: vec![],
         };
         let mut q = std::collections::VecDeque::new();
         push_watched(&mut q, call("89d08e561897d4e5", 0));
@@ -4176,6 +4327,12 @@ mod tests {
     /// is the vertex shader's `ud.x` (0: covers all, 1: the top half), slot 1 the pixel
     /// shader's colour (four floats as bits).
     fn triangle_pso(tag: &str) -> This {
+        triangle_pso_into(tag, 1)
+    }
+
+    /// [`triangle_pso`] declared into `count` targets (0: none, a pipeline that only
+    /// writes UAVs as far as the targets go).
+    fn triangle_pso_into(tag: &str, count: u32) -> This {
         let vs = format!("p5 test container: triangle vertex {tag}").into_bytes();
         let ps = format!("p5 test container: triangle pixel {tag}").into_bytes();
         prime_translation(
@@ -4194,7 +4351,7 @@ mod tests {
         );
         let raster = words(&[3, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0]);
         let mut targets = words(&[28, 0, 0, 0, 0, 0, 0, 0]);
-        targets.extend(1u32.to_le_bytes());
+        targets.extend(count.to_le_bytes());
         let stream = stream_of(&[
             (1, 8, bytecode(&vs)),
             (2, 8, bytecode(&ps)),
@@ -4413,6 +4570,40 @@ mod tests {
         assert_eq!(after.skipped, before.skipped, "nothing skipped");
         assert_eq!(after.target_failures, before.target_failures);
         for o in [l, a, pso, rt] {
+            assert_eq!(release(o), 0);
+        }
+        vvl_clean();
+    }
+
+    // r1z3 (runs 1156, 1157: four draws at the scene load with pipelines of no target and no
+    // depth were skipped, and the title then read GPU output that was never written): a draw
+    // with nothing bound whose pipeline declares no target runs, in a pass with no
+    // attachments (VVL clean), and is counted; nothing is skipped.
+    #[test]
+    fn gpu_vk_a_draw_with_no_targets_runs_when_its_pipeline_wants_none() {
+        if !in_vk("gpu_vk_a_draw_with_no_targets_runs_when_its_pipeline_wants_none") {
+            return;
+        }
+        let pso = triangle_pso_into("no targets", 0);
+        let a = allocator();
+        let l = new_list(a, pso);
+        let before = counts();
+        let none_before = COUNTS[C::NoAttachmentDraws as usize].load(Relaxed);
+        set_viewport(l, [0.0, 0.0, 64.0, 64.0, 0.0, 1.0]);
+        set_scissor(l, [0, 0, 64, 64]);
+        set_topology(l, 4);
+        set_pipeline(l, pso);
+        two_triangles(l, color(1.0, 0.0, 0.0, 1.0), color(0.0, 1.0, 0.0, 1.0));
+        assert_eq!(close(l), S_OK);
+        run(&[l]);
+        let after = counts();
+        assert_eq!(after.draws - before.draws, 2);
+        assert_eq!(after.skipped, before.skipped, "nothing skipped");
+        assert_eq!(
+            COUNTS[C::NoAttachmentDraws as usize].load(Relaxed) - none_before,
+            2
+        );
+        for o in [l, a, pso] {
             assert_eq!(release(o), 0);
         }
         vvl_clean();

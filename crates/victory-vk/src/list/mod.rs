@@ -676,6 +676,9 @@ pub struct Recorded {
     pub counters: ListCounters,
     /// The command memory, returned by the retire queue after the list ran.
     pub arena: CmdArena,
+    /// The recording's sequence number ([`Recorder::seq`]; the frontend ties
+    /// its watched calls to the executions of their own list, r1z3).
+    pub seq: u32,
 }
 
 /// Per-list counters (D3, main 12-02: "a counter for descriptor writes
@@ -2621,6 +2624,7 @@ impl Recorder {
             staged: std::mem::take(&mut self.staged),
             counters: self.counters,
             arena,
+            seq: self.seq,
         })
     }
 }
