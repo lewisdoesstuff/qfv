@@ -180,9 +180,14 @@ pub(crate) enum Skip {
     /// The pipeline is not made yet and the title thread has used its wait
     /// budget ([`WaitBudget`]).
     NotReady,
+    /// r1q (run 1134: the device was lost, the PC hung, after d126bcae5d5d8d26
+    /// read tables whose slots nothing wrote): a descriptor table the stage
+    /// reads has no slot our mirror wrote, and the title's own heap holds
+    /// nothing there either. D3D12 would read nulls; the call is skipped.
+    EmptyTable,
 }
 
-const SKIPS: usize = 11;
+const SKIPS: usize = 12;
 const SKIP_NAMES: [&str; SKIPS] = [
     "no vk pipeline set",
     "pipeline refused",
@@ -195,6 +200,7 @@ const SKIP_NAMES: [&str; SKIPS] = [
     "vertex or index buffer missing",
     "unrenderable_target",
     "pipeline not ready (wait budget)",
+    "a descriptor table nothing wrote",
 ];
 
 /// What the list side did since the process began.
@@ -271,8 +277,10 @@ enum C {
     UnknownHost,
     UnsetViews,
     ViewMisses,
+    /// r1q: bound tables our mirror never wrote ([`Args::tables_written`]).
+    LateTables,
 }
-const COUNTERS: usize = C::ViewMisses as usize + 1;
+const COUNTERS: usize = C::LateTables as usize + 1;
 
 static COUNTS: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 static SKIPPED: [AtomicU64; SKIPS] = [const { AtomicU64::new(0) }; SKIPS];
@@ -357,6 +365,7 @@ fn log_now() {
         no_address = n.no_address,
         unset_views = n.unset_views,
         view_misses = n.view_misses,
+        late_tables = COUNTS[C::LateTables as usize].load(Relaxed),
         null_targets = n.null_targets,
         target_failures = n.target_failures,
         unmapped_formats = n.unmapped_formats,
@@ -550,6 +559,11 @@ struct Targets {
     /// A bound target's format cannot be rendered to: draws are skipped.
     bad: bool,
 }
+
+/// Slots of a bound table [`Args::tables_written`] looks at (r1q).
+const TABLE_LOOK: u32 = 8;
+/// Bytes of one record in the title's view heap (`descriptor::increment`).
+const TITLE_RECORD: usize = 32;
 
 /// A title list under vk.
 pub(crate) struct Side {
@@ -1772,6 +1786,72 @@ impl Args<'_> {
         }
     }
 
+    /// r1q: each descriptor table the stage reads (its `RootType::Table` user
+    /// data) whose first [`TABLE_LOOK`] slots our mirror never wrote is looked
+    /// at in the title's own heap: records there are mirrored now (written
+    /// after the last sync, or missed by it), and a table that still has none
+    /// skips the call ([`Skip::EmptyTable`]). Both are counted and the first
+    /// 32 said.
+    fn tables_written(&self, host: &HostShader) -> Result<(), Skip> {
+        let mut seen: Vec<u8> = Vec::new();
+        for u in host.user_data.iter().filter(|u| u.root == RootType::Table) {
+            if seen.contains(&u.slot) {
+                continue;
+            }
+            seen.push(u.slot);
+            let Some(&Root::Table(handle)) = self.roots.get(usize::from(u.slot)) else {
+                continue;
+            };
+            let Some(heap) = self
+                .heaps
+                .iter()
+                .filter(|&&h| h != 0)
+                .map(|&h| crate::descriptor::heap(h as This))
+                .filter(|h| !h.samplers())
+                .find(|h| h.index(handle).is_some())
+            else {
+                continue;
+            };
+            let Some(base) = heap.index(handle) else {
+                continue;
+            };
+            let unwritten = |s: u32| crate::vkdesc::kind_at(s).is_none();
+            if !(base..base.saturating_add(TABLE_LOOK)).all(unwritten) {
+                continue;
+            }
+            let (mut nonzero, mut mirrored) = (0u32, 0u32);
+            let mut record = [0u8; TITLE_RECORD];
+            for slot in base..base.saturating_add(TABLE_LOOK) {
+                let at = heap.start + u64::from(slot) * TITLE_RECORD as u64;
+                if !crate::host::read_into(at as usize as *const u8, &mut record) {
+                    continue;
+                }
+                if record.iter().any(|&b| b != 0) {
+                    nonzero += 1;
+                    mirrored += u32::from(crate::vkdesc::sync_record(heap, slot, &record));
+                }
+            }
+            let empty = (base..base.saturating_add(TABLE_LOOK)).all(unwritten);
+            count(C::LateTables, 1);
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Relaxed) < 32 {
+                tracing::warn!(
+                    root = u.slot,
+                    slot = base,
+                    title_records = nonzero,
+                    mirrored_now = mirrored,
+                    still_empty = empty,
+                    frame = crate::frame::current(),
+                    "vk: a bound descriptor table our mirror never wrote (r1q; the first 32)"
+                );
+            }
+            if empty {
+                return Err(Skip::EmptyTable);
+            }
+        }
+        Ok(())
+    }
+
     /// Gives the recorder everything a stage reads from the title's
     /// arguments: its user-data words, then its root views. `Err` skips the
     /// draw or dispatch; nothing was given to the recorder then.
@@ -1788,6 +1868,7 @@ impl Args<'_> {
         };
         let host = &t.host;
         host_views(host)?;
+        self.tables_written(host)?;
         if rec.crumbs_on() {
             // Run 1117: a fault report names the call's shader (for a draw,
             // its last bound stage's).
@@ -2792,6 +2873,101 @@ mod tests {
         );
         assert_eq!(after.outside_heaps, before.outside_heaps);
         assert_eq!(after.view_misses, before.view_misses);
+        for o in [l, a, pso] {
+            assert_eq!(release(o), 0);
+        }
+        drop(heap);
+        vvl_clean();
+    }
+
+    // r1q (run 1134: the device was lost and the PC hung after a pixel shader read descriptor
+    // tables whose slots our mirror never wrote): a bound table with no mirrored slot is looked
+    // up in the title's own heap at bind time. A record the title wrote there that the mirror
+    // has not seen (a late raw write) is mirrored and the call runs through it; a table with
+    // nothing in the title's heap either skips the call (`Skip::EmptyTable`). The old code
+    // recorded both dispatches: the first wrote nothing (a never-written slot), the second read
+    // a descriptor nothing wrote.
+    #[test]
+    fn gpu_vk_a_table_the_mirror_never_wrote_is_read_from_the_title_heap_or_skipped() {
+        if !in_vk("gpu_vk_a_table_the_mirror_never_wrote_is_read_from_the_title_heap_or_skipped") {
+            return;
+        }
+        backend();
+        let base = title();
+        let heap = make_heap(256, base);
+        assert_eq!(
+            heap.start, base as u64,
+            "the heap lies at its title address"
+        );
+        let (via_table, via_root) = (base + 0x20000, base + 0x30000);
+        put_words(via_table, &[0xdead_beef; 64]);
+        put_words(via_root, &[0xdead_beef; 64]);
+        create_raw_uav(heap.handle(5), via_table as u64, 64);
+        // A late raw write: slot 41's record put in the title's heap memory as the title
+        // writes records, unseen by the mirror.
+        // SAFETY: both records lie inside the heap's 256 slots of title memory.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                heap.handle(5) as usize as *const u8,
+                heap.handle(41) as usize as *mut u8,
+                32,
+            )
+        };
+        assert!(
+            crate::vkdesc::kind_at(41).is_none(),
+            "the mirror has not seen slot 41"
+        );
+
+        let container = b"r1q test container: a late table and an empty one".to_vec();
+        prime_translation(
+            "compute",
+            &container,
+            translated(
+                hex(CS_TABLE),
+                vec![
+                    user(0, 0, RootType::Constants, 0),
+                    user(1, 0, RootType::Constants, 1),
+                    user(2, 0, RootType::Constants, 2),
+                    user(4, 1, RootType::Table, 0),
+                ],
+                vec![],
+                vec![2],
+            ),
+        );
+        let pso = compute_pso(&container);
+        let before = counts();
+        let late_before = COUNTS[C::LateTables as usize].load(Relaxed);
+        let a = allocator();
+        let l = new_list(a, std::ptr::null());
+        set_pipeline(l, pso);
+        set_heaps(l, &[heap.this]);
+        compute_constants(l, 0, &[7, 100, 1000]);
+        compute_uav(l, 2, via_root as u64);
+        compute_table(l, 1, heap.handle(41));
+        dispatch(l, 1, 1, 1);
+        compute_table(l, 1, heap.handle(100));
+        dispatch(l, 1, 1, 1);
+        assert_eq!(close(l), S_OK);
+        run(&[l]);
+
+        let want_table: Vec<u32> = (0..64).map(|i| i * 7 + 100).collect();
+        assert_eq!(
+            get_words(via_table, 64),
+            want_table,
+            "through the late slot, mirrored at bind"
+        );
+        let after = counts();
+        assert_eq!(after.dispatches - before.dispatches, 2);
+        assert_eq!(
+            after.skipped[Skip::EmptyTable as usize] - before.skipped[Skip::EmptyTable as usize],
+            1,
+            "the empty table's dispatch is skipped"
+        );
+        assert_eq!(
+            COUNTS[C::LateTables as usize].load(Relaxed) - late_before,
+            2,
+            "both tables were looked up"
+        );
         for o in [l, a, pso] {
             assert_eq!(release(o), 0);
         }
