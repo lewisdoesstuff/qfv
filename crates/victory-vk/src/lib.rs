@@ -22,6 +22,7 @@
 #![allow(unused_variables)] // skeleton: goes when the last todo!() does
 
 pub mod addr;
+pub mod addr_report;
 pub mod backend;
 pub mod desc;
 pub mod device;
