@@ -85,15 +85,29 @@ pub const DYNAMIC_STATES: [vk::DynamicState; 7] = [
 /// - else all four DISABLED (ours included: clamp, value writer, prelude,
 ///   tex programs, testkit).
 pub fn robustness(robust: bool) -> vk::PipelineRobustnessCreateInfoEXT<'static> {
+    let all = robust_all();
     vk::PipelineRobustnessCreateInfoEXT::default()
-        .storage_buffers(if robust {
+        .storage_buffers(if robust || all {
             vk::PipelineRobustnessBufferBehaviorEXT::ROBUST_BUFFER_ACCESS_2
         } else {
             vk::PipelineRobustnessBufferBehaviorEXT::DISABLED
         })
-        .uniform_buffers(vk::PipelineRobustnessBufferBehaviorEXT::DISABLED)
+        .uniform_buffers(if all {
+            vk::PipelineRobustnessBufferBehaviorEXT::ROBUST_BUFFER_ACCESS_2
+        } else {
+            vk::PipelineRobustnessBufferBehaviorEXT::DISABLED
+        })
         .vertex_inputs(vk::PipelineRobustnessBufferBehaviorEXT::DISABLED)
         .images(vk::PipelineRobustnessImageBehaviorEXT::DISABLED)
+}
+
+/// `VICTORY_VK_ROBUST_ALL=1` (Neon 12-03): every stage reads storage and
+/// uniform buffers with robustBufferAccess2, so a zero or out-of-range buffer
+/// descriptor reads zeros instead of faulting (an A/B for the device losses;
+/// slower pipelines, and the driver's pipeline cache is cold for them).
+pub fn robust_all() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_ROBUST_ALL").is_ok_and(|v| v == "1"))
 }
 
 /// The fixed-function state baked into a graphics pipeline (everything
