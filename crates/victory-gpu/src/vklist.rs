@@ -276,8 +276,18 @@ enum C {
     /// r1z3: draws with no target whose pipeline wants none (UAV-only),
     /// recorded in a pass with no attachments.
     NoAttachmentDraws,
+    /// r1z4: rectangle-list draws recorded (the pipeline's type or the draw's
+    /// topology is the console's rectangle list), with their geometry stage.
+    RectDraws,
+    /// r1z4: rectangle-list draws that got no pipeline, by reason: the title's
+    /// own geometry shader needs the stage ...
+    RectLostTitleGs,
+    /// ... the stage could not be made ...
+    RectLostNoStage,
+    /// ... or the pipeline was refused or did not come for another reason.
+    RectLostOther,
 }
-const COUNTERS: usize = C::NoAttachmentDraws as usize + 1;
+const COUNTERS: usize = C::RectLostOther as usize + 1;
 
 static COUNTS: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 static SKIPPED: [AtomicU64; SKIPS] = [const { AtomicU64::new(0) }; SKIPS];
@@ -304,6 +314,21 @@ fn skip(why: Skip, detail: &str) -> Skip {
         );
     }
     why
+}
+
+/// r1z4: a rectangle-list draw that has no pipeline, counted by `why`
+/// (vkpipe's reasons).
+fn rect_lost(why: &str) {
+    count(
+        if why.starts_with(crate::vkpipe::WHY_RECT_TITLE_GS) {
+            C::RectLostTitleGs
+        } else if why.starts_with(crate::vkpipe::WHY_RECT_NO_STAGE) {
+            C::RectLostNoStage
+        } else {
+            C::RectLostOther
+        },
+        1,
+    );
 }
 
 /// r1z2 (run 1154: a dispatch skipped for the memory path and a draw with no
@@ -396,6 +421,10 @@ fn log_now() {
         view_misses = n.view_misses,
         late_tables = COUNTS[C::LateTables as usize].load(Relaxed),
         no_attachment_draws = COUNTS[C::NoAttachmentDraws as usize].load(Relaxed),
+        rect_draws = COUNTS[C::RectDraws as usize].load(Relaxed),
+        rect_lost_title_gs = COUNTS[C::RectLostTitleGs as usize].load(Relaxed),
+        rect_lost_no_stage = COUNTS[C::RectLostNoStage as usize].load(Relaxed),
+        rect_lost_other = COUNTS[C::RectLostOther as usize].load(Relaxed),
         null_targets = n.null_targets,
         target_failures = n.target_failures,
         unmapped_formats = n.unmapped_formats,
@@ -1169,8 +1198,18 @@ impl Side {
             skip(Skip::NoPipeline, "draw");
             return;
         };
+        // r1z4: a rectangle-list draw, by the draw's topology or by the type
+        // the pipeline declares; it needs the rectangle geometry stage.
+        let ia_rects = !draw.is_mesh() && *topology == RECTANGLES;
+        let rect = ia_rects
+            || vk
+                .state()
+                .is_some_and(|s| crate::vkpipe::is_rect_type(s.topology));
         let stages = vk.stages();
         if stages.is_empty() {
+            if rect {
+                rect_lost(vk.refused().unwrap_or(""));
+            }
             let why = if vk.refused().is_some() {
                 Skip::Refused
             } else {
@@ -1192,9 +1231,13 @@ impl Side {
             &targets.formats,
             targets.depth_format,
             targets.samples,
+            ia_rects,
         ) {
             Ok(t) => t,
             Err(why) => {
+                if rect {
+                    rect_lost(&why);
+                }
                 skip(Skip::Refused, &why);
                 return;
             }
@@ -1202,6 +1245,9 @@ impl Side {
         let pipe = match wait_ticket(b, ticket) {
             Ok(p) => p,
             Err(Wait::Failed(why)) => {
+                if rect {
+                    rect_lost(&why);
+                }
                 skip(Skip::Refused, &why);
                 return;
             }
@@ -1287,6 +1333,18 @@ impl Side {
         }
         keep_call(rec, "draw", shaders, &roots[0], heaps);
         rec.set_pipeline(&pipe);
+        if rect {
+            count(C::RectDraws, 1);
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::info!(
+                    pipeline_topology_type = vk.state().map(|s| s.topology),
+                    draw_topology = *topology,
+                    shaders = ?shaders.iter().map(|s| s.hash.as_str()).collect::<Vec<_>>(),
+                    "vk: the first rectangle-list draw (r1z4; it has the rectangle geometry stage)"
+                );
+            }
+        }
         match draw {
             Draw::Plain {
                 vertices,
@@ -4657,5 +4715,370 @@ mod tests {
             assert_eq!(release(o), 0);
         }
         vvl_clean();
+    }
+
+    // --- r1z4: the console's rectangle lists ----------------------------------------------------
+
+    // DXIL of a vertex and a pixel shader (SM 6.0), compiled once with the Windows SDK's dxc
+    // (`-T vs_6_0` and `-T ps_6_0`, entry `main`) from this source (ours, not a title's):
+    //
+    //   vs: struct VI { float3 pos : POSITION; float4 col : COLOR; float2 uv : TEXCOORD; };
+    //       struct VO { float4 pos : SV_Position; float4 col : COLOR; float2 uv : TEXCOORD; };
+    //       VO main(VI i) { VO o; o.pos = float4(i.pos.xy, 0.5, 1.0); o.col = i.col;
+    //                       o.uv = i.uv; return o; }
+    //   ps: struct PI { float4 pos : SV_Position; float4 col : COLOR; float2 uv : TEXCOORD; };
+    //       float4 main(PI i) : SV_Target0 { return float4(i.col.r, i.col.g, i.uv.x, i.uv.y); }
+    //
+    // The title's composite in small: position, colour and texture coordinates from the
+    // vertex buffer through to the pixel shader, which writes them as the pixel.
+    /// 3408 bytes.
+    const VS_RECT: &str = "\
+        44584243f9804b388a71ff5a6972e18d83d2c60d01000000500d0000070000003c0000004c000000d4000000600100007402\
+        0000800700009c07000053464930080000000000000000000000495347318000000003000000080000000000000068000000\
+        0000000000000000030000000000000007030000000000000000000071000000000000000000000003000000010000000f0f\
+        0000000000000000000077000000000000000000000003000000020000000303000000000000504f534954494f4e00434f4c\
+        4f5200544558434f4f5244004f53473184000000030000000800000000000000680000000000000001000000030000000000\
+        00000f000000000000000000000074000000000000000000000003000000010000000f00000000000000000000007a000000\
+        00000000000000000300000002000000030c00000000000053565f506f736974696f6e00434f4c4f5200544558434f4f5244\
+        0000505356300c010000340000000100000000000000000000000000000000000000ffffffff010000000303000303000000\
+        00000000000000000000000028000000000000003000000000504f534954494f4e00434f4c4f5200544558434f4f52440043\
+        4f4c4f5200544558434f4f5244006d61696e0000000001000000000000001000000001000000000000000100430003000000\
+        0a00000000000000010144000300000010000000000000000102420003000000000000000000000001004403030400001900\
+        00000000000001014400030200001f0000000000000001024200030200000100000002000000000000000000000010000000\
+        20000000400000008000000000010000000200000000000000000000535441540405000060000100410100004458494c0001\
+        000010000000ec0400004243c0de210c0000380100000b82200002000000130000000781239141c80449061032399201840c\
+        250508191e048b628010450242920b42841032143808184b0a32428848901420434688a500193242e4480e901122c4504151\
+        818ce183e58a0421460651180000060000001b8ce0ffffffff074002a80d84f0ffffffff0320010000004918000002000000\
+        1382604220000000892000000f00000032220809206485041322a484041322e384a19014124c888c0b84844c103023002500\
+        8a19803902309823408a31445444560c20a21ac2818064200000131472c08774608736688779680372c0870daf500e6dd00e\
+        7a500e6d000f7a300772a0077320076d900e71a0077320076d900e78a0077320076d900e7160077a300772d006e9300772a0\
+        077320076d900e7640077a600774d006e6100776a0077320076d600e7320077a300772d006e6600774a0077640076de00e78\
+        a0077160077a300772a007764007439e0008000000000000000000863c06100001000000000000000c791020000400000000\
+        000000c802010e000000321e981419114c908c092647c60443a2121801288632288f22289382280aaa9218012883422802da\
+        b1184509040080c00014400244400800791800006b0000001a034c90460213448f0c6feced4d0c24c625c745c60646c625e6\
+        06044526864c06c7ec46e6266543104c1088618240101b8481d820100405bbb90902516c180e84982008c00660c3402ccb86\
+        80d9300c4a334158a20dc143a22d2ccd8d08d4d3541255d293d304a160260845b321202608853341208c0dc2756d580869a2\
+        2a6ab0080a6331f4c4f4243541289e0902716c102e6ec33268135551c33650dd048140885015610d3d3d49114d100a68c3f2\
+        81c14455d410061f856d18324f0cb84c597d41bdcda5d1a5bdb96d58083298ac6a1b3682ea362c83365155180cdb40751b96\
+        0f0c26aa0a83210c3e0adb309481199cc186610cd000d85028511a00008b34b739bab9090291d0984b3bfb62239b20100a8d\
+        b9b4b3af39ba0902b16c30d6800ddac00dde000eaab0b1d9b5b9a49195b9d14d09822a64782e76657273696f6e5302a20919\
+        9e8b5d189b5d99dc94a0a84386e7328716465626d7f44656c63625402a91e1b9d0e5c19505b9b9bdd185d1a5bdb9cd4d099a\
+        3a64782e76696577496453746174655382a70e199e4b991b9d5c1ed45b9a1bdddc94200dba90e1b98cbdd5b9d195c9cd4d09\
+        e000791800004c0000003308801cc4e11c6614013d88433884c38c4280077978077398710ce6000fed100ef4800e330c421e\
+        c2c11dcea11c6630053d88433884831bcc033dc8433d8c033dcc788c7470077b08077948877070077a700376788770208719\
+        cc110eec900ee1300f6e300fe3f00ef0500e3310c41dde211cd8211dc2611e6630893bbc833bd04339b4033cbc833c84033b\
+        ccf0147660077b680737688772680737808770908770600776280776f8057678877780875f08877118877298877998812cee\
+        f00eeee00ef5c00eec300362c8a11ce4a11ccca11ce4a11cdc611cca211cc4811dca6106d6904339c84339984339c84339b8\
+        c33894433888033b94c32fbc833cfc823bd4033bb0c38cc821077c70037210877370037b080779608770c88777a8077a9881\
+        3ce4800f6e400fe5d00ef0000000712000000b00000016300d97ef3cfee20083d83cd4e417b76d02d570f9cee34b93131128\
+        353dd4e417b76d000403200d0000000000000000484153481400000000000000c4b0048aafd163ecff6002c065faac6d4458\
+        494cac050000600001006b0100004458494c0001000010000000940500004243c0de210c0000620100000b82200002000000\
+        130000000781239141c80449061032399201840c250508191e048b628010450242920b42841032143808184b0a3242884890\
+        1420434688a500193242e4480e901122c4504151818ce183e58a0421460651180000060000001b8ce0ffffffff074002a80d\
+        84f0ffffffff03200100000049180000020000001382604220000000892000000f00000032220809206485041322a4840413\
+        22e384a19014124c888c0b84844c1030230025008a19803902309823408a31445444560c20a21ac2818064200000131472c0\
+        8774608736688779680372c0870daf500e6dd00e7a500e6d000f7a300772a0077320076d900e71a0077320076d900e78a007\
+        7320076d900e7160077a300772d006e9300772a0077320076d900e7640077a600774d006e6100776a0077320076d600e7320\
+        077a300772d006e6600774a0077640076de00e78a0077160077a300772a007764007439e0000000000000000000000863c06\
+        100001000000000000000c791020000400000000000000c802010e000000321e981419114c908c092647c60443a212180128\
+        89622883f22802aa9218012883422802dab1184509040080c0001440024440080000000079180000540000001a034c904602\
+        13448f0c6feced4d0c24c625c745c60646c625e606044526864c06c7ec46e6266543104c1088618240101b8481982010c506\
+        613028d8cd4d100863c38024c40461793604cb04410048b485a5b911817a9a4aa24a7a729a2014ca04a1583604c404a16026\
+        08c4b141a0a80d0bf14091140d1311552c869e989ea4260845334120900d02956d58860b8aa468c086489b20100911aa22ac\
+        a1a72729a20942e16c58b80e8aa468f0b8a8da3058dbc765caea0bea6d2e8d2eedcd6dc34284013449d8801191b661192e28\
+        92bc011b226dc3c27550247983c745d586410cc6800c360c605006c086a271cc0000aab0b1d9b5b9a49195b9d14d09822a64\
+        782e76657273696f6e5302a209199e8b5d189b5d99dc94c0a84386e7328716465626d7f44656c6362548ea90e1b9d8a595dd\
+        25914dd185d1954d09963a64782e656e747279506f696e74735302330000791800004c0000003308801cc4e11c6614013d88\
+        433884c38c4280077978077398710ce6000fed100ef4800e330c421ec2c11dcea11c6630053d88433884831bcc033dc8433d\
+        8c033dcc788c7470077b08077948877070077a700376788770208719cc110eec900ee1300f6e300fe3f00ef0500e3310c41d\
+        de211cd8211dc2611e6630893bbc833bd04339b4033cbc833c84033bccf0147660077b680737688772680737808770908770\
+        600776280776f8057678877780875f08877118877298877998812ceef00eeee00ef5c00eec300362c8a11ce4a11ccca11ce4\
+        a11cdc611cca211cc4811dca6106d6904339c84339984339c84339b8c33894433888033b94c32fbc833cfc823bd4033bb0c3\
+        8cc821077c70037210877370037b080779608770c88777a8077a98813ce4800f6e400fe5d00ef0000000712000000b000000\
+        16300d97ef3cfee20083d83cd4e417b76d02d570f9cee34b93131128353dd4e417b76d000403200d00000000612000003f00\
+        00001304412c10000000060000005425403403500a85403346008220887f6304200882f00700230609008260605443232dc5\
+        8841028020181816e14c8731629000200806c6555454738c18240008828181195695202306090082606064c76531c9884102\
+        802018181a825d8f32629000200806c6966058b48c182400088281c12959d63023060900826080708ca64dc2884102802018\
+        201ca3694e3062900020080608c7681a948c182400088201c2319a26292306090082608070cca64dc6884102802018201cb3\
+        694e3162900020080608c76c1a448c182400088201c2319b260d23060900826080704ca54dc8884102802018201c5369ce81\
+        0000000000000000\
+    ";
+
+    /// 3096 bytes.
+    const PS_RECT: &str = "\
+        44584243c80ba57eea6ceb12863adac2f2500c5b01000000180c0000070000003c0000004c000000d800000014010000f001\
+        0000e0060000fc06000053464930080000000000000000000000495347318400000003000000080000000000000068000000\
+        000000000100000003000000000000000f000000000000000000000074000000000000000000000003000000010000000f03\
+        000000000000000000007a00000000000000000000000300000002000000030300000000000053565f506f736974696f6e00\
+        434f4c4f5200544558434f4f524400004f534731340000000100000008000000000000002800000000000000400000000300\
+        0000000000000f0000000000000053565f54617267657400000050535630d400000034000000000000000000000000000000\
+        0000000000000000ffffffff0000000003010003010000000000000000000000000000001000000000000000180000000043\
+        4f4c4f5200544558434f4f5244006d61696e0000000001000000000000001000000000000000000000000100440303040000\
+        0100000000000000010144000302000007000000000000000102420003020000000000000000000001004410030000000000\
+        0000000000000000000000000000010000000200000000000000000000000400000008000000000000000000000053544154\
+        e8040000600000003a0100004458494c0001000010000000d00400004243c0de210c0000310100000b822000020000001300\
+        00000781239141c80449061032399201840c250508191e048b628010450242920b42841032143808184b0a32428848901420\
+        434688a500193242e4480e901122c4504151818ce183e58a0421460651180000060000001b8ce0ffffffff074002a80d84f0\
+        ffffffff03200100000049180000020000001382604220000000892000000f00000032220809206485041322a484041322e3\
+        84a19014124c888c0b84844c1030230025008a19803902309823408a31445444560c20a21ac2818064200000131472c08774\
+        608736688779680372c0870daf500e6dd00e7a500e6d000f7a300772a0077320076d900e71a0077320076d900e78a0077320\
+        076d900e7160077a300772d006e9300772a0077320076d900e7640077a600774d006e6100776a0077320076d600e7320077a\
+        300772d006e6600774a0077640076de00e78a0077160077a300772a007764007439e0008000000000000000000863c061000\
+        01000000000000000c791020000400000000000000c802010d000000321e981419114c908c092647c60443a2121801288632\
+        2882f2288942a02a893228841180222810dab1188500000008040020100079180000650000001a034c90460213448f0c6fec\
+        ed4d0c24c625c745c60646c625e606044526864c06c7ec46e6266543104c1088618240101b8481d820100405b8b90902516c\
+        180e84982008c00660c3402ccb8680d9300c4a334158a20dc143a22d2ccd8dcb94d517d4db5c1a5dda9bdb04a158260805b3\
+        21202608453341289c0d0b214d54650d1671012c869e989ea42608c53341208c0dc2b66d58866cba2a6db0868b9b20100711\
+        aa22aca1a72729a20d8bf74d57a50d9a77711b06ac03032653565f5461726765741384029a2010c8066123830d0b2106d318\
+        54d7601157196c08cc60c3100667006c2894080d0080459adb1cdddc04814868cca59d7db1914d100885c65cdad9d71cdd06\
+        430dd6800ddac00ddaa00a1b9b5d9b4b1a59991bdd9420a84286e76257263797f6e63625209a90e1b9d885b1d995c94d098a\
+        3a64782e7368616465724d6f64656c5302a412199e0b5d1e5c59909bdb1b5d185dda9bdbdc94a0a94386e762975676974436\
+        45174657362578ea90e1b994b9d1c9e541bda5b9d1cd4d09d0a00b199ecbd85b9d1b5d99dcdc94c00d00791800004c000000\
+        3308801cc4e11c6614013d88433884c38c4280077978077398710ce6000fed100ef4800e330c421ec2c11dcea11c6630053d\
+        88433884831bcc033dc8433d8c033dcc788c7470077b08077948877070077a700376788770208719cc110eec900ee1300f6e\
+        300fe3f00ef0500e3310c41dde211cd8211dc2611e6630893bbc833bd04339b4033cbc833c84033bccf0147660077b680737\
+        688772680737808770908770600776280776f8057678877780875f08877118877298877998812ceef00eeee00ef5c00eec30\
+        0362c8a11ce4a11ccca11ce4a11cdc611cca211cc4811dca6106d6904339c84339984339c84339b8c33894433888033b94c3\
+        2fbc833cfc823bd4033bb0c30cc421077c70037a288776808719d1430ef8e006e4200ee7e006f6100ef2c00ee1900fef500f\
+        f4000000712000000b00000016300d97ef3cfee20083d83cd4e417b76d02d570f9cee34b93131128353dd4e417b76d000403\
+        200d0000000000000000484153481400000000000000d7659870532173d9a03f062cfb6c00e84458494c1405000060000000\
+        450100004458494c0001000010000000fc0400004243c0de210c00003c0100000b82200002000000130000000781239141c8\
+        0449061032399201840c250508191e048b628010450242920b42841032143808184b0a32428848901420434688a500193242\
+        e4480e901122c4504151818ce183e58a0421460651180000060000001b8ce0ffffffff074002a80d84f0ffffffff03200100\
+        000049180000020000001382604220000000892000000f00000032220809206485041322a484041322e384a19014124c888c\
+        0b84844c1030230025008a19803902309823408a31445444560c20a21ac2818064200000131472c087746087366887796803\
+        72c0870daf500e6dd00e7a500e6d000f7a300772a0077320076d900e71a0077320076d900e78a0077320076d900e7160077a\
+        300772d006e9300772a0077320076d900e7640077a600774d006e6100776a0077320076d600e7320077a300772d006e66007\
+        74a0077640076de00e78a0077160077a300772a007764007439e0000000000000000000000863c0610000100000000000000\
+        0c791020000400000000000000c802010d000000321e981419114c908c092647c60443a2121801288962288322280faa9228\
+        83421801288202a11d8b51080000804000000201000079180000500000001a034c90460213448f0c6feced4d0c24c625c745\
+        c60646c625e606044526864c06c7ec46e6266543104c1088618240101b8481982010c506613028c0cd4d100863c38024c404\
+        61813604cb04410048b485a5b97199b2fa827a9b4ba34b7b739b2014ca04a1583604c404a160260845b361211e2892a66122\
+        2880c5d013d393d404a1702608c4b141c0b00dcb604194740dd340651304022142558435f4f42445b461d9388892aee1daa8\
+        6cc350691d9329ab2faa30b9b332ba0942f14c108864838085c18685f8203090a861222831d8108cc186c123036043d13865\
+        000055d8d8ecda5cd2c8cadce8a6044115323c17bb32b9b9b437b72901d1840ccfc52e8ccdae4c6e4a60d421c37399430b23\
+        2b936b7a232b639b122475c8f05cecd2caee92c8a6e8c2e8caa6044b1d323c9732373ab93ca8b73437bab929411900000000\
+        791800004c0000003308801cc4e11c6614013d88433884c38c4280077978077398710ce6000fed100ef4800e330c421ec2c1\
+        1dcea11c6630053d88433884831bcc033dc8433d8c033dcc788c7470077b08077948877070077a700376788770208719cc11\
+        0eec900ee1300f6e300fe3f00ef0500e3310c41dde211cd8211dc2611e6630893bbc833bd04339b4033cbc833c84033bccf0\
+        147660077b680737688772680737808770908770600776280776f8057678877780875f08877118877298877998812ceef00e\
+        eee00ef5c00eec300362c8a11ce4a11ccca11ce4a11cdc611cca211cc4811dca6106d6904339c84339984339c84339b8c338\
+        94433888033b94c32fbc833cfc823bd4033bb0c30cc421077c70037a288776808719d1430ef8e006e4200ee7e006f6100ef2\
+        c00ee1900fef500ff4000000712000000b00000016300d97ef3cfee20083d83cd4e417b76d02d570f9cee34b93131128353d\
+        d4e417b76d000403200d00000000612000001e0000001304412c100000000300000044853003500a54250000000023060900\
+        82606050441321c38841028020181855e148023162900020080686655093528c182400088281711d15451823060900826080\
+        5c465531c2884102802018209751554530629000200806c86554d5428c182400088201721955e50c080000000000\
+    ";
+
+    /// The pipeline the title makes for the rectangle shaders: vertices of 24 bytes (POSITION
+    /// float3 at 0, COLOR RGBA8 at 12, TEXCOORD float2 at 16) in slot 0, no culling, no depth,
+    /// no blending, `topology_type` declared (19: the console's rectangles; 3: triangles), one
+    /// RGBA8 target.
+    fn rect_pso(tag: &str, topology_type: u32) -> This {
+        let vs = format!("r1z4 test container: rect vertex {tag}").into_bytes();
+        let ps = format!("r1z4 test container: rect pixel {tag}").into_bytes();
+        prime_translation(
+            "vertex",
+            &vs,
+            translated_stage(HwStage::Vs, hex(VS_RECT), &[]),
+        );
+        prime_translation(
+            "pixel",
+            &ps,
+            translated_stage(HwStage::Ps, hex(PS_RECT), &[]),
+        );
+        // {name, index, format, slot, offset, class, step rate} of 32 bytes each.
+        static NAMES: [&[u8]; 3] = [b"POSITION\0", b"COLOR\0", b"TEXCOORD\0"];
+        let elements: Vec<u8> = [(0u32, 6u32, 0u32), (0, 28, 12), (0, 16, 16)]
+            .iter()
+            .zip(NAMES)
+            .flat_map(|(&(index, format, offset), name)| {
+                let mut e = (name.as_ptr() as u64).to_le_bytes().to_vec();
+                e.extend(words(&[index, format, 0, offset, 0, 0]));
+                e
+            })
+            .collect();
+        // The layout subobject: the elements' pointer and their count (at +8 and +16).
+        let mut layout = (elements.as_ptr() as u64).to_le_bytes().to_vec();
+        layout.extend(3u32.to_le_bytes());
+        let raster = words(&[3, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0]);
+        let mut targets = words(&[28, 0, 0, 0, 0, 0, 0, 0]);
+        targets.extend(1u32.to_le_bytes());
+        let stream = stream_of(&[
+            (1, 8, bytecode(&vs)),
+            (2, 8, bytecode(&ps)),
+            (8, 4, blend_default()),
+            (9, 4, u32::MAX.to_le_bytes().to_vec()),
+            (10, 4, raster),
+            (21, 4, depth_off()),
+            (12, 8, layout),
+            (14, 4, topology_type.to_le_bytes().to_vec()),
+            (15, 4, targets),
+            (16, 4, 0u32.to_le_bytes().to_vec()),
+            (17, 4, words(&[1, 0])),
+        ]);
+        let desc = StreamDesc {
+            size: stream.len(),
+            stream: stream.as_ptr(),
+        };
+        let mut p: This = std::ptr::null();
+        assert_eq!(
+            create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p),
+            S_OK
+        );
+        // The description's element array and names are read at creation.
+        drop(elements);
+        p
+    }
+
+    /// `IASetVertexBuffers` of one view.
+    fn set_vertex_buffer(l: This, slot_index: u32, address: u64, size: u32, stride: u32) {
+        let view = VertexView {
+            address,
+            size,
+            stride,
+        };
+        slot::<extern "system" fn(This, u32, u32, *const VertexView)>(l, 0x180)(
+            l, slot_index, 1, &view,
+        );
+    }
+
+    /// The three vertices of a rectangle that covers the whole target: top left, bottom left,
+    /// bottom right; the implied fourth is the top right, `v0 + v2 - v1`. Per vertex:
+    /// position (x, y, 0), RGBA8 colour, texture coordinates.
+    /// Colour R is 1 - s and G is t, the texture coordinates are (s, 1 - t), where s and t are
+    /// the fractions across and down the target: every attribute is linear over it, so the
+    /// fourth vertex's values are `v0 + v2 - v1` of each.
+    fn rect_vertices() -> Vec<u32> {
+        let vertex = |x: f32, y: f32, rgba: [u8; 4], u: f32, v: f32| {
+            [
+                x.to_bits(),
+                y.to_bits(),
+                0f32.to_bits(),
+                u32::from_le_bytes(rgba),
+                u.to_bits(),
+                v.to_bits(),
+            ]
+        };
+        [
+            vertex(-1.0, 1.0, [255, 0, 0, 255], 0.0, 1.0),
+            vertex(-1.0, -1.0, [255, 255, 0, 255], 0.0, 0.0),
+            vertex(1.0, -1.0, [0, 255, 0, 255], 1.0, 0.0),
+        ]
+        .concat()
+    }
+
+    /// Draws three vertices of [`rect_vertices`] as a rectangle list (IA topology 17) with a
+    /// pipeline of `topology_type`, and checks that every texel of the target is the
+    /// interpolant of the rectangle's four corners, the fourth included: the texel is
+    /// (1 - s, t, s, 1 - t) in RGBA, s and t the fractions of the texel centre.
+    fn check_rect_draw(name: &str, topology_type: u32) {
+        let b = backend();
+        let (rt, mut rtv_memory) = (render_target(28), Vec::new());
+        let handle = make_rtv(rt, Some([28, 4, 0, 0, 0, 0]), &mut rtv_memory);
+        let pso = rect_pso(name, topology_type);
+        let at = title() + 0x40000;
+        put_words(at, &rect_vertices());
+        let a = allocator();
+        let l = new_list(a, pso);
+        let before = counts();
+        let rects = |c: C| COUNTS[c as usize].load(Relaxed);
+        let (draws, lost) = (
+            rects(C::RectDraws),
+            rects(C::RectLostTitleGs) + rects(C::RectLostNoStage) + rects(C::RectLostOther),
+        );
+        set_targets(l, &handle);
+        set_viewport(l, [0.0, 0.0, 64.0, 64.0, 0.0, 1.0]);
+        set_scissor(l, [0, 0, 64, 64]);
+        set_topology(l, RECTANGLES);
+        set_vertex_buffer(l, 0, at as u64, 72, 24);
+        set_pipeline(l, pso);
+        draw(l, 3);
+        assert_eq!(close(l), S_OK);
+        run(&[l]);
+        let image = read_back(b, rt);
+        let mut worst = 0i32;
+        for y in 0..64usize {
+            for x in 0..64usize {
+                let (s, t) = ((x as f32 + 0.5) / 64.0, (y as f32 + 0.5) / 64.0);
+                let want = [1.0 - s, t, s, 1.0 - t].map(|c| (c * 255.0).round() as i32);
+                let got = texel(&image, x, y).map(i32::from);
+                for c in 0..4 {
+                    worst = worst.max((got[c] - want[c]).abs());
+                }
+                assert!(
+                    (0..4).all(|c| (got[c] - want[c]).abs() <= 4),
+                    "{name}: texel ({x}, {y}) is {got:?}, not {want:?}"
+                );
+            }
+        }
+        eprintln!("{name}: all 4096 texels within {worst} of the rectangle's interpolants");
+        let after = counts();
+        assert_eq!(after.draws - before.draws, 1);
+        assert_eq!(after.skipped, before.skipped, "nothing skipped");
+        assert_eq!(after.target_failures, before.target_failures);
+        assert_eq!(
+            rects(C::RectDraws) - draws,
+            1,
+            "one rectangle-list draw counted"
+        );
+        assert_eq!(
+            rects(C::RectLostTitleGs) + rects(C::RectLostNoStage) + rects(C::RectLostOther),
+            lost,
+            "none lost"
+        );
+        for o in [l, a, pso, rt] {
+            assert_eq!(release(o), 0);
+        }
+        vvl_clean();
+    }
+
+    // r1z4: a rectangle draw's pipeline keys apart from the same pipeline's other draws (the
+    // key's `rect_list` flag, the geometry stage), and rectangle draws without a pipeline are
+    // counted by reason.
+    #[test]
+    fn vk_cpu_rect_draws_key_apart_and_the_lost_ones_are_counted() {
+        use crate::vkpipe::{Bound, WHY_RECT_NO_STAGE, WHY_RECT_TITLE_GS};
+        let plain = Bound::new(&[28], 0, 1);
+        assert_ne!(plain, plain.clone().with_rects(true));
+        assert_eq!(plain, plain.clone().with_rects(false));
+        let lost = |c: C| COUNTS[c as usize].load(Relaxed);
+        let before = [C::RectLostTitleGs, C::RectLostNoStage, C::RectLostOther].map(lost);
+        rect_lost(WHY_RECT_TITLE_GS);
+        rect_lost(&format!(
+            "{WHY_RECT_NO_STAGE}: a rectangle list without a position"
+        ));
+        rect_lost("a pipeline that did not come");
+        rect_lost("a pipeline that did not come");
+        let after = [C::RectLostTitleGs, C::RectLostNoStage, C::RectLostOther].map(lost);
+        assert_eq!(
+            [0, 1, 2].map(|i| after[i] - before[i]),
+            [1, 1, 2],
+            "title geometry shader, no stage, other"
+        );
+    }
+
+    // r1z4 (run 1158: the composite of the title is a rectangle list of three vertices with
+    // COLOR and TEXCOORD, white and 0..1, over the whole target; it drew black under vk): a
+    // pipeline the title declares for rectangles (type 19) drawn with the rectangle list
+    // covers the whole target, and every attribute, position, colour and texture coordinates,
+    // continues linearly into the implied fourth corner. VVL clean.
+    #[test]
+    fn gpu_vk_a_rectangle_list_covers_its_four_corners_with_every_attribute() {
+        if !in_vk("gpu_vk_a_rectangle_list_covers_its_four_corners_with_every_attribute") {
+            return;
+        }
+        check_rect_draw("rect type", 19);
+    }
+
+    // r1z4: a pipeline declared for triangles (type 3) drawn with the console's rectangle list
+    // at the draw (IA topology 17) is a rectangle draw too: the pipeline for it gets the
+    // geometry stage. VVL clean.
+    #[test]
+    fn gpu_vk_a_rectangle_list_into_a_triangle_pipeline_is_completed_too() {
+        if !in_vk("gpu_vk_a_rectangle_list_into_a_triangle_pipeline_is_completed_too") {
+            return;
+        }
+        check_rect_draw("triangle type", 3);
     }
 }
