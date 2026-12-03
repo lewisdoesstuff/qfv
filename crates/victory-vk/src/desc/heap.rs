@@ -332,6 +332,29 @@ pub struct Heap {
     texel: Option<(usize, u64)>,
     /// CPU shadow of binding 1: two words per slot (empty without it).
     texel_shadow: Box<[AtomicU64]>,
+    /// r1w: byte offset of binding 2, the image array ([`IMAGE_BINDING`]),
+    /// and its stride; `None` with `VICTORY_VK_IMAGE_ARRAY=0`.
+    image: Option<(usize, u64)>,
+    /// CPU shadow of binding 2: two words per slot (empty without it).
+    image_shadow: Box<[AtomicU64]>,
+}
+
+/// r1w (Neon's review 12-03, the device losses of runs 1226-1234): binding 2
+/// of the view heap's set, an image per title slot. On NVIDIA an image
+/// descriptor is a texture-header index; a buffer descriptor (an address)
+/// in a slot a shader samples as an image is read as an index from the
+/// address's low bits, into the header pool (every faulting address lay in
+/// it). Translated shaders read textures here; a slot that holds anything
+/// but an image holds the image null here, so such a read is dropped.
+pub const IMAGE_BINDING: u32 = 2;
+
+/// Whether the view heap has the image array ([`IMAGE_BINDING`]); on unless
+/// `VICTORY_VK_IMAGE_ARRAY=0`. Needs the texel array (binding numbers).
+pub fn image_array() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        texel_array() && std::env::var("VICTORY_VK_IMAGE_ARRAY").map_or(true, |v| v != "0")
+    })
 }
 
 /// r1v (run 1142): binding 1 of the view heap's set, a texel buffer per
@@ -366,6 +389,12 @@ pub fn cbv_ssbo() -> bool {
 const TEXEL_TYPES: [vk::DescriptorType; 2] = [
     vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
     vk::DescriptorType::STORAGE_TEXEL_BUFFER,
+];
+
+/// The two image types of the image array's mutable list.
+const IMAGE_TYPES: [vk::DescriptorType; 2] = [
+    vk::DescriptorType::SAMPLED_IMAGE,
+    vk::DescriptorType::STORAGE_IMAGE,
 ];
 
 /// Descriptor sizes of the buffer types.
@@ -467,11 +496,21 @@ impl Heap {
         let d = &dev.device;
         let with_texel = texel_array();
         let texel_stride = sizes.uniform_texel.max(sizes.storage_texel).max(1) as u64;
+        let with_image = with_texel && image_array();
+        let image_stride = sizes.sampled.max(sizes.storage_image).max(1) as u64;
+        let n_bindings = if with_image {
+            3
+        } else if with_texel {
+            2
+        } else {
+            1
+        };
         let lists = [
             vk::MutableDescriptorTypeListEXT::default().descriptor_types(&types),
             vk::MutableDescriptorTypeListEXT::default().descriptor_types(&TEXEL_TYPES),
+            vk::MutableDescriptorTypeListEXT::default().descriptor_types(&IMAGE_TYPES),
         ];
-        let lists = &lists[..if with_texel { 2 } else { 1 }];
+        let lists = &lists[..n_bindings];
         let mut m =
             vk::MutableDescriptorTypeCreateInfoEXT::default().mutable_descriptor_type_lists(lists);
         let all_bindings = [
@@ -485,8 +524,13 @@ impl Heap {
                 .descriptor_type(vk::DescriptorType::MUTABLE_EXT)
                 .descriptor_count(slots)
                 .stage_flags(vk::ShaderStageFlags::ALL),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(IMAGE_BINDING)
+                .descriptor_type(vk::DescriptorType::MUTABLE_EXT)
+                .descriptor_count(slots)
+                .stage_flags(vk::ShaderStageFlags::ALL),
         ];
-        let binding = &all_bindings[..if with_texel { 2 } else { 1 }];
+        let binding = &all_bindings[..n_bindings];
         // SAFETY: valid create info; destroyed in `destroy` (or below on error).
         let set_layout = unsafe {
             d.create_descriptor_set_layout(
@@ -509,6 +553,10 @@ impl Heap {
             // SAFETY: our layout, which has binding 1.
             unsafe { dbuf.get_descriptor_set_layout_binding_offset(set_layout, TEXEL_BINDING) }
         });
+        let image_base = with_image.then(|| {
+            // SAFETY: our layout, which has binding 2.
+            unsafe { dbuf.get_descriptor_set_layout_binding_offset(set_layout, IMAGE_BINDING) }
+        });
         let undo = |e: Error| {
             // SAFETY: made above, unused.
             unsafe { d.destroy_descriptor_set_layout(set_layout, None) };
@@ -524,6 +572,13 @@ impl Heap {
         {
             return Err(undo(Error::Unsupported(
                 "the heap's texel array does not fit its layout",
+            )));
+        }
+        if image_stride > SLOT_BYTES
+            || image_base.is_some_and(|t| layout_size < t + u64::from(slots) * image_stride)
+        {
+            return Err(undo(Error::Unsupported(
+                "the heap's image array does not fit its layout",
             )));
         }
         let buf = dev
@@ -560,6 +615,8 @@ impl Heap {
             accel_size: if with_accel { accel_size } else { 0 },
             texel: texel_base.map(|t| (t as usize, texel_stride)),
             texel_shadow: zeroed_atomics(if with_texel { slots as usize * 2 } else { 0 }),
+            image: image_base.map(|t| (t as usize, image_stride)),
+            image_shadow: zeroed_atomics(if with_image { slots as usize * 2 } else { 0 }),
         };
         for kind in NullKind::ALL {
             let mut tmp = [0u8; 16];
@@ -592,6 +649,17 @@ impl Heap {
                     heap.store_texel(slot, &n);
                 }
             }
+        }
+        // r1w: the image array starts as image nulls (always: zero bytes are
+        // texture header 0 on NVIDIA).
+        if heap.image.is_some() {
+            let n = heap.nulls[NullKind::SampledImage.index()];
+            for slot in 0..slots {
+                heap.store_image(slot, &n);
+            }
+            eprintln!(
+                "victory-vk: the view heap has the image array (binding {IMAGE_BINDING}, VICTORY_VK_IMAGE_ARRAY)"
+            );
         }
         // r1s (runs 1137/1138: shaders read slots the mirror never wrote,
         // zero bytes): whether zero bytes are each kind's null on this card.
@@ -722,7 +790,37 @@ impl Heap {
         self.store_texel_heap(base, stride, slot, lo, hi);
     }
 
-    /// Writes a texel-array slot's two words to the heap's memory (only).
+    /// Stores 16 bytes into `slot` of the image array (shadow and heap); a
+    /// heap without one ignores it.
+    #[inline]
+    fn store_image(&self, slot: u32, bytes: &[u8; 16]) {
+        let Some((base, stride)) = self.image else {
+            return;
+        };
+        let lo = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        let hi = u64::from_le_bytes(bytes[8..].try_into().unwrap());
+        let i = slot as usize * 2;
+        self.image_shadow[i].store(lo, Ordering::Relaxed);
+        self.image_shadow[i + 1].store(hi, Ordering::Relaxed);
+        self.store_texel_heap(base, stride, slot, lo, hi);
+    }
+
+    /// The image null into `slot` of the image array (a slot that now holds
+    /// no image).
+    #[inline]
+    fn clear_image(&self, slot: u32) {
+        if self.image.is_some() {
+            self.store_image(slot, &self.nulls[NullKind::SampledImage.index()]);
+        }
+    }
+
+    /// Whether this heap has the image array ([`IMAGE_BINDING`]).
+    pub fn has_image_array(&self) -> bool {
+        self.image.is_some()
+    }
+
+    /// Writes a side-array slot's two words (binding 1 or 2) to the heap's
+    /// memory (only).
     #[inline]
     fn store_texel_heap(&self, base: usize, stride: u64, slot: u32, lo: u64, hi: u64) {
         let at = base + slot as usize * stride as usize;
@@ -920,6 +1018,7 @@ impl Heap {
             } => tmp = self.texel_bytes(dbuf, address, len, format, writable),
         }
         self.store(slot, &tmp);
+        self.clear_image(slot);
         Ok(self.swap_title(slot, title))
     }
 
@@ -941,6 +1040,7 @@ impl Heap {
         let mut tmp = [0u8; 16];
         tmp[..b.len()].copy_from_slice(b);
         self.store(slot, &tmp);
+        self.store_image(slot, &tmp);
         Ok(self.swap_title(slot, None))
     }
 
@@ -968,6 +1068,7 @@ impl Heap {
         // SAFETY: valid get info; the slice is the driver's size, at most 16.
         unsafe { dbuf.get_descriptor(&get, &mut tmp[..self.accel_size]) };
         self.store(slot, &tmp);
+        self.clear_image(slot);
         Ok(self.swap_title(slot, None))
     }
 
@@ -982,6 +1083,13 @@ impl Heap {
             kind
         };
         self.store(slot, &self.nulls[kind.index()]);
+        let image = match kind {
+            NullKind::StorageImage => NullKind::StorageImage,
+            _ => NullKind::SampledImage,
+        };
+        if self.image.is_some() {
+            self.store_image(slot, &self.nulls[image.index()]);
+        }
         Ok(self.swap_title(slot, None))
     }
 
@@ -1012,6 +1120,14 @@ impl Heap {
                 let hi = self.texel_shadow[a + 1].load(Ordering::Relaxed);
                 self.texel_shadow[b].store(lo, Ordering::Relaxed);
                 self.texel_shadow[b + 1].store(hi, Ordering::Relaxed);
+                self.store_texel_heap(base, stride, d, lo, hi);
+            }
+            // r1w: and the image array's.
+            if let Some((base, stride)) = self.image {
+                let lo = self.image_shadow[a].load(Ordering::Relaxed);
+                let hi = self.image_shadow[a + 1].load(Ordering::Relaxed);
+                self.image_shadow[b].store(lo, Ordering::Relaxed);
+                self.image_shadow[b + 1].store(hi, Ordering::Relaxed);
                 self.store_texel_heap(base, stride, d, lo, hi);
             }
             let old_end = self.titles[b + 1].swap(end, Ordering::Relaxed);

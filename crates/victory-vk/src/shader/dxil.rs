@@ -198,9 +198,11 @@ impl RootLayout {
         // /3: bounded root views (D3).
         // /4: typed heap buffers read the texel array (r1v), with the switch.
         // /5: heap CBVs as SSBOs (VICTORY_VK_CBV_SSBO), with the switch.
-        let mut out = b"RootLayout/5".to_vec();
+        // /6: heap textures read the image array (r1w), with the switch.
+        let mut out = b"RootLayout/6".to_vec();
         let mut put = |w: u32| out.extend_from_slice(&w.to_le_bytes());
         put(u32::from(crate::desc::texel_array()));
+        put(u32::from(crate::desc::image_array()));
         put(u32::from(crate::desc::cbv_ssbo()));
         put(*user_data_words);
         put(*push_base);
@@ -712,7 +714,12 @@ fn heap_binding(set: u32, b: &D3dBinding, ssbo: bool) -> VkBinding {
     let buffer = matches!(b.kind, KIND_RAW | KIND_STRUCTURED);
     VkBinding {
         set,
-        binding: heap_binding_index(set, b.kind, crate::desc::texel_array()),
+        binding: heap_binding_index(
+            set,
+            b.kind,
+            crate::desc::texel_array(),
+            crate::desc::image_array(),
+        ),
         root_constant_index: 0,
         bindless: Bindless {
             heap_root_offset: 0,
@@ -729,9 +736,13 @@ fn heap_binding(set: u32, b: &D3dBinding, ssbo: bool) -> VkBinding {
 /// r1v: a typed buffer of the view heap reads the texel array
 /// ([`crate::desc::TEXEL_BINDING`]) at the same index; everything else, and
 /// the sampler heap, binding 0.
-fn heap_binding_index(set: u32, kind: u32, texel_array: bool) -> u32 {
+/// r1w: a texture (DXIL resource kinds 1-9) of the view heap reads the image
+/// array ([`crate::desc::IMAGE_BINDING`]).
+fn heap_binding_index(set: u32, kind: u32, texel_array: bool, image_array: bool) -> u32 {
     if set == HEAP_SET && kind == KIND_TYPED_BUFFER && texel_array {
         crate::desc::TEXEL_BINDING
+    } else if set == HEAP_SET && (1..=9).contains(&kind) && image_array {
+        crate::desc::IMAGE_BINDING
     } else {
         0
     }
@@ -1060,24 +1071,28 @@ mod tests {
         // set-2 static samplers, /3 bounded root views in set 2 (D3), /4 typed heap
         // buffers in the texel array (r1v).
         let k = RootLayout::default().key_bytes();
-        assert!(k.starts_with(b"RootLayout/4"));
+        assert!(k.starts_with(b"RootLayout/6"));
     }
 
     #[test]
     fn vk_cpu_a_typed_heap_buffer_reads_the_texel_array_and_nothing_else_does() {
         // r1v (run 1142): raw and structured heap buffers, textures and the sampler
         // heap stay at binding 0; a typed buffer of the view heap reads binding 1.
-        use crate::desc::TEXEL_BINDING;
+        use crate::desc::{IMAGE_BINDING, TEXEL_BINDING};
         assert_eq!(
-            heap_binding_index(HEAP_SET, KIND_TYPED_BUFFER, true),
+            heap_binding_index(HEAP_SET, KIND_TYPED_BUFFER, true, true),
             TEXEL_BINDING
         );
-        assert_eq!(heap_binding_index(HEAP_SET, KIND_TYPED_BUFFER, false), 0);
-        for kind in [KIND_RAW, KIND_STRUCTURED, KIND_AS, 2, 4] {
-            assert_eq!(heap_binding_index(HEAP_SET, kind, true), 0, "kind {kind}");
+        assert_eq!(heap_binding_index(HEAP_SET, KIND_TYPED_BUFFER, false, false), 0);
+        for kind in [KIND_RAW, KIND_STRUCTURED, KIND_AS, 13, 14] {
+            assert_eq!(heap_binding_index(HEAP_SET, kind, true, true), 0, "kind {kind}");
+        }
+        for kind in 1..=9 {
+            assert_eq!(heap_binding_index(HEAP_SET, kind, true, true), IMAGE_BINDING);
+            assert_eq!(heap_binding_index(HEAP_SET, kind, true, false), 0);
         }
         assert_eq!(
-            heap_binding_index(SAMPLER_HEAP_SET, KIND_TYPED_BUFFER, true),
+            heap_binding_index(SAMPLER_HEAP_SET, KIND_TYPED_BUFFER, true, true),
             0
         );
     }
