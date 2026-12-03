@@ -2801,9 +2801,15 @@ impl Args<'_> {
                 snap,
                 &crate::vk_mempath::named_addresses(self.roots),
             );
+            // `VICTORY_VK_MEMORY_CLAIM=0` (diagnostic, main 12-03): name the
+            // windows but don't claim them as GPU writes (D3D12 claims only
+            // root UAVs); 8 MiB claims copy stale card bytes over the
+            // title's CPU data.
+            static CLAIM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let claim = *CLAIM.get_or_init(|| std::env::var("VICTORY_VK_MEMORY_CLAIM").as_deref() != Ok("0"));
             for r in &windows {
                 rec.note_named(*r);
-                if t.stores {
+                if t.stores && claim {
                     rec.note_gpu_write(*r);
                 }
             }
