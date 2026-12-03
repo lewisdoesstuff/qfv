@@ -211,8 +211,15 @@ fn reclaim_cold(
             .is_ok()
     {
         let b = super::budget(dev);
+        let g = engine.guards.counters();
         tracing::info!(
             frame,
+            write_faults = g.write_faults,
+            watched_write_faults = g.watched_write_faults,
+            repeat_write_faults = g.repeat_write_faults,
+            hot_units = g.hot_units,
+            same_value_drops = g.same_value_drops,
+            guarded_pages = g.guarded_pages,
             usage_mb = b.device_usage >> 20,
             budget_mb = b.device_budget >> 20,
             pool_free_mb = pool_free >> 20,

@@ -162,6 +162,12 @@ pub struct GuardCounters {
     pub same_value_drops: u64,
     /// Pages guarded now (any protection other than Open).
     pub guarded_pages: u64,
+    /// Of `write_faults`, the ones on a unit in a CPU watch or texture guard
+    /// (main 12-03, run 1197: which guard the ~4,000 faults a frame are).
+    pub watched_write_faults: u64,
+    /// Of `write_faults`, the ones on a unit that faulted in the history
+    /// window already (written again, yet not hot).
+    pub repeat_write_faults: u64,
 }
 
 const N: usize = UNITS as usize;
@@ -498,13 +504,20 @@ impl GuardTable {
                     if g.watched & bit != 0 || !g.card {
                         if g.card {
                             g.roll(*sub);
+                            if g.hits(offset / UNIT) > 0 {
+                                c.repeat_write_faults += 1;
+                            }
                             g.hist[0] |= bit;
                             c.write_faults += 1;
+                            c.watched_write_faults += 1;
                         }
                         return Hit::Watched { op, push: g.card };
                     }
                 }
                 g.roll(*sub);
+                if g.hits(offset / UNIT) > 0 {
+                    c.repeat_write_faults += 1;
+                }
                 g.hist[0] |= bit;
                 c.write_faults += 1;
                 Hit::Opened(op)
