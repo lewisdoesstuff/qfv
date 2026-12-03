@@ -1955,6 +1955,9 @@ struct FakeSpace {
     /// one is refused).
     asked: Mutex<Vec<(u64, u64)>>,
     unwatched: Mutex<Vec<(u64, u64)>>,
+    /// Reservations the probe calls watched but whose reads the OS then
+    /// refuses (freed and reused, say).
+    refuse_reads: Mutex<Vec<(u64, u64)>>,
 }
 
 impl FakeSpace {
@@ -1967,6 +1970,7 @@ impl FakeSpace {
             dirty: Mutex::new(Vec::new()),
             asked: Mutex::new(Vec::new()),
             unwatched: Mutex::new(Vec::new()),
+            refuse_reads: Mutex::new(Vec::new()),
         })
     }
 
@@ -2007,15 +2011,23 @@ impl FakeSpace {
 }
 
 impl Space for FakeSpace {
-    fn take_dirty(&self, at: u64, len: u64, out: &mut Vec<(u64, u64)>) -> bool {
-        self.asked.lock().unwrap().push((at, len));
-        if self
+    fn is_watched(&self, at: u64) -> bool {
+        !self
             .unwatched
             .lock()
             .unwrap()
             .iter()
             .any(|&(b, l)| at >= b && at < b + l)
-        {
+    }
+    fn take_dirty(&self, at: u64, len: u64, out: &mut Vec<(u64, u64)>) -> bool {
+        self.asked.lock().unwrap().push((at, len));
+        let inside = |v: &Mutex<Vec<(u64, u64)>>| {
+            v.lock()
+                .unwrap()
+                .iter()
+                .any(|&(b, l)| at >= b && at < b + l)
+        };
+        if inside(&self.unwatched) || inside(&self.refuse_reads) {
             return false;
         }
         let mut d = self.dirty.lock().unwrap();
@@ -2896,7 +2908,7 @@ fn m20a_a_cpu_write_to_a_class_a_texture_is_harvested_and_marks_it() {
     let at = A2 + 0x1_0000;
     assert_eq!(
         heap.register_texture(7, at, 0x4000),
-        SourceClass::TitleReservation
+        SourceClass::TitleWatched
     );
     card.engine()
         .textures
@@ -3065,23 +3077,52 @@ fn m20a_the_heap_other_region_is_read_over_texture_ranges_only() {
     assert!(space.take_asked().is_empty());
 }
 
-/// A reservation the OS refuses to watch (xmem watches only reservations it
-/// places itself): the first read finds out; its ranges are dropped, counted,
-/// and not kept again.
+/// xmem sets `MEM_WRITE_WATCH` only for a reservation it places at an address
+/// of its own choosing; a title reservation at a fixed address is not watched.
+/// One probe at the first texture over it tells them apart: the watched kind is
+/// harvested, the other is counted apart and never read.
 #[test]
-fn m20a_a_reservation_the_os_will_not_watch_is_dropped_and_counted_once() {
+fn m20a_a_class_a_reservation_the_kernel_does_not_watch_is_its_own_class() {
+    let (heap, arenas, _card, space, _later) = heap();
+    class_a(&arenas, A, 4 * MIB);
+    class_a(&arenas, A2, 4 * MIB);
+    space.unwatched.lock().unwrap().push((A, 4 * MIB));
+    for n in 1..=3 {
+        assert_eq!(
+            heap.register_texture(n, A + n * 0x1_0000, 0x4000),
+            SourceClass::TitleUnwatched
+        );
+    }
+    assert_eq!(
+        heap.register_texture(10, A2 + 0x1_0000, 0x4000),
+        SourceClass::TitleWatched
+    );
+    heap.harvest_writes();
+    assert_eq!(
+        space.take_asked(),
+        vec![(A2 + 0x1_0000, 0x4000)],
+        "only the watched reservation is read"
+    );
+    assert_eq!(heap.class_harvest(SourceClass::TitleWatched).1, 1);
+}
+
+/// The reservation was watched when the first texture came, but the OS refuses
+/// to read it now (freed and reused): the first refused read drops its
+/// ranges, counts it, and nothing is kept over it again.
+#[test]
+fn m20a_a_reservation_the_os_stops_watching_is_dropped_and_counted_once() {
     let (heap, arenas, _card, space, _later) = heap();
     class_a(&arenas, A2, 4 * MIB);
-    space.unwatched.lock().unwrap().push((A2, 4 * MIB));
     heap.register_texture(1, A2 + 0x1000, 0x1000);
     heap.register_texture(2, A2 + 0x8000, 0x1000);
+    space.refuse_reads.lock().unwrap().push((A2, 4 * MIB));
     heap.harvest_writes();
     assert_eq!(
         space.take_asked().len(),
         1,
         "the first run was refused: the reservation's other run is not asked"
     );
-    let (k, held) = heap.class_harvest(SourceClass::TitleReservation);
+    let (k, held) = heap.class_harvest(SourceClass::TitleWatched);
     assert_eq!((k.calls, k.refused, held), (1, 1, 0), "one reservation");
     heap.harvest_writes();
     assert!(space.take_asked().is_empty(), "not asked again");
@@ -3089,7 +3130,7 @@ fn m20a_a_reservation_the_os_will_not_watch_is_dropped_and_counted_once() {
     heap.register_texture(3, A2 + 0x2_0000, 0x1000);
     heap.harvest_writes();
     assert!(space.take_asked().is_empty());
-    assert_eq!(heap.class_harvest(SourceClass::TitleReservation).1, 0);
+    assert_eq!(heap.class_harvest(SourceClass::TitleWatched).1, 0);
 }
 
 /// Each kind of memory is told apart, and only the two write-watched kinds
@@ -3098,6 +3139,8 @@ fn m20a_a_reservation_the_os_will_not_watch_is_dropped_and_counted_once() {
 fn m20a_the_source_classes_are_told_apart_and_only_watched_ones_are_read() {
     let (heap, arenas, _card, space, _later) = heap();
     class_a(&arenas, A2, 4 * MIB);
+    class_a(&arenas, A, 4 * MIB);
+    space.unwatched.lock().unwrap().push((A, 4 * MIB));
     reserve_placeholder(&arenas, P, 4 * MIB);
     let class_c = arenas
         .place_class_c((64 * MIB) as usize, 4 * GIB as usize, (1usize << 37) - 1)
@@ -3105,7 +3148,8 @@ fn m20a_the_source_classes_are_told_apart_and_only_watched_ones_are_read() {
     let buf = heap.alloc(BUF, ALIGN, Purpose::Buffer).expect("room");
     let other = heap.alloc(BUF, ALIGN, Purpose::Other).expect("room");
     let cases = [
-        (A2 + 0x1000, SourceClass::TitleReservation),
+        (A2 + 0x1000, SourceClass::TitleWatched),
+        (A + 0x1000, SourceClass::TitleUnwatched),
         (other.at + 0x1000, SourceClass::HeapOther),
         (buf.at + 0x1000, SourceClass::HeapBuffer),
         (P + 0x1000, SourceClass::ClassB),
@@ -3138,7 +3182,7 @@ fn m20a_the_class_harvests_are_counted() {
     class_a(&arenas, A2, 4 * MIB);
     heap.register_texture(1, A2, 0x4000);
     heap.register_texture(2, A2 + 0x10_0000, 0x2000);
-    assert_eq!(heap.class_harvest(SourceClass::TitleReservation).1, 2);
+    assert_eq!(heap.class_harvest(SourceClass::TitleWatched).1, 2);
     heap.harvest_writes(); // nothing written
     space
         .dirty
@@ -3146,7 +3190,7 @@ fn m20a_the_class_harvests_are_counted() {
         .unwrap()
         .extend([(A2 + 0x1000, 0x2000), (A2 + 0x10_1000, 0x1000)]);
     heap.harvest_writes();
-    let (k, held) = heap.class_harvest(SourceClass::TitleReservation);
+    let (k, held) = heap.class_harvest(SourceClass::TitleWatched);
     assert_eq!(held, 2, "merged runs held");
     assert_eq!(k.calls, 2, "harvests that had a range");
     assert_eq!(k.asked, 4, "two ranges each time");
@@ -3191,7 +3235,7 @@ fn m20a_a_real_write_watched_class_a_reservation_reports_only_the_texture_range(
     let tex = at + 4 * 4096;
     assert_eq!(
         heap.register_texture(1, tex, 3 * 4096),
-        SourceClass::TitleReservation
+        SourceClass::TitleWatched
     );
     card.engine()
         .textures
@@ -3215,20 +3259,23 @@ fn m20a_a_real_write_watched_class_a_reservation_reports_only_the_texture_range(
     assert!(space.take_dirty(at, len, &mut left));
     assert_eq!(left, vec![(at + 20 * 4096, 4096)]);
 
-    // A reservation with no write watch: refused by the OS, dropped, counted.
+    // The real probe, one `GetWriteWatch` call: a reservation made without
+    // `MEM_WRITE_WATCH` (ERROR_INVALID_PARAMETER) is a class of its own, its
+    // range is never read, and the probe reset nothing.
+    assert!(space.is_watched(at));
     let plain = reserve(len, false);
-    heap.register_texture(2, plain + 4096, 4096);
-    heap.harvest_writes();
-    let (k, held) = heap.class_harvest(SourceClass::TitleReservation);
+    assert!(!space.is_watched(plain));
     assert_eq!(
-        (k.refused, held),
-        (1, 1),
-        "the refused reservation's range is gone, the watched one's stays"
+        heap.register_texture(2, plain + 4096, 4096),
+        SourceClass::TitleUnwatched
     );
+    // SAFETY: committed memory of ours, 2 MiB.
+    unsafe { (at as *mut u8).add(8 * 4096).write_volatile(9) };
+    assert!(space.is_watched(at), "asking resets nothing");
+    let mut left = Vec::new();
+    assert!(space.take_dirty(at, len, &mut left));
+    assert!(left.contains(&(at + 8 * 4096, 4096)), "{left:x?}");
     heap.harvest_writes();
-    assert_eq!(
-        heap.class_harvest(SourceClass::TitleReservation).0.refused,
-        1,
-        "not asked again"
-    );
+    let (k, held) = heap.class_harvest(SourceClass::TitleWatched);
+    assert_eq!((k.refused, held), (0, 1), "no refusal: never asked");
 }

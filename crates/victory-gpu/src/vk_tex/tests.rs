@@ -1550,6 +1550,13 @@ fn m20a_textures_are_counted_by_where_their_source_is() {
         flags: RENDER_TARGET,
         ..plain(64, 64, RGBA8, 1)
     };
+    // A class A reservation at a fixed address: the kernel does not watch it.
+    reserve_class_a(&card, addr(2));
+    card.space
+        .unwatched
+        .lock()
+        .unwrap()
+        .push((addr(2), 16 * MIB));
     let kept = [
         ask(1, &desc, addr(1) + 0x1_0000),
         ask(2, &desc, addr(1) + 0x2_0000),
@@ -1558,10 +1565,12 @@ fn m20a_textures_are_counted_by_where_their_source_is() {
         ask(5, &desc, pool),
         ask(6, &desc, 0x2010fd50000), // the Rust heap: nothing records it
         ask(7, &target, addr(1) + 0x4_0000),
+        ask(8, &desc, addr(2) + 0x1_0000),
     ];
     let c = t.counters();
     let by = |s: S| (c.class_created[s.index()], c.class_bytes[s.index()]);
-    assert_eq!(by(S::TitleReservation), (2, 2 * size));
+    assert_eq!(by(S::TitleWatched), (2, 2 * size));
+    assert_eq!(by(S::TitleUnwatched), (1, size));
     assert_eq!(by(S::HeapOther), (1, size));
     assert_eq!(by(S::HeapBuffer), (1, size));
     assert_eq!(by(S::ClassB), (1, size));
@@ -1577,13 +1586,14 @@ fn m20a_textures_are_counted_by_where_their_source_is() {
     assert_eq!(
         classes,
         [
-            S::TitleReservation,
-            S::TitleReservation,
+            S::TitleWatched,
+            S::TitleWatched,
             S::HeapOther,
             S::HeapBuffer,
             S::ClassB,
             S::Unhomed,
-            S::NoSource
+            S::NoSource,
+            S::TitleUnwatched
         ]
     );
 }
@@ -1605,12 +1615,12 @@ fn m20a_reuploads_are_counted_per_class() {
     let k = |c: &Counters, s: S| (c.class_uploads[s.index()], c.class_reuploads[s.index()]);
     t.on_release_with(&rec(), &[both(&a, 0), both(&u, 0)], &mut Vec::new());
     let c = t.counters();
-    assert_eq!(k(&c, S::TitleReservation), (1, 0), "mip 0, first time");
+    assert_eq!(k(&c, S::TitleWatched), (1, 0), "mip 0, first time");
     assert_eq!(k(&c, S::Unhomed), (1, 0));
     // The same subresource again, and a new one.
     t.on_release_with(&rec(), &[both(&a, 0), both(&a, 1)], &mut Vec::new());
     let c = t.counters();
-    assert_eq!(k(&c, S::TitleReservation), (2, 1));
+    assert_eq!(k(&c, S::TitleWatched), (2, 1));
     assert_eq!(k(&c, S::Unhomed), (1, 0), "never marked again");
     // A subresource the card did not do is not counted; its retry is the first.
     *card.not_done.lock().unwrap() = vec![1];
@@ -1648,8 +1658,8 @@ fn m20a_the_per_class_log_starts_at_the_asked_frame_and_its_cap_counts_from_ther
     card.frame.store(10, Relaxed);
     let late: Vec<_> = (41..=60).map(make_a).collect();
     let c = t.counters();
-    assert_eq!(c.class_logged[S::TitleReservation.index()], 16);
-    assert_eq!(c.class_created[S::TitleReservation.index()], 60);
+    assert_eq!(c.class_logged[S::TitleWatched.index()], 16);
+    assert_eq!(c.class_created[S::TitleWatched.index()], 60);
     // Another class has its own cap: three unhomed textures, three lines.
     for n in 0..3 {
         t.get_or_create(
@@ -1661,7 +1671,7 @@ fn m20a_the_per_class_log_starts_at_the_asked_frame_and_its_cap_counts_from_ther
     }
     let c = t.counters();
     assert_eq!(c.class_logged[S::Unhomed.index()], 3);
-    assert_eq!(c.class_logged[S::TitleReservation.index()], 16);
+    assert_eq!(c.class_logged[S::TitleWatched.index()], 16);
     drop((early, late));
 }
 
@@ -1679,7 +1689,7 @@ fn m20a_the_source_range_goes_at_release_and_at_a_drop_without_one() {
     use crate::vk_heap::SourceClass as S;
     let (t, card) = setup();
     reserve_class_a(&card, addr(1));
-    let held = || card.heap.class_harvest(S::TitleReservation).1;
+    let held = || card.heap.class_harvest(S::TitleWatched).1;
     let a = t
         .get_or_create(key(1), &plain(64, 64, RGBA8, 1), addr(1))
         .unwrap();
@@ -2529,7 +2539,7 @@ fn gpu_vk_tex_a_class_a_texture_the_cpu_rewrites_holds_the_new_bytes_after_the_h
     assert_eq!(size, 64 * 64 * 4, "tight rows");
     let source = at + 0x2000;
     let vt = t.get_or_create(key(1), &desc, source).expect("made");
-    assert_eq!(vt.source_class(), SourceClass::TitleReservation);
+    assert_eq!(vt.source_class(), SourceClass::TitleWatched);
     let h = backend.submit.handle();
     h.run_item(QueueKind::Graphics, GpuEpoch::default(), &mut |d, cb| {
         backend.prelude.record(d, cb)
@@ -2627,12 +2637,12 @@ fn gpu_vk_tex_a_class_a_texture_the_cpu_rewrites_holds_the_new_bytes_after_the_h
             .any(|(id, _)| *id == vt.texture_id())
     );
     let c = t.counters();
-    assert!(c.class_reuploads[SourceClass::TitleReservation.index()] >= 1);
+    assert!(c.class_reuploads[SourceClass::TitleWatched.index()] >= 1);
     let (errors, _warnings, first_error) = victory_vk::device::take_messages();
     assert_eq!(errors, 0, "validation errors: {first_error:?}");
     drop(vt);
     assert!(t.release(&key(1), || {}, || {}, || {}));
-    assert_eq!(heap.class_harvest(SourceClass::TitleReservation).1, 0);
+    assert_eq!(heap.class_harvest(SourceClass::TitleWatched).1, 0);
 }
 
 #[test]

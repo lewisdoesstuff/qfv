@@ -56,8 +56,9 @@ use std::time::Instant;
 
 use crate::vk_arenas::{Arenas, Held, POOL_END};
 
+mod ranges;
 mod sources;
-use sources::SourceRanges;
+use ranges::SourceRanges;
 pub(crate) use sources::{GRAIN, SourceClass, WATCHED};
 
 /// The regions are reserved inside `[REGION_LOWEST, REGION_HIGHEST)`: above
@@ -126,6 +127,11 @@ pub(crate) trait Space: Send + Sync + 'static {
     /// `false`: the OS refused (the range is not write-watched memory); what
     /// was read before the refusal is in `out` all the same.
     fn take_dirty(&self, at: u64, len: u64, out: &mut Vec<(u64, u64)>) -> bool;
+    /// Whether the kernel write-watches the page at `at` (one `GetWriteWatch`
+    /// call that resets nothing): `MEM_WRITE_WATCH` was in the reservation's
+    /// allocation type. xmem sets it only for a reservation it places at an
+    /// address of its own choosing.
+    fn is_watched(&self, at: u64) -> bool;
 }
 
 /// "After the card is past everything submitted so far", the card side.
@@ -450,6 +456,9 @@ struct Inner {
     sources: SourceRanges,
     harvests: Mutex<[ClassHarvest; 2]>,
     refused_logged: AtomicU32,
+    /// Whether the kernel write-watches a class A reservation `(base, len)`,
+    /// asked once (`Space::is_watched`) at the first texture over it.
+    verdicts: Mutex<HashMap<(u64, u64), bool>>,
 }
 
 /// What one watched class's harvest has done so far (all-time).
@@ -626,6 +635,7 @@ impl Heap {
                 sources: SourceRanges::new(),
                 harvests: Mutex::new([ClassHarvest::default(); 2]),
                 refused_logged: AtomicU32::new(0),
+                verdicts: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -806,7 +816,28 @@ impl Heap {
             }
             Some(Purpose::Buffer) => (SourceClass::HeapBuffer, (0, 0)),
             None => match i.glue.locate(at) {
-                Some((Held::TitleA, base, len)) => (SourceClass::TitleReservation, (base, len)),
+                Some((Held::TitleA, base, len)) => {
+                    // One probe per reservation, at its first texture.
+                    let known = i
+                        .verdicts
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&(base, len))
+                        .copied();
+                    let watched = known.unwrap_or_else(|| {
+                        let w = i.space.is_watched(at);
+                        i.verdicts
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert((base, len), w);
+                        w
+                    });
+                    if watched {
+                        (SourceClass::TitleWatched, (base, len))
+                    } else {
+                        (SourceClass::TitleUnwatched, (0, 0))
+                    }
+                }
                 Some((Held::ClassB, ..)) => (SourceClass::ClassB, (0, 0)),
                 Some((Held::ClassC, ..)) => (SourceClass::ClassC, (0, 0)),
                 None => (SourceClass::Unhomed, (0, 0)),
@@ -929,6 +960,25 @@ impl Space for WinSpace {
         // SAFETY: inside a range `reserve` returned; nothing uses it (the
         // card is past the free).
         unsafe { mem::VirtualFree(at as *mut std::ffi::c_void, len as usize, mem::MEM_DECOMMIT) };
+    }
+
+    fn is_watched(&self, at: u64) -> bool {
+        use windows_sys::Win32::System::Memory as mem;
+        let (mut found, mut count, mut granularity) = ([0usize; 1], 1usize, 0u32);
+        // SAFETY: one page, flags 0 (nothing is reset); the array has `count`
+        // entries. The OS fails the call (ERROR_INVALID_PARAMETER) for memory
+        // that was not reserved with `MEM_WRITE_WATCH`.
+        let status = unsafe {
+            mem::GetWriteWatch(
+                0,
+                (at & !(GRAIN - 1)) as *const std::ffi::c_void,
+                GRAIN as usize,
+                found.as_mut_ptr().cast(),
+                &mut count,
+                &mut granularity,
+            )
+        };
+        status == 0
     }
 
     fn take_dirty(&self, at: u64, len: u64, out: &mut Vec<(u64, u64)>) -> bool {
@@ -1370,6 +1420,14 @@ pub(crate) mod testing {
             true
         }
         fn decommit(&self, _at: u64, _len: u64) {}
+        fn is_watched(&self, at: u64) -> bool {
+            !self
+                .unwatched
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|&(b, l)| at >= b && at < b + l)
+        }
         fn take_dirty(&self, at: u64, len: u64, out: &mut Vec<(u64, u64)>) -> bool {
             self.asked.lock().unwrap().push((at, len));
             if self
