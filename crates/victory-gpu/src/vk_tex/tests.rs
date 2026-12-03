@@ -3628,3 +3628,492 @@ fn an_old_pending_texture_is_uploaded_within_a_bounded_number_of_releases() {
     assert_eq!(done, first_ids, "the first five, oldest first, none passed");
     drop((first, keep));
 }
+
+// ---- WP-M28: superseded textures no slot names go stale ----
+
+/// An old texture (key 1) with a newer one over its source (key 101) and a
+/// lone one (key 3, over its own); the audit has flagged the old one; the
+/// card says no slot names anything; the gate is on.
+fn stale_setup() -> (
+    Arc<Textures>,
+    Arc<FakeCard>,
+    Arc<VkTexture>,
+    Arc<VkTexture>,
+    Arc<VkTexture>,
+) {
+    let (t, card) = setup();
+    t.stale_on.store(true, Relaxed);
+    *card.named_slots.lock().unwrap() = Some(Default::default());
+    let old = make(&t, 1);
+    let new = over(&t, 101, 1);
+    let lone = make(&t, 3);
+    t.audit();
+    assert!(old.superseded() && !new.superseded() && !lone.superseded());
+    (t, card, old, new, lone)
+}
+
+/// The re-arms the card was asked for `id`.
+fn rearms_of(card: &FakeCard, id: TextureId) -> usize {
+    card.src_ops
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|o| matches!(o, SrcOp::Rearm { id: i, .. } if *i == id))
+        .count()
+}
+
+/// The uploads the card was given for `id`.
+fn uploaded(card: &FakeCard, id: TextureId) -> Vec<Vec<u32>> {
+    uploads_of(card)
+        .into_iter()
+        .filter(|u| u.0 == id.0)
+        .map(|u| u.1)
+        .collect()
+}
+
+/// Dirties subresource `i` of `t` in one release.
+fn dirty_one(t: &Textures, x: &VkTexture, i: usize) {
+    t.on_release_with(
+        &rec(),
+        &[(x.texture_id(), sub_range(x, i))],
+        &mut Vec::new(),
+    );
+}
+
+/// The decision, when every condition holds: the texture goes stale at its
+/// dirty mark; its guard is not armed again; no upload, nothing pending; the
+/// counters say what was dropped. Found dirty again, it stays stale and the
+/// bytes dropped add up.
+#[test]
+fn m28_a_superseded_unnamed_sampled_texture_goes_stale_when_found_dirty() {
+    let (t, card, old, _new, _lone) = stale_setup();
+    dirty_one(&t, &old, 0);
+    assert!(old.is_stale());
+    assert_eq!(rearms_of(&card, old.texture_id()), 0, "no re-arm");
+    assert!(uploaded(&card, old.texture_id()).is_empty(), "no upload");
+    assert!(pending_of(&t).is_empty());
+    let c = t.counters();
+    assert_eq!(
+        (c.went_stale, c.named_stale, c.stale_now),
+        (1, 0, 1),
+        "{c:?}"
+    );
+    assert_eq!(c.stale_bytes_skipped, sub_bytes(&old, 0));
+    // The mark is still counted (the walk saw the texture dirty).
+    assert_eq!((c.marks, c.marks_superseded), (1, 1));
+    // Dirty again (a store the guard still faulted on): still stale, no
+    // second `went_stale`, the bytes add up.
+    dirty_one(&t, &old, 1);
+    let c = t.counters();
+    assert_eq!((c.went_stale, c.stale_now), (1, 1));
+    assert_eq!(
+        c.stale_bytes_skipped,
+        sub_bytes(&old, 0) + sub_bytes(&old, 1)
+    );
+    assert_eq!(rearms_of(&card, old.texture_id()), 0);
+    assert!(uploaded(&card, old.texture_id()).is_empty());
+}
+
+/// The gate off: the decision does nothing; the texture is guarded again and
+/// uploaded as before.
+#[test]
+fn m28_with_the_gate_off_nothing_changes() {
+    let (t, card, old, _new, _lone) = stale_setup();
+    t.stale_on.store(false, Relaxed);
+    dirty_one(&t, &old, 0);
+    assert!(!old.is_stale());
+    assert_eq!(rearms_of(&card, old.texture_id()), 1);
+    assert_eq!(uploaded(&card, old.texture_id()), vec![vec![0]]);
+    let c = t.counters();
+    assert_eq!(
+        (
+            c.went_stale,
+            c.named_stale,
+            c.stale_bytes_skipped,
+            c.stale_now
+        ),
+        (0, 0, 0, 0)
+    );
+    // `on_named` of a table with the gate off does nothing either.
+    t.on_named_with(key(1), old.id());
+    assert!(pending_of(&t).is_empty());
+    assert_eq!(rearms_of(&card, old.texture_id()), 1);
+}
+
+/// Not superseded: a texture no newer one overlaps never goes stale.
+#[test]
+fn m28_a_texture_that_is_not_superseded_does_not_go_stale() {
+    let (t, card, _old, _new, lone) = stale_setup();
+    dirty_one(&t, &lone, 0);
+    assert!(!lone.is_stale());
+    assert_eq!(rearms_of(&card, lone.texture_id()), 1);
+    assert_eq!(uploaded(&card, lone.texture_id()), vec![vec![0]]);
+    assert_eq!(t.counters().went_stale, 0);
+}
+
+/// A heap slot names it: not stale (the answer is asked with the lock held).
+#[test]
+fn m28_a_texture_a_slot_names_does_not_go_stale() {
+    let (t, card, old, _new, _lone) = stale_setup();
+    *card.named_slots.lock().unwrap() = Some([(key(1), 1)].into());
+    dirty_one(&t, &old, 0);
+    assert!(!old.is_stale());
+    assert_eq!(rearms_of(&card, old.texture_id()), 1);
+    assert_eq!(uploaded(&card, old.texture_id()), vec![vec![0]]);
+    assert_eq!(t.counters().went_stale, 0);
+}
+
+/// The card cannot say which slots name textures: never stale.
+#[test]
+fn m28_a_card_that_does_not_know_the_slots_never_makes_a_texture_stale() {
+    let (t, card, old, _new, _lone) = stale_setup();
+    *card.named_slots.lock().unwrap() = None;
+    dirty_one(&t, &old, 0);
+    assert!(!old.is_stale());
+    assert_eq!(uploaded(&card, old.texture_id()), vec![vec![0]]);
+}
+
+/// A texture a copy, resolve or present read is sticky: never stale.
+#[test]
+fn m28_a_copy_source_does_not_go_stale() {
+    let (t, card, old, _new, _lone) = stale_setup();
+    old.note_copy_src();
+    old.note_copy_src();
+    dirty_one(&t, &old, 0);
+    assert!(!old.is_stale());
+    assert_eq!(rearms_of(&card, old.texture_id()), 1);
+    assert_eq!(uploaded(&card, old.texture_id()), vec![vec![0]]);
+    assert_eq!(t.counters().went_stale, 0);
+}
+
+/// A texture with a storage usage (not sampled only) never goes stale.
+#[test]
+fn m28_a_texture_with_a_storage_usage_does_not_go_stale() {
+    let (t, card, _old, _new, _lone) = stale_setup();
+    let uav = Desc {
+        flags: 4,
+        ..plain(256, 256, RGBA8, 2)
+    };
+    let old = t.get_or_create(key(5), &uav, addr(5)).expect("create");
+    let _new = over(&t, 105, 5);
+    t.audit();
+    assert!(old.superseded());
+    assert!(old.texture().desc.source.is_some(), "it has a source");
+    dirty_one(&t, &old, 0);
+    assert!(!old.is_stale());
+    assert_eq!(rearms_of(&card, old.texture_id()), 1);
+    assert_eq!(uploaded(&card, old.texture_id()), vec![vec![0]]);
+    assert_eq!(t.counters().went_stale, 0);
+}
+
+/// What an earlier release left pending for the texture goes with its dirty
+/// subresources (the visit's path).
+#[test]
+fn m28_the_pending_entry_of_a_texture_that_goes_stale_is_dropped() {
+    let (t, card, old, _new, _lone) = stale_setup();
+    lock(&t.table)
+        .pending
+        .entry(old.texture_id())
+        .or_default()
+        .extend([1u32]);
+    dirty_one(&t, &old, 0);
+    assert!(old.is_stale());
+    assert!(pending_of(&t).is_empty());
+    assert!(uploaded(&card, old.texture_id()).is_empty());
+    let c = t.counters();
+    assert_eq!(
+        c.stale_bytes_skipped,
+        sub_bytes(&old, 0) + sub_bytes(&old, 1)
+    );
+}
+
+/// The stop's path (`defer`): a full ring stops the walk at a texture before
+/// it; the dirty old one it did not visit goes stale there, and its pending
+/// entry (still in the table) goes too.
+#[test]
+fn m28_a_texture_the_stopped_walk_did_not_visit_goes_stale_and_leaves_pending() {
+    let (t, card) = setup();
+    t.stale_on.store(true, Relaxed);
+    *card.named_slots.lock().unwrap() = Some(Default::default());
+    let first = make(&t, 1);
+    let old = make(&t, 2);
+    let _new = over(&t, 102, 2);
+    t.audit();
+    assert!(old.superseded());
+    // Both wait; the ring has no room: the first is refused, the walk stops.
+    for x in [&first, &old] {
+        lock(&t.table)
+            .pending
+            .entry(x.texture_id())
+            .or_default()
+            .extend([0u32, 1]);
+    }
+    *card.ring_room.lock().unwrap() = Some(0);
+    dirty_one(&t, &old, 0);
+    assert!(old.is_stale());
+    assert_eq!(rearms_of(&card, old.texture_id()), 0);
+    assert_eq!(pending_of(&t), vec![(first.texture_id().0, vec![0, 1])]);
+    let c = t.counters();
+    assert_eq!((c.went_stale, c.stale_now), (1, 1));
+    assert_eq!(
+        c.stale_bytes_skipped,
+        sub_bytes(&old, 0) + sub_bytes(&old, 1)
+    );
+    // Room again: only the first texture is uploaded.
+    *card.ring_room.lock().unwrap() = None;
+    t.on_release_with(&rec(), &[], &mut Vec::new());
+    assert_eq!(uploaded(&card, first.texture_id()), vec![vec![0, 1]]);
+    assert!(uploaded(&card, old.texture_id()).is_empty());
+}
+
+/// A slot names a stale texture: its guard is armed again, and every
+/// subresource is queued, so the next release uploads them all.
+#[test]
+fn m28_naming_a_stale_texture_queues_every_subresource_and_arms_it() {
+    let (t, card, old, _new, _lone) = stale_setup();
+    dirty_one(&t, &old, 0);
+    assert!(old.is_stale());
+    t.on_named_with(key(1), old.id());
+    assert!(!old.is_stale());
+    assert_eq!(rearms_of(&card, old.texture_id()), 1);
+    assert_eq!(pending_of(&t), vec![(old.texture_id().0, vec![0, 1])]);
+    let c = t.counters();
+    assert_eq!((c.named_stale, c.stale_now, c.went_stale), (1, 0, 1));
+    // The next release uploads them, with the re-arm before the read.
+    t.on_release_with(&rec(), &[], &mut Vec::new());
+    assert_eq!(uploaded(&card, old.texture_id()), vec![vec![0, 1]]);
+    assert!(pending_of(&t).is_empty());
+    // Naming it again does nothing.
+    t.on_named_with(key(1), old.id());
+    assert_eq!(t.counters().named_stale, 1);
+    assert_eq!(rearms_of(&card, old.texture_id()), 1);
+}
+
+/// Naming a texture that is not stale does nothing: no re-arm, nothing
+/// queued, nothing counted. (Unknown ids and keys are no-ops too.)
+#[test]
+fn m28_naming_a_texture_that_is_not_stale_does_nothing() {
+    let (t, card, old, _new, lone) = stale_setup();
+    t.on_named_with(key(1), old.id());
+    t.on_named_with(key(3), lone.id());
+    t.on_named_with(key(99), 4242);
+    // A key that is not the texture's.
+    t.on_named_with(key(3), old.id());
+    assert!(pending_of(&t).is_empty());
+    assert!(
+        card.src_ops
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|o| !matches!(o, SrcOp::Rearm { .. }))
+    );
+    let c = t.counters();
+    assert_eq!((c.named_stale, c.went_stale, c.stale_now), (0, 0, 0));
+}
+
+/// A stale texture the title releases leaves the gauge, and nothing of it
+/// stays pending.
+#[test]
+fn m28_releasing_a_stale_texture_takes_it_out_of_the_gauge() {
+    let (t, _card, old, _new, _lone) = stale_setup();
+    dirty_one(&t, &old, 0);
+    assert_eq!(t.counters().stale_now, 1);
+    assert!(t.release(&key(1), || {}, || {}, || {}));
+    assert_eq!(t.counters().stale_now, 0);
+    drop(old);
+}
+
+/// The lock order: the decision holds the stale lock while it asks the card
+/// for the slots (vkdesc's map), and `on_named_with` holds it while it takes
+/// `table`; neither takes the stale lock while holding `table`. A release
+/// that holds `table` must not be able to deadlock with a thread naming the
+/// texture: run both many times against each other.
+#[test]
+fn m28_deciding_and_naming_from_two_threads_do_not_deadlock() {
+    let (t, _card, old, _new, _lone) = stale_setup();
+    let (t2, old2) = (t.clone(), old.clone());
+    let namer = std::thread::spawn(move || {
+        for _ in 0..200 {
+            t2.on_named_with(key(1), old2.id());
+        }
+    });
+    let t3 = t.clone();
+    let old3 = old.clone();
+    within("the decision against on_named", move || {
+        for i in 0..200 {
+            dirty_one(&t3, &old3, i % 2);
+        }
+    });
+    namer.join().unwrap();
+    // Whatever the interleaving, no texture is stale and also queued: the
+    // counters balance.
+    let c = t.counters();
+    assert_eq!(c.went_stale, c.named_stale + c.stale_now, "{c:?}");
+}
+
+/// WP-M28, on the real backend (class A reservation, as M20a's test): a
+/// superseded texture no slot names goes stale when the title's rewrite is
+/// found dirty: no upload, the image keeps the old bytes. The title writes
+/// again, unseen. A slot names it (`on_named_with`): every subresource is
+/// queued, and the next release's upload makes the image hold the **new**
+/// bytes (read back from the card copy). Run with `VICTORY_VK_VVL=1`.
+#[test]
+fn gpu_vk_tex_m28_a_stale_texture_named_again_holds_the_new_bytes() {
+    use crate::vk_arenas::{Arenas, BackendCard};
+    use crate::vk_heap::{Config, Heap, SourceClass, Space, WinSpace};
+    use victory_vk::submit::QueueKind;
+    let backend = real_backend();
+    let _ = victory_vk::device::take_messages();
+    let arenas = Arc::new(Arenas::new());
+    arenas.attach(Arc::new(BackendCard::new(backend)));
+    let len = MIB;
+    let at = WinSpace
+        .reserve(
+            len,
+            crate::vk_heap::REGION_LOWEST,
+            crate::vk_heap::REGION_HIGHEST,
+            true,
+        )
+        .expect("address space");
+    assert!(WinSpace.commit(at, len));
+    arenas.on_reserved(at as usize, len as usize, 0x2004, 0x3000);
+    arenas.on_committed(at as usize, len as usize);
+    let heap = Arc::new(Heap::with_config(
+        arenas.clone(),
+        Arc::new(WinSpace),
+        Arc::new(crate::vk_heap::testing::NeverLater),
+        Config::default(),
+    ));
+    let card = BackendTexCard::new(backend);
+    assert!(card.sources.set(heap.clone()).is_ok());
+    let t = Textures::new();
+    t.attach(Arc::new(card));
+    t.stale_on.store(true, Relaxed);
+    let desc = Desc {
+        layout: 1,
+        ..plain(64, 64, RGBA8, 1)
+    };
+    let size = victory_decode::texture::layout(&desc).unwrap().size as usize;
+    let source = at + 0x2000;
+    let vt = t.get_or_create(key(1), &desc, source).expect("made");
+    assert_eq!(vt.source_class(), SourceClass::TitleWatched);
+    // No heap slot names it: the real reverse map has none. (The audit's
+    // flag, `superseded`, is set below by hand; its own tests are M25's.)
+    assert_eq!(
+        crate::vkdesc::slots_naming(&[(key(1), vt.id())]),
+        vec![0],
+        "no slot names it"
+    );
+    let h = backend.submit.handle();
+    h.run_item(QueueKind::Graphics, GpuEpoch::default(), &mut |d, cb| {
+        backend.prelude.record(d, cb)
+    })
+    .unwrap();
+    let write = |seed: u8| {
+        // SAFETY: committed memory of ours, `len` bytes, `source` inside it.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(source as *mut u8, size) };
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = seed.wrapping_add((i * 7 % 251) as u8);
+        }
+        bytes.to_vec()
+    };
+    // One release: the hook over `dirty`; the tickets it made (none when the
+    // texture was let go), committed and waited for.
+    let release = |dirty: &[(TextureId, Range)]| {
+        let mut tickets = Vec::new();
+        let epoch = h
+            .run_item(QueueKind::Graphics, GpuEpoch::default(), &mut |d, cb| {
+                t.on_release_with(
+                    &Rec {
+                        device: Some(d),
+                        cb,
+                    },
+                    dirty,
+                    &mut tickets,
+                )
+            })
+            .unwrap();
+        let made = tickets.len();
+        if made > 0 {
+            backend.staging.commit(&tickets, epoch);
+        }
+        assert!(h.wait_epoch(epoch, 10_000_000_000).unwrap());
+        if made > 0 {
+            backend.staging.recycle(epoch);
+        }
+        (epoch, made)
+    };
+    let read = |epoch: GpuEpoch| {
+        backend
+            .read_back(
+                vt.texture().image,
+                vk::Extent2D {
+                    width: 64,
+                    height: 64,
+                },
+                4,
+                epoch,
+            )
+            .expect("read back")
+    };
+    let mine = |plan: &victory_mem::SubmissionPlan| -> Vec<(TextureId, Range)> {
+        plan.dirty_textures
+            .iter()
+            .filter(|(id, _)| *id == vt.texture_id())
+            .copied()
+            .collect()
+    };
+    // The first bytes, as the create's first marking uploads them (the
+    // texture is not flagged yet).
+    vt.superseded.store(false, Relaxed);
+    let first = write(1);
+    let all = [(vt.texture_id(), Range::new(source, size as u64))];
+    let (epoch, made) = release(&all);
+    assert!(made > 0, "the first upload");
+    assert_eq!(read(epoch), first, "the first upload");
+    // (Whatever the create marked is behind us.) The audit pass flags it.
+    let _ = backend.engine.begin_submission(0, &[]);
+    vt.superseded.store(true, Relaxed);
+
+    // The title rewrites the texture; the harvest names it; the release finds
+    // it dirty: stale. No upload; the card copy keeps the old bytes.
+    let second = write(100);
+    heap.harvest_writes();
+    let dirty = mine(&backend.engine.begin_submission(1, &[]));
+    assert!(!dirty.is_empty(), "the harvest marked the texture");
+    let (epoch, made) = release(&dirty);
+    assert_eq!(made, 0, "a stale texture is not uploaded");
+    assert!(vt.is_stale());
+    assert_eq!(
+        read(epoch),
+        first,
+        "the card copy still holds the old bytes"
+    );
+    let c = t.counters();
+    assert_eq!((c.went_stale, c.stale_now, c.named_stale), (1, 1, 0));
+    assert!(c.stale_bytes_skipped > 0);
+
+    // The title writes again: nothing needs to be seen.
+    let third = write(200);
+    assert_ne!(second, third);
+    heap.harvest_writes();
+    let dirty = mine(&backend.engine.begin_submission(2, &[]));
+    let (_, made) = release(&dirty);
+    assert_eq!(made, 0);
+    assert!(vt.is_stale());
+
+    // A slot names it: everything is queued; the next release uploads it, and
+    // the card copy holds the newest bytes, which no walk ever saw dirty.
+    t.on_named_with(key(1), vt.id());
+    assert!(!vt.is_stale());
+    assert_eq!(pending_of(&t), vec![(vt.texture_id().0, vec![0])]);
+    let (epoch, made) = release(&[]);
+    assert!(made > 0, "the queued subresources are uploaded");
+    assert_eq!(read(epoch), third, "the image holds the new bytes");
+    let c = t.counters();
+    assert_eq!((c.named_stale, c.stale_now), (1, 0));
+    let (errors, _warnings, first_error) = victory_vk::device::take_messages();
+    assert_eq!(errors, 0, "validation errors: {first_error:?}");
+    drop(vt);
+    assert!(t.release(&key(1), || {}, || {}, || {}));
+}

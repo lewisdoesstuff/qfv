@@ -945,7 +945,11 @@ fn title_range(buffer: This, offset: u64, len: u64) -> Result<u64, Why> {
     Ok(data as usize as u64 + offset)
 }
 
-/// The vk texture of a title texture (made at its first use, P2b).
+/// The vk texture of a title texture (made at its first use, P2b). Every
+/// caller is a copy, a footprint copy or a resolve, and a texture one of them
+/// names, as source or destination, is flagged for good (WP-M28
+/// `note_copy_src`): a list that is re-executed reads it later with no heap
+/// slot to say so, so it never goes stale.
 fn texture_of(resource: This) -> Result<Arc<VkTexture>, Why> {
     let (data, desc) = crate::resource::texture_memory(resource).ok_or(Why::Kind)?;
     crate::vk_tex::register();
@@ -955,6 +959,10 @@ fn texture_of(resource: This) -> Result<Arc<VkTexture>, Why> {
             &desc.plain(),
             data as usize as u64,
         )
+        .map(|t| {
+            t.note_copy_src();
+            t
+        })
         .map_err(|e| {
             tracing::warn!(error = ?e, "vk: no texture for a copy");
             Why::NoTexture

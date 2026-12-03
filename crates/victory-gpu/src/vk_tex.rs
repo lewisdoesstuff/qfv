@@ -172,6 +172,19 @@
 //!   textures older than `EVICT_MIN_AGE`, and age breaks ties. A title map
 //!   of a texture's pages stamps it too.
 //!
+//! # Stale superseded textures (WP-M28; `vk/mem-M28-stale-superseded.md`)
+//!
+//! `VICTORY_VK_TEX_STALE=1` (off: nothing below runs). A texture the audit
+//! flagged superseded, sampled only, never a copy source ([`VkTexture::
+//! note_copy_src`]) and named by no heap slot goes **stale** when the release
+//! hook finds it dirty ([`Textures::go_stale`], in `visit` and `defer`): its
+//! source is not guarded again, its dirty and pending subresources are
+//! dropped. A slot that names it again ([`on_named`], from vkdesc, after its
+//! reverse-map lock is let go) makes it live: guard re-armed, every
+//! subresource queued in `table.pending`. The state is `VkTexture::stale`, a
+//! lock of its own; the order is stale → vkdesc's reverse map and stale →
+//! `table` (never the other way, never `cur` written meanwhile).
+//!
 //! The vk texture of a resource is made lazily at its first use by the
 //! recorder or the descriptor code (P3, P5):
 //! `global().get_or_create(TexKey::Resource(this as usize), &desc.plain(),
@@ -1038,9 +1051,34 @@ pub(crate) struct VkTexture {
     /// last audit pass (`Textures::audit` sets it; the hook counts the marks
     /// and uploads that land on such textures).
     superseded: AtomicBool,
+    /// WP-M28: sampled only at creation (no render, depth or storage usage;
+    /// `tex::residency_eligible`).
+    sampled_only: bool,
+    /// WP-M28: sticky; a copy, resolve or present named the texture. Such a
+    /// texture never goes stale (a list re-executed later reads it with no
+    /// heap slot to say so).
+    copy_src: AtomicBool,
+    /// WP-M28: stale (see [`Textures::go_stale`]). Its own lock: the order is
+    /// this → vkdesc's reverse map (the decision asks it) and this → `table`,
+    /// never `cur` for writing while the map is asked. Held by the decision,
+    /// [`Textures::on_named_with`] and `release`.
+    stale: Mutex<bool>,
 }
 
 impl VkTexture {
+    /// WP-M28: see the field. A relaxed load first: a texture copied from
+    /// every frame pays one load.
+    pub(crate) fn note_copy_src(&self) {
+        if !self.copy_src.load(Relaxed) {
+            self.copy_src.store(true, Relaxed);
+        }
+    }
+
+    /// WP-M28: see the field.
+    pub(crate) fn is_stale(&self) -> bool {
+        *lock(&self.stale)
+    }
+
     pub(crate) fn id(&self) -> u64 {
         self.id
     }
@@ -1367,6 +1405,16 @@ pub struct Counters {
     pub done_subs_superseded: u64,
     pub done_src_bytes: u64,
     pub done_src_bytes_superseded: u64,
+    // ---- WP-M28: stale superseded textures (`VICTORY_VK_TEX_STALE=1`) ----
+    /// Textures that went stale (superseded, sampled only, never a copy
+    /// source, no heap slot names them, found dirty: their source is no longer
+    /// guarded and their dirty subresources were dropped); the ones a slot
+    /// named again (`on_named`: guard re-armed, every subresource queued); the
+    /// source bytes of the subresources dropped; and the textures stale now.
+    pub went_stale: u64,
+    pub named_stale: u64,
+    pub stale_bytes_skipped: u64,
+    pub stale_now: u64,
     /// The engine's counters: textures guarded now and all-time, pages
     /// guarded, faults, collateral faults, marks the faults made, units
     /// opened, re-arms.
@@ -1386,6 +1434,10 @@ struct Counts {
     done_subs_superseded: AtomicU64,
     done_src_bytes: AtomicU64,
     done_src_bytes_superseded: AtomicU64,
+    went_stale: AtomicU64,
+    named_stale: AtomicU64,
+    stale_bytes_skipped: AtomicU64,
+    stale_now: AtomicU64,
     presence_recomputed: AtomicU64,
     presence_grows_queued: AtomicU64,
     presence_shrinks_started: AtomicU64,
@@ -1459,6 +1511,9 @@ pub(crate) struct Textures {
     /// WP-M20a: the first 16 textures of each source class are logged only
     /// from this frame on ([`log_from_frame_from_env`]; 0 until `attach`).
     log_from_frame: AtomicU32,
+    /// WP-M28: the stale decision runs ([`stale_on`], copied at `new`; the
+    /// tests set it).
+    stale_on: AtomicBool,
 }
 
 // ---- residency (WP-20b) ---------------------------------------------------------
@@ -1574,7 +1629,9 @@ struct Resid {
 
 impl Textures {
     pub(crate) fn new() -> Textures {
-        Textures::default()
+        let t = Textures::default();
+        t.stale_on.store(stale_on(), Relaxed);
+        t
     }
 
     /// Gives the table its card (once; `false` if it had one).
@@ -1789,6 +1846,9 @@ impl Textures {
             class,
             uploaded: Mutex::new(BTreeSet::new()),
             superseded: AtomicBool::new(false),
+            sampled_only: tex::residency_eligible(td.usage),
+            copy_src: AtomicBool::new(false),
+            stale: Mutex::new(false),
         }))
     }
 
@@ -1992,6 +2052,14 @@ impl Textures {
         if let Some(a) = held {
             if let Some(last) = last {
                 let _ = a.last.set(last);
+                // WP-M28: a stale texture leaves the gauge (`last` is set
+                // first: the decision looks at it under the same lock).
+                if self.stale_on.load(Relaxed) {
+                    let mut stale = lock(&a.stale);
+                    if std::mem::take(&mut *stale) {
+                        self.counts.stale_now.fetch_sub(1, Relaxed);
+                    }
+                }
                 // The image current now retires at `last` whoever drops it
                 // last (a list's snapshot included).
                 let _ = a.texture().last.set(last);
@@ -2129,6 +2197,133 @@ impl Textures {
         }
     }
 
+    /// WP-M28: the stale decision, made where the walk would guard a dirty
+    /// texture's source again (`visit`, `defer`). True when the texture is
+    /// stale: its source is **not** armed again (the caller skips the
+    /// re-arm), the dirty subresources and what was pending for it are
+    /// dropped, and the walk does nothing more with it. The title's later
+    /// stores to it go unseen on purpose, until a heap slot names it again
+    /// ([`Textures::on_named_with`] queues all of it).
+    ///
+    /// The texture goes stale when the gate is on and it is superseded (the
+    /// audit's flag), sampled only, never a copy, resolve or present source,
+    /// and no heap slot names it. The last is asked of the card
+    /// (`vkdesc::slots_naming`) **with the stale lock held**: a slot written
+    /// before the answer is in it; one written after calls `on_named`, which
+    /// waits for the lock and finds the texture stale. A card that answers
+    /// nothing never makes a texture stale. Already stale (a store the guard
+    /// faulted on before, or a mark from a map): dropped again, no second
+    /// decision; if a slot names it by now, `on_named` is on its way.
+    ///
+    /// `pending` (the stop's path): the texture's entry in `table.pending` is
+    /// still in the table and goes too, under the stale lock, so a naming
+    /// that follows queues into an empty entry. `subs` and `ranges` are what
+    /// the walk popped and this release's dirty ranges.
+    ///
+    /// Locks: the order is stale → card (the map) and stale → `table`; the
+    /// caller holds the submitter's `st` (the hook), nothing of ours.
+    /// `on_named` runs under vkdesc's outer locks (`descriptor::SYNCING`,
+    /// `SHADER_HEAPS`, a heap's state) and takes stale → `table` there. So
+    /// **never call into `descriptor::` (or wait on anything that holds those
+    /// locks) while holding the stale lock or `table`**.
+    fn go_stale(
+        &self,
+        card: &dyn TexCard,
+        t: &VkTexture,
+        subs: &BTreeSet<u32>,
+        ranges: &[Range],
+        pending: bool,
+    ) -> bool {
+        if !t.superseded() || !t.sampled_only || t.copy_src.load(Relaxed) {
+            return false;
+        }
+        let mut stale = lock(&t.stale);
+        if t.last.get().is_some() {
+            return false; // released: nothing to keep
+        }
+        if !*stale {
+            // The answer is 0 for this texture, or the texture stays live.
+            if !matches!(card.slots_naming(&[(t.key, t.id)]).as_slice(), [0]) {
+                return false;
+            }
+            *stale = true;
+            self.counts.went_stale.fetch_add(1, Relaxed);
+            self.counts.stale_now.fetch_add(1, Relaxed);
+        }
+        let mut dropped = subs.clone();
+        {
+            let shape = t.texture();
+            for &r in ranges {
+                dropped.extend(tex::dirty_subresources(&shape, r));
+            }
+        }
+        if pending && let Some(p) = lock(&self.table).pending.remove(&t.texture_id()) {
+            dropped.extend(p);
+        }
+        let bytes: u64 = {
+            let cur = t.texture();
+            let src = cur.desc.source.as_ref();
+            dropped
+                .iter()
+                .map(|&s| {
+                    src.and_then(|src| src.subresources.get(s as usize))
+                        .map_or(0, |sub| sub.1)
+                })
+                .sum()
+        };
+        self.counts.stale_bytes_skipped.fetch_add(bytes, Relaxed);
+        true
+    }
+
+    /// WP-M28: a heap slot names texture `id` of `key` for the first time
+    /// (vkdesc, after it let go of its reverse map; callable with no vkdesc
+    /// lock held). A stale texture is live again: its source is guarded
+    /// again, **then** every subresource is queued, so the next release's
+    /// walk uploads them all before the list that reads them is handed
+    /// (vkdesc's sync of the title's slot writes comes before that release).
+    /// Any other texture: nothing.
+    ///
+    /// The stale lock is held across the re-arm and the queueing, and `table`
+    /// is taken under it (stale → `table`, as the decision's); nothing that
+    /// holds `table` takes the stale lock. The card's re-arm is called with
+    /// `table` not held.
+    pub(crate) fn on_named_with(&self, key: TexKey, id: u64) {
+        let Some(card) = self.card.get() else {
+            return;
+        };
+        let Some(t) = u32::try_from(id)
+            .ok()
+            .and_then(|i| self.by_id(TextureId(i)))
+        else {
+            return;
+        };
+        if t.key != key {
+            return;
+        }
+        let mut stale = lock(&t.stale);
+        if !*stale {
+            return;
+        }
+        *stale = false;
+        self.counts.stale_now.fetch_sub(1, Relaxed);
+        self.counts.named_stale.fetch_add(1, Relaxed);
+        let tid = t.texture_id();
+        card.rearm_source(tid);
+        let n = t
+            .texture()
+            .desc
+            .source
+            .as_ref()
+            .map_or(0, |s| s.subresources.len() as u32);
+        if n > 0 {
+            let mut table = lock(&self.table);
+            // Released meanwhile: the entry would outlive the texture.
+            if table.by_id.contains_key(&tid) {
+                table.pending.entry(tid).or_default().extend(0..n);
+            }
+        }
+    }
+
     /// WP-M25: a dirty texture in a release's plan, and whether a newer live
     /// texture had overlapped its source at the last audit pass.
     fn count_mark(&self, t: &VkTexture) {
@@ -2155,9 +2350,14 @@ impl Textures {
             self.counts.hook_skips.fetch_add(1, Relaxed);
             return;
         };
+        // WP-M28: a superseded texture no slot names goes stale instead: no
+        // re-arm, and what it had pending goes too.
+        self.count_mark(&t);
+        if self.stale_on.load(Relaxed) && self.go_stale(card, &t, &BTreeSet::new(), &ranges, true) {
+            return;
+        }
         card.rearm_source(id);
         self.counts.src_rearms.fetch_add(1, Relaxed);
-        self.count_mark(&t);
         let mut subs = BTreeSet::new();
         {
             let shape = t.texture();
@@ -2203,10 +2403,21 @@ impl Textures {
             // (the engine's `guard/watch.rs`). Whether or not the range hits
             // a subresource: the units a fault opened must be guarded again
             // whatever came of it, or the texture's later writes go unseen.
+            //
+            // WP-M28 (gated): the one place a superseded texture no slot names
+            // is let go of instead. The re-arm is skipped on purpose: the
+            // title's later stores to it are not seen until a slot names it
+            // again (`on_named_with` queues all of it). What this call popped
+            // (`item.subs`) and the dirty ranges are dropped with it.
             if item.dirty {
+                self.count_mark(&t);
+                if self.stale_on.load(Relaxed)
+                    && self.go_stale(card, &t, &item.subs, &item.ranges, false)
+                {
+                    return false;
+                }
                 card.rearm_source(item.id);
                 self.counts.src_rearms.fetch_add(1, Relaxed);
-                self.count_mark(&t);
             }
             // The subresources come from the description (the same for every
             // image of the texture).
@@ -2799,6 +3010,10 @@ impl Textures {
             done_subs_superseded: c.done_subs_superseded.load(Relaxed),
             done_src_bytes: c.done_src_bytes.load(Relaxed),
             done_src_bytes_superseded: c.done_src_bytes_superseded.load(Relaxed),
+            went_stale: c.went_stale.load(Relaxed),
+            named_stale: c.named_stale.load(Relaxed),
+            stale_bytes_skipped: c.stale_bytes_skipped.load(Relaxed),
+            stale_now: c.stale_now.load(Relaxed),
             src: self
                 .card
                 .get()
@@ -2988,6 +3203,11 @@ fn log_sources(t: &Textures, reason: &str, force: bool) {
         done_subs_superseded = c.done_subs_superseded,
         done_src_bytes = c.done_src_bytes,
         done_src_bytes_superseded = c.done_src_bytes_superseded,
+        went_stale = c.went_stale,
+        named_stale = c.named_stale,
+        stale_bytes_skipped = c.stale_bytes_skipped,
+        stale_now = c.stale_now,
+        stale_on = stale_on(),
         hook_not_done = c.hook_not_done,
         walk_stopped = c.walk_stopped,
         walk_skipped = c.walk_skipped,
@@ -3019,6 +3239,28 @@ pub(crate) fn source_guards_on() -> bool {
 pub(crate) fn initial_marks_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_VK_INITIAL_MARK").map_or(true, |v| v != "0"))
+}
+
+/// `VICTORY_VK_TEX_STALE=1` (WP-M28, off by default; read once): a superseded
+/// texture no heap slot names goes stale when the release hook finds it dirty
+/// (its source is not guarded again, its dirty subresources are dropped), and
+/// uploads in full when a slot names it again ([`on_named`]). Each table copies
+/// the answer when it is made (`Textures::stale_on`), so a test can set its own.
+pub(crate) fn stale_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_TEX_STALE").is_ok_and(|v| v == "1"))
+}
+
+/// WP-M28: heap slot writes (vkdesc, after its reverse-map lock is let go)
+/// tell the table that a slot now names texture `texture_id` of `key` for the
+/// first time (a first slot, another texture of the key, a copy's new entry).
+/// A stale texture is made live again. Off: returns at once.
+pub(crate) fn on_named(key: TexKey, texture_id: u64) {
+    let t = global();
+    if !t.stale_on.load(Relaxed) {
+        return;
+    }
+    t.on_named_with(key, texture_id);
 }
 
 /// `VICTORY_VK_RESIDENCY=1`: the residency step runs from [`title_entry`], a
