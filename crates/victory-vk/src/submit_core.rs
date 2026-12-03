@@ -255,6 +255,26 @@ impl Core {
     }
 
     fn resolve(&self, c: &Cond, met: &mut dyn FnMut(&Cond) -> bool) -> Res {
+        // Neon 12-03 (REVIEW-neon-corruption-1203, bug A): a title word with
+        // writes still in flight reads stale in memory (last frame's value),
+        // so a wait whose reset is queued but not run was taken as met and
+        // the queue ran ahead of the other's work. With writes in flight the
+        // last one that satisfies it decides; none: blocked until one does.
+        // Memory decides only when nothing is in flight.
+        // `VICTORY_VK_INFLIGHT_FIRST=0`: memory first, as before.
+        if let Cond::Title(w) = *c
+            && inflight_first()
+            && let Some(v) = self.known.get(&Key::Title(w.address))
+        {
+            let live: Vec<&Known> = v.iter().filter(|k| k.at > self.done[k.queue]).collect();
+            if !live.is_empty() {
+                return live
+                    .iter()
+                    .rev()
+                    .find(|k| (k.wide || !w.wide) && holds(&w, k.value))
+                    .map_or(Res::Blocked, |k| Res::After(k.queue, k.at));
+            }
+        }
         if met(c) {
             return Res::Met;
         }
@@ -580,6 +600,23 @@ mod tests {
     }
 
     #[test]
+    fn vk_cpu_a_stale_match_in_memory_does_not_pass_a_wait_with_a_reset_in_flight() {
+        // Neon 12-03 (bug A): memory still holds last frame's 1; graphics has
+        // the reset to 0 in flight; a compute wait for == 1 must not run
+        // ahead (it waits for the next write of 1).
+        let mut c = Core::default();
+        let m = HashMap::from([(0x100, 1)]);
+        c.submit_list(0, vec![seg(None, &[(0x100, 0)])], 0);
+        c.submit_list(1, vec![seg(Some(wait_eq(0x100, 1)), &[])], 0);
+        let b = c.pump(&mut mem(&m));
+        assert_eq!(values(&b), vec![(0, vec![1])], "compute held");
+        c.submit_list(0, vec![seg(None, &[(0x100, 1)])], 0);
+        let b = c.pump(&mut mem(&m));
+        assert_eq!(values(&b), vec![(0, vec![2]), (1, vec![1])]);
+        assert_eq!(b[1].items[0].wait, Some((0, 2)), "after the new write of 1");
+    }
+
+    #[test]
     fn vk_cpu_a_reused_fence_slot_never_matches_its_last_owners_signal() {
         // Core review L6b: slot 3 (generation 0) is signalled 5 on graphics,
         // given back and taken again (generation 1) at 0; a wait for 5 on it
@@ -887,4 +924,11 @@ mod tests {
         }
         panic!("seed {seed}: did not drain (deadlock)");
     }
+}
+
+/// `VICTORY_VK_INFLIGHT_FIRST` (on unless `0`): [`Core::resolve`] decides a
+/// title wait from its in-flight writes before memory.
+fn inflight_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_INFLIGHT_FIRST").map_or(true, |v| v != "0"))
 }
