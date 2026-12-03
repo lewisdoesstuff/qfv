@@ -581,6 +581,8 @@ pub(crate) fn present(graphics: bool, frame: u64, resource: Option<This>) {
         // graphics queue holds (no epoch to wait for).
         let after = queued.unwrap_or_default();
         capture(b, &t, after, frame);
+        // r1y: after the capture's wait, the frame's watched calls (t2).
+        super::watched_at_present(frame);
         capture_targets(b, after, frame, t.id());
         say_small(b, after, frame);
     }
