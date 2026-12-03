@@ -241,7 +241,19 @@ mod vk_hostmem;
 #[cfg(windows)]
 pub fn log_vk_memory_at_exit() {
     #[cfg(feature = "vk")]
-    vk_hostmem::log_at_exit();
+    {
+        vk_hostmem::log_at_exit();
+        vk_mempath::log_line("exit");
+    }
+}
+
+/// The title crashed (the unhandled-exception filter): the vk memory path's
+/// counters and the engine's copy-backs, once (mp3b, run 1160). Nothing
+/// without the vk feature or the vk backend.
+#[cfg(windows)]
+pub fn log_vk_at_crash() {
+    #[cfg(feature = "vk")]
+    vk_mempath::log_at_crash();
 }
 // Textures of the Vulkan backend: conversion, table, retire, release hook
 // (P2b, vk-mem).

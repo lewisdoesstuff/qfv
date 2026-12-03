@@ -80,6 +80,96 @@ pub(crate) fn counts() -> [u64; 7] {
     std::array::from_fn(|i| COUNTS[i].load(Relaxed))
 }
 
+/// The frame of the first directory fill (`u64::MAX`: none yet).
+static FIRST_FILL: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// mp3b (run 1160: the scene load still read empty bounds with the path
+/// bound): the path's counters next to the engine's copy-back counts, every
+/// 60 frames for 600 frames after the first directory fill (at an Execute).
+pub(crate) fn log_after_fill() {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let first = FIRST_FILL.load(Relaxed);
+    if first == u64::MAX {
+        return;
+    }
+    let since = crate::frame::current().saturating_sub(first);
+    if since > 600 {
+        return;
+    }
+    let bucket = since / 60 + 1;
+    if LAST.fetch_max(bucket, Relaxed) >= bucket {
+        return;
+    }
+    log_line("after the first fill");
+}
+
+/// The line: the path's counters, then the engine's copy-backs (pages the
+/// card owns or is handing back, pages fetched, fetch faults) and
+/// `claim_written`'s skips.
+pub(crate) fn log_line(reason: &str) {
+    let c = counts();
+    let first = FIRST_FILL.load(Relaxed);
+    let Some(b) = crate::backend::vk() else {
+        return;
+    };
+    let own = b.engine.owners.counters();
+    let guard = b.engine.guards.counters();
+    let claim = b.engine.claim_written_counters();
+    tracing::info!(
+        reason,
+        frame = crate::frame::current(),
+        first_fill_frame = (first != u64::MAX).then_some(first),
+        bound = c[BOUND],
+        fills = c[FILLS],
+        pages = c[PAGES],
+        windows = c[WINDOWS],
+        faults = c[FAULTS],
+        named = c[NAMED],
+        named_mb = c[NAMED_BYTES] >> 20,
+        gpu_owned = own.gpu_owned,
+        fetching = own.fetching,
+        fetched = own.fetched,
+        own_refused = own.refused,
+        fetch_faults = guard.fetch_faults,
+        write_faults = guard.write_faults,
+        guarded_pages = guard.guarded_pages,
+        claim_remapped = claim.remapped,
+        claim_unbacked = claim.unbacked,
+        "vk memory path: counters and the engine's copy-backs"
+    );
+}
+
+/// The title crashed: the line once, from a thread of its own, waited for
+/// at most 2 s (a counter lock the crashing thread holds costs no more).
+pub(crate) fn log_at_crash() {
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if DONE.swap(true, Relaxed) || crate::backend::vk().is_none() {
+        return;
+    }
+    crate::vk_hostmem::run_lines(true, std::time::Duration::from_secs(2), || {
+        log_line("title crash")
+    });
+}
+
+/// The first 64 distinct phase-1 windows, with the shader that named them
+/// (a crash's address can be looked up against them).
+pub(crate) fn say_named(windows: &[Range], shader: &str) {
+    static SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    for r in windows {
+        if seen.len() >= 64 || seen.contains(&r.start) {
+            continue;
+        }
+        seen.push(r.start);
+        tracing::info!(
+            shader,
+            start = format_args!("{:#x}", r.start),
+            end = format_args!("{:#x}", r.end),
+            "vk memory path: phase 1 names a window as written (first 64)"
+        );
+    }
+}
+
 /// `VICTORY_VK_MEMORY_PATH=0`: calls of the path stay skipped, as before.
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -130,6 +220,7 @@ impl State {
         let homes = table.homes();
         let st: FillStats = fill(dir, &homes, |a| table.arena_size(a), &mut self.windows);
         COUNTS[FILLS].fetch_add(1, Relaxed);
+        let _ = FIRST_FILL.compare_exchange(u64::MAX, crate::frame::current(), Relaxed, Relaxed);
         COUNTS[PAGES].store(st.pages, Relaxed);
         for n in self.viewed + 1..=self.windows.len() {
             let Some(w) = self.windows.get(n) else {

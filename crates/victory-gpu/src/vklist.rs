@@ -2808,6 +2808,7 @@ impl Args<'_> {
             }
             if t.stores {
                 crate::vk_mempath::count_named(&windows);
+                crate::vk_mempath::say_named(&windows, &shader.hash);
             }
         }
         Ok(())
@@ -3010,6 +3011,7 @@ pub(crate) fn execute(b: &'static Backend, kind: QueueKind, lists: &[This]) {
     }
     log_now();
     values::log_now();
+    crate::vk_mempath::log_after_fill();
 }
 
 static OPEN_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

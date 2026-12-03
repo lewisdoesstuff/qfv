@@ -266,6 +266,9 @@ pub extern "system" fn SetUnhandledExceptionFilter(filter: usize) -> usize {
 
 extern "system" fn report_unhandled(info: *const c_void) -> i32 {
     host::report_unhandled(info);
+    // mp3b: under vk, the memory path's counters as the title dies.
+    #[cfg(windows)]
+    victory_gpu::log_vk_at_crash();
     match TITLE_FILTER.load(std::sync::atomic::Ordering::Acquire) {
         0 => 0, // EXCEPTION_CONTINUE_SEARCH
         filter => {
