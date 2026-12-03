@@ -321,7 +321,35 @@ pub struct Heap {
     sizes: BufferSizes,
     /// Bytes of an acceleration-structure descriptor (0: not in the list).
     accel_size: usize,
+    /// r1v: byte offset of binding 1, the texel array ([`TEXEL_BINDING`]),
+    /// and its stride; `None` with `VICTORY_VK_TEXEL_ARRAY=0`.
+    texel: Option<(usize, u64)>,
+    /// CPU shadow of binding 1: two words per slot (empty without it).
+    texel_shadow: Box<[AtomicU64]>,
 }
+
+/// r1v (run 1142): binding 1 of the view heap's set, a texel buffer per
+/// title slot beside binding 0's mutable one. Translated shaders read a heap
+/// buffer raw (binding 0, a storage descriptor) or typed (`bufferLoad`,
+/// `buffer_*_format`: binding 1, a texel descriptor of the view's format),
+/// so a typed view is written to both; on NVIDIA one slot cannot be both
+/// (a texel descriptor's first word is the address over the element size,
+/// which a raw read took as an address: the 89d08e5 losses).
+pub const TEXEL_BINDING: u32 = 1;
+
+/// Whether the view heap has the texel array ([`TEXEL_BINDING`]); on unless
+/// `VICTORY_VK_TEXEL_ARRAY=0` (then a typed view is a texel descriptor in
+/// binding 0, as before r1u, and typed reads go there).
+pub fn texel_array() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_TEXEL_ARRAY").map_or(true, |v| v != "0"))
+}
+
+/// The two texel types of the texel array's mutable list.
+const TEXEL_TYPES: [vk::DescriptorType; 2] = [
+    vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
+    vk::DescriptorType::STORAGE_TEXEL_BUFFER,
+];
 
 /// Descriptor sizes of the buffer types.
 #[derive(Clone, Copy)]
@@ -420,20 +448,34 @@ impl Heap {
         let stride = widest.max(1);
 
         let d = &dev.device;
-        let lists = [vk::MutableDescriptorTypeListEXT::default().descriptor_types(&types)];
+        let with_texel = texel_array();
+        let texel_stride = sizes.uniform_texel.max(sizes.storage_texel).max(1) as u64;
+        let lists = [
+            vk::MutableDescriptorTypeListEXT::default().descriptor_types(&types),
+            vk::MutableDescriptorTypeListEXT::default().descriptor_types(&TEXEL_TYPES),
+        ];
+        let lists = &lists[..if with_texel { 2 } else { 1 }];
         let mut m =
-            vk::MutableDescriptorTypeCreateInfoEXT::default().mutable_descriptor_type_lists(&lists);
-        let binding = [vk::DescriptorSetLayoutBinding::default()
-            .binding(0)
-            .descriptor_type(vk::DescriptorType::MUTABLE_EXT)
-            .descriptor_count(slots)
-            .stage_flags(vk::ShaderStageFlags::ALL)];
+            vk::MutableDescriptorTypeCreateInfoEXT::default().mutable_descriptor_type_lists(lists);
+        let all_bindings = [
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::MUTABLE_EXT)
+                .descriptor_count(slots)
+                .stage_flags(vk::ShaderStageFlags::ALL),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(TEXEL_BINDING)
+                .descriptor_type(vk::DescriptorType::MUTABLE_EXT)
+                .descriptor_count(slots)
+                .stage_flags(vk::ShaderStageFlags::ALL),
+        ];
+        let binding = &all_bindings[..if with_texel { 2 } else { 1 }];
         // SAFETY: valid create info; destroyed in `destroy` (or below on error).
         let set_layout = unsafe {
             d.create_descriptor_set_layout(
                 &vk::DescriptorSetLayoutCreateInfo::default()
                     .flags(vk::DescriptorSetLayoutCreateFlags::DESCRIPTOR_BUFFER_EXT)
-                    .bindings(&binding)
+                    .bindings(binding)
                     .push_next(&mut m),
                 None,
             )
@@ -446,6 +488,10 @@ impl Heap {
                 dbuf.get_descriptor_set_layout_binding_offset(set_layout, 0),
             )
         };
+        let texel_base = with_texel.then(|| {
+            // SAFETY: our layout, which has binding 1.
+            unsafe { dbuf.get_descriptor_set_layout_binding_offset(set_layout, TEXEL_BINDING) }
+        });
         let undo = |e: Error| {
             // SAFETY: made above, unused.
             unsafe { d.destroy_descriptor_set_layout(set_layout, None) };
@@ -454,6 +500,13 @@ impl Heap {
         if layout_size < base + u64::from(slots) * stride {
             return Err(undo(Error::Unsupported(
                 "the heap's layout is smaller than slots times the stride",
+            )));
+        }
+        if texel_stride > SLOT_BYTES
+            || texel_base.is_some_and(|t| layout_size < t + u64::from(slots) * texel_stride)
+        {
+            return Err(undo(Error::Unsupported(
+                "the heap's texel array does not fit its layout",
             )));
         }
         let buf = dev
@@ -488,6 +541,8 @@ impl Heap {
             nulls: [[0; 16]; 6],
             sizes,
             accel_size: if with_accel { accel_size } else { 0 },
+            texel: texel_base.map(|t| (t as usize, texel_stride)),
+            texel_shadow: zeroed_atomics(if with_texel { slots as usize * 2 } else { 0 }),
         };
         for kind in NullKind::ALL {
             let mut tmp = [0u8; 16];
@@ -508,6 +563,16 @@ impl Heap {
             if n != [0; 16] {
                 for slot in 0..slots {
                     heap.store(slot, &n);
+                }
+            }
+        }
+        // r1v: the texel array starts as texel nulls (zero bytes on NVIDIA,
+        // already there; another card's may not be).
+        if heap.texel.is_some() {
+            let n = heap.nulls[NullKind::UniformTexel.index()];
+            if n != [0; 16] {
+                for slot in 0..slots {
+                    heap.store_texel(slot, &n);
                 }
             }
         }
@@ -625,6 +690,124 @@ impl Heap {
         }
     }
 
+    /// Stores 16 bytes into `slot` of the texel array (shadow and heap); a
+    /// heap without one ignores it.
+    #[inline]
+    fn store_texel(&self, slot: u32, bytes: &[u8; 16]) {
+        let Some((base, stride)) = self.texel else {
+            return;
+        };
+        let lo = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        let hi = u64::from_le_bytes(bytes[8..].try_into().unwrap());
+        let i = slot as usize * 2;
+        self.texel_shadow[i].store(lo, Ordering::Relaxed);
+        self.texel_shadow[i + 1].store(hi, Ordering::Relaxed);
+        self.store_texel_heap(base, stride, slot, lo, hi);
+    }
+
+    /// Writes a texel-array slot's two words to the heap's memory (only).
+    #[inline]
+    fn store_texel_heap(&self, base: usize, stride: u64, slot: u32, lo: u64, hi: u64) {
+        let at = base + slot as usize * stride as usize;
+        let mut b = [0u8; 16];
+        b[..8].copy_from_slice(&lo.to_le_bytes());
+        b[8..].copy_from_slice(&hi.to_le_bytes());
+        // SAFETY: `slot < slots` (callers check), and the layout holds binding
+        // 1's `slots * stride` bytes from `base` (checked in `new`), inside
+        // the mapped buffer.
+        unsafe {
+            std::ptr::copy_nonoverlapping(b.as_ptr(), self.buf.mapped.add(at), stride as usize)
+        };
+    }
+
+    /// The texel descriptor bytes of `address`/`len`/`format` (a null of the
+    /// kind for an empty range or no format).
+    fn texel_bytes(
+        &self,
+        dbuf: &ash::ext::descriptor_buffer::Device,
+        address: vk::DeviceAddress,
+        len: u64,
+        format: vk::Format,
+        writable: bool,
+    ) -> [u8; 16] {
+        if len == 0 || format == vk::Format::UNDEFINED {
+            let kind = if writable {
+                NullKind::StorageTexel
+            } else {
+                NullKind::UniformTexel
+            };
+            return self.nulls[kind.index()];
+        }
+        let mut tmp = [0u8; 16];
+        let info = vk::DescriptorAddressInfoEXT::default()
+            .address(address)
+            .range(len)
+            .format(format);
+        if writable {
+            let get = vk::DescriptorGetInfoEXT::default()
+                .ty(vk::DescriptorType::STORAGE_TEXEL_BUFFER)
+                .data(vk::DescriptorDataEXT {
+                    p_storage_texel_buffer: &info,
+                });
+            // SAFETY: valid get info; the slice is the driver's size, at most 16.
+            unsafe { dbuf.get_descriptor(&get, &mut tmp[..self.sizes.storage_texel]) };
+        } else {
+            let get = vk::DescriptorGetInfoEXT::default()
+                .ty(vk::DescriptorType::UNIFORM_TEXEL_BUFFER)
+                .data(vk::DescriptorDataEXT {
+                    p_uniform_texel_buffer: &info,
+                });
+            // SAFETY: as above.
+            unsafe { dbuf.get_descriptor(&get, &mut tmp[..self.sizes.uniform_texel]) };
+        }
+        tmp
+    }
+
+    /// Whether this heap has the texel array ([`TEXEL_BINDING`]).
+    pub fn has_texel_array(&self) -> bool {
+        self.texel.is_some()
+    }
+
+    /// r1v: `slot` of the texel array: a texel descriptor of `d` (a
+    /// [`BufferDesc::Texel`]), or a texel null for `None` or any other desc.
+    /// A heap without the array does nothing. `Exhausted` past the end.
+    pub fn write_texel(&self, dev: &Device, slot: u32, d: Option<&BufferDesc>) -> Result<()> {
+        self.check(slot)?;
+        if self.texel.is_none() {
+            return Ok(());
+        }
+        let bytes = match d {
+            Some(&BufferDesc::Texel {
+                address,
+                len,
+                format,
+                writable,
+            }) => {
+                let dbuf = dev
+                    .dbuf
+                    .as_ref()
+                    .ok_or(Error::Unsupported("VK_EXT_descriptor_buffer"))?;
+                self.texel_bytes(dbuf, address, len, format, writable)
+            }
+            _ => self.nulls[NullKind::UniformTexel.index()],
+        };
+        self.store_texel(slot, &bytes);
+        Ok(())
+    }
+
+    /// The texel array's bytes at `slot` (tests, the fault note); `None`
+    /// without the array or past the end.
+    pub fn texel_slot_bytes(&self, slot: u32) -> Option<[u8; 16]> {
+        self.texel?;
+        let i = (slot as usize).checked_mul(2)?;
+        let lo = self.texel_shadow.get(i)?.load(Ordering::Relaxed);
+        let hi = self.texel_shadow.get(i + 1)?.load(Ordering::Relaxed);
+        let mut b = [0u8; 16];
+        b[..8].copy_from_slice(&lo.to_le_bytes());
+        b[8..].copy_from_slice(&hi.to_le_bytes());
+        Some(b)
+    }
+
     /// Replaces `slot`'s title range, returning the old one.
     #[inline]
     fn swap_title(&self, slot: u32, new: Option<victory_mem::Range>) -> Option<victory_mem::Range> {
@@ -691,38 +874,7 @@ impl Heap {
                 len,
                 format,
                 writable,
-            } => {
-                if len == 0 || format == vk::Format::UNDEFINED {
-                    let kind = if writable {
-                        NullKind::StorageTexel
-                    } else {
-                        NullKind::UniformTexel
-                    };
-                    tmp = self.nulls[kind.index()];
-                } else {
-                    let info = vk::DescriptorAddressInfoEXT::default()
-                        .address(address)
-                        .range(len)
-                        .format(format);
-                    if writable {
-                        let get = vk::DescriptorGetInfoEXT::default()
-                            .ty(vk::DescriptorType::STORAGE_TEXEL_BUFFER)
-                            .data(vk::DescriptorDataEXT {
-                                p_storage_texel_buffer: &info,
-                            });
-                        // SAFETY: as above.
-                        unsafe { dbuf.get_descriptor(&get, &mut tmp[..self.sizes.storage_texel]) };
-                    } else {
-                        let get = vk::DescriptorGetInfoEXT::default()
-                            .ty(vk::DescriptorType::UNIFORM_TEXEL_BUFFER)
-                            .data(vk::DescriptorDataEXT {
-                                p_uniform_texel_buffer: &info,
-                            });
-                        // SAFETY: as above.
-                        unsafe { dbuf.get_descriptor(&get, &mut tmp[..self.sizes.uniform_texel]) };
-                    }
-                }
-            }
+            } => tmp = self.texel_bytes(dbuf, address, len, format, writable),
         }
         self.store(slot, &tmp);
         Ok(self.swap_title(slot, title))
@@ -806,6 +958,14 @@ impl Heap {
             self.shadow[b].store(lo, Ordering::Relaxed);
             self.shadow[b + 1].store(hi, Ordering::Relaxed);
             self.store_heap(d, lo, hi);
+            // r1v: the texel array's slot goes with it.
+            if let Some((base, stride)) = self.texel {
+                let lo = self.texel_shadow[a].load(Ordering::Relaxed);
+                let hi = self.texel_shadow[a + 1].load(Ordering::Relaxed);
+                self.texel_shadow[b].store(lo, Ordering::Relaxed);
+                self.texel_shadow[b + 1].store(hi, Ordering::Relaxed);
+                self.store_texel_heap(base, stride, d, lo, hi);
+            }
             let old_end = self.titles[b + 1].swap(end, Ordering::Relaxed);
             let old_start = self.titles[b].swap(start, Ordering::Relaxed);
             (old_end != 0).then_some(victory_mem::Range {

@@ -122,9 +122,11 @@ pub(crate) struct Counts {
     pub other_kinds: u64,
     /// Nonzero records that are not ours (no `VIEW_TAG`).
     pub not_ours: u64,
+    /// r1v: typed views written to the texel array (binding 1).
+    pub texels: u64,
 }
 
-const N: usize = 16;
+const N: usize = 17;
 static COUNTS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 const WRITTEN: usize = 0;
 const NULLS: usize = 1;
@@ -142,6 +144,7 @@ const GONE_ENTRIES: usize = 12;
 const UNKNOWN_SHAPES: usize = 13;
 const OTHER_KINDS: usize = 14;
 const NOT_OURS: usize = 15;
+const TEXELS: usize = 16;
 
 fn count(which: usize, n: u64) {
     COUNTS[which].fetch_add(n, Relaxed);
@@ -167,6 +170,7 @@ pub(crate) fn counts() -> Counts {
         unknown_shapes: c(UNKNOWN_SHAPES),
         other_kinds: c(OTHER_KINDS),
         not_ours: c(NOT_OURS),
+        texels: c(TEXELS),
     }
 }
 
@@ -494,9 +498,16 @@ fn buffer_kind(shape: Shape, writable: bool) -> NullKind {
 /// StorageTexel slot 933861). Typed reads (`bufferLoad`, `buffer_*_format`)
 /// of such a slot are then wrong instead, until the heap has a texel array
 /// beside the mutable one. `VICTORY_VK_TYPED_AS_RAW=0` writes texel ones.
+///
+/// r1v: with the texel array (`victory_vk::desc::texel_array`, on by
+/// default) a typed view is planned as texel and written to both bindings
+/// (`write_view`), so this applies only with `VICTORY_VK_TEXEL_ARRAY=0`.
 pub(crate) fn typed_as_raw() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_VK_TYPED_AS_RAW").map_or(true, |v| v != "0"))
+    *ON.get_or_init(|| {
+        !victory_vk::desc::texel_array()
+            && std::env::var("VICTORY_VK_TYPED_AS_RAW").map_or(true, |v| v != "0")
+    })
 }
 
 pub(crate) fn buffer_plan(base: u64, words: &[u32; 10], unordered: bool) -> Plan {
@@ -1849,6 +1860,10 @@ fn write_view(b: &Backend, index: u32, view: Option<View>) {
         return;
     };
     let before = kind_from(kind_cell.load(Relaxed));
+    // r1v: binding 1 (the texel array) follows every write of the slot: a
+    // typed view's texel descriptor, else a texel null.
+    let texel_array = b.heap.has_texel_array();
+    let mut texel: Option<BufferDesc> = None;
     let Some(view) = view else {
         // Not a view of ours (never written, or a view that went): the slot
         // reads a null of the kind it held; one that held nothing is left.
@@ -1857,6 +1872,9 @@ fn write_view(b: &Backend, index: u32, view: Option<View>) {
             put_null(b, index, kind);
             if is_buffer_view(kind) {
                 b.strides.clear(index);
+            }
+            if texel_array {
+                let _ = b.heap.write_texel(&b.dev, index, None);
             }
         }
         return;
@@ -1894,10 +1912,30 @@ fn write_view(b: &Backend, index: u32, view: Option<View>) {
             writable,
             stride,
         } => {
-            let kind = buffer_kind(shape, writable);
+            // r1v: with the texel array a typed view is a storage descriptor
+            // here (raw reads) and a texel one in binding 1 (typed reads).
+            let both = texel_array && matches!(shape, Shape::Texel(_));
+            let kind = if both {
+                NullKind::Storage
+            } else {
+                buffer_kind(shape, writable)
+            };
             let wrote = len > 0
                 && resolve(b, address, len).is_some_and(|r| {
                     let desc = match shape {
+                        Shape::Texel(format) if both => {
+                            texel = Some(BufferDesc::Texel {
+                                address: r.address,
+                                len,
+                                format,
+                                writable,
+                            });
+                            BufferDesc::Storage {
+                                address: r.address,
+                                len,
+                                writable,
+                            }
+                        }
                         Shape::Storage => BufferDesc::Storage {
                             address: r.address,
                             len,
@@ -1913,6 +1951,7 @@ fn write_view(b: &Backend, index: u32, view: Option<View>) {
                     put_buffer(b, index, &desc, Range::new(address, len))
                 });
             if !wrote {
+                texel = None;
                 put_null(b, index, kind);
             }
             (kind, Some((stride, address)))
@@ -1932,6 +1971,12 @@ fn write_view(b: &Backend, index: u32, view: Option<View>) {
             (kind, None)
         }
     };
+    if texel_array {
+        let wrote = b.heap.write_texel(&b.dev, index, texel.as_ref()).is_ok();
+        if wrote && texel.is_some() {
+            count(TEXELS, 1);
+        }
+    }
     kind_cell.store(code(now), Relaxed);
     match strides {
         Some((stride, address)) if is_buffer_view(now) => b.strides.set(index, stride, address),
@@ -3396,6 +3441,7 @@ mod tests {
             unknown_shapes: n.unknown_shapes - before.unknown_shapes,
             other_kinds: n.other_kinds - before.other_kinds,
             not_ours: n.not_ours - before.not_ours,
+            texels: n.texels - before.texels,
         }
     }
 
@@ -3467,13 +3513,22 @@ mod tests {
         assert_eq!(kind_at(4), Some(NullKind::Storage));
         assert_eq!(kind_at(5), Some(NullKind::Storage));
         // r1u: typed views are storage descriptors unless VICTORY_VK_TYPED_AS_RAW=0.
-        let (typed_srv, typed_uav) = if typed_as_raw() {
+        // r1v: with the texel array, storage here and a texel descriptor in binding 1.
+        let (typed_srv, typed_uav) = if typed_as_raw() || b.heap.has_texel_array() {
             (NullKind::Storage, NullKind::Storage)
         } else {
             (NullKind::UniformTexel, NullKind::StorageTexel)
         };
         assert_eq!(kind_at(6), Some(typed_srv));
         assert_eq!(kind_at(8), Some(typed_uav));
+        if b.heap.has_texel_array() {
+            let texel_null = b.heap.texel_slot_bytes(3);
+            assert_eq!(got.texels, 2, "the two typed views: {got:?}");
+            for s in [6, 8] {
+                assert_ne!(b.heap.texel_slot_bytes(s), texel_null, "slot {s}'s texel");
+                assert_ne!(b.heap.texel_slot_bytes(s), b.heap.slot_bytes(s), "slot {s}");
+            }
+        }
         assert_eq!(kind_at(7), Some(NullKind::Uniform));
         assert_eq!(
             strides_of(b, &[3, 4, 5, 6, 7, 8]),

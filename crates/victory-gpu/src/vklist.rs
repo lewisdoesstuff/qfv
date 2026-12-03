@@ -1727,6 +1727,15 @@ fn tables_text(roots: &[Root], heaps: &[usize; 2], small: bool, raw: bool) -> St
                 let lo = u64::from_le_bytes(bytes[..8].try_into().unwrap_or([0; 8]));
                 let hi = u64::from_le_bytes(bytes[8..].try_into().unwrap_or([0; 8]));
                 let _ = write!(out, " [bytes {lo:#018x} {hi:#018x}]");
+                // r1v: binding 1, when it holds more than the texel null.
+                if let Some(b) = crate::backend::vk()
+                    && let Some(tb) = b.heap.texel_slot_bytes(slot)
+                    && tb != [0; 16]
+                {
+                    let lo = u64::from_le_bytes(tb[..8].try_into().unwrap_or([0; 8]));
+                    let hi = u64::from_le_bytes(tb[8..].try_into().unwrap_or([0; 8]));
+                    let _ = write!(out, " [texel {lo:#018x} {hi:#018x}]");
+                }
             }
             if small && let Some(t) = t {
                 flip::note_small(&t);

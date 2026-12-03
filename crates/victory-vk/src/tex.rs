@@ -3007,7 +3007,10 @@ mod tests {
         let hog = rig.ring.take(Direction::Up, 64 << 10, 256).unwrap();
         let other = rig.ring.counts()[0].1;
         assert!(rig.ring.take(Direction::Up, 4 << 10, 256).is_err());
-        assert!(rig.ring.counts()[0].1 > other, "the other user's refusal counted");
+        assert!(
+            rig.ring.counts()[0].1 > other,
+            "the other user's refusal counted"
+        );
         rig.ring.cancel(&[hog.ticket]);
 
         let (up2, tickets) = rig.upload_ring(dev, &t, &rest);
