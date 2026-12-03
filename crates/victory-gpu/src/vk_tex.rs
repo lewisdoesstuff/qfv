@@ -1460,7 +1460,7 @@ impl Textures {
             // findable by id (above), so a hook call on another thread that
             // drains the mark finds it instead of skipping it; and the
             // upload's read comes after both.
-            if let (Ok(a), true) = (&made, ours) {
+            if let (Ok(a), true, true) = (&made, ours, initial_marks_on()) {
                 let src = a.texture().desc.source.clone();
                 if let Some(src) = src {
                     let bytes = card.mark_source(a.texture_id(), &src);
@@ -1520,6 +1520,7 @@ impl Textures {
         // no hook call sees it unguarded. (A source that is not class B, or
         // the title's own heap, is the write watch's.)
         if let Some(src) = &td.source
+            && source_guards_on()
             && card.guard_source(TextureId(engine_id), src)
         {
             self.counts.src_guarded.fetch_add(1, Relaxed);
@@ -2489,7 +2490,9 @@ fn source_tick(t: &Textures) {
         return;
     }
     let c = t.counters();
-    if c.src.registered == 0 && c.src.refused == 0 && c.initial_marks == 0 {
+    let (card_owned, unmapped) = victory_vk::tex::not_done_counts();
+    let (homeless_up, homeless_back) = victory_vk::tex::homeless_counts();
+    if c.src.registered == 0 && c.src.refused == 0 && c.initial_marks == 0 && c.hook_not_done == 0 {
         return;
     }
     tracing::info!(
@@ -2510,8 +2513,32 @@ fn source_tick(t: &Textures) {
         units_rearmed = c.src.rearmed_units,
         remaps = c.src.remaps,
         released = c.src_unguarded,
+        hook_not_done = c.hook_not_done,
+        dropped_unmapped = c.dropped_unmapped,
+        record_upload_card_owned = card_owned,
+        record_upload_unmapped = unmapped,
+        homeless_uploads = homeless_up,
+        homeless_readbacks = homeless_back,
+        guards_on = source_guards_on(),
+        initial_marks_on = initial_marks_on(),
         "vk texture sources (class B write guards, totals)"
     );
+}
+
+/// `VICTORY_VK_TEX_GUARDS=0`: class B texture sources are not write-guarded
+/// (WP-M20b's guards off; an A/B switch for run 1128's logo stall). On by
+/// default.
+pub(crate) fn source_guards_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_TEX_GUARDS").map_or(true, |v| v != "0"))
+}
+
+/// `VICTORY_VK_INITIAL_MARK=0`: a new texture's source is not marked for its
+/// first upload (WP-M20b's initial mark off; the other A/B switch). On by
+/// default.
+pub(crate) fn initial_marks_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_INITIAL_MARK").map_or(true, |v| v != "0"))
 }
 
 /// `VICTORY_VK_RESIDENCY=1`: the residency step runs from [`title_entry`], a
