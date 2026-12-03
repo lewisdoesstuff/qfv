@@ -2852,7 +2852,18 @@ impl Args<'_> {
         // bytes below its address (`address & !15`); it adds the rest.
         let bias = if biased { address & 15 } else { 0 };
         let (at, room) = (r.address - bias, r.room + bias);
-        let named = Range::new(address, r.room);
+        // A root view has no size: D3D12 takes all that is left of the
+        // title's buffer (`draw::root_view`); the home's end (r.room) can be
+        // GiBs of the title's CPU data, claimed as GPU writes for a UAV and
+        // copied back stale (Neon review 12-03, runs 1172-1175).
+        // `VICTORY_VK_ROOT_BY_BUFFER=0`: to the home's end, as before.
+        let left = if root_by_buffer() {
+            crate::shadow::extent(address)
+                .map_or(r.room, |(s, len)| r.room.min(s + len - address))
+        } else {
+            r.room
+        };
+        let named = Range::new(address, left);
         rec.note_named(named);
         match kind {
             RootViewKind::Cbv => rec.set_root_view(self.bind, stage, index, at),
@@ -2862,11 +2873,18 @@ impl Args<'_> {
                 // size, so the claim ran to its home's end (GiBs of the
                 // title's CPU data claimed as GPU writes, then copied back
                 // stale). `VICTORY_VK_ROOT_UAV_MB=n` caps the claim.
-                rec.note_gpu_write(Range::new(address, r.room.min(root_uav_cap())));
+                rec.note_gpu_write(Range::new(address, left.min(root_uav_cap())));
                 rec.set_root_view_range(self.bind, stage, index, at, room);
             }
         }
     }
+}
+
+/// `VICTORY_VK_ROOT_BY_BUFFER` (on; `=0` off): a root view is named and
+/// claimed up to its title buffer's end.
+fn root_by_buffer() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_ROOT_BY_BUFFER").as_deref() != Ok("0"))
 }
 
 /// `VICTORY_VK_ROOT_UAV_MB`: the most of a root UAV claimed as written
