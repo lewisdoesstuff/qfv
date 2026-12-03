@@ -213,6 +213,9 @@ pub fn create_present(
     // The one UNDEFINED -> GENERAL transition, and the zero fill (block
     // compressed images are filled by their upload instead).
     prelude.add_image(image, image_aspect(info.vk), info.block == (1, 1));
+    if is_depth(info.vk) {
+        say_depth_image("made", image, id, [0; 3]);
+    }
 
     if let Some(src) = &desc.source {
         // The watch covers every byte of every subresource.
@@ -444,6 +447,39 @@ pub fn retire(
 /// views go to the retire queue, and the image and its place are freed, all
 /// after `last`. The engine watch and the policy entry are not touched (a
 /// replaced image's texture keeps both).
+/// Run 1122: the device was lost while a depth clear ran. Depth images'
+/// lives are logged (made, retired with the epoch they wait for, destroyed;
+/// the first 256 of each) so a breadcrumb's image can be looked up.
+fn say_depth_image(what: &str, image: vk::Image, id: TextureId, epoch: [u64; 3]) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SAID: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+    let i = match what {
+        "made" => 0,
+        "retired" => 1,
+        _ => 2,
+    };
+    if SAID[i].fetch_add(1, Ordering::Relaxed) < 256 {
+        eprintln!(
+            "victory-vk: depth image {:#x} {what} (texture {}, epoch {epoch:?})",
+            vk::Handle::as_raw(image),
+            id.0
+        );
+    }
+}
+
+/// Whether `format` has a depth or stencil aspect.
+fn is_depth(format: vk::Format) -> bool {
+    image_aspect(format).intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL)
+}
+
+/// `VICTORY_VK_KEEP_IMAGES=1`: retired images are never destroyed or freed
+/// (their heap slots still go null). An A/B for run 1122's device loss: if it
+/// goes away with this, an image was used after its retire.
+fn keep_images() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_VK_KEEP_IMAGES").is_ok_and(|v| v == "1"))
+}
+
 pub fn retire_image(
     t: Texture,
     dev: &Device,
@@ -463,9 +499,19 @@ pub fn retire_image(
     // first): the image, then its place.
     let (d, arena) = (dev.device.clone(), std::sync::Arc::clone(arena));
     let (image, place) = (t.image, t.place);
+    let (depth, id) = (is_depth(t.format), t.id);
+    if depth {
+        say_depth_image("retired", image, id, last.0);
+    }
+    if keep_images() {
+        return;
+    }
     retire.after(
         last,
         Box::new(move || {
+            if depth {
+                say_depth_image("destroyed", image, id, last.0);
+            }
             // SAFETY: the retire queue runs this once `last` has passed on
             // every queue, so no work of ours uses the image; the views are
             // gone (queued before this), the device outlives the queue.

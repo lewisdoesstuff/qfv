@@ -2123,7 +2123,10 @@ impl Recorder {
     pub fn clear_color(&mut self, target: &ColorTarget, rgba: [f32; 4], rects: &[vk::Rect2D]) {
         live!(self);
         self.may_write = true;
-        self.crumb_op(crate::sync::CrumbOp::ClearColor, 0);
+        self.crumb_op(
+            crate::sync::CrumbOp::ClearColor,
+            vk::Handle::as_raw(target.image),
+        );
         let value = clear_color_value(target.format, rgba);
         let own = self.st.colors.iter().position(|c| c.view == target.view);
         if let Some(i) = own {
@@ -2187,7 +2190,11 @@ impl Recorder {
     ) {
         live!(self);
         self.may_write = true;
-        self.crumb_op(crate::sync::CrumbOp::ClearDepth, 0);
+        // Its image (run 1122: the device was lost while a depth clear ran).
+        self.crumb_op(
+            crate::sync::CrumbOp::ClearDepth,
+            vk::Handle::as_raw(target.image),
+        );
         let has = ds_aspects(target.format);
         let mut aspect = vk::ImageAspectFlags::empty();
         if depth.is_some() {
