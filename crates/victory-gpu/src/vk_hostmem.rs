@@ -46,6 +46,10 @@ pub(crate) struct Inputs {
     pub class_c_bar_refused: u64,
     pub class_c_home_refused: u64,
     pub class_c_too_small: u64,
+    /// WP-M24, all-time: class C reservations declined on purpose (the knob
+    /// `VICTORY_VK_CLASS_C` is not `1`) and placements that found no card.
+    pub class_c_declined: u64,
+    pub class_c_no_card: u64,
     /// Class A host imports held (count, bytes).
     pub imports: u64,
     pub import_bytes: u64,
@@ -107,7 +111,7 @@ pub(crate) fn format_line(i: &Inputs) -> String {
          staging up: slabs {} MB of {} MB, in use {} MB (high {} MB), refused {}; down: slabs {} MB of {} MB, in use {} MB (high {} MB), refused {} | \
          scratch kept {} MB (high {} MB) | mapped host buffers live {} MB, of which not staging {} MB (high {} MB, made {} MB in all) | \
          release overflow: {} buffers, {} MB in all, largest {} MB | class A imports {} ({} MB) | \
-         class C: {} arenas held ({} MB), {} placed, refused to class A: no free range {}, card placement {}, home {}, under 32 MB {} | \
+         class C: {} arenas held ({} MB), {} placed, refused to class A: no free range {}, card placement {}, home {}, under 32 MB {}, left class A by default (VICTORY_VK_CLASS_C) {}, no card yet {} | \
          vk heap committed {} MB (slabs {} MB, dedicated {} MB, live {} MB) | \
          card heaps: device {} of {} MB, other {} of {} MB | held by the vk side {} MB, largest: {} ({} MB)",
         i.working_set / MB,
@@ -144,6 +148,8 @@ pub(crate) fn format_line(i: &Inputs) -> String {
         i.class_c_bar_refused,
         i.class_c_home_refused,
         i.class_c_too_small,
+        i.class_c_declined,
+        i.class_c_no_card,
         (i.heap_slab_bytes + i.heap_dedicated_bytes) / MB,
         i.heap_slab_bytes / MB,
         i.heap_dedicated_bytes / MB,
@@ -218,6 +224,8 @@ fn read() -> Inputs {
         class_c_bar_refused: glue.class_c_bar_refused,
         class_c_home_refused: glue.class_c_home_refused,
         class_c_too_small: glue.class_c_too_small,
+        class_c_declined: glue.class_c_declined,
+        class_c_no_card: glue.class_c_no_card,
         imports: glue.host_imports,
         import_bytes: glue.host_import_bytes,
         heap_slab_bytes: heap.slab_bytes,
@@ -392,6 +400,8 @@ mod tests {
             class_c_bar_refused: 4000,
             class_c_home_refused: 2,
             class_c_too_small: 30,
+            class_c_declined: 3,
+            class_c_no_card: 1,
             heap_slab_bytes: 32 * MB,
             heap_dedicated_bytes: 64 * MB,
             heap_live_bytes: 66 * MB,
@@ -546,7 +556,7 @@ mod tests {
             "mapped host buffers live 680 MB, of which not staging 40 MB (high 900 MB, made 4000 MB in all)",
             "release overflow: 5 buffers, 2100 MB in all, largest 1500 MB",
             "class A imports 3 (3371 MB)",
-            "class C: 2 arenas held (96 MB), 5 placed, refused to class A: no free range 1, card placement 4000, home 2, under 32 MB 30",
+            "class C: 2 arenas held (96 MB), 5 placed, refused to class A: no free range 1, card placement 4000, home 2, under 32 MB 30, left class A by default (VICTORY_VK_CLASS_C) 3, no card yet 1",
             "vk heap committed 96 MB (slabs 32 MB, dedicated 64 MB, live 66 MB)",
             "card heaps: device 15800 of 15000 MB, other 900 of 16000 MB",
         ] {

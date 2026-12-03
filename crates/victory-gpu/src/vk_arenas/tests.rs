@@ -483,7 +483,14 @@ fn place_class_c_before_attach_is_none() {
         a.place_class_c((64 * MIB) as usize, 4 * GIB as usize, (1usize << 37) - 1),
         None
     );
-    assert_eq!(a.counters(), Counters::default());
+    // WP-M24: the exit is no longer silent; it is the only counter that moves.
+    assert_eq!(
+        a.counters(),
+        Counters {
+            class_c_no_card: 1,
+            ..Counters::default()
+        }
+    );
 }
 
 // ---- 2. class B: placeholders and the ring ----
@@ -768,6 +775,104 @@ fn m22c_class_c_placements_and_refusals_are_counted_each_under_its_own_name() {
     );
     // A refusal is not a placement: the glue's live counts did not move.
     assert_eq!(a.counters().bar_arenas, 1);
+}
+
+// ---- WP-M24: class C is class A under vk unless VICTORY_VK_CLASS_C=1 ----
+
+/// Only `1` opts in; unset, `0`, empty and anything else leave class C as
+/// class A.
+#[test]
+fn m24_the_class_c_knob_is_off_unless_it_says_1() {
+    for off in [
+        None,
+        Some(""),
+        Some("0"),
+        Some("2"),
+        Some("true"),
+        Some("on"),
+    ] {
+        assert!(!parse_class_c(off), "{off:?}");
+    }
+    assert!(parse_class_c(Some("1")));
+    assert!(parse_class_c(Some(" 1 ")));
+}
+
+/// Knob off (the default): the reservation is declined and counted, the card
+/// is never asked (no target search, no placement), nothing else moves, and
+/// the one info line is taken at the first decline only.
+#[test]
+fn m24_knob_off_declines_counts_and_never_asks_the_card() {
+    let (a, card) = attached();
+    assert!(!a.class_c_declined_logged.load(Relaxed));
+    assert_eq!(a.reserve_class_c(false, C_ASK, C_FROM, C_TO), None);
+    assert!(
+        a.class_c_declined_logged.load(Relaxed),
+        "the first decline is logged"
+    );
+    assert_eq!(a.reserve_class_c(false, C_ASK, C_FROM, C_TO), None);
+    assert_eq!(
+        a.reserve_class_c(false, (16 * MIB) as usize, C_FROM, C_TO),
+        None
+    );
+    assert_eq!(
+        a.counters(),
+        Counters {
+            class_c_declined: 3,
+            ..Counters::default()
+        }
+    );
+    assert!(
+        card.ops().is_empty(),
+        "the card was asked: {:?}",
+        card.ops()
+    );
+    assert!(card.bars().is_empty());
+}
+
+/// Declined with no card yet too: that is the knob's doing, not the missing
+/// card's, so `no_card` stays 0.
+#[test]
+fn m24_knob_off_before_attach_is_declined_not_no_card() {
+    let a = Arenas::new();
+    assert_eq!(a.reserve_class_c(false, C_ASK, C_FROM, C_TO), None);
+    let k = a.counters();
+    assert_eq!((k.class_c_declined, k.class_c_no_card), (1, 0));
+}
+
+/// Knob on, no card attached yet: the reservation stays class A, and the exit
+/// is counted (not silent).
+#[test]
+fn m24_knob_on_without_a_card_is_none_and_counted_as_no_card() {
+    let a = Arenas::new();
+    assert_eq!(a.reserve_class_c(true, C_ASK, C_FROM, C_TO), None);
+    assert_eq!(a.reserve_class_c(true, C_ASK, C_FROM, C_TO), None);
+    assert_eq!(
+        a.counters(),
+        Counters {
+            class_c_no_card: 2,
+            ..Counters::default()
+        }
+    );
+}
+
+/// Knob on with a card: today's path, placed, and neither M24 counter moves.
+#[test]
+fn m24_knob_on_with_a_card_places_as_before() {
+    let (a, card) = attached();
+    let at = a
+        .reserve_class_c(true, C_ASK, C_FROM, C_TO)
+        .expect("placed");
+    assert_eq!(card.bars(), [(ArenaId(1), at as u64, C_ASK as u64)]);
+    let k = a.counters();
+    assert_eq!(
+        (
+            k.class_c_placed,
+            k.class_c_declined,
+            k.class_c_no_card,
+            k.bar_arenas
+        ),
+        (1, 0, 0, 1)
+    );
 }
 
 /// The first few refusals of a kind are logged in full, then one in a

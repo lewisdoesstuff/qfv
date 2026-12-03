@@ -34,7 +34,11 @@
 //!   The record is marked placed-unconfirmed; the first `on_reserved` with
 //!   exactly that (at, len) confirms it, any other overlap is reuse. Below
 //!   `MIN_PLACED`, or when placement fails, it returns `None`, xmem reserves
-//!   as usual, and the reservation is class A.
+//!   as usual, and the reservation is class A. **WP-M24:** that is also the
+//!   default: without `VICTORY_VK_CLASS_C=1` ([`Arenas::reserve_class_c`])
+//!   the card is never asked and the decline is counted
+//!   (`class_c_declined`); with it, a reservation that arrives before the card
+//!   attaches is counted too (`class_c_no_card`).
 //! - **Class A, lazy** (main 12-02): a committed, non-placeholder
 //!   reservation not placed as class C gets one `Home { InPlace, PcCached,
 //!   id, 0 }` over the whole reservation, a fresh arena id and no Vulkan
@@ -308,6 +312,13 @@ pub struct Counters {
     pub class_c_bar_refused: u64,
     pub class_c_home_refused: u64,
     pub class_c_too_small: u64,
+    /// WP-M24, all-time: class C reservations left class A on purpose
+    /// (`VICTORY_VK_CLASS_C` not `1`: [`Arenas::reserve_class_c`] never asked
+    /// the card), and placements that found no card attached yet
+    /// (`class_c_no_card`: the title reserved before the engine existed, so
+    /// the reservation is class A by the replay at the attach).
+    pub class_c_declined: u64,
+    pub class_c_no_card: u64,
 }
 
 /// Whether the `n`-th event of a kind (1-based) is logged in full: the first
@@ -675,6 +686,8 @@ pub(crate) struct Arenas {
     done: Condvar,
     /// The class C search fell back to the placeholder window (logged once).
     window_fallback_logged: AtomicBool,
+    /// The first declined class C reservation was logged (WP-M24).
+    class_c_declined_logged: AtomicBool,
 }
 
 impl Arenas {
@@ -699,6 +712,7 @@ impl Arenas {
             }),
             done: Condvar::new(),
             window_fallback_logged: AtomicBool::new(false),
+            class_c_declined_logged: AtomicBool::new(false),
         }
     }
 
@@ -816,6 +830,31 @@ impl Arenas {
         }
     }
 
+    /// WP-M24, for xmem's class C reservation (`vram_home::reserve`): under
+    /// vk class C is class A unless `VICTORY_VK_CLASS_C=1` (`on`). With the
+    /// knob off the card is never asked: the decline is counted
+    /// (`class_c_declined`), the first one logged, and xmem reserves as for
+    /// any class A memory. With it on, [`Arenas::place_class_c`].
+    pub(crate) fn reserve_class_c(
+        &self,
+        on: bool,
+        size: usize,
+        lowest: usize,
+        highest: usize,
+    ) -> Option<usize> {
+        if on {
+            return self.place_class_c(size, lowest, highest);
+        }
+        self.lock().counters.class_c_declined += 1;
+        if !self.class_c_declined_logged.swap(true, Relaxed) {
+            tracing::info!(
+                size,
+                "vk: class C reservations stay class A (VICTORY_VK_CLASS_C=1 places them on the card)"
+            );
+        }
+        None
+    }
+
     /// xmem, for a class C reservation of `size` bytes the title lets us
     /// place in `[lowest, highest]` (inclusive, as xmem has them): the
     /// address of a placed `BarArena` (already registered and homed), or
@@ -827,7 +866,28 @@ impl Arenas {
         lowest: usize,
         highest: usize,
     ) -> Option<usize> {
-        let card = self.lock().card.clone()?;
+        let card = {
+            let mut st = self.lock();
+            match st.card.clone() {
+                Some(card) => card,
+                None => {
+                    // WP-M24: not silent. The title reserved before the
+                    // engine exists (the card attaches at the first host()
+                    // call); the replay at the attach makes it class A.
+                    st.counters.class_c_no_card += 1;
+                    let n = st.counters.class_c_no_card;
+                    drop(st);
+                    if logged_in_full(n) {
+                        tracing::warn!(
+                            size,
+                            refusals = n,
+                            "vk arenas: class C reserved before the card attached; it stays class A"
+                        );
+                    }
+                    return None;
+                }
+            }
+        };
         let len = (size as u64).next_multiple_of(REGION);
         if len < MIN_PLACED {
             self.lock().counters.class_c_too_small += 1;
@@ -1173,10 +1233,23 @@ pub fn on_committed(at: usize, len: usize) {
     global().on_committed(at, len);
 }
 
-/// Call site (vram_home.rs `reserve`).
+/// WP-M24: `VICTORY_VK_CLASS_C` from its text: only `1` places class C on the
+/// card; unset, `0` and anything else leave it class A.
+pub(crate) fn parse_class_c(text: Option<&str>) -> bool {
+    text.is_some_and(|v| v.trim() == "1")
+}
+
+/// WP-M24: `VICTORY_VK_CLASS_C`, read once.
+pub(crate) fn class_c_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_class_c(std::env::var("VICTORY_VK_CLASS_C").ok().as_deref()))
+}
+
+/// Call site (vram_home.rs `reserve`): [`Arenas::reserve_class_c`] on the
+/// global instance under the knob.
 pub fn place_class_c(size: usize, lowest: usize, highest: usize) -> Option<usize> {
     register();
-    global().place_class_c(size, lowest, highest)
+    global().reserve_class_c(class_c_on(), size, lowest, highest)
 }
 
 /// Call site (xmem: `VirtualAlloc2` returned null for a placeholder).
