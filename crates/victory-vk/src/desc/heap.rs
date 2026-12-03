@@ -1648,9 +1648,11 @@ mod tests {
         // r1s (runs 1120-1138): zero bytes are texture header 0 on NVIDIA; a
         // slot nothing wrote must read as a null image. The old heap left zeros.
         let Some(k) = Kit::for_test() else { return };
-        let heap = Heap::new(&k.dev, TITLE_SLOTS).unwrap();
+        // r1u: the host heap is the title's slots and the null slot view
+        // indices clamp to, past them.
+        let heap = Heap::new(&k.dev, crate::desc::HOST_VIEW_SLOTS).unwrap();
         let null = heap.nulls[NullKind::SampledImage.index()];
-        for slot in [0, 1, 340_852, TITLE_SLOTS - 1] {
+        for slot in [0, 1, 340_852, TITLE_SLOTS - 1, crate::desc::NULL_VIEW_SLOT] {
             assert_eq!(heap.slot_bytes(slot), Some(null), "slot {slot}");
         }
         // A buffer null written over one is the buffer's own null again.

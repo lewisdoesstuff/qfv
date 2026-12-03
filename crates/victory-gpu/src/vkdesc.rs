@@ -1819,6 +1819,8 @@ fn prune() {
 /// heap's slot `index`.
 fn write_view(b: &Backend, index: u32, view: Option<View>) {
     let t = table(false);
+    // `kinds` covers the title's slots only, so the null slot past them
+    // (r1u) is never written here.
     let (Some(kind_cell), true) = (t.kinds.get(index as usize), index < b.heap.slots) else {
         count(REFUSED, 1);
         return;
@@ -1974,7 +1976,9 @@ pub(crate) fn copy_views(kind: u32, dst: u64, src: u64, count_: u32) -> bool {
     let Some(b) = active() else { return true };
     // The runs are inside the heap (what `copy_slots` checks, and the tables'
     // size) or this is not ours to copy.
-    let slots = u64::from(b.heap.slots);
+    // The title's slots only: the host heap's last slot is the null view
+    // indices clamp to (r1u), never written.
+    let slots = u64::from(b.heap.slots.min(TITLE_SLOTS));
     if u64::from(to) + u64::from(count_) > slots || u64::from(from) + u64::from(count_) > slots {
         return false;
     }
