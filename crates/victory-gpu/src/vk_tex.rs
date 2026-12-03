@@ -214,8 +214,10 @@ use crate::vk_heap::SourceClass;
 /// The textures of each source class logged in full (WP-M20a).
 const CLASS_LOGGED: u32 = 16;
 
+mod alias_watch;
 mod audit;
 mod feed;
+pub(crate) use alias_watch::alias_watch_tick;
 mod presence;
 use presence::Grow;
 

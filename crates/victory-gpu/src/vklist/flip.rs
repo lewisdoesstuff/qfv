@@ -275,8 +275,9 @@ pub(crate) struct Target {
 }
 
 /// Per texture (`TextureId`): the target (`None` if only copied into),
-/// draws into it, clears of it, copies into it.
-type Writes = std::collections::HashMap<u64, (Option<Target>, [u64; 3])>;
+/// draws into it, clears of it, copies into it, and the frame each kind was
+/// last recorded in (the alias watch, `vk_tex/alias_watch.rs`).
+type Writes = std::collections::HashMap<u64, (Option<Target>, [u64; 3], [u64; 3])>;
 static WRITES: Mutex<Option<Writes>> = Mutex::new(None);
 
 fn writes() -> MutexGuard<'static, Option<Writes>> {
@@ -284,15 +285,24 @@ fn writes() -> MutexGuard<'static, Option<Writes>> {
 }
 
 fn note(id: u64, t: Option<&Target>, which: usize) {
+    let frame = crate::frame::current();
     let mut w = writes();
     let e = w
         .get_or_insert_with(Default::default)
         .entry(id)
-        .or_insert((None, [0; 3]));
+        .or_insert((None, [0; 3], [0; 3]));
     if e.0.is_none() {
         e.0 = t.copied();
     }
     e.1[which] += 1;
+    e.2[which] = frame;
+}
+
+/// The alias watch's view of texture `id`: its target (title address,
+/// extent, format; `None` if only copied into), the draws, clears and copies
+/// recorded, and the frame each kind was last recorded in (0: never).
+pub(crate) fn writes_detail(id: u64) -> Option<(Option<Target>, [u64; 3], [u64; 3])> {
+    writes().as_ref().and_then(|m| m.get(&id)).copied()
 }
 
 /// The draws into, clears of and copies into texture `id` recorded so far
@@ -520,7 +530,7 @@ fn say_writes(frame: u64, resource: This, t: &VkTexture) {
     let m = w.as_ref().unwrap_or(&empty);
     let me = u64::from(t.texture_id().0);
     let own = m.get(&me).map_or([0; 3], |e| e.1);
-    let show = |id: &u64, e: &(Option<Target>, [u64; 3])| match &e.0 {
+    let show = |id: &u64, e: &(Option<Target>, [u64; 3], [u64; 3])| match &e.0 {
         Some(g) => format!(
             "id {id} res {:#x} at {:#x} {}x{} fmt {} draws/clears/copies {:?}",
             g.resource, g.address, g.extent.0, g.extent.1, g.dxgi, e.1
@@ -575,6 +585,8 @@ pub(crate) fn present(graphics: bool, frame: u64, resource: Option<This>) {
     };
     say_writes(frame, resource, &t);
     note_presented(t.id());
+    // The alias watch (`VICTORY_VK_ALIAS_WATCH`; off: returns at once).
+    crate::vk_tex::alias_watch_tick(frame);
     let queued = flip(b, frame, &t);
     if crate::capture::wanted(frame) {
         // A frame that was not queued is still read back, behind what the
