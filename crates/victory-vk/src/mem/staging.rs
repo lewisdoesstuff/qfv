@@ -374,6 +374,17 @@ impl StagingRing {
         [(st.in_use[0], st.refused[0]), (st.in_use[1], st.refused[1])]
     }
 
+    /// The epoch of the oldest piece not yet freed (the lowest ticket): `None`
+    /// when the ring holds no piece, `Some(None)` when that piece is not
+    /// committed yet. A scan of the pieces: for overflow diagnostics only.
+    pub(crate) fn oldest_piece_epoch(&self) -> Option<Option<victory_mem::GpuEpoch>> {
+        let st = self.lock();
+        st.pieces
+            .iter()
+            .min_by_key(|(t, _)| **t)
+            .map(|(_, p)| p.epoch)
+    }
+
     /// Frees every slab. The card must be idle: nothing may still read or
     /// write the ring (the caller waits first).
     pub fn destroy(self, dev: &Device) {
@@ -475,6 +486,26 @@ mod tests {
         assert!(ring.counts()[0].0 < in_use);
         // The Down direction is separate: still has room.
         assert!(ring.take(Direction::Down, 256 << 10, 256).is_ok());
+
+        // The oldest outstanding piece (lowest ticket): none, uncommitted, its epoch.
+        let r2 = StagingRing::new(d, 1 << 20, 2).unwrap();
+        assert_eq!(r2.oldest_piece_epoch(), None);
+        let first = r2.take(Direction::Up, 4096, 256).unwrap();
+        let second = r2.take(Direction::Up, 4096, 256).unwrap();
+        assert_eq!(r2.oldest_piece_epoch(), Some(None));
+        r2.commit(&[second.ticket], e(9));
+        assert_eq!(
+            r2.oldest_piece_epoch(),
+            Some(None),
+            "oldest still uncommitted"
+        );
+        r2.commit(&[first.ticket], e(3));
+        assert_eq!(r2.oldest_piece_epoch(), Some(Some(e(3))));
+        r2.recycle(e(3));
+        assert_eq!(r2.oldest_piece_epoch(), Some(Some(e(9))));
+        r2.recycle(e(9));
+        assert_eq!(r2.oldest_piece_epoch(), None);
+        r2.destroy(d);
 
         // Many threads taking at once get disjoint space.
         let ring = std::sync::Arc::new(ring);
