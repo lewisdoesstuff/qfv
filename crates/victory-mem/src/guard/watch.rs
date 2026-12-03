@@ -139,6 +139,28 @@
 //! index lookup. (If it ever must not take `carry` there, queue the mark in
 //! a lock-free list and drain it at `vk_tex::title_entry`; today it need not.)
 //!
+//! **Kernel writes (WP-M20e).** A kernel write into a guarded page (`ReadFile`
+//! into a title buffer) does not fault into our handler: it fails with
+//! ERROR_NOACCESS, and the title retries a failed synchronous read forever
+//! (run 1127: the loader stopped at 591 textures). So the runtime says so
+//! first (`Engine::kernel_will_write`): the write-guarded pages of the range
+//! have their units **pinned** and the armed ones opened, before the syscall.
+//! A pinned unit is left open by every re-arm of ours: a texture's
+//! (`tex_rearm`, which counts it in `kernel_rearms_deferred`) and a CPU
+//! watch's take (the unit stays open as a hot one, re-guarded by a take after
+//! the write). When the syscall has returned (`Engine::kernel_wrote`) the
+//! pins go and the watches hear of the write as of a store: a CPU watch's
+//! unit is dirty, a texture guard's is open for the next re-arm; and the
+//! range is recorded in the write log, which marks every texture over it at
+//! every alias (the guard needs no mark of its own), pushes a backed page,
+//! and does the same for memory no guard covers. The order: open, kernel
+//! writes, mark at the end, re-arm before the read. A mark made before the
+//! bytes are there would let an upload read stale bytes that no later fault
+//! announces; a re-arm during the write would fail it. What a pin does not
+//! hold: the card path's own re-arms (`after_push`, a claim) and a new
+//! registration over the unit; a write they close fails once and the title's
+//! retry opens it again, as it did before.
+//!
 //! **Cost.** Registration: one hash-map step and one guard per 64 KiB page,
 //! the protector call batched for the whole texture. Zero until the title
 //! writes. A remap looks the page up in `by_page` (the virtual pages the
@@ -149,9 +171,10 @@ use std::collections::HashMap;
 
 use super::{
     ALL, GuardOp, GuardTable, Inner, PageGuard, Protect, UNIT, clear_hot, merge_ops, set_protect,
+    unit_mask,
 };
 use crate::page::PageTable;
-use crate::{PAGE, PhysPage, Range, SectionId, TextureId};
+use crate::{PAGE, PhysPage, PhysRange, Range, SectionId, TextureId};
 
 /// A unit dirty in this many consecutive takes stays open (hot).
 pub const WATCH_HOT_STREAK: u8 = 2;
@@ -235,6 +258,13 @@ pub struct TexSourceCounters {
     pub rearmed_units: u64,
     /// Maps and unmaps that changed a page under a texture guard.
     pub remaps: u64,
+    /// Kernel writes into title memory (WP-M20e: `Engine::kernel_will_write`)
+    /// that found a guarded page, the units they opened, and the re-arms
+    /// (a texture's or a CPU watch's) that left a unit open because a write
+    /// was under way on it.
+    pub kernel_writes: u64,
+    pub kernel_units_opened: u64,
+    pub kernel_rearms_deferred: u64,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -379,6 +409,9 @@ pub(super) struct WatchSet {
     pub(super) c: CpuWatchCounters,
     /// The texture guards' running counters (gauges filled in on read).
     tc: TexSourceCounters,
+    /// Units a kernel write is under way on (WP-M20e), each with the number
+    /// of writes: the consumers' re-arms leave them open.
+    pins: HashMap<(PhysPage, u8), u32>,
 }
 
 impl WatchSet {
@@ -781,6 +814,9 @@ impl Inner {
     fn watch_chunk(&mut self, t: &mut Take) -> Option<(Vec<GuardOp>, bool)> {
         let Inner { pages, watch, .. } = self;
         let ws = &mut *watch;
+        // Units a kernel write is under way on (WP-M20e): not guarded again
+        // until it ends, or the kernel's write would fail.
+        let pins = &ws.pins;
         let w = ws.watches.get_mut(&t.id)?;
         let take = w.takes;
         let end = (t.next + CHUNK).min(t.items.len());
@@ -808,6 +844,7 @@ impl Inner {
             let guarded = pages
                 .get(&page)
                 .is_some_and(|g| g.protect == Protect::WriteGuard);
+            let pinned = !pins.is_empty() && pins.contains_key(&(page, bit.trailing_zeros() as u8));
             let mut arm = false;
             match (dirty, u.flags & HOT != 0) {
                 (true, false) => {
@@ -818,9 +855,11 @@ impl Inner {
                         1
                     };
                     u.last = take;
-                    if u.streak >= WATCH_HOT_STREAK && guarded {
-                        // Written in consecutive takes: stays open. Its
-                        // baseline hash is taken at the end of the take.
+                    if (u.streak >= WATCH_HOT_STREAK || pinned) && guarded {
+                        // Written in consecutive takes (or under a kernel
+                        // write, which it is not guarded again for): stays
+                        // open. Its baseline hash is taken at the end of the
+                        // take.
                         u.flags |= HOT | OPEN;
                         u.flags &= !HASHED;
                         u.idle = 0;
@@ -856,7 +895,11 @@ impl Inner {
                         }
                     } else {
                         u.idle += 1;
-                        if u.idle >= WATCH_IDLE_TAKES {
+                        if u.idle >= WATCH_IDLE_TAKES && pinned {
+                            // A kernel write is under way: guarded again at
+                            // a later take.
+                            u.idle = WATCH_IDLE_TAKES - 1;
+                        } else if u.idle >= WATCH_IDLE_TAKES {
                             // Quiet: guard it again, then look once more
                             // (a store may have beaten the protection). The
                             // hash it had stays to compare with.
@@ -1025,6 +1068,7 @@ impl GuardTable {
         };
         ws.tc.rearm_calls += 1;
         let mut arms: Vec<(PhysPage, u16)> = Vec::new();
+        let mut deferred = 0u64;
         for wid in wids {
             let Some(w) = ws.watches.get_mut(wid) else {
                 continue;
@@ -1032,14 +1076,25 @@ impl GuardTable {
             if !std::mem::take(&mut w.opened) {
                 continue;
             }
+            let mut left = false;
             for i in 0..w.units.len() {
                 if w.units[i].flags & OPEN == 0 {
                     continue;
                 }
-                w.units[i].flags &= !OPEN;
                 let Some((page, _, bit)) = w.locate(i) else {
+                    w.units[i].flags &= !OPEN;
                     continue;
                 };
+                // A kernel write is under way on it (WP-M20e): it stays
+                // open (the write would fail guarded); the re-arm after the
+                // write closes it.
+                if !ws.pins.is_empty() && ws.pins.contains_key(&(page, bit.trailing_zeros() as u8))
+                {
+                    left = true;
+                    deferred += 1;
+                    continue;
+                }
+                w.units[i].flags &= !OPEN;
                 if let Some(g) = pages.get_mut(&page)
                     && g.protect == Protect::WriteGuard
                 {
@@ -1047,7 +1102,10 @@ impl GuardTable {
                     arms.push((page, bit));
                 }
             }
+            // Units left open are the next re-arm's to walk for.
+            w.opened = left;
         }
+        ws.tc.kernel_rearms_deferred += deferred;
         if arms.is_empty() {
             return Vec::new();
         }
@@ -1057,6 +1115,120 @@ impl GuardTable {
             ws.rearmed(p, m);
         }
         merge_ops(arms, Protect::WriteGuard)
+    }
+
+    // ---- kernel writes (WP-M20e) -------------------------------------------------
+
+    /// A kernel write is about to land in `runs` (the physical runs of the
+    /// title range): every write-guarded page of them has its units pinned
+    /// (no re-arm of a texture guard or a CPU watch closes them until
+    /// [`kernel_done`](GuardTable::kernel_done)) and the armed ones opened;
+    /// the watches over the opened units know them open. Returns the OS
+    /// changes (to apply under the engine's `protect` lock, before the
+    /// syscall) and the pins to hand back. A page not tracked, or not
+    /// write-guarded, is nobody's here (a card-owned one was fetched first by
+    /// the caller).
+    pub(crate) fn kernel_open(&self, runs: &[PhysRange]) -> (Vec<GuardOp>, Vec<(PhysPage, u16)>) {
+        let mut inner = self.lock();
+        let Inner {
+            pages, watch: ws, ..
+        } = &mut *inner;
+        let (mut ops, mut pins) = (Vec::new(), Vec::new());
+        for r in runs {
+            let mask = unit_mask(r.offset, r.len);
+            let Some(g) = pages.get_mut(&r.page) else {
+                continue;
+            };
+            if mask == 0 || g.protect != Protect::WriteGuard {
+                continue;
+            }
+            for u in 0..super::UNITS as u8 {
+                if mask & (1 << u) != 0 {
+                    *ws.pins.entry((r.page, u)).or_insert(0) += 1;
+                }
+            }
+            let open = mask & g.armed;
+            g.armed &= !open;
+            if open != 0 {
+                ops.push(GuardOp {
+                    page: r.page,
+                    units: open,
+                    to: Protect::Open,
+                });
+                ws.tc.kernel_units_opened += u64::from(open.count_ones());
+                if let Some(links) = ws.links.get(&r.page) {
+                    for l in links {
+                        let Some(w) = ws.watches.get_mut(&l.watch) else {
+                            continue;
+                        };
+                        let Some(s) = w.span(l.va) else {
+                            continue;
+                        };
+                        let m = s.mask() & open;
+                        for k in 0..s.n {
+                            if m & (1 << (s.bit + k)) != 0 {
+                                w.units[s.first + k as usize].flags |= OPEN;
+                            }
+                        }
+                        if m != 0 && w.tex.is_some() {
+                            w.opened = true;
+                        }
+                    }
+                }
+            }
+            pins.push((r.page, mask));
+        }
+        if !pins.is_empty() {
+            ws.tc.kernel_writes += 1;
+        }
+        (ops, pins)
+    }
+
+    /// The kernel write over `pins` has ended and the bytes are there: the
+    /// units are let go of (a re-arm may close them now), and the watches
+    /// over them hear of the write as of a store: a CPU watch's unit is dirty
+    /// (the next take reports it), a texture guard's unit is open for its
+    /// next re-arm (the marks are the engine's: `Engine::kernel_wrote`).
+    pub(crate) fn kernel_done(&self, pins: &[(PhysPage, u16)]) {
+        let mut inner = self.lock();
+        let ws = &mut inner.watch;
+        for &(page, mask) in pins {
+            for u in 0..super::UNITS as u8 {
+                if mask & (1 << u) == 0 {
+                    continue;
+                }
+                if let Some(n) = ws.pins.get_mut(&(page, u)) {
+                    *n -= 1;
+                    if *n == 0 {
+                        ws.pins.remove(&(page, u));
+                    }
+                }
+            }
+            let Some(links) = ws.links.get(&page) else {
+                continue;
+            };
+            for l in links {
+                let Some(w) = ws.watches.get_mut(&l.watch) else {
+                    continue;
+                };
+                let Some(s) = w.span(l.va) else {
+                    continue;
+                };
+                let m = s.mask() & mask;
+                for k in 0..s.n {
+                    if m & (1 << (s.bit + k)) == 0 {
+                        continue;
+                    }
+                    let i = s.first + k as usize;
+                    w.units[i].flags |= OPEN;
+                    if w.tex.is_none() {
+                        w.mark_dirty(i);
+                    } else {
+                        w.opened = true;
+                    }
+                }
+            }
+        }
     }
 
     /// A new watch of `range`: resolves its pages through `pages`, guards

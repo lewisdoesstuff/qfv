@@ -265,6 +265,17 @@ pub trait PageBytes: Send + Sync {
     }
 }
 
+/// A kernel write into title memory under way (WP-M20e;
+/// [`Engine::kernel_will_write`]). Pass it to [`Engine::kernel_wrote`] when
+/// the write has ended, or its units stay open for good.
+#[must_use = "end it with Engine::kernel_wrote"]
+#[derive(Debug)]
+pub struct KernelWrite {
+    range: Range,
+    /// The units this write pinned: `(page, units)`.
+    pins: Vec<(PhysPage, u16)>,
+}
+
 /// A CPU watch (WP-M19): handle of one watched title range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CpuWatch(u32);
@@ -1187,6 +1198,14 @@ impl Engine {
 
     // ---- texture-source guards (WP-M20b) --------------------------------------
 
+    /// The textures the write log reports dirty now (`begin_submission`'s
+    /// drain alone, for the loom models).
+    #[cfg(all(test, loom))]
+    pub(crate) fn drain_dirty_textures(&self) -> Vec<(TextureId, Range)> {
+        self.with_ranges(|t| self.log.drain(t, &self.pages, &self.textures))
+            .dirty_textures
+    }
+
     /// The marks queued so far, taken (the carry's part of `begin_submission`,
     /// for the loom models, which would only be widened by the rest).
     #[cfg(all(test, loom))]
@@ -1261,6 +1280,55 @@ impl Engine {
         };
         let _p = locked(&self.protect);
         protector.protect(&self.guards.tex_remove(id));
+    }
+
+    /// The kernel is about to write title memory `range` (WP-M20e: a
+    /// `ReadFile` into a title buffer; the kernel does not fault into our
+    /// handler, so a write-guarded unit would fail it with ERROR_NOACCESS, and
+    /// the title retries a failed read forever). The guarded units of the
+    /// range are opened and held open: a card-owned page is fetched back
+    /// first, as a touch would, and a texture's re-arm or a CPU watch's take
+    /// leaves a held unit open until [`kernel_wrote`](Engine::kernel_wrote).
+    /// Call it **before** the syscall and hand the result to `kernel_wrote`
+    /// **after** it, whatever it returned. Nothing is marked yet: the bytes
+    /// are not there. `guard/watch.rs` has the order and what is not held.
+    ///
+    /// **Locks.** Title threads, no backend lock: `on_touch`'s for a page to
+    /// fetch, then `protect` and the guard table.
+    pub fn kernel_will_write(&self, range: Range) -> KernelWrite {
+        let mut pins = Vec::new();
+        if let Some(protector) = self.protector.get()
+            && !range.is_empty()
+        {
+            let runs = self.class_b_runs(&[range]);
+            for r in &runs {
+                if self.guards.protection(r.page) == crate::guard::Protect::NoAccess {
+                    let _ = self.on_touch(r.page, r.offset, true);
+                }
+            }
+            let _p = locked(&self.protect);
+            let (ops, held) = self.guards.kernel_open(&runs);
+            protector.protect(&ops);
+            pins = held;
+        }
+        KernelWrite { range, pins }
+    }
+
+    /// The kernel write [`kernel_will_write`](Engine::kernel_will_write)
+    /// announced has ended and the bytes are there: its units are let go (a
+    /// re-arm may close them now), the watches over them hear of it as of a
+    /// store, and the range is recorded as written by our own code: every
+    /// texture over it, at every alias, is marked for upload (guarded or not),
+    /// a backed page's bytes are pushed. A range with no home (a heap buffer)
+    /// records nothing.
+    pub fn kernel_wrote(&self, w: KernelWrite) {
+        if !w.pins.is_empty() {
+            let _p = locked(&self.protect);
+            self.guards.kernel_done(&w.pins);
+        }
+        if !w.range.is_empty() && self.with_ranges(|t| t.lookup(w.range.start).is_some()) {
+            self.record(w.range, Producer::Hle);
+        }
     }
 
     /// The exact counters of the texture-source guards.
