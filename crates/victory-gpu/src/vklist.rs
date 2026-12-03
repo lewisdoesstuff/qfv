@@ -1233,8 +1233,11 @@ fn say_tables(
         };
         let _ = write!(out, "\n    root {r} table at slot {base}:");
         for slot in base..base.saturating_add(8) {
-            let (text, at) = crate::vkdesc::slot_text(slot);
+            let (text, at, t) = crate::vkdesc::slot_text(slot);
             let _ = write!(out, "\n      {text}");
+            if let Some(t) = t {
+                flip::note_small(&t);
+            }
             if at != 0 && !sources.contains(&at) {
                 sources.push(at);
             }
